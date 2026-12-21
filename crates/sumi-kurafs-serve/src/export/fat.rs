@@ -18,8 +18,8 @@
 //! [`FatDestination::open_to_check`] alike: owner ruling 2026-12-19, recovery never opens or
 //! trusts such a volume, and the way out is to export again. A dirty volume, or one with disk
 //! errors recorded, whose copies agree is refused for writing ([`OpenRefusal::NeedsCheck`]) and
-//! opened read-only by `open_to_check` for restart validation only (the recovery spec's restart
-//! rule; resuming writes on it is an open owner question).
+//! opened read-only by `open_to_check` for restart validation only. Writes
+//! require a clean disk and a new admission (D07).
 //! [`Volume::open_trusting_first_fat`] is never used: a volume `fsck_msdos` left with copies
 //! that disagree is refused like any other (owner ruling 2026-12-19, above).
 //!
@@ -70,10 +70,9 @@ pub enum OpenRefusal {
     /// `ReExport(CheckReason::FatMismatch)`.
     ReExport(CheckReason),
     /// The volume's FAT copies agree but it is not closed cleanly (`Dirty`) or records disk
-    /// errors (`HardErrors`). It is not written (whether recovery may write to such a volume
-    /// is an open owner question);
-    /// [`FatDestination::open_to_check`] opens it read-only so [`super::check`] can validate
-    /// what an earlier export left on it against its completion record.
+    /// errors (`HardErrors`). [`FatDestination::open_to_check`] opens it
+    /// read-only so [`super::prepare_verified`] can compare earlier
+    /// copies with the authorized source and completion record (D07).
     NeedsCheck(CheckReason),
     /// The device failed while it was probed.
     Device(DeviceError),
@@ -347,6 +346,10 @@ impl<Dv: Device> Window<Dv> {
 }
 
 impl<Dv: Device> Device for Window<Dv> {
+    fn revalidate(&mut self) -> Result<(), DeviceError> {
+        self.dev.revalidate()
+    }
+
     fn size(&self) -> u64 {
         self.len
     }
@@ -404,6 +407,7 @@ pub(crate) fn fault(e: sumi_fat::Error, damaged: bool) -> DestFault {
         E::IsDir => DestFault::IsDir,
         E::NotDir => DestFault::NotDir,
         E::DirectoryFull => DestFault::DirectoryFull,
+        E::DirectoryLimit => DestFault::DirectoryLimit,
         E::Stale => DestFault::Stale,
         E::ReadOnly => DestFault::ReadOnly,
         E::WritersOpen => DestFault::WritersOpen,
@@ -504,6 +508,14 @@ impl<Dv: Device> Destination for FatDestination<Dv> {
     type Dir = sumi_fat::Dir;
     type Writer = FileWriter;
 
+    fn revalidate(&mut self) -> Result<(), DestFault> {
+        self.vol.revalidate_device().map_err(|_| DestFault::Lost)
+    }
+
+    fn limit_directory_entries(&mut self, limit: Option<usize>) {
+        self.vol.limit_directory_entries(limit);
+    }
+
     fn fidelity(&self) -> Fidelity {
         Fidelity {
             owner: false,
@@ -561,6 +573,28 @@ impl<Dv: Device> Destination for FatDestination<Dv> {
     fn lookup(&mut self, dir: Self::Dir, name: &str) -> Result<Option<DestEntry>, DestFault> {
         let r = self.vol.lookup(dir, name);
         Ok(self.seen(r)?.as_ref().map(Self::entry))
+    }
+
+    fn matches_file(
+        &mut self,
+        dir: Self::Dir,
+        name: &str,
+        _owner: super::FileOwner,
+        mtime_ns: Option<u64>,
+    ) -> Result<bool, DestFault> {
+        let r = self.vol.lookup(dir, name);
+        let Some(entry) = self.seen(r)? else {
+            return Ok(false);
+        };
+        // A short alias may still resolve after loss of the intended
+        // name. Compare the stored name and FAT's local two-second time.
+        Ok(!entry.is_dir()
+            && entry.name == name
+            && mtime_ns.is_none_or(|t| {
+                entry
+                    .modified()
+                    .is_some_and(|got| got.to_unix() == (self.times(t).modified.to_unix() & !1))
+            }))
     }
 
     fn open_dir(&mut self, dir: Self::Dir, name: &str) -> Result<Self::Dir, DestFault> {

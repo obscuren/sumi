@@ -1,0 +1,285 @@
+---
+title: Verify the independent recovery console
+description: Reproduce admission and password checks on disposable boot images and verify export and resume on simulated disks.
+audience: engineering
+subsystem: kurafs
+topic: independent-recovery
+status: draft
+order: 50
+sources:
+  - user-std/stdfs/src/main.rs
+  - xtask/src/kura/system_tests.rs
+  - crates/sumi-kurafs-serve/examples/recovery_actions.rs
+  - crates/sumi-kurafs/src/pool/recovery.rs
+  - crates/sumi-kurafs/src/pool/recovery/tests.rs
+  - crates/sumi-kurafs/src/pool/compat/data.rs
+  - crates/sumi-kurafs/src/pool/compat/data/desktop.rs
+  - crates/sumi-kurafs/src/format/system.rs
+  - user-std/kurafsd/src/rescue/actions.rs
+  - user-std/kurafsd/src/rescue/tests/source.rs
+  - crates/sumi-blk/src/tests.rs
+  - user-std/rescue/src/change/tests.rs
+  - xtask/src/image.rs
+  - user-std/kurafsd/src/system.rs
+  - user-std/kurafsd/src/export/wire/damage.rs
+  - crates/sumi-kurafs-serve/examples/export_disks.rs
+  - xtask/src/kura_boot.rs
+  - xtask/src/kura_boot/
+  - xtask/src/kura.rs
+  - user/init/src/boot.rs
+  - user/init/src/verifier.rs
+  - user-std/kurafsd/src/rescue/tests.rs
+  - user-std/kurafsd/src/rescue/inputs/tests.rs
+  - user-std/kurafsd/src/serve.rs
+  - user-std/accountd/src/recovery/tests.rs
+  - user-std/accountd/src/check/tests.rs
+  - crates/sumi-kurafs/src/pool/rewind/tests.rs
+  - crates/sumi-kurafs-serve/src/management/maintenance/tests/rescue.rs
+  - crates/sumi-kurafs-serve/src/export.rs
+  - crates/sumi-kurafs-serve/src/export/
+  - crates/sumi-kurafs-serve/tests/export/
+  - crates/sumi-fat/src/dir.rs
+  - crates/sumi-fat/src/lib.rs
+  - crates/sumi-fat/src/volume.rs
+  - crates/sumi-fat/tests/names.rs
+  - crates/sumi-kurafs/src/disk.rs
+  - crates/sumi-kurafs/src/pool.rs
+  - user-std/rescue/src/export.rs
+  - user-std/rescue/src/export/screens.rs
+  - docs/superpowers/specs/2026-12-21-sumi-kura-stage7-design.md
+  - docs/superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md
+---
+
+# Verify the independent recovery console
+
+Can a local operator still check a damaged installation without granting
+access to a previous administrator or changing the source disk?
+Use the [7B development record](../../superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#s02-development-checks)
+for the scope of each run. These instructions cover focused S01 and
+S02 checks on the development Mac, the host portion of the Stage 7C
+export checks and the Stage 7D source actions. Full campaigns remain held.
+
+## Controls and verdict
+
+The recorded Sumi 0.1.0 development runs used the working changes over
+`a5fe897292fd1ae61cf84ea7833d66c99f0ef615` on macOS 27.0.1 arm64,
+rustc 1.98.1 and QEMU 11.1.4. Use TCG, four virtual CPUs, 512 MiB of
+RAM, the supplied firmware and VirtIO storage. For interactive checks
+use the graphical test profile, a VirtIO display and no network.
+Use a fresh 128 MiB disposable image per case. Never attach a run disk
+or supply owner credentials.
+
+Record the revision, local changes including untracked sources, guest
+architecture and SHA-256 digests of the kernel, boot module and prepared
+disk. Define the disk baseline **after** preparing a fault fixture.
+Fail on any source write or flush attempt, any change to the disk digest,
+a private result without proof, a clean verdict after interruption, a
+panic or an unaccounted service failure. An unchanged digest alone
+cannot detect a refused write. Compare both admission and close counters
+for every mount that reaches teardown.
+
+## Repeat a case
+
+1. From the worktree root, use a separate Cargo target directory for
+   [the host checks](../../superpowers/specs/2026-12-21-sumi-kura-stage7-grants.md#reproduce-the-host-checks).
+   In particular, `a_hidden_account_update_cannot_authorize_recovery`
+   hides the newest commit from two independent read-only opens.
+   Both may read an older root. Neither may trust its passwords.
+2. Run one of the following commands at a time. Repeat with
+   `--arch aarch64`. Keep the output and the fresh directory printed
+   by the runner. These cases stop at their boot assertions.
+
+   ```sh
+   cargo xtask kura-boot graphical-recovery --arch x86_64
+   cargo xtask kura-boot normal-noaccounts --arch x86_64
+   ```
+
+3. For interactive checks follow the [walkthrough](../../superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#public-browsing-in-the-guest)
+   with a fresh copy of the graphical boot files. In the shell, run
+   `kura check` and wait for the command to finish before sending another
+   key. Run `kura status --details`. Check the prompt and cancel once.
+   Repeat with the synthetic non-administrator, then with the synthetic
+   administrator. Never retain monitor keystrokes or record the secret.
+4. Start a new menu. Request the list and one eligible preview. Expect
+   a separate prompt for each. Leave the screen, rescan, and check that
+   there is another admission and no surviving authorization. Confirm
+   local shutdown. Repeat the restricted read on a copy of the accountless
+   test disk under the same recovery boot module. Expect only public access.
+
+## Verify a resumed export on the host
+
+The [Stage 7C cases](../../superpowers/plans/2026-12-21-sumi-kura-stage7-plan.md)
+ask whether a repeated commit number can cause a file to be skipped.
+Run the host checks with the same revision and compiler controls as
+above. These fixtures allocate their own simulated disks in memory.
+They require no boot image or attached block device.
+
+**Failure criteria.** Fail if a changed root, byte, damage map or
+required attribute earns credit for an earlier copy. Fail on any lost
+earlier file, a changed source image, a write or flush to a check-only
+disk, a write through a stale session or a successful result after a
+failed verification. A planner that runs out of space to check a
+directory must refuse the plan. Fail if it returns a partial listing,
+treats a short alias as another directory or marks a valid disk damaged
+after a size refusal. Compare file counts, exact names and byte strings.
+Use modification times in nanoseconds for Kura and local two-second
+steps for FAT32.
+
+From the worktree root, use a separate build directory and retain the
+test transcripts with the revision and local changes.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/7c/engine"
+cargo test --locked --offline -p sumi-kurafs-serve --lib -- export::
+cargo test --locked --offline -p sumi-kurafs-serve --test export -- \
+  bounded_ guarded_fat_ guarded_kura_ \
+  recovery_ a_cancel_ a_disk_swapped_ a_volume_whose_fat_copies_disagree_
+cargo test --locked --offline -p sumi-fat --test names -- \
+  inspection_bounds_ long_names_at_entry_boundaries
+```
+
+| Fixture | Expected evidence |
+|---|---|
+| [Two real roots](../../../crates/sumi-kurafs-serve/tests/export/kura.rs), `recovery_repeated_commit_numbers_keep_both_versions_and_a_fresh_copy` | Read-only sources agree on the file metadata and commit number. The FAT32 reader sees `notes.txt` with `old`, then `notes (2).txt` with `new`. An identical retry adds nothing. An explicit fresh copy adds `notes (3).txt` with `new`. |
+| [Revalidation](../../../crates/sumi-kurafs-serve/tests/export/files.rs) | Change the source behind a matching destination record. Moving a 4,096-byte unreadable range in an 8,192-byte zero file must invalidate the partial pair even though every byte still compares equal. A forged reservation must leave `00000099.TMP` intact. |
+| [Admission](../../../crates/sumi-kurafs-serve/tests/export/admission.rs) and [FAT32 checks](../../../crates/sumi-kurafs-serve/tests/export/destination.rs) | A dirty disk with agreeing tables permits a read-only comparison. Disagreeing tables fail admission. Swap the destination after each flush in turn. The replacement accepts zero writes. |
+| [Cancellation](../../../crates/sumi-kurafs-serve/tests/export/guards.rs) | Cancelling inside a file drops that file. Check the stopped result, the clean close and the copies already published. |
+| [Cuts during staging and publication](../../../crates/sumi-kurafs-serve/tests/export/cuts.rs) | Compare retained copies with an independent reader. Check that each inspection performs zero writes and zero flushes, including on an agreeing dirty volume. |
+| Closed resume on both formats | Replace the disk between review and Run when the plan has zero files left to copy. Expect a stale session, zero credited files and no writes to the replacement. |
+| [FAT directory cache](../../../crates/sumi-fat/tests/names.rs) | With two entries already cached, set the inspection limit to one. Both a lookup and a listing must fail. Raising the limit to two must let both names through, including one spanning twenty long-name slots. |
+
+For the [destination budgets](../../internals/kurafs/independent-recovery.md#why-a-large-destination-can-stop-planning),
+check that one directory with 16,384 entries passes inspection and one
+with 16,385 fails. Two individually acceptable directories can still
+produce 32,769 visits including their parent entries. Expect refusal.
+The long-name case uses 2,000 files in each of two directories. Each
+folder fits on its own. Together they exceed the 2 MiB name budget.
+On Kura the small test limit of 256 exercises refusal when a second
+page arrives. The tests count entries and charged bytes. They do
+not measure peak memory.
+
+**Observed on the development Mac.** The commands passed 17 unit
+checks, 27 export integration checks and two FAT32 name checks with
+the Stage 7C working changes.
+The [version test](../../../crates/sumi-kurafs-serve/src/export/record.rs)
+rejected a version 1 record even with its correct checksum. The
+two-root test compared both complete source images after use. This
+exercise creates two fixtures directly. It does not drive a guest
+rewind or test the block driver's response to physical removal.
+The test process releases the disks on exit. Repeat the commands to
+start from newly formatted images after a pass or failure.
+
+The [per-file budget test](../../../crates/sumi-kurafs-serve/tests/export/files.rs)
+alternates readable bytes and checksum failures in a small file. Check
+that an oversized damage map earns no credit on restart, publishes no
+new partial pair and allows a healthy sibling to copy. Include this case
+when changing salvage reads or the recovery allocator.
+
+## Check the menu separately
+
+Use the [disposable fixtures](../../contributing/kurafs/independent-recovery.md#test-the-second-disk)
+to repeat the [guest results](../../superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#stage-7c-export-checks).
+The damage preview must identify the first unreadable extent before
+the operator approves. The report names both members of the pair.
+
+Use only a disposable second disk. Opening a Kura destination can
+finish earlier cleanup there even when the operator cancels at review.
+Keep the source counters and digest controls above. Preserve separate
+before and after images of the destination for an independent reader.
+
+1. In the [export menu](../../../user-std/rescue/src/export/screens.rs)
+   choose a small public folder and leave the copy options unchanged.
+   At each confirmation press Enter with Cancel still selected. Use
+   separate runs for the two stops. Expect no new exported file.
+2. With a synthetic owner, select a private file and a clean FAT32
+   disk. Check that the warning requires a separate Space acknowledgement
+   and that copying requires fresh owner authentication. Verify denial
+   for another user's password. Never retain the typed input.
+3. Check a successful copy independently. Compare the selected bytes,
+   any numbered names and the format-specific metadata. Repeat for a
+   Kura export disk, including the numeric owner, group, mode and exact
+   modification time. On agreeing dirty FAT32 expect only a check or
+   cancellation. Preserve the dirty image and compare it byte for byte.
+
+These are expected guest outcomes. Record the guest build and results
+separately for each architecture. Host results alone cannot establish
+menu behavior.
+
+## Exercise a source action
+
+Use the same controls as above. The [fixture](../../../crates/sumi-kurafs-serve/examples/recovery_actions.rs)
+starts from a 128 MiB disposable `graphical-recovery` disk. For a trial
+it builds a 320 MiB image with a second sealed copy of the same system
+and sets the test selectors directly. This checks boot choice. It does
+not exercise upgrades between releases. The second disk is a 36 MiB
+FAT32 test volume. Never use a personal image as input.
+
+**Pass condition.** Capture the hashes of both images before confirmation.
+The source must remain unchanged through review. Confirm one change.
+Require one retirement, one exclusive acquisition, release and a
+verified result in that order. On the stopped image compare the selectors,
+the sample file and the changed 4 KiB blocks with the starting image.
+Reject unexplained differences, especially any outside the installation
+copies for trial control or newer slots for this one-step rewind.
+
+```sh
+cargo build --locked --offline -p sumi-kurafs-serve --example recovery_actions
+cargo xtask kura-boot graphical-recovery --arch x86_64
+```
+
+Repeat with `--arch aarch64`. In each case use a fresh directory
+containing a copy of the test boot's `disk.img` and the built
+`recovery_actions` executable. Keep the boot's kernel, initrd and
+firmware together. Use the same guest configuration with the new
+`source.img` at the primary disk position and `fat.img` as the
+second VirtIO disk at PCI slot 8. Attach only these disposable data
+disks. Use the test administrator in the synthetic account fixture.
+Keep keyboard input and credentials out of evidence.
+
+| Prepare in that directory | Exercise through the local menu | After menu shutdown |
+| --- | --- | --- |
+| `./recovery_actions prepare consumed` | Review Keep, read to the end and confirm. | `./recovery_actions check keep` verifies the new default. |
+| `./recovery_actions prepare armed` | Review Discard and confirm. | `./recovery_actions check discard` verifies the original default. |
+| `./recovery_actions prepare rewind` | Select the preceding commit. Copy `/pool/etc/sample` to the FAT disk first. Start a fresh review and enter its exact phrase. | `./recovery_actions check rewind` verifies `earlier` and the retained selector. |
+
+From the last directory run `./recovery_actions recommit`. Reboot
+recovery using `reused.img` as the primary and the same `fat.img`.
+Export the same folder and shut down. Run `./recovery_actions check reused`
+and `./recovery_actions check-fat`. Require `current` in `note.txt`
+and `renewed` in `note (2).txt`. There must be no third copy. A
+commit number alone cannot justify skipping the second file.
+
+To repeat with Kura, build the companion `export_disks` example and
+run its `prepare` in a different empty directory with a copy of the
+test disk. Take only the blank `kura.img` from it. Use that disk in
+place of `fat.img` on both boots of a fresh rewind exercise. Run
+`./recovery_actions check-kura` in place of `check-fat`. It verifies
+both files and checks their owner, group, permissions and length
+through a read-only pool open.
+
+For a separate two-boot check, prepare an armed fixture from a fresh
+`graphical-shift` kit and start twice without holding Shift. At each
+login prompt stop the disposable VM and run `./recovery_actions check consumed`.
+Require the trial handoff line on the first start only. This exercises
+an interrupted session at login. Test clean power-off separately.
+
+Keep the serial log, kernel and initrd hashes, results and block
+differences with the revision. Follow the [observed outcomes](../../superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#stage-7d-action-checks).
+Stop all VMs and release the test images after comparison. The fixture
+refuses to overwrite outputs. A clean run starts in another empty
+directory with a new copy of the original test disk.
+
+## Interpret and reset
+
+The recorded runs showed a public verdict, independently authorized
+details, denied reads on missing accounts and unchanged source bytes.
+The [control results](../../superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#console-controls-and-service-budgets)
+are samples at session boundaries, in frames and bytes. They do not
+measure peak consumption. Keep the serial transcript, selected
+non-sensitive screen captures, counters, result and comparison digests
+together. Record a timeout as incomplete. On success or failure close
+the test guest and check it exited before retiring its disposable copies.
+Start the next case in a new directory and verify its original disk
+digest against its own fixture.
+
+[All KuraFS topics](../../subsystems/kurafs/README.md)

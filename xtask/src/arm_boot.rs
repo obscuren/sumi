@@ -532,14 +532,15 @@ fn disk_use(build_only: bool, headless: bool, scripted: bool) -> DiskUse {
 /// full or missing one is attached (or left out) unchanged.
 fn attach_existing<'a>(
     use_of_disk: DiskUse,
+    mode: crate::kura::RunMode,
     disk: &'a Path,
     sys: &[image::SysFile],
 ) -> Result<(fs::File, Option<&'a Path>), String> {
-    let (lock, selected) = crate::kura::lock_run_disk(disk)?;
-    if use_of_disk == DiskUse::Interactive {
-        crate::kura::refresh_run_disk(Guest::Arm, disk, selected, Some(sys));
-    }
-    Ok((lock, selected))
+    mode.attach(
+        Guest::Arm,
+        disk,
+        (use_of_disk == DiskUse::Interactive).then_some(sys),
+    )
 }
 
 // Owner-only, existing directories as well as fresh ones. The ESP held account hashes before
@@ -561,8 +562,13 @@ pub fn launch(
     timeout: Option<u64>,
     login: Option<bool>,
     fude: Option<&[qemu::Step]>,
+    mode: crate::kura::RunMode,
 ) -> Result<ExitCode, String> {
     use crate::kura;
+    let recovery = mode == kura::RunMode::Recovery;
+    if recovery && (build_only || login.is_some() || fude.is_some()) {
+        return Err("explicit recovery is available only with run".into());
+    }
     if cmdline.contains(['\n', '\r']) {
         return Err("the kernel command line must not contain a newline".into());
     }
@@ -596,11 +602,11 @@ pub fn launch(
     private_dir(&dir)?;
     let esp = kernel(root, &dir, false)?;
     let _c_lock = crate::lock_dir(root.join("target/sumi/aarch64/musl-lock"))?;
-    let (initrd, sys, applications) = image::arm_files(root, which, !headless)?;
+    let (mut initrd, sys, applications) = image::arm_files(root, which, !headless, mode)?;
     drop(_c_lock);
-    // The accounts a disk made here gets, in xtask's memory only (KuraFS 6M-2): never in the
-    // boot module, which must hold none before it is written.
-    let accounts = crate::accounts::files_for(root, crate::accounts::source(which, !headless))?;
+    if recovery {
+        initrd = image::recovery_module(&initrd)?;
+    }
     image::write_initrd(&esp, &initrd)?;
     let io = |e: std::io::Error| e.to_string();
     let boot_args = if login == Some(true) || fude.is_some() {
@@ -635,6 +641,9 @@ pub fn launch(
     // `attach_existing`; every other boot attaches the source exactly as found.
     let (_lock, selected) = if matches!(use_of_disk, DiskUse::Build | DiskUse::Scratch) {
         let lock = kura::lock_disk(&disk)?;
+        // Only creation paths need account seeds. In particular a damaged
+        // local account file cannot prevent explicit recovery.
+        let accounts = crate::accounts::files_for(root, crate::accounts::source(which, !headless))?;
         let seed = kura::Seed {
             accounts,
             console_conf: image::console_conf_of(&initrd)?,
@@ -663,7 +672,7 @@ pub fn launch(
         }
         (lock, Some(disk.as_path()))
     } else {
-        attach_existing(use_of_disk, &disk, &sys)?
+        attach_existing(use_of_disk, mode, &disk, &sys)?
     };
     let make = || {
         let mut cmd = machine(&dir, cpu, 4)?;
@@ -844,6 +853,7 @@ mod tests {
 
     #[test]
     fn only_an_interactive_arm_launch_refreshes_sys_in_place() {
+        use crate::kura::RunMode::{Ordinary, Recovery};
         let root = std::env::temp_dir().join(format!("xtask-arm-attach-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let disk = root.join("disk.img");
@@ -854,19 +864,24 @@ mod tests {
         }];
         // Missing: nothing attached, nothing made, in either mode.
         for mode in [DiskUse::Interactive, DiskUse::AsFound] {
-            let (_lock, selected) = attach_existing(mode, &disk, &files).unwrap();
+            let (_lock, selected) = attach_existing(mode, Ordinary, &disk, &files).unwrap();
             assert_eq!(selected, None);
             assert!(!disk.exists());
         }
         crate::kura::make_image(&disk, 40 << 20, true, 1, &crate::kura::root_seed()).unwrap();
         let before = fs::read(&disk).unwrap();
-        {
-            let (_lock, selected) = attach_existing(DiskUse::AsFound, &disk, &files).unwrap();
+        for (use_of_disk, mode) in [
+            (DiskUse::AsFound, Ordinary),
+            (DiskUse::AsFound, Recovery),
+            (DiskUse::Interactive, Recovery),
+        ] {
+            let (_lock, selected) = attach_existing(use_of_disk, mode, &disk, &files).unwrap();
             assert_eq!(selected, Some(disk.as_path()));
+            assert!(fs::read(&disk).unwrap() == before);
         }
-        assert!(fs::read(&disk).unwrap() == before);
         {
-            let (_lock, selected) = attach_existing(DiskUse::Interactive, &disk, &files).unwrap();
+            let (_lock, selected) =
+                attach_existing(DiskUse::Interactive, Ordinary, &disk, &files).unwrap();
             assert_eq!(selected, Some(disk.as_path()));
         }
         assert!(fs::read(&disk).unwrap() != before);

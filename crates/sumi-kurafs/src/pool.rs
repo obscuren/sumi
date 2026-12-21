@@ -210,10 +210,10 @@
 //! copy that does not count but would once the newer slots are gone (left by a refused write):
 //! a recent one is zeroed, and a timed one is kept out by writing the opened root's slot over
 //! its twin, which is above that root (R40; the stale copy's sector refused once and is not
-//! asked again). It flushes, then zeroes every slot newer than the root in both rings and
-//! flushes, so those roots never come back and their blocks, free in the older root's bitmaps,
-//! are never theirs again (R14). A refusal in either step fails the open with `Disk(Io)`. Its
-//! next commit is one above the root it opened.
+//! asked again). It drops and flushes every intermediate slot in both rings before touching
+//! *any* slot of the old head, even a timed twin. Rescue verifies this boundary on disk.
+//! Finally it drops the head, using the same timed rule, and flushes before reuse (R14).
+//! A refusal fails the open with `Disk(Io)`. Its next commit is one above the root it opened.
 //!
 //! # Read-only, and a failed pool (decision 10)
 //!
@@ -232,12 +232,14 @@
 
 mod compat;
 mod install;
+mod recovery;
 mod replacement;
 mod rewind;
 mod system;
 mod trial;
 pub use compat::{Compatibility, Incompatibility};
 pub use install::read_install_record;
+pub use recovery::{RecoveryError, RecoveryPlan, RecoveryReceipt};
 pub(crate) use replacement::Charge;
 pub use rewind::{
     CHANGE_NODES, ChangeCount, Maintenance, REWIND_ACTION, REWIND_WARNING, RewindError,
@@ -348,6 +350,16 @@ pub(crate) fn read_ledger(
         return Err(Error::ReadOnly);
     }
     Ok(ledger)
+}
+
+/// Every read-only survey compares the entire ring. Recovery also runs
+/// the normal pre-write checks, then returns a *read-only* view without
+/// any open-time repair, release, or slot changes. Only the consumed
+/// recovery plan may perform the specific authorized publication.
+enum Admission<'a> {
+    Ordinary(Mode),
+    Survey(&'a rewind::Ring),
+    Recovery(&'a rewind::Ring),
 }
 
 /// A `TY_PENDING` item as open reads it: the commit it was freed in, its sequence number, its
@@ -774,27 +786,44 @@ impl<D: Disk> Pool<D> {
 
     /// Opens the pool on `disk` at its newest root.
     pub fn open(disk: D, mode: Mode) -> Result<Pool<D>, OpenError> {
-        Self::open_inner(disk, None, mode).map(|(pool, _)| pool)
+        Self::open_inner(disk, None, Admission::Ordinary(mode)).map(|(pool, _)| pool)
     }
 
     /// Opens the pool on `disk` at kept root `commit` (`NoSuchRoot` if no slot that counts holds
     /// it).
     /// In `ReadWrite` this is a rewind: the newer roots are dropped from the disk first.
     pub fn open_at(disk: D, commit: u64, mode: Mode) -> Result<Pool<D>, OpenError> {
-        Self::open_inner(disk, Some(commit), mode).map(|(pool, _)| pool)
+        Self::open_inner(disk, Some(commit), Admission::Ordinary(mode)).map(|(pool, _)| pool)
     }
 
     /// Return the same publication-space decision used for admission,
     /// before the inspection view releases due extents in memory.
     pub(crate) fn open_for_inspection(disk: D) -> Result<(Pool<D>, bool), OpenError> {
-        Self::open_inner(disk, None, Mode::ReadOnly)
+        Self::open_inner(disk, None, Admission::Ordinary(Mode::ReadOnly))
     }
 
-    fn open_inner(mut disk: D, at: Option<u64>, mode: Mode) -> Result<(Pool<D>, bool), OpenError> {
+    fn open_inner(
+        mut disk: D,
+        at: Option<u64>,
+        admission: Admission<'_>,
+    ) -> Result<(Pool<D>, bool), OpenError> {
+        let recovery = matches!(admission, Admission::Recovery(_));
+        let (mode, survey) = match admission {
+            Admission::Ordinary(mode) => (mode, None),
+            Admission::Survey(ring) => (Mode::ReadOnly, Some(ring)),
+            Admission::Recovery(ring) => (Mode::ReadWrite, Some(ring)),
+        };
         let label = checked_header(&mut disk)?;
         let n = label.pool_blocks;
         let mut map = ChunkMap::for_pool(n, label.chunk_blocks).map_err(|_| open_damaged(0))?;
         let found = read_ring(&mut disk, n).map_err(OpenError::Disk)?;
+        // An older target can briefly appear as newest on another
+        // medium. Eligibility depends on that distinction. Compare
+        // this exact read before using it, even if a later read would
+        // see the original again. Invalidate the whole survey on change.
+        if survey.is_some_and(|expected| !expected.matches(&found)) {
+            return Err(OpenError::NoSuchRoot);
+        }
         let newest = found.ring.newest().ok_or(OpenError::NoSuchRoot)?;
         let chosen = at.unwrap_or(newest.commit);
         let slot = found
@@ -820,6 +849,10 @@ impl<D: Disk> Pool<D> {
             let device = found.common_device.ok_or(open_damaged(0))?;
             map.set_ledger(read_ledger(&mut disk, &label, device, mode).map_err(admission_err)?);
             let selected = install::read_install(&mut disk, &label)?;
+            // In rescue a repair is not part of the confirmed action.
+            if recovery && selected.stale != [false; 2] {
+                return Err(OpenError::ReadOnly);
+            }
             // A boundary past every root contradicts the ring: fail closed.
             if let Some(boundary) = selected.record.provisioned
                 && boundary > newest.commit
@@ -927,6 +960,16 @@ impl<D: Disk> Pool<D> {
         if mode == Mode::ReadWrite {
             pool.confirm_ledger(mode).map_err(open_err)?;
         }
+        if recovery {
+            // Do not leak a normal writer to the caller. There is no
+            // tree transaction here and no opportunity to persist a
+            // bitmap rebuild. Invalidate this whole view after use.
+            if rebuilt.is_some() {
+                return Err(OpenError::ReadOnly);
+            }
+            pool.mode = Mode::ReadOnly;
+            return Ok((pool, publication_room));
+        }
         pool.store.set_read_only(mode == Mode::ReadOnly);
         if mode == Mode::ReadWrite
             && let Some(selected) = install
@@ -937,7 +980,7 @@ impl<D: Disk> Pool<D> {
             // The record first: a cut before the slots go leaves the newest
             // root with the trial disarmed, never the old root armed.
             pool.reconcile_rewind().map_err(open_err)?;
-            pool.drop_newer(chosen).map_err(open_err)?;
+            pool.drop_newer(chosen, None).map_err(open_err)?;
         }
         // One above the newest valid slot: after a read-write rewind to `r`, `r + 1` ("Numbers").
         pool.next = pool
@@ -1281,13 +1324,19 @@ impl<D: Disk> Pool<D> {
     /// recent slot (`c <= commit < c + 64`); for each such timed one (at or below `commit`,
     /// its twin above), it writes `commit`'s own slot over the twin instead and flushes, so
     /// rule X keeps the stale copy out without writing to the sector that refused it (R40).
-    /// Then it zeroes every slot newer than `commit`, and every blind position, in both rings
-    /// and flushes. A copy that does not take its write fails the rewind (`Disk(Io)`), and a
-    /// refusal in the first step changes nothing more: a stale root left counting, or a dropped
-    /// one left on the disk, would come back with blocks the pool reuses.
-    fn drop_newer(&mut self, commit: u64) -> Result<(), Error> {
+    ///
+    /// The original head is always last. Even an R40 overwrite can retire the sole surviving
+    /// head copy. Until every intermediate root has gone, that could select an unreviewed
+    /// root with different credentials on the next boot. Never rely on issue order within
+    /// a flush batch. Recovery supplies the expected ring at the barrier for readback.
+    fn drop_newer(&mut self, commit: u64, barrier: Option<&rewind::Ring>) -> Result<(), Error> {
+        let newest = self.ring.newest().ok_or(Error::Invalid)?.commit;
+        if newest <= commit || commit != self.last {
+            return Err(Error::Invalid);
+        }
         let mut stale = Vec::new();
         let mut twins = Vec::new();
+        let mut head_twins = Vec::new();
         for copy in 0..COPIES {
             for pos in 0..RING_SLOTS {
                 let Some(h) = self.ring.get(copy, pos) else {
@@ -1301,8 +1350,12 @@ impl<D: Disk> Pool<D> {
                     if h.commit.saturating_add(RECENT_SLOTS as u64) > commit {
                         stale.push((copy, pos));
                     }
-                } else if self.ring.get(twin, pos).is_some_and(|t| t.commit > commit) {
-                    twins.push((twin, pos));
+                } else if let Some(t) = self.ring.get(twin, pos) {
+                    if t.commit == newest {
+                        head_twins.push((twin, pos));
+                    } else if t.commit > commit {
+                        twins.push((twin, pos));
+                    }
                 }
             }
         }
@@ -1312,15 +1365,30 @@ impl<D: Disk> Pool<D> {
         if !twins.is_empty() && !self.drop_slots(&[], &twins, false)? {
             return Err(Error::Disk(DiskError::Io));
         }
-        let mut newer = Vec::new();
+        let mut intermediate = Vec::new();
+        let mut head = Vec::new();
         for copy in 0..COPIES {
             for pos in 0..RING_SLOTS {
-                if self.ring.get(copy, pos).is_some_and(|h| h.commit > commit) {
-                    newer.push((copy, pos));
+                // A stale slot hidden by the head may count once the head goes.
+                let Some(h) = self.ring.get(copy, pos) else {
+                    continue;
+                };
+                if h.commit == newest {
+                    head.push((copy, pos));
+                } else if h.commit > commit {
+                    intermediate.push((copy, pos));
                 }
             }
         }
-        if self.drop_slots(&newer, &[], true)? {
+        if !intermediate.is_empty() && !self.drop_slots(&intermediate, &[], false)? {
+            return Err(Error::Disk(DiskError::Io));
+        }
+        if let Some(expected) = barrier {
+            self.verify_rewind_barrier(expected)?;
+        }
+        // R40 overwrites take precedence over a zero at the same position.
+        // Blind slots are possible only on the ordinary open_at path.
+        if self.drop_slots(&head, &head_twins, true)? {
             Ok(())
         } else {
             Err(Error::Disk(DiskError::Io))
@@ -1573,6 +1641,13 @@ impl<D: Disk> Pool<D> {
             .map(Dirt::page_count)
             .sum();
         pages.saturating_add(self.cache.dirty_len() as u64)
+    }
+
+    /// Recheck the underlying session's device identity without
+    /// granting raw disk access or consulting cached filesystem data.
+    /// Only a disk implementing [`Disk::revalidate`] has such a guard.
+    pub fn revalidate_disk(&mut self) -> Result<(), DiskError> {
+        self.store.disk_mut().revalidate()
     }
 
     /// The disk, for a reopen.

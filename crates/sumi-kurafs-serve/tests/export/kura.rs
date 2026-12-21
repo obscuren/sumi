@@ -174,6 +174,25 @@ fn kura_export(dev: &mut MemDevice, src: &mut FakeSource, job: &Job) -> Report {
 }
 
 #[test]
+fn recovery_resume_rechecks_permissions_despite_matching_bytes() {
+    let mut dev = export_disk(DEST);
+    let (mut src, sels) = world(&[("a", pattern(1, 100))]);
+    let j = job(sels);
+    assert!(kura_export(&mut dev, &mut src, &j).complete());
+    let mut pool = Pool::open(SimDisk::from_image(dev.data), Mode::ReadWrite).unwrap();
+    let vol = pool.volume("export").unwrap().unwrap();
+    let (obj, _) = at(&mut pool, vol, "Recovered/a");
+    pool.set_mode(vol, obj, 0o777, NOW).unwrap();
+    pool.commit(NOW).unwrap();
+    let mut dev = MemDevice::new(pool.into_disk().image().to_vec());
+    let mut d = open_kura(&mut dev);
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert!(p.kept.is_empty());
+    assert_eq!(p.lost.len(), 1);
+    assert!(p.plan[0].renamed);
+}
+
+#[test]
 fn files_keep_their_owner_mode_and_exact_times() {
     let mut dev = export_disk(DEST);
     let (mut src, mut sels) = world(&[
@@ -619,6 +638,102 @@ fn inspect(dev: &mut MemDevice) -> Result<export::Candidate, AdmitRefusal> {
 }
 
 #[test]
+fn recovery_repeated_commit_numbers_keep_both_versions_and_a_fresh_copy() {
+    // Two read-only fixtures agree on every selected attribute, including
+    // the object numbers, time, size and commit. Only the data changed.
+    let fixture = |contents: &[u8]| {
+        let owner = Owner {
+            uid: 1000,
+            gid: 1000,
+            mode: 0o700,
+        };
+        let mut pool = Pool::format(SimDisk::new(SIZE), &opts(POOL)).unwrap();
+        let v = pool
+            .create_volume("home/test", [4; 16], VolumeKind::File, owner, NOW)
+            .unwrap();
+        let file = pool
+            .create(
+                v,
+                ROOT_OBJ,
+                b"notes.txt",
+                ObjKind::File,
+                Owner {
+                    mode: 0o600,
+                    ..owner
+                },
+                NOW,
+            )
+            .unwrap();
+        pool.write(v, file, 0, contents, NOW).unwrap();
+        pool.commit(NOW).unwrap();
+        pool.into_disk()
+    };
+    let mut disk = fresh();
+    let mut copy = |image: &SimDisk, attempt, kept| {
+        let mut pool =
+            Pool::open(SimDisk::from_image(image.image().to_vec()), Mode::ReadOnly).unwrap();
+        let (_, root) = pool.recovery_head().unwrap();
+        let (dir, selection) =
+            export::Selection::for_owner(&mut pool, "test", 1000, [4; 16], "").unwrap();
+        let mut j = job(selection.files);
+        j.source = SourceId {
+            pool: pool.uuid(),
+            commit: root.commit,
+        };
+        let candidate = inspect(&mut disk).unwrap();
+        j.id = export::resume_id(
+            &j,
+            dir,
+            root,
+            [3; 16],
+            Some([4; 16]),
+            candidate.identity(),
+            attempt,
+        );
+        let mut src = export::PoolSource {
+            pool: &mut pool,
+            view: export::View::Live,
+        };
+        let mut d = open(&mut disk);
+        let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+        assert_eq!(p.kept.len(), kept);
+        assert_eq!(p.plan.len(), 1 - kept);
+        let r = export::execute(&mut src, d, &j, p);
+        assert!(r.complete(), "{r:?}");
+        assert_eq!(pool.into_disk().image(), image.image());
+        (root, j)
+    };
+    let before = fixture(b"old");
+    let after = fixture(b"new");
+    let (a, first) = copy(&before, None, 0);
+    let (b, second) = copy(&after, None, 0);
+    assert_eq!(a.commit, b.commit);
+    assert_ne!(a.digest, b.digest);
+    assert_eq!(first.files, second.files);
+    assert_ne!(first.id, second.id);
+    assert_eq!(copy(&after, None, 1).1.id, second.id);
+    assert_ne!(copy(&after, Some([5; 16]), 0).1.id, second.id);
+    let got = files_below(&oracle(&disk), "/Recovered");
+    assert_eq!(got["/Recovered/notes.txt"], b"old");
+    assert_eq!(got["/Recovered/notes (2).txt"], b"new");
+    assert_eq!(got["/Recovered/notes (3).txt"], b"new");
+}
+
+#[test]
+fn recovery_binds_the_export_volume_inside_a_kura_pool() {
+    let first = inspect(&mut export_disk(DEST)).unwrap();
+    // Same device and pool UUIDs and the same volume number and name.
+    let mut p = Pool::format(SimDisk::new(SIZE), &opts(DEST)).unwrap();
+    p.create_volume("export", [0x21; 16], VolumeKind::File, root_owner(), NOW)
+        .unwrap();
+    p.commit(NOW).unwrap();
+    let mut disk = MemDevice::new(p.into_disk().image().to_vec());
+    let second = inspect(&mut disk).unwrap();
+    assert_ne!(first.identity().stable, second.identity().stable);
+    assert_ne!(first.identity().digest, second.identity().digest);
+}
+
+#[test]
 fn a_kura_export_disk_is_admitted_whole_or_on_gpt() {
     let mut dev = export_disk(DEST);
     let c = inspect(&mut dev).unwrap();
@@ -800,6 +915,64 @@ fn admitted(b: &Bay, access: Access) -> export::Session<Bay> {
     let k = Consent::confirmed(c.identity(), access, T0);
     let b2 = b.clone();
     c.admit(k, move || Ok(b2), &CTX, 7, T0 + 1).expect("admit")
+}
+
+#[test]
+fn guarded_kura_rechecks_a_closed_resume_before_accepting_it() {
+    let mut disk = export_disk(DEST);
+    let (mut src, files) = world(&[("a", vec![1])]);
+    let j = job(files);
+    assert!(kura_export(&mut disk, &mut src, &j).complete());
+    let b = bay(disk);
+    let mut s = admitted(&b, Access::Write);
+    let mut d = s.open_kura(OURS, T0 + 2).unwrap();
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert_eq!(p.kept.len(), 1);
+    assert!(p.plan.is_empty());
+    *b.0.borrow_mut() = export_disk([6; 16]);
+    let r = export::execute(&mut src, d, &j, p);
+    assert_eq!(r.recovered(), 0);
+    assert_eq!(
+        r.stopped,
+        Some(Stop::DestinationLost(export::DestFault::Lost))
+    );
+    assert_eq!(s.state(), export::SessionState::Stale(Stale::Changed));
+    assert_eq!(b.0.borrow().writes, 0);
+}
+
+#[test]
+fn bounded_kura_listing_checks_the_next_page_before_retaining_it() {
+    let mut p = Pool::format(SimDisk::new(SIZE), &opts(DEST)).unwrap();
+    let v = p
+        .create_volume("export", [4; 16], VolumeKind::File, root_owner(), NOW)
+        .unwrap();
+    for i in 0..257 {
+        p.create(
+            v,
+            ROOT_OBJ,
+            format!("f{i}").as_bytes(),
+            ObjKind::File,
+            root_owner(),
+            NOW,
+        )
+        .unwrap();
+        if i % 64 == 63 {
+            p.commit(NOW).unwrap();
+        }
+    }
+    p.commit(NOW).unwrap();
+    let mut disk = MemDevice::new(p.into_disk().image().to_vec());
+    let mut d = open_kura(&mut disk);
+    d.limit_directory_entries(Some(256));
+    assert_eq!(
+        d.list(ROOT_OBJ).err(),
+        Some(export::DestFault::DirectoryLimit)
+    );
+    assert!(!d.damaged());
+    d.limit_directory_entries(Some(257));
+    assert_eq!(d.list(ROOT_OBJ).unwrap().len(), 257);
+    drop(d);
+    assert_eq!(disk.writes, 0);
 }
 
 #[test]

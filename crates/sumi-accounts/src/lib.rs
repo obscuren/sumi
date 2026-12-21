@@ -200,6 +200,15 @@ impl Memory {
         self.blocks.len()
     }
 
+    /// Erase all Argon2 scratch blocks while retaining the allocation.
+    /// Recovery uses this after every hash attempt, including failures.
+    /// The caller still clears its own proof and transport buffers.
+    pub fn clear(&mut self) {
+        for block in &mut self.blocks {
+            block.as_mut().zeroize();
+        }
+    }
+
     /// Runs Argon2id with `cost` over `password` and `salt` into `out`, in this memory.
     fn run(
         &mut self,

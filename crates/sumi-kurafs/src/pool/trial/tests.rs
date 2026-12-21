@@ -590,6 +590,10 @@ fn systems_lists_each_once_the_default_then_the_trial_then_by_name() {
         entry(NEXT, next, staged_system_name(&NEXT), false, None),
     ];
     assert_eq!(p.systems(), Ok(listed.clone()));
+    // A list can show unsaved state, but D31 requires a durable root
+    // for the account and service checks before selector publication.
+    assert_eq!(p.consume_trial(), Err(Error::Busy));
+    p.commit(2 * S).unwrap();
     p.consume_trial().unwrap().unwrap();
     let mut consumed = listed.clone();
     consumed[1].trial = Some(TrialMark::Consumed);

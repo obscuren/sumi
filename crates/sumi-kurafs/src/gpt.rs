@@ -75,6 +75,9 @@ fn read_table(disk: &mut impl Disk, off: u64, len: usize) -> Result<Vec<u8>, Gpt
 
 /// A header and its entries, once both CRCs and the layout have checked out.
 struct Table {
+    guid: [u8; 16],
+    alternate: u64,
+    entries_lba: u64,
     first_usable: u64,
     last_usable: u64,
     entries: Vec<u8>,
@@ -130,10 +133,83 @@ fn read_table_at(disk: &mut impl Disk, lba: u64, sectors: u64) -> Result<Table, 
         return Err(GptError::Damaged);
     }
     Ok(Table {
+        guid: rd(&head, 56)?,
+        alternate: rd64(&head, 32)?,
+        entries_lba,
         first_usable,
         last_usable,
         entries,
         entry_size: entry_size as usize,
+    })
+}
+
+/// Identity of one Kura partition on media suitable for a recovery write.
+/// The driver generation and the Kura label and root are checked separately.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RecoveryPartition {
+    /// GPT disk GUID in storage order.
+    pub disk: [u8; 16],
+    /// Unique GPT partition GUID in storage order.
+    pub partition: [u8; 16],
+    /// Byte offset from the whole disk's beginning.
+    pub start: u64,
+    /// Length in bytes.
+    pub len: u64,
+}
+
+/// Require both GPT copies for a source change. A partially readable GPT
+/// may still support inspection via [`find`]. It cannot prove where a
+/// write belongs. Check that the arrays lie outside the usable interval
+/// and agree exactly, even when both pass their individual CRCs.
+pub fn recovery_partition(disk: &mut impl Disk) -> Result<RecoveryPartition, GptError> {
+    let sectors = disk.size() / SECTOR64;
+    let last = sectors.checked_sub(1).ok_or(GptError::Damaged)?;
+    let a = read_table_at(disk, 1, sectors)?;
+    let b = read_table_at(disk, last, sectors)?;
+    let blocks = (a.entries.len() as u64).div_ceil(SECTOR64);
+    if a.guid == [0; 16]
+        || a.guid != b.guid
+        || a.alternate != last
+        || b.alternate != 1
+        || a.first_usable != b.first_usable
+        || a.last_usable != b.last_usable
+        || a.entry_size != b.entry_size
+        || a.entries != b.entries
+        || a.entries_lba < 2
+        || a.entries_lba + blocks > a.first_usable
+        || b.entries_lba <= b.last_usable
+        || b.entries_lba + blocks > last
+    {
+        return Err(GptError::Damaged);
+    }
+    unique_kura(&a)
+}
+
+fn unique_kura(table: &Table) -> Result<RecoveryPartition, GptError> {
+    let entries = table.entries.chunks_exact(table.entry_size);
+    let mut candidates = entries.clone().filter(|e| e.starts_with(&KURA_POOL_TYPE));
+    let selected = candidates.next().ok_or(GptError::Damaged)?;
+    let partition = rd(selected, 16)?;
+    if candidates.next().is_some() || partition == [0; 16] || partition == table.guid {
+        return Err(GptError::Damaged);
+    }
+    let (start, len) = span(table, selected)?;
+    for entry in entries {
+        if entry.starts_with(&[0; 16]) || entry.starts_with(&KURA_POOL_TYPE) {
+            continue;
+        }
+        let (other, bytes) = span(table, entry)?;
+        // span bounds the end by the device size. Reject an alias even
+        // when a duplicated partition GUID names disjoint sectors.
+        if rd::<16>(entry, 16)? == partition || (other < start + len && start < other + bytes) {
+            return Err(GptError::Damaged);
+        }
+    }
+    Ok(RecoveryPartition {
+        disk: table.guid,
+        partition,
+        start,
+        len,
     })
 }
 
@@ -286,4 +362,50 @@ pub fn write_one(
     disk.write(SECTOR64, &header(1, backup_lba, 2))?;
     disk.flush()?;
     Ok((start, len))
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::sim::SimDisk;
+
+    #[test]
+    fn both_copies_must_name_one_unambiguous_target() {
+        let mut disk = SimDisk::new(4 << 20);
+        let (start, len) = write_one(&mut disk, &KURA_POOL_TYPE, [2; 16], [1; 16]).unwrap();
+        let image = disk.image().to_vec();
+        let selected = recovery_partition(&mut disk).unwrap();
+        assert_eq!((selected.start, selected.len), (start, len));
+        assert_eq!(selected.partition, [2; 16]);
+        assert_eq!(selected.disk, [1; 16]);
+        for offset in [SECTOR, image.len() - SECTOR] {
+            let mut bad = image.clone();
+            bad[offset] ^= 1;
+            let mut disk = SimDisk::from_image(bad);
+            assert_eq!(find(&mut disk, &KURA_POOL_TYPE), Ok(Some((start, len))));
+            assert_eq!(recovery_partition(&mut disk), Err(GptError::Damaged));
+        }
+        // Both valid CRC pairs, but they describe different disks.
+        let mut other = SimDisk::new(4 << 20);
+        write_one(&mut other, &KURA_POOL_TYPE, [2; 16], [3; 16]).unwrap();
+        let mut mixed = image;
+        let at = mixed.len() - SECTOR;
+        mixed[at..].copy_from_slice(&other.image()[at..]);
+        assert_eq!(
+            recovery_partition(&mut SimDisk::from_image(mixed)),
+            Err(GptError::Damaged)
+        );
+    }
+
+    #[test]
+    fn a_second_candidate_or_overlapping_volume_prevents_writes() {
+        let mut disk = SimDisk::new(4 << 20);
+        write_one(&mut disk, &KURA_POOL_TYPE, [2; 16], [1; 16]).unwrap();
+        let mut table = read_table_at(&mut disk, 1, (4 << 20) / SECTOR64).unwrap();
+        table.entries.copy_within(..ENTRY_SIZE, ENTRY_SIZE);
+        table.entries[ENTRY_SIZE + 16] = 4;
+        assert_eq!(unique_kura(&table), Err(GptError::Damaged));
+        table.entries[ENTRY_SIZE..ENTRY_SIZE + 16].copy_from_slice(&ESP_TYPE);
+        assert_eq!(unique_kura(&table), Err(GptError::Damaged));
+    }
 }

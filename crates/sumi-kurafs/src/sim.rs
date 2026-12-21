@@ -89,7 +89,7 @@ pub struct SimDisk {
     /// a bad spot the disk remaps on the next write. Empty unless a test sets it.
     bad: BTreeSet<u64>,
     /// Sectors (byte offsets) whose writes fail with [`DiskError::Io`] (nothing is written)
-    /// until [`SimDisk::heal_writes`]. Empty unless a test sets it.
+    /// until the test calls `SimDisk::heal_writes`. Empty outside tests.
     deaf: BTreeSet<u64>,
     /// Flushes to let through before the next one fails with [`DiskError::Io`] (its writes stay
     /// cached, for a later flush). `None` unless a test sets it.

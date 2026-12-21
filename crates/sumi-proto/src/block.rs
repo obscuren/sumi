@@ -1,6 +1,6 @@
 //! The block protocol (spec §13.5), on a connection to `/dev/blk0`. Requests are asynchronous:
 //! replies come in completion order, matched by `txid`. [`READ`] and [`WRITE`] share [`Io`];
-//! [`DetachVmo`], [`Io`] and [`Flush`] are answered by a bare status header.
+//! [`DetachVmo`], [`Io`], [`Flush`] and [`CheckIdle`] return a bare status header.
 
 use crate::header::{Body, Header, Reader, Writer, codec, empty_message};
 use crate::{BAD_MESSAGE, Status};
@@ -17,6 +17,13 @@ pub const READ: u32 = 0x303;
 pub const WRITE: u32 = 0x304;
 /// [`Flush`].
 pub const FLUSH: u32 = 0x305;
+/// [`CheckIdle`] v1 (7B). The ordinal fixes the version. The request
+/// and reply are each exactly one 16-byte header with no handles.
+/// An older driver answers `UNSUPPORTED`. That reply, cancellation or
+/// a missed deadline leaves the drain unconfirmed. There is no state
+/// to release on cancellation. See `sumi_supervise::boot::idle_reply`
+/// for the separate status and transaction checks on replies.
+pub const CHECK_IDLE: u32 = 0x306;
 
 /// The most sectors one [`Io`] moves (64 KiB).
 pub const MAX_SECTORS_PER_IO: u32 = 128;
@@ -24,6 +31,14 @@ pub const MAX_SECTORS_PER_IO: u32 = 128;
 empty_message!(
     /// Asks for the disk's geometry. Answered by [`Info`].
     GetInfo = GET_INFO
+);
+
+empty_message!(
+    /// Ask whether the calling reader is the only client and has no
+    /// attached objects or outstanding requests. A closing client with
+    /// unfinished I/O counts. `OK` is a point-in-time observation only.
+    /// `BUSY` means retry. No handles, I/O, reservation or write grant.
+    CheckIdle = CHECK_IDLE
 );
 
 /// The reply to [`GetInfo`].

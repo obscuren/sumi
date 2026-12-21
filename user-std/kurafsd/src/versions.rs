@@ -2,7 +2,7 @@
 //! frozen memory object per version of a file, made at its first `GET_SNAPSHOT` (or
 //! `GET_SLICE`) and shared by every start after it, paid for by `kurafsd` itself.
 //!
-//! - **Two quotas of its own** ([`VersionStore::new`], at start): `sys`'s versions are charged
+//! - **Two quotas of its own** (`VersionStore::new` on Sumi): `sys`'s versions are charged
 //!   to one of [`SYS_VERSION_FRAMES`] and never let go (at most [`SYS_VERSIONS_MAX`]); every
 //!   other volume's to one of [`SHARED_VERSION_FRAMES`] (at most [`SHARED_VERSIONS_MAX`], the
 //!   least recently used let go). Which version and which budget is `Fs::version_of`'s rule;

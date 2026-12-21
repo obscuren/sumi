@@ -1,5 +1,4 @@
-//! The rescue model of KuraFS Stage 6 (6J-2): the pure decisions behind the recovery console of
-//! the recovery contract, `docs/superpowers/specs/2026-12-17-sumi-kura-stage6-recovery.md`.
+//! The recovery console's startup, storage and menu decisions (K-R3 through K-R5).
 //!
 //! - [`decide`]: whether a start is [`Startup::Normal`] or goes to [`Startup::Rescue`], and the
 //!   [`Cause`], from the held Shift key, the [`Storage`] report and the [`SecondStage`] outcome.
@@ -15,9 +14,9 @@
 //!   the recovery shell.
 //!
 //! `no_std` + `alloc`, no I/O and no system calls. `init` (the boot decision, 6J-5), `rescued`
-//! (6J-6) and the `rescue` menu program (6J-7) call these; `kurafsd` and `kura` follow
-//! [`ADMIN_READS`] in rescue, and `kurafsd`'s tests check its storage classes against
-//! [`Access`].
+//! (6J-6) and the `rescue` menu program (6J-7) call these. A readable pool
+//! permits public health and a redacted check. For a report, retained
+//! states or a preview, `kurafsd` must authorize each request separately.
 //! Nothing here grants authority by itself: a confirmed action still revalidates the target
 //! before any write (contract, "Entry and trust").
 #![no_std]
@@ -38,8 +37,7 @@ pub use action::{Action, CONSOLE_ACCESS, Confirmation, Group};
 pub use cause::Cause;
 pub use confirm::{Answer, Confirm, Refusal, Target};
 pub use menu::{
-    ADMIN_READS, Effect, Install, Item, Key, Menu, NO_RECOVERY_READ, NOT_IN_THIS_VERSION, gate,
-    preview_gate,
+    Effect, Install, Item, Key, LOCAL_ONLY, Menu, NOT_IN_THIS_VERSION, gate, preview_gate,
 };
 pub use startup::{SecondStage, Shift, Startup, Storage, decide};
 
@@ -47,5 +45,12 @@ pub use startup::{SecondStage, Shift, Startup, Storage, decide};
 /// console's cause and access) asks for the recovery shell (KuraFS 6J-6). The menu holds the
 /// console's handles and cannot pass them on; `rescued` starts the shell when the console hands
 /// its session over again, so only `rescued` starts programs on the console, with the shell's
-/// view and gates. Any other exit ends the session and shows the recovery banner again.
+/// view and gates.
 pub const MENU_EXIT_SHELL: u8 = 10;
+
+/// Private between the boot menu and its supervisor. Only a normal exit
+/// from the supervised menu on the local console can request these actions.
+/// No shell exit, signal, panic, closed input or missing terminal qualifies.
+pub const MENU_EXIT_RESCAN: u8 = 11;
+pub const MENU_EXIT_RESTART: u8 = 12;
+pub const MENU_EXIT_SHUTDOWN: u8 = 13;

@@ -14,4 +14,8 @@ the existing VirtIO GPU design and its integration evidence.
 
 [Trace a saved file through an edit and a power cut](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[How recovery authorizes one read](kurafs/independent-recovery.md).
+
 [All Sumi documentation](../README.md)

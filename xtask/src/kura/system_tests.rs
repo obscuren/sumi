@@ -268,3 +268,33 @@ fn the_host_never_rewrites_sys_while_it_is_not_the_served_system() {
     assert_volume_is(&p, &third.name, &sys_list());
     std::fs::remove_file(&p).unwrap();
 }
+
+/// The normal fixture has real synthetic password records before the
+/// first start has made the homes. Exercise the same writer and decoder
+/// as the two guest images without booting or reading local credentials.
+#[test]
+fn a_trial_understands_seeded_accounts_before_homes_are_made() {
+    let path = temp("stage-accounts");
+    let seed = super::tests::test_seed();
+    make_image(&path, KURA_DISK_BYTES, true, 1_000_000_000, &seed).unwrap();
+    sync_sys(&path, &sys_list(), 2_000_000_000).unwrap();
+    let staged = stage_system(&path, &next_list(), 3_000_000_000).unwrap();
+    let mut pool = open_pool(&path, Mode::ReadWrite).unwrap();
+    assert!(
+        pool.volumes()
+            .unwrap()
+            .iter()
+            .all(|v| !v.name.starts_with("home/"))
+    );
+    pool.arm_trial(staged.uuid).unwrap();
+    let started = pool.consume_trial().unwrap().unwrap();
+    assert_eq!(
+        pool.system_to_serve(Some(&started)).unwrap().uuid,
+        staged.uuid
+    );
+    assert_eq!(pool.promote_trial(), Ok(staged.uuid));
+    drop(pool);
+    assert_eq!(served(&path).uuid, staged.uuid);
+    assert!(check_image(&path).unwrap().is_clean());
+    std::fs::remove_file(path).unwrap();
+}

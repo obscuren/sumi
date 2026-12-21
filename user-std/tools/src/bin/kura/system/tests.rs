@@ -317,6 +317,10 @@ fn the_list_and_the_done_lines_are_plain() {
             "uses pool features this system cannot read",
         ),
         (
+            SystemCheck::Data,
+            "the stored accounts or service data may be incompatible",
+        ),
+        (
             SystemCheck::MissingFeatures,
             "cannot read features this pool carries",
         ),

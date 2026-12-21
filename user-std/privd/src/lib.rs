@@ -732,11 +732,22 @@ pub enum Outcome {
     Withdrawn,
     /// An account change the box could not show whole ([`Decision::TooLong`]).
     TooLong,
-    /// The requesting app holds as many as it may of what this would make (phase 7.6 Task 4c
-    /// fix round 1: [`SNAPSHOTS_PER_APP`] unread process lists); refused before any box.
+    /// Refused before any box. The app already holds [`SNAPSHOTS_PER_APP`] unread process
+    /// lists or Kura preparation returned `BUSY`.
     Busy(String),
     /// Something it needed failed (never a password or what the box was told).
     Failed(String),
+}
+
+/// Classify a Kura preparation error for the audit log before any prompt. `BUSY`
+/// identifies a refusal at this step alone. It says nothing about the cause or
+/// whether the caller will retry. The caller receives the original status.
+pub fn kura_prepare_failure(status: Status) -> Outcome {
+    match status {
+        BUSY => Outcome::Busy("Kura preparation busy".into()),
+        sumi_proto::NOT_FOUND => Outcome::NoTarget,
+        _ => Outcome::Failed("Kura plan rejected".into()),
+    }
 }
 
 /// The line logged: `devices.restart i8042 for test: granted (password)`.

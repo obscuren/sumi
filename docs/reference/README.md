@@ -13,4 +13,8 @@ check its scope and status before relying on it.
 
 [Look up kura restore options, records and exit codes](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[Recovery commands and permissions](kurafs/independent-recovery.md).
+
 [All Sumi documentation](../README.md)

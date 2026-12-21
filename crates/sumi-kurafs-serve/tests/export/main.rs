@@ -333,6 +333,12 @@ impl<'a> Spy<'a> {
 impl Destination for Spy<'_> {
     type Dir = sumi_fat::Dir;
     type Writer = sumi_fat::FileWriter;
+    fn revalidate(&mut self) -> Result<(), export::DestFault> {
+        self.inner.revalidate()
+    }
+    fn limit_directory_entries(&mut self, limit: Option<usize>) {
+        self.inner.limit_directory_entries(limit);
+    }
     fn fidelity(&self) -> export::Fidelity {
         self.inner.fidelity()
     }
@@ -372,6 +378,15 @@ impl Destination for Spy<'_> {
         name: &str,
     ) -> Result<Option<export::DestEntry>, export::DestFault> {
         self.inner.lookup(dir, name)
+    }
+    fn matches_file(
+        &mut self,
+        dir: Self::Dir,
+        name: &str,
+        owner: export::FileOwner,
+        mtime_ns: Option<u64>,
+    ) -> Result<bool, export::DestFault> {
+        self.inner.matches_file(dir, name, owner, mtime_ns)
     }
     fn open_dir(&mut self, dir: Self::Dir, name: &str) -> Result<Self::Dir, export::DestFault> {
         let d = self.inner.open_dir(dir, name)?;

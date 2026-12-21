@@ -103,9 +103,10 @@
 //! 19): a file never has its final name without its mode, and each call, refused for room,
 //! commits and retries as any other. A commit or a cut between the two leaves, under its
 //! staging name in the job folder, the very file the publish would have named (complete,
-//! its readback matched) with its set-id bits; a restart removes it, as it removes every
-//! staging file of an entry still staged (K-E2). No staging copy has set-id bits but a
-//! complete, verified one in its publish step.
+//! its readback matched) with its set-id bits. The job folder is private to the export
+//! account. A recovery restart leaves that staging file in place. The earlier record
+//! alone cannot authorize deleting it (K-E2). Only a complete, verified staging copy in
+//! its publish step can have set-id bits.
 //!
 //! A partial copy keeps the owner, group and time, and its mode less the set-id bits; its
 //! damage report takes the file's owner and its permission bits without execute, set-id and
@@ -152,7 +153,7 @@ use sumi_kurafs::{
     ROOT_OBJ, Room, TrialState, VolId, VolumeKind,
 };
 
-use super::admit::Layout;
+use super::admit::{Access, Identity, Layout};
 use super::dest::{DestEntry, DestFault, Destination, Fidelity, NewFile};
 use super::fat::{AsDisk, OpenRefusal, Window};
 use super::names::{Limit, cut, split_ext};
@@ -206,6 +207,10 @@ fn device_error(e: DiskError) -> DeviceError {
 }
 
 impl<Dv: Device> Disk for KuraDisk<Dv> {
+    fn revalidate(&mut self) -> Result<(), DiskError> {
+        self.dev.revalidate().map_err(disk_error)
+    }
+
     fn size(&self) -> u64 {
         self.dev.size()
     }
@@ -294,7 +299,7 @@ fn open_refusal(e: OpenError) -> OpenRefusal {
 }
 
 /// The export volume of an open pool, if the pool is an export disk (module docs, "What").
-fn export_volume<D: Disk>(pool: &mut Pool<D>) -> Result<VolId, OpenRefusal> {
+fn export_volume<D: Disk>(pool: &mut Pool<D>) -> Result<(VolId, [u8; 16]), OpenRefusal> {
     let seen = |e: Error| match e {
         Error::Disk(d) => OpenRefusal::Device(device_error(d)),
         _ => OpenRefusal::KuraPool,
@@ -326,13 +331,14 @@ fn export_volume<D: Disk>(pool: &mut Pool<D>) -> Result<VolId, OpenRefusal> {
     {
         return Err(OpenRefusal::KuraPool);
     }
-    Ok(id)
+    Ok((id, v.uuid))
 }
 
 /// What [`inspect`] found: where the pool lies and its UUID.
 pub(crate) struct Seen {
     pub(crate) placed: (u64, u64, Layout),
     pub(crate) uuid: [u8; 16],
+    pub(crate) volume: [u8; 16],
 }
 
 /// Whether `dev` is a Kura export disk (module docs), opening its pool read-only through a
@@ -349,10 +355,11 @@ pub(crate) fn inspect<Dv: Device>(dev: &mut Dv) -> Result<Seen, OpenRefusal> {
         Mode::ReadOnly,
     )
     .map_err(open_refusal)?;
-    export_volume(&mut pool)?;
+    let (_, volume) = export_volume(&mut pool)?;
     Ok(Seen {
         placed,
         uuid: pool.uuid(),
+        volume,
     })
 }
 
@@ -372,6 +379,7 @@ type KuraPool<Dv> = Pool<KuraDisk<Window<Dv>>>;
 /// A Kura export disk (module docs).
 pub struct KuraDestination<Dv: Device> {
     pool: KuraPool<Dv>,
+    directory_limit: Option<usize>,
     vol: VolId,
     placed: (u64, u64, Layout),
     ours: ExportOwner,
@@ -411,14 +419,30 @@ impl<Dv: Device> KuraDestination<Dv> {
     /// time of every change and commit. Writes nothing itself (the pool's own open may: a
     /// writable Kura open settles what its last session left).
     pub fn open(dev: Dv, ours: ExportOwner, now_ns: u64) -> Result<Self, OpenRefusal> {
-        Self::open_in(dev, ours, now_ns, Mode::ReadWrite)
+        Self::open_in(dev, ours, now_ns, Mode::ReadWrite, None)
     }
 
     /// Finds the pool on `dev` and opens it read-only, for restart validation
     /// ([`super::check`]) only: every change answers [`DestFault::ReadOnly`] and
     /// [`super::execute`] refuses it ([`super::Stop::ReadOnly`]). Writes nothing.
     pub fn open_to_check(dev: Dv, ours: ExportOwner, now_ns: u64) -> Result<Self, OpenRefusal> {
-        Self::open_in(dev, ours, now_ns, Mode::ReadOnly)
+        Self::open_in(dev, ours, now_ns, Mode::ReadOnly, None)
+    }
+
+    /// Recheck the volume UUID at the last read-only boundary. A
+    /// recreated volume can have the same name and pool label.
+    pub(crate) fn open_confirmed(
+        dev: Dv,
+        ours: ExportOwner,
+        now_ns: u64,
+        access: Access,
+        id: &Identity,
+    ) -> Result<Self, OpenRefusal> {
+        let mode = match access {
+            Access::Write => Mode::ReadWrite,
+            Access::Check => Mode::ReadOnly,
+        };
+        Self::open_in(dev, ours, now_ns, mode, Some(id))
     }
 
     fn open_in(
@@ -426,18 +450,31 @@ impl<Dv: Device> KuraDestination<Dv> {
         ours: ExportOwner,
         now_ns: u64,
         mode: Mode,
+        expected: Option<&Identity>,
     ) -> Result<Self, OpenRefusal> {
-        let placed = inspect(&mut dev)?.placed;
+        let seen = inspect(&mut dev)?;
+        let placed = seen.placed;
+        if expected.is_some_and(|id| {
+            placed != (id.offset, id.len, id.layout)
+                || seen.uuid != id.pool
+                || seen.volume != id.volume
+        }) {
+            return Err(OpenRefusal::KuraPool);
+        }
         let (offset, len, _) = placed;
         let w = Window::new(dev, offset, len)?;
         let write = mode == Mode::ReadWrite;
         let mut pool = Pool::open(KuraDisk { dev: w, write }, mode).map_err(open_refusal)?;
-        let vol = export_volume(&mut pool)?;
+        let (vol, volume) = export_volume(&mut pool)?;
+        if volume != seen.volume || pool.uuid() != seen.uuid {
+            return Err(OpenRefusal::KuraPool);
+        }
         // An export disk is the one pool whose history nobody reads (restart reads its newest
         // commit only): it gives history for room (module docs, "Commits"; 6K-4b ruling 24).
         pool.give_history_for_room();
         Ok(KuraDestination {
             pool,
+            directory_limit: None,
             vol,
             placed,
             ours,
@@ -601,6 +638,15 @@ impl<Dv: Device> Destination for KuraDestination<Dv> {
     type Dir = ObjId;
     type Writer = KuraWriter;
 
+    fn revalidate(&mut self) -> Result<(), DestFault> {
+        let r = self.pool.revalidate_disk().map_err(Error::Disk);
+        self.seen(r)
+    }
+
+    fn limit_directory_entries(&mut self, limit: Option<usize>) {
+        self.directory_limit = limit;
+    }
+
     fn fidelity(&self) -> Fidelity {
         Fidelity {
             owner: true,
@@ -700,6 +746,14 @@ impl<Dv: Device> Destination for KuraDestination<Dv> {
                 .pool
                 .read_dir(self.vol, dir, start, crate::tree::PAGE_ENTRIES);
             let page = self.seen(r)?;
+            // Check before statting or retaining this page. A partial
+            // listing could hide a name the export must not overwrite.
+            if self
+                .directory_limit
+                .is_some_and(|limit| out.len().saturating_add(page.entries.len()) > limit)
+            {
+                return Err(DestFault::DirectoryLimit);
+            }
             for e in page.entries {
                 out.push(self.entry(&e.name, e.obj)?);
             }
@@ -716,6 +770,22 @@ impl<Dv: Device> Destination for KuraDestination<Dv> {
             None => Ok(None),
             Some(obj) => Ok(Some(self.entry(name.as_bytes(), obj)?)),
         }
+    }
+
+    fn matches_file(
+        &mut self,
+        dir: Self::Dir,
+        name: &str,
+        owner: super::FileOwner,
+        mtime_ns: Option<u64>,
+    ) -> Result<bool, DestFault> {
+        let obj = self.file(dir, name)?;
+        let r = self.pool.stat(self.vol, obj);
+        let st = self.seen(r)?;
+        Ok(st.kind == ObjKind::File
+            && st.nlink == 1
+            && (st.uid, st.gid, st.mode) == (owner.uid, owner.gid, owner.mode)
+            && mtime_ns.is_none_or(|t| t == st.mtime_ns))
     }
 
     fn open_dir(&mut self, dir: Self::Dir, name: &str) -> Result<Self::Dir, DestFault> {
@@ -883,7 +953,8 @@ impl<Dv: Device> Destination for KuraDestination<Dv> {
         // The copy is complete and its readback matched (the engine gives a mode for no other):
         // its full mode first, on its staging name, so it never has its final name without it.
         // Either call refused for room commits and goes once more; a commit between them makes
-        // durable a verified staging copy with its mode, which restart removes (K-E2).
+        // durable a verified staging copy with its mode. A verified
+        // restart leaves this earlier copy in the job folder (K-E2).
         self.reserving(|p| p.set_mode(vol, obj, mode & 0o7777, now))?;
         self.reserving(|p| p.rename(vol, from_dir, from.as_bytes(), to_dir, to.as_bytes(), now))
     }

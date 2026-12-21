@@ -105,6 +105,10 @@
 
 #[cfg(target_os = "sumi")]
 mod program;
+// The independent binary owns this worker. Exercise it with the other
+// accountd tests without linking it into the installed service.
+#[cfg(test)]
+mod recovery;
 #[cfg_attr(not(target_os = "sumi"), allow(dead_code))]
 mod setup;
 #[cfg_attr(not(target_os = "sumi"), allow(dead_code))]

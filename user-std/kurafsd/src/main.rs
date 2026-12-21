@@ -263,7 +263,9 @@ fn main() -> std::process::ExitCode {
     } = match start {
         Start::Normal(a) => a,
         // Rescue mode (6J-4b): nothing of the normal start below runs.
-        Start::Rescue => return serve_rescue(log, early),
+        Start::Rescue => {
+            return serve_rescue(log, early, boot.take(sumi_proto::rescue::VERIFY_PORT));
+        }
     };
     let mut fs = match mount(log, mount_read_only) {
         Ok(fs) => fs,

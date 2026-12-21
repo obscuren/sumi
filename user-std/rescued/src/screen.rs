@@ -3,10 +3,10 @@
 //! `boot: rescue for <cause>, access <access>`, the plain explanations of both
 //! (`Cause::explain`, `Access::explain`), what anyone at the console can read
 //! (`sumi_rescue::CONSOLE_ACCESS`, said before browsing or the shell) when the access after the
-//! menu's hold allows reads, else [`NOTHING_READ`], and the prompt. The device, the pool's
-//! identity and the last verified information are not shown here or by the menu, which shows
-//! the public pool state alone and keeps the administrator's reads behind
-//! `sumi_rescue::ADMIN_READS`, off pending the owner (6J-7; invariants K-R4 and K-R5, gaps).
+//! menu's hold allows reads and a pool tree opens, else [`NOTHING_READ`], and the prompt.
+//! The device, pool identity and last verified information are omitted here and in the
+//! public menu. The menu also offers a redacted check. Detailed reports
+//! require a fresh password for each request (K-R4 and K-R5).
 
 use sumi_rescue::{Access, CONSOLE_ACCESS, Cause};
 
@@ -28,8 +28,10 @@ pub const PROMPT_MENU: &str = "Press Enter for the recovery menu.";
 pub const PROMPT_SHELL: &str = "Press Enter for the recovery shell.";
 /// The prompt while `init` has not told the cause.
 pub const PROMPT_WAITING: &str = "Press Enter for the recovery shell without it.";
-/// Said instead of `CONSOLE_ACCESS` when nothing of the pool is in a program's view (the
-/// access does not allow reads, or is not known).
+/// The service's report allows public reads, but this console has no open tree.
+pub const NO_POOL_VIEW: &str =
+    "This recovery console cannot open the pool. Restart recovery to try again.";
+/// Said instead of `CONSOLE_ACCESS` when nothing of the pool is in a program's view.
 pub const NOTHING_READ: &str = "Nothing on the disk is read now.";
 /// Said before the shell that the menu asked for starts.
 pub const SHELL_STARTS: &str = "Starting the recovery shell. Type exit to come back.";
@@ -43,15 +45,22 @@ pub fn boot_line(cause: Cause, access: Access) -> String {
     )
 }
 
-/// The banner for `told`, `menu` whether the menu program is there, each line ending in a
-/// newline, the prompt last.
-pub fn banner(told: Told, menu: bool) -> String {
+/// The banner retains the exact boot report. Only explain reads when the cause
+/// allows them and a tree opened in this console's view (`pool`).
+pub fn banner(told: Told, menu: bool, pool: bool) -> String {
     let mut lines: Vec<String> = vec![String::new(), TITLE.into()];
     match told {
         Told::Known(cause, access) => {
             lines.push(boot_line(cause, access));
             lines.push(cause.explain().into());
-            lines.push(access.explain().into());
+            let explanation = if access.no_read().is_none() && cause.stops() {
+                Access::Stopped.explain()
+            } else if access.no_read().is_none() && !pool {
+                NO_POOL_VIEW
+            } else {
+                access.explain()
+            };
+            lines.push(explanation.into());
         }
         Told::Waiting => lines.push(WAITING.into()),
         Told::Lost => {
@@ -59,7 +68,7 @@ pub fn banner(told: Told, menu: bool) -> String {
             lines.push(LOST.into());
         }
     }
-    let notice = if reads(told) {
+    let notice = if reads(told, pool) {
         CONSOLE_ACCESS
     } else {
         NOTHING_READ
@@ -69,10 +78,9 @@ pub fn banner(told: Told, menu: bool) -> String {
     lines.iter().map(|l| format!("{l}\n")).collect()
 }
 
-/// Whether a program started for `told` reads the pool: the access after the menu's hold
-/// (`Told::access`) allows reads, which is when `crate::view::keeps` keeps the pool.
-pub fn reads(told: Told) -> bool {
-    told.access().is_some_and(|a| a.no_read().is_none())
+/// Public access needs both permission and a usable tree in this view.
+pub fn reads(told: Told, pool: bool) -> bool {
+    pool && told.access().is_some_and(|a| a.no_read().is_none())
 }
 
 /// The prompt for `told`: the menu only with a cause to give it.
@@ -92,7 +100,7 @@ mod tests {
     /// in that order.
     #[test]
     fn a_known_rescue_shows_its_cause_and_access() {
-        let b = banner(Told::Known(Cause::NoSystem, Access::Admitted), true);
+        let b = banner(Told::Known(Cause::NoSystem, Access::Admitted), true, true);
         let at = |s: &str| b.find(s).unwrap_or_else(|| panic!("{s:?} in {b:?}"));
         assert!(at(TITLE) < at("boot: rescue for NoSystem, access Admitted"));
         assert!(at("boot: rescue for") < at(Cause::NoSystem.explain()));
@@ -106,9 +114,15 @@ mod tests {
         );
         for cause in Cause::ALL {
             for access in Access::ALL {
-                let b = banner(Told::Known(cause, access), false);
+                let b = banner(Told::Known(cause, access), false, true);
                 assert!(b.contains(&boot_line(cause, access)));
-                assert!(b.contains(cause.explain()) && b.contains(access.explain()));
+                assert!(b.contains(cause.explain()));
+                if cause.stops() && access.no_read().is_none() {
+                    assert!(b.contains(Access::Stopped.explain()));
+                    assert!(!b.contains(access.explain()));
+                } else {
+                    assert!(b.contains(access.explain()));
+                }
                 // The notice where the pool is read, else that nothing is.
                 let reads = crate::handoff::usable(cause, access).no_read().is_none();
                 assert_eq!(b.contains(CONSOLE_ACCESS), reads, "{cause:?} {access:?}");
@@ -122,16 +136,16 @@ mod tests {
     /// gets no part of the pool), and offer the shell alone.
     #[test]
     fn an_unknown_rescue_offers_the_shell_alone() {
-        let waiting = banner(Told::Waiting, true);
+        let waiting = banner(Told::Waiting, true, false);
         assert!(waiting.contains(WAITING) && waiting.contains(NOTHING_READ));
         assert!(!waiting.contains(CONSOLE_ACCESS));
         assert!(waiting.ends_with(&format!("{PROMPT_WAITING}\n")));
         assert!(!waiting.contains("access "));
-        let lost = banner(Told::Lost, true);
+        let lost = banner(Told::Lost, true, false);
         assert!(lost.contains(LOST) && lost.contains(NOTHING_READ));
         assert!(!lost.contains(CONSOLE_ACCESS));
         // Stopped by the cause though the report admits: nothing read.
-        let held = banner(Told::Known(Cause::Damaged, Access::Admitted), true);
+        let held = banner(Told::Known(Cause::Damaged, Access::Admitted), true, true);
         assert!(held.contains(NOTHING_READ) && !held.contains(CONSOLE_ACCESS));
         assert!(lost.ends_with(&format!("{PROMPT_SHELL}\n")));
         assert!(!lost.contains("access "));

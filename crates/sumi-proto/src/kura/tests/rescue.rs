@@ -461,6 +461,68 @@ mod export {
         buf
     }
 
+    #[test]
+    fn reviewed_exports_require_an_exact_token_and_bounded_selection() {
+        let token = [9; 16];
+        let selection = |path: &str| ExportAsk::Select {
+            owner: "owner".into(),
+            path: path.into(),
+            target: "backup".into(),
+            best_effort: true,
+            skip_collisions: false,
+            fresh: true,
+        };
+        let mut buf = vec![0; EXPORT_MAX];
+        for ask in [
+            selection("letters"),
+            ExportAsk::Run {
+                token,
+                privacy: true,
+            },
+            ExportAsk::Poll { token },
+            ExportAsk::Cancel { token },
+        ] {
+            let mut bytes = ask_bytes(&ask);
+            assert_eq!(ExportAsk::decode(&bytes), Ok(ask));
+            for len in 0..bytes.len() {
+                assert_eq!(ExportAsk::decode(&bytes[..len]), Err(BAD_MESSAGE));
+            }
+            bytes.push(0);
+            assert_eq!(ExportAsk::decode(&bytes), Err(BAD_MESSAGE));
+        }
+        for path in ["..", "a/../b", "/etc", "a//b", "a\nb", &"a".repeat(1024)] {
+            assert!(selection(path).encode(&mut buf).is_err());
+        }
+        let mut run = ask_bytes(&ExportAsk::Run {
+            token,
+            privacy: false,
+        });
+        run[HEADER_LEN + 17] = 2;
+        assert_eq!(ExportAsk::decode(&run), Err(BAD_MESSAGE));
+        run[HEADER_LEN + 1..].fill(0);
+        assert_eq!(ExportAsk::decode(&run), Err(BAD_MESSAGE));
+        let mut req = ask_bytes(&selection(""));
+        req[HEADER_LEN + 1] |= 8;
+        assert_eq!(ExportAsk::decode(&req), Err(BAD_MESSAGE));
+
+        let plan = PlanView {
+            text: "ready".into(),
+            ..PlanView::default()
+        };
+        for answer in [
+            ExportAnswer::Review { token, plan },
+            ExportAnswer::Progress {
+                done: false,
+                text: "Checking".into(),
+            },
+        ] {
+            let mut bytes = answer_bytes(&answer);
+            assert_eq!(ExportAnswer::decode(&bytes), Ok(answer));
+            bytes[HEADER_LEN] = 5; // Legacy plan payload cannot express approval.
+            assert_eq!(ExportAnswer::decode(&bytes), Err(BAD_MESSAGE));
+        }
+    }
+
     fn plan(target: &str) -> ExportAsk {
         ExportAsk::Plan {
             target: target.into(),
@@ -578,7 +640,7 @@ mod export {
         assert_eq!(ExportAsk::decode(&b), Err(BAD_MESSAGE));
     }
 
-    /// Every answer round-trips; a plan with the longest text fills [`EXPORT_MAX`] exactly;
+    /// Every answer round-trips. A review with the longest text fills [`EXPORT_MAX`] exactly;
     /// a refusal status is no answer.
     #[test]
     fn every_answer_round_trips() {
@@ -627,8 +689,15 @@ mod export {
             assert_eq!(ExportAnswer::decode(&b).as_ref(), Ok(a));
             assert_eq!(ExportAnswer::decode(&b[..b.len() - 1]), Err(BAD_MESSAGE));
         }
+        let reviewed = ExportAnswer::Review {
+            token: [1; 16],
+            plan: full.clone(),
+        };
+        let bytes = answer_bytes(&reviewed);
+        assert_eq!(bytes.len(), EXPORT_MAX);
+        assert_eq!(ExportAnswer::decode(&bytes), Ok(reviewed));
         let b = answer_bytes(&ExportAnswer::Planned(full));
-        assert_eq!(b.len(), EXPORT_MAX);
+        assert_eq!(b.len(), EXPORT_MAX - 16);
         assert_eq!(&b[HEADER_LEN + 1..HEADER_LEN + 9], &1u64.to_le_bytes());
         assert_eq!(b[HEADER_LEN + 89..HEADER_LEN + 93], [1, 1, 0, 0]);
         for (i, reason) in [
@@ -744,5 +813,108 @@ mod export {
             b[HEADER_LEN + at] = 2;
             assert_eq!(ExportAnswer::decode(&b), Err(BAD_MESSAGE), "{at}");
         }
+    }
+}
+
+mod actions {
+    use super::*;
+    use crate::kura::rescue::{
+        ACTION, ACTION_MAX, ActionAsk, ActionReply, Change, EXPORT, RootRef, TEXT_MAX,
+    };
+
+    #[test]
+    fn protected_actions_are_distinct_and_exact() {
+        assert_eq!(ACTION, EXPORT + 1);
+        let mut b = vec![0; ACTION_MAX + 1];
+        let ticket = [3; 16];
+        let root = RootRef {
+            commit: 11,
+            digest: [9; 32],
+        };
+        for ask in [
+            ActionAsk::Review(Change::Keep),
+            ActionAsk::Review(Change::Discard),
+            ActionAsk::Review(Change::Rewind(root)),
+            ActionAsk::Apply {
+                ticket,
+                typed: String::new(),
+            },
+            ActionAsk::Apply {
+                ticket,
+                typed: "REWIND 1FA2-CA34".into(),
+            },
+        ] {
+            let n = ask.encode(&mut b).unwrap();
+            assert!(n <= crate::kura::MAX);
+            assert_eq!(ActionAsk::decode(&b[..n]), Ok(ask));
+            for end in [n - 1, n + 1] {
+                assert_eq!(ActionAsk::decode(&b[..end]), Err(BAD_MESSAGE));
+            }
+            b[crate::HEADER_LEN] = 0xff;
+            assert_eq!(ActionAsk::decode(&b[..n]), Err(BAD_MESSAGE));
+        }
+        for typed in [
+            "rewind 1111-2222",
+            "REWIND 1FAA-Ca12",
+            "REWIND 1111-2222 ",
+            " ",
+        ] {
+            assert!(
+                ActionAsk::Apply {
+                    ticket,
+                    typed: typed.into()
+                }
+                .encode(&mut b)
+                .is_err()
+            );
+        }
+        assert!(
+            ActionAsk::Apply {
+                ticket: [0; 16],
+                typed: String::new()
+            }
+            .encode(&mut b)
+            .is_err()
+        );
+        assert!(
+            ActionAsk::Review(Change::Rewind(RootRef {
+                digest: [0; 32],
+                ..root
+            }))
+            .encode(&mut b)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn never_decode_a_refusal_or_lost_reply_as_success() {
+        let mut b = vec![0; ACTION_MAX + 1];
+        for reply in [
+            ActionReply::Review {
+                ticket: [1; 16],
+                text: "a".repeat(TEXT_MAX),
+                phrase: "REWIND AAAA-BBBB".into(),
+            },
+            ActionReply::Refused("No".into()),
+            ActionReply::Verified("Kept".into()),
+            ActionReply::Uncertain("Check again".into()),
+        ] {
+            let n = reply.encode(&mut b).unwrap();
+            if matches!(reply, ActionReply::Review { .. }) {
+                assert_eq!(n, ACTION_MAX);
+            }
+            assert_eq!(ActionReply::decode(&b[..n]), Ok(reply));
+            for end in [n - 1, n + 1] {
+                assert_eq!(ActionReply::decode(&b[..end]), Err(BAD_MESSAGE));
+            }
+            b[crate::HEADER_LEN] = 0;
+            assert_eq!(ActionReply::decode(&b[..n]), Err(BAD_MESSAGE));
+        }
+        assert!(
+            ActionReply::Verified("bad\x1b".into())
+                .encode(&mut b)
+                .is_err()
+        );
+        assert!(ActionReply::Verified(String::new()).encode(&mut b).is_err());
     }
 }

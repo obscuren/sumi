@@ -1,8 +1,7 @@
 //! `export.rs` over a fake block driver that serves a sparse FAT32 disk.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use sumi_abi::{Error, Handle};
 use sumi_fat::Device;
@@ -46,11 +45,11 @@ pub(crate) struct Drive {
     reads: usize,
 }
 
-pub(crate) type Bay = Rc<RefCell<Drive>>;
+pub(crate) type Bay = Arc<Mutex<Drive>>;
 
 /// A formatted bay with medium generation `generation`.
 pub(crate) fn bay(generation: u64) -> Bay {
-    let bay = Rc::new(RefCell::new(Drive {
+    let bay = Arc::new(Mutex::new(Drive {
         data: BTreeMap::new(),
         generation,
         opens: Vec::new(),
@@ -67,6 +66,38 @@ pub(crate) fn bay(generation: u64) -> Bay {
     bay
 }
 
+/// Simulate an interrupted FAT writer between boots by clearing the
+/// clean-shutdown bit of FAT[1]. To model disagreement, also alter an
+/// actual allocation entry. Only the first table's status flags count.
+pub(crate) fn dirty(bay: &Bay, disagree: bool) {
+    let mut disk = bay.lock().unwrap();
+    let boot = &disk.data[&0];
+    let reserved = u16::from_le_bytes(boot[14..16].try_into().unwrap()) as u64;
+    let size = u32::from_le_bytes(boot[36..40].try_into().unwrap()) as u64;
+    for start in [reserved, reserved + size] {
+        disk.data.get_mut(&start).unwrap()[7] &= !0x08;
+    }
+    if disagree {
+        disk.data.get_mut(&(reserved + size)).unwrap()[12] ^= 1;
+    }
+}
+
+pub(crate) fn remove_disk(bay: &Bay) {
+    bay.lock().unwrap().pulled = true;
+}
+
+/// Reopen an independent snapshot of a simulated destination without
+/// reusing any of the writer's directory or ownership helpers.
+pub(crate) fn read_kura(bay: &Bay) -> sumi_kurafs::Pool<sumi_kurafs::sim::SimDisk> {
+    let mut image = vec![0; SECTORS as usize * SECTOR];
+    copy_out(&bay.lock().unwrap(), 0, &mut image);
+    sumi_kurafs::Pool::open(
+        sumi_kurafs::sim::SimDisk::from_image(image),
+        sumi_kurafs::Mode::ReadOnly,
+    )
+    .unwrap()
+}
+
 /// The formatter's view of the bay.
 struct Format(Bay);
 
@@ -75,11 +106,11 @@ impl Device for Format {
         SECTORS * SECTOR as u64
     }
     fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DeviceError> {
-        copy_out(&self.0.borrow(), off / SECTOR as u64, buf);
+        copy_out(&self.0.lock().unwrap(), off / SECTOR as u64, buf);
         Ok(())
     }
     fn write(&mut self, off: u64, buf: &[u8]) -> Result<(), DeviceError> {
-        copy_in(&mut self.0.borrow_mut(), off / SECTOR as u64, buf);
+        copy_in(&mut self.0.lock().unwrap(), off / SECTOR as u64, buf);
         Ok(())
     }
     fn flush(&mut self) -> Result<(), DeviceError> {
@@ -113,7 +144,7 @@ struct FakeLink {
 
 impl Drop for FakeLink {
     fn drop(&mut self) {
-        self.bay.borrow_mut().closed += 1;
+        self.bay.lock().unwrap().closed += 1;
     }
 }
 
@@ -125,7 +156,7 @@ impl Link for FakeLink {
         reply: &mut [u8],
         _: u64,
     ) -> Result<usize, Error> {
-        if self.bay.borrow().pulled {
+        if self.bay.lock().unwrap().pulled {
             return Err(Error::PeerClosed);
         }
         let header = Header::decode(request).unwrap();
@@ -135,7 +166,7 @@ impl Link for FakeLink {
                 sectors: SECTORS,
                 sector_size: SECTOR as u32,
                 read_only: false,
-                generation: self.bay.borrow().generation,
+                generation: self.bay.lock().unwrap().generation,
             }
             .encode(reply)
             .unwrap(),
@@ -151,13 +182,17 @@ impl Link for FakeLink {
                 let off = io.offset as usize;
                 let buf = self.vmos.get_mut(&vmo).unwrap();
                 if header.ordinal == block::READ {
-                    self.bay.borrow_mut().reads += 1;
-                    copy_out(&self.bay.borrow(), io.sector, &mut buf[off..off + len]);
+                    self.bay.lock().unwrap().reads += 1;
+                    copy_out(
+                        &self.bay.lock().unwrap(),
+                        io.sector,
+                        &mut buf[off..off + len],
+                    );
                     status(OK)
                 } else if !self.write {
                     status(ACCESS_DENIED)
                 } else {
-                    let mut d = self.bay.borrow_mut();
+                    let mut d = self.bay.lock().unwrap();
                     copy_in(&mut d, io.sector, &buf[off..off + len]);
                     d.writes += io.count as usize;
                     status(OK)
@@ -201,8 +236,8 @@ fn link(bay: &Bay, flags: u32) -> FakeLink {
 pub(crate) fn opener(bay: &Bay) -> Opener {
     let bay = bay.clone();
     Box::new(move |flags, wait| {
-        bay.borrow_mut().opens.push((flags, wait));
-        if let Some(s) = bay.borrow().refuse {
+        bay.lock().unwrap().opens.push((flags, wait));
+        if let Some(s) = bay.lock().unwrap().refuse {
             return Err(s);
         }
         Ok(Box::new(link(&bay, flags)) as ExportLink)
@@ -213,8 +248,8 @@ fn export(bay: &Bay) -> Export {
     Export::new(POOL, opener(bay))
 }
 
-fn opens(bay: &Bay) -> Vec<(u32, u64)> {
-    bay.borrow().opens.clone()
+pub(crate) fn opens(bay: &Bay) -> Vec<(u32, u64)> {
+    bay.lock().unwrap().opens.clone()
 }
 
 /// Each error of the block adapter is the device error of the same name; an open that found
@@ -253,15 +288,15 @@ fn the_device_reports_its_generation_and_its_errors() {
     );
     dev.write(512 * 9, &s).unwrap();
     dev.flush().unwrap();
-    assert_eq!(bay.borrow().writes, 1);
-    bay.borrow_mut().pulled = true;
+    assert_eq!(bay.lock().unwrap().writes, 1);
+    bay.lock().unwrap().pulled = true;
     assert_eq!(dev.read(0, &mut s), Err(DeviceError::Gone));
     assert_eq!(dev.write(0, &s), Err(DeviceError::Gone));
     // A connection without `WRITE`: the driver refuses the write, which is `Io`.
-    bay.borrow_mut().pulled = false;
+    bay.lock().unwrap().pulled = false;
     let mut ro = ExportDisk::open(link(&bay, INSPECT_FLAGS)).unwrap();
     assert_eq!(ro.write(512 * 9, &s), Err(DeviceError::Io));
-    assert_eq!(bay.borrow().writes, 1);
+    assert_eq!(bay.lock().unwrap().writes, 1);
 }
 
 /// The flags and waits: inspection without `WRITE` and without waiting, admission to write,
@@ -284,7 +319,7 @@ fn inspection_reads_and_admission_writes_on_the_export_disk() {
     assert_eq!(c.identity().node, EXPORT_NODE);
     assert_eq!(opens(&bay), [(INSPECT_FLAGS, INSPECT_RETRY_NS)]);
     // The inspection's connection is closed when it returns.
-    assert_eq!(bay.borrow().closed, 1);
+    assert_eq!(bay.lock().unwrap().closed, 1);
     let k = Consent::confirmed(c.identity(), Access::Write, T0);
     let s = x.admit(c, k, 9, T0 + 1).unwrap();
     assert_eq!(s.owner(), 9);
@@ -297,7 +332,11 @@ fn inspection_reads_and_admission_writes_on_the_export_disk() {
         ]
     );
     assert!(x.busy());
-    assert_eq!(bay.borrow().writes, 0, "nothing is written in admission");
+    assert_eq!(
+        bay.lock().unwrap().writes,
+        0,
+        "nothing is written in admission"
+    );
 }
 
 /// The writer is opened only after the consent passed and no session holds the disk: a
@@ -342,12 +381,12 @@ fn a_medium_change_before_admission_is_changed() {
     let mut x = export(&bay);
     let c = x.inspect().unwrap();
     let k = Consent::confirmed(c.identity(), Access::Write, T0);
-    bay.borrow_mut().generation = 6;
+    bay.lock().unwrap().generation = 6;
     assert_eq!(x.admit(c, k, 1, T0 + 1).err(), Some(AdmitRefusal::Changed));
     assert!(!x.busy());
     let c = x.inspect().unwrap();
     for (status, error) in [(NOT_FOUND, DeviceError::Gone), (BUSY, DeviceError::Io)] {
-        bay.borrow_mut().refuse = Some(status);
+        bay.lock().unwrap().refuse = Some(status);
         assert_eq!(
             x.inspect().err(),
             Some(AdmitRefusal::Volume(OpenRefusal::Device(error)))
@@ -395,8 +434,8 @@ fn sessions_end_with_their_connection_or_their_consent() {
 fn the_probe_says_what_is_in_the_bay() {
     let bay = bay(5);
     assert_eq!(probe(link(&bay, INSPECT_FLAGS)), Ok(SECTORS));
-    assert_eq!(bay.borrow().closed, 1);
-    assert_eq!(bay.borrow().reads, 0, "the probe reads no sector");
+    assert_eq!(bay.lock().unwrap().closed, 1);
+    assert_eq!(bay.lock().unwrap().reads, 0, "the probe reads no sector");
     assert_eq!(
         probe_line(Ok(131_072)),
         "rescue: export disk /dev/blk1, 131072 sectors"
@@ -417,13 +456,13 @@ fn the_probe_says_what_is_in_the_bay() {
         "rescue: export disk /dev/blk1 not usable: Io"
     );
     // A driver that closed the connection before `GetInfo` is `Gone` (`open_typed`).
-    bay.borrow_mut().pulled = true;
+    bay.lock().unwrap().pulled = true;
     assert_eq!(probe(link(&bay, INSPECT_FLAGS)), Err(DeviceError::Gone));
 }
 
 /// Inspection and the probe try the export disk once (`INSPECT_RETRY_NS`): a node not there,
 /// a driver gone or a `BUSY` is not tried again. Admission tries each again for
-/// `ADMIT_RETRY_NS` (40 tries 50 ms apart). Both through `blk::open_retrying` with the
+/// `ADMIT_RETRY_NS` (50 ms between attempts). Both through `blk::open_retrying` with the
 /// export disk's reply floor, as `open_export` and `probe_export` call it.
 #[test]
 fn inspection_tries_once_and_admission_for_two_seconds() {
@@ -433,7 +472,7 @@ fn inspection_tries_once_and_admission_for_two_seconds() {
         let count = Cell::new(0usize);
         let r = crate::blk::open_retrying(
             retry_ns,
-            crate::blk::EXPORT_REPLY_FLOOR_NS,
+            BlkNode::Export.reply_floor_ns(),
             || now.get(),
             |ns| now.set(now.get() + ns),
             |reply_by| {
@@ -453,7 +492,7 @@ fn inspection_tries_once_and_admission_for_two_seconds() {
 
 /// Sectors written to the bay, links let go, and opens made.
 pub(crate) fn counts(bay: &Bay) -> (usize, usize, usize) {
-    let d = bay.borrow();
+    let d = bay.lock().unwrap();
     (d.writes, d.closed, d.opens.len())
 }
 
@@ -495,7 +534,7 @@ pub(crate) fn kura_bay() -> Bay {
     .unwrap();
     p.commit(T0).unwrap();
     let image = p.into_disk().image().to_vec();
-    let bay = Rc::new(RefCell::new(Drive {
+    let bay = Arc::new(Mutex::new(Drive {
         data: BTreeMap::new(),
         generation: 1,
         opens: Vec::new(),
@@ -505,7 +544,7 @@ pub(crate) fn kura_bay() -> Bay {
         reads: 0,
         closed: 0,
     }));
-    copy_in(&mut bay.borrow_mut(), 0, &image);
+    copy_in(&mut bay.lock().unwrap(), 0, &image);
     bay
 }
 
@@ -639,7 +678,7 @@ mod wire_steps {
             reason(&x.ask_admit(1, v.digest, ExportAccess::Write, T0)),
             ExportRefusal::Order
         );
-        // Check only: Cancel only (owner question Q3).
+        // A clean write candidate cannot be rebound as a dirty-disk check.
         let v = shown(x.ask_inspect(1));
         assert_eq!(
             reason(&x.ask_admit(1, v.digest, ExportAccess::Check, T0)),
@@ -703,7 +742,7 @@ mod wire_steps {
             (UNAVAILABLE, Some(ExportAnswer::NoDisk)),
             (BUSY, None),
         ] {
-            b.borrow_mut().refuse = Some(s);
+            b.lock().unwrap().refuse = Some(s);
             let got = x.ask_inspect(1);
             match a {
                 Some(a) => assert_eq!(got, a),
@@ -711,14 +750,14 @@ mod wire_steps {
             }
         }
         // Nothing was kept: an admission finds no candidate.
-        b.borrow_mut().refuse = None;
+        b.lock().unwrap().refuse = None;
         assert_eq!(
             reason(&x.ask_admit(1, shown_before.digest, ExportAccess::Write, T0)),
             ExportRefusal::Order
         );
     }
 
-    /// The plan names what it copies and what it leaves, keeps its job (the derived id, the
+    /// The plan counts private skips without naming them, keeps its job (the derived id, the
     /// console's account, the collision choice) and its destination for the run, and writes
     /// nothing.
     #[test]
@@ -743,7 +782,7 @@ mod wire_steps {
             "{}",
             p.text
         );
-        assert!(p.text.contains("\n  secret\n"), "{}", p.text);
+        assert!(!p.text.contains("secret"), "{}", p.text);
         assert!(p.text.contains("unreadable): 1 entries."), "{}", p.text);
         assert!(
             p.text
@@ -761,6 +800,31 @@ mod wire_steps {
         assert_eq!(kept.job.files.len(), 2);
         assert!(matches!(kept.dest, Dest::Fat(..)));
         assert_eq!(counts(&b).0, 0);
+    }
+
+    /// The public console cannot trust source names or paths supplied by
+    /// a previous record on the destination. Keep the aggregate count.
+    #[test]
+    fn public_plan_omits_names_from_previous_records() {
+        use sumi_kurafs_serve::export::{Left, LeftReason};
+        let b = bay(2);
+        let mut x = export(&b);
+        admitted(&mut x, 1);
+        planned(x.ask_plan(1, plan_ask(&[], T0 + 1)));
+        let (_, kept) = x.asks.planned.as_mut().unwrap();
+        let Dest::Fat(_, prepared) = &mut kept.dest else {
+            panic!("expected FAT");
+        };
+        prepared.left.push(Left {
+            dir: vec!["private-dir".into()],
+            name: "private-name".into(),
+            why: LeftReason::MaybeEarlierCopy {
+                of: "private-source".into(),
+            },
+        });
+        let view = crate::export::wire::plan_view(&kept.job, &selection(), prepared, "");
+        assert_eq!(view.left, 1);
+        assert!(!view.text.contains("private-"), "{}", view.text);
     }
 
     /// A closed connection drops its plan and destination and lets the disk go; a
@@ -787,7 +851,7 @@ mod wire_steps {
         let b = bay(2);
         let mut x = export(&b);
         admitted(&mut x, 1);
-        b.borrow_mut().pulled = true;
+        b.lock().unwrap().pulled = true;
         assert_eq!(
             reason(&x.ask_plan(1, plan_ask(&[], T0 + 1))),
             ExportRefusal::Stale

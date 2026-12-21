@@ -17,4 +17,8 @@ evidence that would demonstrate it.
 
 [Change file recovery without losing a concurrent edit](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[Test the recovery permission boundary](kurafs/independent-recovery.md).
+
 [All Sumi documentation](../README.md)

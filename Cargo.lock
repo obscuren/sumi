@@ -715,6 +715,8 @@ name = "sumi-kurafs"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "sumi-accounts",
+ "sumi-proto",
 ]
 
 [[package]]

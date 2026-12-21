@@ -45,23 +45,17 @@ enum Command {
     /// `status`: the public pool state.
     Health,
 }
-/// What `kura` says in the recovery console (KuraFS 6J-7, invariant K-R5) to a command it does
-/// not run there: `status` alone, as [`rescue_allows`] while `sumi_rescue::ADMIN_READS` is off.
-/// Turning the switch on must add `status --details` and `check` here (the test pins it).
+/// Tell the operator which read-only commands work here. The service
+/// alone authorizes each detailed report after a fresh password check.
 #[cfg(any(test, target_os = "sumi"))]
-const RESCUE_ONLY: &str = "in the recovery console only `kura status` works (the public pool \
-     state), and it changes nothing on the disk";
-/// Whether `cmd` runs in the recovery console (6J-7): the public state, which `kurafsd rescue`
-/// answers read-only on its tree connections with no approval; the administrator's report and
-/// a check only with `sumi_rescue::ADMIN_READS` (off pending the owner: ruling 20 lets the
-/// passwordless console read only what is open to everyone). Everything else needs the
-/// installed system's `privd`, `/home` or a writable pool, none of which rescue has.
+const RESCUE_ONLY: &str = "use `kura status`, `kura check` or, as an administrator, \
+     `kura status --details`. Recovery inspection changes nothing on disk.";
 #[cfg(any(test, target_os = "sumi"))]
 fn rescue_allows(cmd: &Command) -> bool {
     match cmd {
         Command::Health => true,
         Command::Manage(q) => {
-            sumi_rescue::ADMIN_READS && matches!(q.op, Op::PoolStatus | Op::Check)
+            matches!(q.op, Op::PoolStatus | Op::Check)
         }
         _ => false,
     }
@@ -458,11 +452,8 @@ mod guest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// 6J-7: in the recovery console `kura` runs only the public state (the administrator's
-    /// report and a check wait for the owner, `sumi_rescue::ADMIN_READS`); every other command
-    /// is refused before anything is sent.
     #[test]
-    fn the_recovery_console_runs_only_the_public_status() {
+    fn the_recovery_console_runs_only_read_only_inspection() {
         let cmd = |s: &str| {
             KURA.parse(s.split_whitespace().map(str::to_string))
                 .ok()
@@ -470,13 +461,8 @@ mod tests {
                 .unwrap()
         };
         assert!(rescue_allows(&cmd("status")));
-        for admin in ["status --details", "check"] {
-            assert_eq!(
-                rescue_allows(&cmd(admin)),
-                sumi_rescue::ADMIN_READS,
-                "{admin}"
-            );
-        }
+        assert!(rescue_allows(&cmd("status --details")));
+        assert!(rescue_allows(&cmd("check")));
         for refused in [
             "usage",
             "volumes",
@@ -504,7 +490,7 @@ mod tests {
             }
         }
         assert!(RESCUE_ONLY.contains("`kura status`") && RESCUE_ONLY.contains("changes nothing"));
-        assert_eq!(RESCUE_ONLY.contains("--details"), sumi_rescue::ADMIN_READS);
+        assert!(RESCUE_ONLY.contains("--details") && RESCUE_ONLY.contains("`kura check`"));
     }
     fn q(args: &str) -> Option<Request> {
         let a = KURA

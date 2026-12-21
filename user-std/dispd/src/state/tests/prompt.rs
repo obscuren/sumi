@@ -211,6 +211,34 @@ fn first_log_attachment_preserves_a_pending_zero_ticket_prompt() {
 }
 
 #[test]
+fn recovery_log_does_not_redirect_private_input() {
+    let mut s = attached(false);
+    assert_eq!(
+        s.prompt(7, &ticket(1), asked("restart the driver i8042")),
+        OK
+    );
+    chord(&mut s, &[KEY_A]);
+    assert_eq!(s.show_recovery_log(1), BUSY);
+    assert_eq!(s.front(), 1);
+    assert_eq!(typed(&s, 1), Some(1));
+    s.prompt_gone(7);
+    assert_eq!(
+        s.prompt(8, &ticket(LOG_SCREEN), asked("restart the driver i8042")),
+        OK
+    );
+    assert_eq!(s.show_recovery_log(2), BUSY);
+    assert_eq!(s.front(), 1);
+    s.prompt_gone(8);
+    s.require_login();
+    s.register_desktop().unwrap();
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+    assert_eq!(s.front(), DESKTOP);
+    assert!(s.protected());
+    assert_eq!(s.show_recovery_log(3), BUSY);
+    assert_eq!(s.front(), DESKTOP);
+}
+
+#[test]
 fn automatic_startup_never_redirects_admin_input() {
     for case in 0..6 {
         let mut s = state(false);

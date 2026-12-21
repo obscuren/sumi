@@ -63,6 +63,17 @@ Kura through `38d6bdbe` and the remaining Stage 4 tasks. See the
    migrated service set. Do not copy the current frame budgets without
    measuring that configuration again.
 
+### Independent recovery on graphical images
+
+The [7B development checks](superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#s02-development-checks)
+exercise console 1 on graphical images with the installed desktop offline.
+Require the foreground console, a password for every protected inspection,
+redacted public check results and no attempted writes to the source.
+The boot verifier has its own frame limit. Recheck that limit after
+authentication and rescan using the [repeat procedure](engineering/kurafs/independent-recovery.md).
+These observations do not qualify desktop startup or its memory budget.
+The release decision above is unchanged.
+
 ### Phase 10 starting points
 
 Use the [desktop guide](desktop.md) to start the real session.

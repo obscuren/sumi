@@ -9,13 +9,12 @@
 //! 2. [`Export::ask_admit`]: the operator's confirmation, the digest shown echoed. The consent
 //!    is built here, at the moment the confirmation arrives (`Consent::confirmed`, on the
 //!    monotonic clock), only for the candidate this connection was shown; the connection
-//!    becomes the session's owner. A check-only admission is refused (Cancel only: a ruling
-//!    the owner has not seen, owner question Q3 of 6K-6 open).
-//! 3. [`Export::ask_plan`]: the session's one destination opened by the disk's format (FAT32:
-//!    `Session::open` with the pool's zone; Kura: `Session::open_kura_at`, what the export
-//!    makes owned by the recovery console's identity, 6K-4b ruling 5), and `prepare` run over
-//!    the job `rescue.rs` selected: reads only. The plan, its job and its destination are kept
-//!    for 6K-6b's run.
+//!    becomes the session's owner. Only a dirty FAT volume with matching
+//!    copies can be admitted for a read-only check.
+//! 3. Legacy Plan previews public data only. The interactive menu uses Select
+//!    and a freshly checked source to issue one exact Review. A writable
+//!    Kura open may settle earlier work on the destination after consent.
+//!    No file is copied until the menu approves the plan (D05, D08, D30).
 //! 4. [`Export::ask_end`]: the plan and its destination dropped (the device drops with it, so
 //!    the disk is free), then the session ended.
 //!
@@ -28,7 +27,7 @@ use std::collections::BTreeMap;
 use sumi_kurafs_serve::export::{
     Access, AdmitRefusal, Candidate, Collisions, Consent, Destination, ExportOwner, FatDestination,
     FileRef, Format, Guarded, Job, KuraDestination, OpenRefusal, Options, Prepared, Refusal,
-    Selection, SessionError, SessionState, SkipReason, SourceId, job_id, prepare,
+    Selection, SessionError, SessionState, SkipReason, SourceId, job_id, prepare_review,
 };
 use sumi_proto::kura::rescue::{
     ALIAS_MAX, CandidateView, ExportAccess, ExportAnswer, ExportFormat, ExportRefusal, LINE_MAX,
@@ -36,14 +35,36 @@ use sumi_proto::kura::rescue::{
 };
 
 use super::{Export, ExportDisk, ExportLink};
+use sumi_kurafs_serve::export::{Outcome, Source, prepare_verified, resume_id};
+
+mod damage;
+
+/// Per-admission identity. The serial changes even for a repeated
+/// confirmation of the same volume on the same connection.
+#[derive(Clone, Copy)]
+pub struct Admission {
+    pub conn: u64,
+    pub digest: [u8; 32],
+    pub generation: u64,
+    pub serial: u64,
+    pub access: Access,
+}
+
+/// A 7C plan reads an independently reopened source. A legacy Plan
+/// request lacks this binding and cannot produce a runnable token.
+pub struct Exact<'a> {
+    pub source: &'a mut dyn Source,
+    pub root: sumi_kurafs::RootId,
+    pub installation: [u8; 16],
+    pub owner: Option<(ExportOwner, [u8; 16])>,
+    pub fresh: Option<[u8; 16]>,
+}
 
 /// The export disk's device as the session hands it out.
 pub type Dev = Guarded<ExportDisk<ExportLink>>;
 
 /// The session's destination, by the disk's format (boxed: each is large, and the Kura
 /// engine instance about ten times the FAT volume).
-// Held for 6K-6b's run, which reads it; until then nothing looks inside.
-#[allow(dead_code)]
 pub enum Dest {
     Fat(
         Box<FatDestination<Dev>>,
@@ -55,8 +76,7 @@ pub enum Dest {
     ),
 }
 
-/// A planned export, held for its run (6K-6b): the job, its destination and its plan.
-#[cfg_attr(not(test), allow(dead_code))]
+/// The held job, destination and plan. Only Select issues a review token.
 pub struct Planned {
     pub job: Job,
     pub dest: Dest,
@@ -67,7 +87,7 @@ pub struct PlanAsk {
     /// The source cut (the mounted pool and its commit) and the directory walked.
     pub source: SourceId,
     pub dir: FileRef,
-    /// What [`sumi_kurafs_serve::export::select_public`] took and left.
+    /// What [`sumi_kurafs_serve::export::PublicAccess::select`] took and left.
     pub selection: Selection,
     /// The target folder's names on the export disk.
     pub target: Vec<String>,
@@ -80,8 +100,7 @@ pub struct PlanAsk {
     pub wall_ns: u64,
 }
 
-/// What an export made on a Kura export disk belongs to: the recovery console's identity
-/// (6K-4b ruling 5: the account the export was opened for).
+/// Directory and record owner for public exports only (6K-4b ruling 5).
 pub const OURS: ExportOwner = ExportOwner {
     uid: sumi_proto::rescue::RESCUE_UID,
     gid: sumi_proto::rescue::RESCUE_GID,
@@ -90,6 +109,8 @@ pub const OURS: ExportOwner = ExportOwner {
 /// The planned export's per-connection state kept beside the sessions.
 #[derive(Default)]
 pub struct Asks {
+    serial: u64,
+    pub(super) admitted: Option<Admission>,
     /// The candidate each connection was last shown.
     pub(super) shown: BTreeMap<u64, Candidate>,
     /// The planned export and its owner.
@@ -178,7 +199,7 @@ pub fn refusal_text(r: Refusal) -> &'static str {
 
 /// A source path for the operator: names joined by `/`, bytes that are not UTF-8 and
 /// control characters shown as `?`.
-fn path_text(path: &[Vec<u8>]) -> String {
+pub(crate) fn path_text(path: &[Vec<u8>]) -> String {
     let joined: Vec<String> = path
         .iter()
         .map(|n| {
@@ -222,8 +243,10 @@ impl Text {
 /// The most lines of each list the plan's text names.
 const LIST_LINES: usize = 20;
 
-/// The operator's view of a plan.
-pub fn plan_view<Dir>(job: &Job, sel: &Selection, p: &Prepared<Dir>) -> PlanView {
+/// The public operator's view of a plan. Count private skips without
+/// exposing their names. A previous record on the destination is untrusted
+/// and cannot authorize revealing a name either.
+pub fn plan_view<Dir>(job: &Job, sel: &Selection, p: &Prepared<Dir>, damage: &str) -> PlanView {
     let planned: Vec<_> = p.plan.iter().filter(|f| f.refused.is_none()).collect();
     let refused: Vec<_> = p.plan.iter().filter(|f| f.refused.is_some()).collect();
     let private = sel
@@ -245,15 +268,25 @@ pub fn plan_view<Dir>(job: &Job, sel: &Selection, p: &Prepared<Dir>) -> PlanView
         p.bytes,
         p.free
     ));
-    if !p.kept.is_empty() {
+    let complete = p
+        .kept
+        .iter()
+        .filter(|f| matches!(f.outcome, Outcome::AlreadyExported))
+        .count();
+    let partial = p.kept.len() - complete;
+    if complete > 0 {
         t.line(&format!(
-            "Already there from an earlier run of this export: {} files.",
-            p.kept.len()
+            "Already there from an earlier run of this export: {complete} files."
+        ));
+    }
+    if partial > 0 {
+        t.line(&format!(
+            "Earlier partial copies with verified damage reports: {partial}."
         ));
     }
     if !p.lost.is_empty() {
         t.line(&format!(
-            "Copied again, as an earlier run's copy did not check out: {} files.",
+            "Earlier copies that failed verification: {} files.",
             p.lost.len()
         ));
     }
@@ -265,24 +298,14 @@ pub fn plan_view<Dir>(job: &Job, sel: &Selection, p: &Prepared<Dir>) -> PlanView
     }
     if !refused.is_empty() {
         t.line(&format!("Not copied: {} files.", refused.len()));
-        for f in refused.iter().take(LIST_LINES) {
-            let why = f.refused.map(refusal_text).unwrap_or("");
-            t.line(&format!("  {}: {why}", path_text(&job.files[f.index].path)));
-        }
     }
     if private > 0 {
-        t.line(&format!(
-            "Left out, as not everyone may read them (the recovery console copies only what \
-             everyone may read): {private} files and folders."
-        ));
-        for s in sel
-            .skipped
-            .iter()
-            .filter(|s| s.why == SkipReason::Private)
-            .take(LIST_LINES)
-        {
-            t.line(&format!("  {}", path_text(&s.path)));
-        }
+        let why = if job.account == OURS.uid {
+            "only what everyone may read"
+        } else {
+            "owner access required"
+        };
+        t.line(&format!("Left out ({why}): {private} files and folders."));
     }
     if other > 0 {
         t.line(&format!(
@@ -294,25 +317,48 @@ pub fn plan_view<Dir>(job: &Job, sel: &Selection, p: &Prepared<Dir>) -> PlanView
             "Left where they are on the export disk: {} entries.",
             p.left.len()
         ));
-        for l in p.left.iter().take(LIST_LINES) {
-            t.line(&format!("  {}", one_line(&l.text(), 400)));
-        }
     }
     let warning = w.text();
     for line in warning.lines().filter(|l| !l.is_empty()) {
         t.line(line);
     }
     if p.damaged {
-        t.line(
-            "The export disk has damage, so nothing would be written to it. Format it on \
-             another computer and export again.",
-        );
+        t.line("Damage found on the destination. Preserve earlier copies. Use another disk.");
+    }
+    // Put the counts, damage summary and mandatory warnings before
+    // any detail lines, even for long, deeply nested paths.
+    if !damage.is_empty() {
+        t.line(damage);
+    }
+    for f in refused.iter().take(LIST_LINES) {
+        let why = f.refused.map(refusal_text).unwrap_or("");
+        t.line(&format!("  {}: {why}", path_text(&job.files[f.index].path)));
+    }
+    // Only selected names belong here. In particular do not display
+    // names from other attempts or unverified destination records.
+    for f in planned.iter().take(LIST_LINES) {
+        let path = path_text(&job.files[f.index].path);
+        let destination = f
+            .dir
+            .iter()
+            .chain([&f.name])
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("/");
+        let safe = one_line(&destination, TEXT_MAX);
+        t.line(&format!("  {path} -> {safe}"));
+    }
+    if planned.len() > LIST_LINES {
+        t.line(&format!(
+            "  ... and {} more files.",
+            planned.len() - LIST_LINES
+        ));
     }
     PlanView {
         files: planned.len() as u64,
         bytes: p.bytes,
         free: p.free,
-        kept: p.kept.len() as u64,
+        kept: complete as u64,
         lost: p.lost.len() as u64,
         refused: refused.len() as u64,
         renamed: renamed as u64,
@@ -325,6 +371,42 @@ pub fn plan_view<Dir>(job: &Job, sel: &Selection, p: &Prepared<Dir>) -> PlanView
         coarse_times: w.coarse_times,
         text: t.0,
     }
+}
+
+/// Only an interactive write plan needs a damage preview. A dirty
+/// FAT volume permits verification of the matching prior record alone.
+fn review_destination<D: Destination>(
+    dest: &mut D,
+    job: &Job,
+    selection: &Selection,
+    exact: Option<&mut Exact<'_>>,
+    access: Access,
+) -> Result<(Prepared<D::Dir>, PlanView), ExportAnswer> {
+    let stopped = |s: sumi_kurafs_serve::export::Stop| refused(ExportRefusal::Stopped, s.message());
+    let mut damage = String::new();
+    let prepared = match exact {
+        Some(binding) => {
+            let p = prepare_verified(dest, job, binding.source).map_err(stopped)?;
+            if access == Access::Write && !p.damaged {
+                damage = damage::preview(binding.source, job, &p).map_err(stopped)?;
+            }
+            p
+        }
+        None => prepare_review(dest, job).map_err(stopped)?,
+    };
+    let mut view = plan_view(job, selection, &prepared, &damage);
+    if access == Access::Check && !view.damaged {
+        view.text = if prepared.record_generation().is_none() {
+            "Read-only check. No matching export record. No files written.".into()
+        } else {
+            let partial = prepared.kept.len() as u64 - view.kept;
+            format!(
+                "Read-only check. Complete copies verified: {}. Partial copies with verified damage reports: {partial}. Failed verification: {}. No files written.",
+                view.kept, view.lost
+            )
+        };
+    }
+    Ok((prepared, view))
 }
 
 /// The class and sentence of a session that cannot give its destination.
@@ -377,20 +459,34 @@ impl Export {
         if candidate.identity().digest != digest {
             return admit_refusal(&AdmitRefusal::WrongIdentity);
         }
-        let access = match access {
-            ExportAccess::Write => Access::Write,
-            // Cancel only for a disk that can be checked only (6K-6 owner question Q3).
-            ExportAccess::Check => {
+        let access = match (access, candidate.access()) {
+            (ExportAccess::Write, Access::Write) => Access::Write,
+            (ExportAccess::Check, Access::Check) => Access::Check,
+            _ => {
                 return refused(
                     ExportRefusal::Disk,
-                    "The recovery console does not check export disks: check it on another \
-                     computer.",
+                    "Use only the access offered for this disk.",
                 );
             }
         };
+        let Some(serial) = self.asks.serial.checked_add(1) else {
+            return order("Restart recovery before admitting another disk.");
+        };
+        let digest = candidate.identity().digest;
+        let generation = candidate.identity().generation.unwrap_or(0);
         let consent = Consent::confirmed(candidate.identity(), access, clock_ns);
         match self.admit(candidate, consent, conn, clock_ns) {
-            Ok(_) => ExportAnswer::Admitted,
+            Ok(_) => {
+                self.asks.serial = serial;
+                self.asks.admitted = Some(Admission {
+                    conn,
+                    digest,
+                    generation,
+                    serial,
+                    access,
+                });
+                ExportAnswer::Admitted
+            }
             Err(r) => admit_refusal(&r),
         }
     }
@@ -413,27 +509,57 @@ impl Export {
     /// Past the order check, a destination that cannot be opened or a plan that stopped ends
     /// the session (one destination per session; the disk is let go): look at it again.
     pub fn ask_plan(&mut self, conn: u64, ask: PlanAsk) -> ExportAnswer {
+        self.make_plan(conn, ask, None)
+    }
+
+    /// Return the disk consent belonging to this connection. The digest
+    /// alone cannot transfer admission to a different caller.
+    pub fn admission(&self, conn: u64) -> Option<Admission> {
+        self.asks.admitted.filter(|a| a.conn == conn)
+    }
+
+    /// Take the checked plan exactly once and only from a live writer.
+    pub fn take_plan(&mut self, conn: u64) -> Option<Planned> {
+        let session = self.session(conn)?;
+        if session.access() != Access::Write || session.state() != SessionState::Open {
+            return None;
+        }
+        self.asks
+            .planned
+            .take_if(|(owner, _)| *owner == conn)
+            .map(|(_, plan)| plan)
+    }
+
+    /// Reserve one plan for the admitted connection. An [`Exact`] source
+    /// allows verification of earlier copies. Without one the legacy
+    /// request can only preview. A planning failure releases the disk.
+    pub fn make_plan(&mut self, conn: u64, ask: PlanAsk, exact: Option<Exact<'_>>) -> ExportAnswer {
         if let Err(a) = self.may_plan(conn) {
             return a;
         }
-        match self.plan(conn, ask) {
+        match self.plan(conn, ask, exact) {
             Ok((planned, view)) => {
                 self.asks.planned = Some((conn, planned));
                 ExportAnswer::Planned(view)
             }
             Err(a) => {
-                self.sessions.end(conn);
+                self.let_go(conn);
                 a
             }
         }
     }
 
     /// [`Export::ask_plan`] past its order check.
-    fn plan(&mut self, conn: u64, ask: PlanAsk) -> Result<(Planned, PlanView), ExportAnswer> {
+    fn plan(
+        &mut self,
+        conn: u64,
+        ask: PlanAsk,
+        mut exact: Option<Exact<'_>>,
+    ) -> Result<(Planned, PlanView), ExportAnswer> {
         let session = self
             .session(conn)
             .ok_or_else(|| order("Confirm the export disk first."))?;
-        let job = Job {
+        let mut job = Job {
             id: job_id(ask.source, ask.dir, &ask.target),
             source: ask.source,
             target: ask.target,
@@ -450,27 +576,53 @@ impl Export {
                 ..Options::default()
             },
         };
-        let stopped =
-            |s: sumi_kurafs_serve::export::Stop| refused(ExportRefusal::Stopped, s.message());
+        let account = exact
+            .as_ref()
+            .and_then(|b| b.owner)
+            .map_or(OURS, |owner| owner.0);
+        if let Some(binding) = exact.as_ref() {
+            job.account = account.uid;
+            job.id = resume_id(
+                &job,
+                ask.dir,
+                binding.root,
+                binding.installation,
+                binding.owner.map(|owner| owner.1),
+                session.identity(),
+                binding.fresh,
+            );
+        }
+        // The source walk and reopen can be slow. Test the first
+        // consent at the actual open, before any destination cleanup.
+        #[cfg(target_os = "sumi")]
+        let now = sumi_rt::clock_get().max(ask.clock_ns);
+        #[cfg(not(target_os = "sumi"))]
+        let now = ask.clock_ns;
         let (dest, view) = match session.identity().format {
             Format::Fat32 => {
-                let mut d = Box::new(
-                    session
-                        .open(ask.zone, ask.clock_ns)
-                        .map_err(session_refusal)?,
-                );
-                let p = prepare(&mut *d, &job).map_err(stopped)?;
-                let v = plan_view(&job, &ask.selection, &p);
+                let mut d = Box::new(session.open(ask.zone, now).map_err(session_refusal)?);
+                let (p, v) = review_destination(
+                    &mut *d,
+                    &job,
+                    &ask.selection,
+                    exact.as_mut(),
+                    session.access(),
+                )?;
                 (Dest::Fat(d, p), v)
             }
             Format::Kura => {
                 let mut d = Box::new(
                     session
-                        .open_kura_at(OURS, ask.clock_ns, ask.wall_ns)
+                        .open_kura_at(account, now, ask.wall_ns)
                         .map_err(session_refusal)?,
                 );
-                let p = prepare(&mut *d, &job).map_err(stopped)?;
-                let v = plan_view(&job, &ask.selection, &p);
+                let (p, v) = review_destination(
+                    &mut *d,
+                    &job,
+                    &ask.selection,
+                    exact.as_mut(),
+                    session.access(),
+                )?;
                 (Dest::Kura(d, p), v)
             }
         };
@@ -488,14 +640,14 @@ impl Export {
     /// the slot frees), then its session.
     pub(super) fn let_go(&mut self, conn: u64) {
         self.asks.shown.remove(&conn);
+        self.asks.admitted.take_if(|a| a.conn == conn);
         if self.asks.planned.as_ref().is_some_and(|(o, _)| *o == conn) {
             self.asks.planned = None;
         }
         self.sessions.end(conn);
     }
 
-    /// The planned export `conn` holds, if any (6K-6b runs it; the tests look at it).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The planned export held on this connection, before Run consumes it.
     pub fn planned(&self, conn: u64) -> Option<&Planned> {
         self.asks
             .planned

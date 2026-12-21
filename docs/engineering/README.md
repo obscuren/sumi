@@ -16,4 +16,8 @@ held constant.
 
 [Interrupt a file replacement and check every reopened image](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[Verify the independent recovery console](kurafs/independent-recovery.md).
+
 [All Sumi documentation](../README.md)

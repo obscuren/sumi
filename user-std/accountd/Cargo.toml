@@ -20,9 +20,18 @@ name = "accountd"
 path = "src/main.rs"
 bench = false
 
+# A separate entry point prevents recovery from serving login or changing accounts.
+[[bin]]
+name = "account-check"
+path = "src/check.rs"
+bench = false
+
 [dependencies]
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-accounts = { path = "../../crates/sumi-accounts" }
+# The same first-match maintenance rule as privd, evaluated against
+# the recovery snapshot without any remembered grants.
+sumi-policy = { path = "../../crates/sumi-policy" }
 
 # The system calls and the server: only on Sumi (`store.rs` is host-tested).
 [target.'cfg(target_os = "sumi")'.dependencies]

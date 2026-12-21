@@ -238,6 +238,37 @@ fn ask_with(access: Option<Access>, msg: &[u8], handles: usize) -> Option<Ask> {
 }
 
 #[test]
+fn recovery_log_requires_the_private_channel_and_a_complete_request() {
+    let mut msg = [0; HEADER_LEN];
+    ShowRecoveryLog.encode(&mut msg).unwrap();
+    let init = Some(Access::StartupKey);
+    assert_eq!(ask_with(init, &msg, 0), Some(Ask::Ignore));
+    set_txid(&mut msg, 7).unwrap();
+    let header = Header::decode(&msg).unwrap();
+    for answer in [
+        None,
+        Some(StartupShift::Held),
+        Some(StartupShift::NotHeld),
+        Some(StartupShift::NoKeyboard),
+    ] {
+        assert_eq!(
+            ask(init, &header, &msg, 0, answer),
+            Some(Ask::ShowRecoveryLog)
+        );
+    }
+    let malformed = Some(Ask::Refuse(BAD_MESSAGE));
+    assert_eq!(ask_with(init, &msg, 1), malformed);
+    let mut longer = msg.to_vec();
+    longer.push(0);
+    assert_eq!(ask_with(init, &longer, 0), malformed);
+    for field in [8, 12] {
+        let mut bad = msg;
+        bad[field] = 1;
+        assert_eq!(ask_with(init, &bad, 0), malformed);
+    }
+}
+
+#[test]
 fn only_the_startup_key_connection_is_answered() {
     let msg = request(3);
     let header = Header::decode(&msg).unwrap();
@@ -256,6 +287,9 @@ fn only_the_startup_key_connection_is_answered() {
         Some(Ask::Wait)
     );
     let stamp = sumi_proto::Stamp::default();
+    let mut log = [0; HEADER_LEN];
+    ShowRecoveryLog.encode(&mut log).unwrap();
+    set_txid(&mut log, 7).unwrap();
     for other in [
         None,
         Some(Access::Screen),
@@ -278,6 +312,8 @@ fn only_the_startup_key_connection_is_answered() {
         );
         // Denied before the bytes are looked at.
         assert_eq!(ask_with(other, &msg[..], 1), Some(Ask::Denied));
+        assert_eq!(ask_with(other, &log, 0), Some(Ask::Denied));
+        assert_eq!(ask_with(other, &log, 1), Some(Ask::Denied));
     }
 }
 

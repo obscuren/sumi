@@ -183,7 +183,22 @@ pub fn mount_rescue(log: Handle) -> Result<Served<RescuePoolDisk>, StorageReport
         let channel = open_blk0(BLK_WAIT_NS, RESCUE_BLK_FLAGS)
             .map_err(|s| (NoPool::Device(s), format!("/dev/blk0: {}", StatusName(s))))?;
         let disk = BlkDisk::open(channel).map_err(|why| (NoPool::Disk, why))?;
-        open_read_only(disk).map_err(|r| (r.why, r.words))
+        // A byte comparison cannot detect a refused write or an empty
+        // flush. Sample the shared guard after *each* admission attempt,
+        // including failures that the retry loop might otherwise hide.
+        // This measurement ends at mount. It says nothing about later jobs.
+        let opened = open_read_only(disk);
+        let denied = match &opened {
+            Ok((_, view)) => view.clone().into_inner().denied(),
+            Err(reason) => reason.denied,
+        };
+        let line = if denied == 0 {
+            "rescue admission: no source writes or flushes attempted"
+        } else {
+            "rescue admission: source write or flush refused"
+        };
+        let _ = debug_write(log, line);
+        opened.map_err(|r| (r.why, r.words))
     })?;
     let n = pool.last_commit();
     let _ = debug_format(
@@ -191,6 +206,21 @@ pub fn mount_rescue(log: Handle) -> Result<Served<RescuePoolDisk>, StorageReport
         format_args!("rescue: pool on blk0 at commit {n}, read-only"),
     );
     Ok(Served::new(pool, view, random_id))
+}
+
+/// Acquire a *new* disk connection after teardown. The driver requires
+/// every client and all in-flight I/O to drain for WRITE. Only retry
+/// opening the node. Never repeat an action after acquiring the writer.
+pub(crate) fn action_disk(write: bool) -> Option<(BlkDisk<Channel>, u64)> {
+    let flags = if write {
+        NORMAL_BLK_FLAGS
+    } else {
+        RESCUE_BLK_FLAGS
+    };
+    let channel = open_blk0(BLK_WAIT_NS, flags).ok()?;
+    let disk = BlkDisk::open(channel).ok()?;
+    let generation = disk.generation();
+    Some((disk, generation))
 }
 
 /// The pool on `/dev/blk0`'s Kura partition, in `mode`; else why not, with words for the

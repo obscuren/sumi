@@ -1,0 +1,224 @@
+---
+title: Check a disk when Sumi won’t start
+description: Check the disk, save files and decide when to ask an administrator for help.
+audience: users
+subsystem: kurafs
+topic: independent-recovery
+status: draft
+order: 50
+sources:
+  - crates/sumi-rescue/src/confirm.rs
+  - crates/sumi-rescue/src/menu/tests.rs
+  - user-std/rescue/src/dialogue.rs
+  - user-std/kurafsd/src/rewind_view.rs
+  - user-std/rescue/src/change.rs
+  - user-std/rescue/src/change/tests.rs
+  - user-std/kurafsd/src/rescue/actions.rs
+  - user-std/kurafsd/src/rescue/tests/source.rs
+  - docs/users/kurafs/assets/recovery-rewind.png
+  - user-std/kurafsd/src/export/wire/damage.rs
+  - crates/sumi-kurafs-serve/src/export/plan.rs
+  - docs/users/kurafs/assets/recovery-menu.png
+  - docs/users/kurafs/assets/recovery-check.png
+  - docs/users/kurafs/assets/recovery-prompt.png
+  - xtask/src/kura.rs
+  - user-std/dispd/src/shift.rs
+  - user-std/rescued/src/screen.rs
+  - user-std/rescue/src/main.rs
+  - user-std/rescue/src/export.rs
+  - user-std/rescue/src/export/screens.rs
+  - user-std/rescue/src/export/tests.rs
+  - user-std/rescue/src/proof/tests.rs
+  - user-std/kurafsd/src/rescue/copying.rs
+  - user-std/kurafsd/src/rescue/copying/worker.rs
+  - user-std/kurafsd/src/rescue/tests/copying.rs
+  - user-std/kurafsd/src/export/wire.rs
+  - crates/sumi-proto/src/kura/rescue/export.rs
+  - crates/sumi-kurafs-serve/src/export/admit.rs
+  - crates/sumi-kurafs-serve/src/export/source.rs
+  - crates/sumi-kurafs-serve/src/export/resume.rs
+  - user-std/rescue/src/lib.rs
+  - user-std/rescue/src/link.rs
+  - user-std/rescue/src/proof.rs
+  - user-std/rescue/src/tests.rs
+  - user-std/tools/src/bin/kura.rs
+  - crates/sumi-rescue/src/action.rs
+  - crates/sumi-rescue/src/menu.rs
+  - crates/sumi-proto/src/rescue/password.rs
+  - crates/sumi-kurafs-serve/src/management/maintenance/tests/rescue.rs
+---
+
+# Check a disk when Sumi won’t start
+
+If you see **Sumi recovery** instead of the login screen, you can check
+the disk for damage without changing it. Anyone at the keyboard can run
+the check. You can also [copy files to another disk](#copy-files-to-another-disk).
+If Sumi starts normally and you just need a missing file,
+[get an earlier copy](file-recovery.md) in your own account.
+
+These steps cover Sumi 0.1.0 development builds of KuraFS Stage 7D.
+The screenshots use test disks.
+
+## Open the menu
+
+**Before starting Sumi**, decide whether the disk must stay exactly as
+found. If so, ask the person who starts Sumi to use
+[the dedicated recovery launch](../../administration/kurafs/independent-recovery.md).
+An ordinary launch may update system files before you can enter recovery.
+
+1. If recovery is already open, wait for the storage report. To request
+   recovery during an ordinary start, hold **Shift** as the keyboard
+   connects and keep holding it for at least 1.5 seconds.
+2. Read the message at the top. A **pool** is the storage that holds the
+   system and everyone’s files. If Sumi cannot open it, stop and ask for
+   help. That message alone does not mean your files are gone.
+3. At **Press Enter for the recovery menu**, press **Enter**. Use **Up**
+   and **Down** to move the `>` marker. Press **Enter** to choose.
+
+![Recovery menu with Browse files selected, Check for damage two rows above and Recover files to another disk immediately below.](assets/recovery-menu.png)
+
+**Figure 1. Choose an action on x86_64, Stage 7D.** This guest has a
+second disk attached. From **Browse files**, press **Up** twice to
+reach **Check for damage** or **Down** once to copy files.
+
+## Run a check
+
+Choose **Check for damage**. Wait for a final message. Press **Esc** to
+stop early and go back. A stopped check leaves the result unknown.
+
+| Message | What to do |
+| --- | --- |
+| **No damage found** | The check finished without finding damage. If Sumi still won’t start, tell your administrator what the first screen said. |
+| **Check completed with findings** | Keep the disk safe and ask an administrator to inspect it. The check made no repairs. |
+| **Coverage incomplete** | Wait while the check is running. If it stopped, you can start a new check on a readable disk. |
+
+If you chose **Browse files** by mistake, press **Esc** at the notice.
+If you already pressed **Enter** again, you’re in the recovery shell,
+where you can type commands. Type `kura check` and press **Enter** to
+run the same check. Type `exit` after it finishes to return to the
+console prompt.
+
+![The recovery shell shows kura check followed by Check completed. No damage found. No repairs.](assets/recovery-check.png)
+
+**Figure 2. A completed check on ARM64, Stage 7B.** Wait for the result
+above the next shell prompt. The example disk passed. The public check
+keeps private file details hidden.
+
+## Copy files to another disk
+
+Ask the person who starts Sumi to [attach a prepared second disk](../../administration/kurafs/independent-recovery.md#prepare-a-second-disk).
+Keep both disks and the screen private. File names and results appear
+on screen. Anyone with a FAT32 disk can read the copies.
+
+From **Browse files**, press **Down** once and **Enter** to choose
+**Recover files to another disk**. Use **Esc** to cancel. Press
+**Enter** to submit each field and continue from the options screen.
+
+1. Choose **Public folder** and enter a folder such as `/pool/etc`.
+   For private files choose **My files**. Enter your own account name
+   at the hidden prompt. Enter a path from your home, such as
+   `Documents/note`. Leave it empty for your whole home. Only files
+   you own and can read qualify.
+2. Enter a folder on the second disk, such as `Saved`, or leave it
+   empty for the top folder. Leave the options as shown to check
+   earlier copies, number conflicting names and skip damaged files.
+   Press **F** for a fresh copy or **S** to skip conflicting names.
+   Use **B** only if you also want incomplete files with missing data
+   replaced by zeros.
+3. **Check the destination disk.** Compare its name, size and format
+   with the disk you prepared. Stop if anything differs. **Opening a
+   Kura disk can finish earlier cleanup on it. Cancelling later cannot
+   undo this.** To use the disk, move from **Cancel** with **Down**
+   and press **Enter**. For **My files**, enter your password at the
+   hidden **Private file recovery** prompt.
+4. **Review the copy.** Use **J** and **K** to scroll. Check the source,
+   destination and available space. If you see a privacy warning for
+   your files on FAT32, press **Space** only if you accept that anyone
+   with the disk can read them. To start, press **Down** to select
+   **Copy files**, then **Enter**. For **My files**, enter your own
+   password again. An administrator’s password cannot replace yours.
+
+If the disk offers only **Check earlier copies**, the last session may
+have ended unexpectedly. This checks an earlier matching copy without
+writing. You need a clean disk to copy files. If either disk is refused
+or the password check fails, keep both disks safe and ask for help.
+
+The review can take time because Sumi reads the files to check for
+damage. Check the unreadable ranges and skipped files before copying.
+More damage may appear during the copy. If you interrupt a normal copy,
+choose the same files, disk, folder and options to check earlier copies.
+**F** makes a separate copy. A later normal attempt cannot resume that
+one-off copy.
+
+### Check what was saved
+
+Press **Esc** during copying to stop. Wait for the final report before
+shutting down. Copies and incomplete files can remain on the second
+disk. Use **Up** and **Down** to read the report and **Enter** to leave.
+
+Count only **Verified** files as complete. A `.partial` file has a
+`.damage.txt` report that identifies missing data. Keep the two together.
+Check **Skipped**, **Refused** and **Unfinished** totals even when the
+copy finishes. If the result is unknown, keep the original safe. Try
+the same choices again with the same disk and leave **F** on the
+default resume setting. If the selection was too large, choose a
+smaller folder.
+
+## Ask for a detailed report
+
+**Inspect health** asks for a current administrator’s name and password.
+Both fields stay blank as you type. Press **Enter** after each one.
+If you opened it by mistake, press **Esc** to cancel. You can still run
+the public check on a readable disk if access to details stays locked.
+
+![Recovery inspection prompt with the cursor at the empty administrator name field and a reminder that Escape cancels.](assets/recovery-prompt.png)
+
+**Figure 3. An administrator request on x86_64, Stage 7B.** Each
+detailed report requires a new request. For personal copies use the
+separate **My files** option.
+
+## Change which system starts
+
+If a new version of Sumi was set to start once, ask an administrator
+to choose **Keep or discard a trial**. Keep makes the version already
+tried the usual choice. Discard cancels the trial and leaves the previous
+choice in place. Neither option removes files. A used attempt can mean
+startup failed. Keep the trial only if you know it worked.
+
+## Return the whole disk to an earlier state
+
+**Everyone can lose work.** A rewind takes the whole pool back in time.
+A new file or a later edit can disappear from every account. Even an
+interrupted rewind can remove earlier states. For one lost file, use
+[file recovery](file-recovery.md). Have each person
+[save files they still need](#copy-files-to-another-disk) before going on.
+
+1. Ask an administrator to choose **Rewind the pool**. Enter the
+   administrator name and password to list earlier states. Choose one
+   and sign in again to see what would change.
+2. Check the disk, date and files affected. Press **Space** to read the
+   next page. **Esc** cancels. If a password or the owner of a home
+   folder could change, Sumi blocks the rewind.
+3. Choose **Copy current files to another disk** if anything needs saving.
+   After copying, start again with a new review. Leave **Cancel** selected
+   if you are unsure.
+
+![Rewind review for a test disk. Commit 12 would replace 13. One entry changes in etc and Cancel is selected.](assets/recovery-rewind.png)
+
+**Figure 4. Review the losses on x86_64, Stage 7D.** In this example
+one file changed after the chosen state. Returning to 12 loses that edit.
+
+Only when everyone is ready, the administrator can choose **Continue
+without copying**, type the exact text shown on this computer and
+enter the same administrator’s credentials again. Wait for **Verified**.
+If the result is unknown, stop. Ask the administrator to
+[check the disk again](../../administration/kurafs/independent-recovery.md#verify-a-system-change)
+before trying anything else.
+
+## Get help or leave
+
+**Before leaving**, tell anyone using the computer. A restart can lead
+to a normal startup that writes to the disk. To keep it as found,
+choose **Shut down**. The first choice is **Cancel**. Press **Esc** to
+go back, or press **Down**, check the selected action and press
+**Enter** to confirm.

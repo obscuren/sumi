@@ -147,14 +147,22 @@ impl Confirm {
     /// up, and the engine still compares its whole binding after the phrase matches.
     pub fn rewind(target: &Target, phrase: &str) -> Option<Confirm> {
         target.pool?;
-        let code = phrase.strip_prefix("REWIND ")?.as_bytes();
-        let hex = |b: &u8| b.is_ascii_digit() || (b'A'..=b'F').contains(b);
-        let ok = code.len() == 9 && code[4] == b'-' && code[..4].iter().chain(&code[5..]).all(hex);
-        ok.then(|| Confirm {
+        Self::is_rewind_phrase(phrase).then(|| Confirm {
             action: Action::Rewind,
             target: *target,
             phrase: Some(phrase.into()),
         })
+    }
+
+    /// Validate the shape of the phrase before showing it. The recovery
+    /// menu has a ticket only. Storage retains the actual [`Target`] and
+    /// checks both that binding and the typed bytes under exclusion.
+    pub fn is_rewind_phrase(phrase: &str) -> bool {
+        let Some(code) = phrase.strip_prefix("REWIND ").map(str::as_bytes) else {
+            return false;
+        };
+        let hex = |b: &u8| b.is_ascii_digit() || (b'A'..=b'F').contains(b);
+        code.len() == 9 && code[4] == b'-' && code[..4].iter().chain(&code[5..]).all(hex)
     }
 
     pub fn action(&self) -> Action {

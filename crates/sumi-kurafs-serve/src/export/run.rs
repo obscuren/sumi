@@ -73,6 +73,8 @@ fn src_fail(f: SourceFault) -> Fail {
 
 /// A file staged in the job folder and not yet published.
 struct Staged<Dir> {
+    /// Index in the pinned selection, for final attribute verification.
+    index: usize,
     /// Its line in the report.
     line: usize,
     /// Its final directory.
@@ -113,6 +115,8 @@ struct Exec<'a, S: Source, D: Destination> {
     published: Vec<record::Entry>,
     /// The bytes their entries take in a record.
     published_len: u64,
+    /// Recovery records must fit the tighter guest decoder budget.
+    recovery: bool,
     batch: Vec<Staged<D::Dir>>,
     batch_bytes: u64,
     /// The bytes the batch's entries take in a record, kept as it grows (staging checks it
@@ -121,11 +125,11 @@ struct Exec<'a, S: Source, D: Destination> {
     report: Report,
 }
 
-/// Carries out a plan from [`super::prepare`] on the same destination, then closes it.
+/// Carries out a plan on the same destination, then closes it.
 ///
-/// Before anything else it makes the missing target directories, removes the staging files
-/// this job's newest record identifies (nothing else it found: [`super::Left`]), and writes a
-/// record reserving the first batch's staging numbers. Each planned file is then, in job
+/// It makes the missing target directories and writes a record reserving the
+/// first batch's staging numbers. Recovery plans ([`super::prepare_verified`])
+/// leave all files found in the job folder in place. Each planned file is then, in job
 /// order: checked to fit ([`Destination::check_fits`]) with the next two records' room kept
 /// besides (`NoSpace` for that file alone if not: K-E2), streamed from the source into a
 /// staging file in the target (holes and unreadable ranges as zeros), its digest kept.
@@ -133,9 +137,10 @@ struct Exec<'a, S: Source, D: Destination> {
 /// `.damage.txt` too. At the end of each batch: a
 /// flush; every staging file read back through the same volume and compared with the digest
 /// (a mismatch is removed, [`Outcome::VerifyFailed`]); a new record naming every file so far,
-/// reserving the next batch's staging numbers, flushed, read back, and this job's older
+/// reserving the next batch's staging numbers, flushed, read back, and this run's older
 /// records removed; each file renamed to its final name (a partial
-/// pair's report first); a flush. Then a last record marks the job closed.
+/// pair's report first); a flush; the published bytes and metadata checked
+/// under their final names. Then a last record marks the job closed.
 ///
 /// A file's own failure is its outcome and the job goes on; the loss of either disk, or no
 /// room for the record, stops it with every file not reached [`Outcome::NotAttempted`]. The
@@ -187,6 +192,36 @@ pub fn execute_watched<S: Source, D: Destination>(
         report.stopped = Some(Stop::DestinationDamaged);
         return report;
     }
+    // No disk access is otherwise needed for a closed resume. Review
+    // and Run are separate operator decisions. Recheck the live device
+    // before repeating any credit, even when every file was kept.
+    if !prep.retire_prior
+        && let Err(f) = dest.revalidate()
+    {
+        for file in &mut report.files {
+            file.outcome = Outcome::Unconfirmed;
+        }
+        report
+            .files
+            .extend(prep.plan.iter().map(|p| planned_line(job, p)));
+        report.stopped = Some(lost(f));
+        return report;
+    }
+    // A fully checked, closed export needs no new record. In particular,
+    // repeated checks of a full disk must not consume another generation.
+    if !prep.retire_prior && prep.closed && prep.plan.is_empty() {
+        report.record_generation = prep.record_generation().unwrap_or_default();
+        if watch.should_stop() {
+            report.stopped = Some(Stop::Cancelled);
+        }
+        if let Err(f) = dest.close() {
+            report.stopped.get_or_insert(Stop::CloseFailed(f));
+        }
+        if report.stopped.is_none() && watch.should_stop() {
+            report.stopped = Some(Stop::Cancelled);
+        }
+        return report;
+    }
     let own = Own::new(&job.id);
     let folder = own.folder();
     let total = prep.plan.iter().filter(|p| p.refused.is_none());
@@ -197,7 +232,7 @@ pub fn execute_watched<S: Source, D: Destination>(
         bytes_total: total
             .filter_map(|p| job.files.get(p.index))
             .map(|f| f.len)
-            .sum(),
+            .fold(0u64, u64::saturating_add),
     };
     let mut x = Exec {
         src,
@@ -220,7 +255,14 @@ pub fn execute_watched<S: Source, D: Destination>(
                 .filter(|l| l.dir.len() == 1 && l.dir.first() == Some(&folder))
                 .count(),
         generation: prep.generation,
-        records: prep.records,
+        // A recovery run removes only records it wrote itself. Keep
+        // earlier generations in the folder occupancy count above.
+        records: if prep.retire_prior {
+            prep.records
+        } else {
+            Vec::new()
+        },
+        recovery: !prep.retire_prior,
         published_len: prep.kept_entries.iter().map(record::entry_len).sum(),
         published: prep.kept_entries,
         batch: Vec::new(),
@@ -230,7 +272,7 @@ pub fn execute_watched<S: Source, D: Destination>(
     };
     let r = x.run(&prep.plan, &prep.leftovers);
     // A stop with the disk still writable: the batch staged and never recorded goes, so the
-    // disk is left closed and tidy (a restart would remove it anyway).
+    // disk can be closed cleanly. Recovery never removes these on a later run.
     if r.is_err()
         && !matches!(r, Err(Stop::DestinationLost(_) | Stop::DestinationDamaged))
         && let Some(t) = x.jobdir
@@ -251,6 +293,9 @@ pub fn execute_watched<S: Source, D: Destination>(
     );
     if !gone && let Err(f) = dest.close() {
         report.stopped.get_or_insert(Stop::CloseFailed(f));
+    }
+    if report.stopped.is_none() && watch.should_stop() {
+        report.stopped = Some(Stop::Cancelled);
     }
     report
 }
@@ -291,8 +336,8 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
         }
         let target = self.make_target()?;
         let jd = self.make_jobdir(target)?;
-        // The only files outside this run that the job removes: staging files in its own
-        // folder that its newest record identifies (`prepare`).
+        // Only the legacy planner supplies leftovers. Recovery skips
+        // them, even if a record claims them in its reservation.
         for name in leftovers {
             soft(self.dest.remove(jd, name))?;
         }
@@ -317,6 +362,12 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             if self.batch.is_empty() && self.low() {
                 self.write_record(jd, RecordKind::Next)?;
             }
+            // The previous batch and its reservation may have taken
+            // several flushes. A disconnect during them must stop even
+            // a zero-length or single-chunk file from starting.
+            if self.watch.should_stop() {
+                return self.cancel(jd);
+            }
             let line = first + k;
             let base = self.progress.bytes_done;
             match self.stage(jd, p, line) {
@@ -331,7 +382,15 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             self.watch.progress(self.progress);
         }
         self.publish_batch(jd)?;
-        self.write_record(jd, RecordKind::Done)
+        if self.watch.should_stop() {
+            return self.cancel(jd);
+        }
+        self.write_record(jd, RecordKind::Done)?;
+        if self.watch.should_stop() {
+            Err(Stop::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
     /// Fewer staging numbers left in the reservation than a file may need.
@@ -546,6 +605,11 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             .saturating_add(self.published_len)
             .saturating_add(self.batch_len)
             .saturating_add(entry_bound);
+        // Stop before opening a file if even one more worst-case
+        // entry could cause the next generation to exceed our reader.
+        if self.recovery && rec > record::RECOVERY_BYTES {
+            return Err(Fail::Stop(Stop::RecordTooLarge));
+        }
         // Two records' room: the batch's, and the one after it (the next batch's or the
         // closing one), written before the batch's is removed (on Kura its blocks then stay
         // pending a while).
@@ -587,6 +651,9 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             mtime_ns: sel.mtime_ns,
             owner: Some(owner),
         };
+        if self.watch.should_stop() {
+            return Err(Fail::Stop(Stop::Cancelled));
+        }
         let mut w = self.dest.create(jd, &staging, new).map_err(dest_fail)?;
         let mut h = record::hasher();
         let mut damage = Damage::default();
@@ -609,7 +676,9 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             if s.len != n {
                 return Err(self.drop_writer(w, src_fail(SourceFault::Changed)));
             }
-            damage.add(&s);
+            if let Err(f) = damage.add(&s, self.recovery) {
+                return Err(self.drop_writer(w, src_fail(f)));
+            }
             if damage.damaged() && !job.options.best_effort {
                 // Left out: read on only to report the whole damage truthfully.
                 writing = false;
@@ -700,6 +769,7 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
         self.batch_bytes = self.batch_bytes.saturating_add(sel.len);
         self.batch_len = self.batch_len.saturating_add(record::entry_len(&entry));
         self.batch.push(Staged {
+            index: p.index,
             line,
             dir,
             entry,
@@ -800,7 +870,25 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             }
             return Err(lost(f));
         }
+        // A successful flush does not verify the rename. Open the final
+        // names through the same exclusive session (including both files
+        // of a partial pair). If this read fails, stop before another
+        // write and leave the batch's durable record for the next run.
+        for s in &renamed {
+            self.set(s.line, Outcome::Unconfirmed);
+        }
         for mut s in renamed {
+            let file = self.job.files.get(s.index).ok_or(Stop::BadTarget)?;
+            let e = &s.entry;
+            let artifacts = core::iter::once(&e.file).chain(e.report.as_ref().map(|(r, _)| r));
+            for a in artifacts {
+                if !staged_ok(self.dest, s.dir, &a.name, a.len, &a.hash)? {
+                    return Err(Stop::DestinationDamaged);
+                }
+            }
+            if !super::resume::attributes(self.dest, s.dir, file, e)? {
+                return Err(Stop::DestinationDamaged);
+            }
             let o = match &s.entry.report {
                 None => Outcome::Exported,
                 Some((r, d)) => Outcome::Partial {
@@ -885,6 +973,9 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             reserve,
             entries,
         };
+        if self.recovery && !rec.fits_recovery() {
+            return Err(Stop::RecordTooLarge);
+        }
         let bytes = rec.encode();
         if bytes.len() as u64 > MAX_RECORD {
             return Err(Stop::RecordTooLarge);
@@ -925,7 +1016,7 @@ impl<S: Source, D: Destination> Exec<'_, S, D> {
             soft(self.dest.remove(jd, &name))?;
             return Err(Stop::RecordUnverified);
         }
-        // Older records of this job (`prepare` decoded each) and this run's.
+        // Only this run's records for a verified recovery plan.
         for old in core::mem::take(&mut self.records) {
             soft(self.dest.remove(jd, &old))?;
         }

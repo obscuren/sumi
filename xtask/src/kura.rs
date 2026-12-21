@@ -1415,6 +1415,37 @@ pub(crate) fn remove_account_record(root: &Path, path: &Path) -> Result<(), Stri
     Ok(())
 }
 
+/// Break just the installed second stage on a disposable disk (7B, S01).
+/// Start with the checked build, then change one byte through Kura so its
+/// checksums stay valid. The build, its boot module and its installation
+/// pin stay intact (K-R1). Return the expected files for a read-only check
+/// after the boot, including the deliberately invalid UTF-8.
+pub(crate) fn bad_system_disk(
+    root: &Path,
+    path: &Path,
+    sys: &[crate::image::SysFile],
+) -> Result<Vec<crate::image::SysFile>, String> {
+    test_boot_disk(root, path, "the installed configuration is damaged")?;
+    check_sys_files(path, sys)?;
+    let mut files = sys.to_vec();
+    let config = files
+        .iter_mut()
+        .find(|f| f.path == "etc/services.conf")
+        .ok_or("missing /sys/etc/services.conf")?;
+    std::str::from_utf8(&config.data).map_err(|e| format!("invalid build configuration: {e}"))?;
+    *config
+        .data
+        .first_mut()
+        .ok_or("empty /sys/etc/services.conf")? = 0xff;
+    let update = sync_sys(path, &files, now_ns())?;
+    if update.written != 1 || update.removed != 0 {
+        return Err(format!(
+            "expected only the second stage to change: {update:?}"
+        ));
+    }
+    Ok(files)
+}
+
 /// Refuses `path` unless it is a disk under one of the test boots' folders of `root` (as
 /// [`remove_account_record`] says), with no `..`: `what` is done only to a test boot's disk.
 fn test_boot_disk(root: &Path, path: &Path, what: &str) -> Result<(), String> {
@@ -1471,9 +1502,33 @@ pub fn run_disk_path(root: &Path) -> PathBuf {
     root.join(RUN_DISK)
 }
 
-/// Take the run image lock until QEMU exits, including when the device
-/// is absent. Only the guest may inspect the image or resume maintenance
-/// once the startup key has been sampled.
+/// One decision governs both the boot module and host disk admission. A
+/// startup key is sampled too late to cancel an ordinary host refresh.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RunMode {
+    Ordinary,
+    Recovery,
+}
+
+impl RunMode {
+    /// Keep the lock until QEMU exits, even for an absent disk. Recovery
+    /// only inspects the path. Do not even open the pool to check whether
+    /// refresh would be safe, since writable open can resume maintenance.
+    pub(crate) fn attach<'a>(
+        self,
+        guest: crate::guest::Guest,
+        disk: &'a Path,
+        sys: Option<&[crate::image::SysFile]>,
+    ) -> Result<(File, Option<&'a Path>), String> {
+        let (lock, selected) = lock_run_disk(disk)?;
+        if self == Self::Ordinary {
+            refresh_run_disk(guest, disk, selected, sys);
+        }
+        Ok((lock, selected))
+    }
+}
+
+/// Take the run image lock and select an existing file without opening it.
 pub fn lock_run_disk(disk: &Path) -> Result<(File, Option<&Path>), String> {
     let lock = lock_disk(disk)?;
     let inspect = |e| format!("cannot inspect {}: {e}", disk.display());
@@ -2270,6 +2325,34 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn bad_system_disk_changes_only_the_disposable_second_stage() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let seed = test_seed();
+        let sys = [
+            sys_file("etc/services.conf", 0o644, b"# stage two\n"),
+            sys_file("etc/image", 0o644, b"sumi system image 1\n"),
+        ];
+        for guest in [crate::guest::Guest::X86, crate::guest::Guest::Arm] {
+            let disk = root.join(crate::boot_parent(guest)).join("one/disk.img");
+            make_image(&disk, 40 << 20, true, 1_000_000_000, &seed).unwrap();
+            sync_sys(&disk, &sys, now_ns()).unwrap();
+            let changed = bad_system_disk(root, &disk, &sys).unwrap();
+            assert_eq!(changed[0].data, b"\xff stage two\n");
+            assert_eq!(changed[1], sys[1]);
+            assert_sys_is(&disk, &changed);
+            let mut pool = open_pool(&disk, Mode::ReadOnly).unwrap();
+            assert!(
+                file(&mut pool, ACCOUNTD_STORAGE, "passwd").0 == seed.accounts.passwd.as_bytes()
+            );
+        }
+        for outside in ["other/disk.img", "target/arm-boots/../other/disk.img"] {
+            let error = bad_system_disk(root, &root.join(outside), &sys).unwrap_err();
+            assert!(error.contains("only on a test boot's disk"));
+        }
+    }
+
     /// KuraFS 6M-3b-2, the `normal-firstboot` boots: a test boot's disk made a first-boot
     /// disk is a clean fresh installation with `console.conf` and no record, never marked; the
     /// cut's holds the accounts as `accountd`'s record and its copies, still fresh and
@@ -2964,8 +3047,10 @@ mod tests {
             disk.write(offset, &torn).unwrap();
             disk.flush().unwrap();
             let before = fs::read(&path).unwrap();
-            {
-                let (_lock, selected) = lock_run_disk(&path).unwrap();
+            for guest in [crate::guest::Guest::X86, crate::guest::Guest::Arm] {
+                let (_lock, selected) = RunMode::Recovery
+                    .attach(guest, &path, Some(&sys_list()))
+                    .unwrap();
                 assert_eq!(selected, Some(path.as_path()));
                 assert!(fs::read(&path).unwrap() == before);
             }

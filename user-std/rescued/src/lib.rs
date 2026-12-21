@@ -8,17 +8,18 @@
 //!   the explanations, what anyone at the console can read, and the prompt.
 //! - [`gate`]: what each console does, step by step: the banner, Enter, the menu or the
 //!   recovery shell, and the hang-up when the program ends.
-//! - [`view`]: what the recovery shell's view keeps: the boot module, `/tmp`, the clock, and
-//!   the read-only pool only when the access allows reads; never a raw device.
+//! - [`view`] checks which read-only pool directories open before announcing public
+//!   access and again when starting a program. The view always keeps the boot module
+//!   and can also keep `/tmp` and the clock. It excludes both raw disks.
 //! - [`session`]: the programs' paths, arguments and environment.
 //!
-//! **Authentication** (contract "Entry and trust": "Physical console access at boot gives
-//! passwordless access to all safely readable volumes"): none. The console is a local screen
-//! and keyboard of `dispd`; `rescued` holds no identity authority, reads no account, and every
-//! program it starts runs as `rescued` itself: the recovery console's own unprivileged
-//! identity (KuraFS 6J-6b, owner ruling of 2026-12-19; `sumi_proto::rescue::RESCUE_UID`),
-//! which `init` spawns it as and which no account has, never root. So the file services'
-//! owner, group and mode checks give the console files open to everyone and nothing more.
+//! **Public access** (K-R4). The local console asks for no password. `init`
+//! starts `rescued` as `sumi_proto::rescue::RESCUE_UID`, reserved from
+//! account creation. Before serving, it checks its own kernel stamp for the reserved
+//! uid and gid and zero supplementary groups. The service reads no accounts and holds no identity
+//! authority, so each child runs as the same unprivileged identity.
+//! The recovery file service also checks the rights of others along the
+//! whole path. An owner or group match alone cannot expose a private file.
 //! Before the shell or the menu starts, the banner says so (`sumi_rescue::CONSOLE_ACCESS`, or
 //! that nothing on the disk is read when the program gets no part of the pool), and Enter
 //! starts it.

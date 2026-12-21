@@ -535,7 +535,7 @@ fn an_incompatible_system_is_listed_with_why_and_refused_before_any_box() {
     let (mut fs, _, staged) = systems(true);
     applied(&mut fs, Op::SystemTry, &staged);
     let vol = fs.pool_mut().volume(&staged).unwrap().unwrap();
-    put_manifest(fs.pool_mut(), vol, b"sumi system manifest 2\n");
+    put_manifest(fs.pool_mut(), vol, b"sumi system manifest 3\n");
     fs.sync(NOW).unwrap();
     fs.pool_mut().consume_trial().unwrap().unwrap();
     let page = execute(&mut fs, &list()).unwrap();
@@ -583,6 +583,14 @@ fn an_incompatible_system_is_listed_with_why_and_refused_before_any_box() {
                 ro_compat: 2,
             }),
             SystemCheck::MissingFeatures,
+        ),
+        (
+            Compatibility::Incompatible(Incompatibility::DataVersion(2)),
+            SystemCheck::Data,
+        ),
+        (
+            Compatibility::Incompatible(Incompatibility::Data),
+            SystemCheck::Data,
         ),
     ] {
         assert_eq!(system_check(c), want, "{c:?}");

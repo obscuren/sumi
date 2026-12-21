@@ -24,7 +24,8 @@ pub enum Access {
     /// The `startup-key` node (KuraFS 6J-3): only an open of `""` on it, forwarded.
     StartupKeyNode,
     /// `/admin/display/startup-key`, which only `init`'s view keeps
-    /// (`sumi_config::STARTUP_KEY_NODE`): the one connection `STARTUP_KEY` is answered on.
+    /// (`sumi_config::STARTUP_KEY_NODE`). Only this path can ask for
+    /// `STARTUP_KEY` or `SHOW_RECOVERY_LOG`.
     StartupKey,
 }
 impl Access {

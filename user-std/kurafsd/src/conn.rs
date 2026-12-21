@@ -1307,9 +1307,18 @@ impl Handler for Early {
     }
 }
 
-/// The handler of rescue mode with a pool (6J-4b; `rescue.rs`): the read-only view and the
-/// rescue status, decided by `rescue::Served` (host-tested); handles are closed unread.
-pub struct Rescue(pub crate::rescue::Served<crate::mount::RescuePoolDisk>);
+/// Recovery serves a read-only tree. Only the protected request path
+/// accepts a password receiver. Close all other handles unread.
+/// A confirmed change defers its reply until the serving loop has
+/// retired this mount and reported the result of the exclusive action.
+pub struct Rescue {
+    /// None once a confirmed change has retired this entire mount.
+    /// A rescan starts a new service and fresh authority.
+    pub active: Option<crate::rescue::Served<crate::mount::RescuePoolDisk>>,
+    /// The serving loop takes this after dispatch so it can also retire
+    /// tree endpoints and check for a disconnected client.
+    pub pending: Option<(u64, Header, Box<crate::rescue::actions::Confirmed>)>,
+}
 
 impl Handler for Rescue {
     /// No write flag: the server refuses an open that asks one with `ACCESS_DENIED`.
@@ -1318,7 +1327,7 @@ impl Handler for Rescue {
     }
 
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
-        self.0.open(&OpenArgs {
+        self.active.as_mut().ok_or(sumi_proto::UNAVAILABLE)?.open(&OpenArgs {
             from: open.from,
             conn: open.conn,
             path: open.path,
@@ -1335,9 +1344,13 @@ impl Handler for Rescue {
         info: &MsgInfo,
         handles: &[Handle],
     ) -> Option<Reply> {
-        close(handles);
         let Ok(header) = Header::decode(msg) else {
+            close(handles);
             return Some(Reply::status(&Header::new(0), BAD_MESSAGE));
+        };
+        let Some(served) = self.active.as_mut().filter(|_| self.pending.is_none()) else {
+            close(handles);
+            return Some(Reply::status(&header, sumi_proto::UNAVAILABLE));
         };
         // The menu's check and status report (6J-7): the asker's stamp, the validated wall
         // time and the monotonic clock.
@@ -1347,7 +1360,26 @@ impl Handler for Rescue {
             wall: crate::maintenance::wall::Wall::default().stamp(t),
             clock: sumi_rt::clock_get(),
         };
-        let bytes = self.0.request(conn, &header, msg, handles.len(), asker)?;
+        let bytes = if header.ordinal == sumi_proto::rescue::BEGIN_READ
+            || (!handles.is_empty()
+                && matches!(
+                    header.ordinal,
+                    kura::MANAGE
+                        | kura::rescue::REWIND
+                        | kura::rescue::EXPORT
+                        | kura::rescue::ACTION
+                )) {
+            match served.password_request(conn, &header, msg, handles, asker) {
+                crate::rescue::actions::Step::Answer(bytes) => bytes,
+                crate::rescue::actions::Step::Transition(change) => {
+                    self.pending = Some((conn, header, change));
+                    return None;
+                }
+            }
+        } else {
+            close(handles);
+            served.request(conn, &header, msg, handles.len(), asker)?
+        };
         Some(Reply {
             bytes,
             handles: Vec::new(),
@@ -1355,7 +1387,9 @@ impl Handler for Rescue {
     }
 
     fn closed(&mut self, conn: u64) {
-        self.0.closed(conn);
+        if let Some(served) = &mut self.active {
+            served.closed(conn);
+        }
     }
 }
 

@@ -12,10 +12,18 @@ separate. An existing account on one guest does not create one on the other.
 | `cargo xtask build --arch aarch64` | Prepare ARM kernel, userspace, ESP and system files |
 | `cargo xtask run --arch x86_64` | Run x86 on an ARM Mac |
 | `cargo xtask run --arch aarch64 --console` | Start ARM in text mode |
+| `cargo xtask run --arch aarch64 --recovery` | Open [recovery](kura.md#start-the-independent-recovery-console) on the interactive ARM disk without host refresh |
+| `cargo xtask kura-boot graphical-nopool --arch aarch64` | Check recovery on an isolated blank test disk |
 | `cargo xtask hvf-check` | Require HVF and test services, driver restarts, graphical login, storage and power with disposable guests |
 | `cargo xtask boot-check --arch aarch64 --cpu host --cores 4` | Check the ARM platform and run an offline disk check |
 | `cargo xtask ktest all --arch aarch64` | Run the ARM kernel suite including separate panic boots |
 | `cargo xtask test --all-arch --jobs 1` | Check prerequisites, run both suites and desktop pressure, test the ARM CPU matrix and blank disk, exchange a Kura disk and require HVF on ARM Macs |
+
+The interactive recovery command uses `run/aarch64/disk.img` in the
+current worktree. Stop any guest using it before launch. The
+[recovery console](administration/kurafs/independent-recovery.md) can
+check a readable pool even if the installed accounts are unavailable.
+Each detailed report requires a current administrator’s password.
 
 ## Tools and acceleration
 
@@ -59,8 +67,12 @@ TCG and `host` for HVF. The supported core counts are one through four.
   of it (invariant M16).
 - The BSP owns the ITS collection. The disk at slot 2 and the keyboard
   and mouse at slots 4 and 5 each have one exclusive MSI-X route. The
-  optional GPU has one at slot 6. Slot 3 is the firmware boot disk. The
-  hardware authority gates PCI IRQ creation.
+  optional GPU has one at slot 6. The export disk at slot 8 must be
+  VirtIO block `1af4:1042` at function zero. Its requester ID `0x40`
+  needs at least seven DeviceID bits. A narrower controller can still
+  serve the earlier slots. The export disk has a separate 16 KiB
+  translation table and interrupts 12288–13311. Slot 3 remains reserved
+  for firmware. The hardware authority gates PCI IRQ creation.
   The interrupt table serializes route lookup and teardown. CLEAR, DISCARD
   and SYNC retire a mapping before vector release. A separate range of
   1024 event identifiers per device rotates on rebind.

@@ -75,6 +75,7 @@ pub(super) fn system_check(c: Compatibility) -> SystemCheck {
             Incompatibility::Format(_) => SystemCheck::Format,
             Incompatibility::UnknownFeatures { .. } => SystemCheck::UnknownFeatures,
             Incompatibility::MissingFeatures { .. } => SystemCheck::MissingFeatures,
+            Incompatibility::DataVersion(_) | Incompatibility::Data => SystemCheck::Data,
         },
     }
 }

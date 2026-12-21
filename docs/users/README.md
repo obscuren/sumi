@@ -13,4 +13,8 @@ If someone has already set up Sumi for you, begin with step 2.
 
 [Get an earlier copy of a file and keep today’s edits](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[Check a disk when Sumi won’t start](kurafs/independent-recovery.md) (Stage 7D draft).
+
 [All Sumi documentation](../README.md)

@@ -6,8 +6,10 @@
 //! The order, with a rescue stage (`sumi_config::rescue_stage`):
 //!
 //! 1. The first stage's nodes the rescue stage does not replace start (`devd`, `dispd`, the
-//!    log screen). The replaced ones (`kurafsd`) are held back.
-//! 2. [`Decision::new`]: ask `dispd` whether Shift was held (`STARTUP_KEY`), when the first
+//!    log screen). The replaced ones (`kurafsd`) are held back on ordinary
+//!    images and excluded entirely on explicit recovery images.
+//! 2. [`Decision::start`]: an explicit recovery image selects rescue immediately.
+//!    Otherwise ask `dispd` whether Shift was held (`STARTUP_KEY`), when the first
 //!    stage publishes the startup-key node; else Shift is not held. The answer comes when
 //!    `dispd`'s latch decides: 1.5 s after the keyboard attached, or 3 s after `dispd` started
 //!    with no keyboard (Q4), later if its devices open slowly ([`SHIFT_WAIT_NS`] bounds the
@@ -32,20 +34,20 @@
 //!    [`accounts_gave_up`]). A failure falls back to rescue with a teardown. A first stage
 //!    that publishes no `/sys` has no second stage: [`Decision::without_second`].
 //! 6. [`Decision::rescue_report`]: once the rescue `kurafsd` reports, the cause and access the
-//!    console shows. With Shift held, `decide` with the rescue report (a disk that cannot
+//!    console shows. On a requested start, `decide` with the rescue report (a disk that cannot
 //!    start normally keeps its own cause); after a fallback the fallback's cause, and the
 //!    stricter access of the two reports ([`Access::stricter`]).
 //!
 //! Teardown (Q6, [`Teardown`]): the normal services are stopped in order (the desktop group,
 //! the second stage, then the held nodes, each last started first). If the storage service
-//! exited within its `stop_wait` and the block driver confirms it drained (an open of the raw
-//! disk without `WRITE` is admitted: `sumi-blk` admits a reader only with no writer left, open
-//! or closing with requests in flight; or there is no disk node at all, `NOT_FOUND`), the
+//! exited within its `stop_wait` and the block driver confirms it drained
+//! (`CheckIdle` on a fresh reader, or no disk node at all, `NOT_FOUND`), the
 //! rescue stage starts in place. `BUSY` and `UNAVAILABLE` (the driver restarting) are probed
 //! again until [`DRAIN_WAIT_NS`]. Otherwise `init` shows the "restart holding Shift" state
 //! ([`NotInPlace`]) and starts nothing more.
 
 use sumi_abi::Error;
+use sumi_config::boot::Entry;
 use sumi_config::{Node, ROOT, Storage as OwnStorage};
 use sumi_proto::screen::startup::StartupShift;
 use sumi_proto::storage::{Mounted, NoPoolClass, StopCause, StorageReport};
@@ -386,8 +388,7 @@ pub struct Decision {
     phase: Phase,
     shift: Shift,
     storage: Option<Storage>,
-    /// Whether the first stage has a second stage at all (`false` after
-    /// [`Decision::without_second`]).
+    /// False for explicit recovery and after [`Decision::without_second`].
     second: bool,
     cause: Option<Cause>,
 }
@@ -396,14 +397,24 @@ impl Decision {
     /// A boot whose first stage publishes the startup-key node (`asks_key`) or not, and what
     /// to do first.
     pub fn new(asks_key: bool) -> (Decision, Next) {
+        Self::start(Entry::Ordinary, asks_key)
+    }
+
+    /// Decide before consulting any service. An explicit recovery image has no
+    /// ordinary writer to start or tear down. Do not invent a keyboard answer:
+    /// the request stands even on a machine without a startup-key node.
+    pub fn start(entry: Entry, asks_key: bool) -> (Decision, Next) {
         let mut boot = Decision {
             phase: Phase::Shift,
             shift: Shift::NotHeld,
             storage: None,
-            second: true,
+            second: entry == Entry::Ordinary,
             cause: None,
         };
-        if asks_key {
+        if entry == Entry::ExplicitRecovery {
+            let next = boot.rescue(Cause::Asked, false);
+            (boot, next)
+        } else if asks_key {
             (boot, Next::AskShift)
         } else {
             let next = boot.shift(Shift::NotHeld);
@@ -490,8 +501,8 @@ impl Decision {
         self.storage
     }
 
-    /// Whether the decision has a second stage to watch (`false` once
-    /// [`Decision::without_second`] said there is none).
+    /// Whether the decision can have a second stage to watch. Explicit
+    /// recovery never has one; ordinary boots can report [`Decision::without_second`].
     pub fn has_second(&self) -> bool {
         self.second
     }
@@ -510,7 +521,7 @@ impl Decision {
     }
 
     /// The cause and access the console shows, once the rescue storage service reported
-    /// `rescue` (`None` before the decision went to rescue). With Shift held and no normal
+    /// `rescue` (`None` before the decision went to rescue). On request with no normal
     /// report, [`sumi_rescue::decide`] with the rescue report, so a disk that cannot start
     /// normally keeps its own cause, and its access. After a fallback, the fallback's cause and
     /// the stricter access of the two reports ([`Access::stricter`]).
@@ -529,12 +540,12 @@ impl Decision {
     }
 }
 
-/// How the probe of the raw disk ended (an open without `WRITE`, closed at once).
+/// How the read-only open and idle query on the raw disk ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Probe {
-    /// Admitted: the driver holds no writer, open or closing with requests in flight.
+    /// The driver confirmed that only init's idle reader remains.
     Admitted,
-    /// `BUSY` (a writer is still there, or the driver has every client slot in use) or
+    /// `BUSY` (the driver still holds another client or outstanding work) or
     /// `UNAVAILABLE` (the driver is restarting): probed again until the deadline.
     Busy,
     /// No device (`NOT_FOUND`): no disk node, so no driver, no writer and nothing in flight.
@@ -563,6 +574,28 @@ pub fn probe_of(status: Status) -> Probe {
         Probe::NoDevice
     } else {
         Probe::Refused
+    }
+}
+
+/// Interpret the bare reply on an already-open reader. The call layer
+/// checks the transaction id and rejects handles. Only a missing node
+/// at open can mean no disk. A driver refusal cannot establish absence.
+pub fn idle_reply(reply: &[u8]) -> Probe {
+    use sumi_proto::header::{HEADER_LEN, Header};
+    let Ok(h) = Header::decode(reply) else {
+        return Probe::Refused;
+    };
+    if reply.len() != HEADER_LEN
+        || h.txid == 0
+        || h.flags != 0
+        || h.ordinal != sumi_proto::block::CHECK_IDLE
+    {
+        return Probe::Refused;
+    }
+    match h.status {
+        OK => Probe::Admitted,
+        BUSY | UNAVAILABLE => Probe::Busy,
+        _ => Probe::Refused,
     }
 }
 
@@ -621,8 +654,16 @@ impl Teardown {
         }
     }
 
-    /// The probe at `now` came to `probe`.
+    /// The open and driver response share one deadline, including retries.
+    pub fn deadline(&self) -> u64 {
+        self.deadline
+    }
+
+    /// A delayed reply cannot renew the time allowed for teardown.
     pub fn probed(&self, probe: Probe, now: u64) -> Step {
+        if now >= self.deadline {
+            return Step::Screen(NotInPlace::NotDrained);
+        }
         match probe {
             Probe::Admitted | Probe::NoDevice => Step::InPlace(probe),
             Probe::Refused => Step::Screen(NotInPlace::Refused),

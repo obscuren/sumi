@@ -6576,6 +6576,17 @@ No format freeze follows from closure.
 
 ## Moved to Stage 7
 
+**Follow-up, 21 December 2026.** Read this handoff as the record at merge.
+D30–D35 later deferred `kura copy-out` and existing-disk erase. The menu,
+blank-disk installation and qualification remain in Stage 7.
+The [Stage 7 plan](2026-12-21-sumi-kura-stage7-plan.md) tracks each item
+and maps the provisional choices to the
+[owner decisions](../specs/2026-12-21-sumi-kura-stage7-design.md#owner-decisions).
+The [S3 follow-up](2026-12-21-sumi-s2-baseline.md#s3-follow-up) covers the
+seven host failures. See [Stage 7D](2026-12-21-sumi-kura-stage7-qualification.md#stage-7d-action-checks)
+for the recovery implementation of 6L-5 and trial control. Guest
+qualification remains open.
+
 2026-12-20. The owner ruled that Stage 6 stops after 6K-6a: "Finish
 what's in flight right now. We are nearing credit limits too". What
 follows moves to Stage 7, each piece as planned above unless it says

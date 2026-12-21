@@ -8,10 +8,10 @@
 //!   by one writer alone or by a set of readers, never both. A client opened with `WRITE` is
 //!   admitted only when there is no other client, and while it is there (open, or closed with
 //!   requests still in flight) every other open is `BUSY`. So a reader that is admitted
-//!   proves that no writer is left and nothing it sent is still in the device: `init` probes
-//!   that the stopped storage service drained before it starts the rescue storage service in
-//!   place (owner ruling Q6), and the rescue service's read-only open is an exclusive
-//!   read-only view no writer can join.
+//!   proves that no writer is left. For a recovery rescan the previous
+//!   service was a reader too. `init` asks [`block::CheckIdle`] on a fresh
+//!   read-only connection to confirm every old client has drained. The
+//!   check performs no device I/O and acquires no write permission.
 //! - **Requests** ([`Blk::request`]): `GetInfo`, `AttachVmo` (pinned through the driver's
 //!   `pin`; at most [`MAX_ATTACHED`] per client), `DetachVmo`, `Read`, `Write`, `Flush`. Every
 //!   check of the block protocol is here: `offset` a multiple of 512 and the range inside the
@@ -560,6 +560,19 @@ impl<'a, T> Blk<'a, T> {
             return status(BAD_MESSAGE);
         }
         match header.ordinal {
+            block::CHECK_IDLE => {
+                if header.txid == 0 || header.status != OK || block::CheckIdle::decode(msg).is_err()
+                {
+                    return status(BAD_MESSAGE);
+                }
+                // Closing clients remain in this table until the last
+                // completion. A reader open by itself proves much less.
+                let idle = self.clients.len() == 1
+                    && self.clients.get(&conn).is_some_and(|c| {
+                        c.open && !c.writable && c.in_flight == 0 && c.attached.is_empty()
+                    });
+                status(if idle { OK } else { BUSY })
+            }
             block::GET_INFO => match GetInfo::decode(msg) {
                 Ok(_) => {
                     let info = Info {

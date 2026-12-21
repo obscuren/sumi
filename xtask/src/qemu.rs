@@ -401,6 +401,15 @@ pub fn headless_command(root: &Path, files: &Files, cores: u32) -> Command {
     headless_command_with(root, files, cores, NetProfile::Check)
 }
 
+/// Exercise the launcher's locked selection, including an absent device,
+/// without inheriting the interactive machine's network or reboot policy.
+pub(crate) fn recovery_check(root: &Path, files: &Files, disk: Option<&Path>) -> Command {
+    let mut cmd = boot_devices(root, files, CORES, false, NetProfile::Check);
+    attach_disk(&mut cmd, files.guest, disk);
+    cmd.args(["-display", "none"]);
+    cmd
+}
+
 /// [`headless_command`] with the network `net` (the login boot's forwards, phase 11
 /// milestone 2 Task 10).
 pub fn headless_command_with(root: &Path, files: &Files, cores: u32, net: NetProfile) -> Command {
@@ -645,6 +654,13 @@ pub enum Step<'a> {
     },
     /// Wait for a log line with this tag (empty: any) whose message contains `text`.
     Expect { tag: &'a str, text: &'a str },
+    /// Require exactly this service diagnostic at this step, even when it
+    /// matches a general failure rule. Only this one occurrence qualifies.
+    /// Panic and explicit `Forbid` checks still apply.
+    ExpectFailure {
+        tag: &'a str,
+        text: &'a str,
+    },
     /// Like `Expect`, but in any order: met by a matching line at any time during the run,
     /// before or after the steps around it. The script is done when every step is met.
     Seen { tag: &'a str, text: &'a str },
@@ -1196,7 +1212,14 @@ impl<'a> Script<'a> {
             }
             self.panics_allowed -= 1;
         }
-        if let Some((tag, text)) = self
+        // A missing-device test expects one precise failure of the normal
+        // writer. Do not waive all startup errors or tolerate a second
+        // failure of the same program in the recovery stage.
+        let expected_failure = matches!(
+            self.steps.get(self.next),
+            Some(&Step::ExpectFailure { tag, text }) if split_line(line) == Some((tag, text))
+        );
+        if !expected_failure && let Some((tag, text)) = self
             .fail_on
             .iter()
             .find(|(tag, text)| matches(line, tag, text))
@@ -1236,8 +1259,9 @@ impl<'a> Script<'a> {
             }
         }
         self.skip_met();
-        if let Some(Step::Expect { tag, text }) = self.steps.get(self.next)
-            && matches(line, tag, text)
+        if expected_failure
+            || matches!(self.steps.get(self.next),
+                Some(Step::Expect { tag, text }) if matches(line, tag, text))
         {
             self.met[self.next] = true;
             self.next += 1;
@@ -2350,6 +2374,39 @@ mod tests {
             s.feed("  0.400  init     hello from userspace"),
             Progress::Done
         );
+    }
+
+    #[test]
+    fn expected_failure_is_exact_ordered_and_consumed_once() {
+        let fail = [("", "cannot start ")];
+        let diagnostic = Step::ExpectFailure {
+            tag: "init",
+            text: "cannot start disk",
+        };
+        let begin = Step::Expect {
+            tag: "init",
+            text: "starting",
+        };
+        let steps = [begin, diagnostic];
+        let start = "  0.001  init     starting";
+        let line = "  5.001  init     cannot start disk";
+        assert_eq!(replay(&steps, &fail, &[start, line]), Ok(true));
+        assert_eq!(replay(&steps, &fail, &[start]), Ok(false));
+        assert!(replay(&steps, &fail, &[line, start]).is_err());
+        assert!(replay(&steps, &fail, &[start, line, line]).is_err());
+        for wrong in [
+            "  5.001  init     cannot start disk1",
+            "  5.001  devd     cannot start disk",
+            "  5.001  init     cannot start disk: IO",
+            "PANIC cannot start disk",
+        ] {
+            assert!(replay(&steps, &fail, &[start, wrong]).is_err());
+        }
+        let forbid = Step::Forbid {
+            tag: "init",
+            text: "cannot start",
+        };
+        assert!(replay(&[forbid, diagnostic], &fail, &[line]).is_err());
     }
 
     #[test]

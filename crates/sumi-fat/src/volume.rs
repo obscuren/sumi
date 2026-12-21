@@ -99,6 +99,9 @@ pub struct Volume<D: Device> {
     marked: bool,
     failed: bool,
     cache: Option<DirImage>,
+    /// Optional per-directory planning bound, independent of FAT's
+    /// physical maximum of 65,536 on-disk slots.
+    directory_limit: Option<usize>,
     /// Writers made and not yet given to `finish` or `abort` (dropped ones stay counted).
     writers: usize,
     /// The last writer serial handed out.
@@ -174,6 +177,7 @@ impl<D: Device> Volume<D> {
             marked: false,
             failed: false,
             cache: None,
+            directory_limit: None,
             writers: 0,
             serial: 0,
             owners: BTreeMap::new(),
@@ -214,12 +218,32 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
+    /// Recheck the session's device identity beneath the directory
+    /// and FAT caches. Only guarded devices perform this check.
+    pub fn revalidate_device(&mut self) -> Result<(), Error> {
+        let r = self.dev.revalidate().map_err(Error::Device);
+        self.guard(r)
+    }
+
     /// The device, without closing (nothing is written; a changed volume stays dirty).
     pub fn into_device(self) -> D {
         self.dev
     }
 
     // ---- reading -----------------------------------------------------------------------
+
+    /// Bound a read-only planning pass, including directory lookups.
+    /// A larger directory fails with [`Error::DirectoryLimit`] before
+    /// its entries are indexed. No truncated listing is returned.
+    /// Set only before starting writers. New changes are refused
+    /// with [`Error::ReadOnly`] until the limit is cleared with `None`.
+    pub fn limit_directory_entries(&mut self, limit: Option<usize>) {
+        if limit.is_some() {
+            // An earlier unbounded lookup may already have cached it.
+            self.cache = None;
+        }
+        self.directory_limit = limit;
+    }
 
     /// Every entry of `dir` but `.`, `..` and the volume label.
     pub fn list(&mut self, dir: Dir) -> Result<Vec<Entry>, Error> {
@@ -756,7 +780,7 @@ impl<D: Device> Volume<D> {
     /// here, before its own checks, so a call refused by those checks may still have written
     /// the dirty mark and the FAT resync, never anything else.
     fn begin(&mut self) -> Result<(), Error> {
-        if self.read_only {
+        if self.read_only || self.directory_limit.is_some() {
             return Err(Error::ReadOnly);
         }
         if self.failed {
@@ -918,6 +942,14 @@ impl<D: Device> Volume<D> {
             self.dev.read(self.g.cluster_offset(n), dst)?;
             clusters.push(n);
             c = n;
+        }
+        // The raw directory is already bounded to 2 MiB by MAX_SLOTS.
+        // Its decoded names and lookup indexes can be much larger.
+        if self
+            .directory_limit
+            .is_some_and(|max| DirImage::exceeds_limit(&bytes, max))
+        {
+            return Err(Error::DirectoryLimit);
         }
         Ok(DirImage::new(d.0, clusters, bytes))
     }

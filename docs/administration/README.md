@@ -15,4 +15,8 @@ usage figures your account can see.
 
 [Check authority, space and undo before recovering a file](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[Inspect a KuraFS pool from recovery](kurafs/independent-recovery.md) (Stage 7D draft).
+
 [All Sumi documentation](../README.md)

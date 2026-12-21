@@ -2,6 +2,16 @@ use super::*;
 use sumi_glyphs::GlyphCache;
 
 #[test]
+fn recovery_log_preserves_an_active_consent_review() {
+    let mut s = start();
+    s.review(review(), (9, 18)).unwrap();
+    assert_eq!(s.show_recovery_log(7), BUSY);
+    assert!(s.reviewing());
+    assert_eq!(s.front(), DESKTOP);
+    assert!(!s.desktop_state().unwrap().enabled);
+}
+
+#[test]
 fn closing_review_during_upload_drops_only_the_old_callers_answer() {
     for reuse in [false, true] {
         for decided in [false, true] {

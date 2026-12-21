@@ -69,6 +69,10 @@ parent. The generator creates a new directory and leaves existing projects alone
 
 [Recover a saved file from a script](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[Check a pool from the recovery shell](kurafs/independent-recovery.md).
+
 ## Design a framework
 
 Use the proposed Asobi pilot to work through these decisions. Its crate

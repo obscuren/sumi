@@ -8,8 +8,8 @@ publish = false
 # The recovery menu program (KuraFS 6J-7; owner rulings Q2 and Q3; invariant K-R5), started by
 # `rescued` as `rescue <cause> <access>`: `sumi_rescue::Menu` for the cause and access, each
 # action enabled or disabled with its reason, the public pool state on a worker over the rescue
-# pool's tree connections (inspection, check and the read-only rewind preview wait for
-# `sumi_rescue::ADMIN_READS`), and the recovery shell through `rescued`
+# pool's tree connections, a public damage check, password prompts for
+# detailed reports, lists and previews, and a shell through `rescued`
 # (`sumi_rescue::MENU_EXIT_SHELL`). The screens, keys and jobs are host-tested.
 
 [lib]
@@ -22,6 +22,7 @@ test = false
 bench = false
 
 [dependencies]
+sumi-accounts = { path = "../../crates/sumi-accounts" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rescue = { path = "../../crates/sumi-rescue" }
 

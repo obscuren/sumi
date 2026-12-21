@@ -1898,6 +1898,40 @@ fn third_unread_process_list_is_busy() {
     );
 }
 
+#[test]
+fn kura_preparation_busy_is_a_refusal_before_any_prompt() {
+    use sumi_proto::kura::{Op, Request};
+    let mut request = Request::new(Op::Clean);
+    request.volume = "/home/shelltest/private.txt".into();
+    request.revision = 41;
+    request.nonce = 9;
+    let wanted = Wanted::from_request("kura.clean", &request.target()).unwrap();
+
+    // Keep the full audit event without the cleanup path or any claim about a retry.
+    let busy = kura_prepare_failure(BUSY);
+    assert_eq!(
+        outcome_line(&wanted, "shelltest", &busy),
+        "kura.clean approved cleanup for shelltest: refused (Kura preparation busy)"
+    );
+    assert_eq!(busy, Outcome::Busy("Kura preparation busy".into()));
+    assert_eq!(
+        kura_prepare_failure(sumi_proto::NOT_FOUND),
+        Outcome::NoTarget
+    );
+    for status in [
+        BAD_MESSAGE,
+        UNAVAILABLE,
+        from_error(Error::AccessDenied),
+        i32::MIN,
+    ] {
+        assert_eq!(
+            kura_prepare_failure(status),
+            Outcome::Failed("Kura plan rejected".into()),
+            "status {status}"
+        );
+    }
+}
+
 /// Stage 6 pool maintenance (6I-5): one `kura.maintenance` action for status, check, scrub,
 /// copies and protection, asked of `admin` with a password and never remembered. The target
 /// privd shows is exactly the request `kurafsd` consumes. A check is approved only to start;

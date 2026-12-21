@@ -125,9 +125,10 @@ fn the_manifest_has_one_byte_form_and_nothing_else_decodes() {
         format: 0x0001_0006,
         incompat: 3,
         ro_compat: 0x1ff,
+        data: 1,
     };
-    let text = "sumi system manifest 1\narch x86_64\nformat 00010006\n\
-                incompat 0000000000000003\nro_compat 00000000000001ff\n";
+    let text = "sumi system manifest 2\narch x86_64\nformat 00010006\n\
+                incompat 0000000000000003\nro_compat 00000000000001ff\ndata 00000001\n";
     assert_eq!(m.encode(), text);
     assert_eq!(SystemManifest::decode(text.as_bytes()), Some(m));
     let arm = SystemManifest {
@@ -139,6 +140,7 @@ fn the_manifest_has_one_byte_form_and_nothing_else_decodes() {
     // xtask's manifest: this engine's format and feature bits.
     let built = SystemManifest::for_arch(SystemArch::Aarch64);
     assert_eq!(built.arch, SystemArch::Aarch64);
+    assert_eq!(built.data, 1);
     assert_eq!(built.format, FORMAT_VERSION);
     assert_eq!(built.incompat, KNOWN_INCOMPAT);
     assert_eq!(built.ro_compat, KNOWN_RO_COMPAT);
@@ -148,7 +150,11 @@ fn the_manifest_has_one_byte_form_and_nothing_else_decodes() {
     assert_eq!((MANIFEST_DIR, MANIFEST_FILE), (&b"etc"[..], &b"system"[..]));
     let bad = [
         String::new(),
-        text.replace("manifest 1", "manifest 2"),
+        text.replace("manifest 2", "manifest 1"),
+        text.replace("manifest 2", "manifest 1")
+            .replace("data 00000001\n", ""),
+        text.replace("data 00000001\n", ""),
+        text.replace("data 00000001", "data 1"),
         text.replace("x86_64", "riscv64"),
         text.replace("x86_64", "X86_64"),
         text.replace("00010006", "10006"),
@@ -498,7 +504,7 @@ fn missing_or_malformed_metadata_is_refused_never_assumed() {
         ),
         (
             |p, v| {
-                let text = this_manifest().encode().replace("manifest 1", "manifest 2");
+                let text = this_manifest().encode().replace("manifest 2", "manifest 3");
                 put_manifest(p, v, text.as_bytes());
             },
             Incompatibility::Malformed,
@@ -808,4 +814,423 @@ fn a_restart_serves_its_latched_trial_without_a_second_check() {
             uuid: TRY
         })
     );
+}
+
+// Stage 7D, D31. Stored data and the candidate manifest independently
+// constrain a trial, and each mutation must recheck the actual root.
+fn provisioned() -> P {
+    let mut p = pool_with(Some(this_manifest().encode().as_bytes()));
+    put_accounts(&mut p);
+    p.commit(2 * S).unwrap();
+    p.mark_provisioned().unwrap();
+    p
+}
+
+fn private_file(
+    p: &mut P,
+    vol: VolId,
+    dir: crate::ObjId,
+    name: &[u8],
+    data: &[u8],
+    uid: u32,
+) -> crate::ObjId {
+    let owner = Owner {
+        uid,
+        gid: uid,
+        mode: 0o600,
+    };
+    let id = p.create(vol, dir, name, ObjKind::File, owner, 1).unwrap();
+    p.write(vol, id, 0, data, 1).unwrap();
+    id
+}
+
+#[test]
+fn unknown_data_versions_are_not_trials_and_an_old_default_can_still_boot() {
+    for version in [0, 2, u32::MAX] {
+        let manifest = SystemManifest {
+            data: version,
+            ..this_manifest()
+        }
+        .encode();
+        let mut p = pool_with(Some(manifest.as_bytes()));
+        refused_everywhere(&mut p, Incompatibility::DataVersion(version));
+        let (mut armed, started) = consumed_then(manifest.as_bytes());
+        assert!(
+            matches!(armed.system_to_serve(Some(&started)), Err(SystemError::Incompatible { why: Incompatibility::DataVersion(v), .. }) if v == version)
+        );
+        assert_eq!(armed.promote_trial(), Err(Error::Invalid));
+        assert_eq!(armed.discard_trial(), Ok(TRY));
+        assert_eq!(armed.system_to_serve(None).unwrap().uuid, SYS);
+    }
+    let old = this_manifest()
+        .encode()
+        .replace("manifest 2", "manifest 1")
+        .replace("data 00000001\n", "");
+    let mut p = pool_with(Some(old.as_bytes()));
+    refused_everywhere(&mut p, Incompatibility::Malformed);
+}
+
+#[test]
+fn service_data_is_checked_before_arming_or_changing_a_selector() {
+    for malformed in [
+        b"new.ready".as_slice(),
+        b"passwd.new",
+        b"future",
+        b"last-login",
+    ] {
+        let mut p = provisioned();
+        let v = p.volume("service/accountd").unwrap().unwrap();
+        private_file(&mut p, v, ROOT_OBJ, malformed, b"unknown", 0);
+        p.commit(3 * S).unwrap();
+        refused_everywhere(&mut p, Incompatibility::Data);
+        assert!(p.data_identity().is_err());
+    }
+    for field in sumi_accounts::files::RECORD_FILES {
+        let mut p = provisioned();
+        let v = p.volume("service/accountd").unwrap().unwrap();
+        p.unlink(v, ROOT_OBJ, field.as_bytes(), 1).unwrap();
+        private_file(&mut p, v, ROOT_OBJ, field.as_bytes(), b"invalid", 0);
+        p.commit(3 * S).unwrap();
+        refused_everywhere(&mut p, Incompatibility::Data);
+        assert!(p.data_identity().is_err());
+    }
+    for consume in [false, true] {
+        let mut p = provisioned();
+        p.arm_trial(TRY).unwrap();
+        let started = consume.then(|| p.consume_trial().unwrap().unwrap());
+        let before = record(&p);
+        p.create_volume(
+            "service/later",
+            [0x61; 16],
+            VolumeKind::Service,
+            Owner {
+                mode: 0o700,
+                ..ROOT
+            },
+            1,
+        )
+        .unwrap();
+        p.commit(3 * S).unwrap();
+        p.disk_mut().start_attempts();
+        if let Some(started) = started {
+            assert!(matches!(
+                p.system_to_serve(Some(&started)),
+                Err(SystemError::Incompatible {
+                    why: Incompatibility::Data,
+                    ..
+                })
+            ));
+            assert_eq!(p.promote_trial(), Err(Error::Invalid));
+            assert_eq!(
+                p.trial_refusal(TrialChoice::Keep),
+                Some(TrialRefusal::Incompatible(TRY, Incompatibility::Data))
+            );
+        } else {
+            assert_eq!(p.consume_trial(), Err(Error::Invalid));
+        }
+        assert_eq!(
+            p.trial_refusal(TrialChoice::Discard),
+            Some(TrialRefusal::Incompatible(TRY, Incompatibility::Data))
+        );
+        assert_eq!(p.discard_trial(), Err(Error::Invalid));
+        assert_eq!(record(&p), before);
+        assert_eq!(writes(p.disk_mut()), 0);
+    }
+}
+
+#[test]
+fn rewind_requires_the_original_bytes_and_homes_even_when_trial_data_is_valid() {
+    let mut p = provisioned();
+    let before = p.data_identity().unwrap();
+    let v = p.volume("service/accountd").unwrap().unwrap();
+    // Independently valid service state may roll back. It does not become
+    // part of the credential comparison.
+    private_file(&mut p, v, ROOT_OBJ, b"last-login", b"SLH1\x00", 0);
+    p.commit(3 * S).unwrap();
+    assert!(p.data_identity().unwrap() == before);
+    for field in sumi_accounts::files::RECORD_FILES {
+        let unchanged = p.data_identity().unwrap();
+        let file = p.lookup(v, ROOT_OBJ, field.as_bytes()).unwrap().unwrap();
+        let n = p.stat(v, file).unwrap().size;
+        p.write(v, file, n, b"# spelling\n", 1).unwrap();
+        assert!(p.data_identity().unwrap() != unchanged);
+    }
+    let alice = p.volume("home/alice").unwrap().unwrap();
+    for (uid, gid) in [(0, 1000), (1000, 0)] {
+        p.set_owner(alice, ROOT_OBJ, uid, gid, 1).unwrap();
+        assert!(p.data_identity().is_err());
+    }
+    p.set_owner(alice, ROOT_OBJ, 1000, 1000, 1).unwrap();
+    let unchanged = p.data_identity().unwrap();
+    p.remove_volume(alice).unwrap();
+    assert!(p.data_identity().is_err());
+    // Home creation is normally a first-start operation.
+    p.commit(4 * S).unwrap();
+    assert_eq!(p.trial_refusal(TrialChoice::Try(TRY)), None);
+    p.create_volume(
+        "home/alice",
+        [0x93; 16],
+        VolumeKind::File,
+        Owner {
+            uid: 1000,
+            gid: 1000,
+            mode: 0o700,
+        },
+        1,
+    )
+    .unwrap();
+    assert!(p.data_identity().unwrap() != unchanged);
+}
+
+#[test]
+fn a_provisioned_pool_cannot_claim_no_accounts() {
+    let mut p = pool_with(Some(this_manifest().encode().as_bytes()));
+    assert_eq!(p.trial_data(), Ok(()));
+    assert!(p.data_identity().is_err());
+    p.mark_provisioned().unwrap();
+    refused_everywhere(&mut p, Incompatibility::Data);
+    assert!(p.data_identity().is_err());
+}
+
+#[test]
+fn desktop_storage_checks_the_envelopes_and_does_not_read_app_files() {
+    for scoped in [true, false] {
+        let mut p = provisioned();
+        let before = p.data_identity().unwrap();
+        let storage = Owner {
+            mode: 0o700,
+            ..ROOT
+        };
+        let name = if scoped {
+            "desktop/state"
+        } else {
+            "service/appd"
+        };
+        let vol = p
+            .create_volume(name, [0x71; 16], VolumeKind::Service, storage, 1)
+            .unwrap();
+        let owner = Owner {
+            uid: if scoped { 1000 } else { 0 },
+            ..storage
+        };
+        let root = if scoped {
+            p.create(vol, ROOT_OBJ, b"user-1000", ObjKind::Dir, owner, 1)
+                .unwrap()
+        } else {
+            ROOT_OBJ
+        };
+        let user = p
+            .create(vol, root, b"1000", ObjKind::Dir, owner, 1)
+            .unwrap();
+        let opaque = format!("state-{}", "3b".repeat(32));
+        let dir = p
+            .create(vol, user, opaque.as_bytes(), ObjKind::Dir, owner, 1)
+            .unwrap();
+        private_file(&mut p, vol, dir, b"future", b"opaque", owner.uid);
+        let mut handler = None;
+        let mut policy = alloc::vec![0;44];
+        policy[0] = 1; // appd registry namespaces are never all zero.
+        for (tag, name, payload) in [
+            (b"SAH1".as_slice(), "handlers", Vec::new()),
+            (b"SABPOL\0\x01", "policy", policy),
+            (b"SUMIRE\0\x01", "reopen", alloc::vec![0;12]),
+        ] {
+            let mut record = tag.to_vec();
+            record.extend(1000u32.to_le_bytes());
+            record.extend(payload);
+            record.extend(blake3::hash(&record).as_bytes());
+            let obj = private_file(&mut p, vol, user, name.as_bytes(), &record, owner.uid);
+            if name == "handlers" {
+                handler = Some(obj);
+            }
+        }
+        p.commit(3 * S).unwrap();
+        assert!(p.data_identity().unwrap() == before);
+        assert_eq!(p.trial_refusal(TrialChoice::Try(TRY)), None);
+        for (version, uid, valid_digest) in
+            [(b'2', 1000u32, true), (b'1', 42, true), (b'1', 1000, false)]
+        {
+            let mut record = b"SAH".to_vec();
+            record.push(version);
+            record.extend(uid.to_le_bytes());
+            record.extend(blake3::hash(&record).as_bytes());
+            if !valid_digest {
+                record[8] ^= 1;
+            }
+            p.write(vol, handler.unwrap(), 0, &record, 1).unwrap();
+            p.commit(4 * S).unwrap();
+            refused_everywhere(&mut p, Incompatibility::Data);
+            assert!(p.data_identity().is_err());
+        }
+    }
+}
+
+#[test]
+fn a_stale_public_copy_must_not_rebind_homes_or_damage_alerts() {
+    let mut p = provisioned();
+    let v = p.volume("service/accountd").unwrap().unwrap();
+    let etc = p
+        .create_volume("etc", [0x73; 16], VolumeKind::File, ROOT, 1)
+        .unwrap();
+    for name in [b"passwd".as_slice(), b"group"] {
+        let obj = p.lookup(v, ROOT_OBJ, name).unwrap().unwrap();
+        let mut buf = alloc::vec![0; p.stat(v,obj).unwrap().size as usize];
+        p.read(v, obj, 0, &mut buf).unwrap();
+        let file = p
+            .create(
+                etc,
+                ROOT_OBJ,
+                name,
+                ObjKind::File,
+                Owner {
+                    mode: 0o644,
+                    ..ROOT
+                },
+                1,
+            )
+            .unwrap();
+        p.write(etc, file, 0, &buf, 1).unwrap();
+        assert!(p.data_identity().is_ok());
+        p.write(etc, file, 0, b"x", 1).unwrap();
+        assert!(p.data_identity().is_err());
+        p.write(etc, file, 0, &buf, 1).unwrap();
+        assert!(p.data_identity().is_ok());
+    }
+}
+
+#[test]
+fn an_unsaved_store_cannot_authorize_selector_publication() {
+    let mut p = provisioned();
+    p.arm_trial(TRY).unwrap();
+    let v = p.volume("service/accountd").unwrap().unwrap();
+    let f = p.lookup(v, ROOT_OBJ, b"group").unwrap().unwrap();
+    let n = p.stat(v, f).unwrap().size;
+    p.write(v, f, n, b"# changed\n", 1).unwrap();
+    assert_eq!(p.consume_trial(), Err(Error::Busy));
+    p.commit(3 * S).unwrap();
+    p.consume_trial().unwrap().unwrap();
+    p.write(v, f, n, b"# pending\n", 1).unwrap();
+    let before = record(&p);
+    p.disk_mut().start_attempts();
+    for choice in [TrialChoice::Keep, TrialChoice::Discard] {
+        assert_eq!(p.trial_refusal(choice), Some(TrialRefusal::Uncommitted));
+        assert_eq!(
+            p.choose_trial(choice, &before),
+            Err(TrialError::Refused(TrialRefusal::Uncommitted))
+        );
+    }
+    assert_eq!(p.promote_trial(), Err(Error::Busy));
+    assert_eq!(p.discard_trial(), Err(Error::Busy));
+    assert_eq!(record(&p), before);
+    assert_eq!(writes(p.disk_mut()), 0);
+}
+
+/// Seal each fixture independently. Even a checksum-valid service file
+/// cannot authorize publication if appd would reject a row in it.
+fn app_record_checked(tag: &[u8], name: &[u8], payload: &[u8], accepted: bool) {
+    let mut p = provisioned();
+    let owner = Owner {
+        mode: 0o700,
+        ..ROOT
+    };
+    let vol = p
+        .create_volume("service/appd", [0x71; 16], VolumeKind::Service, owner, 1)
+        .unwrap();
+    let user = p
+        .create(vol, ROOT_OBJ, b"1000", ObjKind::Dir, owner, 1)
+        .unwrap();
+    let mut record = tag.to_vec();
+    record.extend(1000u32.to_le_bytes());
+    record.extend(payload);
+    record.extend(blake3::hash(&record).as_bytes());
+    private_file(&mut p, vol, user, name, &record, 0);
+    p.commit(3 * S).unwrap();
+    if accepted {
+        assert!(p.data_identity().is_ok());
+        assert_eq!(p.trial_refusal(TrialChoice::Try(TRY)), None);
+    } else {
+        refused_everywhere(&mut p, Incompatibility::Data);
+        assert!(p.data_identity().is_err());
+    }
+}
+
+#[test]
+fn desktop_policy_checks_grant_indices_tags_and_uniqueness() {
+    fn policy(
+        origin: u8,
+        directory: &str,
+        id: &str,
+        installation: u8,
+        grants: &[[u8; 4]],
+    ) -> Vec<u8> {
+        let mut b = [1u8; 32].to_vec();
+        b.extend(1u64.to_le_bytes());
+        b.extend(1u16.to_le_bytes());
+        b.push(origin);
+        for text in [directory, id] {
+            b.push(text.len() as u8);
+            b.extend(text.as_bytes());
+        }
+        b.extend([installation; 32]);
+        b.extend([3u8; 64]);
+        b.extend((grants.len() as u16).to_le_bytes());
+        b.extend(grants.as_flattened());
+        b
+    }
+    let test = |payload: Vec<u8>, accepted| {
+        app_record_checked(b"SABPOL\0\x01", b"policy", &payload, accepted)
+    };
+    let sample = |rows: &[[u8; 4]]| policy(1, "Edit.app", "org.edit", 2, rows);
+    test(sample(&[[0, 0, 1, 0], [0, 0, 2, 1], [0, 0, 3, 1]]), true);
+    for row in [
+        [0, 0, 4, 0],
+        [0, 0, 0, 0],
+        [0, 0, 1, 2],
+        [1, 0, 1, 1],
+        [0, 1, 1, 1],
+    ] {
+        test(sample(&[row]), false);
+    }
+    test(sample(&[[0, 0, 2, 0], [0, 0, 2, 1]]), false);
+    test(policy(1, "bad", "org.edit", 2, &[]), false);
+    test(policy(1, "Edit.app", "bad", 2, &[]), false);
+    test(policy(1, "Edit.app", "org.edit", 0, &[]), false);
+}
+
+#[test]
+fn desktop_handlers_reject_duplicate_keys() {
+    let mut handlers = [5u8; 128];
+    handlers[64] = 4;
+    app_record_checked(b"SAH1", b"handlers", &handlers, true);
+    handlers[64] = 5;
+    app_record_checked(b"SAH1", b"handlers", &handlers, false);
+}
+
+#[test]
+fn desktop_reopen_refuses_unknown_placement_tags_and_attempts() {
+    let mut body = alloc::vec![1, 1, 0, 0];
+    body.extend(1u64.to_le_bytes());
+    body.extend([7; 96]); // installation, code, manifest
+    body.extend([0; 32]); // no document
+    for value in [1u64, 0, 1] {
+        body.extend(value.to_le_bytes()); // role, attempt, output
+    }
+    for value in [0u32, 0, 320, 240] {
+        body.extend(value.to_le_bytes()); // x, y, width, height
+    }
+    let test = |tags: [u8; 5], accepted| {
+        let mut b = body.clone();
+        b.extend(tags);
+        app_record_checked(b"SUMIRE\0\x01", b"reopen", &b, accepted);
+    };
+    test([1, 1, 1, 0, 0], true);
+    for tags in [
+        [0, 1, 1, 0, 0],
+        [1, 9, 1, 0, 0],
+        [1, 1, 5, 0, 0],
+        [1, 1, 1, 2, 0],
+        [1, 1, 1, 0, 1],
+    ] {
+        test(tags, false);
+    }
 }

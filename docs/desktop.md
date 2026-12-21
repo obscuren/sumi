@@ -12,9 +12,19 @@ keeps separate persistent disks in `run/disk.img` for x86 and
 `run/aarch64/disk.img` for ARM. See [running ARM](arm64.md) for firmware,
 acceleration and isolated tests.
 
-Provide at least one account in the [normal account format](../xtask/src/accounts.rs)
-in this worktree's Git-ignored `conf/accounts.local`. Graphical startup
-on ARM uses disposable test accounts for headless checks and requires the owner file for interactive login. A new disk takes its initial
+Stop other users of the image before inspecting an existing disk.
+To skip the ordinary host refresh, use
+[`cargo xtask run --recovery`](kura.md#start-the-independent-recovery-console).
+Holding Shift during an ordinary start selects recovery after the host
+has had the opportunity to refresh the system. The
+[recovery menu](users/kurafs/independent-recovery.md) offers a read-only
+damage check. Detailed reports require a current administrator’s password.
+
+For development account seeding, provide at least one account in the
+[normal account format](../xtask/src/accounts.rs) in this worktree's
+Git-ignored `conf/accounts.local`. The ordinary interactive x86 graphical
+build requires that file. ARM headless checks use disposable accounts.
+A new seeded disk takes its initial
 accounts from the seed. Editing the host file does not reset accounts or
 passwords already stored on Kura. Use the guest's account tools for changes.
 
@@ -46,7 +56,7 @@ alone and reports an error. Back up the staging image before adding
 Keep the original disk safe and stop QEMU before switching disks.
 The 128 MiB `kura-image` without `--run` is for Kura boot checks.
 
-On a healthy run disk, `run` first brings the sealed `/sys` up to the new build
+On an eligible healthy run disk, an ordinary interactive `run` first brings the sealed `/sys` up to the new build
 (all or nothing, before QEMU starts, and silently when it is already current).
 If the disk has a Kura partition but this build cannot open it, `run` leaves it
 in place, prints that `/sys` was not refreshed and why (for a pool from before the

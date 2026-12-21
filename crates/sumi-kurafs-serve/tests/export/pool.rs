@@ -73,6 +73,156 @@ fn job_from(sel: Vec<Selected>, commit: u64) -> Job {
 }
 
 #[test]
+fn owner_selection_requires_a_current_home_and_an_exact_live_path() {
+    let (img, volume) = pool_image(b"private");
+    let home = [4; 16];
+    let mut pool = Pool::open(SimDisk::from_image(img.clone()), Mode::ReadOnly).unwrap();
+    let mut choose =
+        |name, uid, id, path: &str| export::Selection::for_owner(&mut pool, name, uid, id, path);
+    for (name, uid, id) in [
+        ("test", 1001, home),    // the login now names another uid
+        ("test", 1000, [8; 16]), // the home was replaced
+        ("other", 1000, home),
+        ("../service/accountd", 1000, home),
+        ("test", 0, home),
+    ] {
+        assert!(choose(name, uid, id, "").is_err());
+    }
+    for path in [
+        "/",
+        "../test",
+        "/home/test",
+        "photos/",
+        "photos//a.jpg",
+        "photos/./a.jpg",
+        "photos/../notes.txt",
+        "photos/link",
+        "photos/link/a.jpg",
+        ".versions/a",
+        "photos/.versions",
+        "notes.txt/child",
+        "missing",
+    ] {
+        assert!(choose("test", 1000, home, path).is_err(), "{path}");
+    }
+    let (f, single) = choose("test", 1000, home, "photos/a.jpg").unwrap();
+    assert_eq!(f.vol, volume);
+    assert_eq!(single.files.len(), 1);
+    assert_eq!(single.files[0].file, f);
+    assert_eq!(single.files[0].path, vec![b"a.jpg".to_vec()]);
+    assert!(single.files[0].private);
+    let (_, subtree) = choose("test", 1000, home, "photos").unwrap();
+    assert_eq!(subtree.files.len(), 2);
+    assert!(subtree.files.iter().all(|f| f.path.len() == 1 && f.private));
+    let (_, whole) = choose("test", 1000, home, "").unwrap();
+    assert_eq!(whole.files.len(), 3);
+    assert!(whole.skipped.iter().all(|s| s.path.is_empty()));
+    assert_eq!(pool.into_disk().image(), img);
+}
+
+#[test]
+fn a_personal_walk_checks_the_owner_bits_and_never_names_hidden_entries() {
+    let (img, v) = pool_image(b"private");
+    let mut p = Pool::open(SimDisk::from_image(img), Mode::ReadWrite).unwrap();
+    let photos = p.lookup(v, ROOT_OBJ, b"photos").unwrap().unwrap();
+    // Search-only owner mode permits lookup by name but not enumeration.
+    p.set_mode(v, photos, 0o177, T).unwrap();
+    p.create(v, ROOT_OBJ, b"other", ObjKind::File, owner(1001, 0o777), T)
+        .unwrap();
+    p.create(
+        v,
+        ROOT_OBJ,
+        b"blocked",
+        ObjKind::File,
+        owner(1000, 0o077),
+        T,
+    )
+    .unwrap();
+    let parent = p
+        .create(v, ROOT_OBJ, b"sealed", ObjKind::Dir, owner(1000, 0o477), T)
+        .unwrap();
+    p.create(v, parent, b"leaf", ObjKind::File, owner(1000, 0o777), T)
+        .unwrap();
+    let foreign = p
+        .create(v, ROOT_OBJ, b"foreign", ObjKind::Dir, owner(1001, 0o777), T)
+        .unwrap();
+    p.create(v, foreign, b"leaf", ObjKind::File, owner(1000, 0o777), T)
+        .unwrap();
+    p.commit(T).unwrap();
+    assert!(export::Selection::for_owner(&mut p, "test", 1000, [4; 16], "").is_err());
+    let mut p = Pool::open(p.into_disk(), Mode::ReadOnly).unwrap();
+    let mut choose = |path| export::Selection::for_owner(&mut p, "test", 1000, [4; 16], path);
+    for path in ["photos", "other", "blocked", "sealed/leaf", "foreign/leaf"] {
+        assert!(choose(path).is_err(), "{path}");
+    }
+    assert_eq!(choose("photos/b.jpg").unwrap().1.files.len(), 1);
+    let (_, sel) = choose("").unwrap();
+    assert_eq!(sel.files.len(), 1);
+    assert_eq!(sel.files[0].path, vec![b"notes.txt".to_vec()]);
+    assert_eq!(sel.skipped.len(), 5);
+    assert!(
+        sel.skipped
+            .iter()
+            .all(|s| s.path.is_empty() && s.why == SkipReason::Private)
+    );
+}
+
+#[test]
+fn owner_selection_refuses_a_home_pending_removal() {
+    let (img, v) = pool_image(b"private");
+    let mut p = Pool::open(SimDisk::from_image(img), Mode::ReadWrite).unwrap();
+    p.prepare_home(v, 1000, T).unwrap();
+    let mut p = Pool::open(p.into_disk(), Mode::ReadOnly).unwrap();
+    assert!(export::Selection::owner_home(&mut p, "test", 1000).is_err());
+}
+
+#[test]
+fn rescue_charges_each_ancestor_and_refuses_a_partial_selection() {
+    let (img, v) = pool_image(b"private");
+    let mut p = Pool::open(SimDisk::from_image(img), Mode::ReadWrite).unwrap();
+    p.set_mode(v, ROOT_OBJ, 0o755, T).unwrap();
+    let parent = "x".repeat(160);
+    let mut d = ROOT_OBJ;
+    for _ in 0..64 {
+        d = p
+            .create(v, d, parent.as_bytes(), ObjKind::Dir, owner(1000, 0o755), T)
+            .unwrap();
+    }
+    // The 52 leaf paths alone hold 3,380 components. Ancestor names
+    // repeated in a path count, including each component's Vec storage.
+    for i in 0..52 {
+        p.create(
+            v,
+            d,
+            i.to_string().as_bytes(),
+            ObjKind::File,
+            owner(1000, 0o644),
+            T,
+        )
+        .unwrap();
+    }
+    p.commit(T).unwrap();
+    let mut p = Pool::open(p.into_disk(), Mode::ReadOnly).unwrap();
+    for result in [
+        export::Selection::for_owner(&mut p, "test", 1000, [4; 16], "")
+            .map(|(_, selection)| selection),
+        export::select_public(&mut p, View::Live, v, ROOT_OBJ, true),
+    ] {
+        assert_eq!(result, Err(export::SourceFault::SelectionTooLarge));
+    }
+    let smaller = [parent.as_str(); 6].join("/");
+    let (_, sel) = export::Selection::for_owner(&mut p, "test", 1000, [4; 16], &smaller).unwrap();
+    assert_eq!(sel.files.len(), 52);
+    assert_eq!(
+        select(&mut p, View::Live, v, ROOT_OBJ, true)
+            .unwrap()
+            .files
+            .len(),
+        55
+    );
+}
+
+#[test]
 fn a_read_only_pool_exports_byte_for_byte_and_its_disk_is_unchanged() {
     let big = pattern(2, 300_000);
     let (img, v) = pool_image(&big);
@@ -330,6 +480,63 @@ fn the_public_selection_takes_only_what_everyone_may_read() {
             b"peekseen.txt".to_vec()
         ]
     );
+}
+
+/// S02. A source may carry set-id and sticky bits. They survive selection
+/// on an otherwise public file but grant no rights, even to its owner.
+/// The current engine rejects symlink creation, so also exercise the same
+/// classifier on a symlink inode instead of silently omitting this case.
+#[test]
+fn public_selection_uses_the_inode_kind_and_rejects_service_storage() {
+    use export::{PublicAccess, select_public};
+    use sumi_ramfs::Who;
+    let mut p = Pool::format(
+        SimDisk::new(64 << 20),
+        &FormatOptions {
+            pool_uuid: SOURCE.pool,
+            device_uuid: [2; 16],
+            install_uuid: [3; 16],
+            now_ns: T,
+        },
+    )
+    .unwrap();
+    let dir = owner(90, 0o1777);
+    let v = p
+        .create_volume("etc", [4; 16], VolumeKind::File, dir, T)
+        .unwrap();
+    let file = p
+        .create(v, ROOT_OBJ, b"visible", ObjKind::File, owner(90, 0o7755), T)
+        .unwrap();
+    p.create(v, ROOT_OBJ, b"hidden", ObjKind::File, owner(90, 0o7700), T)
+        .unwrap();
+    let service = p
+        .create_volume("var", [5; 16], VolumeKind::Service, dir, T)
+        .unwrap();
+    let named = p
+        .create_volume("service/data", [6; 16], VolumeKind::File, dir, T)
+        .unwrap();
+    p.commit(T).unwrap();
+    let mut p = Pool::open(p.into_disk(), Mode::ReadOnly).unwrap();
+    let who = Who::new(90, 90, &[]);
+    let access = PublicAccess::new(&who);
+    let mut inode = p.stat(v, file).unwrap();
+    assert!(access.read(&inode));
+    inode.kind = ObjKind::Symlink;
+    assert!(!access.read(&inode) && !access.search(&inode) && !access.list(&inode));
+    let sel = select_public(&mut p, View::Live, v, ROOT_OBJ, true).unwrap();
+    assert_eq!(sel.files.len(), 1);
+    assert_eq!((sel.files[0].file.obj, sel.files[0].mode), (file, 0o7755));
+    assert_eq!(sel.skipped.len(), 1);
+    assert_eq!(sel.skipped[0].why, SkipReason::Private);
+    for (vol, reachable) in [(service, true), (named, true), (v, false)] {
+        let sel = access
+            .select(&mut p, View::Live, vol, ROOT_OBJ, reachable)
+            .unwrap();
+        assert!(sel.files.is_empty());
+        assert_eq!(sel.skipped.len(), 1);
+        assert_eq!(sel.skipped[0].why, SkipReason::Private);
+        assert!(sel.skipped[0].path.is_empty());
+    }
 }
 
 /// 6K-6a: the job id is the export's: the same source cut, directory and target give the

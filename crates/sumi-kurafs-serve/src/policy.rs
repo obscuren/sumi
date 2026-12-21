@@ -123,8 +123,9 @@ impl<D: Disk> Fs<D> {
         self.pool.fault_unwritten()
     }
 
-    /// [`Pool::fault_unwritten_at_stop`]: every pending request counts, since no worker runs
-    /// after the stop; in tests, also `mark_without_room`.
+    /// [`sumi_kurafs::Pool::fault_unwritten_at_stop`] counts every pending
+    /// request because no worker runs after the stop. Tests can also
+    /// simulate a full pool with `mark_without_room`.
     fn fault_unwritten_at_stop(&self) -> bool {
         #[cfg(test)]
         if self.mark_without_room {

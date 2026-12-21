@@ -120,6 +120,13 @@ fn a_resumable_purge_is_never_replayed_by_a_host_refresh() {
     let before = fs::read(&path).unwrap();
     let listing = snapshot(&root);
     let files = sys_list();
+    for guest in [crate::guest::Guest::X86, crate::guest::Guest::Arm] {
+        let (_lock, selected) = RunMode::Recovery
+            .attach(guest, &path, Some(&files))
+            .unwrap();
+        assert_eq!(selected, Some(path.as_path()));
+        assert!(fs::read(&path).unwrap() == before);
+    }
     let done = refresh_sys(&path, &files, 5);
     assert!(matches!(done, Refresh::Unsafe(_)), "{done:?}");
     let (_lock, selected) = lock_run_disk(&path).unwrap();

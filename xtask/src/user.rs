@@ -37,8 +37,8 @@ enum In {
     /// The ramdisks whose boots serve a Kura pool (`kurafsd`, phase 10 stage 3): the shipped
     /// one, the login boot's, the Doom boot's and the Kura boot's.
     Pools,
-    /// The ramdisks that carry the rescue stage (`etc/rescue.conf`, KuraFS 6J-5): the shipped
-    /// one alone (`image::config_files`). Its programs ([`RESCUE_SET`], 6J-6) run with no
+    /// Both interactive profiles carry the rescue stage (`etc/rescue.conf`).
+    /// Its programs ([`RESCUE_SET`], 6J-6) run with no
     /// installed system, so they lie in the boot module beside the early set.
     Rescue,
 }
@@ -46,12 +46,22 @@ enum In {
 /// The programs the shipped boot module holds for the rescue stage (KuraFS 6J-6; recovery
 /// contract "Entry and trust": "Use the early boot module for … one local console, storage
 /// tools, recovery UI, Fude and the boot-resident `kura` command"; owner ruling Q7): Fude, the
-/// `kura` tool, the menu (`rescue`, 6J-7), the console's login piece
-/// (`rescued`) and `ramfsd` for the volatile `/tmp`. Fude, `kura` and `ramfsd` are in `sys` as
-/// well, for a normal start: these are second copies, in `bin/` of the boot module.
+/// `kura` tool, the public browsing commands `ls` and `cat`, the menu
+/// (`rescue`, 6J-7), the console's login piece (`rescued`) and `ramfsd`
+/// for the volatile `/tmp`. The normal system keeps its own copies of
+/// the shell, commands and `ramfsd` in `sys`.
 // Only the tests read it (they check `PROGRAMS` against it); it names the set for the docs.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const RESCUE_SET: [&str; 5] = ["fude", "kura", "ramfsd", "rescue", "rescued"];
+pub(crate) const RESCUE_SET: [&str; 8] = [
+    "account-check",
+    "cat",
+    "fude",
+    "kura",
+    "ls",
+    "ramfsd",
+    "rescue",
+    "rescued",
+];
 
 impl In {
     /// Whether `ramdisk` holds a program that is `self`.
@@ -77,7 +87,7 @@ impl In {
                     | Ramdisk::DesktopControl
             ),
             In::Kura => ramdisk == Ramdisk::Kura,
-            In::Rescue => ramdisk == Ramdisk::Normal,
+            In::Rescue => ramdisk.has_rescue(),
             In::Pools => matches!(
                 ramdisk,
                 Ramdisk::Normal
@@ -356,8 +366,15 @@ const PROGRAMS: &[Program] = &[
         place: Some((Where::Boot, "bin/kurafsd", In::Pools)),
     },
     // The rescue stage's programs (KuraFS 6J-6, [`RESCUE_SET`]): the console's login piece, the
-    // menu (6J-7), and second copies of `ramfsd`, the `kura` tool and Fude
-    // (below), in the shipped boot module alone.
+    // menu (6J-7), and second copies of `ramfsd`, the commands and Fude
+    // (below), in the console and graphical boot modules.
+    Program {
+        package: "accountd",
+        bin: "account-check",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/account-check", In::Rescue)),
+    },
     Program {
         package: "rescued",
         bin: "rescued",
@@ -385,6 +402,22 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         place: Some((Where::Boot, "bin/kura", In::Rescue)),
+    },
+    // Browse hands the console to Fude. Its PATH contains only /boot/bin.
+    // The same server-side public walk applies to both commands (K-R4).
+    Program {
+        package: "tools",
+        bin: "ls",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/ls", In::Rescue)),
+    },
+    Program {
+        package: "tools",
+        bin: "cat",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/cat", In::Rescue)),
     },
     // The login service (plan 7d Task 4).
     Program {
@@ -2479,7 +2512,7 @@ mod tests {
     }
 
     /// KuraFS 6J-6: the shipped build's `std` programs (both architectures) are built once each,
-    /// though `ramfsd` and `kura` are placed twice (in `sys` and in the boot module): the pairs
+    /// though some are placed twice (in `sys` and in the boot module). The pairs
     /// are unique, hold every `std` program of the build, and nothing else.
     #[test]
     fn a_program_placed_twice_is_built_once() {
@@ -2494,7 +2527,12 @@ mod tests {
             let mut unique = pairs.clone();
             unique.dedup();
             assert_eq!(pairs, unique, "{guest:?}");
-            for twice in [("ramfsd", "ramfsd"), ("tools", "kura")] {
+            for twice in [
+                ("ramfsd", "ramfsd"),
+                ("tools", "kura"),
+                ("tools", "ls"),
+                ("tools", "cat"),
+            ] {
                 assert_eq!(
                     std.iter().filter(|p| (p.package, p.bin) == twice).count(),
                     2
@@ -2514,14 +2552,48 @@ mod tests {
         }
     }
 
+    /// The Browse screen suggests `ls /pool/etc`. Fude runs with /boot/bin
+    /// alone on PATH. Ensure the listing and file reader both work without
+    /// mounting the installed system or copying them onto unrelated images.
+    #[test]
+    fn recovery_shell_has_the_public_browsing_tools() {
+        for guest in [crate::guest::Guest::X86, crate::guest::Guest::Arm] {
+            for profile in RAMDISKS {
+                for tool in ["bin/ls", "bin/cat"] {
+                    let copies = programs_for(guest)
+                        .filter_map(|program| program.in_ramdisk(profile))
+                        .filter(|&path| path == tool)
+                        .count();
+                    assert_eq!(
+                        copies,
+                        usize::from(matches!(profile, Ramdisk::Normal | Ramdisk::Graphical)),
+                        "{guest:?} {profile:?} {tool}"
+                    );
+                }
+            }
+        }
+    }
+
     /// KuraFS 6J-6 (recovery contract "Entry and trust"; owner ruling Q7): the shipped boot
-    /// module holds the early set and the rescue set, Fude, `kura`, the menu (`rescue`),
-    /// `rescued` and `ramfsd`, on both architectures, and nothing more; no other ramdisk holds
-    /// the rescue set's copies (the test images carry no rescue stage). Every program the
+    /// module holds the early set and the rescue set, Fude, `kura`, `ls`, `cat`, the menu (`rescue`),
+    /// `rescued` and `ramfsd`, on both architectures. The graphical image carries the same
+    /// independent copies beside its desktop services. Every program the
     /// rescue stage names below `/boot/bin/`, and every program `rescued` starts, is there.
     #[test]
     fn the_boot_module_holds_the_rescue_set() {
-        assert_eq!(RESCUE_SET, ["fude", "kura", "ramfsd", "rescue", "rescued"]);
+        assert_eq!(
+            RESCUE_SET,
+            [
+                "account-check",
+                "cat",
+                "fude",
+                "kura",
+                "ls",
+                "ramfsd",
+                "rescue",
+                "rescued"
+            ]
+        );
         let early = [
             "consoled",
             "devd",
@@ -2555,7 +2627,13 @@ mod tests {
                 Some(format!("bin/{}", p.bin).as_str())
             );
             for other in RAMDISKS.into_iter().filter(|&r| r != Ramdisk::Normal) {
-                assert_eq!(p.in_ramdisk(other), None, "{} in {other:?}", p.bin);
+                let expected = (other == Ramdisk::Graphical).then(|| format!("bin/{}", p.bin));
+                assert_eq!(
+                    p.in_ramdisk(other),
+                    expected.as_deref(),
+                    "{} in {other:?}",
+                    p.bin
+                );
             }
             for ramdisk in RAMDISKS {
                 assert_eq!(p.in_image(ramdisk), None, "{}", p.bin);
@@ -2563,8 +2641,10 @@ mod tests {
         }
         // The first copies stay where a normal start finds them.
         for (bin, path) in [
+            ("cat", "bin/cat"),
             ("fude", "bin/fude"),
             ("kura", "bin/kura"),
+            ("ls", "bin/ls"),
             ("ramfsd", "services/ramfsd"),
         ] {
             assert!(
@@ -2582,16 +2662,23 @@ mod tests {
             .lines()
             .filter_map(|l| l.trim().strip_prefix("program = /boot/bin/"))
             .collect();
-        assert_eq!(named, ["kurafsd", "ramfsd", "rescued", "consoled"]);
+        assert_eq!(
+            named,
+            ["kurafsd", "ramfsd", "rescued", "consoled", "account-check"]
+        );
         for name in named.iter().chain(&["fude", "rescue"]) {
             assert!(boot.contains(name), "{name}: {boot:?}");
         }
-        // The rescue stage goes into the shipped ramdisk alone.
+        // Both boot profiles must work even when no installed program can run.
         for ramdisk in RAMDISKS {
             let staged = crate::image::config_files(ramdisk, false)
                 .iter()
                 .any(|(at, _)| *at == "etc/rescue.conf");
-            assert_eq!(staged, ramdisk == Ramdisk::Normal, "{ramdisk:?}");
+            assert_eq!(
+                staged,
+                matches!(ramdisk, Ramdisk::Normal | Ramdisk::Graphical),
+                "{ramdisk:?}"
+            );
         }
     }
 

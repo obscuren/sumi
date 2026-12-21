@@ -71,7 +71,7 @@ fn a_published_file_damaged_since_counts_nothing_and_the_disk_takes_no_writes() 
         .unwrap()
         .text();
     assert!(
-        text.contains("Format it on another computer and export again"),
+        text.contains("Preserve earlier copies and use another disk"),
         "{text}"
     );
     assert!(!text.contains("checker"), "{text}");
@@ -1027,4 +1027,60 @@ fn a_reservation_alone_keeps_its_numbers_from_the_next_run() {
         "{first:?} reused in {:?}",
         second.borrow()
     );
+}
+
+#[test]
+fn cancel_at_final_progress_still_settles_without_claiming_success() {
+    let (mut src, sels) = world(&[("a", pattern(1, 10))]);
+    let j = job(sels);
+    let mut dev = fresh();
+    let mut w = Stopper {
+        at: Box::new(|p| p.files_done == 1),
+        seen: Vec::new(),
+    };
+    let r = watched(&mut dev, &mut src, &j, &mut w);
+    assert_eq!(r.stopped, Some(Stop::Cancelled));
+    oracle(&dev).assert_clean();
+    let mut d = open(&mut dev);
+    let checked = export::check(&mut d, &j).unwrap();
+    assert_eq!((checked.kept.len(), checked.closed), (1, false));
+}
+
+/// Stop after the first completed file, precisely when a subsequent
+/// batch flush reaches the device. The next file occupies a single
+/// chunk and would escape a check only between chunks.
+#[test]
+fn cancel_during_batch_flush_never_starts_the_next_single_chunk_file() {
+    let (mut src, sels) = world(&[("a", pattern(1, 10)), ("b", pattern(2, 10))]);
+    let mut j = job(sels);
+    j.options.batch_files = 1;
+    let (mut dev, log) = MemDevice::recording(fresh().data);
+    let at_first = std::cell::Cell::new(None);
+    let mut w = Stopper {
+        at: Box::new(move |p| {
+            if p.files_done != 1 {
+                return false;
+            }
+            let count = log
+                .borrow()
+                .iter()
+                .filter(|o| matches!(o, fat::Op::Flush))
+                .count();
+            match at_first.get() {
+                Some(n) => count > n,
+                None => {
+                    at_first.set(Some(count));
+                    false
+                }
+            }
+        }),
+        seen: Vec::new(),
+    };
+    let r = watched(&mut dev, &mut src, &j, &mut w);
+    assert_eq!(r.stopped, Some(Stop::Cancelled));
+    assert_eq!(r.files[0].outcome, Outcome::Exported);
+    assert_eq!(r.files[1].outcome, Outcome::NotAttempted);
+    let checked = oracle(&dev);
+    checked.assert_clean();
+    assert!(checked.file("/Recovered/b").is_none());
 }

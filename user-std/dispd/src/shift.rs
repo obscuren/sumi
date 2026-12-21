@@ -1,6 +1,8 @@
 //! The startup Shift latch (KuraFS stage 6, 6J-3; recovery spec "Entry and trust"): whether
 //! the person at the machine held Shift as it started, which `init` asks once per boot on the
 //! startup-key connection ([`sumi_proto::screen::startup`]) to choose the rescue console.
+//! On terminal recovery failure the same private connection accepts
+//! [`ShowRecoveryLog`] independently of the latch (Stage 7B, D16 and K-R3).
 //!
 //! `dispd` is the only reader of the keyboard (D7), and a driver drops the events from before
 //! `dispd` opened it (`sumi_rt::driver::InputServer`: a node without a reader drops them), so
@@ -31,7 +33,9 @@
 
 use sumi_proto::header::Header;
 use sumi_proto::input::{self, InputEvent};
-use sumi_proto::screen::startup::{STARTUP_KEY, StartupKey, StartupShift};
+use sumi_proto::screen::startup::{
+    SHOW_RECOVERY_LOG, STARTUP_KEY, ShowRecoveryLog, StartupKey, StartupShift,
+};
 use sumi_proto::{BAD_MESSAGE, Status, UNSUPPORTED};
 
 use crate::access::Access;
@@ -153,6 +157,8 @@ impl ShiftLatch {
 /// What `dispd` does with a request that is the startup key's business ([`ask`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {
+    /// Ask the display to show the restart instruction immediately.
+    ShowRecoveryLog,
     /// Answer it now with the latched answer.
     Answer(StartupShift),
     /// Keep it (its connection and transaction id) and answer it when the latch decides.
@@ -165,16 +171,10 @@ pub enum Ask {
     Ignore,
 }
 
-/// Whether the message with `header` (all of it `msg`, carrying `handles` handles) on a
-/// connection opened as `access` is the startup key's business, and what to do with it:
-/// `None` for every message that is neither a [`STARTUP_KEY`] request nor on the startup-key
-/// connection. `answer` is the latch's ([`ShiftLatch::answer`]).
-///
-/// - A [`STARTUP_KEY`] on any connection but [`Access::StartupKey`] is [`Ask::Denied`], before
-///   its bytes are looked at.
-/// - On the startup-key connection: an event is ignored; another ordinal is `UNSUPPORTED`; a
-///   request that does not decode strictly ([`StartupKey::decode`]) or carries handles is
-///   `BAD_MESSAGE`; else the answer, or [`Ask::Wait`] until there is one.
+/// Dispatch both private startup requests. Refuse them on every other
+/// connection before examining the body. Return `None` for unrelated traffic.
+/// Only [`STARTUP_KEY`] waits for [`ShiftLatch::answer`]. A failure can
+/// precede any Shift answer, including on an explicit recovery launch.
 pub fn ask(
     access: Option<Access>,
     header: &Header,
@@ -183,13 +183,19 @@ pub fn ask(
     answer: Option<StartupShift>,
 ) -> Option<Ask> {
     let ours = access == Some(Access::StartupKey);
-    if !ours && header.ordinal != STARTUP_KEY {
+    if !ours && !matches!(header.ordinal, STARTUP_KEY | SHOW_RECOVERY_LOG) {
         return None;
     }
     Some(if header.txid == 0 {
         Ask::Ignore
     } else if !ours {
         Ask::Denied
+    } else if header.ordinal == SHOW_RECOVERY_LOG {
+        if handles == 0 && ShowRecoveryLog::decode(msg).is_ok() {
+            Ask::ShowRecoveryLog
+        } else {
+            Ask::Refuse(BAD_MESSAGE)
+        }
     } else if header.ordinal != STARTUP_KEY {
         Ask::Refuse(UNSUPPORTED)
     } else if handles != 0 || StartupKey::decode(msg).is_err() {

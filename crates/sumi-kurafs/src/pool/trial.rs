@@ -27,8 +27,9 @@
 //! revision and the feature bits, from the manifest in its tree); the list
 //! marks every other system other than the default as refused, with why;
 //! and the start falls back to the default for an incompatible trial as for
-//! a missing or unusable one. Not covered: account and service schemas and
-//! irreversible migrations, which have no version to compare yet.
+//! a missing or unusable one. Stage 7D adds a single data version and
+//! checks the stored accounts and services before a record change.
+//! Discard can still release a trial whose sealed image is missing.
 use super::compat::{Compatibility, Incompatibility};
 use super::system::Fault;
 use super::{Disk, Error, Pool};
@@ -88,8 +89,8 @@ pub enum TrialRefusal {
     /// The record names no default system: the disk must be recreated
     /// (owner ruling 2026-12-19, K-L2 ruling 10).
     NoDefault,
-    /// Try: the pool has unsaved changes; the system must be in the newest
-    /// durable root.
+    /// The pool has unsaved changes. A record update must use the
+    /// system and service data from the newest durable root.
     Uncommitted,
     /// Try: no live volume has this uuid. Keep: the consumed trial's volume
     /// is gone.
@@ -120,6 +121,9 @@ impl core::fmt::Display for TrialRefusal {
                 "the system's manifest (etc/system) cannot be read, a sign of damage, so what \
                  it was made for is unknown and it cannot be tried or kept until the damage is \
                  repaired; a scrub finds such damage"
+            }
+            TrialRefusal::Incompatible(_, why @ Incompatibility::Data) => {
+                return write!(f, "{why}");
             }
             TrialRefusal::Incompatible(_, why) => {
                 return write!(
@@ -169,7 +173,7 @@ impl<D: Disk> Pool<D> {
     /// volume and every system the record names. The default first, then the
     /// trial, then the rest by volume name. Writes nothing; reads from the
     /// disk the manifest of every usable system other than the default
-    /// (`compatibility`, 6L-3b).
+    /// and checks the stored service data for this list (7D).
     pub fn systems(&mut self) -> Result<Vec<SystemEntry>, Error> {
         self.usable()?;
         let record = self.install;
@@ -212,9 +216,12 @@ impl<D: Disk> Pool<D> {
                 compatibility: Compatibility::NotChecked,
             });
         }
+        // The entire list comes from one pinned view. Inspect service
+        // data at most once here, but never carry it across a request.
+        let mut data = None;
         for entry in &mut out {
             if let (false, Ok(vol)) = (entry.default, self.system_volume(entry.uuid)) {
-                entry.compatibility = match self.compatibility(vol) {
+                entry.compatibility = match self.compatibility_in_view(vol, &mut data) {
                     Ok(()) => Compatibility::Compatible,
                     Err(why) => Compatibility::Incompatible(why),
                 };
@@ -223,13 +230,12 @@ impl<D: Disk> Pool<D> {
         Ok(out)
     }
 
-    /// What would refuse `choice` now, before anything is written, or `None`
-    /// if the record allows it. The rescue menu shows each refusal next to
-    /// its disabled choice. It does not check the mode, so a read-only pool
-    /// previews what a writable one would do; [`Pool::choose_trial`] answers
-    /// `ReadOnly` there. A try or keep of a usable system is refused last if
-    /// it is not compatible (6L-3b). Writes nothing; reads from the disk
-    /// only that system's manifest.
+    /// Return the first reason to refuse `choice` or `None` if the checks
+    /// pass. The recovery menu reports this reason during authenticated
+    /// review. This method reads the stored data without changing it,
+    /// so a read-only mount can preview a decision that [`Pool::choose_trial`]
+    /// would refuse there. Try and Keep also check the candidate manifest.
+    /// Discard must remain possible when the trial volume itself is missing.
     pub fn trial_refusal(&mut self, choice: TrialChoice) -> Option<TrialRefusal> {
         let Some(record) = self.install else {
             return Some(TrialRefusal::NoRecord);
@@ -262,8 +268,12 @@ impl<D: Disk> Pool<D> {
                 Some(TrialRefusal::NoTrial)
             }
             (TrialChoice::Keep, TrialState::Armed(armed)) => Some(TrialRefusal::NotStarted(armed)),
+            _ if self.uncommitted() => Some(TrialRefusal::Uncommitted),
             (TrialChoice::Keep, TrialState::Consumed(trial)) => volume(self, trial),
-            (TrialChoice::Discard, _) => None,
+            (TrialChoice::Discard, TrialState::Armed(id) | TrialState::Consumed(id)) => self
+                .trial_data()
+                .err()
+                .map(|why| TrialRefusal::Incompatible(id, why)),
         }
     }
 
@@ -295,7 +305,8 @@ impl<D: Disk> Pool<D> {
     /// Clear an armed or a consumed trial: the selector becomes none and the
     /// default stays. Answers the trial's uuid; `NotFound` with no trial,
     /// writing nothing. The trial's volume need not be usable, so a broken
-    /// trial can always be dropped. Once discarded, the system is no longer
+    /// trial can still be dropped on a compatible, settled data root. Once
+    /// discarded, the system is no longer
     /// protected from `remove_volume` (unless it is the default).
     pub fn discard_trial(&mut self) -> Result<Guid, Error> {
         self.writable()?;
@@ -303,6 +314,10 @@ impl<D: Disk> Pool<D> {
         let (TrialState::Armed(trial) | TrialState::Consumed(trial)) = record.trial else {
             return Err(Error::NotFound);
         };
+        if self.uncommitted() {
+            return Err(Error::Busy);
+        }
+        self.trial_data().map_err(|_| Error::Invalid)?;
         self.publish_install(|r| {
             Ok(InstallRecord {
                 trial: TrialState::None,

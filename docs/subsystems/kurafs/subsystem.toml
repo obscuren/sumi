@@ -4,10 +4,10 @@ name = "KuraFS"
 description = "Sumi's persistent filesystem"
 
 [documentation]
-users = ["file-recovery"]
-developers = ["file-recovery"]
-administration = ["file-recovery"]
-internals = ["file-recovery"]
-reference = ["file-recovery"]
-contributing = ["file-recovery"]
-engineering = ["file-recovery"]
+users = ["file-recovery", "independent-recovery"]
+developers = ["file-recovery", "independent-recovery"]
+administration = ["file-recovery", "independent-recovery"]
+internals = ["file-recovery", "independent-recovery"]
+reference = ["file-recovery", "independent-recovery"]
+contributing = ["file-recovery", "independent-recovery"]
+engineering = ["file-recovery", "independent-recovery"]

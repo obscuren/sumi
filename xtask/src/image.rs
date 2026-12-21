@@ -239,9 +239,9 @@ pub(crate) fn program_mode(path: &str) -> u16 {
 /// (`bin/<name>`, Doom's and its WAD included), `made` the files xtask makes for it (Fude's
 /// completion files, [`made_sys_files`]). Every build gets the made file `etc/image`, which
 /// names the system image's layout, and the made file `etc/system`, the system manifest
-/// ([`system_manifest`], KuraFS 6L-3b) that says which architecture, pool format and feature
-/// bits the system was built for, so the storage engine offers and boots it as a trial only
-/// where it can run. Every program in `bin/` must be position-independent and
+/// ([`system_manifest`], KuraFS 6L-3b) that says which architecture, pool format, feature
+/// bits and data version the system supports. The storage engine offers and boots it as a
+/// trial only where it can run. Every program in `bin/` must be position-independent and
 /// laid out as its kind must be ([`crate::pie::check_image`], invariant M9), and a build that
 /// is given files must have a program there (every build's has the tools at least; with none
 /// the checks would pass over nothing).
@@ -268,7 +268,7 @@ pub(crate) fn sys_files(
 /// The system manifest of a build for `guest` (KuraFS 6L-3b, owner ruling 2026-12-19; format
 /// spec "System manifest (6L-3b)"): `etc/system`, mode `0o644`, the bytes
 /// `sumi_kurafs::SystemManifest::for_arch` encodes for the guest's architecture with the pool
-/// format and feature bits of the engine xtask links, which is the engine the build's
+/// format, feature bits and data version of the engine xtask links, the same engine the build's
 /// `kurafsd` runs. A sealed system without it is never offered, armed or booted as a trial.
 pub(crate) fn system_manifest(guest: crate::guest::Guest) -> SysFile {
     let arch = match guest {
@@ -588,10 +588,16 @@ const CONFIG_FILES: &[(&str, &str)] = &[
     ("etc/policy.conf", "user/conf/policy.conf"),
 ];
 
-/// The rescue stage (KuraFS 6J-5, `sumi_config::RESCUE_CONFIG`): only the normal ramdisk has
-/// it. `init` holds the first stage's `kurafsd` back until it has the Shift answer and starts
-/// `kurafsd rescue` instead on rescue; the test images carry none, so their boots start as
-/// before.
+impl Ramdisk {
+    /// Keep the service graph and its independent programs together. Both
+    /// profiles must recover without running anything from the installed disk.
+    pub(crate) fn has_rescue(self) -> bool {
+        matches!(self, Self::Normal | Self::Graphical)
+    }
+}
+
+/// The rescue stage replaces the held storage writer on early recovery
+/// and starts after teardown and drain on late fallback.
 const RESCUE_CONFIG_FILE: (&str, &str) = ("etc/rescue.conf", "user/conf/rescue.conf");
 
 /// The files of [`CONFIG_FILES`] the services boot's ramdisk replaces.
@@ -744,6 +750,16 @@ fn desktop_profile(base: &str, which: Ramdisk, budget: DesktopBudget) -> String 
             &format!("frames:{} processes:1", budget.window),
         )
     };
+    // The rescue stage can replace only a suffix of the first stage.
+    // Keep the deferred window server ahead of the held storage writer.
+    // This also preserves the reverse stop order of every running service.
+    if graphical {
+        return base.replacen(
+            "[service kurafsd]",
+            &format!("{extra}\n[service kurafsd]"),
+            1,
+        );
+    }
     format!("{base}\n{extra}")
 }
 
@@ -823,10 +839,56 @@ pub(crate) fn config_files(ramdisk: Ramdisk, local: bool) -> Vec<(&'static str, 
             (path, swap.map_or(src, |&(_, s)| s))
         })
         .collect();
-    if ramdisk == Ramdisk::Normal {
+    if ramdisk.has_rescue() {
         files.push(RESCUE_CONFIG_FILE);
     }
     files
+}
+
+/// Request recovery by replacing the first-stage name in the *boot module*.
+/// A separate optional flag would let a truncated module silently fall back
+/// to ordinary startup. Even an old init cannot find an ordinary graph here.
+/// Preserve all other files, including the installation pin, byte for byte.
+pub(crate) fn recovery_module(initrd: &[u8]) -> Result<Vec<u8>, String> {
+    use sumi_initrd::{Archive, EntryKind};
+    let relative = |path: &'static str| path.strip_prefix("/boot/").expect("boot path");
+    let ordinary = relative(sumi_config::BOOT_CONFIG);
+    let explicit = relative(sumi_config::RECOVERY_CONFIG);
+    let rescue = relative(sumi_config::RESCUE_CONFIG);
+    let mut out = Writer::new();
+    let mut first = None;
+    let mut stage = None;
+    for entry in Archive::new(initrd).entries() {
+        let entry = entry.map_err(|e| format!("recovery module: {e:?}"))?;
+        let path = entry.path();
+        if path == explicit
+            || ((path == ordinary || path == rescue) && entry.kind != EntryKind::File)
+        {
+            return Err(format!("unexpected recovery module entry {path}"));
+        }
+        let dest = if path == ordinary {
+            if first.replace(entry.data).is_some() {
+                return Err(format!("duplicate {path}"));
+            }
+            explicit
+        } else {
+            if path == rescue && stage.replace(entry.data).is_some() {
+                return Err(format!("duplicate {path}"));
+            }
+            path
+        };
+        match entry.kind {
+            EntryKind::Dir => out.add_dir(dest),
+            EntryKind::File => out.add_file(dest, entry.data),
+        }
+        .map_err(|e| format!("recovery module: {dest}: {e:?}"))?;
+    }
+    // Validate exactly the selection init will make, before touching the ESP.
+    sumi_config::boot::load(None, first, stage, |_| {})?;
+    let mut bytes = out.finish();
+    bytes.resize(bytes.len().next_multiple_of(PAGE), 0);
+    check_no_accounts(&bytes)?;
+    Ok(bytes)
 }
 
 /// The build information the kernel's panic page shows (spec §8.3): `SUMI_GIT_COMMIT` (the
@@ -1191,6 +1253,12 @@ fn only_the_shutdown_boot_delays_kura_commits() {
     );
 }
 impl Image {
+    /// Select the same direct startup for a real launch and disposable boots.
+    pub(crate) fn request_recovery(&mut self) -> Result<(), String> {
+        self.initrd = recovery_module(&self.initrd)?;
+        Ok(())
+    }
+
     /// Extend only the disposable terminal image. The application is never
     /// part of the checkout's system volume or an interactive login image.
     pub(crate) fn sdk_bundle(
@@ -1327,7 +1395,7 @@ pub fn compile(root: &Path, ktest: bool, which: Ramdisk) -> Result<Image, String
         root,
         ktest,
         which,
-        crate::accounts::source(which, false),
+        Some(crate::accounts::source(which, false)),
         None,
         Vec::new(),
     )
@@ -1341,7 +1409,7 @@ pub fn compile_graphical(root: &Path, headless: bool) -> Result<Image, String> {
         root,
         false,
         which,
-        crate::accounts::source(which, !headless),
+        Some(crate::accounts::source(which, !headless)),
         local_doom(root, which, !headless)?.as_ref(),
         Vec::new(),
     )
@@ -1354,7 +1422,7 @@ pub fn compile_doom(root: &Path, doom: &crate::doom::Doom) -> Result<(Image, Ima
         root,
         false,
         which,
-        crate::accounts::source(which, false),
+        Some(crate::accounts::source(which, false)),
         Some(doom),
         Vec::new(),
     );
@@ -1384,7 +1452,7 @@ fn test_image_adding(
             root,
             false,
             which,
-            crate::accounts::source(which, false),
+            Some(crate::accounts::source(which, false)),
             None,
             extra,
         ),
@@ -1448,7 +1516,7 @@ fn compile_with(
     root: &Path,
     ktest: bool,
     which: Ramdisk,
-    accounts: crate::accounts::Source,
+    accounts: Option<crate::accounts::Source>,
     doom: Option<&crate::doom::Doom>,
     extra: Vec<SysFile>,
 ) -> Result<Image, String> {
@@ -1499,9 +1567,16 @@ fn compile_with(
         fs::copy(&built, &kernel).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
     }
     // Into the image's seed only, never into the boot module (KuraFS 6M-2).
-    let account_files = crate::accounts::files_for(root, accounts)?;
+    // Explicit recovery never seeds a disk. Keep the local graphical profile
+    // and its installation pin without reading any local account file.
+    let account_files =
+        crate::accounts::files_for(root, accounts.unwrap_or(crate::accounts::Source::RootOnly))?;
     let made_sys = system_data(root, which)?;
-    let interactive = accounts == crate::accounts::Source::GraphicalOwner;
+    let interactive = which == Ramdisk::Graphical
+        && matches!(
+            accounts,
+            None | Some(crate::accounts::Source::GraphicalOwner)
+        );
     // `sys` first, final, then the boot module with its pin (KuraFS 6M-1b).
     let mut sys = sys_files(
         &sys_programs,
@@ -1584,6 +1659,10 @@ fn validate_desktop(
         let first = sumi_initrd::Archive::new(initrd)
             .find("etc/services.conf")
             .ok_or("missing boot service configuration")?;
+        // Validate the final composed graph, including device overrides.
+        // An invalid replacement would otherwise disable Shift at runtime.
+        let stage = sumi_initrd::Archive::new(initrd).find(RESCUE_CONFIG_FILE.0);
+        sumi_config::boot::load(None, Some(first), stage, |_| {})?;
         let (_, second) = made_sys.iter()
             .find(|(path, _)| path == "etc/services.conf")
             .ok_or("missing system service configuration")?;
@@ -1670,9 +1749,12 @@ pub fn arm_files(
     root: &Path,
     which: Ramdisk,
     local: bool,
+    mode: crate::kura::RunMode,
 ) -> Result<(Vec<u8>, Vec<SysFile>, Vec<SysFile>), String> {
     let library = arm_library(root)?;
-    let doom = local_doom(root, which, local)?;
+    // Keep the shipped policy and console even when an optional local
+    // game's configuration is broken. Recovery needs neither the game nor its WAD.
+    let doom = local_doom(root, which, local && mode == crate::kura::RunMode::Ordinary)?;
     arm_contents(
         root,
         which,
@@ -1877,27 +1959,29 @@ fn local_doom(root: &Path, which: Ramdisk, local: bool) -> Result<Option<crate::
     Ok(doom)
 }
 
-/// Builds the kernel (`ktest` or not) and its ramdisk ([`compile`]) and assembles them on the
-/// shared ESP (`target/sumi/esp`, [`Files::shared`]) with `cmdline`. For `cargo xtask build`,
-/// `run` and `screenshot`: the normal image holds the owner's accounts
-/// (`conf/accounts.local`) if that file is there, and Doom with the owner's WAD if Doom is
-/// configured (ruling 75-L11: a local image, so Doom can be played; invariant T6). The image,
-/// for the seed of a new disk ([`Image::seed`]; the accounts go only there, KuraFS 6M-2).
+/// Build the shared x86 ESP. Explicit recovery uses the local configuration
+/// without importing the owner's accounts or optional game. Only the boot
+/// module changes, so the pin still describes the same generated system.
 pub fn build(
     root: &Path,
     cmdline: &str,
     resolution: Option<Resolution>,
     which: Ramdisk,
+    mode: crate::kura::RunMode,
 ) -> Result<Image, String> {
-    let doom = local_doom(root, which, true)?;
-    let image = compile_with(
+    let ordinary = mode == crate::kura::RunMode::Ordinary;
+    let doom = local_doom(root, which, ordinary)?;
+    let mut image = compile_with(
         root,
         false,
         which,
-        crate::accounts::source(which, true),
+        ordinary.then(|| crate::accounts::source(which, true)),
         doom.as_ref(),
         Vec::new(),
     )?;
+    if !ordinary {
+        image.request_recovery()?;
+    }
     assemble(root, &image, cmdline, resolution, &Files::shared())?;
     Ok(image)
 }
@@ -1905,6 +1989,49 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_replaces_only_the_first_stage_in_each_composed_profile() {
+        use crate::desktop_memory::Memory;
+        use crate::guest::Guest;
+        use sumi_initrd::Archive;
+        let rescue = include_bytes!("../../user/conf/rescue.conf").as_slice();
+        let console = include_str!("../../user/conf/services.conf");
+        let desktop = include_str!("../../user/testconf/desktop.conf");
+        for guest in [Guest::X86, Guest::Arm] {
+            for memory in [Memory::Low, Memory::EightGiB] {
+                let budget = DesktopBudget::new(true, guest, false, memory);
+                let graphical = desktop_profile(desktop, Ramdisk::Graphical, budget);
+                for config in [console, &graphical, &desktop::scripted_services(&graphical)] {
+                    let original = archive_of(&[
+                        ("etc/services.conf", config.as_bytes()),
+                        ("etc/rescue.conf", rescue),
+                        (sumi_install::PIN_PATH, b"pin"),
+                    ]);
+                    let direct = recovery_module(&original).unwrap();
+                    let boot = Archive::new(&direct);
+                    assert!(direct.len().is_multiple_of(PAGE));
+                    assert!(boot.find("etc/services.conf").is_none());
+                    assert_eq!(boot.find("etc/recovery-v1.conf"), Some(config.as_bytes()));
+                    assert_eq!(boot.find("etc/rescue.conf"), Some(rescue));
+                    assert_eq!(boot.find(sumi_install::PIN_PATH), Some(b"pin".as_slice()));
+                    assert!(recovery_module(&direct).is_err());
+                }
+            }
+        }
+        let first = ("etc/services.conf", console.as_bytes());
+        let stage = ("etc/rescue.conf", rescue);
+        for invalid in [
+            archive_of(&[first]),
+            archive_of(&[stage]),
+            archive_of(&[first, stage, first]),
+            archive_of(&[first, stage, stage]),
+            archive_of(&[first, stage, ("etc/recovery-v1.conf", b"")]),
+            archive_of(&[first, stage, ("etc/passwd", b"")]),
+        ] {
+            assert!(recovery_module(&invalid).is_err());
+        }
+    }
 
     #[test]
     fn interactive_desktop_uses_the_shipped_policy_and_console() {
@@ -3651,12 +3778,12 @@ mod tests {
 
     /// KuraFS 6L-3b: each architecture's `/sys` holds its system manifest, `etc/system`, mode
     /// `0o644`, with exactly these bytes (the pool format and feature bits of the engine xtask
-    /// links: revision 6, incompat bits 0 and 1, ro_compat bits 1 to 7), once, whatever else
+    /// links: revision 6, incompat bits 0 and 1, ro_compat bits 1 to 7 and data version 1), once, whatever else
     /// the build holds.
     #[test]
     fn each_architecture_s_sys_holds_its_exact_system_manifest() {
         use crate::guest::Guest;
-        let header = "sumi system manifest 1\n";
+        let header = "sumi system manifest 2\n";
         let bits = "format 00010006\nincompat 0000000000000003\nro_compat 00000000000000fe\n";
         for (guest, arch) in [(Guest::X86, "x86_64"), (Guest::Arm, "aarch64")] {
             let made = [("share/fude/completions/ls".to_string(), b"-a".to_vec())];
@@ -3665,7 +3792,7 @@ mod tests {
                 files.iter().filter(|f| f.path == "etc/system").collect();
             assert_eq!(manifests.len(), 1, "{guest:?}");
             assert_eq!(manifests[0].mode, 0o644, "{guest:?}");
-            let want = format!("{header}arch {arch}\n{bits}");
+            let want = format!("{header}arch {arch}\n{bits}data 00000001\n");
             assert_eq!(
                 String::from_utf8(manifests[0].data.clone()).unwrap(),
                 want,
@@ -3674,6 +3801,7 @@ mod tests {
             assert_eq!(*manifests[0], system_manifest(guest));
             let decoded = sumi_kurafs::SystemManifest::decode(want.as_bytes()).unwrap();
             assert_eq!(decoded.arch.name(), arch);
+            assert_eq!(decoded.data, 1);
         }
     }
 
@@ -3732,7 +3860,7 @@ mod tests {
 
     #[test]
     fn each_ramdisk_has_its_config_files() {
-        // The normal ramdisk alone has the rescue stage (6J-5).
+        // The console and graphical profiles share the independent rescue stage.
         let mut normal = CONFIG_FILES.to_vec();
         normal.push(("etc/rescue.conf", "user/conf/rescue.conf"));
         assert_eq!(config_files(Ramdisk::Normal, false), normal);
@@ -3748,12 +3876,19 @@ mod tests {
             Ramdisk::DesktopControl,
         ] {
             for local in [false, true] {
-                assert!(
-                    !config_files(which, local)
-                        .iter()
-                        .any(|(p, _)| *p == "etc/rescue.conf"),
+                let files = config_files(which, local);
+                let rescue = files
+                    .iter()
+                    .filter(|(p, _)| *p == "etc/rescue.conf")
+                    .count();
+                assert_eq!(
+                    rescue,
+                    usize::from(which == Ramdisk::Graphical),
                     "{which:?}"
                 );
+                if which == Ramdisk::Graphical {
+                    assert!(files.contains(&RESCUE_CONFIG_FILE));
+                }
             }
         }
         assert_eq!(

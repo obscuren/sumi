@@ -6,8 +6,8 @@
 //! connection. `init` spawns it as the recovery console's own unprivileged identity (KuraFS
 //! 6J-6b, owner ruling of 2026-12-19: its own unprivileged account; the number is plan 6J-6b
 //! ruling 1, not yet seen by the owner: `identity = rescue`, `sumi_proto::rescue::RESCUE_UID`
-//! and `RESCUE_GID`, no other group), not as root. At its start it reads its own uid and gid
-//! (the stamp on a message it sends itself) and serves nothing unless they are that identity
+//! and `RESCUE_GID`, no other group). At startup it reads its own kernel stamp
+//! on a message it sends itself and serves nothing unless the entire identity matches
 //! ([`rescued::session::is_rescue_identity`]), so no console ever runs as anyone else.
 //!
 //! - **`/admin/login`** (published as its bare path, as `logind`'s on a normal start): the
@@ -81,6 +81,21 @@ mod program {
     fn close(handles: &[Handle]) {
         for &h in handles {
             let _ = handle_close(h);
+        }
+    }
+
+    /// Probe the same directories that the menu opens. A dead mount can
+    /// still be listed by nsd. Share one timeout across the roots and close
+    /// every probe immediately so the child inherits no open connection.
+    fn pool_opener(view: Handle) -> impl FnMut(&str) -> bool {
+        let mut deadline = None;
+        move |path| {
+            let end = *deadline.get_or_insert_with(|| deadline_after(NS_NS));
+            let Ok((conn, kind)) = ns::open(view, path, dir::DIRECTORY, end) else {
+                return false;
+            };
+            close(&[conn]);
+            kind == kind::DIR
         }
     }
 
@@ -211,6 +226,7 @@ mod program {
         zone: String,
         rescued: Rescued,
         told: Option<Handle>,
+        control: Option<Handle>,
         consoles: BTreeMap<u64, Console>,
         next_id: u64,
         sessions: u32,
@@ -280,7 +296,7 @@ mod program {
 
         /// What is known changed to `told`: logged, and every banner shown again.
         fn tell(&mut self, told: Told, why: &str) {
-            self.rescued.tell(told);
+            self.rescued.tell(told, pool_opener(self.view));
             match told {
                 Told::Known(c, a) => self.say(
                     LOG_INFO,
@@ -513,6 +529,18 @@ mod program {
                             return self.end(id);
                         }
                     }
+                    Act::Control(request) => {
+                        if let Some(h) = self.control.take() {
+                            let mut bytes = [0; sumi_proto::HEADER_LEN + 2];
+                            let sent = request
+                                .encode(&mut bytes)
+                                .is_ok_and(|n| channel_write(h, &bytes[..n], &[]).is_ok());
+                            close(&[h]);
+                            if !sent {
+                                self.say(LOG_WARN, format_args!("recovery control unavailable"));
+                            }
+                        }
+                    }
                     Act::HangUp => return self.end(id),
                 }
             }
@@ -521,7 +549,11 @@ mod program {
 
         /// A view for `program` ([`view::keeps`]) and the paths it keeps.
         fn view_for(&self, program: Program) -> Result<(Handle, Vec<String>), String> {
-            let kept = view::keeps(program.access(), |dir| self.names_in(dir));
+            let kept = view::keeps(
+                self.rescued.view_access(program),
+                |dir| self.names_in(dir),
+                pool_opener(self.view),
+            );
             let keep: Vec<&str> = kept.iter().map(String::as_str).collect();
             let quota = quota_create(VIEW_QUOTA_PAGES).map_err(|e| format!("quota: {e:?}"))?;
             ns::derive(self.view, &keep, &[], quota, deadline_after(NS_NS))
@@ -582,10 +614,16 @@ mod program {
             };
             let (path, args) = session::command(program);
             let home = session::directory(&kept);
+            // Advertise the route to the local menu only. No child
+            // receives the handle used to ask init.
+            let mut env = session::environment(term.job, &self.zone, program, &kept);
+            if matches!(program, Program::Menu(..)) && c.n == 1 && self.control.is_some() {
+                env.push(("SUMI_RESCUE_CONTROL", "1".into()));
+            }
             let spawned = Command::new(path)
                 .args(args)
                 .env_clear()
-                .envs(session::environment(term.job, &self.zone, home))
+                .envs(env)
                 .current_dir(home)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -757,14 +795,14 @@ mod program {
         };
         // 6J-6b: the console serves only as the rescue identity, never as root or another.
         match own_stamp() {
-            Ok(me) if session::is_rescue_identity(me.uid, me.gid) => {}
+            Ok(me) if session::is_rescue_identity(&me) => {}
             Ok(me) => {
                 let _ = log_write(
                     log,
                     LOG_ERROR,
                     &format!(
-                        "runs as uid {} gid {}, not the rescue identity: no console",
-                        me.uid, me.gid
+                        "runs as uid {} gid {} with {} supplementary groups, not the rescue identity: no console",
+                        me.uid, me.gid, me.ngroups
                     ),
                 );
                 return ExitCode::from(4);
@@ -809,6 +847,7 @@ mod program {
             zone,
             rescued: Rescued::new(menu),
             told,
+            control: boot.take(sumi_config::RESCUE_CONTROL),
             consoles: BTreeMap::new(),
             next_id: 0,
             sessions: 0,

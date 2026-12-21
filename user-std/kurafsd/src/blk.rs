@@ -12,7 +12,7 @@
 //! land in the next request's buffer. Any other error of the protocol is [`DiskError::Io`].
 //!
 //! The system is reached through a [`Link`], so the rules above are host-tested with a fake
-//! one; on Sumi it is [`Channel`].
+//! one. The Sumi build implements it with `Channel`.
 
 use sumi_abi::{Error, Handle};
 use sumi_kurafs::{Disk, DiskError, SECTOR};
@@ -29,25 +29,39 @@ pub const NORMAL_BLK_FLAGS: u32 = dir::WRITE;
 #[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
 pub const RESCUE_BLK_FLAGS: u32 = 0;
 
-/// The pool's disk: the only node a normal start or rescue mounts (`mount.rs`); the export
-/// disk (`/dev/blk1`) is reached only through `export.rs`.
-#[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
-pub const BLK0: &str = "/dev/blk0";
-
-/// How long one block request may wait for its reply (item 47).
+/// Maximum reply delay per block request, including GetInfo and attach.
 pub const BLK_REQUEST_NS: u64 = 5_000_000_000;
-/// How long one open of the export disk may wait for `nsd`'s reply, at the least (6K-1b,
-/// [`EXPORT_REPLY_FLOOR_NS`]): an open with no retry window still gets this long, never a
-/// deadline already past ([`open_retrying`]).
-pub const OPEN_REPLY_NS: u64 = BLK_REQUEST_NS;
-/// The reply floor of `/dev/blk0`'s open ([`open_retrying`]): none, so every try's reply is
-/// waited for until the window's end, as before 6K-1b (choice 11: the system pool's open does
-/// not change). A late retry gets a short reply wait; that shape is old and known.
-#[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
-pub const BLK0_REPLY_FLOOR_NS: u64 = 0;
-/// The reply floor of the export disk's opens (inspection, the probe, admission; 6K-1b).
-#[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
-pub const EXPORT_REPLY_FLOOR_NS: u64 = OPEN_REPLY_NS;
+const EXPORT_REPLY_FLOOR_NS: u64 = BLK_REQUEST_NS;
+
+/// Keep the path and its reply policy together. The system disk uses
+/// the original startup window. Even with no retries, an export probe
+/// must leave time for its first reply.
+#[derive(Clone, Copy)]
+pub enum BlkNode {
+    System,
+    Export,
+}
+
+impl BlkNode {
+    /// Select the fixed system node or the separately attached export
+    /// node. The operator cannot substitute a path from the request.
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::System => "/dev/blk0",
+            Self::Export => sumi_kurafs_serve::export::EXPORT_NODE,
+        }
+    }
+
+    /// Minimum time to await each open reply, in nanoseconds.
+    /// A zero retry window still permits one bounded export probe.
+    pub fn reply_floor_ns(self) -> u64 {
+        match self {
+            Self::System => 0,
+            Self::Export => EXPORT_REPLY_FLOOR_NS,
+        }
+    }
+}
+
 /// How long between tries while a block node is not there, its driver is gone or it is
 /// `BUSY` ([`open_retrying`]).
 pub const RETRY_NS: u64 = 50_000_000;
@@ -60,7 +74,7 @@ pub const RETRY_NS: u64 = 50_000_000;
 /// is later. The status of the last try once the window is over, or of the first other
 /// refusal.
 ///
-/// - `/dev/blk0` ([`BLK0_REPLY_FLOOR_NS`], 0): every try's reply deadline is the window's end,
+/// - `/dev/blk0` (`BlkNode::System`, 0): every try's reply deadline is the window's end,
 ///   as before 6K-1b.
 /// - The export disk ([`EXPORT_REPLY_FLOOR_NS`]): a window of 0 is one try with a bounded wait
 ///   for its reply, never a deadline already past (6K-1b round 2: `nsd` answers from another
@@ -116,7 +130,7 @@ pub trait Link {
 }
 
 /// A boxed link is a link (the export disk's opener hands one out: `export.rs`).
-impl Link for Box<dyn Link> {
+impl<T: Link + ?Sized> Link for Box<T> {
     fn call(
         &mut self,
         request: &mut [u8],
@@ -339,6 +353,26 @@ impl<L: Link> BlkDisk<L> {
 }
 
 impl<L: Link> Disk for BlkDisk<L> {
+    /// D17 closes this connection on a reported media change. Recovery
+    /// also probes it at the engine's publication boundaries. Never
+    /// accept a new geometry or generation on the existing admission.
+    fn revalidate(&mut self) -> Result<(), DiskError> {
+        let mut request = [0; HEADER_LEN];
+        let n = GetInfo.encode(&mut request).map_err(|_| DiskError::Io)?;
+        let mut reply = [0; REPLY_MAX];
+        let len = self.request(&mut request[..n], None, &mut reply)?;
+        let info =
+            Info::decode(reply.get(..len).ok_or(DiskError::Io)?).map_err(|_| DiskError::Io)?;
+        if info.generation != self.generation
+            || info.sectors != self.sectors
+            || info.sector_size != SECTOR as u32
+        {
+            self.gone = true;
+            return Err(DiskError::Gone);
+        }
+        Ok(())
+    }
+
     fn size(&self) -> u64 {
         self.sectors.saturating_mul(SECTOR as u64)
     }
@@ -402,7 +436,7 @@ mod channel {
         vmo_write,
     };
 
-    use super::{BLK0_REPLY_FLOOR_NS, Link, open_retrying};
+    use super::{BlkNode, Link, open_retrying};
 
     /// A connection to the block driver, closed when dropped.
     pub struct Channel {
@@ -473,28 +507,22 @@ mod channel {
     /// Opens `/dev/blk0` with `flags` (it is not there yet while `devd` starts the driver, or
     /// `BUSY` while the driver has not seen an earlier connection close), trying again until
     /// `wait_ns` from now, every try's reply waited for until then and no longer
-    /// ([`BLK0_REPLY_FLOOR_NS`], as before 6K-1b): the status of the last try once the wait is
+    /// (`BlkNode::System`, as before 6K-1b): the status of the last try once the wait is
     /// over. A normal start asks [`NORMAL_BLK_FLAGS`](super::NORMAL_BLK_FLAGS) (`WRITE`);
     /// rescue mode (6J-4b) asks [`RESCUE_BLK_FLAGS`](super::RESCUE_BLK_FLAGS) (nothing), so the
     /// driver refuses its every write.
     pub fn open_blk0(wait_ns: u64, flags: u32) -> Result<Channel, Status> {
-        open_node(super::BLK0, wait_ns, BLK0_REPLY_FLOOR_NS, flags)
+        open_node(BlkNode::System, wait_ns, flags)
     }
 
-    /// [`open_blk0`]'s open for the block node `path`: `/dev/blk0`, or the export disk
-    /// (`export::open_export`, 6K-1b, which names its node and its reply floor itself),
-    /// retried until `retry_ns` from now, each try's reply waited for until then or
-    /// `reply_floor_ns` from the try, whichever is later ([`open_retrying`]).
-    pub fn open_node(
-        path: &str,
-        retry_ns: u64,
-        reply_floor_ns: u64,
-        flags: u32,
-    ) -> Result<Channel, Status> {
+    /// Bound retries by the caller's window and apply the node's
+    /// reply floor on every attempt, including the last one.
+    pub fn open_node(node: BlkNode, retry_ns: u64, flags: u32) -> Result<Channel, Status> {
         let view = ns::root().ok_or(NOT_FOUND)?;
+        let path = node.path();
         let opened = open_retrying(
             retry_ns,
-            reply_floor_ns,
+            node.reply_floor_ns(),
             clock_get,
             sumi_rt::supervise::sleep,
             |reply_by| ns::open(view, path, flags, reply_by).map(|(conn, _)| Channel { conn }),
@@ -648,7 +676,7 @@ mod tests {
     }
 
     fn try_open(nsd: &RefCell<Nsd>, retry_ns: u64) -> Result<u64, Status> {
-        try_open_floor(nsd, retry_ns, EXPORT_REPLY_FLOOR_NS)
+        try_open_floor(nsd, retry_ns, BlkNode::Export.reply_floor_ns())
     }
 
     fn try_open_floor(nsd: &RefCell<Nsd>, retry_ns: u64, floor_ns: u64) -> Result<u64, Status> {
@@ -685,30 +713,30 @@ mod tests {
     }
 
     /// 6K-1b round 2: an open with no retry window is one try that still waits for its reply,
-    /// at least `OPEN_REPLY_NS` (never a deadline already past, which timed out every probe);
+    /// at least `EXPORT_REPLY_FLOOR_NS` (never a deadline already past, which timed out every probe);
     /// it is not tried again, whatever it answers.
     #[test]
     fn an_open_without_retries_still_waits_for_its_reply() {
         let n = nsd(1_000_000, &[]);
         assert_eq!(try_open(&n, 0), Ok(1_001_000));
-        assert_eq!(n.borrow().tries, [(1_000, 1_000 + OPEN_REPLY_NS)]);
+        assert_eq!(n.borrow().tries, [(1_000, 1_000 + EXPORT_REPLY_FLOOR_NS)]);
         for status in [NOT_FOUND, UNAVAILABLE, BUSY] {
             let n = nsd(1_000_000, &[status]);
             assert_eq!(try_open(&n, 0), Err(status));
             assert_eq!(n.borrow().tries.len(), 1);
         }
-        // A reply slower than `OPEN_REPLY_NS` times out, once.
-        let n = nsd(OPEN_REPLY_NS + 1, &[]);
+        // A reply slower than `EXPORT_REPLY_FLOOR_NS` times out, once.
+        let n = nsd(EXPORT_REPLY_FLOOR_NS + 1, &[]);
         assert_eq!(
             try_open(&n, 0),
             Err(sumi_proto::from_error(Error::TimedOut))
         );
         assert_eq!(n.borrow().tries.len(), 1);
-        assert_eq!(OPEN_REPLY_NS, BLK_REQUEST_NS);
+        assert_eq!(EXPORT_REPLY_FLOOR_NS, BLK_REQUEST_NS);
     }
 
     /// A retry window tries `NOT_FOUND`, `UNAVAILABLE` and `BUSY` again `RETRY_NS` apart until
-    /// it is over, each try's reply waited for until the window's end or `OPEN_REPLY_NS`,
+    /// it is over, each try's reply waited for until the window's end or `EXPORT_REPLY_FLOOR_NS`,
     /// whichever is later; any other refusal ends it at once.
     #[test]
     fn an_open_retries_within_its_window() {
@@ -718,13 +746,16 @@ mod tests {
         let tries = n.borrow().tries.clone();
         assert_eq!(tries.len(), 4);
         for (start, reply_by) in &tries {
-            assert_eq!(*reply_by, (1_000 + window).max(start + OPEN_REPLY_NS));
+            assert_eq!(
+                *reply_by,
+                (1_000 + window).max(start + EXPORT_REPLY_FLOOR_NS)
+            );
             assert!(*reply_by > *start);
         }
         assert_eq!(tries[1].0 - tries[0].0, 1_000 + RETRY_NS);
-        // A window longer than `OPEN_REPLY_NS`: the first try waits for its reply until the
+        // A window longer than `EXPORT_REPLY_FLOOR_NS`: the first try waits for its reply until the
         // window's end.
-        let long = 4 * OPEN_REPLY_NS;
+        let long = 4 * EXPORT_REPLY_FLOOR_NS;
         let n = nsd(1_000, &[]);
         assert!(try_open(&n, long).is_ok());
         assert_eq!(n.borrow().tries, [(1_000, 1_000 + long)]);
@@ -747,11 +778,14 @@ mod tests {
     /// time left, and times out if `nsd` is slower: old and known, never seen to fail).
     #[test]
     fn the_blk0_open_waits_for_replies_until_the_window_ends() {
-        assert_eq!(BLK0_REPLY_FLOOR_NS, 0);
+        assert_eq!(BlkNode::System.reply_floor_ns(), 0);
         let window = 5_000_000_000;
         let end = 1_000 + window;
         let n = nsd(1_000, &[BUSY; 200]);
-        assert_eq!(try_open_floor(&n, window, BLK0_REPLY_FLOOR_NS), Err(BUSY));
+        assert_eq!(
+            try_open_floor(&n, window, BlkNode::System.reply_floor_ns()),
+            Err(BUSY)
+        );
         let tries = n.borrow().tries.clone();
         assert_eq!(tries.len(), 100);
         assert!(
@@ -762,7 +796,7 @@ mod tests {
         // before the end, and its reply deadline (the end) times it out.
         let n = nsd(3_000_000, &[BUSY; 200]);
         assert_eq!(
-            try_open_floor(&n, 214_000_000, BLK0_REPLY_FLOOR_NS),
+            try_open_floor(&n, 214_000_000, BlkNode::System.reply_floor_ns()),
             Err(sumi_proto::from_error(Error::TimedOut))
         );
         let tries = n.borrow().tries.clone();
@@ -771,7 +805,7 @@ mod tests {
         assert!(tries.iter().all(|&(_, r)| r == 1_000 + 214_000_000));
         // A window of 0 is one try whose reply deadline is its start, as before.
         let n = nsd(1_000, &[]);
-        assert!(try_open_floor(&n, 0, BLK0_REPLY_FLOOR_NS).is_err());
+        assert!(try_open_floor(&n, 0, BlkNode::System.reply_floor_ns()).is_err());
         assert_eq!(n.borrow().tries, [(1_000, 1_000)]);
     }
 
@@ -798,7 +832,20 @@ mod tests {
     fn the_open_keeps_the_generation() {
         let disk = BlkDisk::open(Fake::new()).unwrap();
         assert_eq!(disk.generation(), 7);
-        assert_eq!(BLK0, "/dev/blk0");
+        assert_eq!(BlkNode::System.path(), "/dev/blk0");
+        assert_eq!(BlkNode::Export.path(), "/dev/blk1");
+        assert_eq!(BlkNode::Export.reply_floor_ns(), BLK_REQUEST_NS);
+    }
+
+    #[test]
+    fn revalidation_ends_the_connection_on_media_change() {
+        let mut disk = BlkDisk::open(Fake::new()).unwrap();
+        assert_eq!(disk.revalidate(), Ok(()));
+        disk.generation += 1;
+        assert_eq!(disk.revalidate(), Err(DiskError::Gone));
+        let sent = fake(&mut disk).calls.len();
+        assert_eq!(disk.flush(), Err(DiskError::Gone));
+        assert_eq!(fake(&mut disk).calls.len(), sent);
     }
 
     /// 6J-4b: rescue mode opens `/dev/blk0` with no write flag, so the driver refuses its

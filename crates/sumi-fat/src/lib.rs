@@ -128,6 +128,12 @@ pub enum DeviceError {
 /// multiples of [`SECTOR`]. The same shape as `sumi_kurafs::disk::Disk`, so the export engine
 /// adapts one to the other in a few lines.
 pub trait Device {
+    /// Ask an identity-guarded device to verify its current medium
+    /// without writing. Ordinary devices have no admission to recheck.
+    fn revalidate(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
     /// The size in bytes.
     fn size(&self) -> u64;
     fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DeviceError>;
@@ -144,6 +150,10 @@ pub trait Device {
 }
 
 impl<D: Device + ?Sized> Device for &mut D {
+    fn revalidate(&mut self) -> Result<(), DeviceError> {
+        (**self).revalidate()
+    }
+
     fn size(&self) -> u64 {
         (**self).size()
     }
@@ -221,7 +231,8 @@ pub enum Error {
     Unsupported,
     /// The volume must be checked and repaired first.
     NeedsCheck(CheckReason),
-    /// Opened with [`Volume::open_read_only`].
+    /// Opened with [`Volume::open_read_only`] or inside a bounded
+    /// directory inspection ([`Volume::limit_directory_entries`]).
     ReadOnly,
     /// An earlier device error or corruption stopped this volume's changes.
     Failed,
@@ -245,6 +256,9 @@ pub enum Error {
     NotDir,
     /// The directory holds the most entries FAT allows (65 536 slots).
     DirectoryFull,
+    /// Listing or looking up an existing directory would exceed the
+    /// caller's optional [`Volume::limit_directory_entries`] bound.
+    DirectoryLimit,
     /// The writer's directory entry changed underneath it (removed or renamed, or another
     /// entry took its slot).
     Stale,

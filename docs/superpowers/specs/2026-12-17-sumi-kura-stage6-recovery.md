@@ -2,6 +2,15 @@
 
 **17 December 2026 · Design for implementation.** Q11–Q18 and Q25 govern the operator experience. Q2–Q5, Q8 and Q22 govern safe access. The procedures below specify required outcomes. Concrete mechanisms marked *proposal* require validation before adoption.
 
+**Stage 7 amendments.** This document preserves the Stage 6 design
+and implementation notes. The [approved decisions](2026-12-21-sumi-kura-stage7-design.md#owner-decisions)
+supersede the earlier physical-access and menu rules. Inspection is
+public only within the [current authority limits](2026-12-21-sumi-kura-stage7-authority.md).
+Only a file owner can authorize private export. Keep, Discard and
+rewind need separate administrator proofs for review and application.
+The [execution rules](2026-12-21-sumi-kura-stage7-design.md#trial-and-rewind)
+cover data version checks, stable credentials and exclusive publication.
+
 ## Entry and trust
 
 Replace the [Stage 4 failure paths (§21, R96–R97)](2026-12-11-sumi-phase10-kurafs-design.md) with a usable recovery console. A missing block binding, failed storage service or unusable second-stage configuration must reach recovery without requiring the failed service to start successfully. Bound probes and retries. Distinguish missing devices, unreadable media, blank disks, invalid partition tables, incompatible formats and damaged pools. Never infer blankness from an error. Never silently substitute volatile storage.

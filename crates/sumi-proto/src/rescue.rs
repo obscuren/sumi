@@ -21,14 +21,17 @@
 //! supplementary groups, are what every message of `rescued` and of each program it starts is
 //! stamped with. `init` spawns `rescued` as it (`sumi_config::NodeIdentity::Rescue`), and the
 //! programs inherit it, since `rescued` holds no identity authority. The numbers are fixed and
-//! need no account service: `accountd` does not run in rescue, and no account may have them.
+//! need no account service: `accountd` publishes no login service in rescue, and no account may have them.
 //! The accounts files refuse a record that uses either (`sumi_accounts::files`), and the uid is
 //! a system uid (below 1000), which `accountd` never hands to a new user. The gid lies below
 //! the first group xtask numbers (100) and is not `admin`'s (10). So the file services' owner,
 //! group and mode checks give the console what they give anyone: files open to everyone.
 
 use crate::header::{Body, Header, Reader, Writer, codec};
-use crate::{BAD_MESSAGE, OK, Status};
+use crate::{BAD_MESSAGE, OK, Stamp, Status};
+
+mod password;
+pub use password::*;
 
 /// The uid of the recovery console (see the module docs): a system uid no account has.
 pub const RESCUE_UID: u32 = 90;
@@ -93,12 +96,121 @@ impl<'a> Body<'a> for RescueBoot {
 
 codec!(RescueBoot);
 
+/// One confirmed request on the private return channel. Only the current
+/// `rescued` instance receives the sending endpoint, never a menu or shell.
+/// Sending on this channel retires the entire recovery session. No disk
+/// operation, reboot selection or login capability is representable here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Control {
+    Rescan = 1,
+    Restart = 2,
+    ShutDown = 3,
+}
+
+/// Separate from the original one-way boot report. Version 1 is an
+/// 18-byte event (16-byte header, version, action) with no handles or
+/// reply. Cancellation before confirmation sends nothing. A malformed
+/// event or closed channel cannot request an action. Once sent, a
+/// confirmed action cannot be recalled. Older peers have no control
+/// channel.
+pub const CONTROL: u32 = 0x1921;
+
+impl Control {
+    /// Validate the kernel stamp against the supervised process. An
+    /// inherited uid alone would also identify the recovery shell.
+    pub fn receive(bytes: &[u8], handles: u32, stamp: Stamp, pid: u64) -> Result<Self, Status> {
+        if handles != 0
+            || pid == 0
+            || stamp.pid != pid
+            || stamp.uid != RESCUE_UID
+            || stamp.gid != RESCUE_GID
+            || stamp.ngroups != 0
+        {
+            return Err(BAD_MESSAGE);
+        }
+        Self::decode(bytes)
+    }
+}
+
+impl<'a> Body<'a> for Control {
+    const ORDINAL: u32 = CONTROL;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u8(1)?;
+        w.u8(*self as u8)
+    }
+
+    fn read(h: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        if h.status != OK || h.txid != 0 || h.flags != 0 || r.u8()? != 1 {
+            return Err(BAD_MESSAGE);
+        }
+        match r.u8()? {
+            1 => Ok(Self::Rescan),
+            2 => Ok(Self::Restart),
+            3 => Ok(Self::ShutDown),
+            _ => Err(BAD_MESSAGE),
+        }
+    }
+}
+
+codec!(Control);
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::HEADER_LEN;
     use crate::header::set_txid;
     use std::vec::Vec;
+
+    #[test]
+    fn the_legacy_boot_report_cannot_request_a_rescan() {
+        // The payload can match a version 1 rescan byte for byte.
+        let mut b = [0; HEADER_LEN + BOOT_LEN];
+        RescueBoot {
+            cause: 1,
+            access: 1,
+        }
+        .encode(&mut b)
+        .unwrap();
+        assert_eq!(Control::decode(&b), Err(BAD_MESSAGE));
+    }
+
+    #[test]
+    fn control_requires_the_exact_event_and_current_console() {
+        let console = Stamp {
+            pid: 44,
+            uid: RESCUE_UID,
+            gid: RESCUE_GID,
+            ..Stamp::default()
+        };
+        for action in [Control::Rescan, Control::Restart, Control::ShutDown] {
+            let mut b = [0; HEADER_LEN + 3];
+            let n = action.encode(&mut b).unwrap();
+            assert_eq!(n, HEADER_LEN + 2);
+            assert_eq!(Control::receive(&b[..n], 0, console, 44), Ok(action));
+            for bad in [
+                Stamp { pid: 45, ..console },
+                Stamp { uid: 0, ..console },
+                Stamp { gid: 0, ..console },
+                Stamp {
+                    ngroups: 1,
+                    ..console
+                },
+            ] {
+                assert_eq!(Control::receive(&b[..n], 0, bad, 44), Err(BAD_MESSAGE));
+            }
+            assert_eq!(Control::receive(&b[..n], 1, console, 44), Err(BAD_MESSAGE));
+            assert_eq!(RescueBoot::decode(&b[..n]), Err(BAD_MESSAGE));
+            assert_eq!(Control::decode(&b), Err(BAD_MESSAGE));
+            for i in 0..n {
+                assert_eq!(Control::decode(&b[..i]), Err(BAD_MESSAGE));
+                let mut bad = b;
+                bad[i] ^= 0x80;
+                assert_eq!(Control::decode(&bad[..n]), Err(BAD_MESSAGE));
+            }
+        }
+    }
 
     fn header(txid: u32, status: Status, flags: u32, ordinal: u32) -> Vec<u8> {
         let mut b = [0; HEADER_LEN];
@@ -146,7 +258,7 @@ mod tests {
                             .take_while(|c| c.is_ascii_hexdigit() || *c == '_')
                             .filter(|c| *c != '_')
                             .collect();
-                        if u32::from_str_radix(&hex, 16) == Ok(BOOT) {
+                        if matches!(u32::from_str_radix(&hex, 16), Ok(BOOT | CONTROL)) {
                             found.push(std::format!("{}: {line}", path.display()));
                         }
                     }

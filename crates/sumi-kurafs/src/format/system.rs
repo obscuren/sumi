@@ -7,15 +7,16 @@
 //!
 //! The manifest is the file [`MANIFEST_FILE`] in the directory
 //! [`MANIFEST_DIR`] at the volume's root (`/sys/etc/system` when served), a
-//! regular file of at most [`MANIFEST_MAX`] bytes, exactly five lines, each
+//! regular file of at most [`MANIFEST_MAX`] bytes, exactly six lines, each
 //! ended by one newline, lowercase hex of fixed width, nothing else:
 //!
 //! ```text
-//! sumi system manifest 1
+//! sumi system manifest 2
 //! arch x86_64                    (or aarch64)
 //! format 00010006                (the pool format revision, 8 hex digits)
 //! incompat 0000000000000003      (the incompat bits the build reads, 16)
 //! ro_compat 00000000000000fe     (the ro_compat bits it reads and writes, 16)
+//! data 00000001                  (the supported system data version, 8)
 //! ```
 //!
 //! Every other byte string is refused ([`SystemManifest::decode`] answers
@@ -24,7 +25,8 @@
 //! structure: no feature bit, and the pool format is unchanged. xtask writes
 //! [`SystemManifest::for_arch`]`(guest).encode()` as the made file
 //! `etc/system` of every build's `sys` file list (`image::system_manifest`);
-//! a system sealed before 6L-3b carries none and is refused as a trial.
+//! a pre-7D manifest names no data version and cannot justify a trial.
+//! This does not change how an already selected default boots.
 use alloc::string::String;
 use core::fmt::Write;
 
@@ -36,8 +38,12 @@ pub const MANIFEST_FILE: &[u8] = b"system";
 pub const MANIFEST_PATH: &str = "etc/system";
 /// The longest manifest read; a longer file is refused unread.
 pub const MANIFEST_MAX: usize = 128;
+/// The one supported system data version (Stage 7D, D31). A trial
+/// requires both this declaration and validation of the stored data.
+/// An incompatible change requires a new version and a separate updater.
+pub const SYSTEM_DATA_VERSION: u32 = 1;
 /// The manifest's first line.
-const HEADER: &str = "sumi system manifest 1";
+const HEADER: &str = "sumi system manifest 2";
 
 /// The architectures a Sumi system is built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +91,8 @@ pub struct SystemManifest {
     pub incompat: u64,
     /// The pool ro_compat bits its build reads and writes.
     pub ro_compat: u64,
+    /// Account and service data this system can use without migration.
+    pub data: u32,
 }
 
 impl SystemManifest {
@@ -97,6 +105,7 @@ impl SystemManifest {
             format: super::FORMAT_VERSION,
             incompat: crate::pool::KNOWN_INCOMPAT,
             ro_compat: crate::pool::KNOWN_RO_COMPAT,
+            data: SYSTEM_DATA_VERSION,
         }
     }
 
@@ -106,11 +115,12 @@ impl SystemManifest {
         // Writing to a `String` cannot fail.
         let _ = write!(
             out,
-            "{HEADER}\narch {}\nformat {:08x}\nincompat {:016x}\nro_compat {:016x}\n",
+            "{HEADER}\narch {}\nformat {:08x}\nincompat {:016x}\nro_compat {:016x}\ndata {:08x}\n",
             self.arch.name(),
             self.format,
             self.incompat,
-            self.ro_compat
+            self.ro_compat,
+            self.data
         );
         out
     }
@@ -137,11 +147,13 @@ impl SystemManifest {
         let format = u32::from_str_radix(field("format")?, 16).ok()?;
         let incompat = u64::from_str_radix(field("incompat")?, 16).ok()?;
         let ro_compat = u64::from_str_radix(field("ro_compat")?, 16).ok()?;
+        let data = u32::from_str_radix(field("data")?, 16).ok()?;
         let manifest = SystemManifest {
             arch,
             format,
             incompat,
             ro_compat,
+            data,
         };
         (manifest.encode().as_bytes() == bytes).then_some(manifest)
     }

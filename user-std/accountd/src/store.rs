@@ -36,10 +36,8 @@ use sumi_accounts::{Record, Zeroizing};
 pub const STORAGE: &str = "/var/private/accountd";
 /// The public copies' directory (`kurafsd`'s `etc` volume).
 pub const ETC: &str = "/etc";
-/// The storage files, in the order they are written.
-pub const FILES: [&str; 4] = ["passwd", "group", "hashes", "retired"];
-/// The marker: present, every `NAME.new` there is the new record's.
-pub const MARKER: &str = "new.ready";
+// Use the same names at the writer and the independent read-only provider.
+pub use sumi_accounts::files::{RECORD_FILES as FILES, SAVE_MARKER as MARKER};
 /// The storage files' mode.
 const PRIVATE: u32 = 0o600;
 /// The public copies' mode.
@@ -641,34 +639,15 @@ mod tests {
 /// Optional private history, independent of the credential transaction. Newest
 /// first. Refuse partial or unfamiliar records without replacing them.
 pub fn history(dir: &Path) -> io::Result<Vec<sumi_proto::accounts::RecordLogin>> {
-    use sumi_proto::accounts::{HISTORY_LIMIT, RecordLogin};
+    use sumi_accounts::files::{HISTORY_BYTES_MAX, parse_login_history};
     let file = match File::open(dir.join("last-login")) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         other => other?,
     };
     let mut bytes = Vec::new();
-    file.take((6 + 13 * HISTORY_LIMIT) as u64)
+    file.take((HISTORY_BYTES_MAX + 1) as u64)
         .read_to_end(&mut bytes)?;
-    if !bytes.starts_with(b"SLH1")
-        || bytes.len() < 5
-        || bytes.len() != 5 + 13 * usize::from(bytes[4])
-        || usize::from(bytes[4]) > HISTORY_LIMIT
-    {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    let mut rows = Vec::new();
-    for row in bytes[5..].chunks_exact(13) {
-        let entry = RecordLogin {
-            uid: u32::from_le_bytes(row[..4].try_into().unwrap()),
-            seconds: u64::from_le_bytes(row[4..12].try_into().unwrap()),
-            console: row[12],
-        };
-        if !entry.valid() || rows.iter().any(|old: &RecordLogin| old.uid == entry.uid) {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        rows.push(entry);
-    }
-    Ok(rows)
+    parse_login_history(&bytes).ok_or_else(|| ErrorKind::InvalidData.into())
 }
 
 pub fn record_login(

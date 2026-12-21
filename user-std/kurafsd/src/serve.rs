@@ -301,41 +301,88 @@ pub fn serve_no_pool(log: Handle, early: Early, report: StorageReport) -> ExitCo
 /// Rescue mode (6J-4b; `rescue.rs`): the pool opened read-only with nothing replayed
 /// (`mount::mount_rescue`) and served read-only with `conn::Rescue`, or, without one, the
 /// rescue no-pool state (`Unmounted::rescue`), until a `STOP` or the port fails. Nothing is
-/// committed: a `STOP` exits 0 at once. The start answers `Pending` meanwhile (`early`).
+/// committed on STOP. A confirmed source action alone can retire this
+/// mount and briefly acquire the exclusive writer. The start answers `Pending` meanwhile (`early`).
 ///
 /// After the mount, pool or not, the start's probe logs what the export disk's bay holds
 /// (6K-1b, `export.rs`: opened once without `WRITE`, its size asked, closed); a mounted
 /// pool's handler gets the export disk's admission, for that pool.
-pub fn serve_rescue(log: Handle, early: Early) -> ExitCode {
+pub fn serve_rescue(log: Handle, early: Early, verifier: Option<Handle>) -> ExitCode {
     let mounted = crate::mount::mount_rescue(log);
     let _ = debug_write(log, &crate::export::probe_export());
     match mounted {
         Ok(served) => {
-            let served = served.with_export(crate::export::open_export());
-            serve_plain(log, early, &mut conn::Rescue(served))
+            let mut served = served.with_export(crate::export::open_export());
+            if let Some(peer) = verifier {
+                served.attach_verifier(peer);
+            }
+            let refused = served.source_refusals();
+            let mut handler = conn::Rescue {
+                active: Some(served),
+                pending: None,
+            };
+            let exit = serve_plain(log, early, &mut handler);
+            let changed = handler.active.is_none();
+            drop(handler);
+            // The counter covers read-only views. Do not describe a
+            // confirmed action's separate writer as a write-free run.
+            let line = if changed && refused() == 0 {
+                "rescue close: action retired the mount, no writes through read-only views"
+            } else if refused() == 0 {
+                "rescue close: no source writes or flushes attempted"
+            } else {
+                "rescue close: source write or flush refused"
+            };
+            let _ = debug_write(log, line);
+            exit
         }
-        Err(report) => serve_plain(log, early, &mut conn::NoPool(Unmounted::rescue(report))),
+        Err(report) => {
+            if let Some(peer) = verifier {
+                let _ = sumi_rt::handle_close(peer);
+            }
+            serve_plain(log, early, &mut conn::NoPool(Unmounted::rescue(report)))
+        }
     }
 }
 
 /// What the plain loop asks of its handler besides requests (6K-1b): when to wake without a
-/// packet, and the clock reaching it. Only rescue's has one: an admitted export session's
-/// consent ending (`Served::deadline`, `Served::expire`).
+/// packet, and the clock reaching it. Rescue tracks checks, password prompts and
+/// export consent (`Served::deadline`, `Served::expire`).
 trait Clocked {
     fn deadline(&self) -> Option<u64> {
         None
     }
-    fn tick(&mut self, _now_ns: u64) {}
+    fn tick(&mut self, _now_ns: u64, _server: &mut Server, _log: Handle) {}
 }
 
 impl Clocked for conn::NoPool {}
 
 impl Clocked for conn::Rescue {
     fn deadline(&self) -> Option<u64> {
-        self.0.deadline()
+        self.active.as_ref().and_then(|s| s.deadline())
     }
-    fn tick(&mut self, now_ns: u64) {
-        self.0.expire(now_ns);
+    fn tick(&mut self, now_ns: u64, server: &mut Server, log: Handle) {
+        if let Some((conn, header, change)) = self.pending.take()
+            && let Some(served) = self.active.take()
+        {
+            // The handler stays retired even on a lost reply. No tree
+            // endpoint or previously approved operation can be reused.
+            for id in served.tree_readers(conn) {
+                server.close(id, self);
+            }
+            let bytes = served.transition(*change, header, || server.peer_open(conn), log);
+            server.send_reply(
+                conn,
+                Reply {
+                    bytes,
+                    handles: Vec::new(),
+                },
+                self,
+            );
+        }
+        if let Some(served) = self.active.as_mut() {
+            served.expire(now_ns);
+        }
     }
 }
 
@@ -365,7 +412,7 @@ fn serve_plain(log: Handle, early: Early, handler: &mut (impl Handler + Clocked)
                 return ExitCode::from(4);
             }
         }
-        handler.tick(clock_get());
+        handler.tick(clock_get(), &mut server, log);
     }
 }
 

@@ -99,6 +99,11 @@ pub(crate) struct Held {
 /// What each position of each copy of the ring holds on disk: a valid slot or nothing.
 #[derive(Debug, Clone)]
 pub(crate) struct Ring {
+    /// Opening evidence for recovery authentication only. An unreadable
+    /// copy or an invalid, nonempty slot could conceal a newer password
+    /// record even if its twin is readable. This is deliberately stricter
+    /// than the blind positions used by allocation and retention.
+    pub(crate) uncertain_at_open: bool,
     held: [[Option<Held>; RING_SLOTS]; COPIES],
     /// The copies of blind positions not written since the open that found them (R12).
     blind: [[bool; RING_SLOTS]; COPIES],
@@ -115,6 +120,7 @@ impl Ring {
     /// A ring with no valid slot.
     pub(crate) fn new() -> Ring {
         Ring {
+            uncertain_at_open: false,
             held: [[None; RING_SLOTS]; COPIES],
             blind: [[false; RING_SLOTS]; COPIES],
             deaf: [false; TIMED_SLOTS],
@@ -364,6 +370,7 @@ pub(crate) async fn read_ring_steps<D: Disk>(
             match disk.read(off, &mut buf) {
                 Ok(()) => {}
                 Err(DiskError::Io) => {
+                    ring.uncertain_at_open = true;
                     if let Some(u) = unread.get_mut(copy).and_then(|c| c.get_mut(pos)) {
                         *u = true;
                     }
@@ -372,9 +379,12 @@ pub(crate) async fn read_ring_steps<D: Disk>(
                 Err(e) => return Err(e),
             }
             let Ok(slot) = Slot::decode(&buf) else {
+                // Zero is the ordinary empty or discarded slot.
+                ring.uncertain_at_open |= buf.iter().any(|&b| b != 0);
                 continue;
             };
             if pos < RECENT_SLOTS && recent_pos(slot.commit) != pos {
+                ring.uncertain_at_open = true;
                 continue;
             }
             ring.put(

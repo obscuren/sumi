@@ -78,7 +78,9 @@ All nine `sumi-args` tests and all 42 `tools --bin kura` tests passed.
 The original workloads still encounter `NoSpace`. On ordinary pools,
 space held by one kind of block can prevent allocation of another kind.
 Only export destinations opt into shortening history in that situation.
-[A10](2026-12-20-kurafs-open-questions.md) remains open.
+[A10](2026-12-20-kurafs-open-questions.md) was open at measurement.
+[Stage 7 decision D09](../specs/2026-12-21-sumi-kura-stage7-design.md#owner-decisions)
+subsequently retained this policy.
 
 - In the original 32 MiB single-copy pool, the root before unlink survives
   three failed writes. After 64 simulated commits 30 seconds apart the

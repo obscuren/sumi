@@ -756,6 +756,41 @@ fn eight_readers_share_the_disk() {
     assert_eq!(rig.take_replies().len(), BLK_MAX_CLIENTS);
 }
 
+/// A reader can open beside another reader with a request still in
+/// the device. Only the explicit probe proves a rescan may proceed.
+#[test]
+fn rescan_waits_for_a_closing_reader_without_opening_for_write() {
+    let mut rig = Rig::disk();
+    let old = rig.reader();
+    let (_, id) = rig.attach(old, 1);
+    let probe = encode_msg(|b| block::CheckIdle.encode(b));
+    assert_eq!(rig.send(old, probe.clone(), vec![]).unwrap().status, BUSY);
+    assert_eq!(rig.io(old, READ, io(id, 0, 7, 1)).1, None);
+    rig.pump();
+    rig.blk.closed(old, &mut rig.release);
+    let now = rig.reader();
+    assert_eq!(rig.send(now, probe.clone(), vec![]).unwrap().status, BUSY);
+    assert!(!rig.blk.writer());
+    rig.run(false);
+    assert_eq!(rig.send(now, probe.clone(), vec![]).unwrap().status, OK);
+    assert_eq!(
+        rig.send(now, probe.clone(), vec![7]).unwrap().status,
+        BAD_MESSAGE
+    );
+    let mut malformed = probe.clone();
+    malformed.push(0);
+    assert_eq!(
+        rig.send(now, malformed, vec![]).unwrap().status,
+        BAD_MESSAGE
+    );
+    let next = rig.reader();
+    assert_eq!(rig.send(now, probe.clone(), vec![]).unwrap().status, BUSY);
+    rig.blk.closed(next, &mut rig.release);
+    rig.blk.closed(now, &mut rig.release);
+    let writer = rig.client();
+    assert_eq!(rig.send(writer, probe, vec![]).unwrap().status, BUSY);
+}
+
 /// 6J-5: one writer alone or a set of readers, never both. A writer waits for every client,
 /// closing ones with requests in flight included; while a writer is there, open or closing
 /// with requests in flight, every open is `BUSY`; a reader admitted after it proves it

@@ -13,6 +13,42 @@ fn dir(name: &str) -> PathBuf {
     root
 }
 
+/// The same pending refresh must be observable after recovery on either
+/// architecture. The final ordinary boot proves the fixture needs a write.
+#[test]
+fn explicit_recovery_skips_a_real_pending_refresh() {
+    use crate::guest::Guest;
+    let root = tempfile::tempdir().unwrap();
+    let disk = run_disk_path(root.path());
+    let files = sys_list();
+    for guest in [Guest::X86, Guest::Arm] {
+        let (lock, selected) = RunMode::Recovery
+            .attach(guest, &disk, Some(&files))
+            .unwrap();
+        assert!(selected.is_none());
+        assert!(!disk.exists());
+        drop(lock);
+        make_image(&disk, 40 << 20, true, 1, &seed()).unwrap();
+        let before = fs::read(&disk).unwrap();
+        {
+            let (_lock, selected) = RunMode::Recovery
+                .attach(guest, &disk, Some(&files))
+                .unwrap();
+            assert_eq!(selected, Some(disk.as_path()));
+            assert!(
+                fs::read(&disk).unwrap() == before,
+                "{guest:?} changed the disk"
+            );
+        }
+        let (_lock, _) = RunMode::Ordinary
+            .attach(guest, &disk, Some(&files))
+            .unwrap();
+        assert!(fs::read(&disk).unwrap() != before);
+        assert_sys_is(&disk, &files);
+        fs::remove_file(&disk).unwrap();
+    }
+}
+
 /// Every volume but `sys`: its name, kind and each object with its bytes and metadata.
 type Volume = (
     String,

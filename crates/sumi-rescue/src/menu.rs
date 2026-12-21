@@ -7,23 +7,13 @@ use crate::access::Access;
 use crate::action::{Action, Confirmation};
 use crate::cause::Cause;
 
-/// The reason shown on an action a later increment builds (export, trial, rewind, reinstall,
+/// The reason shown on an action a later increment builds (reinstall,
 /// provisioning, format, erase, repair). Owner ruling (Q3 default, 2026-12-19).
 pub const NOT_IN_THIS_VERSION: &str = "Not available in this version.";
 
-/// Whether the recovery console may read what only administrators read online: the
-/// administrator's pool report (Inspect health), a check's result (Check for damage) and the
-/// rewind list and preview (the pool's identity, commits and root digests, the trial's system,
-/// the homes and volumes that change with their counts, the maintenance records that go back,
-/// integrity findings among them). **Off, pending the owner** (6J-7): owner ruling 20 of
-/// 2026-12-19 lets "no password" expose only what is open to everyone, and the 6I rulings show
-/// damage details to administrators alone. The one switch: the menu's gates ([`gate`],
-/// [`preview_gate`]), `kurafsd`'s rescue answers (`Fs::inspect_read_only` and the rewind view)
-/// and `kura` in rescue all follow it.
-pub const ADMIN_READS: bool = false;
-
-/// The reason shown on Inspect and Check while [`ADMIN_READS`] is off.
-pub const NO_RECOVERY_READ: &str = "Needs a recovery-read permission that is not built yet.";
+/// Only the local control console can retire a mount and ask for fresh
+/// admission afterwards. Authorization itself belongs to storage.
+pub const LOCAL_ONLY: &str = "Use the recovery console with the disk rescan option.";
 
 /// The reason shown on provisioning anywhere but a fresh installation: a missing account
 /// database on an existing system is never a first boot, and a new installation makes its
@@ -61,21 +51,17 @@ pub enum Effect {
     Stay,
     /// Enter on a disabled action: show why, run nothing.
     Disabled(&'static str),
-    /// Run this action now: it needs no confirmation ([`Confirmation::None`]).
+    /// Begin the action. Inspect must still authenticate the request.
     Run(Action),
     /// Ask for this action's confirmation first ([`Action::confirmation`], built with
-    /// [`Confirm::new`](crate::Confirm::new), or for a rewind with
-    /// [`Confirm::rewind`](crate::Confirm::rewind) from the engine's preview); nothing runs
-    /// until it confirms. No access enables a writer in 6J-7, so the menu never gets it. When
-    /// 6L-5 enables the rewind, it must show the preview first and build the confirmation from
-    /// that preview's own code (`RewindToken::confirmation`, beside the target's commit, root
-    /// digest and pool), revalidate the target before writing, and have `kurafsd` compare the
-    /// token it holds, never trust the menu's.
+    /// [`Confirm`](crate::Confirm)). Export asks separately for the disk
+    /// and the plan. Trial and rewind require an authenticated proposal
+    /// and a separate proof for execution. Only `kurafsd` can consume the
+    /// saved proposal and revalidate the complete target.
     Confirm(Action),
-    /// Enter on the rewind while it cannot run but the pool can be read (6J-7, invariant
-    /// K-R5): show the read-only rewind preview, with `why` the rewind itself cannot run. The
-    /// preview writes nothing and confirms nothing. Once 6L-5 enables the rewind, Enter gives
-    /// [`Effect::Confirm`] instead, which must still start from this preview.
+    /// Request the protected list of earlier states. A selected preview
+    /// needs its own authentication. Keep the reason the rewind cannot
+    /// run visible. Neither request confirms a write (K-R5).
     Preview(&'static str),
 }
 
@@ -98,7 +84,6 @@ impl Item {
 pub struct Menu {
     cause: Cause,
     access: Access,
-    install: Install,
     items: Vec<Item>,
     focus: usize,
 }
@@ -106,7 +91,7 @@ pub struct Menu {
 impl Menu {
     /// The menu for `cause` with `access` ([`Access::of`] the storage report) on an `install`.
     /// A cause that stops the disk ([`Cause::stops`]) is held to [`Access::Stopped`] whatever
-    /// `access` says. The focus starts on the first enabled item.
+    /// `access` says. Start on Browse or, without a readable pool, Shell.
     pub fn new(cause: Cause, access: Access, install: Install) -> Menu {
         let access = held(cause, access);
         let items: Vec<Item> = Action::ALL
@@ -116,22 +101,56 @@ impl Menu {
                 reason: gate(action, cause, access, install),
             })
             .collect();
-        let focus = items.iter().position(Item::enabled).unwrap_or(0);
+        // Keep Enter on a public notice. Starting a scan or a password
+        // prompt requires deliberately moving away from the default.
+        let focus = items
+            .iter()
+            .position(|i| i.enabled() && matches!(i.action, Action::Browse | Action::Shell))
+            .expect("the recovery shell is always available");
         Menu {
             cause,
             access,
-            install,
             items,
             focus,
         }
     }
 
+    /// Enable init's three control operations. The same console can
+    /// request changes on an admitted pool because it can rescan after
+    /// storage consumes the mount. This never grants write authority.
+    pub fn with_control(mut self) -> Self {
+        for item in &mut self.items {
+            match item.action {
+                Action::Rescan | Action::Restart | Action::ShutDown => item.reason = None,
+                Action::Trial | Action::Rewind => item.reason = self.access.no_write(),
+                _ => {}
+            }
+        }
+        self
+    }
+
+    /// Retire the entire mount after submitting one source action. Even
+    /// loss of the answer can mean the disk has changed. Drop access to
+    /// old views, including the shell and inspections, until a fresh boot
+    /// or rescan replaces this menu. Rescan still requires confirmation.
+    pub fn retire(&mut self) {
+        self.access = Access::Unknown;
+        for (i, item) in self.items.iter_mut().enumerate() {
+            match item.action {
+                Action::Rescan => self.focus = i,
+                Action::Restart | Action::ShutDown => {}
+                _ => item.reason = Some("Look for disks again before using the pool."),
+            }
+        }
+    }
+
     /// The line of `action`, as the shell asks it.
     pub fn item(&self, action: Action) -> Item {
-        Item {
-            action,
-            reason: gate(action, self.cause, self.access, self.install),
-        }
+        *self
+            .items
+            .iter()
+            .find(|i| i.action == action)
+            .expect("all actions")
     }
 
     pub fn cause(&self) -> Cause {
@@ -158,8 +177,8 @@ impl Menu {
 
     /// Apply one key. Up and down move one item and wrap; disabled items take the focus so
     /// their reason shows. Enter runs or asks to confirm an enabled action and explains a
-    /// disabled one; on a disabled rewind whose pool can be read ([`preview_gate`]) it shows
-    /// the preview instead.
+    /// disabled one. A disabled rewind on a readable pool ([`preview_gate`])
+    /// offers the protected list of earlier states.
     pub fn key(&mut self, key: Key) -> Effect {
         let n = self.items.len();
         match key {
@@ -215,23 +234,16 @@ pub fn gate(
     let later = Some(NOT_IN_THIS_VERSION);
     match action {
         Action::Shell => None,
-        // The contract keeps these reachable under every access, so no safety reason applies;
-        // none has a route in this version (6J-7): a rescan must re-decide from a new storage
-        // report, which only `init` asks for; there is no diagnostic history record yet; and
-        // power is `init`'s node, held only by `privd`, which rescue does not start.
+        // History has no record yet. The local menu can add the other
+        // routes only with a private return channel (Menu::with_control).
         Action::Rescan | Action::History | Action::Restart | Action::ShutDown => later,
-        Action::Inspect | Action::Check => access
-            .no_read()
-            .or((!ADMIN_READS).then_some(NO_RECOVERY_READ)),
-        Action::Browse => access.no_read(),
-        Action::Export => access.no_read().or(later),
-        // The rewind's preview names homes, volumes, commits and integrity findings, so while
-        // the administrator's reads are off it says so (6J-7, invariant K-R5).
-        Action::Rewind => access
-            .no_write()
-            .or((!ADMIN_READS).then_some(NO_RECOVERY_READ))
-            .or(later),
-        Action::Repair | Action::Trial | Action::Reinstall => access.no_write().or(later),
+        // This allows the operator to ask. Only Inspect needs a password.
+        Action::Inspect | Action::Check | Action::Browse => access.no_read(),
+        // Admission and plan confirmation protect writes to the
+        // destination. The source stays read-only even on success.
+        Action::Export => access.no_read(),
+        Action::Trial | Action::Rewind => access.no_write().or(Some(LOCAL_ONLY)),
+        Action::Repair | Action::Reinstall => access.no_write().or(later),
         // Missing accounts on an established system are never a first boot (contract,
         // "Provisioning"), whatever `install` says.
         Action::Provision if install != Install::Fresh || cause == Cause::AccountsMissing => {
@@ -242,15 +254,11 @@ pub fn gate(
     }
 }
 
-/// Why the read-only rewind preview cannot be shown for `cause` under `access`, or `None`
-/// when it can (6J-7, invariant K-R5): it reads the pool and writes nothing, so it needs what
-/// browsing needs ([`Access::no_read`]), never a write; and, since it shows the pool's
-/// identity, commits, the homes that change and integrity findings, the administrator's reads
-/// ([`ADMIN_READS`], else [`NO_RECOVERY_READ`]). The rewind itself stays [`gate`]'s.
+/// Why the operator cannot request a rewind list or preview (K-R5).
+/// Each read still requires a current administrator's password. The
+/// rewind itself needs a separate proposal on the control console.
 pub fn preview_gate(cause: Cause, access: Access) -> Option<&'static str> {
-    held(cause, access)
-        .no_read()
-        .or((!ADMIN_READS).then_some(NO_RECOVERY_READ))
+    held(cause, access).no_read()
 }
 
 #[cfg(test)]

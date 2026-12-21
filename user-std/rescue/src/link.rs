@@ -1,19 +1,18 @@
-//! The menu's questions to the rescue pool (KuraFS 6J-7, invariant K-R5): asked on a worker, on
-//! a connection to one of `kurafsd rescue`'s tree nodes below `/pool`, which answers them
-//! read-only with no approval. Each function here is one job; none sends anything that writes,
-//! and a check stops when its cancel flag is set (the worker then closes the connection, which
-//! ends the check in `kurafsd`). [`inspect`] and [`check`] ask for what only administrators read
-//! online; the menu offers them only with `sumi_rescue::ADMIN_READS` (off pending the owner),
-//! and `kurafsd` refuses them without it.
+//! The menu's read-only questions to the rescue pool (K-R5).
+//! An ordinary tree connection carries public health and the public
+//! check, including all its polls. A protected request consumes one
+//! foreground proof callback on a separate, freshly opened tree.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sumi_proto::header::Header;
 use sumi_proto::kura::rescue::{self, RewindAsk, RewindView, RootRef};
 use sumi_proto::kura::{self, Op, Page, Request, Row};
-use sumi_proto::{BAD_MESSAGE, BUSY, IO, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED};
+use sumi_proto::{
+    BAD_MESSAGE, BUSY, CANCELLED, IO, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED,
+};
 
-/// A connection to the rescue pool.
+/// A connection for public requests only.
 pub trait Link {
     /// Send `msg` and put the reply in `reply`: its length.
     fn call(&mut self, msg: &[u8], reply: &mut [u8]) -> Result<usize, Status>;
@@ -38,7 +37,7 @@ pub fn failed(s: Status) -> String {
 
 /// One question and its checked answer: the same ordinal, `OK`.
 fn ask<T>(
-    link: &mut impl Link,
+    send: impl FnOnce(&mut [u8], &mut [u8]) -> Result<usize, Status>,
     encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
     reply_max: usize,
     decode: impl FnOnce(&[u8]) -> Result<T, Status>,
@@ -47,7 +46,7 @@ fn ask<T>(
     let n = encode(&mut msg)?;
     msg.truncate(n);
     let mut reply = vec![0; reply_max];
-    let got = link.call(&msg, &mut reply)?;
+    let got = send(&mut msg, &mut reply)?;
     let bytes = reply.get(..got).ok_or(BAD_MESSAGE)?;
     let (asked, h) = (Header::decode(&msg)?, Header::decode(bytes)?);
     if h.ordinal != asked.ordinal {
@@ -59,14 +58,32 @@ fn ask<T>(
     decode(bytes)
 }
 
-fn manage(link: &mut impl Link, q: &Request) -> Result<Page, Status> {
-    ask(link, |b| q.encode(b), kura::MAX, Page::decode)
+fn public(link: &mut impl Link, q: &Request) -> Result<Page, Status> {
+    if !matches!(q.op, Op::Health | Op::Check) {
+        return Err(BAD_MESSAGE);
+    }
+    ask(
+        |msg, reply| link.call(msg, reply),
+        |b| q.encode(b),
+        kura::MAX,
+        Page::decode,
+    )
+}
+
+/// A failed proof must not distinguish missing accounts, a wrong password
+/// or a verifier that cannot establish current authority.
+fn refused(status: Status) -> String {
+    match status {
+        CANCELLED => "Request cancelled or timed out.".into(),
+        BAD_MESSAGE => failed(status),
+        _ => "Access remains locked.".into(),
+    }
 }
 
 /// The header's pool line: the public state only (owner ruling 20: with no password, only what
 /// is open to everyone), as `kura status` shows it.
 pub fn pool_line(link: &mut impl Link) -> String {
-    match manage(link, &Request::new(Op::Health)).map(|p| p.row) {
+    match public(link, &Request::new(Op::Health)).map(|p| p.row) {
         Ok(Row::Health { state, read_only }) => {
             let writes = if read_only {
                 " New writes are refused."
@@ -80,18 +97,52 @@ pub fn pool_line(link: &mut impl Link) -> String {
     }
 }
 
-/// Inspect health: the pool line and the administrator's report (counts, never names), from
-/// the recorded evidence, with no scan.
-pub fn inspect(link: &mut impl Link) -> Vec<String> {
-    let mut out = vec![pool_line(link)];
-    out.push(
-        match manage(link, &Request::new(Op::PoolStatus)).map(|p| p.row) {
-            Ok(Row::Report { poll: 0, text }) => text,
-            Ok(_) => failed(BAD_MESSAGE),
-            Err(s) => failed(s),
-        },
-    );
-    out
+/// Only the public health line can travel on `link`. The current
+/// administrator must authorize this one detailed report via `prove`.
+pub fn inspect(
+    link: &mut impl Link,
+    prove: impl FnOnce(&mut [u8], &mut [u8]) -> Result<usize, Status>,
+) -> Vec<String> {
+    let line = pool_line(link);
+    let request = Request::new(Op::PoolStatus);
+    let report = match ask(prove, |b| request.encode(b), kura::MAX, Page::decode) {
+        Ok(Page {
+            next: 0,
+            row: Row::Report { poll: 0, text },
+            ..
+        }) => text,
+        Ok(_) => failed(BAD_MESSAGE),
+        Err(s) => refused(s),
+    };
+    vec![line, report]
+}
+
+/// Check the public reply shape before the menu or shell prints it.
+/// The request value is zero only at start. The server supplies a
+/// nonzero token for every incomplete observation. Only a later poll
+/// can finish the scan. Reject legacy reports with private details,
+/// including any that put them only in the free-form text.
+pub fn check_page(page: Page, expected: u64) -> Result<(u64, String), Status> {
+    let Page {
+        revision: 0,
+        next: 0,
+        row: Row::Report { poll, text },
+    } = page
+    else {
+        return Err(BAD_MESSAGE);
+    };
+    match (expected, poll, text.as_str()) {
+        (0, 1.., "Check requested. Coverage incomplete.") => {}
+        (
+            1..,
+            0,
+            "Check completed. No damage found. No repairs."
+            | "Check completed with findings. No repairs.",
+        ) => {}
+        (1.., _, "Checking. Coverage incomplete.") if poll == expected => {}
+        _ => return Err(BAD_MESSAGE),
+    }
+    Ok((poll, text))
 }
 
 /// Check for damage: start a check, then poll it until it ends, `cancel` is set or
@@ -104,22 +155,19 @@ pub fn check(
     mut pause: impl FnMut(),
 ) -> Vec<String> {
     let mut q = Request::new(Op::Check);
-    let mut started = false;
     for _ in 0..MAX_POLLS {
         if cancel.load(Ordering::Relaxed) {
-            return vec!["Stopped. The check ended; nothing was changed.".into()];
+            return vec!["Stopped. The check made no changes.".into()];
         }
-        match manage(link, &q).map(|p| p.row) {
-            Ok(Row::Report { poll: 0, text }) => return vec![text],
-            Ok(Row::Report { poll, text }) if q.value == 0 || poll == q.value => {
+        match public(link, &q).and_then(|page| check_page(page, q.value)) {
+            Ok((0, text)) => return vec![text],
+            Ok((poll, text)) => {
                 q.value = poll;
-                started = true;
                 progress(&text);
             }
             // `kurafsd` keeps an unstarted check across a busy turn.
-            Err(BUSY) if started => {}
+            Err(BUSY) if q.value != 0 => {}
             Err(BUSY) => return vec!["A check is already running.".into()],
-            Ok(_) => return vec![failed(BAD_MESSAGE)],
             Err(s) => return vec![failed(s)],
         }
         pause();
@@ -127,14 +175,21 @@ pub fn check(
     vec!["The check took too long and was stopped.".into()]
 }
 
-/// The rewind view: the list of retained states (`root` `None`) or one state's preview,
-/// read-only. Never a rewind: nothing here can ask for one.
-pub fn rewind(link: &mut impl Link, root: Option<RootRef>) -> Result<RewindView, String> {
-    ask(
-        link,
+/// Ask for the protected list or exactly one protected preview. Never
+/// send a write or carry a successful proof over to another selection.
+pub fn rewind(
+    prove: impl FnOnce(&mut [u8], &mut [u8]) -> Result<usize, Status>,
+    root: Option<RootRef>,
+) -> Result<RewindView, String> {
+    let view = ask(
+        prove,
         |b| RewindAsk { root }.encode(b),
         rescue::REWIND_MAX,
         RewindView::decode,
     )
-    .map_err(failed)
+    .map_err(refused)?;
+    if root.is_some() && !view.roots.is_empty() {
+        return Err(failed(BAD_MESSAGE));
+    }
+    Ok(view)
 }

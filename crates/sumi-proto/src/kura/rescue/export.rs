@@ -1,38 +1,33 @@
-//! The recovery export's requests (KuraFS 6K-6a; recovery spec "Export and partial recovery";
-//! invariant K-E3): [`ExportAsk`] at [`EXPORT`], answered [`ExportAnswer`] under the same
-//! ordinal, on a connection to the rescue `kurafsd`'s read-only tree (as the menu's other
-//! requests, module docs of [`super`]), with no handles.
+//! KuraFS recovery export over one read-only tree connection (K-E3).
 //!
-//! One connection carries one export, and it is a connection to the directory being exported,
-//! opened through the console's own view: [`ExportAsk::Inspect`] looks at the export disk,
-//! [`ExportAsk::Admit`] is the operator's confirmation of the disk shown (the digest it was
-//! shown, echoed), [`ExportAsk::Plan`] plans the export of that directory into a folder of
-//! the export disk, and [`ExportAsk::End`] lets the disk go. Running the plan is 6K-6b.
+//! Version 1 keeps the original tags and adds disjoint tags for 7C.
+//! All lengths include the 16-byte header. All integers are little endian.
+//! Requests carry no handles except an owner proof on Select or Run.
+//! That proof follows the same BeginRead handshake as protected inspection.
+//! Replies carry no handles. Unknown tags, flags, trailing data and non-OK
+//! answer bodies are invalid. An older peer can refuse a new tag. No
+//! refusal, timeout or lost answer authorizes a fallback to an older tag.
 //!
-//! **Requests.** A tag byte, then:
+//! * Inspect (1, 17 bytes), Admit (2, 50 bytes, exact digest and access),
+//!   legacy Plan (3, up to 1044 bytes, flags and length-prefixed target)
+//!   and End (4, 17 bytes) retain their original encoding. A legacy plan
+//!   has no token and can never be run.
+//! * Select (5) has a flags byte then three u16-length strings, at most
+//!   1024 bytes total so the exact question fits BeginRead. The flag bits
+//!   are best effort, skip collisions and start fresh in increasing order.
+//!   The strings are the account name, relative source and target. Public
+//!   selection uses two empty strings and the already-open directory.
+//! * Run (6, 34 bytes) names the 16-byte reviewed plan and a privacy
+//!   acknowledgement. Poll (7) and Cancel (8) name just the plan (33
+//!   bytes). Cancel asks for a safe stop. Poll until the final report.
+//!   End or loss of the connection revokes the session. A missing final
+//!   reply leaves the result unknown. Reinspect before the next attempt.
 //!
-//! - `Inspect` (1), `End` (4): nothing;
-//! - `Admit` (2): the digest (32 bytes) and the access byte (1 write, 2 check);
-//! - `Plan` (3): a flags byte (bit 0 best effort, bit 1 skip collisions; no other bit) and the
-//!   target folder (two-byte length, at most [`TARGET_MAX`] bytes): empty for the disk's
-//!   root, else names joined by `/`, none empty, `.` or `..`, no control character.
-//!
-//! **Answers.** A tag byte, then:
-//!
-//! - `Candidate` (1): the digest, the format byte (1 FAT32, 2 Kura), the access byte offered
-//!   (1 write, 2 check only), then three texts: the alias (at most [`ALIAS_MAX`] bytes), the
-//!   line describing the disk and the check-only note (each at most [`LINE_MAX`]; the note
-//!   empty exactly when the access is write); alias and line not empty;
-//! - `NoDisk` (2), `Admitted` (4), `Ended` (6): nothing;
-//! - `Refused` (3): the reason byte ([`ExportRefusal`]) and its text (at most
-//!   [`REASON_MAX`], not empty);
-//! - `Planned` (5): [`PlanView`]'s counts (eleven `u64`, little-endian), its three flags
-//!   (one byte each: damaged, unprotected, coarse times), a zero byte, and its text (at most
-//!   [`super::TEXT_MAX`], not empty).
-//!
-//! Texts are UTF-8 with no control character but, in the plan's text alone, the line end.
-//! A refusal of the request itself (`ACCESS_DENIED`, `BAD_MESSAGE`, `BUSY`) is a bare status;
-//! an answer whose header status is not `OK`, or anything else, is [`BAD_MESSAGE`].
+//! Replies are Candidate (1), NoDisk (2), Refused (3), Admitted (4),
+//! Planned (5), Ended (6), Review (7, token followed by the same plan),
+//! or Progress (8, completion boolean and u16-length text). No reply
+//! exceeds EXPORT_MAX. Candidate and refusal strings are single lines.
+//! Plans and progress allow line feeds. All other controls are forbidden.
 
 use super::{BAD_MESSAGE, Body, Header, OK, Reader, Status, TEXT_MAX, Writer, codec};
 use crate::HEADER_LEN;
@@ -53,7 +48,30 @@ pub const REASON_MAX: usize = 1024;
 /// The counts of a [`PlanView`] on the wire.
 const PLAN_COUNTS: usize = 11;
 /// A whole [`ExportAnswer`] at its largest (a plan with the longest text).
-pub const EXPORT_MAX: usize = HEADER_LEN + 1 + PLAN_COUNTS * 8 + 4 + 2 + TEXT_MAX;
+pub const EXPORT_MAX: usize = HEADER_LEN + 1 + 16 + PLAN_COUNTS * 8 + 4 + 2 + TEXT_MAX;
+/// Bound for a new selection, including its clean header inside BeginRead.
+pub const EXPORT_ASK_MAX: usize = crate::kura::MAX;
+/// Largest request on this ordinal, including legacy Plan.
+pub const EXPORT_REQUEST_MAX: usize = HEADER_LEN + 4 + TARGET_MAX;
+
+fn valid_selection(owner: &str, path: &str, target: &str) -> bool {
+    HEADER_LEN + 8 + owner.len() + path.len() + target.len() <= EXPORT_ASK_MAX
+        && owner.len() <= crate::accounts::NAME_LEN_MAX
+        && !owner.contains('/')
+        && !matches!(owner, "." | "..")
+        && line_ok(owner)
+        && (!owner.is_empty() || path.is_empty())
+        && target_parts(path).is_some()
+        && target_parts(target).is_some()
+}
+
+fn nonzero(token: [u8; 16]) -> Result<[u8; 16], Status> {
+    (token != [0; 16]).then_some(token).ok_or(BAD_MESSAGE)
+}
+
+fn read_token(r: &mut Reader<'_>) -> Result<[u8; 16], Status> {
+    nonzero(r.take(16)?.try_into().map_err(|_| BAD_MESSAGE)?)
+}
 
 /// What a disk is admitted for, or offered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +141,21 @@ pub enum ExportAsk {
         best_effort: bool,
         skip_collisions: bool,
     },
+    /// Review one public directory or an authenticated home selection.
+    Select {
+        owner: String,
+        path: String,
+        target: String,
+        best_effort: bool,
+        skip_collisions: bool,
+        fresh: bool,
+    },
+    /// Approve exactly the reviewed plan. Only private FAT32 needs privacy.
+    Run { token: [u8; 16], privacy: bool },
+    /// Fetch progress or the final report on the original connection.
+    Poll { token: [u8; 16] },
+    /// Stop taking new work. The report may still be pending.
+    Cancel { token: [u8; 16] },
     /// Let the export disk go: the session ends.
     End,
 }
@@ -176,6 +209,36 @@ impl<'a> Body<'a> for ExportAsk {
                 w.str16(target, TARGET_MAX)
             }
             ExportAsk::End => w.u8(4),
+            Self::Select {
+                owner,
+                path,
+                target,
+                best_effort,
+                skip_collisions,
+                fresh,
+            } => {
+                if !valid_selection(owner, path, target) {
+                    return Err(BAD_MESSAGE);
+                }
+                w.u8(5)?;
+                w.u8(*best_effort as u8 | (*skip_collisions as u8) << 1 | (*fresh as u8) << 2)?;
+                w.str16(owner, crate::accounts::NAME_LEN_MAX)?;
+                w.str16(path, TARGET_MAX)?;
+                w.str16(target, TARGET_MAX)
+            }
+            Self::Run { token, privacy } => {
+                w.u8(6)?;
+                w.bytes(&nonzero(*token)?)?;
+                w.bool(*privacy)
+            }
+            Self::Poll { token } | Self::Cancel { token } => {
+                w.u8(if matches!(self, Self::Poll { .. }) {
+                    7
+                } else {
+                    8
+                })?;
+                w.bytes(&nonzero(*token)?)
+            }
         }
     }
 
@@ -205,6 +268,33 @@ impl<'a> Body<'a> for ExportAsk {
                 })
             }
             4 => Ok(ExportAsk::End),
+            5 => {
+                let flags = r.u8()?;
+                let owner = r.str16(crate::accounts::NAME_LEN_MAX)?;
+                let path = r.str16(TARGET_MAX)?;
+                let target = r.str16(TARGET_MAX)?;
+                if flags & !7 != 0 || !valid_selection(owner, path, target) {
+                    return Err(BAD_MESSAGE);
+                }
+                Ok(Self::Select {
+                    owner: owner.into(),
+                    path: path.into(),
+                    target: target.into(),
+                    best_effort: flags & 1 != 0,
+                    skip_collisions: flags & 2 != 0,
+                    fresh: flags & 4 != 0,
+                })
+            }
+            6 => Ok(Self::Run {
+                token: read_token(r)?,
+                privacy: r.bool()?,
+            }),
+            7 => Ok(Self::Poll {
+                token: read_token(r)?,
+            }),
+            8 => Ok(Self::Cancel {
+                token: read_token(r)?,
+            }),
             _ => Err(BAD_MESSAGE),
         }
     }
@@ -290,7 +380,7 @@ impl ExportRefusal {
     }
 }
 
-/// What the plan found, for the operator to see before the export starts (6K-6b runs it).
+/// What the operator reviews before starting the copy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlanView {
     /// Files planned to be written, and the bytes they take on the destination.
@@ -298,7 +388,7 @@ pub struct PlanView {
     pub bytes: u64,
     /// The destination's free bytes now.
     pub free: u64,
-    /// Files an earlier run of this export published, validated again: not written again.
+    /// Earlier complete copies verified again. Partial pairs count separately in the text.
     pub kept: u64,
     /// Files an earlier run's record named that did not validate (planned again).
     pub lost: u64,
@@ -306,13 +396,13 @@ pub struct PlanView {
     pub refused: u64,
     /// Files (or a folder above them) given a numbered name.
     pub renamed: u64,
-    /// Entries left out as not open to everyone.
+    /// Entries excluded by access checks. Their names are withheld.
     pub private: u64,
     /// Entries left out otherwise (symbolic links, too deep, unreadable).
     pub skipped: u64,
-    /// Entries on the disk the export leaves where they are and names.
+    /// Entries left untouched on the destination.
     pub left: u64,
-    /// Files that belong to an account (all public: private ones are left out).
+    /// Files belonging to accounts other than the one exporting.
     pub other_owners: u64,
     /// A read found damage on the export disk: nothing would be written.
     pub damaged: bool,
@@ -337,6 +427,16 @@ pub enum ExportAnswer {
     /// The disk is admitted for this connection: plan next.
     Admitted,
     Planned(PlanView),
+    /// A single-use review. Check-only sessions never accept Run.
+    Review {
+        token: [u8; 16],
+        plan: PlanView,
+    },
+    /// A bounded human-readable update. A final report can describe failure.
+    Progress {
+        done: bool,
+        text: String,
+    },
     /// The session ended; the disk is free.
     Ended,
 }
@@ -368,11 +468,16 @@ impl<'a> Body<'a> for ExportAnswer {
                 w.str16(text, REASON_MAX)
             }
             ExportAnswer::Admitted => w.u8(4),
-            ExportAnswer::Planned(p) => {
+            ExportAnswer::Planned(p) | Self::Review { plan: p, .. } => {
                 if !text_ok(&p.text, TEXT_MAX) {
                     return Err(BAD_MESSAGE);
                 }
-                w.u8(5)?;
+                if let Self::Review { token, .. } = self {
+                    w.u8(7)?;
+                    w.bytes(&nonzero(*token)?)?;
+                } else {
+                    w.u8(5)?;
+                }
                 for n in [
                     p.files,
                     p.bytes,
@@ -395,6 +500,14 @@ impl<'a> Body<'a> for ExportAnswer {
                 w.str16(&p.text, TEXT_MAX)
             }
             ExportAnswer::Ended => w.u8(6),
+            Self::Progress { done, text } => {
+                if !text_ok(text, TEXT_MAX) {
+                    return Err(BAD_MESSAGE);
+                }
+                w.u8(8)?;
+                w.bool(*done)?;
+                w.str16(text, TEXT_MAX)
+            }
         }
     }
 
@@ -427,7 +540,8 @@ impl<'a> Body<'a> for ExportAnswer {
                 ExportAnswer::Refused { reason, text }
             }
             4 => ExportAnswer::Admitted,
-            5 => {
+            tag @ (5 | 7) => {
+                let reviewed = if tag == 7 { Some(read_token(r)?) } else { None };
                 let mut n = [0u64; PLAN_COUNTS];
                 for v in &mut n {
                     *v = r.u64()?;
@@ -455,7 +569,7 @@ impl<'a> Body<'a> for ExportAnswer {
                     left,
                     other_owners,
                 ] = n;
-                ExportAnswer::Planned(PlanView {
+                let plan = PlanView {
                     files,
                     bytes,
                     free,
@@ -471,9 +585,24 @@ impl<'a> Body<'a> for ExportAnswer {
                     unprotected,
                     coarse_times,
                     text,
-                })
+                };
+                match reviewed {
+                    Some(token) => Self::Review { token, plan },
+                    None => Self::Planned(plan),
+                }
             }
             6 => ExportAnswer::Ended,
+            8 => {
+                let done = r.bool()?;
+                let text = r.str16(TEXT_MAX)?;
+                if !text_ok(text, TEXT_MAX) {
+                    return Err(BAD_MESSAGE);
+                }
+                Self::Progress {
+                    done,
+                    text: text.into(),
+                }
+            }
             _ => return Err(BAD_MESSAGE),
         };
         Ok(answer)
