@@ -5,6 +5,7 @@ mod broker;
 pub(super) use broker::{KEY_BROKER, KEY_END};
 use logind::budget::Profile;
 use logind::dialogue::{Account, DELAY_NS};
+use logind::stage::{Chosen, Crossing, Stage, Stop};
 use sumi_proto::{
     accounts::Verify,
     screen::login::{CAP, Kind, Message},
@@ -32,21 +33,6 @@ impl Drop for Session {
         let _ = job_kill(self.job);
         close(&[self.job]);
     }
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    Idle,
-    Checking,
-    Probe,
-    Recheck,
-    Starting,
-    Locking,
-    Linking,
-    Unlocking,
-    Delay,
-    Open,
-    Locked,
-    Ending,
 }
 pub(super) struct Desktop {
     profile: Option<Profile>,
@@ -294,6 +280,10 @@ impl Logind {
             if let Some(b) = self.desk.session.as_mut().and_then(|s| s.broker.as_mut()) {
                 b.expire();
             }
+            // As for a lock, the broker has 3 s to answer. Past them nobody could unlock.
+            if self.desk.session.as_ref().is_some_and(|s| s.locked) {
+                self.desk.until = deadline_after(3 * SECOND);
+            }
             self.say(format_args!("desktop shutdown vote expired"));
         }
         if self.desk.retry <= now {
@@ -322,10 +312,12 @@ impl Logind {
                 }
                 Stage::Checking => self.refused_desktop(),
                 Stage::Ending => {
-                    if let Some(b) = self.desk.session.as_mut().and_then(|s| s.broker.as_mut()) {
+                    if let Some(s) = self.desk.session.as_mut()
+                        && let Some(b) = s.broker.as_mut()
+                    {
                         if b.waiting() {
                             self.notify_desktop(Kind::Waiting)
-                        } else if b.committing() {
+                        } else if b.committing() || (s.locked && b.withdrawing()) {
                             self.terminate_desktop()
                         }
                     }
@@ -379,21 +371,32 @@ impl Logind {
         }
         if matches!(m.kind, Kind::Abort | Kind::Force) {
             if m.serial == self.desk.serial && self.desk.stage == Stage::Ending {
-                let b = self
-                    .desk
-                    .session
-                    .as_mut()
-                    .and_then(|s| s.broker.as_mut())
-                    .ok_or(())?;
-                b.decide(m.kind == Kind::Force)?;
-                if b.committing() {
-                    self.desk.until = deadline_after(3 * SECOND)
+                let s = self.desk.session.as_mut().ok_or(())?;
+                let b = s.broker.as_mut().ok_or(())?;
+                // One left over from an earlier vote decides nothing in this one.
+                if b.undecided() {
+                    b.decide(m.kind == Kind::Force)?;
+                    if b.committing() {
+                        // Decided in time: the vote can no longer expire.
+                        self.desk.power_until = WAIT_FOREVER;
+                    }
+                    if b.committing() || s.locked {
+                        self.desk.until = deadline_after(3 * SECOND)
+                    }
                 }
             }
             return Ok(());
         }
+        let crossing = self.desk.session.as_ref().and_then(|s| {
+            let undecided = s.broker.as_ref().is_some_and(|b| b.undecided());
+            self.desk.stage.crossing(Some(s.locked), m.kind, undecided)
+        });
         if m.kind == Kind::Cancel {
             if m.serial < self.desk.serial {
+                return Ok(());
+            }
+            if crossing.is_some() {
+                self.desk.serial = m.serial;
                 return Ok(());
             }
             if m.serial == self.desk.serial {
@@ -417,6 +420,18 @@ impl Logind {
             return Err(());
         }
         self.desk.serial = m.serial;
+        if let Some(crossing) = crossing {
+            // `dispd` drops what carries an older serial than its own: say it again.
+            let (answer, undecided) = match crossing {
+                Crossing::Restate { undecided } => (Kind::Shutdown, undecided),
+                _ => (Kind::Refused, crossing == Crossing::Remind),
+            };
+            self.notify_desktop(answer);
+            if undecided {
+                self.notify_desktop(Kind::Waiting);
+            }
+            return Ok(());
+        }
         match (self.desk.stage, m.kind) {
             (Stage::Idle | Stage::Locked, Kind::Verify) => {
                 if self.desk.tx.is_some()

@@ -334,3 +334,222 @@ fn the_mouse_does_nothing_to_the_box() {
     assert_eq!(f.phase, Phase::Power);
     assert!(s.take_input().is_none());
 }
+
+/// `a`'s desktop, locked, with the lock screen shown. The last serial is 2.
+fn locked() -> State {
+    let mut s = greeter();
+    type_in(&mut s, &[4, usage::ENTER, 5, usage::ENTER]);
+    let mut b = [0; CAP];
+    assert!(s.login_message(&mut b).unwrap().is_some());
+    let mut m = Message::signal(Kind::Accepted, 1);
+    m.name = "a";
+    m.ticket = [77; 16];
+    assert!(s.login_reply(m).unwrap());
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x0f]);
+    assert!(s.login_message(&mut b).unwrap().is_some());
+    assert!(s.login_reply(Message::signal(Kind::Locked, 2)).unwrap());
+    s.login_painted();
+    s
+}
+
+/// The Shut down… box answered with an administrator's name and password: its `txid`.
+fn ask(s: &mut State) -> u32 {
+    open(s);
+    type_in(s, &[5, usage::ENTER, 6, usage::ENTER]);
+    let txid = asked(s).0;
+    s.login_painted();
+    txid
+}
+
+/// The kind of the message waiting for `logind`, if any.
+fn sent(s: &mut State) -> Option<Kind> {
+    let mut b = [0; CAP];
+    let n = s.login_message(&mut b).unwrap()?;
+    let m = Message::decode(&b[..n], 0).unwrap();
+    assert_eq!(m.serial, 2);
+    Some(m.kind)
+}
+
+fn reply(s: &mut State, kind: Kind) {
+    s.login_reply(Message::signal(kind, 2)).unwrap();
+    s.login_painted();
+}
+
+/// `a`'s lock screen with a granted Shut down… held up by an application.
+fn blocked() -> State {
+    let mut s = locked();
+    let txid = ask(&mut s);
+    assert!(s.power_reply(txid, OK, 1));
+    reply(&mut s, Kind::Shutdown);
+    assert_eq!(phase(&s), Phase::PowerGoing);
+    reply(&mut s, Kind::Waiting);
+    assert_eq!(phase(&s), Phase::PowerWaiting);
+    s
+}
+
+#[test]
+fn the_administrator_can_force_a_locked_session_to_end() {
+    let mut s = blocked();
+    assert_eq!(s.mark(DESKTOP), Mark::Admin);
+    // F alone never forces: it asks, and Esc goes back to waiting.
+    type_in(&mut s, &[0x09]);
+    assert_eq!(phase(&s), Phase::PowerForce);
+    assert_eq!(sent(&mut s), None);
+    s.login_painted();
+    type_in(&mut s, &[usage::ESCAPE]);
+    assert_eq!(phase(&s), Phase::PowerWaiting);
+    s.login_painted();
+    type_in(&mut s, &[0x09]);
+    // Not before the question is shown.
+    type_in(&mut s, &[usage::ENTER]);
+    assert_eq!(sent(&mut s), None);
+    s.login_painted();
+    type_in(&mut s, &[usage::ENTER]);
+    assert_eq!(sent(&mut s), Some(Kind::Force));
+    assert_eq!(phase(&s), Phase::PowerGoing);
+    // The session's end does not bring a login form up while the machine goes down.
+    reply(&mut s, Kind::Ended);
+    assert_eq!(phase(&s), Phase::PowerGoing);
+    assert_eq!(s.login_user(), None);
+}
+
+#[test]
+fn a_cancelled_shutdown_returns_to_the_lock_screen() {
+    let mut s = blocked();
+    type_in(&mut s, &[usage::ESCAPE]);
+    assert_eq!(sent(&mut s), Some(Kind::Abort));
+    assert_eq!(phase(&s), Phase::PowerCancelling);
+    s.login_painted();
+    // No key counts until `logind` has the session back.
+    type_in(&mut s, &[usage::ESCAPE, 0x09, usage::ENTER]);
+    assert_eq!((phase(&s), sent(&mut s)), (Phase::PowerCancelling, None));
+    reply(&mut s, Kind::Refused);
+    let f = s.greeter().unwrap();
+    assert_eq!((f.phase, f.locked, f.name), (Phase::Entry, true, "a"));
+    assert!(s.protected());
+    assert_eq!(s.mark(DESKTOP), Mark::Login);
+}
+
+#[test]
+fn a_shutdown_that_ends_by_itself_never_leaves_the_box_stuck_or_the_desktop_open() {
+    // `logind` gave the session back: a vote against, no answer in time, or busy.
+    for waiting in [false, true] {
+        let mut s = blocked();
+        if !waiting {
+            type_in(&mut s, &[0x09]);
+            s.login_painted();
+        }
+        reply(&mut s, Kind::Refused);
+        assert_eq!(phase(&s), Phase::PowerUnavailable);
+        assert!(s.protected() && s.login_deadline().is_some());
+        type_in(&mut s, &[usage::ESCAPE]);
+        let f = s.greeter().unwrap();
+        assert_eq!((f.phase, f.locked), (Phase::Entry, true));
+    }
+    // `init` cancelled it and `logind` said nothing, on the lock screen and the greeter.
+    for mut s in [locked(), greeter()] {
+        let txid = ask(&mut s);
+        assert!(s.power_reply(txid, OK, 1));
+        s.power_notice(true, 5);
+        assert_eq!(phase(&s), Phase::PowerUnavailable);
+        assert!(s.login_deadline().is_some());
+        s.login_painted();
+        type_in(&mut s, &[usage::ESCAPE]);
+        assert_eq!(phase(&s), Phase::Entry);
+    }
+}
+
+#[test]
+fn a_cancel_that_overtakes_the_grant_still_ends_the_wait() {
+    let mut s = locked();
+    let txid = ask(&mut s);
+    s.power_notice(false, 1);
+    s.power_notice(true, 1);
+    assert_eq!(
+        phase(&s),
+        Phase::PowerChecking,
+        "the answer is still to come"
+    );
+    assert!(s.power_reply(txid, OK, 2));
+    assert_eq!(phase(&s), Phase::PowerUnavailable);
+    // An older schedule's cancel does not count against the one granted after it.
+    let mut s = locked();
+    let txid = ask(&mut s);
+    s.power_notice(true, 1);
+    s.power_notice(false, 1);
+    assert!(s.power_reply(txid, OK, 2));
+    assert_eq!(phase(&s), Phase::PowerGoing);
+    // A notice changes no other form.
+    let mut s = locked();
+    s.power_notice(true, 1);
+    assert_eq!(phase(&s), Phase::Entry);
+}
+
+#[test]
+fn nobody_at_the_lock_screen_can_force_a_shutdown_they_did_not_authorise() {
+    // A schedule from a console comes due while `a` is away.
+    let mut s = locked();
+    type_in(&mut s, &[5]);
+    reply(&mut s, Kind::Shutdown);
+    assert_eq!(phase(&s), Phase::Entry);
+    reply(&mut s, Kind::Waiting);
+    // It is called off, and the form starts again rather than keep half a password.
+    assert_eq!(sent(&mut s), Some(Kind::Abort));
+    let f = s.greeter().unwrap();
+    assert_eq!((f.phase, f.locked, f.dots), (Phase::Entry, true, 0));
+    type_in(&mut s, &[0x09, usage::ESCAPE]);
+    assert_eq!(sent(&mut s), None);
+    // The same with a Shut down… box nobody has answered.
+    let mut s = locked();
+    open(&mut s);
+    reply(&mut s, Kind::Waiting);
+    assert_eq!(sent(&mut s), Some(Kind::Abort));
+    assert_eq!(phase(&s), Phase::Entry);
+}
+
+#[test]
+fn leaving_the_lock_screen_calls_a_held_up_shutdown_off() {
+    // Whoever comes back to F6 may not be the administrator who gave the password.
+    for forcing in [false, true] {
+        for switch in [false, true] {
+            let mut s = blocked();
+            if forcing {
+                type_in(&mut s, &[0x09]);
+                s.login_painted();
+            }
+            if switch {
+                chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F1]);
+            } else {
+                s.output_lost();
+            }
+            assert_eq!(sent(&mut s), Some(Kind::Abort), "{forcing} {switch}");
+            s.login_reply(Message::signal(Kind::Refused, 2)).unwrap();
+            if switch {
+                chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+            }
+            let f = s.greeter().unwrap();
+            assert_eq!((f.phase, f.locked), (Phase::Entry, true));
+        }
+    }
+}
+
+#[test]
+fn leaving_before_anything_holds_the_shutdown_up_only_withdraws_the_force() {
+    let mut s = locked();
+    let txid = ask(&mut s);
+    assert!(s.power_reply(txid, OK, 1));
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F1]);
+    // Nothing to decide yet: with no blocker it goes on.
+    assert_eq!(sent(&mut s), None);
+    reply(&mut s, Kind::Waiting);
+    assert_eq!(sent(&mut s), Some(Kind::Abort));
+    s.login_reply(Message::signal(Kind::Refused, 2)).unwrap();
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+    assert_eq!(phase(&s), Phase::Entry);
+    // The next one is the administrator's again.
+    s.login_painted();
+    let txid = ask(&mut s);
+    assert!(s.power_reply(txid, OK, 1));
+    reply(&mut s, Kind::Waiting);
+    assert_eq!(phase(&s), Phase::PowerWaiting);
+}

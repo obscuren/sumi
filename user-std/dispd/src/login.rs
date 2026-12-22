@@ -127,6 +127,9 @@ pub fn power_status(phase: Phase, restart: bool) -> &'static str {
         Phase::PowerUnavailable => "Shut down is not available now",
         Phase::PowerGoing if restart => "Restarting…",
         Phase::PowerGoing => "Shutting down…",
+        Phase::PowerWaiting => "Waiting for apps to quit · F to force quit · Esc to cancel",
+        Phase::PowerForce => "Unsaved changes may be lost · Enter to force · Esc to wait",
+        Phase::PowerCancelling => "Cancelling…",
         _ => "",
     }
 }

@@ -119,6 +119,9 @@ fn the_setup_lines_fit_the_form() {
         Phase::PowerRefused,
         Phase::PowerUnavailable,
         Phase::PowerGoing,
+        Phase::PowerWaiting,
+        Phase::PowerForce,
+        Phase::PowerCancelling,
     ] {
         for restart in [false, true] {
             let line = power_status(phase, restart);

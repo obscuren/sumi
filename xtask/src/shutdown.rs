@@ -220,6 +220,9 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
         },
         Pause(600),
     ]);
+    let veto = format!("screendump {} -f png", dir.join("veto.png").display());
+    let waiting = format!("screendump {} -f png", dir.join("held-up.png").display());
+    let kept = format!("screendump {} -f png", dir.join("veto-kept.png").display());
     let scheduled = format!("screendump {} -f png", dir.join("scheduled.png").display());
     let narrow = format!("screendump {} -f png", dir.join("restore-narrow.png").display());
     let wide = format!("screendump {} -f png", dir.join("restore-wide.png").display());
@@ -461,6 +464,144 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
             text: "desktop session 1 verified",
         },
         Pause(900),
+    ]);
+    // Restart from the lock screen, over a locked session with nothing unsaved: it ends
+    // without being unlocked.
+    script.extend(restart_locked(pass));
+    script.extend([
+        Expect {
+            tag: "init",
+            text: "waiting for desktop applications",
+        },
+        SeenAfter {
+            tag: "logind",
+            text: "desktop session 1 ended, job empty",
+        },
+        Expect {
+            tag: "init",
+            text: "reboot: stopping the system",
+        },
+        Expect {
+            tag: "kurafsd",
+            text: "pool closed clean at commit",
+        },
+        Within(35),
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Pause(300),
+        Type("shelltest\n"),
+        pass,
+        Within(12),
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 verified",
+        },
+        Pause(900),
+        // Again with an application that refuses to quit, as one asking about unsaved work
+        // does. Esc returns to the lock screen, and only F and Enter end the session.
+        Monitor("sendkey meta_l-ret"),
+        Within(10),
+        Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(640),
+        Type("echo '#include <sumi/application.h>' > k5-veto.c\n"),
+        Type("echo '#include <sumi/window.h>' >> k5-veto.c\n"),
+        Type("echo 'static void go(SumiApplication *a, void *c) { sumi_window_show(sumi_window_create(a, \"Veto\", 400, 200)); }' >> k5-veto.c\n"),
+        Type("echo 'static int no(SumiApplication *a, uint64_t i, void *c) { return 1; }' >> k5-veto.c\n"),
+        Type("echo 'int main(void) { SumiApplicationDelegate d = { .size = sizeof d, .version = SUMI_DELEGATE_V1, .did_finish_launching = go, .should_terminate = no }; return sumi_application_run(&d, NULL); }' >> k5-veto.c\n"),
+        Pause(500),
+        // Installed and opened by the desktop: a program the shell starts itself has no vote.
+        Type("mkdir Veto.app; mkdir Veto.app/bin; tcc -o Veto.app/bin/veto k5-veto.c\n"),
+        Pause(1500),
+        Type("echo '[application]' > Veto.app/app.toml\n"),
+        Type("echo 'id = \"local.sumi.veto\"' >> Veto.app/app.toml\n"),
+        Type("echo 'name = \"Veto\"' >> Veto.app/app.toml\n"),
+        Type("echo 'version = \"0.1.0\"' >> Veto.app/app.toml\n"),
+        Type("echo 'executable = \"bin/veto\"' >> Veto.app/app.toml\n"),
+        Pause(400),
+        Type("app install Veto.app && app refresh && app run Veto\n"),
+        Within(20),
+        Expect {
+            tag: "windowd",
+            text: "size=400x200 serial=1",
+        },
+        Pause(450),
+        Monitor(&veto),
+    ]);
+    script.extend(restart_locked(pass));
+    script.extend([
+        Within(10),
+        Expect {
+            tag: "dispd",
+            text: "protected form PowerWaiting",
+        },
+        Pause(300),
+        Monitor(&waiting),
+        esc,
+        ExpectFailure {
+            tag: "init",
+            text: "reboot cancelled by desktop",
+        },
+        Pause(600),
+        // Still locked: only the password opens it, and the application is still there.
+        pass,
+        Within(12),
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 verified",
+        },
+        Pause(900),
+        Monitor(&kept),
+    ]);
+    script.extend(restart_locked(pass));
+    script.extend([
+        Within(10),
+        Expect {
+            tag: "dispd",
+            text: "protected form PowerWaiting",
+        },
+        Pause(300),
+        Type("f"),
+        Expect {
+            tag: "dispd",
+            text: "protected form PowerForce",
+        },
+        Pause(300),
+        enter,
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 logout committed",
+        },
+        SeenAfter {
+            tag: "logind",
+            text: "desktop session 1 ended, job empty",
+        },
+        Expect {
+            tag: "init",
+            text: "reboot: stopping the system",
+        },
+        Expect {
+            tag: "kurafsd",
+            text: "pool closed clean at commit",
+        },
+        Within(35),
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Pause(300),
+        Type("shelltest\n"),
+        pass,
+        Within(12),
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 verified",
+        },
+        Pause(900),
         Monitor("sendkey meta_l-ret"),
         Within(10),
         Expect {
@@ -537,7 +678,7 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
             ("init", "notice not shown"),
         ],
         false,
-        Duration::from_secs(if pressure { 390 } else { 240 }),
+        Duration::from_secs(if pressure { 510 } else { 360 }),
         Some(&monitor),
         &place.console,
     )?;
@@ -546,6 +687,41 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
     desktop::check_backdrop(&captured, (w as u32, h as u32))
         .map_err(|e| format!("restart box: {e}"))?;
     check_desktop_pool(&place.root.join(&place.files.disk), pressure)
+}
+
+/// Locks the open desktop and answers Restart on its lock screen as the test administrator,
+/// up to `init` asking the applications. One Tab reaches Shut down… (the User field is
+/// skipped while locked).
+fn restart_locked(pass: qemu::Step<'_>) -> [qemu::Step<'_>; 17] {
+    use qemu::Step::*;
+    [
+        Monitor("sendkey ctrl-alt-l"),
+        Within(10),
+        Expect {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Pause(300),
+        Monitor("sendkey tab"),
+        Pause(150),
+        Monitor("sendkey ret"),
+        Within(8),
+        Expect {
+            tag: "dispd",
+            text: "protected form Power",
+        },
+        Pause(300),
+        Type("shelltest\n"),
+        Pause(200),
+        Monitor("sendkey left"),
+        Pause(150),
+        pass,
+        Within(10),
+        Expect {
+            tag: "privd",
+            text: "before login for shelltest: granted (password)",
+        },
+    ]
 }
 
 fn check_desktop_pool(path: &Path, pressure: bool) -> Result<(), String> {

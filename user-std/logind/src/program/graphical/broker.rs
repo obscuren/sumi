@@ -53,6 +53,12 @@ impl Broker {
     pub(super) fn waiting(&mut self) -> bool {
         self.end.waiting()
     }
+    pub(super) fn undecided(&self) -> bool {
+        self.end.undecided()
+    }
+    pub(super) fn withdrawing(&self) -> bool {
+        self.end.withdrawing()
+    }
     pub(super) fn countdown(&self, msg: &[u8]) {
         let _ = channel_write(self.raw(), msg, &[]);
     }
@@ -150,12 +156,15 @@ impl Logind {
         if self.desk.draining.is_some() || self.desk.shutdown.is_some() || self.desk.halted {
             return;
         }
-        match self.desk.stage {
-            Stage::Idle if self.desk.session.is_none() => {
+        let locked = self.desk.session.as_ref().map(|s| s.locked);
+        match self.desk.stage.stop(locked) {
+            Stop::Approve => {
                 self.desk.shutdown = Some(reply);
                 self.approve_stop();
             }
-            Stage::Open => {
+            // A locked session stays locked throughout. `dispd` offers to force it only to
+            // the administrator who asked for the shutdown on the lock screen.
+            Stop::Ask => {
                 let Some(b) = self.desk.session.as_mut().and_then(|s| s.broker.as_mut()) else {
                     return;
                 };
@@ -168,9 +177,7 @@ impl Logind {
                 self.desk.until = deadline_after(2 * SECOND);
                 self.notify_desktop(Kind::Shutdown);
             }
-            _ => self.say(format_args!(
-                "shutdown refused while desktop is locked or busy"
-            )),
+            Stop::Refuse => self.say(format_args!("shutdown refused while desktop is busy")),
         }
     }
     fn start_broker(&mut self, view: OwnedHandle) -> Result<(), String> {
@@ -263,13 +270,14 @@ impl Logind {
                 b.issue(&commit)?;
                 self.desk.until = deadline_after(3 * SECOND);
                 if b.committing() {
+                    self.desk.power_until = WAIT_FOREVER;
                     self.say(format_args!("desktop session {number} ready to commit"));
                 }
             }
             Update::Resume => {
                 self.desk.power_until = WAIT_FOREVER;
                 self.desk.shutdown = None;
-                self.desk.stage = Stage::Open;
+                self.desk.stage = Stage::resumed(s.locked);
                 self.desk.until = WAIT_FOREVER;
                 self.notify_desktop(Kind::Refused);
             }
@@ -310,14 +318,20 @@ impl Logind {
             return self.terminate_desktop();
         }
         let number = s.number;
+        match self.desk.stage.chosen(m.kind) {
+            Some(Chosen::Forward) => return self.notify_desktop(m.kind),
+            Some(Chosen::Ignore) => return,
+            None => {}
+        }
         match (self.desk.stage, m.kind) {
-            (Stage::Open, Kind::RequestLock | Kind::RequestLogout) => self.notify_desktop(m.kind),
             (Stage::Starting | Stage::Unlocking, Kind::Ready) => {
                 s.locked = false;
                 self.desk.stage = Stage::Open;
                 self.desk.until = WAIT_FOREVER;
                 let uid = s.account.uid;
-                self.say(format_args!("desktop session {number} verified (uid {uid})"));
+                self.say(format_args!(
+                    "desktop session {number} verified (uid {uid})"
+                ));
                 self.notify_desktop(Kind::Accepted);
             }
             (Stage::Linking, Kind::Linked | Kind::Refused) if m.serial == self.desk.serial => {

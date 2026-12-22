@@ -710,3 +710,148 @@ fn setup_switches_to_console_one_and_back_after_creation() {
     assert_eq!(s.form().unwrap().phase, Phase::Entry);
     assert!(s.protected());
 }
+
+/// An open session, nothing sent.
+fn open_session() -> State {
+    let mut s = login();
+    s.login_painted();
+    type_in(&mut s, &[4, usage::ENTER, 5, usage::ENTER]);
+    assert_eq!(sent(&mut s), Some((Kind::Verify, 1)));
+    assert!(accept(&mut s, 1, "a"));
+    s
+}
+fn sent(s: &mut State) -> Option<(Kind, u64)> {
+    let mut b = [0; CAP];
+    let n = s.login_message(&mut b).unwrap()?;
+    let m = Message::decode(&b[..n], 0).unwrap();
+    Some((m.kind, m.serial))
+}
+fn phase(s: &State) -> Phase {
+    s.form().unwrap().phase
+}
+
+#[test]
+fn a_lock_that_crosses_a_shutdown_is_kept_until_the_vote_is_over() {
+    // Ctrl-Alt-L, and Lock from the desktop's menu.
+    for menu in [false, true] {
+        let mut s = open_session();
+        let serial = if menu {
+            assert!(s.login_reply(Message::signal(Kind::Shutdown, 1)).unwrap());
+            assert!(
+                s.login_reply(Message::signal(Kind::RequestLock, 1))
+                    .unwrap()
+            );
+            1
+        } else {
+            chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x0f]);
+            assert_eq!(sent(&mut s), Some((Kind::Lock, 2)));
+            // Its own word of the vote is too old; the one that answers the lock is not.
+            assert!(!s.login_reply(Message::signal(Kind::Shutdown, 1)).unwrap());
+            assert!(s.login_reply(Message::signal(Kind::Shutdown, 2)).unwrap());
+            2
+        };
+        assert_eq!(phase(&s), Phase::Ending);
+        assert_eq!(sent(&mut s), None);
+        // Whoever is there now need not be the user who locked it: no offer to force.
+        assert!(
+            s.login_reply(Message::signal(Kind::Waiting, serial))
+                .unwrap()
+        );
+        assert_eq!(phase(&s), Phase::Ending);
+        assert_eq!(sent(&mut s), Some((Kind::Abort, serial)));
+        assert!(
+            s.login_reply(Message::signal(Kind::Refused, serial))
+                .unwrap()
+        );
+        assert!(s.protected());
+        assert!(!s.desktop_state().unwrap().enabled);
+        assert_eq!(sent(&mut s), Some((Kind::Lock, serial + 1)));
+        assert!(
+            s.login_reply(Message::signal(Kind::Locked, serial + 1))
+                .unwrap()
+        );
+        assert_eq!(phase(&s), Phase::Entry);
+        // The next vote at the unlocked desktop offers the force again.
+        s.login_painted();
+        type_in(&mut s, &[5, usage::ENTER]);
+        assert_eq!(sent(&mut s), Some((Kind::Verify, serial + 2)));
+        assert!(accept(&mut s, serial + 2, "a"));
+        for kind in [Kind::Shutdown, Kind::Waiting] {
+            assert!(s.login_reply(Message::signal(kind, serial + 2)).unwrap());
+        }
+        assert_eq!(phase(&s), Phase::Waiting);
+    }
+}
+
+#[test]
+fn a_menu_lock_that_finds_the_vote_waiting_calls_it_off() {
+    for force in [false, true] {
+        let mut s = open_session();
+        for kind in [Kind::Shutdown, Kind::Waiting] {
+            assert!(s.login_reply(Message::signal(kind, 1)).unwrap());
+        }
+        if force {
+            s.login_painted();
+            type_in(&mut s, &[0x09]);
+            assert_eq!(phase(&s), Phase::ForceConfirm);
+        }
+        assert!(
+            s.login_reply(Message::signal(Kind::RequestLock, 1))
+                .unwrap()
+        );
+        assert_eq!(phase(&s), Phase::Ending);
+        assert_eq!(sent(&mut s), Some((Kind::Abort, 1)));
+        assert!(s.login_reply(Message::signal(Kind::Refused, 1)).unwrap());
+        assert_eq!(sent(&mut s), Some((Kind::Lock, 2)));
+    }
+}
+
+#[test]
+fn a_logout_that_crosses_a_shutdown_joins_its_vote() {
+    let mut s = open_session();
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x14]);
+    s.login_painted();
+    type_in(&mut s, &[usage::ENTER]);
+    assert_eq!(sent(&mut s), Some((Kind::Logout, 2)));
+    s.login_reply(Message::signal(Kind::Shutdown, 2)).unwrap();
+    assert_eq!(phase(&s), Phase::Ending);
+    assert!(s.login_reply(Message::signal(Kind::Waiting, 2)).unwrap());
+    // The user is there and may still decide.
+    assert_eq!(phase(&s), Phase::Waiting);
+    s.login_painted();
+    type_in(&mut s, &[usage::ESCAPE]);
+    assert_eq!(sent(&mut s), Some((Kind::Abort, 2)));
+    assert!(s.login_reply(Message::signal(Kind::Refused, 2)).unwrap());
+    assert!(!s.protected());
+}
+
+#[test]
+fn a_console_link_that_crosses_a_shutdown_gives_way_to_the_vote() {
+    let mut s = open_session();
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x0a]);
+    s.login_painted();
+    type_in(&mut s, &[0x27]);
+    assert_eq!(sent(&mut s), Some((Kind::Link, 2)));
+    assert!(s.login_reply(Message::signal(Kind::Shutdown, 2)).unwrap());
+    assert_eq!(phase(&s), Phase::Ending);
+    assert!(s.login_reply(Message::signal(Kind::Waiting, 2)).unwrap());
+    assert_eq!(phase(&s), Phase::Waiting);
+}
+
+#[test]
+fn a_menu_lock_during_a_console_link_locks_once_it_is_done() {
+    for done in [Kind::Linked, Kind::Refused] {
+        let mut s = open_session();
+        chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x0a]);
+        s.login_painted();
+        type_in(&mut s, &[0x27]);
+        assert_eq!(sent(&mut s), Some((Kind::Link, 2)));
+        assert!(
+            s.login_reply(Message::signal(Kind::RequestLock, 2))
+                .unwrap()
+        );
+        assert_eq!(phase(&s), Phase::Linking);
+        assert!(s.login_reply(Message::signal(done, 2)).unwrap());
+        assert_eq!(sent(&mut s), Some((Kind::Lock, 3)));
+    }
+}

@@ -61,6 +61,14 @@ pub enum Phase {
     PowerUnavailable,
     /// Granted: the machine is shutting down or restarting. No input.
     PowerGoing,
+    /// Granted, but an application of the locked session holds it up: F asks whether to
+    /// force it, Esc calls it off.
+    PowerWaiting,
+    /// Enter forces the locked session to end, whatever it has not saved. Esc goes on
+    /// waiting.
+    PowerForce,
+    /// Called off, until `logind` has the locked session back. No input.
+    PowerCancelling,
 }
 
 impl Phase {
@@ -73,9 +81,12 @@ impl Phase {
                 | Phase::PowerRefused
                 | Phase::PowerUnavailable
                 | Phase::PowerGoing
+                | Phase::PowerWaiting
+                | Phase::PowerForce
+                | Phase::PowerCancelling
         )
     }
-    /// Whether the Shut down… box takes keys in this phase.
+    /// Whether the Shut down… box takes a name and a password in this phase.
     fn power_entry(self) -> bool {
         matches!(
             self,
@@ -128,6 +139,9 @@ pub(super) struct Gate {
     password: bool,
     armed: bool,
     lock_required: bool,
+    /// The user asked for the lock as a vote began. An application that holds the end up
+    /// calls it off, with no offer to force: whoever is there now need not be that user.
+    lock_asked: bool,
     visible_since: Option<u64>,
     dirty: bool,
     until: Option<u64>,
@@ -142,6 +156,11 @@ pub(super) struct Gate {
     restart: bool,
     power_next: bool,
     power_serial: u32,
+    /// `init` cancelled the power off since the last ask or schedule.
+    power_cancelled: bool,
+    /// The screen was left since the grant: an application that holds the shutdown up now
+    /// ends it, with no offer to force.
+    power_left: bool,
 }
 impl Gate {
     fn new() -> Self {
@@ -161,6 +180,7 @@ impl Gate {
             password: false,
             armed: false,
             lock_required: false,
+            lock_asked: false,
             visible_since: None,
             dirty: true,
             until: None,
@@ -171,6 +191,8 @@ impl Gate {
             restart: false,
             power_next: false,
             power_serial: 0,
+            power_cancelled: false,
+            power_left: false,
         }
     }
     fn enter(&mut self, phase: Phase) {
@@ -221,6 +243,8 @@ impl Gate {
         // A `txid` is never 0.
         self.power_serial = self.power_serial.wrapping_add(1).max(1);
         self.power_next = true;
+        self.power_cancelled = false;
+        self.power_left = false;
         self.phase = Phase::PowerChecking;
         self.until = Some(now.saturating_add(IDLE));
         self.armed = false;
@@ -325,6 +349,13 @@ impl Gate {
             Phase::Refused | Phase::Entry => self.enter(Phase::Entry),
             Phase::Confirm | Phase::Link | Phase::LinkFailed => self.enter(Phase::Open),
             Phase::ForceConfirm => self.enter(Phase::Waiting),
+            // Whoever comes back may not be the administrator who gave the password: their
+            // say in this shutdown goes with the box.
+            Phase::PowerWaiting | Phase::PowerForce => {
+                self.next = Some(Kind::Abort);
+                self.enter(Phase::PowerCancelling);
+            }
+            Phase::PowerGoing => self.power_left = true,
             // The Shut down… box goes with anything that interrupts the form; a late answer
             // to it finds another phase and counts for nothing in the form.
             Phase::Power | Phase::PowerChecking | Phase::PowerRefused | Phase::PowerUnavailable => {
@@ -352,8 +383,21 @@ impl Gate {
         }
         // Replies to a blocked attempt retain its serial. A racing
         // completion therefore always ends the original interaction.
-        if matches!(self.phase, Phase::Waiting | Phase::ForceConfirm) {
+        if matches!(
+            self.phase,
+            Phase::Waiting | Phase::ForceConfirm | Phase::PowerWaiting | Phase::PowerForce
+        ) {
             match (self.phase, code) {
+                (Phase::PowerWaiting, usage::ESCAPE) => {
+                    self.next = Some(Kind::Abort);
+                    self.enter(Phase::PowerCancelling)
+                }
+                (Phase::PowerWaiting, 0x09) if held == 0 => self.enter(Phase::PowerForce),
+                (Phase::PowerForce, usage::ESCAPE) => self.enter(Phase::PowerWaiting),
+                (Phase::PowerForce, usage::ENTER | usage::KP_ENTER) if held == 0 => {
+                    self.next = Some(Kind::Force);
+                    self.enter(Phase::PowerGoing)
+                }
                 (Phase::Waiting, usage::ESCAPE) => {
                     self.next = Some(Kind::Abort);
                     self.enter(Phase::Ending)
@@ -549,6 +593,8 @@ impl State {
             return false;
         }
         g.enter(match status {
+            // `init`'s cancel can overtake `privd`'s answer.
+            sumi_proto::OK if g.power_cancelled => Phase::PowerUnavailable,
             sumi_proto::OK => Phase::PowerGoing,
             sumi_proto::screen::power::DENIED => Phase::PowerRefused,
             _ => Phase::PowerUnavailable,
@@ -557,6 +603,21 @@ impl State {
             g.until = Some(now.saturating_add(IDLE));
         }
         true
+    }
+    /// `init` scheduled a power off or a restart, or `cancelled` it, at `now`. A cancelled
+    /// one no longer holds the box: it closes after the form's idle time, as after a refusal.
+    pub fn power_notice(&mut self, cancelled: bool, now: u64) {
+        let Some(g) = self.gate.as_mut() else { return };
+        g.power_cancelled = cancelled;
+        if cancelled
+            && matches!(
+                g.phase,
+                Phase::PowerGoing | Phase::PowerWaiting | Phase::PowerForce
+            )
+        {
+            g.enter(Phase::PowerUnavailable);
+            g.until = Some(now.saturating_add(IDLE));
+        }
     }
     /// The power route went at `now` (`privd` ended): an ask waiting for its answer is
     /// unavailable (the box then closes after the form's idle time, as after a refusal).
@@ -589,6 +650,10 @@ impl State {
         {
             if !g.armed {
                 g.visible_since = Some(now);
+                // `logind` ended the wait: from here on the box closes as after a refusal.
+                if phase == Phase::PowerUnavailable && g.until.is_none() {
+                    g.until = Some(now.saturating_add(IDLE));
+                }
             }
             g.armed = true;
             return true;
@@ -831,16 +896,79 @@ impl State {
             (Phase::Open | Phase::Confirm | Phase::Link | Phase::LinkFailed, Kind::Shutdown) => {
                 g.enter(Phase::Ending)
             }
+            // The same, for a request that crossed with it. The lock is due when it is over.
+            (Phase::Locking, Kind::Shutdown) => {
+                g.lock_required = true;
+                g.lock_asked = true;
+                g.enter(Phase::Ending);
+            }
+            (Phase::Linking, Kind::Shutdown) => g.enter(Phase::Ending),
+            (Phase::Linking, Kind::RequestLock) => g.lock_required = true,
+            (Phase::Ending, Kind::RequestLock) => {
+                g.lock_required = true;
+                g.lock_asked = true;
+            }
+            (Phase::Waiting | Phase::ForceConfirm, Kind::RequestLock) => {
+                g.lock_required = true;
+                g.lock_asked = true;
+                g.next = Some(Kind::Abort);
+                g.enter(Phase::Ending);
+            }
+            (Phase::Ending, Kind::Waiting) if g.lock_asked => g.next = Some(Kind::Abort),
             (Phase::Ending, Kind::Waiting) => g.enter(Phase::Waiting),
             (Phase::Waiting | Phase::ForceConfirm | Phase::Ending, Kind::Refused) => {
                 g.enter(Phase::Open)
             }
+            // The administrator who just gave their password on the lock screen may force the
+            // locked session to end.
+            (Phase::PowerGoing, Kind::Waiting) if g.power_left => {
+                g.next = Some(Kind::Abort);
+                g.enter(Phase::PowerCancelling);
+            }
+            (Phase::PowerGoing, Kind::Waiting) => g.enter(Phase::PowerWaiting),
+            // Nobody here answered for this shutdown (a schedule came due): call it off
+            // rather than lose the absent user's work.
+            (
+                Phase::Entry
+                | Phase::Refused
+                | Phase::Power
+                | Phase::PowerRefused
+                | Phase::PowerUnavailable,
+                Kind::Waiting,
+            ) if g.user.is_some() => {
+                g.next = Some(Kind::Abort);
+                g.enter(Phase::Entry);
+            }
+            (Phase::Checking | Phase::PowerChecking, Kind::Waiting) if g.user.is_some() => {
+                g.next = Some(Kind::Abort);
+                return Ok(true);
+            }
+            (Phase::PowerGoing | Phase::PowerWaiting | Phase::PowerForce, Kind::Refused) => {
+                g.enter(Phase::PowerUnavailable)
+            }
+            (Phase::PowerCancelling, Kind::Refused) => g.enter(Phase::Entry),
+            // The locked session ended for the shutdown: no login form while the machine
+            // goes down.
+            (
+                Phase::PowerGoing
+                | Phase::PowerWaiting
+                | Phase::PowerForce
+                | Phase::PowerCancelling,
+                Kind::Ended,
+            ) if !g.power_cancelled => {
+                g.lock_required = false;
+                g.ticket = [0; 16];
+                g.user = None;
+                g.enter(Phase::PowerGoing);
+            }
             (Phase::Locking, Kind::Locked) => {
                 g.lock_required = false;
+                g.lock_asked = false;
                 g.enter(Phase::Entry);
             }
             (_, Kind::Ended) => {
                 g.lock_required = false;
+                g.lock_asked = false;
                 g.ticket = [0; 16];
                 g.user = None;
                 g.enter(Phase::Entry);

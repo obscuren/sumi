@@ -59,6 +59,14 @@ impl Logout {
         self.state = Phase::Waiting;
         true
     }
+    /// The caller was told that a participant holds the end up, and has not decided.
+    pub fn undecided(&self) -> bool {
+        self.state == Phase::Waiting
+    }
+    /// The end was called off and the participants have still to confirm it.
+    pub fn withdrawing(&self) -> bool {
+        matches!(self.state, Phase::Withdrawn | Phase::Aborting)
+    }
     pub fn decision(&mut self, force: bool) -> Result<Option<Frame>, Invalid> {
         match self.state {
             Phase::Waiting if force => self.request(Kind::Force, Phase::Committing).map(Some),
@@ -151,7 +159,9 @@ mod tests {
             let mut l = Logout::default();
             l.prepare(true).unwrap();
             let abort = if late {
+                assert!(!l.withdrawing());
                 assert_eq!(l.expire(), Ok(None));
+                assert!(l.withdrawing());
                 let Ok(Update::Send(f)) = l.receive(&progress()) else {
                     panic!()
                 };
@@ -165,6 +175,7 @@ mod tests {
                 l.expire().unwrap().unwrap()
             };
             assert_eq!(abort.kind, Kind::Abort);
+            assert!(l.withdrawing());
             assert_eq!(
                 l.receive(&Frame::request(
                     abort.serial,
@@ -173,6 +184,7 @@ mod tests {
                 )),
                 Ok(Update::Resume)
             );
+            assert!(!l.withdrawing());
         }
     }
     #[test]
@@ -201,7 +213,9 @@ mod tests {
         p.pending = 1;
         assert_eq!(l.receive(&p), Ok(Update::Await));
         assert!(l.decision(true).is_err());
+        assert!(!l.undecided());
         assert!(l.waiting());
+        assert!(l.undecided());
         assert!(!l.waiting());
         let mut stale = progress();
         stale.attempt.as_mut().unwrap().session += 1;

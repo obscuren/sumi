@@ -23,6 +23,8 @@ enum State {
     Sent,
     Pending,
     Ready,
+    /// It vetoed the shutdown of a locked session. Only a force ends it.
+    Vetoed,
 }
 struct Transaction {
     attempt: Attempt,
@@ -46,8 +48,10 @@ impl Ending {
     }
 }
 impl<T> Session<T> {
+    /// A locked session votes on a shutdown, which only an administrator can start, but its
+    /// absent user alone may log it out.
     pub fn prepare(&mut self, reason: Reason) -> Result<Attempt, Refusal> {
-        if self.locked || self.ending.committed {
+        if self.ending.committed || (self.locked && reason != Reason::Shutdown) {
             return Err(Refusal::Locked);
         }
         if self.ending.transaction.is_some() {
@@ -132,6 +136,9 @@ impl<T> Session<T> {
             return Err(Refusal::Stale);
         }
         match m.step {
+            // Nobody can answer the application behind the lock screen. Its veto holds the
+            // shutdown up, as unsaved work does, and the administrator decides.
+            Step::Cancel if self.locked => *state = State::Vetoed,
             Step::Cancel => return self.finish(m.attempt, Decision::Abort).map(Some),
             Step::Pending if *state == State::Sent => *state = State::Pending,
             Step::Pending => return Err(Refusal::Stale),

@@ -817,6 +817,11 @@ impl Handler for Display {
                     && handles.is_empty()
                 {
                     if let Ok(n) = sumi_proto::screen::Notice::decode(msg) {
+                        use sumi_proto::screen::{NOTICE_CANCELLED, NOTICE_SCHEDULED};
+                        if matches!(n.kind, NOTICE_CANCELLED | NOTICE_SCHEDULED) {
+                            self.state
+                                .power_notice(n.kind == NOTICE_CANCELLED, clock_get());
+                        }
                         self.announcements.push(status::announce(
                             n,
                             clock_get(),

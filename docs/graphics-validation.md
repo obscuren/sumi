@@ -211,7 +211,7 @@ Use the [matrix commands](superpowers/plans/2026-12-16-sumi-graphics.md#test-mat
 and the [fault recipes](virtio-gpu.md#reproducible-stage-1-exercises)
 on disposable disks. The integrated desktop commands passed
 `--headless --timeout 450`. Even with this option, `desktop-pressure`
-and `desktop-power` use fixed overall limits of 390 and 240 seconds
+and `desktop-power` used fixed overall limits of 390 and 240 seconds
 respectively. Stress used 335 seconds. The per-step limits still apply.
 Use a separate guest per loss to avoid testing restart exhaustion by
 accident.

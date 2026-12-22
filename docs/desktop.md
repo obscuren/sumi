@@ -159,7 +159,23 @@ countdown. The schedule belongs to the machine and survives logout.
 At the deadline, an open desktop gives apps a chance to save. If the
 protected dialog lists blockers, Escape returns you to the session. F
 followed by Enter explicitly forces the exit and can lose unsaved work.
-A locked or busy desktop can decline shutdown. Unlock it and try again.
+A desktop that is just logging in, locking or logging out declines
+shutdown. Try again a moment later. If you lock the desktop just as a
+shutdown starts and an app holds it up, the shutdown is called off and
+the desktop locks.
+
+From the lock screen, an administrator can shut down over another
+user's locked session. If its apps close cleanly, the session ends
+without being unlocked. If an app holds the shutdown up, perhaps because
+of unsaved work, the dialog says so. Switching to another console, or losing
+the display, keyboard or mouse, calls the shutdown off at that point.
+Escape returns to the lock screen. F
+followed by Enter forces the exit and discards that user's unsaved work.
+The dialog does not name the apps, and the desktop stays locked and hidden.
+A shutdown started elsewhere, such as one scheduled from a console, is
+called off instead if an app of a locked session holds it up. Any
+shutdown that apps hold up for two minutes is called off.
+
 Once the service stop begins, the log screen shows progress. Let Sumi
 close Kura and power off. Closing the QEMU window yourself cuts power.
 
@@ -543,7 +559,7 @@ They use separate disks and never load `conf/accounts.local`.
 | `cargo xtask doom-boot` | Fude in Suzuri, the menu shortcut and the text console with test accounts |
 | `SUMI_LOGIN_SOAK=1 cargo xtask desktop --login --headless --timeout 450` | After the second boot, alternate the two test accounts for 12 more sessions. Check each terminal redraw, snap, restore, logout and resource drain. |
 | `cargo xtask shutdown-boot` | Refusal, cancellation, reboot and an unsynced file read back after power-off |
-| `cargo xtask desktop-power` | Session menu, Fude countdown, warm restart, second login and power-off |
+| `cargo xtask desktop-power` | Session menu, Fude countdown, warm restart, second login and power-off. Restarts from the lock screen: with nothing unsaved, cancelled while an app refuses, and forced |
 | `cargo xtask test --jobs 4` | Full project regression. Stops at the host tests at present: see [the guest network checks](engineering/networking/guest-network-checks.md#run-and-record). |
 
 The default desktop command without `--login` exercises the isolated

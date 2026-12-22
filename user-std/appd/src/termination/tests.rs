@@ -150,9 +150,63 @@ fn in_flight_work_finishes_before_the_vote_and_lock_aborts() {
     let q = s.prepare_message(a).unwrap();
     assert_eq!(s.lock(true), vec![answer(q, Step::Abort)]);
     assert_eq!(s.finish(attempt, Decision::Force), Err(Stale));
-    assert_eq!(s.prepare(Reason::Shutdown), Err(Locked));
+    // Its user is away: nobody may log the locked session out for them.
+    assert_eq!(s.prepare(Reason::Logout), Err(Locked));
     assert!(s.lock(false).is_empty());
     assert!(s.prepare(Reason::Logout).is_ok());
+}
+#[test]
+fn a_locked_session_votes_on_shutdown_and_stays_locked() {
+    let mut s = Session::new(1, 7).unwrap();
+    let a = open(&mut s, 1);
+    assert!(s.lock(true).is_empty());
+    let first = s.prepare(Reason::Shutdown).unwrap();
+    let q = s.prepare_message(a).unwrap();
+    assert_eq!(q.step, Step::Prepare(Reason::Shutdown));
+    assert_eq!(s.vote(a, &stamp(1), answer(q, Step::Pending)), Ok(None));
+    // Unsaved work holds a commit back, locked or not.
+    assert_eq!(s.finish(first, Decision::Commit), Err(Busy));
+    assert_eq!(
+        s.finish(first, Decision::Abort).unwrap(),
+        [answer(q, Step::Abort)]
+    );
+    assert_eq!(s.prepare(Reason::Logout), Err(Locked), "still locked");
+    let second = s.prepare(Reason::Shutdown).unwrap();
+    let q = s.prepare_message(a).unwrap();
+    assert_eq!(
+        s.finish(second, Decision::Force).unwrap(),
+        [answer(q, Step::Force)]
+    );
+    assert!(s.committed());
+}
+#[test]
+fn a_veto_in_a_locked_session_only_holds_the_shutdown_up() {
+    let mut s = Session::new(1, 7).unwrap();
+    let a = open(&mut s, 1);
+    let b = open(&mut s, 2);
+    // At the desktop its user can answer the application: a veto calls the shutdown off.
+    s.prepare(Reason::Shutdown).unwrap();
+    let q = s.prepare_message(a).unwrap();
+    assert_eq!(
+        s.vote(a, &stamp(1), answer(q, Step::Cancel)),
+        Ok(Some(vec![answer(q, Step::Abort)]))
+    );
+    // Locked, nobody can, so it is one more blocker for the administrator to decide on.
+    assert!(s.lock(true).is_empty());
+    let attempt = s.prepare(Reason::Shutdown).unwrap();
+    let qa = s.prepare_message(a).unwrap();
+    let qb = s.prepare_message(b).unwrap();
+    assert_eq!(s.vote(a, &stamp(1), answer(qa, Step::Cancel)), Ok(None));
+    assert_eq!(s.vote(b, &stamp(2), answer(qb, Step::Ready)), Ok(None));
+    assert_eq!(s.blockers(attempt), Ok(vec![a]));
+    assert_eq!(s.pending_saves(), 0);
+    // A veto is final for this attempt.
+    assert_eq!(s.vote(a, &stamp(1), answer(qa, Step::Ready)), Err(Stale));
+    assert_eq!(s.finish(attempt, Decision::Commit), Err(Busy));
+    assert_eq!(
+        s.finish(attempt, Decision::Force).unwrap(),
+        [answer(qa, Step::Force), answer(qb, Step::Force)]
+    );
 }
 #[test]
 fn a_pending_save_resolves_once_and_an_empty_session_can_commit() {

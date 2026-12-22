@@ -6,6 +6,7 @@
 //! - [`setup`]: the first administrator's dialogue of one console, before the login dialogue
 //!   while `accountd` is in its setup mode (KuraFS 6M-3b-2).
 //! - [`budget`]: what each session's job may take of `logind`'s (ruling T4-I3).
+//! - [`stage`]: the desktop session's stage, and what a shutdown may do in it.
 //! - [`stop`]: which sessions' jobs a `STOP` kills (shutdown spec §6.5).
 //! - [`view`]: what a session's view keeps of `logind`'s.
 
@@ -13,5 +14,6 @@ pub mod budget;
 pub mod dialogue;
 pub mod logout;
 pub mod setup;
+pub mod stage;
 pub mod stop;
 pub mod view;
