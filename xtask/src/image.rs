@@ -1910,13 +1910,20 @@ fn arm_contents(
 
 /// The files xtask makes for a system image: Fude's completion files for the tools
 /// ([`crate::completions::files`], plan 7e Task 5), which every image holds as it holds the
-/// tools (`/sys/share/fude/completions/`, phase 7.7 Task 4), and kibi's syntax files
-/// ([`crate::kibi::syntax_files`], phase 7.6: `/sys/share/kibi/syntax.d/`), and Fude's shell
-/// functions ([`crate::functions::files`]: `/sys/share/fude/functions/`).
+/// tools (`/sys/share/fude/completions/`, phase 7.7 Task 4), kibi's syntax files
+/// ([`crate::kibi::syntax_files`], phase 7.6: `/sys/share/kibi/syntax.d/`), Fude's shell
+/// functions ([`crate::functions::files`]: `/sys/share/fude/functions/`) and the certificate
+/// authorities Mozilla trusts, with their licence, which asks for that (phase 12:
+/// `/sys/share/certs/`).
 fn made_sys_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files = crate::completions::files();
     files.extend(crate::kibi::syntax_files(root)?);
     files.extend(crate::functions::files(root)?);
+    for name in ["trusted.pem", "LICENSE"] {
+        let file = root.join("third_party/mozilla-certs").join(name);
+        let bytes = fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        files.push((format!("share/certs/{name}"), bytes));
+    }
     Ok(files)
 }
 
@@ -3403,6 +3410,21 @@ mod tests {
         let theirs = fs::read(root.join("fude/share/functions/ls")).unwrap();
         assert_eq!(ours.data, theirs);
         assert_eq!(ours.mode, 0o644);
+    }
+
+    /// Phase 12 part B, Task 2: Mozilla's certificate authorities, byte for byte as in
+    /// `third_party/mozilla-certs`, are `/sys/share/certs/trusted.pem`, which anyone may read
+    /// and nobody may change. Their licence is beside them.
+    #[test]
+    fn the_certificates_are_in_the_image() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = sys_files(&[], &made_sys_files(&root).unwrap(), None).unwrap();
+        for name in ["trusted.pem", "LICENSE"] {
+            let ours = sys_file(&files, &format!("share/certs/{name}"));
+            let theirs = fs::read(root.join("third_party/mozilla-certs").join(name)).unwrap();
+            assert!(ours.data == theirs, "{name}");
+            assert_eq!(ours.mode, 0o644, "{name}");
+        }
     }
 
     /// Phase 7.8 Task 1 (invariant B2): the kernel backs the module's memory object with the

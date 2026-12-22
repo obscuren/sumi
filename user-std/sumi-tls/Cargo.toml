@@ -19,6 +19,12 @@ rustls = { version = "0.23.43", default-features = false, features = ["ring", "s
 getrandom = { version = "0.2.17", features = ["custom"] }
 sumi-sys = { path = "../../user/sumi-sys" }
 
+# For the certificate file (`third_party/mozilla-certs/SUMI.md`): the crate it is written from and
+# checked against, and the hash of its fingerprints.
+[dev-dependencies]
+ring = "0.17.14"
+webpki-roots = "=1.0.9"
+
 # `target_os = "sumi"` is the custom target's: the host's `rustc` does not know the value.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
