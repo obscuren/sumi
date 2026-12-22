@@ -5,7 +5,7 @@ audience: developers
 subsystem: networking
 topic: resolving-names
 status: current
-verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
+verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
 order: 20
 sources:
   - crates/sumi-net/src/lib.rs

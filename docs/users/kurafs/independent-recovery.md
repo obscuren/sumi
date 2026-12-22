@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "a33a5c2319bd62b8bb7f5fb81faceeae340ef30a"
+verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
 sources:
   - docs/users/kurafs/assets/recovery-install.png
   - docs/users/kurafs/assets/first-administrator.png

@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: space-and-alerts
 status: current
 order: 60
-verified_at: "a33a5c2319bd62b8bb7f5fb81faceeae340ef30a"
+verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
 sources:
   - docs/invariants.md
   - docs/kura.md

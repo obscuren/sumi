@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: qualification
 status: current
 order: 70
-verified_at: "31af63eea8535016eba998aa51fc30fcf14015f1"
+verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
 sources:
   - Cargo.lock
   - xtask/Cargo.toml
