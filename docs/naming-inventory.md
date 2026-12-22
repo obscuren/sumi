@@ -106,6 +106,7 @@ suspend with tokens. No exact system call name was chosen by the owner.
 | `SPAWN`, `SPAWN_AS` | May start processes in a job; as another user | Sumi | |
 | `HARDWARE` | May make hardware objects | Sumi | |
 | `APP` | May start a new app | Sumi | |
+| `SET_CLOCK` | May set the wall clock (only on the clock authority) | Sumi | |
 | `ALL` | Every right | Rust | |
 | `*_RIGHTS` (`JOB_RIGHTS`, `APP_JOB_RIGHTS`, `PORT_RIGHTS`, `VMO_SLICE_RIGHTS`, `SYSIMAGE_RIGHTS`, …) | The rights each new handle kind gets | Sumi | |
 
@@ -199,6 +200,9 @@ suspend with tokens. No exact system call name was chosen by the owner.
 | `futex_wait` / `futex_wake` (34–35) | Sleep on / wake a word | Linux / Zircon | |
 | `timer_create` / `_set` / `_cancel` (42–44) | Timer object | Zircon | |
 | `clock_get` (36) | Nanoseconds since boot | Zircon | |
+| `wall_clock_get` (84) | Nanoseconds since 1970 (UTC); 0 without a date; `ShouldWait` until the clock is set. No handle needed | Sumi | |
+| `wall_clock_set` (85) | Set the wall clock, or say there is no date (0); needs the clock authority with `SET_CLOCK` | Sumi | |
+| `HANDLE_KIND_CLOCK_AUTHORITY` (23), `CLOCK_AUTHORITY_RIGHTS` | The clock authority's handle kind; its rights: `SET_CLOCK`, `DUPLICATE`, `TRANSFER` | Sumi | |
 
 ### 1.11 Hardware
 
@@ -255,6 +259,8 @@ The wrappers carry the system call's name (section 1): `channel_read`, `vmo_map`
 
 | Name | What | Origin | Verdict |
 |---|---|---|---|
+| `wall_clock_wait` | The wall clock once it is set, or none at the deadline | Sumi | |
+| `wall_clock_missing` | Why there is no wall clock, for a log line | Sumi | |
 | `_start` | Entry point | Unix | |
 | `Bootstrap`, `bootstrap()`, `Bootstrap::take(name)`, `Bootstrap::startup()` | Named start-up handles and the start-up message | Sumi | |
 | `Startup`, `split_bootstrap` | Args, env, cwd, terminal marks | Sumi | |
@@ -416,7 +422,7 @@ Each module is one protocol; ordinals are numbered in blocks per protocol.
 | `device::DEVICE_INFO` / `DeviceInfo`, `Bus::Pci{bdf,…}` / `Isa`, `Bar`, `BarKind`, `Msix` | What `devd` tells a driver | Linux / PCI | |
 | `input::EVENTS` / `InputEvent`, kinds `KEY`, `REL`, `BUTTON` | Keyboard and mouse events | Linux (`EV_KEY`, `EV_REL`) | |
 | `block::GET_INFO`, `ATTACH_VMO`, `DETACH_VMO`, `READ`, `WRITE`, `FLUSH`, `Io` | Disk | Zircon / Unix | |
-| `rtc::GET_TIME` / `Time` {`unix_seconds`, `nanos`} | Wall clock | Unix | |
+| `rtc::GET_TIME` / `Time` {`unix_seconds`, `nanos`} | The hardware clock's time; `clockd` asks for it at start | Unix | |
 
 ### 3.9 Log, echo, test
 
@@ -456,7 +462,7 @@ Each process sees only its own view. Who serves what:
 │   └── sessions          logind: which session is an app (privd)
 ├── dev/             published by drivers
 │   ├── kbd0, mouse0      i8042 (read only by dispd)
-│   ├── rtc0              rtc
+│   ├── rtc0              rtc (read only by clockd)
 │   └── blk0              virtio-blk
 ├── sys/             sysfsd: the read-only system image          ★ /sys/bin, /sys/lib, /sys/include (7.7)
 │   ├── bin/         Fude, the tools (and test programs)
@@ -495,6 +501,7 @@ Each process sees only its own view. Who serves what:
 | `ns_bind` | Bind scope (supervisors, `devd`) | Sumi | |
 | `debug_log` | Log sink (system services) | Zircon | |
 | `outgoing` | Service's mount channel | Zircon | |
+| `clock_authority` | The right to set the wall clock (`init`, `clockd`) | Sumi | |
 | `name` | Supervisor's node name | Sumi | |
 | `device` | A driver's device description | Sumi | |
 | `root_job`, `initrd` (init); `boot`, `admin` (nsd) | Boot-only handles | Sumi | |
@@ -505,8 +512,8 @@ Each process sees only its own view. Who serves what:
 
 | Name | What | Origin | Verdict |
 |---|---|---|---|
-| `services.conf`: sections `[service]`, `[supervisor]`, `[driver]`; keys `parent`, `program`, `args`, `restart` (`always`/`on-crash`/`never`), `max_restarts`, `window_s`, `ns`, `bind`, `publish`, `grants`, `limits` | What `init` starts | Sumi / systemd | |
-| grants `job`, `app`, `hardware_authority`, `identity_authority`, `log_source`, `framebuffer`, `private`, `system_image` | Extra handles a node gets | Sumi | |
+| `services.conf`: sections `[service]`, `[supervisor]`, `[driver]`; keys `parent`, `program`, `args`, `restart` (`always`/`on-crash`/`never`), `max_restarts`, `window_s`, `ns`, `ns_optional` (paths of `ns` a node starts without if they are not there), `bind`, `publish`, `grants`, `limits` | What `init` starts | Sumi / systemd | |
+| grants `job`, `app`, `hardware_authority`, `identity_authority`, `clock_authority` (`clockd` only), `log_source`, `framebuffer`, `private`, `system_image` | Extra handles a node gets | Sumi | |
 | `drivers.conf`: `match = isa:NAME` / `pci:VVVV:DDDD` | What `devd` starts | Linux | |
 | `policy.conf`: `ACTION group= user= password=yes remember=5m` | Who may do what (`privd`) | Sumi | |
 | `console.conf`: `hostname`, `keyboard`, `timezone`, `scrollback`, `dialog_row`, `test_log_frames`, `test_crash_key` | Console settings | Sumi | |
@@ -577,6 +584,7 @@ processes, `mmap`, time, termios, `isatty`, `getrandom`; signals accepted, never
 | `supervisor` | Restarts children | ★ (was `bunchin`) | |
 | `nsd` | Namespace service | ★ (was `ma`) | |
 | `devd` | Device manager | ★ (was `fudebako`) | |
+| `clockd` | Sets the kernel's clock from `/dev/rtc0` once at start, then ends | Sumi | |
 | `dispd` | Display manager | ★ | |
 | `consoled` | A console; with `log`, the F12 log screen | ★ | |
 | `accountd` | Accounts | ★ | |

@@ -42,6 +42,7 @@ The original product names were approved on 2026-12-06 and revised on 2026-12-07
 | Supervisor | `supervisor` (was `bunchin`); each instance logs under its node's name, e.g. `apps` | phase 6, renamed in phase 7 |
 | Namespace service | `nsd` (was `ma`) | phase 6, renamed in phase 7 |
 | Device manager | `devd` (was `fudebako`) | phase 6, renamed in phase 7 |
+| Clock service (sets the kernel's clock once at start, then ends) | `clockd` | phase 12 |
 | Display manager | `dispd` | phase 7 |
 | Window server and compositor | `windowd` | phase 9 |
 | Application broker for a desktop session | `appd` | phase 9 |

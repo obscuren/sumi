@@ -11,6 +11,52 @@ usage figures your account can see.
 4. Consult [pool health and maintenance](../kura.md#pool-health-and-maintenance)
    before scheduling maintenance.
 
+## Date and time
+
+Sumi reads the machine's hardware clock once, when it starts. Every program then
+gets the date from the kernel. The date is only as right as that clock: nothing
+corrects it later, and no command sets it, not even with `sudo`. In a virtual
+machine the clock is the one the host provides.
+
+**The hardware clock must hold UTC, not local time.** `date` shows local time: it uses
+the time zone in `TZ`, which each login sets from `timezone` in `/etc/console.conf`.
+
+1. Run `date`, and `date -u` for UTC.
+2. If `date -u` is right and `date` is not, only the time zone is wrong. Leave
+   the clock alone. Correct `timezone` in `/etc/console.conf` through `sudo`, and
+   restart Sumi: the file is read only at the start. The status row of the consoles
+   takes its zone from the image's own copy, `/boot/etc/console.conf`, and changes
+   only with a new image.
+3. If `date -u` is wrong, see what the start found:
+
+   ```sh
+   bootlog | grep clockd
+   ```
+
+| The line says | What it means |
+| --- | --- |
+| `the date is 2026-12-22 14:03 UTC` | The clock was read and this date was set. If it is wrong, the hardware clock is wrong. |
+| `no clock device: the date is not known` | No clock was there within 5 seconds. Such a start takes about 5 seconds longer. |
+| `the clock does not answer: the date is not known` | The device is there, but gave no time in three tries. |
+| `the clock says a time before 2026: the date is not known` | The clock lost its time, for example because its battery is empty. |
+| `cannot set the clock: …` | A fault in Sumi: the kernel refused the date. |
+
+Without a date the system runs, and its clocks count from 1 January 1970. New files
+get such dates too, and [automatic versions of homes](../kura.md) can pause.
+
+To correct the date, set the hardware clock to UTC outside Sumi (in the machine's
+firmware or on the host) and restart Sumi. A clock that appears later than those
+5 seconds is not looked at again before the next start.
+
+Changing the clock also affects storage:
+
+- **Set back:** until the date passes the latest one recorded, automatic versions of
+  homes pause, and disk checks and storage notices carry no date.
+- **Set ahead:** automatic versions of homes count as older and can be deleted early.
+
+This describes the code of 22 December 2026. Host tests cover it, and it has not
+run in a guest yet. [Rule X11](../invariants.md#9-hardware) has the details.
+
 ## File recovery
 
 [Check authority, space and undo before recovering a file](kurafs/file-recovery.md).

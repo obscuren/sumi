@@ -522,6 +522,14 @@ are `bottom` (the default) and `top`. Consoles, the login screen and the lock
 screen keep the row at the bottom either way. A bad value is logged once and
 the default stands.
 
+### The clock
+
+The desktop's clock and the consoles' status row redraw once a minute. If the
+date is set after they were drawn, they can show the old time for up to a
+minute. On a machine without a working hardware clock they count from
+1 January 1970. The [administration guide](administration/README.md#date-and-time)
+says how to check that.
+
 ## Frame diagnostics
 
 Ordinary graphical sessions deliver frame callbacks without writing a

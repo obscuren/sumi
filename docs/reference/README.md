@@ -9,6 +9,13 @@ check its scope and status before relying on it.
    Read the status key first. A measured margin alone establishes no bound.
 4. For ARM-specific rules, consult the [platform invariants](../arm64.md#platform-invariants).
 
+## Date and time
+
+- [Rule X11](../invariants.md#9-hardware): the system calls `wall_clock_get` (84)
+  and `wall_clock_set` (85), their errors, the clock authority and who holds it.
+- [System call names](../naming-inventory.md) and the grant `clock_authority`.
+- [`/dev/rtc0`](../hierarchy.md#devices-services-and-administration-not-files), the hardware clock.
+
 ## File recovery
 
 [Look up kura restore options, records and exit codes](kurafs/file-recovery.md).

@@ -78,8 +78,8 @@ Use `sumi-net` for:
 - **`TcpStream`**, **`TcpListener`**, **`UdpSocket`** and **`Echo`** (ping)
   are the sockets. Each has its own channel to `netd`, so closing the `Net`
   does not end them.
-- **Deadlines are absolute** times on the system clock, as returned by
-  `sumi_rt::deadline_after(ns)`. Every call that can wait takes one. A
+- **Deadlines are absolute** times on the monotonic clock (time since boot,
+  not the date), as returned by `sumi_rt::deadline_after(ns)`. Every call that can wait takes one. A
   deadline of 0 polls once, and `WAIT_FOREVER` never runs out. A wait that
   runs out is `NetError::Deadline`.
 - **Addresses** are IPv4 only, as `[u8; 4]`, with the port as a separate

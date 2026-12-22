@@ -66,6 +66,37 @@ If Cargo cannot find `sumi`, check that the checkout's `target/debug` is on
 `PATH` in the same shell. If Sketch already exists, choose another name or a fresh
 parent. The generator creates a new directory and leaves existing projects alone.
 
+## Read the date and measure time
+
+`SystemTime::now()` gives the date. It asks the kernel each time, so it needs no
+path and no permission and works in a program with an empty view.
+
+```rust
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn main() {
+    let start = Instant::now();
+    let date = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    println!("{} seconds since 1970", date.as_secs());
+    println!("took {:?}", start.elapsed());
+}
+```
+
+- Use `Instant` for timeouts and for measuring. The date can be set while your
+  program runs, so it can jump forward or back. `Instant` cannot.
+- `SystemTime::now()` never waits or fails. On a machine without a working clock
+  it gives 1970 plus the time since boot. If a date matters to you, for example to
+  check a certificate, treat a year before 2026 as "no date".
+- In C, `clock_gettime` with `CLOCK_REALTIME` gives the date and
+  `CLOCK_MONOTONIC` the time to measure with. They behave the same way.
+- No program can set the clock but the service `clockd`, not even one that runs
+  as root.
+- A program in this repository that starts with the system can run before the
+  date is set. It waits with `sumi_rt::wall_clock_wait`.
+
+This describes the code of 22 December 2026. Host tests cover it, and it has not
+run in a guest yet. [Rule X11](../invariants.md#9-hardware) has the exact terms.
+
 ## File recovery
 
 [Recover a saved file from a script](kurafs/file-recovery.md).

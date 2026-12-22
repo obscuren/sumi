@@ -261,3 +261,11 @@ change. Show the owner the headings and ask which to revisit:
 The owner's own answers so far are in "Owner rulings 2026-12-19 (6J–6M
 questions)" (plan line 1428), and in the memory notes of the sessions that
 asked them.
+
+## Found in phase 12 (2026-12-22)
+
+- **Open: on a pool opened read-only, one harmless open makes `SYNC` and a clean stop fail.** Opening an existing
+  file with `CREATE` (as `>> file` in a shell does) succeeds and `Fs::with_room` counts it as a change, though nothing
+  changed. `Fs::sync` and `Fs::close` then try a commit, which a read-only pool refuses, and answer `IO`. A host test
+  showed the `IO`; by reading, a stop then logs `closing the pool failed` and `kurafsd` exits with 5. Nothing is lost,
+  as nothing was written. Likely fix: `with_room` counts nothing on a read-only pool. Older than phase 12.

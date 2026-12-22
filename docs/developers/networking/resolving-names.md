@@ -71,8 +71,8 @@ pub fn resolve<K: Kernel>(
 - `view` is your view's root connection, the `ns` handle your program was
   started with. `resolve` only borrows it.
 - `name` is the name to look up.
-- `deadline_ns` is an absolute time on the system clock, as returned by
-  `sumi_rt::deadline_after`.
+- `deadline_ns` is an absolute time on the monotonic clock (time since boot,
+  not the date), as returned by `sumi_rt::deadline_after`.
 
 Each call opens `/svc/dns`, sends one request and closes the connection. The
 time left until your deadline goes to `dnsd` as the request's timeout, rounded

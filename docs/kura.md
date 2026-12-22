@@ -62,7 +62,8 @@ By default `snap` uses your home. Use `kura snap home/NAME LABEL` for
 an explicit volume. The numeric ID in the list selects one point with
 `kura snap --info ID` or `kura snap --remove ID`. A held or protected
 point cannot be removed this way. An invalid wall clock can pause
-automatic history. Manual saving remains available. Home retention uses
+automatic history. So can a date that is set back: automatic points
+pause until the date passes the latest one. Manual saving remains available. Home retention uses
 UTC buckets. Hourly snapshots last 24 hours, daily points last 14 days,
 and weekly points last two calendar months. An automatic point can
 cover multiple tiers. Space pressure can shorten automatic history.
