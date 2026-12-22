@@ -2588,7 +2588,11 @@ still counts toward its app's share until it closes. Datagrams and echo
 replies the client cannot take now are dropped and counted, never
 queued. A socket's inbox in the client keeps at most 256 datagrams or
 echo replies and 256 KiB of payload (`INBOX_MAX`, `INBOX_BYTES`); later
-ones are dropped. A stream already held by a socket is refused (`INVALID`), so one
+ones are dropped. A listener in the client keeps the `Accept`s a call that
+ran out of time left unanswered, for the next call: at most one for each
+thread that waited at once, and never more than the 32 `netd` holds
+(`MAX_BACKLOG`); each counts as one of the app's sockets, and closing the
+listener closes their objects. A stream already held by a socket is refused (`INVALID`), so one
 stream cannot be shared by two sockets. `lo`'s frames are run through in
 the same turn they are made, so loopback never waits for an unrelated
 wake. Reopening `/dev/net0` after a driver restart sends the open and
@@ -2604,6 +2608,7 @@ outbox, `OUTBOX_MAX`, `BACKOFF_NS`) in `user-std/netd/src/sockets.rs`,
 `Conn::pump` and the buffer sizes in `user-std/netd/src/tcp.rs`,
 `LoopDev`, `Stack::poll_for` and `TROUBLE_LOG_MAX` in
 `user-std/netd/src/iface.rs`, `INBOX_MAX` and `INBOX_BYTES` in
+`crates/sumi-net/src/control.rs`, `TcpListener` and `ACCEPTS_MAX` in
 `crates/sumi-net/src/socket.rs`,
 `Loop::reopen` and `Loop::opened` in `user-std/netd/src/program.rs`.
 *Checked by* — `per_app_limits_hold`, `buffers_have_a_total_cap`,
@@ -2616,7 +2621,9 @@ decision's and the table's), `connect_refuses_bad_stream_ends`,
 `peer_fin_then_local_close_keeps_data`, `unread_bytes_outlive_time_wait`,
 `driver_trouble_is_rate_limited`,
 `full_echo_socket_waits_for_the_driver` (netd); `inbox_overflow_drops_by_count`,
-`inbox_keeps_a_byte_budget` (sumi-net).
+`inbox_keeps_a_byte_budget`, `accept_keeps_its_request`,
+`accept_timeout_leaves_no_client_handles`,
+`more_threads_than_netd_holds_accepts` (sumi-net).
 *Status* — **tested** on the host. The reopen after a driver restart runs
 in the guest (x86 login boot, NET7); that it never blocks the loop while it
 waits is by reading only.

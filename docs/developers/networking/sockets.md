@@ -10,7 +10,11 @@ order: 10
 sources:
   - crates/sumi-net/src/lib.rs
   - crates/sumi-net/src/socket.rs
+  - crates/sumi-net/src/control.rs
+  - crates/sumi-net/src/lock.rs
+  - crates/sumi-net/src/error.rs
   - crates/sumi-net/src/tests.rs
+  - crates/sumi-net/src/tests/threads.rs
   - crates/sumi-net/Cargo.toml
   - crates/sumi-proto/src/net.rs
   - user-std/netd/src/access.rs
@@ -74,11 +78,18 @@ listen where other machines can reach you, and what each error means.
 - **Addresses** are IPv4 only, as `[u8; 4]`, with the port as a separate
   `u16`. To turn a name into an address, see
   [Resolving names](resolving-names.md).
-- **One thread at a time.** Each socket call takes `&mut self`, and `Net`
-  can move between threads but cannot be shared. A program with several
-  threads opens one `Net` per thread. To receive in one thread and send in
-  another, call `split` on a `TcpStream` or a `UdpSocket`. Set options and ask
-  for addresses before you split.
+- **Threads share a socket by reference.** Every socket call takes `&self`.
+  One thread may wait for bytes, a datagram or a connection while others
+  send, ask for an address or shut down, and each call keeps its own
+  deadline. `shutdown(SHUT_WRITE, …)` ends a `write` that waits in another
+  thread with `NetError::Closed`.
+- **A `Net` is for one thread at a time.** It can move between threads but
+  cannot be shared. A program with several threads opens one `Net` per
+  thread, or puts it behind a lock.
+
+`split` on a `TcpStream` or a `UdpSocket` is an older way to use two threads,
+which `nc` still has. It gives a receiver and a sender. Set options and ask
+for addresses before you split.
 
 Your program pays for each socket's kernel objects, its channel and, for
 TCP, two one-way streams. A program that never reads its data fills only
@@ -107,13 +118,12 @@ fn exchange(view: Handle) -> Result<usize, NetError> {
         .map_err(NetError::from_status)?;
     // Loopback needs no grant, so the grant slot stays empty.
     let mut no_grant = None;
-    let mut listener =
-        TcpListener::bind(&net, LOOPBACK, 0, &mut no_grant, deadline_after(SECOND))?;
+    let listener = TcpListener::bind(&net, LOOPBACK, 0, &mut no_grant, deadline_after(SECOND))?;
     listener.listen(1, deadline_after(SECOND))?;
     let (_, port) = listener.local_addr(deadline_after(SECOND))?;
 
-    let mut client = TcpStream::connect(&net, LOOPBACK, port, deadline_after(5 * SECOND))?;
-    let (mut server, _peer) = listener.accept(deadline_after(5 * SECOND))?;
+    let client = TcpStream::connect(&net, LOOPBACK, port, deadline_after(5 * SECOND))?;
+    let (server, _peer) = listener.accept(deadline_after(5 * SECOND))?;
 
     let end = deadline_after(5 * SECOND);
     let msg = b"hello";
@@ -163,6 +173,9 @@ Some details:
 - `write` may write fewer bytes than given and returns how many, so loop.
 - `read` returns `Ok(0)` at a clean end: the peer shut down its sending
   side, as `shutdown(SHUT_WRITE, …)` does here.
+- `peek` is a `read` that leaves the bytes for the next one.
+- `take_error` tells once, without waiting, why a connection ended with an
+  error. `read` and `write` go on returning that error.
 - Dropping a socket closes it.
 
 To run it, add it as a `[[bin]]` in `user/testprogs/Cargo.toml` and give it
@@ -192,7 +205,7 @@ can be set from 4 KiB to 256 KiB before the socket connects or listens.
 ## Send and receive UDP
 
 ```rust
-let mut sock = UdpSocket::bind(&net, [0, 0, 0, 0], 0, &mut None, deadline_after(SECOND))?;
+let sock = UdpSocket::bind(&net, [0, 0, 0, 0], 0, &mut None, deadline_after(SECOND))?;
 sock.connect(server, 53, deadline_after(SECOND))?;
 sock.send_to(server, 53, &query, deadline_after(SECOND))?;
 let reply = sock.recv_from(deadline_after(2 * SECOND))?;
@@ -201,7 +214,8 @@ let reply = sock.recv_from(deadline_after(2 * SECOND))?;
 This is how `dnsd` sends each DNS query. A UDP socket on 0.0.0.0 with port
 0 needs no grant, but it takes datagrams only from peers it has sent to.
 `connect` narrows it further, to one peer. `recv_from` returns a
-`Datagram` with `addr`, `port` and `bytes`.
+`Datagram` with `addr`, `port` and `bytes`. `peek_from` returns the same
+datagram and leaves it for the next call.
 
 `nc` in `user-std/tools/src/nc.rs` is a larger client of both kinds of socket.
 
@@ -223,9 +237,9 @@ sender. The test program `user/testprogs/src/bin/dnsfake.rs` serves on
 - A socket keeps at most 256 unread datagrams and 256 KiB of payload.
   Later ones are dropped, as UDP allows.
 - In a port loop, wait on `UdpSocket::handle()` for readability. Call
-  `recv_from` with a past deadline after every request you make on the
-  socket too, because a request can take a datagram into the inbox while
-  it waits for its reply.
+  `recv_from` with a past deadline after every other call on the socket too,
+  from any thread, because such a call can take a datagram into the inbox
+  while it waits for its reply.
 
 ## Listen where other machines can reach you
 
@@ -259,8 +273,7 @@ Pass the grant to `bind` in an `Option`:
 
 ```rust
 let mut grant = boot.take("net_listen");
-let mut listener =
-    TcpListener::bind(&net, [0, 0, 0, 0], 8080, &mut grant, deadline_after(SECOND))?;
+let listener = TcpListener::bind(&net, [0, 0, 0, 0], 8080, &mut grant, deadline_after(SECOND))?;
 listener.listen(16, deadline_after(SECOND))?;
 ```
 
@@ -273,6 +286,14 @@ long as the listener lives.
 
 `UdpSocket::bind` takes a grant the same way. A UDP socket bound with a
 grant takes datagrams from any sender.
+
+Several threads may call `accept` on one listener, and each connection goes to
+one of them. A call that ends with `NetError::Deadline` loses nothing: the
+listener keeps its request to `netd`, and the next `accept`, by any thread,
+takes the connection. A deadline of 0 therefore polls. Each request kept this
+way counts as one of your app's sockets until a connection uses it or the
+listener is dropped. A listener has as many as threads have waited at once, 32
+at most.
 
 ## When `netd` restarts
 
@@ -355,7 +376,14 @@ The client's behavior is checked on the host in
 `statuses_map_to_errors`, `bind_hands_over_the_grant`,
 `refused_bind_hands_the_grant_back`, `unanswered_bind_loses_the_grant`,
 `netd_gone_is_reset`, `grant_gone_after_peer_closed` and
-`accept_after_netd_gone_is_reset`. The binding rules are checked by
+`accept_after_netd_gone_is_reset`. The use of one socket by several threads is
+checked there with real threads over a simulated kernel, in
+`crates/sumi-net/src/tests/threads.rs`, among others by
+`a_blocked_receiver_does_not_hold_up_a_sender`,
+`each_thread_gets_its_own_reply`, `shutdown_from_another_thread`,
+`two_threads_accept_two_connections`, `accept_keeps_its_request`,
+`peek_then_read` and `take_error_once`. No guest check uses a socket from
+several threads yet. The binding rules are checked by
 `bind_needs_a_grant_outside_loopback` in `user-std/netd/src/tests.rs`.
 
 In the x86 login boot of 21 December 2026, `netcheck` exchanged bytes over

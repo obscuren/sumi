@@ -101,7 +101,7 @@ mod sumi {
             let deadline = deadline_after(CALL_NS);
             Ok(match proto {
                 Proto::Tcp => {
-                    let mut listener =
+                    let listener =
                         TcpListener::bind(&net, addr, port, grant, deadline).map_err(bind_error)?;
                     listener.listen(1, deadline).map_err(error)?;
                     Listener::Tcp(listener)
@@ -161,11 +161,11 @@ mod sumi {
 
         fn accept(&mut self, listener: Listener) -> io::Result<(SocketAddrV4, Connection)> {
             match listener {
-                Listener::Tcp(mut listener) => {
+                Listener::Tcp(listener) => {
                     let (stream, (addr, port)) = listener.accept(WAIT_FOREVER).map_err(error)?;
                     Ok((SocketAddrV4::new(addr.into(), port), tcp(stream)))
                 }
-                Listener::Udp(mut socket) => {
+                Listener::Udp(socket) => {
                     let first = socket.recv_from(WAIT_FOREVER).map_err(error)?;
                     let from = SocketAddrV4::new(first.addr.into(), first.port);
                     Ok((from, udp(socket, from, first.bytes)?))
@@ -211,11 +211,7 @@ mod sumi {
     }
 
     /// The two directions of `socket`, with `peer` alone; `first` has come from it already.
-    fn udp(
-        mut socket: UdpSocket<Sys>,
-        peer: SocketAddrV4,
-        first: Vec<u8>,
-    ) -> io::Result<Connection> {
+    fn udp(socket: UdpSocket<Sys>, peer: SocketAddrV4, first: Vec<u8>) -> io::Result<Connection> {
         let (addr, port) = (peer.ip().octets(), peer.port());
         socket
             .connect(addr, port, deadline_after(CALL_NS))

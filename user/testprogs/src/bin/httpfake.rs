@@ -100,8 +100,7 @@ fn run(out: Handle, view: Handle) -> Result<(), Fail> {
         why: StatusName(s).to_string(),
     })?;
     let end = deadline_after(ANSWER_NS);
-    let mut listener =
-        TcpListener::bind(&net, LOOPBACK, PORT, &mut None, end).map_err(fail("bind"))?;
+    let listener = TcpListener::bind(&net, LOOPBACK, PORT, &mut None, end).map_err(fail("bind"))?;
     listener.listen(8, end).map_err(fail("listen"))?;
     let _ = debug_format(out, format_args!("httpfake: ready"));
     loop {

@@ -40,7 +40,9 @@ preferred to a workaround (20 December 2026).
    2026).
 4. **An `Accept` outlives a call that ran out of time.** The listener keeps every request it has
    sent and not seen answered, with its objects. Any thread in `accept` takes any answered one; a
-   thread sends a new request only when fewer are outstanding than threads are waiting. So a
+   thread sends a new request only when fewer are outstanding than threads are waiting, checked
+   again after every wake, and never more than `netd`'s 32 (`MAX_BACKLOG`): threads beyond that
+   wait for an answer. So a
    non-blocking `accept` works, a connection that arrives as a deadline passes is not lost, and
    no thread sleeps on a request that another connection already answered. Cost: an idle
    non-blocking listener holds one channel, two streams (128 KiB of rings) and one of the app's 64
@@ -55,13 +57,14 @@ preferred to a workaround (20 December 2026).
    calls are `NetworkDown`, for good: servers retry `ConnectionReset` at once, and would spin. A
    service exits on it and gets fresh grants (R6).
 7. **Timeouts and non-blocking.** A read or write timeout is `TimedOut`, a non-blocking call that
-   would wait is `WouldBlock`. A zero timeout is `InvalidInput`, as `std` documents. Requests to
-   `netd` (options, addresses, `bind`, `send_to`) wait for their answer without a deadline, as
-   `std`'s file requests on Sumi: a datagram that was sent must not be reported as failed.
+   would wait is `WouldBlock`. A zero timeout is `InvalidInput`, as `std` documents. The `std`
+   backend waits for `netd`'s answer to a request (options, addresses, `bind`, `send_to`) without a
+   deadline, as `std`'s file requests do on Sumi: a datagram that was sent must not be reported as
+   failed. `sumi-net`'s calls keep their deadlines, which `dnsd` relies on.
 8. **UDP room.** `netd` answers `BUSY` when a socket's send buffer is full, and has no way to say
-   when there is room. A blocking `send_to` tries again after 1, 2, 4, 8, then every 16 ms until
-   the write timeout; a non-blocking one is `WouldBlock`. The timeout and the non-blocking flag
-   govern only this, and the wait for room in the request queue, before anything is sent.
+   when there is room. The `std` backend's blocking `send_to` tries again after 1, 2, 4, 8, then
+   every 16 ms until the write timeout; a non-blocking one is `WouldBlock`. The timeout and the
+   non-blocking flag govern only this.
 9. **IPv4 only.** An IPv6 address is `Unsupported`, so `each_addr` goes on to the next address.
    Multicast, broadcast and `set_linger(Some(_))` are `Unsupported`; `linger()` is `None`;
    `set_broadcast(false)` succeeds.
@@ -70,7 +73,8 @@ preferred to a workaround (20 December 2026).
 11. **`shutdown` closes the send end itself**, even under a blocked `write`: `netd` sends the FIN
     only when that end is gone, and a write stuck on a peer that does not read must end. The kernel
     ends a wait on a closed handle with `BadHandle`, and a handle value is never used again for
-    another object. A flag set first turns that `BadHandle` into `Closed`.
+    another object. A flag set first turns that `BadHandle` into `Closed`. The end is closed before
+    `netd` is asked, so a failed request leaves no writer blocked.
 12. **Errors.** A TCP connection that was reset says so on every later `read` and `write`, as now;
     `take_error` tells it once. A UDP socket's stored error is told once (it was sticky), and the
     socket goes on. `end_verdict` says `Reset` only for an `Error` event or `netd` gone; another failed read of the control
@@ -178,8 +182,10 @@ arguments and take `&self`. The bounds on `K` are those that make the types `Sen
   - `accept_keeps_its_request`: `accept(0)` twice sends one `Accept`; the answer then goes to the
     third call. `two_threads_accept_two_connections`; `an_accept_left_behind_serves_another_thread`
     (A times out while B waits, one connection comes, B gets it).
-  - `a_send_waits_for_its_answer`: `send_to` with deadline 0, answered late, is `Ok` and was sent
-    once; with the request queue full it is `Deadline` and nothing was sent.
+  - `more_threads_than_netd_holds_accepts`: 33 threads in `accept` send 32 requests, and 33
+    connections reach all of them.
+  - `a_late_answer_to_a_send_is_passed_over`: a `send_to` whose deadline ran out is `Deadline`; its
+    late answer is not taken for the next one's.
   - `netd_gone_ends_accept_and_recv`: a kept `accept` and a `recv_from` say so, every time.
   - `a_passing_error_is_not_a_reset`: a `NoMemory` read is `NoMemory`, and the next call works.
   - `peek_then_read`, `udp_peek_then_recv`, `take_error_once`.
@@ -191,9 +197,12 @@ arguments and take `&self`. The bounds on `K` are those that make the types `Sen
 - [ ] `shutdown` by decision 11. Dropping the last holder closes the stream ends before the control
   channel, as now.
 - [ ] `error.rs`: `NetError::kind(self, during: During, netd_gone: bool) -> Kind`, pure, by Task 3's
-  table, with a host test of every row. `During` is `Connect`, `Bind`, `Accept`, `Stream`,
-  `Datagram` or `Address`; `Kind` has the names of the `io::ErrorKind`s in the table.
-- [ ] Every existing test passes, with only `mut` changed. The threaded tests pass 50 times in a
+  table, with a host test of every row but the two the backend decides (marked there). `During` is
+  `Connect`, `Bind`, `Accept`, `Stream`, `Datagram`, `Peer` (`peer_addr`, `shutdown`) or `Request`
+  (`local_addr`, options); `Kind` has the names of the `io::ErrorKind`s in the table.
+- [ ] Every existing test passes, with only `mut` changed. One exception, by decision 4:
+  `accept_timeout_leaves_no_client_handles` now asserts that the ends stay after the timeout and
+  close with the listener. The threaded tests pass 50 times in a
   row. Host tests pass for `sumi-net`, and for `dnsd` and `tools` (`--manifest-path
   user-std/Cargo.toml`); `testprogs` builds for both kernel targets.
 
@@ -229,13 +238,13 @@ pub trait UdpSocketExt: Sealed { /* the same, for UdpSocket */ }
   | What `sumi-net` says | `ErrorKind` |
   |---|---|
   | `Reset` / `Refused` / `Closed` | `ConnectionReset` / `ConnectionRefused` / `BrokenPipe` |
-  | `TimedOut`; `Deadline` | `TimedOut`; `TimedOut`, or `WouldBlock` when non-blocking |
+  | `TimedOut`; `Deadline` | `TimedOut`; `TimedOut` (the backend: `WouldBlock` when non-blocking) |
   | `Unreachable` / `AccessDenied` / `NoMemory` | `HostUnreachable` / `PermissionDenied` / `OutOfMemory` |
   | `Busy` | `AddrInUse` from `bind`, else `ResourceBusy` |
   | `Invalid` | `AddrNotAvailable` from `bind`; `NotConnected` from `peer_addr` and `shutdown`; else `InvalidInput` |
   | `NotFound` / `Other(UNSUPPORTED)` / `Declined`, other `Other` | `NotFound` / `Unsupported` / `Other` |
   | `netd` gone, for a listener or a UDP socket | `NetworkDown` |
-  | no `/svc/net` in the view; `netd` not up | `NetworkDown` |
+  | no `/svc/net` in the view; `netd` not up (the backend, from `Net::open`'s status) | `NetworkDown` |
 
   `UdpSocket::send` and `peer_addr` without a peer are `NotConnected` without asking `netd`. `Busy`
   from `bind` can also mean `netd`'s limits are reached; its words name both.
@@ -267,10 +276,12 @@ lock, `xtask/src/{user,main,net_tools}.rs`, `user/testconf/login-system.conf`.
   `page` (`GET /page` from `httpfake` at 127.0.0.1:80 over `TcpStream`, a 200 whose body is read by
   its `Content-Length`: spec §1's last success line). Not from `web.test`: every guest connection
   there shares QEMU's one `guestfwd` connection, which the login steps' `fetch` uses. `httpfake`
-  may still be starting, so a refused connection is tried again for a bounded time.
+  may still be starting, so a refused connection is tried again for a bounded time. So are
+  `granted_bind`'s connection until `net0` has its lease, and `nx.test` until `dnsd` has a server.
 - [ ] `no_network`: a second service, `stdnet nonet`, whose view lacks `/svc/net`, gets `NetworkDown`
   from TCP `connect` and `bind` and UDP `bind`, and prints `stdnet: no_network ok`.
-- [ ] The login boot waits for the lines in order, before the steps that type `net down net0` and
+- [ ] The login boot waits for the first service's lines in order and for `no_network` on its own (the
+  two run side by side), before the steps that type `net down net0` and
   restart the driver, and fails on `stdnet: FAIL` and on `stdnet crashed`.
   A host test holds xtask's list against the program's source, as `netcheck_steps_match_the_program`.
 - [ ] `cargo test -p xtask`; `cargo test -p sumi-config` shows no failure beyond the two known ones.

@@ -177,7 +177,7 @@ fn run(out: Handle, view: Handle) -> Result<(), Fail> {
         why: StatusName(s).to_string(),
     })?;
     let mut no_grant = None;
-    let mut sock = UdpSocket::bind(
+    let sock = UdpSocket::bind(
         &n,
         LOOPBACK,
         DNS_PORT,

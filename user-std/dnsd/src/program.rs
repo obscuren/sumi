@@ -293,12 +293,11 @@ impl Dnsd {
             return;
         };
         let deadline = deadline_after(SOCKET_NS);
-        let opened =
-            UdpSocket::bind(net, [0, 0, 0, 0], 0, &mut None, deadline).and_then(|mut s| {
-                s.connect(server, wire::PORT, deadline)?;
-                s.send_to(server, wire::PORT, bytes, deadline)?;
-                Ok(s)
-            });
+        let opened = UdpSocket::bind(net, [0, 0, 0, 0], 0, &mut None, deadline).and_then(|s| {
+            s.connect(server, wire::PORT, deadline)?;
+            s.send_to(server, wire::PORT, bytes, deadline)?;
+            Ok(s)
+        });
         match opened {
             Ok(s) => {
                 self.sockets.insert(try_id, s);

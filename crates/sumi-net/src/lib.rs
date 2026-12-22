@@ -40,7 +40,9 @@
 //!   [`Unreachable`](NetError::Unreachable); a control channel that `netd` closed with no event
 //!   (`netd` gone) is [`NetError::Reset`]; nothing, with the control channel still standing, is
 //!   a clean end (`Ok(0)` for a reader, [`NetError::Closed`] for a writer). `netd` queues the
-//!   event before it closes the stream ends, so it is always there by then.
+//!   event before it closes the stream ends, so it is always there by then. A channel that
+//!   cannot be read for now (`NoMemory`) is that error, once, and says nothing of the
+//!   connection. [`NetError::kind`] is what each error means to a program (`std::io`'s kinds).
 //!
 //! - **Changing the settings** goes through a [`ConfigureGrant`], a channel `netd` serves for
 //!   one interface (`Configure`, `Save`, `Renew`, `GetStatus`), never over the `/svc/net`
@@ -49,12 +51,13 @@
 //!   the reply themselves. [`Net::sockets`] and [`Net::grants`] list the asking app's own
 //!   sockets and listen grants.
 //!
-//! **One thread at a time** may use a socket (each call takes `&mut self`) or a [`Net`] (not
-//! `Sync`), as for `sumi-rt`'s `call`: a second reader of a channel would take the first's
-//! reply. To receive and send at once, [`TcpStream::split`] and [`UdpSocket::split`] give each
-//! direction to a thread; only the receiver reads the socket's channel.
+//! **Threads.** Any number of threads may use a socket at once: every call takes `&self`, a
+//! thread that waits holds up no other, and each gets its own reply (the `control` module
+//! tells how). A [`Net`] and a [`ConfigureGrant`] are for **one thread at a time** (not
+//! `Sync`), as `sumi-rt`'s `call` is: a second reader of their channel would take the first's
+//! reply.
 //!
-//! `no_std` + `alloc` and free of `sumi-rt`: tools, `dnsd` and later `std::net` share it. The
+//! `no_std` + `alloc` and free of `sumi-rt`: tools, `dnsd` and `std::net` share it. The
 //! kernel calls go through [`Kernel`], implemented for the target by `Sys` (over `sumi-sys`).
 #![no_std]
 
@@ -62,6 +65,9 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod control;
+mod error;
+mod lock;
 mod socket;
 #[cfg(test)]
 mod tests;
@@ -78,16 +84,20 @@ use sumi_abi::{SIG_PEER_CLOSED, SIG_READABLE};
 use sumi_proto::dir::{OnOpen, Open};
 use sumi_proto::dns::{self, Resolve, Resolved};
 use sumi_proto::header::{Header, set_txid};
+use sumi_proto::net::{
+    Configure, Failed, GetStatus, Grants, Kind as SocketKind, Renew, Save, Socket, Sockets,
+};
 pub use sumi_proto::net::{
     EchoReply, ErrKind, FileState, GrantList, Iface, Ipv4, Opt, Proto, Setting, SocketList,
     SocketRow, StatusReply,
 };
-use sumi_proto::net::{Configure, Failed, GetStatus, Grants, Kind, Renew, Save, Socket, Sockets};
 use sumi_proto::{BAD_MESSAGE, BUSY, HEADER_LEN, NOT_FOUND, OK, Status, UNAVAILABLE, from_error};
 
+pub use control::{INBOX_BYTES, INBOX_MAX};
+pub use error::{During, Kind};
 pub use socket::{
-    Datagram, Echo, INBOX_BYTES, INBOX_MAX, TcpListener, TcpReceiver, TcpSender, TcpStream,
-    UdpReceiver, UdpSender, UdpSocket, backlog,
+    Datagram, Echo, TcpListener, TcpReceiver, TcpSender, TcpStream, UdpReceiver, UdpSender,
+    UdpSocket, backlog,
 };
 
 /// The path [`Net::open`] opens through the caller's view.
@@ -116,12 +126,22 @@ pub trait Kernel: Clone {
     fn channel_read(&self, h: Handle) -> Result<Message, Error>;
     /// Reads from a stream end (`ShouldWait` if empty, `PeerClosed` at end of input).
     fn stream_read(&self, h: Handle, buf: &mut [u8]) -> Result<usize, Error>;
+    /// As [`stream_read`](Self::stream_read), but the bytes stay in the stream: the next read
+    /// gets them again.
+    fn stream_peek(&self, h: Handle, buf: &mut [u8]) -> Result<usize, Error>;
     /// Writes to a stream end; may write fewer bytes than given (`ShouldWait` if full,
     /// `PeerClosed` if the reader is gone).
     fn stream_write(&self, h: Handle, bytes: &[u8]) -> Result<usize, Error>;
     /// Waits until `h` asserts any of `signals` or the clock reaches `deadline_ns`
-    /// (`TimedOut`).
+    /// (`TimedOut`). If another thread closes `h` meanwhile it is `BadHandle`.
     fn wait_one(&self, h: Handle, signals: u32, deadline_ns: u64) -> Result<u32, Error>;
+    /// Sleeps while `word` holds `expected`, until a [`futex_wake`](Self::futex_wake) of it
+    /// chooses this thread, or the clock reaches `deadline_ns` (`TimedOut`). `ValueChanged` at
+    /// once if it holds another value. A wake made after the word changed finds every thread
+    /// that slept on the old value.
+    fn futex_wait(&self, word: &AtomicU32, expected: u32, deadline_ns: u64) -> Result<(), Error>;
+    /// Wakes up to `count` threads of this process that sleep on `word`.
+    fn futex_wake(&self, word: &AtomicU32, count: u64);
     /// Closes `h` (an error is ignored: the handle is gone either way).
     fn close(&self, h: Handle);
     /// The clock deadlines are given on (`clock_get`: nanoseconds since boot).
@@ -206,10 +226,11 @@ impl NetError {
 }
 
 /// One socket's error state (spec §5.3): what the events on its control channel said, kept
-/// apart from replies. Shared (`Arc`) by every handle of the socket in this process.
+/// apart from replies. Shared (`Arc`) by every handle of the socket in this process, and
+/// written only by the thread that sorts the event, with the socket's lock held.
 #[derive(Debug, Default)]
 pub struct ErrorState {
-    /// 0, or the first `Error` event's kind.
+    /// 0, or the first `Error` event's kind (a UDP socket's: the first not told yet).
     error: AtomicU8,
     /// A `Connected` event arrived (or the socket came from `Accept`).
     connected: AtomicBool,
@@ -218,10 +239,21 @@ pub struct ErrorState {
 }
 
 impl ErrorState {
-    /// The first `Error` event's kind, if one arrived.
+    /// The first `Error` event's kind, if one arrived. A UDP socket's is there only until a
+    /// call has told it.
     pub fn error(&self) -> Option<ErrKind> {
-        // Relaxed throughout: each flag stands alone, and one thread at a time drains.
-        match self.error.load(Ordering::Relaxed) {
+        // Relaxed throughout: each flag stands alone. Who must see what another thread sorted
+        // holds the socket's lock, which orders it.
+        Self::kind(self.error.load(Ordering::Relaxed))
+    }
+
+    /// Takes the stored error, so that it is told once; the next event's is stored again.
+    fn take_error(&self) -> Option<ErrKind> {
+        Self::kind(self.error.swap(0, Ordering::Relaxed))
+    }
+
+    fn kind(stored: u8) -> Option<ErrKind> {
+        match stored {
             1 => Some(ErrKind::Reset),
             2 => Some(ErrKind::Refused),
             3 => Some(ErrKind::TimedOut),
@@ -461,7 +493,7 @@ impl<K: Kernel> Net<K> {
 
     /// Opens a socket of `kind`: creates its control channel and hands `netd` the server end
     /// on the plain connection. Returns the client end.
-    pub(crate) fn socket(&self, kind: Kind, deadline_ns: u64) -> Result<Handle, NetError> {
+    pub(crate) fn socket(&self, kind: SocketKind, deadline_ns: u64) -> Result<Handle, NetError> {
         let mut msg =
             encode(SMALL, |buf| Socket { kind }.encode(buf)).map_err(NetError::from_status)?;
         let (client, server) = self.k.channel_create().map_err(NetError::from_error)?;
@@ -753,12 +785,25 @@ impl Kernel for Sys {
         sumi_sys::stream_read(h, buf)
     }
 
+    fn stream_peek(&self, h: Handle, buf: &mut [u8]) -> Result<usize, Error> {
+        sumi_sys::stream_peek(h, buf)
+    }
+
     fn stream_write(&self, h: Handle, bytes: &[u8]) -> Result<usize, Error> {
         sumi_sys::stream_write(h, bytes)
     }
 
     fn wait_one(&self, h: Handle, signals: u32, deadline_ns: u64) -> Result<u32, Error> {
         sumi_sys::wait_one(h, signals, deadline_ns)
+    }
+
+    fn futex_wait(&self, word: &AtomicU32, expected: u32, deadline_ns: u64) -> Result<(), Error> {
+        sumi_sys::futex_wait(word, expected, deadline_ns)
+    }
+
+    fn futex_wake(&self, word: &AtomicU32, count: u64) {
+        // It fails only for a word outside this process's memory, which a reference is not.
+        let _ = sumi_sys::futex_wake(word, count);
     }
 
     fn close(&self, h: Handle) {

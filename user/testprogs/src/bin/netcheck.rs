@@ -207,7 +207,7 @@ fn wait_for_lease(n: &Net<Sys>) -> Result<bool, Fail> {
 
 fn ping(n: &Net<Sys>) -> Result<(), Fail> {
     const STEP: &str = "ping";
-    let mut echo = Echo::open(n, deadline_after(ANSWER_NS)).map_err(net(STEP, "open"))?;
+    let echo = Echo::open(n, deadline_after(ANSWER_NS)).map_err(net(STEP, "open"))?;
     let payload = b"netcheck ping";
     let mut last = String::new();
     for seq in 1..=PING_TRIES {
@@ -238,7 +238,7 @@ fn ping(n: &Net<Sys>) -> Result<(), Fail> {
 fn loopback(n: &Net<Sys>) -> Result<(), Fail> {
     const STEP: &str = "loopback tcp";
     let mut no_grant = None;
-    let mut listener = TcpListener::bind(n, LOOPBACK, 0, &mut no_grant, deadline_after(ANSWER_NS))
+    let listener = TcpListener::bind(n, LOOPBACK, 0, &mut no_grant, deadline_after(ANSWER_NS))
         .map_err(net(STEP, "bind 127.0.0.1:0"))?;
     listener
         .listen(1, deadline_after(ANSWER_NS))
@@ -378,7 +378,7 @@ fn listen_granted(n: &Net<Sys>, grant: &mut Option<Handle>) -> Result<TcpListene
     if grant.is_none() {
         return Err(fail(STEP, "no net_listen start handle"));
     }
-    let mut listener = TcpListener::bind(n, ANY, GRANTED_PORT, grant, deadline_after(ANSWER_NS))
+    let listener = TcpListener::bind(n, ANY, GRANTED_PORT, grant, deadline_after(ANSWER_NS))
         .map_err(net(STEP, "bind"))?;
     if grant.is_none() {
         return Err(fail(STEP, "the grant was not handed back"));

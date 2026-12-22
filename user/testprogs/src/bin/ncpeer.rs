@@ -128,7 +128,7 @@ fn take_all(from: &mut TcpStream<Sys>, name: &'static str, out: Handle) -> Resul
 }
 
 /// Serves the sink's connections, one after the other.
-fn sink(mut listener: TcpListener<Sys>, out: Handle) -> Result<(), Fail> {
+fn sink(listener: TcpListener<Sys>, out: Handle) -> Result<(), Fail> {
     loop {
         let (mut peer, _) = listener.accept(WAIT_FOREVER).map_err(fail("sink"))?;
         end(&mut peer).map_err(fail("sink"))?;
@@ -137,7 +137,7 @@ fn sink(mut listener: TcpListener<Sys>, out: Handle) -> Result<(), Fail> {
 }
 
 /// Serves both ways' connections, one after the other.
-fn both(mut listener: TcpListener<Sys>, out: Handle) -> Result<(), Fail> {
+fn both(listener: TcpListener<Sys>, out: Handle) -> Result<(), Fail> {
     loop {
         let (mut peer, _) = listener.accept(WAIT_FOREVER).map_err(fail("both ways"))?;
         // Made for each: the login boot measures the memory left while this waits.
@@ -149,7 +149,7 @@ fn both(mut listener: TcpListener<Sys>, out: Handle) -> Result<(), Fail> {
 }
 
 /// Sends each datagram back.
-fn echo(mut socket: UdpSocket<Sys>, _: Handle) -> Result<(), Fail> {
+fn echo(socket: UdpSocket<Sys>, _: Handle) -> Result<(), Fail> {
     loop {
         let d = socket.recv_from(WAIT_FOREVER).map_err(fail("echo"))?;
         socket
@@ -209,8 +209,7 @@ fn start<T: Send>(
 
 fn listen(net: &Net<Sys>, port: u16) -> Result<TcpListener<Sys>, Fail> {
     let end = deadline_after(ANSWER_NS);
-    let mut listener =
-        TcpListener::bind(net, LOOPBACK, port, &mut None, end).map_err(fail("bind"))?;
+    let listener = TcpListener::bind(net, LOOPBACK, port, &mut None, end).map_err(fail("bind"))?;
     listener.listen(1, end).map_err(fail("listen"))?;
     Ok(listener)
 }

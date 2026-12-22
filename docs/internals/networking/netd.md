@@ -775,7 +775,8 @@ restart costs every socket and is designed to be recovered from.
 `Conn::pump` in `tcp.rs`, `may_bind` and `ListenGrants` in `access.rs`,
 `Stack` in `iface.rs`, and for next hops `NetDevice::send_frame` in `device.rs`
 and `Neighbours` in `neigh.rs`. The client side is `TcpStream::connect` in
-`crates/sumi-net/src/socket.rs`.
+`crates/sumi-net/src/socket.rs`, and how a socket's threads share its control
+channel is in `control.rs` beside it.
 
 **Further reading.**
 
