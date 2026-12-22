@@ -33,8 +33,8 @@ verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
 
 This page gives the message contract of `netd` at revision `4e757f71` (phase 11,
 milestone 4). The codec is `sumi_proto::net`, and `netd` decides what each
-connection may do. Programs reach the protocol through the `sumi-net` crate. `std::net`
-is scheduled for milestone 5.
+connection may do. Programs reach the protocol through Rust's `std::net`, which is built
+on the internal `sumi-net` crate.
 
 This page does not cover the frame protocol on `/dev/net0` (`sumi_proto::netdev`,
 ordinals `0x1600` to `0x1612`). Only `netd` may open that node (invariant NET1). The

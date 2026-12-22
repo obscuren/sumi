@@ -13,6 +13,7 @@ sources:
   - user-std/netd/src/
   - user-std/dnsd/src/
   - crates/sumi-net/src/
+  - third_party/rust-std-sumi/
   - crates/sumi-proto/src/net.rs
   - crates/sumi-proto/src/netdev.rs
   - crates/sumi-proto/src/dns.rs
@@ -34,12 +35,14 @@ sources:
   - user/testprogs/src/bin/dnsfake.rs
   - user/testprogs/src/bin/httpfake.rs
   - user/testprogs/src/bin/ncpeer.rs
+  - user-std/stdnet/src/main.rs
   - user-std/tools/src/net/
   - user-std/tools/src/specs.rs
   - fude/src/narrow.rs
   - xtask/src/net_tools.rs
   - xtask/src/net.rs
   - xtask/src/main.rs
+  - xtask/src/std_toolchain.rs
 ---
 
 # Change Sumi networking without widening who can reach what
@@ -100,6 +103,12 @@ then check the parts that call it.
   [`user-std/dnsd/src/`](../../../user-std/dnsd/src/).
 - **`sumi-net`** is the client side of both services. Start in
   [`crates/sumi-net/src/`](../../../crates/sumi-net/src/).
+- **`std::net`** is a thin layer over `sumi-net`, in
+  [`net.rs`](../../../third_party/rust-std-sumi/files/std/src/sys/pal/sumi/net.rs)
+  of the `std` overlay. It owns timeouts, non-blocking calls and the texts of
+  errors. `with_listen_grants` in
+  [`startup.rs`](../../../third_party/rust-std-sumi/files/std/src/sys/pal/sumi/startup.rs)
+  finds a program's grants. See [Change the std backend](#change-the-std-backend).
 - **Wire formats** define messages, bounds and ordinals:
   [`net.rs`](../../../crates/sumi-proto/src/net.rs),
   [`netdev.rs`](../../../crates/sumi-proto/src/netdev.rs) and
@@ -108,8 +117,10 @@ then check the parts that call it.
   `net_grant` in [`lib.rs`](../../../user-std/privd/src/lib.rs) and `grant_net`
   in [`program.rs`](../../../user-std/privd/src/program.rs) make the first two.
   `net.sockets` is a snapshot of every app's sockets, not a grant.
-- **The network tools** ask `privd` and speak through `sumi-net`. Their logic
-  is in [`user-std/tools/src/`](../../../user-std/tools/src/), as library
+- **The network tools** ask `privd` where they need a grant. `net`, `ifconfig`,
+  `ping` and `host` speak through `sumi-net`, `nc` and `fetch` through
+  `std::net`. Their logic is in
+  [`user-std/tools/src/`](../../../user-std/tools/src/), as library
   modules with host tests, and the programs in `src/bin/` only connect it.
   Options and help come from [`specs.rs`](../../../user-std/tools/src/specs.rs).
 - **Fude's `only net`** decides which services a narrowed program keeps, in
@@ -138,7 +149,11 @@ For the `Bind` example the decision is `may_bind` and `ListenGrants` in
 reads each grant's server-end id with `handle_info` as the grant is served.
 On the client side, `TcpListener::bind` and `UdpSocket::bind` in
 [`socket.rs`](../../../crates/sumi-net/src/socket.rs) hand the grant over
-and take it back from the reply. A grant can reach a program in two ways.
+and take it back from the reply. `std::net` calls them. Its plain `bind` first
+asks without a grant, and only when refused shows the program's start grants one
+at a time. Its `bind_with_grant` shows the one it is given.
+
+A grant can reach a program in two ways.
 `privd` asks `netd` for one after the policy and the admin box approve
 `net.listen`. `init` asks for one per `net_listen` item before a service
 starts. Check both paths.
@@ -184,6 +199,34 @@ Check it before you change an authority rule or a wire format. If your
 change would alter an invariant, raise it for architectural review first,
 as the [documentation rules](../../AGENTS.md) require.
 
+## Change the std backend
+
+`std` for Sumi is a pinned nightly's library with Sumi's overlay in
+[`third_party/rust-std-sumi/`](../../../third_party/rust-std-sumi/SUMI.md).
+Invariant [T2](../../invariants.md#14-third-party-code) sets the rules:
+
+- An overlay file never replaces an upstream file. Where upstream code must
+  change, change the patch. For the network it is one arm in
+  `sys/net/connection/mod.rs`, in
+  [`0001-sumi-target.patch`](../../../third_party/rust-std-sumi/patches/0001-sumi-target.patch).
+- `SUMI.md` lists every overlay file and patch, and describes how `std::net`
+  behaves on Sumi. Update it with the code.
+- `std` uses five Sumi crates, `sumi-net` among them (`CRATES` in
+  [`std_toolchain.rs`](../../../xtask/src/std_toolchain.rs)). A change to the
+  overlay or to one of them makes xtask build a new toolchain copy, and every
+  `std` program is built again.
+
+Put a decision where a host test can reach it. Which kind an error gets is
+decided in [`error.rs`](../../../crates/sumi-net/src/error.rs) and checked by
+`each_error_has_its_kind`. The backend itself has no host test. For a change
+there:
+
+1. Build the programs in `user-std` for both architectures.
+2. Add a case to [`stdnet`](../../../user-std/stdnet/src/main.rs), in `CASES`,
+   and its line to `STDNET` in [`main.rs`](../../../xtask/src/main.rs). The host
+   test `stdnet_steps_match_the_program` compares the two.
+3. Update [Use the network with std::net](../../developers/networking/std-net.md).
+
 ## Add the regression test
 
 Write the failing case first, beside the test that already covers the
@@ -219,7 +262,7 @@ cargo test --locked --offline -p sumi-config --lib net
 
 # the guest checks' expected lines, pinned against the programs
 cargo test --locked --offline -p xtask --lib -- \
-    netcheck dnscheck net_tools net_args_by_profile only_the_login_images_seed
+    netcheck dnscheck stdnet net_tools net_args_by_profile only_the_login_images_seed
 ```
 
 The `sumi-config` filter `net` selects that crate's networking tests. If
@@ -252,6 +295,9 @@ they need the owner's go and the shared QEMU lock.
 - **`dnsfake` and `dnscheck`** run in the login boot. They cover
   `localhost`, `/etc/hosts`, an answer, a name error and a dropped
   wrong-id reply (NET9).
+- **`stdnet`** runs in the login boot, twice. It covers `std::net`: TCP and UDP
+  over loopback, a bind refused and one granted (NET4), names, and a program
+  without `/svc/net`.
 - **The network tools** run in the login boot, typed into a session, with
   every change behind the admin box, and in the `fude-net` boot, from Fude.
   Their steps are in [`net_tools.rs`](../../../xtask/src/net_tools.rs).
@@ -259,9 +305,10 @@ they need the owner's go and the shared QEMU lock.
 
 A regression shows up in one of the following ways:
 
-- a line `netcheck: FAIL <step>: <reason>` or `dnscheck: FAIL <step>: <reason>`;
-- `init` logging that `netcheck`, `dnscheck`, `dnsfake`, `httpfake`, `ncpeer`
-  or `dnsd` crashed;
+- a line `netcheck: FAIL <step>: <reason>`, `dnscheck: FAIL <step>: <reason>`
+  or `stdnet: FAIL <case>: <reason>`;
+- `init` logging that `netcheck`, `dnscheck`, `dnsfake`, `httpfake`, `ncpeer`,
+  `stdnet`, `stdnet-nonet` or `dnsd` crashed;
 - a line `httpfake: FAIL …` or `ncpeer: FAIL …`;
 - an expected line that never arrives before the boot's timeout.
 
@@ -290,7 +337,8 @@ Pick the tier from the actual diff, as the
 
 - **Full.** Anything in `sumi-proto`, `privd`, `sumi-policy`, listen or
   configure grants, `/admin/net` or who keeps `/dev/net0`. Also `init`'s
-  grant plumbing and service start order. Any merge commit or commit to
+  grant plumbing, `std`'s search for a grant and service start order. Any merge
+  commit or commit to
   `main` is Full as well. Most networking changes land here, because the
   subsystem is a permission boundary.
 - **Standard.** Changes that touch none of those areas, for example a

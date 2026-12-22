@@ -228,7 +228,8 @@ impl NetError {
 /// may keep (`state()`).
 ///
 /// The thread that sorts an event writes it here, with the socket's lock held; so does one that
-/// finds `netd` gone as it reads or sends. An error is taken without the lock
+/// finds `netd` gone as it reads or sends. `accept` marks a new connection connected without the
+/// lock, before anyone else has the socket. An error is taken without it too
 /// ([`UdpSocket::take_error`]): the swap alone lets one thread have it.
 #[derive(Debug, Default)]
 pub struct ErrorState {

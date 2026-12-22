@@ -175,8 +175,9 @@ fn a_blocked_receiver_does_not_hold_up_a_sender() {
 }
 
 /// Some threads ask at once, again and again, and `netd` answers each round in another order:
-/// every thread gets the answer to its own question. 8 threads make many orders. With 2 no later
-/// answer of the round wakes a thread that missed its own, so a lost wakeup hangs the test.
+/// every thread gets the answer to its own question. 8 threads make many orders. With 2, half of
+/// the answers are the last of their round, which no later one makes up for, so a lost wakeup
+/// soon hangs the test.
 #[test]
 fn each_thread_gets_its_own_reply() {
     limited(|| {

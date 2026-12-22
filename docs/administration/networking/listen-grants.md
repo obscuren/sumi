@@ -24,11 +24,15 @@ sources:
   - crates/sumi-supervise/src/lib.rs
   - user/sumi-rt/src/supervise.rs
   - crates/sumi-net/src/lib.rs
+  - third_party/rust-std-sumi/files/std/src/sys/pal/sumi/net.rs
+  - third_party/rust-std-sumi/files/std/src/sys/pal/sumi/startup.rs
+  - third_party/rust-std-sumi/files/std/src/os/sumi/net.rs
   - crates/sumi-net/src/tests.rs
   - user/conf/policy.conf
   - user/conf/services-system.conf
   - user/testconf/login-system.conf
   - user/testprogs/src/bin/netcheck.rs
+  - user-std/stdnet/src/main.rs
   - user-std/tools/src/nc.rs
   - user-std/tools/src/bin/nc.rs
   - user-std/tools/src/bin/net.rs
@@ -114,12 +118,18 @@ listening service never runs without its ports.
 
 Every start asks again, so a restarted service always gets fresh grants.
 
+**What the program must do.** Nothing, if it uses Rust's `std::net`: its
+ordinary `bind` finds the grant for the port by itself. So a server written for
+another system can run as a service here. Other programs take the start handle
+and show it when they bind. See
+[Use the network with std::net](../../developers/networking/std-net.md#listen-where-other-machines-can-reach-you).
+
 > **Note.** The shipped service configuration is part of the system image.
 > It is built from `user/conf/services.conf` and
 > `user/conf/services-system.conf` in the repository. Adding `net_listen` to
 > a service means changing that source and building a new image. No shipped
-> service listens outside loopback today. Only the test service `netcheck`
-> uses the key.
+> service listens outside loopback today. Only the test services `netcheck`
+> and `stdnet` use the key.
 
 ## Give a person a grant
 
@@ -152,14 +162,16 @@ leading zero.
 address and asks for `net.listen tcp:8080`. `nc -l -u 8080` asks for
 `udp:8080`. `nc -l 127.0.0.1 8080` asks for nothing. `nc` shows its grant
 once, to listen, and gives it back at once. It takes one connection and ends.
-Another program asks through `sumi_rt::privilege::request`.
+Another program asks through `sumi_rt::privilege::request`. With `std::net` it
+then calls `bind_with_grant`.
 
 | `nc: listen on 0.0.0.0 port 8080 (tcp) failed: …` | Why |
 | --- | --- |
 | `cancelled` | The person pressed Esc. |
 | `not allowed` | The policy refused, or the password was wrong. |
 | `this program may not ask for a listen grant` | The program cannot reach `privd`, as under Fude's `only`. No box is shown. |
-| `Address already in use` | Another socket has the port. |
+| `Address already in use` | Another socket has the port, or `netd` has no room for another socket. |
+| `No buffer space available` | `netd` has no room to listen now. Try again later. |
 
 **Fude's `only net`** gives a program the network without the way to ask.
 Such a program can connect out and listen on loopback, and nothing else can
@@ -192,10 +204,12 @@ If `netd` is still starting when `init` restarts the service, the grant
 request waits up to 10 seconds. A start that fails is handled by the same
 restart policy.
 
-The exit is each service's own duty. The client crate gives it the check,
-`sumi_net::grant_gone`. A service that ignores it keeps running without its
-listeners. `init` restarting the services that depend on a restarted one is
-a later design discussion.
+The exit is each service's own duty. In a program on `std::net`, `accept` and
+every call on a UDP socket then fail with `NetworkDown`, every time: that is the
+sign to exit. A program on `sumi-net` has the check `sumi_net::grant_gone`. A
+service that ignores the sign keeps running without its listeners. `init`
+restarting the services that depend on a restarted one is a later design
+discussion.
 
 A person's grants die too. The program must ask `privd` again, which shows
 the box again unless the approval is still remembered.
@@ -256,7 +270,10 @@ asked `privd`. Cancelled, it listened on nothing. Granted, it listened on
 0.0.0.0:7001, and a second `nc` reached it over loopback. Under `only net`
 it was refused without a box. No guest has reached a listener granted by
 `privd` from outside the machine. The login boots of that day ran
-`net sockets -a` through the admin box. See NET4 and NET5 in the
+`net sockets -a` through the admin box. In later login boots of that day, on
+both architectures, `stdnet` listened on 0.0.0.0:7072 with an ordinary
+`std::net` `bind`, which found the grant `init` had asked for. It was refused
+port 7073, for which it has none. See NET4 and NET5 in the
 [invariants](../../invariants.md#18-network-phase-11). The commands on this
 page were not run for this revision.
 
@@ -264,5 +281,5 @@ page were not run for this revision.
 
 - [Network commands](../../reference/networking/network-commands.md#nc)
 - [How the network gets its settings](network-settings.md)
-- [Using sockets from a program](../../developers/networking/sockets.md)
+- [Use the network with std::net](../../developers/networking/std-net.md)
 - [Networking overview](../../subsystems/networking/README.md)

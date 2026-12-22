@@ -1,11 +1,11 @@
 [subsystem]
 id = "networking"
 name = "Networking"
-description = "The virtio-net driver, netd, dnsd, the sumi-net client crate and the network tools"
+description = "The virtio-net driver, netd, dnsd, std::net, the sumi-net client crate and the network tools"
 
 [documentation]
 users = ["network-tools"]
-developers = ["sockets", "resolving-names"]
+developers = ["std-net", "sockets", "resolving-names"]
 administration = ["network-settings", "name-resolution", "listen-grants"]
 internals = ["virtio-net", "netd", "dnsd"]
 reference = ["network-commands", "net-conf", "hosts-file", "net-service-protocol", "dns-service-protocol"]

@@ -192,8 +192,8 @@ impl From<io::Error> for Unbound {
 }
 
 /// Tries `bind` with each of the addresses of `addr` until one is bound, as `each_addr` does,
-/// but not past one that lost a grant: the next would only be refused for want of it, and that
-/// error hide the one that says what happened.
+/// but not past one that lost a grant: the next may be refused for want of it, or bind less than
+/// was asked for, and either would hide the error that says what happened.
 fn each_bind<A: ToSocketAddrs, T>(
     addr: A,
     mut bind: impl FnMut(&SocketAddr) -> Result<T, Unbound>,

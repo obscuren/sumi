@@ -14595,7 +14595,8 @@ mod tests {
                 format!("{name}  stdnet: FAIL udp: the case panicked at src/main.rs:1:2: why"),
                 format!("init  {name} crashed (exited with 1); not restarted"),
                 format!("init  {name} crashed (killed by 14); not restarted"),
-                format!("init  cannot start {name}: NotFound"),
+                format!("init  cannot start {name}: program: NOT_FOUND"),
+                format!("init  {name} crashed (not started); not restarted"),
             ] {
                 let end = feed(&format!("  9.000  {line}"));
                 assert!(

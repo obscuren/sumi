@@ -20,6 +20,7 @@ sources:
   - user/testprogs/src/bin/netraw.rs
   - user/testprogs/src/bin/httpfake.rs
   - user/testprogs/src/bin/ncpeer.rs
+  - user-std/stdnet/src/main.rs
   - user/testprogs/scripts/
   - user/testconf/login-system.conf
   - user/testconf/policy.conf
@@ -45,13 +46,17 @@ steps.
   checks that QEMU's router answers ARP three times: on the first connection,
   after the driver reset the card for a new client, and after
   `devd` restarted the driver.
-- **The login boot** runs `netd`, `dnsd` and five test services from
+- **The login boot** runs `netd`, `dnsd` and seven test services from
   [`login-system.conf`](../../../user/testconf/login-system.conf):
   - `netcheck` has a listen grant for TCP 7070 (`net_listen = tcp:7070`);
   - `dnsfake` is a fake DNS server on UDP 127.0.0.1:53;
   - `dnscheck` asks `dnsd` for names through `sumi_net::resolve`;
   - `httpfake` is a web server on 127.0.0.1:80;
-  - `ncpeer` is the other side of `nc`, on 127.0.0.1:7000 and 7010 to 7012.
+  - `ncpeer` is the other side of `nc`, on 127.0.0.1:7000 and 7010 to 7012;
+  - `stdnet` uses the network through Rust's `std::net`. It has a listen grant for
+    TCP 7072 (`net_listen = tcp:7072`);
+  - `stdnet-nonet` is the same program with the argument `nonet` and no
+    `/svc/net` in its view.
 
   It then types the network tools into a session, as a person would:
   `net`, `ifconfig`, `ping`, `host`, `fetch` and `nc`, and the changes `net
@@ -73,7 +78,7 @@ steps.
   one of its own (D7j in the
   [invariants](../../invariants.md#11-services-phase-6)).
 
-Every boot of the login image starts the five test services. Only the login
+Every boot of the login image starts the seven test services. Only the login
 boot has the network forwards and checks every one's lines.
 
 ## Environment and controls
@@ -136,7 +141,8 @@ The login boot may take at most 300 s.
 
 The guest programs print one line per step that passes, in the order
 below. xtask matches the lines in that order (`NETCHECK`, `DNSCHECK`,
-`NETCHECK_RESTART` in [`main.rs`](../../../xtask/src/main.rs), and the tools'
+`NETCHECK_RESTART`, `STDNET` and `STDNET_OVER` in
+[`main.rs`](../../../xtask/src/main.rs), and the tools'
 steps in [`net_tools.rs`](../../../xtask/src/net_tools.rs)).
 
 The boots must print these lines, on both architectures:
@@ -154,7 +160,11 @@ The boots must print these lines, on both architectures:
 5. **`dnscheck`** (login boot): `localhost 127.0.0.1 ok`,
    `echo.test 10.0.2.100 ok`, `fake.test 10.0.2.77 ok`,
    `nx.test not found ok`, `spoofed.test 10.0.2.78 ok`, `done`.
-6. **The network tools** (login boot): `checker` prints each line with the
+6. **`stdnet`** (login boot): one line `<case> ok` for each case in the
+   [table below](#the-cases-of-stdnet), in that order, then `done`. Beside it,
+   `stdnet-nonet` logs `no_network ok`. Its lines start with `stdnet: ` too, but
+   carry the tag `stdnet-nonet`.
+7. **The network tools** (login boot): `checker` prints each line with the
    program's name, then how it ended, for example
    `ping  2 packets transmitted, 2 packets received, 0.0% packet loss` and
    `ping ended (exit code: 0)`. For a change, `privd` must log
@@ -169,10 +179,10 @@ The boots must print these lines, on both architectures:
    holds, so one that waited in it would make a later one `BUSY`. Then
    `fetch -o - http://web.test/hello` must print `sumi fetch ok`. That is the
    first packet to 10.0.2.101.
-7. **The network tools** (`fude-net` boot): the lines of the files `n01.out`
+8. **The network tools** (`fude-net` boot): the lines of the files `n01.out`
    to `n28.out` in `/tmp`, in the order of `FUDE`.
 
-Each `netcheck` and `dnscheck` line starts with the program's name and a
+Each `netcheck`, `dnscheck` and `stdnet` line starts with the program's name and a
 colon, for example `netcheck: ping 10.0.2.2 ok`. The lists leave the
 prefix out.
 
@@ -185,9 +195,9 @@ bytes back. Otherwise the login boot fails with
 These lines fail the login boot:
 
 - any line starting `netcheck: FAIL `, `dnscheck: FAIL `, `dnsfake: FAIL `,
-  `httpfake: FAIL ` or `ncpeer: FAIL `;
-- `init` logging that `netcheck`, `dnscheck`, `dnsfake`, `httpfake`, `ncpeer`
-  or `dnsd` crashed;
+  `httpfake: FAIL `, `ncpeer: FAIL ` or `stdnet: FAIL `;
+- `init` logging that `netcheck`, `dnscheck`, `dnsfake`, `httpfake`, `ncpeer`,
+  `stdnet`, `stdnet-nonet` or `dnsd` crashed;
 - `netcheck: no network card` and `dnscheck: no DNS server`. These mean an
   undetected card, not a slow one.
 
@@ -200,6 +210,47 @@ step names are `lease`, `ping`, `loopback tcp`,
 `echo through 10.0.2.100:7`, `bind 0.0.0.0:7071`, `listen 0.0.0.0:7070`,
 `host echo` and `driver restart mid-transfer` for `netcheck`. For
 `dnscheck` they are the name looked up.
+
+## The cases of stdnet
+
+`stdnet` checks that a program on `std::net` gets what
+[Use the network with std::net](../../developers/networking/std-net.md)
+promises. Its source is
+[`user-std/stdnet/src/main.rs`](../../../user-std/stdnet/src/main.rs).
+
+| Case | What must hold |
+| --- | --- |
+| `tcp_loopback` | 64 KiB each way, the addresses each side sees, and the end of input |
+| `try_clone_both_ways` | One thread writes 256 KiB while another reads the clone |
+| `shutdown_ends_a_read` | `shutdown` ends the peer's input, and a `read` or `write` that waits in another thread |
+| `read_timeout` | `TimedOut`, not too early, and the connection still works |
+| `peek` | The bytes stay for the next `read` |
+| `nonblocking_accept` | `WouldBlock`, and a loop that polls gets every connection |
+| `options` | `nodelay`, `ttl` and timeouts as `std` reports them. Not what the packets carry. |
+| `refused` | `ConnectionRefused` where nobody listens |
+| `bind_refused` | `PermissionDenied` for TCP on 0.0.0.0:7073, and for UDP on 7072, whose grant is for TCP |
+| `granted_bind` | A plain `bind` of 0.0.0.0:7072 finds the grant, a connection to 10.0.2.15 gets through, and the grant can be used again |
+| `udp` | Datagrams both ways, with and without `connect` |
+| `udp_two_threads` | 200 datagrams, sent by one thread and received by another |
+| `lookup` | `localhost`, `echo.test`, and `NotFound` for `nx.test` |
+| `ipv6_unsupported` | `Unsupported`, and a list goes on to its IPv4 address |
+| `page` | A page from `httpfake` on 127.0.0.1:80 |
+| `no_network` (`stdnet-nonet`) | `NetworkDown` without `/svc/net` |
+
+**Limits.** A case may take 50 s. Most waits inside a case end after 10 s.
+Three wait up to 25 s for something that may still be starting: `granted_bind`
+for `net0`'s lease, `lookup` for `dnsd`'s server and `page` for `httpfake`. All
+are below the 60 s of silence after which xtask gives up on a boot, so a case
+that hangs still says why.
+
+The first case that does not hold ends the program with
+`stdnet: FAIL <case>: <reason>`. The login boot waits for both runs to end
+before it types `devctl restart virtio-net` or `net down net0`, which would take
+the network from under them.
+
+No case restarts `netd`, so what a program on `std::net` sees then is checked
+on the host only, and only in part. No case makes a `bind` lose its grant, or
+`netd` run out of room at `listen`.
 
 ## The driver restart under a transfer (R1)
 
@@ -322,6 +373,39 @@ No command runs the login boot alone.
 The runs are recorded in [the invariants](../../invariants.md#18-network-phase-11)
 and in the [open items](../../superpowers/plans/2026-12-19-sumi-phase11-followups.md).
 This page's author ran no guest boot.
+
+### Milestone 5, 22 December 2026
+
+Both architectures ran with the milestone's code, commit `4ad9f760`, and nothing
+else busy on the machine. aarch64 ran `test --boots` (1035.4 s) and `ktest all`.
+x86 ran the full `test` (1255.2 s), without the two host tests that fail on main.
+
+| Seconds into the login boot | aarch64 | x86 |
+| --- | --- | --- |
+| `stdnet: tcp_loopback ok`, its first case | 0.9 | 0.8 |
+| `stdnet: done` | 2.4 | 1.9 |
+| `netcheck: transfer started` | 0.9 | 4.5 |
+| `test logged in on 2 (session 1)` | 8.9 | 9.8 |
+| `netcheck: driver restart mid-transfer ok` and `netcheck: done` | 13.7 | 15.2 |
+
+The login boots took 81.5 s on aarch64 and 82.2 s on x86, the `fude-net` boots
+72.4 s and 68.8 s. Every case of `stdnet` held, and `stdnet-nonet` logged
+`no_network ok`. The steps of `nc` and `fetch`, which now use `std::net`, passed
+as before.
+
+The same boots passed as in milestone 4. The six that failed on aarch64 and the
+four on x86 are in the list
+[below](#failures-you-can-expect-that-are-not-networkings). All kernel tests
+passed: 473 on aarch64, and 474 on x86 besides its boots of a single test.
+
+An earlier aarch64 run that day, on `712e637f`, shared the machine with builds.
+There `login-persist` stopped at step 54, with the menu of `kura restore` still
+open. The script types into that menu after fixed pauses. In the quiet run it
+passed that step and failed at step 68, as always. So run the boots on a quiet
+machine before you look for a cause.
+
+One password check took 942 ms in the x86 run, over the 800 ms at which xtask
+warns. It was one of 212, and their median was about 510 ms, as in milestone 4.
 
 ### Milestone 4, 22 December 2026
 

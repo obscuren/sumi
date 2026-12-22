@@ -60,7 +60,7 @@ Only build projects you trust. Build scripts execute on your host.
 | Understand which paths a program can see | [Sumi's file hierarchy](../hierarchy.md) |
 | Package an app | Inspect `app.toml`, choose a unique application ID and follow the [bundle instructions](../desktop.md#build-a-rust-application-from-the-host). |
 | Share a development API across applications | [Frameworks](frameworks/README.md) |
-| Look up a host name from a program in this repository | [Resolving names](networking/resolving-names.md) (internal client crate until `std::net`) |
+| Connect, listen or look up a host name | [Use the network with std::net](networking/std-net.md) |
 
 If Cargo cannot find `sumi`, check that the checkout's `target/debug` is on
 `PATH` in the same shell. If Sketch already exists, choose another name or a fresh
@@ -72,8 +72,12 @@ parent. The generator creates a new directory and leaves existing projects alone
 
 ## Networking
 
-1. [Open a socket from a program in this repository](networking/sockets.md).
-2. [Look up a host name](networking/resolving-names.md).
+1. [Use the network with std::net](networking/std-net.md). Start here: TCP, UDP
+   and names with Rust's standard library.
+2. [Use the internal sumi-net crate](networking/sockets.md) for what `std::net`
+   cannot do, in a program in this repository.
+3. [Look up a host name with its TTL](networking/resolving-names.md), with the
+   same crate.
 
 ## Design a framework
 

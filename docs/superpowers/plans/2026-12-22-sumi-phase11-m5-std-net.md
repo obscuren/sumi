@@ -190,16 +190,17 @@ arguments and take `&self`. The bounds on `K` are those that make the types `Sen
   - `a_passing_error_is_not_a_reset`: a `NoMemory` read is `NoMemory`, and the next call works.
   - `peek_then_read`, `udp_peek_then_recv`, `take_error_once`.
   - `sockets_are_shareable`: `fn shared<T: Send + Sync>()` for each type.
-- [ ] Implement `lock.rs`: a three-state futex mutex, `Mutex<T, K>` with `lock()` and
-  `lock_until(deadline_ns)`; and `control.rs` by decision 2. `end_verdict` reads the channel itself
+- [ ] Implement `lock.rs`: a three-state futex mutex, `Mutex<T, K>` with `lock()`; and
+  `control.rs` by decision 2. `lock()` has no deadline: whoever holds the lock never waits, and a
+  poll must not say `Deadline` while data is queued. `end_verdict` reads the channel itself
   only when there is no waiter; otherwise, while the channel is readable or its peer is gone and
   the state does not say so yet, it waits on the futex for the waiter to sort it.
 - [ ] `shutdown` by decision 11. Dropping the last holder closes the stream ends before the control
   channel, as now.
 - [ ] `error.rs`: `NetError::kind(self, during: During, netd_gone: bool) -> Kind`, pure, by Task 3's
   table, with a host test of every row but the two the backend decides (marked there). `During` is
-  `Connect`, `Bind`, `Accept`, `Stream`, `Datagram`, `Peer` (`peer_addr`, `shutdown`) or `Request`
-  (`local_addr`, options); `Kind` has the names of the `io::ErrorKind`s in the table.
+  `Connect`, `Bind`, `Accept`, `Stream`, `Datagram`, `Peer` (`peer_addr`, `shutdown`, a TCP stream's
+  `local_addr`) or `Request` (any other `local_addr`, options); `Kind` has the names of the `io::ErrorKind`s in the table.
 - [ ] Every existing test passes, with only `mut` changed. One exception, by decision 4:
   `accept_timeout_leaves_no_client_handles` now asserts that the ends stay after the timeout and
   close with the listener. The threaded tests pass 50 times in a
@@ -240,8 +241,8 @@ pub trait UdpSocketExt: Sealed { /* the same, for UdpSocket */ }
   | `Reset` / `Refused` / `Closed` | `ConnectionReset` / `ConnectionRefused` / `BrokenPipe` |
   | `TimedOut`; `Deadline` | `TimedOut`; `TimedOut` (the backend: `WouldBlock` when non-blocking) |
   | `Unreachable` / `AccessDenied` / `NoMemory` | `HostUnreachable` / `PermissionDenied` / `OutOfMemory` |
-  | `Busy` | `AddrInUse` from `bind`, else `ResourceBusy` |
-  | `Invalid` | `AddrNotAvailable` from `bind`; `NotConnected` from `peer_addr` and `shutdown`; else `InvalidInput` |
+  | `Busy` | `AddrInUse` from `bind`, else `ResourceBusy` (also when `listen` is refused after the port was bound) |
+  | `Invalid` | `AddrNotAvailable` from `bind`; `NotConnected` from `peer_addr`, `shutdown` and a TCP stream's `local_addr`; else `InvalidInput` |
   | `NotFound` / `Other(UNSUPPORTED)` / `Declined`, other `Other` | `NotFound` / `Unsupported` / `Other` |
   | `netd` gone, for a listener or a UDP socket | `NetworkDown` |
   | no `/svc/net` in the view; `netd` not up (the backend, from `Net::open`'s status) | `NetworkDown` |

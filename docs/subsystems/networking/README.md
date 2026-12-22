@@ -14,8 +14,9 @@ share the work, each a separate program or crate with its own boundary.
 - **`dnsd`** is the name service at `/svc/dns`. It turns a name into IPv4
   addresses from `localhost`, `/etc/hosts`, its cache and the DNS servers
   `netd` reports. It is an ordinary `netd` client and holds no grant.
-- **`sumi-net`** is the client crate that programs, tools and `dnsd` use to
-  reach both services. It is internal until `std::net` lands in milestone 5.
+- **`sumi-net`** is the client crate that reaches both services. It is internal.
+  Programs use Rust's `std::net`, which is built on it. `dnsd` and the tools
+  that need more than `std::net` offers use the crate itself.
 
 People use the network through six commands in `user-std/tools`: `net`,
 `ifconfig`, `ping`, `host`, `nc` and `fetch`. They hold no authority of their
@@ -37,7 +38,8 @@ Start with the page for your role. Each says which revision it was checked again
 <!-- sumi:topics:start -->
 
 - users · [Use the network](../../users/networking/network-tools.md) (current)
-- developers · [Using sockets from a program](../../developers/networking/sockets.md) (current)
+- developers · [Use the network with std::net](../../developers/networking/std-net.md) (draft)
+- developers · [Sockets with the internal sumi-net crate](../../developers/networking/sockets.md) (current)
 - developers · [Resolving names](../../developers/networking/resolving-names.md) (current)
 - administration · [How the network gets its settings](../../administration/networking/network-settings.md) (current)
 - administration · [How names are resolved](../../administration/networking/name-resolution.md) (current)
@@ -75,5 +77,6 @@ including the owner's rulings R1 to R9. The work as scheduled is in the
 [milestone 2 plan](../../superpowers/plans/2026-12-20-sumi-phase11-m2-netd.md),
 the [milestone 3 plan](../../superpowers/plans/2026-12-21-sumi-phase11-m3-dnsd.md),
 the [milestone 4 plan](../../superpowers/plans/2026-12-21-sumi-phase11-m4-tools.md)
-with its [additions](../../superpowers/plans/2026-12-22-sumi-phase11-m4-additions.md)
+with its [additions](../../superpowers/plans/2026-12-22-sumi-phase11-m4-additions.md),
+the [milestone 5 plan](../../superpowers/plans/2026-12-22-sumi-phase11-m5-std-net.md)
 and the [open items](../../superpowers/plans/2026-12-19-sumi-phase11-followups.md).

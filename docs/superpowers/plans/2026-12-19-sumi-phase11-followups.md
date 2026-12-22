@@ -1,8 +1,8 @@
 # Phase 11 networking: follow-ups
 
-Open items from milestones 1 (the `virtio-net` driver), 2 (`netd`), 3 (`dnsd`) and 4 (the
-network tools) and their reviews. Each names where it belongs. What milestone 4 left open is
-under "Left by milestone 4". Spec:
+Open items from milestones 1 (the `virtio-net` driver), 2 (`netd`), 3 (`dnsd`), 4 (the
+network tools) and 5 (`std::net`) and their reviews. Each names where it belongs. What the last
+two left open is under "Left by milestone 4" and "Left by milestone 5". Spec:
 `docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design.md`; plan:
 `docs/superpowers/plans/2026-12-19-sumi-phase11-networking.md`.
 
@@ -126,12 +126,13 @@ under "Left by milestone 4". Spec:
   reboot and only `net save` writes the file, so a read-only system still changes its
   network and only the save fails. Built in milestone 4 Task 2. The failed save is a host test
   only.
-- Milestone 5 (std::net) notes: `Net::open` and `Net::status` take a deadline; a UDP
-  socket's first stored error is sticky (`recv_from` reports it once the inbox is empty).
+- (Closed in milestone 5.) `Net::open` and `Net::status` take a deadline. A UDP socket's stored
+  error is told once, and the socket goes on. It was sticky before.
 - sumi-proto test helpers: the ordinal-uniqueness scan misses decimal and computed
   ordinals, and `check()` is O(n²) on 65 KB messages (slow in debug); shared by every
   protocol's tests, left.
-- sumi-net `end_verdict` reads any failed control-channel read as a reset; only
+- (Closed in milestone 5: a passing error is reported as itself, and `Reset` now needs `netd`'s
+  word or `netd` gone; host test `a_passing_error_is_not_a_reset`.) sumi-net `end_verdict` reads any failed control-channel read as a reset; only
   `PeerClosed` marks `netd` gone, so a passing error (say `NoMemory`) on a stream's end is
   reported as `Reset` for that one socket. Documented on the function; revisit with std::net.
 
@@ -398,13 +399,15 @@ Task 12 added.
 **For the owner:** a `fetch` from the internet (spec §8), which no test run does: the test
 machines have no way out.
 
-**For milestone 5 (`std::net`):**
-- `nc` and `fetch` move onto `std::net` as its first real users (owner's decision, 21 December
+**For milestone 5 (`std::net`), all closed there:**
+- (Closed: both are on `std::net`, and only the thin programs changed.) `nc` and `fetch` move onto `std::net` as its first real users (owner's decision, 21 December
   2026). Only the thin programs change: the logic behind `tools::nc::relay` and
   `tools::http::fetch`, with its connect closure, stays.
-- The milestone's plan must settle how a listen grant reaches `std::net`, for `nc -l` outside
+- (Closed: a plain `bind` looks through the program's start grants, and `nc -l` shows the one it
+  asked for with `bind_with_grant`.) The milestone's plan must settle how a listen grant reaches `std::net`, for `nc -l` outside
   loopback.
-- `split()` in `sumi-net` is right for `nc` but not `std::net`'s shape: the receiver owns the
+- (Closed: `split()` is removed. Every socket call takes `&self`, so threads share a socket.)
+  `split()` in `sumi-net` is right for `nc` but not `std::net`'s shape: the receiver owns the
   control channel, so addresses, options, `try_clone` and a shutdown from another thread are out
   of reach afterwards. The plan decides, and removes `split()` if nothing uses it once `nc` has
   moved.
@@ -428,7 +431,8 @@ machines have no way out.
 - `netd`'s status does not tell a missing link from an interface taken down. So `net dhcp` can
   only name both, and says when `net up` helps (`not_up` in
   `user-std/tools/src/net/change.rs`, `fac294ca`).
-- A program sends one UDP datagram at a time into 16 KiB per socket, and at most 32 of them, so
+- (Partly closed in milestone 5: `std::net` waits and tries again, so `nc -u` drops nothing for
+  want of room. The protocol still has no way to wait for it.) A program sends one UDP datagram at a time into 16 KiB per socket, and at most 32 of them, so
   about 11 full-size ones fit before `BUSY`, and `nc -u` drops what does not. The protocol has no way to wait for room.
 
 **`netd`:**
@@ -487,6 +491,42 @@ machines have no way out.
 and x86's `graphical-hd`, the bare desk behind the admin box at large sizes (`dialog backdrop: no
 memory, desk shown`), `login-persist`'s step 68 and aarch64's rescue-export boots. All are older
 than milestone 4. The sections above describe them.
+
+## Left by milestone 5
+
+- **The final guest runs** (22 December 2026, `4ad9f760`): aarch64 `test --boots` 1035.4 s and
+  `ktest all` (473 passed), x86 the full `test` 1255.2 s (474 kernel tests, and its boots of a
+  single test). The login boots passed with every case of `stdnet`. The same boots failed as in
+  milestone 4, at the same steps. The x86 run left out the two host tests of `sumi-config` that
+  fail on main (`consoles_fit_the_memory`,
+  `desktop_is_optional_and_only_windowd_keeps_registration`).
+- `login-persist` types into the menu of `kura restore` after fixed pauses. On a busy machine it
+  stopped there once (step 54, aarch64, `712e637f`), and not in the quiet run. Let the script wait
+  for the menu instead.
+- Two paths of `std::net` have no test in the repository: a `bind` over several addresses that
+  loses its grant (`each_bind`; a harness outside the repository checked it), and `BUSY` from
+  `listen` after the port is bound, which gives `ResourceBusy`. The `std` overlay has no host tests
+  at all. Give it a way to have them.
+- `netcheck` waits up to 90 s for `net0`'s lease (`LEASE_NS`), longer than the 60 s of silence after
+  which xtask gives up on a boot (`QUIET`). If the lease never comes, the boot can end without
+  `netcheck`'s reason. `stdnet` keeps its limits below 60 s.
+- `tools::sockets` (`user-std/tools/src/sockets.rs`) holds two unrelated things: the words and
+  addresses that `nc` and `fetch` use, and the connection to `netd` that `net`, `ifconfig` and
+  `ping` use (`net`, `CALL_NS`). Move the second beside those tools. `xtask/src/net_tools.rs` reads
+  this file's text for the words it expects.
+- No check ends `netd` under a program that uses `std::net`. The kinds of error it gives then are
+  tested on the host, in `sumi-net` only.
+- **Left out of phase 11 on purpose, with no phase yet** (spec §2; the owner asked for the list on
+  22 December 2026). TLS is phase 12 and C sockets are phase 13, so they are not repeated here.
+  - *Waiting on many sockets at once.* Async libraries such as `mio` and `tokio` need it. A program
+    uses a thread for each connection until then.
+  - *IPv6.* The phase decided on IPv4 first. `std::net` answers `Unsupported`.
+  - *Multicast*, which finding devices on the local network needs. Broadcast and
+    `set_linger(Some(_))` are `Unsupported` in `std::net` too.
+  - *`vmnet` in QEMU*, so that other machines can reach Sumi there. It needs special rights on the
+    Mac. Look at it again with `sshd` or Sumi's own website.
+- `TcpStream::ttl()` of an accepted connection can be wrong if `set_ttl` on the listener came while
+  an earlier `accept` was still waiting at `netd`.
 
 ## Minor review findings
 

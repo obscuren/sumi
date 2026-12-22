@@ -1,6 +1,6 @@
 ---
 title: Resolving names
-description: Look up IPv4 addresses with sumi_net::resolve and handle each failure.
+description: Look up IPv4 addresses with std::net or with sumi_net::resolve, and handle each failure.
 audience: developers
 subsystem: networking
 topic: resolving-names
@@ -28,16 +28,21 @@ sources:
 # Resolving names
 
 Your program has a name such as `build.lan` and needs an address to connect
-to. On Sumi you ask the name service, `dnsd`, through one call in the
-`sumi-net` client crate. This page shows that call, what each error means and
-the limits that apply.
+to.
 
-> **Note.** `sumi-net` is an **internal client crate**, not a supported SDK.
-> Programs inside this repository use it, as do the system tools and `dnsd`.
-> Its interface may change without notice. The supported interface will be
-> `std::net` (`ToSocketAddrs`, `lookup_host`) in phase 11 milestone 5, which
-> will use the same service underneath. Application projects created with
-> `cargo sumi new` do not depend on `sumi-net`.
+> **Start with `std::net`.** Most programs give the name to
+> `TcpStream::connect("build.lan:80")`, or call `to_socket_addrs()` for the
+> addresses. That needs no extra crate. See
+> [Use the network with std::net](std-net.md).
+
+This page is for code in this repository that needs more than that: how long
+an answer may be kept (its TTL), a deadline of its own, every failure told
+apart, or a `no_std` program. Such code asks the name service, `dnsd`, through
+one call in the `sumi-net` client crate. `std::net` uses the same call. The
+`host` command is an example.
+
+`sumi-net` is an **internal client crate**, not a supported SDK. Its interface
+may change without notice.
 
 ## Requirements
 
@@ -166,7 +171,7 @@ that you can tell a slow network from a deadline you set too short.
 
 A service that listens with a grant must exit when `netd` restarts (ruling
 R6). That rule and `sumi_net::grant_gone` are explained in
-[Using sockets from a program](sockets.md#when-netd-restarts).
+[Sockets with the internal sumi-net crate](sockets.md#when-netd-restarts).
 
 ## Evidence and limits of this page
 

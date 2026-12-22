@@ -1,6 +1,6 @@
 ---
-title: Using sockets from a program
-description: Open TCP and UDP sockets with the internal sumi-net crate and handle each error.
+title: Sockets with the internal sumi-net crate
+description: Use the network from code in this repository that std::net does not serve, and handle each error.
 audience: developers
 subsystem: networking
 topic: sockets
@@ -28,26 +28,33 @@ sources:
   - user/sumi-rt/src/privilege.rs
   - crates/sumi-config/src/session_view.rs
   - user-std/appd/src/terminal.rs
-  - user-std/tools/src/nc.rs
+  - user-std/tools/src/ping.rs
+  - user-std/stdnet/src/main.rs
   - user/testconf/login-system.conf
   - xtask/src/user.rs
 ---
 
-# Using sockets from a program
+# Sockets with the internal sumi-net crate
 
-Your program needs to talk to another program over TCP or UDP, on this
-machine or on another one. On Sumi every socket is served by the network
-service, `netd`, at `/svc/net`. Programs reach it through the `sumi-net`
-client crate. This page shows how to open, connect and listen, how to
-listen where other machines can reach you, and what each error means.
+> **Start with `std::net`.** Most programs should use Rust's standard library:
+> see [Use the network with std::net](std-net.md). `sumi-net` is an **internal
+> client crate**, not a supported SDK. Its interface may change without notice.
 
-> **Note.** `sumi-net` is an **internal client crate**, not a supported
-> SDK. Programs in this repository use it: the system's own services, test
-> programs and the network tools (`net`, `ping`, `nc` and others). Its interface may
-> change without notice. The supported interface will be `std::net`
-> (`TcpStream`, `TcpListener`, `UdpSocket`) in phase 11 milestone 5, built
-> on this crate. Application projects created with `cargo sumi new` do not
-> depend on `sumi-net`.
+You are writing code in this repository that needs something `std::net` cannot
+do. On Sumi every socket is served by the network service, `netd`, at
+`/svc/net`, and `sumi-net` is the client of that service. `std::net` is built on
+it. This page shows how to open, connect and listen, how to listen where other
+machines can reach you, and what each error means.
+
+Use `sumi-net` for:
+
+- **Echo requests**, as `ping` sends them.
+- **The network's state and settings**: the status, the lists of sockets and
+  grants, and changes to the settings. `net` and `ifconfig` use these.
+- **A deadline on every call, or a port loop** that waits on many sockets at
+  once. `dnsd` works this way.
+- **Buffer sizes**, through `RecvBuffer` and `SendBuffer`.
+- **`no_std` programs**, such as those in `user/testprogs`.
 
 ## Requirements
 
@@ -86,10 +93,6 @@ listen where other machines can reach you, and what each error means.
 - **A `Net` is for one thread at a time.** It can move between threads but
   cannot be shared. A program with several threads opens one `Net` per
   thread, or puts it behind a lock.
-
-`split` on a `TcpStream` or a `UdpSocket` is an older way to use two threads,
-which `nc` still has. It gives a receiver and a sender. Set options and ask
-for addresses before you split.
 
 Your program pays for each socket's kernel objects, its channel and, for
 TCP, two one-way streams. A program that never reads its data fills only
@@ -219,7 +222,12 @@ This is how `dnsd` sends each DNS query. A UDP socket on 0.0.0.0 with port
 `Datagram` with `addr`, `port` and `bytes`. `peek_from` returns the same
 datagram and leaves it for the next call.
 
-`nc` in `user-std/tools/src/nc.rs` is a larger client of both kinds of socket.
+An error that arrives for a UDP socket is told once, by the next `recv_from`,
+`peek_from` or `take_error`. The socket then goes on. A TCP connection's error
+repeats on every `read` and `write`.
+
+`ping`, in `user-std/tools/src/ping.rs`, is a larger client of this crate. Its
+`Echo` socket sends and receives in the same way.
 
 A UDP socket on loopback with a fixed port takes datagrams from any local
 sender. The test program `user/testprogs/src/bin/dnsfake.rs` serves on
@@ -385,8 +393,9 @@ checked there with real threads over a simulated kernel, in
 `a_blocked_receiver_does_not_hold_up_a_sender`,
 `each_thread_gets_its_own_reply`, `shutdown_from_another_thread`,
 `two_threads_accept_two_connections`, `accept_keeps_its_request`,
-`peek_then_read` and `take_error_once`. No guest check uses a socket from
-several threads yet. The binding rules are checked by
+`peek_then_read` and `take_error_once`. In the login boots of 22 December
+2026, on x86 and aarch64, `stdnet` used sockets from several threads through
+`std::net` (commit `4ad9f760`). The binding rules are checked by
 `bind_needs_a_grant_outside_loopback` in `user-std/netd/src/tests.rs`.
 
 In the x86 login boot of 21 December 2026, `netcheck` exchanged bytes over
@@ -397,6 +406,7 @@ same on x86 and on aarch64. See NET4 and NET6 in the
 page were not themselves built or run, and no guest check has restarted
 `netd` under a listening service.
 
-**Further reading:** [The `/svc/net` protocol](../../reference/networking/net-service-protocol.md),
+**Further reading:** [Use the network with std::net](std-net.md),
+[The `/svc/net` protocol](../../reference/networking/net-service-protocol.md),
 [Resolving names](resolving-names.md) and
 [Decide who may listen on the network](../../administration/networking/listen-grants.md).

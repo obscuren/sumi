@@ -59,9 +59,14 @@ the same meaning. It refuses any other option.
   ``Try 'COMMAND --help' for more.`` on standard error. It has not asked for
   a password or changed anything.
 - **No network service.** `net`, `ifconfig`, `ping`, `nc` and `fetch` talk to
-  `netd` through `/svc/net`. If their view lacks it, they say
-  `no /svc/net here`. While `netd` is not running, they say
-  `the network service is not running, or still starting`.
+  `netd` through `/svc/net`. The words differ:
+
+| | `net`, `ifconfig`, `ping` | `nc`, `fetch` |
+| --- | --- | --- |
+| Their view lacks `/svc/net` | `no /svc/net here` | `this program has no network: /svc/net is not in its view` |
+| `netd` is not running | `the network service is not running, or still starting` | `the network service is not running, is still starting, or has no room now` |
+| It cannot be opened for another reason | `/svc/net: STATUS` | The reason, such as `Permission denied` |
+
 - **No name service.** `host` talks only to `dnsd`, through `/svc/dns`, and
   prints neither of those two messages. Without `dnsd` it says
   `;; no servers could be reached`. `nc` and `fetch` look a name up before they
@@ -365,9 +370,10 @@ connection, `nc` can end with standard input still unread or unsent and exit
 bytes. A longer read becomes several. A listener talks to whoever sends
 first. UDP has no end, so only `-w` or **Ctrl+C** stops it.
 
-- Datagrams may be lost without a word, on this machine too. `netd` holds
-  at most 16 KiB and at most 32 datagrams per socket for sending. That is 11
-  full-size datagrams, or 32 small ones.
+- `netd` holds at most 16 KiB and at most 32 datagrams per socket for sending.
+  That is 11 full-size datagrams, or 32 small ones. When it is full, `nc` waits
+  for room before it sends more.
+- Datagrams may still be lost on the way without a word.
 - `-u -v` says nothing on connecting, because nothing has been made. With
   `-l` it prints `Bound on …` and `Connection received on …`.
 
@@ -376,10 +382,12 @@ first. UDP has no end, so only `-w` or **Ctrl+C** stops it.
 | `Connection to HOST PORT port [tcp/*] succeeded!` | With `-v` or `-z` |
 | `Listening on ADDR PORT`, `Connection received on ADDR PORT` | With `-v -l` |
 | `nc: connect to HOST port PORT (tcp) failed: WHY` | `Connection refused`, `Operation timed out`, `No route to host` and others |
-| `nc: listen on ADDR port PORT (tcp) failed: WHY` | `cancelled`, `not allowed`, `Address already in use`, `Can't assign requested address`, or `this program may not ask for a listen grant` under Fude's `only` |
+| `nc: listen on ADDR port PORT (tcp) failed: WHY` | `cancelled`, `not allowed`, `Address already in use`, `Can't assign requested address`, `No buffer space available` (`netd` has no room to listen now), or `this program may not ask for a listen grant` under Fude's `only` |
 | `nc: cannot resolve NAME: WHY` | The name lookup failed |
 | `nc: the connection ended before all input was sent` | The other side ended while `nc` still had data. Exit 1. |
-| `nc: connection failed: WHY`, `nc: cannot send: WHY` | A reset or another failure. A failed send can be reported some time after the data was read. |
+| `nc: cannot send: WHY` | What `nc` read could not be sent. With `-u` also a datagram that `netd` refuses, for example `No route to host`. |
+| `nc: connection failed: WHY` | Receiving failed, for example `Connection reset by peer`. |
+| `the network service has stopped, and the socket with it` | As `WHY`: `netd` ended while `nc` listened or used UDP. A TCP connection says `Connection reset by peer`. |
 
 A reset that comes after the other side has already ended its half is not
 seen.
@@ -471,7 +479,8 @@ These behaviours came after those boots: `-z` without `-v` printing its line,
 **Ctrl+C** in `fetch`, `net static`, `net dhcp`, `No route to host` from an
 interface that is up but has no gateway, and `ping` to an address that nobody
 has. They ran in later boots of that day, on both architectures, with the
-code of commit `9c132226`. That `net` and `net route` show no gateway when a
+code of commit `9c132226`. `nc` and `fetch` moved onto `std::net` after that. The
+same steps passed again on both architectures with commit `4ad9f760`. That `net` and `net route` show no gateway when a
 lease's is outside its network is tested on the host only: no test boot has
 such a lease. `fetch` and `net save` on a full disk, and
 `ifconfig`'s changes, have not been tried in a guest.

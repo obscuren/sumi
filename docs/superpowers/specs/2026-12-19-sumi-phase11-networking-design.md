@@ -419,8 +419,8 @@ milestone named:
 
 ### 5.6 Tools (D7)
 
-All in `user-std/tools`, using the client crate (§5.7) until `std::net` lands, then `std::net`
-where it fits [ruling]; `nc` and `fetch` move in milestone 5, as its first users (owner's
+All in `user-std/tools`, using the client crate (§5.7), and `std::net` where it fits [ruling]:
+`nc` and `fetch` use it since milestone 5, as its first users (owner's
 decision of 21 December 2026, in the
 [follow-ups](../plans/2026-12-19-sumi-phase11-followups.md#left-by-milestone-4)). Each Unix-named tool's help lists exactly the flags it supports.
 
@@ -469,16 +469,25 @@ decision of 21 December 2026, in the
   the client (open, connect, listen, accept, datagrams, echo, resolve) in a new crate
   `crates/sumi-net` [builder: name] that becomes **`std`'s fifth Sumi crate**. Its sysroot hash
   and `CRATES` list in `xtask/src/std_toolchain.rs` grow by one, recorded in T2 and
-  `third_party/rust-std-sumi/SUMI.md`, as `sumi-elf` was added in phase 7.5b. Tools and `dnsd`
-  use the same crate until `std::net` lands, so there is one client, not two.
-- **`std::net`** in the `std` overlay: new files under
-  `third_party/rust-std-sumi/files/std/src/sys/net/...`, plus a **recorded patch** that selects
-  the Sumi backend where upstream chooses it (builder check: T2 forbids an overlay file from
-  replacing an upstream one, and today `net` is "unsupported", SUMI.md:240). `TcpStream` and `TcpListener` over a
+  `third_party/rust-std-sumi/SUMI.md`, as `sumi-elf` was added in phase 7.5b. `std::net` is
+  built on the same crate, so there is one client, not two. `net`, `ifconfig`, `ping`, `host` and
+  `dnsd` go on using the crate itself, for what `std::net` has no calls for.
+- **`std::net`** in the `std` overlay: `files/std/src/sys/pal/sumi/net.rs` and
+  `files/std/src/os/sumi/net.rs` under `third_party/rust-std-sumi/`, plus a **recorded patch** that
+  selects the Sumi backend where upstream chooses it, in `sys/net/connection/mod.rs` (T2 forbids an
+  overlay file from replacing an upstream one). `TcpStream` and `TcpListener` over a
   control channel and a pair of stream ends (reads and writes reuse the existing stream code), `UdpSocket` over channel
   messages, `lookup_host`/`ToSocketAddrs` through `/svc/dns`, timeouts, `set_nonblocking`,
   `shutdown`, the address and option getters. Every new or changed overlay file is listed in
   `SUMI.md` (T2).
+- **As built in milestone 5.** The client's sockets are shared between threads by `&self`, and
+  `split()` is gone. `TcpStream::peek` has a kernel call of its own, `stream_peek`. A plain `bind`
+  that is refused looks through the program's untaken `net_listen` start handles;
+  `std::os::sumi::net` adds `bind_with_grant` for a grant the program holds itself. IPv4 only: IPv6,
+  multicast, broadcast and linger are `Unsupported`, and nothing waits on several sockets at once,
+  so async runtimes do not work. Once `netd` has gone, a listener and a UDP socket are
+  `NetworkDown` for good, on which a listening service exits (R6), and a connection is
+  `ConnectionReset`.
 
 ## 6. QEMU and the test profiles (D5)
 
@@ -594,6 +603,8 @@ in [the invariants](../../invariants.md#18-network-phase-11).
    (`9c132226`). Still open: the
    owner's own check against the internet with `cargo xtask run`.*
 5. **`std::net`**. Done when `std-rules`-style guest tests pass for TCP, UDP and lookup.
+   *Status (22 December 2026): done, with `nc` and `fetch` moved onto it. The guest check, `stdnet`
+   in the login boot, passed on x86 and aarch64 (`4ad9f760`).*
 
 ## 9. Left to the builder
 
