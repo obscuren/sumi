@@ -4,7 +4,8 @@ description: Connect, listen, send datagrams and look up names with Rust's stand
 audience: developers
 subsystem: networking
 topic: std-net
-status: draft
+status: current
+verified_at: "dcb303850e0ceb26527cdc66b9166746eb3bd8b7"
 order: 5
 sources:
   - third_party/rust-std-sumi/SUMI.md
@@ -158,8 +159,7 @@ to `members` in `user-std/Cargo.toml`, and give it a `Program` entry in
 
 An accepted connection has its listener's `ttl`. Set that before the first
 `accept`: a connection that an earlier `accept` waited for can keep the old
-value. It blocks, even if the
-listener does not.
+value. An accepted connection blocks, even if the listener does not.
 
 ## What does not work
 
@@ -307,7 +307,7 @@ Match on `io::Error::kind()`. The text of the error says the same in words.
 | `NotConnected` | UDP `send`, `recv`, `peek` or `peer_addr` without `connect` | Call `connect`, or use `send_to` and `recv_from` |
 | `NotConnected` | TCP `peer_addr`, `local_addr` or `shutdown` after the connection ended with an error | Ask for the addresses while it stands |
 | `NotFound` | The name has no IPv4 address | Report it. `dnsd` gives the same answer for 30 seconds. |
-| `InvalidInput` | Connecting or sending to 0.0.0.0, to port 0 or to a multicast or broadcast address, sending to another machine from a UDP socket on 127.0.0.1, a datagram that is too long, a timeout of zero, a `ttl` of 0 or above 255, or a name that is not a legal host name | Fix the value |
+| `InvalidInput` | Connecting or sending to 0.0.0.0, to port 0, to a multicast address or to 255.255.255.255, sending to another machine from a UDP socket on 127.0.0.1, a datagram that is too long, a timeout of zero, a `ttl` of 0 or above 255, or a name that is not a legal host name | Fix the value |
 | `OutOfMemory` | You are at your [limit](#limits) of sockets or buffers, or your program is out of memory | Close sockets you do not need |
 | `ResourceBusy` | `netd` has no room for this now, or too many names are being looked up | Try again after a pause |
 | `Unsupported` | See [What does not work](#what-does-not-work) | Do without |
@@ -331,8 +331,7 @@ programs share these limits.
 - **What counts as a socket.** A listener, each connection, and each `accept`
   that waits. After a non-blocking `accept` that found nothing, one stays
   counted until a connection uses it or the listener is dropped. A connection
-  you dropped counts until `netd` has sent what you wrote, for at most 30
-  seconds.
+  you dropped counts until both sides have ended it, for at most 30 seconds.
 - **What takes buffers.** A TCP connection takes 64 KiB. A listener takes
   128 KiB on 127.0.0.1 and 256 KiB on any other address. A UDP socket takes
   36 KiB on 127.0.0.1 and 72 KiB on 0.0.0.0.

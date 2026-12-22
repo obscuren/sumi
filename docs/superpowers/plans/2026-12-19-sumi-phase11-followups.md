@@ -471,7 +471,7 @@ on 22 December 2026 (`d2fd17e0`), with these points met:
   Since KuraFS stage 7 (`7c65adab`) xtask's `no_uid_gates` fails too, on main as well: it finds a
   comparison of a uid with 0 in `private_file` in `crates/sumi-kurafs/src/pool/compat/data.rs`.
   aarch64's full `test` stops the same way, but has `ktest all` besides. x86 has no other command for all its
-  kernel tests, so they need a run with the two left out until the budgets are settled.
+  kernel tests, so they need a run with these three left out until they are fixed.
 
 **Other programs, seen on the way:**
 - Fude's `launcher.rs` starts its errors with `only:` also when a rule of `always` narrowed the

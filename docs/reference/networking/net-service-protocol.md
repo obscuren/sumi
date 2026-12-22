@@ -26,13 +26,13 @@ sources:
   - user-std/netd/src/neigh.rs
   - user-std/netd/src/tests.rs
 status: current
-verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
+verified_at: "dcb303850e0ceb26527cdc66b9166746eb3bd8b7"
 ---
 
 # The /svc/net protocol
 
-This page gives the message contract of `netd` at revision `4e757f71` (phase 11,
-milestone 4). The codec is `sumi_proto::net`, and `netd` decides what each
+This page gives the message contract of `netd` at revision `dcb30385` (phase 11,
+milestone 5). The codec is `sumi_proto::net`, and `netd` decides what each
 connection may do. Programs reach the protocol through Rust's `std::net`, which is built
 on the internal `sumi-net` crate.
 

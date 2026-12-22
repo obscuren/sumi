@@ -38,7 +38,7 @@ Start with the page for your role. Each says which revision it was checked again
 <!-- sumi:topics:start -->
 
 - users · [Use the network](../../users/networking/network-tools.md) (current)
-- developers · [Use the network with std::net](../../developers/networking/std-net.md) (draft)
+- developers · [Use the network with std::net](../../developers/networking/std-net.md) (current)
 - developers · [Sockets with the internal sumi-net crate](../../developers/networking/sockets.md) (current)
 - developers · [Resolving names](../../developers/networking/resolving-names.md) (current)
 - administration · [How the network gets its settings](../../administration/networking/network-settings.md) (current)

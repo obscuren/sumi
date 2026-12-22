@@ -5,7 +5,7 @@ audience: administration
 subsystem: networking
 topic: listen-grants
 status: current
-verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
+verified_at: "dcb303850e0ceb26527cdc66b9166746eb3bd8b7"
 order: 30
 sources:
   - user-std/netd/src/access.rs
@@ -271,9 +271,9 @@ asked `privd`. Cancelled, it listened on nothing. Granted, it listened on
 it was refused without a box. No guest has reached a listener granted by
 `privd` from outside the machine. The login boots of that day ran
 `net sockets -a` through the admin box. In milestone 5's login boots
-(`4ad9f760`), on both architectures, `stdnet` listened on 0.0.0.0:7072 with an ordinary
-`std::net` `bind`, which found the grant `init` had asked for. It was refused
-port 7073, for which it has none. See NET4 and NET5 in the
+(`4ad9f760`), on both architectures, `stdnet` listened on 0.0.0.0:7072 with
+an ordinary `std::net` `bind`, which found the grant `init` had asked for. It
+was refused port 7073, for which it has none. See NET4 and NET5 in the
 [invariants](../../invariants.md#18-network-phase-11). The commands on this
 page were not run for this revision.
 

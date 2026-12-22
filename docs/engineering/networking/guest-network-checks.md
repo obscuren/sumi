@@ -5,7 +5,7 @@ audience: engineering
 subsystem: networking
 topic: guest-network-checks
 status: current
-verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
+verified_at: "dcb303850e0ceb26527cdc66b9166746eb3bd8b7"
 order: 10
 sources:
   - xtask/src/net.rs
@@ -343,7 +343,7 @@ tests the host's own, which is aarch64 on an Apple silicon Mac.
 
 `cargo xtask doctor` prints the host prerequisites it found, including
 QEMU. `test --boots` runs every test boot, not just those above, with
-three boots at a time by default. Each architecture took 14 to 15 minutes on
+three boots at a time by default. Each architecture took 14 to 19 minutes on
 the Mac of the runs below. Use `--jobs <n>` or `SUMI_TEST_JOBS` to
 change that, and record the value. With more than one job, a boot's serial
 lines are printed together with its result.
@@ -498,9 +498,10 @@ record each one.
   `dialog backdrop: no memory, desk shown`. `desk-hd` logs that line too, and
   passes.
 - **Kura boots, before stage 7 only.** `login-persist` (both architectures) and
-  `rescue-export` and `rescue-export-pool` (aarch64) failed in milestones 2 to 4.
-  They pass since KuraFS stage 7 was merged, so a failure there is new. The older
-  record names `kura.clean … failed (Kura plan rejected)`
+  `rescue-export` and `rescue-export-pool` (aarch64) failed in every run before
+  KuraFS stage 7 was merged, milestone 5's on `4ad9f760` included. They pass
+  since then, so a failure there is new. On a busy machine `login-persist` can
+  still stop at the menu of `kura restore`. The older record names `kura.clean … failed (Kura plan rejected)`
   at step 68 and `cannot start virtio-blk1: device: Invalid`.
 
 A failure that is not on this list, or one of these that fails in a new

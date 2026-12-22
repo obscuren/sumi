@@ -5,7 +5,7 @@ audience: reference
 subsystem: networking
 topic: network-commands
 status: current
-verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
+verified_at: "dcb303850e0ceb26527cdc66b9166746eb3bd8b7"
 order: 5
 sources:
   - user-std/tools/src/specs.rs
@@ -35,7 +35,7 @@ sources:
 # Network commands
 
 This page describes `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch` at
-revision `4e757f71` (phase 11, milestone 4). They are in `/bin`. For what to
+revision `dcb30385` (phase 11, milestone 5). They are in `/bin`. For what to
 type when, see [Use the network](../../users/networking/network-tools.md).
 
 | Command | Purpose | Modelled on |

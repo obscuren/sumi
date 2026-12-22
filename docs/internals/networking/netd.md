@@ -5,7 +5,7 @@ audience: internals
 subsystem: networking
 topic: netd
 status: current
-verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
+verified_at: "dcb303850e0ceb26527cdc66b9166746eb3bd8b7"
 order: 20
 sources:
   - user-std/netd/src/
@@ -638,7 +638,8 @@ Two kinds of client recover by themselves.
   each grant for `SIG_PEER_CLOSED`, and `sumi_net::grant_gone` tells it
   without waiting. It then exits nonzero, and `init`'s restart policy starts
   it again with fresh grants (ruling R6). `init` never re-grants a running
-  service.
+  service. A service on `std::net` cannot watch its grants. It exits when
+  `accept`, or a call on a UDP socket, is `NetworkDown`.
 
 Any other client sees `Reset` and must open a new socket itself.
 

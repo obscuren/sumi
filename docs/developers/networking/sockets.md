@@ -5,7 +5,7 @@ audience: developers
 subsystem: networking
 topic: sockets
 status: current
-verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
+verified_at: "dcb303850e0ceb26527cdc66b9166746eb3bd8b7"
 order: 10
 sources:
   - crates/sumi-net/src/lib.rs
@@ -223,9 +223,9 @@ This is how `dnsd` sends each DNS query. A UDP socket on 0.0.0.0 with port
 datagram and leaves it for the next call.
 
 `netd` sends no error for a datagram that nobody received, so give `recv_from` a
-deadline. The protocol allows an error on a UDP socket. The client would tell it
-once, by the next `recv_from`, `peek_from` or `take_error`, and the socket would
-go on. A TCP connection's error repeats on every `read` and `write`.
+deadline. The message format would allow one. The client would then tell it once,
+by the next `recv_from`, `peek_from` or `take_error`, and the socket would go on.
+A TCP connection's error repeats on every `read` and `write`.
 
 `ping`, in `user-std/tools/src/ping.rs`, is a larger client of this crate. Its
 `Echo` socket sends and receives in the same way.
