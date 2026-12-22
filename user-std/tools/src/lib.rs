@@ -1,22 +1,26 @@
-//! Sumi's tools (consoles spec §14.1): the file and text tools of plan 7e Task 5 (`ls`, `cat`,
-//! `head`, `tail`, `wc`, `grep`, `sort`, `uniq`, `cut`, `tr`, `tee`, `mkdir`, `rm`, `cp`, `mv`,
-//! `touch`; phase 7.8's `chmod`) and the system tools of Task 6 (`env`, `sleep`, `id`, `whoami`,
-//! `uptime`, `clear`, `reset`, `bootlog`, and 7d's `devctl`, `passwd`, `sudo`; phase 7.6's account
-//! tools `useradd`, `userdel`, `usermod`), one binary each (`src/bin/`), each a
-//! `std` program that builds for the Mac too, where the host tests run them against temporary
-//! folders (`devctl`, `passwd` and `sudo` need Sumi's services: on the Mac they only parse their
-//! command lines).
+//! Sumi's tools (consoles spec §14.1), one binary each (`src/bin/`):
+//! - files and text: `ls`, `cat`, `head`, `tail`, `wc`, `grep`, `sort`, `uniq`, `cut`, `tr`,
+//!   `tee`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `chmod`;
+//! - the system: `env`, `sleep`, `date`, `id`, `whoami`, `uptime`, `ps`, `clear`, `reset`,
+//!   `bootlog`, `devctl`, `kura`, `shutdown`, `poweroff`, `reboot`;
+//! - accounts: `passwd`, `sudo`, `useradd`, `userdel`, `usermod`;
+//! - the network (phase 11 spec §5.6): `net`, `ifconfig`, `ping`, `host`, `nc`, `fetch`.
+//!
+//! Each is a `std` program that builds for the Mac too, where the host tests run them against
+//! temporary folders. Those that need Sumi's services, as `passwd`, `devctl` and the network's
+//! do, only parse their command lines there.
 //!
 //! This library is what they share: their command lines ([`specs`], parsed by `sumi-args`), the
 //! one wording of errors ([`reason`], [`Tool::fail`]: `<tool>: <path>: <reason>`, ruling L17),
 //! standard output that ends quietly when its reader is gone ([`Out`]), inputs ([`Tool::open`],
-//! [`lines`]), the folder walks of `cp`, `mv` and `rm` ([`copy_tree`], [`remove_tree`], [`remove_tree_reporting`]) and the
-//! platform parts ([`platform`]: modes, owners and times through `std::os::sumi` on Sumi, and
-//! `std::os::unix` on the Mac; Sumi's services), and the system tools' logic ([`system`],
-//! [`bootlog`]).
+//! [`lines`]), the folder walks of `cp`, `mv` and `rm` ([`copy_tree`], [`remove_tree`],
+//! [`remove_tree_reporting`]) and the platform parts ([`platform`]: modes, owners and times
+//! through `std::os::sumi` on Sumi, and `std::os::unix` on the Mac; Sumi's services), and the
+//! logic of the system tools ([`system`], [`bootlog`]) and of the network's ([`net`], [`ping`],
+//! [`host`], [`nc`], [`fetch`]).
 //!
 //! Exit statuses: 0 done, 1 a failure the tool reported, 2 a usage error (`grep` keeps its own:
-//! 0 a line matched, 1 none did, 2 trouble).
+//! 0 a line matched, 1 none did, 2 trouble; and [`ping`] BSD's).
 
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 
@@ -54,7 +58,11 @@ pub mod host;
 /// over any `Read` and `Write`; the sockets are the binary's.
 pub mod nc;
 
-/// What `nc` and `fetch` share: the words for network errors, and their sockets on Sumi.
+/// What `ping`, `nc` and `fetch` read alike: a host, a port, a time limit.
+pub mod host_port;
+
+/// What `nc` and `fetch` share: the words for network errors, and their sockets on Sumi; and
+/// every network tool's connection to `netd`.
 pub mod sockets;
 
 /// HTTP/1.1, the client's side (phase 11 milestone 4): URLs, one request and its answer, and

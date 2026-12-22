@@ -23,8 +23,7 @@
 use std::fmt;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 
-use crate::nc::parse_port;
-use crate::ping::{Target, parse_target, whole};
+use crate::host_port::{Target, parse_port, parse_target, whole};
 use crate::sockets::why;
 
 /// The most bytes of the status line and headers, those of 1xx answers included.

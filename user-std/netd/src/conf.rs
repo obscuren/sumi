@@ -49,6 +49,8 @@ use std::os::sumi::fs::OpenOptionsExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+pub(crate) use sumi_proto::net::gateway_on_network;
+
 use crate::Ipv4;
 use crate::iface::dotted;
 
@@ -379,17 +381,6 @@ fn parse_static(words: &[&str]) -> Result<Static, &'static str> {
 /// broadcast address). The DHCP client applies the same rule to a lease (`iface`).
 pub(crate) fn host_address(a: Ipv4) -> bool {
     a[0] != 0 && a[0] != 127 && a[0] < 224
-}
-
-/// Whether an interface at `addr`/`prefix` can use `gateway`: another machine on its own
-/// network. smoltcp takes no ARP reply from outside the network, so a gateway there never
-/// answers; nor does the interface's own address, or the network's own address or broadcast
-/// address (which a /31 has none of). An interface with a /32 has no network, so no gateway.
-pub(crate) fn gateway_on_network(addr: Ipv4, prefix: u8, gateway: Ipv4) -> bool {
-    let hosts = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
-    let (a, g) = (u32::from_be_bytes(addr), u32::from_be_bytes(gateway));
-    let no_host = prefix < 31 && (g & hosts == 0 || g & hosts == hosts);
-    a & !hosts == g & !hosts && a != g && !no_host
 }
 
 /// Whether `a` can be a DNS server's address: a host's ([`host_address`]) or a local resolver

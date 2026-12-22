@@ -841,7 +841,7 @@ pub const NC: sumi_args::Spec = sumi_args::Spec {
             short: Some('z'),
             long: "",
             value: None,
-            about: "only see whether the port takes connections: exit 0 or 1 (TCP only)",
+            about: "only see whether the port takes connections, and say so if it does: exit 0 or 1 (TCP only)",
         },
         sumi_args::Flag {
             short: Some('v'),
@@ -864,7 +864,7 @@ pub const NC: sumi_args::Spec = sumi_args::Spec {
 /// `fetch` (phase 11 spec §5.6): FreeBSD's subset.
 pub const FETCH: sumi_args::Spec = sumi_args::Spec {
     name: "fetch",
-    about: "Save the page or file at URL (http:// only) in the current folder, under the last name in the URL, or as fetch.out if it has none. Up to 5 redirects are followed. An existing file is replaced only once all of the new one has come; until then that is in .fetch.XXXXXX.NAME beside it. On a failure fetch exits 1, leaves an existing file as it was and removes the unfinished one, unless the connection ended early and the length was known: then it says which file holds what came.",
+    about: "Save the page or file at URL (http:// only) in the current folder, under the last name in the URL, or as fetch.out if it has none. Up to 5 redirects are followed. An existing file is replaced only once all of the new one has come; until then that is in .fetch.XXXXXX.NAME beside it. On a failure fetch exits 1, leaves an existing file as it was and removes the unfinished one, unless the connection ended early and the length was known: then it says which file holds what came. Ctrl+C removes the unfinished file too.",
     flags: &[
         sumi_args::Flag {
             short: Some('o'),

@@ -3,15 +3,15 @@
 //!
 //! `nc HOST PORT` connects; `nc -l [ADDR] PORT` waits for one connection. Either way it then
 //! copies both ways: a listener until the other side ends, a client until standard input has
-//! ended too. The sockets are `netd`'s, on `/svc/net`; a
-//! name's address comes from `dnsd`. Listening anywhere but on loopback needs `privd`'s grant
-//! `net.listen` (the policy, then the admin box), which `netd` is shown once, to bind the port,
-//! and which is closed then: the listener keeps what it allowed.
+//! ended too. The sockets are `netd`'s, on `/svc/net`; a name's address comes from `dnsd`.
+//! Listening anywhere but on loopback needs `privd`'s grant `net.listen` (the policy, then the
+//! admin box), which `netd` is shown once, to bind the port, and which is closed then: the
+//! listener keeps what it allowed.
 //!
-//! What it reads, says and copies is [`tools::nc`]; here are its sockets. Exit codes: 0 done
-//! (also when `-w` ended an idle connection); 1 not connected, not allowed to listen, the
-//! connection failed, or not all input was sent; 2 a bad command line; 3 on the Mac, which has
-//! no `netd`, always.
+//! What it reads, says and copies is [`tools::nc`]; here are its sockets. Exit codes: 0 done;
+//! 1 not connected, not allowed to listen, the connection failed, or it did not take all input;
+//! 2 a bad command line; 3 on the Mac, which has no `netd`, always. It is 0 with input unsent
+//! when `-w` ended an idle connection, and when `-l` ended with the other side.
 
 use std::process::ExitCode;
 

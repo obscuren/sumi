@@ -7,7 +7,7 @@
 //!   [`Stats`]. It is what Ctrl+C needs to end a run from another thread, so [`run`] shares it
 //!   behind a lock and never holds that while it waits.
 //! - **The run** itself: [`run`], over [`Link`] (the network and its clock).
-//! - **The echo socket**: [`Client`], on Sumi only.
+//! - **The echo socket**: [`Client`], over [`Service`], which is `netd` ([`Netd`]) on Sumi.
 //!
 //! How a reply is counted, as BSD counts it: every request is "transmitted", also one `netd`
 //! refused; a reply after `-W` is "received" and timed but not shown ("out of wait time").
@@ -26,11 +26,11 @@ use sumi_args::Usage;
 use sumi_net::{EchoReply, Ipv4, NetError};
 use sumi_proto::net::MAX_ECHO_PAYLOAD;
 
-use crate::net::parse_addr;
+use crate::host_port::{Target, parse_target, whole};
 use crate::{specs, system};
 
 #[cfg(target_os = "sumi")]
-pub use client::Client;
+pub use netd::Netd;
 
 /// A wrong command line (`EX_USAGE`).
 pub const EXIT_USAGE: u8 = 64;
@@ -46,14 +46,6 @@ const ICMP_HEADER: usize = 8;
 const AWAITED_MAX: usize = 64;
 
 // Reading.
-
-/// Whom to ping.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Target {
-    Addr(Ipv4),
-    /// A name for `dnsd`.
-    Name(String),
-}
 
 /// What the command line asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,25 +89,6 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Asked, Usage> {
     read().map_err(Usage::Error)
 }
 
-/// An address (a machine's, or loopback's), or a name. Digits and dots are always meant as an
-/// address.
-pub(crate) fn parse_target(text: &str) -> Result<Target, String> {
-    if !text.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return Ok(Target::Name(text.into()));
-    }
-    match text.parse::<Ipv4Addr>() {
-        Ok(addr) if addr.is_loopback() => Ok(Target::Addr(addr.octets())),
-        _ => parse_addr(text).map(Target::Addr),
-    }
-}
-
-/// `text` as a whole number with no sign.
-pub(crate) fn whole<T: std::str::FromStr>(text: &str) -> Option<T> {
-    text.bytes()
-        .all(|b| b.is_ascii_digit())
-        .then(|| text.parse().ok())?
-}
-
 fn parse_count(text: &str) -> Result<u64, String> {
     whole(text)
         .filter(|&n| n > 0)
@@ -156,16 +129,6 @@ fn parse_size(text: &str) -> Result<usize, String> {
 
 // Texts.
 
-impl Target {
-    /// The host as the person wrote it.
-    pub(crate) fn label(&self) -> String {
-        match self {
-            Target::Addr(addr) => Ipv4Addr::from(*addr).to_string(),
-            Target::Name(name) => name.clone(),
-        }
-    }
-}
-
 /// The first line of a run: `PING example.com (93.184.216.34): 56 data bytes`.
 #[must_use]
 pub fn header(target: &str, to: Ipv4, size: usize) -> String {
@@ -187,25 +150,36 @@ pub fn reply_line(bytes: usize, from: Ipv4, seq: u16, rtt_us: u32) -> String {
     )
 }
 
-/// What is said when no route leads to the host: `net0` has no address, or is down.
-#[must_use]
-pub fn no_route() -> &'static str {
-    "ping: sendto: No route to host"
+/// What failed, by the name BSD's `ping` gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    /// Opening the socket.
+    Socket,
+    Send,
+    Receive,
 }
 
-/// The line for a request `netd` did not send, or for the socket it lost.
+/// The line for a `call` that failed, or for the socket lost in it.
 #[must_use]
-pub fn failure(e: &NetError) -> String {
-    match e {
-        NetError::Unreachable => no_route().into(),
-        NetError::Busy => "ping: sendto: No buffer space available".into(),
-        NetError::NoMemory => "ping: sendto: Cannot allocate memory".into(),
-        NetError::Invalid => "ping: sendto: Invalid argument".into(),
-        NetError::AccessDenied => "ping: sendto: Permission denied".into(),
-        NetError::Reset => "ping: the network service went away".into(),
-        NetError::Deadline => "ping: the network service did not answer in time".into(),
-        other => format!("ping: sendto: {other:?}"),
-    }
+pub fn failure(call: Call, e: &NetError) -> String {
+    let why = match e {
+        // `net0` has no address or is down, or the host is beyond a gateway there is none of.
+        NetError::Unreachable => "No route to host".into(),
+        NetError::Busy => "No buffer space available".into(),
+        NetError::NoMemory => "Cannot allocate memory".into(),
+        NetError::Invalid => "Invalid argument".into(),
+        NetError::AccessDenied => "Permission denied".into(),
+        // No call's own.
+        NetError::Reset => return "ping: the network service went away".into(),
+        NetError::Deadline => return "ping: the network service did not answer in time".into(),
+        other => format!("{other:?}"),
+    };
+    let call = match call {
+        Call::Socket => "socket",
+        Call::Send => "sendto",
+        Call::Receive => "recvmsg",
+    };
+    format!("ping: {call}: {why}")
 }
 
 /// The line for a name that gave no address: BSD's two reasons, that there is no such host
@@ -311,8 +285,8 @@ pub trait Screen {
 #[derive(Debug)]
 struct Awaited {
     seq: u16,
-    /// When its `-W` is over, on the [`Link`]'s clock.
-    until: u64,
+    /// When its `-W` is over, on the [`Link`]'s clock; `None` until it is out.
+    until: Option<u64>,
 }
 
 /// A run so far, and where it is shown (module docs).
@@ -338,13 +312,20 @@ impl<S: Screen> Report<S> {
         }
     }
 
-    /// The request `seq` is about to go out; its reply is waited for until `until`.
-    fn sending(&mut self, seq: u16, until: u64) {
+    /// The request `seq` is about to go out.
+    fn sending(&mut self, seq: u16) {
         if self.awaited.len() == AWAITED_MAX {
             self.awaited.pop_front();
             self.stats.record(None);
         }
-        self.awaited.push_back(Awaited { seq, until });
+        self.awaited.push_back(Awaited { seq, until: None });
+    }
+
+    /// The last request is out; its reply is waited for until `until`.
+    fn sent(&mut self, until: u64) {
+        if let Some(last) = self.awaited.back_mut() {
+            last.until = Some(until);
+        }
     }
 
     /// Takes the request `seq` from those that wait: whether it was one.
@@ -379,6 +360,13 @@ impl<S: Screen> Report<S> {
         ));
     }
 
+    /// The socket is lost: no request that waits is answered any more. `why` is the line that
+    /// says so.
+    fn lost(&mut self, why: &str) {
+        self.give_up();
+        self.screen.complain(why);
+    }
+
     /// No request that waits will be answered any more.
     fn give_up(&mut self) {
         for _ in self.awaited.drain(..) {
@@ -388,7 +376,7 @@ impl<S: Screen> Report<S> {
 
     /// When the last `-W` of the requests that wait is over; `None` if none waits.
     fn awaited_until(&self) -> Option<u64> {
-        self.awaited.back().map(|a| a.until)
+        self.awaited.back().and_then(|a| a.until)
     }
 
     /// Ends the run, by itself or by Ctrl+C: shows the statistics and gives the exit code.
@@ -409,8 +397,16 @@ pub fn held<S>(report: &Mutex<Report<S>>) -> MutexGuard<'_, Report<S>> {
 
 // The run.
 
-/// An echo socket to one host, and the clock its times are on (nanoseconds). An error is the
-/// line for the person.
+/// Why a request did not go out: the line for the person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unsent {
+    /// The socket stands, or there was none.
+    Refused(String),
+    /// The socket is lost, and every reply still on its way with it.
+    Lost(String),
+}
+
+/// An echo socket to one host, and the clock its times are on (nanoseconds).
 pub trait Link {
     fn now(&self) -> u64;
 
@@ -419,14 +415,14 @@ pub trait Link {
     /// # Errors
     ///
     /// Why it did not go out. The next one may.
-    fn send(&mut self, seq: u16) -> Result<(), String>;
+    fn send(&mut self, seq: u16) -> Result<(), Unsent>;
 
     /// The next reply; `None` when `until` comes first.
     ///
     /// # Errors
     ///
-    /// The socket is lost, and every reply still on its way with it: said once. Until a
-    /// `send` opens a new one, `recv` only waits.
+    /// The socket is lost, and every reply still on its way with it: the line for the person,
+    /// once. Until a `send` opens a new one, `recv` only waits.
     fn recv(&mut self, until: u64) -> Result<Option<EchoReply>, String>;
 }
 
@@ -449,10 +445,16 @@ pub fn run<S: Screen>(asked: &Asked, to: Ipv4, link: &mut impl Link, report: &Mu
     let mut left = asked.count;
     loop {
         let now = link.now();
-        held(report).sending(seq, now.saturating_add(wait));
-        if let Err(why) = link.send(seq) {
-            held(report).unsent(seq, &why);
+        held(report).sending(seq);
+        let sent = link.send(seq);
+        let mut noting = held(report);
+        match sent {
+            // From here, since `send` may take long: `netd` counts from when the request left.
+            Ok(()) => noting.sent(link.now().saturating_add(wait)),
+            Err(Unsent::Refused(why)) => noting.unsent(seq, &why),
+            Err(Unsent::Lost(why)) => noting.lost(&why),
         }
+        drop(noting);
         seq = seq.wrapping_add(1);
         left = left.map(|n| n - 1);
         if left == Some(0) {
@@ -463,11 +465,12 @@ pub fn run<S: Screen>(asked: &Asked, to: Ipv4, link: &mut impl Link, report: &Mu
         while receive(link, report, next) {}
     }
     loop {
+        // Let go of before the wait.
         let until = held(report).awaited_until();
-        match until {
-            Some(until) if until > link.now() => receive(link, report, until),
-            _ => return,
-        };
+        // Also once that is over, for a reply that is here already.
+        if !until.is_some_and(|until| receive(link, report, until)) {
+            return;
+        }
     }
 }
 
@@ -476,60 +479,148 @@ fn receive<S: Screen>(link: &mut impl Link, report: &Mutex<Report<S>>, until: u6
     match link.recv(until) {
         Ok(Some(reply)) => held(report).reply(&reply),
         Ok(None) => return false,
-        Err(why) => {
-            let mut report = held(report);
-            report.give_up();
-            report.screen.complain(&why);
-        }
+        Err(why) => held(report).lost(&why),
     }
     true
 }
 
-/// The echo socket, through the program's view.
+// The echo socket.
+
+/// Where a [`Client`] gets its echo sockets, and the clock: [`Netd`] on Sumi.
+pub trait Service {
+    type Socket;
+
+    /// Opens a socket.
+    ///
+    /// # Errors
+    ///
+    /// The line that says why there is none.
+    fn open(&self) -> Result<Self::Socket, String>;
+
+    /// Sends the request `seq` with `payload` to `to`.
+    ///
+    /// # Errors
+    ///
+    /// Why it did not go out; [`NetError::Reset`] if the socket is lost.
+    fn send(
+        &self,
+        socket: &mut Self::Socket,
+        to: Ipv4,
+        seq: u16,
+        payload: &[u8],
+    ) -> Result<(), NetError>;
+
+    /// The next reply.
+    ///
+    /// # Errors
+    ///
+    /// [`NetError::Deadline`] when `until` comes first; anything else is the socket's end.
+    fn recv(&self, socket: &mut Self::Socket, until: u64) -> Result<EchoReply, NetError>;
+
+    fn now(&self) -> u64;
+
+    fn sleep(&self, until: u64);
+}
+
+/// An echo socket to one host. When `netd` starts again the socket is gone; the next request
+/// opens another.
+pub struct Client<S: Service> {
+    service: S,
+    socket: Option<S::Socket>,
+    to: Ipv4,
+    payload: Vec<u8>,
+}
+
+impl<S: Service> Client<S> {
+    /// Opens a socket for requests with `size` bytes of data.
+    ///
+    /// # Errors
+    ///
+    /// The line that says why there is none.
+    pub fn open(service: S, size: usize) -> Result<Client<S>, String> {
+        Ok(Client {
+            socket: Some(service.open()?),
+            service,
+            to: [0; 4],
+            // BSD's pattern: each byte its place's low 8 bits.
+            payload: (0..size).map(|i| i as u8).collect(),
+        })
+    }
+
+    /// Sends to `addr` from now on.
+    pub fn aim_at(&mut self, addr: Ipv4) {
+        self.to = addr;
+    }
+}
+
+impl<S: Service> Link for Client<S> {
+    fn now(&self) -> u64 {
+        self.service.now()
+    }
+
+    fn send(&mut self, seq: u16) -> Result<(), Unsent> {
+        let socket = match &mut self.socket {
+            Some(socket) => socket,
+            None => self
+                .socket
+                .insert(self.service.open().map_err(Unsent::Refused)?),
+        };
+        match self.service.send(socket, self.to, seq, &self.payload) {
+            Ok(()) => Ok(()),
+            Err(e @ NetError::Reset) => {
+                self.socket = None;
+                Err(Unsent::Lost(failure(Call::Send, &e)))
+            }
+            Err(e) => Err(Unsent::Refused(failure(Call::Send, &e))),
+        }
+    }
+
+    fn recv(&mut self, until: u64) -> Result<Option<EchoReply>, String> {
+        let Some(socket) = &mut self.socket else {
+            self.service.sleep(until);
+            return Ok(None);
+        };
+        match self.service.recv(socket, until) {
+            Ok(reply) => Ok(Some(reply)),
+            Err(NetError::Deadline) => Ok(None),
+            Err(e) => {
+                self.socket = None;
+                Err(failure(Call::Receive, &e))
+            }
+        }
+    }
+}
+
+/// `netd`'s echo sockets, through the program's view.
 #[cfg(target_os = "sumi")]
-mod client {
+mod netd {
     use std::time::Duration;
 
-    use sumi_net::{Echo, EchoReply, Ipv4, Kernel, Net, NetError, Sys, resolve};
+    use sumi_net::{Echo, EchoReply, Ipv4, Kernel, NetError, Sys, resolve};
     use sumi_proto::dns::TIMEOUT_DEFAULT_MS;
-    use sumi_proto::{NOT_FOUND, UNAVAILABLE};
-    use sumi_rt::supervise::StatusName;
     use sumi_rt::{Handle, deadline_after, ns};
 
-    use super::{Link, failure};
+    use super::{Call, Client, Service, failure};
+    use crate::sockets::{CALL_NS, net};
 
-    /// How long `netd` may take to answer.
-    const CALL_NS: u64 = 5_000_000_000;
     /// The requests' id: a label `netd` puts back in the replies. A socket gets only its own.
     const ID: u16 = 1;
 
-    /// `netd`'s echo socket to one host. When `netd` starts again the socket is gone; the next
-    /// request opens another.
-    pub struct Client {
+    pub struct Netd {
         view: Handle,
-        echo: Option<Echo<Sys>>,
-        to: Ipv4,
-        payload: Vec<u8>,
     }
 
-    impl Client {
-        /// Opens a socket for requests with `size` bytes of data.
-        ///
+    impl Netd {
         /// # Errors
         ///
-        /// The line that says why there is none.
-        pub fn open(size: usize) -> Result<Client, String> {
-            let mut client = Client {
-                view: ns::root().ok_or("ping: no namespace")?,
-                echo: None,
-                to: [0; 4],
-                // BSD's pattern: each byte its place's low 8 bits.
-                payload: (0..size).map(|i| i as u8).collect(),
-            };
-            client.echo = Some(client.connect()?);
-            Ok(client)
+        /// The line that says that the program has no namespace.
+        pub fn new() -> Result<Netd, String> {
+            let view = ns::root().ok_or("ping: no namespace")?;
+            Ok(Netd { view })
         }
+    }
 
+    impl Client<Netd> {
         /// Sends to the first address of `name` from now on: that address.
         ///
         /// # Errors
@@ -537,69 +628,47 @@ mod client {
         /// As [`resolve`].
         pub fn aim_at_name(&mut self, name: &str) -> Result<Ipv4, NetError> {
             let deadline = deadline_after(u64::from(TIMEOUT_DEFAULT_MS) * 1_000_000);
-            let found = resolve(Sys, self.view, name, deadline)?;
+            let found = resolve(Sys, self.service.view, name, deadline)?;
             // An answer has at least one address (`Resolved`).
             let addr = *found.addrs.first().ok_or(NetError::NotFound)?;
             self.aim_at(addr);
             Ok(addr)
         }
-
-        /// Sends to `addr` from now on.
-        pub fn aim_at(&mut self, addr: Ipv4) {
-            self.to = addr;
-        }
-
-        fn connect(&self) -> Result<Echo<Sys>, String> {
-            let deadline = deadline_after(CALL_NS);
-            let net = Net::open(Sys, self.view, deadline).map_err(|status| match status {
-                NOT_FOUND => "ping: no /svc/net here".into(),
-                UNAVAILABLE => "ping: the network service is not running, or still starting".into(),
-                other => format!("ping: /svc/net: {}", StatusName(other)),
-            })?;
-            // The socket stands on its own channel; the connection is not needed after this.
-            Echo::open(&net, deadline).map_err(|e| failure(&e))
-        }
     }
 
-    impl Link for Client {
+    impl Service for Netd {
+        type Socket = Echo<Sys>;
+
+        fn open(&self) -> Result<Echo<Sys>, String> {
+            // The socket stands on its own channel; the connection is not needed after this.
+            let net = net(self.view).map_err(|why| format!("ping: {why}"))?;
+            Echo::open(&net, deadline_after(CALL_NS)).map_err(|e| failure(Call::Socket, &e))
+        }
+
+        fn send(
+            &self,
+            socket: &mut Echo<Sys>,
+            to: Ipv4,
+            seq: u16,
+            payload: &[u8],
+        ) -> Result<(), NetError> {
+            socket.send(to, ID, seq, payload, deadline_after(CALL_NS))
+        }
+
+        fn recv(&self, socket: &mut Echo<Sys>, until: u64) -> Result<EchoReply, NetError> {
+            socket.recv(until)
+        }
+
         fn now(&self) -> u64 {
             Sys.clock_ns()
         }
 
-        fn send(&mut self, seq: u16) -> Result<(), String> {
-            if self.echo.is_none() {
-                self.echo = Some(self.connect()?);
-            }
-            let Some(echo) = &mut self.echo else {
-                return Err(failure(&NetError::Reset));
-            };
-            let deadline = deadline_after(CALL_NS);
-            echo.send(self.to, ID, seq, &self.payload, deadline)
-                .map_err(|e| {
-                    if e == NetError::Reset {
-                        self.echo = None;
-                    }
-                    failure(&e)
-                })
-        }
-
-        fn recv(&mut self, until: u64) -> Result<Option<EchoReply>, String> {
-            let Some(echo) = &mut self.echo else {
-                std::thread::sleep(Duration::from_nanos(until.saturating_sub(self.now())));
-                return Ok(None);
-            };
-            match echo.recv(until) {
-                Ok(reply) => Ok(Some(reply)),
-                Err(NetError::Deadline) => Ok(None),
-                Err(e) => {
-                    self.echo = None;
-                    Err(failure(&e))
-                }
-            }
+        fn sleep(&self, until: u64) {
+            std::thread::sleep(Duration::from_nanos(until.saturating_sub(self.now())));
         }
     }
 
-    impl Drop for Client {
+    impl Drop for Netd {
         fn drop(&mut self) {
             Sys.close(self.view);
         }
@@ -608,6 +677,8 @@ mod client {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
     use super::*;
 
     const HOST: Ipv4 = [10, 0, 2, 2];
@@ -687,19 +758,39 @@ mod tests {
     }
 
     #[test]
-    fn no_route_is_said() {
-        assert_eq!(no_route(), "ping: sendto: No route to host");
-        assert_eq!(failure(&NetError::Unreachable), no_route());
-    }
-
-    #[test]
     fn failures_have_bsds_words() {
-        for (e, words) in [
-            (NetError::Busy, "ping: sendto: No buffer space available"),
-            (NetError::Invalid, "ping: sendto: Invalid argument"),
-            (NetError::Reset, "ping: the network service went away"),
+        use Call::{Receive, Send, Socket};
+        for (call, e, words) in [
+            (
+                Send,
+                NetError::Unreachable,
+                "ping: sendto: No route to host",
+            ),
+            (
+                Send,
+                NetError::Busy,
+                "ping: sendto: No buffer space available",
+            ),
+            (Send, NetError::Invalid, "ping: sendto: Invalid argument"),
+            (
+                Socket,
+                NetError::NoMemory,
+                "ping: socket: Cannot allocate memory",
+            ),
+            (
+                Receive,
+                NetError::Unreachable,
+                "ping: recvmsg: No route to host",
+            ),
         ] {
-            assert_eq!(failure(&e), words);
+            assert_eq!(failure(call, &e), words);
+        }
+        // Whatever was asked of it.
+        for call in [Socket, Send, Receive] {
+            assert_eq!(
+                failure(call, &NetError::Reset),
+                "ping: the network service went away"
+            );
         }
         for e in [NetError::NotFound, NetError::Invalid] {
             assert_eq!(
@@ -791,6 +882,8 @@ mod tests {
         Refused(NetError),
         /// `netd` goes away so many milliseconds later, with every reply still on its way.
         Gone(u64),
+        /// `netd` is found gone when this is sent.
+        LostAtSend,
     }
 
     enum Event {
@@ -805,6 +898,10 @@ mod tests {
         events: Vec<(u64, Event)>,
         /// When each request was sent, and its number.
         sent: Vec<(u64, u16)>,
+        /// How long each `send` takes to return, the request leaving at its end.
+        send_takes: u64,
+        /// How long the run is busy with each reply.
+        reply_takes: u64,
     }
 
     impl Fake {
@@ -814,6 +911,8 @@ mod tests {
                 fates: fates.into_iter(),
                 events: Vec::new(),
                 sent: Vec::new(),
+                send_takes: 0,
+                reply_takes: 0,
             }
         }
 
@@ -834,8 +933,9 @@ mod tests {
             self.now
         }
 
-        fn send(&mut self, seq: u16) -> Result<(), String> {
+        fn send(&mut self, seq: u16) -> Result<(), Unsent> {
             self.sent.push((self.now, seq));
+            self.now += self.send_takes;
             match self.fates.next().expect("a fate for each request") {
                 Fate::After(ms) => self.answer(seq, ms),
                 Fate::Twice(ms) => {
@@ -843,7 +943,11 @@ mod tests {
                     self.answer(seq, ms);
                 }
                 Fate::Never => {}
-                Fate::Refused(e) => return Err(failure(&e)),
+                Fate::Refused(e) => return Err(Unsent::Refused(failure(Call::Send, &e))),
+                Fate::LostAtSend => {
+                    self.events.clear();
+                    return Err(Unsent::Lost(failure(Call::Send, &NetError::Reset)));
+                }
                 Fate::Gone(ms) => self.events.push((self.now + ms * MS, Event::Gone)),
             }
             Ok(())
@@ -860,10 +964,13 @@ mod tests {
             let (at, event) = self.events.remove(first);
             self.now = self.now.max(at);
             match event {
-                Event::Reply(reply) => Ok(Some(reply)),
+                Event::Reply(reply) => {
+                    self.now += self.reply_takes;
+                    Ok(Some(reply))
+                }
                 Event::Gone => {
                     self.events.clear();
-                    Err(failure(&NetError::Reset))
+                    Err(failure(Call::Receive, &NetError::Reset))
                 }
             }
         }
@@ -886,8 +993,11 @@ mod tests {
     /// Runs `ping line 10.0.2.2` over `fates` to its end: what it printed after the header,
     /// its exit code, and the network.
     fn ping(line: &str, fates: Vec<Fate>) -> (Vec<String>, i32, Fake) {
+        ping_over(line, Fake::new(fates))
+    }
+
+    fn ping_over(line: &str, mut link: Fake) -> (Vec<String>, i32, Fake) {
         let asked = asked(&format!("{line} 10.0.2.2")).unwrap();
-        let mut link = Fake::new(fates);
         let report = Mutex::new(Report::new(&asked, Lines::default()));
         run(&asked, HOST, &mut link, &report);
         let mut report = report.into_inner().unwrap();
@@ -995,6 +1105,116 @@ mod tests {
         assert_eq!((code, link.now), (2, 15 * MS));
     }
 
+    /// The loss of the socket is met by a `send`: the requests before it are given up too, and
+    /// the run does not wait for them.
+    #[test]
+    fn a_socket_lost_at_send_takes_the_earlier_requests() {
+        let (lines, code, link) = ping("-c 2", vec![Fate::After(1500), Fate::LostAtSend]);
+        assert_eq!(
+            lines,
+            [
+                "! ping: the network service went away",
+                "",
+                "--- 10.0.2.2 ping statistics ---",
+                "2 packets transmitted, 0 packets received, 100.0% packet loss",
+            ]
+        );
+        assert_eq!((code, link.now), (2, 1005 * MS));
+    }
+
+    /// `netd` as [`Client`] meets it: its sockets are numbered, and each call is noted.
+    #[derive(Default)]
+    struct FakeNetd {
+        opened: Cell<u32>,
+        calls: RefCell<Vec<String>>,
+        /// What the next calls end with; `Ok` once there are no more.
+        opens: RefCell<VecDeque<String>>,
+        sends: RefCell<VecDeque<NetError>>,
+        recvs: RefCell<VecDeque<NetError>>,
+    }
+
+    impl FakeNetd {
+        fn note(&self, call: String) {
+            self.calls.borrow_mut().push(call);
+        }
+    }
+
+    impl Service for &FakeNetd {
+        type Socket = u32;
+
+        fn open(&self) -> Result<u32, String> {
+            if let Some(why) = self.opens.borrow_mut().pop_front() {
+                return Err(why);
+            }
+            self.opened.set(self.opened.get() + 1);
+            Ok(self.opened.get())
+        }
+
+        fn send(
+            &self,
+            socket: &mut u32,
+            to: Ipv4,
+            seq: u16,
+            payload: &[u8],
+        ) -> Result<(), NetError> {
+            let to = Ipv4Addr::from(to);
+            self.note(format!("{socket}: send {seq} to {to} {payload:?}"));
+            self.sends.borrow_mut().pop_front().map_or(Ok(()), Err)
+        }
+
+        fn recv(&self, socket: &mut u32, _: u64) -> Result<EchoReply, NetError> {
+            self.note(format!("{socket}: recv"));
+            Err(self
+                .recvs
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(NetError::Deadline))
+        }
+
+        fn now(&self) -> u64 {
+            0
+        }
+
+        fn sleep(&self, until: u64) {
+            self.note(format!("sleep {until}"));
+        }
+    }
+
+    /// The socket is gone with `netd`, whichever call finds it out: only waiting is left until
+    /// the next request, which opens another. A mere refusal keeps the socket.
+    #[test]
+    fn the_client_opens_a_new_socket_after_a_reset() {
+        let gone = || "ping: the network service went away".to_string();
+        let netd = FakeNetd::default();
+        let mut client = Client::open(&netd, 2).unwrap();
+        client.aim_at(HOST);
+        netd.sends.replace([NetError::Busy, NetError::Reset].into());
+        let busy = "ping: sendto: No buffer space available".into();
+        assert_eq!(client.send(0), Err(Unsent::Refused(busy)));
+        assert_eq!(client.send(1), Err(Unsent::Lost(gone())));
+        assert_eq!(client.recv(7), Ok(None));
+        // `netd` is not back yet, and then it is.
+        netd.opens.replace(["ping: not yet".into()].into());
+        assert_eq!(client.send(2), Err(Unsent::Refused("ping: not yet".into())));
+        assert_eq!(client.send(3), Ok(()));
+        assert_eq!(client.recv(8), Ok(None));
+        netd.recvs.replace([NetError::Reset].into());
+        assert_eq!(client.recv(9), Err(gone()));
+        assert_eq!(client.send(4), Ok(()));
+        assert_eq!(
+            *netd.calls.borrow(),
+            [
+                "1: send 0 to 10.0.2.2 [0, 1]",
+                "1: send 1 to 10.0.2.2 [0, 1]",
+                "sleep 7",
+                "2: send 3 to 10.0.2.2 [0, 1]",
+                "2: recv",
+                "2: recv",
+                "3: send 4 to 10.0.2.2 [0, 1]",
+            ]
+        );
+    }
+
     /// A reply after `-W` is not shown but counts, as BSD's does.
     #[test]
     fn late_reply_counts_unseen() {
@@ -1015,6 +1235,35 @@ mod tests {
         assert_eq!(
             lines[0],
             "64 bytes from 10.0.2.2: icmp_seq=0 time=500.000 ms"
+        );
+    }
+
+    /// `-W` runs from when the request is out, so a slow `send` takes nothing from it: the reply
+    /// is in time by its own clock and is shown.
+    #[test]
+    fn a_slow_send_does_not_use_up_w() {
+        for (send_takes, rtt) in [(300, 400), (600, 1), (600, 500)] {
+            let link = Fake {
+                send_takes: send_takes * MS,
+                ..Fake::new(vec![Fate::After(rtt)])
+            };
+            let (lines, code, _) = ping_over("-c 1 -W 500", link);
+            let shown = format!("64 bytes from 10.0.2.2: icmp_seq=0 time={rtt}.000 ms");
+            assert_eq!((&lines[0], code), (&shown, 0), "{send_takes}");
+        }
+    }
+
+    /// The last reply came in time, while the run was busy with another until its `-W` was over.
+    #[test]
+    fn a_reply_that_is_here_already_is_not_lost() {
+        let link = Fake {
+            reply_takes: 200 * MS,
+            ..Fake::new(vec![Fate::After(1400), Fate::After(410)])
+        };
+        let (lines, ..) = ping_over("-c 2 -W 500", link);
+        assert_eq!(
+            lines[0],
+            "64 bytes from 10.0.2.2: icmp_seq=1 time=410.000 ms"
         );
     }
 
@@ -1059,7 +1308,8 @@ mod tests {
     fn finish_counts_what_is_still_on_its_way() {
         let mut report = Report::new(&asked("10.0.2.2").unwrap(), Lines::default());
         for seq in 0..100 {
-            report.sending(seq, u64::from(seq));
+            report.sending(seq);
+            report.sent(u64::from(seq));
         }
         assert_eq!(report.awaited.len(), AWAITED_MAX);
         assert_eq!(report.finish(), 2);

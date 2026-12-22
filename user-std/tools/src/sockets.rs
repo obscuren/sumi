@@ -1,5 +1,6 @@
 //! What `nc` and `fetch` share: the words for a host that cannot be found and a network call
-//! that failed, and on Sumi the sockets themselves ([`Sockets`]), over `sumi-net`.
+//! that failed, and on Sumi the sockets themselves ([`Sockets`]), over `sumi-net`. The
+//! connection to `netd` ([`net`]) is every network tool's.
 //!
 //! The words are for [`io::Error`]s, so they stay when the sockets become `std::net`'s; the
 //! Sumi part goes then.
@@ -7,10 +8,10 @@
 use std::io::{self, ErrorKind};
 use std::net::Ipv4Addr;
 
-use crate::ping::Target;
+use crate::host_port::Target;
 
 #[cfg(target_os = "sumi")]
-pub use service::{CALL_NS, Sockets, error, until};
+pub use service::{CALL_NS, Sockets, error, net, until};
 
 /// Why a network call failed, in BSD's words.
 pub(crate) fn why(e: &io::Error) -> String {
@@ -71,6 +72,20 @@ mod service {
     /// How long `netd` may take to answer.
     pub const CALL_NS: u64 = 5_000_000_000;
 
+    /// A new connection to `/svc/net` through `view`. A socket stands on its own channel: this
+    /// is needed only to open it.
+    ///
+    /// # Errors
+    ///
+    /// Why there is none, for the person.
+    pub fn net(view: Handle) -> Result<Net<Sys>, String> {
+        Net::open(Sys, view, deadline_after(CALL_NS)).map_err(|status| match status {
+            NOT_FOUND => "no /svc/net here".into(),
+            UNAVAILABLE => "the network service is not running, or still starting".into(),
+            other => format!("/svc/net: {}", StatusName(other)),
+        })
+    }
+
     /// `limit` from now, or never.
     #[must_use]
     pub fn until(limit: Option<Duration>) -> u64 {
@@ -115,20 +130,13 @@ mod service {
             self.view
         }
 
-        /// A connection to `/svc/net`. A socket stands on its own channel: this is needed only
-        /// to open it.
+        /// [`net`], through the program's view.
         ///
         /// # Errors
         ///
         /// Why there is none.
         pub fn net(&self) -> io::Result<Net<Sys>> {
-            Net::open(Sys, self.view, deadline_after(CALL_NS)).map_err(|status| {
-                io::Error::other(match status {
-                    NOT_FOUND => "no /svc/net here".into(),
-                    UNAVAILABLE => "the network service is not running, or still starting".into(),
-                    other => format!("/svc/net: {}", StatusName(other)),
-                })
-            })
+            net(self.view).map_err(io::Error::other)
         }
 
         /// The addresses of `name`.

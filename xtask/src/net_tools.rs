@@ -164,6 +164,15 @@ impl Session {
                 "nc ended (exit code: 1)",
             ],
         );
+        // As OpenBSD's: `-z` alone says it too. The run before said that a port is closed, so no
+        // line of its own is taken for this one's.
+        self.run(
+            "nc -z 127.0.0.1 80\n",
+            &[
+                "nc  Connection to 127.0.0.1 80 port [tcp/*] succeeded!",
+                "nc ended (exit code: 0)",
+            ],
+        );
         self.run(
             "nc -l 127.0.0.1 7000\n",
             &["nc  hello from ncpeer", "nc ended (exit code: 0)"],
@@ -179,6 +188,11 @@ impl Session {
 
     /// The changes, each granted in the admin box. `net save` comes after `net down` and again
     /// after `net up`: down and up again alone would leave it nothing to save.
+    ///
+    /// The fixed address comes last, and is not saved: `net dhcp` brings back the address and the
+    /// lease, but not the DNS server that `/etc/net.conf` sets by hand
+    /// ([`crate::image::LOGIN_NET_CONF`]), which no setting of `net`'s can name with DHCP. The
+    /// file keeps it for the next start, and nothing after these steps asks for a name.
     fn changes(&mut self) {
         const DOWN: &str = "net  net0  down  52:54:00:12:34:56";
         const UP: &str = "net  net0  up  52:54:00:12:34:56  10.0.2.15/24  dhcp, lease ";
@@ -187,6 +201,7 @@ impl Session {
         const ENDED: &str = "net ended (exit code: 0)";
         const SAVED: &str = "netd: settings saved to /etc/net.conf";
         const LEASE: &str = "netd: net0 lease 10.0.2.15/24 ";
+        const FIXED: &str = "net  net0  up  52:54:00:12:34:56  10.0.2.15/24  static";
         self.change("net down net0\n", &[], &[DOWN, CHANGED, ENDED]);
         // `netd` answers before it logs this, so the line may come after `net`'s own.
         self.steps.extend([
@@ -222,6 +237,32 @@ impl Session {
             "net.sockets  for test: granted (password)",
             &["  udp  127.0.0.1:53", ENDED],
         );
+        // With no gateway there is no way out, and that is said at once. QEMU's DHCP names no
+        // gateway in these boots either (`restrict=on`), so it is `net`'s line and `netd`'s that
+        // show the fixed address, not the ping.
+        self.change(
+            "net static net0 10.0.2.15/24\n",
+            &[],
+            &[FIXED, CHANGED, ENDED],
+        );
+        // As for `net down`: it may come after `net`'s own lines.
+        self.steps.extend([
+            LIMIT,
+            Step::Await {
+                tag: "netd",
+                text: "netd: net0 reconfigured",
+            },
+        ]);
+        self.run(
+            "ping -c 1 8.8.8.8\n",
+            &[
+                "ping  ping: sendto: No route to host",
+                "ping  1 packets transmitted, 0 packets received, 100.0% packet loss",
+                "ping ended (exit code: 2)",
+            ],
+        );
+        self.change("net dhcp net0\n", &[LEASE], &[UP, CHANGED, ENDED]);
+        self.run("net\n", &[UP, CHANGED, ENDED]);
     }
 }
 
@@ -253,6 +294,8 @@ const BOX: Step<'static> = Step::Expect {
 /// 6. Fude's `only`: `net` gives a program sockets and names, a folder alone gives neither, and
 ///    `reach` says what `net` keeps. `/svc/privilege` is not among it, so `nc -l` on every
 ///    address is refused with no admin box.
+/// 7. Ctrl+C on `fetch`, once a part of the page is in its file: it says so, fails, and the file
+///    is gone.
 pub const FUDE: &[Step] = &[
     // The peers' failures, from before the login on ([`crate::NET_PEERS_FAIL_ON`]).
     Step::Forbid {
@@ -399,13 +442,28 @@ pub const FUDE: &[Step] = &[
     },
     Step::Type("only net -- nc -l 8080 2> n23.out; echo $? > n24.out\n"),
     LIMIT,
-    out("n23.out: nc: listen on 0.0.0.0 port 8080 (tcp) failed: privd: status -100"),
+    out(
+        "n23.out: nc: listen on 0.0.0.0 port 8080 (tcp) failed: this program may not ask for a \
+         listen grant",
+    ),
     LIMIT,
     out("n24.out: 1"),
     Step::Allow {
         tag: "dispd",
         text: "prompt on 2",
     },
+    // 7. The page's first line, which `checker` finds in the file, with no more to come.
+    Step::Type("fetch -o n25.out http://127.0.0.1/silent 2> n26.out\n"),
+    LIMIT,
+    out("n25.out: 00000000"),
+    Step::Monitor("sendkey ctrl-c"),
+    LIMIT,
+    out("n26.out: fetch: transfer interrupted; n25.out was removed"),
+    Step::Type("echo $? > n27.out; ls | grep -c n25 > n28.out\n"),
+    LIMIT,
+    out("n27.out: 1"),
+    LIMIT,
+    out("n28.out: 0"),
 ];
 
 #[cfg(test)]
@@ -451,6 +509,7 @@ mod tests {
                 "fetch -o - http://web.test/hello\n",
                 "nc -z -v 127.0.0.1 80\n",
                 "nc -z -v 127.0.0.1 81\n",
+                "nc -z 127.0.0.1 80\n",
                 "nc -l 127.0.0.1 7000\n",
                 "host nx.test\n",
                 "net down net0\n",
@@ -461,6 +520,10 @@ mod tests {
                 "net renew net0\n",
                 "net\n",
                 "net sockets -a\n",
+                "net static net0 10.0.2.15/24\n",
+                "ping -c 1 8.8.8.8\n",
+                "net dhcp net0\n",
+                "net\n",
             ]
         );
     }
@@ -495,9 +558,10 @@ mod tests {
     /// What `net` shows after a change can be what it showed before it (a renewed lease, a
     /// file saved again), so for every change the boot also waits for what `netd` logged after
     /// the grant: a change that did nothing fails it. Its lines come in order, before `net`'s
-    /// own; but `netd` answers `net down` before it logs, so that line may come after `net`'s,
-    /// and is awaited at the end, before the next command. An awaited line may be one from
-    /// before the change, so no other step waits for the same.
+    /// own; but `netd` answers `net down` and `net static` before it logs, so that line may come
+    /// after `net`'s, and is awaited at the end, before the next command. An awaited line may be
+    /// one from before the change, so no other step waits for the same, and no change before
+    /// it logs it.
     #[test]
     fn each_change_is_seen_in_netd() {
         let changes = [
@@ -515,6 +579,12 @@ mod tests {
                     "netd: net0 lease 10.0.2.15/24 ",
                 ],
             ),
+            (
+                "net static net0 10.0.2.15/24\n",
+                &["netd: net0 reconfigured"],
+            ),
+            // It logs `reconfigured` too, but the lease says more.
+            ("net dhcp net0\n", &["netd: net0 lease 10.0.2.15/24 "]),
         ];
         let steps = login_steps();
         let mut asked = Vec::new();
@@ -539,7 +609,8 @@ mod tests {
                 })
                 .collect();
             if let Some(&&Step::Await { tag, text }) = answers.last() {
-                assert_eq!((line, tag), ("net down net0\n", "netd"));
+                assert_eq!(tag, "netd");
+                assert!(line.starts_with("net down ") || line.starts_with("net static "));
                 let same =
                     |s: &&Step| matches!(s, Step::Expect { text: t, .. } if t.contains(text));
                 assert_eq!(steps.iter().filter(same).count(), 0, "{text}");
@@ -548,11 +619,16 @@ mod tests {
             asked.push((line, did));
         }
         assert_eq!(asked, changes.map(|(line, did)| (line, did.to_vec())));
-        let down = Step::Await {
-            tag: "netd",
-            text: "netd: net0 taken down",
-        };
-        assert_eq!(steps.iter().filter(|s| **s == down).count(), 1);
+        for text in ["netd: net0 taken down", "netd: net0 reconfigured"] {
+            let awaited = Step::Await { tag: "netd", text };
+            assert_eq!(steps.iter().filter(|s| **s == awaited).count(), 1);
+        }
+        // Only a new setting is logged as `reconfigured`, and the first is the one that awaits it.
+        let sets = |line: &&str| line.starts_with("net static ") || line.starts_with("net dhcp ");
+        assert_eq!(
+            typed(&steps).into_iter().find(sets),
+            Some("net static net0 10.0.2.15/24\n")
+        );
         // The texts are `netd`'s.
         let iface = include_str!("../../user-std/netd/src/iface.rs");
         for text in [
@@ -560,6 +636,7 @@ mod tests {
             "\"netd: {NET0} taken {word}\"",
             "if down { \"down\" } else { \"up\" }",
             "\"netd: {NET0} renewing its DHCP lease\"",
+            "\"netd: {NET0} reconfigured\"",
             // Its own test's line, whole.
             "\"netd: net0 lease 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 (86400 s)\"",
         ] {
@@ -567,6 +644,26 @@ mod tests {
         }
         let program = include_str!("../../user-std/netd/src/program.rs");
         assert!(program.contains("\"netd: settings saved to {CONF_PATH}\""));
+    }
+
+    /// The file is never saved with the fixed address or with what `net dhcp` leaves, and the last
+    /// command shows the card as it was at first: its address, and a lease.
+    #[test]
+    fn the_card_is_left_on_dhcp() {
+        assert_eq!(crate::image::LOGIN_NET_CONF, "net0 = dhcp dns 127.0.0.1\n");
+        let steps = login_steps();
+        let lines = typed(&steps);
+        let fixed = lines
+            .iter()
+            .position(|l| l.starts_with("net static "))
+            .unwrap();
+        assert!(!lines[fixed..].contains(&"net save\n"));
+        // Nor does anything ask for a name that `dnsfake` answers.
+        for line in &lines[fixed..] {
+            assert!(line.starts_with("net ") || ["net\n", "ping -c 1 8.8.8.8\n"].contains(line));
+        }
+        let last = steps.iter().rposition(|s| matches!(s, Step::Type(_)));
+        assert_eq!(awaited(&steps[last.unwrap()..])[0], awaited(&steps)[0]);
     }
 
     /// `net grants` says `no listen grants` with or without the grant of the `nc` that listens,
@@ -683,7 +780,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(made.len(), 24);
+        assert_eq!(made.len(), 28);
     }
 
     /// What `fude-net` waits for of narrowed commands is what the tools and Fude say: `ping`
@@ -711,20 +808,54 @@ mod tests {
         let line = format!("n22.out: {line}");
         assert!(waits.contains(&&*line), "{line}");
 
+        // `ping` puts its name before what every network tool says.
+        let sockets = include_str!("../../user-std/tools/src/sockets.rs");
+        assert!(sockets.contains("\"no /svc/net here\""));
         let ping = include_str!("../../user-std/tools/src/ping.rs");
-        assert!(ping.contains("NOT_FOUND => \"ping: no /svc/net here\""));
+        assert!(ping.contains("\"ping: {why}\""));
         assert!(ping.contains("pub const EXIT_NO_SERVICE: u8 = 69;"));
         assert!(waits.contains(&"n20.out: ping: no /svc/net here"));
         assert!(waits.contains(&"n21.out: 69"));
 
         let nc = include_str!("../../user-std/tools/src/nc.rs");
         assert!(nc.contains("\"nc: listen on {addr} port {port} ({}) failed: {}\""));
-        assert!(nc.contains("other => format!(\"privd: status {other}\")"));
-        let line = format!(
-            "n23.out: nc: listen on 0.0.0.0 port 8080 (tcp) failed: privd: status {}",
-            sumi_proto::NOT_FOUND
-        );
+        let why = "this program may not ask for a listen grant";
+        assert!(nc.contains(&format!("\"{why}\"")));
+        let line = format!("n23.out: nc: listen on 0.0.0.0 port 8080 (tcp) failed: {why}");
         assert!(waits.contains(&&*line), "{line}");
+    }
+
+    /// Ctrl+C is pressed only when `checker` has shown a line of the page: `/silent` sends a
+    /// whole one and then nothing, so `fetch` has made its file and is waiting for more. What is
+    /// awaited then is what `fetch` says, and its file's name is no other's.
+    #[test]
+    fn fetch_is_interrupted_with_a_part_of_the_page() {
+        let at = |step: Step| FUDE.iter().position(|s| *s == step).unwrap();
+        let typed = at(Step::Type(
+            "fetch -o n25.out http://127.0.0.1/silent 2> n26.out\n",
+        ));
+        assert_eq!(
+            FUDE[typed + 1..typed + 6],
+            [
+                LIMIT,
+                out("n25.out: 00000000"),
+                Step::Monitor("sendkey ctrl-c"),
+                LIMIT,
+                out("n26.out: fetch: transfer interrupted; n25.out was removed"),
+            ]
+        );
+        let pages = include_str!("../../user/testprogs/src/pages.rs");
+        assert!(pages.contains("\"/silent\" => part(Then::Silence)"));
+        assert!(pages.contains("pub const PART: usize = 100;"));
+        let pattern = include_str!("../../user/testprogs/src/pattern.rs");
+        assert!(pattern.contains("const LINE: usize = 64;"));
+        assert!(pattern.contains("const DIGITS: usize = 8;"));
+        let fetch = include_str!("../../user-std/tools/src/fetch.rs");
+        assert!(fetch.contains("\"fetch: transfer interrupted{became}\""));
+        assert!(fetch.contains("\"{name} was removed\""));
+        // No other file that `ls` shows has the number.
+        let named = |s: &&Step| matches!(s, Step::Type(line) if line.contains("n25"));
+        assert_eq!(FUDE.iter().filter(named).count(), 2);
     }
 
     /// `nc -l` under `only net` cannot ask for a grant: an admin box from its start to its exit

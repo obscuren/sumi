@@ -1,19 +1,26 @@
 //! The words for a `privd` or `netd` that did not do what was asked. Apart from the client that
 //! says them, so that the host tests read them.
 
+use super::change::no_interface;
 use super::parse::Change;
+
+/// Why there was nobody to give a permission, or to ask the person for it.
+pub(crate) const PRIVD_UNAVAILABLE: &str =
+    "privd is not available, or it cannot reach the network service or show the admin box";
 
 /// Why `privd` gave no grant for `what` (the action as the admin box words it), for the person;
 /// `None` for a status there are no words for. `UNAVAILABLE` is what `privd` answers when it
-/// cannot reach `netd`, for a change's grant and for the list of sockets.
+/// cannot reach `netd`, for a change's grant and for the list of sockets, or `dispd`, for the
+/// admin box. `NOT_FOUND` is not `privd`'s: `/svc/privilege` is not in the program's view.
 pub(super) fn grant_refusal(status: sumi_proto::Status, what: &str) -> Option<String> {
-    use sumi_proto::{BUSY, CANCELLED, Status, UNAVAILABLE, from_error};
+    use sumi_proto::{BUSY, CANCELLED, NOT_FOUND, Status, UNAVAILABLE, from_error};
     const ACCESS_DENIED: Status = from_error(sumi_abi::Error::AccessDenied);
     Some(match status {
         ACCESS_DENIED => format!("not allowed: {what}"),
         CANCELLED => "cancelled".into(),
         BUSY => "privd is busy; try again".into(),
-        UNAVAILABLE => "privd is not available, or it cannot reach the network service".into(),
+        UNAVAILABLE => PRIVD_UNAVAILABLE.into(),
+        NOT_FOUND => format!("this program may not ask to {what}"),
         _ => return None,
     })
 }
@@ -26,7 +33,7 @@ pub(super) fn refusal(change: &Change, e: &sumi_net::NetError) -> String {
         (NetError::Declined(why), _) => why.clone(),
         (NetError::AccessDenied, _) => "not allowed".into(),
         (NetError::NotFound, Change::Configure { iface, .. } | Change::Renew { iface }) => {
-            format!("no interface {iface}")
+            no_interface(iface)
         }
         (NetError::Invalid, Change::Renew { iface }) => {
             format!("{iface} has no lease to renew: it is down or has a fixed address")
@@ -63,19 +70,26 @@ mod tests {
     use super::super::fixtures::up;
     use super::*;
 
-    /// Why `privd` gave no grant. Its `UNAVAILABLE` most often means that it did not reach
-    /// `netd`, so the words name the network service.
+    /// Why `privd` gave no grant.
     #[test]
     fn grant_refusals_say_why() {
         use sumi_abi::Error;
-        use sumi_proto::{BUSY, CANCELLED, IO, UNAVAILABLE, from_error};
+        use sumi_proto::{BUSY, CANCELLED, IO, NOT_FOUND, UNAVAILABLE, from_error};
         for what in [
             "change the network settings of net0",
             "list every program's network connections",
         ] {
             assert_eq!(
                 grant_refusal(UNAVAILABLE, what),
-                Some("privd is not available, or it cannot reach the network service".into())
+                Some(
+                    "privd is not available, or it cannot reach the network service or show \
+                     the admin box"
+                        .into()
+                )
+            );
+            assert_eq!(
+                grant_refusal(NOT_FOUND, what),
+                Some(format!("this program may not ask to {what}"))
             );
             assert_eq!(
                 grant_refusal(from_error(Error::AccessDenied), what),
@@ -118,7 +132,17 @@ mod tests {
                 NetError::Invalid,
                 "the network service refused this setting",
             ),
-            (&up("net7"), NetError::NotFound, "no interface net7"),
+            (
+                &up("net7"),
+                NetError::NotFound,
+                "no interface net7: no network device, or it is still starting",
+            ),
+            // `netd` without a card.
+            (
+                &renew,
+                NetError::NotFound,
+                "no interface net0: no network device, or it is still starting",
+            ),
             (&up("net0"), NetError::AccessDenied, "not allowed"),
         ] {
             assert_eq!(refusal(change, &e), line);

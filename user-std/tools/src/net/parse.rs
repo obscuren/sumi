@@ -3,12 +3,14 @@
 //! Everything wrong with an address is found here, with the reason, before `privd` or `netd` is
 //! asked anything. The rules are `netd`'s own (its `conf` module, for `/etc/net.conf`): four
 //! decimal numbers with no leading zero (some C libraries read `010` as octal), a prefix of 0 to
-//! 32, a machine's address outside 0/8, 127/8 and 224/3, a DNS server's also on loopback.
+//! 32, a machine's address outside 0/8, 127/8 and 224/3, a gateway on the address's own network,
+//! a DNS server's also on loopback.
 
 use sumi_net::{Ipv4, Setting};
-use sumi_proto::net::{IFACE_NAME_MAX, MAX_DNS, MAX_PREFIX};
+use sumi_proto::net::{IFACE_NAME_MAX, MAX_DNS, MAX_PREFIX, gateway_on_network};
 
 use super::LO;
+use super::show::addr_text;
 
 /// `text` as a decimal number of at most `max`, with no sign and no leading zero.
 fn number(text: &str, max: u8) -> Result<u8, String> {
@@ -73,13 +75,19 @@ pub fn parse_cidr(text: &str) -> Result<(Ipv4, u8), String> {
     Ok((addr, prefix))
 }
 
-/// A netmask (`255.255.255.0`) as the prefix length it means (24).
+/// A netmask (`255.255.255.0`, or as `ifconfig` shows it `0xffffff00`) as the prefix length it
+/// means (24).
 ///
 /// # Errors
 ///
-/// What is wrong with `text`, for the person: not four numbers, or a mask with holes.
+/// What is wrong with `text`, for the person: neither form, or a mask with holes.
 pub fn parse_netmask(text: &str) -> Result<u8, String> {
-    let mask = u32::from_be_bytes(parse_quad(text)?);
+    let mask = match text.strip_prefix("0x") {
+        // `from_str_radix` takes a sign too.
+        Some(hex) if !hex.starts_with('+') => u32::from_str_radix(hex, 16)
+            .map_err(|_| format!("{text}: expected a mask, as 0xffffff00 or 255.255.255.0"))?,
+        _ => u32::from_be_bytes(parse_quad(text)?),
+    };
     let ones = mask.leading_ones();
     if ones != mask.count_ones() {
         return Err(format!(
@@ -163,6 +171,14 @@ fn parse_static(cidr: &str, more: &[&str]) -> Result<Setting, String> {
         ["gateway"] => return Err("gateway: missing address".into()),
         _ => (None, more),
     };
+    if let Some(gateway) = gateway
+        && !gateway_on_network(addr, prefix, gateway)
+    {
+        return Err(format!(
+            "gateway {}: not another machine on the network of {cidr}",
+            addr_text(gateway)
+        ));
+    }
     let dns = match more {
         [] => Vec::new(),
         ["dns"] => return Err("dns: missing address".into()),
@@ -300,6 +316,10 @@ mod tests {
             ("255.255.255.255", 32),
             ("255.240.0.0", 12),
             ("0.0.0.0", 0),
+            // As `ifconfig` shows it.
+            ("0xffffff00", 24),
+            ("0xFFFFFFFF", 32),
+            ("0x0", 0),
         ] {
             assert_eq!(parse_netmask(mask), Ok(prefix), "{mask}");
         }
@@ -307,7 +327,20 @@ mod tests {
             parse_netmask("255.0.255.0"),
             Err("255.0.255.0: not a netmask: its one bits must come first".into())
         );
-        for mask in ["0.255.255.255", "255.255.255.256", "255.255.255.00", "24"] {
+        for mask in [
+            "0.255.255.255",
+            "255.255.255.256",
+            "255.255.255.00",
+            "24",
+            "0xff00ff00",
+            "0x00ffffff",
+            "0xffffff",
+            "0x",
+            "0x+f",
+            "0xffffff000",
+            "0xfffffg00",
+            "ffffff00",
+        ] {
             assert!(parse_netmask(mask).is_err(), "{mask}");
         }
 
@@ -318,6 +351,34 @@ mod tests {
             &["static", "net0", "10.0.2.15/24", "dns", "0.0.0.0"],
         ] {
             assert!(parse_change(words).is_err(), "{words:?}");
+        }
+    }
+
+    /// `netd`'s rule ([`gateway_on_network`]), told before a password is asked for.
+    #[test]
+    fn gateway_must_be_another_machine_on_the_network() {
+        let fixed = |cidr: &str, gateway: &str| {
+            parse_change(&["static", "net0", cidr, "gateway", gateway]).map(|_| ())
+        };
+        for (cidr, gateway) in [
+            ("10.0.2.15/24", "10.0.2.2"),
+            ("10.0.2.15/8", "10.9.9.9"),
+            ("10.0.2.15/0", "1.1.1.1"),
+            ("10.0.2.14/31", "10.0.2.15"),
+        ] {
+            assert_eq!(fixed(cidr, gateway), Ok(()), "{cidr} {gateway}");
+        }
+        for (cidr, gateway) in [
+            ("10.0.2.15/24", "10.0.3.1"),
+            ("10.0.2.15/24", "10.0.2.15"),
+            ("10.0.2.15/24", "10.0.2.0"),
+            ("10.0.2.15/24", "10.0.2.255"),
+            ("10.0.2.13/30", "10.0.2.15"),
+            ("10.0.2.15/31", "10.0.2.16"),
+            ("10.0.2.15/32", "10.0.2.2"),
+        ] {
+            let why = format!("gateway {gateway}: not another machine on the network of {cidr}");
+            assert_eq!(fixed(cidr, gateway), Err(why));
         }
     }
 

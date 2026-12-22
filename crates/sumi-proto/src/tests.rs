@@ -5874,3 +5874,37 @@ fn failed_truncated_or_random_is_refused() {
         );
     }
 }
+
+/// A gateway is another machine on the interface's own network: not the interface's address
+/// itself, one outside the network (so any with a /32), or the network's own or broadcast
+/// address, which a /31 has none of. No prefix is out of range for it.
+#[test]
+fn gateway_is_another_machine_on_the_network() {
+    use crate::net::gateway_on_network;
+    for (addr, prefix, gateway, ok) in [
+        ([10, 0, 2, 15], 24, [10, 0, 2, 2], true),
+        ([10, 0, 2, 15], 24, [10, 0, 2, 254], true),
+        ([10, 0, 2, 15], 24, [10, 0, 3, 1], false),
+        ([10, 0, 2, 15], 24, [192, 168, 1, 1], false),
+        ([10, 0, 2, 15], 24, [10, 0, 2, 15], false),
+        ([10, 0, 2, 15], 24, [10, 0, 2, 0], false),
+        ([10, 0, 2, 15], 24, [10, 0, 2, 255], false),
+        ([10, 0, 2, 15], 16, [10, 0, 3, 0], true),
+        ([10, 0, 2, 15], 8, [10, 9, 9, 9], true),
+        ([10, 0, 2, 5], 30, [10, 0, 2, 6], true),
+        ([10, 0, 2, 5], 30, [10, 0, 2, 7], false),
+        ([10, 0, 2, 4], 31, [10, 0, 2, 5], true),
+        ([10, 0, 2, 5], 31, [10, 0, 2, 4], true),
+        ([10, 0, 2, 5], 31, [10, 0, 2, 6], false),
+        ([10, 0, 2, 4], 32, [10, 0, 2, 5], false),
+        ([10, 0, 2, 4], 32, [10, 0, 2, 4], false),
+        ([10, 0, 2, 4], u8::MAX, [10, 0, 2, 5], false),
+        ([10, 0, 2, 15], 0, [192, 168, 1, 1], true),
+    ] {
+        assert_eq!(
+            gateway_on_network(addr, prefix, gateway),
+            ok,
+            "{addr:?}/{prefix} {gateway:?}"
+        );
+    }
+}

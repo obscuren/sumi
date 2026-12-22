@@ -41,6 +41,20 @@ use crate::{BAD_MESSAGE, HEADER_LEN, Status};
 /// An IPv4 address, in network order (`[10, 0, 2, 15]` is 10.0.2.15).
 pub type Ipv4 = [u8; 4];
 
+/// Whether an interface at `addr`/`prefix` can use `gateway`: another machine on its own
+/// network. `netd`'s smoltcp takes no ARP reply from outside the network, so a gateway there
+/// never answers; nor does the interface's own address, or the network's own address or
+/// broadcast address (which a /31 has none of). An interface with a /32 has no network, so no
+/// gateway. `netd` refuses any other gateway in a [`Configure`] with `INVALID`, and in
+/// `/etc/net.conf`; here so that a client can say so before it asks for a grant.
+#[must_use]
+pub fn gateway_on_network(addr: Ipv4, prefix: u8, gateway: Ipv4) -> bool {
+    let hosts = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
+    let (a, g) = (u32::from_be_bytes(addr), u32::from_be_bytes(gateway));
+    let no_host = prefix < 31 && (g & hosts == 0 || g & hosts == hosts);
+    a & !hosts == g & !hosts && a != g && !no_host
+}
+
 /// The node `netd` publishes for everyone (`/svc/net`).
 pub const NODE: &str = "net";
 /// The node `netd` publishes for administration (`admin:/admin/net`, kept only by `privd`'s

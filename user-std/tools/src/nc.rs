@@ -16,7 +16,9 @@
 //! nothing to say and still want all of it.
 //!
 //! Unlike OpenBSD's, it says why a connection failed without `-v` too, except with `-z`, and
-//! input that could not all be sent makes it exit 1.
+//! input that the connection did not take makes it exit 1. Two ends are none of these, and exit
+//! 0 as OpenBSD's do, whatever was not sent: `-w` running out, also while input waits to go out,
+//! and for a listener the other side's end, which leaves the input it has not read yet.
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -24,8 +26,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::host_port::{Target, parse_port, parse_target, parse_timeout};
 use crate::net::parse_addr;
-use crate::ping::{Target, parse_target, whole};
 use crate::sockets::{addresses, why};
 
 // Reading.
@@ -131,26 +133,6 @@ fn parse_own_addr(text: &str) -> Result<Ipv4Addr, String> {
     }
 }
 
-pub(crate) fn parse_port(text: &str) -> Result<u16, String> {
-    if let Some((from, to)) = text.split_once('-')
-        && whole::<u16>(from).is_some()
-        && whole::<u16>(to).is_some()
-    {
-        return Err(format!("{text}: one port at a time, not a range"));
-    }
-    whole(text)
-        .filter(|&port| port > 0)
-        .ok_or_else(|| format!("{text}: not a port (1 to 65535)"))
-}
-
-/// Whole seconds, at least 1.
-pub(crate) fn parse_timeout(text: &str) -> Result<Duration, String> {
-    whole::<u32>(text)
-        .filter(|&s| s > 0)
-        .map(|s| Duration::from_secs(s.into()))
-        .ok_or_else(|| format!("invalid timeout: '{text}'"))
-}
-
 /// What `privd`'s `net.listen` is asked for: the protocol and port, or `None` when no
 /// permission is needed (a connection made, or a listener that only this machine reaches).
 #[must_use]
@@ -173,18 +155,19 @@ fn shown_host(host: &Target, addr: Ipv4Addr) -> String {
     }
 }
 
-/// Why `privd` gave no permission to listen, for the person. `UNAVAILABLE` is what it answers
-/// when it cannot reach `netd`.
+/// Why `privd` gave no permission to listen, for the person. `NOT_FOUND` is not its own answer:
+/// `/svc/privilege` is not in the program's view, as under Fude's `only net`.
 #[cfg(any(test, target_os = "sumi"))]
 #[must_use]
 pub fn not_permitted(status: sumi_proto::Status) -> String {
-    use sumi_proto::{BUSY, CANCELLED, Status, UNAVAILABLE, from_error};
+    use sumi_proto::{BUSY, CANCELLED, NOT_FOUND, Status, UNAVAILABLE, from_error};
     const ACCESS_DENIED: Status = from_error(sumi_abi::Error::AccessDenied);
     match status {
         ACCESS_DENIED => "not allowed".into(),
         CANCELLED => "cancelled".into(),
         BUSY => "privd is busy; try again".into(),
-        UNAVAILABLE => "privd is not available, or it cannot reach the network service".into(),
+        NOT_FOUND => "this program may not ask for a listen grant".into(),
+        UNAVAILABLE => crate::net::PRIVD_UNAVAILABLE.into(),
         other => format!("privd: status {other}"),
     }
 }
@@ -311,8 +294,9 @@ fn connect(
         let shown = shown_host(host, addr);
         match network.connect(proto, SocketAddrV4::new(addr, port), options.timeout) {
             Ok(connection) => {
-                // Nothing was sent yet with UDP, so nothing is known.
-                if options.verbose && proto == Proto::Tcp {
+                // As OpenBSD's: a probe says so without -v too. Nothing was sent yet with UDP,
+                // so nothing is known.
+                if (options.verbose || probe) && proto == Proto::Tcp {
                     say(format!(
                         "Connection to {shown} {port} port [tcp/*] succeeded!"
                     ));
@@ -851,6 +835,7 @@ mod tests {
     struct FakeOutgoing {
         seen: mpsc::Sender<Seen>,
         fails: Option<ErrorKind>,
+        shutdown_fails: Option<ErrorKind>,
     }
 
     impl Write for FakeOutgoing {
@@ -871,7 +856,7 @@ mod tests {
     impl Outgoing for FakeOutgoing {
         fn shutdown(&mut self) -> io::Result<()> {
             let _ = self.seen.send(Seen::Shutdown);
-            Ok(())
+            self.shutdown_fails.map_or(Ok(()), |kind| Err(kind.into()))
         }
     }
 
@@ -932,9 +917,22 @@ mod tests {
         let (seen, sees) = mpsc::channel();
         let connection = Connection {
             incoming: Box::new(incoming),
-            outgoing: Box::new(FakeOutgoing { seen, fails }),
+            outgoing: Box::new(FakeOutgoing {
+                seen,
+                fails,
+                shutdown_fails: None,
+            }),
         };
         (connection, Peer { sends, sees })
+    }
+
+    /// Runs `run` in a thread, for a test that fails when it does not end: what it gives.
+    fn started<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+        let (ended, result) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = ended.send(run());
+        });
+        result
     }
 
     // The relay.
@@ -1100,16 +1098,17 @@ mod tests {
         assert_eq!(sees.try_iter().collect::<Vec<_>>(), b"eld");
     }
 
-    /// The other side takes a byte now and then, for longer in all than `-w`.
+    /// The other side takes a byte now and then, for longer in all than `-w`. A step may be
+    /// nearly 2 s late.
     #[test]
     fn a_slow_transfer_is_not_idle() {
         let (relaying, sends, letting, sees) = holding(Ending {
-            idle: Some(Duration::from_secs(1)),
+            idle: Some(Duration::from_secs(3)),
             ..LISTENER
         });
         drop(sends);
         for _ in 0..3 {
-            thread::sleep(Duration::from_millis(500));
+            thread::sleep(Duration::from_millis(1100));
             assert!(!relaying.is_finished());
             letting.send(()).unwrap();
         }
@@ -1165,6 +1164,80 @@ mod tests {
         }
     }
 
+    /// Standard output that takes nothing, or fails when flushed.
+    struct Full {
+        writes: bool,
+    }
+
+    impl Write for Full {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.writes {
+                Ok(bytes.len())
+            } else {
+                Err(ErrorKind::StorageFull.into())
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(ErrorKind::StorageFull.into())
+        }
+    }
+
+    /// Although input and the other side go on.
+    #[test]
+    fn output_that_cannot_be_written_ends_the_relay() {
+        for ending in [CLIENT, LISTENER] {
+            for writes in [false, true] {
+                let (made, peer) = connection(None);
+                let (keys, input) = typed();
+                peer.sends.send(Ok(b"x".to_vec())).unwrap();
+                let ended = started(move || relay(made, input, Full { writes }, ending));
+                assert_eq!(
+                    ended.recv_timeout(LONG).expect("the relay goes on"),
+                    Err("standard output: no space".into())
+                );
+                drop((peer, keys));
+            }
+        }
+    }
+
+    /// Telling the other side of the input's end can fail too. If that is only because the
+    /// connection has ended, all input was sent and all is well.
+    #[test]
+    fn a_failed_shutdown_is_said() {
+        for (kind, ended) in [
+            (
+                ErrorKind::OutOfMemory,
+                Err("cannot send: Cannot allocate memory".into()),
+            ),
+            (ErrorKind::NotConnected, Ok(())),
+        ] {
+            let (sends, incoming) = typed();
+            let (seen, sees) = mpsc::channel();
+            let made = Connection {
+                incoming: Box::new(incoming),
+                outgoing: Box::new(FakeOutgoing {
+                    seen,
+                    fails: None,
+                    shutdown_fails: Some(kind),
+                }),
+            };
+            let ending = Ending {
+                shutdown_at_eof: true,
+                ..CLIENT
+            };
+            let relaying = started(move || relay(made, io::empty(), Kept::default(), ending));
+            assert_eq!(sees.recv_timeout(LONG), Ok(Seen::Shutdown));
+            // The failure ends it at once, though the other side has not ended.
+            let sends = ended.is_err().then_some(sends);
+            assert_eq!(
+                relaying.recv_timeout(LONG).expect("the relay goes on"),
+                ended
+            );
+            drop(sends);
+        }
+    }
+
     /// Sending that the connection refuses leaves it to the receiving side to say why.
     #[test]
     fn refused_sending_waits_for_the_reason() {
@@ -1194,10 +1267,11 @@ mod tests {
         }
     }
 
-    /// What is typed keeps a connection alive on which nothing arrives.
+    /// What is typed keeps a connection alive on which nothing arrives. The key may be 1.5 s
+    /// late.
     #[test]
     fn relay_counts_input_as_activity() {
-        const IDLE: Duration = Duration::from_secs(1);
+        const IDLE: Duration = Duration::from_secs(2);
         let (connection, peer) = connection(None);
         let (keys, input) = typed();
         let ending = Ending {
@@ -1206,10 +1280,10 @@ mod tests {
         };
         let start = Instant::now();
         let relaying = thread::spawn(move || relay(connection, input, Kept::default(), ending));
-        thread::sleep(IDLE / 2);
+        thread::sleep(IDLE / 4);
         keys.send(Ok(b"x".to_vec())).unwrap();
         assert_eq!(relaying.join().unwrap(), Ok(()));
-        assert!(start.elapsed() >= IDLE + IDLE / 2);
+        assert!(start.elapsed() >= IDLE + IDLE / 4);
         drop((peer, keys));
     }
 
@@ -1370,13 +1444,19 @@ mod tests {
         /// What each `connect` ends with.
         connects: Vec<Option<ErrorKind>>,
         refuse_listen: Option<&'static str>,
+        /// The other side ends its direction at once.
+        peer_ends: bool,
         calls: Vec<String>,
         peers: Vec<Peer>,
     }
 
     impl FakeNetwork {
         fn made(&mut self) -> Connection {
-            let (connection, peer) = connection(None);
+            let (connection, mut peer) = connection(None);
+            if self.peer_ends {
+                // Its only sender goes.
+                peer.sends = mpsc::channel().0;
+            }
             self.peers.push(peer);
             connection
         }
@@ -1430,13 +1510,105 @@ mod tests {
         }
     }
 
-    /// Runs `nc line`: the exit code, standard output and standard error.
+    /// Runs `nc line` with no input: the exit code, standard output and standard error.
     fn ran(line: &str, network: &mut FakeNetwork) -> (u8, String, String) {
+        ran_with(line, network, io::empty())
+    }
+
+    fn ran_with(
+        line: &str,
+        network: &mut FakeNetwork,
+        input: impl Read + Send + 'static,
+    ) -> (u8, String, String) {
         let (out, mut said) = (Kept::default(), Vec::new());
         let options = options(line).unwrap();
-        let code = run(&options, network, io::empty(), out.clone(), &mut said);
+        let code = run(&options, network, input, out.clone(), &mut said);
         let text = |bytes| String::from_utf8(bytes).unwrap();
         (code, text(out.bytes()), text(said))
+    }
+
+    /// [`ran_with`], which must end by itself although `input` may wait for ever.
+    fn ends(
+        line: &'static str,
+        mut network: FakeNetwork,
+        input: FakeIncoming,
+    ) -> ((u8, String, String), FakeNetwork) {
+        let result = started(move || {
+            let ran = ran_with(line, &mut network, input);
+            (ran, network)
+        });
+        result.recv_timeout(LONG).expect("nc goes on")
+    }
+
+    /// One connection, whose other side ends its direction at once or never.
+    fn one(peer_ends: bool) -> FakeNetwork {
+        FakeNetwork {
+            connects: vec![None],
+            peer_ends,
+            ..FakeNetwork::default()
+        }
+    }
+
+    const QUIET: (u8, String, String) = (0, String::new(), String::new());
+
+    /// A client's input is still sent, also what is typed only after the other side's end.
+    #[test]
+    fn a_client_outlives_the_peers_end() {
+        let (keys, input) = typed();
+        let typing = thread::spawn(move || {
+            // Long enough for a run that ends to have ended.
+            thread::sleep(Duration::from_millis(200));
+            keys.send(Ok(b"late\n".to_vec())).unwrap();
+        });
+        let (ran, network) = ends("10.0.2.2 80", one(true), input);
+        assert_eq!(ran, QUIET);
+        assert_eq!(
+            network.peers[0].sees.try_recv(),
+            Ok(Seen::Data(b"late\n".to_vec()))
+        );
+        typing.join().unwrap();
+    }
+
+    /// A listener does not wait for its input once the other side has ended.
+    #[test]
+    fn a_listener_ends_with_its_input_open() {
+        let (keys, input) = typed();
+        let (ran, _) = ends("-l 127.0.0.1 7000", FakeNetwork::default(), input);
+        assert_eq!(ran, (0, "hello\n".into(), String::new()));
+        drop(keys);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn only_N_tells_the_other_side_of_the_inputs_end() {
+        for (line, told) in [("10.0.2.2 80", false), ("-N 10.0.2.2 80", true)] {
+            let mut network = one(true);
+            assert_eq!(ran_with(line, &mut network, &b"all"[..]), QUIET, "{line}");
+            let sees = &network.peers[0].sees;
+            assert_eq!(sees.recv(), Ok(Seen::Data(b"all".to_vec())), "{line}");
+            let next = if told { Seen::Shutdown } else { Seen::Dropped };
+            assert_eq!(sees.recv(), Ok(next), "{line}");
+        }
+    }
+
+    /// `-w` ends a connection where nothing moves, which is no failure.
+    #[test]
+    fn w_ends_an_idle_run() {
+        let (keys, input) = typed();
+        let start = Instant::now();
+        let (ran, network) = ends("-w 1 10.0.2.2 80", one(false), input);
+        assert_eq!(ran, QUIET);
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        drop((keys, network));
+    }
+
+    #[test]
+    fn a_failed_run_says_why_and_exits_1() {
+        let (keys, input) = typed();
+        keys.send(Err(ErrorKind::IsADirectory.into())).unwrap();
+        let (ran, _) = ends("10.0.2.2 80", one(false), input);
+        let said = "nc: standard input: is a directory\n";
+        assert_eq!(ran, (1, String::new(), said.into()));
     }
 
     #[test]
@@ -1468,13 +1640,19 @@ mod tests {
                 "nc: connect to 127.0.0.1 port 81 (tcp) failed: Connection refused\n".into()
             )
         );
-        // Without -v only the exit code tells, as for a script.
-        for (mut network, code) in [(open(), 0), (refused(), 1)] {
-            assert_eq!(
-                ran("-z 127.0.0.1 80", &mut network),
-                (code, String::new(), String::new())
-            );
-        }
+        // Without -v, as OpenBSD's: an open port is said, and one that is not only by the code.
+        assert_eq!(
+            ran("-z 127.0.0.1 80", &mut open()),
+            (
+                0,
+                String::new(),
+                "Connection to 127.0.0.1 80 port [tcp/*] succeeded!\n".into()
+            )
+        );
+        assert_eq!(
+            ran("-z 127.0.0.1 80", &mut refused()),
+            (1, String::new(), String::new())
+        );
     }
 
     #[test]
@@ -1563,7 +1741,7 @@ mod tests {
 
     #[test]
     fn missing_permission_says_why() {
-        use sumi_proto::{BUSY, CANCELLED, UNAVAILABLE, from_error};
+        use sumi_proto::{BUSY, CANCELLED, NOT_FOUND, UNAVAILABLE, from_error};
         assert_eq!(
             not_permitted(from_error(sumi_abi::Error::AccessDenied)),
             "not allowed"
@@ -1572,7 +1750,12 @@ mod tests {
         assert_eq!(not_permitted(BUSY), "privd is busy; try again");
         assert_eq!(
             not_permitted(UNAVAILABLE),
-            "privd is not available, or it cannot reach the network service"
+            "privd is not available, or it cannot reach the network service or show the admin box"
+        );
+        // `privd` is not in the program's view.
+        assert_eq!(
+            not_permitted(NOT_FOUND),
+            "this program may not ask for a listen grant"
         );
     }
 }

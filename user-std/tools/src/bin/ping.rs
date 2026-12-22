@@ -63,8 +63,9 @@ mod sumi {
     use std::sync::{Arc, Mutex};
 
     use tools::Out;
+    use tools::host_port::Target;
     use tools::ping::{
-        Asked, Client, EXIT_NO_HOST, EXIT_NO_SERVICE, Report, Screen, Target, held, run as ping,
+        Asked, Client, EXIT_NO_HOST, EXIT_NO_SERVICE, Netd, Report, Screen, held, run as ping,
         unresolved,
     };
 
@@ -84,7 +85,7 @@ mod sumi {
 
     /// Does what `asked` says.
     pub fn run(asked: &Asked) -> ExitCode {
-        let mut client = match Client::open(asked.size) {
+        let mut client = match Netd::new().and_then(|netd| Client::open(netd, asked.size)) {
             Ok(client) => client,
             Err(why) => return failed(&why, EXIT_NO_SERVICE),
         };

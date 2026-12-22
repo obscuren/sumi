@@ -35,16 +35,13 @@ mod sumi {
 mod sumi {
     use std::process::ExitCode;
 
-    use tools::Out;
     use tools::net::{Client, Ifconfig, finish, run_ifconfig};
 
     /// Does what `asked` says.
     pub fn run(asked: &Ifconfig) -> ExitCode {
-        let shown = Client::new().and_then(|mut client| run_ifconfig(asked, &mut client));
-        // Buffered, so that `Out` alone decides what a closed standard output means.
-        let mut text = Vec::new();
-        let code = finish("ifconfig", shown, &mut text);
-        Out::new("ifconfig").put(&text);
-        ExitCode::from(u8::from(code != 0))
+        finish(
+            "ifconfig",
+            Client::new().and_then(|mut client| run_ifconfig(asked, &mut client)),
+        )
     }
 }

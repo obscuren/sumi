@@ -6,23 +6,25 @@ use std::time::{Duration, Instant};
 use sumi_abi::{SIG_PEER_CLOSED, SIG_READABLE};
 use sumi_net::{ConfigureGrant, GrantList, Kernel, Net, SocketList, StatusReply, Sys};
 use sumi_proto::privilege::{NET_CONFIGURE, NET_SOCKETS};
-use sumi_proto::{NOT_FOUND, UNAVAILABLE};
 use sumi_rt::supervise::{KEEP_WAIT_NS, StatusName};
 use sumi_rt::{Error, Handle, deadline_after, handle_close, ns, privilege};
 
 use super::change::{Awaited, NetOps};
 use super::parse::Change;
 use super::refusal::{grant_refusal, no_answer, refusal};
+use crate::sockets::{self, CALL_NS};
 
 const SECOND: u64 = 1_000_000_000;
-/// How long `netd` may take to answer.
-const CALL_NS: u64 = 5 * SECOND;
 /// How long a grant may take: the person answers the admin box meanwhile.
 const GRANT_NS: u64 = 300 * SECOND;
 /// How long a `netd` that starts again may take until its status shows the change: with no
 /// network card `init` waits `KEEP_WAIT_NS` (5 s) for `/dev/net0` before it starts `netd`
-/// without it, after a backoff.
+/// without it. The backoff before that is 100 ms the first time, but grows to 5 s for a `netd`
+/// that keeps ending; the wait is then over first, and the tool says that it has no answer yet.
 const RESTART: Duration = Duration::from_nanos(KEEP_WAIT_NS + 3 * SECOND);
+/// How long a link may take. Short: a cable that is out stays out, and a driver that starts again
+/// is back sooner.
+const LINK: Duration = Duration::from_secs(3);
 /// How long an address from DHCP may take. Short: a network without a DHCP server never
 /// gives one, and the change is made either way.
 const LEASE: Duration = Duration::from_secs(3);
@@ -36,6 +38,7 @@ pub struct Client {
     grant: Option<ConfigureGrant<Sys>>,
     /// When [`NetOps::look_again`] gives up on each [`Awaited`], from its first call for it.
     restart_until: Option<Instant>,
+    link_until: Option<Instant>,
     lease_until: Option<Instant>,
 }
 
@@ -48,17 +51,14 @@ impl Client {
             view: ns::root().ok_or("no namespace")?,
             grant: None,
             restart_until: None,
+            link_until: None,
             lease_until: None,
         })
     }
 
     /// A new connection to `/svc/net`: one made before `netd` started again is dead.
     fn netd(&self) -> Result<Net<Sys>, String> {
-        Net::open(Sys, self.view, deadline_after(CALL_NS)).map_err(|status| match status {
-            NOT_FOUND => "no /svc/net here".into(),
-            UNAVAILABLE => "the network service is not running, or still starting".into(),
-            other => format!("/svc/net: {}", StatusName(other)),
-        })
+        sockets::net(self.view)
     }
 
     /// The sockets of this program's app.
@@ -157,6 +157,7 @@ impl NetOps for Client {
     fn look_again(&mut self, awaited: Awaited) -> bool {
         let (until, wait) = match awaited {
             Awaited::Restart => (&mut self.restart_until, RESTART),
+            Awaited::Link => (&mut self.link_until, LINK),
             Awaited::Lease => (&mut self.lease_until, LEASE),
         };
         let until = *until.get_or_insert_with(|| Instant::now() + wait);

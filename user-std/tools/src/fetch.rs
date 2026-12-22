@@ -9,10 +9,11 @@
 //! - A file that is there already is replaced only by a whole page. Until then the page is in
 //!   `.fetch.XXXXXX.NAME` beside it, so the old file outlives every failure. The new one gets
 //!   its mode, but is the person's own, and needs room beside it.
-//! - A link to a file is replaced too, not followed (Sumi has none). Anything else that is no
-//!   file, such as a device, is written to as it is.
-//! - After a failure the unfinished file is removed. It is kept only if the page's length was
-//!   known and the connection ended before that; the message says where it is.
+//! - A link to a file is replaced too, not followed. Anything else that is no file, such as a
+//!   device, is written to as it is. Sumi has neither links nor device nodes.
+//! - After a failure the unfinished file is removed, and so it is on Ctrl+C ([`Unfinished`]). It
+//!   is kept only if the page's length was known and the connection ended before that; the
+//!   message says where it is.
 //!
 //! Unlike there, a page that cannot take its place is removed too, and the file's time is not
 //! set to the page's. A `fetch` that is killed leaves its unfinished file.
@@ -24,10 +25,11 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::host_port::parse_timeout;
 use crate::http::{Failure, Url, file_name};
-use crate::nc::parse_timeout;
 use crate::platform;
 use crate::sockets::{addresses, why};
 
@@ -107,13 +109,14 @@ pub trait Network {
 }
 
 /// Does what `options` says, a file's name being relative to `folder`: the exit code. Only the
-/// page goes to `stdout`; messages go to `said`.
+/// page goes to `stdout`; messages go to `said`. What Ctrl+C is to clear up is in `unfinished`.
 pub fn run(
     options: &Options,
     network: &mut impl Network,
     folder: &Path,
     stdout: &mut impl Write,
     said: &mut impl Write,
+    unfinished: &Unfinished,
 ) -> u8 {
     // Standard error that cannot be written to leaves nobody to tell.
     let mut say = |line: String| drop(writeln!(said, "{line}"));
@@ -124,13 +127,17 @@ pub fn run(
             return 1;
         }
     };
-    let mut output = match &options.to {
-        To::Stdout => Output::Stdout(stdout),
-        To::Named => Output::file(folder.join(file_name(&url))),
-        To::File(name) => match folder.join(name) {
-            path if path.is_dir() => Output::file(path.join(file_name(&url))),
-            path => Output::file(path),
+    let file = |path| Sink::File { path, open: None };
+    let mut output = Output {
+        to: match &options.to {
+            To::Stdout => Sink::Stdout(stdout),
+            To::Named => file(folder.join(file_name(&url))),
+            To::File(name) => match folder.join(name) {
+                path if path.is_dir() => file(path.join(file_name(&url))),
+                path => file(path),
+            },
         },
+        unfinished,
     };
     match save(&url, network, options.timeout, &mut output) {
         Ok(bytes) => {
@@ -145,7 +152,9 @@ pub fn run(
                 Failure::Failed(why) | Failure::CutShort(why) => why,
                 Failure::Output(why) => format!("{}: {why}", output.name()),
             };
-            say(format!("fetch: {why}{}", output.give_up(keep)));
+            // Closes the file.
+            drop(output);
+            say(format!("fetch: {why}{}", unfinished.held().give_up(keep)));
             1
         }
     }
@@ -193,13 +202,38 @@ const NAME_MAX: usize = 255;
 const NAMES_TRIED: u32 = 100;
 
 /// Where the page is written.
-enum Output<'a, W> {
+struct Output<'a, W> {
+    to: Sink<'a, W>,
+    unfinished: &'a Unfinished,
+}
+
+enum Sink<'a, W> {
     Stdout(&'a mut W),
     File {
         path: PathBuf,
         /// `None` until something is written.
-        open: Option<(File, Place)>,
+        open: Option<File>,
     },
+}
+
+/// The file a run has made and not finished, which Ctrl+C removes from another thread. The run
+/// holds this whenever it makes, renames or removes a file, and never while it waits for the
+/// network.
+#[derive(Default)]
+pub struct Unfinished(Mutex<State>);
+
+#[derive(Default)]
+struct State {
+    file: Option<Made>,
+    /// The page is in its place, or was given up: nothing is left to interrupt.
+    over: bool,
+}
+
+/// An open file.
+struct Made {
+    /// What the page is for.
+    path: PathBuf,
+    place: Place,
 }
 
 /// What the open file is to the path the page is for.
@@ -208,71 +242,97 @@ enum Place {
     New,
     /// This file beside an old one, whose place it takes at the end.
     Beside(PathBuf),
+    /// This file beside the path, whose place it could not take. What is there now may be
+    /// another's.
+    Refused(PathBuf),
     /// What was at the path, and is no file.
     Device,
 }
 
-impl<W: Write> Output<'_, W> {
-    fn file(path: PathBuf) -> Self {
-        Output::File { path, open: None }
+impl Unfinished {
+    /// Also after a thread panicked with it: each change leaves it whole.
+    fn held(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Ctrl+C: removes the unfinished file, says so on `said` in FreeBSD's words and calls
+    /// `exit`, which is to end the program. The run gets no further meanwhile. Once the page is
+    /// in its place, or the run has failed and is about to say why, it does nothing.
+    pub fn interrupt(&self, said: &mut impl Write, exit: impl FnOnce()) {
+        let mut state = self.held();
+        if state.over {
+            return;
+        }
+        let became = state.give_up(false);
+        // Standard error that cannot be written to leaves nobody to tell.
+        let _ = writeln!(said, "fetch: transfer interrupted{became}");
+        exit();
+    }
+}
+
+impl State {
+    /// The page is not whole, or has no place: removes the file made for it, unless its start is
+    /// to be kept. What became of the files, to end a message with; nothing if none was made.
+    fn give_up(&mut self, keep: bool) -> String {
+        self.over = true;
+        let Some(Made { path, place }) = self.file.take() else {
+            return String::new();
+        };
+        let name = path.display();
+        let (part, became) = match &place {
+            Place::New => (&path, format!("{name} was removed")),
+            Place::Beside(new) => (new, format!("{name} is unchanged")),
+            Place::Refused(new) => (new, "the new page was removed".into()),
+            Place::Device => return String::new(),
+        };
+        if keep || fs::remove_file(part).is_err() {
+            format!("; what came is in {}", part.display())
+        } else {
+            format!("; {became}")
+        }
+    }
+}
+
+impl<W: Write> Output<'_, W> {
     /// What messages call it.
     fn name(&self) -> String {
-        match self {
-            Output::Stdout(_) => "standard output".into(),
-            Output::File { path, .. } => path.display().to_string(),
+        match &self.to {
+            Sink::Stdout(_) => "standard output".into(),
+            Sink::File { path, .. } => path.display().to_string(),
         }
     }
 
     /// The writer behind it; a file is opened the first time.
     fn writer(&mut self) -> io::Result<&mut dyn Write> {
-        Ok(match self {
-            Output::Stdout(out) => out,
-            Output::File { path, open } => {
-                let (file, _) = match open {
-                    Some(open) => open,
-                    None => open.insert(open_for(path)?),
-                };
-                file
-            }
+        Ok(match &mut self.to {
+            Sink::Stdout(out) => out,
+            Sink::File { path, open } => match open {
+                Some(file) => file,
+                None => {
+                    // Held from before there is a file until it is known.
+                    let mut state = self.unfinished.held();
+                    let (file, place) = open_for(path)?;
+                    let path = path.clone();
+                    state.file = Some(Made { path, place });
+                    open.insert(file)
+                }
+            },
         })
     }
 
     /// The page is whole, and may have been empty: it takes its place.
     fn finish(&mut self) -> io::Result<()> {
         self.writer()?.flush()?;
-        match self {
-            Output::File {
-                path,
-                open: Some((_, Place::Beside(new))),
-            } => fs::rename(new, path),
-            _ => Ok(()),
+        let mut state = self.unfinished.held();
+        if let Some(Made { path, place }) = &mut state.file
+            && let Place::Beside(new) = place
+            && let Err(e) = fs::rename(&*new, path)
+        {
+            *place = Place::Refused(std::mem::take(new));
+            return Err(e);
         }
-    }
-
-    /// The page is not whole: removes the file made for it, unless its start is to be kept.
-    /// What became of the files, to end a message with; nothing if none was made.
-    fn give_up(self, keep: bool) -> String {
-        let name = self.name();
-        let Output::File {
-            path,
-            open: Some((file, place)),
-        } = self
-        else {
-            return String::new();
-        };
-        drop(file);
-        let (part, removed) = match place {
-            Place::New => (path, "was removed"),
-            Place::Beside(new) => (new, "is unchanged"),
-            Place::Device => return String::new(),
-        };
-        if keep || fs::remove_file(&part).is_err() {
-            format!("; what came is in {}", part.display())
-        } else {
-            format!("; {name} {removed}")
-        }
+        state.over = true;
+        Ok(())
     }
 }
 
@@ -284,6 +344,7 @@ fn open_for(path: &Path) -> io::Result<(File, Place)> {
             let (file, new) = create_beside(path)?;
             match platform::set_mode(&new, platform::mode(&old)) {
                 Ok(()) => Ok((file, Place::Beside(new))),
+                // Not tested: no file system of the host refuses this for a file just made.
                 Err(e) => {
                     let _ = fs::remove_file(&new);
                     Err(e)
@@ -334,6 +395,7 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc;
     use std::thread;
 
     use super::*;
@@ -526,9 +588,20 @@ mod tests {
 
     /// What a run did: its exit code, standard output and what it said, `folder` taken out.
     fn ran(line: &str, network: &mut impl Network, folder: &Folder) -> (u8, String, String) {
+        ran_with(line, network, folder, &Unfinished::default())
+    }
+
+    fn ran_with(
+        line: &str,
+        network: &mut impl Network,
+        folder: &Folder,
+        unfinished: &Unfinished,
+    ) -> (u8, String, String) {
         let (mut out, mut said) = (Vec::new(), Vec::new());
         let options = options(line).unwrap();
-        let code = run(&options, network, &folder.0, &mut out, &mut said);
+        let code = run(
+            &options, network, &folder.0, &mut out, &mut said, unfinished,
+        );
         let said = String::from_utf8(said).unwrap();
         let folder = format!("{}/", folder.0.display());
         (
@@ -930,7 +1003,7 @@ mod tests {
         assert_eq!(folder.files(), [file("a", "hello")]);
     }
 
-    /// A folder in the old file's place cannot be replaced.
+    /// A folder in the old file's place cannot be replaced, and is not the old file.
     #[test]
     fn a_page_that_cannot_take_its_place_is_a_failure() {
         let folder = Folder::new();
@@ -941,9 +1014,127 @@ mod tests {
         };
         assert_eq!(
             ran("http://web.test/a", &mut Once(Some(change)), &folder),
-            failed("fetch: a: is a directory; a is unchanged\n")
+            failed("fetch: a: is a directory; the new page was removed\n")
         );
         assert_eq!(folder.files(), []);
+    }
+
+    // Ctrl+C.
+
+    /// Longer than a step takes on the busiest machine.
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// What Ctrl+C does now: whether it ends the program, and what it says, `folder` taken out.
+    fn interrupted(unfinished: &Unfinished, folder: &Folder) -> (bool, String) {
+        let (mut said, mut exits) = (Vec::new(), false);
+        unfinished.interrupt(&mut said, || exits = true);
+        let said = String::from_utf8(said).unwrap();
+        (exits, said.replace(&format!("{}/", folder.0.display()), ""))
+    }
+
+    /// Between two parts of the page. The old file outlives it.
+    #[test]
+    fn an_interrupt_removes_the_unfinished_file() {
+        for (line, old, said) in [
+            ("http://web.test/a", false, "; a was removed"),
+            ("http://web.test/a", true, "; a is unchanged"),
+            ("-q -o a http://web.test/b", true, "; a is unchanged"),
+            ("-o - http://web.test/a", true, ""),
+        ] {
+            let (folder, unfinished) = (Folder::new(), Unfinished::default());
+            if old {
+                folder.put("a", "old");
+            }
+            let kept = if old { vec![file("a", "old")] } else { vec![] };
+            let interrupt = || {
+                assert_eq!(
+                    interrupted(&unfinished, &folder),
+                    (true, format!("fetch: transfer interrupted{said}\n")),
+                    "{line}"
+                );
+                assert_eq!(folder.files(), kept, "{line}");
+            };
+            // The program would have ended; the rest of the run makes nothing new.
+            ran_with(line, &mut Once(Some(interrupt)), &folder, &unfinished);
+            assert_eq!(folder.files(), kept, "{line}");
+        }
+    }
+
+    /// Before there is a file there is none to speak of. Once the run has ended, well or not,
+    /// Ctrl+C leaves what it left and lets it say how it went.
+    #[test]
+    fn an_interrupt_before_or_after_touches_nothing() {
+        let (folder, unfinished) = (Folder::new(), Unfinished::default());
+        assert_eq!(
+            interrupted(&unfinished, &folder),
+            (true, "fetch: transfer interrupted\n".into())
+        );
+
+        let reset = Ok((PART, Some(ErrorKind::ConnectionReset)));
+        for (answer, old, left) in [
+            (HELLO, false, vec![file("a", "hello")]),
+            (HELLO, true, vec![file("a", "hello")]),
+            (Ok((PART, None)), false, vec![file("a", "hello")]),
+            (reset, true, vec![file("a", "old")]),
+        ] {
+            let (folder, unfinished) = (Folder::new(), Unfinished::default());
+            if old {
+                folder.put("a", "old");
+            }
+            ran_with(
+                "http://web.test/a",
+                &mut web(&[answer]),
+                &folder,
+                &unfinished,
+            );
+            assert_eq!(interrupted(&unfinished, &folder), (false, String::new()));
+            assert_eq!(folder.files(), left);
+        }
+    }
+
+    /// From its first step to the program's end, Ctrl+C keeps the run from putting the page in
+    /// its place: it holds what the run needs for that, and the run does not end meanwhile.
+    #[test]
+    fn an_interrupted_page_does_not_take_its_place() {
+        let (folder, unfinished) = (Folder::new(), Unfinished::default());
+        folder.put("a", "old");
+        // Whether the file's state is held in `exit`: for the run, which goes on then, and for
+        // the test.
+        let (ending, is_ending) = mpsc::channel();
+        let (exiting, in_exit) = mpsc::channel();
+        let (let_go, waits) = mpsc::channel::<()>();
+        let (ended, has_ended) = mpsc::channel();
+        let mut waits = Some(waits);
+        thread::scope(|scope| {
+            let (unfinished, folder) = (&unfinished, &folder);
+            let interrupt = move || {
+                let (ending, exiting) = (ending.clone(), exiting.clone());
+                let waits = waits.take().unwrap();
+                scope.spawn(move || {
+                    unfinished.interrupt(&mut io::sink(), || {
+                        exiting.send(unfinished.0.try_lock().is_err()).unwrap();
+                        ending.send(()).unwrap();
+                        let _ = waits.recv();
+                    });
+                });
+                is_ending.recv_timeout(LONG).unwrap();
+            };
+            scope.spawn(move || {
+                let mut network = Once(Some(interrupt));
+                ran_with("http://web.test/a", &mut network, folder, unfinished);
+                let _ = ended.send(());
+            });
+            assert_eq!(in_exit.recv_timeout(LONG), Ok(true));
+            // A run that needs nothing held would end now. One that does cannot, however late.
+            assert_eq!(
+                has_ended.recv_timeout(Duration::from_millis(200)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            assert_eq!(folder.files(), [file("a", "old")]);
+            drop(let_go);
+            has_ended.recv_timeout(LONG).unwrap();
+        });
+        assert_eq!(folder.files(), [file("a", "old")]);
     }
 
     /// A folder where the file should be: nothing is written.
@@ -975,6 +1166,24 @@ mod tests {
         assert_eq!(ran("http://web.test/a", &mut web(&[HELLO]), &folder).0, 0);
         assert_eq!(folder.files(), [file("a", "hello"), file("real", "old")]);
         assert!(!folder.0.join("a").is_symlink());
+    }
+
+    /// A link that leads nowhere counts as no file, and yet is in the way: neither it nor what it
+    /// leads to is made or changed.
+    #[test]
+    #[cfg(unix)]
+    fn a_dangling_link_is_not_followed() {
+        let folder = Folder::new();
+        let link = folder.0.join("a");
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        let refused = open_for(&link).map(|_| ()).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            ran("http://web.test/a", &mut web(&[HELLO]), &folder),
+            failed("fetch: a: exists\n")
+        );
+        assert!(link.is_symlink());
+        assert!(!folder.0.join("nowhere").exists());
     }
 
     /// A device is written to as it is, and is not `fetch`'s to remove.
@@ -1032,7 +1241,14 @@ mod tests {
             let mut said = Vec::new();
             let folder = Folder::new();
             let mut out = Full(room);
-            let code = run(&options, &mut web(&[HELLO]), &folder.0, &mut out, &mut said);
+            let code = run(
+                &options,
+                &mut web(&[HELLO]),
+                &folder.0,
+                &mut out,
+                &mut said,
+                &Unfinished::default(),
+            );
             assert_eq!(code, 1);
             assert_eq!(said, b"fetch: standard output: no space\n");
         }

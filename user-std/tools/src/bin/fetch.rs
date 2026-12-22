@@ -3,10 +3,14 @@
 //!
 //! `fetch URL` saves the page or file under its own name, or as `fetch.out`; `-o` says where
 //! instead. The connection is `netd`'s, on `/svc/net`; a name's address comes from `dnsd`.
+//! Ctrl+C removes the unfinished file: `fetch` handles interrupts
+//! (`std::os::sumi::interrupt`), so its pipeline is not killed; a second Ctrl+C kills it.
 //!
 //! What it reads, says and saves is [`tools::fetch`], over [`tools::http`]; here are its
-//! sockets. Exit codes: 0 the whole page was saved; 1 it was not; 2 a bad command line; 3 on
-//! the Mac, which has no `netd`, always.
+//! sockets. Exit codes: 0 the whole page was saved; 1 it was not, also after Ctrl+C; 2 a bad
+//! command line; 3 on the Mac, which has no `netd`, always.
+
+#![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 
 use std::process::ExitCode;
 
@@ -33,12 +37,14 @@ mod sumi {
 mod sumi {
     use std::io::{self, Read, Write, stderr, stdout};
     use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::os::sumi::interrupt::on_interrupt;
     use std::path::Path;
     use std::process::ExitCode;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use sumi_net::{Sys, TcpStream};
-    use tools::fetch::{Network, Options};
+    use tools::fetch::{Network, Options, Unfinished};
     use tools::sockets::{Sockets, error, until};
 
     /// Does what `options` says.
@@ -47,12 +53,19 @@ mod sumi {
             eprintln!("fetch: no namespace");
             return ExitCode::from(1);
         };
+        let unfinished = Arc::new(Unfinished::default());
+        let interrupted = Arc::clone(&unfinished);
+        // Without a starter to hear from, Ctrl+C kills `fetch` as it does most tools.
+        let _ = on_interrupt(move || {
+            interrupted.interrupt(&mut stderr(), || std::process::exit(1));
+        });
         ExitCode::from(tools::fetch::run(
             options,
             &mut Web(sockets),
             Path::new(""),
             &mut stdout(),
             &mut stderr(),
+            &unfinished,
         ))
     }
 
