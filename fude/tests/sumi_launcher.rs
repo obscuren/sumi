@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use brush_builtins::ShellBuilderExt as _;
 use brush_core::extensions::{DefaultErrorFormatter, ShellExtensionsImpl};
 use brush_core::openfiles::{OpenFile, OpenFiles};
-use fude::narrow::{Narrowing, ONLY_VAR, quote};
+use fude::launcher::{FudeLauncher, LaunchLog};
+use fude::narrow::{NO_NETWORK, Narrowing, ONLY_VAR, quote};
 use fude::sumi::launcher::{
     ChildCtl, Console, Exit, FDS_PASSED_MAX, FIXED_HANDLES, Fd, Key, Launch, Launcher, Spawned,
     Spawner, StreamEnd, given_fd_names, terminal_mask,
@@ -59,6 +60,8 @@ enum Call {
     /// A console job's echo turned on or off, its other modes kept (`read -s`).
     SetEcho(u32, bool),
     Interrupt(i32),
+    /// The names in this directory of the shell's own view.
+    NamesIn(String),
     /// A view keeping these paths (plan 7e Task 4).
     DeriveView(Vec<String>),
     /// The program started with that view as its `ns`.
@@ -430,7 +433,22 @@ struct World {
     envs: Mutex<Vec<(String, Env)>>,
     /// Each `&` list's Fude (phase 7.6 Task 5d): its arguments and what came on its `list`.
     lists: Mutex<Vec<(Vec<String>, String)>>,
+    /// The paths the shell's own view lacks of [`CONSOLE`]'s.
+    lacks: Mutex<Vec<&'static str>>,
+    /// The directory of the shell's own view that cannot be read.
+    failing_names: Mutex<Option<&'static str>>,
 }
+
+/// What a console session's view has, of what a narrowing may keep unasked.
+const CONSOLE: [&str; 7] = [
+    "/bin",
+    "/boot",
+    "/svc/accounts",
+    "/svc/dns",
+    "/svc/net",
+    "/svc/privilege",
+    "/sys",
+];
 
 impl World {
     fn call(&self, call: Call) {
@@ -506,6 +524,22 @@ impl Spawner for Fake {
     type Modes = &'static str;
     type Ctl = FakeCtl;
     type View = Vec<String>;
+
+    fn names_in(&self, dir: &str) -> io::Result<Vec<String>> {
+        self.0.call(Call::NamesIn(dir.to_owned()));
+        if *lock(&self.0.failing_names) == Some(dir) {
+            return Err(io::Error::other("nsd answered nothing"));
+        }
+        let lacks = lock(&self.0.lacks);
+        let mut names: Vec<String> = CONSOLE
+            .iter()
+            .filter(|p| !lacks.contains(p))
+            .filter_map(|p| Path::new(p).strip_prefix(dir).ok()?.iter().next())
+            .map(|name| name.to_str().unwrap().to_owned())
+            .collect();
+        names.dedup();
+        Ok(names)
+    }
 
     fn derive_view(&self, keep: &[String]) -> io::Result<Vec<String>> {
         self.0.call(Call::DeriveView(keep.to_vec()));
@@ -1633,6 +1667,143 @@ fn only_gives_the_program_a_narrowed_view() {
         !calls.iter().any(|c| matches!(c, Call::Leaked(_))),
         "{calls:?}"
     );
+}
+
+/// The view asked for keeps, of the paths a program always gets and of the network's, those
+/// the shell's own view has: a desktop terminal's has no `/boot`, and `net` gives the socket
+/// and name services, never the privilege service. A missing network does not stop the start.
+#[test]
+fn a_narrowed_view_keeps_what_the_shells_own_view_has() {
+    let desktop = &["/boot"][..];
+    let offline = &["/svc/dns", "/svc/net"][..];
+    for (lacks, folders, net, want) in [
+        (
+            &[][..],
+            &["/tmp"][..],
+            false,
+            "/bin /boot /svc/accounts /sys /tmp",
+        ),
+        (
+            &[],
+            &["/tmp"],
+            true,
+            "/bin /boot /svc/accounts /svc/dns /svc/net /sys /tmp",
+        ),
+        (desktop, &["/tmp"], false, "/bin /svc/accounts /sys /tmp"),
+        (
+            desktop,
+            &[],
+            true,
+            "/bin /svc/accounts /svc/dns /svc/net /sys",
+        ),
+        (offline, &[], true, "/bin /boot /svc/accounts /sys"),
+    ] {
+        let mut h = Harness::new(true);
+        *lock(&h.world.lacks) = lacks.to_vec();
+        let n = Narrowing {
+            folders: folders.iter().map(Into::into).collect(),
+            net,
+        };
+        let script = format!("{ONLY_VAR}={} ./emit hi", quote(&n.encode()));
+        assert_eq!(h.run(&script, none), 0, "{want}");
+        assert_eq!(h.read("stdout"), "hi\n", "{want}");
+        let keep: Vec<String> = want.split(' ').map(String::from).collect();
+        let calls = h.world.calls();
+        let asked: Vec<&Call> = calls
+            .iter()
+            .filter(|c| matches!(c, Call::NamesIn(_) | Call::DeriveView(_)))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                &Call::NamesIn("/".into()),
+                &Call::NamesIn("/svc".into()),
+                &Call::DeriveView(keep)
+            ]
+        );
+    }
+}
+
+/// A shell that cannot find out what its own view has starts nothing narrowed: no view asked
+/// for, no job, no process, the reason on stderr. A command that is not narrowed never asks.
+#[test]
+fn an_unreadable_view_starts_nothing_narrowed() {
+    for dir in ["/", "/svc"] {
+        let mut h = Harness::new(true);
+        *lock(&h.world.failing_names) = Some(dir);
+        let n = Narrowing {
+            folders: vec!["/tmp".into()],
+            net: true,
+        };
+        let status = h.run(
+            &format!("{ONLY_VAR}={} ./emit hi", quote(&n.encode())),
+            none,
+        );
+        assert_ne!(status, 0);
+        assert_eq!(h.read("stdout"), "");
+        let err = h.read("stderr");
+        assert!(
+            err.contains("only: cannot tell what this shell's view has: nsd answered nothing"),
+            "{err}"
+        );
+        assert!(h.world.spawns().is_empty());
+        let calls = h.world.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c, Call::DeriveView(_) | Call::CreateJob(_))),
+            "{calls:?}"
+        );
+        assert_eq!(h.run("./emit plain", none), 0);
+    }
+}
+
+/// Fude's own launcher around this one, as the shell on Sumi has it: a `net` the session
+/// cannot give is said on the command's stderr and the command runs, with the view the
+/// session can give.
+#[test]
+fn a_missing_network_is_said_and_the_command_runs() {
+    type Shell = ShellExtensionsImpl<DefaultErrorFormatter, FudeLauncher<Launcher<Fake>>>;
+    let h = Harness::new(true);
+    *lock(&h.world.lacks) = vec!["/boot", "/svc/net", "/svc/dns"];
+    let launcher = FudeLauncher::new(h.launcher.clone(), LaunchLog::default(), false);
+    let status = h.runtime.block_on(async {
+        let mut shell = fude::build_fude_shell::<Shell>(
+            &fude::ShellOptions::default(),
+            launcher.handing_off(true),
+        )
+        .await
+        .unwrap();
+        for (fd, name) in [
+            (OpenFiles::STDOUT_FD, "stdout"),
+            (OpenFiles::STDERR_FD, "stderr"),
+        ] {
+            let file = std::fs::File::create(h.path(name)).unwrap();
+            shell
+                .open_files_mut()
+                .set_fd(fd, OpenFile::File(Arc::new(file)));
+        }
+        let params = shell.default_exec_params();
+        let _ = shell
+            .run_string(
+                "only net -- ./emit hi; reach only net -- ./emit",
+                &brush_core::SourceInfo::default(),
+                &params,
+            )
+            .await;
+        shell.last_exit_status()
+    });
+    assert_eq!(status, 0);
+    assert_eq!(h.read("stderr"), format!("only: {NO_NETWORK}\n"));
+    let keep = ["/bin", "/svc/accounts", "/sys"].map(String::from).to_vec();
+    assert_eq!(
+        h.read("stdout"),
+        format!(
+            "hi\n./emit: ◇ {} +terminal  (only net)\nreach: {NO_NETWORK}\n",
+            keep.join(" ")
+        )
+    );
+    assert_eq!(h.world.count(&Call::DeriveView(keep)), 1);
 }
 
 /// Every program a launch starts unnarrowed gets the session (phase 7.6 Task 4c, spec §5.4):

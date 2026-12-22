@@ -253,6 +253,9 @@ const BOX: Step<'static> = Step::Expect {
 /// 4. When the other side of `nc -l` ends, the prompt is back though no input ended, and the
 ///    next line reaches the shell whole.
 /// 5. Ctrl+C on `ping`: the statistics, once, and the exit code of a run with replies.
+/// 6. Fude's `only`: `net` gives a program sockets and names, a folder alone gives neither, and
+///    `reach` says what `net` keeps. `/svc/privilege` is not among it, so `nc -l` on every
+///    address is refused with no admin box.
 pub const FUDE: &[Step] = &[
     // The peers' failures, from before the login on ([`crate::NET_PEERS_FAIL_ON`]).
     Step::Forbid {
@@ -376,6 +379,36 @@ pub const FUDE: &[Step] = &[
     out("n15.out: 0"),
     LIMIT,
     out("n16.out: 1"),
+    // 6.
+    Step::Type("only net -- ping -c 1 127.0.0.1 > n17.out 2>&1\n"),
+    LIMIT,
+    out("n17.out: 1 packets transmitted, 1 packets received, 0.0% packet loss"),
+    Step::Type("only net -- host localhost > n18.out 2>&1; echo $? > n19.out\n"),
+    LIMIT,
+    out("n18.out: localhost has address 127.0.0.1"),
+    LIMIT,
+    out("n19.out: 0"),
+    Step::Type("only /tmp -- ping -c 1 127.0.0.1 2> n20.out; echo $? > n21.out\n"),
+    LIMIT,
+    out("n20.out: ping: no /svc/net here"),
+    LIMIT,
+    out("n21.out: 69"),
+    Step::Type("reach only net -- ping > n22.out\n"),
+    LIMIT,
+    out("n22.out: ping: ◇ /bin /boot /svc/accounts /svc/dns /svc/net /sys +terminal  (only net)"),
+    Step::Forbid {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    Step::Type("only net -- nc -l 8080 2> n23.out; echo $? > n24.out\n"),
+    LIMIT,
+    out("n23.out: nc: listen on 0.0.0.0 port 8080 (tcp) failed: privd: status -100"),
+    LIMIT,
+    out("n24.out: 1"),
+    Step::Allow {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
 ];
 
 #[cfg(test)]
@@ -655,6 +688,63 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(made.len(), 16);
+        assert_eq!(made.len(), 24);
+    }
+
+    /// What `fude-net` waits for of narrowed commands is what the tools and Fude say: `ping`
+    /// without the network, `nc` without `privd`, and in `reach`'s line every path that `net`
+    /// keeps, in order, `/svc/privilege` not among them.
+    #[test]
+    fn narrowed_commands_say_what_fude_net_waits_for() {
+        let waits = awaited(FUDE);
+        let narrow = include_str!("../../fude/src/narrow.rs");
+        let listed = |name: &str| {
+            let (_, rest) = narrow.split_once(&format!("pub const {name}: ")).unwrap();
+            let (_, rest) = rest.split_once(" = [").unwrap();
+            let (list, _) = rest.split_once("];").unwrap();
+            list.split(',')
+                .map(|path| path.trim().trim_matches('"').to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut keeps = [listed("ALWAYS_KEPT"), listed("NETWORK")].concat();
+        keeps.sort();
+        assert!(narrow.contains("pub const MARK: char = '◇';"));
+        assert!(narrow.contains("\"{MARK} {} +terminal\", self.keeps(shell).join(\" \")"));
+        let builtins = include_str!("../../fude/src/builtins.rs");
+        assert!(builtins.contains("\"{cmd}: {}  ({why})\""));
+        let line = format!("n22.out: ping: ◇ {} +terminal  (only net)", keeps.join(" "));
+        assert!(waits.contains(&&*line), "{line}");
+
+        let ping = include_str!("../../user-std/tools/src/ping.rs");
+        assert!(ping.contains("NOT_FOUND => \"ping: no /svc/net here\""));
+        assert!(ping.contains("pub const EXIT_NO_SERVICE: u8 = 69;"));
+        assert!(waits.contains(&"n20.out: ping: no /svc/net here"));
+        assert!(waits.contains(&"n21.out: 69"));
+
+        let nc = include_str!("../../user-std/tools/src/nc.rs");
+        assert!(nc.contains("\"nc: listen on {addr} port {port} ({}) failed: {}\""));
+        assert!(nc.contains("other => format!(\"privd: status {other}\")"));
+        let line = format!(
+            "n23.out: nc: listen on 0.0.0.0 port 8080 (tcp) failed: privd: status {}",
+            sumi_proto::NOT_FOUND
+        );
+        assert!(waits.contains(&&*line), "{line}");
+    }
+
+    /// `nc -l` under `only net` cannot ask for a grant: an admin box from its start to its exit
+    /// code fails the boot, and no box is awaited in between.
+    #[test]
+    fn a_narrowed_listener_raises_no_box() {
+        let at = |step: Step| FUDE.iter().position(|s| *s == step).unwrap();
+        let (tag, text) = ("dispd", "prompt on 2");
+        assert_eq!(BOX, Step::Expect { tag, text });
+        let forbidden = at(Step::Forbid { tag, text });
+        let typed = at(Step::Type(
+            "only net -- nc -l 8080 2> n23.out; echo $? > n24.out\n",
+        ));
+        let ended = at(out("n24.out: 1"));
+        let allowed = at(Step::Allow { tag, text });
+        assert!(forbidden < typed && typed < ended && ended < allowed);
+        assert!(!FUDE[forbidden..allowed].contains(&BOX));
     }
 }

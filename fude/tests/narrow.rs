@@ -11,16 +11,98 @@ use brush_core::extensions::{DefaultErrorFormatter, ProcessLauncher, ShellExtens
 use brush_core::openfiles::{OpenFile, OpenFiles};
 use brush_core::processes::{ChildProcess, LaunchRequest};
 use fude::builtins::HasPolicy as _;
-use fude::launcher::{FudeLauncher, LaunchLog, LaunchRecord};
-use fude::narrow::{Narrowing, ONLY_VAR, Policy, quote};
+use fude::launcher::{FudeLauncher, HasView, LaunchLog, LaunchRecord};
+use fude::narrow::{NO_NETWORK, Narrowing, ONLY_VAR, Policy, ShellView, quote};
 
 /// A launch's environment.
 type Env = Vec<(String, String)>;
 
-/// Starts nothing; remembers the environment each launch got.
-#[derive(Clone, Default)]
+/// What a console session's view has (`sumi_config::session_view::KEEP`).
+const CONSOLE: &[&str] = &[
+    "/boot",
+    "/sys",
+    "/bin",
+    "/usr",
+    "/applications",
+    "/svc/accounts",
+    "/svc/privilege",
+    "/svc/devices",
+    "/svc/log",
+    "/svc/net",
+    "/svc/dns",
+    "/tmp",
+    "/home",
+    "/etc",
+    "/var",
+    "/dev/rtc0",
+];
+
+/// What a desktop terminal's view has (`appd::terminal::VIEW`): no `/boot`.
+const DESKTOP: &[&str] = &[
+    "/bin",
+    "/usr",
+    "/applications",
+    "/sys",
+    "/etc",
+    "/home",
+    "/tmp",
+    "/svc/accounts",
+    "/svc/privilege",
+    "/svc/net",
+    "/svc/dns",
+];
+
+/// `paths` without `lacking`.
+fn without(paths: &[&'static str], lacking: &[&str]) -> Vec<&'static str> {
+    let has = |p: &&&'static str| !lacking.contains(*p);
+    paths.iter().filter(has).copied().collect()
+}
+
+/// The names in the directory `dir` of a view that has `paths`.
+fn names(paths: &[&str], dir: &str) -> Vec<String> {
+    let below = |p: &&str| {
+        std::path::Path::new(p)
+            .strip_prefix(dir)
+            .ok()?
+            .iter()
+            .next()?
+            .to_str()
+            .map(String::from)
+    };
+    let mut names: Vec<String> = paths.iter().filter_map(below).collect();
+    names.dedup();
+    names
+}
+
+/// A shell's view that has `paths`, as Fude reads it.
+fn view(paths: &[&str]) -> ShellView {
+    ShellView::read(|dir| Ok(names(paths, dir))).unwrap()
+}
+
+/// Starts nothing; remembers the environment each launch got. The shell's own view has
+/// `view`; without one it cannot be read.
+#[derive(Clone)]
 struct Fake {
     env: Arc<Mutex<Vec<Env>>>,
+    view: Option<Vec<&'static str>>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self {
+            env: Arc::default(),
+            view: Some(CONSOLE.to_vec()),
+        }
+    }
+}
+
+impl HasView for Fake {
+    fn shell_view(&self) -> std::io::Result<ShellView> {
+        ShellView::read(|dir| match &self.view {
+            Some(paths) => Ok(names(paths, dir)),
+            None => Err(std::io::Error::other("nsd answered nothing")),
+        })
+    }
 }
 
 impl Fake {
@@ -53,16 +135,27 @@ struct T {
 
 impl T {
     async fn new() -> Self {
-        Self::with_launcher(|l| l).await
+        Self::with_launcher(Fake::default(), |l| l).await
     }
 
     /// With a launcher that hands each narrowing on, as it does on Sumi.
     async fn handing_off() -> Self {
-        Self::with_launcher(|l| l.handing_off(true)).await
+        Self::with_launcher(Fake::default(), |l| l.handing_off(true)).await
     }
 
-    async fn with_launcher(f: impl FnOnce(FudeLauncher<Fake>) -> FudeLauncher<Fake>) -> Self {
-        let fake = Fake::default();
+    /// [`Self::handing_off`], in a shell whose own view has `view` (`None`: cannot be read).
+    async fn in_view(view: Option<Vec<&'static str>>) -> Self {
+        let fake = Fake {
+            view,
+            ..Fake::default()
+        };
+        Self::with_launcher(fake, |l| l.handing_off(true)).await
+    }
+
+    async fn with_launcher(
+        fake: Fake,
+        f: impl FnOnce(FudeLauncher<Fake>) -> FudeLauncher<Fake>,
+    ) -> Self {
         let launcher = f(FudeLauncher::new(fake.clone(), LaunchLog::default(), false));
         let mut shell =
             fude::build_fude_shell::<Host>(&fude::ShellOptions::default(), launcher.clone())
@@ -307,7 +400,10 @@ async fn nested_only_intersects() {
     assert_eq!(code, 0, "{err}");
     let n = narrowing(&t);
     assert!(n.folders.is_empty());
-    assert_eq!(n.keeps(), ["/bin", "/boot", "/svc/accounts", "/sys"]);
+    assert_eq!(
+        n.keeps(&view(CONSOLE)),
+        ["/bin", "/boot", "/svc/accounts", "/sys"]
+    );
     assert!(
         err.contains(&format!(
             "only: {}: outside the enclosing only; left out",
@@ -363,7 +459,7 @@ async fn only_takes_a_file() {
         file.display().to_string(),
     ];
     want.sort_by(|a, b| std::path::Path::new(a).cmp(std::path::Path::new(b)));
-    assert_eq!(handed.keeps(), want);
+    assert_eq!(handed.keeps(&view(CONSOLE)), want);
     let (code, _, err) = t.run("only project/nope.txt -- ./prog").await;
     assert_eq!(code, 2);
     assert!(
@@ -564,7 +660,7 @@ fn only_always_keeps_sys_and_bin() {
             folders: folders.iter().map(PathBuf::from).collect(),
             net: false,
         }
-        .keeps()
+        .keeps(&view(CONSOLE))
     };
     for folders in [&[][..], &["/tmp/a"], &["/home/test", "/tmp"]] {
         let kept = keeps(folders);
@@ -591,7 +687,7 @@ fn only_always_keeps_sys_and_bin() {
             folders: vec!["/a".into()],
             net: false
         }
-        .describe_view(),
+        .describe_view(&view(CONSOLE)),
         "◇ /a /bin /boot /svc/accounts /sys +terminal"
     );
 }
@@ -609,9 +705,9 @@ fn a_narrowed_view_keeps_the_folders_and_what_a_program_always_gets() {
     let keeps = |folders: &[&str]| {
         Narrowing {
             folders: folders.iter().map(PathBuf::from).collect(),
-            net: true,
+            net: false,
         }
-        .keeps()
+        .keeps(&view(CONSOLE))
     };
     assert_eq!(keeps(&[]), ["/bin", "/boot", "/svc/accounts", "/sys"]);
     assert_eq!(
@@ -644,6 +740,213 @@ fn a_narrowed_view_keeps_the_folders_and_what_a_program_always_gets() {
     // (`a_hand_off_that_is_not_plain_does_not_decode`), so the command is refused.
 }
 
+/// What the shell's own view lacks of the paths kept unasked is left out (a desktop
+/// terminal's view has no `/boot`), and nothing takes its place; a folder the user named is
+/// kept whether the view has it or not, so that `nsd` refuses the view.
+#[test]
+fn only_what_the_shells_view_has_is_kept_unasked() {
+    let n = |folders: &[&str]| Narrowing {
+        folders: folders.iter().map(PathBuf::from).collect(),
+        net: false,
+    };
+    let keeps = |folders: &[&str], paths: &[&str]| n(folders).keeps(&view(paths));
+    assert_eq!(keeps(&[], DESKTOP), ["/bin", "/svc/accounts", "/sys"]);
+    assert_eq!(
+        keeps(&["/tmp"], DESKTOP),
+        ["/bin", "/svc/accounts", "/sys", "/tmp"]
+    );
+    assert_eq!(
+        n(&["/tmp"]).describe_view(&view(DESKTOP)),
+        "◇ /bin /svc/accounts /sys /tmp +terminal"
+    );
+    // No service directory at all, and a view with nothing.
+    assert_eq!(keeps(&["/a"], &["/sys", "/a"]), ["/a", "/sys"]);
+    assert!(keeps(&[], &[]).is_empty());
+    // Named, so required: `/boot` itself, a path inside it, a folder nothing has.
+    for named in ["/boot", "/boot/bin", "/nowhere", "/svc/net"] {
+        let kept = keeps(&[named], &without(DESKTOP, &["/svc/net"]));
+        assert!(kept.iter().any(|k| k == named), "{named}: {kept:?}");
+    }
+    // Inside one the view has, it goes, as before; and `/` keeps everything.
+    assert_eq!(
+        keeps(&["/bin/ls", "/svc"], DESKTOP),
+        ["/bin", "/svc", "/sys"]
+    );
+    assert_eq!(keeps(&["/", "/tmp"], DESKTOP), ["/"]);
+    // A name that only starts the same is not the path.
+    assert_eq!(
+        keeps(&[], &["/system", "/bin2", "/svc/accounts2", "/boot"]),
+        ["/boot"]
+    );
+}
+
+/// `net` gives the socket service and the name service, each if the shell's view has it, and
+/// never the privilege service; without `net` neither is kept unless the user named it or a
+/// folder above it.
+#[test]
+fn net_keeps_the_network_services_the_shell_has() {
+    let n = |folders: &[&str], net: bool| Narrowing {
+        folders: folders.iter().map(PathBuf::from).collect(),
+        net,
+    };
+    assert_eq!(
+        n(&[], true).keeps(&view(DESKTOP)),
+        ["/bin", "/svc/accounts", "/svc/dns", "/svc/net", "/sys"]
+    );
+    assert_eq!(
+        n(&["/tmp"], true).keeps(&view(CONSOLE)),
+        [
+            "/bin",
+            "/boot",
+            "/svc/accounts",
+            "/svc/dns",
+            "/svc/net",
+            "/sys",
+            "/tmp"
+        ]
+    );
+    for (lacking, kept, lacks) in [
+        (&["/svc/dns"][..], &["/svc/net"][..], false),
+        (&["/svc/net"], &["/svc/dns"], true),
+        (&["/svc/net", "/svc/dns"], &[], true),
+    ] {
+        let has = view(&without(CONSOLE, lacking));
+        let mut want = vec!["/bin", "/boot", "/svc/accounts"];
+        want.extend(kept);
+        want.push("/sys");
+        assert_eq!(n(&[], true).keeps(&has), want, "without {lacking:?}");
+        assert_eq!(n(&[], true).lacks_network(&has), lacks, "{lacking:?}");
+        assert!(!n(&[], false).lacks_network(&has), "not asked for");
+    }
+    for paths in [CONSOLE, DESKTOP] {
+        let has = view(paths);
+        for folders in [&[][..], &["/tmp"], &["/home", "/svc/log"]] {
+            let kept = n(folders, false).keeps(&has);
+            assert!(
+                !kept.iter().any(|k| k == "/svc/net" || k == "/svc/dns"),
+                "{kept:?}"
+            );
+            let kept = n(folders, true).keeps(&has);
+            assert!(!kept.iter().any(|k| k == "/svc/privilege"), "{kept:?}");
+        }
+        assert!(!n(&[], true).lacks_network(&has));
+    }
+    // Named by the user: the path itself, or a folder above it, which holds both once.
+    assert_eq!(
+        n(&["/svc/net"], false).keeps(&view(DESKTOP)),
+        ["/bin", "/svc/accounts", "/svc/net", "/sys"]
+    );
+    assert_eq!(
+        n(&["/svc"], true).keeps(&view(DESKTOP)),
+        ["/bin", "/svc", "/sys"]
+    );
+    assert_eq!(n(&["/"], true).keeps(&view(DESKTOP)), ["/"]);
+}
+
+/// The view is read from its `/` and `/svc` directories alone, `/svc` only where there is one;
+/// either failing is an error, never a guess at what the view has.
+#[test]
+fn a_view_that_cannot_be_read_is_an_error() {
+    let asked = Mutex::new(Vec::new());
+    let read = |paths: &'static [&'static str], failing: &'static str| {
+        ShellView::read(|dir| {
+            asked.lock().unwrap().push(dir.to_owned());
+            if dir == failing {
+                return Err(std::io::Error::other("nsd answered nothing"));
+            }
+            Ok(names(paths, dir))
+        })
+    };
+    assert!(read(CONSOLE, "/").is_err());
+    assert!(read(CONSOLE, "/svc").is_err());
+    asked.lock().unwrap().clear();
+    assert!(read(CONSOLE, "").is_ok());
+    assert!(read(&["/bin"], "/svc").is_ok(), "no /svc to read");
+    assert_eq!(*asked.lock().unwrap(), ["/", "/svc", "/"]);
+}
+
+/// Where narrowing is enforced, `net` in a session without the network runs the command
+/// without it, and says so once on the command's stderr: from `only`, nested or not, and from
+/// a rule. With the network, or without `net`, nothing is said.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_without_the_network_says_so_once() {
+    let mut t = T::in_view(Some(without(DESKTOP, &["/svc/net", "/svc/dns"]))).await;
+    t.run("always ruled = net").await;
+    for (script, line) in [
+        ("only net -- ./prog", "only: "),
+        ("only net project -- only net -- ./prog", "only: "),
+        ("__FUDE_ONLY=net ./prog", "only: "),
+        ("./ruled", "fude: ./ruled: "),
+    ] {
+        let before = t.launches().len();
+        let (code, _, err) = t.run(script).await;
+        assert_eq!(code, 0, "{script}: {err}");
+        assert_eq!(err, format!("{line}{NO_NETWORK}\n"), "{script}");
+        assert_eq!(t.launches().len(), before + 1, "{script}");
+    }
+    let (_, _, err) = t.run("only project -- ./prog").await;
+    assert_eq!(err, "");
+    // After the line that says a rule is replaced, on a line of its own.
+    let (_, _, err) = t.run("only net -- ./ruled").await;
+    assert_eq!(err.lines().count(), 2, "{err}");
+    assert!(err.ends_with(&format!("only: {NO_NETWORK}\n")), "{err}");
+
+    let mut t = T::in_view(Some(DESKTOP.to_vec())).await;
+    t.run("always ruled = net").await;
+    let (code, _, err) = t.run("only net -- ./prog; ./ruled").await;
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(t.launches().len(), 2);
+}
+
+/// `reach`, where narrowing is enforced, shows the very paths the launcher asks `nsd` for,
+/// and says when the session has no network to give; a view it cannot read is an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn reach_shows_what_the_view_would_keep() {
+    let mut t = T::in_view(Some(DESKTOP.to_vec())).await;
+    t.run("always npm = /tmp net").await;
+    let (code, out, err) = t.run("reach npm install").await;
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(
+        out,
+        "npm: ◇ /bin /svc/accounts /svc/dns /svc/net /sys /tmp +terminal  (rule: always npm = /tmp net)\n"
+    );
+    let (_, out, _) = t.run("reach only /tmp -- claude").await;
+    assert_eq!(
+        out,
+        "claude: ◇ /bin /svc/accounts /sys /tmp +terminal  (only /tmp)\n"
+    );
+
+    let mut t = T::in_view(Some(without(CONSOLE, &["/svc/net", "/svc/dns"]))).await;
+    let (code, out, _) = t.run("reach only net -- claude").await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        format!(
+            "claude: ◇ /bin /boot /svc/accounts /sys +terminal  (only net)\nreach: {NO_NETWORK}\n"
+        )
+    );
+
+    let mut t = T::in_view(None).await;
+    let (code, out, err) = t.run("reach only net -- claude").await;
+    assert_eq!((code, out.as_str()), (2, ""));
+    assert_eq!(
+        err,
+        "reach: cannot tell what this shell's view has: nsd answered nothing\n"
+    );
+    // `only net` cannot say whether there is a network: it starts nothing.
+    let (code, _, err) = t.run("only net -- ./prog").await;
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("only: cannot tell what this shell's view has: nsd answered nothing"),
+        "{err}"
+    );
+    assert!(t.fake.env.lock().unwrap().is_empty());
+    // Nothing narrows it: nothing to read.
+    let (code, out, _) = t.run("reach claude").await;
+    assert_eq!(code, 0, "{out}");
+    assert!(t.launches().is_empty());
+}
+
 /// Plan 7e Task 4 review I1: a folder whose name holds a newline (or a backslash) is one
 /// folder, however the hand-off splits its text; the view keeps exactly it.
 #[test]
@@ -656,7 +959,7 @@ fn any_name_crosses_the_hand_off_as_one_folder() {
         };
         let back = Narrowing::decode(&n.encode());
         assert_eq!(back.as_ref(), Some(&n), "{name:?}");
-        let keeps = back.unwrap().keeps();
+        let keeps = back.unwrap().keeps(&view(CONSOLE));
         assert_eq!(
             keeps,
             [
@@ -728,7 +1031,7 @@ async fn only_with_a_newline_in_a_name_keeps_exactly_that_folder() {
     ];
     keeps.extend(want.folders.iter().map(|f| f.to_str().unwrap().to_owned()));
     keeps.sort_by(|a, b| std::path::Path::new(a).cmp(std::path::Path::new(b)));
-    assert_eq!(got.keeps(), keeps);
+    assert_eq!(got.keeps(&view(CONSOLE)), keeps);
 }
 
 /// Plan 7e Task 4 review M1: an `__FUDE_ONLY` that doesn't decode refuses the command.

@@ -7,12 +7,24 @@ use brush_core::builtins::{
 };
 use brush_core::{ExecutionContext, ExecutionResult, ShellExtensions};
 
-use crate::narrow::{self, Narrowing, ONLY_VAR, Rule, SharedPolicy, quote, split_only};
+use crate::narrow::{
+    self, NO_NETWORK, Narrowing, ONLY_VAR, Rule, SharedPolicy, ShellView, quote, split_only,
+};
 
 /// A launcher that carries Fude's narrowing policy.
 pub trait HasPolicy {
     /// The shared policy.
     fn policy(&self) -> &SharedPolicy;
+
+    /// Whether narrowing is enforced: on Sumi, not on the host.
+    fn enforces(&self) -> bool;
+
+    /// What the shell's own view has, where narrowing is enforced.
+    ///
+    /// # Errors
+    ///
+    /// If that cannot be found out.
+    fn shell_view(&self) -> std::io::Result<ShellView>;
 }
 
 fn words(invocation: Invocation<'_>) -> Vec<String> {
@@ -95,7 +107,7 @@ const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or fi
 
 /// `only`'s help on Sumi, where it is enforced (plan 7e Task 4).
 #[cfg(target_os = "sumi")]
-const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal, plus programs (/boot, /bin), the system's files (/sys) and the account query (/svc/accounts); nothing else is in its view. It narrows programs: a builtin, function or alias is refused (give the program's path), and so is a variable assignment before the command (give the program a variable through env: only . -- env V=1 prog). Inside another only, it narrows that one further. The network waits for networking (phase 11): with net the command runs without it.";
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal, plus what the shell itself has of programs (/boot, /bin), the system's files (/sys) and the account query (/svc/accounts); nothing else is in its view. It narrows programs: a builtin, function or alias is refused (give the program's path), and so is a variable assignment before the command (give the program a variable through env: only . -- env V=1 prog). Inside another only, it narrows that one further. The network is sockets and names (/svc/net, /svc/dns), never the right to listen for other machines or to change its settings; in a session without it the command runs without it, and Fude says so.";
 
 words_builtin!(
     OnlyCommand,
@@ -204,17 +216,14 @@ where
             }
             n = inside;
         }
-        #[cfg(not(target_os = "sumi"))]
-        writeln!(
-            context.stderr(),
-            "only: narrowing not enforced on this host: {} runs with everything your account can reach (on Sumi it would get {})",
-            cmd[0],
-            n.describe()
-        )?;
-        // On Sumi the launcher enforces it (plan 7e Task 4); only the network waits.
-        #[cfg(target_os = "sumi")]
-        if n.net {
-            writeln!(context.stderr(), "only: {}", narrow::NET_WAITS)?;
+        // Where the launcher enforces it (plan 7e Task 4), it also says what cannot be given.
+        if !context.shell.process_launcher().enforces() {
+            writeln!(
+                context.stderr(),
+                "only: narrowing not enforced on this host: {} runs with everything your account can reach (on Sumi it would get {})",
+                cmd[0],
+                n.describe()
+            )?;
         }
 
         let script = format!(
@@ -247,20 +256,29 @@ where
         let cwd = context.shell.working_dir().to_owned();
         let reached = narrow::lock(&policy(&context)).reach(&self.args, &cwd);
         match reached {
-            #[cfg(not(target_os = "sumi"))]
-            Ok(Some((cmd, n, why))) => {
+            Ok(Some((cmd, n, why))) if !context.shell.process_launcher().enforces() => {
                 writeln!(context.stdout(), "{cmd}: {}  ({why})", n.describe())?;
                 writeln!(
                     context.stdout(),
                     "reach: not enforced on this host; here {cmd} still gets everything your account can reach"
                 )?;
             }
-            // On Sumi: exactly what its view keeps (plan 7e Task 4).
-            #[cfg(target_os = "sumi")]
+            // Exactly what its view keeps (plan 7e Task 4).
             Ok(Some((cmd, n, why))) => {
-                writeln!(context.stdout(), "{cmd}: {}  ({why})", n.describe_view())?;
-                if n.net {
-                    writeln!(context.stdout(), "reach: {}", narrow::NET_WAITS)?;
+                let shell = match context.shell.process_launcher().shell_view() {
+                    Ok(shell) => shell,
+                    Err(e) => {
+                        writeln!(context.stderr(), "reach: {e}")?;
+                        return Ok(status(2));
+                    }
+                };
+                writeln!(
+                    context.stdout(),
+                    "{cmd}: {}  ({why})",
+                    n.describe_view(&shell)
+                )?;
+                if n.lacks_network(&shell) {
+                    writeln!(context.stdout(), "reach: {NO_NETWORK}")?;
                 }
             }
             Ok(None) => {

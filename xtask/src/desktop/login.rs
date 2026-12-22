@@ -357,11 +357,15 @@ pub(crate) fn check_machine(
         Monitor(&path_draft),
         Type(" -c 'echo reviewed > pathcheck'\n"),
         Pause(500),
-        // Phase 11 milestone 4, Task 12: Suzuri's view has `netd` and `dnsd`
-        // (`appd::terminal::VIEW`). Nothing in the window reaches the log, so the window closes
-        // only if both tools ended well; the capture shows what they said.
-        Type("ping -c 1 127.0.0.1 && host localhost && touch netcheck\n"),
-        Pause(1500),
+        // Phase 11 milestone 4, Tasks 12 and 15: Suzuri's view has `netd` and `dnsd` but no
+        // `/boot` (`appd::terminal::VIEW`), and Fude's `only` narrows it all the same. Nothing
+        // in the window reaches the log, so the window closes only if every command ended
+        // well; the capture shows what they said, `only net`'s `ping` last.
+        Type(
+            "ping -c 1 127.0.0.1 && host localhost && only /tmp -- ls /tmp \
+             && only net -- ping -c 1 127.0.0.1 && touch netcheck\n",
+        ),
+        Pause(3000),
         Monitor(&network_tools),
         Type("grep '^reviewed$' pathcheck && ls netcheck && exit\n"),
         Expect {

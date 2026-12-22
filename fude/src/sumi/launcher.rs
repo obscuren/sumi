@@ -72,8 +72,10 @@
 //!   [`FudeLauncher`](crate::launcher::FudeLauncher)) gets a view of the shell's own from
 //!   `nsd` that keeps only [`Narrowing::keeps`] ([`Spawner::derive_view`]: paths inside a
 //!   mount are sub-mounts), as its `ns`; the variable is taken out first, so no program sees
-//!   it. The view is made before anything else of the launch: one `nsd` will not make (or a
-//!   variable that does not decode) starts nothing, and the command fails with the reason.
+//!   it. What is kept unasked, and for `net`, depends on what the shell's own view has, read
+//!   at each narrowed launch ([`Spawner::names_in`]). The view is made before anything else of
+//!   the launch: one `nsd` will not make, a shell's view that cannot be read or a variable
+//!   that does not decode starts nothing, and the command fails with the reason.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _, Seek as _, Write as _};
@@ -89,7 +91,8 @@ use brush_core::openfiles::{OpenFile, OpenFiles};
 use brush_core::processes::{ChildProcess, LaunchRequest, ProcessGroup};
 use tokio::sync::watch;
 
-use crate::narrow::{Narrowing, ONLY_VAR};
+use crate::launcher::HasView;
+use crate::narrow::{Narrowing, ONLY_VAR, ShellView};
 
 /// A process ID, as brush knows it: the system's pid.
 pub type Pid = i32;
@@ -409,6 +412,13 @@ pub trait Spawner: Send + Sync + Sized + 'static {
     type Ctl: ChildCtl;
     /// A connection to a view of the namespace (a narrowed program's `ns`).
     type View: Send + 'static;
+
+    /// The names in the directory `dir` of the spawner's own view (for [`ShellView::read`]).
+    ///
+    /// # Errors
+    ///
+    /// If `nsd` does not list it.
+    fn names_in(&self, dir: &str) -> io::Result<Vec<String>>;
 
     /// A new view of the spawner's own that keeps only `keep` (absolute paths, none at or
     /// inside another: [`Narrowing::keeps`]), for a narrowed program (plan 7e Task 4).
@@ -1295,7 +1305,11 @@ impl<S: Spawner> Launcher<S> {
         // Narrowed: its view first, so that a refusal starts nothing.
         let ns = match take_narrowing(&mut request.env)? {
             Some(narrowing) => {
-                Some(inner.spawner.derive_view(&narrowing.keeps()).map_err(|e| {
+                let shell = self
+                    .shell_view()
+                    .map_err(|e| io::Error::new(e.kind(), format!("only: {e}")))?;
+                let keep = narrowing.keeps(&shell);
+                Some(inner.spawner.derive_view(&keep).map_err(|e| {
                     io::Error::new(e.kind(), format!("only: no narrower view: {e}"))
                 })?)
             }
@@ -1564,6 +1578,12 @@ impl<S: Spawner> crate::backend::LineHooks for Launcher<S> {
 
     fn after_read(&self) {
         self.begin_run();
+    }
+}
+
+impl<S: Spawner> HasView for Launcher<S> {
+    fn shell_view(&self) -> io::Result<ShellView> {
+        ShellView::read(|dir| self.inner.spawner.names_in(dir))
     }
 }
 

@@ -962,6 +962,22 @@ impl launcher::Spawner for SumiSpawner {
     type Ctl = SumiCtl;
     type View = Owned;
 
+    fn names_in(&self, dir: &str) -> io::Result<Vec<String>> {
+        let said = |s| io::Error::other(format!("nsd answered {} for {dir}", StatusName(s)));
+        let view = ns::root().ok_or_else(|| io::Error::other("the shell has no namespace"))?;
+        let deadline = deadline_after(ANSWER_NS);
+        let opened = ns::open(view, dir, 0, deadline);
+        let _ = handle_close(view);
+        let (conn, _) = opened.map_err(said)?;
+        let entries = ns::read_dir(conn, deadline);
+        let _ = handle_close(conn);
+        Ok(entries
+            .map_err(said)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
     fn derive_view(&self, keep: &[String]) -> io::Result<Owned> {
         let view = ns::root().ok_or_else(|| io::Error::other("the shell has no namespace"))?;
         let quota = match quota_create(VIEW_QUOTA_PAGES) {

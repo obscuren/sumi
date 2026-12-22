@@ -10,12 +10,25 @@
 //! account can. Fude says so every time narrowing would apply, records what the
 //! command would have got, and runs it normally. On Sumi it is enforced (plan 7e
 //! Task 4): the launcher asks `nsd` for a view of the shell's own that keeps only
-//! [`Narrowing::keeps`] (the folders, and [`ALWAYS_KEPT`]) and gives it to the
-//! program as its `ns`, beside its terminal and standard streams. `net` waits for
-//! networking ([`NET_WAITS`]): the command runs without it.
+//! [`Narrowing::keeps`] and gives it to the program as its `ns`, beside its terminal
+//! and standard streams. The view keeps:
+//! - the folders and files named. One the shell's own view lacks refuses the start;
+//! - [`ALWAYS_KEPT`], each if the shell's own view has it ([`ShellView`]): a desktop
+//!   terminal's has no `/boot`;
+//! - with `net`, [`NETWORK`] (sockets and names), each if the shell's own view has it. In a
+//!   session without the network the command runs without it, and Fude says so
+//!   ([`NO_NETWORK`]). Without `net` neither is kept, unless a folder named covers it.
+//!
+//! `net` never adds `/svc/privilege`, which is where a program asks for a listen grant or
+//! to change network settings. So under `only net` a listener outside loopback (`nc -l`)
+//! and any change to the network stay refused.
+//!
+//! A shell that cannot read its own view starts nothing narrowed: it never guesses what to
+//! keep.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -25,15 +38,64 @@ pub const ONLY_VAR: &str = "__FUDE_ONLY";
 /// The marker for a narrowed command.
 pub const MARK: char = '◇';
 
-/// What a narrowed program always gets in its view on Sumi besides the folders named
-/// (plan 7e Task 4, decided): programs (`/boot`) and the account query (`/svc/accounts`);
-/// and, since phase 7.7, the system image, read-only: `/sys` (the libraries a program is
-/// linked to, and the loader) and `/bin` (the image's programs).
+/// What a narrowed program always gets in its view on Sumi besides the folders named, where
+/// the shell's own view has it (plan 7e Task 4, decided): programs (`/boot`) and the account
+/// query (`/svc/accounts`); and, since phase 7.7, the system image, read-only: `/sys` (the
+/// libraries a program is linked to, and the loader) and `/bin` (the image's programs).
 /// Its terminal comes as handles (`tty`, `fd:0`–`fd:2`), not paths.
 pub const ALWAYS_KEPT: [&str; 4] = ["/boot", "/sys", "/bin", "/svc/accounts"];
 
-/// What Fude says on Sumi when a narrowing lists `net`, until Sumi has networking.
-pub const NET_WAITS: &str = "net waits for networking (phase 11)";
+/// What `net` adds to a narrowed program's view on Sumi, where the shell's own view has it:
+/// `netd`'s sockets and `dnsd`'s names.
+pub const NETWORK: [&str; 2] = ["/svc/net", "/svc/dns"];
+
+/// What Fude says on Sumi when a narrowing lists `net` and the shell's own view has no
+/// `/svc/net` ([`Narrowing::lacks_network`]).
+pub const NO_NETWORK: &str = "this session has no network to give";
+
+/// Which of [`ALWAYS_KEPT`] and [`NETWORK`] the shell's own view has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellView {
+    has: Vec<&'static str>,
+}
+
+impl ShellView {
+    /// Reads it from the directories `/` and `/svc` of the shell's own view, whose names
+    /// `names_in` gives. Opening the services themselves would reach them.
+    ///
+    /// # Errors
+    ///
+    /// `names_in`'s, saying what was not found out: nothing may be started on a guess.
+    pub fn read(names_in: impl Fn(&str) -> io::Result<Vec<String>>) -> io::Result<Self> {
+        let names = |dir| {
+            names_in(dir).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot tell what this shell's view has: {e}"),
+                )
+            })
+        };
+        let root = names("/")?;
+        let svc = if root.iter().any(|name| name == "svc") {
+            names("/svc")?
+        } else {
+            Vec::new()
+        };
+        let has = ALWAYS_KEPT
+            .into_iter()
+            .chain(NETWORK)
+            .filter(|path| match path.strip_prefix("/svc/") {
+                Some(service) => svc.iter().any(|name| name == service),
+                None => root.iter().any(|name| name == &path[1..]),
+            })
+            .collect();
+        Ok(Self { has })
+    }
+
+    fn has(&self, path: &str) -> bool {
+        self.has.contains(&path)
+    }
+}
 
 /// What a narrowed command is given (besides its terminal, which it always gets).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -85,14 +147,19 @@ impl Narrowing {
         Some(Self { folders, net })
     }
 
-    /// The paths a view for this narrowing keeps on Sumi: [`ALWAYS_KEPT`] and the folders,
-    /// normalised, in order, leaving out any path at or inside another one (a view's keeps
-    /// may not overlap: `nsd` refuses them); only `/` if it is among them.
+    /// The paths a view for this narrowing keeps on Sumi: the folders, and what `shell`, the
+    /// shell's own view, has of [`ALWAYS_KEPT`] and, with `net`, of [`NETWORK`]; normalised, in
+    /// order, leaving out any path at or inside another one (a view's keeps may not overlap:
+    /// `nsd` refuses them); only `/` if it is among them. A folder the shell's view lacks is
+    /// still here, so that `nsd` refuses the view.
     #[must_use]
-    pub fn keeps(&self) -> Vec<String> {
+    pub fn keeps(&self, shell: &ShellView) -> Vec<String> {
         let root = Path::new("/");
+        let network: &[&str] = if self.net { &NETWORK } else { &[] };
         let mut paths: Vec<PathBuf> = ALWAYS_KEPT
             .iter()
+            .chain(network)
+            .filter(|path| shell.has(path))
             .map(PathBuf::from)
             .chain(self.folders.iter().map(|f| absolute(root, f)))
             .collect();
@@ -107,6 +174,13 @@ impl Narrowing {
         kept.iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect()
+    }
+
+    /// Whether it lists the network and `shell`, the shell's own view, has none to give: the
+    /// command runs without it, and Fude says [`NO_NETWORK`].
+    #[must_use]
+    pub fn lacks_network(&self, shell: &ShellView) -> bool {
+        self.net && !shell.has("/svc/net")
     }
 
     /// This narrowing inside `outer`, for an `only` run inside another (final review I2): never
@@ -144,10 +218,11 @@ impl Narrowing {
         (n, left_out)
     }
 
-    /// What a view for it holds, in one line: `◇ /a /bin /boot /svc/accounts /sys +terminal`.
+    /// What a view for it holds ([`Self::keeps`]), in one line:
+    /// `◇ /a /bin /boot /svc/accounts /sys +terminal`.
     #[must_use]
-    pub fn describe_view(&self) -> String {
-        format!("{MARK} {} +terminal", self.keeps().join(" "))
+    pub fn describe_view(&self, shell: &ShellView) -> String {
+        format!("{MARK} {} +terminal", self.keeps(shell).join(" "))
     }
 
     /// A one-line description: `◇ /a /b net`, always ending with the terminal.

@@ -8,7 +8,8 @@ use brush_builtins::ShellBuilderExt as _;
 use brush_core::ExecutionResult;
 use brush_core::extensions::{DefaultErrorFormatter, ProcessLauncher, ShellExtensionsImpl};
 use brush_core::processes::{ChildProcess, LaunchRequest};
-use fude::launcher::{FudeLauncher, LaunchKind, LaunchLog};
+use fude::launcher::{FudeLauncher, HasView, LaunchKind, LaunchLog};
+use fude::narrow::ShellView;
 
 /// Starts nothing: counts the requests it gets, and reports each "process"
 /// as exiting with 7.
@@ -26,6 +27,13 @@ impl ProcessLauncher for FakeLauncher {
         Ok(ChildProcess::from_future(std::future::ready(Ok(
             ExecutionResult::new(7),
         ))))
+    }
+}
+
+/// Nothing here is narrowed: its view is never asked for.
+impl HasView for FakeLauncher {
+    fn shell_view(&self) -> std::io::Result<ShellView> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

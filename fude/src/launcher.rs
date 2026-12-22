@@ -19,16 +19,19 @@
 //! [`Rule::refusal`]: crate::narrow::Rule::refusal
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use brush_core::ExecutionResult;
+#[cfg(not(target_os = "sumi"))]
+use brush_core::extensions::DefaultProcessLauncher;
 use brush_core::extensions::ProcessLauncher;
 use brush_core::openfiles::OpenFiles;
 use brush_core::processes::{ChildProcess, LaunchRequest};
 
 use crate::builtins::HasPolicy;
-use crate::narrow::{self, Narrowing, ONLY_VAR, SharedPolicy};
+use crate::narrow::{self, NO_NETWORK, Narrowing, ONLY_VAR, SharedPolicy, ShellView};
 
 /// The variable that marks launches made for a peek (stripped before launch).
 pub const PEEK_VAR: &str = "__FUDE_PEEK";
@@ -94,6 +97,25 @@ pub trait ProcessTracker: Send + Sync {
     fn end(&self, id: u64, kill: bool);
 }
 
+/// A launcher that can say what the shell's own view has: what a narrowed program can be
+/// given. Asked only where narrowing is enforced ([`FudeLauncher::handing_off`]).
+pub trait HasView {
+    /// What the shell's own view has now.
+    ///
+    /// # Errors
+    ///
+    /// If that cannot be found out.
+    fn shell_view(&self) -> std::io::Result<ShellView>;
+}
+
+/// The host has no views.
+#[cfg(not(target_os = "sumi"))]
+impl HasView for DefaultProcessLauncher {
+    fn shell_view(&self) -> std::io::Result<ShellView> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 #[derive(Debug, Default)]
 struct Shared {
     next_peek: u64,
@@ -111,13 +133,13 @@ pub struct FudeLauncher<L> {
     policy: SharedPolicy,
 }
 
-impl<L: ProcessLauncher> Default for FudeLauncher<L> {
+impl<L: ProcessLauncher + HasView> Default for FudeLauncher<L> {
     fn default() -> Self {
         Self::new(L::default(), LaunchLog::default(), false)
     }
 }
 
-impl<L: ProcessLauncher> FudeLauncher<L> {
+impl<L: ProcessLauncher + HasView> FudeLauncher<L> {
     /// Wraps `inner`, recording into `log`; with `echo`, also prints each launch. On Sumi it
     /// hands each narrowing on to `inner` (see [`Self::handing_off`]).
     #[must_use]
@@ -133,7 +155,8 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
     }
 
     /// Whether to hand each launch's narrowing on to `inner` as [`ONLY_VAR`]: on Sumi always,
-    /// since the inner launcher enforces it; elsewhere only to test the hand-off.
+    /// since the inner launcher enforces it; elsewhere only to test the hand-off, and what
+    /// Fude says where narrowing is enforced.
     #[must_use]
     pub const fn handing_off(mut self, on: bool) -> Self {
         self.hand_off = on;
@@ -153,7 +176,8 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
     ///
     /// # Errors
     ///
-    /// When an [`ONLY_VAR`] doesn't decode. The command is then not started.
+    /// When an [`ONLY_VAR`] doesn't decode, or when it lists the network and what the shell's
+    /// own view has cannot be found out. The command is then not started.
     fn prepare(&self, kind: LaunchKind, request: &mut LaunchRequest) -> std::io::Result<Prepared> {
         let mut peek = None;
         let mut only = None;
@@ -210,6 +234,16 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
         if self.hand_off
             && let Some(n) = &narrowing
         {
+            // A peek stays quiet; the inner launcher reads the view for itself.
+            let unsaid = n.net && peek.is_none();
+            if unsaid && n.lacks_network(&self.view_for_only()?) {
+                let who = if by_rule {
+                    format!("fude: {}", request.argv0)
+                } else {
+                    String::from("only")
+                };
+                let _ = writeln!(notice.get_or_insert_default(), "{who}: {NO_NETWORK}");
+            }
             request.env.push((ONLY_VAR.to_owned(), n.encode()));
         }
         // The notice goes where the command's own errors go; a peek stays quiet.
@@ -238,6 +272,13 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
         Ok(Prepared::Go(peek))
     }
 
+    /// What the shell's own view has, to start a narrowed command with.
+    fn view_for_only(&self) -> std::io::Result<ShellView> {
+        self.inner
+            .shell_view()
+            .map_err(|e| std::io::Error::new(e.kind(), format!("only: {e}")))
+    }
+
     /// The narrowing the user's rule for this command gives, if there is a rule, with the
     /// notice to print for it.
     ///
@@ -259,8 +300,7 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
             .resolve_existing(&rule.items, &request.working_dir)
             .map_err(|cause| rule.refusal(&request.argv0, &cause))?;
         // Never pretend: say each time a rule would have applied.
-        #[cfg(not(target_os = "sumi"))]
-        {
+        if !self.hand_off {
             *notice = Some(format!(
                 "fude: {}: rule `always {} = {}` not enforced on this host (on Sumi it would get {})\n",
                 request.argv0,
@@ -268,11 +308,6 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
                 rule.items.join(" "),
                 n.describe()
             ));
-        }
-        // On Sumi it is enforced; only the network waits.
-        #[cfg(target_os = "sumi")]
-        if n.net {
-            *notice = Some(format!("fude: {}: {}\n", request.argv0, narrow::NET_WAITS));
         }
         Ok(Some(n))
     }
@@ -297,13 +332,21 @@ fn say(request: &mut LaunchRequest, text: Option<&str>) {
     }
 }
 
-impl<L> HasPolicy for FudeLauncher<L> {
+impl<L: HasView> HasPolicy for FudeLauncher<L> {
     fn policy(&self) -> &SharedPolicy {
         &self.policy
     }
+
+    fn enforces(&self) -> bool {
+        self.hand_off
+    }
+
+    fn shell_view(&self) -> std::io::Result<ShellView> {
+        self.inner.shell_view()
+    }
 }
 
-impl<L: ProcessLauncher> ProcessLauncher for FudeLauncher<L> {
+impl<L: ProcessLauncher + HasView> ProcessLauncher for FudeLauncher<L> {
     fn spawn(&self, mut request: LaunchRequest) -> Result<ChildProcess, std::io::Error> {
         let peek = match self.prepare(LaunchKind::Spawn, &mut request)? {
             Prepared::Go(peek) => peek,
