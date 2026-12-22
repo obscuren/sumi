@@ -244,8 +244,10 @@ fn help_lists_flags() {
 /// flag of the spec is in the file under each of its names.
 #[test]
 fn completion_matches_parser() {
-    assert_eq!(specs::ALL.len(), 37);
-    for command in ["shutdown", "poweroff", "reboot", "kura"] {
+    assert_eq!(specs::ALL.len(), 43);
+    for command in [
+        "shutdown", "poweroff", "reboot", "kura", "net", "ifconfig", "ping", "host", "nc", "fetch",
+    ] {
         assert_eq!(specs::ALL.iter().filter(|s| s.name == command).count(), 1);
     }
     for spec in specs::ALL {
