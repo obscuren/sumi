@@ -1,28 +1,27 @@
 //! GICv3 ITS for the virt root bus. One MSI-X queue per managed function.
 //! The BSP owns collection zero. Rotate event and LPI together so a late
 //! write from a retired driver cannot signal the next vector owner.
+mod layout;
+
 use super::{clock, gic, paging, pci};
 use crate::sync::IrqSpinLock;
 use core::{arch::asm, cell::UnsafeCell};
+use layout::{DEVICES, EVENTS, FIRST, ITT_BYTES, ITT_START, PAGE, TABLE_BYTES, fits, requester};
 use sumi_abi::{Error, MsiInfo};
 
 const ITS: usize = 0x0808_0000;
-const PAGE: usize = 65536;
-const EVENTS: usize = 1024;
-const DEVICES: [u16; 4] = [0x10, 0x20, 0x28, 0x30];
-// The disk, two input functions and GPU fill the one page reserved for ITTs.
-const ITT_BYTES: usize = 16 * EVENTS;
-const _: () = assert!(DEVICES.len() * ITT_BYTES <= PAGE);
 const VALID: u64 = 1 << 63;
-const FIRST: u32 = 8192;
 
+// Physical alignment to the next 64 KiB boundary can consume up to one
+// extra page. The contiguity walk below covers every byte the ITS can use.
 #[repr(align(4096))]
-struct Tables(UnsafeCell<[u8; 7 * PAGE]>);
+struct Tables(UnsafeCell<[u8; TABLE_BYTES + PAGE]>);
 // SAFETY: bootstrap initializes these once before secondary startup. Only
 // the controller and the serialized command writer access them afterwards.
 unsafe impl Sync for Tables {}
-static MEMORY: Tables = Tables(UnsafeCell::new([0; 7 * PAGE]));
+static MEMORY: Tables = Tables(UnsafeCell::new([0; TABLE_BYTES + PAGE]));
 struct Controller {
+    typer: u64,
     queue: usize,
     writer: usize,
     target: u64,
@@ -30,6 +29,7 @@ struct Controller {
     next: [u32; DEVICES.len()],
 }
 static STATE: IrqSpinLock<Controller> = IrqSpinLock::new(Controller {
+    typer: 0,
     queue: 0,
     writer: 0,
     target: 0,
@@ -89,7 +89,7 @@ pub(super) fn init(redistributor: usize) {
     let phys = paging::physical(start);
     let base = phys.next_multiple_of(PAGE as u64);
     let va = start + (base - phys) as usize;
-    for offset in (0..6 * PAGE).step_by(4096) {
+    for offset in (0..TABLE_BYTES).step_by(4096) {
         assert_eq!(paging::physical(va + offset), base + offset as u64);
     }
     let page = |n: u64| base + n * PAGE as u64;
@@ -129,30 +129,35 @@ pub(super) fn init(redistributor: usize) {
     };
     state.target = target;
     state.command(9, 0, 0, VALID | target);
-    for (i, bdf) in DEVICES.into_iter().enumerate() {
-        let itt = page(5) + (i * ITT_BYTES) as u64;
+    state.typer = typer;
+    for (i, (bdf, _)) in DEVICES.into_iter().enumerate() {
+        // The six DeviceID bits asserted above cover slots 0 to 7. A requester
+        // past the controller's bits gets no table, and `validate` refuses it.
+        if !fits(typer, bdf) {
+            continue;
+        }
+        let itt = base + (ITT_START + i * ITT_BYTES) as u64;
         state.command(8, bdf, u64::from(EVENTS.ilog2() - 1), VALID | itt);
     }
     state.sync();
 }
 
 pub(crate) fn validate(bdf: u16) -> Result<(), Error> {
-    let device = match bdf {
-        0x10 => 0x1042,
-        0x20 | 0x28 => 0x1052,
-        0x30 => 0x1050,
-        _ => return Err(Error::Invalid),
-    };
-    if pci::config_read(bdf.into(), 0, 4)? != (device << 16 | 0x1af4) || STATE.lock().queue == 0 {
+    let i = requester(bdf).ok_or(Error::Invalid)?;
+    if pci::config_read(bdf.into(), 0, 4)? != DEVICES[i].1 {
         return Err(Error::AccessDenied);
+    }
+    let state = STATE.lock();
+    if state.queue == 0 {
+        return Err(Error::AccessDenied);
+    }
+    if !fits(state.typer, bdf) {
+        return Err(Error::Invalid);
     }
     Ok(())
 }
 fn index(bdf: u16) -> usize {
-    DEVICES
-        .iter()
-        .position(|&n| n == bdf)
-        .expect("validated BDF")
+    requester(bdf).expect("validated BDF")
 }
 
 // Route changes and interrupt resolution also hold the IRQ owner table lock.

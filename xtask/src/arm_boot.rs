@@ -1,5 +1,5 @@
 //! ARM image and QEMU launcher. Boot checks always use a private scratch disk.
-use crate::{guest::Guest, image, qemu};
+use crate::{guest::Guest, image, net::NetProfile, qemu};
 use std::{
     fs,
     path::Path,
@@ -121,7 +121,8 @@ grants = job
         image::limine_conf("arm-boot-check", None),
     )
     .map_err(io)?;
-    let mut cmd = machine(&dir, cpu, cores)?;
+    // No network card: the boot module here has no driver for one, and no step uses a network.
+    let mut cmd = machine(&dir, cpu, cores, None)?;
     cmd.arg("-no-reboot");
     let now = crate::kura::now_ns();
     let name = format!("scratch-{now}.img");
@@ -391,6 +392,7 @@ pub(crate) fn probe_hvf() -> Result<(), String> {
             "4",
             "-display",
             "none",
+            // The guest never runs. This keeps QEMU from adding its default network card.
             "-nic",
             "none",
             "-serial",
@@ -442,7 +444,12 @@ pub fn launch_cpu(headless: bool) -> Result<&'static str, String> {
     }
 }
 
-pub(crate) fn machine(dir: &Path, cpu: &str, cores: u32) -> Result<Command, String> {
+pub(crate) fn machine(
+    dir: &Path,
+    cpu: &str,
+    cores: u32,
+    net: Option<NetProfile>,
+) -> Result<Command, String> {
     let io = |e: std::io::Error| e.to_string();
     let firmware = qemu::firmware(Guest::Arm);
     fs::copy(firmware.join("edk2-arm-vars.fd"), dir.join("vars.fd")).map_err(io)?;
@@ -452,10 +459,19 @@ pub(crate) fn machine(dir: &Path, cpu: &str, cores: u32) -> Result<Command, Stri
         cores,
         Path::new("vars.fd"),
         Path::new("esp"),
+        net,
     ))
 }
 
-pub fn command(dir: &Path, cpu: &str, cores: u32, vars: &Path, esp: &Path) -> Command {
+/// The machine, with the network card of x86's behind `net` ([`crate::net::args`]), or with none.
+pub fn command(
+    dir: &Path,
+    cpu: &str,
+    cores: u32,
+    vars: &Path,
+    esp: &Path,
+    net: Option<NetProfile>,
+) -> Command {
     let firmware = qemu::firmware(Guest::Arm);
     let mut cmd = Command::new(qemu::emulator(Guest::Arm));
     cmd.current_dir(dir)
@@ -483,10 +499,12 @@ pub fn command(dir: &Path, cpu: &str, cores: u32, vars: &Path, esp: &Path) -> Co
         "virtio-keyboard-pci,disable-legacy=on,addr=0x4",
         "-device",
         "virtio-mouse-pci,disable-legacy=on,addr=0x5",
-        "-nic",
-        "none",
-    ])
-    .args([
+    ]);
+    match net {
+        Some(profile) => cmd.args(crate::net::args(profile)),
+        None => cmd.args(["-nic", "none"]),
+    };
+    cmd.args([
         "-drive",
         &format!(
             "if=pflash,format=raw,readonly=on,file={}",
@@ -525,6 +543,16 @@ fn disk_use(build_only: bool, headless: bool, scripted: bool) -> DiskUse {
         DiskUse::Interactive
     } else {
         DiskUse::AsFound
+    }
+}
+
+/// The network of a launch: a scripted boot's is the checks', and any other's is `run`'s, as on
+/// x86.
+fn network(headless: bool, scripted: bool) -> NetProfile {
+    if headless && scripted {
+        NetProfile::Check
+    } else {
+        NetProfile::Run
     }
 }
 
@@ -622,7 +650,8 @@ pub fn launch(
         (false, false, _) => root.join("run/aarch64"),
     };
     private_dir(&state)?;
-    let use_of_disk = disk_use(build_only, headless, login.is_some() || fude.is_some());
+    let scripted = login.is_some() || fude.is_some();
+    let use_of_disk = disk_use(build_only, headless, scripted);
     let fresh = use_of_disk == DiskUse::Scratch;
     let disk = if fresh {
         dir.join("login.img")
@@ -643,9 +672,9 @@ pub fn launch(
             // AArch64 build or scratch disk is one today (the build uses the console profile and
             // scratch disks are headless), so this is empty until Stage 7 restores the preinstall.
             applications,
-            // `dnsd`'s guest check files are the scripted login boot's (`image::login_etc_files`);
-            // an interactive ARM disk keeps slirp's DNS forwarder.
-            etc_files: Vec::new(),
+            // `dnsd`'s guest check files on a Fude boot's disk; none on any other, which keeps
+            // slirp's DNS forwarder.
+            etc_files: image::login_etc_files(which),
         };
         if fresh {
             kura::make_image(&disk, kura::RUN_DISK_BYTES, true, kura::now_ns(), &seed)?;
@@ -670,7 +699,7 @@ pub fn launch(
         attach_existing(use_of_disk, &disk, &sys)?
     };
     let make = || {
-        let mut cmd = machine(&dir, cpu, 4)?;
+        let mut cmd = machine(&dir, cpu, 4, Some(network(headless, scripted)))?;
         qemu::attach_disk(&mut cmd, Guest::Arm, selected);
         Ok::<_, String>(cmd)
     };
@@ -779,7 +808,7 @@ pub fn ktest(root: &Path, name: &str, runs: u32, cores: u32) -> Result<ExitCode,
             image::limine_conf(&args, None),
         )
         .map_err(|e| e.to_string())?;
-        let mut cmd = machine(&dir, cpu, cores)?;
+        let mut cmd = machine(&dir, cpu, cores, Some(NetProfile::Check))?;
         cmd.arg("-no-reboot");
         let status = qemu::run_serial(
             cmd,
@@ -890,6 +919,20 @@ mod tests {
                 assert_eq!(disk_use(false, headless, scripted), want);
                 assert_eq!(disk_use(true, headless, scripted), DiskUse::Build);
             }
+        }
+    }
+
+    /// Only a scripted headless boot is kept off the real network: `run`, with a window or
+    /// without, and a desktop a person uses have it, as on x86.
+    #[test]
+    fn only_scripted_headless_boots_are_kept_off_the_network() {
+        for (headless, scripted, want) in [
+            (false, false, NetProfile::Run),
+            (false, true, NetProfile::Run),
+            (true, false, NetProfile::Run),
+            (true, true, NetProfile::Check),
+        ] {
+            assert_eq!(network(headless, scripted), want, "{headless} {scripted}");
         }
     }
     const GOOD: &str = "firmware

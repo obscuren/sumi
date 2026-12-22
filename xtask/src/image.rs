@@ -515,7 +515,7 @@ fn image_of(
             accounts,
             console_conf: console_conf_of(&initrd)?,
             applications: Vec::new(),
-            etc_files: login_etc_files(guest, which),
+            etc_files: login_etc_files(which),
         },
         initrd,
         sys: holds_sys(which, ktest).then_some(sys),
@@ -527,27 +527,23 @@ fn image_of(
 /// `guestfwd` forwards TCP only and a DNS query is UDP.
 pub const LOGIN_NET_CONF: &str = "net0 = dhcp dns 127.0.0.1\n";
 /// The login test disk's `/etc/hosts`: `dnscheck`'s `echo.test`, the host echo's address, and
-/// `web.test`, the web server of the network tools' steps (phase 11 milestone 4, Task 12): the
-/// host's on x86; on the ARM machine, which has no network card, `httpfake` in the guest.
-pub fn login_hosts(guest: crate::guest::Guest) -> String {
-    let web = match guest {
-        crate::guest::Guest::X86 => crate::net::HTTP_ADDR,
-        crate::guest::Guest::Arm => "127.0.0.1",
-    };
-    format!("{} echo.test\n{web} web.test\n", crate::net::ECHO_ADDR)
+/// `web.test`, the host's web server of the network tools' steps (phase 11 milestone 4, Task 12).
+pub fn login_hosts() -> String {
+    use crate::net::{ECHO_ADDR, HTTP_ADDR};
+    format!("{ECHO_ADDR} echo.test\n{HTTP_ADDR} web.test\n")
 }
 
-/// The `/etc` files a new disk of `guest`'s `which` image gets besides the accounts and
+/// The `/etc` files a new disk of a `which` image gets besides the accounts and
 /// `console.conf` ([`crate::kura::Seed::etc_files`]): `net.conf` ([`LOGIN_NET_CONF`]) and
 /// `hosts` ([`login_hosts`]) for the images that hold `dnsd`'s guest check (the login
 /// ramdisk's, and the Doom boot's, which is the login ramdisk with Doom added and runs the same
 /// second stage); none for any other, the shipped image included, so the owner's run disk
 /// (`cargo xtask kura-image`, [`normal_seed`]) keeps slirp's DNS forwarder, 10.0.2.3.
-pub fn login_etc_files(guest: crate::guest::Guest, which: Ramdisk) -> Vec<(String, Vec<u8>)> {
+pub fn login_etc_files(which: Ramdisk) -> Vec<(String, Vec<u8>)> {
     match which {
         Ramdisk::Login | Ramdisk::Doom => vec![
             ("net.conf".to_string(), LOGIN_NET_CONF.as_bytes().to_vec()),
-            ("hosts".to_string(), login_hosts(guest).into_bytes()),
+            ("hosts".to_string(), login_hosts().into_bytes()),
         ],
         _ => Vec::new(),
     }
@@ -1953,7 +1949,6 @@ mod tests {
         Ramdisk::Doom,
         Ramdisk::Kura,
     ];
-    const GUESTS: [crate::guest::Guest; 2] = [crate::guest::Guest::X86, crate::guest::Guest::Arm];
 
     #[test]
     fn interactive_desktop_uses_the_shipped_policy_and_console() {
@@ -2924,10 +2919,7 @@ mod tests {
         assert!(image.seed().accounts.hashes == given.hashes);
         assert_eq!(image.seed().console_conf, conf);
         // Phase 11 milestone 3, Task 9: the login image's disks get `dnsd`'s check files.
-        assert_eq!(
-            image.seed().etc_files,
-            login_etc_files(Guest::X86, Ramdisk::Login)
-        );
+        assert_eq!(image.seed().etc_files, login_etc_files(Ramdisk::Login));
         // Planted files are ignored.
         let planted = root_accounts();
         let bytes = archive_of(&[
@@ -2963,15 +2955,13 @@ mod tests {
     #[test]
     fn only_the_login_images_seed_dns_check_files() {
         for which in RAMDISKS {
-            for guest in GUESTS {
-                let files = login_etc_files(guest, which);
-                if matches!(which, Ramdisk::Login | Ramdisk::Doom) {
-                    let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
-                    assert_eq!(names, ["net.conf", "hosts"], "{which:?}");
-                    assert_eq!(files[0].1, b"net0 = dhcp dns 127.0.0.1\n", "{which:?}");
-                } else {
-                    assert!(files.is_empty(), "{which:?}");
-                }
+            let files = login_etc_files(which);
+            if matches!(which, Ramdisk::Login | Ramdisk::Doom) {
+                let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+                assert_eq!(names, ["net.conf", "hosts"], "{which:?}");
+                assert_eq!(files[0].1, b"net0 = dhcp dns 127.0.0.1\n", "{which:?}");
+            } else {
+                assert!(files.is_empty(), "{which:?}");
             }
         }
         let check = include_str!("../../user/testprogs/src/bin/dnscheck.rs");
@@ -2983,22 +2973,16 @@ mod tests {
 
     /// The whole `/etc/hosts` of the login images: `echo.test`, the host echo's address, which
     /// `dnscheck` wants; and `web.test`, the web server of the network tools' checks (phase 11
-    /// milestone 4, Task 12), on x86 the host's, through `guestfwd`, and on the ARM machine,
-    /// which has no card, `httpfake` in the guest. No other image has a `web.test`.
+    /// milestone 4, Task 12), the host's, through `guestfwd`. No other image has a `web.test`.
     #[test]
     fn only_the_login_images_list_web_test() {
-        let hosts = [
-            "10.0.2.100 echo.test\n10.0.2.101 web.test\n",
-            "10.0.2.100 echo.test\n127.0.0.1 web.test\n",
-        ];
+        let hosts = "10.0.2.100 echo.test\n10.0.2.101 web.test\n";
         for which in RAMDISKS {
-            for (guest, hosts) in GUESTS.into_iter().zip(hosts) {
-                let files = login_etc_files(guest, which);
-                let file = files.iter().find(|(name, _)| name == "hosts");
-                let text = file.map(|(_, text)| std::str::from_utf8(text).unwrap());
-                let login = matches!(which, Ramdisk::Login | Ramdisk::Doom);
-                assert_eq!(text, login.then_some(hosts), "{guest:?} {which:?}");
-            }
+            let files = login_etc_files(which);
+            let file = files.iter().find(|(name, _)| name == "hosts");
+            let text = file.map(|(_, text)| std::str::from_utf8(text).unwrap());
+            let login = matches!(which, Ramdisk::Login | Ramdisk::Doom);
+            assert_eq!(text, login.then_some(hosts), "{which:?}");
         }
         assert_eq!(crate::net::ECHO_ADDR, "10.0.2.100");
         let check = include_str!("../../user/testprogs/src/bin/dnscheck.rs");

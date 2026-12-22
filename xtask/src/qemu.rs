@@ -238,7 +238,7 @@ impl Console {
 }
 
 /// The QEMU command shared by every mode (machine, serial, firmware, the ESP, the virtio
-/// disk and, on x86, the network card), for a machine with `cores` cores booting from `files`.
+/// disk and the network card), for a machine with `cores` cores booting from `files`.
 /// A reset ends QEMU (`-no-reboot`), so a kernel that resets the machine never boots twice by
 /// accident. The network is the checks' ([`NetProfile::Check`]): an automated session never
 /// reaches the real network.
@@ -271,9 +271,9 @@ pub(crate) fn attach_disk(cmd: &mut Command, guest: Guest, disk: Option<&Path>) 
 
 /// The PCI slot of the export disk (KuraFS 6K-1; owner ruling Q8: one export disk, blk1, in
 /// rescue only), on both guests: drivers.conf and drivers-arm.conf name it as `@00:08.0`, past
-/// every other device xtask attaches (x86: the boot display 2, the system disk 3, the GPU 6,
-/// phase 11's network 7; ARM: the boot display 1, the system disk 2, the ESP 3, the keyboard 4,
-/// the mouse 5, the GPU 6).
+/// every other device xtask attaches (x86: the boot display 2, the system disk 3; ARM: the boot
+/// display 1, the system disk 2, the ESP 3, the keyboard 4, the mouse 5; both: the GPU 6, the
+/// network card 7).
 pub(crate) const EXPORT_SLOT: u8 = 8;
 
 /// The export disk's size in bytes: 64 MiB of zeros, sparse.
@@ -330,8 +330,7 @@ fn machine_command(
     cmd
 }
 
-/// The machine without its system disk, with the network `net` (x86 only: the ARM machine
-/// keeps `-nic none` until its network work).
+/// The machine without its system disk, with the network `net`.
 fn boot_devices(
     root: &Path,
     files: &Files,
@@ -340,7 +339,8 @@ fn boot_devices(
     net: NetProfile,
 ) -> Command {
     if files.guest == crate::guest::Guest::Arm {
-        let mut cmd = crate::arm_boot::command(root, files.cpu, cores, &files.vars, &files.esp);
+        let mut cmd =
+            crate::arm_boot::command(root, files.cpu, cores, &files.vars, &files.esp, Some(net));
         if !allow_reset {
             cmd.arg("-no-reboot");
         }
@@ -1975,25 +1975,36 @@ mod tests {
         }
     }
 
-    /// Phase 11: every x86 machine has one virtio-net card behind one user-mode backend, and no
+    /// Phase 11: every machine has one virtio-net card behind one user-mode backend, and no
     /// other card (no `-nic`, no q35 default e1000e); checks are `restrict=on`, `run` is not.
     #[test]
-    fn x86_machine_has_one_virtio_nic() {
-        let files = Files::in_dir(Path::new("target/sumi/boots/a"));
+    fn every_machine_has_one_virtio_nic() {
+        let files = |guest| {
+            let mut files = Files::in_dir(Path::new("target/sumi/boots/a"));
+            files.guest = guest;
+            files
+        };
+        let (x86, arm) = (files(Guest::X86), files(Guest::Arm));
         let args = |cmd: Command| -> Vec<String> {
             cmd.get_args()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect()
         };
-        for (cmd, restricted) in [
-            (headless_command(Path::new("/"), &files, 4), true),
-            (command_allowing_reset(Path::new("/"), &files, 4), true),
-            (
-                machine_command(Path::new("/"), &files, 4, true, NetProfile::Run),
-                false,
-            ),
-            (run_command(Path::new("/"), Some(Path::new("disk.img"))), false),
-        ] {
+        let mut cmds = vec![(
+            run_command(Path::new("/"), Some(Path::new("disk.img"))),
+            false,
+        )];
+        for files in [&x86, &arm] {
+            cmds.extend([
+                (headless_command(Path::new("/"), files, 4), true),
+                (command_allowing_reset(Path::new("/"), files, 4), true),
+                (
+                    machine_command(Path::new("/"), files, 4, true, NetProfile::Run),
+                    false,
+                ),
+            ]);
+        }
+        for (cmd, restricted) in cmds {
             let a = args(cmd);
             let count = |needle: &str| a.iter().filter(|x| x.contains(needle)).count();
             assert_eq!(count("virtio-net-pci"), 1, "{a:?}");
@@ -2002,20 +2013,21 @@ mod tests {
             assert_eq!(count("e1000"), 0);
             assert_eq!(count("restrict=on"), usize::from(restricted), "{a:?}");
         }
-    }
-
-    /// The ARM machine is unchanged: no network card until its own network work.
-    #[test]
-    fn arm_machine_has_no_nic() {
-        let mut files = Files::in_dir(Path::new("target/sumi/boots/a"));
-        files.guest = crate::guest::Guest::Arm;
-        let a: Vec<String> = base_command(Path::new("/"), &files, 4)
-            .get_args()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
+        // The ARM boot check asks for none, and gets none.
+        let (vars, esp) = (Path::new("vars.fd"), Path::new("esp"));
+        let a = args(crate::arm_boot::command(
+            Path::new("/"),
+            "max",
+            1,
+            vars,
+            esp,
+            None,
+        ));
         assert!(a.windows(2).any(|w| w == ["-nic", "none"]), "{a:?}");
-        assert!(!a.iter().any(|x| x.contains("virtio-net-pci")));
-        assert!(!a.iter().any(|x| x == "-netdev"));
+        assert!(
+            !a.iter()
+                .any(|x| x.contains("virtio-net-pci") || x == "-netdev")
+        );
     }
 
     #[test]
@@ -2029,6 +2041,7 @@ mod tests {
                 CORES,
                 Path::new("vars.fd"),
                 Path::new("esp"),
+                None,
             );
             attach_disk(&mut arm, Guest::Arm, disk);
             for (cmd, slot) in [(arm, 2), (run_command(root, disk), 3)] {
@@ -2116,7 +2129,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&img).unwrap().len(), EXPORT_DISK_BYTES);
         for (guest, mut cmd, others) in [
             (Guest::X86, Command::new("qemu"), &[2u8, 3, 6, 7][..]),
-            (Guest::Arm, Command::new("qemu"), &[1, 2, 3, 4, 5, 6]),
+            (Guest::Arm, Command::new("qemu"), &[1, 2, 3, 4, 5, 6, 7]),
         ] {
             attach_disk(&mut cmd, guest, Some(Path::new("/d/disk.img")));
             attach_export_disk(&mut cmd, &image);
@@ -2145,6 +2158,10 @@ mod tests {
             assert!(conf.contains("match = pci:1af4:1042@00:08.0\n"));
         }
         assert!(include_str!("../../user/conf/drivers.conf").contains("pci:1af4:1042@00:03.0\n"));
+        // The network card's slot, which `net::args` gives it on both guests.
+        assert!(
+            include_str!("../../user/conf/drivers-arm.conf").contains("pci:1af4:1041@00:07.0\n")
+        );
     }
 
     #[test]

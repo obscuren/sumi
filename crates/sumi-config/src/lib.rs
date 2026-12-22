@@ -2366,8 +2366,8 @@ fn check_raw_disk(node: &Node, disk_holder: bool, rescue: bool) -> Result<(), Co
 
 /// Whether `node` is [`NET_HOLDER`] taking exactly [`RAW_NET`] as `ns_optional` (phase 11
 /// milestone 2, Task 6): the one optional keep outside the rescue stage. A machine without a
-/// network card (ARM, for now) starts `netd` after the keep wait without the device, and it
-/// serves loopback alone; the path must still be in its `ns` ([`finish`]), so NET1's
+/// network card, or whose driver failed, starts `netd` after the keep wait without the device,
+/// and it serves loopback alone; the path must still be in its `ns` ([`finish`]), so NET1's
 /// [`check_raw_net`] sees it as a keep.
 fn net_device_optional(node: &Node) -> bool {
     node.name == NET_HOLDER && node.ns_optional.iter().all(|p| p == RAW_NET)

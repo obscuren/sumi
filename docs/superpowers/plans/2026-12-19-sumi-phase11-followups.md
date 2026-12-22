@@ -11,10 +11,14 @@ names where it belongs. Spec:
   `offered_features` and `accept_features` to `sumi-rt`'s driver module and used them only in
   `virtio-net`, so this branch touches neither of the drivers the graphics work is changing.
   Move both once that work has merged.
-- **ARM.** The machine gets no network card yet (`-nic none`), and `drivers-arm.conf` has no
-  network section. A card needs the ITS allowlist edit in the kernel for a network slot, the
-  section, and the boot steps that `guest_steps` now drops on ARM (`NET_BOUND`, `NET_UP`,
-  `netraw`'s rounds).
+- **ARM** (closed in milestone 4 Task 16, but for its guest run). The machine has x86's card at
+  slot 7, the kernel's ITS table has its requester, `drivers-arm.conf` has the section, and both
+  architectures run the same boot steps. Only `boot-check`, whose boot module has no driver for
+  one, and the HVF probe, whose guest never runs, keep `-nic none`.
+- **The fence before a notify in `virtio-blk` and `virtio-input`.** `virtio-net` orders a
+  queue's index write before its notify with a release fence since milestone 4 Task 16
+  (`Device::notify`): on aarch64 nothing else orders a write to memory before one to the
+  device. The other two have none. Add it with the move onto `VirtioCommon`, or in it.
 - **Checksum offload** (`VIRTIO_NET_F_CSUM`, `GUEST_CSUM`) and other offloads: none are
   negotiated, so the header `netd` writes stays all zeros. Revisit if throughput matters.
 - **NET1 for every `/dev/net*`.** The rule names `/dev/net0`. Generalise it before a second
@@ -31,9 +35,9 @@ names where it belongs. Spec:
   waits with its reply, so the holder is without it until it drains its control channel; a
   socket that closes first has it closed. Acceptable (only the holder's own socket holds it
   back); noted for the guest check.
-- **`devd`'s `stop_wait` on ARM** is 13 (`arm-boot-services.conf`, since KuraFS 6K-1), as on
-  x86. When ARM gets the card, check that its drivers' 2 s each and 1 more still fit (six
-  drivers today, seven with the network driver: 15 s).
+- **`devd`'s `stop_wait` on ARM** (closed in milestone 4 Task 16): 14 in every configuration
+  that sets it, for ARM's seven drivers with the GPU, and `devd` reserves 2304 frames and
+  4.25 MiB (V5).
 - **How a person lists every app's sockets** (`net sockets -a`): only `/admin/net` may list
   them, and no grant does. Whether `privd` mediates it (an action like `processes.list` for
   `ps -a`) or something else is open for milestone 3, or an owner ruling (spec §5.4, NET5).
@@ -311,19 +315,24 @@ Task 12 added.
   that far. It belongs to the desktop work.
 - **Left out, with the reason:**
   - `ping` across a restart of `netd`. Ruled out: a session can restart `netd` only with
-    `net up` on a machine without a card (`netd` exits, and `init` starts it again), and later
-    in this milestone every boot gets a card. The host test `run_outlives_netd` (tools) covers
+    `net up` on a machine without a card (`netd` exits, and `init` starts it again), and every
+    boot of xtask's that runs `netd` has a card since Task 16. The host test `run_outlives_netd` (tools) covers
     what `ping` says, its numbers and its exit code, over a stand-in for the network. No test
     covers the real client opening a new echo socket after the reset
     (`user-std/tools/src/ping.rs`, `Client`); sumi-net's `netd_gone_is_reset` and
     `only_peer_closed_means_netd_gone` cover the reset itself for TCP and UDP sockets only.
   - The plan's two aarch64 steps without a card (`net` with `lo` alone, `ping` with no route):
-    dropped, because ARM gets the card later in this milestone. The x86 login boot has `ping`
+    dropped, because ARM has the card since Task 16. The x86 login boot has `ping`
     with no route, after `net down`.
-- **Changed after these runs (fix round 1), and not yet run in a guest:** every change to `net0`
-  in the login boot also waits for what `netd` logs as it makes it, since a `net renew` that did
-  nothing would have shown the same; `fude-net` lists the socket of its granted listener; `ncpeer`
-  serves until stopped. `httpfake` and `ncpeer` do not read their `STOP`, so every stop of a
+- **Changed after these runs (fix round 1), and run since:** every change to `net0` in the login
+  boot also waits for what `netd` logs as it makes it, since a `net renew` that did nothing would
+  have shown the same; `fude-net` lists the socket of its granted listener; `ncpeer` serves until
+  stopped. With Task 15's `only` steps they passed later on 22 December 2026: on x86 in a full
+  run (845.2 s; login, `fude-net` and `graphical` among the boots that passed), whose only
+  failures were the four x86 ones above (graphical-hd step 153, terminal and terminal-hd step 49,
+  login-persist step 68); on aarch64 in `fude-net`, `fude-views`, `fude-ps`, `fude-jobs`,
+  `fude-libs`, `fude-keys` and the graphical login, each run alone. The aarch64 login boot was
+  not run again. `httpfake` and `ncpeer` do not read their `STOP`, so every stop of a
   login-image boot kills each after its `stop_wait` of 1 s.
 - **Still unproven in a guest:**
   - `fetch` or `net save` on a full disk, and `net save` with a read-only `/etc` (R2; a host
@@ -332,7 +341,7 @@ Task 12 added.
     loopback.
   - A DNS query on the wire through `net0` (NET9), and a fetch from the internet, which is the
     owner's check (spec §8).
-  - Anything on a network card on aarch64.
+  - Anything on a network card on aarch64: the card (Task 16) came after these runs.
 
 ## Minor review findings
 

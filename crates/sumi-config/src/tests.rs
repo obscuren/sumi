@@ -1265,11 +1265,11 @@ fn shipped_configs_load() {
         );
         assert_eq!(devd.limits.max_priority, Some(24), "ruling F42");
         assert_eq!(devd.limits.kernel_bytes, Some(Amount::Exact(8 << 20)));
-        // Its own leaf's reserve and its drivers' (512 + 64 + 512 + 256 frames), with margin.
-        assert_eq!(devd.limits.reserve_frames, Some(Amount::Exact(2048)));
+        // Its own leaf's reserve and its drivers' (`devd_reserve_covers_its_drivers`).
+        assert_eq!(devd.limits.reserve_frames, Some(Amount::Exact(2304)));
         assert_eq!(
             devd.limits.reserve_kernel_bytes,
-            Some(Amount::Exact(4 << 20))
+            Some(Amount::Exact(4352 << 10))
         );
     }
     // The display manager (plan 7c Task 4), the same in the normal and consoles boots: after
@@ -1514,7 +1514,6 @@ fn shipped_configs_load() {
     // `selftest`'s `default_cap_and_frames_cap` reads the default share: no frames cap.
     let selftest = test.nodes.iter().find(|n| n.name == "selftest").unwrap();
     assert_eq!(selftest.limits.frames, None);
-    let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
     let login = shipped_login();
     let consoles = load(include_str!("../../../user/testconf/consoles.conf")).unwrap();
     // The rescue start (KuraFS 6J-6): the first stage's nodes the rescue stage does not
@@ -1531,9 +1530,12 @@ fn shipped_configs_load() {
             .collect(),
     };
     assert!(rescue.nodes.iter().any(|n| n.name == RESCUE_LOGIN));
-    reserves_fit(&rescue, &drivers).unwrap();
+    for config in [&normal, &test, &login, &consoles, &rescue] {
+        for drivers in every_drivers_conf() {
+            reserves_fit(config, &drivers).unwrap();
+        }
+    }
     for config in [&normal, &test, &login, &consoles] {
-        reserves_fit(config, &drivers).unwrap();
         // No shipped node may start apps of its own (hardening §4.6, decided: `selftest` and
         // `devd` included) but the login service, whose sessions are apps (plan 7d Task 4).
         for node in &config.nodes {
@@ -4466,6 +4468,20 @@ fn supervisor_stop_wait_covers_children() {
     fails(load(text), 6, "below 3");
 }
 
+/// The drivers `devd` may start: each architecture's file, without the virtio GPU's section
+/// (`gpu.conf`, appended when the profile asks for it) and with it.
+fn every_drivers_conf() -> Vec<Config> {
+    let gpu = include_str!("../../../user/conf/gpu.conf");
+    [
+        include_str!("../../../user/conf/drivers.conf"),
+        include_str!("../../../user/conf/drivers-arm.conf"),
+    ]
+    .into_iter()
+    .flat_map(|text| [text.to_string(), format!("{text}\n{gpu}")])
+    .map(|text| load_drivers(&text).unwrap())
+    .collect()
+}
+
 /// `devd`'s children are in drivers.conf, which `Config::check` cannot see: its written
 /// `stop_wait` covers its drivers' (the sum and 1) in every configuration that runs the
 /// shipped drivers.conf, and the other shipped waits are as the spec says.
@@ -4475,25 +4491,14 @@ fn devd_covers_its_drivers() {
     let need: u32 = drivers.nodes.iter().map(|d| d.stop_wait_s).sum::<u32>() + 1;
     // 2 s for each of the four, 1 for `virtio-net` (phase 11), and 1 more.
     assert_eq!(need, 10);
-    // KuraFS 6K-1: every architecture's drivers, with the virtio GPU's (`gpu.conf`, appended
-    // when the profile asks for it): the most is ARM's six (x86 with the GPU: 12).
-    let gpu = include_str!("../../../user/conf/gpu.conf");
-    let mut most = 0;
-    for text in [
-        include_str!("../../../user/conf/drivers.conf"),
-        include_str!("../../../user/conf/drivers-arm.conf"),
-    ] {
-        for with_gpu in [false, true] {
-            let text = if with_gpu {
-                format!("{text}\n{gpu}")
-            } else {
-                text.to_string()
-            };
-            let drivers = load_drivers(&text).unwrap();
-            most = most.max(drivers.nodes.iter().map(|d| d.stop_wait_s).sum::<u32>() + 1);
-        }
-    }
-    assert_eq!(most, 13);
+    // KuraFS 6K-1: every architecture's drivers, with the virtio GPU's: the most is ARM's seven
+    // (six of 2 s and `virtio-net`'s 1 s; x86 with the GPU: 12).
+    let most = every_drivers_conf()
+        .iter()
+        .map(|d| d.nodes.iter().map(|d| d.stop_wait_s).sum::<u32>() + 1)
+        .max()
+        .unwrap();
+    assert_eq!(most, 14);
     for (name, text) in [
         (
             "services.conf",
@@ -4526,7 +4531,7 @@ fn devd_covers_its_drivers() {
                 .stop_wait_s
         };
         assert!(wait("devd") >= most, "{name}");
-        assert_eq!(wait("devd"), 13, "{name}");
+        assert_eq!(wait("devd"), 14, "{name}");
         assert_eq!(wait("kurafsd"), 20, "{name}");
     }
     let normal = shipped_normal();
@@ -4536,10 +4541,9 @@ fn devd_covers_its_drivers() {
 
 /// KuraFS 6K-1b: `devd`'s reserve covers its own leaf job's (512 frames, 1 MiB) and every
 /// driver's it starts, on both architectures, with and without the virtio GPU's (`gpu.conf`),
-/// in every configuration that runs it. The most is ARM's six with the GPU: 1440 frames and
-/// 2.875 MiB of drivers, 1952 frames and 3.875 MiB in all, of 2048 and 4 MiB. Phase 11's
-/// `virtio-net` (256 frames, 256 KiB) on x86 with the GPU makes it 2016 frames and the same
-/// 3.875 MiB: the most frames now, still within `devd`'s reserve.
+/// in every configuration that runs it. The most is ARM's seven with the GPU: 1696 frames and
+/// 3.125 MiB of drivers, 2208 frames and 4.125 MiB in all, of 2304 and 4.25 MiB. x86's six with
+/// the GPU come to 2016 frames and 3.875 MiB.
 #[test]
 fn devd_reserve_covers_its_drivers() {
     const OWN_FRAMES: u64 = 512;
@@ -4548,28 +4552,16 @@ fn devd_reserve_covers_its_drivers() {
         Some(Amount::Exact(n)) => n,
         other => panic!("not an exact reserve: {other:?}"),
     };
-    let gpu = include_str!("../../../user/conf/gpu.conf");
     let mut most = (0, 0);
-    for text in [
-        include_str!("../../../user/conf/drivers.conf"),
-        include_str!("../../../user/conf/drivers-arm.conf"),
-    ] {
-        for with_gpu in [false, true] {
-            let text = if with_gpu {
-                format!("{text}\n{gpu}")
-            } else {
-                text.to_string()
-            };
-            let drivers = load_drivers(&text).unwrap();
-            let sum = |f: fn(&Limits) -> Option<Amount>| -> u64 {
-                drivers.nodes.iter().map(|d| exact(f(&d.limits))).sum()
-            };
-            let frames = sum(|l| l.reserve_frames) + OWN_FRAMES;
-            let bytes = sum(|l| l.reserve_kernel_bytes) + OWN_BYTES;
-            most = (most.0.max(frames), most.1.max(bytes));
-        }
+    for drivers in every_drivers_conf() {
+        let sum = |f: fn(&Limits) -> Option<Amount>| -> u64 {
+            drivers.nodes.iter().map(|d| exact(f(&d.limits))).sum()
+        };
+        let frames = sum(|l| l.reserve_frames) + OWN_FRAMES;
+        let bytes = sum(|l| l.reserve_kernel_bytes) + OWN_BYTES;
+        most = (most.0.max(frames), most.1.max(bytes));
     }
-    assert_eq!(most, (2016, 3 * (1 << 20) + (7 << 17)));
+    assert_eq!(most, (2208, 4 * (1 << 20) + (1 << 17)));
     for text in [
         include_str!("../../../user/conf/services.conf"),
         include_str!("../../../user/testconf/desktop.conf"),
@@ -4782,12 +4774,32 @@ fn privd_keeps_the_power_node() {
     }
 }
 
+/// The network card is the same on both architectures but for the address ARM's file gives
+/// every function.
+#[test]
+fn both_architectures_drive_the_network_card_alike() {
+    let net = |text: &str| {
+        let drivers = load_drivers(text).unwrap();
+        let mut found = drivers.nodes.into_iter().filter(|n| n.name == "virtio-net");
+        let net = found.next().expect("a virtio-net section");
+        (net.program, net.publish, net.limits, net.stop_wait_s)
+    };
+    assert_eq!(
+        net(include_str!("../../../user/conf/drivers-arm.conf")),
+        net(include_str!("../../../user/conf/drivers.conf"))
+    );
+}
+
 #[test]
 fn arm_drivers_select_pci_roles_independently_of_enumeration() {
     let source = include_str!("../../../user/conf/drivers-arm.conf");
     let config = load_drivers(source).unwrap();
-    let devices = [(0x28, 0x1052), (0x18, 0x1042), (0x20, 0x1052), (0x10, 0x1042)];
-    for (name, expected) in [("keyboard", 0x20), ("mouse", 0x28), ("virtio-blk", 0x10)] {
+    let devices = [
+        (0x38, 0x1041), (0x28, 0x1052), (0x18, 0x1042), (0x20, 0x1052), (0x10, 0x1042),
+    ];
+    for (name, expected) in [
+        ("keyboard", 0x20), ("mouse", 0x28), ("virtio-blk", 0x10), ("virtio-net", 0x38),
+    ] {
         let selector = config.nodes.iter().find(|n| n.name == name).unwrap().matches.as_ref().unwrap();
         let hits: Vec<_> = devices.iter().filter_map(|&(id, dev)| {
             selector.accepts_pci(0x1af4, dev, id).then_some(id)

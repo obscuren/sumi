@@ -9,10 +9,9 @@
 //!   two scripts (`user/testprogs/scripts`) compare what `fetch` and `nc` did in the guest,
 //!   where the files are, and say what went wrong before they fail the boot.
 //!
-//! The other sides are `httpfake` and `ncpeer` in the guest, and on x86 the host's web server
+//! The other sides are `httpfake` and `ncpeer` in the guest, and the host's web server
 //! ([`crate::net::HostServer::http`]), which only the login boot reaches.
 
-use crate::guest::Guest;
 use crate::qemu::{Protected, Step};
 
 /// Seconds a tool may take for each line awaited of it, and to end: longer than any of their
@@ -22,30 +21,23 @@ const ANSWER_S: u64 = 60;
 /// The fixture accounts' password, for the admin box.
 const PASSWORD: &str = "sumi-test-password\n";
 
-/// The lines of the login boot's session for the tools, on `guest`: those that need the network
-/// card on x86 alone, as the ARM machine has none.
-pub fn login_steps(guest: Guest) -> Vec<Step<'static>> {
+/// The lines of the login boot's session for the tools.
+pub fn login_steps() -> Vec<Step<'static>> {
     let mut s = Session::default();
-    match guest {
-        Guest::X86 => {
-            // `net down` would take the card from under both.
-            s.steps.extend([
-                Step::Await {
-                    tag: "netcheck",
-                    text: "netcheck: done",
-                },
-                Step::Await {
-                    tag: "dnscheck",
-                    text: "dnscheck: done",
-                },
-            ]);
-            s.card();
-            s.loopback("10.0.2.101");
-            s.dns();
-            s.changes();
-        }
-        Guest::Arm => s.loopback("127.0.0.1"),
-    }
+    // `net down` would take the card from under both.
+    s.steps.extend([
+        Step::Await {
+            tag: "netcheck",
+            text: "netcheck: done",
+        },
+        Step::Await {
+            tag: "dnscheck",
+            text: "dnscheck: done",
+        },
+    ]);
+    s.card();
+    s.connections();
+    s.changes();
     s.steps
 }
 
@@ -69,8 +61,8 @@ impl Session {
         self.answers(answers);
     }
 
-    /// [`Session::granted`] of a change to `net0`. `did` is what `netd` logs as it makes the
-    /// change: what `net` shows afterwards can be what it showed before.
+    /// [`Session::granted`] of a change to `net0`. `did` is what `netd` logs before `net`
+    /// shows the result, which can be what it showed before the change.
     fn change(&mut self, line: &'static str, did: &[&'static str], answers: &[&'static str]) {
         self.ask(line, "net.configure net0 for test: granted (password)");
         for text in did {
@@ -137,13 +129,16 @@ impl Session {
         );
     }
 
-    /// What needs no card. `web` is where `/etc/hosts` has `web.test`.
-    fn loopback(&mut self, web: &str) {
-        let address = match web {
-            "10.0.2.101" => "host  web.test has address 10.0.2.101",
-            _ => "host  web.test has address 127.0.0.1",
-        };
-        self.run("host web.test\n", &[address, "host ended (exit code: 0)"]);
+    /// Names and connections: the host's web server, which `/etc/hosts` has as `web.test`, the
+    /// services on loopback, and a name that `dnsfake` says there is none of.
+    fn connections(&mut self) {
+        self.run(
+            "host web.test\n",
+            &[
+                "host  web.test has address 10.0.2.101",
+                "host ended (exit code: 0)",
+            ],
+        );
         // The services' sockets are open, and are not this session's to see.
         self.run(
             "net sockets\n",
@@ -171,10 +166,6 @@ impl Session {
             "nc -l 127.0.0.1 7000\n",
             &["nc  hello from ncpeer", "nc ended (exit code: 0)"],
         );
-    }
-
-    /// A name that `dnsfake` says there is none of.
-    fn dns(&mut self) {
         self.run(
             "host nx.test\n",
             &[
@@ -194,11 +185,15 @@ impl Session {
         const ENDED: &str = "net ended (exit code: 0)";
         const SAVED: &str = "netd: settings saved to /etc/net.conf";
         const LEASE: &str = "netd: net0 lease 10.0.2.15/24 ";
-        self.change(
-            "net down net0\n",
-            &["netd: net0 taken down"],
-            &[DOWN, CHANGED, ENDED],
-        );
+        self.change("net down net0\n", &[], &[DOWN, CHANGED, ENDED]);
+        // `netd` answers before it logs this, so the line may come after `net`'s own.
+        self.steps.extend([
+            LIMIT,
+            Step::Await {
+                tag: "netd",
+                text: "netd: net0 taken down",
+            },
+        ]);
         self.run(
             "ping -c 1 10.0.2.2\n",
             &[
@@ -242,8 +237,8 @@ const BOX: Step<'static> = Step::Expect {
     text: "prompt on 2",
 };
 
-/// The command lines of the boot `fude-net`, typed as `shelltest` into Fude; the same on both
-/// architectures, as all of it is on loopback. In `/tmp`, whose `*.out` files `checker` logs.
+/// The command lines of the boot `fude-net`, typed as `shelltest` into Fude; all of it is on
+/// loopback. In `/tmp`, whose `*.out` files `checker` logs.
 ///
 /// 1. What `fetch` leaves of files that were there, in `/tmp` and in the home
 ///    (`scripts/fetch.sh`).
@@ -439,27 +434,22 @@ mod tests {
             .collect()
     }
 
-    /// What is typed in the login boot, in order, on each architecture.
+    /// What is typed in the login boot, in order.
     #[test]
     fn login_steps_type_the_tools() {
-        let loopback = [
-            "host web.test\n",
-            "net sockets\n",
-            "fetch -o - http://web.test/hello\n",
-            "nc -z -v 127.0.0.1 80\n",
-            "nc -z -v 127.0.0.1 81\n",
-            "nc -l 127.0.0.1 7000\n",
-        ];
-        assert_eq!(typed(&login_steps(Guest::Arm)), loopback);
-        let x86 = [
-            &[
+        assert_eq!(
+            typed(&login_steps()),
+            [
                 "net\n",
                 "ifconfig net0\n",
                 "ping -c 2 10.0.2.2\n",
                 "ping -c 1 10.0.2.15\n",
-            ][..],
-            &loopback,
-            &[
+                "host web.test\n",
+                "net sockets\n",
+                "fetch -o - http://web.test/hello\n",
+                "nc -z -v 127.0.0.1 80\n",
+                "nc -z -v 127.0.0.1 81\n",
+                "nc -l 127.0.0.1 7000\n",
                 "host nx.test\n",
                 "net down net0\n",
                 "ping -c 1 10.0.2.2\n",
@@ -469,10 +459,8 @@ mod tests {
                 "net renew net0\n",
                 "net\n",
                 "net sockets -a\n",
-            ],
-        ]
-        .concat();
-        assert_eq!(typed(&login_steps(Guest::X86)), x86);
+            ]
+        );
     }
 
     /// Each command's end is awaited before the next is typed, with the program's name, so a
@@ -480,33 +468,34 @@ mod tests {
     /// the box is on the requester's screen.
     #[test]
     fn login_steps_wait_for_each_command() {
-        for guest in [Guest::X86, Guest::Arm] {
-            let steps = login_steps(guest);
-            let mut running: Option<&str> = None;
-            for (i, step) in steps.iter().enumerate() {
-                match *step {
-                    Step::Type(line) => {
-                        assert_eq!(running, None, "{line:?} typed too soon");
-                        running = line.split_whitespace().next();
-                    }
-                    Step::Expect { tag, text } => {
-                        assert_eq!(steps[i - 1], Step::Within(ANSWER_S), "{text}");
-                        if tag == "checker" && text.contains(" ended (exit code: ") {
-                            assert!(text.starts_with(running.unwrap()), "{text}");
-                            running = None;
-                        }
-                    }
-                    Step::Secret(_) => assert_eq!(steps[i - 1], BOX),
-                    _ => {}
+        let steps = login_steps();
+        let mut running: Option<&str> = None;
+        for (i, step) in steps.iter().enumerate() {
+            match *step {
+                Step::Type(line) => {
+                    assert_eq!(running, None, "{line:?} typed too soon");
+                    running = line.split_whitespace().next();
                 }
+                Step::Expect { tag, text } => {
+                    assert_eq!(steps[i - 1], Step::Within(ANSWER_S), "{text}");
+                    if tag == "checker" && text.contains(" ended (exit code: ") {
+                        assert!(text.starts_with(running.unwrap()), "{text}");
+                        running = None;
+                    }
+                }
+                Step::Secret(_) => assert_eq!(steps[i - 1], BOX),
+                _ => {}
             }
-            assert_eq!(running, None);
         }
+        assert_eq!(running, None);
     }
 
     /// What `net` shows after a change can be what it showed before it (a renewed lease, a
-    /// file saved again), so for every change the boot also waits for what `netd` logged, in
-    /// order, after the grant and before `net`'s own lines: a change that did nothing fails it.
+    /// file saved again), so for every change the boot also waits for what `netd` logged after
+    /// the grant: a change that did nothing fails it. Its lines come in order, before `net`'s
+    /// own; but `netd` answers `net down` before it logs, so that line may come after `net`'s,
+    /// and is awaited at the end, before the next command. An awaited line may be one from
+    /// before the change, so no other step waits for the same.
     #[test]
     fn each_change_is_seen_in_netd() {
         let changes = [
@@ -525,32 +514,43 @@ mod tests {
                 ],
             ),
         ];
-        let steps = login_steps(Guest::X86);
+        let steps = login_steps();
         let mut asked = Vec::new();
         for (i, step) in steps.iter().enumerate() {
             let Step::Type(line) = *step else { continue };
-            let lines: Vec<(&str, &str)> = steps[i + 1..]
+            let answers: Vec<&Step> = steps[i + 1..]
                 .iter()
                 .take_while(|s| !matches!(s, Step::Type(_)))
-                .filter_map(|s| match *s {
-                    Step::Expect { tag, text } => Some((tag, text)),
+                .filter(|s| matches!(s, Step::Expect { .. } | Step::Await { .. }))
+                .collect();
+            let Some(grant) = answers.iter().position(|s| {
+                matches!(s, Step::Expect { tag: "privd", text } if text.starts_with("net.configure "))
+            }) else {
+                continue;
+            };
+            let answers = &answers[grant + 1..];
+            let mut did: Vec<&str> = answers
+                .iter()
+                .map_while(|s| match **s {
+                    Step::Expect { tag: "netd", text } => Some(text),
                     _ => None,
                 })
                 .collect();
-            let Some(grant) = lines
-                .iter()
-                .position(|&(tag, text)| tag == "privd" && text.starts_with("net.configure "))
-            else {
-                continue;
-            };
-            let did = lines[grant + 1..]
-                .iter()
-                .take_while(|(tag, _)| *tag == "netd")
-                .map(|&(_, text)| text)
-                .collect::<Vec<_>>();
+            if let Some(&&Step::Await { tag, text }) = answers.last() {
+                assert_eq!((line, tag), ("net down net0\n", "netd"));
+                let same =
+                    |s: &&Step| matches!(s, Step::Expect { text: t, .. } if t.contains(text));
+                assert_eq!(steps.iter().filter(same).count(), 0, "{text}");
+                did.push(text);
+            }
             asked.push((line, did));
         }
         assert_eq!(asked, changes.map(|(line, did)| (line, did.to_vec())));
+        let down = Step::Await {
+            tag: "netd",
+            text: "netd: net0 taken down",
+        };
+        assert_eq!(steps.iter().filter(|s| **s == down).count(), 1);
         // The texts are `netd`'s.
         let iface = include_str!("../../user-std/netd/src/iface.rs");
         for text in [
@@ -595,15 +595,13 @@ mod tests {
             assert!(peer.contains(&format!("const {name}: u16 = {port};")));
             assert!(nc.contains(&format!("127.0.0.1 {port} <")), "{port}");
         }
-        for guest in [Guest::X86, Guest::Arm] {
-            let hosts = crate::image::login_hosts(guest);
-            let web = hosts
-                .lines()
-                .find_map(|l| l.strip_suffix(" web.test"))
-                .unwrap();
-            let line = format!("host  web.test has address {web}");
-            assert!(awaited(&login_steps(guest)).contains(&&*line), "{line}");
-        }
+        let hosts = crate::image::login_hosts();
+        let web = hosts
+            .lines()
+            .find_map(|l| l.strip_suffix(" web.test"))
+            .unwrap();
+        let line = format!("host  web.test has address {web}");
+        assert!(awaited(&login_steps()).contains(&&*line), "{line}");
     }
 
     /// The scripts say every line `fude-net` waits for, in this order, and run from where the
@@ -652,13 +650,7 @@ mod tests {
     /// is awaited with one never comes.
     #[test]
     fn awaited_lines_are_as_the_log_shows_them() {
-        for text in [
-            awaited(&login_steps(Guest::X86)),
-            awaited(&login_steps(Guest::Arm)),
-            awaited(FUDE),
-        ]
-        .concat()
-        {
+        for text in [awaited(&login_steps()), awaited(FUDE)].concat() {
             assert!(!text.contains(char::is_control), "{text:?}");
         }
     }

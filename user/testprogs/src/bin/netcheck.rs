@@ -39,9 +39,9 @@
 //!    and the password in `dispd`'s admin box, as an administrator would.
 //! 7. `netcheck: done`.
 //!
-//! A machine without a network card (the ARM machine, until its network work): if `net0` is
-//! not among `netd`'s interfaces within [`CARD_NS`], it runs steps 2 and 4, logs
-//! `netcheck: no network card` and `netcheck: done`, and exits 0.
+//! On a machine without a network card (`net0` is not among `netd`'s interfaces within
+//! [`CARD_NS`]), it runs steps 2 and 4, logs `netcheck: no network card` and `netcheck: done`,
+//! and exits 0. The machines xtask starts have a card, so the login boot fails on that line.
 //!
 //! Bootstrap: `debug_log`, `ns` (`/boot /svc/net`), `net_listen`.
 //!

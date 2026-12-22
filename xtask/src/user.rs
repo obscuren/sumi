@@ -231,8 +231,7 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/virtio-blk", In::All)),
     },
-    // The network card's driver (phase 11): started by `devd` on x86, where the machine has a
-    // virtio-net card; in ARM images too, as `virtio-blk` is, where no driver section starts it.
+    // The network card's driver (phase 11), started by `devd`.
     Program {
         package: "virtio-net",
         bin: "virtio-net",
@@ -2633,7 +2632,7 @@ mod tests {
             "rtc",
             "supervisor",
             "virtio-blk",
-            // Phase 11: the network card's driver, on both (ARM's devd starts none yet).
+            // Phase 11: the network card's driver.
             "virtio-net",
         ];
         for guest in [crate::guest::Guest::X86, crate::guest::Guest::Arm] {

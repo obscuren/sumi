@@ -17,10 +17,10 @@
 //!
 //! Step 3 is tried again while it reads `UNAVAILABLE` ([`NetError::Unreachable`]: `dnsd` has no
 //! server yet, as `netd` may still be bringing `net0` up) or `TIMED_OUT` (`dnsfake` not yet
-//! bound), for up to [`SERVER_WAIT_NS`]. On a machine without a network card (the ARM machine,
-//! until its network work) `netd` has no `net0`, so `dnsd` has no server: when step 3 still
-//! reads `UNAVAILABLE` after that wait, it logs `dnscheck: no DNS server ok` and
-//! `dnscheck: done`, and exits 0.
+//! bound), for up to [`SERVER_WAIT_NS`]. On a machine without a network card `netd` has no
+//! `net0`, so `dnsd` has no server: when step 3 still reads `UNAVAILABLE` after that wait, it
+//! logs `dnscheck: no DNS server ok` and `dnscheck: done`, and exits 0. The machines xtask
+//! starts have a card, so the login boot fails on that line.
 //!
 //! Every boot of the login image starts it, but only the login boot checks its lines.
 //!

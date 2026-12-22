@@ -1,7 +1,7 @@
 //! `httpfake`: a web server inside the guest, for the guest checks of `fetch` and `nc` (phase 11
 //! milestone 4, Task 12; plan decision 11), on TCP 127.0.0.1:80: loopback needs no listen grant
-//! (invariant NET4). It needs no network card, so it serves both architectures; on x86 the
-//! login boot also reaches the host's server, which has the same pages.
+//! (invariant NET4). It needs no network card. The login boot also reaches the host's server,
+//! which has the same pages.
 //!
 //! What it answers is `pages.rs`. One connection at a time, one request on each: it sends the
 //! answer, ends its side, and waits up to [`LEAVE_NS`] until the other side ends too, so that

@@ -23,10 +23,9 @@
 //! Events (`Received`, `Sent`, `Link`) that arrive while it waits for a reply are kept, not
 //! dropped (`sumi_rt::call` would discard them).
 //!
-//! A machine without a network card (the ARM machine, until its network work) never has the
-//! node: if the first open finds none in 10 s, it logs `netraw: no network card (<status>)`
-//! and exits 0. The x86 boot check still requires the three ARP lines, so this cannot hide a
-//! missing driver there.
+//! Without a network card, or without its driver, there is no node: if the first open finds
+//! none in 10 s, it logs `netraw: no network card (<status>)` and exits 0. The boot check
+//! requires the three ARP lines, so this cannot hide a missing driver.
 //!
 //! Bootstrap: `debug_log`, `ns` (`/dev /admin/devices`).
 //!

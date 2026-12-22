@@ -169,8 +169,12 @@ fn check_panic(root: &Path, guest: Guest, stamp: u64) -> Result<(), String> {
                 image::limine_conf(&args, None),
             )
             .map_err(|e| e.to_string())?;
-            let mut cmd =
-                crate::arm_boot::machine(&dir, crate::arm_boot::launch_cpu(true)?, qemu::CORES)?;
+            let mut cmd = crate::arm_boot::machine(
+                &dir,
+                crate::arm_boot::launch_cpu(true)?,
+                qemu::CORES,
+                Some(crate::net::NetProfile::Check),
+            )?;
             cmd.args(["-display", "none", "-no-reboot"]);
             cmd
         }

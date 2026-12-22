@@ -872,10 +872,10 @@ When a `supervisor` gives up on a child, it stops every other running child (in 
 *Checked by:* `cap_escalates`; the services boot (`flaky  alwayscrash crashed (exited with 1); gave up, escalating`, `flaky  stopped echo2`, `init  flaky crashed (exited with 3)`), which fails at once if `flaky` ends with any other `supervisor` code (1, 2, 4, 5, 6, 101) or is killed (`SERVICES_BOOT`, `SERVICES_BOOT_FAIL_ON` xtask/src/main.rs:513, :599). Only the first `flaky` instance's exit code is seen. **tested**
 
 **V5. The services that are never restarted keep memory by reservation.**
-`nsd`, `init`, `devd` and the drivers are never restarted on purpose, so each holds a reserve (J9) that nothing beside it can take, and caps may sum past the machine. `nsd`'s job reserves `sumi_ns::nsd_reserve()` (7066 frames, 5 MiB), derived from its budgets (N7). `init` runs in the root job itself and so cannot have a reserved leaf job: it makes `system` with frames and kernel bytes capped at what the root has left less `INIT_RESERVE_*` (2048 frames, 4 MiB; measured about 520 frames and under 1 MiB), so everything below `system` together leaves `init` that much. `devd` reserves 2048 frames and 4 MiB in its config (its own leaf's 512 frames and 1 MiB, V6, plus its drivers': since phase 11 at most 1504 frames and 2.875 MiB, x86's six drivers, the export disk's, the network card's and the virtio GPU's included, so 2016 of its 2048 frames and 3.875 of its 4 MiB in all; ARM's six take 1440 frames and the same 2.875 MiB, 1952 frames in all; sumi-config `devd_reserve_covers_its_drivers` since KuraFS 6K-1b); `i8042` reserves 64 frames and 256 KiB, `virtio-blk` 512 frames and 1 MiB, `virtio-net` 256 frames and 256 KiB, inside `devd`'s job. A config is refused if a node's exact reserve is above its exact cap of the same kind (or a share reserve above a share cap). The two stages share the same reserve check. `kurafsd` holds 2,048 frames and 2 MiB across restarts under its 32,768-frame cap. The graphical image preserves all five login slots and checks its own 91,008-frame floor.
+`nsd`, `init`, `devd` and the drivers are never restarted on purpose, so each holds a reserve (J9) that nothing beside it can take, and caps may sum past the machine. `nsd`'s job reserves `sumi_ns::nsd_reserve()` (7066 frames, 5 MiB), derived from its budgets (N7). `init` runs in the root job itself and so cannot have a reserved leaf job: it makes `system` with frames and kernel bytes capped at what the root has left less `INIT_RESERVE_*` (2048 frames, 4 MiB; measured about 520 frames and under 1 MiB), so everything below `system` together leaves `init` that much. `devd` reserves 2304 frames and 4.25 MiB in its config (its own leaf's 512 frames and 1 MiB, V6, plus its drivers': since phase 11 milestone 4 at most 1696 frames and 3.125 MiB, ARM's seven drivers, the export disk's, the network card's and the virtio GPU's included, so 2208 of its 2304 frames and 4.125 of its 4.25 MiB in all; x86's six take 1504 frames and 2.875 MiB, 2016 frames and 3.875 MiB in all; sumi-config `devd_reserve_covers_its_drivers` since KuraFS 6K-1b); `i8042` reserves 64 frames and 256 KiB, `virtio-blk` 512 frames and 1 MiB, `virtio-net` 256 frames and 256 KiB, inside `devd`'s job. A config is refused if a node's exact reserve is above its exact cap of the same kind (or a share reserve above a share cap). The two stages share the same reserve check. `kurafsd` holds 2,048 frames and 2 MiB across restarts under its 32,768-frame cap. The graphical image preserves all five login slots and checks its own 91,008-frame floor.
 *Why:* one leaking app could otherwise take the root's frames or kernel bytes, and with them `nsd`'s next heap chunk; `nsd` and `init` then stop and the boot ends. Caps that had to sum below the root's pools were fragile and wasted memory on a big machine.
 *Where:* `NSD_LIMITS`, `system_limits` user/init/src/main.rs:57, :219; `INIT_RESERVE_FRAMES` crates/sumi-config/src/lib.rs:71; `check_reserves` lib.rs:914; `nsd_reserve` crates/sumi-ns/src/lib.rs:114; user/conf/services.conf (`devd`), user/conf/drivers.conf, user/testconf/services.conf. See also user/conf/services-system.conf and `graphical_caps_preserve_five_console_slots_and_the_frame_margin` in xtask/src/image.rs.
-*Checked by:* `devd_reserve_covers_its_drivers` (6K-1b: `devd`'s reserve holds its own leaf's and every driver's on both architectures, with and without `gpu.conf`, in every configuration that runs it), `reserves_fit` (crates/sumi-config/src/tests.rs:923, run by `shipped_configs_load` on both configs with the shipped drivers.conf: `nsd_reserve()`, `INIT_RESERVE_*`, every exact reserve, every leaf's and every driver's reserve sum to at most the root's pools under QEMU's 512 MiB, `ROOT_FRAMES` (107 000 frames since phase 11 was rebased onto main after phase 9.11 K1: the login boot has 107 830 frames on x86 and 108 146 on aarch64, main's own additions to the image; 108 000 when phase 11's network stack went into the image, with 108 174 on x86 and 108 485 on aarch64; 109 000 since the kernel returns the bootloader's memory, M16: the login boot then had 109 174 frames on x86 with the VirtIO GPU and 109 386 on aarch64; 92 000 from phase 7.8 Task 11; 93 000 from phase 7.7 Task 6; measured at phase 10 stage 4, Task 9, with the boot module shrunk to the early set and the second stage's services in `/sys/services`: the login boot 92 092 frames, the normal boot 92 866) and 56 MiB, a hand copy that the login boot checks from below (`ROOT_FRAMES_FLOOR`, the same number: xtask's `the_root_frames_floor_is_the_configs_number` compares the two constants); and every exact cap holds its own leaf's reserve and its children's), `reserves_fit_catches_what_does_not`, `exact_reserve_above_cap_is_refused`, `nsd_reserve_covers_its_budgets`, the reservation ktests (J9). **tested**
+*Checked by:* `devd_reserve_covers_its_drivers` (6K-1b: `devd`'s reserve holds its own leaf's and every driver's on both architectures, with and without `gpu.conf`, in every configuration that runs it), `reserves_fit` (crates/sumi-config/src/tests.rs, run by `shipped_configs_load` on the normal, services, login, consoles and rescue configurations, each with the drivers of both architectures, with and without `gpu.conf`: `nsd_reserve()`, `INIT_RESERVE_*`, every exact reserve, every leaf's and every driver's reserve sum to at most the root's pools under QEMU's 512 MiB, `ROOT_FRAMES` (107 000 frames since phase 11 was rebased onto main after phase 9.11 K1: the login boot has 107 830 frames on x86 and 108 146 on aarch64, main's own additions to the image; 108 000 when phase 11's network stack went into the image, with 108 174 on x86 and 108 485 on aarch64; 109 000 since the kernel returns the bootloader's memory, M16: the login boot then had 109 174 frames on x86 with the VirtIO GPU and 109 386 on aarch64; 92 000 from phase 7.8 Task 11; 93 000 from phase 7.7 Task 6; measured at phase 10 stage 4, Task 9, with the boot module shrunk to the early set and the second stage's services in `/sys/services`: the login boot 92 092 frames, the normal boot 92 866) and 56 MiB, a hand copy that the login boot checks from below (`ROOT_FRAMES_FLOOR`, the same number: xtask's `the_root_frames_floor_is_the_configs_number` compares the two constants); and every exact cap holds its own leaf's reserve and its children's), `reserves_fit_catches_what_does_not`, `exact_reserve_above_cap_is_refused`, `nsd_reserve_covers_its_budgets`, the reservation ktests (J9). **tested**
 
 **V6. Each child of a supervisor has a cap (50% of its supervisor's by default), and a supervisor's own process runs in a reserved leaf job.**
 `start_steps` first does the steps the supervisor pays for itself (its debug-log duplicate, the program's ELF, the view), then reads its job's caps in force (`job_info`, J10) and makes each child's job with the node's `limits` resolved against them: `frames:75%` is `floor(cap in force × 75 / 100)` of the same kind, a reserve share likewise, and a missing `frames` or `kernel_bytes` cap is `DEFAULT_CHILD_SHARE` (50) percent of the cap in force, never "no limit beyond the parent's". For a supervisor or a `grants = job` node it then makes a leaf job below the child's job, with no caps of its own and a reserve of `SELF_RESERVE_FRAMES` (512) and `SELF_RESERVE_KERNEL_BYTES` (1 MiB), in the child's app; the process is spawned into the leaf and the leaf's handle closed. The child's `job` handle and the supervisor's `Running::job` name the child's job, so killing it ends the leaf too. Drivers get no leaf (`devd` is a supervisor in this sense: it gets one). So children that fill their supervisor's cap, in frames or in kernel bytes, cannot take what the supervisor itself needs to restart, give up, stop and escalate; a start then fails only at the steps its job pays for (`job`, `leaf`, `spawn`).
@@ -1138,8 +1138,7 @@ into its first Suzuri window. That reaches `/svc/net` and `/svc/dns`,
 with the terminal's whole view and, for `ping`, with one narrowed by
 `only net`; the window closes only if the file is there, and the boot's
 capture `network-tools.png` shows what the commands said. The boot passed
-on both architectures on 22 December 2026 with the line as it was before
-the two `only` commands were added. It uses loopback alone, so no boot
+on both architectures on 22 December 2026 with this line. It uses loopback alone, so no boot
 reaches the network card from a desktop terminal. The dialogs' backdrop and rim are
 checked by the dispd tests `f6_box_over_the_last_frame_takes_keys_only` (the dialog stays up
 on F6, and its copy kept, from the first box to the last one's close,
@@ -2526,12 +2525,13 @@ lease`, and a lease again). `net sockets` on a plain connection says `no
 open sockets` while other programs have some, and `net sockets -a`
 (`net.sockets`, granted) lists those of `dnsfake`, `httpfake` and
 `ncpeer`. In the `fude-net` boot, on both architectures, `net.listen` is
-granted and cancelled (NET4), and `net grants` answers `no listen grants`.
+granted and cancelled (NET4), `net grants` answers `no listen grants`, and
+`net sockets` lists the session's own granted listener (`tcp 0.0.0.0:7001
+listen`).
 Not shown in a guest: the saved file read back or used by a later start
 of `netd`, a save that fails (host tests only; the read-only `/etc` by the
-owner's answer), `Grants` with a grant to list, `net sockets` with a socket
-of its own to list (the `fude-net` boot asks for that since fix round 1 of
-Task 12, which these runs did not have), and `Configure`, `Renew` or `Save` sent on `/admin/net` itself.
+owner's answer), `Grants` with a grant to list, and `Configure`, `Renew` or
+`Save` sent on `/admin/net` itself.
 
 **NET6. No client can stall `netd` or take more than its app's share.**
 Every per-socket kernel object (the control channel and the two one-way
@@ -2635,7 +2635,7 @@ device and serves `lo` alone.
 `net_device_optional` in `crates/sumi-config/src/lib.rs`.
 *Checked by* — `driver_restart_takes_a_fresh_pool`,
 `driver_restart_keeps_net0`, `driver_restarts_counts_reattach`, `refused_driver_is_let_go_and_reopened`, `refusals_in_a_row_back_off`, `netd_may_keep_net0_optionally`,
-`ns_optional_elsewhere_is_still_refused`; in the guest (x86 login boot,
+`ns_optional_elsewhere_is_still_refused`; in the guest (login boot,
 milestone 3 Task 9, ruling R1), `netcheck`'s step `netcheck: driver
 restart mid-transfer ok`: on the TCP connection to the host echo it made
 at boot, it checks every byte of a transfer until `net0`'s
@@ -2658,10 +2658,11 @@ of 5 in 100 ms`, `checker devctl  restarted virtio-net`, then `netcheck:
 driver restart mid-transfer ok` and `netcheck: done` (15.0 s). It passed
 again in the x86 login boot of 22 December 2026 (milestone 4 Task 12), where
 `net` then showed `driver restarts 1`, and `net0` up with its address and
-lease. There is no ARM step (no card). The `netd` restart half has no guest
-step, by ruling: a session can restart `netd` only with `net up` on a
-machine without a card (`netd` exits, and `init` starts it again), and
-later in milestone 4 every boot gets a card. On the host, `ping` going on
+lease. The aarch64 login boot has the same step since its machine has the
+card (milestone 4 Task 16); it has not run there yet. The `netd` restart
+half has no guest step, by ruling: a session can restart `netd` only with
+`net up` on a machine without a card (`netd` exits, and `init` starts it
+again), and every boot of xtask's that runs `netd` has a card. On the host, `ping` going on
 after it is `run_outlives_netd` (tools), over a stand-in for the network;
 that the real `ping` opens a new socket then is by reading only.
 
@@ -2694,8 +2695,7 @@ answers a broadcast ping. `net save` keeps `answer_ping = no`, and
 `text_keeps_answer_ping`, `drops_echo_request_matches_only_requests_to_us`,
 `broadcast_echo_always_dropped`, `echo_request_answered_by_default`,
 `echo_request_dropped_when_off`, `net0_answers_pings_unless_off`; in the
-guest, `ping` in the login boot (x86) and in the `fude-net` and `graphical`
-boots (both architectures).
+guest, `ping` in the login, `fude-net` and `graphical` boots.
 *Status* — **tested** on the host, and in the guest for echo with the
 setting at its default (22 December 2026, milestone 4 Task 12). In the x86
 login boot `ping -c 2 10.0.2.2` got both replies from QEMU's gateway
@@ -2770,27 +2770,28 @@ milestone 3 Task 9), `dnscheck`'s steps through `sumi_net::resolve`:
 disk's DNS server, on 127.0.0.1:53) `fake.test`'s address, `nx.test`'s
 name error and `spoofed.test`'s right address (10.0.2.78) after a reply
 with the wrong id and another address (10.0.2.66, since the fix wave),
-which `dnsd` must drop; on ARM, with no card and so no server,
-`localhost`, `echo.test` and `no DNS server`; pinned on the host by
+which `dnsd` must drop; pinned on the host by
 `dnscheck_steps_match_the_programs` and
 `only_the_login_images_seed_dns_check_files` (xtask); and `host`
 (milestone 4 Task 12) in the login boot, for `web.test` from `/etc/hosts`
-on both architectures and `nx.test`'s name error on x86.
+and `nx.test`'s name error. The steps are the same on both architectures.
 *Status* — **tested**: on the host the library (milestone 3 Task 3, and
 the fix wave, Task 10), in the guest the program carrying its actions out
 over `sumi-net` (Tasks 4 and 9, 21 December 2026). The program with the
 fix wave's changes ran in the login boots of 22 December 2026, on both
-architectures, and every `dnscheck` step passed again; its paths for a
+architectures, and every `dnscheck` step each of them had passed again; its paths for a
 failed watch and for `netd` going away ran in no guest boot. The x86 login boot logged `dnsd:
 serving /svc/dns`, `dnsfake: ready`, `dnscheck: localhost 127.0.0.1 ok`,
 `echo.test 10.0.2.100 ok`, `fake.test 10.0.2.77 ok`, `nx.test not found
 ok`, `dnsd: dropped a reply with another id` and then `spoofed.test
 10.0.2.78 ok`, and `dnscheck: done`: a real socket's random port and a
 reply dropped for its id both showed in the guest. The aarch64 login boot
-(no card) logged `localhost`, `echo.test`, `dnscheck: no DNS server ok`
-(about 28 s) and `dnscheck: done`. On 22 December `host web.test` said
-`web.test has address 10.0.2.101` on x86 (127.0.0.1 on aarch64), and `host
-nx.test` on x86 `Host nx.test not found: 3(NXDOMAIN)`, exit 1. No guest
+ran before its machine had the card (milestone 4 Task 16), and so with no
+DNS server: `localhost`, `echo.test`, `dnscheck: no DNS server ok` (about
+28 s) and `dnscheck: done`; the steps that need a server have not run there
+yet. On 22 December, on x86, `host web.test` said `web.test has address
+10.0.2.101`, and `host nx.test` `Host nx.test not found: 3(NXDOMAIN)`,
+exit 1. No guest
 check sends a query on the wire
 through `net0` (the fake server is on loopback, milestone 3 plan,
 decision 1).

@@ -45,6 +45,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::sync::atomic::{Ordering, fence};
 
 use sumi_netdev::serve::{self as rules, Opens, Outbox};
 use sumi_netdev::{
@@ -357,6 +358,12 @@ impl<'a> Device<'a> {
 
     /// Notifies both queues; false if a write failed.
     fn notify(&self) -> bool {
+        // The device must see the available index (a write to memory) before the notify (a write
+        // to its register), or it finds the queue empty and nothing notifies it again. aarch64
+        // keeps no order between the two without a barrier: this is a `dmb ish`. x86 keeps
+        // stores in order, so there it holds back only the compiler. `publish`'s own fence comes
+        // before the index write and does not order it.
+        fence(Ordering::Release);
         let mut ok = true;
         for (index, (mmio, at)) in [RX, TX].into_iter().zip(self.notify) {
             ok &= mmio.write16(at, index).is_ok();

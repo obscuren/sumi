@@ -40,8 +40,8 @@ pub enum NetProfile {
 pub const ECHO_ADDR: &str = "10.0.2.100";
 /// The port of [`ECHO_ADDR`] (the echo service's).
 pub const ECHO_PORT: u16 = 7;
-/// The guest address `guestfwd` answers for the host web server: `web.test` in the x86 login
-/// image's `/etc/hosts` ([`crate::image::login_hosts`]).
+/// The guest address `guestfwd` answers for the host web server: `web.test` in the login
+/// images' `/etc/hosts` ([`crate::image::login_hosts`]).
 pub const HTTP_ADDR: &str = "10.0.2.101";
 /// The port of [`HTTP_ADDR`].
 pub const HTTP_PORT: u16 = 80;
