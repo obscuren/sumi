@@ -17,7 +17,7 @@
 //!    and nothing reaches the pool before it is open. When the start ends the thread stops and
 //!    its connections and held requests go to the handler that serves from then on (the pool,
 //!    the no-pool or stopped state, rescue), and the held nodes are watched again.
-//! 1. **Start.** Waits up to 2 s for the kernel's wall clock to be set, as `ramfsd` does: the
+//! 1. **Start.** Waits up to 4 s for the kernel's wall clock to be set, as `ramfsd` does: the
 //!    times it gives files, asked for each time. Waits up to `BLK_WAIT_NS` for `/dev/blk0`
 //!    (each try's reply waited for until then and no longer: `blk::BLK0_REPLY_FLOOR_NS`,
 //!    unchanged by 6K-1b),

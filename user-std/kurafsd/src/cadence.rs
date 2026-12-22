@@ -9,7 +9,7 @@ use sumi_rt::{Handle, SIG_SIGNALED, clock_get, debug_format, debug_write, timer_
 
 use crate::conn::Kurafsd;
 use crate::maintenance::dispatch::{Maintenance, foreground_changes};
-use crate::mount::{make_marker, now};
+use crate::mount::{make_marker, mono, now};
 use crate::serve::KEY_TIMER;
 
 /// The loop's own state besides the handler's: the timer and the test argument.
@@ -35,8 +35,8 @@ impl Cadence {
         let hold = maintenance.held(clock_get());
         // A held background commit and history cut wait for the hold's end.
         let commit = k.fs.next_commit_at().map(|t| match hold {
-            Some(h) if !foreground_changes(&k.fs) => t.max(h),
-            _ => t,
+            Some(h) if !foreground_changes(&k.fs) => t.0.max(h),
+            _ => t.0,
         });
         let history = hold.map_or(self.next_history, |h| self.next_history.max(h));
         let Some(deadline) = commit
@@ -87,7 +87,7 @@ impl Cadence {
     /// that was the commit the test argument stops after.
     pub fn commit(&mut self, k: &mut Kurafsd, client_sync: bool) -> Result<Option<u64>, Status> {
         let t = now();
-        k.fs.tick(clock_get());
+        k.fs.tick(mono());
         let stops = client_sync && self.exit_after == Some(self.commits + 1);
         if stops && let Err(why) = make_marker(&mut k.fs, t) {
             let _ = debug_format(k.log, format_args!("test marker: {why}"));

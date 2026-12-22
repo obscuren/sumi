@@ -17,7 +17,7 @@ pub trait ShellState {
     fn is_subshell(&self) -> bool;
 
     /// Returns the last "SECONDS" captured time.
-    fn last_stopwatch_time(&self) -> std::time::SystemTime;
+    fn last_stopwatch_time(&self) -> std::time::Instant;
 
     /// Returns the last "SECONDS" offset requested.
     fn last_stopwatch_offset(&self) -> u32;

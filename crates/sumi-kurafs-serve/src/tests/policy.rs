@@ -17,12 +17,12 @@ use sumi_ramfs::{CREATE_MODE, Who};
 
 use super::*;
 use crate::policy::commit_status;
-use crate::{BATCH_OPS, COMMIT_INTERVAL_NS, DIRTY_COMMIT_BLOCKS, Node};
+use crate::{BATCH_OPS, COMMIT_INTERVAL_NS, DIRTY_COMMIT_BLOCKS, Mono, Node};
 
 const MIB: usize = 1 << 20;
 /// The monotonic clock in these tests: far from [`NOW`], the wall clock, so that a time taken
 /// from the wrong one shows.
-const MONO: u64 = 100_000_000_000;
+const MONO: Mono = Mono(100_000_000_000);
 
 /// A changing call as `kurafsd` makes one: `who` sets the time of `node` to `when`.
 fn touch<D: Disk>(fs: &mut Fs<D>, node: Node, who: &Who, when: u64) -> Result<(), Status> {
@@ -74,7 +74,7 @@ fn idle_recovery(entries: u64) -> usize {
         assert_eq!(fs.changed_calls(), 0);
         assert!(fs.commit_due(at));
         fs.tick(at);
-        fs.commit(NOW + at).unwrap();
+        fs.commit(NOW + at.0).unwrap();
         steps += 1;
         assert!(steps <= 50);
     }
@@ -493,7 +493,7 @@ fn commit_interval_set() {
     fs.with_room(NOW, |fs| fs.write(file, 0, b"x", NOW))
         .unwrap();
     assert!(!fs.commit_due(t + COMMIT_INTERVAL_NS));
-    assert!(!fs.commit_due(t + hour - 1));
+    assert!(!fs.commit_due(t + (hour - 1)));
     assert!(fs.commit_due(t + hour));
     assert_eq!(fs.next_commit_at(), Some(t + hour));
     fs.commit(NOW).unwrap();
@@ -563,7 +563,7 @@ const SECOND: u64 = 1_000_000_000;
 /// The two clocks `kurafsd` reads: the monotonic one the interval is counted on, and the wall
 /// clock, which can be set to anything at any moment (phase 12) and only dates what is stored.
 struct Clocks {
-    mono: u64,
+    mono: Mono,
     wall: u64,
 }
 
@@ -577,7 +577,7 @@ impl Clocks {
     }
 
     fn run(&mut self, ns: u64) {
-        self.mono += ns;
+        self.mono = self.mono + ns;
         self.wall = self.wall.saturating_add(ns);
     }
 
@@ -597,12 +597,12 @@ impl Clocks {
     fn serve<D: Disk>(&mut self, fs: &mut Fs<D>, ns: u64) -> Vec<u64> {
         let start = self.mono;
         let mut commits = Vec::new();
-        while self.mono - start < ns {
+        while self.mono < start + ns {
             self.run(SECOND / 4);
             if self.due(fs) {
                 fs.tick(self.mono);
                 fs.commit(self.wall).unwrap();
-                commits.push(self.mono - start);
+                commits.push(self.mono.0 - start.0);
             }
         }
         commits
@@ -678,21 +678,21 @@ fn a_clock_that_jumps_makes_one_commit() {
     }
 }
 
-/// A change made before any [`Fs::tick`] is due at once: a call `kurafsd` forgot makes a commit
-/// early, never late.
+/// A change made before any [`Fs::tick`] counts from boot: a call `kurafsd` forgot makes a
+/// commit early, never late.
 #[test]
-fn a_change_without_the_clock_is_due_at_once() {
+fn a_change_before_the_first_tick_counts_from_boot() {
     let (mut fs, file) = settled_file();
     fs.with_room(NOW, |fs| fs.write(file, 0, b"x", NOW))
         .unwrap();
-    assert!(fs.commit_due(MONO));
+    assert_eq!(fs.next_commit_at(), Some(Mono(COMMIT_INTERVAL_NS)));
 }
 
-/// Cleanup work a history decision finds is timed on the monotonic clock too, not from the
-/// calendar's date.
-#[test]
-fn a_history_decision_times_its_cleanup_on_the_monotonic_clock() {
+/// A tree whose last commit left cleanup work for several more (a long file, deleted), and a
+/// file `kept` beside it; with their directory.
+fn cleanup_waiting() -> (Fs<SimDisk>, Node) {
     let (mut fs, tmp) = small_world();
+    put(&mut fs, tmp, "kept", &test(), b"data").unwrap();
     let file = put(&mut fs, tmp, "gone", &test(), b"").unwrap();
     for i in 0..1200 {
         fs.write(file, i * 8192, &[1; 4096], NOW).unwrap();
@@ -703,6 +703,63 @@ fn a_history_decision_times_its_cleanup_on_the_monotonic_clock() {
     fs.unlink(tmp, "gone", &test(), NOW).unwrap();
     fs.commit(NOW).unwrap();
     assert!(fs.pool().has_background_work());
+    (fs, tmp)
+}
+
+/// Cleanup work found at the mount is due at once, however long the interval (an hour in the
+/// shutdown boots) and however soon after boot. What its commit leaves waits one interval.
+#[test]
+fn recovery_work_found_at_the_mount_is_due_at_once() {
+    let disk = cleanup_waiting().0.into_pool().into_disk();
+    let pool = Pool::open(disk, Mode::ReadWrite).unwrap();
+    let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
+    let hour = 3600 * SECOND;
+    fs.set_commit_interval(hour);
+    fs.tick(MONO);
+    assert!(fs.commit_due(MONO));
+    fs.commit(NOW).unwrap();
+    assert!(fs.pool().has_background_work());
+    assert_eq!(fs.next_commit_at(), Some(MONO + hour));
+}
+
+/// A pool opened read-only refuses every commit without failing, so none is ever due there:
+/// `kurafsd` would try it again at once, for ever. The cleanup waits for a writable mount.
+#[test]
+fn nothing_is_due_on_a_read_only_pool() {
+    let (fs, tmp) = cleanup_waiting();
+    let pool = Pool::open(fs.into_pool().into_disk(), Mode::ReadOnly).unwrap();
+    let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
+    fs.tick(MONO);
+    assert!(fs.pool().has_background_work());
+    let never = |fs: &Fs<SimDisk>| {
+        assert_eq!(fs.next_commit_at(), None);
+        for after in [0, COMMIT_INTERVAL_NS, 3600 * SECOND] {
+            assert!(!fs.commit_due(MONO + after), "after {after} ns");
+        }
+    };
+    never(&fs);
+    // An open that may make a file counts as a change, also when the file is there: a batch.
+    let kept = fs.lookup(tmp, "kept", &test()).unwrap();
+    for _ in 0..BATCH_OPS {
+        let open = |fs: &mut Fs<SimDisk>| fs.open(tmp, "kept", CREATE, 0o600, &test(), NOW);
+        assert_eq!(fs.with_room(NOW, open).unwrap().node, kept);
+    }
+    assert_eq!(fs.changed_calls(), BATCH_OPS);
+    never(&fs);
+    assert_eq!(fs.read(kept, 0, 4).unwrap(), b"data");
+    assert_eq!(fs.commit(NOW), Err(IO));
+    assert!(!fs.pool().is_failed());
+
+    let pool = Pool::open(fs.into_pool().into_disk(), Mode::ReadWrite).unwrap();
+    let fs = Fs::new(pool, POOL_UUID, super::test_uuid);
+    assert!(fs.commit_due(MONO));
+}
+
+/// Cleanup work a history decision finds is timed on the monotonic clock too, not from the
+/// calendar's date.
+#[test]
+fn a_history_decision_times_its_cleanup_on_the_monotonic_clock() {
+    let (mut fs, _) = cleanup_waiting();
     // As when the work appeared with no change and no commit of this tree's.
     fs.first_change = None;
     fs.history_tick(&mut Default::default(), NOW, MONO).unwrap();

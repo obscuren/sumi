@@ -13,6 +13,10 @@
 //!   [`DIRTY_COMMIT_BLOCKS`] dirty blocks ([`Pool::dirty_blocks`](sumi_kurafs::Pool)).
 //!   *Why a batch bound:* every changing call reserves `RESERVE_PER_OP` metadata blocks until
 //!   the next commit, which runs out after about 190 calls on 64 MiB (item 55).
+//! - **Never on a read-only pool**, whatever waits there: cleanup work, or calls counted that
+//!   changed nothing. *Why:* the pool refuses every commit without failing. One that was due
+//!   would stay due, and `kurafsd` would try it again at once, for ever, with a log line each
+//!   time. The next writable mount does the work.
 //! - **`SYNC`** ([`Fs::sync`]) commits if anything changed since the last commit, and answers
 //!   at once otherwise. **The last commit** ([`Fs::close`], on `STOP`) does the same and
 //!   answers the commit number the pool is closed at.
@@ -29,7 +33,9 @@
 //!   (on [`Fs::pool_mut`], or a call not counted) is not counted, but [`Fs::sync`] and the
 //!   dirty bound still see it.
 
-use sumi_kurafs::Disk;
+use core::ops::Add;
+
+use sumi_kurafs::{Disk, Mode};
 use sumi_proto::{IO, NO_SPACE, Status};
 
 use crate::Fs;
@@ -49,6 +55,35 @@ pub(crate) fn commit_status(_: sumi_kurafs::Error) -> Status {
     IO
 }
 
+/// A time on the monotonic clock, in nanoseconds since boot: what the commit interval is counted
+/// on (module header, "Two clocks"). A type of its own, because the wall time is a `u64` as well
+/// and would bring the delayed commit back:
+///
+/// ```
+/// use sumi_kurafs_serve::{Fs, Mono};
+/// fn due<D: sumi_kurafs::Disk>(fs: &Fs<D>, clock: u64) -> bool {
+///     fs.commit_due(Mono(clock))
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use sumi_kurafs_serve::{Fs, Mono};
+/// fn due<D: sumi_kurafs::Disk>(fs: &Fs<D>, now: u64) -> bool {
+///     fs.commit_due(now)
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Mono(pub u64);
+
+/// That many nanoseconds later, or the end of the clock.
+impl Add<u64> for Mono {
+    type Output = Mono;
+
+    fn add(self, ns: u64) -> Mono {
+        Mono(self.0.saturating_add(ns))
+    }
+}
+
 impl<D: Disk> Fs<D> {
     /// The changing calls since the last commit (module header, "Counting").
     pub fn changed_calls(&self) -> u32 {
@@ -59,54 +94,63 @@ impl<D: Disk> Fs<D> {
     /// from then (module header, "Two clocks"). `kurafsd` calls it before each request and each
     /// commit. A call left out makes the next commit early, never late: the time kept is then an
     /// older one, and boot (0) before the first call.
-    pub fn tick(&mut self, mono: u64) {
+    pub fn tick(&mut self, mono: Mono) {
         self.mono = mono;
     }
 
-    /// Whether a commit is due when the monotonic clock reads `mono` (module header).
-    pub fn commit_due(&self, mono: u64) -> bool {
+    /// Whether a commit is due when the monotonic clock reads `mono` (module header): never on
+    /// a read-only pool.
+    pub fn commit_due(&self, mono: Mono) -> bool {
         self.note_deferral(mono);
-        self.changed >= BATCH_OPS
-            || self.pool.dirty_blocks() >= DIRTY_COMMIT_BLOCKS
-            || self.next_commit_at().is_some_and(|at| mono >= at)
+        !self.read_only()
+            && (self.changed >= BATCH_OPS
+                || self.pool.dirty_blocks() >= DIRTY_COMMIT_BLOCKS
+                || self.next_commit_at().is_some_and(|at| mono >= at))
+    }
+
+    /// Whether the pool was opened read-only, and so refuses every commit (module header).
+    fn read_only(&self) -> bool {
+        self.pool.mode() == Mode::ReadOnly
     }
 
     /// When, on the monotonic clock, the oldest change since the last commit is
-    /// [`COMMIT_INTERVAL_NS`] old (or the interval [`Fs::set_commit_interval`] set). The same timer advances a pending
-    /// background job after a restart or idle interval, and records a known fault no commit
-    /// has written yet (a refusal on an idle pool, K-I2): due at once, then, should that
-    /// commit find no room for it, one interval after each attempt. While the repair worker
-    /// can still act on a pending request, a known fault waits for it, at most one interval
-    /// from when [`Fs::commit_due`] first saw the repair runnable: the commit would drop the
-    /// request before its repair ran (design Q6). It stops when all are clear.
-    pub fn next_commit_at(&self) -> Option<u64> {
+    /// [`COMMIT_INTERVAL_NS`] old (or the interval [`Fs::set_commit_interval`] set). The same
+    /// timer advances a pending background job, at once when it was found at the mount and one
+    /// interval after a commit that left it, and records a known fault no commit has written yet
+    /// (a refusal on an idle pool, K-I2): due at once, then, should that commit find no room for
+    /// it, one interval after each attempt. While the repair worker can still act on a pending
+    /// request, a known fault waits for it, at most one interval from when [`Fs::commit_due`]
+    /// first saw the repair runnable: the commit would drop the request before its repair ran
+    /// (design Q6). It stops when all are clear. `None` on a read-only pool (module header).
+    pub fn next_commit_at(&self) -> Option<Mono> {
+        if self.read_only() {
+            return None;
+        }
         self.first_change
-            .map(|t| t.saturating_add(self.interval_ns))
+            .map(|t| t + self.interval_ns)
             // A dropped clone lease can create cleanup work without a write.
             .or_else(|| self.background_at())
     }
 
     /// When background work alone makes a commit due (see [`Fs::next_commit_at`]).
-    fn background_at(&self) -> Option<u64> {
+    fn background_at(&self) -> Option<Mono> {
         if self.pool.has_background_work() {
-            return Some(0);
+            return Some(Mono(0));
         }
         if !self.fault_unwritten() {
             return None;
         }
         if self.pool.repair_runnable() {
-            return self
-                .waiting_since()
-                .map(|t| t.saturating_add(self.interval_ns));
+            return self.waiting_since().map(|t| t + self.interval_ns);
         }
-        Some(0)
+        Some(Mono(0))
     }
 
     /// Starts the wait for the repair worker (see [`Fs::next_commit_at`]) at the first `mono`
     /// that sees a runnable repair of the current filling of the queue: the earliest a known
     /// fault it bounds can have waited from. A wait from an earlier filling, since drained,
     /// is stale and counts as none, whether or not any call saw the queue empty.
-    fn note_deferral(&self, mono: u64) {
+    fn note_deferral(&self, mono: Mono) {
         if self.pool.repair_runnable() && self.waiting_since().is_none() {
             self.fault_waiting
                 .set(Some((mono, self.pool.repair_fill())));
@@ -114,7 +158,7 @@ impl<D: Disk> Fs<D> {
     }
 
     /// When the wait of the current filling of the repair queue began.
-    fn waiting_since(&self) -> Option<u64> {
+    fn waiting_since(&self) -> Option<Mono> {
         let fill = self.pool.repair_fill();
         self.fault_waiting
             .get()
@@ -184,11 +228,11 @@ impl<D: Disk> Fs<D> {
 
     /// The last commit, when the service stops (shutdown spec §6.5): commits if anything
     /// changed since the last commit, as [`Fs::sync`], or if a known fault awaits its mark,
-    /// any pending repair request included (a restart cannot improve health, K-I2), and answers the pool's commit number then
-    /// (the one it had if nothing changed: nothing is written). `IO` if the pool has failed
-    /// (before, or in this commit): what was written may be lost. Known gap: with no room to
-    /// reserve for the mark, that commit proceeds without it and this still answers `Ok`; the
-    /// fault stays unwritten, as at an unclean stop (K-I2).
+    /// any pending repair request included (a restart cannot improve health, K-I2), and answers
+    /// the pool's commit number then (the one it had if nothing changed: nothing is written).
+    /// `IO` if the pool has failed (before, or in this commit): what was written may be lost.
+    /// Known gap: with no room to reserve for the mark, that commit proceeds without it and this
+    /// still answers `Ok`; the fault stays unwritten, as at an unclean stop (K-I2).
     pub fn close(&mut self, now: u64) -> Result<u64, Status> {
         if self.pool.is_failed() {
             return Err(IO);
@@ -206,7 +250,7 @@ impl<D: Disk> Fs<D> {
         &mut self,
         timer: &mut sumi_kurafs::Cadence,
         now: u64,
-        mono: u64,
+        mono: Mono,
     ) -> Result<bool, Status> {
         if self.pool.dirty() {
             return Ok(true);
@@ -217,7 +261,7 @@ impl<D: Disk> Fs<D> {
         let random = self.random_id;
         let result = self
             .pool
-            .schedule(timer, Some(now), mono, || {
+            .schedule(timer, Some(now), mono.0, || {
                 random().map_err(|_| sumi_kurafs::Error::Invalid)
             })
             .map_err(crate::status)?;
@@ -228,7 +272,8 @@ impl<D: Disk> Fs<D> {
     }
     /// Calls `f`, a changing call, by items 55 and 58 (module header): answered `NO_SPACE`, it
     /// commits once and calls `f` once more, and that answer is the answer. `Ok` counts as a
-    /// change, dated `now` and timed from the last [`Fs::tick`]. A failed commit is its status (`IO`), and `f` is not called again.
+    /// change, dated `now` and timed from the last [`Fs::tick`]. A failed commit is its status
+    /// (`IO`), and `f` is not called again.
     pub fn with_room<T>(
         &mut self,
         now: u64,

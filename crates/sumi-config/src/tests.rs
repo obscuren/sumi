@@ -974,11 +974,12 @@ fn clockd_is_configured() {
 }
 
 /// Every configuration a boot may run, by file name: the first stages, each with its second
-/// ([`whole`]), the two desktop images' and the rescue stage on each image that carries it.
+/// ([`whole`]), the three desktop images' and the rescue stage on each image that carries it.
 fn every_configuration() -> Vec<(&'static str, Config)> {
     let mut all: Vec<(&str, Config)> = FIRST_STAGES.map(|(n, text)| (n, whole(text))).into();
     all.push(("desktop-window.conf", whole(DESKTOP_CONFIG)));
     all.push(("desktop-terminal.conf", whole(TERMINAL_CONFIG)));
+    all.push(("desktop-login.conf", whole(GRAPHICAL_LOGIN_CONFIG)));
     for (name, first) in [
         ("rescue.conf", SHIPPED_FIRST),
         (
@@ -2146,6 +2147,11 @@ const DESKTOP_CONFIG: &str = concat!(
     include_str!("../../../user/testconf/desktop.conf"),
     "\n",
     include_str!("../../../user/testconf/desktop-window.conf")
+);
+const GRAPHICAL_LOGIN_CONFIG: &str = concat!(
+    include_str!("../../../user/testconf/desktop.conf"),
+    "\n",
+    include_str!("../../../user/testconf/desktop-login.conf")
 );
 #[test]
 fn desktop_modes_belong_to_the_supervised_window_service() {
@@ -4327,8 +4333,8 @@ fn dnsd_is_configured() {
 /// R81 (R85), P11: every shipped and test configuration checks, and the `/dev` keeps are the
 /// stage 4 table: `clockd` the clock (phase 12 part A), `dispd` the keyboard and the mouse,
 /// `kurafsd` the disk, `netd` the network device (phase 11, NET1); only the services boot's
-/// `tests`, `devdemo`, `selftest` and `netraw` keep `/dev` whole, with `raw_disk = yes`, in a configuration
-/// without `kurafsd`.
+/// `tests`, `devdemo`, `selftest` and `netraw` keep `/dev` whole, with `raw_disk = yes`, in a
+/// configuration without `kurafsd`.
 #[test]
 fn shipped_views_keep_no_raw_disk() {
     let dispd = ("dispd", vec!["/dev/kbd0", "/dev/mouse0"]);
@@ -4341,12 +4347,7 @@ fn shipped_views_keep_no_raw_disk() {
         (
             "services.conf",
             include_str!("../../../user/conf/services.conf"),
-            vec![
-                clockd.clone(),
-                dispd.clone(),
-                kurafsd.clone(),
-                net0.clone(),
-            ],
+            vec![clockd.clone(), dispd.clone(), kurafsd.clone(), net0.clone()],
             &[][..],
         ),
         (
@@ -4371,12 +4372,7 @@ fn shipped_views_keep_no_raw_disk() {
         (
             "login.conf",
             include_str!("../../../user/testconf/login.conf"),
-            vec![
-                clockd.clone(),
-                dispd.clone(),
-                kurafsd.clone(),
-                net0.clone(),
-            ],
+            vec![clockd.clone(), dispd.clone(), kurafsd.clone(), net0.clone()],
             &[],
         ),
         (
@@ -4588,9 +4584,10 @@ fn shipped(first: &str, second: &str) -> Config {
 /// the login boot's, which the Doom boot shares) merged with it ([`shipped`]); any other file
 /// alone.
 fn whole(text: &str) -> Config {
-    const PAIRS: [(&str, &str); 5] = [
+    const PAIRS: [(&str, &str); 6] = [
         (DESKTOP_CONFIG, DESKTOP_TEST_SYSTEM),
         (TERMINAL_CONFIG, DESKTOP_SYSTEM),
+        (GRAPHICAL_LOGIN_CONFIG, DESKTOP_SYSTEM),
         (include_str!("../../../user/testconf/desktop.conf"), DESKTOP_SYSTEM),
         (
             include_str!("../../../user/conf/services.conf"),

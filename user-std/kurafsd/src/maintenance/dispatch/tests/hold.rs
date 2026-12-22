@@ -4,7 +4,7 @@
 use super::*;
 use crate::maintenance::hold;
 use sumi_abi::Stamp;
-use sumi_kurafs_serve::{Approval, Clocks, Fs};
+use sumi_kurafs_serve::{Approval, Clocks, Fs, Mono};
 use sumi_proto::kura::{Control, Op, Prepare, Request};
 
 const TTL: u64 = 120 * SECOND;
@@ -433,10 +433,10 @@ fn a_foreground_commit_under_a_hold_invalidates_an_approved_read() {
     fs.with_room(UTC, |fs| fs.write(node, 0, b"edit", UTC))
         .unwrap();
     assert!(foreground_changes(&fs));
-    assert!(!m.commit_due(&fs, 0));
+    assert!(!m.commit_due(&fs, Mono(0)));
     let at = fs.next_commit_at().unwrap();
-    assert_eq!(m.held(at), Some(TTL));
+    assert_eq!(m.held(at.0), Some(TTL));
     assert!(m.commit_due(&fs, at));
-    fs.commit(UTC + at).unwrap();
-    assert_eq!(consume(&mut fs, a, &read, at + 1), Err(sumi_proto::BUSY));
+    fs.commit(UTC + at.0).unwrap();
+    assert_eq!(consume(&mut fs, a, &read, at.0 + 1), Err(sumi_proto::BUSY));
 }

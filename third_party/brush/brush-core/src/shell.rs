@@ -150,7 +150,8 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     program_location_cache: pathcache::PathCache,
 
     /// Last "SECONDS" captured time.
-    last_stopwatch_time: std::time::SystemTime,
+    #[cfg_attr(feature = "serde", serde(skip, default = "std::time::Instant::now"))]
+    last_stopwatch_time: std::time::Instant,
 
     /// Last "SECONDS" offset requested.
     last_stopwatch_offset: u32,
@@ -456,7 +457,7 @@ impl<SE: extensions::ShellExtensions> ShellState for Shell<SE> {
     }
 
     /// Returns the last "SECONDS" captured time.
-    pub fn last_stopwatch_time(&self) -> std::time::SystemTime {
+    pub fn last_stopwatch_time(&self) -> std::time::Instant {
         self.last_stopwatch_time
     }
 

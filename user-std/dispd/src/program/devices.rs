@@ -169,8 +169,10 @@ pub(super) fn open_device(log: Handle, view: Handle, path: &str, name: &str) -> 
 /// (`clockd`), so that the first row shows the right time. Without a date the row counts from
 /// 1970; [`wall`] asks each time, so a date that comes later is shown too.
 pub(super) fn wait_for_clock(log: Handle) {
-    if wall_clock_wait(deadline_after(OPEN_NS)).is_none() {
-        let _ = debug_write(log, "no wall clock: the time counts from 1970");
+    if wall_clock_wait(deadline_after(OPEN_NS)).is_none()
+        && let Some(why) = wall_clock_missing()
+    {
+        let _ = debug_format(log, format_args!("{why}: the time counts from 1970"));
     }
 }
 

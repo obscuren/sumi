@@ -7,6 +7,7 @@ use sumi_kurafs::{
     Disk, DiskError, FileRange, MIN_POOL_BYTES, ObjKind, Owner, ROOT_OBJ, RepairProgress,
     RepairSubject, VolumeKind,
 };
+use sumi_kurafs_serve::Mono;
 use sumi_kurafs_serve::health::{Dates, RING, WINDOW_NS};
 use sumi_proto::kura::{Op, Prepare, Request};
 
@@ -200,8 +201,9 @@ fn held_dispatch_wakes_admin_and_owner_before_any_scan_or_publication() {
 
     // A public state change still wakes the remaining session at once.
     fs.pool_mut().note_diagnosed_fault();
-    assert!(fs.commit_due(at + 1));
-    assert!(!m.commit_due(&fs, at + 1), "only a background task is due");
+    assert!(fs.commit_due(Mono(at + 1)));
+    let due = m.commit_due(&fs, Mono(at + 1));
+    assert!(!due, "only a background task is due");
     let wakes = dispatch(&mut fs, &mut h, &mut parked, &mut seen, at + 1, NOW);
     assert_eq!(wakes.len(), 1);
     let public = wakes[0].wake;

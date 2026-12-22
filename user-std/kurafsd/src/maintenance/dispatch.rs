@@ -10,8 +10,8 @@ use sumi_kurafs::{
     protection::{Conversion, ConversionProgress, ConversionWorker},
     scrub::{Phase, ScrubProgress, ScrubRecord, ScrubWorker},
 };
-use sumi_kurafs_serve::Fs;
 use sumi_kurafs_serve::health::{Dates, Health, Signal};
+use sumi_kurafs_serve::{Fs, Mono};
 
 /// A client's changes still commit on time or on SYNC during a hold.
 pub(crate) fn foreground_changes<D: Disk>(fs: &Fs<D>) -> bool {
@@ -128,8 +128,8 @@ impl Maintenance {
 
     /// A commit due solely to background work waits for approval. Ask the
     /// policy even under a hold so its repair grace period still runs.
-    pub(crate) fn commit_due<D: Disk>(&self, fs: &Fs<D>, mono: u64) -> bool {
-        fs.commit_due(mono) && (foreground_changes(fs) || self.held(mono).is_none())
+    pub(crate) fn commit_due<D: Disk>(&self, fs: &Fs<D>, mono: Mono) -> bool {
+        fs.commit_due(mono) && (foreground_changes(fs) || self.held(mono.0).is_none())
     }
 
     /// Only durable health work competes with the calendar and approvals.

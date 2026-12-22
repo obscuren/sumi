@@ -12,11 +12,14 @@ use std::time::SystemTime;
 use sumi_kurafs::format::history::fence_blocks;
 use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
 use sumi_kurafs::{BLOCK, Disk, Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ};
-use sumi_kurafs_serve::{Fs, SkelEntry};
+use sumi_kurafs_serve::{Fs, Mono, SkelEntry};
 use sumi_proto::Status;
 use sumi_proto::storage::StorageReport;
 use sumi_rt::supervise::StatusName;
-use sumi_rt::{Handle, clock_get, deadline_after, debug_format, debug_write, wall_clock_wait};
+use sumi_rt::{
+    Handle, clock_get, deadline_after, debug_format, debug_write, wall_clock_missing,
+    wall_clock_wait,
+};
 
 use crate::admins::Admins;
 use crate::blk::{BlkDisk, Channel, NORMAL_BLK_FLAGS, RESCUE_BLK_FLAGS, open_blk0};
@@ -26,8 +29,10 @@ use crate::rescue::{RescueDisk, Served, open_read_only};
 const SECOND: u64 = 1_000_000_000;
 /// How long `/dev/blk0` may take to appear.
 const BLK_WAIT_NS: u64 = 5 * SECOND;
-/// How long the wall clock may take to be set (as `ramfsd`).
-const CLOCK_WAIT_NS: u64 = 2 * SECOND;
+/// How long the wall clock may take to be set (as `ramfsd`): longer than `clockd` itself may
+/// take, 3.2 s when the clock's driver restarts (three tries of 1 s, 100 ms apart), or the first
+/// files would be dated from 1970 just before the date came.
+const CLOCK_WAIT_NS: u64 = 4 * SECOND;
 /// `privd`'s policy: its `kura.maintenance` rule names who gets Damage alerts.
 const POLICY: &str = "/boot/etc/policy.conf";
 /// Where a new home's start files come from, and the ones it copies.
@@ -61,6 +66,12 @@ pub fn now() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
+/// The monotonic clock now, for the commit policy (`Fs::tick`): the one place `kurafsd` makes a
+/// [`Mono`], so that [`now`] never becomes one.
+pub fn mono() -> Mono {
+    Mono(clock_get())
+}
+
 /// Sixteen random bytes: new identities (a history point, a clone's object).
 pub fn random_id() -> Result<[u8; 16], Status> {
     let mut id = [0; 16];
@@ -72,8 +83,10 @@ pub fn random_id() -> Result<[u8; 16], Status> {
 /// first times given are right. [`now`] asks the kernel each time: a clock set later than this
 /// wait is followed too.
 pub fn wait_for_clock(log: Handle) {
-    if wall_clock_wait(deadline_after(CLOCK_WAIT_NS)).is_none() {
-        let _ = debug_write(log, "no wall clock: file times count from 1970");
+    if wall_clock_wait(deadline_after(CLOCK_WAIT_NS)).is_none()
+        && let Some(why) = wall_clock_missing()
+    {
+        let _ = debug_format(log, format_args!("{why}: file times count from 1970"));
     }
 }
 
@@ -100,7 +113,7 @@ pub fn mount(log: Handle, read_only: bool) -> Result<Fs<PoolDisk>, StorageReport
     let uuid = pool.uuid();
     let mut fs = Fs::new(pool, uuid, random_id);
     // The start's own changes (homes) are timed from here.
-    fs.tick(clock_get());
+    fs.tick(mono());
     if fs.pool().mode() == Mode::ReadOnly
         && let Err(s) = fs.observe_read_only_mount()
     {

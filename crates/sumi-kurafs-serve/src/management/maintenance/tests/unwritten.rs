@@ -3,10 +3,11 @@
 //! again one interval later.
 use super::degraded::{health, refused, repair, word};
 use super::*;
+use crate::Mono;
 use sumi_kurafs::RepairProgress;
 
 /// The monotonic clock in these tests, far from [`NOW`], the wall clock.
-const MONO: u64 = 100_000_000_000;
+const MONO: Mono = Mono(100_000_000_000);
 
 /// A refusal dirties nothing, yet a clean stop records it: the restart is still degraded.
 #[test]
@@ -32,7 +33,7 @@ fn a_clean_stop_with_nothing_to_commit_records_a_refusal() {
 #[test]
 fn a_running_service_records_a_refusal_at_its_next_background_commit() {
     let (mut fs, disk, ..) = refused();
-    assert_eq!(fs.next_commit_at(), Some(0));
+    assert_eq!(fs.next_commit_at(), Some(Mono(0)));
     assert!(fs.commit_due(MONO));
     fs.commit(NOW).unwrap();
     assert!(!fs.pool().fault_unwritten());
@@ -48,7 +49,7 @@ fn a_running_service_records_a_refusal_at_its_next_background_commit() {
 fn a_mark_without_room_is_tried_again_one_interval_later() {
     let (mut fs, ..) = refused();
     fs.mark_without_room = true;
-    assert_eq!(fs.next_commit_at(), Some(0));
+    assert_eq!(fs.next_commit_at(), Some(Mono(0)));
     fs.tick(MONO);
     fs.commit(NOW).unwrap();
     assert_eq!(fs.next_commit_at(), Some(MONO + crate::COMMIT_INTERVAL_NS));
@@ -97,7 +98,7 @@ fn a_known_fault_waits_for_a_runnable_repair() {
     assert!(!fs.commit_due(MONO));
     let bound = MONO + crate::COMMIT_INTERVAL_NS;
     assert_eq!(fs.next_commit_at(), Some(bound));
-    assert!(!fs.commit_due(bound - 1));
+    assert!(!fs.commit_due(Mono(bound.0 - 1)));
     assert!(fs.commit_due(bound), "a waiting fault is bounded");
     assert!(matches!(
         repair(&mut fs),
@@ -177,7 +178,7 @@ fn a_blocked_repair_does_not_delay_the_commit() {
         .unwrap();
     assert!(!fs.pool().repair_runnable());
     assert!(fs.commit_due(MONO));
-    assert_eq!(fs.next_commit_at(), Some(0));
+    assert_eq!(fs.next_commit_at(), Some(Mono(0)));
 }
 
 /// A pending request of a file with no unsaved finding (a dirty file keeps no row) is no

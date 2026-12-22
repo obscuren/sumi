@@ -22,7 +22,7 @@ use crate::conn::HeldRequest;
 use crate::conn::{self, Kurafsd};
 use crate::decide::sync_status;
 use crate::maintenance::dispatch::{Maintenance, foreground_changes};
-use crate::mount::{now, random_id};
+use crate::mount::{mono, now, random_id};
 use crate::open::OPENS_PER_APP;
 use crate::report::Unmounted;
 use crate::starting::{Starting, replay, to_serve};
@@ -253,7 +253,7 @@ fn handle(
 ) -> bool {
     let mut stopping = false;
     // A change this packet makes is committed within the interval from here.
-    k.fs.tick(clock_get());
+    k.fs.tick(mono());
     match packet.key {
         KEY_TIMER => {
             cadence.watched = false;
@@ -534,7 +534,7 @@ pub fn run(mut k: Kurafsd, serving: Serving) -> ExitCode {
         hold(&k, &mut maintenance);
         let mut stop = None;
         let mut result: Result<(), Status> = Ok(());
-        if !k.fs.pool().is_failed() && (maintenance.commit_due(&k.fs, clock_get()) || client_sync) {
+        if !k.fs.pool().is_failed() && (maintenance.commit_due(&k.fs, mono()) || client_sync) {
             result = cadence.commit(&mut k, client_sync).map(|s| stop = s);
             // The commit's rebind emptied the repair queue: owed health work goes next,
             // so pending repairs hold an event back only until a commit; a refusal's
@@ -593,17 +593,18 @@ pub fn run(mut k: Kurafsd, serving: Serving) -> ExitCode {
             Some(false) => {}
             None => return fail(&mut k, &mut server),
         }
-        let mono = clock_get();
+        let mono = mono();
         // Re-evaluate the ordinary UTC policy on provisioning, even if the
         // initial scan has finished. Dirty state still defers the cut.
-        if maintenance.held(mono).is_none()
-            && (std::mem::take(&mut k.home_created) || mono >= cadence.next_history)
+        if maintenance.held(mono.0).is_none()
+            && (std::mem::take(&mut k.home_created) || mono.0 >= cadence.next_history)
         {
             let t = now();
             let more = k.fs.history_tick(&mut history, t, mono).unwrap_or(false);
             // Yield between decisions. Slow down on refusal and idle.
             cadence.next_history =
-                mono.saturating_add(if more { 250_000_000 } else { 60_000_000_000 });
+                mono.0
+                    .saturating_add(if more { 250_000_000 } else { 60_000_000_000 });
         }
     }
 }

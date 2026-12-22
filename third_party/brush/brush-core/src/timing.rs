@@ -3,7 +3,7 @@
 use crate::error;
 
 struct StopwatchTime {
-    now: std::time::SystemTime,
+    now: std::time::Instant,
     self_user: std::time::Duration,
     self_system: std::time::Duration,
     children_user: std::time::Duration,
@@ -12,16 +12,16 @@ struct StopwatchTime {
 
 impl StopwatchTime {
     #[allow(clippy::unchecked_time_subtraction)]
-    fn minus(&self, other: &Self) -> Result<StopwatchTiming, error::Error> {
+    fn minus(&self, other: &Self) -> StopwatchTiming {
         let user = (self.self_user - other.self_user) + (self.children_user - other.children_user);
         let system =
             (self.self_system - other.self_system) + (self.children_system - other.children_system);
 
-        Ok(StopwatchTiming {
-            wall: self.now.duration_since(other.now)?,
+        StopwatchTiming {
+            wall: self.now.saturating_duration_since(other.now),
             user,
             system,
-        })
+        }
     }
 }
 
@@ -32,7 +32,7 @@ pub(crate) struct Stopwatch {
 impl Stopwatch {
     pub fn stop(&self) -> Result<StopwatchTiming, error::Error> {
         let end = get_current_stopwatch_time()?;
-        end.minus(&self.start)
+        Ok(end.minus(&self.start))
     }
 }
 pub(crate) struct StopwatchTiming {
@@ -48,7 +48,7 @@ pub(crate) fn start_timing() -> Result<Stopwatch, error::Error> {
 }
 
 fn get_current_stopwatch_time() -> Result<StopwatchTime, error::Error> {
-    let now = std::time::SystemTime::now();
+    let now = std::time::Instant::now();
     let (self_user, self_system) = crate::sys::resource::get_self_user_and_system_time()?;
     let (children_user, children_system) =
         crate::sys::resource::get_children_user_and_system_time()?;
@@ -132,6 +132,15 @@ mod tests {
         for (format, expected) in cases {
             assert_eq!(strftime(&dt, format), expected, "format: {format:?}");
         }
+    }
+
+    /// The elapsed time never fails: an error here would take the timed command's result away.
+    #[test]
+    fn test_no_error_when_the_clock_reads_less_at_the_end() {
+        let start = get_current_stopwatch_time().unwrap();
+        let mut end = get_current_stopwatch_time().unwrap();
+        end.now = start.now.checked_sub(Duration::from_secs(1)).unwrap();
+        assert_eq!(end.minus(&start).wall, Duration::ZERO);
     }
 
     #[test]

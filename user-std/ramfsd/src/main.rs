@@ -2,7 +2,7 @@
 //! limits are `sumi-ramfs`'s (host-tested). Its job pays for every page. The homes, and their
 //! node `/admin/homes`, are `kurafsd`'s since phase 10 stage 3 (Task 10).
 //!
-//! 1. Waits up to 2 s for the kernel's wall clock to be set (the times it gives files, asked
+//! 1. Waits up to 4 s for the kernel's wall clock to be set (the times it gives files, asked
 //!    for each time; while there is no date, times from 1970), then makes `/tmp` (root's, mode
 //!    `1777`). It logs
 //!    `/tmp: 64 MiB and at most 43662 files per user` at the full cap (the most nodes a
@@ -83,12 +83,15 @@ use sumi_ramfs::{
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
     Error, Handle, MsgInfo, bootstrap, deadline_after, debug_format, debug_write, handle_close,
-    port_create, vmo_create, vmo_create_charged, vmo_freeze, vmo_write, wall_clock_wait,
+    port_create, vmo_create, vmo_create_charged, vmo_freeze, vmo_write, wall_clock_missing,
+    wall_clock_wait,
 };
 
 const SECOND: u64 = 1_000_000_000;
-/// How long the wall clock may take to be set (`clockd` sets it once `devd` has its driver).
-const CLOCK_WAIT_NS: u64 = 2 * SECOND;
+/// How long the wall clock may take to be set: longer than `clockd` itself may take, 3.2 s when
+/// the clock's driver restarts (three tries of 1 s, 100 ms apart), or the first files would be
+/// dated from 1970 just before the date came.
+const CLOCK_WAIT_NS: u64 = 4 * SECOND;
 
 fn close(handles: &[Handle]) {
     for &h in handles {
@@ -518,8 +521,10 @@ impl Handler for Ramfsd {
 /// first times given are right. [`now`] asks the kernel each time: a clock set later than this
 /// wait is followed too.
 fn wait_for_clock(log: Handle) {
-    if wall_clock_wait(deadline_after(CLOCK_WAIT_NS)).is_none() {
-        let _ = debug_write(log, "no wall clock: file times count from 1970");
+    if wall_clock_wait(deadline_after(CLOCK_WAIT_NS)).is_none()
+        && let Some(why) = wall_clock_missing()
+    {
+        let _ = debug_format(log, format_args!("{why}: file times count from 1970"));
     }
 }
 

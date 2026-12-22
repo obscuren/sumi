@@ -35,7 +35,7 @@ fn findings_turn_the_pool_degraded_and_survive_a_restart() {
     assert_eq!(health(&mut fs), word(PoolState::Degraded));
     // The next ordinary commit is due at once and records the mark.
     assert!(fs.pool().fault_unwritten());
-    assert_eq!(fs.next_commit_at(), Some(0));
+    assert_eq!(fs.next_commit_at(), Some(crate::Mono(0)));
     fs.pool_mut().commit(NOW).unwrap();
     assert!(!fs.pool().fault_unwritten());
     drop(fs);

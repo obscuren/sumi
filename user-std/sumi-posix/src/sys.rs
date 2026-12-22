@@ -166,22 +166,21 @@ impl Sumi {
         }
     }
 
-    /// Opens `path` on `road` until `deadline`: through the view's root (`ENOENT` without
+    /// Opens `path` on `road`: through the view's root (`ENOENT` without
     /// one), or below the image connection `sys` (`EACCES` without one: a marked start that
     /// was given no image loads nothing).
-    fn open_until(
+    fn open_on(
         &mut self,
         road: Road,
         path: &str,
         flags: u32,
         mode: u16,
-        deadline: u64,
     ) -> Result<(Handle, u32), Errno> {
         let root = match road {
             Road::View => self.root.ok_or(ENOENT)?,
             Road::Sys => self.sys.ok_or(EACCES)?,
         };
-        sumi_rt::ns::open_mode(root, path, flags, mode, deadline).map_err(from_status)
+        sumi_rt::ns::open_mode(root, path, flags, mode, WAIT_FOREVER).map_err(from_status)
     }
 
     /// Opens the directory `dir` on `road`, sends the request `encode` writes on it and waits
@@ -192,7 +191,7 @@ impl Sumi {
         dir: &str,
         encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
     ) -> Result<(), Errno> {
-        let (conn, node) = self.open_until(road, dir, 0, 0, WAIT_FOREVER)?;
+        let (conn, node) = self.open_on(road, dir, 0, 0)?;
         let result = if node == kind::DIR {
             let mut request = vec![0u8; HEADER_LEN + 2 * (2 + sumi_proto::PATH_MAX) + 2];
             match encode(&mut request) {
@@ -355,7 +354,7 @@ impl Os for Sumi {
         flags: u32,
         mode: u16,
     ) -> Result<(Handle, u32), Errno> {
-        self.open_until(road, path, flags, mode, WAIT_FOREVER)
+        self.open_on(road, path, flags, mode)
     }
 
     fn read_at(&mut self, conn: Handle, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {

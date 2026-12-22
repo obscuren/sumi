@@ -20,6 +20,7 @@ use sumi_proto::{
 };
 use sumi_ramfs::{KEPT_MODE, STICKY, Who, check_mode, want};
 
+use crate::policy::Mono;
 use crate::status;
 use crate::versions::{Ask, Budget, Version, VersionKey};
 
@@ -259,9 +260,9 @@ pub struct Fs<D: Disk> {
     pub(crate) changed: u32,
     /// The commit policy's timer (policy.rs): when the first of those calls was made, on the
     /// monotonic clock.
-    pub(crate) first_change: Option<u64>,
+    pub(crate) first_change: Option<Mono>,
     /// The monotonic clock at the last [`Fs::tick`] (policy.rs).
-    pub(crate) mono: u64,
+    pub(crate) mono: Mono,
     /// Each volume's kind, learned on first use (volumes are not re-kinded while the server
     /// runs): the cache behind [`Fs::sealed`] and [`Fs::version_of`].
     kinds: BTreeMap<u64, VolumeKind>,
@@ -274,9 +275,9 @@ pub struct Fs<D: Disk> {
     /// unless [`Fs::set_commit_interval`] set another.
     pub(crate) interval_ns: u64,
     /// Since when the repair worker has had a runnable request, with the queue filling it
-    /// belongs to: set by [`Fs::commit_due`], stale once the queue fills again, cleared by every commit
-    /// (policy.rs).
-    pub(crate) fault_waiting: core::cell::Cell<Option<(u64, u64)>>,
+    /// belongs to: set by [`Fs::commit_due`], stale once the queue fills again, cleared by every
+    /// commit (policy.rs).
+    pub(crate) fault_waiting: core::cell::Cell<Option<(Mono, u64)>>,
     /// Tests only: every commit finds no room for the known-fault mark (policy.rs).
     #[cfg(test)]
     pub(crate) mark_without_room: bool,
@@ -296,12 +297,13 @@ impl<D: Disk> Fs<D> {
             random_id,
             watches: Default::default(),
             identity: Default::default(),
-            // The first timer after recovery may already be overdue.
-            first_change: pool.has_background_work().then_some(0),
+            // Cleanup work found at the mount needs no time here: `next_commit_at` has it due
+            // at once.
+            first_change: None,
             pool,
             pool_uuid,
             changed: 0,
-            mono: 0,
+            mono: Mono(0),
             interval_ns: crate::COMMIT_INTERVAL_NS,
             kinds: BTreeMap::new(),
             served_system: None,

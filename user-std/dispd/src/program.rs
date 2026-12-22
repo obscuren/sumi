@@ -31,7 +31,7 @@ use sumi_rt::{
     SIG_SIGNALED, WAIT_FOREVER, bootstrap, channel_create, channel_read, channel_write, clock_get,
     deadline_after, debug_format, debug_write, framebuffer_claim, handle_close, handle_duplicate,
     ns, port_create, port_wait, random_get, rights, timer_create, timer_set, vm, vmo_create,
-    vmo_create_charged, vmo_read, wait_async, wait_one, wall_clock_wait,
+    vmo_create_charged, vmo_read, wait_async, wait_one, wall_clock_missing, wall_clock_wait,
 };
 use sumi_style::{ANSI, BAR_HEIGHT_PX, FONT_MONO_PX, Rgb, TERM_BG};
 

@@ -94,6 +94,17 @@ pub fn wall_clock_wait(deadline_ns: u64) -> Option<u64> {
     }
 }
 
+/// Why there is no wall time, for the log line of a program that goes on without one after
+/// [`wall_clock_wait`]: the system has none, or nobody has said yet and it may still come.
+/// `None` when it has just come.
+pub fn wall_clock_missing() -> Option<&'static str> {
+    match wall_clock_get() {
+        Ok(Some(_)) => None,
+        Ok(None) => Some("there is no date"),
+        Err(_) => Some("no wall clock yet"),
+    }
+}
+
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
 /// clearing `rbp` ends frame-pointer walks, and each `call` gives its callee the ABI's
 /// alignment. Left out under feature `no-entry` (C programs: `sumi-posix` has the entry point).

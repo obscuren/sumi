@@ -448,10 +448,7 @@ pub(crate) fn init_well_known_vars(
         "SECONDS",
         ShellVariable::new(ShellValue::Dynamic {
             getter: |shell| {
-                let now = std::time::SystemTime::now();
-                let since_last = now
-                    .duration_since(shell.last_stopwatch_time())
-                    .unwrap_or_default();
+                let since_last = shell.last_stopwatch_time().elapsed();
                 let total_seconds = since_last.as_secs() + u64::from(shell.last_stopwatch_offset());
                 total_seconds.to_string().into()
             },
