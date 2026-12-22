@@ -2,7 +2,7 @@
 //! What a connection reaches and as whom ([`Conn`]), and the opens that make one, are
 //! `open.rs`'s (host-compiled, item 7). See the crate docs for the rules. Without a served pool
 //! the handler is [`NoPool`] (R96; 6J-4a): the storage report on a storage connection, and
-//! `IO` for every other request on every node. In rescue mode with a pool it is [`Rescue`]
+//! `IO` elsewhere except for the blank installer in rescue. In rescue mode with a pool it is [`Rescue`]
 //! (6J-4b): the read-only view of `rescue.rs`.
 
 use std::collections::BTreeMap;
@@ -82,8 +82,8 @@ pub struct Kurafsd {
     /// read-only warning (6I-8): driven by the loop, read by `NOTICE`. It owns the run's pool
     /// alerts (K-I4), read by `ALERT`.
     pub health: sumi_kurafs_serve::health::Health,
-    /// The hold budget as the loop's last `cadence::hold` left it (K-I2): `NOTICE` asks it
-    /// whether the waiting approvals really hold, so an acknowledgement is owed only then.
+    /// Shared with maintenance. Hold time starts inside the drain, as soon
+    /// as an approval can defer a NOTICE acknowledgement (K-I2, K-I3).
     pub hold_budget: crate::maintenance::waiting::Waiting,
 }
 
@@ -127,6 +127,13 @@ fn denied() -> Status {
 }
 
 impl Kurafsd {
+    fn approvals_changed(&mut self) {
+        let mono = sumi_rt::clock_get();
+        let permits = self.conns.values().filter_map(|c| c.permit.as_deref());
+        self.hold_budget
+            .set(crate::maintenance::hold(permits, mono), mono);
+    }
+
     /// One waiter per stream. send_reply closes stalled connections.
     pub fn wake_watches(&mut self, server: &mut Server) {
         let ready = self
@@ -650,6 +657,7 @@ impl Handler for Kurafsd {
         if header.ordinal != dir::publish::STAGE {
             self.stages.remove(&conn);
         }
+        let had_permit = c.permit.is_some();
         let tree = matches!(c.at, At::Tree(_));
         if tree {
             if let Some(code) = c.access.intercept(header, msg, handles.len()) {
@@ -1020,16 +1028,13 @@ impl Handler for Kurafsd {
                         // A file notice names the file under the owner's rights; a
                         // health acknowledgement that must wait, as under a hold (any
                         // waiting approval, within the hold budget: K-I2, K-I3), is owed
-                        // (6I-8). The budget is the loop's last one, asked as the loop
-                        // would set it now, so an approval prepared in this drain counts.
-                        // The loop sets it for real only after the drain (its second
-                        // `hold`), a moment later: at a hold's very end, or as the budget
-                        // runs out, the two can differ by that moment.
+                        // (6I-8). Query the shared budget at this packet's time,
+                        // including expiry or refill since the preceding packet.
                         let t = now();
                         let mono = sumi_rt::clock_get();
                         let clocks = (t, self.wall.stamp(t), mono);
                         let permits = self.conns.values().chain([&c]);
-                        let held = self.hold_budget.would_hold(
+                        let held = self.hold_budget.notice_hold(
                             crate::maintenance::hold(
                                 permits.filter_map(|c| c.permit.as_deref()),
                                 mono,
@@ -1168,7 +1173,11 @@ impl Handler for Kurafsd {
             (Ok(()), At::Tree(_)) => self.file_request(conn, &c, &header, msg),
         };
         let _ = self.fs.pool_mut().storage_scope(None);
+        let permit_changed = had_permit != c.permit.is_some();
         self.conns.insert(conn, c);
+        if permit_changed {
+            self.approvals_changed();
+        }
         if self.recovery_task.is_some() {
             None
         } else {
@@ -1178,7 +1187,9 @@ impl Handler for Kurafsd {
 
     fn closed(&mut self, conn: u64) {
         // Its permit goes with it, and so does any hold it made.
-        self.conns.remove(&conn);
+        if self.conns.remove(&conn).is_some_and(|c| c.permit.is_some()) {
+            self.approvals_changed();
+        }
         self.checks.closed(conn);
         self.copies.closed(conn);
         self.waiting.remove(&conn);
@@ -1193,10 +1204,11 @@ impl Handler for Kurafsd {
 /// The handler of the no-pool state (R96) and the stopped state (6J-4a): the supervisor's
 /// publish opens are accepted (`open::no_pool_open`), so the mounts stay bound; a storage
 /// connection on the storage node answers `StartupState` with the report (`report.rs`); every
-/// other open and every other request answers `IO` at once (handles closed unread), so nothing
+/// other open and request except the dedicated blank installer answers
+/// `IO` at once (handles closed unread), so nothing
 /// waits on the pool that is not served: `init`'s wait for `/sys/etc/services.conf` ends on
 /// the first answer.
-pub struct NoPool(pub Unmounted);
+pub struct NoPool(pub Unmounted, pub crate::rescue::blank::Session);
 
 impl Handler for NoPool {
     /// Every flag, as with a pool: a write open is answered `IO`, not refused for its flags.
@@ -1215,11 +1227,26 @@ impl Handler for NoPool {
         })
     }
 
-    fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+    fn request(
+        &mut self,
+        conn: u64,
+        msg: &[u8],
+        info: &MsgInfo,
+        handles: &[Handle],
+    ) -> Option<Reply> {
         close(handles);
         let Ok(header) = Header::decode(msg) else {
             return Some(Reply::status(&Header::new(0), BAD_MESSAGE));
         };
+        if self.0.installer(conn) {
+            // Never execute in the channel callback. The serving loop
+            // checks that the sender is still connected at first write.
+            return self
+                .1
+                .enqueue(conn, info.stamp, header, msg, handles.len())
+                .err()
+                .map(|status| Reply::status(&header, status));
+        }
         Some(match self.0.request(conn, &header, msg, handles.len()) {
             Answer::Report(report) => report_reply(&header, report),
             Answer::Status(status) => Reply::status(&header, status),
@@ -1228,6 +1255,7 @@ impl Handler for NoPool {
     }
 
     fn closed(&mut self, conn: u64) {
+        self.1.close(conn);
         self.0.closed(conn);
     }
 }
@@ -1307,9 +1335,18 @@ impl Handler for Early {
     }
 }
 
-/// The handler of rescue mode with a pool (6J-4b; `rescue.rs`): the read-only view and the
-/// rescue status, decided by `rescue::Served` (host-tested); handles are closed unread.
-pub struct Rescue(pub crate::rescue::Served<crate::mount::RescuePoolDisk>);
+/// Recovery serves a read-only tree. Only the protected request path
+/// accepts a password receiver. Close all other handles unread.
+/// A confirmed change defers its reply until the serving loop has
+/// retired this mount and reported the result of the exclusive action.
+pub struct Rescue {
+    /// None once a confirmed change has retired this entire mount.
+    /// A rescan starts a new service and fresh authority.
+    pub active: Option<crate::rescue::Served<crate::mount::RescuePoolDisk>>,
+    /// The serving loop takes this after dispatch so it can also retire
+    /// tree endpoints and check for a disconnected client.
+    pub pending: Option<(u64, Header, Box<crate::rescue::actions::Confirmed>)>,
+}
 
 impl Handler for Rescue {
     /// No write flag: the server refuses an open that asks one with `ACCESS_DENIED`.
@@ -1318,14 +1355,17 @@ impl Handler for Rescue {
     }
 
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
-        self.0.open(&OpenArgs {
-            from: open.from,
-            conn: open.conn,
-            path: open.path,
-            flags: open.flags,
-            mode: open.mode,
-            on_behalf_of: open.on_behalf_of,
-        })
+        self.active
+            .as_mut()
+            .ok_or(sumi_proto::UNAVAILABLE)?
+            .open(&OpenArgs {
+                from: open.from,
+                conn: open.conn,
+                path: open.path,
+                flags: open.flags,
+                mode: open.mode,
+                on_behalf_of: open.on_behalf_of,
+            })
     }
 
     fn request(
@@ -1335,9 +1375,13 @@ impl Handler for Rescue {
         info: &MsgInfo,
         handles: &[Handle],
     ) -> Option<Reply> {
-        close(handles);
         let Ok(header) = Header::decode(msg) else {
+            close(handles);
             return Some(Reply::status(&Header::new(0), BAD_MESSAGE));
+        };
+        let Some(served) = self.active.as_mut().filter(|_| self.pending.is_none()) else {
+            close(handles);
+            return Some(Reply::status(&header, sumi_proto::UNAVAILABLE));
         };
         // The menu's check and status report (6J-7): the asker's stamp, the validated wall
         // time and the monotonic clock.
@@ -1347,7 +1391,26 @@ impl Handler for Rescue {
             wall: crate::maintenance::wall::Wall::default().stamp(t),
             clock: sumi_rt::clock_get(),
         };
-        let bytes = self.0.request(conn, &header, msg, handles.len(), asker)?;
+        let bytes = if header.ordinal == sumi_proto::rescue::BEGIN_READ
+            || (!handles.is_empty()
+                && matches!(
+                    header.ordinal,
+                    kura::MANAGE
+                        | kura::rescue::REWIND
+                        | kura::rescue::EXPORT
+                        | kura::rescue::ACTION
+                )) {
+            match served.password_request(conn, &header, msg, handles, asker) {
+                crate::rescue::actions::Step::Answer(bytes) => bytes,
+                crate::rescue::actions::Step::Transition(change) => {
+                    self.pending = Some((conn, header, change));
+                    return None;
+                }
+            }
+        } else {
+            close(handles);
+            served.request(conn, &header, msg, handles.len(), asker)?
+        };
         Some(Reply {
             bytes,
             handles: Vec::new(),
@@ -1355,7 +1418,9 @@ impl Handler for Rescue {
     }
 
     fn closed(&mut self, conn: u64) {
-        self.0.closed(conn);
+        if let Some(served) = &mut self.active {
+            served.closed(conn);
+        }
     }
 }
 

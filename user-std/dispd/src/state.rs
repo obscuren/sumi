@@ -5,8 +5,8 @@
 //!   ticket (16 random bytes the program makes, ruling H24), its mark and user (only from the
 //!   marks connection: [`State::set_mark`], [`State::set_user`]) and its pending damage. One is
 //!   in front, attached or not: the log screen at start, until screen 1 attaches, which brings
-//!   1 forward unless the user has switched by then (R97: a boot with no Kura pool never gets a
-//!   console 1, and its log screen, with `kurafsd`'s line, stays in front).
+//!   1 forward unless a user switch, protected prompt, shutdown or
+//!   [terminal recovery failure](State::show_recovery_log) prevents it.
 //! - **Damage** ([`State::damage`]) is cut to the screen and kept until [`State::take`]: a
 //!   screen's damage arriving before its `Shown` is merged, at most 64 rectangles, else their
 //!   bounding box. `take` then copies the front screen's ([`Action::Copy`]) and answers every
@@ -279,7 +279,8 @@ pub struct State {
     startup: startup::Startup,
     consent: Option<Consent>,
     front: u8,
-    /// A switch key or shutdown disabled automatic console 1 selection (R97).
+    /// A switch key, shutdown or terminal recovery failure disabled
+    /// automatic console 1 selection (R97).
     suppress_auto_switch: bool,
     shutting_down: bool,
     require_prompt_ack: bool,
@@ -432,7 +433,7 @@ impl State {
     /// screen or `conn` is a screen already. A screen attached while in front gets `Front`
     /// (once the program has the reply: the caller writes the reply before carrying out
     /// [`State::take`]'s actions). Screen 1 attaching is then shown, as a switch shows it,
-    /// unless a user switch, shutdown or foreground prompt prevents it (R97).
+    /// unless a user switch, shutdown, recovery failure or foreground prompt prevents it (R97).
     pub fn attach(&mut self, conn: u64, n: u8, ticket: Ticket) -> Status {
         if !screen::valid_screen(n) {
             return NOT_FOUND;
@@ -764,6 +765,25 @@ impl State {
                 event: Event::Input(vec![event]),
             });
         }
+    }
+
+    /// After a terminal recovery failure, console 1 may have detached
+    /// while still in front. Select the log even if the detach has yet
+    /// to arrive. A late attachment must not obscure the restart message.
+    /// Preserve any private interaction and leave manual switching intact.
+    pub fn show_recovery_log(&mut self, now: u64) -> Status {
+        if self.shutting_down
+            || self.reviewing()
+            || self.boxed(self.front)
+            || self.boxed(LOG_SCREEN)
+            || self.front == DESKTOP && (self.protected() || self.stopping())
+        {
+            return BUSY;
+        }
+        self.suppress_auto_switch = true;
+        self.cancel_start();
+        self.switch(LOG_SCREEN, now);
+        OK
     }
 
     /// The shutdown log takes priority even when already selected

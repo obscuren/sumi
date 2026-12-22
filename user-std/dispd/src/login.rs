@@ -53,6 +53,14 @@ pub const SETUP_LINES: [&str; 3] = [
     "Use console 1: Ctrl+Alt+F1",
 ];
 
+/// Match the text login notice. The next boot can only *try* the old
+/// system because the original installation might already be broken.
+const TRIAL_LINES: [&str; 3] = [
+    "This boot started a one-time trial.",
+    "Unless kept, the next boot tries the old default.",
+    "An administrator can run 'kura system keep' after login.",
+];
+
 /// Whether `s` fits the form's text column in the label face, uncut.
 pub fn fits(s: &str) -> bool {
     layout(s, Face::Ui, UI_PX, 1).is_ok_and(|l| l.width() <= TEXT_W && l.missing() == 0)
@@ -213,6 +221,22 @@ pub fn draw(
         return true;
     }
     let (x, y) = origin(width, height);
+    // The logo ends 60 px above the frame. Keep the trial notice in
+    // this gap so neither the hit boxes nor the login mark can move.
+    if form.trial_boot
+        && !form.locked
+        && matches!(form.phase, Phase::Entry | Phase::Checking | Phase::Refused)
+    {
+        for (i, line) in TRIAL_LINES.iter().enumerate() {
+            p.text(
+                (x, y - 57 + 18 * i as u32, BOX_W, 18),
+                line,
+                UI,
+                rgb(INK),
+                Align::Centre,
+            );
+        }
+    }
     // The frame (`.win.active`): shadow, outline, inner bevel, face, title bar.
     p.tint(
         x + 3,

@@ -8,10 +8,41 @@
 //! console's (contract "Entry and trust"). Each gets the console's session connection and job,
 //! a job handle without `APP`, the view of [`crate::view`], and no log handle.
 
+use sumi_abi::Stamp;
 use sumi_config::RESCUE_POOL;
 use sumi_proto::rescue::{RESCUE_GID, RESCUE_UID, RESCUE_USER};
 
 use crate::gate::Program;
+
+/// Only the foreground menu can receive the unmounted install endpoint.
+/// The shell, a lost handoff, a second console or an unavailable control
+/// channel cannot inherit it, even if an old banner mentioned a disk.
+pub fn offer_install(program: Program, console: u8, control: bool) -> bool {
+    use sumi_rescue::{Access, Cause};
+    control
+        && console == 1
+        && matches!(
+            program,
+            Program::Menu(Cause::Asked | Cause::Blank, Access::NoPool)
+        )
+}
+
+#[test]
+fn installer_is_local_and_never_part_of_a_shell_view() {
+    use sumi_rescue::{Access, Cause};
+    let m = Program::Menu(Cause::Asked, Access::NoPool);
+    assert!(offer_install(m, 1, true));
+    assert!(!offer_install(m, 1, false));
+    assert!(!offer_install(m, 2, true));
+    for a in Access::ALL {
+        assert!(!offer_install(Program::Shell(Some(a)), 1, true));
+        assert_eq!(
+            offer_install(Program::Menu(Cause::Blank, a), 1, true),
+            a == Access::NoPool
+        );
+        assert!(!offer_install(Program::Menu(Cause::Damaged, a), 1, true));
+    }
+}
 
 /// The menu program (6J-7).
 pub const MENU: &str = "/boot/bin/rescue";
@@ -28,12 +59,11 @@ pub fn command(program: Program) -> (&'static str, Vec<&'static str>) {
     }
 }
 
-/// Whether `rescued` acting as `uid` and `gid` may start programs (6J-6b): only as the
-/// recovery console's own identity, which owns nothing on the pool. Anything else, root
-/// included, means `init` did not spawn it with `identity = rescue`: it then starts nothing and
-/// exits, so the console is never served as another identity.
-pub fn is_rescue_identity(uid: u32, gid: u32) -> bool {
-    uid == RESCUE_UID && gid == RESCUE_GID
+/// Check the kernel stamp before serving a console. Each child inherits the whole
+/// identity, including supplementary groups. The count is authoritative even when
+/// all group numbers are zero (group zero itself would confer membership).
+pub fn is_rescue_identity(me: &Stamp) -> bool {
+    me.uid == RESCUE_UID && me.gid == RESCUE_GID && me.ngroups == 0
 }
 
 /// The working directory: `/tmp` when the view keeps it, else `/boot`.
@@ -45,11 +75,18 @@ pub fn directory(kept: &[String]) -> &'static str {
     }
 }
 
-/// The environment of a program on the console job `tty_job`, with the time zone `zone`
-/// (`console.conf`'s, from `/boot`) and `home` its working directory.
-pub fn environment(tty_job: u32, zone: &str, home: &str) -> Vec<(&'static str, String)> {
-    vec![
-        ("HOME", home.into()),
+/// The environment uses the paths actually kept at launch. When the report
+/// allows reads but the view has no tree, the menu must explain the restriction
+/// independently of the original report in its arguments. The environment
+/// conveys no authority. The namespace enforces the restriction for both programs.
+pub fn environment(
+    tty_job: u32,
+    zone: &str,
+    program: Program,
+    kept: &[String],
+) -> Vec<(&'static str, String)> {
+    let mut env = vec![
+        ("HOME", directory(kept).into()),
         ("USER", RESCUE_USER.into()),
         ("LOGNAME", RESCUE_USER.into()),
         ("SHELL", SHELL.into()),
@@ -60,7 +97,15 @@ pub fn environment(tty_job: u32, zone: &str, home: &str) -> Vec<(&'static str, S
         ("TZ", zone.into()),
         // Where the read-only pool is, for the shell's user and the menu.
         ("SUMI_RESCUE_POOL", RESCUE_POOL.into()),
-    ]
+    ];
+    if program.access().is_some_and(|a| a.no_read().is_none())
+        && !crate::view::pool_paths()
+            .iter()
+            .any(|path| kept.contains(path))
+    {
+        env.push(("SUMI_RESCUE_NO_POOL", "1".into()));
+    }
+    env
 }
 
 #[cfg(test)]
@@ -84,7 +129,7 @@ mod tests {
 
     #[test]
     fn the_environment_names_the_boot_module_alone() {
-        let env = environment(3, "UTC0", "/tmp");
+        let env = environment(3, "UTC0", Program::Shell(None), &["/tmp".into()]);
         let get = |k: &str| {
             env.iter()
                 .find(|(key, _)| *key == k)
@@ -103,13 +148,42 @@ mod tests {
         assert_eq!(directory(&["/boot".into()]), "/boot");
     }
 
+    #[test]
+    fn a_missing_tree_is_distinct_from_a_storage_refusal() {
+        let missing = |program, kept: &[String]| {
+            environment(1, "UTC0", program, kept).contains(&("SUMI_RESCUE_NO_POOL", "1".into()))
+        };
+        for access in Access::ALL {
+            for program in [
+                Program::Menu(Cause::Asked, access),
+                Program::Shell(Some(access)),
+            ] {
+                assert_eq!(
+                    missing(program, &["/boot".into()]),
+                    access.no_read().is_none()
+                );
+                assert!(!missing(program, &["/pool/home".into()]));
+            }
+        }
+        assert!(!missing(Program::Shell(None), &[]));
+        assert!(!missing(
+            Program::Menu(Cause::Damaged, Access::Admitted),
+            &[]
+        ));
+    }
+
     /// 6J-6b: programs start only as the recovery console's identity, never root's, never an
     /// account's (a uid of 1000 or more), never with another group.
     #[test]
     fn only_the_rescue_identity_starts_programs() {
-        assert!(is_rescue_identity(RESCUE_UID, RESCUE_GID));
-        assert_ne!(RESCUE_UID, 0);
-        assert!(RESCUE_UID < 1000, "a system uid, never an account's");
+        let rescue = Stamp {
+            uid: RESCUE_UID,
+            gid: RESCUE_GID,
+            ..Default::default()
+        };
+        assert!(is_rescue_identity(&rescue));
+        assert_ne!(rescue.uid, 0);
+        assert!(rescue.uid < 1000, "a system uid, never an account's");
         for (uid, gid) in [
             (0, 0),
             (0, RESCUE_GID),
@@ -119,7 +193,28 @@ mod tests {
             (RESCUE_UID + 1, RESCUE_GID),
             (65534, 65534),
         ] {
-            assert!(!is_rescue_identity(uid, gid), "{uid} {gid}");
+            assert!(
+                !is_rescue_identity(&Stamp { uid, gid, ..rescue }),
+                "{uid} {gid}"
+            );
         }
+    }
+
+    #[test]
+    fn refuses_supplementary_groups_even_with_the_rescue_uid_and_gid() {
+        let mut me = Stamp {
+            uid: RESCUE_UID,
+            gid: RESCUE_GID,
+            ngroups: 1,
+            ..Default::default()
+        };
+        // Group zero is a real supplementary group even though all entries are zero.
+        assert!(!is_rescue_identity(&me));
+        me.groups[0] = RESCUE_GID;
+        assert!(!is_rescue_identity(&me));
+        me.groups[0] = 100;
+        assert!(!is_rescue_identity(&me));
+        me.ngroups = u32::MAX;
+        assert!(!is_rescue_identity(&me));
     }
 }

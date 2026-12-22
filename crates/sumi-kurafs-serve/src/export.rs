@@ -16,12 +16,13 @@
 //!   whose FAT copies disagree: recovery never opens or trusts one, and the way out is to
 //!   export again (owner ruling 2026-12-19). A volume that is dirty (or records disk errors)
 //!   with agreeing copies is not written; [`FatDestination::open_to_check`] opens it read-only
-//!   so [`check`] can validate what an earlier export left on it (the restart rule). Whether
-//!   recovery may write to a dirty volume is an open owner question. A volume a checker left
+//!   so [`prepare_verified`] can validate what an earlier export left on it (D07).
+//!   A volume a checker left
 //!   clean, with agreeing copies, cannot be told from one closed cleanly: it opens, and a
 //!   resumed job writes to it after validating every file its record names.
-//! - [`prepare`] reads only: it finds an earlier run of the same job on the disk (its completion
-//!   record), validates every file that record names against the disk again, and plans the rest:
+//! - Recovery uses [`resume_id`] and [`prepare_verified`]. The latter finds
+//!   an earlier run from the destination's completion record, rechecks
+//!   its entries against the disk and the authorized source, and plans the rest:
 //!   final names, the collision-free renames and the name changes (the mapping report), files
 //!   refused before anything is written (over the destination's largest file, a collision when
 //!   the job skips collisions) and the private-data warning ([`Warnings`]). 6K-6 shows that plan
@@ -29,8 +30,9 @@
 //! - [`execute`] writes, in bounded batches: each file into a staging name, verified by reading
 //!   it back through the same volume and comparing with the digest of the bytes the source
 //!   gave; a completion record naming the batch; then each file renamed to its final name, and
-//!   a flush. It reports one [`Outcome`] per file and goes on after a file's own error; on the
-//!   loss of either disk it stops and keeps a truthful incomplete [`Report`].
+//!   a flush and final verification by published name. It reports one
+//!   [`Outcome`] per file and goes on after a file's own error. Loss of
+//!   either disk stops the job with a truthful incomplete [`Report`].
 //!   [`execute_watched`] adds the spec's cancel and progress: a cancel publishes what is staged,
 //!   writes the record and closes the disk cleanly.
 //!
@@ -40,16 +42,15 @@
 //! ([`Refusal::DamagedDirectory`]), and both go on. But `sumi-fat` refuses every change to a
 //! volume once it found damage, because a FAT that lies about one chain may list used
 //! clusters as free; so a disk where damage was found takes no writes
-//! ([`Stop::DestinationDamaged`]): format it on another computer and export again. Only device
+//! ([`Stop::DestinationDamaged`]). Preserve earlier copies and use another disk. Only device
 //! errors are the disk's loss ([`Stop::DestinationLost`]). The spec asks to continue independent
 //! files after localized errors and to stop affected writes; on a damaged disk every write is
 //! affected, so this narrows the first rule to planning and validation (6K-4 ruling 17,
 //! accepted by the owner 2026-12-19). A Kura destination keeps the same rule: once a read
 //! of its pool finds damage, it refuses every change and commits nothing more.
 //!
-//! Destination admission (aliases, the source device, overlapping partitions, `kurafsd`
-//! sessions) is 6K-5, and `kura copy-out` and the menu 6K-6: they call [`probe`],
-//! [`FatDestination::open`], [`select`], [`prepare`] and [`execute_watched`].
+//! The 7C console uses a single menu and one export connection. The
+//! storage service owns the approved job, destination and worker.
 //!
 //! - Since 6K-5 (invariant K-E3) `kurafsd` is to reach the export disk only through admission
 //!   and a session ([`FatDestination::open`] stays public for the engine's own tests):
@@ -60,6 +61,7 @@
 //!   [`Consent`] names the [`Identity`] shown, [`Candidate::admit`] checks the write-enabled
 //!   device against it, and the [`Session`] hands out one destination over a [`Guarded`]
 //!   device that checks the disk's identity again before every write phase
+//!   and the first verification read after a flush
 //!   ([`Session::open`] for FAT32, [`Session::open_kura`] for a Kura export disk).
 //!
 //! # Names on the export disk
@@ -72,17 +74,13 @@
 //! stays after the export, holding the last record; a later run of the same job resumes from it.
 //! A source name that would take the folder's name gets a `_` first.
 //!
-//! The job never removes or replaces a file it cannot prove it made. It removes only: in its
-//! own folder, staging files its newest valid record identifies (that record's reservation of
-//! staging numbers, written before any staging file of the batch, and the staging names of
-//! its entries still staged, not those already published, whose names are free again) and
-//! older records that decode as this job's; and files this run made (a staging file
-//! whose copy failed, a report renamed a moment before its partial's rename failed, a record
-//! that read back wrong). Anything else it finds is left where it is and reported
-//! ([`Left`]): a staging file or record its record does not identify, half of an earlier
-//! partial pair, or a file under a short name alone with the bytes of a lost copy (a checker
-//! may have dropped its long name, or the user may own it). Its names stay taken, so the file
-//! is exported again under a numbered name.
+//! Recovery removes only files it created in the current run. An
+//! unsigned record can be forged, including its reservation of staging
+//! numbers. Earlier records and interrupted staging files stay in place.
+//! The job reports uncertain leftovers ([`Left`]), including half a
+//! partial pair or a short name holding the bytes of a lost copy. Their
+//! names stay taken, so a new copy may need a numbered name. The legacy
+//! destination-only [`prepare`] retains 6K reservation cleanup semantics.
 //!
 //! # The completion record
 //!
@@ -91,15 +89,17 @@
 //! the first rename of a batch, a record listing every file of the job so far (with each file's
 //! final name, staging name, length and BLAKE3 digest) is complete and flushed; only then are
 //! the batch's files renamed. A file is *published* by the export once its rename returned and
-//! a flush returned after it. On a restart, every file a record names is counted only after
-//! its final name is read back with that length and digest; a file whose rename was cut is
+//! a flush returned after it. Recovery credits a copy only after checking
+//! its published bytes and metadata against the authorized source. On restart
+//! [`prepare_verified`] repeats this comparison. A file whose rename was cut is
 //! found under neither name, is reported as not exported, and is exported again. A record is
-//! written whole under a new name (generation + 1) and then the older ones are removed; each
+//! written whole under a new name (generation + 1) before retiring this run's older records. Each
 //! carries its own digest, so a torn or empty record is ignored and the newest valid one wins.
 //! Each record also reserves the staging numbers of the next batch, and the run's first record
 //! comes before its first staging file, so after any cut every staging file of the job is one
-//! a record identifies. A record is at most 64 MiB ([`Stop::RecordTooLarge`]: several hundred
-//! thousand files; split such an export into smaller jobs).
+//! a record identifies. The library limit is 64 MiB. The recovery
+//! service restricts each record to 4 MiB, 8,192 entries and 65,536
+//! source and destination path components ([`Stop::RecordTooLarge`]).
 //!
 //! # Partial files
 //!
@@ -118,6 +118,7 @@ mod kura;
 mod names;
 mod plan;
 mod record;
+mod resume;
 mod run;
 mod session;
 mod source;
@@ -135,12 +136,13 @@ pub use fat::{FatDestination, OpenRefusal, probe};
 pub use kura::{
     EXPORT_VOLUME, ExportOwner, KuraDestination, KuraWriter, OWN_DIR_MODE, OWN_FILE_MODE,
 };
-pub use plan::{Checked, Planned, Prepared, check, prepare};
+pub use plan::{Checked, Planned, Prepared, check, prepare, prepare_review, prepare_verified};
+pub use resume::resume_id;
 pub use run::{execute, execute_watched};
 pub use session::{Guarded, Session, SessionError, SessionState, Sessions, Stale};
 pub use source::{
-    FileRef, MAX_DEPTH, PoolSource, Selection, SkipReason, Skipped, Source, SourceFault, View,
-    select, select_public,
+    FileRef, MAX_DEPTH, PoolSource, PublicAccess, Selection, SkipReason, Skipped, Source,
+    SourceFault, View, select, select_public,
 };
 
 /// The most bytes one salvage read asks for, and one write gives the destination.
@@ -149,11 +151,11 @@ pub const DEFAULT_CHUNK: usize = 64 << 10;
 /// One export: what to copy, from which cut, to where, and how.
 #[derive(Clone, Debug)]
 pub struct Job {
-    /// Names this job on the export disk (its record and staging files). The caller picks it
-    /// at random for a new export and gives the same id again to resume one.
+    /// Names this job on the export disk (its record and staging files).
+    /// In recovery use [`resume_id`] once the selection is complete.
     pub id: [u8; 16],
-    /// The pool and commit the files are read from. A record made from another source is
-    /// never resumed ([`Stop::RecordForOtherSource`]).
+    /// The pool and commit the files are read from. A record made from
+    /// another source is ineligible for resume.
     pub source: SourceId,
     /// The directory on the export disk the files go into, from its root; missing components
     /// are made. Empty: the root.
@@ -175,15 +177,13 @@ pub struct SourceId {
     pub commit: u64,
 }
 
-/// The context of [`job_id`]'s key derivation.
+/// The legacy context for [`job_id`]. Recovery runs use [`resume_id`].
 pub const JOB_ID_CONTEXT: &str = "org.sumi.kurafs.export.job.v1";
 
-/// The id of the export of directory `dir` of `source` into `target` (KuraFS 6K-6a, a ruling
-/// the owner has not seen): the first 16 bytes of a BLAKE3 derive-key digest over them, so
-/// the same export asked again is the same job and resumes from its record on the disk
-/// ([`prepare`]) instead of exporting every file again under numbered names. The job's
-/// options are not part of it: the same export with other options resumes too. Another
-/// commit, directory or target is another job.
+/// Legacy directory-based ID for the planning-only protocol. Commit
+/// numbers can repeat after rewind. This omits the slot digest,
+/// authorization scope, destination and options. Do not run a copy
+/// against it or use it to decide that an earlier copy is current.
 pub fn job_id(source: SourceId, dir: FileRef, target: &[String]) -> [u8; 16] {
     let mut h = blake3::Hasher::new_derive_key(JOB_ID_CONTEXT);
     h.update(&source.pool);
@@ -305,10 +305,10 @@ pub enum Outcome {
     SourceError(SourceFault),
     /// The destination failed for this file alone; the job went on.
     DestinationError(DestFault),
-    /// The copy read back differs from what the source gave; it was removed.
+    /// The staging copy differs from the source and was removed.
     VerifyFailed,
-    /// Renamed to its final name, but no flush returned after that before the job stopped:
-    /// not counted. A restart validates it.
+    /// Renamed, but the flush or final verification could not be
+    /// confirmed. Exclude from the count until verified on restart.
     Unconfirmed,
     /// The job stopped before this file was done ([`Report::stopped`]).
     NotAttempted,
@@ -338,8 +338,11 @@ pub enum Stop {
     /// on it does not add up), so it takes no more writes: a FAT whose chains do not add up
     /// may also list used clusters as free. What was published before stays counted, and
     /// every file validated or found is in the report ([`Report::left`] names the damaged
-    /// entries the job read). Format the disk on another computer and export again.
+    /// entries the job read). Preserve earlier copies and use another disk.
     DestinationDamaged,
+    /// The service could not check every destination name within
+    /// its planning budget. No partial plan may be run.
+    DestinationTooLarge,
     /// The export disk was opened read-only ([`FatDestination::open_to_check`]: it is dirty
     /// or records disk errors): it was validated and nothing was written.
     ReadOnly,
@@ -362,8 +365,8 @@ pub enum Stop {
     /// The last flush or the close of the export disk failed: what was published before is
     /// in the report, but the disk may not be marked clean.
     CloseFailed(DestFault),
-    /// The completion record would pass its limit (64 MiB: a job of several hundred thousand
-    /// files); nothing more can be published. Split the export into smaller jobs.
+    /// The completion record would exceed the active decoder budget.
+    /// Nothing more can be published. Split the export into smaller jobs.
     RecordTooLarge,
     /// The completion record just written read back differently: the disk does not keep what
     /// it is given. The batch it covered is not published and the record is removed.
@@ -381,8 +384,10 @@ impl Stop {
                 "The export disk failed or was removed: nothing more was written to it."
             }
             Stop::DestinationDamaged => {
-                "The export disk has damage, so nothing is written to it. Format it on another \
-                 computer and export again."
+                "The export disk failed verification. No further writes. Preserve earlier copies and use another disk."
+            }
+            Stop::DestinationTooLarge => {
+                "Too many destination entries or long paths to check safely. Choose a smaller folder or another disk."
             }
             Stop::ReadOnly => "The export disk was only checked: nothing was written to it.",
             Stop::RecordNotWritten(_) => {
@@ -438,9 +443,9 @@ pub enum LeftReason {
     /// Half of a partial pair (the `.partial` without its `.damage.txt`, or the other way) of
     /// the source file `of`: it does not count as recovered, and the file is exported again.
     PairIncomplete { of: Vec<Vec<u8>> },
-    /// A staging file in the job folder that the newest record does not identify.
+    /// A staging file whose ownership this run cannot establish.
     UnrecordedStaging,
-    /// A record file in the job folder that does not decode.
+    /// A record ineligible for this job, including old and ambiguous records.
     UnreadableRecord,
     /// A file on the disk the job had to read (to validate it, or to compare it with a lost
     /// copy) that does not read: its clusters do not add up. The disk then takes no writes
@@ -467,7 +472,7 @@ impl Left {
             ),
             LeftReason::Unreadable => alloc::format!(
                 "{path} does not read (the disk is damaged there); it was left, and the disk \
-                 takes no more writes. Format it on another computer and export again."
+                 takes no more writes. Preserve earlier copies and use another disk."
             ),
             LeftReason::UnrecordedStaging | LeftReason::UnreadableRecord => alloc::format!(
                 "{path} in the export's own folder was left: it may be from an interrupted run."
@@ -592,7 +597,8 @@ pub struct Report {
     /// [`Outcome::NotAttempted`].
     pub stopped: Option<Stop>,
     pub warnings: Warnings,
-    /// The generation of the last record written (0: none).
+    /// Last record written, or the checked closed generation reused
+    /// when the recovery job needed no writes (0: none).
     pub record_generation: u64,
     /// Files found and left where they are ([`Left`]).
     pub left: Vec<Left>,

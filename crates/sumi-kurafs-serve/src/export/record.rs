@@ -7,13 +7,18 @@
 //! holds, compared with the job's; what ties it to its file is its generation, compared with
 //! the generation in its file name.
 //!
-//! Little-endian, one byte form: `SUMIEXPR`, `version: u16` (1), `flags: u16` (bit 0: the job
+//! Version 2 uses [`super::resume_id`] in recovery. A v1 record lacks
+//! evidence of the full root, selection and authority. Treat it as an
+//! unrelated file, ineligible even for staging cleanup.
+//!
+//! Little-endian, one byte form: `SUMIEXPR`, `version: u16` (2), `flags: u16` (bit 0: the job
 //! ran to its end), the job id (16 bytes), the source pool UUID (16) and commit (`u64`), the
-//! generation (`u64`), `count: u32`, the entries, then 32 bytes of BLAKE3 (derive-key mode,
-//! context `org.sumi.export.record.v1`) over every byte before them. After the generation come the
-//! staging numbers reserved for the next batch (`from`, `to`: `u64` each, `from <= to`, `to`
-//! at most one past the largest staging number): a staging file with a number in that range
-//! is this job's, written after this record. An entry: the source path
+//! generation (`u64`), staging reservation (`from`, `to`: `u64` each,
+//! `from <= to`, `to` at most one past the largest staging number),
+//! `count: u32`, the entries, then 32 bytes of BLAKE3 (derive-key mode,
+//! context `org.sumi.export.record.v2`) over every byte before them.
+//! The reservation describes the next batch. It cannot prove ownership
+//! of any pre-existing file in recovery. An entry: the source path
 //! (`u16` count, each component `u16` length and bytes), the final directory below the target
 //! (the same, UTF-8), `state: u8` (1 staged, 2 published), the name changes and the renamed
 //! flag (`u8` each), the file (an artifact), then `u8` 1 and the report artifact and the
@@ -34,14 +39,24 @@ use super::names::{MAX_NUMBER, staging_number};
 use super::{SourceId, State};
 
 const MAGIC: &[u8; 8] = b"SUMIEXPR";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const FLAG_CLOSED: u16 = 1;
 /// The largest record read back.
 pub(crate) const MAX_RECORD: u64 = 64 << 20;
+
+/// Recovery can hold the prior generation and the one under inspection
+/// together with two pools. Bound encoded bytes *and* the number of heap
+/// allocations before collecting an untrusted path. The source walk
+/// permits 8,192 files and charges at least 48 bytes per path component
+/// in a 1 MiB budget. Adding the corresponding mapped directories still
+/// fits under 65,536 components. The same limits apply when publishing.
+pub(crate) const RECOVERY_BYTES: u64 = 4 << 20;
+const RECOVERY_ENTRIES: usize = 8192;
+const RECOVERY_COMPONENTS: usize = 65536;
 pub(crate) const MAX_NAME: usize = 1024;
 pub(crate) const MAX_COMPONENTS: usize = 4096;
 const MAX_ENTRIES: u32 = 1 << 22;
-const RECORD_KEY: &str = "org.sumi.export.record.v1";
+const RECORD_KEY: &str = "org.sumi.export.record.v2";
 const CONTENT_KEY: &str = "org.sumi.export.content.v1";
 
 /// The content digest of an export file.
@@ -176,6 +191,19 @@ pub(crate) fn entry_bound(source: &[Vec<u8>], dir: &[String]) -> u64 {
 }
 
 impl Record {
+    /// Refuse a new generation before allocating the serialized copy.
+    /// No recovery run may publish a record its decoder cannot revisit.
+    pub(crate) fn fits_recovery(&self) -> bool {
+        self.entries.len() <= RECOVERY_ENTRIES
+            && self
+                .entries
+                .iter()
+                .map(|e| e.source.len() + e.dir.len())
+                .sum::<usize>()
+                <= RECOVERY_COMPONENTS
+            && RECORD_HEAD + self.entries.iter().map(entry_len).sum::<u64>() <= RECOVERY_BYTES
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(MAGIC);
@@ -201,7 +229,27 @@ impl Record {
     /// The record in `b`, read from the file of generation `named` (`<named>.REC`), or `None`
     /// for anything that is not one whole record of that generation.
     pub(crate) fn decode(b: &[u8], named: u64) -> Option<Record> {
-        if b.len() as u64 > MAX_RECORD {
+        Self::decode_with_limits(b, named, MAX_RECORD, MAX_ENTRIES as usize, usize::MAX)
+    }
+
+    pub(crate) fn decode_recovery(b: &[u8], named: u64) -> Option<Record> {
+        Self::decode_with_limits(
+            b,
+            named,
+            RECOVERY_BYTES,
+            RECOVERY_ENTRIES,
+            RECOVERY_COMPONENTS,
+        )
+    }
+
+    fn decode_with_limits(
+        b: &[u8],
+        named: u64,
+        bytes: u64,
+        entries_limit: usize,
+        mut components: usize,
+    ) -> Option<Record> {
+        if b.len() as u64 > bytes {
             return None;
         }
         let body_len = b.len().checked_sub(32)?;
@@ -232,7 +280,7 @@ impl Record {
             return None;
         }
         let count = c.u32()?;
-        if count > MAX_ENTRIES {
+        if count as usize > entries_limit {
             return None;
         }
         let mut entries = Vec::new();
@@ -241,6 +289,7 @@ impl Record {
             if n == 0 || n > MAX_COMPONENTS {
                 return None;
             }
+            components = components.checked_sub(n)?;
             let mut source = Vec::with_capacity(n);
             for _ in 0..n {
                 let b = c.bytes()?;
@@ -253,6 +302,7 @@ impl Record {
             if n > MAX_COMPONENTS {
                 return None;
             }
+            components = components.checked_sub(n)?;
             let mut dir = Vec::with_capacity(n);
             for _ in 0..n {
                 let t = c.text()?;
@@ -394,9 +444,49 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn recovery_charges_component_allocations_before_collecting_names() {
+        let mut r = record();
+        // Many one-byte path components cost much more in memory than
+        // on disk. Neither the file length nor the entry count catches it.
+        r.entries[0].source = alloc::vec![b"x".to_vec();64];
+        r.entries = alloc::vec![r.entries[0].clone();1025];
+        let bytes = r.encode();
+        assert!(bytes.len() < 1 << 20);
+        assert!(!r.fits_recovery());
+        assert!(Record::decode(&bytes, 5).is_some());
+        assert!(Record::decode_recovery(&bytes, 5).is_none());
+        let mut r = record();
+        assert!(r.fits_recovery());
+        assert_eq!(Record::decode_recovery(&r.encode(), 5), Some(r.clone()));
+        r.entries = alloc::vec![r.entries[0].clone();8193];
+        assert!(Record::decode_recovery(&r.encode(), 5).is_none());
+    }
+
+    #[test]
     fn a_record_round_trips() {
         let r = record();
         assert_eq!(Record::decode(&r.encode(), 5), Some(r));
+    }
+
+    #[test]
+    fn recovery_uses_only_v2_records() {
+        let mut bytes = record().encode();
+        let body_len = bytes.len() - 32;
+        let (body, checksum) = bytes.split_at_mut(body_len);
+        assert_eq!(
+            checksum,
+            [
+                145, 227, 216, 200, 138, 241, 79, 31, 213, 167, 159, 124, 134, 104, 231, 131, 36,
+                60, 94, 90, 126, 28, 11, 11, 211, 152, 45, 147, 55, 32, 142, 150
+            ]
+        );
+        body[8..10].copy_from_slice(&1u16.to_le_bytes());
+        // Even a well-formed legacy record cannot supply the evidence required in 7C.
+        for key in ["org.sumi.export.record.v1", RECORD_KEY] {
+            let (body, checksum) = bytes.split_at_mut(body_len);
+            checksum.copy_from_slice(&blake3::derive_key(key, body));
+            assert_eq!(Record::decode(&bytes, 5), None);
+        }
     }
 
     #[test]

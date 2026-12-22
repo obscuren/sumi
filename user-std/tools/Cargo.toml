@@ -280,9 +280,6 @@ sumi-term = { path = "../sumi-term" }
 unicode-width = "0.2.3"
 sumi-recovery = { path = "../sumi-recovery" }
 sumi-proto = { path = "../../crates/sumi-proto" }
-# `kura` in the recovery console (KuraFS 6J-7) runs the administrator's reads only when the
-# rescue model's one switch allows them (`sumi_rescue::ADMIN_READS`).
-sumi-rescue = { path = "../../crates/sumi-rescue" }
 sumi-args = { path = "../sumi-args" }
 # `net`, `ifconfig`, `ping` and `host` (phase 11 milestone 4): the client of `netd` and `dnsd`,
 # for what `std::net` cannot ask them. Its types and errors on the Mac too, where the host tests
@@ -306,6 +303,7 @@ regex = { version = "1", default-features = false, features = ["std", "unicode-p
 # Sumi's services (`/svc/accounts`, `/svc/log`, `privd`, the job connection): only on Sumi.
 # `passwd` reads passwords as `logind` does.
 [target.'cfg(target_os = "sumi")'.dependencies]
+rescue = { path = "../rescue" }
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 
 # `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`

@@ -87,7 +87,8 @@ pub enum Row {
         mtime: u64,
         ctime: u64,
     },
-    /// An administrator's redacted summary with no private paths. Only an
+    /// A summary without private paths. Public recovery checks additionally
+    /// omit the revision and all counts, identities and details. Only an
     /// ongoing check returns a nonzero poll token. The token grants no
     /// authority, and a check left unpolled expires.
     Report {

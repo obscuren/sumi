@@ -22,30 +22,25 @@
 //! other byte string is [`BAD_MESSAGE`], and so is an answer whose header status is not
 //! [`OK`] (a refusal is a bare status) or that carries anything more.
 //!
-//! **The recovery menu's requests (KuraFS 6J-7).** On a connection to `kurafsd rescue`'s
-//! read-only tree (any of its tree nodes, published below `/pool` and kept in the console's
-//! view only where the menu's access allows reads), the rescue service answers two more
-//! requests, both read-only, with no approval and no handles ([`GetStatus`] stays the storage
-//! connection's). What only administrators read online is answered only while the rescue
-//! model's switch allows it (`sumi_rescue::ADMIN_READS`, off pending the owner), else
-//! `ACCESS_DENIED`:
+//! **Recovery inspection (K-R5).** The read-only tree answers public
+//! `kura::MANAGE` health and check requests without handles. A check
+//! exposes only a poll token, progress and the final verdict. The token
+//! stays bound to its original sender and connection.
 //!
-//! - `kura::MANAGE` with `Op::Health` (the public state, always) or, with the switch,
-//!   `Op::PoolStatus` or `Op::Check` (start and polls), as a `/home` connection and an
-//!   approval answer them (`Fs::inspect_read_only`); every other operation is
-//!   `ACCESS_DENIED`;
-//! - with the switch, [`RewindAsk`] at [`REWIND`]: the retained roots a rewind could go back
-//!   to, or the preview of one of them, answered [`RewindView`] under the same ordinal (the
-//!   pool's identity, commits, homes and integrity findings; `ACCESS_DENIED` without the
-//!   switch): the roots listed
-//!   (each its commit, its slot digest and whether a rewind there is eligible) and the text
-//!   the menu shows. A preview never carries the typed confirmation; the rewind itself is
-//!   not served (KuraFS 6L-5).
+//! For detailed status, a list of retained roots or a single preview,
+//! first send [`crate::rescue::BeginRead`] with the exact request. An
+//! OK status permits a prompt. Repeat that request with a fresh transaction
+//! and one password receiver. Only a separate, private verifier reply
+//! permits the service to return a detailed page or [`RewindView`].
+//! The menu gets the commit, slot digest, eligibility and display text.
+//! This question never authorizes a write. The separate [`ACTION`] exchange
+//! needs a new administrator proof for each review and each application.
 //!
 //! **The recovery export (KuraFS 6K-6a).** On the same tree connections, [`ExportAsk`] at
 //! [`EXPORT`] looks at the export disk, takes the operator's confirmation of it and plans the
 //! export of the connection's directory (module [`export`]); `kurafsd` answers it only in
-//! rescue, with a pool mounted, and takes only what is open to everyone.
+//! rescue, with a pool mounted. Private Select and Run each require a fresh
+//! owner verification. The ordinary tree view always stays public.
 
 use super::{BAD_MESSAGE, Body, Header, Id, OK, Reader, Status, Writer, codec, id};
 use crate::HEADER_LEN;
@@ -154,10 +149,14 @@ impl<'a> Body<'a> for RescueStatus {
 
 codec!(RescueStatus);
 
+pub mod action;
+pub mod blank;
 pub mod export;
+pub use action::{ACTION, ACTION_MAX, ActionAsk, ActionReply, Change};
 pub use export::{
-    ALIAS_MAX, CandidateView, EXPORT, EXPORT_MAX, ExportAccess, ExportAnswer, ExportAsk,
-    ExportFormat, ExportRefusal, LINE_MAX, PlanView, REASON_MAX, TARGET_MAX, target_parts,
+    ALIAS_MAX, CandidateView, EXPORT, EXPORT_ASK_MAX, EXPORT_MAX, EXPORT_REQUEST_MAX, ExportAccess,
+    ExportAnswer, ExportAsk, ExportFormat, ExportRefusal, LINE_MAX, PlanView, REASON_MAX,
+    TARGET_MAX, target_parts,
 };
 
 /// [`RewindAsk`] and its answer, [`RewindView`] (KuraFS 6J-7): the next ordinal after

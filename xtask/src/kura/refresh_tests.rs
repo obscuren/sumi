@@ -13,6 +13,49 @@ fn dir(name: &str) -> PathBuf {
     root
 }
 
+/// The same pending refresh must be observable after recovery on either
+/// architecture. The final ordinary boot proves the fixture needs a write.
+#[test]
+fn explicit_recovery_skips_a_real_pending_refresh() {
+    use crate::guest::Guest;
+    let root = tempfile::tempdir().unwrap();
+    let disk = run_disk_path(root.path());
+    let files = sys_list();
+    for guest in [Guest::X86, Guest::Arm] {
+        let (lock, selected) = RunMode::Recovery
+            .attach(guest, &disk, Some(&files))
+            .unwrap();
+        assert!(selected.is_none());
+        assert!(!disk.exists());
+        drop(lock);
+        make_image(&disk, 40 << 20, true, 1, &seed()).unwrap();
+        let before = fs::read(&disk).unwrap();
+        for mode in [RunMode::Recovery, RunMode::InstallMedia] {
+            let (_lock, selected) = mode.attach(guest, &disk, Some(&files)).unwrap();
+            assert_eq!(selected, Some(disk.as_path()));
+            assert!(
+                fs::read(&disk).unwrap() == before,
+                "{guest:?} changed the disk"
+            );
+        }
+        let (_lock, _) = RunMode::Ordinary
+            .attach(guest, &disk, Some(&files))
+            .unwrap();
+        assert!(fs::read(&disk).unwrap() != before);
+        assert_sys_is(&disk, &files);
+        fs::remove_file(&disk).unwrap();
+    }
+}
+
+/// Installation media can only be requested on the explicit recovery path.
+#[test]
+fn the_media_switch_cannot_enable_host_refresh() {
+    assert!(RunMode::from_flags(false, true).is_err());
+    assert_eq!(RunMode::from_flags(false, false), Ok(RunMode::Ordinary));
+    assert_eq!(RunMode::from_flags(true, false), Ok(RunMode::Recovery));
+    assert_eq!(RunMode::from_flags(true, true), Ok(RunMode::InstallMedia));
+}
+
 /// Every volume but `sys`: its name, kind and each object with its bytes and metadata.
 type Volume = (
     String,
@@ -444,4 +487,106 @@ fn a_disk_without_a_default_is_kept_and_the_reason_says_how_to_recreate_it() {
     assert!(!e.contains("--fresh"), "{e}");
     assert!(fs::read(&path).unwrap() == before);
     fs::remove_dir_all(&root).unwrap();
+}
+
+/// The installer can see only complete sectors. Refuse aliases of a
+/// different image and files with an inaccessible tail before launch.
+#[test]
+fn media_attaches_only_a_whole_unaliased_target() {
+    use crate::guest::Guest;
+    let root = tempfile::tempdir().unwrap();
+    let disk = run_disk_path(root.path());
+    let other = root.path().join("protected.img");
+    let mode = RunMode::InstallMedia;
+    for guest in [Guest::X86, Guest::Arm] {
+        let (lock, selected) = mode.attach(guest, &disk, None).unwrap();
+        assert!(selected.is_none() && !disk.exists());
+        drop(lock);
+        File::create(&disk).unwrap().set_len(40 << 20).unwrap();
+        let (lock, selected) = mode.attach(guest, &disk, Some(&sys_list())).unwrap();
+        assert_eq!(selected, Some(disk.as_path()));
+        assert!(all_zero(&disk).unwrap());
+        drop(lock);
+
+        fs::rename(&disk, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &disk).unwrap();
+        assert!(mode.attach(guest, &disk, None).is_err());
+        fs::remove_file(&disk).unwrap();
+        fs::hard_link(&other, &disk).unwrap();
+        assert!(mode.attach(guest, &disk, None).is_err());
+        fs::remove_file(&other).unwrap();
+        fs::write(&disk, [7; SECTOR + 1]).unwrap();
+        assert!(mode.attach(guest, &disk, None).is_err());
+        assert_eq!(fs::read(&disk).unwrap(), [7; SECTOR + 1]);
+        fs::remove_file(&disk).unwrap();
+    }
+}
+
+/// Reproduce the first durable guard, a prepared body awaiting
+/// publication, and a torn publication sector. The host must refuse
+/// initialization and refresh even when the sealed system and both
+/// partition tables are already valid.
+#[test]
+fn a_prepared_unpublished_installation_is_never_refreshed_or_replaced() {
+    use crate::guest::Guest;
+    let guest = Guest::native().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("disk.img");
+    File::create(&path).unwrap().set_len(40 << 20).unwrap();
+    let mut disk = FileDisk::open(&path, true).unwrap();
+    let system = crate::image::system_manifest(guest);
+    let manifest =
+        crate::install::manifest_of(std::slice::from_ref(&system), guest, "fixture").unwrap();
+    let read = |_: &sumi_install::Entry, offset: u64, buf: &mut [u8]| {
+        let start = offset as usize;
+        buf.copy_from_slice(&system.data[start..start + buf.len()]);
+        true
+    };
+    let plan = sumi_kurafs::BlankPlan::prepare(
+        &mut disk,
+        &manifest,
+        &system.data,
+        b"timezone = UTC\n",
+        1,
+        || Some(random16()),
+        read,
+    )
+    .unwrap();
+    let receipt = plan.execute(&mut disk, &manifest, read, || true).unwrap();
+    receipt.verify(&mut disk, &manifest).unwrap();
+    assert!(check_image(&path).unwrap().is_clean());
+    let mut pending = [0; SECTOR];
+    disk.read(0, &mut pending).unwrap();
+    drop(disk);
+    pending[..446].fill(0xa5);
+    let files = sys_list();
+    let untouched = || {
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(refresh_sys(&path, &files, 2), Refresh::Unsafe(_)));
+        assert!(sync_sys(&path, &files, 2).is_err());
+        assert!(make_image(&path, 40 << 20, false, 2, &seed()).is_err());
+        assert!(keep_disk(path.clone(), 2, &seed()).is_err());
+        for guest in [Guest::X86, Guest::Arm] {
+            for mode in [RunMode::Ordinary, RunMode::InstallMedia] {
+                let (_lock, selected) = mode.attach(guest, &path, Some(&files)).unwrap();
+                assert_eq!(selected, Some(path.as_path()));
+                assert!(fs::read(&path).unwrap() == before);
+            }
+        }
+    };
+    let mut torn = pending;
+    torn[..445].fill(0);
+    for marker in [pending, torn] {
+        FileDisk::open(&path, true)
+            .unwrap()
+            .write(0, &marker)
+            .unwrap();
+        untouched();
+    }
+    // The same pending MBR before any body, pool or GPT write.
+    let guard = File::create(&path).unwrap();
+    guard.set_len(40 << 20).unwrap();
+    guard.write_all_at(&pending, 0).unwrap();
+    drop(guard);
+    untouched();
 }

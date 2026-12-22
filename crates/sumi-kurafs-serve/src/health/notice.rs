@@ -132,7 +132,7 @@ impl<D: Disk> Fs<D> {
     /// `kura::NOTICE` on the owner's personal `/home` connection. A zero
     /// `id` fetches the oldest notice; any other acknowledges it (Stage 5
     /// protocol). `now` is the raw clock: it dates Stage 5's own commits
-    /// (the sync before an acknowledgement, a login's space warning and a
+    /// (the sync before an unheld acknowledgement, a login's space warning and a
     /// Stage 5 notice's acknowledgement), as before Stage 6. `wall`, the
     /// validated time (zero when unset), dates only a file-health
     /// acknowledgement, a health commit. An owed acknowledgement is dated by
@@ -150,13 +150,19 @@ impl<D: Disk> Fs<D> {
     ) -> Result<Notice, Status> {
         let (now, wall, mono) = clocks;
         if id != 0 {
-            self.sync(now)?;
+            // A held acknowledgement only checks the in-memory queue.
+            // Leave unrelated edits to their own sync or commit deadline.
+            if !held {
+                self.sync(now)?;
+            }
             let dates = Dates { raw: now, wall };
             health
                 .acknowledge(&mut self.pool, (who.uid, id), held, mono, dates)
                 .map_err(status)?;
             return Ok(Notice::default());
         }
+        // Only a foreground login fetch may discover a new quota warning
+        // (Stage 5). Neither ALERT nor an acknowledgement comes through here.
         let Some(mut a) = self.pool.login_notice(who.uid, now).map_err(status)? else {
             return Ok(Notice::default());
         };

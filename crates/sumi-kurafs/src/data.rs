@@ -205,7 +205,7 @@ pub(crate) fn inline_key(obj: ObjId) -> Key {
 
 /// Pending-list and clone-table reservations have different costs. Only
 /// count table changes made by this call, never a later range transfer.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub(crate) struct Releases {
     pub(crate) total: u64,
     pub(crate) shared: u64,
@@ -542,6 +542,28 @@ impl<D: Disk> Pool<D> {
         data: &[u8],
         now_ns: u64,
     ) -> Result<usize, Error> {
+        self.write_with_rewind_check(vol, obj, offset, data, now_ns, None)
+    }
+
+    /// Like [`Pool::write`]. If requested, report whether this exact reservation was
+    /// refused but would fit if blocks held by older pool rewind points
+    /// were available. The check leaves the newest four points in place
+    /// and never counts a named snapshot. It uses a private copy of pool
+    /// state only on a settled pool after a reservation refusal.
+    /// The output is false on success and whenever the cause is uncertain.
+    /// No retention decision or estimate of future space depends on it.
+    pub fn write_with_rewind_check(
+        &mut self,
+        vol: VolId,
+        obj: ObjId,
+        offset: u64,
+        data: &[u8],
+        now_ns: u64,
+        mut blocked: Option<&mut bool>,
+    ) -> Result<usize, Error> {
+        if let Some(out) = blocked.as_deref_mut() {
+            *out = false;
+        }
         self.writable()?;
         let mut inode = self.file_inode(vol, obj)?;
         self.admit(vol, |p| p.write(vol, obj, offset, data, now_ns))?;
@@ -559,7 +581,15 @@ impl<D: Disk> Pool<D> {
         self.stage_write(&mut st, offset, end)?;
         let size = inode.size.max(end);
         let releases = self.staged_releases(&st)?;
-        self.reserve_volume(vol, self.need(&st, None, 0)?, releases, Purpose::Normal)?;
+        let need = self.need(&st, None, 0)?;
+        if let Err(e) = self.reserve_volume(vol, need, releases, Purpose::Normal) {
+            if e == Error::NoSpace
+                && let Some(out) = blocked
+            {
+                *out = self.rewind_blocks_write(vol, need, releases);
+            }
+            return Err(e);
+        }
         inode.size = size;
         inode.mtime = now_ns;
         inode.ctime = now_ns;

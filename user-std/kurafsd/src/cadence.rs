@@ -8,7 +8,7 @@ use sumi_rt::supervise::StatusName;
 use sumi_rt::{Handle, SIG_SIGNALED, clock_get, debug_format, debug_write, timer_set, wait_async};
 
 use crate::conn::Kurafsd;
-use crate::maintenance::dispatch::Maintenance;
+use crate::maintenance::dispatch::{Maintenance, foreground_changes};
 use crate::mount::{make_marker, now};
 use crate::serve::KEY_TIMER;
 
@@ -35,7 +35,7 @@ impl Cadence {
         let commit = at.map(|t| clock_get().saturating_add(t.saturating_sub(now())));
         // A held background commit and history cut wait for the hold's end.
         let commit = commit.map(|t| match hold {
-            Some(h) if !foreground_changes(k) => t.max(h),
+            Some(h) if !foreground_changes(&k.fs) => t.max(h),
             _ => t,
         });
         let history = hold.map_or(self.next_history, |h| self.next_history.max(h));
@@ -105,28 +105,27 @@ impl Cadence {
     }
 }
 
-/// Whether clients changed anything since the last commit: such a commit is due even
-/// under a hold (an approval it breaks answers `BUSY`; `kura` says to run the command again).
-pub fn foreground_changes(k: &Kurafsd) -> bool {
-    k.fs.changed_calls() > 0 || k.fs.pool().dirty_blocks() > 0
-}
-
 /// Health events and integrity checkpoints: one commit, never in the calendar's turn and
 /// never while an approval holds background work (K-I2, K-I3). Health commits are dated by
 /// the validated clock, a Stage 5 acknowledgement by the raw one (as before Stage 6).
 fn health_turn(k: &mut Kurafsd, maintenance: &Maintenance, cadence: &Cadence) -> Result<bool, ()> {
-    let mono = clock_get();
-    if mono >= cadence.next_history || maintenance.held(mono).is_some() {
-        return Ok(false);
-    }
-    let raw = now();
-    let dates = Dates {
-        raw,
-        wall: k.wall.stamp(raw),
-    };
-    k.health.turn(k.fs.pool_mut(), mono, dates).map_err(|_| {
-        let _ = debug_write(k.log, "health events failed; stopping to reopen");
-    })
+    maintenance
+        .health_turn(
+            &mut k.health,
+            k.fs.pool_mut(),
+            clock_get(),
+            cadence.next_history,
+            || {
+                let raw = now();
+                Dates {
+                    raw,
+                    wall: k.wall.stamp(raw),
+                }
+            },
+        )
+        .map_err(|_| {
+            let _ = debug_write(k.log, "health events failed; stopping to reopen");
+        })
 }
 
 /// One health turn: whether it committed, or None when the service must stop (exit 5)
@@ -143,10 +142,8 @@ pub fn health_step(k: &mut Kurafsd, maintenance: &Maintenance, cadence: &Cadence
 /// Hold background publication while any connection's approval, maintenance or not, waits
 /// for its consume (K-I2; KuraFS 6G-R), within the hold budget (`maintenance::waiting`).
 /// Consumption, expiry or the connection's close releases it.
-pub fn hold(k: &mut Kurafsd, maintenance: &mut Maintenance) {
+pub fn hold(k: &Kurafsd, maintenance: &mut Maintenance) {
     let permits = k.conns.values().filter_map(|c| c.permit.as_deref());
     let mono = clock_get();
     maintenance.hold(crate::maintenance::hold(permits, mono), mono);
-    // `NOTICE` decides by the same budget (`Waiting::would_hold`).
-    k.hold_budget = maintenance.budget().clone();
 }

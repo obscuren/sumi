@@ -64,7 +64,7 @@ pub fn second_stage(
     first: &Config,
     first_text: &str,
     log: Handle,
-    hooks: &mut impl supervise::Hooks,
+    hooks: &mut crate::graphical::Startup<impl supervise::Hooks>,
     storage_alive: impl Fn() -> bool,
 ) -> Result<Option<Children>, SecondFailure> {
     if !first.publishes(SYS) {
@@ -104,7 +104,16 @@ pub fn second_stage(
             return Err(SecondFailure::Unusable);
         }
     };
-    let nodes: Vec<sumi_config::Node> = second.children_of(ROOT).cloned().collect();
+    let mut nodes: Vec<sumi_config::Node> = second.children_of(ROOT).cloned().collect();
+    // Reading the second stage above requires a published system. Only
+    // now is the boot latch final. Its trial tag describes this boot even
+    // when the selector on disk changes later. A failed read must never
+    // silently present an unmarked trial as a normal login.
+    let mut bytes = [0; sumi_proto::storage::latch::LATCH_LEN];
+    if let Some(latch) = hooks.latch {
+        sumi_rt::vmo_read(latch, 0, &mut bytes).map_err(|_| SecondFailure::StorageFailed)?;
+    }
+    sumi_supervise::latch::mark_trial_login(&mut nodes, hooks.latch.map(|_| &bytes))?;
     let n = nodes.len();
     let mut children = match Children::new(nodes, false, SYSTEM_CHILDREN_KEY) {
         Ok(children) => children,

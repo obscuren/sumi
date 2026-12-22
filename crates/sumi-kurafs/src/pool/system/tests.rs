@@ -931,6 +931,7 @@ fn the_rewind_preview_names_every_reason_the_open_refuses() {
     p.set_default_system(SYS).unwrap();
     p.create_volume("home", HOME, VolumeKind::File, ROOT, 1)
         .unwrap();
+    crate::pool::compat::put_accounts(&mut p);
     assert_eq!(p.commit(2 * S), Ok(2));
     assert_eq!(p.mark_provisioned(), Ok(2));
     sealed(&mut p, &staged_system_name(&TRY), TRY);

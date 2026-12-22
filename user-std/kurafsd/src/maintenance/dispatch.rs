@@ -10,7 +10,13 @@ use sumi_kurafs::{
     protection::{Conversion, ConversionProgress, ConversionWorker},
     scrub::{Phase, ScrubProgress, ScrubRecord, ScrubWorker},
 };
-use sumi_kurafs_serve::health::Signal;
+use sumi_kurafs_serve::Fs;
+use sumi_kurafs_serve::health::{Dates, Health, Signal};
+
+/// A client's changes still commit on time or on SYNC during a hold.
+pub(crate) fn foreground_changes<D: Disk>(fs: &Fs<D>) -> bool {
+    fs.changed_calls() > 0 || fs.pool().dirty_blocks() > 0
+}
 
 // The retained walk yields on individual metadata items as well as I/O.
 // Permit more cheap checkpoints to finish within the pin window. Keep
@@ -114,10 +120,32 @@ impl Maintenance {
         self.waiting.held(mono)
     }
 
-    /// The hold budget as the last [`Maintenance::hold`] left it (`Kurafsd::hold_budget`).
+    /// The same budget that the handler charges inside a drain (`Kurafsd::hold_budget`).
     #[cfg(any(target_os = "sumi", test))]
     pub(crate) fn budget(&self) -> &super::waiting::Waiting {
         &self.waiting
+    }
+
+    /// A commit due solely to background work waits for approval. Ask the
+    /// policy even under a hold so its repair grace period still runs.
+    pub(crate) fn commit_due<D: Disk>(&self, fs: &Fs<D>, mono: u64, now: u64) -> bool {
+        fs.commit_due(now) && (foreground_changes(fs) || self.held(mono).is_none())
+    }
+
+    /// Only durable health work competes with the calendar and approvals.
+    /// ALERT uses the separate in-memory dispatch before the loop sleeps.
+    pub(crate) fn health_turn<D: Disk>(
+        &self,
+        health: &mut Health,
+        pool: &mut Pool<D>,
+        mono: u64,
+        next_history: u64,
+        dates: impl FnOnce() -> Dates,
+    ) -> Result<bool, Error> {
+        if mono >= next_history || self.held(mono).is_some() {
+            return Ok(false);
+        }
+        health.turn(pool, mono, dates())
     }
 
     /// The outcomes since the last call, oldest first: at most one per turn.

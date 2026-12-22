@@ -8,15 +8,15 @@
 //!   by one writer alone or by a set of readers, never both. A client opened with `WRITE` is
 //!   admitted only when there is no other client, and while it is there (open, or closed with
 //!   requests still in flight) every other open is `BUSY`. So a reader that is admitted
-//!   proves that no writer is left and nothing it sent is still in the device: `init` probes
-//!   that the stopped storage service drained before it starts the rescue storage service in
-//!   place (owner ruling Q6), and the rescue service's read-only open is an exclusive
-//!   read-only view no writer can join.
+//!   proves that no writer is left. For a recovery rescan the previous
+//!   service was a reader too. `init` asks [`block::CheckIdle`] on a fresh
+//!   read-only connection to confirm every old client has drained. The
+//!   check performs no device I/O and acquires no write permission.
 //! - **Requests** ([`Blk::request`]): `GetInfo`, `AttachVmo` (pinned through the driver's
-//!   `pin`; at most [`MAX_ATTACHED`] per client), `DetachVmo`, `Read`, `Write`, `Flush`. Every
-//!   check of the block protocol is here: `offset` a multiple of 512 and the range inside the
-//!   object, the sectors on the disk, at most [`MAX_SECTORS_PER_IO`] sectors, at most
-//!   [`MAX_IN_FLIGHT`] requests in flight per client.
+//!   `pin`, at most [`MAX_ATTACHED`] per client), `DetachVmo`, `Read`, `Write` and `Flush`.
+//!   Sector requests require aligned offsets, valid ranges and at most
+//!   [`MAX_SECTORS_PER_IO`] sectors. [`block::GetId`] reads the serial into the
+//!   first 20 bytes of an attachment under the same [`MAX_IN_FLIGHT`] limit.
 //! - **The device** ([`Blk::pump`], [`Blk::complete`]): requests wait in a FIFO in arrival
 //!   order and go to the device as descriptors free up. One request is a header descriptor, a
 //!   data descriptor per page of the client's object range, and a status descriptor; headers
@@ -113,6 +113,7 @@ pub const F_FLUSH: u64 = 1 << 9;
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
 const T_FLUSH: u32 = 4;
+const T_GET_ID: u32 = 8;
 const S_OK: u8 = 0;
 const S_UNSUPP: u8 = 2;
 /// A status byte's value before the device writes it: a request the device reports done
@@ -218,6 +219,8 @@ enum Op {
     Read,
     Write,
     Flush,
+    /// Like Read, but returns the device serial instead of a sector.
+    Identify,
 }
 
 /// A checked request, waiting in the FIFO or in the device. `id`, `offset`, `sector` and
@@ -239,6 +242,7 @@ impl Req {
         match self.op {
             // count <= MAX_SECTORS_PER_IO: at most 65 537.
             Op::Read => self.count * SECTOR as u32 + 1,
+            Op::Identify => block::ID_BYTES as u32 + 1,
             Op::Write | Op::Flush => 1,
         }
     }
@@ -247,6 +251,7 @@ impl Req {
     fn segments(&self) -> u64 {
         match self.op {
             Op::Flush => 0,
+            Op::Identify => 1,
             Op::Read | Op::Write => {
                 let bytes = u64::from(self.count) * SECTOR;
                 (self.offset % PAGE as u64 + bytes).div_ceil(PAGE as u64)
@@ -560,6 +565,23 @@ impl<'a, T> Blk<'a, T> {
             return status(BAD_MESSAGE);
         }
         match header.ordinal {
+            block::CHECK_IDLE => {
+                if header.txid == 0 || header.status != OK || block::CheckIdle::decode(msg).is_err()
+                {
+                    return status(BAD_MESSAGE);
+                }
+                // Closing clients remain in this table until the last
+                // completion. A reader open by itself proves much less.
+                let idle = self.clients.len() == 1
+                    && self.clients.get(&conn).is_some_and(|c| {
+                        c.open && !c.writable && c.in_flight == 0 && c.attached.is_empty()
+                    });
+                status(if idle { OK } else { BUSY })
+            }
+            block::GET_ID => match block::GetId::decode(msg) {
+                Ok(q) => self.submit_id(conn, header, q.id).and_then(status),
+                Err(s) => status(s),
+            },
             block::GET_INFO => match GetInfo::decode(msg) {
                 Ok(_) => {
                     let info = Info {
@@ -708,6 +730,39 @@ impl<'a, T> Blk<'a, T> {
         None
     }
 
+    /// Reissue GET_ID on every admission. A cached serial could outlive
+    /// the device being confirmed. A read-only client can inspect it.
+    /// Charge the same in-flight references as a sector request so
+    /// detach, close and a pending exclusive open all wait for DMA.
+    fn submit_id(&mut self, conn: u64, header: Header, id: u32) -> Option<Status> {
+        if self.queue.size() < 3 {
+            return Some(IO);
+        }
+        let client = match self.may_submit(conn) {
+            Ok(c) => c,
+            Err(s) => return Some(s),
+        };
+        let Some(a) = client
+            .attached
+            .get_mut(&id)
+            .filter(|a| !a.detached && !a.pages.is_empty())
+        else {
+            return Some(from_error(Error::Invalid));
+        };
+        a.in_flight += 1;
+        client.in_flight += 1;
+        self.fifo.push_back(Req {
+            conn,
+            header,
+            op: Op::Identify,
+            id,
+            offset: 0,
+            sector: 0,
+            count: 0,
+        });
+        None
+    }
+
     /// Checks and queues a `Flush`: `None` if it waits for the device, or the status to answer
     /// at once (`OK` on a disk without a write cache).
     fn submit_flush(&mut self, conn: u64, header: Header) -> Option<Status> {
@@ -761,6 +816,7 @@ impl<'a, T> Blk<'a, T> {
                 Op::Read => T_IN,
                 Op::Write => T_OUT,
                 Op::Flush => T_FLUSH,
+                Op::Identify => T_GET_ID,
             };
             self.headers.set(slot, kind, req.sector);
             let Some(head) = self.queue.add(&chain[..n]) else {
@@ -800,7 +856,11 @@ impl<'a, T> Blk<'a, T> {
         if req.op != Op::Flush {
             let a = self.clients.get(&req.conn)?.attached.get(&req.id)?;
             let mut at = req.offset;
-            let end = req.offset.checked_add(u64::from(req.count) * SECTOR)?;
+            let end = if req.op == Op::Identify {
+                block::ID_BYTES as u64
+            } else {
+                req.offset.checked_add(u64::from(req.count) * SECTOR)?
+            };
             while at < end {
                 let page = *a.pages.get(usize::try_from(at / PAGE as u64).ok()?)?;
                 let within = at % PAGE as u64;
@@ -809,7 +869,7 @@ impl<'a, T> Blk<'a, T> {
                     addr: page.checked_add(within)?,
                     // At most a page.
                     len: len as u32,
-                    write: req.op == Op::Read,
+                    write: matches!(req.op, Op::Read | Op::Identify),
                 };
                 n += 1;
                 at += len;
@@ -854,6 +914,8 @@ impl<'a, T> Blk<'a, T> {
         let writable = req.writable();
         let written = len.min(writable);
         match self.headers.status(slot) {
+            // A malformed device identity is never a usable target.
+            S_OK if req.op == Op::Identify && len != writable => IO,
             S_OK if written == writable => OK,
             S_UNSUPP => UNSUPPORTED,
             _ => IO,

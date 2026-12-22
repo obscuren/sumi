@@ -694,6 +694,7 @@ fn nothing_sets_fresh_again() {
     let mut p = fresh_install();
     sealed(&mut p, "sys", SYS);
     sealed(&mut p, "sys-next", TRY);
+    crate::pool::compat::put_accounts(&mut p);
     assert_eq!(p.commit(S), Ok(1));
     p.set_default_system(SYS).unwrap();
     assert_eq!(p.mark_provisioned(), Ok(1));

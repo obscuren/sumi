@@ -5,7 +5,7 @@ audience: engineering
 subsystem: networking
 topic: guest-network-checks
 status: current
-verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
+verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
 order: 10
 sources:
   - xtask/src/net.rs
@@ -466,8 +466,11 @@ ARM had no card then, so its checks took another form that no longer exists.
 
 ## Failures you can expect that are not networking's
 
-Expect these lines and boot failures at this revision. Do not count them
-against a networking change. The
+These observations apply to the milestone 4 revision. For new runs, compare
+against the actual starting revision. In particular, Stage 7 changes the
+Kura boots and gives the second ARM disk its own interrupt range. Recheck
+any failure using the [focused KuraFS cases](../kurafs/qualification.md).
+The
 [open items](../../superpowers/plans/2026-12-19-sumi-phase11-followups.md)
 record each one.
 

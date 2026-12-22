@@ -73,6 +73,37 @@ fn reopen(p: P) -> P {
     Pool::open(p.into_disk(), Mode::ReadWrite).unwrap()
 }
 
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn a_named_snapshot_is_not_rewind_room() {
+    let mut t = 1_000 * S;
+    let (mut p, v) = super::space::pool(&mut t);
+    let files = super::space::fill(&mut p, v, "f", super::pool::MIB, 8, &mut t);
+    let (_, target, data) = files.last().unwrap();
+    assert!(data.is_empty());
+    let point = p
+        .create_snapshot_set(request(&[v], 50, b"before-unlink"), t, || Ok([51; 16]))
+        .unwrap()
+        .members[0];
+    for (name, _, _) in files.iter().take(2) {
+        p.unlink(v, ROOT_OBJ, name, t).unwrap();
+    }
+    for _ in 0..4 {
+        super::space::commit(&mut p, &mut t);
+    }
+    // Same deletion and age as the ordinary pressure test. The named
+    // snapshot still owns those extents even if older rewind points go.
+    let (name, file, body) = &files[0];
+    let mut blocked = true;
+    assert_eq!(
+        p.write_with_rewind_check(v, *target, 0, body, t, Some(&mut blocked)),
+        Err(Error::NoSpace)
+    );
+    assert!(!blocked);
+    let reader = p.open_snapshot(point).unwrap();
+    saved(&mut p, &reader, name, *file, body);
+}
+
 #[test]
 fn refused_space_keeps_dirty_work_and_does_not_consume_a_number() {
     use crate::allocator::{Need, Purpose};

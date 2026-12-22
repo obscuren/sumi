@@ -15,6 +15,14 @@ usage figures your account can see.
 
 [Check authority, space and undo before recovering a file](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[Inspect a KuraFS pool from recovery](kurafs/independent-recovery.md).
+
+## Space and storage alerts
+
+[Diagnose space pressure and storage warnings](kurafs/space-and-alerts.md).
+
 ## Networking
 
 1. [Set the network's address and DNS servers](networking/network-settings.md).

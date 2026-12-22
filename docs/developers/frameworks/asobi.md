@@ -6,7 +6,7 @@ subsystem: frameworks
 topic: asobi
 status: current
 order: 5
-verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
+verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
 sources:
   - docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md
   - docs/invariants.md
@@ -16,6 +16,7 @@ sources:
   - user-std/sumi-window/Cargo.toml
   - user-std/sumi-ui/Cargo.toml
   - user-std/sumi/Cargo.toml
+  - user-std/sumi/src/lib.rs
 ---
 
 # Review the proposed Asobi pilot
@@ -61,8 +62,8 @@ re-exports public frameworks.
 use sumi::asobi::prelude::*;
 ```
 
-Keep the direct import working. Today's `user-std/sumi` is an internal
-system client. Pointing a game at that package cannot supply the façade.
+Keep the direct import working. The existing [`user-std/sumi` package](../../../user-std/sumi/src/lib.rs)
+is an internal system client. It has no `asobi` module.
 
 ## 3. Follow a frame and a failure
 
@@ -79,7 +80,7 @@ system client. Pointing a game at that package cannot supply the façade.
 The in-memory step needs no window. Presentation needs access to the
 window system. An offline game needs neither network nor microphone nor
 unrestricted file access. Linking and metadata grant nothing. Check
-[service authority rule N10](../../invariants.md) when reviewing access.
+[service authority rule N10](../../invariants.md#11-services-phase-6) when reviewing access.
 
 ## 4. Prepare the admission review
 

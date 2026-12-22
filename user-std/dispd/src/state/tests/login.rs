@@ -13,6 +13,31 @@ fn login() -> State {
     assert!(s.form().is_some());
     s
 }
+/// A one-shot trial changes the explanation, never the authentication
+/// state. A late signal cannot turn an ordinary or setup login into one.
+#[test]
+fn trial_ready_is_only_an_initial_login_notice() {
+    let mut s = attached(false);
+    s.require_login();
+    s.register_desktop().unwrap();
+    let trial = || Message::signal(Kind::TrialReady, 0);
+    assert!(s.login_reply(trial()).unwrap());
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+    assert_eq!(s.form().unwrap().phase, Phase::Entry);
+    assert!(s.form().unwrap().trial_boot);
+    assert!(s.protected());
+    assert_eq!(s.mark(6), Mark::Login);
+    assert_eq!(s.login_message(&mut [0; CAP]), Ok(None));
+    assert!(!s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
+    s.require_login();
+    assert!(s.login_reply(Message::signal(Kind::Setup, 0)).unwrap());
+    assert!(!s.login_reply(trial()).unwrap());
+    assert_eq!(s.form().unwrap().phase, Phase::Setup);
+    assert!(s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
+    assert!(!s.login_reply(trial()).unwrap());
+    assert!(!s.form().unwrap().trial_boot);
+}
+
 fn type_in(s: &mut State, codes: &[u16]) {
     for c in codes {
         chord(s, &[*c]);
@@ -634,9 +659,9 @@ fn layout_change_clears_password_and_expires() {
     assert!(s.take_input().is_none());
 }
 
-/// KuraFS 6M-3b-2: `Setup` (instead of `Ready`) shows the pointer to console 1 and takes no
-/// login: typing makes no name and no request, a pointer click nothing; `Ready` then opens the
-/// usual form. `Setup` after the form is open changes nothing.
+/// While setup points to console 1, typing and a click must leave the notice in
+/// place and send no login request. Only `Ready` opens the form. A late `Setup`
+/// leaves it open.
 #[test]
 fn setup_points_to_console_one_until_ready() {
     let mut s = attached(false);
@@ -652,6 +677,9 @@ fn setup_points_to_console_one_until_ready() {
     // Nothing changed the form: it needs no new paint (`form` is `None` while nothing is
     // dirty), and the form on screen is still the setup pointer.
     assert!(s.form().is_none(), "typing dirtied the setup form");
+    s.input(&mouse(1));
+    s.input(&mouse(0));
+    assert!(s.form().is_none(), "a click dirtied the setup form");
     assert!(s.login_displayed(Phase::Setup, 1));
     assert!(!s.login_displayed(Phase::Entry, 1));
     assert_eq!(s.login_message(&mut [0; CAP]), Ok(None));
@@ -660,4 +688,25 @@ fn setup_points_to_console_one_until_ready() {
     assert_eq!(s.form().unwrap().phase, Phase::Entry);
     assert!(!s.login_reply(Message::signal(Kind::Setup, 0)).unwrap());
     assert_eq!(s.form().unwrap().phase, Phase::Entry);
+}
+
+/// First boot sends a desktop user to console 1. Completing setup enables
+/// login without taking the foreground away from the console.
+#[test]
+fn setup_switches_to_console_one_and_back_after_creation() {
+    let mut s = attached(false);
+    s.require_login();
+    s.register_desktop().unwrap();
+    assert!(s.login_reply(Message::signal(Kind::Setup, 0)).unwrap());
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+    assert_eq!(s.form().unwrap().phase, Phase::Setup);
+    s.login_painted();
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F1]);
+    assert_eq!(s.front(), 1);
+    assert!(s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
+    assert_eq!(s.front(), 1);
+    chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+    assert_eq!(s.front(), DESKTOP);
+    assert_eq!(s.form().unwrap().phase, Phase::Entry);
+    assert!(s.protected());
 }

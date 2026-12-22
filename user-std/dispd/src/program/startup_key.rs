@@ -1,12 +1,12 @@
 //! The startup-key connection (`startup-key:/admin/display/startup-key`, KuraFS 6J-3): `init`
 //! asks whether Shift was held at startup (`STARTUP_KEY`) and is answered once the latch
-//! (`dispd::shift`) has decided: at once if it has, else when it does. Only that connection is
-//! answered; `STARTUP_KEY` on any other is access denied (`dispd::shift::ask`).
+//! (`dispd::shift`) has decided. On terminal recovery failure init can also
+//! request the log screen. Only this connection accepts either request.
 
 use dispd::shift::Ask;
 use sumi_proto::HEADER_LEN;
 use sumi_proto::header::{Header, set_txid};
-use sumi_proto::screen::startup::{STARTUP_SHIFT_LEN, StartupShift};
+use sumi_proto::screen::startup::{SHOW_RECOVERY_LOG, STARTUP_SHIFT_LEN, StartupShift};
 use sumi_proto::{BUSY, from_error};
 use sumi_rt::Error;
 use sumi_rt::clock_get;
@@ -37,11 +37,20 @@ impl Display {
         handles: &[sumi_rt::Handle],
     ) -> Option<Option<Reply>> {
         let access = self.access.get(&conn).copied();
-        // A request after the deadline is answered now, not at the loop's next poll.
-        let answer = self.latch.poll(clock_get());
+        // A Shift question after the deadline gets its answer now. The
+        // log request neither polls the latch nor waits in its queue.
+        let answer = if header.ordinal == SHOW_RECOVERY_LOG {
+            None
+        } else {
+            self.latch.poll(clock_get())
+        };
         let ask = dispd::shift::ask(access, header, msg, handles.len(), answer)?;
         close(handles);
         Some(match ask {
+            Ask::ShowRecoveryLog => Some(Reply::status(
+                header,
+                self.state.show_recovery_log(clock_get()),
+            )),
             Ask::Answer(a) => Some(match answer_bytes(a, header.txid) {
                 Ok(bytes) => Reply {
                     bytes,

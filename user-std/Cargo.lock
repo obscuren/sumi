@@ -14,6 +14,7 @@ version = "0.1.0"
 dependencies = [
  "sumi-abi",
  "sumi-accounts",
+ "sumi-policy",
  "sumi-proto",
  "sumi-rt",
 ]
@@ -453,10 +454,12 @@ dependencies = [
 name = "kurafsd"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "sumi-abi",
  "sumi-accounts",
  "sumi-config",
  "sumi-fat",
+ "sumi-install",
  "sumi-kurafs",
  "sumi-kurafs-serve",
  "sumi-ns",
@@ -678,6 +681,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 name = "rescue"
 version = "0.1.0"
 dependencies = [
+ "sumi-accounts",
  "sumi-config",
  "sumi-proto",
  "sumi-rescue",
@@ -977,6 +981,9 @@ name = "sumi-kurafs"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "sumi-accounts",
+ "sumi-install",
+ "sumi-proto",
 ]
 
 [[package]]
@@ -1247,6 +1254,7 @@ version = "0.1.0"
 dependencies = [
  "consoled",
  "regex",
+ "rescue",
  "sumi-abi",
  "sumi-accounts",
  "sumi-args",
@@ -1254,7 +1262,6 @@ dependencies = [
  "sumi-net",
  "sumi-proto",
  "sumi-recovery",
- "sumi-rescue",
  "sumi-rt",
  "sumi-term",
  "sumi-tz",

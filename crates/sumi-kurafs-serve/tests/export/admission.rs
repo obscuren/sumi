@@ -452,13 +452,41 @@ fn a_dirty_volume_is_admitted_for_checking_only() {
     let bay_writes = bay.writes();
     let mut s = c.admit(k, now(bay.clone()), &CTX, OWNER, T0 + 1).unwrap();
     assert_eq!(s.access(), Access::Check);
-    let d = s.open(Rule::UTC, T0 + 2).unwrap();
+    let mut d = s.open(Rule::UTC, T0 + 2).unwrap();
     assert!(d.read_only());
+    let (mut src, files) = world(&[("a", pattern(1, 100))]);
+    let p = export::prepare_verified(&mut d, &job(files), &mut src).unwrap();
+    assert_eq!(p.plan.len(), 1);
+    assert_eq!(p.record_generation(), None);
     let r = run(d, &[("a", pattern(1, 100))]);
     assert_eq!(r.stopped, Some(Stop::ReadOnly));
     assert_eq!(bay.writes(), bay_writes);
     assert_eq!(dev.writes, writes);
     assert_eq!(s.state(), SessionState::Done);
+}
+
+#[test]
+fn recovery_checks_an_earlier_copy_on_dirty_fat_without_writing() {
+    let (mut src, files) = world(&[("a", pattern(1, 200))]);
+    let j = job(files);
+    let mut dev = disk(1);
+    assert!(export(&mut dev, &mut src, &j).complete());
+    make_dirty(&mut dev);
+    let c = inspect(&mut dev).unwrap();
+    assert_eq!(c.access(), Access::Check);
+    let consent = Consent::confirmed(c.identity(), Access::Check, T0);
+    let mut s = c
+        .admit(consent, now(NoWrite(dev)), &CTX, OWNER, T0 + 1)
+        .unwrap();
+    let mut d = s.open(Rule::UTC, T0 + 2).unwrap();
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert!(p.record_generation().is_some());
+    assert_eq!(p.kept[0].outcome, export::Outcome::AlreadyExported);
+    src.files.get_mut(&10).unwrap().data[0] ^= 1;
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert_eq!(p.lost.len(), 1);
+    let r = export::execute(&mut src, d, &j, p);
+    assert_eq!(r.stopped, Some(Stop::ReadOnly));
 }
 
 #[test]
@@ -698,6 +726,29 @@ fn a_disk_swapped_before_the_destination_opens_is_stale() {
         s.open(Rule::UTC, T0 + 2).err(),
         Some(SessionError::Stale(Stale::Lost))
     );
+}
+
+#[test]
+fn guarded_fat_rechecks_a_closed_resume_before_accepting_it() {
+    let mut dev = disk(1);
+    let (mut src, files) = world(&[("a", vec![1])]);
+    let j = job(files);
+    assert!(export(&mut dev, &mut src, &j).complete());
+    let bay = Bay::new(dev);
+    let mut s = session(&bay);
+    let mut d = s.open(Rule::UTC, T0 + 2).unwrap();
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert_eq!(p.kept.len(), 1);
+    assert!(p.plan.is_empty());
+    bay.swap(disk(2));
+    let r = export::execute(&mut src, d, &j, p);
+    assert_eq!(r.recovered(), 0);
+    assert_eq!(
+        r.stopped,
+        Some(Stop::DestinationLost(export::DestFault::Lost))
+    );
+    assert_eq!(s.state(), SessionState::Stale(Stale::Changed));
+    assert_eq!(bay.writes(), 0);
 }
 
 #[test]
@@ -1210,6 +1261,80 @@ fn the_generation_is_part_of_the_identity() {
     let mut s = session(&bay);
     let d = s.open_device(T0 + 2).unwrap();
     assert_eq!(d.generation(), Some(7));
+}
+
+#[test]
+fn recovery_worker_can_own_guarded_destinations() {
+    fn check_send<T: Send>() {}
+    check_send::<export::FatDestination<export::Guarded<Untouched>>>();
+    check_send::<export::KuraDestination<export::Guarded<Untouched>>>();
+}
+
+#[test]
+fn recovery_resume_identity_binds_the_selection_and_disk_across_reboots() {
+    let bay = Bay::new(disk(1));
+    let identity = || {
+        export::inspect(EXPORT_NODE, NoWrite(bay.clone()), &CTX)
+            .unwrap()
+            .identity()
+            .clone()
+    };
+    let first = identity();
+    bay.set_generation(Some(7));
+    let second = identity();
+    assert_eq!(first.generation, None);
+    assert_eq!(second.generation, Some(7));
+    assert_ne!(first.digest, second.digest);
+    assert_eq!(first.stable, second.stable);
+
+    let dir = FileRef {
+        vol: VolId(1),
+        obj: ObjId(2),
+    };
+    let root = sumi_kurafs::RootId {
+        commit: SOURCE.commit,
+        digest: [3; 32],
+    };
+    let (_, files) = world(&[("a", vec![1])]);
+    let mut j = job(files);
+    let id = |j: &Job, dest: &export::Identity| {
+        export::resume_id(j, dir, root, [4; 16], None, dest, None)
+    };
+    let original = id(&j, &first);
+    j.now_ns += 1000;
+    assert_eq!(original, id(&j, &second));
+    assert_ne!(original, id(&j, inspect(&mut disk(2)).unwrap().identity()));
+    assert_ne!(original, id(&j, inspect(&mut mbr(1)).unwrap().identity()));
+    let fork = sumi_kurafs::RootId {
+        digest: [5; 32],
+        ..root
+    };
+    let key =
+        |r, install, home, fresh| export::resume_id(&j, dir, r, install, home, &second, fresh);
+    assert_ne!(original, key(fork, [4; 16], None, None));
+    assert_ne!(original, key(root, [5; 16], None, None));
+    assert_ne!(original, key(root, [4; 16], Some([0; 16]), None));
+    assert_ne!(original, key(root, [4; 16], None, Some([0; 16])));
+    let changes: [fn(&mut Job); 6] = [
+        |j| j.account += 1,
+        |j| j.target.push("other".into()),
+        |j| j.files[0].private = true,
+        |j| j.files[0].file.obj = ObjId(3),
+        |j| j.files[0].path[0].push(b'b'),
+        |j| j.options.best_effort = true,
+    ];
+    for change in changes {
+        let mut changed = j.clone();
+        change(&mut changed);
+        assert_ne!(original, id(&changed, &second));
+    }
+    // Pin the v2 serialization. Changing this value strands existing resumable jobs.
+    assert_eq!(
+        original,
+        [
+            55, 211, 145, 162, 246, 120, 96, 246, 200, 248, 53, 80, 64, 89, 38, 100
+        ]
+    );
 }
 
 #[test]

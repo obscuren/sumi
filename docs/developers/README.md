@@ -70,6 +70,14 @@ parent. The generator creates a new directory and leaves existing projects alone
 
 [Recover a saved file from a script](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[Check a pool from the recovery shell](kurafs/independent-recovery.md).
+
+## Space and storage alerts
+
+[Check storage before retrying a save](kurafs/space-and-alerts.md).
+
 ## Networking
 
 1. [Use the network with std::net](networking/std-net.md). Start here: TCP, UDP

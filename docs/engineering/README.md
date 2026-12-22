@@ -16,6 +16,18 @@ held constant.
 
 [Interrupt a file replacement and check every reopened image](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[Verify the independent recovery console](kurafs/independent-recovery.md).
+
+## Space and storage alerts
+
+[Measure retention and approval holds](kurafs/space-and-alerts.md).
+
+## KuraFS qualification
+
+[Rehearse KuraFS qualification](kurafs/qualification.md).
+
 ## Networking
 
 [Run the guest network checks and read their verdict](networking/guest-network-checks.md).

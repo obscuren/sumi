@@ -7,12 +7,13 @@
 //! exactly one byte form ([`Manifest::encode`]); [`Manifest::decode`] refuses every other form
 //! with a typed [`ManifestError`], so equal manifests have equal bytes and equal digests.
 //!
-//! **Trust (Q14).** The boot module is to carry a [`Pin`] (6M-1b): the architecture and the
+//! **Trust (Q14).** The boot module carries a [`Pin`] (6M-1b): the architecture and the
 //! [`manifest_digest`] of its own build's manifest. Media is trusted only if its manifest's
 //! digest equals the pin ([`verify_manifest`]); each file is then trusted only if its bytes
 //! match its entry ([`verify_entry`], [`ContentHasher`]). Nothing the media says about itself
-//! establishes trust: a checksum supplied by the media is just more media. Reinstall will
-//! therefore work only from the same build. Signatures come in Phase 10b.
+//! establishes trust: a checksum supplied by the media is just more media. Reinstall uses
+//! the same build. Its pinned `etc/system` declares the supported pool
+//! and data versions. Kura checks those against the installed state. Signatures come in Phase 10b.
 //!
 //! **Media (Q15).** A Kura pool on `blk1` with the volume [`MEDIA_VOLUME`]: the manifest at
 //! [`MEDIA_MANIFEST`] and each entry's bytes at [`MEDIA_CONTENT`]`/<path>`. **Scope (Q16).**

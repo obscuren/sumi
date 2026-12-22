@@ -1061,8 +1061,9 @@ pub fn open_in_view(ctx: &Ctx, path: &str, deadline_ns: u64) -> Result<Handle, S
 /// One request on a fresh connection to `path` in `ctx.view` (KuraFS 6J-5: `init`'s
 /// `STARTUP_KEY` to `dispd` and `STARTUP_STATE` to `kurafsd`): opens it read-only, sends
 /// `request` (no handles), waits for the reply to it until `deadline_ns` as `ctx` says
-/// ([`Ctx::wait`]), closes the connection and any handles that came, and returns the reply's
-/// length in `reply`. The open's status if it fails (`NOT_FOUND` while not bound); a failed
+/// ([`Ctx::wait`]), closes the connection and returns the reply's length
+/// in `reply`. Unexpected handles are closed and invalidate the reply.
+/// The open's status if it fails (`NOT_FOUND` while not bound); a failed
 /// send or wait as its status (`PEER_CLOSED`, `TIMED_OUT`). One try.
 pub fn ask_in_view(
     ctx: &Ctx,
@@ -1081,7 +1082,10 @@ pub fn ask_in_view(
     close(&[conn]);
     let info = answer.map_err(from_error)?;
     close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
-    Ok((info.bytes as usize).min(reply.len()))
+    if info.handles != 0 || info.bytes as usize > reply.len() {
+        return Err(sumi_proto::BAD_MESSAGE);
+    }
+    Ok(info.bytes as usize)
 }
 
 /// The whole file on `conn` ([`file::read_all`], at most `max` bytes), each wait for an answer
@@ -1531,6 +1535,19 @@ impl Children {
         job_usage(self.running.get(i)?.as_ref()?.job).ok()
     }
 
+    /// Read usage and caps at the job that owns this service's reserve.
+    /// A keep_reserve child's instance has no reservation of its own.
+    /// Never lend the caller the job or include other services' usage.
+    pub fn budget(&self, i: usize) -> Option<(JobLimits, JobLimits)> {
+        let instance = self.running.get(i)?.as_ref()?.job;
+        let job = self
+            .held
+            .get(&self.node(i)?.name)
+            .copied()
+            .unwrap_or(instance);
+        Some((job_usage(job).ok()?, job_info(job).ok()?))
+    }
+
     /// Kills child `i`'s running instance's job (`devd`'s `Restart`): its exit comes as
     /// any other, and its policy decides what follows. `false` if none runs.
     pub fn kill(&mut self, i: usize) -> bool {
@@ -1559,6 +1576,35 @@ impl Children {
     /// teardown before rescue switches in place only if the storage service exited in time).
     pub fn stop_all(&mut self, ctx: &Ctx, reason: u8) -> Vec<usize> {
         self.stop_all_with(ctx, reason, &mut NoHooks)
+    }
+
+    /// Begin a fresh supervision cycle for the same nodes after a complete
+    /// stop. Keep their reserve jobs so they are never charged twice. Give
+    /// the new timer and every process disjoint keys. An exit already queued
+    /// on the port or held by init must never dispose of a new child.
+    ///
+    /// The caller reserves keys up to (excluding) `limit` and checks the
+    /// stop and device drain. Failure leaves the group stopped.
+    pub fn renew_after_stop(&mut self, limit: u64) -> Result<(), Error> {
+        if self.running.iter().any(Option::is_some) || self.supervisor.next_deadline().is_some() {
+            return Err(Error::Busy);
+        }
+        let stride = self.nodes.len() as u64 + 1;
+        let base = self.key_base.checked_add(stride).ok_or(Error::Invalid)?;
+        if base.checked_add(stride).is_none_or(|end| end > limit) {
+            return Err(Error::Invalid);
+        }
+        let timer = timer_create()?;
+        close(&[core::mem::replace(&mut self.timer, timer)]);
+        self.timer_watched = false;
+        self.key_base = base;
+        let specs = self
+            .nodes
+            .iter()
+            .map(|n| (ChildSpec { restart: n.restart }, Policy::from_node(n)))
+            .collect();
+        self.supervisor = Supervisor::new(specs, self.escalates);
+        Ok(())
     }
 
     /// [`Children::stop_all`] with `hooks` (`devd`'s drivers).

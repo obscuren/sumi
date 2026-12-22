@@ -311,6 +311,38 @@ fn directories_grow_across_clusters_with_long_names_spanning_them() {
 }
 
 #[test]
+fn inspection_bounds_directory_indexes_including_cached_lookups() {
+    let mut vol = fresh(SMALL, 1);
+    let root = vol.root();
+    let d = vol.create_dir(root, "docs", t0()).unwrap();
+    let long = "x".repeat(255);
+    put(&mut vol, d, &long, b"a", 8);
+    put(&mut vol, d, "TWO.TXT", b"b", 8);
+    put(&mut vol, d, "removed", b"x", 8);
+    vol.remove_file(d, "removed").unwrap();
+    assert_eq!(vol.list(d).unwrap().len(), 2);
+
+    // Neither a cached directory nor an early match bypasses the limit.
+    vol.limit_directory_entries(Some(1));
+    assert_eq!(vol.lookup(d, &long).err(), Some(Error::DirectoryLimit));
+    assert_eq!(vol.list(d).err(), Some(Error::DirectoryLimit));
+    assert_eq!(
+        vol.create_file(root, "new", t0()).err(),
+        Some(Error::ReadOnly)
+    );
+    // Count the user-visible entries. Dots, deleted slots and the
+    // twenty long-name slots are all excluded.
+    vol.limit_directory_entries(Some(2));
+    assert_eq!(vol.list(d).unwrap().len(), 2);
+    assert!(vol.lookup(d, &long).unwrap().is_some());
+    vol.limit_directory_entries(None);
+    put(&mut vol, d, "third", b"c", 8);
+    let (_, oracle) = close_and_check(vol);
+    oracle.assert_clean();
+    assert_eq!(oracle.file("/docs/third"), Some(b"c".to_vec()));
+}
+
+#[test]
 fn a_directory_stops_at_the_fat_limit() {
     // 65 536 slots: with one slot per name (exact 8.3 names) and 2 for `.`/`..`, 65 534 names.
     let mut vol = fresh(SMALL * 3, 1);

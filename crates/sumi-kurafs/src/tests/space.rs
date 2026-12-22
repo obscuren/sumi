@@ -1461,6 +1461,66 @@ fn room_counts_emptied_chunks_for_every_kind() {
     );
 }
 
+#[cfg(feature = "stage6-fixtures")]
+#[test]
+fn rewind_diagnosis_is_specific_to_one_refused_write() {
+    let mut t = 1_000 * S;
+    let (mut p, v) = pool(&mut t);
+    let files = fill(&mut p, v, "f", MIB, 8, &mut t);
+    let (_, obj, data) = files.last().unwrap();
+    assert!(data.is_empty());
+    for (name, _, _) in files.iter().take(2) {
+        p.unlink(v, ROOT_OBJ, name, t).unwrap();
+    }
+    let body = &files[0].2;
+    let mut blocked = true;
+    for age in 0..4 {
+        commit(&mut p, &mut t);
+        let before = (p.usage(), p.kept_roots(), p.store.disk().writes());
+        assert_eq!(
+            p.write_with_rewind_check(v, *obj, 0, body, t, Some(&mut blocked)),
+            Err(Error::NoSpace)
+        );
+        // When the pre-unlink root belongs to the newest four, even
+        // releasing all older roots would leave this write short.
+        assert_eq!(blocked, age == 3, "age {age}");
+        assert_eq!(before, (p.usage(), p.kept_roots(), p.store.disk().writes()));
+        assert_eq!(p.store.space().pressure(), Kinds::default());
+    }
+
+    // A pin can hold the same releases. Withhold attribution, even if a
+    // previous refusal earned it. A non-allocation error clears it too.
+    let pin = p.pin_scrub().unwrap();
+    assert_eq!(
+        p.write_with_rewind_check(v, *obj, 0, body, t, Some(&mut blocked)),
+        Err(Error::NoSpace)
+    );
+    assert!(!blocked);
+    drop(pin);
+    // The same history could never cover a request this large.
+    blocked = true;
+    assert_eq!(
+        p.write_with_rewind_check(v, *obj, 0, &body.repeat(4), t, Some(&mut blocked)),
+        Err(Error::NoSpace)
+    );
+    assert!(!blocked);
+    blocked = true;
+    assert_eq!(
+        p.write_with_rewind_check(v, ROOT_OBJ, 0, body, t, Some(&mut blocked)),
+        Err(Error::IsDir)
+    );
+    assert!(!blocked);
+
+    // Other uncommitted calls can also hold reservations.
+    p.set_mtime(v, *obj, t, t).unwrap();
+    assert!(p.dirty());
+    assert_eq!(
+        p.write_with_rewind_check(v, *obj, 0, body, t, Some(&mut blocked)),
+        Err(Error::NoSpace)
+    );
+    assert!(!blocked);
+}
+
 #[test]
 fn only_a_pool_giving_history_for_room_shortens_its_keep_on_request() {
     // An ordinary pool (kurafsd's, every pool but an export disk's) keeps its history: a

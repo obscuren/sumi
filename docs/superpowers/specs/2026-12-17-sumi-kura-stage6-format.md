@@ -911,6 +911,17 @@ crates/sumi-kurafs/src/format/system.rs). It is a file, not a pool
 structure: no feature bit, no format change, and an older engine ignores
 it.
 
+**Stage 7D amendment (D31).** The [current manifest](../../../crates/sumi-kurafs/src/format/system.rs)
+has the same limit and field order. The first line is `sumi system manifest 2`.
+After `ro_compat` a sixth line `data 00000001` declares the supported
+account and service layouts. The final newline remains mandatory.
+[Trial admission](2026-12-21-sumi-kura-stage7-design.md#trial-and-rewind)
+requires this declaration and validates the stored data. A system with
+version 1 can remain the default. It cannot be selected as a new trial.
+No change to the pool format or installation record is required.
+
+**Historical encoding at 6L-3b.** The following description and gaps
+record Stage 6 before the amendment.
 The file is at most 128 bytes of UTF-8 text, five lines, each ended by one
 `\n`, in this order and with nothing else:
 

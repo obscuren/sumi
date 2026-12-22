@@ -750,7 +750,7 @@ impl Handler for Display {
             close(handles);
             return None;
         };
-        // `STARTUP_KEY` anywhere and every message on the startup-key connection (6J-3).
+        // Check the two init-only startup requests before any other dispatch.
         if let Some(reply) = self.startup_key_request(conn, &header, msg, handles) {
             return reply;
         }

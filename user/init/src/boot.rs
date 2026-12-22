@@ -1,8 +1,8 @@
 //! The boot decision's sequence (KuraFS 6J-5; the decision is `sumi_supervise::boot`,
-//! host-tested, and the asks `rescue.rs`): [`Stages::decide`] runs the decision from the Shift
-//! answer to the second stage's start, and [`Stages::go_rescue`] the switch to the rescue
-//! stage, with its teardown. `init`'s loop calls [`Stages::go_rescue`] again when the account
-//! storage is given up later. Guest-only: nothing here has run in a guest yet.
+//! host-tested, and the asks `rescue.rs`): [`Stages::decide`] runs the decision from the boot
+//! module's entry request to the second stage's start. [`Stages::go_rescue`] switches to
+//! the rescue stage, with a teardown if needed. `init`'s loop calls [`Stages::go_rescue`]
+//! again when the account storage is given up later.
 //!
 //! While it asks, `init` handles no child's exit (each wait holds every packet but `/boot`'s
 //! for the loop). So each ask also stops at once when the service it asks is not running
@@ -29,7 +29,8 @@
 
 use alloc::vec::Vec;
 
-use sumi_config::{Config, Node, RESCUE_HANDOFF, RESCUE_LOGIN, STARTUP_KEY_NODE};
+use sumi_config::boot::Boot;
+use sumi_config::{Node, RESCUE_HANDOFF, RESCUE_LOGIN, STARTUP_KEY_NODE};
 use sumi_proto::rescue::RescueBoot;
 use sumi_rt::supervise::{Children, Ctx, Hooks, StartError};
 use sumi_rt::{Handle, channel_create, channel_write, clock_get};
@@ -56,6 +57,8 @@ pub struct Stages<'s, 'c, H: Hooks> {
     pub first: &'s Children,
     pub held: &'s mut Children,
     pub rescue: &'s mut Children,
+    pub control: &'s mut crate::control::Console,
+    pub verifier: &'s mut crate::verifier::Verifier,
     pub second: &'s mut Option<Children>,
 }
 
@@ -69,11 +72,12 @@ pub struct Decided {
 }
 
 impl<H: Hooks> Stages<'_, '_, H> {
-    /// Runs the decision (`sumi_supervise::boot`'s module docs) with the first stage `config`,
-    /// whose text is `text`, from the Shift answer to the second stage's start or the rescue
-    /// stage.
-    pub fn decide(&mut self, config: &Config, text: &str) -> Decided {
-        let (mut decision, mut next) = Decision::new(config.publishes(STARTUP_KEY_NODE));
+    /// Begin with the boot module's checked entry mode. Only an ordinary
+    /// image may ask for Shift or start the held storage service.
+    pub fn decide(&mut self, boot: &Boot<'_>) -> Decided {
+        let config = &boot.first;
+        let (mut decision, mut next) =
+            Decision::start(boot.entry, config.publishes(STARTUP_KEY_NODE));
         let mut accounts = None;
         let mut report = None;
         loop {
@@ -108,7 +112,7 @@ impl<H: Hooks> Stages<'_, '_, H> {
                     match system::second_stage(
                         self.ctx,
                         config,
-                        text,
+                        boot.text,
                         self.ctx.log,
                         self.hooks,
                         alive,
@@ -172,50 +176,54 @@ impl<H: Hooks> Stages<'_, '_, H> {
                 let _ = group.stop_all(ctx, TEARDOWN_REASON);
             }
             let killed = self.held.stop_all(ctx, TEARDOWN_REASON);
-            let names = killed
-                .iter()
-                .filter_map(|&i| self.held.node(i))
-                .map(|n| n.name.as_str());
-            let (t, mut step) = Teardown::stopped(storage_exited(names), clock_get());
-            let step = loop {
-                match step {
-                    Step::Probe(at) => {
-                        if at > clock_get() {
-                            system::pause(ctx, at);
-                        }
-                        step = t.probed(rescue::probe(ctx), clock_get());
-                    }
-                    done => break done,
-                }
-            };
-            match step {
-                Step::Screen(why) => {
-                    ctx.log(format_args!(
-                        "boot: restart holding Shift to open the recovery menu ({})",
-                        why.word()
-                    ));
-                    self.hooks.no_system();
-                    return None;
-                }
-                Step::InPlace(probe) => {
-                    ctx.log(format_args!("boot: rescue in place ({})", probe.word()))
-                }
-                Step::Probe(_) => {}
+            if !drained(ctx, self.held, &killed) {
+                self.hooks.no_system();
+                rescue::show_log(ctx);
+                return None;
             }
         }
+        self.start_rescue(decision)
+    }
+
+    /// Retire the entire recovery session including temporary files, jobs
+    /// and storage connections. Re-admit read-only using the original boot
+    /// decision, including any stricter normal refusal.
+    pub fn rescan(&mut self, decision: &Decision) -> Option<(Cause, Access)> {
+        let ctx = self.ctx;
+        self.control.retire();
+        let killed = self.rescue.stop_all_with(ctx, TEARDOWN_REASON, self.hooks);
+        if !drained(ctx, self.rescue, &killed) {
+            rescue::show_log(ctx);
+            return None;
+        }
+        // A rescan takes fresh keys below the long-lived verifier.
+        // Leave its exit and timer packets in a disjoint range.
+        if let Err(e) = self.rescue.renew_after_stop(crate::VERIFY_KEY) {
+            ctx.log(format_args!(
+                "boot: cannot renew recovery ({e:?}), restart holding Shift"
+            ));
+            rescue::show_log(ctx);
+            return None;
+        }
+        self.start_rescue(decision)
+    }
+
+    fn start_rescue(&mut self, decision: &Decision) -> Option<(Cause, Access)> {
+        let ctx = self.ctx;
         // The stopped storage service's connection is dead: the rescue one is opened afresh.
         if let Some(conn) = ctx.storage.take() {
             close(&[conn]);
         }
         self.hooks.no_system();
         // `rescued` starts with the stage, before the report: its hand-off waits for it.
-        let mut handoff = Handoff::new(&mut *self.hooks, None);
+        let mut handoff = Handoff::new(&mut *self.hooks, self.control, None);
         let _ = self.rescue.start_with(ctx, &mut handoff);
         let group = &*self.rescue;
         let kurafsd = group.index(sumi_config::DISK_HOLDER);
         let alive = || kurafsd.is_some_and(|i| group.alive(i));
         let storage = storage_after(rescue::ask_storage(ctx, "rescue", alive));
         let report = decision.rescue_report(storage);
+        sample_budget(ctx, group);
         if let Some((cause, access)) = report {
             ctx.log(format_args!(
                 "boot: rescue for {}, access {}",
@@ -223,9 +231,62 @@ impl<H: Hooks> Stages<'_, '_, H> {
                 access.name()
             ));
         }
+        // Do not connect on a stop, absent report or ambiguous mount.
+        // An automatic storage restart needs fresh admission via Rescan.
+        if report.is_some_and(|(_, access)| access.no_read().is_none())
+            && let Some(peer) = handoff.mount_peer.take()
+        {
+            self.verifier.connect(ctx, peer);
+        }
         handoff.deliver(ctx, report);
         report
     }
+}
+
+/// Sample only at session boundaries, never per file or per keypress.
+/// These are live counts including descendants, not peak measurements.
+pub fn sample_budget(ctx: &Ctx, group: &Children) {
+    for i in 0..group.len() {
+        if let (Some(node), Some((used, caps))) = (group.node(i), group.budget(i)) {
+            ctx.log(format_args!(
+                "recovery {} frames {}/{}, reserved {} frames and {} kernel bytes",
+                node.name, used.frames, caps.frames, caps.reserve_frames, caps.reserve_kernel_bytes
+            ));
+        }
+    }
+}
+
+/// A rescan and a normal fallback both need a timely storage exit
+/// and confirmation that no previous source client remains.
+fn drained(ctx: &Ctx, group: &Children, killed: &[usize]) -> bool {
+    let names = killed
+        .iter()
+        .filter_map(|&i| group.node(i))
+        .map(|n| n.name.as_str());
+    let (t, mut step) = Teardown::stopped(storage_exited(names), clock_get());
+    let step = loop {
+        match step {
+            Step::Probe(at) => {
+                if at > clock_get() {
+                    system::pause(ctx, at);
+                }
+                step = t.probed(rescue::probe(ctx, t.deadline()), clock_get());
+            }
+            done => break done,
+        }
+    };
+    match step {
+        Step::Screen(why) => {
+            ctx.log(format_args!(
+                "boot: restart holding Shift to open the recovery menu ({})",
+                why.word()
+            ));
+            return false;
+        }
+        Step::InPlace(probe) => ctx.log(format_args!("boot: rescue in place ({})", probe.word())),
+        Step::Probe(_) => {}
+    }
+    true
 }
 
 /// The hooks of a start of the rescue stage (KuraFS 6J-6, the module docs): `inner`'s, and for
@@ -233,16 +294,26 @@ impl<H: Hooks> Stages<'_, '_, H> {
 /// ends of the starts before that wait in `waiting` for [`Handoff::deliver`].
 pub struct Handoff<'h, K: Hooks> {
     inner: &'h mut K,
+    control: &'h mut crate::control::Console,
     told: Option<(Cause, Access)>,
     waiting: Vec<Handle>,
+    mount_peer: Option<Handle>,
 }
 
 impl<'h, K: Hooks> Handoff<'h, K> {
-    pub fn new(inner: &'h mut K, told: Option<(Cause, Access)>) -> Self {
+    /// Wrap one launch or restart. A restart can reuse the storage
+    /// report in `told`. A first launch queues handoff until [`Self::deliver`].
+    pub fn new(
+        inner: &'h mut K,
+        control: &'h mut crate::control::Console,
+        told: Option<(Cause, Access)>,
+    ) -> Self {
         Handoff {
             inner,
+            control,
             told,
             waiting: Vec::new(),
+            mount_peer: None,
         }
     }
 
@@ -259,6 +330,9 @@ impl<'h, K: Hooks> Handoff<'h, K> {
 impl<K: Hooks> Drop for Handoff<'_, K> {
     /// An end nobody delivered on closes without a word: `rescued` shows it was not told.
     fn drop(&mut self) {
+        if let Some(h) = self.mount_peer.take() {
+            close(&[h]);
+        }
         close(&core::mem::take(&mut self.waiting));
     }
 }
@@ -293,6 +367,17 @@ impl<K: Hooks> Hooks for Handoff<'_, K> {
         node: &Node,
     ) -> Result<Vec<(&'static str, Handle)>, StartError> {
         let mut extra = self.inner.before_start(ctx, i, node)?;
+        if node.name == sumi_config::DISK_HOLDER
+            && node.program.as_deref() == Some("/boot/bin/kurafsd")
+            && node.args == [sumi_config::RESCUE_ARG]
+            && self.told.is_none()
+            && let Ok((peer, end)) = channel_create()
+        {
+            if let Some(old) = self.mount_peer.replace(peer) {
+                close(&[old]);
+            }
+            extra.push((sumi_proto::rescue::VERIFY_PORT, end));
+        }
         if node.name != RESCUE_LOGIN {
             return Ok(extra);
         }
@@ -304,6 +389,11 @@ impl<K: Hooks> Hooks for Handoff<'_, K> {
                     self.waiting.push(ours);
                 }
                 extra.push((RESCUE_HANDOFF, theirs));
+                if let Some(route) = self.control.start(ctx, node) {
+                    extra.push(route);
+                } else {
+                    ctx.log(format_args!("boot: local recovery controls unavailable"));
+                }
             }
             Err(e) => ctx.log(format_args!("boot: rescue hand-off: {e:?}")),
         }
@@ -315,6 +405,9 @@ impl<K: Hooks> Hooks for Handoff<'_, K> {
     }
 
     fn ended(&mut self, ctx: &Ctx, i: usize, node: &Node) {
+        if node.name == RESCUE_LOGIN {
+            self.control.retire();
+        }
         self.inner.ended(ctx, i, node);
     }
 }

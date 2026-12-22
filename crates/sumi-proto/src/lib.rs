@@ -110,6 +110,8 @@ pub const DAMAGED: Status = -114;
 /// form saying so (KuraFS 6L-3b, `kura system try` and `keep`). Waiting, a scrub or a repair
 /// does not clear it. A manifest that cannot be read is [`DAMAGED`] instead.
 pub const INCOMPATIBLE: Status = -115;
+/// The ABI's permission refusal, carried as a bare reply on protected recovery requests.
+pub const ACCESS_DENIED: Status = from_error(Error::AccessDenied);
 
 /// The status that passes the kernel error `e` through.
 pub const fn from_error(e: Error) -> Status {

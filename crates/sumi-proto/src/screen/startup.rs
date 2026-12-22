@@ -1,6 +1,8 @@
 //! The startup key (KuraFS stage 6, 6J-3; recovery spec "Entry and trust"): `init` asks
 //! `dispd` whether Shift was held when the machine started, [`StartupKey`] (no body, no
 //! handles), and `dispd` answers [`StartupShift`] under the same ordinal.
+//! The same init-only channel accepts [`ShowRecoveryLog`] on terminal
+//! recovery failure. That independent request never changes the latch.
 //!
 //! Only `init` can ask: the request is served only on a connection opened through `dispd`'s
 //! node `startup-key`, which `dispd` publishes at `/admin/display/startup-key` and which no
@@ -24,6 +26,35 @@ use crate::{BAD_MESSAGE, OK, Status};
 /// [`StartupKey`] and its answer, [`StartupShift`] (the screen protocol's range; past the
 /// notices' 0x860–0x861).
 pub const STARTUP_KEY: u32 = 0x870;
+
+/// Foreground the boot log when recovery has no console left (7B).
+/// Only init may request this. The ordinal selects version 1. Both
+/// request and reply are exactly one 16-byte header with no handles.
+/// Only a matching OK confirms the switch. On refusal, timeout or
+/// cancellation, init logs the manual shortcut. Closing the channel
+/// cannot undo a switch that the display service has already made.
+pub const SHOW_RECOVERY_LOG: u32 = 0x872;
+
+/// A display handoff only. Never initiate power or storage operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShowRecoveryLog;
+
+impl<'a> Body<'a> for ShowRecoveryLog {
+    const ORDINAL: u32 = SHOW_RECOVERY_LOG;
+
+    fn write(&self, _: &mut Writer<'_>) -> Result<(), Status> {
+        Ok(())
+    }
+
+    fn read(h: &Header, _: &mut Reader<'a>) -> Result<Self, Status> {
+        if h.status != OK || h.txid == 0 {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(Self)
+    }
+}
+
+codec!(ShowRecoveryLog);
 
 /// The answer's body length: one byte.
 pub const STARTUP_SHIFT_LEN: usize = 1;
@@ -127,6 +158,7 @@ mod tests {
     #[test]
     fn the_ordinal_is_free_in_the_screen_range() {
         assert_eq!(STARTUP_KEY, 0x870);
+        assert_eq!(SHOW_RECOVERY_LOG, 0x872);
         for taken in [
             super::super::ATTACH,
             super::super::TAKE_BACK,
@@ -140,8 +172,40 @@ mod tests {
             super::super::BROADCAST,
         ] {
             assert_ne!(STARTUP_KEY, taken);
+            assert_ne!(SHOW_RECOVERY_LOG, taken);
         }
         assert!((0x800..0x900).contains(&STARTUP_KEY));
+    }
+
+    #[test]
+    fn showing_the_recovery_log_needs_an_exact_request() {
+        let mut b = [0; HEADER_LEN + 1];
+        let n = ShowRecoveryLog.encode(&mut b).unwrap();
+        assert_eq!(n, HEADER_LEN);
+        assert_eq!(ShowRecoveryLog::decode(&b[..n]), Err(BAD_MESSAGE));
+        crate::header::set_txid(&mut b, 7).unwrap();
+        assert_eq!(ShowRecoveryLog::decode(&b[..n]), Ok(ShowRecoveryLog));
+        assert_eq!(ShowRecoveryLog::decode(&b), Err(BAD_MESSAGE));
+        for bad in [
+            header(OK, 0, STARTUP_KEY),
+            header(-1, 0, SHOW_RECOVERY_LOG),
+            header(OK, 1, SHOW_RECOVERY_LOG),
+        ] {
+            assert_eq!(ShowRecoveryLog::decode(&bad), Err(BAD_MESSAGE));
+        }
+    }
+
+    #[test]
+    fn the_legacy_shift_exchange_cannot_confirm_a_display_switch() {
+        let request = header(OK, 0, SHOW_RECOVERY_LOG);
+        assert_eq!(StartupKey::decode(&request), Err(BAD_MESSAGE));
+        let unknown = header(crate::UNSUPPORTED, 0, SHOW_RECOVERY_LOG);
+        assert_eq!(ShowRecoveryLog::decode(&unknown), Err(BAD_MESSAGE));
+
+        let mut legacy = [0; HEADER_LEN + 1];
+        StartupShift::Held.encode(&mut legacy).unwrap();
+        set_txid(&mut legacy, 7).unwrap();
+        assert_eq!(ShowRecoveryLog::decode(&legacy), Err(BAD_MESSAGE));
     }
 
     #[test]

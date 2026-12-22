@@ -17,6 +17,12 @@ pub enum DiskError {
 
 /// A block device. `off` and `buf.len()` are multiples of [`SECTOR`], else [`DiskError::Unaligned`].
 pub trait Disk {
+    /// Ask an identity-guarded device to verify its current medium
+    /// without writing. Ordinary disks have no admission to recheck.
+    fn revalidate(&mut self) -> Result<(), DiskError> {
+        Ok(())
+    }
+
     /// The size in bytes.
     fn size(&self) -> u64;
     fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError>;
@@ -29,6 +35,10 @@ pub trait Disk {
 /// A borrowed disk is a disk: a pool can be opened on a disk its owner keeps (the tests open
 /// every kept root of one image this way, without copying it).
 impl<D: Disk + ?Sized> Disk for &mut D {
+    fn revalidate(&mut self) -> Result<(), DiskError> {
+        (**self).revalidate()
+    }
+
     fn size(&self) -> u64 {
         (**self).size()
     }
@@ -88,6 +98,12 @@ impl<D: Disk> Partition<D> {
         }
     }
 
+    /// Start in bytes on the parent. Recovery compares the admitted
+    /// range with the freshly verified GPT before switching access.
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
     /// The disk underneath.
     pub fn into_inner(self) -> D {
         self.disk
@@ -101,6 +117,10 @@ impl<D: Disk> Partition<D> {
 }
 
 impl<D: Disk> Disk for Partition<D> {
+    fn revalidate(&mut self) -> Result<(), DiskError> {
+        self.disk.revalidate()
+    }
+
     fn size(&self) -> u64 {
         self.len
     }

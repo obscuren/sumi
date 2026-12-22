@@ -27,14 +27,17 @@
 //!    `sumi_ns::nsd_reserve()` derives from its budgets) with `boot` and `admin`, and
 //!    keeps `admin`'s client end as its own system-view connection (scope `/`). `nsd` is never
 //!    restarted (§11.7): when it ends, `init` logs it, kills `system` and waits forever.
-//! 5. Parses `etc/services.conf`; on an error logs `services.conf:N: reason` and starts
-//!    nothing from it. With a rescue stage (`etc/rescue.conf`, KuraFS 6J-5, [`rescue`]) the
-//!    first stage's nodes that it replaces (`kurafsd`) are held back.
+//! 5. Parses the boot module's first stage. On ordinary boots (`etc/services.conf`)
+//!    the nodes replaced by `etc/rescue.conf` are held back. An explicit recovery
+//!    boot (`etc/recovery-v1.conf` instead) requires a valid rescue stage and
+//!    discards the replaced nodes entirely, including the normal `kurafsd`.
+//!    An invalid or ambiguous first stage starts no configured services.
 //! 6. Starts its direct children in config order (`sumi_rt::supervise`, never escalating). With
-//!    a rescue stage, then runs the boot decision ([`boot`], `sumi_supervise::boot`): the Shift
+//!    a rescue stage, then runs the boot decision ([`boot`], `sumi_supervise::boot`).
+//!    Explicit recovery goes straight to the rescue stage. Ordinary boots use the Shift
 //!    answer from `dispd`, the held `kurafsd` and its storage report, then the second stage
 //!    from `/sys` ([`system`]), or the rescue stage instead (with a teardown of the normal
-//!    start when it began). Without one (the test images and the graphical image) the held
+//!    start when it began). Without one (isolated test images) the held
 //!    nodes and the second stage start as before 6J-5. Then it runs its loop on one port:
 //!    `/boot` requests, children's exits, `nsd`'s exit and the restart timer; the account
 //!    service given up there goes to rescue too, with a rescue stage. A child with `storage = own` (phase 10 stage 3, Task 11) gets its own
@@ -64,8 +67,10 @@
 extern crate alloc;
 
 mod boot;
+mod control;
 mod rescue;
 mod system;
+mod verifier;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -107,6 +112,7 @@ const CHILDREN_KEY: u64 = 0x100;
 /// (`system::SYSTEM_CHILDREN_KEY`).
 const HELD_KEY: u64 = CHILDREN_KEY + 0x2_0000;
 const RESCUE_KEY: u64 = CHILDREN_KEY + 0x3_0000;
+const VERIFY_KEY: u64 = CHILDREN_KEY + 0x4_0000;
 /// The namespace service's job (spec §11.5): its caps and its reserve both from `sumi-ns`,
 /// where a host test checks the reserve against the caps (`nsd_reserve_covers_its_budgets`).
 const NSD_LIMITS: JobLimits = JobLimits {
@@ -434,33 +440,6 @@ fn start_nsd(
     Ok(kept)
 }
 
-/// `etc/services.conf` and its text; `None` (and the error logged) if it does not load.
-fn config<'t>(tree: &Tree<'t>, log: Handle) -> Option<(sumi_config::Config, &'t str)> {
-    let text = tree
-        .lookup(Tree::root(), "etc/services.conf")
-        .ok()
-        .and_then(|n| tree.file(n))
-        .map(core::str::from_utf8);
-    let config = match text {
-        Some(Ok(text)) => sumi_config::parse(text).and_then(|c| c.check("/").map(|()| (c, text))),
-        Some(Err(_)) => {
-            let _ = debug_write(log, "services.conf: not UTF-8");
-            return None;
-        }
-        None => {
-            let _ = debug_write(log, "services.conf: missing");
-            return None;
-        }
-    };
-    match config {
-        Ok(config) => Some(config),
-        Err(e) => {
-            let _ = debug_format(log, format_args!("services.conf:{e}"));
-            None
-        }
-    }
-}
-
 /// `init`'s `Ctx::wait` (phase 10 stage 3, Task 11): waits until one of `signals` is asserted
 /// on `h` (a reply's channel end readable or its peer closed; a child's process exited, for
 /// `Children::stop_all`, shutdown Task 5), or until `deadline_ns` (`TimedOut`), serving `/boot`
@@ -623,14 +602,11 @@ fn main() -> i64 {
         }
     }
 
-    let first = config(&tree, log);
-    // The rescue stage (KuraFS 6J-5), when the ramdisk has one that loads with the first.
-    let rescue_stage = first
-        .as_ref()
-        .and_then(|(_, text)| rescue::load(&tree, text, log));
+    let first = rescue::load(&tree, &skipped, log);
+    let rescue_stage = first.as_ref().and_then(|b| b.rescue.as_ref());
     let mut nodes = first
         .as_ref()
-        .map_or_else(Vec::new, |(c, _)| c.children_of(ROOT).cloned().collect());
+        .map_or_else(Vec::new, |b| b.first.children_of(ROOT).cloned().collect());
     #[cfg(feature = "desktop-tests")]
     let inner = desktop::Fixture::default();
     #[cfg(not(feature = "desktop-tests"))]
@@ -676,13 +652,20 @@ fn main() -> i64 {
         net_admin: Cell::new(None),
         wait: Some(&wait),
     };
-    // The nodes the rescue stage replaces wait for the boot decision (6J-5).
+    // On ordinary boots, the nodes the rescue stage replaces wait for the
+    // boot decision. Explicit recovery already excluded them in boot::load.
     let (held_nodes, nodes): (Vec<_>, Vec<_>) = nodes
         .into_iter()
-        .partition(|n| rescue_stage.as_ref().is_some_and(|r| r.held(&n.name)));
-    let rescue_nodes: Vec<_> = rescue_stage
-        .as_ref()
-        .map_or_else(Vec::new, |r| r.rescue.children_of(ROOT).cloned().collect());
+        .partition(|n| rescue_stage.is_some_and(|r| r.nodes.iter().any(|s| s.name == n.name)));
+    let mut rescue_nodes: Vec<_> =
+        rescue_stage.map_or_else(Vec::new, |r| r.children_of(ROOT).cloned().collect());
+    // The password worker retains only its limiter and wiped workspace
+    // through a rescan. Its absence cannot defeat public recovery.
+    let isolated = rescue_nodes
+        .iter()
+        .position(|n| n.name == sumi_config::RESCUE_VERIFIER)
+        .map(|i| rescue_nodes.remove(i));
+    let mut verifier = verifier::Verifier::new(isolated);
     let (Ok(mut children), Ok(mut held_group), Ok(mut rescue_group)) = (
         Children::new(nodes, false, CHILDREN_KEY),
         Children::new(held_nodes, false, HELD_KEY),
@@ -694,35 +677,35 @@ fn main() -> i64 {
     };
     // `init` never escalates.
     let _ = children.start_with(&ctx, &mut hooks);
-    let needs_system = first
-        .as_ref()
-        .is_some_and(|(c, _)| c.publishes(sumi_config::SYS));
     let mut second: Option<Children> = None;
     // The boot decision, with a rescue stage: where it ended (the decision, the account
     // service's index in the second stage, whose give-up falls back to rescue, and the cause
     // and access the console is to show).
     let mut decided: Option<boot::Decided> = None;
-    match (&first, &rescue_stage) {
-        (Some((c, text)), Some(_)) => {
+    let mut control = control::Console::new();
+    let mut local_power = None;
+    match (&first, rescue_stage) {
+        (Some(boot), Some(_)) => {
             let mut stages = boot::Stages {
                 ctx: &ctx,
                 hooks: &mut hooks,
                 first: &children,
                 held: &mut held_group,
                 rescue: &mut rescue_group,
+                control: &mut control,
+                verifier: &mut verifier,
                 second: &mut second,
             };
-            decided = Some(stages.decide(c, text));
+            decided = Some(stages.decide(boot));
         }
-        (Some((c, text)), None) => {
-            // No rescue stage (the test images and the graphical image): the start as before
-            // 6J-5.
+        (Some(boot), None) => {
+            // Only ordinary boots can lack a rescue stage.
             let _ = held_group.start_with(&ctx, &mut hooks);
             // The cause is not used here (no rescue to fall back to).
-            second = system::second_stage(&ctx, c, text, log, &mut hooks, || true)
+            second = system::second_stage(&ctx, &boot.first, boot.text, log, &mut hooks, || true)
                 .ok()
                 .flatten();
-            if needs_system && second.is_none() {
+            if boot.first.publishes(sumi_config::SYS) && second.is_none() {
                 hooks.no_system();
             }
         }
@@ -744,7 +727,8 @@ fn main() -> i64 {
                 .1
                 .power
                 .poll(admin_client, port, hooks.login_for_stop());
-        if let Some(action) = stop {
+        if let Some(action) = stop.or(local_power.take()) {
+            control.retire();
             let reason = power::wire(action);
             hooks.stop(&ctx, reason);
             if let Some(group) = &mut second {
@@ -753,6 +737,9 @@ fn main() -> i64 {
             // The storage service (normal or rescue, 6J-5) after the second stage and before
             // the first stage's early nodes, as in the first stage's own order.
             rescue_group.stop_all(&ctx, reason);
+            if let Some(group) = &mut verifier.group {
+                group.stop_all(&ctx, reason);
+            }
             held_group.stop_all(&ctx, reason);
             children.stop_all(&ctx, reason);
             power::finish(log, authority, action, port);
@@ -776,6 +763,38 @@ fn main() -> i64 {
         if packet.key == power::VOTE {
             continue;
         }
+        if control.owns(packet.key) {
+            use sumi_proto::rescue::Control;
+            if let Some(d) = decided.as_mut().filter(|d| d.rescue.is_some())
+                && let Some(request) = control.take(&rescue_group)
+            {
+                ctx.log(format_args!("boot: confirmed recovery control {request:?}"));
+                boot::sample_budget(&ctx, &rescue_group);
+                if let Some(group) = &verifier.group {
+                    boot::sample_budget(&ctx, group);
+                }
+                match request {
+                    Control::Rescan => {
+                        let mut stages = boot::Stages {
+                            ctx: &ctx,
+                            hooks: &mut hooks,
+                            first: &children,
+                            held: &mut held_group,
+                            rescue: &mut rescue_group,
+                            control: &mut control,
+                            verifier: &mut verifier,
+                            second: &mut second,
+                        };
+                        d.rescue = stages.rescan(&d.decision);
+                    }
+                    // Enter the ordinary reverse stop sequence at the loop's
+                    // head. The power authority never leaves init.
+                    Control::Restart => local_power = Some(sumi_power::Action::Reboot),
+                    Control::ShutDown => local_power = Some(sumi_power::Action::PowerOff),
+                }
+            }
+            continue;
+        }
         if hooks.packet(&ctx, &packet) {
             continue;
         }
@@ -796,11 +815,14 @@ fn main() -> i64 {
             let _ = children.packet_with(&ctx, &packet, &mut hooks);
         } else if held_group.owns(packet.key) {
             let _ = held_group.packet_with(&ctx, &packet, &mut hooks);
+        } else if let Some(group) = verifier.group.as_mut().filter(|v| v.owns(packet.key)) {
+            // Restart::Never. An unavailable verifier leaves public operations intact.
+            let _ = group.packet_with(&ctx, &packet, &mut sumi_rt::supervise::NoHooks);
         } else if rescue_group.owns(packet.key) {
             // A restarted `rescued` is told at its start (6J-6, `boot::Handoff`).
             let told = decided.as_ref().and_then(|d| d.rescue);
-            let _ =
-                rescue_group.packet_with(&ctx, &packet, &mut boot::Handoff::new(&mut hooks, told));
+            let mut handoff = boot::Handoff::new(&mut hooks, &mut control, told);
+            let _ = rescue_group.packet_with(&ctx, &packet, &mut handoff);
         } else if let Some(group) = second.as_mut().filter(|s| s.owns(packet.key)) {
             let _ = group.packet_with(&ctx, &packet, &mut hooks);
             // Account storage given up (6J-5, owner ruling Q5): rescue, after a teardown.
@@ -818,6 +840,8 @@ fn main() -> i64 {
                             first: &children,
                             held: &mut held_group,
                             rescue: &mut rescue_group,
+                            control: &mut control,
+                            verifier: &mut verifier,
                             second: &mut second,
                         };
                         d.rescue = stages.go_rescue(&d.decision, cause, teardown);

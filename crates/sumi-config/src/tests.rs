@@ -4999,7 +4999,10 @@ fn the_shipped_rescue_stage_loads() {
     )
     .unwrap();
     let names: Vec<&str> = stage.rescue.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["kurafsd", "ramfsd", "rescued", "console1"]);
+    assert_eq!(
+        names,
+        ["kurafsd", "ramfsd", "rescued", "console1", "account-check"]
+    );
     let rescue = &stage.rescue.nodes[0];
     assert_eq!(rescue.name, DISK_HOLDER);
     assert_eq!(rescue.args, [RESCUE_ARG]);
@@ -5019,12 +5022,13 @@ fn the_shipped_rescue_stage_loads() {
             assert_eq!(*path, format!("/pool/{name}"));
         }
     }
-    // The normal start's keeps, and the export disk (KuraFS 6K-1), optional; the normal
-    // `kurafsd` never keeps it.
+    // Both disks may be absent at recovery startup. The normal writer still
+    // requires the pool disk and never keeps the export disk.
     let mut ns = normal.ns.clone();
     ns.insert(2, EXPORT_DISK.to_string());
     assert_eq!(rescue.ns, ns);
-    assert_eq!(rescue.ns_optional, [EXPORT_DISK]);
+    assert_eq!(rescue.ns_optional, [RAW_DISK, EXPORT_DISK]);
+    assert!(normal.ns_optional.is_empty());
     assert!(!normal.ns.iter().any(|k| k == EXPORT_DISK));
     assert_eq!(rescue.stop_wait_s, normal.stop_wait_s);
     assert!(stage.held(DISK_HOLDER));
@@ -5107,7 +5111,10 @@ fn rescue_stage_kurafsd_is_rescue_mode_only() {
 /// `logind`, `accountd` or a desktop or network service).
 #[test]
 fn rescue_stage_adds_only_listed_nodes() {
-    assert_eq!(RESCUE_ADDED, ["ramfsd", "rescued", "console1"]);
+    assert_eq!(
+        RESCUE_ADDED,
+        ["ramfsd", "rescued", "console1", "account-check"]
+    );
     for never in ["logind", "accountd", "privd", "windowd", "appd", "netd"] {
         assert!(!RESCUE_ADDED.contains(&never), "{never}");
     }
@@ -5250,6 +5257,102 @@ fn rescue_stage_is_checked_with_the_kept_first_stage() {
 const SHIPPED_FIRST: &str = include_str!("../../../user/conf/services.conf");
 const SHIPPED_RESCUE: &str = include_str!("../../../user/conf/rescue.conf");
 
+/// D21. Both system profiles use the same trusted request. No normal writer
+/// may reach the supervisor, even as a child waiting to be started later.
+#[test]
+fn explicit_recovery_excludes_the_normal_storage_service() {
+    assert_eq!(RECOVERY_CONFIG, "/boot/etc/recovery-v1.conf");
+    let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
+    for first in [
+        SHIPPED_FIRST,
+        include_str!("../../../user/testconf/desktop.conf"),
+    ] {
+        let stage = boot::load(
+            None,
+            Some(first.as_bytes()),
+            Some(SHIPPED_RESCUE.as_bytes()),
+            |warning| panic!("{warning}"),
+        )
+        .unwrap();
+        assert_eq!(stage.entry, boot::Entry::ExplicitRecovery);
+        assert!(!stage.first.publishes(SYS));
+        assert_eq!(
+            stage
+                .first
+                .children_of(ROOT)
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
+            ["devd", "dispd", "logscreen"]
+        );
+        let rescue = stage.rescue.unwrap();
+        let disk = rescue
+            .children_of(ROOT)
+            .find(|n| n.name == DISK_HOLDER)
+            .unwrap();
+        assert_eq!(disk.program.as_deref(), Some("/boot/bin/kurafsd"));
+        assert_eq!(disk.args, [RESCUE_ARG]);
+        assert!(!disk.grants.contains(&Grant::CodeAuthority));
+
+        // Check the graph as it actually starts, with drivers, console and
+        // recovery storage together, and no held writer reserving memory.
+        let mut running = stage.first;
+        running.nodes.extend(rescue.nodes);
+        reserves_fit(&running, &drivers).unwrap();
+    }
+}
+
+/// A malformed direct launch must never degrade to an ordinary boot.
+#[test]
+fn explicit_recovery_requires_unambiguous_complete_stages() {
+    let first = Some(SHIPPED_FIRST.as_bytes());
+    let rescue = Some(SHIPPED_RESCUE.as_bytes());
+    let malformed: &[u8] = b"\xff";
+    let invalid: &[u8] = b"[service";
+    let writer = SHIPPED_RESCUE.replace("args = rescue\n", "");
+    let wrong_program =
+        SHIPPED_RESCUE.replace("program = /boot/bin/kurafsd", "program = /boot/bin/fude");
+    let wrong_login =
+        SHIPPED_RESCUE.replace("program = /boot/bin/rescued", "program = /boot/bin/fude");
+    let incomplete = rescue_kurafsd("args = rescue", "");
+    for (normal, direct, console) in [
+        (None, None, rescue),
+        (first, first, rescue),
+        (first, Some(malformed), rescue),
+        (None, Some(malformed), rescue),
+        (None, Some(invalid), rescue),
+        (None, first, None),
+        (None, first, Some(malformed)),
+        (None, first, Some(invalid)),
+        (None, first, Some(writer.as_bytes())),
+        (None, first, Some(wrong_program.as_bytes())),
+        (None, first, Some(wrong_login.as_bytes())),
+        (None, first, Some(incomplete.as_bytes())),
+    ] {
+        assert!(boot::load(normal, direct, console, |warning| panic!("{warning}")).is_err());
+    }
+}
+
+#[test]
+fn ordinary_boot_keeps_the_storage_service_and_optional_rescue() {
+    let first = Some(SHIPPED_FIRST.as_bytes());
+    for console in [
+        None,
+        Some(SHIPPED_RESCUE.as_bytes()),
+        Some(b"bad".as_slice()),
+    ] {
+        let mut warned = false;
+        let stage = boot::load(first, None, console, |_| warned = true).unwrap();
+        assert_eq!(stage.entry, boot::Entry::Ordinary);
+        assert_eq!(stage.text, SHIPPED_FIRST);
+        assert!(stage.first.publishes(SYS));
+        assert_eq!(
+            stage.rescue.is_some(),
+            console == Some(SHIPPED_RESCUE.as_bytes())
+        );
+        assert_eq!(warned, console == Some(b"bad".as_slice()));
+    }
+}
+
 /// The shipped rescue stage with `from` replaced by `to` (exactly once).
 fn shipped_rescue_with(from: &str, to: &str) -> String {
     assert_eq!(SHIPPED_RESCUE.matches(from).count(), 1, "{from:?}");
@@ -5352,10 +5455,45 @@ fn rescue_stage_keeps_the_raw_disk_from_the_console() {
     assert!(e.reason.contains("holds the raw disk"), "{e:?}");
 }
 
-/// KuraFS 6K-1 (invariants K10 and K-R3): the rescue stage's `kurafsd` alone keeps the export
-/// disk, exactly, and only as `ns_optional` (without an export disk it must still start);
-/// `ns_optional` names nothing else of its (the pool's disk and the clock stay required). No
-/// other node of the rescue stage keeps it, the console's included.
+/// KuraFS 7B. Recovery has to start and report NoDevice when the source
+/// never binds. Making that keep optional must grant no new paths and must
+/// never let a normal writer start without its source.
+#[test]
+fn only_rescue_storage_can_start_without_the_source_disk() {
+    let optional = "ns_optional = /dev/blk0\n";
+    let rescue = rescue_kurafsd("args = rescue", optional);
+    let stage = rescue_stage(RESCUE_FIRST, &rescue).unwrap();
+    assert_eq!(stage.rescue.nodes[0].ns_optional, [RAW_DISK]);
+    assert_eq!(stage.rescue.nodes[0].ns, [BOOT, RAW_DISK]);
+    let first = format!("{RESCUE_FIRST}{optional}");
+    assert!(load(&first).unwrap_err().reason.contains("ns_optional"));
+    assert!(
+        rescue_stage(&first, &rescue)
+            .unwrap_err()
+            .reason
+            .contains("ns_optional")
+    );
+
+    // The shipped service drops either or both names after the same
+    // bounded keep wait. The boot module and clock remain mandatory.
+    fn disk(c: &Config) -> &Node {
+        c.nodes.iter().find(|n| n.name == DISK_HOLDER).unwrap()
+    }
+    for first in [
+        SHIPPED_FIRST,
+        include_str!("../../../user/testconf/desktop.conf"),
+    ] {
+        let stage = rescue_stage(first, SHIPPED_RESCUE).unwrap();
+        assert!(disk(&stage.first).ns_optional.is_empty());
+        let storage = disk(&stage.rescue);
+        assert_eq!(storage.ns, [BOOT, RAW_DISK, EXPORT_DISK, "/dev/rtc0"]);
+        assert_eq!(storage.ns_optional, [RAW_DISK, EXPORT_DISK]);
+    }
+}
+
+/// KuraFS 6K-1 (invariants K10 and K-R3): only the rescue stage's
+/// `kurafsd` may keep the export disk, exactly and as `ns_optional`.
+/// KuraFS 7B also permits the exact pool disk as an optional keep.
 #[test]
 fn only_the_rescue_kurafsd_keeps_the_export_disk() {
     let with = |ns: &str, rest: &str| {
@@ -5376,8 +5514,13 @@ fn only_the_rescue_kurafsd_keeps_the_export_disk() {
         "keeps /dev/blk1 only as ns_optional",
     );
     for (ns, optional) in [
-        ("ns = /boot /dev/blk0", "/dev/blk0"),
-        ("ns = /boot /dev/blk0 /dev/blk1", "/dev/blk1 /dev/blk0"),
+        ("ns = /boot /dev/blk0 /dev/rtc0", "/dev/rtc0"),
+        (
+            "ns = /boot /dev/blk0 /dev/blk1 /dev/rtc0",
+            "/dev/blk0 /dev/blk1 /dev/rtc0",
+        ),
+        ("ns = /boot /dev/blk0/x", "/dev/blk0/x"),
+        ("ns = /boot /dev/blk01", "/dev/blk01"),
     ] {
         rescue_fails(
             rescue_stage(
@@ -5385,7 +5528,7 @@ fn only_the_rescue_kurafsd_keeps_the_export_disk() {
                 &with(ns, &format!("ns_optional = {optional}\n")),
             ),
             7,
-            "only /dev/blk1 may be missing",
+            "only /dev/blk0 and /dev/blk1 may be missing",
         );
     }
     // M7 (6K-1b): a path below the export disk, kept as a plain `ns` path, is refused too.
@@ -5401,7 +5544,7 @@ fn only_the_rescue_kurafsd_keeps_the_export_disk() {
         )
         .unwrap_err();
         assert!(
-            e.reason.contains("only /dev/blk1") || e.reason.contains("disk"),
+            e.reason.contains("only /dev/blk0 and /dev/blk1") || e.reason.contains("disk"),
             "{keep}: {e:?}"
         );
     }
@@ -6055,4 +6198,23 @@ fn rescue_stage_refuses_net_listen() {
         11,
         "the rescue stage starts no listening service",
     );
+}
+
+/// A verifier that restarted on demand could reset per-name delays.
+/// Neither its channel nor a private record may be reachable by path.
+#[test]
+fn the_rescue_verifier_has_no_published_node_or_extra_authority() {
+    let conf = include_str!("../../../user/conf/rescue.conf");
+    let first = include_str!("../../../user/conf/services.conf");
+    assert!(rescue_stage(first, conf).is_ok());
+    for extra in [
+        "program = /boot/bin/other",
+        "program = /boot/bin/account-check\npublish = /svc/verify",
+        "program = /boot/bin/account-check\ngrants = job",
+        "program = /boot/bin/account-check\nargs = login",
+    ] {
+        let changed = conf.replace("program = /boot/bin/account-check", extra);
+        assert!(rescue_stage(first, &changed).is_err(), "{extra}");
+    }
+    assert!(rescue_stage(first, &conf.replace("restart = never", "restart = always")).is_err());
 }

@@ -20,8 +20,8 @@
 //! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
 //!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0` (each try's reply
 //!    waited for until then and no longer: `blk::BLK0_REPLY_FLOOR_NS`, unchanged by 6K-1b),
-//!    opens it with `WRITE`, finds the Kura partition its GPT names and opens the pool there read-write at
-//!    its last commit (read-only with the test argument `mount_read_only`): `pool on blk0 at
+//!    opens it exclusively, finds the Kura partition and opens the last commit. Hardware
+//!    write protection or `mount_read_only` forces a read-only open. It logs `pool on blk0 at
 //!    commit {n}`. A read-write start first runs the purge guard replay (`purge::resume`).
 //!    A sound pool that refuses writable admission (`OpenError::ReadOnly`: its quarantine
 //!    ledger is full or its generation exhausted, or the excluded ranges leave no room for the
@@ -106,7 +106,7 @@
 //!    session the state alerts only. On each loop tick the shown public state (`Fs::state`,
 //!    with the read-only warning) and the validated wall time feed the run's `Alerts` (one
 //!    random instance per audience at start, `alert::instances`), and when the source changed
-//!    every parked wait it can answer is answered.
+//!    every parked wait it can answer is answered, including during an approval hold.
 //! 4. **Commits** (plan "Commit cadence"). The loop waits on its port, then drains it (at most
 //!    `DRAIN` more packets without waiting), then commits if a commit is due
 //!    (`Fs::commit_due`: changes `COMMIT_INTERVAL_NS` old, `BATCH_OPS` calls, or
@@ -157,11 +157,14 @@
 //! purge guard replay, no purge resume, no repair, no maintenance and no commit; a guard that
 //! is not clear keeps the pool closed (`Stopped(ActiveGuard)`). It makes no home, reads no
 //! policy, keeps no versions and raises no alert. Its supervisor may publish only the tree's
-//! nodes and `storage` (no `admin`, no `control`); every connection is confined read-only, so
-//! every change answers `ACCESS_DENIED`, and a storage connection opens no volume. On a storage
+//! nodes and `storage` (no `admin`, no `control`). Every tree connection refuses file
+//! changes with `ACCESS_DENIED`. A storage connection opens no volume. On a storage
 //! connection `StartupState` answers the class and `kura::rescue::GetStatus` the rescue status
-//! (class, pool UUID and commit, mounted read-only). Without a pool it serves as the stopped
-//! state does, with the status. `STOP` exits 0 at once. `init` starts it from the rescue stage
+//! (class, pool UUID and commit, mounted read-only). A confirmed change to an installed
+//! system retires the mount before exclusive access. Without a pool, only the `Blank`
+//! report can expose the separate installer service to the local menu. That report
+//! grants no write permission. See `rescue/blank.rs` for target proof and publication.
+//! `init` starts the service from the rescue stage
 //! (6J-5, `/boot/etc/rescue.conf`: a service entry of its own with `args = rescue`). Its start
 //! answers `Pending` too (item 0).
 //!
@@ -263,7 +266,9 @@ fn main() -> std::process::ExitCode {
     } = match start {
         Start::Normal(a) => a,
         // Rescue mode (6J-4b): nothing of the normal start below runs.
-        Start::Rescue => return serve_rescue(log, early),
+        Start::Rescue => {
+            return serve_rescue(log, early, boot.take(sumi_proto::rescue::VERIFY_PORT));
+        }
     };
     let mut fs = match mount(log, mount_read_only) {
         Ok(fs) => fs,
@@ -294,7 +299,9 @@ fn main() -> std::process::ExitCode {
     }
     // The system `/sys` serves (6L-2b): chosen once, after the open and before anything is
     // published (the publish opens wait in the early window until `hand_over`).
-    let system = serve_system(log, &mut fs, latch);
+    let Some(system) = serve_system(log, &mut fs, latch) else {
+        return ExitCode::from(3);
+    };
     let (skel, made) = match homes(&mut fs, log) {
         Ok(got) => got,
         Err(code) => return code,
@@ -367,7 +374,7 @@ fn main() -> std::process::ExitCode {
         wall: maintenance.wall(),
         checks: Default::default(),
         health,
-        hold_budget: Default::default(),
+        hold_budget: maintenance.budget().clone(),
     };
     // What the start took (6J-5b): the storage node, `init`'s storage connections and their
     // held requests (each `OpenStorage` adopted as after a packet) and the held published
@@ -398,14 +405,15 @@ fn main() -> std::process::ExitCode {
 /// read (none, unreadable, or empty and not writable: no trial, the default,
 /// `system::latch_to_use`), the choice made and given to `fs`, the choice recorded in the
 /// latch when this is the boot's first, and the lines logged. The latch is closed after:
-/// nothing else reads it. True when a system is served.
+/// init retains its own handle. Return `None` if the trial cannot be recorded,
+/// otherwise whether the sealed system is served.
 #[cfg(target_os = "sumi")]
 fn serve_system(
     log: sumi_rt::Handle,
     fs: &mut sumi_kurafs_serve::Fs<crate::mount::PoolDisk>,
     latch: Option<sumi_rt::Handle>,
-) -> bool {
-    use sumi_proto::storage::latch::{LATCH_LEN, encode};
+) -> Option<bool> {
+    use sumi_proto::storage::latch::LATCH_LEN;
     use sumi_rt::{debug_write, handle_close, vmo_read, vmo_write};
 
     let read = latch.map(|h| {
@@ -423,15 +431,22 @@ fn serve_system(
     for line in &lines {
         let _ = debug_write(log, line);
     }
-    if let (Some(uuid), Some(h)) = (record, latch)
-        && let Err(e) = vmo_write(h, 0, &encode(uuid))
-    {
-        let _ = debug_write(log, &system::unrecorded_line(e));
-    }
     if let Some(h) = latch {
+        let safe = record.is_none_or(|bytes| {
+            system::record_choice(
+                &bytes,
+                |b| vmo_write(h, 0, b),
+                |s| {
+                    let _ = debug_write(log, s);
+                },
+            )
+        });
         let _ = handle_close(h);
+        if !safe {
+            return None;
+        }
     }
-    fs.served_system().is_some()
+    Some(fs.served_system().is_some())
 }
 
 /// `kurafsd` runs only on Sumi; on the host its block adapter is what is tested.

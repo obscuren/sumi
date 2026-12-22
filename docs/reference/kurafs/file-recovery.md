@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: file-recovery
 status: current
 order: 40
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
 sources:
   - user-std/kurafsd/src/conn/recover.rs
   - user-std/tools/src/bin/kura/restore.rs
@@ -22,7 +22,8 @@ sources:
 
 # kura restore
 
-Guest command at revision `3dbc3d68`. Machine output uses `kura.restore.v1`.
+This entry covers `kura restore` in a normal guest session on the
+Sumi 0.1.0 development build. Machine output uses `kura.restore.v1`.
 For a worked example see [scripted recovery](../../developers/kurafs/file-recovery.md).
 
 ## Invocation
@@ -67,7 +68,7 @@ shows the selected item and either file data or immediate child entries.
 `--diff` compares saved to live, using minus for saved lines and plus for
 live lines. A folder comparison lists effects for both modes.
 
-**Warning**. Exact folder replacement removes every live-only entry under
+**Warning.** Exact folder replacement removes every live-only entry under
 the target. Review the removal list before consenting.
 
 | Action | Effect |

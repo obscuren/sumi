@@ -17,6 +17,18 @@ evidence that would demonstrate it.
 
 [Change file recovery without losing a concurrent edit](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[Test the recovery permission boundary](kurafs/independent-recovery.md).
+
+## Space and storage alerts
+
+[Test space attribution and alert delivery](kurafs/space-and-alerts.md).
+
+## KuraFS qualification
+
+[Add a KuraFS qualification case](kurafs/qualification.md).
+
 ## Networking
 
 [Change networking without widening who can reach what](networking/networking-changes.md).

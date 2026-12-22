@@ -270,10 +270,10 @@ fn a_clean_approved_with_the_budget_spent_is_broken_by_the_scrub() {
     );
 }
 
-/// KuraFS 6G-R: `NOTICE` owes a health acknowledgement only while a hold is really in force.
-/// It asks the loop's budget as the loop would set it now (`Waiting::would_hold`), so an
-/// approval prepared since the loop's last call holds there too, but one made once the budget
-/// is spent does not, exactly as `Maintenance::hold` then decides; asking accounts nothing.
+/// Preview alternative approval sets without changing the clock or budget.
+/// An in-drain approval can defer a NOTICE while time remains. An approval
+/// made after exhaustion cannot. The handler charges the actual choice
+/// with `Waiting::notice_hold`, covered by the in-drain and refill tests.
 #[test]
 fn a_notice_sees_a_hold_only_within_the_budget() {
     let (mut fs, mut m, q, a) = clean_waiting(0);
@@ -287,7 +287,7 @@ fn a_notice_sees_a_hold_only_within_the_budget() {
     assert_eq!(
         format!("{:?}", m.budget()),
         before,
-        "asking accounts nothing"
+        "a test preview must leave the budget unchanged"
     );
     m.hold(hold([&a], 0), 0);
     assert!(m.budget().would_hold(hold([&a], SECOND), SECOND));
@@ -307,8 +307,8 @@ fn a_notice_sees_a_hold_only_within_the_budget() {
     assert_eq!(m.held(end), None, "as the loop decides");
 }
 
-/// KuraFS 6G-R: an approval consumed in the drain since the loop's last call ends the hold
-/// for `NOTICE` at once, though the loop's copy of the budget still shows it running.
+/// A consumed approval ends the hold for NOTICE in this drain. Preview
+/// both outcomes, then apply the update as the handler does.
 #[test]
 fn a_notice_after_the_approval_was_consumed_sees_no_hold() {
     let (_fs, mut m, _q, a) = clean_waiting(0);
@@ -319,4 +319,127 @@ fn a_notice_after_the_approval_was_consumed_sees_no_hold() {
         "nothing waits any more"
     );
     assert!(m.budget().would_hold(hold([&a], SECOND), SECOND));
+    let mut handler = m.budget().clone();
+    handler.set(None, SECOND);
+    assert!(!handler.notice_hold(None, SECOND));
+    assert_eq!(m.held(SECOND), None);
+}
+
+/// A drain can serve PREPARE, NOTICE and another PREPARE before the loop
+/// next accounts the hold. It may spend considerable time on other I/O.
+#[test]
+fn a_hold_already_deferring_notices_counts_from_inside_the_drain() {
+    let (mut fs, mut m, _, clean) = clean_waiting(0);
+    let mut handler = m.budget().clone();
+    handler.set(hold([&clean], 0), 0);
+    assert!(handler.notice_hold(hold([&clean], SECOND), SECOND));
+    let at = 30 * SECOND;
+    let read = Request::new(Op::Volumes);
+    let list = prepare(&mut fs, &read, at);
+    handler.set(hold([&clean, &list], at), at);
+    // The drain ends. The later read cannot buy the 30 seconds again.
+    m.hold(hold([&clean, &list], at), at);
+    assert_eq!(m.held(at), Some(TTL));
+    assert!(!turn(&mut m, fs.pool_mut(), TTL - 1, false));
+    assert!(!handler.notice_hold(hold([&list], TTL), TTL));
+    assert!(turn(&mut m, fs.pool_mut(), TTL, false));
+    assert_eq!(
+        consume(&mut fs, list, &read, TTL + 1),
+        Err(sumi_proto::BUSY)
+    );
+}
+
+#[test]
+fn a_notice_at_refill_starts_charging_before_the_drain_ends() {
+    let (mut fs, mut m, _, clean) = clean_waiting(0);
+    let mut handler = m.budget().clone();
+    handler.set(hold([&clean], 0), 0);
+    m.hold(None, TTL);
+    assert!(turn(&mut m, fs.pool_mut(), TTL, false));
+    let refill = 2 * TTL;
+    let read = Request::new(Op::Volumes);
+    let a = prepare(&mut fs, &read, refill - 1);
+    handler.set(hold([&a], refill - 1), refill - 1);
+    assert_eq!(handler.held(refill - 1), None);
+    assert!(handler.notice_hold(hold([&a], refill), refill));
+    let later = refill + 30 * SECOND;
+    let b = prepare(&mut fs, &read, later);
+    handler.set(hold([&a, &b], later), later);
+    assert_eq!(m.held(later), Some(refill + TTL));
+}
+
+/// All events and expiries in this trace fall on whole seconds. The
+/// overlap with a moving 240 s window varies linearly between those
+/// boundaries, so checking every second also covers fractional starts.
+#[test]
+fn overlapping_approvals_including_reads_obey_every_rolling_window() {
+    let (mut fs, mut m, _, clean) = clean_waiting(0);
+    let mut handler = m.budget().clone();
+    let mut permits = vec![clean];
+    let mut trace = Vec::new();
+    let mut resumes = 0;
+    for s in 0..1200 {
+        let mono = s * SECOND;
+        // Renew before expiry. Drop every connection at different
+        // intervals so some holds end early and others overlap.
+        if s % 173 == 51 {
+            permits.clear();
+        }
+        if s % 37 == 0 {
+            let op = if s % 2 == 0 {
+                Op::Volumes
+            } else {
+                Op::PoolStatus
+            };
+            permits.push(prepare(&mut fs, &Request::new(op), mono));
+        }
+        let until = hold(&permits, mono);
+        handler.set(until, mono);
+        m.hold(until, mono);
+        let held = m.held(mono).is_some();
+        assert_eq!(m.held(mono + SECOND - 1).is_some(), held);
+        assert_eq!(handler.notice_hold(until, mono), held);
+        if held && trace.last() == Some(&0) {
+            resumes += 1;
+        }
+        trace.push(u64::from(held));
+        let ran = turn(&mut m, fs.pool_mut(), mono, false);
+        assert!(!(held && ran));
+    }
+    let peak = trace
+        .windows(240)
+        .map(|w| w.iter().sum::<u64>())
+        .max()
+        .unwrap();
+    println!(
+        "S06 elapsed_s={} window_s=240 peak_hold_s={peak} resumptions={resumes}",
+        trace.len()
+    );
+    assert_eq!(peak, 120);
+    assert!(resumes >= 4);
+    assert_eq!(state(fs.pool().scrub_status()), State::Clean);
+}
+
+#[test]
+fn a_foreground_commit_under_a_hold_invalidates_an_approved_read() {
+    let (mut pool, _) = fresh();
+    let (vol, obj) = add(&mut pool, 3, VolumeKind::File);
+    let mut m = Maintenance::new(&pool, 0, UTC);
+    let mut fs = Fs::new(pool, [1; 16], || Ok([6; 16]));
+    let read = Request::new(Op::Volumes);
+    let a = prepare(&mut fs, &read, 0);
+    m.hold(hold([&a], 0), 0);
+    let node = sumi_kurafs_serve::Node::In { vol, obj };
+    fs.with_room(UTC, |fs| fs.write(node, 0, b"edit", UTC))
+        .unwrap();
+    assert!(foreground_changes(&fs));
+    assert!(!m.commit_due(&fs, 0, UTC));
+    let at = fs.next_commit_at().unwrap();
+    assert_eq!(m.held(at - UTC), Some(TTL));
+    assert!(m.commit_due(&fs, at - UTC, at));
+    fs.commit(at).unwrap();
+    assert_eq!(
+        consume(&mut fs, a, &read, at - UTC + 1),
+        Err(sumi_proto::BUSY)
+    );
 }

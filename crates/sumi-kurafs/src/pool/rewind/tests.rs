@@ -72,8 +72,19 @@ fn installed_as(pool: Guid) -> P {
     file(&mut p, alice, "notes", b"first");
     p.create_volume("home/bob", BOB, VolumeKind::File, ROOT, S)
         .unwrap();
-    p.create_volume("service/accountd", ACCOUNTS, VolumeKind::Service, ROOT, S)
+    let storage = p
+        .create_volume(
+            "service/accountd",
+            ACCOUNTS,
+            VolumeKind::Service,
+            Owner {
+                mode: 0o700,
+                ..ROOT
+            },
+            S,
+        )
         .unwrap();
+    crate::pool::compat::put_account_files(&mut p, storage);
     assert_eq!(p.commit(S), Ok(1));
     p.set_default_system(SYS).unwrap();
     let alice = vol(&mut p, "home/alice");
@@ -154,6 +165,164 @@ fn confirm(
 
 fn copy(d: &SimDisk) -> SimDisk {
     SimDisk::from_image(d.image().to_vec())
+}
+
+/// Substitute another valid image for exactly one read-only open or
+/// ring survey. Each starts by reading the primary label at offset 0.
+/// Restoring the original before the next open catches implementations
+/// that trust a final check alone after reading the wrong target.
+struct Swapped<'a> {
+    original: &'a mut SimDisk,
+    other: &'a mut SimDisk,
+    replace: usize,
+    pass: usize,
+}
+
+impl Disk for Swapped<'_> {
+    fn size(&self) -> u64 {
+        self.original.size()
+    }
+
+    fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), crate::DiskError> {
+        if off == 0 {
+            self.pass += 1;
+        }
+        if self.pass == self.replace {
+            self.other.read(off, buf)
+        } else {
+            self.original.read(off, buf)
+        }
+    }
+
+    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), crate::DiskError> {
+        panic!("rewind inspection attempted a write")
+    }
+
+    fn flush(&mut self) -> Result<(), crate::DiskError> {
+        panic!("rewind inspection attempted a flush")
+    }
+}
+
+fn changed_roots() -> SimDisk {
+    let mut p = grown(2);
+    for c in 3..=4 {
+        let home = vol(&mut p, "home/alice");
+        file(&mut p, home, &format!("other{c}"), b"another value");
+        assert_eq!(p.commit(c * S), Ok(c));
+    }
+    p.into_disk()
+}
+
+#[test]
+fn a_list_never_mixes_the_survey_and_another_slots_eligibility() {
+    let mut original = grown(4).into_disk();
+    let mut other = changed_roots();
+    let expected = targets(&mut original);
+    let changed = targets(&mut other);
+    assert_eq!(expected.head.commit, changed.head.commit);
+    assert_ne!(expected.head, changed.head);
+    assert_ne!(root_of(&expected, 3), root_of(&changed, 3));
+    // Held head, independent ring survey and first reopened target.
+    for replace in 1..=3 {
+        let mut disk = Swapped {
+            original: &mut original,
+            other: &mut other,
+            replace,
+            pass: 0,
+        };
+        assert!(
+            rewind_targets(&mut disk).is_err(),
+            "accepted pass {replace}"
+        );
+        assert!(disk.pass >= replace);
+    }
+}
+
+#[test]
+fn a_preview_rechecks_each_open_even_when_commit_numbers_match() {
+    let mut original = grown(4).into_disk();
+    let target = root_of(&targets(&mut original), 3);
+    let mut other = changed_roots();
+    // Check the reopened target and count's head as well as both parts
+    // of the survey. Neither a partial preview nor Unknown is safe.
+    for replace in [3, 4, 1, 2] {
+        let mut disk = Swapped {
+            original: &mut original,
+            other: &mut other,
+            replace,
+            pass: 0,
+        };
+        assert!(
+            preview_rewind(&mut disk, &target).is_err(),
+            "accepted pass {replace}"
+        );
+        assert!(disk.pass >= replace);
+    }
+}
+
+#[test]
+fn an_unchanged_target_cannot_hide_a_different_head_during_eligibility() {
+    let mut original = grown(4).into_disk();
+    let target = root_of(&targets(&mut original), 3);
+    // Both alternatives still have exactly the slot that was requested.
+    // In one it has become newest. In the other, head number and time
+    // still match, but the selected system history could be different.
+    let prefix = grown(3).into_disk();
+    let mut changed = grown(3);
+    let home = vol(&mut changed, "home/alice");
+    file(&mut changed, home, "different", b"four");
+    assert_eq!(changed.commit(4 * S), Ok(4));
+    for mut other in [prefix, changed.into_disk()] {
+        let list = targets(&mut other);
+        assert!(list.head == target || root_of(&list, 3) == target);
+        let mut disk = Swapped {
+            original: &mut original,
+            other: &mut other,
+            replace: 3,
+            pass: 0,
+        };
+        assert!(preview_rewind(&mut disk, &target).is_err());
+        assert!(disk.pass >= 3);
+    }
+}
+
+#[test]
+fn a_changed_installation_record_alone_invalidates_each_reopen() {
+    let mut original = grown(4).into_disk();
+    let target = root_of(&targets(&mut original), 3);
+    let mut updated = grown(4);
+    updated.arm_trial(TRY).unwrap();
+    let mut other = updated.into_disk();
+    assert_eq!(targets(&mut original), targets(&mut other));
+    for replace in 1..=4 {
+        let mut disk = Swapped {
+            original: &mut original,
+            other: &mut other,
+            replace,
+            pass: 0,
+        };
+        assert!(
+            preview_rewind(&mut disk, &target).is_err(),
+            "accepted pass {replace}"
+        );
+        assert!(disk.pass >= replace);
+    }
+}
+
+#[test]
+fn a_missing_target_during_the_survey_is_not_a_damaged_tree() {
+    let mut original = grown(4).into_disk();
+    let mut other = grown(2).into_disk();
+    // The survey listed commit 3. Its disappearance invalidates the
+    // list even if the original image comes back on the next read.
+    let mut disk = Swapped {
+        original: &mut original,
+        other: &mut other,
+        replace: 3,
+        pass: 0,
+    };
+    assert!(rewind_targets(&mut disk).is_err());
+    assert!(disk.pass >= 3);
 }
 
 /// A writable open of `commit` on a copy of `d`, and the copy after it.
@@ -379,6 +548,50 @@ fn pool_root_copies(d: &mut SimDisk, commit: u64) -> Vec<u64> {
         .into_iter()
         .flatten()
         .collect()
+}
+
+/// Losing the only complete copy of a recent slot can make an older
+/// password record look current. Public recovery must still be able to
+/// mount the older readable root, without trusting it for authentication.
+#[test]
+fn a_hidden_account_update_cannot_authorize_recovery() {
+    let mut p = installed_as(POOL);
+    let account = vol(&mut p, "service/accountd");
+    let hashes = p.lookup(account, ROOT_OBJ, b"hashes").unwrap().unwrap();
+    p.write(account, hashes, 0, b"first", 3 * S).unwrap();
+    assert_eq!(p.commit(3 * S), Ok(3));
+    p.write(account, hashes, 0, b"later", 4 * S).unwrap();
+    assert_eq!(p.commit(4 * S), Ok(4));
+    let image = p.into_disk();
+    for failures in [2, 0, 1, 3] {
+        let mut disk = SimDisk::from_image(image.image().to_vec());
+        let n = disk.size() / PAGE;
+        if failures > 0 {
+            let at = slot_block(n, 0, recent_pos(4)) * PAGE;
+            if failures == 3 {
+                disk.corrupt(at + 64, &[1]);
+            } else {
+                disk.fail_reads(at, PAGE);
+            }
+            if failures >= 2 {
+                let at = slot_block(n, 1, recent_pos(4)) * PAGE;
+                disk.fail_reads(at, PAGE);
+            }
+        }
+        disk.start_attempts();
+        for _ in 0..2 {
+            let mut view = Pool::open(&mut disk, Mode::ReadOnly).unwrap();
+            let mut bytes = [0; 5];
+            assert_eq!(view.read(account, hashes, 0, &mut bytes), Ok(5));
+            assert_eq!(&bytes, if failures >= 2 { b"first" } else { b"later" });
+            assert_eq!(view.recovery_head().is_some(), failures == 0);
+        }
+        let earlier = Pool::open_at(&mut disk, 3, Mode::ReadOnly).unwrap();
+        assert!(earlier.committed_root().is_some());
+        assert!(earlier.recovery_head().is_none());
+        drop(earlier);
+        assert_eq!(writes(&mut disk), 0);
+    }
 }
 
 #[test]
@@ -1029,7 +1242,7 @@ fn the_budget_goes_to_homes_and_services_before_sealed_systems() {
     let mut d = p.into_disk();
     let root = root_of(&targets(&mut d), 3);
     d.start_attempts();
-    let s = survey(&mut d, &root).unwrap();
+    let s = survey(&mut d, &root, Scope::Offline).unwrap();
     assert!(s.refusals.is_empty());
     let shown = details_within(&mut d, s, 16).unwrap();
     assert_eq!(writes(&mut d), 0);
@@ -1148,6 +1361,7 @@ fn every_refusal_says_what_it_means() {
             uuid: SYS,
         }),
         RewindIneligible::PastPurge,
+        RewindIneligible::AccountState,
     ];
     let mut texts: Vec<String> = reasons.iter().map(|r| format!("{r}")).collect();
     assert!(texts[2].contains("commit 9"));

@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: file-recovery
 status: current
 order: 40
-verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
+verified_at: "d2fd17e0fce2172ed6c2327affe129de37e9d1dc"
 sources:
   - user-std/tools/src/bin/kura/restore.rs
   - user-std/tools/src/bin/kura/client.rs
@@ -99,6 +99,10 @@ cargo test --locked --offline -p sumi-kurafs-serve --lib tests::history
 cargo test --locked --offline -p sumi-kurafs --lib tests::snapshot::recovery
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p sumi-recovery -p tools
 ```
+
+Check that the filters ran the intended tests. The snapshot command skips
+two capacity tests by default, `eight_mib_copy_and_reopen` and
+`thousand_entry_publication`. Report those separately from the tests that ran.
 
 Run the [interruption experiment](../../engineering/kurafs/file-recovery.md)
 and the [qualification commands](../../superpowers/plans/2026-12-15-sumi-kura-stage5-m-restore-plan.md#test-selection)

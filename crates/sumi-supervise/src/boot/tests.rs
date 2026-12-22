@@ -40,6 +40,42 @@ fn after_shift(shift: Shift) -> (Decision, Next) {
     (boot, next)
 }
 
+/// D21. The boot image can request recovery before a keyboard is available.
+/// A disk problem still has priority over the generic reason for entry.
+#[test]
+fn explicit_recovery_skips_shift_and_normal_storage() {
+    for asks_key in [false, true] {
+        let (mut boot, next) = Decision::start(Entry::ExplicitRecovery, asks_key);
+        assert_eq!(
+            next,
+            Next::Rescue {
+                cause: Cause::Asked,
+                teardown: false
+            }
+        );
+        assert_eq!(boot.shift(Shift::NotHeld), Next::Stay);
+        assert_eq!(boot.storage(Storage::Healthy), Next::Stay);
+        assert_eq!(boot.second(SecondStage::Started), Next::Stay);
+        assert_eq!(boot.normal_storage(), None);
+        assert!(!boot.has_second());
+        for (storage, fallback) in CLASSES {
+            assert_eq!(
+                boot.rescue_report(storage),
+                Some((fallback.unwrap_or(Cause::Asked), Access::of(storage))),
+                "{storage:?}"
+            );
+        }
+        assert_eq!(
+            Decision::start(Entry::Ordinary, asks_key).1,
+            if asks_key {
+                Next::AskShift
+            } else {
+                Next::StartStorage
+            }
+        );
+    }
+}
+
 /// Shift held: rescue at once, as `Asked`, with nothing to tear down: the normal storage
 /// service never started, so it never opened the disk for writing.
 #[test]
@@ -607,6 +643,12 @@ fn teardown_in_place_or_the_screen() {
         Step::Probe(100 + DRAIN_AGAIN_NS)
     );
     let last = 100 + DRAIN_WAIT_NS - DRAIN_AGAIN_NS;
+    for late in [Probe::Admitted, Probe::NoDevice] {
+        assert_eq!(
+            t.probed(late, 100 + DRAIN_WAIT_NS),
+            Step::Screen(NotInPlace::NotDrained)
+        );
+    }
     assert_eq!(
         t.probed(Probe::Busy, last - 1),
         Step::Probe(100 + DRAIN_WAIT_NS - 1)
@@ -676,6 +718,46 @@ fn not_bound_and_restarting_are_asked_again() {
 
 /// The probe's refusals: busy and a restarting driver wait, only no node is no device (and
 /// drained), anything else cannot be confirmed.
+#[test]
+fn rescan_requires_an_exact_idle_reply_even_if_a_reader_opened() {
+    use sumi_proto::{
+        block,
+        header::{HEADER_LEN, Header},
+    };
+    let mut b = [0; HEADER_LEN + 1];
+    let good = Header {
+        txid: 42,
+        ..Header::new(block::CHECK_IDLE)
+    };
+    good.encode(&mut b).unwrap();
+    assert_eq!(idle_reply(&b[..HEADER_LEN]), Probe::Admitted);
+    assert_eq!(idle_reply(&b), Probe::Refused);
+    assert_eq!(idle_reply(&b[..HEADER_LEN - 1]), Probe::Refused);
+    for bad in [
+        Header { txid: 0, ..good },
+        Header { flags: 1, ..good },
+        Header {
+            ordinal: block::GET_INFO,
+            ..good
+        },
+        Header {
+            status: NOT_FOUND,
+            ..good
+        },
+        Header {
+            status: sumi_proto::UNSUPPORTED,
+            ..good
+        },
+    ] {
+        bad.encode(&mut b).unwrap();
+        assert_eq!(idle_reply(&b[..HEADER_LEN]), Probe::Refused);
+    }
+    for status in [BUSY, UNAVAILABLE] {
+        Header { status, ..good }.encode(&mut b).unwrap();
+        assert_eq!(idle_reply(&b[..HEADER_LEN]), Probe::Busy);
+    }
+}
+
 #[test]
 fn the_probe_refusals() {
     use sumi_proto::IO;

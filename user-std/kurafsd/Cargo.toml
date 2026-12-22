@@ -17,6 +17,10 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
+# Read the installation pin only from the independent boot module.
+sumi-install = { path = "../../crates/sumi-install" }
+# Bind the checked recovery selection and destination to one operation.
+blake3 = { version = "=1.8.7", default-features = false, features = ["pure", "no_sse2", "no_sse41", "no_avx2", "no_avx512"] }
 sumi-abi = { path = "../../crates/sumi-abi" }
 # The `etc` volume's `passwd` and `group`, which resolve the policy's names (`admins.rs`).
 sumi-accounts = { path = "../../crates/sumi-accounts" }
@@ -31,9 +35,8 @@ sumi-kurafs-serve = { path = "../../crates/sumi-kurafs-serve" }
 sumi-policy = { path = "../../crates/sumi-policy" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-ramfs = { path = "../../crates/sumi-ramfs" }
-# Rescue mode answers the administrator's reads only when the rescue model's one switch allows
-# them (`sumi_rescue::ADMIN_READS`, 6J-7); its tests check each storage class against the model's
-# access (`sumi_rescue::Access`, 6J-4b).
+# Rescue mode checks the admission in each recovery request against the
+# model's access (sumi_rescue::Access). The menu cannot grant permission.
 sumi-rescue = { path = "../../crates/sumi-rescue" }
 # Rescue mode's rewind view (6J-7, `rewind_view.rs`) dates the pool's retained states in UTC.
 sumi-tz = { path = "../../crates/sumi-tz" }

@@ -15,6 +15,7 @@ mod image;
 mod install;
 mod kibi;
 mod kura;
+mod kura_boot;
 mod musl;
 mod net;
 mod net_tools;
@@ -35,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask docs <check|coverage [subsystem]|missing|stale|affected --base REV|generate|build>\n       cargo xtask [--gpu auto|virtio|bochs|vga] [--arch aarch64|x86_64] [run]\n       cargo xtask test --all-arch [--jobs <n>]\n       cargo xtask gpu-check [--gpu auto|virtio|bochs|vga] [--large]\n       cargo xtask hvf-check\n       cargo xtask services-boot [--arch aarch64|x86_64]\n       cargo xtask kura-exchange\n       cargo xtask desktop-report LOG\n       cargo xtask boot-check --arch aarch64 [--cores 1..4] [--cpu max|cortex-a72|host]\n       cargo xtask <applications-check|editor-check|std-check|bare-check|fude-check|kibi-check> [--arch x86_64|aarch64]\n       cargo xtask [--arch x86_64|aarch64] <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--console] [--large] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh] [--first-boot] [--run]   (the Kura disk target/sumi/kura.img: made, or kept if it is one; --run: a 512 MiB run disk target/sumi/run-disk.img, or target/sumi/aarch64/run-disk.img with --arch aarch64, to copy to the run disk path; --first-boot: no accounts, and an existing Kura disk only with --fresh; its first administrator is to be made at a console, not before logind's setup dialogue, KuraFS 6M-3b-2)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
+const USAGE: &str = "usage: cargo xtask docs <check|coverage [subsystem]|missing|stale|affected --base REV|generate|build>\n       cargo xtask [--gpu auto|virtio|bochs|vga] [--arch aarch64|x86_64] [run]\n       cargo xtask test --all-arch [--jobs <n>]\n       cargo xtask gpu-check [--gpu auto|virtio|bochs|vga] [--large]\n       cargo xtask hvf-check\n       cargo xtask services-boot [--arch aarch64|x86_64]\n       cargo xtask kura-boot CASE [--arch x86_64|aarch64]   (one disposable guest check)\n       cargo xtask kura-exchange\n       cargo xtask desktop-report LOG\n       cargo xtask boot-check --arch aarch64 [--cores 1..4] [--cpu max|cortex-a72|host]\n       cargo xtask <applications-check|editor-check|std-check|bare-check|fude-check|kibi-check> [--arch x86_64|aarch64]\n       cargo xtask [--arch x86_64|aarch64] <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--recovery [--install-media]] [--console] [--large] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh] [--first-boot] [--run [--console] [--seed-accounts]]   (128 MiB development image, or --run for a 512 MiB staging image with console setup and Edit. --console omits Edit. --seed-accounts imports local development users instead of setup. --first-boot requires a new disk with setup. Only --fresh replaces an existing Kura image.)\n       cargo xtask kura-qualify <list|preflight|run|resume|report>   (explicit KuraFS evidence cases)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -85,6 +86,21 @@ pub fn main() -> ExitCode {
     }
 }
 
+/// Option-like kernel arguments are normally opaque. On a run, consuming
+/// the host recovery switch here could silently enable an ordinary refresh
+/// before the guest sees the command line. Reject it before disk selection.
+fn boot_cmdline(command: &str, value: Option<String>) -> Result<String, &'static str> {
+    let value = value.ok_or("--cmdline needs a value")?;
+    if command == "run"
+        && value
+            .split_ascii_whitespace()
+            .any(|arg| matches!(arg, "--recovery" | "--install-media"))
+    {
+        return Err("pass recovery options to run, outside the --cmdline value");
+    }
+    Ok(value)
+}
+
 /// The image selects the services. The kernel option only selects early display.
 fn run_profile(console: bool, mut cmdline: String) -> (image::Ramdisk, String) {
     if console {
@@ -119,6 +135,13 @@ fn run() -> Result<ExitCode, String> {
     gpu::select(gpu, selected, &rest)?;
     let mut args = rest.into_iter();
     let cmd = args.next().ok_or(USAGE)?;
+    if cmd == "kura-qualify" {
+        if selected.is_some() || gpu != gpu::Gpu::Auto {
+            return Err("select the architecture in the case name and use the default GPU".into());
+        }
+        runner::qualification::run(&workspace_root(), args.as_slice())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if cmd == "docs" {
         if selected.is_some() {
             return Err("docs runs on the host without --arch".into());
@@ -228,6 +251,10 @@ fn run() -> Result<ExitCode, String> {
         println!("xtask: services boot passed");
         return Ok(ExitCode::SUCCESS);
     }
+    if cmd == "kura-boot" {
+        kura_boot::run(&workspace_root(), guest, args.as_slice())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if cmd == "fude-boot" && guest == guest::Guest::Arm {
         let name = args
             .next()
@@ -250,6 +277,7 @@ fn run() -> Result<ExitCode, String> {
             None,
             None,
             Some(lines),
+            kura::RunMode::Ordinary,
         );
     }
     if cmd == "boot-check" && guest == guest::Guest::Arm {
@@ -316,6 +344,8 @@ fn run() -> Result<ExitCode, String> {
     let mut terminal = false;
     let mut graphical = false;
     let mut console = false;
+    let mut recovery = false;
+    let mut install_media = false;
     let mut headless = false;
     let mut timeout = None;
     let mut boots_only = false;
@@ -323,13 +353,15 @@ fn run() -> Result<ExitCode, String> {
     let mut jobs_flag = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--cmdline" => cmdline = args.next().ok_or("--cmdline needs a value")?,
+            "--cmdline" => cmdline = boot_cmdline(&cmd, args.next())?,
             "--boots" if cmd == "test" => boots_only = true,
             "--all-arch" if cmd == "test" && !all_arch => all_arch = true,
             "--jobs" => jobs_flag = Some(args.next().ok_or("--jobs needs a value")?),
             "--headless" => headless = true,
             "--control" if cmd == "desktop" => control = true,
             "--console" if cmd == "run" => console = true,
+            "--recovery" if cmd == "run" && !recovery => recovery = true,
+            "--install-media" if cmd == "run" && !install_media => install_media = true,
             "--login" if cmd == "desktop" => graphical = true,
             "--terminal" if cmd == "desktop" => terminal = true,
             "--faults" if cmd == "desktop" => faults = true,
@@ -345,6 +377,7 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
+    let mode = kura::RunMode::from_flags(recovery, install_media)?;
     let resolution = run_display(guest, cmd == "run" && large, &mut cmdline);
     if cmd == "run" && !console {
         desktop_memory::select(guest)?;
@@ -453,23 +486,27 @@ fn run() -> Result<ExitCode, String> {
             timeout,
             login.then_some(large),
             None,
+            mode,
         );
     }
     let _lock = lock_esp(&root)?;
     match cmd.as_str() {
         "build" => {
-            image::build(&root, &cmdline, None, image::Ramdisk::Normal)?;
+            image::build(&root, &cmdline, None, image::Ramdisk::Normal, None)?;
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
             let (which, cmdline) = run_profile(console, cmdline);
-            let image = image::build(&root, &cmdline, resolution, which)?;
+            let image = image::build(&root, &cmdline, resolution, which, Some(mode))?;
             let path = kura::run_disk_path(&root);
-            let (_disk_lock, disk) = kura::lock_run_disk(&path)?;
-            // Under the lock, QEMU not running: bring a safe existing disk's `/sys` up to
-            // this build. Never creates a disk; an unsafe one is attached as found.
-            kura::refresh_run_disk(guest::Guest::X86, &path, disk, image.sys());
-            let cmd = qemu::run_command(&root, disk);
+            let (_disk_lock, disk) = mode.attach(guest, &path, image.sys())?;
+            let media = if mode == kura::RunMode::InstallMedia {
+                let dir = kura_boot::media_dir(&root, guest)?;
+                Some(image.install_media(&dir, which)?)
+            } else {
+                None
+            };
+            let cmd = qemu::run_command(&root, disk, media.as_ref())?;
             let success = qemu::run_machine(cmd, headless, timeout)?;
             Ok(if success {
                 ExitCode::SUCCESS
@@ -539,7 +576,7 @@ fn screenshot(
         return Ok(ExitCode::SUCCESS);
     }
     let _lock = lock_esp(&root)?;
-    let image = image::build(&root, "", None, image::Ramdisk::Normal)?;
+    let image = image::build(&root, "", None, image::Ramdisk::Normal, None)?;
     let disk = root.join(qemu::DISK_IMAGE);
     kura::make_image(
         &disk,
@@ -618,15 +655,7 @@ fn boot_name(prefix: &str, test: &str) -> String {
 /// its volume `sys` holding `image`'s `/sys` when the image has one ([`kura::sync_sys`]; phase 10
 /// stage 4, R92).
 fn boot_files(root: &Path, name: &str, image: &image::Image) -> Result<Files, String> {
-    let parent = boot_parent(image.guest);
-    let dir = Path::new(parent).join(name);
-    fs::create_dir_all(root.join(&dir))
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let mut files = Files::in_dir(&dir);
-    files.guest = image.guest;
-    if image.guest == guest::Guest::Arm {
-        files.cpu = arm_boot::launch_cpu(true)?;
-    }
+    let files = boot_paths(root, name, image.guest)?;
     let disk = root.join(&files.disk);
     kura::make_image(
         &disk,
@@ -637,6 +666,20 @@ fn boot_files(root: &Path, name: &str, image: &image::Image) -> Result<Files, St
     )?;
     if let Some(sys) = image.sys() {
         kura::sync_sys(&disk, sys, kura::now_ns())?;
+    }
+    Ok(files)
+}
+
+/// Choose guest paths without initializing a disk. The installation
+/// check needs a genuinely blank image, with no incidental seed writes.
+fn boot_paths(root: &Path, name: &str, guest: guest::Guest) -> Result<Files, String> {
+    let dir = Path::new(boot_parent(guest)).join(name);
+    fs::create_dir_all(root.join(&dir))
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let mut files = Files::in_dir(&dir);
+    files.guest = guest;
+    if guest == guest::Guest::Arm {
+        files.cpu = arm_boot::launch_cpu(true)?;
     }
     Ok(files)
 }
@@ -1243,8 +1286,8 @@ const NET_PEERS_FAIL_ON: &[(&str, &str)] = &[
 /// the random source seeded from the CPU's instructions, the ramdisk, the namespace service
 /// (`nsd`) that `init` starts, and (in any order) the device manager's PS/2, clock and virtio
 /// disk drivers, `dispd` claiming the screen and opening the keyboard, the shipped services
-/// and the login prompt. The shipped image carries no demo programs: the `cores` and
-/// `devdemo` lines it checked are the services boot's ([`SERVICES_BOOT`]) since.
+/// and console 1's handover to login. The shipped image carries no demo programs.
+/// [`SERVICES_BOOT`] checks the `cores` and `devdemo` lines.
 const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "fb",
@@ -1321,7 +1364,7 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "ramfsd",
         text: "/tmp: 64 MiB and at most 43662 files per user",
     },
-    LOGIN_PROMPT,
+    LOGIN_HANDOVER,
 ];
 
 /// `kurafsd`'s line once its tree is up (phase 10 stage 4, Task 7): `/sys` and `/bin` from the
@@ -1349,10 +1392,9 @@ const FIRMWARE_FB: &str = "1280x800";
 /// `dispd`'s line for claiming the screen in [`FIRMWARE_FB`] (a host test checks they agree).
 const FIRMWARE_CLAIM: &str = "claimed the screen 1280x800";
 
-/// The normal image's login prompt: console 1 hands its session to `logind`, whose dialogue
-/// shows the prompt there once the console is in front. (`dispd` logs the `login` mark only in
-/// test images, `test_log_frames`, so the normal image has no line of the prompt itself.)
-const LOGIN_PROMPT: qemu::Step = qemu::Step::Seen {
+/// Console 1 hands its session to `logind`. A script that types a login name
+/// must also wait for [`LOGIND_LOGIN_READY`] after the setup decision.
+const LOGIN_HANDOVER: qemu::Step = qemu::Step::Seen {
     tag: "console1",
     text: "session handed to /admin/login",
 };
@@ -1367,13 +1409,10 @@ const LOGIN_PROMPT: qemu::Step = qemu::Step::Seen {
 /// `init` then logs the cause and access the console is to show and hands them to `rescued`,
 /// which logs them, and the recovery console attaches console 1, once (6J-6, 6J-7: `rescued`
 /// and its console, by design; these two may come in either order with `init`'s report line).
-/// The log screen, in front since `dispd` started, shows the lines. Then a quiet window of
-/// [`NORMAL_NOPOOL_QUIET_MS`], held open by a harmless monitor command, in which nothing more
-/// may start or stop ([`normal_nopool_fail_on`]: a pool found, a second stage, the Shift lines,
-/// the desktop asked for or its password box, `kurafsd` stopping, `rescued` not told why, a
-/// crash; console 1 attaching again). With no pool there is no second stage, so `accountd`
-/// never starts here. The first AArch64 run of the boot suite (at faa94e08) failed this boot only on
-/// console 1 attaching, which the list then still forbade (6G-R); the script has not run since.
+/// Require the log screen to attach as well. A harmless monitor command
+/// holds the boot open for [`NORMAL_NOPOOL_QUIET_MS`] to catch a crash,
+/// a repeated console attachment or an unexpected normal startup
+/// ([`normal_nopool_fail_on`]). With no second stage, `accountd` never starts.
 const NORMAL_NOPOOL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1430,28 +1469,20 @@ const RESCUED_TOLD: qemu::Step = qemu::Step::Await {
 /// the recovery console then shows that the disk's state is not known.
 const RESCUED_NOT_TOLD: (&str, &str) = ("rescued", "not told why");
 
-/// The recovery console attaching console 1 (6J-6, 6J-7): the normal no-pool boot waits for
-/// it at any time before the quiet window, since console 1 starts with the rescue stage,
-/// before `init` asks the rescue storage, so it may come before `init`'s report line; the
-/// graphical image, which has no recovery stage, fails on it ([`GRAPHICAL_NOPOOL_FAIL_ON`]).
+/// Console 1 can attach before the rescue storage service reports. Both
+/// profiles require this attachment exactly once, before the quiet window.
 const RECOVERY_CONSOLE_ATTACHED: qemu::Step = qemu::Step::Await {
     tag: "console1",
     text: "attached 1",
 };
 
-/// The no-pool boots' quiet window, in milliseconds: [`NORMAL_NOPOOL_BOOT`]'s and
-/// [`GRAPHICAL_NOPOOL_BOOT`]'s last monitor command waits this long, and the lines that came
-/// meanwhile are checked as the run ends.
+/// Keep watching after attachment to catch a crash, restart or stray greeter.
 const NORMAL_NOPOOL_QUIET_MS: u64 = 5000;
 
 /// Lines that fail the no-pool boots at once (besides [`NORMAL_BOOT_FAIL_ON`]): a second stage
 /// (none starts without a pool), the Shift lines (`init` asks before storage and does not ask
 /// again), the desktop asked for or its password box, a pool found on the disk of zeros,
-/// `kurafsd` stopping on its own (on a disk error, or out of the no-pool state), `rescued` not
-/// told why it started (none starts on the graphical image, so there it never shows). Console 1
-/// attaching is not here since 6G-R: on the normal image the recovery console attaches it by
-/// design ([`RECOVERY_CONSOLE_ATTACHED`]); the graphical boot adds it
-/// ([`GRAPHICAL_NOPOOL_FAIL_ON`]).
+/// `kurafsd` stopping on its own, or a missing handoff to `rescued`.
 const NORMAL_NOPOOL_FAIL_ON: &[(&str, &str)] = &[
     ("init", "second stage:"),
     ("init", "boot: restart holding Shift"),
@@ -1472,76 +1503,32 @@ fn normal_nopool_fail_on() -> Vec<(&'static str, &'static str)> {
     fail
 }
 
-/// The graphical no-pool boot's script (KuraFS 6G-R; the script all no-pool boots had before
-/// 6J-5): the graphical image on a disk of zeros. Only the normal image carries
-/// `etc/rescue.conf` (`Ramdisk::Normal`), so the graphical `init` has no recovery stage and
-/// starts as the test images do: its wait for `/sys/etc/services.conf` ends on `kurafsd`'s
-/// no-pool answer (`IO`) at once, within 10 s of `kurafsd`'s line, and it starts nothing more;
-/// `dispd`, asked for no desktop, leaves the boot log in front. Then the quiet window, as in
-/// [`NORMAL_NOPOOL_BOOT`] ([`graphical_nopool_fail_on`]: a rescue, console 1 attaching, a
-/// second stage, a pool found, a crash). 6J-5 gave this boot the normal image's rescue script,
-/// on which the first AArch64 run (at faa94e08) timed out; this script has not run yet.
-const GRAPHICAL_NOPOOL_BOOT: &[qemu::Step] = &[
-    qemu::Step::Expect {
-        tag: "nsd",
-        text: "namespace up",
-    },
-    BLK_BOUND,
-    BLK_UP,
-    qemu::Step::Await {
-        tag: "kurafsd",
-        text: "no Kura pool on blk0 (",
-    },
-    qemu::Step::Within(10),
-    qemu::Step::Expect {
-        tag: "init",
-        text: "no system on Kura (IO); nothing more to start",
-    },
-    qemu::Step::Await {
-        tag: "logscreen",
-        text: "attached 12",
-    },
-    // The splash must yield to the log before the quiet interval.
-    qemu::Step::Await {
-        tag: "dispd",
-        text: "no system, leaving boot log visible",
-    },
-    qemu::Step::Pause(NORMAL_NOPOOL_QUIET_MS),
-    qemu::Step::Monitor("info status"),
-];
-
-/// Lines that fail the graphical no-pool boot besides [`NORMAL_NOPOOL_FAIL_ON`]: console 1
-/// attaching (the graphical image has no recovery console, and no second stage starts). Its
-/// rescue line, [`INIT_RESCUE`], stays failing from [`NORMAL_BOOT_FAIL_ON`].
-const GRAPHICAL_NOPOOL_FAIL_ON: &[(&str, &str)] = &[("console1", "attached 1")];
-
-/// The graphical no-pool boot's failing lines: [`SERVICES_FAIL_ON`], [`NORMAL_BOOT_FAIL_ON`]
-/// but its no-pool line (so `init` going to rescue fails it), [`NORMAL_NOPOOL_FAIL_ON`] and
-/// [`GRAPHICAL_NOPOOL_FAIL_ON`].
-fn graphical_nopool_fail_on() -> Vec<(&'static str, &'static str)> {
-    let mut fail = fail_on(NORMAL_BOOT_FAIL_ON);
-    fail.retain(|&line| line != KURAFSD_NO_POOL);
-    fail.extend(NORMAL_NOPOOL_FAIL_ON);
-    fail.extend(GRAPHICAL_NOPOOL_FAIL_ON);
-    fail
-}
-
 /// The kernel command line of the graphical boots.
 const GRAPHICAL_CMDLINE: &str = "sumi.boot=graphical";
 
-/// The no-pool boot's script and failing lines for an image booted with `cmdline`: the
-/// graphical ones for [`GRAPHICAL_CMDLINE`] (no recovery stage), else the normal image's.
-fn no_pool_script(
-    cmdline: &str,
-) -> (
-    &'static [qemu::Step<'static>],
-    Vec<(&'static str, &'static str)>,
-) {
+/// Both images must reach the same recovery console. The scripted desktop
+/// additionally reports when the splash yields and when console 1 is visibly
+/// in front. Those events can race the storage report. Require both before
+/// the quiet window, regardless of which service logs first.
+fn no_pool_script(cmdline: &str) -> Vec<qemu::Step<'static>> {
+    let mut steps = NORMAL_NOPOOL_BOOT.to_vec();
     if cmdline == GRAPHICAL_CMDLINE {
-        (GRAPHICAL_NOPOOL_BOOT, graphical_nopool_fail_on())
-    } else {
-        (NORMAL_NOPOOL_BOOT, normal_nopool_fail_on())
+        let quiet = steps.len() - 2;
+        steps.splice(
+            quiet..quiet,
+            [
+                qemu::Step::Await {
+                    tag: "dispd",
+                    text: "no system, leaving boot log visible",
+                },
+                qemu::Step::Await {
+                    tag: "dispd",
+                    text: "front 1 matches its buffer",
+                },
+            ],
+        );
     }
+    steps
 }
 
 /// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `init`
@@ -1560,8 +1547,11 @@ const SERVICES_FAIL_ON: &[(&str, &str)] = &[
 
 /// Lines that fail the normal boot check at once (besides [`SERVICES_FAIL_ON`]): no shipped
 /// service crashes, fails to start or is given up on, and the pool is there
-/// ([`KURAFSD_NO_POOL`], stage 4 Task 11).
+/// ([`KURAFSD_NO_POOL`], stage 4 Task 11). All recovery checks inherit
+/// this list. Even a failed mount before a retry must respect K-R2.
 const NORMAL_BOOT_FAIL_ON: &[(&str, &str)] = &[
+    ("kurafsd", "rescue admission: source write or flush refused"),
+    ("kurafsd", "rescue close: source write or flush refused"),
     ("", " crashed ("),
     ("", "cannot start "),
     ("", "gave up on "),
@@ -1635,7 +1625,7 @@ fn alias_reboot_check(place: &Place, image: &image::Image) -> Result<(), String>
                 tag: "init",
                 text: NORMAL_SECOND_STAGE,
             },
-            LOGIN_PROMPT,
+            LOGIN_HANDOVER,
         ],
         &fail_on(NORMAL_BOOT_FAIL_ON),
         false,
@@ -1655,9 +1645,7 @@ fn zero_disk(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot size {}: {e}", path.display()))
 }
 
-/// Boots `image` with `cmdline` in `place` on a disk of zeros, with a monitor socket for the
-/// script's last command, and checks [`NORMAL_NOPOOL_BOOT`], or [`GRAPHICAL_NOPOOL_BOOT`] for
-/// the graphical image ([`no_pool_script`]).
+/// Boot a disk of zeros and check the full fallback with a live monitor.
 fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Result<(), String> {
     zero_disk(&place.root.join(&place.files.disk))?;
     image::assemble(place.root, image, cmdline, None, &place.files)?;
@@ -1670,13 +1658,14 @@ fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Res
     let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
     cmd.arg("-monitor")
         .arg(format!("unix:{},server,nowait", monitor.display()));
-    let (steps, fail) = no_pool_script(cmdline);
+    let steps = no_pool_script(cmdline);
+    let fail = normal_nopool_fail_on();
     qemu::run_until(
         cmd,
-        steps,
+        &steps,
         &fail,
         false,
-        rescue_timeout(steps),
+        rescue_timeout(&steps),
         Some(&monitor),
         &place.console,
     )
@@ -1693,8 +1682,7 @@ fn no_pool_boot_check(place: &Place, image: &image::Image, cmdline: &str) -> Res
 /// change and the generation moving on, ending no client: the probe's connection is closed
 /// and, with no pool, nothing else opens it. The keep wait running out, the probe finding no
 /// export disk or not using it, the system disk's driver seeing a change, or the export size
-/// never settling fails it, as does every line [`normal_nopool_fail_on`] fails on. Written
-/// for 6K-1 and queued: not yet run.
+/// never settling fails it, as does every line [`normal_nopool_fail_on`] fails on.
 const RESCUE_EXPORT_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1789,7 +1777,7 @@ fn rescue_export_boot_check(place: &Place, image: &image::Image) -> Result<(), S
 /// second stage starts; `accountd` finds no record, makes none (no boot module holds accounts:
 /// invariant K-R6), logs so and exits 6 until `init` gives up on it; `init` then goes to
 /// rescue for missing accounts (K-R3), stops the normal start and starts the rescue stage in
-/// place. Written for KuraFS 6M-2 and queued: not yet run (no guest run since).
+/// place. See the Stage 7F results in the qualification addendum.
 const NORMAL_NOACCOUNTS_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1829,10 +1817,9 @@ const NORMAL_NOACCOUNTS_BOOT: &[qemu::Step] = &[
 /// accounts and the rescue `kurafsd` mounts the pool read-only) with a fresh export disk
 /// ([`qemu::fresh_export_image`], never a disk of the owner's). `devd` binds both disks, the
 /// rescue `kurafsd` starts with `/dev/blk1` at once (no keep wait), mounts the pool and its
-/// probe finds the export disk's size; nothing is written to either disk (no export is asked:
-/// the requests are 6K-6's). It fails as the no-accounts boot does, and on the keep wait
-/// running out, the probe finding no export disk or not using it, and any medium change.
-/// Written for 6K-1b and queued: not yet run.
+/// probe finds the export disk's size. This checks discovery only. It
+/// requests no copy. The no-accounts failures still apply. A keep timeout,
+/// a missing or unusable export disk or a medium change also fails the boot.
 const RESCUE_EXPORT_POOL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1971,38 +1958,34 @@ const FIRSTBOOT_PASSWORD_LINE: &str = "sumi-firstboot-test\n";
 /// `test_log_frames` print).
 const LOGIND_SETUP_ASKED: &str = "first administrator asked for on console 1";
 
-/// Console 1 put in front once its setup dialogue asks (the normal image has no line for the
-/// switch itself: a pause lets it land before the first key).
-const SETUP_CONSOLE_ONE: [qemu::Step; 3] = [
-    qemu::Step::Await {
-        tag: "logind",
-        text: LOGIND_SETUP_ASKED,
-    },
-    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
-    qemu::Step::Pause(FRONT_PAUSE_MS),
-];
+/// Setup may be waiting for `SETUP_STATE` after handover. A name entered
+/// during that pause would trigger a retry and be flushed (K-R7).
+const LOGIND_LOGIN_READY: &str = "login ready on console 1";
 
-/// Console 1 put in front once it handed its session to `logind` ([`LOGIN_PROMPT`]'s line, the
-/// normal image's only line of the login prompt): the dialogue starts then, and what is typed
-/// before it reads is kept for it by the console (typeahead goes to the next job).
+/// Switch only after the dialogue can accept a name. The display routes the
+/// switch before later keys (`State::switch`). The normal monitor gap keeps
+/// the Ctrl+Alt+F1 releases separate from the first letter.
+const SWITCH_TO_ONE: qemu::Step = qemu::Step::Monitor("sendkey ctrl-alt-f1");
+
+/// Either service's log can arrive first. Require both before typing.
 const LOGIN_CONSOLE_ONE: [qemu::Step; 3] = [
     qemu::Step::Await {
         tag: "console1",
         text: "session handed to /admin/login",
     },
-    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
-    qemu::Step::Pause(FRONT_PAUSE_MS),
+    qemu::Step::Await {
+        tag: "logind",
+        text: LOGIND_LOGIN_READY,
+    },
+    SWITCH_TO_ONE,
 ];
-
-/// Milliseconds between switching to console 1 and its first key, in the first-boot boots.
-const FRONT_PAUSE_MS: u64 = 2000;
 
 /// The shipped image on a first-boot disk (KuraFS 6M-3b-2; recovery spec, "First boot";
 /// invariant K-R7), first boot: `accountd` waits in its setup mode, `logind`'s setup dialogue
 /// on console 1 is answered through the monitor (the name `carol`, a full name, the password
 /// twice, `yes`), `accountd` makes and saves the administrator and `kurafsd` marks
 /// provisioning complete, and only then does `carol` log in on console 1. No login is seen
-/// before the created line. Written for 6M-3b-2 and queued: not yet run.
+/// before the created line.
 const NORMAL_FIRSTBOOT_BOOT: &[qemu::Step] = &[
     qemu::Step::Forbid {
         tag: "logind",
@@ -2013,9 +1996,11 @@ const NORMAL_FIRSTBOOT_BOOT: &[qemu::Step] = &[
         tag: "accountd",
         text: ACCOUNTD_SETUP_MODE,
     },
-    SETUP_CONSOLE_ONE[0],
-    SETUP_CONSOLE_ONE[1],
-    SETUP_CONSOLE_ONE[2],
+    qemu::Step::Await {
+        tag: "logind",
+        text: LOGIND_SETUP_ASKED,
+    },
+    SWITCH_TO_ONE,
     qemu::Step::Type("carol\n"),
     qemu::Step::Type("Carol Example\n"),
     qemu::Step::Secret(qemu::Protected(FIRSTBOOT_PASSWORD_LINE)),
@@ -2041,6 +2026,10 @@ const NORMAL_FIRSTBOOT_BOOT: &[qemu::Step] = &[
     qemu::Step::Forbid {
         tag: "logind",
         text: "first administrator created",
+    },
+    qemu::Step::Expect {
+        tag: "logind",
+        text: LOGIND_LOGIN_READY,
     },
     qemu::Step::Allow {
         tag: "logind",
@@ -2076,7 +2065,7 @@ const NORMAL_FIRSTBOOT_AGAIN: &[qemu::Step] = &[
 /// A first-boot disk that already holds `carol`'s saved record and no provisioning mark (the
 /// state a cut between the save and the mark leaves; [`kura::first_boot_disk`]'s `cut`):
 /// `accountd` completes the mark from the saved record, never creates, and `carol` logs in
-/// with no setup dialogue. Written for 6M-3b-2 and queued: not yet run.
+/// with no setup dialogue.
 const NORMAL_FIRSTBOOT_CUT_BOOT: &[qemu::Step] = &[
     KURAFSD_SERVING,
     qemu::Step::Seen {
@@ -6084,6 +6073,18 @@ const LOGIN_PERSIST_1: &[qemu::Step] = &[
     qemu::Step::Type("mkdir old; echo expired > old/temp; kura clean old absent > /tmp/kc.out 2>&1\n"),
     qemu::Step::Expect { tag: "dispd", text: "prompt on 2" },
     qemu::Step::Type("sumi-test-password\n"),
+    // Both targets have to reach their own terminal outcome. A transient
+    // refusal before the password prompt cannot satisfy either check.
+    qemu::Step::InOrder(&[
+        (
+            "privd",
+            "kura.clean approved cleanup for shelltest: granted (password)",
+        ),
+        (
+            "privd",
+            "kura.clean approved cleanup for shelltest: no eligible target",
+        ),
+    ]),
     qemu::Step::Expect { tag: "checker", text: "kc.out: kura clean \"absent\" failed" },
     qemu::Step::Type("test ! -e old && echo cleaned > /tmp/kd.out\n"),
     qemu::Step::Expect { tag: "checker", text: "kd.out: cleaned" },
@@ -9557,7 +9558,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
                 Ok(())
             },
         ),
-        // KuraFS 6K-1: the no-pool boot with an export disk, grown through the monitor. Queued.
+        // Grow the disposable export disk through the monitor after discovery.
         boot(
             root,
             live,
@@ -9571,7 +9572,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
                 Ok(())
             },
         ),
-        // KuraFS 6K-1b: a rescue on a pool with an export disk. Queued.
+        // Discover the export disk with a populated read-only source.
         boot(
             root,
             live,
@@ -9585,7 +9586,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
                 Ok(())
             },
         ),
-        // KuraFS 6M-2: the normal image on a pool whose account record is gone. Queued.
+        // The normal image must enter recovery if an established pool loses its accounts.
         boot(
             root,
             live,
@@ -9600,7 +9601,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             },
         ),
         // KuraFS 6M-3b-2: the normal image on a first-boot disk, the first administrator made
-        // at console 1, then the same disk again. Queued.
+        // at console 1, then the same disk again.
         boot(
             root,
             live,
@@ -9614,7 +9615,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
                 Ok(())
             },
         ),
-        // KuraFS 6M-3b-2: a first-boot disk cut between the save and the mark. Queued.
+        // KuraFS 6M-3b-2: a first-boot disk cut between the save and the mark.
         boot(
             root,
             live,
@@ -10637,6 +10638,25 @@ mod tests {
     }
 
     #[test]
+    fn a_recovery_request_cannot_be_swallowed_by_the_kernel_command_line() {
+        assert!(boot_cmdline("run", None).is_err());
+        for value in [
+            "--recovery",
+            "sumi.boot=graphical --recovery",
+            "--install-media",
+        ] {
+            assert!(boot_cmdline("run", Some(value.into())).is_err());
+        }
+        for value in ["--arch=x", "label=--recovery", "sumi.boot=graphical"] {
+            assert_eq!(boot_cmdline("run", Some(value.into())).unwrap(), value);
+        }
+        assert_eq!(
+            boot_cmdline("test", Some("--recovery".into())).unwrap(),
+            "--recovery"
+        );
+    }
+
+    #[test]
     fn run_large_selects_the_guest_display_without_changing_the_boot_profile() {
         use guest::Guest;
         for guest in [Guest::Arm, Guest::X86] {
@@ -10862,7 +10882,11 @@ mod tests {
         for (tag, text) in lines {
             assert!(tagged(SERVICES_BOOT, tag, text), "{tag}: {text}");
         }
-        for steps in [NORMAL_BOOT, NORMAL_NOPOOL_BOOT, GRAPHICAL_NOPOOL_BOOT] {
+        for steps in [
+            NORMAL_BOOT,
+            NORMAL_NOPOOL_BOOT,
+            &no_pool_script(GRAPHICAL_CMDLINE),
+        ] {
             assert!(!steps.iter().any(|s| matches!(
                 s,
                 qemu::Step::Seen { tag, .. } | qemu::Step::Expect { tag, .. }
@@ -11093,14 +11117,17 @@ mod tests {
         assert_eq!(replay(&without), Ok(false));
         assert_eq!(EXPORT_KEEP_WAIT_S, 5);
         // X5 (6K-1b): the boots without an export disk get the keep wait's seconds more, the
-        // ones with one (and the graphical no-pool boot, which has no rescue) do not.
-        for steps in [NORMAL_NOPOOL_BOOT, NORMAL_NOACCOUNTS_BOOT] {
+        // ones with an export disk do not.
+        for steps in [
+            NORMAL_NOPOOL_BOOT,
+            NORMAL_NOACCOUNTS_BOOT,
+            &no_pool_script(GRAPHICAL_CMDLINE),
+        ] {
             assert_eq!(rescue_timeout(steps), Duration::from_secs(125));
         }
         for steps in [
             RESCUE_EXPORT_BOOT,
             RESCUE_EXPORT_POOL_BOOT,
-            GRAPHICAL_NOPOOL_BOOT,
         ] {
             assert_eq!(rescue_timeout(steps), Duration::from_secs(120));
         }
@@ -11201,7 +11228,75 @@ mod tests {
         assert_eq!(marks.len(), names.len(), "two programs share a mark");
     }
 
-    /// KuraFS 6M-3b-2, the `normal-firstboot` boots (written, not yet run): each script
+    /// Normal images omit the display diagnostics guarded by `test_log_frames`.
+    /// Check every tagged step, including nested lines and failure windows.
+    /// An empty tag could also match a test-only display line.
+    fn check_first_boot_tags(steps: &[qemu::Step]) {
+        use qemu::Step;
+        for step in steps {
+            let check = |tag: &str| assert!(!matches!(tag, "" | "dispd"), "{step:?}");
+            match step {
+                Step::Expect { tag, .. }
+                | Step::ExpectFailure { tag, .. }
+                | Step::Seen { tag, .. }
+                | Step::Await { tag, .. }
+                | Step::SeenAfter { tag, .. }
+                | Step::ExpectAtMost { tag, .. }
+                | Step::ExpectAtLeast { tag, .. }
+                | Step::Forbid { tag, .. }
+                | Step::Allow { tag, .. } => check(tag),
+                Step::InOrder(lines) => {
+                    for (tag, _) in *lines {
+                        check(tag);
+                    }
+                }
+                Step::Ends { .. }
+                | Step::Monitor(_)
+                | Step::Screendump { .. }
+                | Step::Type(_)
+                | Step::Secret(_)
+                | Step::Pause(_)
+                | Step::Within(_)
+                | Step::NotWithin(_) => {}
+            }
+        }
+    }
+
+    /// Delay each setup or login prompt in turn. Only console 1's own
+    /// readiness may let the runner type the name. A final success line
+    /// would hide a script that checked readiness too late, after typing.
+    fn check_first_boot_prompts(steps: &[qemu::Step], fail: &[(&str, &str)], log: &[&str]) {
+        let mut names = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| **s == qemu::Step::Type("carol\n"));
+        for (i, line) in log.iter().enumerate() {
+            let Some(("logind", LOGIND_SETUP_ASKED | LOGIND_LOGIN_READY)) = qemu::split_line(line)
+            else {
+                continue;
+            };
+            let (name, _) = names.next().expect("a name for each prompt");
+            let mut through_name = steps[..=name].to_vec();
+            through_name.push(qemu::Step::Expect {
+                tag: "probe",
+                text: "name sent",
+            });
+            let other = line.replace("console 1", "console 2");
+            let probe = format!("{} probe name sent", line.split_once(' ').unwrap().0);
+            let mut delayed = log[..i].to_vec();
+            delayed.extend([other.as_str(), probe.as_str(), line]);
+            assert_eq!(
+                qemu::replay(&through_name, fail, &delayed),
+                Ok(false),
+                "typed before {line}"
+            );
+            delayed.push(&probe);
+            assert_eq!(qemu::replay(&through_name, fail, &delayed), Ok(true));
+        }
+        assert!(names.next().is_none(), "a name without a prompt");
+    }
+
+    /// KuraFS 6M-3b-2, the `normal-firstboot` boots. Each script
     /// passes over the log it expects, waits without its last line, and fails on a login
     /// before the first administrator exists, the password in any line, a second setup or a
     /// creation on the second boot or the cut's, and a completion from a saved record on the
@@ -11225,6 +11320,11 @@ mod tests {
             "first administrator asked for on console 1"
         );
         assert!(
+            include_str!("../../user-std/logind/src/dialogue.rs")
+                .contains("\"login ready on console {n}\"")
+        );
+        assert_eq!(LOGIND_LOGIN_READY, "login ready on console 1");
+        assert!(
             include_str!("../../user-std/logind/src/session.rs")
                 .contains("\"{} logged in on {n} (session {number})\"")
         );
@@ -11239,23 +11339,6 @@ mod tests {
         let consoled = include_str!("../../user-std/consoled/src/handover.rs");
         assert!(consoled.contains("\"session handed to {LOGIN}\""));
         assert!(consoled.contains("\"/admin/login\""));
-        // Review of 6M-3b-2 round 2 (spec I1): every line these scripts wait for is one the
-        // normal image logs. `dispd`'s mark and frame lines are logged only with
-        // `test_log_frames`, which the shipped console.conf does not set.
-        for script in [
-            NORMAL_FIRSTBOOT_BOOT,
-            NORMAL_FIRSTBOOT_AGAIN,
-            NORMAL_FIRSTBOOT_CUT_BOOT,
-        ] {
-            for step in script {
-                if let qemu::Step::Expect { tag, .. }
-                | qemu::Step::Seen { tag, .. }
-                | qemu::Step::Await { tag, .. } = step
-                {
-                    assert_ne!(*tag, "dispd", "{step:?}");
-                }
-            }
-        }
         assert!(!include_str!("../../user/conf/console.conf").contains("test_log_frames"));
         let first = [
             "1.000 kurafsd serving /sys /bin /usr /applications",
@@ -11265,6 +11348,7 @@ mod tests {
             "9.000 kurafsd installation provisioned at commit 9",
             "9.100 accountd first administrator carol created",
             "9.200 logind first administrator created on console 1",
+            "9.300 logind login ready on console 1",
             "12.00 logind carol logged in on 1 (session 1)",
         ];
         let second_stage = format!("0.900 init {NORMAL_SECOND_STAGE}");
@@ -11273,7 +11357,8 @@ mod tests {
             "1.000 kurafsd serving /sys /bin /usr /applications",
             "1.100 accountd 2 users, 3 groups (from storage)",
             "1.200 console1 session handed to /admin/login",
-            "5.000 logind carol logged in on 1 (session 1)",
+            "6.000 logind login ready on console 1",
+            "8.000 logind carol logged in on 1 (session 1)",
         ];
         let cut = [
             "1.000 kurafsd serving /sys /bin /usr /applications",
@@ -11282,7 +11367,8 @@ mod tests {
             "1.100 accountd 2 users, 3 groups (from storage)",
             second_stage.as_str(),
             "1.200 console1 session handed to /admin/login",
-            "5.000 logind carol logged in on 1 (session 1)",
+            "6.000 logind login ready on console 1",
+            "8.000 logind carol logged in on 1 (session 1)",
         ];
         for guest in [guest::Guest::X86, guest::Guest::Arm] {
             for (script, fail, log, bad) in [
@@ -11322,6 +11408,8 @@ mod tests {
                 ),
             ] {
                 let steps = guest_steps(guest, script);
+                check_first_boot_tags(&steps);
+                check_first_boot_prompts(&steps, &fail, log);
                 assert_eq!(qemu::replay(&steps, &fail, log), Ok(true), "{guest:?}");
                 assert_eq!(
                     qemu::replay(&steps, &fail, &log[..log.len() - 1]),
@@ -11582,27 +11670,18 @@ mod tests {
         "  2.288  init     root job uses 9501 of its 97136 frames, 87635 free",
     ];
 
-    /// KuraFS 6G-R: each no-pool boot gets its own script, chosen by the command line, and
-    /// each, replayed over the real lines of the first AArch64 run (its `Within` and `Pause`
-    /// steps, which bound time only, left out), passes that run's tail: the normal boot only
-    /// once the recovery console has attached console 1, which no longer fails it; the
-    /// graphical boot on `init`'s "nothing more to start" and `dispd`'s boot log. Each fails at
-    /// once when a forbidden line is put in: a second stage, the Shift lines, the desktop or
-    /// its password box, a pool, `kurafsd` stopping, a crash; and on the graphical image a
-    /// rescue or console 1 attaching. The old mix-ups fail as the run did: the normal script
-    /// waits for ever on the graphical lines, and the graphical script fails at the normal
-    /// image's rescue line.
+    /// A graphical boot that stops at the boot log used to pass. Retain the
+    /// historical transcript as a negative case. Require the complete rescue
+    /// handoff on both profiles and the visible foreground on the desktop.
     #[test]
-    fn each_no_pool_boot_passes_its_real_log_and_fails_on_a_forbidden_line() {
-        let (normal, normal_fail) = no_pool_script("");
-        let (graphical, graphical_fail) = no_pool_script(GRAPHICAL_CMDLINE);
+    fn each_no_pool_boot_reaches_recovery_and_fails_on_a_forbidden_line() {
+        let normal = no_pool_script("");
+        let graphical = no_pool_script(GRAPHICAL_CMDLINE);
+        let normal_fail = normal_nopool_fail_on();
         assert_eq!(normal, NORMAL_NOPOOL_BOOT);
-        assert_eq!(graphical, GRAPHICAL_NOPOOL_BOOT);
-        assert_eq!(normal_fail, normal_nopool_fail_on());
-        assert_eq!(graphical_fail, graphical_nopool_fail_on());
         assert_eq!(GRAPHICAL_CMDLINE, "sumi.boot=graphical");
         // The timing steps: within 10 s of `kurafsd`'s line, then the quiet window last.
-        for steps in [normal, graphical] {
+        for steps in [&normal, &graphical] {
             let within = steps
                 .iter()
                 .position(|s| *s == qemu::Step::Within(10))
@@ -11630,13 +11709,20 @@ mod tests {
                 .filter(|s| !matches!(s, qemu::Step::Within(_) | qemu::Step::Pause(_)))
                 .collect()
         };
-        let normal = untimed(normal);
-        let graphical = untimed(graphical);
+        let normal = untimed(&normal);
+        let graphical = untimed(&graphical);
         let normal_replay = |lines: &[&str]| qemu::replay(&normal, &normal_fail, lines);
-        let graphical_replay = |lines: &[&str]| qemu::replay(&graphical, &graphical_fail, lines);
+        let graphical_replay = |lines: &[&str]| qemu::replay(&graphical, &normal_fail, lines);
         let nopool = nopool_normal_log();
         assert_eq!(normal_replay(&nopool), Ok(true));
-        assert_eq!(graphical_replay(NOPOOL_GRAPHICAL_LOG), Ok(true));
+        assert_eq!(graphical_replay(NOPOOL_GRAPHICAL_LOG), Ok(false));
+        let mut desktop = nopool.clone();
+        let splash = "  2.101  dispd    no system, leaving boot log visible";
+        let foreground = "  2.276  dispd    front 1 matches its buffer";
+        desktop.push(splash);
+        desktop.push(foreground);
+        desktop.push("  2.350  init     root job uses 12000 of its 96000 frames");
+        assert_eq!(graphical_replay(&desktop), Ok(true));
         // The normal boot waits for the recovery console and for `rescued` told: the whole
         // log less either line does not complete. (A log cut short proves nothing: the
         // script reports done only on the line after its monitor command.)
@@ -11695,40 +11781,21 @@ mod tests {
         log.insert(attached - 1, lost);
         let e = normal_replay(&log).unwrap_err();
         assert!(e.contains("not told why (PEER_CLOSED)"), "{e}");
-        // The graphical boot waits for exactly `init`'s line: another cause is not it.
-        let other: Vec<&str> = NOPOOL_GRAPHICAL_LOG
-            .iter()
-            .map(|l| {
-                if l.contains("no system on Kura (IO)") {
-                    "  0.285  init     no system on Kura (NOT_FOUND); nothing more to start"
-                } else {
-                    l
-                }
-            })
-            .collect();
-        assert_eq!(graphical_replay(&other), Ok(false));
-        let other: Vec<&str> = NOPOOL_GRAPHICAL_LOG
-            .iter()
-            .map(|l| {
-                if l.contains("no system on Kura (IO)") {
-                    "  0.285  init     no system on Kura (IO); starting the rescue"
-                } else {
-                    l
-                }
-            })
-            .collect();
-        assert_eq!(graphical_replay(&other), Ok(false));
-        // The graphical boot waits for `dispd` to leave the boot log in front.
-        let log: Vec<&str> = NOPOOL_GRAPHICAL_LOG
-            .iter()
-            .copied()
-            .filter(|l| !l.contains("leaving boot log visible"))
-            .collect();
-        assert_eq!(graphical_replay(&log), Ok(false));
-        // The mix-ups of the first run.
+        for missing in [
+            splash,
+            foreground,
+            "console1 attached 1",
+            "rescued  rescue for",
+        ] {
+            let partial: Vec<_> = desktop
+                .iter()
+                .copied()
+                .filter(|l| !l.contains(missing))
+                .collect();
+            assert_eq!(graphical_replay(&partial), Ok(false), "{missing}");
+        }
         assert_eq!(normal_replay(NOPOOL_GRAPHICAL_LOG), Ok(false));
-        let e = graphical_replay(&nopool).unwrap_err();
-        assert!(e.contains("boot: rescue (Blank)"), "{e}");
+        assert_eq!(graphical_replay(&nopool), Ok(false));
         // A forbidden line, put in after the last ordered step's line.
         let with = |log: &[&'static str], after: &str, bad: &'static str| -> Vec<&'static str> {
             let at = log.iter().position(|l| l.contains(after)).unwrap() + 1;
@@ -11754,19 +11821,12 @@ mod tests {
             let log = with(&nopool, "console1 attached 1", bad);
             let e = normal_replay(&log).unwrap_err();
             assert!(e.contains(text), "normal {bad}: {e}");
-            let log = with(NOPOOL_GRAPHICAL_LOG, "leaving boot log visible", bad);
+            let log = with(&desktop, "leaving boot log visible", bad);
             let e = graphical_replay(&log).unwrap_err();
             assert!(e.contains(text), "graphical {bad}: {e}");
         }
-        for bad in [
-            "  2.500  init     boot: rescue (Blank)",
-            "  2.500  console1 attached 1",
-        ] {
-            let text = &bad[18..];
-            let log = with(NOPOOL_GRAPHICAL_LOG, "leaving boot log visible", bad);
-            let e = graphical_replay(&log).unwrap_err();
-            assert!(e.contains(text), "graphical {bad}: {e}");
-        }
+        desktop.push("  3.000  console1 attached 1");
+        assert!(graphical_replay(&desktop).is_err());
     }
 
     /// Phase 10 stage 4, Task 7: `/sys` and `/bin` are `kurafsd`'s in the normal, login and
@@ -12890,10 +12950,17 @@ mod tests {
         assert!(has(&first, "Pause(6000)") && !has(&second, "Pause(6000)"));
         for second in [false, true] {
             let fail = login_persist_fail_on(second);
+            assert!(fail.contains(&("privd", "failed (")));
             assert!(fail.contains(&("kurafsd", " failed: ")));
             assert!(fail.contains(&("init", "kurafsd ended")));
             // Only the second boot fails on a home made: the first makes the fixture's four.
             assert_eq!(fail.contains(&("kurafsd", "homes made")), second);
+        }
+        // A pre-prompt BUSY is neither a grant nor the expected missing
+        // second target. Both final outcomes must still be observed.
+        for outcome in ["granted (password)", "no eligible target"] {
+            let line = format!("kura.clean approved cleanup for shelltest: {outcome}");
+            assert!(has(&first, &line) && !has(&second, &line), "{line}");
         }
         // K9's step proves `/var/private` is there and empty (the final review's D): `p3.out`
         // is `0` only when `ls -a` ran and listed nothing; a missing directory or a refused

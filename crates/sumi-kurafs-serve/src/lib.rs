@@ -22,7 +22,7 @@
 //! - **Stat ids** ([`Stat`]) are stable across restarts and reboots: `file_id` is the object
 //!   id, `service_id` the pool UUID's first 8 bytes (little-endian) XOR (volume id << 32)
 //!   (`/home` itself: volume 0, object [`ROOT_OBJ`]).
-//! - **Statuses** ([`status`]): every library [`Error`](sumi_kurafs::Error) becomes a status,
+//! - **Statuses** ([`status()`]): every library [`Error`](sumi_kurafs::Error) becomes a status,
 //!   and nothing read from a disk panics (K8).
 //! - **Homes and storage** (`homes.rs`): a home is the `File` volume `home/NAME`
 //!   ([`Fs::make_home`], [`Fs::remove_home`] with 7.6's rules, [`Fs::homes_from`] at start); a

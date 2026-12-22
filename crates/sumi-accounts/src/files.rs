@@ -18,6 +18,17 @@ use core::fmt;
 
 use sumi_proto::rescue::{RESCUE_GID, RESCUE_UID};
 
+/// Maximum combined size of the four private inputs for recovery.
+/// Check the total before reserving any payload buffers.
+pub const RECORD_BYTES_MAX: u64 = 16 << 20;
+
+/// Names in accountd's private volume, in wire order.
+/// Recovery admits only these four files at a settled save boundary.
+pub const RECORD_FILES: [&str; 4] = ["passwd", "group", "hashes", "retired"];
+/// Presence means the normal writer must finish its save before this
+/// record can supply any recovery evidence.
+pub const SAVE_MARKER: &str = "new.ready";
+
 /// The longest user or group name: `[a-z_][a-z0-9_-]{0,31}`.
 pub const NAME_LEN_MAX: usize = 32;
 /// The longest full name.
@@ -32,6 +43,9 @@ pub const USERS_MAX: usize = 4096;
 pub const GROUPS_MAX: usize = 4096;
 /// The most members a group lists.
 pub const MEMBERS_MAX: usize = 1024;
+/// Upper bound across all groups when each member names a real account.
+/// Includes the primary group when the record lists it explicitly.
+pub const MEMBERSHIPS_MAX: usize = USERS_MAX * sumi_abi::MAX_GROUPS;
 
 /// A user, as `etc/passwd` has it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,6 +226,22 @@ pub fn with_homes(users: &[User]) -> impl Iterator<Item = &User> {
         .filter(|u| u.name == "root" || u.uid >= crate::FIRST_PERSON)
 }
 
+/// Bound recovery's member allocations before [`parse_group`] copies any
+/// names. Even a record within [`RECORD_BYTES_MAX`] can contain millions
+/// of short names. Count every listed membership, including names with
+/// no account. Stop at the first one beyond [`MEMBERSHIPS_MAX`].
+/// This check alone says nothing about the validity of the group file.
+pub fn recovery_memberships_fit(text: &str) -> bool {
+    text.lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(fields::<3>)
+        .map(|[_, _, members]| members)
+        .filter(|members| !members.is_empty())
+        .flat_map(|members| members.split(','))
+        .nth(MEMBERSHIPS_MAX)
+        .is_none()
+}
+
 /// `etc/group`'s groups, in file order. Refused: a line without three fields, a bad name, gid
 /// or member, a member listed twice, more than [`MEMBERS_MAX`] members, a name or gid given
 /// twice, and the recovery console's gid ([`reserved`]).
@@ -262,7 +292,10 @@ pub fn parse_group(text: &str) -> Result<Vec<Group>, Line> {
 /// account that cannot log in (root's, spec §16.3). Refused: a line without two fields, a bad
 /// name, a PHC string that does not start with `$` or is too long, a name given twice.
 pub fn parse_hashes(text: &str) -> Result<Vec<(String, String)>, Line> {
-    let mut hashes: Vec<(String, String)> = Vec::new();
+    // Validate borrowed fields to the end before allocating any PHC
+    // strings. Otherwise a malformed late record drops earlier copies
+    // before Accounts::load can place them in zeroizing storage.
+    let mut hashes = Vec::new();
     let mut names = BTreeSet::new();
     for (line, record) in records(text, USERS_MAX)? {
         let at = |why| Line { line, why };
@@ -276,9 +309,12 @@ pub fn parse_hashes(text: &str) -> Result<Vec<(String, String)>, Line> {
         if !names.insert(name) {
             return Err(at("duplicate user name"));
         }
-        hashes.push((name.to_string(), phc.to_string()));
+        hashes.push((name, phc));
     }
-    Ok(hashes)
+    Ok(hashes
+        .into_iter()
+        .map(|(name, phc)| (name.to_string(), phc.to_string()))
+        .collect())
 }
 
 /// `users` as `etc/passwd` holds them.
@@ -357,4 +393,54 @@ pub fn write_retired(set: &BTreeSet<u32>) -> String {
         out.push_str(&alloc::format!("{n}\n"));
     }
     out
+}
+
+/// Header, row count and at most one 13-byte row per retained login.
+/// Readers should check for an extra byte so they never accept a prefix.
+pub const HISTORY_BYTES_MAX: usize = 5 + 13 * sumi_proto::accounts::HISTORY_LIMIT;
+
+/// Decode accountd's optional `last-login` file. Recovery and the service
+/// must agree on which history formats are usable without migration.
+/// A row can outlive its account. Only the normal service may filter it.
+pub fn parse_login_history(bytes: &[u8]) -> Option<Vec<sumi_proto::accounts::RecordLogin>> {
+    use sumi_proto::accounts::{HISTORY_LIMIT, RecordLogin};
+    let [b'S', b'L', b'H', b'1', count, body @ ..] = bytes else {
+        return None;
+    };
+    let count = usize::from(*count);
+    if count > HISTORY_LIMIT || body.len() != 13 * count {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(count);
+    for row in body.as_chunks::<13>().0 {
+        let entry = RecordLogin {
+            uid: u32::from_le_bytes(row[..4].try_into().ok()?),
+            seconds: u64::from_le_bytes(row[4..12].try_into().ok()?),
+            console: row[12],
+        };
+        if !entry.valid() || rows.iter().any(|old: &RecordLogin| old.uid == entry.uid) {
+            return None;
+        }
+        rows.push(entry);
+    }
+    Some(rows)
+}
+
+#[test]
+fn login_history_rejects_unknown_incomplete_and_duplicate_rows() {
+    let mut b = b"SLH1\x01".to_vec();
+    b.extend(1000u32.to_le_bytes());
+    b.extend(1234u64.to_le_bytes());
+    b.push(5);
+    assert_eq!(parse_login_history(&b).unwrap()[0].uid, 1000);
+    for prefix in 0..b.len() {
+        assert!(parse_login_history(&b[..prefix]).is_none());
+    }
+    b[3] = b'2';
+    assert!(parse_login_history(&b).is_none());
+    b[3] = b'1';
+    b.extend_from_within(5..);
+    assert!(parse_login_history(&b).is_none());
+    b[4] = 2;
+    assert!(parse_login_history(&b).is_none());
 }

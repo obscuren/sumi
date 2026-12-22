@@ -6,7 +6,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use super::SourceFault;
 use sumi_kurafs::{DamageKind, DamagedUnit, Salvage};
+
+/// The recovery service holds only one file's map. Count merged
+/// intervals and distinct damaged extents together. Each detail also
+/// produces at most one fixed-format line in the companion report.
+const RECOVERY_DETAILS: usize = 8192;
 
 /// Byte counts of a damaged file, for the outcome report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,17 +35,19 @@ pub(crate) struct Damage {
 }
 
 /// Appends `r` to sorted, merged `v` (reads come in file order).
-fn push(v: &mut Vec<Range<u64>>, r: &Range<u64>) {
+fn push(v: &mut Vec<Range<u64>>, r: &Range<u64>, room: &mut usize) -> Result<(), SourceFault> {
     if r.start >= r.end {
-        return;
+        return Ok(());
     }
     if let Some(last) = v.last_mut()
         && last.end >= r.start
     {
         last.end = last.end.max(r.end);
-        return;
+        return Ok(());
     }
+    *room = room.checked_sub(1).ok_or(SourceFault::DamageMapTooLarge)?;
     v.push(r.clone());
+    Ok(())
 }
 
 fn total(v: &[Range<u64>]) -> u64 {
@@ -47,22 +55,34 @@ fn total(v: &[Range<u64>]) -> u64 {
 }
 
 impl Damage {
-    /// Adds one salvage read's ranges.
-    pub(crate) fn add(&mut self, s: &Salvage) {
+    /// Charge only newly retained details, so splitting the same span
+    /// across reads cannot exhaust the budget. The caller discards the
+    /// map and the unpublished file together on failure.
+    pub(crate) fn add(&mut self, s: &Salvage, recovery: bool) -> Result<(), SourceFault> {
+        let used =
+            self.verified.len() + self.unreadable.len() + self.holes.len() + self.units.len();
+        let limit = if recovery {
+            RECOVERY_DETAILS
+        } else {
+            usize::MAX
+        };
+        let mut room = limit.saturating_sub(used);
         for r in &s.verified {
-            push(&mut self.verified, r);
+            push(&mut self.verified, r, &mut room)?;
         }
         for r in &s.unreadable {
-            push(&mut self.unreadable, r);
+            push(&mut self.unreadable, r, &mut room)?;
         }
         for r in &s.holes {
-            push(&mut self.holes, r);
+            push(&mut self.holes, r, &mut room)?;
         }
         for u in &s.damaged {
             if !self.units.iter().any(|k| k.extent == u.extent) {
+                room = room.checked_sub(1).ok_or(SourceFault::DamageMapTooLarge)?;
                 self.units.push(u.clone());
             }
         }
+        Ok(())
     }
 
     /// Some byte could not be read.

@@ -1,6 +1,11 @@
 //! Rescue mode (6J-4b; recovery spec "Entry and trust", "Admission before root selection" and
 //! "Host and guest ordering"), host-compiled: `kurafsd rescue` opens the pool read-only and
-//! never writes, so the rescue console can look at a disk without changing it.
+//! serves an immutable source. Stage 7D [`actions`] can retire that entire
+//! mount for one separately authorized change. The only writable storage for a recovery
+//! copy is a separately admitted export destination (Stage 7C, K-E3).
+//! Without a mounted tree, [`blank`] can inspect a primary disk for
+//! installation. It needs a launch serial, pinned media, two whole-disk
+//! reads and typed confirmation before its first write (Stage 7F).
 //!
 //! - **The device.** `/dev/blk0` is opened without `WRITE` (`mount::mount_rescue`, with
 //!   `blk::RESCUE_BLK_FLAGS`), so the driver refuses every write itself (`sumi-blk`:
@@ -23,24 +28,33 @@
 //!   desktop volume (`ACCESS_DENIED`), so there are no per-user mounts. Every connection is
 //!   confined read-only (`dir::Access::ReadOnly`): an open asking a write flag and every
 //!   request but `READ_DIR`, `STAT` and `READ` (and `CONFINE` to read-only) answer
-//!   `ACCESS_DENIED`; the server refuses write flags first ([`OPEN_FLAGS`]). Reads are F1's
-//!   as in a normal start (the identity each connection was opened with).
+//!   `ACCESS_DENIED`; the server refuses write flags first ([`OPEN_FLAGS`]). Reads need
+//!   both the opener's F1 permissions and public access through the live tree
+//!   ([`public::Connections`]). The same rule applies to browsing and export.
 //! - **The status.** On a storage connection `StartupState` answers the storage class and
 //!   `kura::rescue::GetStatus` the [`RescueStatus`]: the class, the pool's UUID and commit,
 //!   and that it is mounted read-only. A mounted pool's class is its health from its
 //!   recorded evidence (`Fs::recorded_state`), not `ReadOnly` for the mount, so the rescue
 //!   model gives it the access of its health (`sumi_rescue::Access`).
-//! - **The menu's requests** (6J-7, invariant K-R5). On a tree connection, before the
-//!   read-only confinement looks at it, two read-only requests are answered with no approval
-//!   (rescue has no `privd`): `kura::MANAGE` (`Fs::inspect_read_only`: the public state,
-//!   `Health`, and only with `sumi_rescue::ADMIN_READS`, off pending the owner, the
-//!   administrator's report and a check; every other operation and any writable mount refused)
-//!   and, only with the same switch, `kura::rescue::RewindAsk` (`rewind_view`, the engine's
-//!   read-only rewind preview on a second handle to the same read-only disk; `ACCESS_DENIED`
-//!   without it). Neither writes: the pool is read-only and the disk below it refuses every
-//!   write ([`ReadOnlyDisk`]).
+//! - **Inspection** (K-R5, 7B). Public requests provide health and a
+//!   redacted check. A protected read requires a private verifier reply
+//!   for this caller, connection, mount, root and exact question. Only
+//!   the result is returned. The tree connection remains public.
 
-use std::collections::BTreeMap;
+#[cfg_attr(not(target_os = "sumi"), allow(dead_code))]
+pub(crate) mod actions;
+#[cfg_attr(not(test), allow(dead_code))]
+mod authority;
+#[cfg_attr(not(target_os = "sumi"), allow(dead_code))]
+pub(crate) mod blank;
+mod copying;
+#[cfg_attr(not(test), allow(dead_code))]
+mod inputs;
+mod install;
+#[cfg_attr(not(target_os = "sumi"), allow(dead_code))]
+mod password;
+mod public;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -49,13 +63,13 @@ use sumi_abi::Stamp;
 use sumi_kurafs::format::history::fence_blocks;
 use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
 use sumi_kurafs::{BLOCK, Disk, DiskError, Mode, Partition, Pool};
-use sumi_kurafs_serve::export::{FileRef, SourceId, View, select_public};
+use sumi_kurafs_serve::export::{FileRef, PublicAccess, SourceId, View};
 use sumi_kurafs_serve::{Checks, Fs, Node};
 use sumi_proto::dir::{self, Entry, ReadDir, ReadDirReply};
 use sumi_proto::file::{self, READ_MAX, Read, ReadReply, Stat, StatReply};
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::kura::rescue::{
-    self, ExportAnswer, ExportAsk, ExportRefusal, GetStatus, Mount, RescueStatus, RewindAsk,
+    self, ExportAnswer, ExportAsk, ExportRefusal, GetStatus, Mount, RescueStatus,
 };
 use sumi_proto::kura::{self as kura_wire, Request as KuraRequest};
 use sumi_proto::storage::{
@@ -67,7 +81,7 @@ use sumi_ramfs::{Who, heap_room, needs_heap_room};
 use crate::decide::{NoPool, Replay, opened};
 use crate::export::Export;
 use crate::export::wire::{PlanAsk, private_folder, refused};
-use crate::open::{At, Conn, OpenArgs, STORAGE_NODE, TREE_NODES};
+use crate::open::{At, OpenArgs, STORAGE_NODE, TREE_NODES};
 use crate::report::{mounted, startup_state};
 
 /// The open flags the rescue handler honours: no write flag (`dir::WRITE_FLAGS`), so the
@@ -111,9 +125,7 @@ impl<D: Disk> ReadOnlyDisk<D> {
         }
     }
 
-    /// How many writes and flushes were refused (the tests read it: a rescue mount's engine
-    /// never even tries).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Writes and flushes refused across all views, including admission.
     pub fn denied(&self) -> u64 {
         self.denied.load(Ordering::Relaxed)
     }
@@ -131,6 +143,10 @@ impl<D: Disk> ReadOnlyDisk<D> {
 }
 
 impl<D: Disk> Disk for ReadOnlyDisk<D> {
+    fn revalidate(&mut self) -> Result<(), DiskError> {
+        self.inner.lock().map_err(|_| DiskError::Gone)?.revalidate()
+    }
+
     fn size(&self) -> u64 {
         self.bytes
     }
@@ -162,8 +178,7 @@ pub struct Refused {
     /// Words for the log.
     pub words: String,
     /// How many writes and flushes the read-only disk refused on the way, the failed open's
-    /// included (the tests read it: none, so no guard replay or purge resume was even tried).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// included. The guest reports this even when the device will be retried.
     pub denied: u64,
 }
 
@@ -303,16 +318,18 @@ pub fn answer_bytes(header: &Header, answer: Result<Answer, Status>) -> Vec<u8> 
 }
 
 /// The zone the export writes FAT times in (6K-6a): the `timezone` of the pool's own
-/// `/etc/console.conf` (found by `who`'s lookup: the file is the system's, open to all), if
-/// it reads and is a rule; else UTC. The pool's file, not the image's: the zone the system
+/// `/etc/console.conf`, only if publicly reachable, readable by `who` and a valid rule,
+/// else UTC. The pool's file, not the image's: the zone the system
 /// on this pool kept its times in.
 pub fn pool_zone<D: Disk>(fs: &mut Fs<D>, who: &Who) -> sumi_tz::Rule {
     let mut read = || -> Result<Vec<u8>, String> {
         let etc = fs
             .volume_root("etc")
             .map_err(|s| format!("etc: status {s}"))?;
-        let file = fs
-            .lookup(etc, "console.conf", who)
+        // The helper reads without going through a file connection. Check
+        // the volume, parent and file before Fs::read (which assumes F1).
+        public::check_root(fs, etc, who).map_err(|s| format!("etc: status {s}"))?;
+        let file = public::resolve(fs, etc, "console.conf", who)
             .map_err(|s| format!("console.conf: status {s}"))?;
         fs.read(file, 0, sumi_config::console::FILE_MAX + 1)
             .map_err(|s| format!("console.conf: status {s}"))
@@ -369,17 +386,34 @@ pub type Random = fn() -> Result<[u8; 16], Status>;
 /// pool's read-only disk, for the rewind view.
 pub struct Served<D: Disk> {
     fs: Fs<D>,
-    conns: BTreeMap<u64, Conn>,
+    conns: public::Connections,
     mount: Mount,
     checks: Checks,
     view: D,
     random: Random,
-    /// Whether the menu's requests may read what administrators read
-    /// (`sumi_rescue::ADMIN_READS`; tests turn it on to keep that path tested).
-    admin_reads: bool,
+    /// One slot on this mount, shared by no other service instance.
+    authority: authority::Authority,
+    /// Never holds an extra disk or tree handle.
+    proposal: Option<actions::Proposal>,
+    /// From the immutable boot module alone. Missing or malformed pins
+    /// disable reinstall without disabling public recovery.
+    install_pin: Option<sumi_install::Pin>,
+    #[cfg(target_os = "sumi")]
+    verifier: Option<password::Endpoint>,
     /// The export disk's admission and session, for this pool (KuraFS 6K-1b, `export.rs`;
     /// its requests since 6K-6a, [`Served::export_request`]).
     export: Option<Export>,
+    copy: Option<copying::CopySession>,
+}
+
+impl<D: Disk> Served<RescueDisk<D>> {
+    /// Keep a counter, never a device handle, past the end of service.
+    /// Dropping the last connection and mount is part of the interval
+    /// being measured. A clean open alone cannot attest to later reads.
+    pub fn source_refusals(&self) -> impl Fn() -> u64 + use<D> {
+        let count = self.view.clone().into_inner().counter();
+        move || count.load(Ordering::Relaxed)
+    }
 }
 
 impl<D: Disk + Clone + 'static> Served<D> {
@@ -402,19 +436,28 @@ impl<D: Disk + Clone + 'static> Served<D> {
         }
         Served {
             fs,
-            conns: BTreeMap::new(),
+            conns: public::Connections::default(),
             mount,
             checks: Checks::default(),
             view,
             random,
-            admin_reads: sumi_rescue::ADMIN_READS,
+            authority: authority::Authority::default(),
+            proposal: None,
+            install_pin: None,
+            #[cfg(target_os = "sumi")]
+            verifier: None,
             export: None,
+            copy: None,
         }
     }
 
     /// The export disk's admission for this pool (6K-1b), opening the disk with `open`: its
     /// context is the mounted pool's (`/dev/blk0`, its UUID).
     pub fn with_export(mut self, open: crate::export::Opener) -> Self {
+        #[cfg(target_os = "sumi")]
+        {
+            self.install_pin = install::boot_pin();
+        }
         self.export = Some(Export::new(self.mount.uuid, open));
         self
     }
@@ -425,14 +468,28 @@ impl<D: Disk + Clone + 'static> Served<D> {
         self.export.as_mut()
     }
 
-    /// When the loop must next call [`Served::expire`]: an admitted export session's end.
+    /// Wake for the first expiring permission, including an unanswered
+    /// challenge while an independently admitted export is active.
     pub fn deadline(&self) -> Option<u64> {
-        self.export.as_ref().and_then(Export::deadline)
+        self.authority
+            .deadline()
+            .into_iter()
+            .chain(self.proposal.as_ref().map(|p| p.deadline))
+            .chain(self.checks.deadline())
+            .chain(self.export.as_ref().and_then(Export::deadline))
+            .chain(self.copy.as_ref().map(|c| c.deadline))
+            .min()
     }
 
-    /// The clock reached `now_ns`: an admitted export session past its consent lets the disk
-    /// go.
+    /// All deadlines are monotonic nanoseconds on the serving loop's clock.
     pub fn expire(&mut self, now_ns: u64) {
+        self.authority.expire(now_ns);
+        self.proposal.take_if(|p| now_ns >= p.deadline);
+        self.checks.expire(now_ns);
+        if let Some(copy) = self.copy.as_ref().filter(|c| now_ns >= c.deadline) {
+            let conn = copy.conn;
+            self.end_copy(conn);
+        }
         if let Some(x) = self.export.as_mut() {
             x.expire(now_ns);
         }
@@ -446,17 +503,13 @@ impl<D: Disk + Clone + 'static> Served<D> {
         RescueStatus { storage, pool }
     }
 
-    /// An open (module docs): `open::open`'s, for the rescue nodes only, with the new
-    /// connection confined read-only, so a write flag below it is refused.
+    /// Open a rescue node or a publicly reachable child. Each accepted
+    /// connection is confined read-only for its lifetime on this mount.
     pub fn open(&mut self, open: &OpenArgs<'_>) -> Result<u32, Status> {
         if open.from.is_none() && !rescue_node(open.path) {
             return Err(NOT_FOUND);
         }
-        let got = crate::open::open(&mut self.fs, &mut self.conns, open, || 0)?;
-        if let Some(c) = self.conns.get_mut(&open.conn) {
-            c.access = dir::Access::ReadOnly;
-        }
-        Ok(got)
+        self.conns.open(&mut self.fs, open)
     }
 
     /// The whole reply to the request `msg` (whose `header` decoded) on `conn` from `asker`,
@@ -468,9 +521,12 @@ impl<D: Disk + Clone + 'static> Served<D> {
         msg: &[u8],
         handles: usize,
         asker: Asker<'_>,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Vec<u8>>
+    where
+        D: Send,
+    {
         let status = self.status();
-        let c = self.conns.get_mut(&conn)?;
+        let c = self.conns.get(conn)?;
         let node = match c.at {
             At::Storage => {
                 return Some(answer_bytes(
@@ -487,12 +543,18 @@ impl<D: Disk + Clone + 'static> Served<D> {
         if let Some(reply) = self.menu_request(conn, header, msg, handles, asker) {
             return Some(reply);
         }
+        // An export offer always leads back through a fresh review.
+        if header.ordinal == rescue::EXPORT {
+            self.proposal = None;
+        }
         // The recovery export's requests (6K-6a), on the connection to the folder exported.
         if let Some(reply) = self.export_request(conn, node, header, msg, handles, asker) {
             return Some(reply);
         }
-        let c = self.conns.get_mut(&conn)?;
-        if let Some(code) = c.access.intercept(*header, msg, handles) {
+        let c = self.conns.get(conn)?;
+        // Already confined to ReadOnly. CONFINE can only reaffirm it.
+        let mut access = c.access;
+        if let Some(code) = access.intercept(*header, msg, handles) {
             return Some(status_bytes(header, code));
         }
         let (kind, read, who) = (c.kind, c.read, c.who.clone());
@@ -504,7 +566,7 @@ impl<D: Disk + Clone + 'static> Served<D> {
         let fs = &mut self.fs;
         Some(match (kind, header.ordinal) {
             (kind::DIR, dir::READ_DIR) => match ReadDir::decode(msg)
-                .and_then(|r| fs.read_dir(node, &who, r.cursor, dir::READ_DIR_MAX))
+                .and_then(|r| public::read_dir(fs, node, &who, r.cursor))
             {
                 Ok((names, next_cursor)) => {
                     let reply = ReadDirReply {
@@ -553,11 +615,8 @@ impl<D: Disk + Clone + 'static> Served<D> {
         })
     }
 
-    /// The reply to one of the menu's read-only requests on a tree connection (module docs),
-    /// or `None` when `header` names none of them. A request with handles is `BAD_MESSAGE`; the
-    /// rewind view is `ACCESS_DENIED` without the administrator's reads (it names the pool, its
-    /// commits, the homes that change and integrity findings); either may grow the heap, so it
-    /// finds room first (`NO_SPACE`, as `conn.rs` does).
+    /// Public inspection only. Reject the rewind ordinal before decoding
+    /// its private arguments and leave the authority slot untouched.
     fn menu_request(
         &mut self,
         conn: u64,
@@ -573,38 +632,27 @@ impl<D: Disk + Clone + 'static> Served<D> {
         if handles != 0 {
             return Some(status_bytes(header, BAD_MESSAGE));
         }
-        if ordinal == rescue::REWIND && !self.admin_reads {
+        if ordinal == rescue::REWIND {
             return Some(status_bytes(header, denied()));
         }
         if let Err(s) = heap_room() {
             return Some(status_bytes(header, s));
         }
-        Some(match ordinal {
-            rescue::REWIND => match RewindAsk::decode(msg) {
-                Ok(ask) => {
-                    let view = crate::rewind_view::answer(&mut self.view, ask);
-                    encoded(header, rescue::REWIND_MAX, |b| view.encode(b))
-                }
-                Err(s) => status_bytes(header, s),
-            },
-            _ => {
-                let page = KuraRequest::decode(msg).and_then(|q| {
-                    self.fs.inspect_read_only(
-                        &mut self.checks,
-                        conn,
-                        asker.stamp,
-                        &q,
-                        self.admin_reads,
-                        asker.wall,
-                        asker.clock,
-                        self.random,
-                    )
-                });
-                match page {
-                    Ok(p) => encoded(header, kura_wire::MAX, |b| p.encode(b)),
-                    Err(s) => status_bytes(header, s),
-                }
-            }
+        let page = KuraRequest::decode(msg).and_then(|q| {
+            self.fs.inspect_read_only(
+                &mut self.checks,
+                conn,
+                asker.stamp,
+                &q,
+                false,
+                asker.wall,
+                asker.clock,
+                self.random,
+            )
+        });
+        Some(match page {
+            Ok(p) => encoded(header, kura_wire::MAX, |b| p.encode(b)),
+            Err(s) => status_bytes(header, s),
         })
     }
 
@@ -620,7 +668,10 @@ impl<D: Disk + Clone + 'static> Served<D> {
         msg: &[u8],
         handles: usize,
         asker: Asker<'_>,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Vec<u8>>
+    where
+        D: Send,
+    {
         if header.ordinal != rescue::EXPORT {
             return None;
         }
@@ -637,7 +688,23 @@ impl<D: Disk + Clone + 'static> Served<D> {
             Ok(a) => a,
             Err(s) => return Some(status_bytes(header, s)),
         };
+        // Export progress and review text are for the original opener.
+        // A transferred connection alone cannot carry permission.
+        self.authority.closed(conn);
+        let copying = matches!(
+            ask,
+            ExportAsk::Select { .. }
+                | ExportAsk::Run { .. }
+                | ExportAsk::Poll { .. }
+                | ExportAsk::Cancel { .. }
+        );
+        if header.txid == 0 || (copying && !self.copy_caller(conn, asker.stamp)) {
+            return Some(status_bytes(header, denied()));
+        }
         let answer = match ask {
+            ExportAsk::Admit { .. } if self.copy.is_some() => {
+                refused(ExportRefusal::Order, "End the current export first.")
+            }
             ExportAsk::Inspect => self.export.as_mut()?.ask_inspect(conn),
             ExportAsk::Admit { digest, access } => {
                 self.export
@@ -649,13 +716,20 @@ impl<D: Disk + Clone + 'static> Served<D> {
                 best_effort,
                 skip_collisions,
             } => self.export_plan(conn, node, &target, best_effort, skip_collisions, asker),
-            ExportAsk::End => self.export.as_mut()?.ask_end(conn),
+            ExportAsk::Select { ref owner, .. } if !owner.is_empty() => {
+                return Some(status_bytes(header, denied()));
+            }
+            ExportAsk::Select { .. } => self.select_public(conn, node, ask, asker),
+            ExportAsk::Run { token, privacy } => self.run_export(conn, asker, token, privacy, None),
+            ExportAsk::Poll { token } => self.poll_copy(conn, asker, token, false),
+            ExportAsk::Cancel { token } => self.poll_copy(conn, asker, token, true),
+            ExportAsk::End => self.end_copy(conn),
         };
         Some(encoded(header, rescue::EXPORT_MAX, |b| answer.encode(b)))
     }
 
     /// The plan of the export of `node` (the connection's folder) into `target`: only what
-    /// everyone may read (`select_public`, owner ruling 20), the zone from the pool's own
+    /// everyone and the opener may read ([`PublicAccess`]), the zone from the pool's own
     /// `/etc/console.conf`, then `export::wire`'s plan.
     fn export_plan(
         &mut self,
@@ -681,27 +755,33 @@ impl<D: Disk + Clone + 'static> Served<D> {
             Ok(_) => return source_refused("Choose a folder, not a file."),
             Err(_) => return source_refused("The folder could not be read."),
         }
-        // The connection was opened through the tree as the console, whose every directory
-        // on the way was searched for it (`Fs::lookup`), so the folder is reachable; whether
-        // everyone may list it, and all below it, is `select_public`'s to judge.
-        let selection = match select_public(self.fs.pool_mut(), View::Live, vol, obj, true) {
+        // Only public::Connections can install a tree connection. Bind the
+        // ancestry proof to this exact node on the same immutable mount and
+        // use its opener for every descendant, never the request's sender.
+        let Some(c) = self.conns.get(conn) else {
+            return source_refused("The folder is no longer open.");
+        };
+        let reachable = self.mount.read_only && c.at == At::Tree(node);
+        let selection = match PublicAccess::new(&c.who).select(
+            self.fs.pool_mut(),
+            View::Live,
+            vol,
+            obj,
+            reachable,
+        ) {
             Ok(s) => s,
             Err(_) => return source_refused("The pool could not be read: nothing is exported."),
         };
         if private_folder(&selection) {
             return source_refused(
-                "Not everyone may read this folder, and the recovery console exports only what                  everyone may read.",
+                "Not everyone may read this folder. Choose a public folder for this preview.",
             );
         }
-        let zone = match self.conns.get(&conn).map(|c| c.who.clone()) {
-            Some(who) => pool_zone(&mut self.fs, &who),
-            None => sumi_tz::Rule::UTC,
+        let zone = pool_zone(&mut self.fs, &c.who);
+        let Some(parts) = rescue::target_parts(target) else {
+            return source_refused("Choose a valid folder on the export disk.");
         };
-        let target = rescue::target_parts(target)
-            .unwrap_or_default()
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let target = parts.into_iter().map(String::from).collect();
         let ask = PlanAsk {
             source: SourceId {
                 pool: self.mount.uuid,
@@ -724,8 +804,11 @@ impl<D: Disk + Clone + 'static> Served<D> {
 
     /// The connection `conn` closed: a check its starter last polled on ends with it.
     pub fn closed(&mut self, conn: u64) {
-        self.conns.remove(&conn);
+        self.authority.closed(conn);
+        self.proposal.take_if(|p| p.connection() == conn);
+        self.conns.close(conn);
         self.checks.closed(conn);
+        self.copy.take_if(|c| c.conn == conn);
         // The export session it owned ends with it (6K-1b).
         if let Some(x) = self.export.as_mut() {
             x.connection_closed(conn);

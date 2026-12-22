@@ -2,12 +2,13 @@
 
 [Full Sumi roadmap · Phases 1–16](../specs/2026-12-06-os-design.md#7-roadmap-phases-each-ends-in-something-visible)
 
-**21 December 2026 · main at `4dc2f228`**
+**KuraFS Stage 7 integration · main at `8b73c696` and Stage 7 at `60b202ea`**
 
 **Next visual review is 9.11 K5** after the K2–K4 implementation. Recovery and
-release qualification remain open. On the storage side, start with the
-[Stage 7 carryover](#order-after-stage-4) and the
-[owner questions](2026-12-20-kurafs-open-questions.md).
+release qualification remain open. For storage, the
+[Stage 7 plan](2026-12-21-sumi-kura-stage7-plan.md) records the implementation
+and the [evidence map](2026-12-21-sumi-kura-stage7-evidence.md) lists the
+checks still needed for qualification.
 
 Checked items record work on main. Release decisions are tracked separately
 in the [desktop review](../../desktop-release.md) and
@@ -52,16 +53,19 @@ separate from the application milestones below.
 - [x] Stage 6 landed integrity checks, repair, scrub, status, rescue
   startup and parts of recovery and provisioning. The final tree had
   host checks and guest builds only. No guest suite ran at merge.
-- [ ] **Stage 7 verification.** Investigate the listed host failures,
-  run the outstanding guest boots and complete the 6N campaigns.
-  Resolve Edit preinstallation across disk creation paths and rerun
-  `desktop_editor_bundles`.
-- [ ] **Stage 7 implementation.** Finish export execution, menus and
-  `kura copy-out`, rewind and rescue keep/discard, preserving reinstall,
-  erase-and-install and cleanup. Follow the
-  [full carryover list](2026-12-17-sumi-kura-stage6-plan.md#moved-to-stage-7)
-  and keep the [recorded defaults](2026-12-20-kurafs-open-questions.md)
-  in force pending owner decisions.
+- [x] [S3](2026-12-21-sumi-s2-baseline.md#s3-follow-up) covered the seven
+  host failures. The [owner decisions](../specs/2026-12-21-sumi-kura-stage7-design.md#owner-decisions)
+  settle the recovery and retention questions.
+- [x] **Stage 7 implementation.** The [recovery design](../specs/2026-12-21-sumi-kura-stage7-design.md)
+  covers the independent console, protected reads, menu export, trial
+  decisions and guarded rewind. The implementation also includes preserving
+  reinstall, blank-disk installation, first boot, Edit provisioning, storage
+  warnings and the [manual qualification runner](../../engineering/kurafs/qualification.md).
+  Erasing an existing installation stays with the dedicated installer.
+- [ ] **Stage 7 verification.** Repeat focused host and guest checks,
+  including `desktop_editor_bundles`. Complete the
+  [qualification matrix and addendum](2026-12-21-sumi-kura-stage7-qualification.md)
+  on one revision. Full suites and 6N campaigns remain held.
 
 Later work also includes the update service, second pools, adopt, send,
 serial rescue and configurable health notification actions after networking.

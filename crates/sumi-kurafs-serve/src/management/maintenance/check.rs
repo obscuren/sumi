@@ -31,10 +31,44 @@ pub struct Checks {
     session: Option<Session>,
 }
 
-/// Neither the token nor a public revision delegates authority: a poll
-/// must also carry the starter's stamp.
+/// Online approval reaches the service before the polling connection
+/// exists. Rescue starts on the tree connection itself. Bind that exact
+/// connection, the whole kernel stamp and the allowed detail level at
+/// start so that a later poll cannot change the audience of the result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reader {
+    Online(u32, u64, u64),
+    Rescue {
+        conn: u64,
+        stamp: Stamp,
+        admin_reads: bool,
+    },
+}
+
+impl Reader {
+    fn online(s: &Stamp) -> Self {
+        Self::Online(s.uid, s.app, s.pid)
+    }
+
+    fn public(self) -> bool {
+        matches!(
+            self,
+            Self::Rescue {
+                admin_reads: false,
+                ..
+            }
+        )
+    }
+
+    /// Keep the real revision in the session for cut validation. Public
+    /// replies need only the opaque token to continue a check.
+    fn visible_revision(self, revision: u64) -> u64 {
+        if self.public() { 0 } else { revision }
+    }
+}
+
 struct Session {
-    sender: (u32, u64, u64),
+    reader: Reader,
     mount: Arc<()>,
     token: u64,
     pool: [u8; 16],
@@ -42,8 +76,8 @@ struct Session {
     requested: u64,
     expires: u64,
     started: bool,
-    /// The connection of the latest poll: closing it abandons the check.
-    conn: Option<u64>,
+    /// The latest online poll. A rescue connection never migrates.
+    online_conn: Option<u64>,
     scan: Scan,
 }
 
@@ -66,17 +100,20 @@ impl Checks {
         }
     }
 
-    /// The starter's latest poll came on `conn`.
+    /// The online starter's latest poll came on `conn`.
     pub fn attach(&mut self, conn: u64) {
         if let Some(s) = &mut self.session {
-            s.conn = Some(conn);
+            s.online_conn = Some(conn);
         }
     }
 
-    /// `conn` closed. If the starter last polled on it, the client is gone:
-    /// drop the session and its pin now, not at the deadline. Whether it did.
+    /// Cancel immediately on loss of the online caller's last polling
+    /// connection or the rescue caller's original connection.
     pub fn closed(&mut self, conn: u64) -> bool {
-        if self.session.as_ref().is_some_and(|s| s.conn == Some(conn)) {
+        if self.session.as_ref().is_some_and(|s| match s.reader {
+            Reader::Online(..) => s.online_conn == Some(conn),
+            Reader::Rescue { conn: owner, .. } => owner == conn,
+        }) {
             self.session = None;
             return true;
         }
@@ -93,10 +130,6 @@ impl Checks {
     }
 }
 
-fn who(s: &Stamp) -> (u32, u64, u64) {
-    (s.uid, s.app, s.pid)
-}
-
 impl<D: Disk> Fs<D> {
     pub(super) fn begin_check(
         &mut self,
@@ -106,7 +139,7 @@ impl<D: Disk> Fs<D> {
         clock: u64,
     ) -> Result<Page, Status> {
         let random = (self.random_id)()?;
-        self.begin_check_with(checks, s, q, clock, random)
+        self.begin_check_with(checks, Reader::online(s), q, clock, random)
     }
 
     /// [`begin_check`](Self::begin_check) with the session's token taken from `random`'s
@@ -115,7 +148,7 @@ impl<D: Disk> Fs<D> {
     pub(super) fn begin_check_with(
         &mut self,
         checks: &mut Checks,
-        s: &Stamp,
+        reader: Reader,
         q: &Request,
         clock: u64,
         random: [u8; 16],
@@ -130,7 +163,7 @@ impl<D: Disk> Fs<D> {
         }
         let revision = self.pool.last_commit();
         checks.session = Some(Session {
-            sender: who(s),
+            reader,
             mount: self.identity.clone(),
             token,
             pool: self.pool.uuid(),
@@ -138,11 +171,11 @@ impl<D: Disk> Fs<D> {
             requested: q.revision,
             expires: clock.checked_add(TTL).ok_or(BUSY)?,
             started: false,
-            conn: None,
+            online_conn: None,
             scan: Scan::default(),
         });
         report(
-            revision,
+            reader.visible_revision(revision),
             token,
             "Check requested. Coverage incomplete.".into(),
         )
@@ -185,13 +218,26 @@ impl<D: Disk> Fs<D> {
     where
         D: Clone + 'static,
     {
+        self.poll_check_with(checks, Reader::online(s), q, clock)
+    }
+
+    pub(super) fn poll_check_with(
+        &mut self,
+        checks: &mut Checks,
+        reader: Reader,
+        q: &Request,
+        clock: u64,
+    ) -> Result<Page, Status>
+    where
+        D: Clone + 'static,
+    {
         q.validate()?;
         checks.expire(clock);
         let check = checks.session.as_ref().ok_or_else(denied)?;
         if q.op != Op::Check
             || q.value != check.token
             || q.revision != check.requested
-            || who(s) != check.sender
+            || reader != check.reader
             || clock < check.expires.saturating_sub(TTL)
         {
             return Err(denied());
@@ -201,10 +247,9 @@ impl<D: Disk> Fs<D> {
             return Err(BUSY);
         }
         check.expires = clock.checked_add(TTL).ok_or(BUSY)?;
-        // A check only reads and reports counts, and consume already bound the
-        // approval to its revision. It diagnoses the cut its first turn pins,
-        // so a commit before that turn (a client's write, or maintenance once
-        // the approval's hold ended) costs no second approval.
+        // An online check diagnoses the cut its first turn pins. A commit
+        // before that turn costs no second approval. Rescue reads a fixed
+        // cut on a read-only mount and never pins it for a writer.
         if !check.started {
             check.revision = self.pool.last_commit();
         }
@@ -218,7 +263,7 @@ impl<D: Disk> Fs<D> {
         let Some(result) = step else {
             check.started = true;
             let pending = report(
-                check.revision,
+                reader.visible_revision(check.revision),
                 check.token,
                 "Checking. Coverage incomplete.".into(),
             )?;
@@ -238,6 +283,17 @@ impl<D: Disk> Fs<D> {
             self.pool.note_diagnosed_fault();
             "completed with findings"
         };
+        // Only a completed observation of this cut can give a verdict.
+        // Select fixed text before formatting any administrative data,
+        // including fault counts and the identity of the checked commit.
+        if reader.public() {
+            let text = if clean {
+                "Check completed. No damage found. No repairs."
+            } else {
+                "Check completed with findings. No repairs."
+            };
+            return report(0, 0, text.into());
+        }
         // Counts only: a damaged item's name or owner stays private.
         let r = result.report;
         report(

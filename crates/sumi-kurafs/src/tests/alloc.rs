@@ -212,6 +212,23 @@ fn most_data(a: &mut Alloc) -> u64 {
 }
 
 #[test]
+fn only_usable_rewind_blocks_count_toward_a_diagnosis() {
+    let mut a = fresh();
+    let page = |a: &mut Alloc| a.alloc(ChunkKind::Data, 1, Purpose::Freeing).unwrap();
+    let due = page(&mut a);
+    let held = page(&mut a);
+    let recent = page(&mut a);
+    let wipe = page(&mut a);
+    a.release(due, 1, 1).unwrap();
+    a.release(held, 1, 2).unwrap();
+    a.release(recent, 1, 3).unwrap();
+    a.release_wipe(wipe, 1, 2).unwrap();
+    assert_eq!(a.rewind_blocks(1, 2), [(held, 1)]);
+    a.hold(held / CB);
+    assert!(a.rewind_blocks(1, 2).is_empty());
+}
+
+#[test]
 fn an_ordinary_pool_is_pressed_by_its_own_kind_alone() {
     // R18 as before 6K-4b: a data call refused while only metadata is pending, and that needs
     // no metadata, raises no pressure on an ordinary pool, though the places it needs are

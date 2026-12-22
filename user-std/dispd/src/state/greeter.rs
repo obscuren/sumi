@@ -101,6 +101,9 @@ pub struct Form<'a> {
     pub dots: usize,
     pub password: bool,
     pub locked: bool,
+    /// Initial storage choice reported by the authenticated login
+    /// service. The greeter can explain it but cannot change it.
+    pub trial_boot: bool,
     pub pointer: Option<(u32, u32)>,
     /// A pointer button is held: the arrow's ink and paper swap, as on the desktop.
     pub held: bool,
@@ -116,6 +119,7 @@ pub(super) struct Gate {
     pressed: Option<u8>,
     serial: u64,
     phase: Phase,
+    trial_boot: bool,
     user: Option<String>,
     ticket: [u8; 16],
     choice: Option<(&'static str, [u8; 16])>,
@@ -148,6 +152,7 @@ impl Gate {
             pressed: None,
             serial: 0,
             phase: Phase::Offline,
+            trial_boot: false,
             user: None,
             ticket: [0; 16],
             choice: None,
@@ -491,6 +496,7 @@ impl State {
             dots: g.secret.chars().count(),
             password: g.password,
             locked: g.user.is_some(),
+            trial_boot: g.trial_boot,
             pointer: g.pointer,
             held: g.held,
             shutdown_focus: g.shutdown_focus,
@@ -799,7 +805,12 @@ impl State {
             return Ok(false);
         }
         match (g.phase, m.kind) {
-            (Phase::Offline, Kind::Ready) => g.enter(Phase::Entry),
+            // Only the initial handshake can mark this boot. A
+            // reconnect creates a fresh Gate, clearing any stale signal.
+            (Phase::Offline, Kind::Ready | Kind::TrialReady) => {
+                g.trial_boot = m.kind == Kind::TrialReady;
+                g.enter(Phase::Entry);
+            }
             // KuraFS 6M-3b-2: no login until the first administrator exists.
             (Phase::Offline, Kind::Setup) => g.enter(Phase::Setup),
             (Phase::Setup, Kind::Ready) => g.enter(Phase::Entry),

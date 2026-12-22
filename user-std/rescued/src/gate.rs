@@ -11,7 +11,7 @@
 //! 3. While the banner waits, `init`'s word changes it: the banner is shown again.
 //! 4. The program ends: the session ends (`main.rs` kills its job) and the console hands over
 //!    again, so the banner comes back; if the menu ended with
-//!    [`MENU_EXIT_SHELL`](sumi_rescue::MENU_EXIT_SHELL), the next handover starts the shell.
+//!    [`MENU_EXIT_SHELL`], the next handover starts the shell.
 //! 5. The input ends (Ctrl+D on an empty line) at the banner: the session ends.
 
 use std::collections::BTreeSet;
@@ -20,6 +20,7 @@ use sumi_rescue::{Access, Cause, MENU_EXIT_SHELL};
 
 use crate::handoff::Told;
 use crate::screen::{SHELL_STARTS, banner};
+use crate::view;
 
 /// A program `rescued` starts on a console.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +48,8 @@ pub enum Act {
     Write(String),
     /// Start this program on the console, with its session connection and job.
     Start(Program),
+    /// A confirmed request from the local boot menu only.
+    Control(sumi_proto::rescue::Control),
     /// End the session: the console hangs up and hands over again.
     HangUp,
 }
@@ -89,6 +92,9 @@ impl Gate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rescued {
     told: Told,
+    /// The storage report and this service's namespace are independent.
+    /// Optional mounts absent at startup cannot appear in this view later.
+    pool: bool,
     menu: bool,
     /// The consoles whose menu asked for the shell: their next handover starts it.
     shell_next: BTreeSet<u8>,
@@ -99,6 +105,7 @@ impl Rescued {
     pub fn new(menu: bool) -> Rescued {
         Rescued {
             told: Told::Waiting,
+            pool: false,
             menu,
             shell_next: BTreeSet::new(),
         }
@@ -109,9 +116,17 @@ impl Rescued {
     }
 
     /// `init`'s word changed what is known (`main.rs` folds it with [`Told::after`] and
-    /// [`Told::closed`]).
-    pub fn tell(&mut self, told: Told) {
+    /// [`Told::closed`]). Keep the report intact even if none of its trees
+    /// opens in this service's view. A restart gets a fresh view and report.
+    pub fn tell(&mut self, told: Told, opens: impl FnMut(&str) -> bool) {
         self.told = told;
+        self.pool = view::readable_paths(told.access(), opens).next().is_some();
+    }
+
+    /// The launch can lose more mounts after the banner. It cannot grant
+    /// reads the banner withheld, even if a failed probe would now succeed.
+    pub fn view_access(&self, program: Program) -> Option<Access> {
+        program.access().filter(|_| self.pool)
     }
 
     /// Console `console` handed its session over and its job is in front.
@@ -131,13 +146,16 @@ impl Rescued {
             console,
             stage: Stage::Banner,
         };
-        (gate, vec![Act::Write(banner(self.told, self.menu))])
+        (
+            gate,
+            vec![Act::Write(banner(self.told, self.menu, self.pool))],
+        )
     }
 
     /// `init`'s word came while `gate`'s banner shows: it is shown again.
     pub fn retold(&self, gate: &Gate) -> Vec<Act> {
         if gate.stage == Stage::Banner {
-            vec![Act::Write(banner(self.told, self.menu))]
+            vec![Act::Write(banner(self.told, self.menu, self.pool))]
         } else {
             Vec::new()
         }
@@ -181,6 +199,22 @@ impl Rescued {
         let mut acts = Vec::new();
         if menu {
             acts.push(Act::Write(crate::screen::MENU_RESET.into()));
+            // This status comes from the supervised boot menu. A command
+            // run by a shell can exit with any code and has no such route.
+            if gate.console == 1
+                && let Some(code) = code.and_then(|n| u8::try_from(n).ok())
+            {
+                use sumi_proto::rescue::Control;
+                let request = match code {
+                    sumi_rescue::MENU_EXIT_RESCAN => Some(Control::Rescan),
+                    sumi_rescue::MENU_EXIT_RESTART => Some(Control::Restart),
+                    sumi_rescue::MENU_EXIT_SHUTDOWN => Some(Control::ShutDown),
+                    _ => None,
+                };
+                if let Some(request) = request {
+                    acts.push(Act::Control(request));
+                }
+            }
         }
         acts.push(Act::HangUp);
         acts
@@ -200,6 +234,33 @@ mod tests {
 
     const KNOWN: Told = Told::Known(Cause::NoSystem, Access::Admitted);
 
+    #[test]
+    fn only_a_normal_exit_of_the_live_local_menu_can_request_control() {
+        use sumi_proto::rescue::Control;
+        for (code, action) in [
+            (11, Control::Rescan),
+            (12, Control::Restart),
+            (13, Control::ShutDown),
+        ] {
+            for (menu, console) in [(false, 1), (true, 2), (true, 1)] {
+                let mut r = Rescued::new(menu);
+                r.tell(KNOWN, |_| true);
+                for status in [None, Some(-1), Some(code + 256), Some(code)] {
+                    let (mut g, _) = r.attach(console);
+                    r.line(&mut g);
+                    let acts = r.ended(&mut g, status);
+                    let expected = menu && console == 1 && status == Some(code);
+                    assert_eq!(acts.contains(&Act::Control(action)), expected);
+                    assert!(r.ended(&mut g, Some(code)).is_empty());
+                }
+                let (mut g, _) = r.attach(console);
+                r.line(&mut g);
+                r.gone(&mut g);
+                assert!(r.ended(&mut g, Some(code)).is_empty());
+            }
+        }
+    }
+
     fn written(acts: &[Act]) -> String {
         acts.iter()
             .filter_map(|a| match a {
@@ -214,7 +275,7 @@ mod tests {
     #[test]
     fn enter_starts_the_menu_with_the_cause_and_access() {
         let mut r = Rescued::new(true);
-        r.tell(KNOWN);
+        r.tell(KNOWN, |_| true);
         let (mut g, acts) = r.attach(1);
         assert!(written(&acts).contains("boot: rescue for NoSystem, access Admitted"));
         assert!(written(&acts).ends_with(&format!("{PROMPT_MENU}\n")));
@@ -242,7 +303,7 @@ mod tests {
     #[test]
     fn the_menu_asks_for_the_shell_on_its_console() {
         let mut r = Rescued::new(true);
-        r.tell(Told::Known(Cause::Asked, Access::ReadOnly));
+        r.tell(Told::Known(Cause::Asked, Access::ReadOnly), |_| true);
         let (mut g, _) = r.attach(1);
         r.line(&mut g);
         assert_eq!(
@@ -286,12 +347,12 @@ mod tests {
         assert!(written(&acts).ends_with(&format!("{PROMPT_WAITING}\n")));
         assert_eq!(r.line(&mut g), [Act::Start(Program::Shell(None))]);
         let mut r = Rescued::new(true);
-        r.tell(Told::Lost);
+        r.tell(Told::Lost, |_| panic!("no report"));
         let (mut g, acts) = r.attach(1);
         assert!(written(&acts).ends_with(&format!("{PROMPT_SHELL}\n")));
         assert_eq!(r.line(&mut g), [Act::Start(Program::Shell(None))]);
         let mut r = Rescued::new(false);
-        r.tell(KNOWN);
+        r.tell(KNOWN, |_| true);
         let (mut g, acts) = r.attach(1);
         assert!(written(&acts).ends_with(&format!("{PROMPT_SHELL}\n")));
         assert_eq!(
@@ -312,7 +373,7 @@ mod tests {
     fn the_banner_follows_inits_word() {
         let mut r = Rescued::new(true);
         let (mut g, _) = r.attach(1);
-        r.tell(KNOWN);
+        r.tell(KNOWN, |_| true);
         let acts = r.retold(&g);
         assert!(written(&acts).contains("boot: rescue for NoSystem"));
         assert_eq!(
@@ -320,6 +381,55 @@ mod tests {
             [Act::Start(Program::Menu(Cause::NoSystem, Access::Admitted))]
         );
         assert!(r.retold(&g).is_empty());
+    }
+
+    #[test]
+    fn no_pool_keeps_the_report_without_promising_reads() {
+        let mut r = Rescued::new(true);
+        let (mut g, _) = r.attach(1);
+        r.tell(KNOWN, |_| false);
+        let b = written(&r.retold(&g));
+        assert_eq!(r.told(), KNOWN);
+        assert!(b.contains("boot: rescue for NoSystem, access Admitted"));
+        assert!(!b.contains(sumi_rescue::CONSOLE_ACCESS));
+        assert!(!b.contains(Access::Admitted.explain()));
+        assert!(b.contains(crate::screen::NOTHING_READ));
+        assert!(b.contains(crate::screen::NO_POOL_VIEW));
+        let menu = Program::Menu(Cause::NoSystem, Access::Admitted);
+        assert_eq!(r.line(&mut g), [Act::Start(menu)]);
+        assert_eq!(r.view_access(menu), None);
+        let kept = view::keeps(r.view_access(menu), |_| Vec::new(), |_| panic!("withheld"));
+        assert_eq!(kept, ["/boot"]);
+
+        // A shell requested by the menu takes the same restricted view.
+        r.ended(&mut g, Some(i32::from(MENU_EXIT_SHELL)));
+        let shell = Program::Shell(Some(Access::Admitted));
+        assert_eq!(r.attach(1).1.last(), Some(&Act::Start(shell)));
+        assert_eq!(r.view_access(shell), None);
+        assert!(written(&r.attach(2).1).contains(crate::screen::NO_POOL_VIEW));
+
+        // A restarted service may have received a newly bound optional tree.
+        let mut restarted = Rescued::new(true);
+        restarted.tell(KNOWN, |p| p == "/pool/home");
+        assert!(written(&restarted.attach(1).1).contains(sumi_rescue::CONSOLE_ACCESS));
+        assert_eq!(restarted.view_access(menu), Some(Access::Admitted));
+        assert_eq!(restarted.view_access(shell), Some(Access::Admitted));
+    }
+
+    #[test]
+    fn a_hold_never_probes_the_pool() {
+        for cause in Cause::ALL {
+            for access in Access::ALL {
+                let told = Told::Known(cause, access);
+                if told.access().unwrap().no_read().is_some() {
+                    let mut r = Rescued::new(true);
+                    r.tell(told, |_| panic!("{told:?}"));
+                    let b = written(&r.attach(1).1);
+                    assert!(!b.contains(crate::screen::NO_POOL_VIEW));
+                    assert_eq!(r.view_access(Program::Menu(cause, access)), None);
+                }
+            }
+        }
     }
 
     /// The end of the input at the banner hangs up; a program's end or the input's end does

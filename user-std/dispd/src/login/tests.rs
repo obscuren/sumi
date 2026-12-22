@@ -28,6 +28,7 @@ fn form<'a>(phase: Phase, name: &'a str, locked: bool) -> Form<'a> {
         dots: 8,
         password: true,
         locked,
+        trial_boot: false,
         pointer: None,
         held: false,
         shutdown_focus: false,
@@ -50,6 +51,35 @@ fn at(fb: &[u32], x: u32, y: u32) -> u32 {
 
 fn px(c: Rgb) -> u32 {
     XRGB.pixel(c.0, c.1, c.2)
+}
+
+/// The notice fits between the seal and the login box, even on the
+/// smallest supported desktop. It must leave the fields and buttons in
+/// exactly the same place and never appear over a locked user's name.
+#[test]
+fn the_trial_notice_fits_above_the_login_box() {
+    for s in TRIAL_LINES {
+        assert!(fits(s), "{s}");
+    }
+    assert!(TRIAL_LINES[1].contains("old default"));
+    assert!(TRIAL_LINES[2].contains("kura system keep"));
+    let mut f = form(Phase::Entry, "", false);
+    let ordinary = screen(&f, XRGB);
+    f.trial_boot = true;
+    let trial = screen(&f, XRGB);
+    let y = (H / 2) as usize;
+    let width = W as usize;
+    assert_eq!(trial[..(y - 60) * width], ordinary[..(y - 60) * width]);
+    assert_eq!(trial[y * width..], ordinary[y * width..]);
+    for i in 0..3 {
+        let row = (y - 57 + 18 * i) * width;
+        let area = row..row + 18 * width;
+        assert_ne!(trial[area.clone()], ordinary[area]);
+    }
+    f.locked = true;
+    let locked = screen(&f, XRGB);
+    f.trial_boot = false;
+    assert_eq!(locked, screen(&f, XRGB));
 }
 
 /// KuraFS 6M-3b-2 and phase 9.11 K1: the setup lines, and every other phase's lines and

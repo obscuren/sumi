@@ -79,7 +79,8 @@ fn a_format_on_a_blank_disk_names_the_disk() {
 fn every_action_that_asks_gets_a_prompt() {
     for action in Action::ALL {
         // A rewind's code is its preview's (`rewind_takes_the_previews_code`).
-        let asks = action.confirmation() != Confirmation::None && action != Action::Rewind;
+        let asks = action.confirmation() != Confirmation::None
+            && !matches!(action, Action::Rewind | Action::InstallBlank);
         assert_eq!(
             Confirm::new(action, &target()).is_some(),
             asks,
@@ -231,7 +232,12 @@ fn every_refusal_says_nothing_changed() {
 /// trial start and provisioning. Everything else writes nothing and asks nothing.
 #[test]
 fn each_action_takes_the_confirmation_the_contract_names() {
-    let typed = [Action::Rewind, Action::Format, Action::EraseInstall];
+    let typed = [
+        Action::Rewind,
+        Action::Format,
+        Action::EraseInstall,
+        Action::InstallBlank,
+    ];
     for action in AFFIRM {
         assert_eq!(action.confirmation(), Confirmation::Affirm, "{action:?}");
         assert!(action.writes(), "{action:?}");

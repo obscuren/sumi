@@ -185,8 +185,8 @@ fn log_addresses(log: Handle) {
 }
 
 /// The boot module's installation pin (KuraFS 6M-1b; invariant K-R1): logs whether
-/// `/boot/etc/install.pin` is there and parses strictly. Nothing on Sumi trusts it yet (6M-4's
-/// rescue media reader will).
+/// `/boot/etc/install.pin` is there and parses strictly. The rescue storage
+/// service uses the same decoder before examining installation media.
 fn log_install_pin(log: Handle) {
     let path = format!("/boot/{}", sumi_install::PIN_PATH);
     match std::fs::read(&path) {

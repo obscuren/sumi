@@ -89,7 +89,7 @@ fn attaching_the_run_disk_changes_no_byte_in_any_state() {
             let (_guard, selected) = lock_run_disk(&path).unwrap();
             assert_eq!(selected.is_some(), name != "missing", "{name}");
             // What the launcher then does: build the command from the selection alone.
-            let cmd = crate::qemu::run_command(&root, selected);
+            let cmd = crate::qemu::run_command(&root, selected, None).unwrap();
             let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
             assert_eq!(
                 args.iter().any(|a| a.contains("disk0")),

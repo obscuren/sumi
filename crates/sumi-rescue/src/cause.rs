@@ -6,7 +6,7 @@
 /// cause of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
-    /// Shift was held at startup.
+    /// The operator requested recovery through the boot image or the Shift key.
     Asked,
     /// Missing device: no block device, or it was lost.
     NoDevice,
@@ -77,10 +77,10 @@ impl Cause {
     /// A short plain explanation for the console.
     pub fn explain(self) -> &'static str {
         match self {
-            Cause::Asked => "You held Shift while Sumi started, so the recovery menu opened.",
+            Cause::Asked => "You requested recovery when Sumi started.",
             Cause::NoDevice => "No storage disk was found.",
             Cause::Unreadable => "A storage disk was found, but it cannot be read.",
-            Cause::Blank => "The storage disk is empty: it has no partitions.",
+            Cause::Blank => "Sumi found no partition table. The disk may still contain data.",
             Cause::BadPartitionTable => "The disk's partition table is damaged.",
             Cause::NoPartition => "The disk has no Sumi storage partition.",
             Cause::NoLabel => {
@@ -191,6 +191,15 @@ impl Cause {
 mod tests {
     use super::*;
     use alloc::format;
+
+    /// Both an explicit recovery launch and a physical Shift request use the same
+    /// hand-off. A user who made the first request may have no keyboard attached.
+    #[test]
+    fn requested_recovery_does_not_claim_a_key_was_held() {
+        let explanation = Cause::Asked.explain();
+        assert!(explanation.contains("recovery"));
+        assert!(!explanation.contains("held Shift"), "{explanation}");
+    }
 
     /// 6J-6: every cause has one byte, 1 to the number of causes, each its own (the bytes of
     /// the first 17 as they were before 6L-2b, `NoDefaultSystem` the next), and one name, the

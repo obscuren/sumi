@@ -132,8 +132,8 @@ impl<D: Disk> Pool<D> {
     /// Whether the sealed system `system` (found by
     /// [`Pool::sealed_system`]) may be a trial (arm, keep): compatible with
     /// this system and pool (6L-3b, owner ruling 2026-12-19,
-    /// `Pool::compatibility`), else `Invalid`. Reads its manifest; writes
-    /// nothing.
+    /// `Pool::compatibility`), else `Invalid`. Reads the manifest and
+    /// stored data without changing either.
     fn compatible_system(&mut self, system: Guid) -> Result<(), Error> {
         let vol = self.system_volume(system).map_err(|_| Error::Invalid)?;
         self.compatibility(vol).map_err(|_| Error::Invalid)
@@ -235,6 +235,18 @@ impl<D: Disk> Pool<D> {
     /// fall back on; a second arm while one is armed is `Busy`; a consumed
     /// trial is replaced.
     pub fn arm_trial(&mut self, system: Guid) -> Result<(), Error> {
+        self.arm_trial_if(system, || true)
+    }
+
+    /// Preserving reinstall must check its source again *after* reading
+    /// the potentially large account and service records. Once the first
+    /// selector page is written, finish the paired publication even if
+    /// the medium disappears. The durable system is self-contained.
+    pub(super) fn arm_trial_if(
+        &mut self,
+        system: Guid,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), Error> {
         self.writable()?;
         if self.uncommitted() {
             return Err(Error::Busy);
@@ -245,10 +257,16 @@ impl<D: Disk> Pool<D> {
             (None, _) => Err(Error::NotFound),
             (Some(d), _) if d == system => Err(Error::Invalid),
             (_, TrialState::Armed(_)) => Err(Error::Busy),
-            _ => compatible.map(|()| InstallRecord {
-                trial: TrialState::Armed(system),
-                ..*r
-            }),
+            _ => {
+                compatible?;
+                if !current() {
+                    return Err(Error::ReadOnly);
+                }
+                Ok(InstallRecord {
+                    trial: TrialState::Armed(system),
+                    ..*r
+                })
+            }
         })
         .map(|_| ())
     }
@@ -257,13 +275,21 @@ impl<D: Disk> Pool<D> {
     /// (both copies flushed and read back) and its system is returned, to
     /// be booted once, as a [`StartedTrial`] for this start's
     /// `system_to_serve` (6L-2). `None` when nothing is armed; nothing is
-    /// written. An error means the trial must not be started.
+    /// written. The service data must be committed and compatible (7D).
+    /// An error means the trial must not be started.
     pub fn consume_trial(&mut self) -> Result<Option<StartedTrial>, Error> {
         self.writable()?;
         let record = self.install.ok_or(Error::Invalid)?;
         let TrialState::Armed(system) = record.trial else {
             return Ok(None);
         };
+        // The selector lives outside the trees. Never change it using a
+        // service format we cannot validate. A broken trial image can
+        // still be consumed once and refused at handoff, as K-L2 requires.
+        if self.uncommitted() {
+            return Err(Error::Busy);
+        }
+        self.trial_data().map_err(|_| Error::Invalid)?;
         self.publish_install(|r| {
             Ok(InstallRecord {
                 trial: TrialState::Consumed(system),
@@ -283,6 +309,11 @@ impl<D: Disk> Pool<D> {
         let Some(TrialState::Consumed(system)) = self.install.map(|r| r.trial) else {
             return Err(Error::Invalid);
         };
+        // Validating an unsaved service record could promote a default
+        // whose durable inputs still require an unsupported migration.
+        if self.uncommitted() {
+            return Err(Error::Busy);
+        }
         self.sealed_system(system)?;
         self.compatible_system(system)?;
         self.publish_install(|r| {

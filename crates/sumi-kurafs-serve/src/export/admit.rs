@@ -56,7 +56,8 @@
 //! # Identity
 //!
 //! [`Identity::digest`] is BLAKE3 in derive-key mode ([`IDENTITY_CONTEXT`]) over the node name, the
-//! device size, the format ([`Format`]), the layout, the volume's byte range, the medium
+//! device size, the format ([`Format`]), the layout, the volume's byte range,
+//! for Kura the export volume UUID, the medium
 //! generation the driver reports (none, or its value: 6K-1b), sector 0, sector 1
 //! when the volume does not start at byte 0 (a GPT header, or the gap after an MBR), and the
 //! volume's boot sector. `sumi-fat` never writes any of these (it writes FATs, FSInfo, directories
@@ -64,7 +65,8 @@
 //! changed disk. Two disks whose identity sectors are equal byte for byte (a `dd` copy, or the same
 //! disk changed elsewhere) are the same disk to admission; inside a session the exclusive write
 //! connection, which the driver is to end on a detach, is the guard against a swap that keeps them
-//! (module docs of [`super::session`]).
+//! (module docs of [`super::session`]). [`Identity::stable`] substitutes
+//! tag 2 for the medium generation and is only a restart lookup key.
 //!
 //! On a Kura export disk the "volume's boot sector" is the first sector of the pool's label
 //! (its magic, UUID, size and creation time), and on a GPT sector 1 is the GPT header. The
@@ -136,6 +138,15 @@ pub struct Identity {
     pub label: [u8; 11],
     /// Kura: the pool's UUID (zero for FAT).
     pub pool: [u8; 16],
+    /// Kura's export volume UUID, checked again before writable open.
+    pub(crate) volume: [u8; 16],
+    /// Same sectors and volume as the live digest, without a driver's
+    /// per-boot generation. Only for locating a possible earlier export.
+    /// Admission and write checks always use the live digest.
+    pub stable: [u8; 32],
+    /// Transient observation bound into the live digest. Use only in
+    /// this boot and session, never as the durable resume ID.
+    pub generation: Option<u64>,
     /// Binds everything above and the identity sectors (module docs).
     pub digest: [u8; 32],
 }
@@ -434,6 +445,7 @@ fn inspect_device<Dv: Device>(
                 i.volume_id,
                 i.label,
                 [0; 16],
+                [0; 16],
                 d.placed(),
             )
         }
@@ -447,6 +459,7 @@ fn inspect_device<Dv: Device>(
                 Format::Fat32,
                 i.volume_id,
                 i.label,
+                [0; 16],
                 [0; 16],
                 d.placed(),
             )
@@ -475,14 +488,19 @@ fn inspect_device<Dv: Device>(
                 id,
                 label,
                 k.uuid,
+                k.volume,
                 k.placed,
             )
         }
         Err(e) => return Err(AdmitRefusal::Volume(e)),
     };
-    let (access, check, format, volume_id, label, pool, placed) = seen;
+    let (access, check, format, volume_id, label, pool, volume, placed) = seen;
     let (offset, len, layout) = placed;
-    let digest = identity_digest(dev, node, format, layout, offset, len)
+    let Digests {
+        digest,
+        stable,
+        generation,
+    } = identity_digests(dev, node, format, layout, offset, len, volume)
         .map_err(|e| AdmitRefusal::Volume(OpenRefusal::Device(e)))?;
     Ok(Candidate {
         identity: Identity {
@@ -495,6 +513,9 @@ fn inspect_device<Dv: Device>(
             volume_id,
             label,
             pool,
+            volume,
+            stable,
+            generation,
             digest,
         },
         access,
@@ -502,16 +523,43 @@ fn inspect_device<Dv: Device>(
     })
 }
 
-/// [`Identity::digest`] of the device as it is now (module docs). Reads at most three
-/// sectors: [`super::session`] calls it before every write phase.
-pub(crate) fn identity_digest<Dv: Device>(
+impl Identity {
+    /// Read the live identity again before a session opens or writes.
+    /// The volume UUID comes from admission. Kura rechecks it when
+    /// opening the exclusively held volume.
+    pub(crate) fn current<Dv: Device>(&self, dev: &mut Dv) -> Result<[u8; 32], DeviceError> {
+        identity_digests(
+            dev,
+            &self.node,
+            self.format,
+            self.layout,
+            self.offset,
+            self.len,
+            self.volume,
+        )
+        .map(|now| now.digest)
+    }
+}
+
+/// The live identity, resume key and generation from the same observation.
+pub(crate) struct Digests {
+    pub(crate) digest: [u8; 32],
+    pub(crate) stable: [u8; 32],
+    pub(crate) generation: Option<u64>,
+}
+
+/// Read at most three sectors once, so the two digests cannot reflect
+/// different reads of an unstable device. The generation tag separates
+/// a resume fingerprint (2) from both kinds of live identity (0 or 1).
+pub(crate) fn identity_digests<Dv: Device>(
     dev: &mut Dv,
     node: &str,
     format: Format,
     layout: Layout,
     offset: u64,
     len: u64,
-) -> Result<[u8; 32], DeviceError> {
+    volume: [u8; 16],
+) -> Result<Digests, DeviceError> {
     let mut h = blake3::Hasher::new_derive_key(IDENTITY_CONTEXT);
     h.update(&(node.len() as u64).to_le_bytes());
     h.update(node.as_bytes());
@@ -527,8 +575,14 @@ pub(crate) fn identity_digest<Dv: Device>(
     }]);
     h.update(&offset.to_le_bytes());
     h.update(&len.to_le_bytes());
+    if format == Format::Kura {
+        h.update(&volume);
+    }
+    let mut stable = h.clone();
+    stable.update(&[2]);
     // The medium generation (6K-1b), tagged so that none and a value never hash alike.
-    match dev.generation() {
+    let generation = dev.generation();
+    match generation {
         Some(g) => {
             h.update(&[1]);
             h.update(&g.to_le_bytes());
@@ -538,15 +592,22 @@ pub(crate) fn identity_digest<Dv: Device>(
         }
     }
     let mut s = vec![0u8; sumi_fat::SECTOR];
-    dev.read(0, &mut s)?;
-    h.update(&s);
+    let mut sector = |off| -> Result<(), DeviceError> {
+        dev.read(off, &mut s)?;
+        h.update(&s);
+        stable.update(&s);
+        Ok(())
+    };
+    sector(0)?;
     if offset != 0 {
-        dev.read(SECTOR, &mut s)?;
-        h.update(&s);
-        dev.read(offset, &mut s)?;
-        h.update(&s);
+        sector(SECTOR)?;
+        sector(offset)?;
     }
-    Ok(*h.finalize().as_bytes())
+    Ok(Digests {
+        digest: *h.finalize().as_bytes(),
+        stable: *stable.finalize().as_bytes(),
+        generation,
+    })
 }
 
 /// Whether a Kura label (one that decodes, its seal checked) with `pool`'s UUID is at block

@@ -231,7 +231,7 @@ fn the_systems_row_round_trips_with_pinned_bytes() {
         c[started] = byte;
         assert_eq!(
             Page::decode(&c[..n]).is_ok(),
-            (1..=8).contains(&byte),
+            (1..=9).contains(&byte),
             "{byte}"
         );
         let mut c = b;
@@ -248,13 +248,14 @@ fn the_systems_row_round_trips_with_pinned_bytes() {
         SystemCheck::Format,
         SystemCheck::UnknownFeatures,
         SystemCheck::MissingFeatures,
+        SystemCheck::Data,
     ];
     for (byte, check) in all.into_iter().enumerate() {
         assert_eq!(check as usize, byte);
         assert_eq!(SystemCheck::from_byte(byte as u8), Some(check));
         assert_eq!(check.refuses(), byte >= 2);
     }
-    assert_eq!(SystemCheck::from_byte(9), None);
+    assert_eq!(SystemCheck::from_byte(10), None);
     // Management only, never paginated, never another version.
     let mut c = b;
     c[HEADER_LEN + 17] = 2;
