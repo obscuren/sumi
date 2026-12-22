@@ -27,6 +27,8 @@
 //! - **Homes and storage** (`homes.rs`): a home is the `File` volume `home/NAME`
 //!   ([`Fs::make_home`], [`Fs::remove_home`] with 7.6's rules, [`Fs::homes_from`] at start); a
 //!   service's storage is the `Service` volume `service/NAME` ([`Fs::open_storage`]).
+//! - **The certificate folders** (`certs.rs`, phase 12 part B): `/etc/certs` and the two in it,
+//!   made at a start where they are missing ([`Fs::certificate_folders`]).
 //! - **The installation state** (`install.rs`, KuraFS 6M-3): what `accountd` asks before it
 //!   serves ([`Fs::install_state`]) and the completion evidence it asks for once its record is
 //!   durable ([`Fs::provision`]).
@@ -47,6 +49,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod certs;
 pub mod export;
 pub mod health;
 mod homes;

@@ -100,18 +100,19 @@ pub trait ProcessTracker: Send + Sync {
 /// A launcher that can say what the shell's own view has: what a narrowed program can be
 /// given. Asked only where narrowing is enforced ([`FudeLauncher::handing_off`]).
 pub trait HasView {
-    /// What the shell's own view has now.
+    /// What the shell's own view has now of what the narrowing `n` keeps unasked
+    /// ([`ShellView::read`]).
     ///
     /// # Errors
     ///
     /// If that cannot be found out.
-    fn shell_view(&self) -> std::io::Result<ShellView>;
+    fn shell_view(&self, n: &Narrowing) -> std::io::Result<ShellView>;
 }
 
 /// The host has no views.
 #[cfg(not(target_os = "sumi"))]
 impl HasView for DefaultProcessLauncher {
-    fn shell_view(&self) -> std::io::Result<ShellView> {
+    fn shell_view(&self, _: &Narrowing) -> std::io::Result<ShellView> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }
@@ -245,7 +246,7 @@ impl<L: ProcessLauncher + HasView> FudeLauncher<L> {
                     String::from("only")
                 };
                 let shell = self
-                    .shell_view()
+                    .shell_view(n)
                     .map_err(|e| std::io::Error::new(e.kind(), format!("{who}: {e}")))?;
                 if n.lacks_network(&shell) {
                     let _ = writeln!(notice.get_or_insert_default(), "{who}: {NO_NETWORK}");
@@ -333,8 +334,8 @@ fn say(request: &mut LaunchRequest, text: Option<&str>) {
 }
 
 impl<L: HasView> HasView for FudeLauncher<L> {
-    fn shell_view(&self) -> std::io::Result<ShellView> {
-        self.inner.shell_view()
+    fn shell_view(&self, n: &Narrowing) -> std::io::Result<ShellView> {
+        self.inner.shell_view(n)
     }
 }
 

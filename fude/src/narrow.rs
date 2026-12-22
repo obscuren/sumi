@@ -18,9 +18,9 @@
 //!   `nsd` never looks into, the program starts and finds nothing there;
 //! - [`ALWAYS_KEPT`], each if the shell's own view has it ([`ShellView`]): a desktop
 //!   terminal's has no `/boot`;
-//! - with `net`, [`NETWORK`] (sockets and names), each if the shell's own view has it. In a
-//!   session without the network the command runs without it, and Fude says so
-//!   ([`NO_NETWORK`]). Without `net` neither is kept, unless a folder named covers it.
+//! - with `net`, [`NETWORK`] (sockets, names and certificates), each if the shell's own view has
+//!   it. In a session without the network the command runs without it, and Fude says so
+//!   ([`NO_NETWORK`]). Without `net` none is kept, unless a folder named covers it.
 //!
 //! `net` never adds `/svc/privilege`, which is where a program asks for a listen grant or
 //! to change network settings. So under `only net` a listener outside loopback (`nc -l`)
@@ -49,27 +49,35 @@ pub const MARK: char = '◇';
 pub const ALWAYS_KEPT: [&str; 4] = ["/boot", "/sys", "/bin", "/svc/accounts"];
 
 /// What `net` adds to a narrowed program's view on Sumi, where the shell's own view has it:
-/// `netd`'s sockets and `dnsd`'s names.
-pub const NETWORK: [&str; 2] = ["/svc/net", "/svc/dns"];
+/// `netd`'s sockets, `dnsd`'s names, and the certificates the admin added and blocked (phase 12
+/// part B). *Why the last:* a program that cannot see those folders refuses every secure
+/// connection. Their modes protect them here as in any view.
+pub const NETWORK: [&str; 3] = ["/svc/net", "/svc/dns", "/etc/certs"];
 
 /// What Fude says on Sumi when a narrowing lists `net` and the shell's own view has no
 /// `/svc/net` ([`Narrowing::lacks_network`]).
 pub const NO_NETWORK: &str = "this session has no network to give";
 
-/// Which of [`ALWAYS_KEPT`] and [`NETWORK`] the shell's own view has.
+/// Which of [`ALWAYS_KEPT`] and, read for a narrowing with `net`, of [`NETWORK`] the shell's own
+/// view has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellView {
     has: Vec<&'static str>,
 }
 
 impl ShellView {
-    /// Reads it from the directories `/` and `/svc` of the shell's own view, whose names
-    /// `names_in` gives. Opening the services themselves would reach them.
+    /// Reads it for the narrowing `n`, from the directories `/` and `/svc` of the shell's own
+    /// view, whose names `names_in` gives. Opening the services themselves would reach them.
+    /// With `net` it reads `/etc` too, and only then: an `/etc` that cannot be listed stops
+    /// what gets the network, not every narrowed program.
     ///
     /// # Errors
     ///
     /// `names_in`'s, saying what was not found out: nothing may be started on a guess.
-    pub fn read(names_in: impl Fn(&str) -> io::Result<Vec<String>>) -> io::Result<Self> {
+    pub fn read(
+        n: &Narrowing,
+        names_in: impl Fn(&str) -> io::Result<Vec<String>>,
+    ) -> io::Result<Self> {
         let names = |dir| {
             names_in(dir).map_err(|e| {
                 io::Error::new(
@@ -79,17 +87,28 @@ impl ShellView {
             })
         };
         let root = names("/")?;
-        let svc = if root.iter().any(|name| name == "svc") {
+        let in_root = |dir: &str| root.iter().any(|name| name == dir);
+        let svc = if in_root("svc") {
             names("/svc")?
+        } else {
+            Vec::new()
+        };
+        let etc = if n.net && in_root("etc") {
+            names("/etc")?
         } else {
             Vec::new()
         };
         let has = ALWAYS_KEPT
             .into_iter()
-            .chain(NETWORK)
-            .filter(|path| match path.strip_prefix("/svc/") {
-                Some(service) => svc.iter().any(|name| name == service),
-                None => root.iter().any(|name| name == &path[1..]),
+            .chain(n.network().iter().copied())
+            .filter(|path| {
+                if let Some(service) = path.strip_prefix("/svc/") {
+                    svc.iter().any(|name| name == service)
+                } else if let Some(file) = path.strip_prefix("/etc/") {
+                    etc.iter().any(|name| name == file)
+                } else {
+                    in_root(&path[1..])
+                }
             })
             .collect();
         Ok(Self { has })
@@ -150,18 +169,23 @@ impl Narrowing {
         Some(Self { folders, net })
     }
 
+    /// [`NETWORK`] with `net`, else nothing.
+    const fn network(&self) -> &'static [&'static str] {
+        if self.net { &NETWORK } else { &[] }
+    }
+
     /// The paths a view for this narrowing keeps on Sumi: the folders, and what `shell`, the
-    /// shell's own view, has of [`ALWAYS_KEPT`] and, with `net`, of [`NETWORK`]; normalised, in
-    /// order, leaving out any path at or inside another one (a view's keeps may not overlap:
-    /// `nsd` refuses them); only `/` if it is among them. A folder is here whether the shell's
-    /// view has it or not, never dropped: the module docs say who refuses one that is missing.
+    /// shell's own view read for it, has of [`ALWAYS_KEPT`] and, with `net`, of [`NETWORK`];
+    /// normalised, in order, leaving out any path at or inside another one (a view's keeps may
+    /// not overlap: `nsd` refuses them); only `/` if it is among them. A folder is here whether
+    /// the shell's view has it or not, never dropped: the module docs say who refuses one that
+    /// is missing.
     #[must_use]
     pub fn keeps(&self, shell: &ShellView) -> Vec<String> {
         let root = Path::new("/");
-        let network: &[&str] = if self.net { &NETWORK } else { &[] };
         let mut paths: Vec<PathBuf> = ALWAYS_KEPT
             .iter()
-            .chain(network)
+            .chain(self.network())
             .filter(|path| shell.has(path))
             .map(PathBuf::from)
             .chain(self.folders.iter().map(|f| absolute(root, f)))
@@ -179,8 +203,8 @@ impl Narrowing {
             .collect()
     }
 
-    /// Whether it lists the network and `shell`, the shell's own view, has none to give: the
-    /// command runs without it, and Fude says [`NO_NETWORK`].
+    /// Whether it lists the network and `shell`, the shell's own view read for it, has none to
+    /// give: the command runs without it, and Fude says [`NO_NETWORK`].
     #[must_use]
     pub fn lacks_network(&self, shell: &ShellView) -> bool {
         self.net && !shell.has("/svc/net")

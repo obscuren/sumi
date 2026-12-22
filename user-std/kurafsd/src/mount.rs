@@ -2,9 +2,10 @@
 //! Kura partition opened read-write or, with `mount_read_only`, read-only (and then opted in to
 //! keeping its findings in memory), with bounded retries of a transient failure and the
 //! report of a start that gave no pool (6J-4a, `decide::next_step`), the files read from it,
-//! the homes made at start, and who gets Damage alerts (`privd`'s policy, `admins.rs`). Rescue
-//! mode's start (6J-4b, [`mount_rescue`]): `/dev/blk0` opened without `WRITE` and the pool
-//! read-only with nothing replayed (`rescue::open_read_only`), with the same retries.
+//! the homes and the certificate folders made at start, and who gets Damage alerts (`privd`'s
+//! policy, `admins.rs`). Rescue mode's start (6J-4b, [`mount_rescue`]): `/dev/blk0` opened
+//! without `WRITE` and the pool read-only with nothing replayed (`rescue::open_read_only`), with
+//! the same retries.
 
 use std::process::ExitCode;
 use std::time::SystemTime;
@@ -306,6 +307,23 @@ pub fn homes(fs: &mut Fs<PoolDisk>, log: Handle) -> Result<(Vec<SkelEntry>, usiz
         }
     };
     Ok((skel, made))
+}
+
+/// The missing certificate folders made (crate docs, item 2): whether that changed the pool, or
+/// may have; or exit 5 when it left the pool failed. Any other failure is logged and the start
+/// goes on: without the folders programs refuse every secure connection, and nothing else.
+pub fn certificate_folders(fs: &mut Fs<PoolDisk>, log: Handle) -> Result<bool, ExitCode> {
+    let why = match fs.certificate_folders(now()) {
+        Ok(made) => return Ok(made > 0),
+        Err(s) => StatusName(s),
+    };
+    if fs.pool().is_failed() {
+        let _ = debug_format(log, format_args!("certificate folders: {why}; pool failed"));
+        return Err(ExitCode::from(5));
+    }
+    let _ = debug_format(log, format_args!("certificate folders: {why}"));
+    // Those made before the one that failed stay.
+    Ok(true)
 }
 
 /// The account file `name` of the `etc` volume (`accountd`'s public copy), empty if it is not

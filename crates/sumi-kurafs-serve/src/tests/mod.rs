@@ -1,10 +1,11 @@
 //! Host tests: F1 on Kura (`f1.rs`, `sumi-ramfs`'s tests carried scenario by scenario), the
 //! tree's own rules (`tree.rs`: `/home`, renames, stat ids, cookies, damage, statuses), homes
-//! and service storage as volumes (`homes.rs`), the installation state `accountd` asks for
-//! (`install.rs`, KuraFS 6M-3), the commit policy (`policy.rs`) and frozen versions
-//! (`versions.rs`).
+//! and service storage as volumes (`homes.rs`), the certificate folders (`certs.rs`), the
+//! installation state `accountd` asks for (`install.rs`, KuraFS 6M-3), the commit policy
+//! (`policy.rs`) and frozen versions (`versions.rs`).
 
 mod account_lifecycle;
+mod certs;
 mod f1;
 mod homes;
 mod install;

@@ -129,7 +129,7 @@ const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or fi
 
 /// `only`'s help on Sumi, where it is enforced (plan 7e Task 4).
 #[cfg(target_os = "sumi")]
-const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal, plus what the shell itself has of programs (/boot, /bin), the system's files (/sys) and the account query (/svc/accounts); nothing else is in its view. It narrows programs: a builtin, function or alias is refused (give the program's path), except that a function Fude ships (ls) stands for its program, run bare; and so is a variable assignment before the command (give the program a variable through env: only . -- env V=1 prog). Inside another only, it narrows that one further. The network is sockets and names (/svc/net, /svc/dns), never the right to listen for other machines or to change its settings; in a session without it the command runs without it, and Fude says so.";
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal, plus what the shell itself has of programs (/boot, /bin), the system's files (/sys) and the account query (/svc/accounts); nothing else is in its view. It narrows programs: a builtin, function or alias is refused (give the program's path), except that a function Fude ships (ls) stands for its program, run bare; and so is a variable assignment before the command (give the program a variable through env: only . -- env V=1 prog). Inside another only, it narrows that one further. The network is sockets, names and the certificates an administrator added or blocked (/svc/net, /svc/dns, /etc/certs), never the right to listen for other machines or to change its settings; in a session without it the command runs without it, and Fude says so.";
 
 words_builtin!(
     OnlyCommand,
@@ -317,7 +317,11 @@ where
             }
             // Exactly what its view keeps (plan 7e Task 4).
             Ok(Some(reach)) => {
-                let shell = match context.shell.process_launcher().shell_view() {
+                let shell = match context
+                    .shell
+                    .process_launcher()
+                    .shell_view(&reach.narrowing)
+                {
                     Ok(shell) => shell,
                     Err(e) => {
                         writeln!(context.stderr(), "reach: {e}")?;

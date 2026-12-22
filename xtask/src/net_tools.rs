@@ -313,8 +313,8 @@ const BOX: Step<'static> = Step::Expect {
 /// 4. When the other side of `nc -l` ends, the prompt is back though no input ended, and the
 ///    next line reaches the shell whole.
 /// 5. Ctrl+C on `ping`: the statistics, once, and the exit code of a run with replies.
-/// 6. Fude's `only`: `net` gives a program sockets and names, a folder alone gives neither, and
-///    `reach` says what `net` keeps. `/svc/privilege` is not among it, so `nc -l` on every
+/// 6. Fude's `only`: `net` gives a program sockets, names and the admin's certificates, a folder
+///    alone gives none of them, and `reach` says what `net` keeps. `/svc/privilege` is not among it, so `nc -l` on every
 ///    address is refused with no admin box.
 /// 7. Ctrl+C on `fetch`, once a part of the page is in its file: it says so, fails, and the file
 ///    is gone.
@@ -457,7 +457,9 @@ pub const FUDE: &[Step] = &[
     out("n21.out: 69"),
     Step::Type("reach only net -- ping > n22.out\n"),
     LIMIT,
-    out("n22.out: ping: ◇ /bin /boot /svc/accounts /svc/dns /svc/net /sys +terminal  (only net)"),
+    out(
+        "n22.out: ping: ◇ /bin /boot /etc/certs /svc/accounts /svc/dns /svc/net /sys +terminal  (only net)",
+    ),
     Step::Forbid {
         tag: "dispd",
         text: "prompt on 2",

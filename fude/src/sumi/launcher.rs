@@ -1306,7 +1306,7 @@ impl<S: Spawner> Launcher<S> {
         let ns = match take_narrowing(&mut request.env)? {
             Some(narrowing) => {
                 let shell = self
-                    .shell_view()
+                    .shell_view(&narrowing)
                     .map_err(|e| io::Error::new(e.kind(), format!("only: {e}")))?;
                 let keep = narrowing.keeps(&shell);
                 Some(inner.spawner.derive_view(&keep).map_err(|e| {
@@ -1582,8 +1582,8 @@ impl<S: Spawner> crate::backend::LineHooks for Launcher<S> {
 }
 
 impl<S: Spawner> HasView for Launcher<S> {
-    fn shell_view(&self) -> io::Result<ShellView> {
-        ShellView::read(|dir| self.inner.spawner.names_in(dir))
+    fn shell_view(&self, n: &Narrowing) -> io::Result<ShellView> {
+        ShellView::read(n, |dir| self.inner.spawner.names_in(dir))
     }
 }
 

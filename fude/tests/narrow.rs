@@ -41,8 +41,12 @@ fn without(paths: &[&'static str], lacking: &[&str]) -> Vec<&'static str> {
     paths.iter().filter(has).copied().collect()
 }
 
-/// The names in the directory `dir` of a view that has `paths`.
+/// The names in the directory `dir` of a view that has `paths`. In `/etc`, where there is one,
+/// are the certificates' folder, which `kurafsd` makes, and a file.
 fn names(paths: &[&str], dir: &str) -> Vec<String> {
+    if dir == "/etc" && paths.contains(&dir) {
+        return ["certs", "passwd"].map(String::from).to_vec();
+    }
     let below = |p: &&str| {
         std::path::Path::new(p)
             .strip_prefix(dir)
@@ -57,9 +61,14 @@ fn names(paths: &[&str], dir: &str) -> Vec<String> {
     names
 }
 
-/// A shell's view that has `paths`, as Fude reads it.
-fn view(paths: &[&str]) -> ShellView {
-    ShellView::read(|dir| Ok(names(paths, dir))).unwrap()
+/// A shell's view that has `paths`, as Fude reads it for `n`.
+fn view(n: &Narrowing, paths: &[&str]) -> ShellView {
+    ShellView::read(n, |dir| Ok(names(paths, dir))).unwrap()
+}
+
+/// What a view for `n` keeps in a shell whose own view has `paths`.
+fn keeps_in(n: &Narrowing, paths: &[&str]) -> Vec<String> {
+    n.keeps(&view(n, paths))
 }
 
 /// Starts nothing; remembers the environment each launch got. The shell's own view has
@@ -80,8 +89,8 @@ impl Default for Fake {
 }
 
 impl HasView for Fake {
-    fn shell_view(&self) -> std::io::Result<ShellView> {
-        ShellView::read(|dir| match &self.view {
+    fn shell_view(&self, n: &Narrowing) -> std::io::Result<ShellView> {
+        ShellView::read(n, |dir| match &self.view {
             Some(paths) => Ok(names(paths, dir)),
             None => Err(std::io::Error::other("nsd answered nothing")),
         })
@@ -384,7 +393,7 @@ async fn nested_only_intersects() {
     let n = narrowing(&t);
     assert!(n.folders.is_empty());
     assert_eq!(
-        n.keeps(&view(CONSOLE)),
+        keeps_in(&n, CONSOLE),
         ["/bin", "/boot", "/svc/accounts", "/sys"]
     );
     assert!(
@@ -442,7 +451,7 @@ async fn only_takes_a_file() {
         file.display().to_string(),
     ];
     want.sort_by(|a, b| std::path::Path::new(a).cmp(std::path::Path::new(b)));
-    assert_eq!(handed.keeps(&view(CONSOLE)), want);
+    assert_eq!(keeps_in(&handed, CONSOLE), want);
     let (code, _, err) = t.run("only project/nope.txt -- ./prog").await;
     assert_eq!(code, 2);
     assert!(
@@ -639,11 +648,11 @@ fn only_always_keeps_sys_and_bin() {
         ["/boot", "/sys", "/bin", "/svc/accounts"]
     );
     let keeps = |folders: &[&str]| {
-        Narrowing {
+        let n = Narrowing {
             folders: folders.iter().map(PathBuf::from).collect(),
             net: false,
-        }
-        .keeps(&view(CONSOLE))
+        };
+        keeps_in(&n, CONSOLE)
     };
     for folders in [&[][..], &["/tmp/a"], &["/home/test", "/tmp"]] {
         let kept = keeps(folders);
@@ -665,12 +674,12 @@ fn only_always_keeps_sys_and_bin() {
     );
     // What the status line shows of a narrowed view.
     assert_eq!(keeps(&["/a"]).join(" "), "/a /bin /boot /svc/accounts /sys");
+    let n = Narrowing {
+        folders: vec!["/a".into()],
+        net: false,
+    };
     assert_eq!(
-        Narrowing {
-            folders: vec!["/a".into()],
-            net: false
-        }
-        .describe_view(&view(CONSOLE)),
+        n.describe_view(&view(&n, CONSOLE)),
         "◇ /a /bin /boot /svc/accounts /sys +terminal"
     );
 }
@@ -686,11 +695,11 @@ fn a_narrowed_view_keeps_the_folders_and_what_a_program_always_gets() {
         ["/boot", "/sys", "/bin", "/svc/accounts"]
     );
     let keeps = |folders: &[&str]| {
-        Narrowing {
+        let n = Narrowing {
             folders: folders.iter().map(PathBuf::from).collect(),
             net: false,
-        }
-        .keeps(&view(CONSOLE))
+        };
+        keeps_in(&n, CONSOLE)
     };
     assert_eq!(keeps(&[]), ["/bin", "/boot", "/svc/accounts", "/sys"]);
     assert_eq!(
@@ -732,14 +741,14 @@ fn only_what_the_shells_view_has_is_kept_unasked() {
         folders: folders.iter().map(PathBuf::from).collect(),
         net: false,
     };
-    let keeps = |folders: &[&str], paths: &[&str]| n(folders).keeps(&view(paths));
+    let keeps = |folders: &[&str], paths: &[&str]| keeps_in(&n(folders), paths);
     assert_eq!(keeps(&[], DESKTOP), ["/bin", "/svc/accounts", "/sys"]);
     assert_eq!(
         keeps(&["/tmp"], DESKTOP),
         ["/bin", "/svc/accounts", "/sys", "/tmp"]
     );
     assert_eq!(
-        n(&["/tmp"]).describe_view(&view(DESKTOP)),
+        n(&["/tmp"]).describe_view(&view(&n(&["/tmp"]), DESKTOP)),
         "◇ /bin /svc/accounts /sys /tmp +terminal"
     );
     // No service directory at all, and a view with nothing.
@@ -763,9 +772,9 @@ fn only_what_the_shells_view_has_is_kept_unasked() {
     );
 }
 
-/// `net` gives the socket service and the name service, each if the shell's view has it, and
-/// never the privilege service; without `net` neither is kept unless the user named it or a
-/// folder above it.
+/// `net` gives the socket service, the name service and the certificates, each if the shell's
+/// view has it, and never the privilege service; without `net` none is kept unless the user
+/// named it or a folder above it.
 #[test]
 fn net_keeps_the_network_services_the_shell_has() {
     let n = |folders: &[&str], net: bool| Narrowing {
@@ -773,14 +782,22 @@ fn net_keeps_the_network_services_the_shell_has() {
         net,
     };
     assert_eq!(
-        n(&[], true).keeps(&view(DESKTOP)),
-        ["/bin", "/svc/accounts", "/svc/dns", "/svc/net", "/sys"]
+        keeps_in(&n(&[], true), DESKTOP),
+        [
+            "/bin",
+            "/etc/certs",
+            "/svc/accounts",
+            "/svc/dns",
+            "/svc/net",
+            "/sys"
+        ]
     );
     assert_eq!(
-        n(&["/tmp"], true).keeps(&view(CONSOLE)),
+        keeps_in(&n(&["/tmp"], true), CONSOLE),
         [
             "/bin",
             "/boot",
+            "/etc/certs",
             "/svc/accounts",
             "/svc/dns",
             "/svc/net",
@@ -789,50 +806,102 @@ fn net_keeps_the_network_services_the_shell_has() {
         ]
     );
     for (lacking, kept, lacks) in [
-        (&["/svc/dns"][..], &["/svc/net"][..], false),
-        (&["/svc/net"], &["/svc/dns"], true),
-        (&["/svc/net", "/svc/dns"], &[], true),
+        (
+            &["/svc/dns"][..],
+            "/bin /boot /etc/certs /svc/accounts /svc/net /sys",
+            false,
+        ),
+        (
+            &["/svc/net"],
+            "/bin /boot /etc/certs /svc/accounts /svc/dns /sys",
+            true,
+        ),
+        (
+            &["/etc"],
+            "/bin /boot /svc/accounts /svc/dns /svc/net /sys",
+            false,
+        ),
+        (
+            &["/svc/net", "/svc/dns", "/etc"],
+            "/bin /boot /svc/accounts /sys",
+            true,
+        ),
     ] {
-        let has = view(&without(CONSOLE, lacking));
-        let mut want = vec!["/bin", "/boot", "/svc/accounts"];
-        want.extend(kept);
-        want.push("/sys");
-        assert_eq!(n(&[], true).keeps(&has), want, "without {lacking:?}");
+        let has = view(&n(&[], true), &without(CONSOLE, lacking));
+        assert_eq!(
+            n(&[], true).keeps(&has).join(" "),
+            kept,
+            "without {lacking:?}"
+        );
         assert_eq!(n(&[], true).lacks_network(&has), lacks, "{lacking:?}");
         assert!(!n(&[], false).lacks_network(&has), "not asked for");
     }
     for paths in [CONSOLE, DESKTOP] {
-        let has = view(paths);
         for folders in [&[][..], &["/tmp"], &["/home", "/svc/log"]] {
-            let kept = n(folders, false).keeps(&has);
-            assert!(
-                !kept.iter().any(|k| k == "/svc/net" || k == "/svc/dns"),
-                "{kept:?}"
-            );
-            let kept = n(folders, true).keeps(&has);
+            let kept = keeps_in(&n(folders, false), paths);
+            assert!(!kept.iter().any(|k| NETWORK.contains(&&**k)), "{kept:?}");
+            let kept = keeps_in(&n(folders, true), paths);
             assert!(!kept.iter().any(|k| k == "/svc/privilege"), "{kept:?}");
         }
-        assert!(!n(&[], true).lacks_network(&has));
+        assert!(!n(&[], true).lacks_network(&view(&n(&[], true), paths)));
     }
-    // Named by the user: the path itself, or a folder above it, which holds both once.
+    // Named by the user: the path itself, or a folder above it, which holds what is in it once.
     assert_eq!(
-        n(&["/svc/net"], false).keeps(&view(DESKTOP)),
+        keeps_in(&n(&["/svc/net"], false), DESKTOP),
         ["/bin", "/svc/accounts", "/svc/net", "/sys"]
     );
     assert_eq!(
-        n(&["/svc"], true).keeps(&view(DESKTOP)),
-        ["/bin", "/svc", "/sys"]
+        keeps_in(&n(&["/svc"], true), DESKTOP),
+        ["/bin", "/etc/certs", "/svc", "/sys"]
     );
-    assert_eq!(n(&["/"], true).keeps(&view(DESKTOP)), ["/"]);
+    assert_eq!(
+        keeps_in(&n(&["/etc"], true), DESKTOP),
+        [
+            "/bin",
+            "/etc",
+            "/svc/accounts",
+            "/svc/dns",
+            "/svc/net",
+            "/sys"
+        ]
+    );
+    assert_eq!(keeps_in(&n(&["/"], true), DESKTOP), ["/"]);
 }
 
-/// The view is read from its `/` and `/svc` directories alone, `/svc` only where there is one;
-/// either failing is an error, never a guess at what the view has.
+/// An `/etc` without the certificates' folder, or with only a name that starts the same, gives
+/// `net` the two services and no more: the program starts without it.
+#[test]
+fn net_without_certificates_keeps_the_services() {
+    let n = Narrowing {
+        folders: Vec::new(),
+        net: true,
+    };
+    for etc in [&[][..], &["passwd", "certs.old"]] {
+        let shell = ShellView::read(&n, |dir| match dir {
+            "/etc" => Ok(etc.iter().map(|name| (*name).to_owned()).collect()),
+            _ => Ok(names(DESKTOP, dir)),
+        })
+        .unwrap();
+        assert_eq!(
+            n.keeps(&shell),
+            ["/bin", "/svc/accounts", "/svc/dns", "/svc/net", "/sys"]
+        );
+    }
+}
+
+/// The view is read from its directories `/` and `/svc`, and for a narrowing with `net` from
+/// `/etc` too, each only where there is one. One that cannot be read is an error, never a guess
+/// at what the view has: so an `/etc` that fails stops only what gets the network.
 #[test]
 fn a_view_that_cannot_be_read_is_an_error() {
     let asked = Mutex::new(Vec::new());
-    let read = |paths: &'static [&'static str], failing: &'static str| {
-        ShellView::read(|dir| {
+    let read = |net: bool, paths: &'static [&'static str], failing: &'static str| {
+        asked.lock().unwrap().clear();
+        let n = Narrowing {
+            folders: Vec::new(),
+            net,
+        };
+        ShellView::read(&n, |dir| {
             asked.lock().unwrap().push(dir.to_owned());
             if dir == failing {
                 return Err(std::io::Error::other("nsd answered nothing"));
@@ -840,12 +909,17 @@ fn a_view_that_cannot_be_read_is_an_error() {
             Ok(names(paths, dir))
         })
     };
-    assert!(read(CONSOLE, "/").is_err());
-    assert!(read(CONSOLE, "/svc").is_err());
-    asked.lock().unwrap().clear();
-    assert!(read(CONSOLE, "").is_ok());
-    assert!(read(&["/bin"], "/svc").is_ok(), "no /svc to read");
-    assert_eq!(*asked.lock().unwrap(), ["/", "/svc", "/"]);
+    for net in [false, true] {
+        assert!(read(net, CONSOLE, "/").is_err());
+        assert!(read(net, CONSOLE, "/svc").is_err());
+    }
+    assert!(read(true, CONSOLE, "/etc").is_err());
+    assert!(read(false, CONSOLE, "/etc").is_ok());
+    assert_eq!(*asked.lock().unwrap(), ["/", "/svc"]);
+    assert!(read(true, CONSOLE, "").is_ok());
+    assert_eq!(*asked.lock().unwrap(), ["/", "/svc", "/etc"]);
+    assert!(read(true, &["/bin"], "/svc").is_ok(), "no /svc to read");
+    assert_eq!(*asked.lock().unwrap(), ["/"]);
 }
 
 /// What Fude keeps unasked, and what `net` adds, is in every session's view: a console's, and
@@ -854,9 +928,13 @@ fn a_view_that_cannot_be_read_is_an_error() {
 #[test]
 fn every_session_has_what_only_keeps_unasked() {
     use sumi_config::session_view::{DESKTOP_VIEW, KEEP};
+    let holds = |view: &[&str], path: &str| {
+        let path = std::path::Path::new(path);
+        view.iter().any(|kept| path.starts_with(kept))
+    };
     for path in fude::narrow::ALWAYS_KEPT.iter().chain(&NETWORK) {
-        assert!(KEEP.contains(path), "a console session: {path}");
-        assert!(DESKTOP_VIEW.contains(path), "appd: {path}");
+        assert!(holds(KEEP, path), "a console session: {path}");
+        assert!(holds(DESKTOP_VIEW, path), "appd: {path}");
     }
 }
 
@@ -973,7 +1051,10 @@ async fn reach_follows_an_only_inside_another() {
         assert_eq!(code, 0, "{line}: {said}");
         let handed = t.fake.values(ONLY_VAR).pop().unwrap().unwrap();
         let given = Narrowing::decode(&handed).unwrap();
-        let mut want = format!("./prog: {}  ({why})\n", given.describe_view(&view(DESKTOP)));
+        let mut want = format!(
+            "./prog: {}  ({why})\n",
+            given.describe_view(&view(&given, DESKTOP))
+        );
         if let Some(name) = left_out {
             let path = t.cwd().join(name);
             let line = format!("{}: outside the enclosing only; left out\n", path.display());
@@ -1012,7 +1093,7 @@ async fn reach_shows_what_the_view_would_keep() {
     assert_eq!((code, err.as_str()), (0, ""));
     assert_eq!(
         out,
-        "npm: ◇ /bin /svc/accounts /svc/dns /svc/net /sys /tmp +terminal  (rule: always npm = /tmp net)\n"
+        "npm: ◇ /bin /etc/certs /svc/accounts /svc/dns /svc/net /sys /tmp +terminal  (rule: always npm = /tmp net)\n"
     );
     let (_, out, _) = t.run("reach only /tmp -- claude").await;
     assert_eq!(
@@ -1026,7 +1107,7 @@ async fn reach_shows_what_the_view_would_keep() {
     assert_eq!(code, 0);
     assert_eq!(
         out,
-        "ping: ◇ /bin /boot /svc/accounts /svc/dns /svc/net /sys +terminal  (only net)\n"
+        "ping: ◇ /bin /boot /etc/certs /svc/accounts /svc/dns /svc/net /sys +terminal  (only net)\n"
     );
 
     let mut t = T::in_view(Some(without(CONSOLE, &["/svc/net", "/svc/dns"]))).await;
@@ -1035,7 +1116,7 @@ async fn reach_shows_what_the_view_would_keep() {
     assert_eq!(
         out,
         format!(
-            "claude: ◇ /bin /boot /svc/accounts /sys +terminal  (only net)\nreach: {NO_NETWORK}\n"
+            "claude: ◇ /bin /boot /etc/certs /svc/accounts /sys +terminal  (only net)\nreach: {NO_NETWORK}\n"
         )
     );
 
@@ -1072,7 +1153,7 @@ fn any_name_crosses_the_hand_off_as_one_folder() {
         };
         let back = Narrowing::decode(&n.encode());
         assert_eq!(back.as_ref(), Some(&n), "{name:?}");
-        let keeps = back.unwrap().keeps(&view(CONSOLE));
+        let keeps = keeps_in(&back.unwrap(), CONSOLE);
         assert_eq!(
             keeps,
             [
@@ -1144,7 +1225,7 @@ async fn only_with_a_newline_in_a_name_keeps_exactly_that_folder() {
     ];
     keeps.extend(want.folders.iter().map(|f| f.to_str().unwrap().to_owned()));
     keeps.sort_by(|a, b| std::path::Path::new(a).cmp(std::path::Path::new(b)));
-    assert_eq!(got.keeps(&view(CONSOLE)), keeps);
+    assert_eq!(keeps_in(&got, CONSOLE), keeps);
 }
 
 /// Plan 7e Task 4 review M1: an `__FUDE_ONLY` that doesn't decode refuses the command.

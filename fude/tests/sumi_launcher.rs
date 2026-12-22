@@ -440,9 +440,10 @@ struct World {
 }
 
 /// What a console session's view has, of what a narrowing may keep unasked.
-const CONSOLE: [&str; 7] = [
+const CONSOLE: [&str; 8] = [
     "/bin",
     "/boot",
+    "/etc/certs",
     "/svc/accounts",
     "/svc/dns",
     "/svc/net",
@@ -1704,11 +1705,12 @@ fn only_gives_the_program_a_narrowed_view() {
 
 /// The view asked for keeps, of the paths a program always gets and of the network's, those
 /// the shell's own view has: a desktop terminal's has no `/boot`, and `net` gives the socket
-/// and name services, never the privilege service. A missing network does not stop the start.
+/// and name services and the certificates, never the privilege service. A missing network does
+/// not stop the start.
 #[test]
 fn a_narrowed_view_keeps_what_the_shells_own_view_has() {
     let desktop = &["/boot"][..];
-    let offline = &["/svc/dns", "/svc/net"][..];
+    let offline = &["/svc/dns", "/svc/net", "/etc/certs"][..];
     for (lacks, folders, net, want) in [
         (
             &[][..],
@@ -1720,14 +1722,14 @@ fn a_narrowed_view_keeps_what_the_shells_own_view_has() {
             &[],
             &["/tmp"],
             true,
-            "/bin /boot /svc/accounts /svc/dns /svc/net /sys /tmp",
+            "/bin /boot /etc/certs /svc/accounts /svc/dns /svc/net /sys /tmp",
         ),
         (desktop, &["/tmp"], false, "/bin /svc/accounts /sys /tmp"),
         (
             desktop,
             &[],
             true,
-            "/bin /svc/accounts /svc/dns /svc/net /sys",
+            "/bin /etc/certs /svc/accounts /svc/dns /svc/net /sys",
         ),
         (offline, &[], true, "/bin /boot /svc/accounts /sys"),
     ] {
@@ -1746,14 +1748,12 @@ fn a_narrowed_view_keeps_what_the_shells_own_view_has() {
             .iter()
             .filter(|c| matches!(c, Call::NamesIn(_) | Call::DeriveView(_)))
             .collect();
-        assert_eq!(
-            asked,
-            [
-                &Call::NamesIn("/".into()),
-                &Call::NamesIn("/svc".into()),
-                &Call::DeriveView(keep)
-            ]
-        );
+        let mut want = vec![Call::NamesIn("/".into()), Call::NamesIn("/svc".into())];
+        if net && !lacks.contains(&"/etc/certs") {
+            want.push(Call::NamesIn("/etc".into()));
+        }
+        want.push(Call::DeriveView(keep));
+        assert_eq!(asked, want.iter().collect::<Vec<_>>());
     }
 }
 
@@ -1761,7 +1761,7 @@ fn a_narrowed_view_keeps_what_the_shells_own_view_has() {
 /// for, no job, no process, the reason on stderr. A command that is not narrowed never asks.
 #[test]
 fn an_unreadable_view_starts_nothing_narrowed() {
-    for dir in ["/", "/svc"] {
+    for dir in ["/", "/svc", "/etc"] {
         let mut h = Harness::new(true);
         *lock(&h.world.failing_names) = Some(dir);
         let n = Narrowing {
@@ -1798,7 +1798,7 @@ fn an_unreadable_view_starts_nothing_narrowed() {
 fn a_missing_network_is_said_and_the_command_runs() {
     type Shell = ShellExtensionsImpl<DefaultErrorFormatter, FudeLauncher<Launcher<Fake>>>;
     let h = Harness::new(true);
-    *lock(&h.world.lacks) = vec!["/boot", "/svc/net", "/svc/dns"];
+    *lock(&h.world.lacks) = vec!["/boot", "/svc/net", "/svc/dns", "/etc/certs"];
     let launcher = FudeLauncher::new(h.launcher.clone(), LaunchLog::default(), false);
     let status = h.runtime.block_on(async {
         let mut shell = fude::build_fude_shell::<Shell>(

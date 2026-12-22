@@ -61,10 +61,15 @@
 //!    selected system that is missing or unusable serves nothing as `/sys` (`no system
 //!    served as /sys: …`): the `sys` and `bin` publish opens are refused, the rest of the
 //!    tree is served, `init` reads NoSystem, and the serving line drops `/sys /bin`.
-//! 2. **Homes at start.** Every missing home of root and of each person in the `etc`
-//!    volume's `passwd` (never `/boot`'s since KuraFS 6M-2: with none, no home) is made, with the
-//!    skeleton from `/boot/share/skel` (`Fs::homes_from`): `homes made: {m}` when it made
-//!    any, nothing when every home is there.
+//! 2. **Made at start,** on a writable pool only.
+//!    **Homes.** Every missing home of root and of each person in the `etc` volume's `passwd`
+//!    (never `/boot`'s since KuraFS 6M-2: with none, no home) is made, with the skeleton from
+//!    `/boot/share/skel` (`Fs::homes_from`): `homes made: {m}` when it made any, nothing when
+//!    every home is there.
+//!    **The certificate folders** (phase 12 part B), after the homes: `/etc/certs`,
+//!    `/etc/certs/trusted` and `/etc/certs/blocked`, root's and 0755, where they are missing
+//!    (`Fs::certificate_folders`; nothing that is there is changed). No line when they are made.
+//!    A failure is logged, `certificate folders: {why}`, and the start goes on.
 //! 3. **Serving.** Its supervisor publishes the nodes `sys`, `bin`, `usr`, `applications`,
 //!    `home`, `etc`, `var` (the tree; each but `home` and `bin` a volume's root, `sys` the
 //!    served system's (item 1) and `bin` its directory `bin`, so `/bin/x` and `/sys/bin/x` are one
@@ -145,8 +150,9 @@
 //! `rescue`):
 //! - `exit_after_commit N` (ruling R62; the `kura` boot only): it exits with 0 right after its
 //!   N-th client sync commit (`stopping after commit {n} (test)`), armed only when the start made no
-//!   home and the marker file `var/state/kurafsd/test-exit` is absent; it makes that marker in
-//!   the change set of that N-th commit, so a restarted instance never stops again.
+//!   home and no certificate folder, and the marker file `var/state/kurafsd/test-exit` is
+//!   absent; it makes that marker in the change set of that N-th commit, so a restarted
+//!   instance never stops again.
 //! - `commit_interval_s N` (shutdown Task 7; the shutdown boots): changes are committed N
 //!   seconds old instead of `COMMIT_INTERVAL_NS`'s 5 (`Fs::set_commit_interval`), so only the
 //!   last commit on `STOP` writes what the boot wrote.
@@ -158,10 +164,10 @@
 //! `decide::start_args`, `rescue.rs`): for the rescue console. `/dev/blk0` is opened without
 //! `WRITE`, below a disk that refuses every write and flush, and the pool read-only with no
 //! purge guard replay, no purge resume, no repair, no maintenance and no commit; a guard that
-//! is not clear keeps the pool closed (`Stopped(ActiveGuard)`). It makes no home, reads no
-//! policy, keeps no versions and raises no alert. Its supervisor may publish only the tree's
-//! nodes and `storage` (no `admin`, no `control`). Every tree connection refuses file
-//! changes with `ACCESS_DENIED`. A storage connection opens no volume. On a storage
+//! is not clear keeps the pool closed (`Stopped(ActiveGuard)`). It makes no home and no
+//! certificate folder, reads no policy, keeps no versions and raises no alert. Its supervisor
+//! may publish only the tree's nodes and `storage` (no `admin`, no `control`). Every tree connection
+//! refuses file changes with `ACCESS_DENIED`. A storage connection opens no volume. On a storage
 //! connection `StartupState` answers the class and `kura::rescue::GetStatus` the rescue status
 //! (class, pool UUID and commit, mounted read-only). A confirmed change to an installed
 //! system retires the mount before exclusive access. Without a pool, only the `Blank`
@@ -180,8 +186,8 @@
 //!
 //! Exit codes: 0 the test argument's stop, or a `STOP`; 1 a bootstrap handle is missing; 2 a
 //! bad argument; 3 no port, timer or server; 4 the port failed; 5 the pool failed after it
-//! opened (while serving, or making the homes at start), or the last commit failed. A pool
-//! that did not open is no exit (item 1).
+//! opened (while serving, or making the homes or folders at start), or the last commit failed.
+//! A pool that did not open is no exit (item 1).
 
 #[cfg(any(test, target_os = "sumi"))]
 mod admins;
@@ -231,7 +237,9 @@ fn main() -> std::process::ExitCode {
     use crate::conn::Kurafsd;
     use crate::decide::{Start, TestArgs, start_args};
     use crate::maintenance::dispatch::Maintenance;
-    use crate::mount::{TEST_MARKER, homes, mount, now, pool_file, wait_for_clock};
+    use crate::mount::{
+        TEST_MARKER, certificate_folders, homes, mount, now, pool_file, wait_for_clock,
+    };
     use crate::serve::{
         Early, KEY_LIFECYCLE, Serving, hand_over, run, serve_no_pool, serve_rescue,
     };
@@ -309,8 +317,12 @@ fn main() -> std::process::ExitCode {
         Ok(got) => got,
         Err(code) => return code,
     };
+    let folders = match certificate_folders(&mut fs, log) {
+        Ok(changed) => changed,
+        Err(code) => return code,
+    };
     let marked = pool_file(&mut fs, "var", &TEST_MARKER).is_some();
-    let exit_after = exit_after.filter(|_| made == 0 && !marked);
+    let exit_after = exit_after.filter(|_| made == 0 && !folders && !marked);
     let Some((port, mut server, starting)) = early.finish() else {
         let _ = debug_write(
             log,
