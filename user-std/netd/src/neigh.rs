@@ -240,6 +240,8 @@ impl Neighbours {
         self.net
     }
 
+    /// What was dropped so far. Only the tests read it.
+    #[cfg(test)]
     pub fn dropped(&self) -> Dropped {
         self.dropped
     }

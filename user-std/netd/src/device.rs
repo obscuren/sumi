@@ -11,7 +11,10 @@
 //!   is read out of its slot when smoltcp takes it, and the slot is posted again at the next
 //!   [`NetDevice::flush`]. A frame shorter than an Ethernet header or longer than
 //!   [`MAX_FRAME`] is dropped and counted, its slot posted again.
-//! - **Transmitting.** smoltcp gets a transmit token only while a transmit slot is free; the
+//! - **Transmitting.** To send of its own accord smoltcp gets a transmit token only while a
+//!   transmit slot is free. With a received frame it always gets one, for its answer, even if
+//!   no slot is free: a packet that waited for its next hop may have taken the last one just
+//!   before. An answer to be sent then is dropped and counted ([`Counters::tx_dropped`]). A
 //!   frame is written after 12 zero header bytes and sent in a `Transmit` at the next flush.
 //!   The slot is free again when the driver's `Sent` names it, or its `Transmit` is refused.
 //! - **Requests the driver has not answered** are remembered by `txid`, and every slot handed
@@ -68,11 +71,10 @@ use sumi_proto::netdev::{
 use sumi_proto::{BUSY, NOT_FOUND, OK, Status};
 
 use crate::Ipv4;
-use crate::conf::gateway_on_network;
 use crate::echo::{broadcasts, drops_echo_request};
 use crate::frames::{self, Arp, EVERYONE, Flow, Mac};
 use crate::iface::{Applied, ns};
-use crate::neigh::{Dropped, Neighbours, Net, Route, Share};
+use crate::neigh::{Neighbours, Net, Route, Share};
 use crate::onehop::{HOP_MAC, OneHop};
 use crate::sys::Sys;
 
@@ -179,8 +181,8 @@ pub struct Counters {
     /// hold, or unreadable.
     pub rx_dropped: u64,
     /// Frames made here that were not sent: no free slot, a pool write that failed, a refused
-    /// `Transmit`, or no way to their destination. What was dropped while it waited for a next
-    /// hop is counted apart ([`NetDevice::hops_dropped`]).
+    /// `Transmit`, or no way to their destination. Packets dropped while they waited for a next
+    /// hop ([`crate::neigh`]) are not in this count.
     pub tx_dropped: u64,
     /// Receive slots a refused `PostRx` held (each ends the connection: module docs).
     pub rx_refused: u64,
@@ -283,13 +285,10 @@ impl NetDevice {
         self.broadcasts = broadcasts(applied.map(|a| (a.addr, a.prefix)));
         self.one_hop.set(self.own.clone());
         self.answers.clear();
-        self.neighbours.set_net(applied.map(|a| {
-            let usable = |g: &Ipv4| gateway_on_network(a.addr, a.prefix, *g);
-            Net {
-                addr: a.addr,
-                prefix: a.prefix,
-                gateway: a.gateway.filter(usable),
-            }
+        self.neighbours.set_net(applied.map(|a| Net {
+            addr: a.addr,
+            prefix: a.prefix,
+            gateway: a.gateway,
         }));
     }
 
@@ -309,11 +308,6 @@ impl NetDevice {
 
     pub fn counters(&self) -> Counters {
         self.counters
-    }
-
-    /// The packets dropped while they waited for a next hop.
-    pub fn hops_dropped(&self) -> Dropped {
-        self.neighbours.dropped()
     }
 
     /// The connection, while there is one.

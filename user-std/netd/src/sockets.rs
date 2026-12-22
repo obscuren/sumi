@@ -3213,6 +3213,59 @@ mod tests {
         assert!(h.events(c).is_empty(), "still connecting");
     }
 
+    /// A lease's gateway off the lease's network is not applied: the status shows none and
+    /// there is no route beyond the network. A renewal with the same gateway logs what the
+    /// first lease did and starts nothing over; a gateway that can be used is shown.
+    #[test]
+    fn status_shows_no_gateway_that_cannot_be_used() {
+        let lease = |gateway| crate::iface::Lease {
+            addr: OWN,
+            prefix: 24,
+            gateway: Some(gateway),
+            dns: vec![],
+            lease_s: 3600,
+        };
+        const PEER: Ipv4 = [10, 0, 2, 2];
+        let gateway = |h: &H| h.stack.interfaces(h.now)[1].gateway;
+        let asks = |h: &H| {
+            let frames = &h.wire.as_ref().unwrap().frames;
+            let arp = frames.iter().filter(|(_, f)| f[12..14] == [8, 6]);
+            arp.filter(|(_, f)| f[20..22] == [0, 1]).count()
+        };
+        let mut h = H::with_net0_file("net0 = dhcp\n");
+        h.clock = false;
+        h.stack.take_log();
+        let e = h.socket(Kind::Echo);
+        for (seq, held) in [(1, "leased"), (2, "renewed"), (3, "renewed again")] {
+            h.stack.take_lease(lease([10, 0, 3, 1]), h.now);
+            assert_eq!(gateway(&h), None, "{held}");
+            assert_eq!(h.stack.route(FAR), None, "{held}");
+            assert_eq!(h.stack.route(PEER), Some(Which::Net0), "{held}");
+            assert_eq!(
+                h.stack.take_log(),
+                [
+                    "netd: net0 lease: gateway 10.0.3.1 not used: not on the network of \
+                     10.0.2.15/24",
+                    "netd: net0 lease 10.0.2.15/24 (3600 s)",
+                ],
+                "{held}"
+            );
+            assert_eq!(echo_to(&mut h, e, PEER, seq), OK, "{held}");
+            assert_eq!(asks(&h), 1, "{held}: the hop is still known");
+        }
+        h.stack.take_lease(lease(PEER), h.now);
+        assert_eq!(gateway(&h), Some(PEER));
+        assert_eq!(h.stack.route(FAR), Some(Which::Net0));
+        assert_eq!(
+            h.stack.take_log(),
+            ["netd: net0 lease 10.0.2.15/24 gateway 10.0.2.2 (3600 s)"]
+        );
+        // The next lease brings one that cannot be used: the one before does not stay.
+        h.stack.take_lease(lease([10, 0, 3, 1]), h.now);
+        assert_eq!(gateway(&h), None);
+        assert_eq!(h.stack.route(FAR), None);
+    }
+
     /// With every transmit slot taken by the driver a full socket is `BUSY` for as long as that
     /// lasts, and what it holds goes out when slots come back.
     #[test]

@@ -16,10 +16,11 @@
 //! - **Leases are untrusted.** A lease is applied only if its address, and its gateway if it
 //!   names one, are a host's (`conf`'s rule: not 0/8, 127/8 or 224/3); otherwise it is logged
 //!   and ignored. A gateway that is not on the lease's own network cannot be used
-//!   ([`gateway_on_network`]): the lease is applied, this is logged, and [`Stack::route`] has
-//!   no way beyond the network. A DNS server outside `conf`'s DNS rule (0/8, 224/3) is logged
-//!   and left out. So `net0` never holds a loopback address, and since `any_ip` is never set
-//!   it takes no packet for 127.0.0.0/8: loopback is `lo`'s alone.
+//!   ([`gateway_on_network`]): the lease is applied without it and this is logged, so
+//!   [`Stack::route`] has no way beyond the network and the status shows no gateway. A DNS
+//!   server outside `conf`'s DNS rule (0/8, 224/3) is logged and left out. So `net0` never
+//!   holds a loopback address, and since `any_ip` is never set it takes no packet for
+//!   127.0.0.0/8: loopback is `lo`'s alone.
 //! - **Who may bind** ([`crate::access::may_bind`]) is decided over [`Stack::frame_addrs`]:
 //!   the frame devices' addresses, never `lo`'s.
 //! - **Changes** (`Configure`, [`crate::configure`]): [`Stack::reconfigure`] replaces `net0`'s
@@ -167,6 +168,8 @@ pub enum Source {
 pub struct Applied {
     pub addr: Ipv4,
     pub prefix: u8,
+    /// Always one the interface can use ([`gateway_on_network`]): `conf` and
+    /// [`crate::configure`] refuse any other, and [`Stack::take_lease`] leaves it out.
     pub gateway: Option<Ipv4>,
     pub dns: Vec<Ipv4>,
     pub source: Source,
@@ -187,13 +190,9 @@ impl Applied {
         Ipv4Cidr::new(Ipv4Address::from(self.addr), self.prefix)
     }
 
-    /// Whether a packet to `dst` has a next hop: `dst` itself on the network, or a gateway the
-    /// interface can use ([`gateway_on_network`]; a lease may bring one it cannot).
+    /// Whether a packet to `dst` has a next hop: `dst` itself on the network, or the gateway.
     fn reaches(&self, dst: Ipv4) -> bool {
-        self.cidr().contains_addr(&Ipv4Address::from(dst))
-            || self
-                .gateway
-                .is_some_and(|g| gateway_on_network(self.addr, self.prefix, g))
+        self.cidr().contains_addr(&Ipv4Address::from(dst)) || self.gateway.is_some()
     }
 
     /// `A.B.C.D/N [gateway G] [dns D …]`.
@@ -289,8 +288,8 @@ impl Addressing {
         }
     }
 
-    /// A lease, already checked ([`check_lease`]), replaces whatever is applied; the line's
-    /// DNS servers, if it names any, replace the lease's.
+    /// A lease, already checked ([`Stack::take_lease`]), replaces whatever is applied; the
+    /// line's DNS servers, if it names any, replace the lease's.
     pub fn lease(&mut self, lease: Lease, now: u64) {
         self.fallback_at = None;
         let dns = match &self.conf {
@@ -728,9 +727,9 @@ impl Stack {
                         dotted(d)
                     ));
                 }
-                if let Some(g) = lease.gateway
-                    && !gateway_on_network(lease.addr, lease.prefix, g)
-                {
+                let (addr, prefix) = (lease.addr, lease.prefix);
+                let unusable = |g: &mut Ipv4| !gateway_on_network(addr, prefix, *g);
+                if let Some(g) = lease.gateway.take_if(unusable) {
                     self.log.push(format!(
                         "netd: {NET0} lease: gateway {} not used: not on the network of {offered}",
                         dotted(g)
@@ -890,10 +889,9 @@ impl Stack {
 
     /// The interface a packet to `dst` leaves by: `lo` for 127.0.0.0/8 and for `net0`'s own
     /// address (R7, module docs "Own addresses"); `net0` for the rest of its network, and for
-    /// anything else while it has a gateway it can use; `None` (no route) otherwise. A packet
-    /// smoltcp has no route for would wait in its socket for good, so every request asks here
-    /// first: with no route an echo and a datagram are `UNAVAILABLE` and a connect
-    /// `Unreachable`.
+    /// anything else while it has a gateway; `None` (no route) otherwise. A packet smoltcp has
+    /// no route for would wait in its socket for good, so every request asks here first: with
+    /// no route an echo and a datagram are `UNAVAILABLE` and a connect `Unreachable`.
     pub fn route(&self, dst: Ipv4) -> Option<Which> {
         match self.applied() {
             _ if dst[0] == 127 => Some(Which::Lo),
