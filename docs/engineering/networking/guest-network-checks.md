@@ -1,14 +1,16 @@
 ---
 title: Run the guest network checks and read their verdict
-description: Boot the services and login images under QEMU user-mode networking and judge each line.
+description: Boot the services, login and fude-net images under QEMU user-mode networking and judge each line.
 audience: engineering
 subsystem: networking
 topic: guest-network-checks
 status: current
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
 order: 10
 sources:
   - xtask/src/net.rs
+  - xtask/src/net_tools.rs
+  - xtask/src/arm_boot.rs
   - xtask/src/qemu.rs
   - xtask/src/main.rs
   - xtask/src/image.rs
@@ -16,6 +18,9 @@ sources:
   - user/testprogs/src/bin/dnscheck.rs
   - user/testprogs/src/bin/dnsfake.rs
   - user/testprogs/src/bin/netraw.rs
+  - user/testprogs/src/bin/httpfake.rs
+  - user/testprogs/src/bin/ncpeer.rs
+  - user/testprogs/scripts/
   - user/testconf/login-system.conf
   - user/testconf/policy.conf
   - user/testconf/services.conf
@@ -24,34 +29,52 @@ sources:
 # Run the guest network checks and read their verdict
 
 Does a networking change still work in a booted guest, through a real
-virtio-net card, `netd`, `dnsd` and a driver restart? Host tests cannot
-show that. This page shows how to run the guest checks so that another
+virtio-net card, `netd`, `dnsd`, the network tools and a driver restart? Host
+tests cannot show that. This page shows how to run the guest checks so that another
 engineer can repeat them. It also says, before you run anything, which
 lines count as a pass and which as a failure.
 
 ## What runs where
 
-The checks live in two test boots. Both are part of
-`cargo xtask test --boots`.
+The checks live in three test boots, and one line of a fourth. All are part of
+`cargo xtask test --boots`, and all run on x86 and on aarch64 with the same
+steps.
 
 - **The services boot** runs `netraw`, which holds `/dev/net0` itself.
-  This is NET1's test exception: a configuration without `netd`. On x86 it
-  checks that QEMU's router answers ARP three times: on the first
-  connection, after the driver reset the card for a new client, and after
+  This is NET1's test exception: a configuration without `netd`. It
+  checks that QEMU's router answers ARP three times: on the first connection,
+  after the driver reset the card for a new client, and after
   `devd` restarted the driver.
-- **The login boot** runs `netd`, `dnsd` and three test services from
+- **The login boot** runs `netd`, `dnsd` and five test services from
   [`login-system.conf`](../../../user/testconf/login-system.conf):
   - `netcheck` has a listen grant for TCP 7070 (`net_listen = tcp:7070`);
   - `dnsfake` is a fake DNS server on UDP 127.0.0.1:53;
-  - `dnscheck` asks `dnsd` for names through `sumi_net::resolve`.
+  - `dnscheck` asks `dnsd` for names through `sumi_net::resolve`;
+  - `httpfake` is a web server on 127.0.0.1:80;
+  - `ncpeer` is the other side of `nc`, on 127.0.0.1:7000 and 7010 to 7012.
+
+  It then types the network tools into a session, as a person would:
+  `net`, `ifconfig`, `ping`, `host`, `fetch` and `nc`, and the changes `net
+  down`, `up`, `save`, `renew`, `static` and `dhcp`, each through the admin
+  box ([`net_tools.rs`](../../../xtask/src/net_tools.rs), `login_steps`).
 
   The login boot's disk gets `/etc/net.conf` with
-  `net0 = dhcp dns 127.0.0.1` and `/etc/hosts` with `10.0.2.100 echo.test`.
+  `net0 = dhcp dns 127.0.0.1` and `/etc/hosts` with `10.0.2.100 echo.test`
+  and `10.0.2.101 web.test`.
   Both files are written only into new disks of the login images
   (`login_etc_files` in [`image.rs`](../../../xtask/src/image.rs)).
 
-Every boot of the login image starts the three test services. Only the
-login boot has the network forwards and checks their lines.
+- **The `fude-net` boot** uses the login image and types into Fude, over
+  loopback only (`FUDE` in the same file). It checks what `fetch` leaves of
+  existing files, 160 KiB through `fetch` and `nc`, a listen grant cancelled
+  and granted, **Ctrl+C** on `ping` and on `fetch`, and `only net` with
+  `reach`.
+- **The `graphical` boot** runs `ping` and `host` in a Suzuri window, whose session is
+  one of its own (D7j in the
+  [invariants](../../invariants.md#11-services-phase-6)).
+
+Every boot of the login image starts the five test services. Only the login
+boot has the network forwards and checks every one's lines.
 
 ## Environment and controls
 
@@ -64,9 +87,9 @@ profiles.
 
 | Profile | `-netdev` value | Used by |
 | --- | --- | --- |
-| Check | `user,id=net0,restrict=on` | Automated boots and SDK sessions |
-| Forwarded | Check plus `hostfwd` and `guestfwd` | The x86 login boot |
-| Run | `user,id=net0` | `cargo xtask run`, with outgoing access |
+| Check | `user,id=net0,restrict=on` | Automated boots, kernel tests on ARM and SDK sessions |
+| Forwarded | Check plus `hostfwd` and `guestfwd` | The login boot |
+| Run | `user,id=net0` | `cargo xtask run` and `desktop`, with outgoing access |
 
 With `restrict=on` the guest reaches only QEMU's own router and the
 forwards that a test sets. No check depends on the internet. In the
@@ -74,14 +97,20 @@ Forwarded profile:
 
 - `guestfwd` makes 10.0.2.100:7 a host echo server, which xtask starts on
   a port the host chooses;
+- a second `guestfwd` makes 10.0.2.101:80 a host web server, for `fetch`;
 - `hostfwd` brings a free port on the host's 127.0.0.1, from 20000 to
   29999, to the guest's port 7070.
 
 If QEMU exits before the guest prints a line, the forwarded port was
 probably taken. xtask then tries another port, three tries in all.
 
-The aarch64 machine has no network card. On it `netd` serves `lo` alone,
-and the checks take their no-card form, listed below.
+With `restrict=on`, QEMU's DHCP names no gateway. A guest in the Check or
+Forwarded profile therefore reaches 10.0.2.0/24 only.
+
+Both machines have the card at the same place. Two ARM launches have none
+(`-nic none`): `cargo xtask boot-check`, whose boot module has no driver for
+it, and the HVF probe, whose guest never runs. No boot that runs `netd` lacks
+a card, so the no-card path of `netd` and `dnsd` is tested on the host only.
 
 Each test boot gets its own directory with an ESP, firmware variables and
 a fresh Kura disk: `target/sumi/boots/<boot>/` on x86 and
@@ -107,10 +136,10 @@ The login boot may take at most 300 s.
 
 The guest programs print one line per step that passes, in the order
 below. xtask matches the lines in that order (`NETCHECK`, `DNSCHECK`,
-`NETCHECK_RESTART` and their no-card forms in
-[`main.rs`](../../../xtask/src/main.rs)).
+`NETCHECK_RESTART` in [`main.rs`](../../../xtask/src/main.rs), and the tools'
+steps in [`net_tools.rs`](../../../xtask/src/net_tools.rs)).
 
-On x86 the boots must print these lines:
+The boots must print these lines, on both architectures:
 
 1. **`netraw`** (services boot): `arp 10.0.2.2 is at`, then
    `arp after reopen: 10.0.2.2 is at`, then
@@ -125,26 +154,27 @@ On x86 the boots must print these lines:
 5. **`dnscheck`** (login boot): `localhost 127.0.0.1 ok`,
    `echo.test 10.0.2.100 ok`, `fake.test 10.0.2.77 ok`,
    `nx.test not found ok`, `spoofed.test 10.0.2.78 ok`, `done`.
+6. **The network tools** (login boot): `checker` prints each line with the
+   program's name, then how it ended, for example
+   `ping  2 packets transmitted, 2 packets received, 0.0% packet loss` and
+   `ping ended (exit code: 0)`. For a change, `privd` must log
+   `net.configure net0 for test: granted (password)`, and `netd` what it did,
+   such as `netd: net0 renewing its DHCP lease`.
 
-On aarch64, with no card, the lines change:
-
-1. **`netraw`**: `netraw: no network card` alone.
-2. **`netd`**: no lease line, and no driver lines from `devd` or
-   `virtio-net`.
-3. **`netcheck`**: `loopback tcp ok`, `bind 0.0.0.0:7071 refused`,
-   `no network card`, `done`. There is no restart step.
-4. **`dnsd` and `dnsfake`**: the same as on x86.
-5. **`dnscheck`**: `localhost 127.0.0.1 ok`, `echo.test 10.0.2.100 ok`,
-   `no DNS server ok`, `done`.
+   One step checks that a silent address holds up nobody (NET11). It takes
+   about 11 s. `ping -c 10 -W 1000 10.0.2.99` must end with
+   `10 packets transmitted, 0 packets received, 100.0% packet loss` and
+   `ping ended (exit code: 2)`. While it runs, any line starting
+   `ping: sendto: ` fails the boot: ten requests are more than an echo socket
+   holds, so one that waited in it would make a later one `BUSY`. Then
+   `fetch -o - http://web.test/hello` must print `sumi fetch ok`. That is the
+   first packet to 10.0.2.101.
+7. **The network tools** (`fude-net` boot): the lines of the files `n01.out`
+   to `n28.out` in `/tmp`, in the order of `FUDE`.
 
 Each `netcheck` and `dnscheck` line starts with the program's name and a
 colon, for example `netcheck: ping 10.0.2.2 ok`. The lists leave the
 prefix out.
-
-On aarch64, `dnscheck: no DNS server ok` is the expected result. With no
-card `netd` has no `net0`, so `dnsd` has no DNS server. `dnscheck` retries
-the `fake.test` lookup for 20 s while it reads `UNAVAILABLE`, then accepts
-that answer.
 
 The host side of `netcheck`'s listen step must also succeed. xtask
 connects through `hostfwd`, sends the 30-byte payload
@@ -152,15 +182,18 @@ connects through `hostfwd`, sends the 30-byte payload
 bytes back. Otherwise the login boot fails with
 `netcheck: no echo through hostfwd: <reason>`.
 
-These lines fail the login boot on both architectures:
+These lines fail the login boot:
 
-- any line starting `netcheck: FAIL `, `dnscheck: FAIL ` or
-  `dnsfake: FAIL `;
-- `init` logging that `netcheck`, `dnscheck`, `dnsfake` or `dnsd`
-  crashed.
+- any line starting `netcheck: FAIL `, `dnscheck: FAIL `, `dnsfake: FAIL `,
+  `httpfake: FAIL ` or `ncpeer: FAIL `;
+- `init` logging that `netcheck`, `dnscheck`, `dnsfake`, `httpfake`, `ncpeer`
+  or `dnsd` crashed;
+- `netcheck: no network card` and `dnscheck: no DNS server`. These mean an
+  undetected card, not a slow one.
 
-On x86 two more lines fail it: `netcheck: no network card` and
-`dnscheck: no DNS server`. These mean an undetected card, not a slow one.
+The lines of `httpfake` and `ncpeer` fail `fude-net` too. A tool that prints
+something else than expected fails its step after 60 s, and its real lines are
+among the last ones shown.
 
 A failing step names itself, as in `netcheck: FAIL <step>: <reason>`. The
 step names are `lease`, `ping`, `loopback tcp`,
@@ -168,7 +201,7 @@ step names are `lease`, `ping`, `loopback tcp`,
 `host echo` and `driver restart mid-transfer` for `netcheck`. For
 `dnscheck` they are the name looked up.
 
-## The driver restart under a transfer (R1, x86 only)
+## The driver restart under a transfer (R1)
 
 This step tests NET7's first half in the guest. A driver restart must keep
 TCP connections. Owner ruling R1 of 21 December 2026 settled how the
@@ -196,9 +229,9 @@ administrator would ask for it.
    and `netcheck: done`.
 
 These steps are `NETCHECK_RESTART` in
-[`main.rs`](../../../xtask/src/main.rs). On aarch64 xtask removes all of
-them. The host test `netcheck_restart_steps_follow_the_first_login` pins
-their place in the login boot.
+[`main.rs`](../../../xtask/src/main.rs). The host test
+`netcheck_restart_steps_follow_the_first_login` pins their place in the login
+boot.
 
 If no restart arrives within 240 s, the boot fails with
 `netcheck: FAIL driver restart mid-transfer: no driver restart in time (…)`, the brackets
@@ -247,29 +280,91 @@ printf '%s\n' "$log"
     git status --short
     rustc -Vv
     cargo -V
-    cargo xtask doctor
-    cargo xtask test --boots
+    cargo xtask doctor --arch x86_64
+    cargo xtask --arch x86_64 test --boots
     cargo xtask doctor --arch aarch64
     cargo xtask --arch aarch64 test --boots
 } 2>&1 | tee "$log"
 ```
 
+Name the architecture every time. Without `--arch`, `cargo xtask test --boots`
+tests the host's own, which is aarch64 on an Apple silicon Mac.
+
 `cargo xtask doctor` prints the host prerequisites it found, including
-QEMU. `test --boots` runs every test boot, not just the two above, with
-three boots at a time by default. Use `--jobs <n>` or `SUMI_TEST_JOBS` to
+QEMU. `test --boots` runs every test boot, not just those above, with
+three boots at a time by default. Each architecture took 14 to 18 minutes on
+the Mac of the runs below. Use `--jobs <n>` or `SUMI_TEST_JOBS` to
 change that, and record the value. With more than one job, a boot's serial
 lines are printed together with its result.
 
+The full run, `cargo xtask --arch x86_64 test` without `--boots`, adds the host
+and kernel tests. x86 has no command for all its kernel tests alone. **It does not
+reach QEMU at present.** Two host tests of `sumi-config` fail, on main too:
+`consoles_fit_the_memory` and
+`desktop_is_optional_and_only_windowd_keeps_registration`, both about the
+desktop's memory budgets. The command then stops with
+`xtask: host tests failed, kernel tests skipped`. The full `test` on aarch64 stops
+the same way. `test --boots` is not affected, because it runs no host tests.
+
+The full x86 run on record left these two out. xtask has no option for that. It starts
+Cargo through the `CARGO` environment variable, so for this run the variable named
+a small wrapper script outside the repository. The script added
+`--skip tests::<name>` for each of the two to the plain `cargo test` and passed
+every other command on unchanged. All other host tests ran.
+
 To check the services boot alone, run `cargo xtask services-boot`, adding
-`--arch aarch64` for the ARM machine. No command runs the login boot
-alone.
+`--arch` for the machine. On ARM only,
+`cargo xtask --arch aarch64 fude-boot fude-net` runs the tools' Fude boot alone.
+No command runs the login boot alone.
 
 ## Observations on record
 
-The following were observed at the milestone 3 guest run of 21 December
-2026, as recorded in [NET7 and NET9](../../invariants.md#18-network-phase-11)
+The runs are recorded in [the invariants](../../invariants.md#18-network-phase-11)
 and in the [open items](../../superpowers/plans/2026-12-19-sumi-phase11-followups.md).
 This page's author ran no guest boot.
+
+### Milestone 4, 22 December 2026
+
+Both architectures ran `test --boots` with the milestone's final code, commit
+`9c132226`: aarch64 in 911.3 s, x86 in 836.8 s. The services, login, `fude-net`
+and `graphical` boots passed on both.
+
+| Seconds into the login boot | aarch64 | x86 |
+| --- | --- | --- |
+| `netcheck: transfer started` | 1.1 | 4.5 |
+| `test logged in on 2 (session 1)` | 8.8 | 9.8 |
+| The restart grant | 11.4 | 12.7 |
+| `netcheck: driver restart mid-transfer ok` and `netcheck: done` | 13.9 | 15.2 |
+
+The login boots took 81.1 s on aarch64 and 82.1 s on x86. They also showed the
+following. The times are aarch64's, then x86's.
+
+- `ping -c 10 -W 1000 10.0.2.99` lost all ten and exited with 2 (31.7 s, 33.1 s),
+  without `No buffer space available`. `fetch` from 10.0.2.101 worked right
+  after it (33.7 s, 35.0 s).
+- `nc -z 127.0.0.1 80`, without `-v`, printed its `succeeded!` line.
+- `net static net0 10.0.2.15/24` logged `netd: net0 reconfigured` (56.2 s,
+  59.5 s). With no gateway, `ping -c 1 8.8.8.8` said `No route to host`.
+  `net dhcp net0` brought a lease back (59.3 s, 62.9 s).
+
+In the `fude-net` boots (71.4 s and 67.0 s), **Ctrl+C** on `fetch` printed
+`fetch: transfer interrupted; n25.out was removed`, with exit code 1, and the
+file was gone.
+
+On aarch64, 43 boots passed and six failed. On x86, 45 passed and four failed.
+All the failures are in the list
+[below](#failures-you-can-expect-that-are-not-networkings). No lease in these
+runs named a gateway outside its network, so what `netd` does with one is tested
+on the host only.
+
+The kernel tests last ran earlier that day, before the last change to `netd`:
+467 passed in aarch64's `ktest all` (`9502bcf4`), and 468 in x86's full `test`
+(`89c8b52e`), besides its boots of a single test. aarch64's `boot-check` passed
+too. The host tests of the x86 run left out the two that fail on main.
+
+### Milestone 3, 21 December 2026
+
+ARM had no card then, so its checks took another form that no longer exists.
 
 - **x86 login boot.** Logged in this order: `netcheck: transfer started`
   at 4.3 s, `test logged in on 2 (session 1)` at 9.7 s, the restart grant
@@ -281,9 +376,9 @@ This page's author ran no guest boot.
   `dnscheck: spoofed.test 10.0.2.78 ok`.
 - **aarch64 login boot.** `dnscheck: no DNS server ok` came after about
   28 s.
-- **Milestone 3 fix wave.** NET9 records that its changes to the `dnsd`
-  program ran in no guest boot. Treat a later run as the first evidence
-  for them.
+- **Milestone 3 fix wave.** Its changes to the `dnsd` program ran in no guest
+  boot of milestone 3. They have run in milestone 4's. NET9 says which of
+  their paths did not.
 
 ## Failures you can expect that are not networking's
 
@@ -292,19 +387,24 @@ against a networking change. The
 [open items](../../superpowers/plans/2026-12-19-sumi-phase11-followups.md)
 record each one.
 
-- **Other boots of the login image.** They have no forwards, so on x86
-  they log a `netcheck: FAIL echo through 10.0.2.100:7: …` line and
+- **Other boots of the login image.** They have no forwards, so they log a `netcheck: FAIL echo through 10.0.2.100:7: …` line and
   `netcheck crashed (exited with 1)`. Their checks ignore this by design.
   Every stop of a login-image boot also logs
-  `dnsfake did not stop within 2 s; killed`. A short boot may log the same
-  for `dnscheck`.
-- **Screen-pixel timeouts.** `graphical-hd` (x86), `terminal` and
-  `terminal-hd` (both architectures) failed with
-  `timed out waiting for screen pixels`. The cause is not established.
-  Milestone 3 touched no graphical or terminal path.
+  `dnsfake did not stop within 2 s; killed`, and that `httpfake` and `ncpeer`
+  did not stop within 1 s. A short boot may log the same for `dnscheck`.
+- **Screen-pixel timeouts.** `terminal` and `terminal-hd` (both
+  architectures, step 49) and `graphical-hd` (x86, step 153) failed with
+  `timed out waiting for screen pixels`. In the last run x86's `terminal`
+  said `monitor timed out` at that step. The cause is not established. The
+  same boots failed in milestone 3, `graphical-hd` then at step 150: three
+  steps have been added before it.
+- **The admin box without its backdrop.** `graphical-hd` (aarch64) failed with
+  `admin box: bare desk behind the dialog`, after `dispd` logged
+  `dialog backdrop: no memory, desk shown`. `desk-hd` logs that line too, and
+  passes.
 - **Kura boots.** `login-persist` (both architectures) and
   `rescue-export` and `rescue-export-pool` (aarch64) failed as they did in
-  milestone 2. The record names `kura.clean … failed (Kura plan rejected)`
+  milestones 2 and 3. The record names `kura.clean … failed (Kura plan rejected)`
   at step 68 and `cannot start virtio-blk1: device: Invalid`.
 
 A failure that is not on this list, or one of these that fails in a new

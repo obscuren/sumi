@@ -326,4 +326,4 @@
   - R7: traffic to the machine's own addresses is delivered through `lo`.
   - R8: `appd`'s desktop terminal view keeps `/svc/net` (a one-line change in desktop code; coordinate with the desktop sessions).
 
-**Milestone 5: `std::net`** (spec §5.7): `crates/sumi-net` as `std`'s fifth crate (xtask `CRATES`, T2, `SUMI.md`), the overlay files plus a recorded patch selecting the backend, `TcpStream`/`TcpListener`/`UdpSocket`/`lookup_host`. Guest checks: `std-rules`-style tests for TCP, UDP and lookup. The tools move to `std::net` where it fits.
+**Milestone 5: `std::net`** (spec §5.7): `crates/sumi-net` as `std`'s fifth crate (xtask `CRATES`, T2, `SUMI.md`), the overlay files plus a recorded patch selecting the backend, `TcpStream`/`TcpListener`/`UdpSocket`/`lookup_host`. Guest checks: `std-rules`-style tests for TCP, UDP and lookup. The tools move to `std::net` where it fits: `nc` and `fetch`, as its first users (owner's decision of 21 December 2026, in the [follow-ups](2026-12-19-sumi-phase11-followups.md#left-by-milestone-4)).

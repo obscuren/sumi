@@ -15,7 +15,7 @@ separate. An existing account on one guest does not create one on the other.
 | `cargo xtask hvf-check` | Require HVF and test services, driver restarts, graphical login, storage and power with disposable guests |
 | `cargo xtask boot-check --arch aarch64 --cpu host --cores 4` | Check the ARM platform and run an offline disk check |
 | `cargo xtask ktest all --arch aarch64` | Run the ARM kernel suite including separate panic boots |
-| `cargo xtask test --all-arch --jobs 1` | Check prerequisites, run both suites and desktop pressure, test the ARM CPU matrix and blank disk, exchange a Kura disk and require HVF on ARM Macs |
+| `cargo xtask test --all-arch --jobs 1` | Check prerequisites, run both suites and desktop pressure, test the ARM CPU matrix and blank disk, exchange a Kura disk and require HVF on ARM Macs. At present both suites stop at the host tests: see [the guest network checks](engineering/networking/guest-network-checks.md#run-and-record). |
 
 ## Tools and acceleration
 
@@ -57,10 +57,12 @@ TCG and `host` for HVF. The supported core counts are one through four.
   bootloader-reclaimable memory to the frame allocator and keeps only
   the live tables. An AP that was never started or declined keeps all
   of it (invariant M16).
-- The BSP owns the ITS collection. The disk at slot 2 and the keyboard
-  and mouse at slots 4 and 5 each have one exclusive MSI-X route. The
-  optional GPU has one at slot 6. Slot 3 is the firmware boot disk. The
-  hardware authority gates PCI IRQ creation.
+- The BSP owns the ITS collection. The disk at slot 2, the keyboard and
+  mouse at slots 4 and 5 and the network card at slot 7 each have one
+  exclusive MSI-X route. The optional GPU has one at slot 6. Slot 3 is the
+  firmware boot disk. `kernel/src/arch/aarch64/its/layout.rs` lists the
+  devices that may have a route. `boot-check` and the HVF probe start without
+  the network card. The hardware authority gates PCI IRQ creation.
   The interrupt table serializes route lookup and teardown. CLEAR, DISCARD
   and SYNC retire a mapping before vector release. A separate range of
   1024 event identifiers per device rotates on rebind.

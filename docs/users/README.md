@@ -9,6 +9,10 @@ If someone has already set up Sumi for you, begin with step 2.
 3. Find out [where your files live](../hierarchy.md) before saving your work.
 4. Save your changes, then [shut down or restart](../desktop.md#shut-down-or-restart).
 
+## Network
+
+[See your connection, test it, download a page and limit what a command can reach](networking/network-tools.md).
+
 ## File recovery
 
 [Get an earlier copy of a file and keep today’s edits](kurafs/file-recovery.md).

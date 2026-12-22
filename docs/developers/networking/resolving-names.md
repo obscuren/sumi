@@ -5,7 +5,7 @@ audience: developers
 subsystem: networking
 topic: resolving-names
 status: current
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
 order: 20
 sources:
   - crates/sumi-net/src/lib.rs
@@ -19,7 +19,8 @@ sources:
   - user-std/dnsd/src/resolver.rs
   - crates/sumi-config/src/session_view.rs
   - user/init/src/graphical.rs
-  - user-std/appd/src/driver/desktop.rs
+  - user-std/appd/src/terminal.rs
+  - user-std/tools/src/bin/host.rs
   - user/testconf/login-system.conf
   - xtask/src/user.rs
 ---
@@ -43,11 +44,11 @@ the limits that apply.
 - A program built in this repository for the Sumi target, with `sumi-net`,
   `sumi-proto` and `sumi-rt` as path dependencies. The example below follows
   the layout of `user/testprogs`.
-- A view that keeps `/svc/dns`. Console sessions keep it, and so does the
-  graphical session's application view. The desktop terminal (`appd`) does
-  not yet: it gets `/svc/net` and `/svc/dns` with ruling R8, in milestone 4.
-  A service lists it in its `ns` line
-  in the service configuration, for example `ns = /boot /svc/net /svc/dns`.
+- A view that keeps `/svc/dns`. Console sessions keep it, and so do desktop
+  terminals (ruling R8). A program started there can resolve names, unless it
+  was started with Fude's `only` and without `net`. Apps opened from the
+  desktop cannot. A service lists it in its `ns` line in the service
+  configuration, for example `ns = /boot /svc/net /svc/dns`.
 - No grant or capability. Any program whose view keeps `/svc/dns` may ask.
 
 ## The call
@@ -77,7 +78,9 @@ On success, `Resolved` holds `addrs`, a list of 1 to 16 IPv4 addresses as
 
 ## Example
 
-This program looks up one name and logs the first address. It uses the same
+The shortest program that does this is the `host` command, in
+`user-std/tools/src/bin/host.rs`. The one below looks up one name and logs
+the first address. It uses the same
 calls as `user/testprogs/src/bin/dnscheck.rs`, which runs in the login test
 boot.
 
@@ -172,8 +175,9 @@ The behavior above is checked on the host by `resolve_maps_statuses`,
 and `resolve_leaks_nothing_when_the_open_or_call_fails` in
 `crates/sumi-net/src/tests.rs`. In the guest, `dnscheck` resolved through
 `resolve` in the login boot of 21 December 2026, as recorded under NET9 in
-the [invariants](../../invariants.md#18-network-phase-11). The example on
-this page was not itself built or run.
+the [invariants](../../invariants.md#18-network-phase-11), and `host` did in
+those of 22 December 2026, on x86 and aarch64. The example on this page was
+not itself built or run.
 
 **Further reading:** [How names are resolved](../../administration/networking/name-resolution.md)
 for the sources `dnsd` consults, and [`dnsd`: trusting no reply](../../internals/networking/dnsd.md)

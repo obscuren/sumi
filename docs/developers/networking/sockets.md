@@ -5,7 +5,7 @@ audience: developers
 subsystem: networking
 topic: sockets
 status: current
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
 order: 10
 sources:
   - crates/sumi-net/src/lib.rs
@@ -23,6 +23,8 @@ sources:
   - user-std/dnsd/src/program.rs
   - user/sumi-rt/src/privilege.rs
   - crates/sumi-config/src/session_view.rs
+  - user-std/appd/src/terminal.rs
+  - user-std/tools/src/nc.rs
   - user/testconf/login-system.conf
   - xtask/src/user.rs
 ---
@@ -37,7 +39,7 @@ listen where other machines can reach you, and what each error means.
 
 > **Note.** `sumi-net` is an **internal client crate**, not a supported
 > SDK. Programs in this repository use it: the system's own services, test
-> programs and, from milestone 4, the network tools. Its interface may
+> programs and the network tools (`net`, `ping`, `nc` and others). Its interface may
 > change without notice. The supported interface will be `std::net`
 > (`TcpStream`, `TcpListener`, `UdpSocket`) in phase 11 milestone 5, built
 > on this crate. Application projects created with `cargo sumi new` do not
@@ -49,10 +51,11 @@ listen where other machines can reach you, and what each error means.
   and `sumi-rt` as path dependencies, and `sumi-proto` for the shutdown
   constants. `user/testprogs` has all three. A `std` program such as `dnsd`
   in `user-std` can use the crate the same way.
-- A view that keeps `/svc/net`. Console sessions keep it, and so does the
-  graphical session's application view. The desktop terminal does not yet;
-  it gets the network in milestone 4 (ruling R8). A service lists it in its
-  `ns` line, for example `ns = /boot /svc/net`.
+- A view that keeps `/svc/net`. Console sessions keep it, and so do desktop
+  terminals (ruling R8). A program started there has the network, unless it
+  was started with Fude's `only` and without `net`. Apps opened from the
+  desktop do not have it. A service lists it in its `ns` line, for example
+  `ns = /boot /svc/net`.
 - Nothing more to connect out, send UDP or listen on loopback. Listening
   where other machines can reach you needs a listen grant, described below.
 
@@ -73,7 +76,9 @@ listen where other machines can reach you, and what each error means.
   [Resolving names](resolving-names.md).
 - **One thread at a time.** Each socket call takes `&mut self`, and `Net`
   can move between threads but cannot be shared. A program with several
-  threads opens one `Net` per thread.
+  threads opens one `Net` per thread. To receive in one thread and send in
+  another, call `split` on a `TcpStream` or a `UdpSocket`. Set options and ask
+  for addresses before you split.
 
 Your program pays for each socket's kernel objects, its channel and, for
 TCP, two one-way streams. A program that never reads its data fills only
@@ -171,9 +176,13 @@ the login boot.
 `TcpStream::connect(&net, addr, port, deadline)` connects to any address
 `net0` can reach and returns once the handshake has finished. `netd` gives
 up on a handshake after 75 seconds with `NetError::TimedOut`. A shorter
-deadline of your own ends the wait sooner with `NetError::Deadline`. Once
-connected, `netd` never times the connection out. Keep-alives are your
-choice, through `KeepAliveS`.
+deadline of your own ends the wait sooner with `NetError::Deadline`. With no
+route it fails at once with `NetError::Unreachable`. That is so when `net0` is
+down or has no address, and for an address outside its network when it has no
+gateway. A
+connection to `net0`'s own address stays inside the machine. Once connected,
+`netd` never times the connection out. Keep-alives are your choice, through
+`KeepAliveS`.
 
 A stream has `local_addr`, `peer_addr` and `set_option`. The options are in
 `sumi_proto::net::Opt`: `NoDelay`, `KeepAliveS`, `Ttl`, `RecvBuffer` and
@@ -194,11 +203,23 @@ This is how `dnsd` sends each DNS query. A UDP socket on 0.0.0.0 with port
 `connect` narrows it further, to one peer. `recv_from` returns a
 `Datagram` with `addr`, `port` and `bytes`.
 
+`nc` in `user-std/tools/src/nc.rs` is a larger client of both kinds of socket.
+
 A UDP socket on loopback with a fixed port takes datagrams from any local
 sender. The test program `user/testprogs/src/bin/dnsfake.rs` serves on
 127.0.0.1:53 this way.
 
-- A datagram carries at most 65,507 bytes.
+- A datagram carries at most 1,472 bytes on `net0` and 16,384 on loopback.
+  `netd` never splits one. A longer one is `NetError::Invalid`.
+- What you send waits in the socket's buffer until `netd` passes it on. The
+  buffer holds 16 KiB or 32 datagrams, whichever is reached first. A full one is
+  `NetError::Busy`. Wait and send again, or accept the loss.
+- `Ok` from `send_to` does not say that anyone is there. What you send to a
+  machine that does not answer is lost after 3 s, without an error, and other
+  machines are not held up. An app that sends to many silent machines at a time
+  loses more of its own datagrams, also those to machines that would answer.
+  The [limits](../../reference/networking/net-service-protocol.md#machines-that-do-not-answer)
+  are in the protocol's reference.
 - A socket keeps at most 256 unread datagrams and 256 KiB of payload.
   Later ones are dropped, as UDP allows.
 - In a port loop, wait on `UdpSocket::handle()` for readability. Call
@@ -305,8 +326,10 @@ your view does not keep `/svc/net`. `NetError::from_status` converts it.
   on that port.
 - **`TimedOut`**: `netd` gave up on the handshake after 75 seconds. It never
   times out an established connection.
-- **`Unreachable`**: no route to the address. Check the address and the
-  network settings.
+- **`Unreachable`**: no route to the address, because `net0` is down, has no
+  address, or has no gateway for an address outside its network. `connect`,
+  `send_to` and `Echo::send` report it at once. Check the address and what
+  `net` shows.
 - **`Reset`**: the peer reset the connection, or `netd` went away. Open new
   sockets. A listening service exits.
 - **`Closed`**: you wrote after the far end, or your own side, shut down
@@ -316,6 +339,8 @@ your view does not keep `/svc/net`. `NetError::from_status` converts it.
 - **`NotFound`**: `Net::open`'s `NOT_FOUND` after conversion, meaning your
   view does not keep `/svc/net`. Name lookups use it too, as described in
   [Resolving names](resolving-names.md).
+- **`Declined(reason)`**: `netd` refused a settings request and said why.
+  Only `ConfigureGrant::configure` and `save` return it. Show the reason.
 - **`Other(status)`**: any other status. Log it.
 
 `TimedOut` is `netd`'s verdict and `Deadline` is your own wait. They differ
@@ -335,10 +360,12 @@ The client's behavior is checked on the host in
 
 In the x86 login boot of 21 December 2026, `netcheck` exchanged bytes over
 loopback, was refused a bind on 0.0.0.0 without a grant, and listened on
-0.0.0.0:7070 with its `net_listen` grant. See NET4 and NET6 in the
+0.0.0.0:7070 with its `net_listen` grant. The boots of 22 December 2026 did the
+same on x86 and on aarch64. See NET4 and NET6 in the
 [invariants](../../invariants.md#18-network-phase-11). The examples on this
 page were not themselves built or run, and no guest check has restarted
 `netd` under a listening service.
 
-**Further reading:** [Resolving names](resolving-names.md) and
+**Further reading:** [The `/svc/net` protocol](../../reference/networking/net-service-protocol.md),
+[Resolving names](resolving-names.md) and
 [Decide who may listen on the network](../../administration/networking/listen-grants.md).

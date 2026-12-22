@@ -1,6 +1,6 @@
 ---
 title: The /svc/net protocol
-description: Connections, ordinals, layouts, statuses, limits and grants of netd's socket protocol.
+description: Connections, ordinals, layouts, statuses, limits, grants and settings requests of netd's protocol.
 audience: reference
 subsystem: networking
 topic: net-service-protocol
@@ -23,15 +23,16 @@ sources:
   - user-std/netd/src/ports.rs
   - user-std/netd/src/peers.rs
   - user-std/netd/src/iface.rs
+  - user-std/netd/src/neigh.rs
   - user-std/netd/src/tests.rs
 status: current
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
 ---
 
 # The /svc/net protocol
 
-This page gives the message contract of `netd` at revision `f5916cfe` (phase 11,
-milestones 1 to 3). The codec is `sumi_proto::net`, and `netd` decides what each
+This page gives the message contract of `netd` at revision `9502bcf4` (phase 11,
+milestone 4). The codec is `sumi_proto::net`, and `netd` decides what each
 connection may do. Programs reach the protocol through the `sumi-net` crate. `std::net`
 is scheduled for milestone 5.
 
@@ -77,16 +78,16 @@ the kernel's stamp.
 
 | Connection | How it is made | Accepts |
 | --- | --- | --- |
-| Plain | An open of `""` on `/svc/net`, without the `NODE` flag | `Socket`, `GetStatus`, `Sockets` (the sender's app only) |
-| Admin | An open of `""` on `admin:/admin/net`, without `NODE`. Among views, only `privd`'s keeps the node. `init` also holds a connection, to ask for services' grants. | `Grant`, `Configure` (any interface), `Sockets` (every app), `GetStatus` |
+| Plain | An open of `""` on `/svc/net`, without the `NODE` flag | `Socket`, `GetStatus`, `Sockets` and `Grants` (the sender's app only) |
+| Admin | An open of `""` on `admin:/admin/net`, without `NODE`. Among views, only `privd`'s keeps the node. `init` also holds a connection, to ask for services' grants. | `Grant`, `Configure` and `Renew` (any interface), `Save`, `Sockets` (every app), `GetStatus` |
 | Listen grant | The client end returned by a listen `Grant` | `GetStatus` only. The end is shown in `Bind`. |
-| Configure grant | The client end returned by a configure `Grant` | `Configure` for its interface, `GetStatus` |
+| Configure grant | The client end returned by a configure `Grant` | `Configure` and `Renew` for its interface, `Save` (every interface), `GetStatus` |
 | Socket control channel | The channel end handed over in `Socket` or `Accept` | The socket requests below |
 
 Opening any other path on `/svc/net` is `NOT_FOUND`. An open sent on an existing
 connection, grants included, is `UNSUPPORTED`. On a connection, a `Socket`, `Grant`,
-`Configure` or `Sockets` request that the connection may not send is `ACCESS_DENIED`.
-Any other ordinal is `UNSUPPORTED`. Apart from the handle an accepted `Socket` keeps,
+`Configure`, `Save`, `Renew`, `Sockets` or `Grants` request that the connection may not send
+is `ACCESS_DENIED`. Any other ordinal is `UNSUPPORTED`. Apart from the handle an accepted `Socket` keeps,
 `netd` closes every handle that a request on a connection carries.
 
 ## Ordinals
@@ -97,6 +98,7 @@ The protocol owns the block `0x1700` to `0x17FF`.
 | --- | --- | --- | --- |
 | `0x1700` | `Socket` | Status header | Plain connection |
 | `0x1701` | `GetStatus` | `StatusReply` | Any connection |
+| `0x1702` | `Grants` | `GrantList` | Plain connection |
 | `0x1710` | `Connect` | Status header | Socket |
 | `0x1711` | `Bind` | Status header, handle returned | Socket |
 | `0x1712` | `Listen` | Status header | Socket |
@@ -112,8 +114,10 @@ The protocol owns the block `0x1700` to `0x17FF`.
 | `0x1742` | `Error` | (event) | Socket |
 | `0x1743` | `Connected` | (event) | Socket |
 | `0x1780` | `Grant` | Status header, 1 handle on `OK` | Admin |
-| `0x1781` | `Configure` | Status header | Admin, configure grant |
+| `0x1781` | `Configure` | Status header, or [`Failed`](#failed) | Admin, configure grant |
 | `0x1782` | `Sockets` | `SocketList` | Plain, admin |
+| `0x1783` | `Save` | Status header, or [`Failed`](#failed) | Admin, configure grant |
+| `0x1784` | `Renew` | Status header | Admin, configure grant |
 
 ## Statuses
 
@@ -125,7 +129,7 @@ The protocol owns the block `0x1700` to `0x17FF`.
 | `NO_MEMORY` | −6 | The app's share of sockets or buffers is used up, or a kernel allocation failed |
 | `NOT_FOUND` | −100 | No such path or interface |
 | `UNSUPPORTED` | −102 | Unknown request, or a request that does not apply to this socket kind |
-| `UNAVAILABLE` | −103 | No route, or `/etc/net.conf` could not be saved |
+| `UNAVAILABLE` | −103 | No route, or `/etc/net.conf` was not saved |
 | `BAD_MESSAGE` | −106 | The message does not decode |
 | `BUSY` | −107 | A total limit is reached, the port is taken, or a queue is full |
 
@@ -150,6 +154,8 @@ code, from −1 to −12.
 | `MAX_IFACES` | 4 | (codec bound) |
 | `IFACE_NAME_MAX` | 15 bytes (minimum 1) | `BAD_MESSAGE` |
 | `MAX_DNS` | 3 | `BAD_MESSAGE` |
+| `MAX_GRANTS` | 512 rows in a `GrantList` | (codec bound) |
+| `FAILED_REASON_MAX` | 96 bytes | (codec bound) |
 | `MAX_PREFIX` | 32 | `BAD_MESSAGE` |
 | Ephemeral ports | 49152 to 65535, drawn at random | `BUSY` when none is free |
 
@@ -160,6 +166,23 @@ Buffer charges per socket:
 | TCP | 64 KiB by default (32 KiB each way). This is charged at connect, and for each listening socket a listener keeps (2 per interface, or fewer when the backlog is smaller). |
 | UDP | 36,864 bytes per interface it serves |
 | Echo | About 24 KiB per interface it has sent on |
+
+A socket that serves both `lo` and `net0` is charged for each. That is a socket bound to
+0.0.0.0 or to `net0`'s own address, because traffic to that address travels through `lo`
+([own addresses](#own-addresses-and-missing-routes)).
+
+## Own addresses and missing routes
+
+**Own addresses.** Whatever a socket sends to an address of this machine, `net0`'s included,
+is delivered through `lo` and never put on the wire (ruling R7, invariant NET10). It needs
+`net0` to hold the address at that moment.
+
+**No route.** There is none while `net0` is down or has no address, and none to an address
+outside its network while it has no usable gateway. `SendTo` and `Echo` then answer
+`UNAVAILABLE` at once. A TCP `Connect` answers `OK` and then sends `Error { Unreachable }`.
+
+**Forged senders.** `netd` drops a frame from the wire whose source is 127.0.0.0/8 or one of
+this machine's own addresses, and counts it in `rx_dropped`.
 
 ## Plain connection requests
 
@@ -182,7 +205,15 @@ On any refusal `netd` closes the handle.
 
 No body. Accepted on every connection, but not on a socket control channel, where it is
 `UNSUPPORTED`. The reply `StatusReply` is a u8 count of 0 to 4, then one `Iface` per
-interface: `lo` first, then `net0` once its driver has answered the handshake.
+interface: `lo` first, then `net0` once its driver has answered the handshake. After the
+rows come `file` and `answer_ping`.
+
+| `StatusReply` field | Type | Meaning |
+| --- | --- | --- |
+| `file` | u8, then a u16 line when it is 3 | How the running settings stand against `/etc/net.conf`. 0 `Same`. 1 `Differs`. 2 `Missing`: no file, and the defaults run. 3 `Refused`: `netd` refused the file at its start and runs the defaults, or changes made since. The line is the bad one, or 0 when the file could not be read. |
+| `answer_ping` | bool | Whether `netd` answers pings |
+
+With no file and changed settings, `file` is `Differs`. After a `Save`, it is `Same`.
 
 | `Iface` field | Type | Meaning |
 | --- | --- | --- |
@@ -190,11 +221,11 @@ interface: `lo` first, then `net0` once its driver has answered the handshake.
 | `mac` | 6 bytes | `lo` shows the made-up `02:00:00:00:00:01`. |
 | `up` | bool | Configured up and, for `net0`, link up. `lo` is always up. |
 | `addr` | `Option<(Ipv4, u8 prefix)>` | `lo` is 127.0.0.1/8. `net0` shows none while down or unaddressed. |
-| `gateway` | `Option<Ipv4>` | |
+| `gateway` | `Option<Ipv4>` | The gateway in use. None while down, and none when a DHCP lease names one that is not another machine on its network. `lo` has none. |
 | `dns` | DNS list | Empty while down. `lo` has none. |
 | `dhcp` | bool | The address came from a DHCP lease. |
 | `lease_s` | u32 | Seconds left on the lease, or 0. |
-| `rx_frames`, `tx_frames`, `rx_dropped` | u64 each | Always 0 for `lo` |
+| `rx_frames`, `tx_frames`, `rx_dropped` | u64 each | Always 0 for `lo`. `rx_dropped` includes pings that the settings leave unanswered and forged senders. |
 | `driver_restarts` | u32 | Times a driver connection brought `net0` up again after the first (NET7). Always 0 for `lo`. |
 
 ### Sockets
@@ -210,6 +241,12 @@ its own app's sockets. The admin connection lists every app's. A grant gets
 | `local` | Endpoint | The socket's own address and port |
 | `peer` | `Option<Endpoint>` | The connected peer, if any |
 | `state` | u8 | For TCP: 0 closed, 1 listen, 2 SYN-SENT, 3 SYN-RECEIVED, 4 established, 5 FIN-WAIT-1, 6 FIN-WAIT-2, 7 CLOSE-WAIT, 8 closing, 9 LAST-ACK, 10 TIME-WAIT. Other kinds show 0. Any value decodes. |
+
+### Grants
+
+No body. Reply `GrantList`: a u16 count of 0 to 512, then rows of `proto` u8 (1 TCP, 2 UDP)
+and `port` u16. It lists the live listen grants of the sender's app, each protocol and port
+once, in order. Another app's are never shown. Any other connection gets `ACCESS_DENIED`.
 
 ## Socket requests
 
@@ -263,7 +300,7 @@ keeps what the grant allowed for its whole life, even after the grant closes (NE
 
 Body: `backlog` u16, from 1 to 32. Only for a bound `TcpListener`, otherwise `INVALID`.
 At least one listening socket must be paid for, or the request fails with `NO_MEMORY` or
-`BUSY`. A 0.0.0.0 listener listens on both `lo` and `net0`.
+`BUSY`. A listener on 0.0.0.0 or on `net0`'s address listens on both `lo` and `net0`.
 
 ### Accept
 
@@ -279,18 +316,44 @@ When 32 `Accept`s are already waiting, the request is `BUSY`.
 Body: endpoint, then a `blob` payload of at most 65,507 bytes. Only for `Udp`, otherwise
 `UNSUPPORTED`. The peer is checked as for `Connect`. The payload limit per interface is
 16,384 bytes on `lo` and 1,472 on `net0`. Past it the request is `INVALID`. With no route
-it is `UNAVAILABLE`, and with smoltcp's buffer full it is `BUSY`. An unbound socket first
-binds 0.0.0.0 on an ephemeral port.
+it is `UNAVAILABLE`. An unbound socket first binds 0.0.0.0 on an ephemeral port.
+
+`OK` says that `netd` took the datagram, not that it arrived. The request is `BUSY` while
+the socket's buffer is full, as when an app sends a burst faster than `netd` passes it on. The
+buffer holds 16 KiB or 32 datagrams, whichever is reached first. A machine that does not answer never causes it. See
+[Machines that do not answer](#machines-that-do-not-answer).
 
 ### Echo
 
 Body: `addr` (`Ipv4`), `id` u16, `seq` u16, then a `blob` payload of at most 1,472 bytes.
 Only for `Echo`, otherwise `UNSUPPORTED`. The address must not be 0.0.0.0 or in
-224.0.0.0/3 (`INVALID`). With no route the request is `UNAVAILABLE`, and with the buffer
-full it is `BUSY`. The ICMP identifier on the wire is chosen by `netd` and is unique per
-echo socket. The client's `id` is a label that comes back in `EchoReply`. At most 64
-requests wait per socket. `netd` answers no echo request itself at this revision. Ruling
-R3 is scheduled to change that in milestone 4.
+224.0.0.0/3 (`INVALID`). With no route the request is `UNAVAILABLE`. It is `BUSY` while
+8 packets wait in the socket to leave it. The ICMP identifier on the wire is chosen by
+`netd` and is unique per echo socket. The client's `id` is a label that comes back in `EchoReply`. At most 64
+requests wait per socket for a reply.
+
+`netd` itself answers an echo request that reaches one of the machine's addresses, on `net0`
+and on `lo`, unless [`answer_ping = no`](net-conf.md#answer_ping) (ruling R3, invariant
+NET8). It never answers one sent to a broadcast address.
+
+### Machines that do not answer
+
+A packet on `net0` needs the Ethernet address of its next machine: the destination, or the
+gateway. `netd` asks for it by ARP at once, after 1 s and after 2 s. After 3 s without an
+answer, what waits for that machine is dropped, and the next packet starts again. No event
+and no status tells the client. A connect ends in `TimedOut` after 75 s. Other machines are
+not held up (invariant NET11).
+
+| Waiting packets of one app | Limit | Past it |
+| --- | --- | --- |
+| For one machine | 40 | Its oldest one for that machine is dropped |
+| In all | 64 | Its oldest is dropped |
+| Machines asked for at a time | 32 | The packet for another is dropped |
+
+| Of all apps together | Limit | Past it |
+| --- | --- | --- |
+| Waiting packets | 1,024 | The app with most loses its oldest |
+| Machines in `netd`'s table, known and asked for | 4,096 | One is given up, as [the netd chapter](../../internals/networking/netd.md#bounds-and-whose-packet-is-lost) says |
 
 ### LocalAddr and PeerAddr
 
@@ -370,24 +433,56 @@ Elsewhere it is `ACCESS_DENIED`.
 
 | Status | Cause |
 | --- | --- |
-| `OK` | Applied and saved to `/etc/net.conf`, or nothing to change |
-| `INVALID` | `iface` is `lo`, or a `Static` address, gateway or DNS server breaks the [address rules](net-conf.md#address-rules) |
+| `OK` | Applied to the running system, or nothing to change. Not written to `/etc/net.conf`. |
+| `INVALID` | `iface` is `lo`, a `Static` address, gateway or DNS server breaks the [address rules](net-conf.md#address-rules), or the gateway breaks the [gateway rule](net-conf.md#gateway-rule) |
 | `NOT_FOUND` | Any interface other than `net0` and `lo` |
-| `UNAVAILABLE` | `/etc/net.conf` could not be saved. Nothing changed. |
+| `UNAVAILABLE` | `Up` on a `netd` without a network device, whose file marks `net0` down. Carries `Failed`: `net0 is down in /etc/net.conf; net save, then net up again`. |
 | `BAD_MESSAGE` | The body does not decode. |
 
 `Dhcp` drops servers set on the line (`dhcp dns …`) and keeps a written fallback. From
 `static`, it moves to plain DHCP. When `net0` already uses DHCP with no servers on the
-line, `Dhcp` changes nothing. What is written, and when, is in
-[/etc/net.conf](net-conf.md#write-back). If `netd` started without a network device, it
-answers `Configure { net0, Up }` with `OK` and then exits with code 7 to be started
-again. Rulings R2 (`net save`) and R5 (`Renew`) are scheduled to add requests in
-milestone 4.
+line, `Dhcp` changes nothing. A change lasts until `netd` stops, unless [`Save`](#save) writes
+it (ruling R2). If `netd` started without a network device and the file does not mark `net0`
+down, it answers `Configure { net0, Up }` with `OK` and then exits with code 7 to be started
+again.
+
+### Save
+
+No body. Writes the running settings of every interface, and `answer_ping`, to
+[`/etc/net.conf`](net-conf.md#saving). Accepted on the admin connection and on any configure
+grant. Elsewhere it is `ACCESS_DENIED`.
+
+| Status | Cause |
+| --- | --- |
+| `OK` | The file holds the running settings. |
+| `UNAVAILABLE` | Nothing was written. Carries `Failed`: `refused at boot (line N)` while the file read at the start was refused, `read-only`, or the write's error. |
+| `BAD_MESSAGE` | The body does not decode. |
+
+### Renew
+
+Body: `iface` `str8` (1 to 15 bytes). Starts DHCP on the interface over, to get a fresh lease
+(ruling R5). Accepted on the admin connection and on a configure grant for the same
+interface. Elsewhere it is `ACCESS_DENIED`.
+
+| Status | Cause |
+| --- | --- |
+| `OK` | DHCP asks again. The lease comes later: watch `GetStatus`. |
+| `INVALID` | `iface` is `lo`, has a fixed address or is down |
+| `NOT_FOUND` | Any other name, and `net0` on a `netd` that started without a network device |
+| `BAD_MESSAGE` | The body does not decode. |
+
+`Renew` never carries `Failed`.
+
+### Failed
+
+Why a `Configure` or a `Save` was refused. The reply's header has the request's ordinal and a
+status other than `OK`, and its body is `reason`, a `str8` of at most 96 bytes. A refusal can
+also be the bare header. Show the reason to a person, and decide by the status.
 
 ## Evidence
 
 The codec's round trips, bounds and ordinal block are host-tested in
 `crates/sumi-proto/src/tests.rs` (`net_round_trips`, `net_bounds_are_enforced`,
-`net_ordinals_are_unique`). The `netd` decisions are tested in
+`net_ordinals_are_unique`, `status_carries_file_state`). The `netd` decisions are tested in
 `user-std/netd/src/tests.rs` and in the test module of `user-std/netd/src/sockets.rs`.
-Invariants NET4, NET5 and NET6 state the guarantees and list their tests.
+Invariants NET4 to NET6, NET8 and NET10 state the guarantees and list their tests.

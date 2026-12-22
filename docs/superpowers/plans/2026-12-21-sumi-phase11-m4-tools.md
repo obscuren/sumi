@@ -2,6 +2,14 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**Status (22 December 2026):** closed and merged into main. All tasks are done, with the
+fix wave of Task 14 (`96396f59`, `545ac06c`, `c15db9bd`, `a5a6cea4`) and Tasks 15 to 17, which
+the plan `2026-12-22-sumi-phase11-m4-additions.md` added. The guest checks passed on x86 and
+aarch64 before the fix wave, and again on both with the final code (`9c132226`). Still open: the
+owner's own check against the internet with `cargo xtask run`. Task 12's two aarch64 steps
+without a card were dropped, because that machine has a card since the additions' Task 16. The checkboxes below were not ticked; the commits and the
+follow-ups file are the record.
+
 **Goal:** People can see and change the network and use it: `net`, `ifconfig`, `ping`, `nc`,
 `host` and `fetch`. The milestone also builds five of the owner's rulings of 21 December 2026:
 changes last until reboot with `net save` (R2), answered pings (R3), `net renew` (R5), the

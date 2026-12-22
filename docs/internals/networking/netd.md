@@ -1,11 +1,11 @@
 ---
 title: "netd: a TCP/IP stack as a service"
-description: How netd runs smoltcp, serves sockets, decides who may listen and survives restarts.
+description: How netd runs smoltcp, serves sockets, finds next hops, decides who may listen and survives restarts.
 audience: internals
 subsystem: networking
 topic: netd
 status: current
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
 order: 20
 sources:
   - user-std/netd/src/
@@ -43,6 +43,8 @@ introduces the parts.
   one-way streams, all made and paid for by the client;
 - trace a TCP connection from `TcpStream::connect` to the first byte,
   naming the code and the checks on the way;
+- say what happens to a packet whose next machine does not answer, and whose
+  packets are lost when too many wait;
 - explain listen grants and configure grants, and why `netd` decides by the
   connection a request arrives on rather than by user ID;
 - say what survives a driver restart and what a `netd` restart resets, with
@@ -50,9 +52,9 @@ introduces the parts.
 
 ## A stack is a state machine fed with frames and time
 
-A TCP/IP stack is a set of state machines: an ARP cache, an interface with
-addresses and routes, and one machine per socket with its buffers and
-timers. Feed it a received frame and the current time, and it updates its
+A TCP/IP stack is a set of state machines: an interface with addresses and
+routes, a table of the Ethernet addresses of its neighbours, and one machine
+per socket with its buffers and timers. Feed it a received frame and the current time, and it updates its
 state and may produce frames to send. Nothing else drives it.
 
 [smoltcp](../../../third_party/smoltcp/SUMI.md), the stack `netd` runs, is
@@ -60,6 +62,8 @@ built exactly so. It has no threads and no clock of its own. The caller
 calls `Interface::poll` with a device and a socket set, and asks `poll_at`
 when it must call again. `netd` vendors release 0.14.0 byte for byte
 (invariant T10) with IPv4, DHCPv4, TCP, UDP, ICMP sockets and Ethernet only.
+Of the machines above, `netd` runs one itself: the table of neighbours
+([Next hops](#next-hops)).
 
 So the service around it is a loop: wait for something to happen (a frame,
 a client's request, a timer), feed smoltcp, move bytes between smoltcp's
@@ -78,14 +82,15 @@ As in `dnsd` and `privd`, the code is split in two. The library
 (`user-std/netd/src/lib.rs` and its modules) makes every decision and calls
 the kernel only through the `sys::Sys` trait, which the host tests replace
 with `sys::Fake`. The program (`user-std/netd/src/program.rs`) implements
-`Sys` over `sumi_rt`, runs the port loop and saves `/etc/net.conf`.
+`Sys` over `sumi_rt`, runs the port loop, and reads and saves `/etc/net.conf`.
 
 - **`iface::Stack`** owns `Lo` and `Net0`: each interface's smoltcp
   `Interface` and its own `SocketSet`, and `net0`'s DHCP client and
   `Addressing`.
 - **`iface::Stack`** also owns `device::NetDevice`, the frame device: the
   pool, the slot owners and the unanswered requests
-  ([`virtio-net`](virtio-net.md)).
+  ([`virtio-net`](virtio-net.md)). It holds `neigh::Neighbours`, the next hops
+  and the packets that wait for one.
 - **`sockets::Table`** owns a `Socket` per `SocketId`: its control channel,
   state, outbox and options.
 - **`sockets::Table`** owns `limits::Ledger` and `ends::Held`: each app's
@@ -132,24 +137,27 @@ counted (invariant NET6).
 invariant NET5). It never reads the stamp's user ID.
 
 - **A plain connection**, an open of `""` on `/svc/net`, may send `Socket`
-  (for the stamp's app), `GetStatus` and `Sockets` (its own app's).
+  (for the stamp's app), `GetStatus`, and `Sockets` and `Grants` (its own
+  app's).
 - **The admin connection**, an open of `""` on the `admin` node, which is
-  `/admin/net`, may send `Grant`, `Configure` (any interface), `Sockets`
-  (every app's) and `GetStatus`.
+  `/admin/net`, may send `Grant`, `Configure` and `Renew` (any interface),
+  `Save`, `Sockets` (every app's) and `GetStatus`.
 - **A listen grant**, made by `Grant { Listen { proto, port }, app }`, takes
   only `GetStatus`. It is shown in a `Bind`, not spoken on.
 - **A configure grant**, made by `Grant { Configure { iface }, app }`, takes
-  `Configure` for its own interface and `GetStatus`.
+  `Configure` and `Renew` for its own interface, `Save` (which writes every
+  interface's settings) and `GetStatus`.
 
-Anything else among `Socket`, `Grant`, `Configure` and `Sockets` is
-`ACCESS_DENIED`. Only a request is ever answered (`serve::is_request`: a
+Anything else among `Socket`, `Grant`, `Configure`, `Save`, `Renew`,
+`Sockets` and `Grants` is `ACCESS_DENIED`. Only a request is ever answered (`serve::is_request`: a
 nonzero `txid` and status `OK`), so a client that joins two of `netd`'s ends
 cannot make it answer its own replies forever.
 
 `/admin/net` can mint any grant for any app, so only `privd`'s view keeps it
 (`sumi-config` refuses any other); `init` holds it implicitly. People get
 grants from `privd` (`net.listen tcp:<port>` and `net.configure <iface>`,
-decided by policy and the admin box). Services get listen grants from their
+decided by policy and the admin box). For `net sockets -a` they get no grant:
+`privd` asks `Sockets` itself and hands over the list. Services get listen grants from their
 configuration (`net_listen = tcp:N …`), which `init` asks `netd` for before
 the service runs (`crates/sumi-supervise/src/net_listen.rs`).
 
@@ -187,9 +195,9 @@ socket.
 
 ## Worked example: a connection to the host echo
 
-The x86 login boot's `netcheck` connects to a host echo server that QEMU
+The login boot's `netcheck` connects to a host echo server that QEMU
 makes appear at 10.0.2.100 port 7 (its step 3). By then `net0` holds the
-lease 10.0.2.15/24 with gateway 10.0.2.2. The socket id, the port and the
+lease 10.0.2.15/24. The socket id, the port and the
 handle values below are examples; each run differs.
 
 ```mermaid
@@ -234,8 +242,8 @@ Step by step:
    `Connect { addr: 10.0.2.100, port: 7 }` (0x1710) with the other two.
 4. `Table::tcp_connect` checks the state is fresh and that exactly two
    handles came, asks `stream_info` of each and applies `check_tcp_ends`.
-   `Stack::route` answers `net0`: 10.0.2.100 is not in 127/8 and `net0` has
-   an address. The default buffers, 32 KiB each way (`TCP_BUFFER`), are
+   `Stack::route` answers `net0`: 10.0.2.100 is neither in 127/8 nor `net0`'s
+   own address, and it is on `net0`'s network. The default buffers, 32 KiB each way (`TCP_BUFFER`), are
    charged to the app: 65 536 of its 4 MiB (`BUFFERS_PER_APP`) and of
    24 MiB in all (`BUFFERS_TOTAL`). `Held::admit` records both stream ids.
 5. `Table::ephemeral` draws a local port, say 52 817 (see
@@ -243,8 +251,9 @@ Step by step:
    75-second handshake timeout (`CONNECT_TIMEOUT_NS`) and connected, and the
    port is recorded as held. The reply is `OK`; the handshake has only
    started.
-6. smoltcp resolves the next hop by ARP and sends the SYN through the frame
-   device, as the
+6. smoltcp sends the SYN to the frame device, which finds out where
+   10.0.2.100 is, as [Next hops](#next-hops) explains, and hands the frame to
+   the driver, as the
    [`virtio-net` worked example](virtio-net.md#worked-example-one-frame-out-one-frame-in)
    shows. When the socket reaches ESTABLISHED, `Table::pump_conn` takes the
    handshake timeout off (an idle connection is never aborted by `netd`) and
@@ -265,8 +274,9 @@ socket goes on (NET6).
 is queued as an `Error` event before `netd` closes the stream ends. A client
 that reads end of input drains its channel and always finds the event, which
 `sumi-net` turns into `Reset`, `Refused` or `TimedOut`. Nothing there means a
-clean end. With no route at all, the ends are kept until an `Unreachable`
-event is queued.
+clean end. With no route at all, an `Unreachable` event is queued at once, and
+the ends are kept until it is. A machine that is not there gives no such
+event: the connect ends by its handshake timeout.
 
 ## Addresses: DHCP, static and the fallback
 
@@ -282,8 +292,10 @@ it, so the host tests drive it with a hand-set clock.
 - **`dhcp`** runs smoltcp's DHCPv4 client in `net0`'s socket set. Each lease
   is checked before it is used (`check_lease`): its address and gateway must
   be a host's (not 0/8, 127/8 or 224/3), and a DNS server outside the DNS
-  rule is left out. A bad lease is logged and ignored. A lost lease removes
-  its address, gateway and DNS servers.
+  rule is left out. A gateway outside the lease's own network is logged and
+  taken out of the lease (`Stack::take_lease`), so the status shows none and
+  `Stack::route` has no way beyond the network. A bad lease is logged and
+  ignored. A lost lease removes its address, gateway and DNS servers.
 - **`dhcp fallback static …`** applies the written fallback after 10 s
   without a lease (`FALLBACK_AFTER_NS`) and keeps it until a lease comes.
 - **`dhcp dns D …`** takes the address and gateway from DHCP but the DNS
@@ -291,24 +303,195 @@ it, so the host tests drive it with a hand-set clock.
 - **`down`** before the setting starts `net0` with no address, no route and no
   DHCP.
 
+A gateway must be another machine on the address's own network
+(`gateway_on_network`). A file that names another is refused whole.
+
 The DNS servers in use appear in `netd`'s status, which is how `dnsd` learns
 them (see the [`dnsd` chapter](dnsd.md)).
 
-## Loopback
+## Loopback and the machine's own address
 
-`lo` is its own smoltcp interface with 127.0.0.1/8 and its own socket set,
-so nothing bound to one interface is reached through the other. Its device,
-`iface::LoopDev`, queues each frame `lo` sends and hands it back at the next
-receive, with checksums ignored and a 65 535-byte MTU. A turn polls `lo`
-until its queue is empty, at most 16 times (`LO_ROUNDS`); past that
-`Stack::poll_at` asks for the next turn at once. So a loopback reply never
-waits for an unrelated wake.
+`lo` is its own smoltcp interface with its own socket set, so nothing bound
+to one interface is reached through the other. Its device, `iface::LoopDev`,
+queues each frame `lo` sends and hands it back at the next receive, with
+checksums ignored and a 65 535-byte MTU. A turn polls `lo` until its queue is
+empty, at most 16 times (`LO_ROUNDS`). Past that `Stack::poll_at` asks for the
+next turn at once. So a loopback reply never waits for an unrelated wake.
 
-`Stack::route` sends 127/8 to `lo` and everything else to `net0` while it has
-an address. `net0` never holds a loopback address, and since smoltcp's
-`any_ip` is never set it takes no packet for 127/8. A frame arriving on
-`net0` from a 127/8 source is dropped before smoltcp sees it
-(`forged_loopback`), so a peer on the wire cannot pass as a loopback peer.
+`Stack::route` picks the interface:
+
+- `lo` for 127/8, and for the address `net0` has now (ruling R7, invariant
+  NET10). Traffic to the machine's own address never reaches the wire.
+- `net0` for the rest of its network, and for everything else while it has a
+  gateway.
+- none otherwise. A connect then ends in `Unreachable`, and a datagram or an
+  echo is `UNAVAILABLE`.
+
+`lo` holds `net0`'s address beside 127.0.0.1. `Stack::place_address` puts the
+address on `net0`, on `lo` and in the frame device's filters together, and
+takes it off all three together. Who may bind is not changed by that:
+`may_bind` still treats `net0`'s address as one that others reach.
+
+A frame that arrives on `net0` from a 127/8 source, or from `net0`'s own
+address, is dropped before smoltcp sees it (`forged_source`). A peer on the
+wire cannot pass as this machine.
+
+**Pings.** smoltcp answers echo requests on both interfaces, unless
+`/etc/net.conf` says `answer_ping = no`. Then `drops_echo_request` drops them
+first. It always drops one sent to a broadcast address (invariant NET8).
+
+## Next hops
+
+An Ethernet frame needs the Ethernet address of the machine it goes to next:
+the destination itself if it is on `net0`'s network, and the gateway
+otherwise. ARP finds it. A machine broadcasts "who has 10.0.2.2?", and the one
+that has it answers.
+
+smoltcp can do this, but it sends one ARP request a second for the whole
+interface, and the socket that is first in line may take every turn. One
+packet to an address that nobody has would then keep every program from
+reaching any new machine, the gateway included. Any program could do that to
+all the others. So `netd` finds next hops itself, and leaves smoltcp nothing
+to ask (invariant NET11).
+
+### What smoltcp sees
+
+`onehop::place` gives smoltcp each of an interface's addresses as a `/32`,
+alone on its network, with a default route through the first of them. Every
+packet for one machine therefore has the same next hop, one of the
+interface's own addresses. `OneHop` tells smoltcp where that is, in ARP replies
+that `netd` makes itself: first after every change of address, then every
+30 s, while smoltcp's entries last 60 s. smoltcp reads frames before it sends
+any, so it always knows the address and never asks.
+
+On `net0` the address is made up (`HOP_MAC`, 02:00:00:00:00:fe) and never
+reaches the wire. What `netd` shows of the interface, in its status and in
+`Stack::route`, comes from its own settings, never from the `/32`.
+
+### The path of a packet
+
+```mermaid
+flowchart TD
+    out["smoltcp sends a frame to HOP_MAC"]
+    route{"Neighbours::route:<br/>next hop of the IP destination"}
+    none["no way there:<br/>dropped, counted"]
+    send["real address written in,<br/>transmit slot, driver"]
+    hold["Neighbours::hold:<br/>waits under its hop and its program"]
+    ask["ARP request at 0, 1 and 2 s"]
+    lost["3 s: dropped, counted"]
+    out --> route
+    route -- "none" --> none
+    route -- "known" --> send
+    route -- "not known" --> hold
+    hold --> ask
+    ask -- "answer" --> send
+    ask -- "no answer" --> lost
+```
+
+**Figure 3. A packet finds its next hop.** The frame device looks at the IP
+destination of each frame that smoltcp sends. If it knows the next hop's
+address it writes that into the frame and sends it. If not, the packet waits
+while the hop is asked for, and is sent when the answer comes or dropped after
+3 s.
+
+Take the worked example. `NetDevice::send_frame` gets the SYN for 10.0.2.100,
+addressed to `HOP_MAC`. `Neighbours::route` says the hop is 10.0.2.100 itself
+and that it is not known. `Table::share_of` finds the socket by the packet's
+port and peer, and so the program it counts for: `netcheck`. The SYN waits, in
+`netd`'s heap and in no transmit slot. `NetDevice::send_waiting` sends an ARP
+request. The answer ends in `NetDevice::arp_in`, never in smoltcp.
+`Neighbours::answer` records the address, and the SYN leaves with it before
+smoltcp sends anything else.
+
+A packet leaves its socket whether its hop is known or not. So a socket is
+`BUSY` only while its packets wait for `netd`'s next turn or for a transmit
+slot, never because a machine is silent. What is sent to a silent machine is
+lost, as on any network, and `ping` shows it as loss.
+
+### Forgetting and asking again
+
+- An answer is good for 60 s (`LIFETIME_NS`).
+- A hop used 30 s or more after its answer (`REFRESH_NS`) is asked for again,
+  at most three times, while its old address is still used. An open
+  connection therefore sees no gap.
+- A hop that no longer answers is used to the end of its 60 s. After that it
+  is like one never known.
+- 256 known hops are remembered (`KNOWN_MAX`), beside those with packets
+  waiting. Past that the least recently used goes, whoever used it. The next
+  packet to it asks again at once and waits for one answer, no longer.
+
+While a hop is in the table it is asked for at most once a second. The asking
+starts over early only with another network, gateway or driver.
+
+### Bounds, and whose packet is lost
+
+What waits is `netd`'s memory, so it is bounded and counted by program
+(`neigh::Share`). A program here is one app number, what the protocol page
+calls an app. A packet belongs to the app of the socket that sent it. The
+reset of a connection that a program gave up is still that program's. Packets
+of no socket, such as echo replies and resets to a port nobody has, are
+`netd`'s own. The DHCP client has a share of its own, so that it reaches its
+server whatever else waits.
+
+The bounds are for one program and one hop, for one program, and for all of
+them together. Their values, and what is dropped past each, are in
+[the protocol's reference](../../reference/networking/net-service-protocol.md#machines-that-do-not-answer).
+The reasons:
+
+- **For one hop, 40 packets.** That is what a full UDP socket (32) and a full
+  echo socket (8) hold together.
+- **For one program, 64 packets and 32 hops not known yet.** A program that
+  sends to more than 32 silent machines loses its own packets, also those to
+  new machines that would answer. It never costs another program anything.
+- **In all, 1,024 packets.** Here the program with most loses its oldest, so
+  one that sends little is not the one to pay.
+- **In the table, 4,096 hops.** At 32 for each program, 4,096 / 32 = 128
+  programs must ask at once to fill it. It takes somewhat fewer when the table
+  also holds known hops.
+
+When the table is full and a packet needs a new hop, `Neighbours::give_up_one`
+makes room.
+
+1. It looks at the hops that only the program that asked for them waits for.
+   Of these it gives up one of the program that asks for most, if that
+   program asks for more than the sender does.
+2. If there is no such hop, the least recently used known hop that nothing
+   waits for goes.
+3. If there is none either, the new packet is dropped.
+
+So a program that waits for nothing takes its hop from one that waits for much.
+
+The packets take at most 1.6 MB and the full table about 1 MB, charged to no
+socket.
+
+### What ARP is believed
+
+ARP has no proof of who answers. `netd` believes as little as it can. It takes
+an address only from a reply addressed to this machine, from a hop it is
+asking for, and only if it is one machine's address (not broadcast, multicast,
+zero, its own or the made-up one). Requests teach it nothing, so forged frames
+cannot fill the table. Whoever answers first for a hop asked for is still
+believed. That is a limit of ARP itself.
+
+The device answers requests for the machine's own address, since smoltcp on
+its `/32` would not. That includes the probes with which another machine
+checks that an address is free (RFC 5227). Answers hold at most 4 of the 32
+transmit slots at a time (`ANSWERS_MAX`), so a flood of requests leaves the
+rest to the programs.
+
+### Broadcasts
+
+On its `/32` smoltcp does not know the network's broadcast address, 10.0.2.255
+here. The device sends a packet for it to every machine. A received one is
+handed on as sent to 255.255.255.255, with its checksums adjusted
+(`frames::to_all_ones`), after the filters have seen it as it came. One that
+names the broadcast address as its source is dropped.
+
+### On `lo`
+
+`lo` works the same way with its own Ethernet address. A packet to an address
+of 127/8 that is not the machine's, such as 127.0.0.2, comes round once and is
+ignored. It holds up nothing.
 
 ## Who may listen: listen grants
 
@@ -340,7 +523,7 @@ sequenceDiagram
     N-->>A: OK + client end handed back
 ```
 
-**Figure 3. A listen grant made and shown.** `privd` asks `/admin/net` for a
+**Figure 4. A listen grant made and shown.** `privd` asks `/admin/net` for a
 grant. `netd` counts it for the app, makes a channel, records its own end's
 id, serves that end and answers with the other. The app later sends that end
 in a `Bind`. `netd` recognises it by its peer id and the socket's app, allows
@@ -372,11 +555,25 @@ interface (another is `ACCESS_DENIED`; NET5). A configure grant's name must be
 against the interfaces `netd` has: a grant for `net1` is made, and its
 `Configure` is `NOT_FOUND`. `lo` is fixed (`INVALID`).
 
-`configure::apply` saves the new `/etc/net.conf` first (written as a new file
-and renamed over the old) and changes the running stack only if the save
-succeeded. A save that fails changes nothing and is answered `UNAVAILABLE`.
-So an `OK` always means the change is in the file and lasts across restarts.
-A change that changes nothing writes nothing.
+A `Configure` changes the running system and never the file (ruling R2). A
+change therefore lasts until `netd` starts again, at the latest at the next
+boot. `configure::Settings` keeps the running settings beside what `netd` read
+from `/etc/net.conf` at its start, and the status says how the two stand
+(`Settings::file_state`). A change that changes nothing does nothing: `Dhcp`
+on an interface that uses DHCP keeps its lease.
+
+- **`Save`** writes the running settings of every interface to
+  `/etc/net.conf`, as a new file renamed over the old. It is refused while the
+  file read at the start was refused, so the defaults never overwrite what
+  somebody wrote by hand. A save that fails changes nothing that runs, and
+  carries its reason (`Failed`).
+- **`Renew`** drops the lease and asks DHCP for a new one (ruling R5). It needs
+  a running DHCP client, and is `INVALID` on a fixed address or an interface
+  that is down.
+
+A `netd` that started without a card answers `Configure { net0, Up }` by
+ending with exit code 7, so that `init` starts it again and it looks for the
+card once more.
 
 ## Ephemeral ports
 
@@ -405,12 +602,16 @@ driver's connection and calls `Stack::driver_gone`:
 2. While the device is gone, smoltcp gets no transmit token. TCP data stays in
    each socket's send buffer, and `Stack::poll_at` does not ask for a turn at
    once just because smoltcp has frames to send, so the loop does not spin.
+   Packets that wait for a next hop are kept, and the asking stands still.
 3. `Loop::reopen` opens `/dev/net0` again every 200 ms (`REOPEN_NS`). The open
    is sent and its answer comes on the port (`KEY_OPEN`), so sockets,
    `/svc/net` and `STOP` are served meanwhile.
 4. On `OK`, `NetDevice::open` lends a fresh pool. When the driver accepts it,
    `Stack::net0_ready` finds `net0` already made, keeps its addresses and
-   sockets, and adds one to `driver_restarts`.
+   sockets, and adds one to `driver_restarts`. Every known hop is forgotten,
+   and what waits is routed and asked for again within the same bounds
+   (`Neighbours::restart`). The card's own address is written into each packet
+   as it leaves, so a card with another address does no harm.
 5. smoltcp retransmits what was lost, and connections go on (NET7).
 
 A driver that refuses the handshake or a `PostRx` is let go the same way
@@ -423,7 +624,7 @@ most 8 per 10 s (`TROUBLE_LOG_MAX`).
 If `netd` ends, the kernel closes every handle it held. Every socket's
 control channel and stream ends are peer-closed, which `sumi-net` reports as
 `Reset` (NET7). Everything in `netd`'s memory is gone: the sockets, the
-leases, the counts. `init` starts it again (`restart = always`). The new
+leases, the counts, and settings changed but not saved. `init` starts it again (`restart = always`). The new
 instance reads `/etc/net.conf`, opens `/dev/net0` (a `BUSY` answer, while the
 driver still serves the old connection, is retried every 200 ms) and asks DHCP
 again.
@@ -447,7 +648,9 @@ Any other client sees `Reset` and must open a new socket itself.
 outside reaches a listener without a grant), NET5 (decisions by connection,
 never by user ID), NET6 (no client can stall `netd` or take more than its
 app's share), NET7 (a driver restart keeps TCP connections; a `netd` restart
-resets every socket) and NET8 (no raw frames or raw IP packets) cover `netd`.
+resets every socket), NET8 (no raw frames or raw IP packets), NET10 (traffic to
+the machine's own address stays inside) and NET11 (a silent next hop holds up
+only what is sent to it) cover `netd`.
 NET3 covers its side of the frame protocol. [H9](../../invariants.md#1-handles-and-rights)
 and [C7](../../invariants.md#3-channels-and-streams) are the kernel calls it
 relies on.
@@ -469,13 +672,30 @@ Each claim, then the tests that check it:
   `udp_from_unknown_peer_is_dropped`, `forged_loopback_source_on_net0_is_dropped`.
 - Configure grants and the admin node: `configure_grant_is_for_its_interface`,
   `grant_is_refused_on_plain_connections_and_grants`, `grants_are_capped_per_app`.
-- A change is saved before it is made: `configure_applies_and_writes_the_file`,
-  `failed_save_changes_nothing`.
+- A change leaves the file alone; a save writes it, or changes nothing:
+  `configure_does_not_write_the_file`, `save_writes_the_running_settings`,
+  `save_refused_after_a_refused_file`, `failed_save_changes_nothing`.
+- The machine's own address stays inside: `tcp_to_own_address_stays_local`,
+  `udp_to_own_address_stays_local`, `forged_own_source_on_net0_is_dropped`.
+- A silent hop holds up only its own packets, for datagrams, echoes and
+  connects: `an_absent_hop_holds_up_nobody_else`,
+  `an_open_connection_outlasts_a_scan`, `packets_wait_for_an_answer_to_three_asks`,
+  `a_connect_to_an_absent_address_times_out`.
+- Each program loses only its own waiting packets:
+  `a_full_share_is_its_own_programs_loss`, `a_waiting_packet_is_its_programs`,
+  `a_scan_that_is_answered_locks_out_nobody`,
+  `a_random_walk_keeps_the_table_right`.
+- smoltcp never asks, and forged ARP teaches nothing:
+  `smoltcp_never_asks_after_idling_or_without_slots`,
+  `forged_arp_answers_are_ignored`, `a_flood_of_arp_requests_leaves_the_slots`.
+- Waiting packets outlast a driver restart:
+  `held_packets_outlast_a_driver_restart`.
 - Per-app and total limits; refused stream ends: `per_app_limits_hold`, `buffers_have_a_total_cap`,
   `connect_refuses_bad_stream_ends`, `stream_ends_held_twice_are_refused`.
 - A slow client holds only its own socket: `full_rx_stream_closes_the_window`,
   `error_event_waits_for_room`, `loopback_does_not_stall`.
 - Leases are checked; the fallback applies after 10 s: `leases_outside_the_host_rule_are_ignored`,
+  `status_shows_no_gateway_that_cannot_be_used`,
   `static_fallback_after_10s`, `lease_dns_is_replaced_by_the_lines`.
 - Ephemeral ports are not sequential: `ephemeral_ports_are_not_sequential`.
 - A driver restart keeps `net0` and is counted; refusals back off: `driver_restart_keeps_net0`,
@@ -484,19 +704,29 @@ Each claim, then the tests that check it:
 - `netd` gone is a reset; a grant's loss is seen: `netd_gone_is_reset`,
   `accept_after_netd_gone_is_reset`, `grant_gone_after_peer_closed` (sumi-net).
 
-In the guest, the x86 login boot's `netcheck` checks a ping to 10.0.2.2,
+In the guest, the login boot's `netcheck` checks a ping to 10.0.2.2,
 loopback TCP, the connection of the worked example, a refused bind on
 0.0.0.0:7071 without a grant, a listener on 0.0.0.0:7070 with the grant
 `init` asked for (still standing once it listens), and a transfer kept
-whole across a driver restart. NET4 and NET7 record the run of 21 December
-2026.
+whole across a driver restart. The same boot then changes the settings with
+`net`, through `privd` and a configure grant, saves them and renews the lease.
+It passed on x86 and on aarch64 on 22 December 2026. The invariants and the
+[open items](../../superpowers/plans/2026-12-19-sumi-phase11-followups.md)
+record the runs.
 
-**Limits of this evidence.** The `netd` restart half of NET7 has no guest
-step. `Configure` through `/admin/net` or a configure grant, saving
-`/etc/net.conf` on Kura, `Sockets`, and `privd`'s two actions are checked by
-reading only (NET5's status). `init`'s grant calls and `serve_grants` are not
-host-tested; the guest check covers them. No shipped service listens yet. The
-generator behind ephemeral ports is not cryptographic.
+The next hops of this chapter came after those boots. The login boot has run
+its step for them since, on both architectures and on the same day: ten pings
+to 10.0.2.99, which nobody has, were all lost and none was refused, and the
+`fetch` right after them reached 10.0.2.101.
+
+**Limits of this evidence.** The guest step for next hops sends ten packets to
+one hop, so it reaches none of the bounds of the next-hop table. The `netd`
+restart half of NET7 has no guest step. In no guest is the saved file read by a
+later start, does a save fail, or is `Configure`, `Renew` or `Save` sent on
+`/admin/net` itself (NET5's status). `init`'s grant
+calls and `serve_grants` are not host-tested; the guest check covers them. No
+shipped service listens yet. The generator behind ephemeral ports is not
+cryptographic.
 
 ## Alternatives considered
 
@@ -519,19 +749,22 @@ generator behind ephemeral ports is not cryptographic.
 - **Re-granting a running service after a `netd` restart.** `init` could ask
   for fresh grants and pass them to the running service. Ruling R6 chose the
   simpler exit and restart.
-
-**Scheduled changes.** Milestone 4 builds rulings R2, R3, R5 and R7: a
-`Configure` will change the running system only, with `net save` writing
-`/etc/net.conf`; `netd` will answer pings unless `answer_ping = no`; `Renew`
-will ask DHCP for a fresh lease; and traffic to the machine's own `net0`
-address will go through `lo` instead of out of `net0`.
+- **Leaving next hops to smoltcp, with a larger table.** It would still ask
+  once a second for everyone. Giving smoltcp a made-up address per hop has the
+  same limit whenever a hop drops out of its table.
+- **Remembering when a forgotten hop was last asked for**, to keep strictly to
+  one ask a second. A program that reached hundreds of machines could then
+  delay another's packets by up to a second, again and again. A forgotten hop
+  is asked for at once instead. To have one forgotten takes 256 others, so this
+  cannot flood the network.
 
 ## Summary
 
 The worked example showed a socket as `netd` sees it: a channel the client
 made, two streams the client made, each checked before `netd` keeps it, and a
 share of `netd`'s memory charged to the client's app. Around that, one loop
-feeds smoltcp and never waits on a client; a grant decides who may be reached
+feeds smoltcp and never waits on a client; a machine that does not answer costs
+only the packets sent to it; a grant decides who may be reached
 from outside, recognised by the kernel's word rather than the client's; and a
 driver restart costs a fresh pool and a few retransmits, while a `netd`
 restart costs every socket and is designed to be recovered from.
@@ -539,13 +772,15 @@ restart costs every socket and is designed to be recovered from.
 **Implementation.** Start with `main` and `Loop` in
 `user-std/netd/src/program.rs`, then `Conns::request` in `conns.rs`,
 `Table::open`, `Table::tcp_connect` and `Table::bind` in `sockets.rs`,
-`Conn::pump` in `tcp.rs`, `may_bind` and `ListenGrants` in `access.rs`, and
-`Stack` in `iface.rs`. The client side is `TcpStream::connect` in
+`Conn::pump` in `tcp.rs`, `may_bind` and `ListenGrants` in `access.rs`,
+`Stack` in `iface.rs`, and for next hops `NetDevice::send_frame` in `device.rs`
+and `Neighbours` in `neigh.rs`. The client side is `TcpStream::connect` in
 `crates/sumi-net/src/socket.rs`.
 
 **Further reading.**
 
 - RFC 6056, recommendations for transport-protocol port randomization.
+- RFC 826, ARP, and RFC 5227, address conflict detection.
 - RFC 2131, DHCP.
 - The smoltcp documentation for `Interface::poll` and `poll_at`.
 - [`virtio-net`: frames across a trust boundary](virtio-net.md), the device

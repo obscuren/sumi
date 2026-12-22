@@ -1,13 +1,14 @@
 # Networking
 
-Sumi's network is IPv4 over one QEMU card today. Four parts share the work,
-each a separate program or crate with its own boundary.
+Sumi's network is IPv4 over one QEMU card, on x86 and on ARM. Four parts
+share the work, each a separate program or crate with its own boundary.
 
 - **`virtio-net`** is the card's driver. `devd` starts it, and it moves raw
   Ethernet frames through `/dev/net0`. Only `netd` may open that node.
 - **`netd`** is the network service at `/svc/net`. It runs the TCP/IP stack
   (smoltcp), gets an address by DHCP or from `/etc/net.conf`, and serves
   sockets. Listening where other machines can reach needs a listen grant.
+  A changed setting lasts until `netd` stops, unless `net save` writes it.
   Changing a setting needs a configure grant, which `privd` hands out for
   the `net.configure` action, or the admin node `/admin/net`.
 - **`dnsd`** is the name service at `/svc/dns`. It turns a name into IPv4
@@ -15,6 +16,11 @@ each a separate program or crate with its own boundary.
   `netd` reports. It is an ordinary `netd` client and holds no grant.
 - **`sumi-net`** is the client crate that programs, tools and `dnsd` use to
   reach both services. It is internal until `std::net` lands in milestone 5.
+
+People use the network through six commands in `user-std/tools`: `net`,
+`ifconfig`, `ping`, `host`, `nc` and `fetch`. They hold no authority of their
+own and ask `privd` for a grant when one is needed. In Fude, `only net` gives
+a single command the network.
 
 Some terms recur on every page. An *interface* is `lo` or `net0`. A *listen
 grant* is a channel `netd` serves that lets one app bind one protocol and
@@ -30,6 +36,7 @@ Start with the page for your role. Each says which revision it was checked again
 
 <!-- sumi:topics:start -->
 
+- users · [Use the network](../../users/networking/network-tools.md) (current)
 - developers · [Using sockets from a program](../../developers/networking/sockets.md) (current)
 - developers · [Resolving names](../../developers/networking/resolving-names.md) (current)
 - administration · [How the network gets its settings](../../administration/networking/network-settings.md) (current)
@@ -40,6 +47,7 @@ Start with the page for your role. Each says which revision it was checked again
 - internals · [dnsd: trusting no reply](../../internals/networking/dnsd.md) (current)
 - contributing · [Change Sumi networking without widening who can reach what](../../contributing/networking/networking-changes.md) (current)
 - engineering · [Run the guest network checks and read their verdict](../../engineering/networking/guest-network-checks.md) (current)
+- reference · [Network commands](../../reference/networking/network-commands.md) (current)
 - reference · [/etc/net.conf](../../reference/networking/net-conf.md) (current)
 - reference · [/etc/hosts](../../reference/networking/hosts-file.md) (current)
 - reference · [The /svc/net protocol](../../reference/networking/net-service-protocol.md) (current)
@@ -49,11 +57,12 @@ Start with the page for your role. Each says which revision it was checked again
 
 ## Contracts and evidence
 
-The network invariants NET1 to NET9 are in
+The network invariants, NET1 onwards, are in
 [the invariants, section 18](../../invariants.md#18-network-phase-11). NET4
-covers listen grants, NET5 who may change settings and NET9 which DNS replies
-`dnsd` accepts. Each entry names its implementation symbols and the tests
-that check it.
+covers listen grants, NET5 who may change settings, NET9 which DNS replies
+`dnsd` accepts, NET10 the machine's own addresses and NET11 machines that do
+not answer. N2 covers Fude's `only`. Each entry names its implementation
+symbols and the tests that check it.
 
 The paths each service holds are listed in the
 [file hierarchy](../../hierarchy.md). The wire formats are
@@ -64,5 +73,7 @@ Approved decisions are in the
 [networking design](../../superpowers/specs/2026-12-19-sumi-phase11-networking-design.md),
 including the owner's rulings R1 to R9. The work as scheduled is in the
 [milestone 2 plan](../../superpowers/plans/2026-12-20-sumi-phase11-m2-netd.md),
-the [milestone 3 plan](../../superpowers/plans/2026-12-21-sumi-phase11-m3-dnsd.md)
+the [milestone 3 plan](../../superpowers/plans/2026-12-21-sumi-phase11-m3-dnsd.md),
+the [milestone 4 plan](../../superpowers/plans/2026-12-21-sumi-phase11-m4-tools.md)
+with its [additions](../../superpowers/plans/2026-12-22-sumi-phase11-m4-additions.md)
 and the [open items](../../superpowers/plans/2026-12-19-sumi-phase11-followups.md).

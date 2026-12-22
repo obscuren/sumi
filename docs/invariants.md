@@ -4,9 +4,9 @@ See [ARM platform invariants](arm64.md#platform-invariants) for the correspondin
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of 21 December 2026** · Phase 11 networking, milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot, by the owner's choice. Networking now has a documentation subsystem with all fifteen of its topics. Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
+**As of 22 December 2026** · Phase 11 networking, milestones 1 to 4 (milestone 4 closed and merged into main that day; the owner's check against the internet is still open). Milestone 4: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
 
-**Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
+**Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. At present it stops at the host tests and reaches no ktest or boot: `sumi-config`'s `consoles_fit_the_memory` and `desktop_is_optional_and_only_windowd_keeps_registration` fail, on main too (the desktop's memory budgets; 22 December 2026). `cargo xtask test --boots` runs the boots without the host tests. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
 **Status words**
 
@@ -2264,8 +2264,8 @@ freely; on any other address, 0.0.0.0 included, it needs a listen grant
 for that protocol and port, and without one the `Bind` is refused
 (`ACCESS_DENIED`); an address that is not the machine's is refused too.
 The one exception is a UDP socket on an ephemeral port (port 0), as a
-client binds; a TCP bind is a listener's, so port 0 there still needs a
-grant. Each ephemeral port is drawn at random from the ephemeral range
+client binds; a TCP bind is a listener's, so on port 0 there it is always
+refused: no grant can name port 0. Each ephemeral port is drawn at random from the ephemeral range
 (RFC 6056's simple random selection, a xorshift64* seeded once from
 `random_get`; not a cryptographic generator, milestone 3 plan decision
 3), so the next one cannot be guessed from the last. A listen grant is a channel `netd` serves, made by `Grant` on
@@ -2529,7 +2529,7 @@ connections), `connections_joined_never_loop` and
 and the status) and for a listen grant (`serve_grants` reading its
 server end's id, and the grant shown in `Bind`). The network tools cover
 most of the rest of it, with `privd`'s three network actions, in the boots of 22
-December 2026 (milestone 4 Task 12). In the x86 login boot, each change
+December 2026 (milestone 4 Task 12). In the login boot, each change
 behind its own admin box (`net.configure net0 for test: granted
 (password)`): `net down net0` and `net up net0` (`Configure` on a
 configure grant: `net0 taken down`, `net0 taken up` and a new lease),
@@ -2539,7 +2539,11 @@ configure grant: `net0 taken down`, `net0 taken up` and a new lease),
 lease`, and a lease again). `net sockets` on a plain connection says `no
 open sockets` while other programs have some, and `net sockets -a`
 (`net.sockets`, granted) lists those of `dnsfake`, `httpfake` and
-`ncpeer`. In the `fude-net` boot, on both architectures, `net.listen` is
+`ncpeer`. The x86 login boot showed all of it, and so did the aarch64 one
+once its machine had the card. Later that day, with the final code (`9c132226`), the
+login boot of both also ran `net static net0 10.0.2.15/24` and `net dhcp net0`,
+each behind its admin box: `net0 reconfigured`, `No route to host` for a ping to
+8.8.8.8 with no gateway, and a lease again. In the `fude-net` boot, on both architectures, `net.listen` is
 granted and cancelled (NET4), `net grants` answers `no listen grants`, and
 `net sockets` lists the session's own granted listener (`tcp 0.0.0.0:7001
 listen`).
@@ -2678,7 +2682,10 @@ driver restart mid-transfer ok` and `netcheck: done` (15.0 s). It passed
 again in the x86 login boot of 22 December 2026 (milestone 4 Task 12), where
 `net` then showed `driver restarts 1`, and `net0` up with its address and
 lease. The aarch64 login boot has the same step since its machine has the
-card (milestone 4 Task 16); it has not run there yet. The `netd` restart
+card (milestone 4 Task 16), and passed it that day; at `9c132226`:
+`transfer started` (1.1 s), the grant (11.4 s), `driver restart mid-transfer
+ok` (13.9 s) and `driver restarts 1`. The x86 one passed again with that
+code (15.2 s). The `netd` restart
 half has no guest step, by ruling: a session can restart `netd` only with
 `net up` on a machine without a card (`netd` exits, and `init` starts it
 again), and every boot of xtask's that runs `netd` has a card. `netd`
@@ -2725,8 +2732,8 @@ before NET11 rewrites it). `net save` keeps `answer_ping = no`, and
 `client_pings_work_with_answers_off`; in the
 guest, `ping` in the login, `fude-net` and `graphical` boots.
 *Status* — **tested** on the host, and in the guest for echo with the
-setting at its default (22 December 2026, milestone 4 Task 12). In the x86
-login boot `ping -c 2 10.0.2.2` got both replies from QEMU's gateway
+setting at its default (22 December 2026, milestone 4 Task 12). In the
+login boot, on both architectures, `ping -c 2 10.0.2.2` got both replies from QEMU's gateway
 through `net0`, `ping -c 1 10.0.2.15`, the machine's own address, got its
 reply (NET10), and `net` said `pings: answered`. In the `fude-net` boot, on
 both architectures, `ping 127.0.0.1` got two of two before Ctrl+C. No guest
@@ -2814,11 +2821,12 @@ serving /svc/dns`, `dnsfake: ready`, `dnscheck: localhost 127.0.0.1 ok`,
 ok`, `dnsd: dropped a reply with another id` and then `spoofed.test
 10.0.2.78 ok`, and `dnscheck: done`: a real socket's random port and a
 reply dropped for its id both showed in the guest. The aarch64 login boot
-ran before its machine had the card (milestone 4 Task 16), and so with no
-DNS server: `localhost`, `echo.test`, `dnscheck: no DNS server ok` (about
-28 s) and `dnscheck: done`; the steps that need a server have not run there
-yet. On 22 December, on x86, `host web.test` said `web.test has address
-10.0.2.101`, and `host nx.test` `Host nx.test not found: 3(NXDOMAIN)`,
+ran at first without a card, and so with no DNS server: `localhost`,
+`echo.test`, `dnscheck: no DNS server ok` (about 28 s) and `dnscheck: done`.
+Since its machine has the card (milestone 4 Task 16) it runs the steps that
+need a server too, and on 22 December logged the same lines as x86,
+`dnscheck: done` at 1.1 s at `9c132226`. That day, on both, `host web.test`
+said `web.test has address 10.0.2.101`, and `host nx.test` `Host nx.test not found: 3(NXDOMAIN)`,
 exit 1. No guest
 check sends a query on the wire
 through `net0` (the fake server is on loopback, milestone 3 plan,
@@ -2831,8 +2839,8 @@ it. `Stack::route` picks `lo` for 127.0.0.0/8 and for every address
 `net0` holds now; anything else on `net0`'s subnet leaves by `net0`, and
 so does the rest while `net0` has a gateway on that subnet; without one
 there is no route (`Unreachable` for a connection, `UNAVAILABLE` for a
-datagram and an echo). A lease's gateway off its subnet counts as none and
-is logged. `lo` holds `net0`'s applied addresses beside 127.0.0.1
+datagram and an echo). A lease's gateway off its subnet is not applied
+and is logged. `lo` holds `net0`'s applied addresses beside 127.0.0.1
 while they apply and drops them when they go: a lost lease,
 `Down`, a reconfiguration, a new lease or the fallback. One function,
 `Stack::place_address`, puts the address `net0` has now (none while it is
@@ -2872,10 +2880,12 @@ a socket for each set it serves.
 `own_address_bind_rule_unchanged` and
 `socket_in_both_sets_charged_per_set`,
 `forged_own_source_on_net0_is_dropped`, `address_goes_everywhere_together`,
-`no_route_is_said_at_once` (sockets); `forged_source_reads_only_ipv4_sources`.
+`no_route_is_said_at_once`, `status_shows_no_gateway_that_cannot_be_used`
+(sockets); `forged_source_reads_only_ipv4_sources`.
 *Status* — **tested** on the host (phase 11 milestone 4 Task 4). In the
 guest, `ping -c 1 10.0.2.15`, `net0`'s own address, got its reply in the
-x86 login boot of 22 December 2026 (milestone 4 Task 12); the log does not
+login boots of 22 December 2026 (milestone 4 Task 12), on both
+architectures; the log does not
 show which interface carried it. No guest boot sends TCP or UDP to that
 address, or forges it as a source on the wire.
 
@@ -2993,14 +3003,19 @@ bound, the total, the full table, the times, a restart and a new network;
 `a_scan_that_is_answered_locks_out_nobody`,
 `a_program_that_pushes_hops_out_delays_nobody`,
 `a_hop_is_pushed_out_by_256_others`,
+`a_hop_with_a_packet_waiting_is_not_forgotten`,
 `hops_shared_among_programs_do_not_lock_the_table`; and
 `a_random_walk_keeps_the_table_right`, which reaches the bounds and compares
 all its parts on the way) and `frames.rs` (the checksums).
-*Status* — **tested** on the host (phase 11 milestone 4 Task 17). The login
+*Status* — **tested** on the host and in the guest (phase 11 milestone 4
+Task 17). The login
 boot has a step for it (`an_absent_address_holds_up_nothing` pins it, xtask):
 ten pings to an absent address are all lost and none refused, and the next
-command reaches a machine on the wire that nothing went to before. No guest
-boot has run it yet.
+command reaches a machine on the wire that nothing went to before. It passed
+in the login boots of 22 December 2026, on both architectures: `ping -c 10 -W 1000 10.0.2.99`
+ended with `10 packets transmitted, 0 packets received, 100.0% packet loss`
+and exit code 2, and `fetch` from 10.0.2.101 worked right after it. The step sends ten packets to one hop, so it
+reaches no bound of the table; those rest on the host tests.
 
 ## Trust assumptions
 

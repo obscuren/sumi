@@ -5,7 +5,7 @@ audience: administration
 subsystem: networking
 topic: listen-grants
 status: current
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
 order: 30
 sources:
   - user-std/netd/src/access.rs
@@ -29,6 +29,9 @@ sources:
   - user/conf/services-system.conf
   - user/testconf/login-system.conf
   - user/testprogs/src/bin/netcheck.rs
+  - user-std/tools/src/nc.rs
+  - user-std/tools/src/bin/nc.rs
+  - user-std/tools/src/bin/net.rs
 ---
 
 # Decide who may listen on the network
@@ -145,9 +148,22 @@ or `udp:8080` (ruling R4). Each grant, remembered or not, starts the
 or `udp`, port 0, a port over 65535, and a port with a sign, a space or a
 leading zero.
 
-No shipped tool asks for `net.listen` yet. `nc -l` arrives with the network
-tools in milestone 4. Until then only a program built for it can ask,
-through `sumi_rt::privilege::request`.
+**`nc -l` is the shipped tool that asks.** `nc -l 8080` listens on every
+address and asks for `net.listen tcp:8080`. `nc -l -u 8080` asks for
+`udp:8080`. `nc -l 127.0.0.1 8080` asks for nothing. `nc` shows its grant
+once, to listen, and gives it back at once. It takes one connection and ends.
+Another program asks through `sumi_rt::privilege::request`.
+
+| `nc: listen on 0.0.0.0 port 8080 (tcp) failed: …` | Why |
+| --- | --- |
+| `cancelled` | The person pressed Esc. |
+| `not allowed` | The policy refused, or the password was wrong. |
+| `this program may not ask for a listen grant` | The program cannot reach `privd`, as under Fude's `only`. No box is shown. |
+| `Address already in use` | Another socket has the port. |
+
+**Fude's `only net`** gives a program the network without the way to ask.
+Such a program can connect out and listen on loopback, and nothing else can
+reach it.
 
 **To narrow or widen who may listen,** change the `net.listen` line in the
 privilege policy, `/boot/etc/policy.conf`, built from
@@ -186,8 +202,23 @@ the box again unless the approval is still remembered.
 
 ## Check a listening service
 
-There is no tool to list sockets or grants yet. `net sockets` and
-`net grants` arrive in milestone 4. Read the log instead.
+A service is an app of its own, so its sockets are not in your
+`net sockets`. List every program's instead. This asks for your password,
+through the action `net.sockets`.
+
+```sh
+net sockets -a
+```
+
+```text
+12  tcp  0.0.0.0:7070  listen
+```
+
+The first number is the app. The list does not name the program. `net sockets`
+and `net grants` without `-a` show what your own login session holds. A
+grant that `nc` has already given back is not in `net grants`.
+
+For a service that did not start, read the log.
 
 ```sh
 bootlog | grep <service>
@@ -203,7 +234,8 @@ reached reads `netcheck: cannot open /admin/net for its listen grants: …`.
 The binding rules are checked on the host by
 `bind_needs_a_grant_outside_loopback` in `user-std/netd/src/tests.rs` and
 by `grant_is_reused_after_its_socket_closes`, `listener_outlives_its_grant`
-and `grants_are_capped_per_app` in `user-std/netd/src/sockets.rs`. The
+and `grants_are_capped_per_app` and `grants_lists_own_app_only` in
+`user-std/netd/src/sockets.rs`. The
 configuration rules are checked by `net_listen_parses`,
 `net_listen_only_below_init`, `admin_net_kept_only_by_privd` and
 `rescue_stage_refuses_net_listen` in `crates/sumi-config/src/tests.rs`.
@@ -217,13 +249,20 @@ by `remembered_approvals_name_their_target` in
 In the x86 login boot of 21 December 2026, `netcheck` was refused a bind on
 0.0.0.0 without a grant. It then listened on 0.0.0.0:7070 with the grant
 `init` asked for, and its grant still stood once it listened. That boot did
-not restart `netd`, and `privd`'s `net.listen` path has not run in a guest.
-See NET4 and NET5 in the
+not restart `netd`.
+
+In the `fude-net` boots of 22 December 2026, on x86 and aarch64, `nc -l`
+asked `privd`. Cancelled, it listened on nothing. Granted, it listened on
+0.0.0.0:7001, and a second `nc` reached it over loopback. Under `only net`
+it was refused without a box. No guest has reached a listener granted by
+`privd` from outside the machine. The login boots of that day ran
+`net sockets -a` through the admin box. See NET4 and NET5 in the
 [invariants](../../invariants.md#18-network-phase-11). The commands on this
 page were not run for this revision.
 
 ## Related
 
+- [Network commands](../../reference/networking/network-commands.md#nc)
 - [How the network gets its settings](network-settings.md)
 - [Using sockets from a program](../../developers/networking/sockets.md)
 - [Networking overview](../../subsystems/networking/README.md)

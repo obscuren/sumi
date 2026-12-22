@@ -5,7 +5,7 @@ audience: internals
 subsystem: networking
 topic: virtio-net
 status: current
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
 order: 10
 sources:
   - user/virtio-net/src/main.rs
@@ -13,6 +13,8 @@ sources:
   - crates/sumi-proto/src/netdev.rs
   - crates/sumi-virtio/src/queue.rs
   - user/conf/drivers.conf
+  - user/conf/drivers-arm.conf
+  - kernel/src/arch/aarch64/its/layout.rs
   - user/devd/src/main.rs
   - user-std/netd/src/device.rs
   - user-std/netd/src/iface.rs
@@ -135,6 +137,15 @@ and reads it back. It lays out both queues, points both at MSI-X entry 0
 (and the configuration change too when `STATUS` was accepted), enables them
 and sets DRIVER_OK.
 
+**The order of writes.** The device reads the queues from memory and learns of
+new entries from a register write. On aarch64 nothing orders the two by itself.
+The driver therefore puts a release fence before it enables the queues, so that
+the device sees empty rings, and one before every notify (`Device::notify`), so
+that the device sees the new index. Without the second, the device can find the
+queue empty and wait for a notify that never comes. On x86 the fence holds back
+only the compiler. The fence is right for QEMU's device. It has not been
+checked against real ARM hardware.
+
 `sumi_netdev::config` reads the MAC address and link from the device
 configuration, rereading while `config_generation` changes. Without `MAC` it
 makes a locally administered address from `random_get`. The driver logs
@@ -245,7 +256,7 @@ sequenceDiagram
     V-->>D: interrupt; receiveq1 used entry, 72 bytes
     Note over D: 26 ≤ 72 ≤ 2048: slot 0 Delivering
     D-->>N: Received { frames: [slot 0, len 60] }
-    Note over N: read 60 bytes at offset 12,<br/>hand to smoltcp, repost slot 0
+    Note over N: read 60 bytes at offset 12,<br/>use the frame, repost slot 0
     N->>D: PostRx { slots: [0] }
 ```
 
@@ -258,9 +269,9 @@ and `netd` posts the slot again once it has read the frame.
 
 Step by step:
 
-1. After its DHCP lease, smoltcp in `netd` wants the router's address and
-   asks for a transmit token. `NetDevice::can_transmit` is true, so
-   `NetDevice::fill` pops slot 32 and writes 54 bytes at pool offset
+1. After its DHCP lease, `netd` needs the router's Ethernet address for a
+   packet ([Next hops](netd.md#next-hops)). `NetDevice::can_transmit` is true, so
+   `NetDevice::put` pops slot 32 and writes 54 bytes at pool offset
    32 × 2048 = 65 536: 12 zero header bytes (no offloads) and the 42-byte ARP
    request.
 2. At the end of the turn `NetDevice::flush` sends
@@ -287,9 +298,10 @@ Step by step:
    `Received { frames: [Frame { slot: 0, len: 60 }] }`.
 8. `NetDevice::received` checks that slot 0 is a receive slot the driver held
    and that 60 is within 14 to 1514. When smoltcp asks for a frame,
-   `next_frame` reads 60 bytes at offset 12, drops it if it is an IPv4
-   packet from 127/8 (`forged_loopback`, NET4), and puts slot 0 on the
-   repost list. The next flush sends `PostRx { slots: [0] }`.
+   `next_frame` reads 60 bytes at offset 12 and puts slot 0 on the repost list.
+   This one is the router's ARP answer, so `netd` keeps it for itself. An IPv4
+   packet goes to smoltcp, unless it claims to come from 127/8 or from `net0`'s
+   own address (`forged_source`, NET4 and NET10). The next flush sends `PostRx { slots: [0] }`.
 
 **What if the device lies?** Suppose in step 7 it reported 20 bytes. That is
 less than 26, so `Nic::complete` counts it in `rx_dropped`, puts slot 0 back
@@ -447,16 +459,19 @@ In the guest, milestone 1's `netraw` (the services boot, where no `netd`
 runs) speaks the frame protocol directly. It asks QEMU's router for its
 address by ARP three times: on a first open, after closing and reopening the
 node, and after restarting the driver through `/admin/devices`. Milestone 3's
-`netcheck` (the x86 login boot) keeps a TCP transfer running through `netd`
+`netcheck` (the login boot) keeps a TCP transfer running through `netd`
 while the logged-in test account runs `devctl restart virtio-net` and types the
 password in the admin box (ruling R1). NET7's status records that run of
 21 December 2026: `devd virtio-net crashed (killed); restart 1 of 5 in 100 ms`,
-then `netcheck: driver restart mid-transfer ok`.
+then `netcheck: driver restart mid-transfer ok`. Both checks passed on aarch64
+too on 22 December 2026, the first day its machine had the card.
 
 **Limits of this evidence.** The region checks against the BARs are checked
 by reading only, copied from `virtio-blk`. A failed reset, and a device that
-lies, are tested only against the fake device. The aarch64 machine has no
-network card, so no ARM boot runs any of this.
+lies, are tested only against the fake device. No test shows that the fences are
+needed: leaving one out may still pass under QEMU. The release fence before the
+queues are enabled came after those boots. The driver has run with it since, on
+both architectures, later the same day.
 
 ## Alternatives considered
 

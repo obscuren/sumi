@@ -13,13 +13,13 @@ sources:
   - user-std/dnsd/src/program.rs
   - user-std/dnsd/src/tests.rs
 status: current
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
 ---
 
 # /etc/hosts
 
-This page describes how `dnsd` reads the file at revision `f5916cfe` (phase 11,
-milestone 3). The file maps names to IPv4 addresses, ahead of any DNS server. Only
+This page describes how `dnsd` reads the file at revision `9502bcf4` (phase 11,
+milestone 4). The file maps names to IPv4 addresses, ahead of any DNS server. Only
 `dnsd` reads it, through its view of `/etc`. For the whole lookup order, see
 [how names are resolved](../../administration/networking/name-resolution.md).
 
@@ -34,7 +34,7 @@ whitespace. Each name and alias on a line maps to the line's address.
 
 | Element | Rule |
 | --- | --- |
-| `ADDRESS` | IPv4 dotted quad: four decimal parts, each 0 to 255, with no leading zero (`010.0.0.1` is refused). Any IPv4 value is accepted, including 0.0.0.0 and 127.0.0.0/8. |
+| `ADDRESS` | IPv4 dotted quad: four decimal parts, each 0 to 255, with no leading zero (`010.0.0.1` is refused, as in [`/etc/net.conf`](net-conf.md) and in the network tools). Any IPv4 value is accepted, including 0.0.0.0 and 127.0.0.0/8. |
 | `NAME`, `ALIAS` | At most 253 bytes, a final `.` included. A final `.` is dropped. Each label is 1 to 63 bytes of ASCII letters, digits, `-` and `_`. Case is ignored, and names are stored in lowercase. |
 
 ## Skipped lines
@@ -73,7 +73,7 @@ listed once.
 
 So `/etc/hosts` cannot override `localhost` or a dotted-quad name. A name the file does
 not list falls through to the cache and the servers. The file never makes a name
-`NOT_FOUND`.
+`NOT_FOUND`. `host NAME` prints the answer, whichever source it came from.
 
 | Property | Value |
 | --- | --- |

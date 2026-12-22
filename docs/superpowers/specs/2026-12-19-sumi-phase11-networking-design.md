@@ -35,8 +35,9 @@ says anything that reaches in over the network must land in a small isolated par
 
 **Success** looks like this, in a QEMU guest on the owner's Mac:
 - `net` shows `net0` with the MAC address, a DHCP lease (10.0.2.15), the gateway and DNS server;
-- `ping 10.0.2.2` answers; `host example.com` prints addresses; `fetch http://example.com/`
-  prints the page;
+- `ping 10.0.2.2` answers; `host example.com` prints addresses; `fetch -o - http://example.com/`
+  prints the page (reworded in milestone 4: `fetch` follows FreeBSD, so without `-o -` a URL with
+  no file name saves to `fetch.out`, owner's answer of 21 December 2026);
 - `nc -l 127.0.0.1 7000` in one console and `nc 127.0.0.1 7000` in another talk;
 - a Rust program using `std::net::TcpStream` fetches a page.
 
@@ -53,8 +54,10 @@ says anything that reaches in over the network must land in a small isolated par
 6. `std::net` over the same client library.
 
 **Non-goals (this phase)**
-- IPv6 [decided: IPv4 first]. vmnet or tap networking [decided: vmnet later]. ARM (the aarch64
-  ITS allowlist, `kernel/src/arch/aarch64/its.rs` `validate`, would need a virtio-net slot).
+- IPv6 [decided: IPv4 first]. vmnet or tap networking [decided: vmnet later]. ~~ARM~~: the
+  owner added the card of the aarch64 QEMU machine to milestone 4 on 21 December 2026, and it was
+  built there (slot 7, the ITS table in `kernel/src/arch/aarch64/its/layout.rs`). A network card
+  on real ARM hardware, such as a Raspberry Pi, stays outside this phase.
 - C sockets and a waiting `poll`/`select` in the POSIX layer (phase 13) [decided].
 - TLS, HTTPS (phase 12, rustls). An epoll-like readiness API for async Rust (later).
 - Remote login (`sshd`): a later design talk. Note for it: `dispd`'s admin box cannot be
@@ -234,8 +237,11 @@ milestone named:
   it. A request to a broadcast address is always dropped (NET8).
 - **The machine's own addresses** (ruling R7, milestone 4): a connection or datagram to one of
   the machine's addresses (`net0`'s included, not only 127/8) is delivered locally through
-  `lo`, never sent on the wire, as on every other system. (Milestone 2 sends it out through
-  `net0`.)
+  `lo`, never sent on the wire, as on every other system (NET10). (Milestone 2 sends it out
+  through `net0`.)
+- **Next hops** (milestone 4, `9502bcf4`): `netd` asks for the Ethernet address of the next
+  machine itself and keeps the packets that wait for it, instead of smoltcp, so one machine that
+  does not answer holds up nobody (NET11).
 - **Restart.** If `netd` ends, every socket's channel and stream get peer-closed: clients see a
   reset connection. Its supervisor restarts it; it reopens `/dev/net0` (the driver's single-client
   rule lets the new instance in once the old channel is gone). A listening service's grants
@@ -323,9 +329,9 @@ milestone named:
 | Open a socket, connect out, send UDP, echo | `/svc/net` in the view (every session today; leave it out to narrow a program) |
 | Listen (TCP) or bind a fixed UDP port on 127.0.0.1 | nothing more |
 | Listen or bind a fixed port on `net0`'s address or on 0.0.0.0 | a **listen grant** for that protocol and port |
-| Change interface settings, routes, DNS servers, DHCP | a **configure grant**, or the `/admin/net` node |
-| Read status (`net`, `ifconfig`, `net sockets` for one's own app) | `/svc/net` |
-| List every app's sockets | the `/admin/net` node (no grant lists them; how a person does, as `ps -a` through `privd`, is open for milestone 3) |
+| Change interface settings, routes, DNS servers, DHCP, renew a lease, save the settings | a **configure grant**, or the `/admin/net` node |
+| Read status (`net`, `ifconfig`), and one's own app's sockets and listen grants (`net sockets`, `net grants`) | `/svc/net` |
+| List every app's sockets | the `/admin/net` node. No grant lists them. A person asks `privd` for the action `net.sockets`, which returns a snapshot, as `ps -a` does (owner's answer of 21 December 2026, milestone 4) |
 
 - **Binding 0.0.0.0 without a grant is refused** (`ACCESS_DENIED`) rather than silently bound to
   loopback only [ruling]: the program learns at once why outsiders cannot reach it. Cost if
@@ -352,7 +358,8 @@ milestone named:
   per action and target (`Wanted::target()`); every other action is still remembered by the
   action alone, and the `net.listen` parser refuses a port with a leading zero.
 - **The desktop terminal** (ruling R8, milestone 4): `appd`'s desktop terminal view keeps
-  `/svc/net` and `/svc/dns`, as every console session's does; today's leaves both out. Which other
+  `/svc/net` and `/svc/dns`, as every console session's does (built in milestone 4; a program
+  started from the terminal, Doom included, has what the terminal has). Which other
   graphical apps get the network (a per-app permission) is a later desktop question.
 - **Services** get listen grants from config: a `net_listen = tcp:22` key in a `[service]`
   section; the supervisor asks for the grant through a scope-holder connection to `/admin/net`
@@ -369,6 +376,9 @@ milestone named:
   `init` re-granting to a running service was not taken. `init` restarting the services that
   depend on a restarted one (Erlang's `rest_for_one`, systemd's `PartOf=`) is a later design
   talk. Phase 11 ships no listening service; a test service exercises the key.
+- **Fude's `only net`** (added to milestone 4 by the owner on 21 December 2026) gives one command
+  `/svc/net` and `/svc/dns`, and never `/svc/privilege`: it can connect out and listen on
+  loopback, and cannot ask for a listen or configure grant (N2).
 - **No uid-0 check** anywhere: `netd` decides by the handle a request arrives on (a plain
   `/svc/net` connection, a grant, or the admin node) and the grant a `Bind` shows, never by
   the stamp's uid (N10).
@@ -410,10 +420,12 @@ milestone named:
 ### 5.6 Tools (D7)
 
 All in `user-std/tools`, using the client crate (§5.7) until `std::net` lands, then `std::net`
-where it fits [ruling]. Each Unix-named tool's help lists exactly the flags it supports.
+where it fits [ruling]; `nc` and `fetch` move in milestone 5, as its first users (owner's
+decision of 21 December 2026, in the
+[follow-ups](../plans/2026-12-19-sumi-phase11-followups.md#left-by-milestone-4)). Each Unix-named tool's help lists exactly the flags it supports.
 
 - **`net`**: `net` (summary), `net if`, `net route`, `net dns`, `net sockets` (own app's;
-  `-a` every app's, which needs `/admin/net`; how a person gets it is open for milestone 3), `net grants`. Changes: `net dhcp net0`, `net static net0
+  `-a` every app's, through `privd`'s `net.sockets`), `net grants`. Changes: `net dhcp net0`, `net static net0
   10.0.2.15/24 gateway 10.0.2.2 [dns …]`, `net up|down net0`, `net renew net0`, `net save`.
   (`down` before an interface's setting marks it down: `net0 = down dhcp`; an interface is up
   unless marked, and a new setting keeps the mark.)
@@ -428,19 +440,28 @@ where it fits [ruling]. Each Unix-named tool's help lists exactly the flags it s
   - **`net renew net0`** (ruling R5) asks DHCP for a fresh lease now, a request of its own
     (`Renew`, a `sumi-proto` change);
     `net dhcp net0` on an interface already on DHCP still changes nothing.
+  - *As built in milestone 4*: `Save` and `Renew` need the configure grant; `Save` writes every
+    interface's settings, and is refused while the file read at start was refused. Unsaved
+    settings are lost when `netd` restarts. A gateway must be another machine on the address's
+    own network, in the file (which is refused whole otherwise), in `Configure` and in the tools;
+    a lease's gateway that is not is left unused and logged. Leading zeros in an address are
+    refused everywhere.
   - *As built in milestone 2* (until milestone 4): every `Configure` saves first; one whose
     `/etc/net.conf` cannot be saved changes nothing and is answered `UNAVAILABLE`, leaving no
     `net.conf.new`.
 - **`ifconfig`**: the BSD/macOS subset: `ifconfig`, `ifconfig -a`, `ifconfig net0`,
   `ifconfig net0 inet 10.0.0.5/24`, `ifconfig net0 inet 10.0.0.5 netmask 255.255.255.0`,
-  `ifconfig net0 up|down`, `ifconfig net0 dhcp`.
-- **`ping`**: `-c count`, `-i interval`, `-W timeout`, `-s size`; the usual summary.
+  `ifconfig net0 up|down`, `ifconfig net0 dhcp`. `inet` keeps the gateway and DNS servers.
+- **`ping`**: `-c count`, `-i interval`, `-W timeout` (milliseconds), `-s size`; the usual summary.
 - **`nc`**: OpenBSD's subset: `nc host port`, `nc -l [addr] port`, `-u`, `-w timeout`, `-z`,
   `-v`, `-N`.
 - **`host`**: `host name` prints its addresses.
 - **`fetch`**: FreeBSD's subset: `fetch URL` (to a file named after the URL), `-o file` (`-` is
   stdout), `-q`, `-T timeout`; HTTP/1.1 only, redirects followed up to 5 times, `https://`
-  refused with a message naming phase 12.
+  refused with a message naming phase 12. An existing file is replaced only once the new one is
+  whole.
+- The pages for people are `docs/users/networking/network-tools.md` and
+  `docs/reference/networking/network-commands.md`.
 
 ### 5.7 Client crate and `std::net`
 
@@ -473,6 +494,8 @@ where it fits [ruling]. Each Unix-named tool's help lists exactly the flags it s
 - **Check profile:** `restrict=on` (the guest reaches only slirp's own router, DHCP and DNS
   forwarder, and the forwards a test names), plus `hostfwd=` and `guestfwd=` per test (e.g. a
   host echo server reached as 10.0.2.100:7). No check depends on the internet.
+- **ARM** (milestone 4): the aarch64 machine has the same card at the same slot and the same
+  profiles. Only `boot-check` and the HVF probe run without it.
 - **Run profile:** `cargo xtask run` gets outgoing access (no `restrict`).
 - **Boot checks** (each milestone adds its own; the plan names them): the raw-frame check of
   milestone 1 (§8), DHCP and ping to 10.0.2.2, a loopback `nc` pair, DNS answered from a fake
@@ -491,6 +514,9 @@ where it fits [ruling]. Each Unix-named tool's help lists exactly the flags it s
 ## 7. Invariants this phase adds (status **design** until built)
 
 The plan names the task that builds each; `docs/invariants.md` gets the entries as they land.
+Milestone 4 added two that are not listed here: NET10 (the machine's own addresses are reached
+through `lo`, ruling R7) and NET11 (a machine that does not answer holds up nobody). Their text is
+in [the invariants](../../invariants.md#18-network-phase-11).
 
 - **NET1. Only `netd` holds the network device.** `/dev/net0` is kept by `netd`'s view alone
   (`sumi-config` refuses any other keep of it, below it, of `/dev` or `/`), and the driver serves
@@ -557,7 +583,16 @@ The plan names the task that builds each; `docs/invariants.md` gets the entries 
    (in the check profile against forwards; the owner tries `run` against the internet).
    Also carries rulings R2 (changes until reboot, `net save`), R3 (answering pings), R5
    (`net renew`), R7 (own addresses through `lo`) and R8 (the desktop terminal's
-   `/svc/net` and `/svc/dns`).
+   `/svc/net` and `/svc/dns`). The owner added two pieces before it closed: Fude's `only net`,
+   and the network card of the aarch64 QEMU machine.
+   *Status (22 December 2026): closed and merged into main, with the tools, the rulings and both
+   added pieces, their host tests and reviews. The boots passed on x86 and on aarch64
+   with the card: the login boot with the tools and their changes, `fude-net` and the desktop
+   terminal. The fix wave that followed (`96396f59` to `a5a6cea4`) and Task 17 of the additions
+   plan (`9502bcf4`: `netd` finds next hops itself, so that one absent machine holds up nobody
+   else, NET11) have passed in the boots of both architectures since, last with the final code
+   (`9c132226`). Still open: the
+   owner's own check against the internet with `cargo xtask run`.*
 5. **`std::net`**. Done when `std-rules`-style guest tests pass for TCP, UDP and lookup.
 
 ## 9. Left to the builder

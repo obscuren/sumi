@@ -2,6 +2,8 @@
 
 > **For agentic workers:** use superpowers:subagent-driven-development. Steps use checkbox syntax.
 
+**Status (22 December 2026):** closed and merged into main with milestone 4. Tasks 15 to 17 are built and reviewed. The guest checks of Tasks 15 and 16 passed on x86 and aarch64. Task 17's guest step passed on both too.
+
 **Goal:** `only` works in every Sumi terminal and `only net` gives a command the network. The aarch64 QEMU machine has the same `virtio-net` card as x86.
 
 **Why here:** the owner added both to milestone 4 on 21 December 2026, to be planned and built after its planned tasks and before it closes. The ARM card is the QEMU `virt` machine's, not a Raspberry Pi's.
@@ -95,7 +97,7 @@ ARP requests and released frames take free transmit slots before smoltcp does.
 - [x] ARP: unasked, forged, for another address, our own, broadcast, multicast and zero MACs; requests for our address answered; no growth from any of them.
 - [x] Expiry and refresh without a gap; no free transmit slot; frames held over a driver restart with another MAC, down and up, a renewed lease, a new address and a new gateway; DHCP renewal by unicast.
 - [x] The network's broadcast address, both ways. `lo`: 127.0.0.1 answers after 90 s beside a ping to 127.0.0.2.
-- [ ] Guest step in the login boot (written, not run yet): `ping -c 10 -W 1000 10.0.2.99` shows 100 % loss and never `No buffer space available`, and `fetch` right after it reaches a machine nothing went to before.
-- [ ] Full-tier reviews, then commit.
+- [x] Guest step in the login boot (passed on both architectures on 22 December 2026): `ping -c 10 -W 1000 10.0.2.99` shows 100 % loss and never `No buffer space available`, and `fetch` right after it reaches a machine nothing went to before.
+- [x] Full-tier reviews, then commit (`9502bcf4`).
 
-The milestone's documentation task (Task 13) follows, so the pages are written once for both architectures.
+The milestone's documentation task (Task 13) came after these, so the pages are written once for both architectures.

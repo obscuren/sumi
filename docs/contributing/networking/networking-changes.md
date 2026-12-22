@@ -1,11 +1,11 @@
 ---
 title: Change Sumi networking without widening who can reach what
-description: Trace a networking change to its owner, keep NET1 to NET9 and prove it.
+description: Trace a networking change to its owner, keep the network invariants and prove it.
 audience: contributing
 subsystem: networking
 topic: networking-changes
 status: current
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
 order: 10
 sources:
   - user/virtio-net/src/main.rs
@@ -32,6 +32,12 @@ sources:
   - user/testprogs/src/bin/netcheck.rs
   - user/testprogs/src/bin/dnscheck.rs
   - user/testprogs/src/bin/dnsfake.rs
+  - user/testprogs/src/bin/httpfake.rs
+  - user/testprogs/src/bin/ncpeer.rs
+  - user-std/tools/src/net/
+  - user-std/tools/src/specs.rs
+  - fude/src/narrow.rs
+  - xtask/src/net_tools.rs
   - xtask/src/net.rs
   - xtask/src/main.rs
 ---
@@ -47,8 +53,8 @@ it.
 
 A *listen grant* is a channel that `netd` serves. A `Bind` that shows its
 client end may listen on one protocol and port outside 127/8. A *configure
-grant* lets its holder change one interface's settings. `/admin/net` is the
-node that mints both.
+grant* lets its holder change one interface's settings, renew its lease and
+save the settings. `/admin/net` is the node that mints both.
 
 ## Reproduce the current decision
 
@@ -98,9 +104,17 @@ then check the parts that call it.
   [`net.rs`](../../../crates/sumi-proto/src/net.rs),
   [`netdev.rs`](../../../crates/sumi-proto/src/netdev.rs) and
   [`dns.rs`](../../../crates/sumi-proto/src/dns.rs).
-- **`privd`** decides `net.listen` and `net.configure`: `net_grant` in
-  [`lib.rs`](../../../user-std/privd/src/lib.rs) and `grant_net` in
-  [`program.rs`](../../../user-std/privd/src/program.rs).
+- **`privd`** decides `net.listen`, `net.configure` and `net.sockets`.
+  `net_grant` in [`lib.rs`](../../../user-std/privd/src/lib.rs) and `grant_net`
+  in [`program.rs`](../../../user-std/privd/src/program.rs) make the first two.
+  `net.sockets` is a snapshot of every app's sockets, not a grant.
+- **The network tools** ask `privd` and speak through `sumi-net`. Their logic
+  is in [`user-std/tools/src/`](../../../user-std/tools/src/), as library
+  modules with host tests, and the programs in `src/bin/` only connect it.
+  Options and help come from [`specs.rs`](../../../user-std/tools/src/specs.rs).
+- **Fude's `only net`** decides which services a narrowed program keeps, in
+  [`narrow.rs`](../../../fude/src/narrow.rs) (invariant N2). It must never add
+  `/svc/privilege`.
 - **`sumi-policy`** parses policy lines and keeps remembered approvals.
   Start in [`crates/sumi-policy/src/`](../../../crates/sumi-policy/src/).
 - **`sumi-config`** decides who keeps `/dev/net0` and `/admin/net`, and
@@ -131,8 +145,8 @@ starts. Check both paths.
 
 ## Keep the contracts
 
-The network invariants are
-[NET1 to NET9](../../invariants.md#18-network-phase-11). Each entry names
+The network invariants, NET1 onwards, are in
+[section 18](../../invariants.md#18-network-phase-11). Each entry names
 its implementation symbols and the tests that check it. Read the entries
 for the parts you touch before you change them.
 
@@ -148,6 +162,13 @@ for the parts you touch before you change them.
 - **NET8.** No socket carries a raw frame or a raw IP packet.
 - **NET9.** `dnsd` accepts only replies that match its query, and a
   malformed reply never panics it.
+- **NET10.** Traffic to the machine's own address never leaves the machine.
+- **NET11.** A next hop that does not answer holds up only what is sent to
+  it. smoltcp must never have a neighbour to ask for:
+  [`onehop.rs`](../../../user-std/netd/src/onehop.rs) keeps it so, and
+  [`neigh.rs`](../../../user-std/netd/src/neigh.rs) bounds what waits.
+
+Check the section for later entries. This list may be behind it.
 
 Two invariants outside the network section carry part of the design.
 [H9](../../invariants.md#1-handles-and-rights) makes `handle_info` the
@@ -182,6 +203,9 @@ cargo test --locked --offline --manifest-path user-std/Cargo.toml -p netd --lib
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p dnsd --lib
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p privd --lib
 
+# the network tools, their help and their end-to-end tests
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p tools
+
 # client crate, wire formats, driver core, policy, init's grant steps
 cargo test --locked --offline -p sumi-net --lib
 cargo test --locked --offline -p sumi-proto --lib
@@ -195,11 +219,11 @@ cargo test --locked --offline -p sumi-config --lib net
 
 # the guest checks' expected lines, pinned against the programs
 cargo test --locked --offline -p xtask --lib -- \
-    netcheck dnscheck net_args_by_profile only_the_login_images_seed
+    netcheck dnscheck net_tools net_args_by_profile only_the_login_images_seed
 ```
 
-The `sumi-config` filter `net` selects that crate's networking tests,
-nine at this revision. If tests unrelated to networking fail in a crate
+The `sumi-config` filter `net` selects that crate's networking tests. If
+tests unrelated to networking fail in a crate
 you run whole, run them on the base revision before you blame your change.
 
 A wire format change in `sumi-proto` also needs encode, decode and bounds
@@ -223,16 +247,22 @@ they need the owner's go and the shared QEMU lock.
 - **`netraw`** runs in the services boot. It covers NET1's test exception,
   NET3's reopen and a driver restart under a raw client.
 - **`netcheck`** runs in the login boot. It covers the lease, ping,
-  loopback TCP, the host echo, NET4's refusal and grant, and on x86 NET7's
-  driver restart under a transfer.
+  loopback TCP, the host echo, NET4's refusal and grant, and NET7's driver
+  restart under a transfer, on x86 and on aarch64.
 - **`dnsfake` and `dnscheck`** run in the login boot. They cover
   `localhost`, `/etc/hosts`, an answer, a name error and a dropped
   wrong-id reply (NET9).
+- **The network tools** run in the login boot, typed into a session, with
+  every change behind the admin box, and in the `fude-net` boot, from Fude.
+  Their steps are in [`net_tools.rs`](../../../xtask/src/net_tools.rs).
+  `httpfake` and `ncpeer` are the other ends.
 
 A regression shows up in one of the following ways:
 
 - a line `netcheck: FAIL <step>: <reason>` or `dnscheck: FAIL <step>: <reason>`;
-- `init` logging that `netcheck`, `dnscheck`, `dnsfake` or `dnsd` crashed;
+- `init` logging that `netcheck`, `dnscheck`, `dnsfake`, `httpfake`, `ncpeer`
+  or `dnsd` crashed;
+- a line `httpfake: FAIL …` or `ncpeer: FAIL …`;
 - an expected line that never arrives before the boot's timeout.
 
 xtask then reports `xtask: login boot failed:` with the matched line or
@@ -245,8 +275,13 @@ would end `dnscheck` with a line starting `dnscheck: FAIL spoofed.test:`,
 because the forged address is 10.0.2.66 and the check expects 10.0.2.78.
 
 If you change a line a guest program prints, update the expected steps in
-[`xtask/src/main.rs`](../../../xtask/src/main.rs) in the same change. The
-xtask tests above compare the two.
+[`xtask/src/main.rs`](../../../xtask/src/main.rs) in the same change. The steps
+for the network tools are in
+[`net_tools.rs`](../../../xtask/src/net_tools.rs). The xtask tests above compare
+them with the programs.
+
+A new network tool also needs its entry in `specs.rs`, a place in the system
+image, and its lines in [Network commands](../../reference/networking/network-commands.md).
 
 ## Choose the review tier
 

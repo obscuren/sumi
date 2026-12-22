@@ -15,6 +15,7 @@ check its scope and status before relying on it.
 
 ## Networking
 
+- [`net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`](networking/network-commands.md)
 - [`/etc/net.conf`](networking/net-conf.md)
 - [`/etc/hosts`](networking/hosts-file.md)
 - [The `/svc/net` protocol](networking/net-service-protocol.md)

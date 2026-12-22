@@ -300,7 +300,7 @@ When the deadline comes (at once for `now`):
   the virtio GPU's (6 × 2 + 1); the host test reads both architectures' `drivers.conf`, with and
   without `gpu.conf`.
 - **Shipped:** `kurafsd` 20 (a last commit of up to 8 MiB on QEMU's slow TCG disk); `consoles`
-  11 by default; `devd` 7 (13 since KuraFS 6K-1a).
+  11 by default; `devd` 7 (13 since KuraFS 6K-1a, 14 since phase 11 milestone 4).
 - **The worst case** of a whole stop is the sum of the direct children's `stop_wait`s, plus up
   to 2 s per child that had to be killed (`supervise::stop` waits 1 s for the killed child and
   `after_exit` up to 1 s for its job to drain), plus the 1 s of the "going down" notice. Shipped:
@@ -384,7 +384,7 @@ the values found on q35 (`acpi_s5_found`).
 - `user/conf/services.conf`, and the test configurations that carry the same services
   (`login.conf`, `kura.conf`, `services.conf` of testconf): `privd`'s `ns` gains `/admin/power`;
   `dispd`'s `publish` gains `notice:/admin/display/notice`; `kurafsd` gets `stop_wait = 20`
-  and `devd` `stop_wait = 7` (13 since KuraFS 6K-1a) (supervisors' are worked out). **[ruling]**
+  and `devd` `stop_wait = 7` (13 since KuraFS 6K-1a, 14 since phase 11 milestone 4) (supervisors' are worked out). **[ruling]**
 - `sumi-config` (host tested):
   - `stop_wait` parsed and range-checked; a supervisor's worked out, or checked to cover its
     children's; `devd`'s against the shipped `drivers.conf` by a host test;
@@ -509,7 +509,7 @@ the values found on q35 (`acpi_s5_found`).
 | Ruling | Cost if wrong |
 |---|---|
 | Strict reverse start order (`privd` before `logind`) | Swap two lines of config. |
-| `stop_wait` default 2 s, a supervisor's worked out, `kurafsd` 20 s, `devd` 7 s (13 s since KuraFS 6K-1a) | A slow commit killed at 20 s loses ≤ 5 s of writes, logged loudly; raise the number. |
+| `stop_wait` default 2 s, a supervisor's worked out, `kurafsd` 20 s, `devd` 7 s (13 s since KuraFS 6K-1a, 14 s since phase 11 milestone 4, for ARM's seven drivers) | A slow commit killed at 20 s loses ≤ 5 s of writes, logged loudly; raise the number. |
 | `HH:MM` from `console.conf`, ignoring `TZ` | A user who set `TZ` by hand gets the system's zone; one line to change. |
 | The FADT's power ports reserved by the kernel | A driver that needed one of them would be refused; none does. |
 | `kurafsd`'s test argument `commit_interval_s` | Test-only code in a service, as `exit_after_commit` already is. |

@@ -5,7 +5,7 @@ audience: internals
 subsystem: networking
 topic: dnsd
 status: current
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
 order: 30
 sources:
   - user-std/dnsd/src/
@@ -320,13 +320,14 @@ Step by step:
 1. `sumi_net::resolve` opens `/svc/dns` and sends `Resolve` with the time left,
    rounded up to whole milliseconds: at most 15 000.
 2. `Dnsd::request` rereads `/etc/hosts` if it changed. The test disk's file
-   names only `echo.test`. `Resolver::local` finds no answer and returns a
-   `Miss`.
+   names only `echo.test` and `web.test`. `Resolver::local` finds no answer and
+   returns a `Miss`.
 3. `Resolver::query` starts a query with a deadline 15 seconds away.
    `start_try` draws a DNS ID, say 0x5a3c, and returns
-   `Open { try_id: TryId(1), server: 127.0.0.1, bytes }`. Here `bytes` is 30
-   bytes: the 12-byte header, the name `spoofed.test` as 14 bytes on the wire
-   (`07 spoofed 04 test 00`), and type A and class IN.
+   `Open { try_id: TryId(3), server: 127.0.0.1, bytes }`. `dnscheck` asked for
+   two names that needed a server before, so this is the third try. Here `bytes`
+   is 30 bytes: the 12-byte header, the name `spoofed.test` as 14 bytes on the
+   wire (`07 spoofed 04 test 00`), and type A and class IN.
 4. `Dnsd::open_socket` binds on port 0. `netd` picks a random free ephemeral
    port, connects the socket to 127.0.0.1:53 and sends the query.
 5. `dnsfake` sends the reply with ID 0x5a3d. `Dnsd::drain_socket` passes it to
@@ -339,7 +340,7 @@ Step by step:
    question, so `wire::answer` returns `Found { addrs: [10.0.2.78], ttl_s: 60 }`.
 7. 60 is inside the 5 to 86 400 range, so the clamped TTL is 60. The cache
    stores `spoofed.test` until 60 seconds from now. `finish` emits
-   `Close { try_id: TryId(1) }` and the answer, and frees the query's slot.
+   `Close { try_id: TryId(3) }` and the answer, and frees the query's slot.
 8. `resolve` decodes `Resolved` and `dnscheck` logs
    `dnscheck: spoofed.test 10.0.2.78 ok`.
 
@@ -351,10 +352,11 @@ described above.
 
 **What this example can and cannot show.** The forged reply carries
 10.0.2.66, the right one 10.0.2.78. Had `dnsd` wrongly accepted the first
-reply, `dnscheck` would get 10.0.2.66 and fail the boot. (Until milestone 3's
-fix wave both replies carried 10.0.2.78, so the guest run of 21 December 2026
-showed the drop only in its `dnsd: dropped a reply with another id` line; the
-forged address ran in no guest boot yet.) The rule itself is enforced on the
+reply, `dnscheck` would get 10.0.2.66 and fail the boot. The login boots of
+22 December 2026, on x86 and aarch64, ran with the two addresses. (Until
+milestone 3's fix wave both replies carried 10.0.2.78, so the run of
+21 December showed the drop only in its
+`dnsd: dropped a reply with another id` line.) The rule itself is enforced on the
 host by `reply_must_match_query`. If `dnsfake` never sent a correct reply, both tries
 would run out and `dnscheck` would get `TIMED_OUT` after about 4 seconds.
 
@@ -400,11 +402,14 @@ Each claim, then the tests that check it:
 In the guest, the x86 login boot of 21 December 2026 logged the worked
 example's lines, `dnsd: dropped a reply with another id` and then
 `dnscheck: spoofed.test 10.0.2.78 ok`, as recorded in NET9's status. The
-aarch64 login boot, which has no network card and so no server, logged
-`dnscheck: no DNS server ok`.
+aarch64 machine had no network card then, and so no server, and logged
+`dnscheck: no DNS server ok`. It has the card since 22 December 2026, and logged
+the worked example's lines that day, as x86 did. In the same boots `host` looked
+up a name from `/etc/hosts` and one that the fake server denied.
 
-**Limits of this evidence.** Those guest runs came before the milestone 3 fix
-wave. The fix wave's changes to the program ran in no guest boot. The boot's
+**Limits of this evidence.** NET9's status says which paths of the program have
+run in no guest. Every machine whose boots run `netd` has a card now, so `dnsd`
+without any server is tested on the host only. The boot's
 automated steps do not require the drop line, as the worked example
 explains. No guest check sends a query on the wire through `net0`: the fake
 server is on loopback (milestone 3 plan, decision 1). The 2^30 figure is

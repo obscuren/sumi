@@ -1,7 +1,8 @@
 # Phase 11 networking: follow-ups
 
-Open items from milestones 1 (the `virtio-net` driver) and 2 (`netd`) and their reviews. Each
-names where it belongs. Spec:
+Open items from milestones 1 (the `virtio-net` driver), 2 (`netd`), 3 (`dnsd`) and 4 (the
+network tools) and their reviews. Each names where it belongs. What milestone 4 left open is
+under "Left by milestone 4". Spec:
 `docs/superpowers/specs/2026-12-19-sumi-phase11-networking-design.md`; plan:
 `docs/superpowers/plans/2026-12-19-sumi-phase11-networking.md`.
 
@@ -9,16 +10,19 @@ names where it belongs. Spec:
 
 - **`virtio-blk` and `virtio-gpu` onto `VirtioCommon`'s feature helpers.** Milestone 1 added
   `offered_features` and `accept_features` to `sumi-rt`'s driver module and used them only in
-  `virtio-net`, so this branch touches neither of the drivers the graphics work is changing.
-  Move both once that work has merged.
-- **ARM** (closed in milestone 4 Task 16, but for its guest run). The machine has x86's card at
+  `virtio-net`, so it touched neither of the drivers the graphics work was changing then.
+  Move both.
+- **ARM** (closed in milestone 4 Task 16; its guest runs passed on 22 December 2026). The machine has x86's card at
   slot 7, the kernel's ITS table has its requester, `drivers-arm.conf` has the section, and both
   architectures run the same boot steps. Only `boot-check`, whose boot module has no driver for
   one, and the HVF probe, whose guest never runs, keep `-nic none`.
 - **The fence before a notify in `virtio-blk` and `virtio-input`.** `virtio-net` orders a
   queue's index write before its notify with a release fence since milestone 4 Task 16
   (`Device::notify`): on aarch64 nothing else orders a write to memory before one to the
-  device. The other two have none. Add it with the move onto `VirtioCommon`, or in it.
+  device. The other two have none (`virtio-blk`'s `Mmio::write16` to its notify address, and
+  both of `virtio-input`'s). Add it with the move onto `VirtioCommon`, or in it. The fence is a
+  `dmb ish`, which is right for QEMU's device; whether real ARM hardware needs a stronger one is
+  not known.
 - **Checksum offload** (`VIRTIO_NET_F_CSUM`, `GUEST_CSUM`) and other offloads: none are
   negotiated, so the header `netd` writes stays all zeros. Revisit if throughput matters.
 - **NET1 for every `/dev/net*`.** The rule names `/dev/net0`. Generalise it before a second
@@ -38,9 +42,9 @@ names where it belongs. Spec:
 - **`devd`'s `stop_wait` on ARM** (closed in milestone 4 Task 16): 14 in every configuration
   that sets it, for ARM's seven drivers with the GPU, and `devd` reserves 2304 frames and
   4.25 MiB (V5).
-- **How a person lists every app's sockets** (`net sockets -a`): only `/admin/net` may list
-  them, and no grant does. Whether `privd` mediates it (an action like `processes.list` for
-  `ps -a`) or something else is open for milestone 3, or an owner ruling (spec §5.4, NET5).
+- **How a person lists every app's sockets** (closed in milestone 4 Task 5): `net sockets -a`
+  asks `privd` for the action `net.sockets`, which returns a snapshot, as `processes.list` does
+  for `ps -a` (owner's answer of 21 December 2026).
 
 ## Milestone 2 Task 8: noted, not changed
 
@@ -48,10 +52,11 @@ names where it belongs. Spec:
   `net.conf.new` behind; now it changes nothing, is answered `UNAVAILABLE` and leaves no
   `net.conf.new` (NET5).
 - The save runs synchronously in `netd`'s loop (write, sync, rename); acceptable because only
-  an administrator configures, rarely.
-- A malformed or commented `/etc/net.conf` is overwritten on the first `Configure` (`netd`
+  an administrator saves, rarely (since milestone 4 only `net save` writes).
+- (Closed in milestone 4 Task 2.) A malformed or commented `/etc/net.conf` is overwritten on the first `Configure` (`netd`
   writes the settings it runs with, which for a refused file are the defaults; comments go).
-  With ruling R2 (milestone 4) only `net save` writes the file.
+  With ruling R2 only `net save` writes the file, and it is refused while the file read at
+  start was refused. A save still drops the comments of a good file.
 - Remembered `privd` approvals are keyed by action, so `remember=5m` on `net.listen` covers
   any port for those 5 minutes, not just the one approved. Ruled 21 December 2026 (R4): per
   target, milestone 3. Settled (milestone 3 Task 6): `devices.restart`, `net.listen` and
@@ -64,8 +69,8 @@ names where it belongs. Spec:
 - `virtio-net`'s `reserve_kernel_bytes` went from 512K to 256K so that `devd`'s 4 MiB still
   covers x86 with the GPU (a reserve guarantees memory and caps nothing). Measure the
   driver's kernel memory in the first guest run and raise it, with `devd`'s, if it needs more.
-- `kura::tests::sync_retries_when_full` (xtask) fails with `NoSpace` on this Mac, on main as
-  on this branch; not a networking test.
+- `kura::tests::sync_retries_when_full` (xtask) fails with `NoSpace` on this Mac, on main
+  too; not a networking test.
 - Optional: match the card as `pci:1af4:1041@00:07.0`, as main now does for the disks.
 
 ## From the first guest run (milestone 2 Task 10)
@@ -119,7 +124,8 @@ names where it belongs. Spec:
   unwritable `/etc` or a read-only Kura pool (which boots normally, owner's ruling) refuses
   every `Configure`, `net up` included. Ruled 21 December 2026 (R2): changes last until
   reboot and only `net save` writes the file, so a read-only system still changes its
-  network and only the save fails (milestone 4, checked in its guest run).
+  network and only the save fails. Built in milestone 4 Task 2. The failed save is a host test
+  only.
 - Milestone 5 (std::net) notes: `Net::open` and `Net::status` take a deadline; a UDP
   socket's first stored error is sticky (`recv_from` reports it once the inbox is empty).
 - sumi-proto test helpers: the ordinal-uniqueness scan misses decimal and computed
@@ -134,14 +140,14 @@ T10 and V5 say what changed). Left, each with its reason:
 
 **Owner calls, ruled 21 December 2026** (spec §3, R1 to R9; each built in the milestone
 named; R1 and R2 are recorded in the sections above):
-- **Answering pings (R3, milestone 4).** smoltcp is built without `auto-icmp-echo-reply`, so
+- **Settled (milestone 4 Task 3): answering pings (R3).** smoltcp is built without `auto-icmp-echo-reply`, so
   `netd` answers no echo request, not even on 127.0.0.1 (NET8). Ruled: answer unless
   `answer_ping = no` in `/etc/net.conf`, default yes.
 - **Settled (milestone 3 Task 6): remembered approvals name their target (R4).** `remember=5m` on
   `net.listen tcp:8080` grants any protocol and port without a box for 5 minutes, as
   `devices.restart` does for any driver. Ruled: a remembered approval covers only its exact
   target, for both actions.
-- **A DHCP renew (R5, milestone 4).** `net dhcp net0` while `net0` is on DHCP changes nothing
+- **Settled (milestone 4 Tasks 2 and 7): a DHCP renew (R5).** `net dhcp net0` while `net0` is on DHCP changes nothing
   (no file, no new lease). Ruled: `net renew net0`, a request of its own; `net dhcp` stays a
   no-op there.
 - **Settled (milestone 3 Task 8): services stranded by a `netd` restart (R6).** A running service's grants die
@@ -152,11 +158,10 @@ named; R1 and R2 are recorded in the sections above):
   `netd` runs). Later design talk (owner's request): `init` restarting the services
   that depend on a restarted one (Erlang's `rest_for_one`, systemd's `PartOf=`, QNX's HAM),
   to raise when `dnsd` or `sshd` work starts.
-- **Connecting to `net0`'s own address (R7, milestone 4)** goes out on the wire instead of
+- **Settled (milestone 4 Task 4): connecting to `net0`'s own address (R7)** went out on the wire instead of
   being delivered locally. Ruled: deliver it through `lo`, as every other system does.
-- **The desktop terminal's view lacks `/svc/net` (R8, milestone 4).** `appd`'s desktop
-  terminal view (`user-std/appd/src/driver/desktop.rs`) does not keep it, so programs run
-  there have no network. Ruled: keep it, as console sessions do. Later desktop question: a
+- **Settled (milestone 4 Task 6): the desktop terminal's view lacked `/svc/net` (R8).** Programs
+  run there had no network. Ruled: keep it and `/svc/dns` (`user-std/appd/src/terminal.rs`), as console sessions do. Later desktop question: a
   per-app network permission for other graphical apps.
 - **Settled (milestone 3 Task 7): `handle_info` leaks two small things (R9)** (H9's reasoning, Zircon-like):
   the kernel-wide end id counter shows the system's rate of channel and stream creation, and
@@ -168,20 +173,16 @@ named; R1 and R2 are recorded in the sections above):
 **Left for later, with the reason:**
 - `sweep_accepts` makes three system calls per pending accept per round; bounded by the
   backlog (at most 32), so only a cost.
-- The `/etc/net.conf` save runs synchronously in `netd`'s loop; only an administrator
-  configures, rarely.
-- A commented or malformed `/etc/net.conf` loses its comments on the first `Configure`:
-  `netd` writes the settings it runs with.
 - A connect to a 127/8 address other than 127.0.0.1 fails only after the 75 s connect
   timeout instead of at once; only a slow failure, nothing is reached.
 - UDP over `lo` carries at most 16 KiB per datagram (the socket buffer), not the protocol's
   65 507 bytes; a limit on loopback datagrams' size only.
 - A UDP socket's peer set (at most 64 entries) is not charged to its app's heap share
   (spec §5.3); bounded per socket, so small.
-- `/etc/net.conf` checks: `net01` and `net00` are accepted as keys but match no interface; a
-  gateway outside the subnet, the subnet's own network or broadcast address, and a /0 prefix
-  are accepted. None opens a way in (NET4 still asks a grant); they only make a setting that
-  does not work.
+- `/etc/net.conf` checks: `net01` and `net00` are accepted as keys but match no interface, and a
+  /0 prefix is accepted. Neither opens a way in (NET4 still asks a grant); they only make a
+  setting that does not work. (A gateway that is not another machine on the address's own network
+  is refused since milestone 4's fix wave.)
 - `netd` does not check what kind of object a client hands it as a control channel; it only
   writes its own replies there and answers only requests, so nothing loops (stated in NET5, a
   trust assumption rather than a check).
@@ -196,7 +197,7 @@ named; R1 and R2 are recorded in the sections above):
 - No `doctor` check for device ROMs: another PCI device with a default ROM (another NIC,
   `virtio-vga`) on the shared QEMU build needs `romfile=` or `rombar=0` too. Only a rule in
   `xtask/src/net.rs`'s docs today.
-- The x86 login boot is tried again (three tries in all) only when QEMU exited before the
+- The login boot, on either architecture, is tried again (three tries in all) only when QEMU exited before the
   guest printed a line (`qemu_never_started`: most likely the `hostfwd` port was taken), and
   each such try is printed. A failure the guest took part in is reported at once. The check
   does not read QEMU's own error (its stderr goes straight to the terminal), so a QEMU that
@@ -246,7 +247,9 @@ named; R1 and R2 are recorded in the sections above):
   (NODATA, RFC 2308), as spec §5.5 says: the fix wave tried failing the try instead, and
   review kept the spec.
 - **Found while writing the networking reference (milestone 3 close).** Each is documented
-  on its page as the code behaves today. (1) `answer_ping = …` (ruling R3) is not parsed
+  on its page as the code behaved then. Milestone 4 settled (1), (2) and (3): `answer_ping` is
+  read, only `net save` writes the file and it refuses after a refused file, and leading zeros
+  are refused in every address. (1) `answer_ping = …` (ruling R3) is not parsed
   yet: `netd` reads it as an unknown interface and refuses the whole `/etc/net.conf`, so
   `net0` falls back to DHCP; R3 in milestone 4 adds it. (2) Once `netd` has refused a
   hand-written `net.conf`, it holds the defaults, and the next changing `Configure` writes
@@ -257,7 +260,9 @@ named; R1 and R2 are recorded in the sections above):
   (4) `Resolve`'s `timeout_ms` above 12 s changes nothing: a query makes at most three
   servers × two rounds × 2 s of tries, below `TIMEOUT_MAX_MS` (30 s).
 - **Found while writing the other networking pages (milestone 3 close).** Documented as the
-  code behaves; none changes a contract. The doc comment on `NET_LISTEN` in
+  code behaved then; none changes a contract. Settled in milestone 4: the `NET_LISTEN` comment,
+  the administrator's route (`net`, `ifconfig` and `nc -l` ask `privd`) and NET4's wording on
+  port 0. The rest stands. The doc comment on `NET_LISTEN` in
   `crates/sumi-proto/src/privilege.rs` still says a socket made on the grant may bind; since
   the 20 December ruling the grant is shown in `Bind`. `privd` remembers an approval only in
   text console sessions (a graphical session always asks), and every grant restarts the
@@ -337,11 +342,148 @@ Task 12 added.
 - **Still unproven in a guest:**
   - `fetch` or `net save` on a full disk, and `net save` with a read-only `/etc` (R2; a host
     test covers the refusal).
+  - A saved `/etc/net.conf` read by a later start of `netd` (NET5): the login boot saves twice,
+    and no boot shows what the next start makes of it.
   - A listener that `privd` granted, reached from outside the machine: `nc`'s peer came over
     loopback.
   - A DNS query on the wire through `net0` (NET9), and a fetch from the internet, which is the
     owner's check (spec §8).
-  - Anything on a network card on aarch64: the card (Task 16) came after these runs.
+
+## From milestone 4's runs with the ARM card (Task 16, 22 December 2026)
+
+- **aarch64** (`test --boots`, 961.5 s): the login boot, now with the card, passed in 61.3 s, with
+  the driver restart mid-transfer, `fetch` through the `guestfwd` and every change behind the
+  admin box. Its root job had 108 048 frames. `fude-net`, the graphical login, the shutdown and
+  the Kura boots passed. `boot-check` passed, and `ktest all` with 467 tests.
+- **x86** (`test --boots`, 897.4 s): every boot passed but the four named above for it.
+- **The failures are the ones listed above** for each architecture, and no new one.
+- **No boot covers `netd` without a card any more.** `netcheck` and `dnscheck` last took their
+  no-card form in Task 12's aarch64 run; host tests cover it now.
+- **Not run in these runs**, because they came with or after the fix wave (`96396f59` to
+  `a5a6cea4`): `nc -z` without `-v`, `net static` and a ping with no route, `net dhcp`,
+  **Ctrl+C** on `fetch`, and the ten pings to an absent address (Task 17). They have run on
+  both since (next section). The refusal of an unusable gateway and
+  `ifconfig`'s changes have run in no guest.
+
+## From milestone 4's final runs (22 December 2026)
+
+**The boots**, `test --boots` with the final code (`9c132226`):
+
+- **aarch64:** 911.3 s, 43 boots passed, among them the login boot (81.1 s) and `fude-net`
+  (71.4 s). Six failed: rescue-export, rescue-export-pool, terminal, terminal-hd, login-persist
+  and graphical-hd.
+- **x86:** 836.8 s, 45 boots passed, among them the login boot (82.1 s) and `fude-net` (67.0 s).
+  Four failed: graphical-hd (step 153), terminal and terminal-hd (step 49) and login-persist
+  (step 68). `terminal` said `monitor timed out` this time, not `timed out waiting for screen
+  pixels`.
+- The failures are those of the earlier runs, and none is in networking.
+- On both, the login boot ran the steps of the fix wave and of Task 17: ten pings to 10.0.2.99,
+  all lost, none refused, exit code 2, and the `fetch` from 10.0.2.101 right after; `nc -z`
+  without `-v`; `net static` without a gateway, `No route to host` for 8.8.8.8, and `net dhcp`
+  with its lease; the driver restart in mid-transfer. `fude-net` ran **Ctrl+C** on `fetch`.
+- No lease in these runs has a gateway outside its network, so `9c132226`'s own change is tested
+  on the host only.
+
+**The kernel tests** ran earlier that day, before `9c132226`, which changes only `netd`:
+
+- aarch64 at `9502bcf4`: `ktest all` passed 467 tests, and `boot-check` passed.
+- x86 at `89c8b52e`: the full `cargo xtask --arch x86_64 test` passed 468 in the full kernel boot,
+  besides the boots of a single test. Two host tests of `sumi-config` were left out by hand. See
+  "The checks" below.
+- An earlier try stopped at `sumi-args`' `completion_matches_parser`, which still expected 37
+  commands where 43 exist with the six network tools. `8a0cbde9` fixed it.
+
+## Left by milestone 4
+
+**For milestone 5 (`std::net`):**
+- `nc` and `fetch` move onto `std::net` as its first real users (owner's decision, 21 December
+  2026). Only the thin programs change: the logic behind `tools::nc::relay` and
+  `tools::http::fetch`, with its connect closure, stays.
+- The milestone's plan must settle how a listen grant reaches `std::net`, for `nc -l` outside
+  loopback.
+- `split()` in `sumi-net` is right for `nc` but not `std::net`'s shape: the receiver owns the
+  control channel, so addresses, options, `try_clone` and a shutdown from another thread are out
+  of reach afterwards. The plan decides, and removes `split()` if nothing uses it once `nc` has
+  moved.
+
+**When KuraFS stage 7 merges into main** (from a trial merge with milestone 4):
+- `kernel/src/arch/aarch64/its.rs`: one comment conflicts.
+- `its/layout.rs` is added on both sides. Keep both rows (the network card and the export disk):
+  length 6, the second new row at index 5, so its test's `4`/`12288` becomes `5`/`13312`. Keep
+  milestone 4's comment about seven device ID bits.
+- Text conflicts in xtask: `arm_boot`, `qemu`, `image` and `kura`.
+- Milestone 4's numbers for `devd` must win: 2304 frames, 4352 KiB and a stop wait of 14 s.
+
+**The tools:**
+- `nc` cannot see a reset that comes after the peer has ended its side: `sumi-net` has no call
+  for it.
+- `fetch` writes straight to a name that does not exist yet, as FreeBSD's does. A failed or
+  interrupted run removes that name, so a file that another program put there meanwhile is
+  deleted. The alternative is to always write `.fetch.*` and rename it.
+- `net dhcp` cannot name DNS servers: `Setting::Dhcp` in the protocol carries none, so servers set
+  by hand are dropped. It needs a protocol change.
+- `netd`'s status does not tell a missing link from an interface taken down. So `net dhcp` can
+  only name both, and says when `net up` helps (`not_up` in
+  `user-std/tools/src/net/change.rs`, `fac294ca`).
+- A program sends one UDP datagram at a time into 16 KiB per socket, and at most 32 of them, so
+  about 11 full-size ones fit before `BUSY`, and `nc -u` drops what does not. The protocol has no way to wait for room.
+
+**`netd`:**
+- (Closed in Task 17 of the additions plan, `9502bcf4`.) A machine that answered no ARP held up
+  the new neighbours of every program. It was older than milestone 4. `netd` finds next hops
+  itself now (NET11). Its guest step passed on both architectures on 22 December 2026.
+- A connect to a machine that answers no ARP ends only by its own timeout, after 75 s. `netd`
+  could say `Unreachable` once it has given the machine up, after 3 s.
+- A lease whose gateway is outside its own network, as some providers give with a /32, is applied,
+  but without the gateway, which is logged and shown nowhere else. Such a network has no way out
+  from Sumi. That the status shows none (`9c132226`) is tested on the host only: the lease of the
+  test boots names a gateway inside its network.
+- **For the owner:** a hand-written `/etc/net.conf` with a gateway outside its network was
+  accepted before milestone 4. It is now refused whole at the next boot, and `net0` falls back to
+  DHCP. Without a DHCP server the machine has no address until the file is fixed.
+- The rules for an address, a prefix and a DNS server exist twice: in
+  `user-std/tools/src/net/parse.rs` and in `user-std/netd/src/conf.rs`. They belong in
+  `sumi-proto`.
+- `device.rs` and `echo.rs` repeat the header offsets that `frames.rs` has.
+- Not tested, and thought unlikely: a machine on the LAN that sends SYNs from invented addresses of
+  the network to a program that listens may use up that program's share of next hops without an
+  answer (32). Its packets to other new hops are dropped meanwhile.
+
+**The checks:**
+- `httpfake` and `ncpeer` do not read their `STOP`, so each stop of a login-image boot kills them
+  after 1 s.
+- The checks of the login disk's `/etc/hosts` in `image.rs` and `main.rs` compare only its
+  beginning, so an extra unrelated line passes.
+- **A plain `cargo xtask --arch x86_64 test` stops at the host tests and never reaches QEMU**, on
+  main too. `sumi-config`'s `consoles_fit_the_memory` and
+  `desktop_is_optional_and_only_windowd_keeps_registration` fail, because the desktop's memory
+  budgets have moved. In the first, `desktop.conf` takes 74 826 frames and the test wants 16 384
+  more for the other services: 91 210, which is 202 over its floor of 91 008. In the second,
+  `appd` has 3088 frames (`user/testconf/desktop-clients.conf`) and the test expects 2064.
+  aarch64's full `test` stops the same way, but has `ktest all` besides. x86 has no other command for all its
+  kernel tests, so they need a run with the two left out until the budgets are settled.
+
+**Other programs, seen on the way:**
+- Fude's `launcher.rs` starts its errors with `only:` also when a rule of `always` narrowed the
+  program and nobody typed `only`.
+- `dispd`'s `adminbox.rs` has its monograms in a list written by hand after
+  `sumi_abi::SYSTEM_IMAGES`, and its test another. A new system program shows `?` until both are
+  extended.
+
+**The documentation:**
+- The phase 11 row of the roadmap in `docs/superpowers/specs/2026-12-06-os-design.md` has been out
+  of date since milestone 3. Milestone 4 left the file alone, because another session had
+  uncommitted edits to it in the main checkout. Update it once those are committed.
+- `docs/users/networking/network-tools.md` has no picture of the admin box, though its guidance
+  asks for real screenshots. No capture in the repository fits: the pictures under
+  `docs/screenshots/` and `docs/users/kurafs/assets/` do not show the box, and
+  `13-admin-prompt.png` of the desktop mockups is a drawing. Take one from a guest run that asks
+  for `net.configure`.
+
+**Not networking, but seen in these runs:** the screen-pixel timeouts of `terminal`, `terminal-hd`
+and x86's `graphical-hd`, the bare desk behind the admin box at large sizes (`dialog backdrop: no
+memory, desk shown`), `login-persist`'s step 68 and aarch64's rescue-export boots. All are older
+than milestone 4. The sections above describe them.
 
 ## Minor review findings
 

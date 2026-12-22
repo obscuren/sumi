@@ -5,7 +5,7 @@ audience: administration
 subsystem: networking
 topic: name-resolution
 status: current
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
 order: 20
 sources:
   - user-std/dnsd/src/main.rs
@@ -22,6 +22,9 @@ sources:
   - user-std/netd/src/tests.rs
   - crates/sumi-proto/src/dns.rs
   - user/conf/services-system.conf
+  - user-std/tools/src/host.rs
+  - user-std/tools/src/bin/host.rs
+  - user-std/tools/src/net/
 ---
 
 # How names are resolved
@@ -35,9 +38,13 @@ starts it after `netd` and restarts it if it stops. You do not configure
 `dnsd` itself. You change what it reads: `/etc/hosts` and the DNS servers
 that `netd` reports.
 
-> **Note.** Sumi has no lookup tool yet. `host` and `net dns` arrive with the
-> network tools in milestone 4. Until then you check resolution through the
-> system log and the files described below.
+Two commands show what happens. `host NAME` looks a name up in the same way as
+every other program. `net dns` lists the DNS servers in use.
+
+```sh
+host build.lan
+net dns
+```
 
 ## Where an answer comes from
 
@@ -131,14 +138,30 @@ loopback, such as a local test server at 127.0.0.1. With `dhcp dns`, the
 line's servers apply as soon as `netd` reads the setting, before any lease,
 and replace any servers a lease offers.
 
-> **Warning.** `netd` refuses the whole file if any line is malformed. It then
+> **Warning.** `netd` refuses the whole file if any line is bad. It then
 > logs the line number and runs `net0` on plain DHCP, which may give `net0` a
-> different address from the one you wrote. Check the log after the restart.
+> different address from the one you wrote. Run `net` after the restart and
+> check its `settings` line.
 
 `netd` reads `/etc/net.conf` only when it starts. After saving the file,
-restart the machine with `sudo reboot`. There is no way to restart `netd` alone
-yet. A program holding a configure grant can also set the servers with a
-fixed address, but no shipped tool does so yet; see
+restart the machine with `sudo reboot`.
+
+To change the servers at once, you have to set a fixed address with them. Run
+`net` first, and use the address and the gateway that it shows now. Only the
+servers after `dns` are new.
+
+> **Warning.** This turns DHCP off. The DHCP server no longer hears from this
+> machine, and may give its address to another one once the lease ends. Use it
+> for a short time, or with an address that is reserved for this machine.
+
+```sh
+net static net0 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3
+```
+
+This lasts until `netd` restarts, unless you run `net save`. No command sets
+servers beside DHCP. Worse, `net dhcp net0` drops the servers of a `dhcp dns`
+line and uses the lease's, until the next restart. `net save` after it
+removes them from the file as well. See
 [How the network gets its settings](network-settings.md).
 
 `dnsd` notices new servers by itself, because `netd` sends no change notice.
@@ -149,7 +172,20 @@ answer prompts the same check.
 
 ## Check the result
 
-Read the system log with `bootlog`. After a restart, look for these lines.
+Look the name up.
+
+```sh
+host echo.test
+```
+
+`echo.test has address 10.0.2.100` is the answer, one line for each address.
+Anything else is explained under [Read the failures](#read-the-failures).
+
+`host` prints an answer from `/etc/hosts` and one from a server alike. To see
+which servers `dnsd` can ask, run `net dns`.
+
+For more, read the system log with `bootlog`. After a restart, look for these
+lines.
 
 ```sh
 bootlog | grep netd
@@ -169,34 +205,31 @@ bootlog | grep dnsd
 `dnsd` logs at most 8 trouble lines in 10 seconds and then reports how many
 it left out.
 
-To confirm an `/etc/hosts` entry or a server answer today, you need a program
-that resolves names. The login test image's `dnscheck` program does this, but
-there is no general tool until milestone 4.
-
 ## Read the failures
 
-A program sees one of these results. Programs built on the `sumi-net` client
-crate see the error shown in the last column.
+A program sees one of these results. `host` prints the line in the second
+column. Programs built on the `sumi-net` client crate see the error in the last
+one.
 
-| Result | When | Client error |
-| --- | --- | --- |
-| `NOT_FOUND` | A server said the name does not exist, or it has no IPv4 address. Kept for 30 seconds. | `NotFound` |
-| `TIMED_OUT` | No server gave a usable answer in time. This includes every server failing, for example with `SERVFAIL` or a truncated reply, and every server staying silent. | `TimedOut` |
-| `UNAVAILABLE` | `dnsd` knows no server, or `netd` is gone. Answered at once. | `Unreachable` |
-| `BUSY` | The asking app already has 8 lookups waiting, or all apps together have 32. | `Busy` |
-| `INVALID` | The name breaks the name rules. | `Invalid` |
+| Result | `host` says | When | Client error |
+| --- | --- | --- | --- |
+| `NOT_FOUND` | `Host NAME not found: 3(NXDOMAIN)` | A server said the name does not exist, or it has no IPv4 address. `dnsd` does not tell the two apart. Kept for 30 seconds. | `NotFound` |
+| `TIMED_OUT` | `;; connection timed out; no servers could be reached` | No server gave a usable answer in time. This includes every server failing, for example with `SERVFAIL` or a truncated reply, and every server staying silent. | `TimedOut` |
+| `UNAVAILABLE` | `;; no servers could be reached` | `dnsd` knows no server, or `netd` is gone. Answered at once. `host` says the same when `dnsd` itself is not running. | `Unreachable` |
+| `BUSY` | `host: too many lookups are waiting; try again` | The asking app already has 8 lookups waiting, or all apps together have 32. | `Busy` |
+| `INVALID` | `host: 'NAME' is not a legal name` | The name breaks the name rules. | `Invalid` |
 
-Use the result to decide where to look.
+Use what `host` says to decide where to look.
 
-- **`NOT_FOUND` for a name you just added to `/etc/hosts`.** Check the line
-  for a leading zero or a bad name, which skips the whole line.
-- **`UNAVAILABLE` everywhere.** Check the `netd` lease line. With no lease
+- **`not found: 3(NXDOMAIN)` for a name you just added to `/etc/hosts`.**
+  Check the line for a leading zero or a bad name, which skips the whole line.
+- **`no servers could be reached` for every name.** Run `net dns`. With no lease
   and no `dns` on the line, `netd` reports no servers. A machine without a
   network card has no servers at all.
-- **`TIMED_OUT` everywhere.** The servers are known but unreachable or
-  failing. Check the addresses in the lease line or `/etc/net.conf`.
-- **`BUSY`.** One program is making too many lookups at once. Other apps keep
-  their own share, so they are not blocked by it.
+- **`connection timed out` for every name.** The servers are known but
+  unreachable or failing. Check the addresses that `net dns` lists.
+- **`too many lookups are waiting`.** One program is making too many lookups at
+  once. Other apps keep their own share, so they are not blocked by it.
 
 ## Roll back
 
@@ -217,9 +250,18 @@ one day, unless `/etc/hosts` names it or the machine restarts.
 If the copies are lost, an empty `/etc/hosts` and a missing `/etc/net.conf`
 are always a safe state: names come from the DHCP lease's servers only.
 
+## Evidence and limits
+
+`dnsd`'s answers are checked on the host in `user-std/dnsd/src/tests.rs`, and
+`host`'s output in `user-std/tools/src/host.rs`. The login boots of 22 December
+2026, on x86 and aarch64, ran `host` on a name from `/etc/hosts` and on one
+that the test server denied. No boot sends a query to a server outside the
+guest. The commands on this page were not typed as written here.
+
 ## Related
 
 - [Resolving names from a program](../../developers/networking/resolving-names.md)
+- [Network commands](../../reference/networking/network-commands.md#host)
 - [How the network gets its settings](network-settings.md)
 - [How `dnsd` checks replies](../../internals/networking/dnsd.md)
 - [Networking overview](../../subsystems/networking/README.md)
