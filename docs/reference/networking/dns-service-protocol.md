@@ -20,12 +20,12 @@ sources:
   - crates/sumi-net/src/lib.rs
   - crates/sumi-net/src/tests.rs
 status: current
-verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
+verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
 ---
 
 # The /svc/dns protocol
 
-This page gives the message contract of `dnsd`'s name service at revision `9502bcf4`
+This page gives the message contract of `dnsd`'s name service at revision `4e757f71`
 (phase 11, milestone 4). The codec is `sumi_proto::dns`. The protocol has one request:
 `Resolve` turns a name into IPv4 addresses. Reverse lookup is not offered. For a worked
 example, see [resolving names](../../developers/networking/resolving-names.md).

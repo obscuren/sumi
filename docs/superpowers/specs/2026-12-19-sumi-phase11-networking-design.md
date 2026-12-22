@@ -199,7 +199,7 @@ milestone named:
   helpers private to `virtio-blk` (`offered_features`, `accept_features`) become methods of
   `sumi_rt::driver::VirtioCommon`, the register access they need lives there [ruling, revised
   while planning]. `virtio-net` uses them; moving `virtio-blk` and `virtio-gpu` onto them is a
-  follow-up, left out so this branch does not touch the drivers other sessions work on.
+  follow-up, left out so that milestone 1 did not touch the drivers other sessions work on.
 
 ### 5.2 The stack: `netd`
 

@@ -26,12 +26,12 @@ sources:
   - user-std/netd/src/neigh.rs
   - user-std/netd/src/tests.rs
 status: current
-verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
+verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
 ---
 
 # The /svc/net protocol
 
-This page gives the message contract of `netd` at revision `9502bcf4` (phase 11,
+This page gives the message contract of `netd` at revision `4e757f71` (phase 11,
 milestone 4). The codec is `sumi_proto::net`, and `netd` decides what each
 connection may do. Programs reach the protocol through the `sumi-net` crate. `std::net`
 is scheduled for milestone 5.

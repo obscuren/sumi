@@ -5,7 +5,7 @@ audience: engineering
 subsystem: networking
 topic: guest-network-checks
 status: current
-verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
+verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
 order: 10
 sources:
   - xtask/src/net.rs
@@ -292,7 +292,7 @@ tests the host's own, which is aarch64 on an Apple silicon Mac.
 
 `cargo xtask doctor` prints the host prerequisites it found, including
 QEMU. `test --boots` runs every test boot, not just those above, with
-three boots at a time by default. Each architecture took 14 to 18 minutes on
+three boots at a time by default. Each architecture took 14 to 15 minutes on
 the Mac of the runs below. Use `--jobs <n>` or `SUMI_TEST_JOBS` to
 change that, and record the value. With more than one job, a boot's serial
 lines are printed together with its result.

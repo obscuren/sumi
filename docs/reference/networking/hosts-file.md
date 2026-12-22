@@ -13,12 +13,12 @@ sources:
   - user-std/dnsd/src/program.rs
   - user-std/dnsd/src/tests.rs
 status: current
-verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
+verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
 ---
 
 # /etc/hosts
 
-This page describes how `dnsd` reads the file at revision `9502bcf4` (phase 11,
+This page describes how `dnsd` reads the file at revision `4e757f71` (phase 11,
 milestone 4). The file maps names to IPv4 addresses, ahead of any DNS server. Only
 `dnsd` reads it, through its view of `/etc`. For the whole lookup order, see
 [how names are resolved](../../administration/networking/name-resolution.md).

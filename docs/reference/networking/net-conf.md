@@ -13,12 +13,12 @@ sources:
   - user-std/netd/src/tests.rs
   - crates/sumi-proto/src/net.rs
 status: current
-verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
+verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
 ---
 
 # /etc/net.conf
 
-This page describes how `netd` reads the file at revision `9502bcf4` (phase 11,
+This page describes how `netd` reads the file at revision `4e757f71` (phase 11,
 milestone 4). `netd` reads it once each time it starts, and writes it only for
 `net save`. The file says how each interface gets its IPv4 address and whether the machine
 answers pings. With no file, `net0` uses DHCP. For tasks, see

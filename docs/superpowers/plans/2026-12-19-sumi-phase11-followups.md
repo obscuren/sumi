@@ -387,13 +387,16 @@ Task 12 added.
 **The kernel tests** ran earlier that day, before `9c132226`, which changes only `netd`:
 
 - aarch64 at `9502bcf4`: `ktest all` passed 467 tests, and `boot-check` passed.
-- x86 at `89c8b52e`: the full `cargo xtask --arch x86_64 test` passed 468 in the full kernel boot,
-  besides the boots of a single test. Two host tests of `sumi-config` were left out by hand. See
-  "The checks" below.
+- x86 at `89c8b52e`, with the host test fixed in `8a0cbde9`: the full
+  `cargo xtask --arch x86_64 test` passed 468 in the full kernel boot, besides the boots of a
+  single test. Two host tests of `sumi-config` were left out by hand. See "The checks" below.
 - An earlier try stopped at `sumi-args`' `completion_matches_parser`, which still expected 37
   commands where 43 exist with the six network tools. `8a0cbde9` fixed it.
 
 ## Left by milestone 4
+
+**For the owner:** a `fetch` from the internet (spec §8), which no test run does: the test
+machines have no way out.
 
 **For milestone 5 (`std::net`):**
 - `nc` and `fetch` move onto `std::net` as its first real users (owner's decision, 21 December

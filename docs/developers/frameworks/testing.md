@@ -10,7 +10,7 @@ sources:
   - docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md
   - docs/invariants.md
   - user-std/Cargo.toml
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
 ---
 
 # Plan framework tests with Asobi

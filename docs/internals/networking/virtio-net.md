@@ -5,7 +5,7 @@ audience: internals
 subsystem: networking
 topic: virtio-net
 status: current
-verified_at: "9502bcf4d80f41e530ac50a30460972eba75b0b9"
+verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
 order: 10
 sources:
   - user/virtio-net/src/main.rs

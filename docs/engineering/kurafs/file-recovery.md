@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: file-recovery
 status: current
 order: 40
-verified_at: "f5916cfe25765d0ac8727ca5d834689d533db960"
+verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
 sources:
   - crates/sumi-kurafs/src/lib.rs
   - crates/sumi-kurafs/src/sim.rs
