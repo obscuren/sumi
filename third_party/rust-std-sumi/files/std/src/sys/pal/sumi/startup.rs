@@ -18,26 +18,38 @@
 //! `Command` can hand a duplicate of it on to every child; [`take`] of it gives a duplicate
 //! too, as for the other names `std` keeps.
 //!
+//! **Listen grants** (phase 11, invariant NET4): a service's `net_listen`, `net_listen:1`, ...
+//! are the program's to [`take`] like any other handle. Until it does, `std::net`'s `bind`
+//! shows them to `netd` ([`with_listen_grants`]), which hands each back.
+//!
 //! A program started without start-up bytes (by `init`, a `no_std` spawner, a test) has no
 //! arguments, no environment and working directory `/` (plan 7b Review Focus 1). Malformed
 //! bytes from a hostile spawner are that too, with one warning on `debug_log` if the process
 //! has one (Review Focus 2): `sumi-proto`'s decoder never panics.
 
 use sumi_abi::{SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX};
+use sumi_proto::net::is_listen_grant_name;
 use sumi_proto::startup::{Startup, split_bootstrap};
 use sumi_sys::{Error, Handle, LOG_WARN, MsgInfo};
 
 use crate::ffi::OsString;
 use crate::os::sumi::ffi::OsStringExt;
 use crate::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use crate::sync::{Mutex, OnceLock, PoisonError, RwLock};
+use crate::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use crate::sys::pal::handle::{self, OwnedHandle};
 
 /// The channel end every process starts with, holding its bootstrap message.
 const BOOTSTRAP: Handle = Handle(1);
 
-/// The handles the process was started with, under their names.
+/// The handles the process was started with, under their names; [`LENT`] for a listen grant
+/// that `netd` is looking at.
 static HANDLES: Mutex<Vec<(Vec<u8>, u64)>> = Mutex::new(Vec::new());
+/// What stands in [`HANDLES`] for a listen grant on loan, so that its name and place are kept
+/// (no handle has this value).
+const LENT: u64 = 0;
+/// Held while listen grants are lent ([`with_listen_grants`]) and while one is taken, so that
+/// neither meets a grant on loan. Taken before [`HANDLES`], never after it.
+static LENDING: Mutex<()> = Mutex::new(());
 /// The arguments, the program's own name first (by convention).
 static ARGS: OnceLock<Vec<OsString>> = OnceLock::new();
 /// The working directory, an absolute path in the process's namespace.
@@ -154,7 +166,8 @@ fn std_name(name: &[u8]) -> Option<(usize, bool)> {
 /// also what a kept name gives when the duplicate or the fresh connection could not be made
 /// (out of memory, a full handle table): the program sees no handle, as for a name it was
 /// never given. The kept job connection's name gives another connection to its job
-/// (`ConnectAgain`), or `None` if the console refuses one (`BUSY`).
+/// (`ConnectAgain`), or `None` if the console refuses one (`BUSY`). A listen grant's name waits
+/// for a `bind` of another thread that is showing the grants, and gives the grant after it.
 pub fn take(name: &[u8]) -> Option<OwnedHandle> {
     if kept_name() == Some(name) {
         return crate::sys::pal::terminal::kept()?.connect_again().ok();
@@ -167,15 +180,58 @@ pub fn take(name: &[u8]) -> Option<OwnedHandle> {
             handle::duplicate(h).ok()
         };
     }
-    let mut table = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
+    let _lending = is_listen_grant_name(name).then(|| lock(&LENDING));
+    let mut table = lock(&HANDLES);
     let i = table.iter().position(|(n, _)| n == name)?;
     Some(OwnedHandle::from_raw(table.remove(i).1))
+}
+
+/// Lends `show` each listen grant the process was started with and has not taken
+/// (`net_listen`, `net_listen:1`, ..., in the order they came), one at a time, until it gives
+/// an answer: that answer, or `None` if no grant got one. `show` leaves in its argument what is
+/// to be put back under the grant's name, as `netd` hands it back in its reply; a grant it does
+/// not leave there is gone: `netd` ended before it replied, or this program had no room for the
+/// reply in all the time `sumi-net` tries to read it.
+///
+/// One lock is held over the whole search, so a second thread's `bind` waits for the first
+/// one's rather than miss a grant on loan. [`HANDLES`] is not locked while `show` runs: taking
+/// any other handle, and [`names`], never wait for `netd`.
+pub(crate) fn with_listen_grants<R>(
+    mut show: impl FnMut(&mut Option<Handle>) -> Option<R>,
+) -> Option<R> {
+    let _lending = lock(&LENDING);
+    let grants: Vec<Vec<u8>> = lock(&HANDLES)
+        .iter()
+        .filter(|(name, _)| is_listen_grant_name(name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    grants.iter().find_map(|name| {
+        // Looked for by name each time: other handles may be taken meanwhile, which moves it.
+        let mut grant = {
+            let mut table = lock(&HANDLES);
+            let (_, h) = table.iter_mut().find(|(n, _)| n == name)?;
+            Some(Handle(crate::mem::replace(h, LENT)))
+        };
+        let answer = show(&mut grant);
+        let mut table = lock(&HANDLES);
+        if let Some(i) = table.iter().position(|(n, _)| n == name) {
+            match grant {
+                Some(h) => table[i].1 = h.0,
+                None => drop(table.remove(i)),
+            }
+        }
+        answer
+    })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The names of the handles [`take`] can still give: every one the process was started with
 /// but those taken.
 pub fn names() -> Vec<Vec<u8>> {
-    let table = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
+    let table = lock(&HANDLES);
     let mut names: Vec<Vec<u8>> = table.iter().map(|(n, _)| n.clone()).collect();
     names.extend(kept_name().map(<[u8]>::to_vec));
     names
@@ -235,7 +291,7 @@ pub(crate) fn init() -> Result<(), Error> {
             }
         }
     }
-    *HANDLES.lock().unwrap_or_else(PoisonError::into_inner) = table;
+    *lock(&HANDLES) = table;
 
     let startup = Startup::decode(start).unwrap_or_else(|status| {
         if let Some(log) = std_handle(DEBUG_LOG) {

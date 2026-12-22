@@ -376,6 +376,10 @@ Body: `option` u8, then `value` u32.
 A TCP option on another kind is `UNSUPPORTED`. A value out of range, or a buffer size
 set too late, is `INVALID`. An unknown option code is `BAD_MESSAGE`.
 
+An option set on a TCP listener applies to connections as they are accepted, also to one
+that arrived before it was set. A later change on the listener leaves accepted
+connections as they are.
+
 ### Shutdown
 
 Body: `how` u8: 1 is `SHUT_READ`, 2 is `SHUT_WRITE`, 3 is `SHUT_BOTH`. Any other value is

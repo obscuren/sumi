@@ -6,6 +6,7 @@
 //!   values.
 //! - [`startup`]: the handles the process was started with, by name.
 //! - [`ns`]: opening paths through `std`'s own namespace client.
+//! - [`net`]: binding a socket with a listen grant the program holds.
 //! - [`fs`]: a file's mode, owner, group and time; setting its time to now.
 //! - [`log`]: writing a line to the system log through `debug_log`.
 //! - [`interrupt`]: handling Ctrl+C (`ctl`'s `Interrupt`) instead of being killed.
@@ -22,6 +23,7 @@ pub mod fs;
 pub mod handle;
 pub mod interrupt;
 pub mod log;
+pub mod net;
 pub mod ns;
 pub mod process;
 pub mod startup;
@@ -36,6 +38,8 @@ pub mod prelude {
     pub use super::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
     #[doc(no_inline)]
     pub use super::handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle};
+    #[doc(no_inline)]
+    pub use super::net::{TcpListenerExt, UdpSocketExt};
     #[doc(no_inline)]
     pub use super::process::{ChildExt, CommandExt};
 }

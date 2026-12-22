@@ -3,7 +3,7 @@
 //! and answers by queuing replies and events. It has two modes:
 //!
 //! - [`Fake::new`]: for one thread. Nothing ever blocks: a wait on a signal that is not
-//!   asserted is `TimedOut` at once.
+//!   asserted is `TimedOut` at once, and a sleep on a futex moves the clock to its deadline.
 //! - [`Fake::threaded`]: for real threads (`threads`). A wait blocks until what it waits for
 //!   happens, or until the test moves the clock (`World::now`) to its deadline.
 
@@ -24,7 +24,7 @@ use sumi_proto::dir::{OnOpen, Open};
 use sumi_proto::header::Header;
 use sumi_proto::net::{
     self, Accepted, Bind, Connect, Connected, ErrKind, Iface, Kind, Listen, LocalAddrReply,
-    Received, SendTo, Socket, StatusReply,
+    Received, SendTo, SetOption, Socket, StatusReply,
 };
 use sumi_proto::net::{
     Configure, Failed, FileState, GrantList, Proto, Renew, Save, Setting, SocketList, SocketRow,
@@ -32,8 +32,8 @@ use sumi_proto::net::{
 use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, dns, from_error, kind};
 
 use crate::{
-    ConfigureGrant, INBOX_BYTES, INBOX_MAX, Kernel, Message, Net, NetError, TcpListener, TcpStream,
-    UdpSocket,
+    ConfigureGrant, INBOX_BYTES, INBOX_MAX, Kernel, Message, Net, NetError, Opt, TcpListener,
+    TcpStream, UdpSocket,
 };
 
 const FOREVER: u64 = u64::MAX;
@@ -96,8 +96,13 @@ struct World {
     ends: Vec<(Handle, Handle)>,
     /// A channel end whose reads fail with this error (a failure other than `netd` gone).
     read_error: BTreeMap<u64, Error>,
+    /// The time from which reads fail no more, if they ever stop.
+    read_error_ends: Option<u64>,
     /// How many more channel writes find the queue full (`ShouldWait`).
     full_writes: usize,
+    /// Channel ends whose peer's queue is full until a test says otherwise: a write is
+    /// `ShouldWait`, and `SIG_WRITABLE` is not asserted.
+    full: Vec<Handle>,
     /// The clock (`clock_ns`): stands still unless a test moves it.
     now: u64,
     /// Every wait the client made: the handle and the deadline it gave.
@@ -174,7 +179,13 @@ impl World {
     fn close(&mut self, h: Handle) {
         if let Some(End { obj, side, .. }) = self.handles.remove(&h.0) {
             match obj {
-                Obj::Chan(i) => self.chans[i].open[side] = false,
+                Obj::Chan(i) => {
+                    self.chans[i].open[side] = false;
+                    // What nobody can read any more goes, with the handles in it.
+                    for m in std::mem::take(&mut self.chans[i].queue[side]) {
+                        m.handles.into_iter().for_each(|x| self.close(x));
+                    }
+                }
                 Obj::Stream(i) => self.streams[i].open[side] = false,
             }
         }
@@ -241,7 +252,7 @@ impl World {
         let e = self.end(h)?;
         let peer = self.peer_open(e);
         let mut asserted = if peer { 0 } else { SIG_PEER_CLOSED };
-        if matches!(e.obj, Obj::Chan(_)) && peer {
+        if matches!(e.obj, Obj::Chan(_)) && peer && !self.full.contains(&h) {
             // `full_writes` ends by the next write.
             asserted |= SIG_WRITABLE;
         }
@@ -392,6 +403,9 @@ impl Kernel for Fake {
             if !w.peer_open(e) {
                 return Err(Error::PeerClosed);
             }
+            if w.full.contains(&h) {
+                return Err(Error::ShouldWait);
+            }
             if w.full_writes > 0 {
                 w.full_writes -= 1;
                 return Err(Error::ShouldWait);
@@ -422,7 +436,8 @@ impl Kernel for Fake {
         self.jitter();
         self.with(|w| {
             let e = w.end(h)?;
-            if let Some(&err) = w.read_error.get(&h.0) {
+            let failing = w.read_error_ends.is_none_or(|end| w.now < end);
+            if let Some(&err) = w.read_error.get(&h.0).filter(|_| failing) {
                 return Err(err);
             }
             let Obj::Chan(i) = e.obj else {
@@ -512,6 +527,11 @@ impl Kernel for Fake {
                         break Ok(());
                     };
                     w.asleep.remove(i);
+                    if !self.blocks {
+                        // It slept until then: nobody else could have woken it.
+                        assert_ne!(deadline_ns, FOREVER, "asleep for ever");
+                        w.now = w.now.max(deadline_ns);
+                    }
                     break Err(Error::TimedOut);
                 }
             }
@@ -1059,6 +1079,101 @@ fn unsent_bind_leaves_the_grant_open() {
     fake.with(|w| assert!(w.end(g).is_ok()));
 }
 
+/// A `netd` that answers `Bind` with `status`, handing its grant back, to a client whose reads
+/// of the channel then fail with `NoMemory` until `ends`.
+fn answer_unreadable(status: Status, ends: Option<u64>) -> Fake {
+    Fake::new(move |w: &mut World, req: &Written| {
+        if req.header().ordinal == net::BIND {
+            handing_back(w, req, status);
+            w.read_error.insert(req.on.0, Error::NoMemory);
+            w.read_error_ends = ends;
+        } else {
+            netd(None)(w, req);
+        }
+    })
+}
+
+const SECOND: u64 = 1_000_000_000;
+
+/// The client cannot read the answer to a `Bind` for a while (its job or handle table is
+/// full): the grant waits in the channel, so `bind` tries again, and has it back with the
+/// answer, `OK` or a refusal.
+#[test]
+fn grant_comes_back_once_the_answer_can_be_read() {
+    let denied = from_error(Error::AccessDenied);
+    for (status, want) in [(OK, None), (denied, Some(NetError::AccessDenied))] {
+        for deadline in [FOREVER, 5 * SECOND] {
+            for udp in [false, true] {
+                let fake = answer_unreadable(status, Some(3 * SECOND));
+                let net = fake.net();
+                let (g, _keep) = fake.with(|w| w.new_channel());
+                let gid = fake.with(|w| ident(w, g));
+                let mut grant = Some(g);
+                let error = if udp {
+                    UdpSocket::bind(&net, [0; 4], 53, &mut grant, deadline).err()
+                } else {
+                    TcpListener::bind(&net, [0; 4], 80, &mut grant, deadline).err()
+                };
+                assert_eq!(error, want);
+                assert_eq!(grant.map(|g| fake.with(|w| ident(w, g))), Some(gid));
+                // It did not wait much longer than it had to.
+                let now = fake.with(|w| w.now);
+                assert!((3 * SECOND..4 * SECOND).contains(&now), "{now}");
+            }
+        }
+    }
+}
+
+/// An answer that can never be read ends `bind` with the read's error: at its deadline, or
+/// 10 s after the first failure if that is sooner. The grant is lost, closed with the channel
+/// it waited in, and the client holds nothing.
+#[test]
+fn unreadable_answer_loses_the_grant_in_the_end() {
+    for (deadline, end) in [(FOREVER, 10), (60 * SECOND, 10), (4 * SECOND, 4), (0, 0)] {
+        let fake = answer_unreadable(OK, None);
+        let net = fake.net();
+        let (g, keep) = fake.with(|w| w.new_channel());
+        let before = fake.with(|w| w.handles.len());
+        let mut grant = Some(g);
+        let bound = TcpListener::bind(&net, [0; 4], 8080, &mut grant, deadline);
+        assert_eq!(bound.err(), Some(NetError::NoMemory), "{deadline}");
+        assert_eq!(grant, None);
+        fake.with(|w| {
+            assert_eq!(w.now, end * SECOND);
+            assert!(!w.peer_open(w.end(keep).unwrap()));
+            // The grant went, and `netd`'s end of the control channel came.
+            assert_eq!(w.handles.len(), before);
+        });
+    }
+}
+
+/// Without a grant there is nothing to lose: `bind` fails at once.
+#[test]
+fn unreadable_answer_without_a_grant_fails_at_once() {
+    let fake = answer_unreadable(OK, None);
+    let bound = TcpListener::bind(&fake.net(), [127, 0, 0, 1], 8080, &mut None, FOREVER);
+    assert_eq!(bound.err(), Some(NetError::NoMemory));
+    fake.with(|w| assert_eq!((w.now, w.tickets), (0, 0)));
+}
+
+/// `netd` gone is no passing error: the grant is lost at once.
+#[test]
+fn netd_gone_after_the_bind_is_not_waited_out() {
+    let fake = Fake::new(|w: &mut World, req: &Written| {
+        if req.header().ordinal == net::BIND {
+            let control = w.controls[0];
+            w.close(control);
+        } else {
+            netd(None)(w, req);
+        }
+    });
+    let mut grant = Some(fake.with(|w| w.new_channel()).0);
+    let bound = TcpListener::bind(&fake.net(), [0; 4], 8080, &mut grant, FOREVER);
+    assert_eq!(bound.err(), Some(NetError::Reset));
+    assert_eq!(grant, None);
+    fake.with(|w| assert_eq!((w.now, w.tickets), (0, 0)));
+}
+
 /// A `Bind` `netd` never answers (the deadline) took the grant with it: the caller holds
 /// nothing afterwards rather than a handle that is no longer its own.
 #[test]
@@ -1183,6 +1298,63 @@ fn open_without_svc_net_is_not_found_and_leaks_nothing() {
         Some(NOT_FOUND)
     );
     fake.with(|w| assert_eq!(w.handles.len(), before));
+}
+
+/// The view's queue is full until the deadline: that is the deadline's error, and nothing is
+/// left open. The view stays the caller's.
+#[test]
+fn open_without_room_runs_out_and_leaks_nothing() {
+    let fake = Fake::new(|_: &mut World, _: &Written| panic!("nothing is sent"));
+    let (view, _ns) = fake.with(|w| w.new_channel());
+    fake.with(|w| w.full.push(view));
+    let before = fake.with(|w| w.handles.len());
+    let deadline = 5_000_000_000;
+    assert_eq!(
+        Net::open(fake.clone(), view, deadline).err(),
+        Some(from_error(Error::TimedOut))
+    );
+    assert_eq!(
+        crate::resolve(fake.clone(), view, "a", deadline),
+        Err(NetError::Deadline)
+    );
+    fake.with(|w| {
+        assert_eq!(w.waits, vec![(view, deadline); 2]);
+        assert_eq!(w.handles.len(), before);
+        assert!(w.end(view).is_ok());
+    });
+}
+
+/// An option of a listener goes to `netd` on the listener's own channel; a refusal is its
+/// error.
+#[test]
+fn listener_options_are_asked_of_netd() {
+    let fake = Fake::new(|w: &mut World, req: &Written| {
+        if req.header().ordinal == net::SET_OPTION {
+            match SetOption::decode(&req.bytes).unwrap().value {
+                0 => status_reply(w, req, from_error(Error::Invalid)),
+                _ => ok_reply(w, req),
+            }
+        } else {
+            netd(None)(w, req);
+        }
+    });
+    let l = TcpListener::bind(&fake.net(), [127, 0, 0, 1], 8080, &mut None, FOREVER).unwrap();
+    assert_eq!(l.set_option(Opt::Ttl, 7, FOREVER), Ok(()));
+    assert_eq!(l.set_option(Opt::Ttl, 0, FOREVER), Err(NetError::Invalid));
+    fake.with(|w| {
+        let control = client_of(w, w.controls[0]);
+        let asked: Vec<_> = w
+            .written
+            .iter()
+            .filter(|m| m.header().ordinal == net::SET_OPTION)
+            .map(|m| (m.on, SetOption::decode(&m.bytes).unwrap()))
+            .collect();
+        let option = Opt::Ttl;
+        assert_eq!(
+            asked,
+            [7, 0].map(|value| (control, SetOption { option, value }))
+        );
+    });
 }
 
 #[test]

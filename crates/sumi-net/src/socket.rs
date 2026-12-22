@@ -387,9 +387,11 @@ impl<K: Kernel> TcpListener<K> {
     /// one, is a listen grant for TCP and `port` (a service's start handle `net_listen`, or
     /// one `privd` handed a tool), needed for 0.0.0.0 or an interface's address: it is shown to
     /// `netd` in `Bind` and handed back, so the caller holds it again afterwards, on success
-    /// and on failure alike, to listen again later. Only a `Bind` `netd` never answered (the
-    /// deadline, `netd` gone) leaves `grant` empty, the handle gone with it. The listener
-    /// keeps what the grant allowed for its life, whatever becomes of the grant.
+    /// and on failure alike, to listen again later. `grant` is left empty, the handle gone,
+    /// only if the answer to the `Bind` was never read: the deadline passed, `netd` went away,
+    /// or the program had no room for the answer (its memory or its handle table was full) in
+    /// about 10 s of trying. The listener keeps what the grant allowed for its life, whatever
+    /// becomes of the grant.
     pub fn bind(
         net: &Net<K>,
         addr: Ipv4,
@@ -504,6 +506,12 @@ impl<K: Kernel> TcpListener<K> {
     /// The listener's own address and port.
     pub fn local_addr(&self, deadline_ns: u64) -> Result<(Ipv4, u16), NetError> {
         self.control.local_addr(deadline_ns)
+    }
+
+    /// Sets one of the listener's options. `netd` gives them to each connection as it is
+    /// accepted.
+    pub fn set_option(&self, option: Opt, value: u32, deadline_ns: u64) -> Result<(), NetError> {
+        self.control.set_option(option, value, deadline_ns)
     }
 
     /// The listener's error state.

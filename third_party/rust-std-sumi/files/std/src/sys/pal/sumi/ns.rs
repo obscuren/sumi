@@ -21,8 +21,9 @@
 //!   a late reply, is dropped). One thread at a time makes requests on a connection: its
 //!   owner (`File`, `ReadDir`, stdin) holds a lock or a `&mut` while it does.
 //! - **Waits** have no deadline, as a read of a file does not on Unix; a server that is gone
-//!   ends them (`PeerClosed`, `BrokenPipe`). The one exception is the PAL's own read of the
-//!   wall clock (`time.rs`, ruling H20), which uses [`open_until`] and [`call_until`].
+//!   ends them (`PeerClosed`, `BrokenPipe`). The exceptions are the PAL's own read of the
+//!   wall clock (`time.rs`, ruling H20), which uses [`open_until`] and [`call_until`], and
+//!   `TcpStream::connect_timeout` (`net.rs`), whose open of `/svc/net` uses [`open_until`].
 //! - **Statuses** map to `io::ErrorKind`s ([`status_error`]).
 
 use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
@@ -88,7 +89,8 @@ pub fn open_flags_mode(path: &str, flags: u32, mode: u16) -> io::Result<(OwnedHa
 }
 
 /// [`open_flags`] giving up (`TimedOut`) once the monotonic clock reaches `deadline`
-/// ([`WAIT_FOREVER`]: never). Only the PAL's own clock read uses a deadline (ruling H20).
+/// ([`WAIT_FOREVER`]: never). For the PAL's own clock read (ruling H20) and
+/// `TcpStream::connect_timeout`.
 pub(crate) fn open_until(path: &str, flags: u32, deadline: u64) -> io::Result<(OwnedHandle, u32)> {
     open_mode_until(path, flags, CREATE_MODE, deadline)
 }
@@ -134,8 +136,9 @@ fn open_mode_until(
 /// `CHANNEL_QUEUE_MAX` (64) messages, and every thread writes its `Open` there without a lock
 /// (ruling G13), so many threads opening while the namespace service lags can find it full
 /// (`ShouldWait`): the write then waits for room (`SIG_WRITABLE`, raised as the queue drains)
-/// and is tried again, with no deadline (`deadline` is [`WAIT_FOREVER`]), as `std`'s other
-/// waits. A gone service ends it (`PeerClosed`). The handles stay here until a write succeeds.
+/// and is tried again, until `deadline` ([`WAIT_FOREVER`] for all but [`open_until`]'s callers
+/// with a deadline). A gone service ends it (`PeerClosed`). The handles stay here until a write
+/// succeeds.
 fn write_waiting(root: Handle, bytes: &[u8], handles: &[Handle], deadline: u64) -> io::Result<()> {
     loop {
         match sumi_sys::channel_write(root, bytes, handles) {

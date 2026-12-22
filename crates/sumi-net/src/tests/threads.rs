@@ -869,3 +869,100 @@ fn the_lock_lets_one_thread_in() {
         assert_eq!(next.join().unwrap(), 4000);
     });
 }
+
+/// A view whose queue is full, and the namespace service's end of it.
+fn full_view(fake: &Fake) -> (Handle, Handle) {
+    fake.with(|w| {
+        let (view, ns) = w.new_channel();
+        w.full.push(view);
+        (view, ns)
+    })
+}
+
+/// `resolve` waits for room on the view as any open does (invariant P2), then asks `dnsd` with
+/// the time that is left after the wait, so `dnsd` never works past the caller's deadline.
+#[test]
+fn an_open_waits_for_room_on_the_view() {
+    limited(|| {
+        let answer = dns::Resolved {
+            ttl_s: 60,
+            addrs: vec![PEER],
+        };
+        let reply = answer.clone();
+        let fake = Fake::threaded(move |w, req| match req.header().ordinal {
+            sumi_proto::dir::OPEN => dns_open_then(w, req, |_, _| {}),
+            _ => body_reply(w, req, event(|b| reply.encode(b))),
+        });
+        let (view, _ns) = full_view(&fake);
+        let before = fake.with(|w| w.handles.len());
+        let call = start({
+            let fake = fake.clone();
+            move || crate::resolve(fake, view, "example.org", 5_000_000_000)
+        });
+        fake.until_blocked(view, 1, 0);
+        fake.with(|w| {
+            assert!(w.written.is_empty());
+            w.now = 3_000_000_000;
+            w.full.clear();
+        });
+        assert_eq!(call.join().unwrap(), Ok(answer));
+        fake.with(|w| {
+            assert_eq!(w.count(sumi_proto::dir::OPEN), 1);
+            let ask = w.written.last().unwrap();
+            assert_eq!(dns::Resolve::decode(&ask.bytes).unwrap().timeout_ms, 2_000);
+            // `dnsd`'s end of the connection; the client's is closed.
+            assert_eq!(w.handles.len(), before + 1);
+        });
+    });
+}
+
+/// The deadline passes between the open's answer and the request: nothing is asked, and the
+/// connection is closed.
+#[test]
+fn a_deadline_passed_by_the_open_asks_nothing() {
+    limited(|| {
+        let fake = Fake::threaded(|w, req| {
+            assert_eq!(req.header().ordinal, sumi_proto::dir::OPEN);
+            dns_open_then(w, req, |w, _| w.now = 5_000_000_000);
+        });
+        let (view, _ns) = fake.with(|w| w.new_channel());
+        let before = fake.with(|w| w.handles.len());
+        assert_eq!(
+            crate::resolve(fake.clone(), view, "a", 5_000_000_000),
+            Err(NetError::Deadline)
+        );
+        fake.with(|w| assert_eq!(w.handles.len(), before + 1));
+    });
+}
+
+/// The namespace service goes away while an open waits for room: the wait ends, with nothing
+/// left open.
+#[test]
+fn a_view_closed_under_a_waiting_open_ends_it() {
+    limited(|| {
+        let fake = Fake::threaded(|_, _| panic!("nothing is sent"));
+        for resolve in [false, true] {
+            let (view, ns) = full_view(&fake);
+            let before = fake.with(|w| w.handles.len());
+            let call = start({
+                let fake = fake.clone();
+                move || {
+                    if resolve {
+                        let end = crate::resolve(fake, view, "a", FOREVER);
+                        assert_eq!(end, Err(NetError::Unreachable));
+                    } else {
+                        let end = Net::open(fake, view, FOREVER).err();
+                        assert_eq!(end, Some(from_error(Error::PeerClosed)));
+                    }
+                }
+            });
+            fake.until_blocked(view, 1, 0);
+            fake.with(|w| w.close(ns));
+            call.join().unwrap();
+            fake.with(|w| {
+                assert_eq!(w.handles.len(), before - 1);
+                assert!(w.end(view).is_ok());
+            });
+        }
+    });
+}

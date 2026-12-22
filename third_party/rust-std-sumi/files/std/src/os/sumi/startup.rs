@@ -14,6 +14,10 @@ use crate::sys::startup as imp;
 /// connection to the root of the process's view, and the job connection `std` keeps
 /// (`tty:job` if the process has one, else `tty`) another connection to the same console job
 /// (`None` if the console refuses one).
+///
+/// A service's listen grants (`net_listen`, `net_listen:1`, ...) are taken once like any other
+/// handle, but until then `std::net`'s `bind` shows them to `netd` when a port needs one. One
+/// that is being shown just now is waited for.
 pub fn take(name: &str) -> Option<OwnedHandle> {
     imp::take(name.as_bytes()).map(OwnedHandle::from_inner)
 }

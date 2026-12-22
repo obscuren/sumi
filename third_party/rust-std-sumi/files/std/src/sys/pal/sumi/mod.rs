@@ -5,7 +5,7 @@
 //! ([`ns`]), reading and writing streams ([`stream`]) and the console terminal ([`terminal`]).
 //!
 //! The per-feature files beside this one (`alloc.rs`, `args.rs`, `env.rs`, `error.rs`,
-//! `fs.rs`, `paths.rs`, `pipe.rs`, `process.rs`, `random.rs`, `stdio.rs`, `thread.rs`,
+//! `fs.rs`, `net.rs`, `paths.rs`, `pipe.rs`, `process.rs`, `random.rs`, `stdio.rs`, `thread.rs`,
 //! `time.rs`) are not modules of this one: each `sys/<feature>/mod.rs` mounts its file with
 //! `#[path]` (patch `0001-sumi-target.patch`), so the file is that feature's module, as
 //! upstream's `sys/<feature>/<os>.rs` is, and reaches its siblings (`super::common`).

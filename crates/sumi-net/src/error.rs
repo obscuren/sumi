@@ -17,9 +17,10 @@ pub enum During {
     Stream,
     /// A UDP socket's datagrams, and choosing its peer.
     Datagram,
-    /// A connection's `peer_addr` and `shutdown`, which need one that stands.
+    /// A connection's own calls that need one that stands: `local_addr`, `peer_addr` and
+    /// `shutdown`.
     Peer,
-    /// Any other request: the local address, an option.
+    /// Any other request: an option, or a listener's or UDP socket's local address.
     Request,
 }
 

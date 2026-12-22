@@ -19,18 +19,20 @@ workspace) and are built by `cargo xtask build`/`test` like every other program
 1. `ensure` reads `NIGHTLY`, checks `rustup run <nightly> rustc --version` (failing with the
    install command above) and that `rust-src` is there.
 2. It hashes (FNV-1a, over every file's path and bytes) this folder, `user/sumi-sys`,
-   `crates/sumi-abi`, `crates/sumi-proto` and `crates/sumi-elf`, and the text of the crates manifest it will
-   generate (made from the root manifest's `[workspace.package]`, so an edition bump is a new
-   copy too), and uses
+   `crates/sumi-abi`, `crates/sumi-proto`, `crates/sumi-elf` and `crates/sumi-net`, and the
+   text of the crates manifest it will generate (made from the root manifest's
+   `[workspace.package]`, so an edition bump is a new copy too), and uses
    `target/sumi/toolchain/<nightly>-<hash>/`. A folder with its `.done` stamp is used as it
    is; other `<nightly>-*` folders are removed first.
 3. It copies the nightly's whole sysroot there with `cp -cR` (an APFS clone: about 514 MB,
    0.4 s; plain `cp -R` with a message where cloning is refused). A copied `rustc` finds its
    sysroot next to itself, so `-Zbuild-std` builds the copy's `library/`.
-4. It copies the four Sumi crates `std` uses to `lib/rustlib/src/rust/sumi/` in the
+4. It copies the five Sumi crates `std` uses to `lib/rustlib/src/rust/sumi/` in the
    repository's layout (`crates/sumi-abi`, `crates/sumi-proto`, `user/sumi-sys`,
-   `crates/sumi-elf`: the last since phase 7.5b Task 3, for the start's relocation and the
-   header check of `Command::spawn`) and writes a `Cargo.toml` there: a workspace of the four
+   `crates/sumi-elf`, `crates/sumi-net`: `sumi-elf` since phase 7.5b Task 3, for the start's
+   relocation and the header check of `Command::spawn`; `sumi-net`, the client of `netd` and
+   `dnsd`, since phase 11 milestone 5, for `std::net`) and writes a `Cargo.toml` there: a
+   workspace of the five
    with the repository's `[workspace.package]`
    table, which their `version.workspace = true` lines inherit from (ruling G3). Their
    relative paths to each other hold as in the repository.
@@ -115,6 +117,9 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     per connection, and Ctrl+C (`interrupt::on_interrupt`; no signals).
   - `ns.rs`: `open(path, flags)` through `std`'s client (resolved against the working
     directory), `fresh_root()`.
+  - `net.rs` (phase 11 milestone 5): `TcpListenerExt` and `UdpSocketExt`, whose
+    `bind_with_grant` binds with a listen grant the program holds itself and gives it back
+    (**Networking** below).
   - `log.rs`: `write(level, text)` through `debug_log` (`NotFound` without one).
   - `interrupt.rs`: `on_interrupt(f)` takes `ctl`, sends `HandlesInterrupts` on it and starts
     a thread calling `f` for each `Interrupt` until the starter closes it (spec §12.4).
@@ -172,7 +177,8 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     `debug_log`. Keeps the
     job connection (`tty:job`, else `tty`) out of the table, and the terminal marks with it
     (phase 7.5b: `is_terminal(which)` is a mark with a kept connection and the stream's own
-    handle, invariant P7).
+    handle, invariant P7). `with_listen_grants` lends `std::net`'s `bind` the listen grants
+    among the handles (phase 11 milestone 5, below).
   - `terminal.rs` (phase 7.5b Task 6): the terminal engine behind `std::os::sumi::terminal`:
     requests sent and replies read under one lock, matched by `txid`, a `Resized` met
     meanwhile kept (the latest); a request the console has not answered within 10 s
@@ -197,8 +203,8 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     `process`, `stdio` and `std::os::sumi::ns`.
   - `stream.rs`: reading and writing a stream end, for `stdio` and `pipe`.
   - `alloc.rs`, `args.rs`, `env.rs`, `error.rs`, `fs.rs`, `futex.rs`, `handle.rs`,
-    `paths.rs`, `pipe.rs`, `process.rs`, `random.rs`, `stdio.rs`, `thread.rs`, `time.rs`:
-    below.
+    `net.rs`, `paths.rs`, `pipe.rs`, `process.rs`, `random.rs`, `stdio.rs`, `thread.rs`,
+    `time.rs`: below.
 
 ## Patches
 
@@ -206,11 +212,11 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
 
 Every edit to an upstream file, each for the reason given:
 
-- `Cargo.lock`: `std` depends on `sumi-abi`, `sumi-elf`, `sumi-proto`, `sumi-sys`; the
-  four path packages (0.1.0, with their `rustc-std-workspace-*` dependencies), so the locked build
-  accepts them.
+- `Cargo.lock`: `std` depends on `sumi-abi`, `sumi-elf`, `sumi-net`, `sumi-proto`, `sumi-sys`;
+  the five path packages (0.1.0, with their `rustc-std-workspace-*` dependencies), so the
+  locked build accepts them.
 - `std/Cargo.toml`: `target_os = "sumi"` joins the `dlmalloc` dependency's `cfg` (the heap,
-  below); a `cfg(target_os = "sumi")` section names the four Sumi crates at
+  below); a `cfg(target_os = "sumi")` section names the five Sumi crates at
   `../../sumi/…` with `features = ['rustc-dep-of-std']`.
 - `std/build.rs`: `sumi` is a target with a `std` (else `restricted-std` is forced).
 - `std/src/os/mod.rs`: `pub mod sumi`.
@@ -225,6 +231,8 @@ Every edit to an upstream file, each for the reason given:
   `current_exe` (the plan's `os.rs`); `io/error` has no fallback. `thread` takes Sumi's
   `Thread`, `sleep`, `yield_now`, `available_parallelism` and the stack size, and
   upstream's unsupported `current_os_id` and `set_name`.
+- `std/src/sys/net/connection/mod.rs` (phase 11 milestone 5): a `sumi` arm mounting
+  `pal/sumi/net.rs` (the fallback answers `Unsupported` to everything).
 - `std/src/sys/exit.rs`: `exit` is `pal::exit`: it flushes the log's pending line, then
   `sumi_sys::exit` (the fallback would abort).
 - `std/src/sys/env_consts.rs`: `std::env::consts::OS` is `"sumi"` (the fallback leaves it
@@ -237,7 +245,8 @@ Every edit to an upstream file, each for the reason given:
   fallback is `key::enable`, and `key` is empty for an unknown OS.
 
 Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (Unix-like,
-`/`), `net` (unsupported), `fd` (none).
+`/`), `fd` (none), `net`'s `hostname` (unsupported: Sumi has no name for the machine that a
+program could ask for).
 
 ## Sumi's choices
 
@@ -358,6 +367,51 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   TRANSFER`, the write end `WRITE | WAIT | DUPLICATE | TRANSFER`, so neither, nor a child's
   duplicate, can go the other way (`std-rules`' `pipe_directions`). `AsRawHandle` gives a
   pipe end's or a `ChildStd*`'s handle.
+- **Networking** (`net.rs`, `os/sumi/net.rs`; phase 11 milestone 5, spec §5.7). `TcpStream`,
+  `TcpListener`, `UdpSocket` and `lookup_host` over `sumi-net`. A socket and what `std` keeps
+  beside it (the timeouts, the non-blocking flag, `nodelay`, `keepalive`, `ttl`, a UDP
+  socket's peer) are behind one `Arc`, so `try_clone` is another name for the same socket.
+  - *Opening.* Each new socket opens `/svc/net` from the process's view with `std`'s own
+    namespace client, which waits while the start-up connection's queue is full. It is
+    `NetworkDown` with one text if the process has no `ns` or its view no `/svc/net`, and with
+    another if `netd` does not answer there: not running, still starting, or no room in its
+    queue.
+  - *Waiting.* `read`, `peek` and `recv` wait until the read timeout (`TimedOut`) or not at
+    all (`WouldBlock`), as the flag and the timeout stand when the call starts; a TCP `write`
+    likewise with the write timeout, and `accept` with the flag alone. A zero timeout is
+    `InvalidInput`. What `netd` answers at once (an address, an option, `bind`, `shutdown`, a
+    datagram to send) is waited for without a deadline, so a datagram that was sent is never
+    reported as failed. `connect` ends when `netd` gives the handshake up; `connect_timeout`
+    bounds it from here. While `netd` has no room for a datagram, `send_to` tries again after
+    1, 2, 4, 8, then every 16 ms, until the write timeout; without blocking it is
+    `WouldBlock`.
+  - *Accepted connections* start blocking, whatever the listener's flag, and with the
+    listener's `ttl`: `netd` gives a connection its listener's options as it takes it for an
+    `Accept`. An `accept` that did not wait may leave its request there, so a connection
+    `netd` took for it before a `set_ttl` has the older value, though its `ttl()` says the
+    new one (`netd` has no request that asks for an option).
+  - *Listen grants* (invariant NET4). `bind` asks without a grant. Refused, it shows `netd`
+    the handles named `net_listen` and `net_listen:<number>` that the process was started
+    with and has not taken, one after another, until the answer is not `ACCESS_DENIED`.
+    `netd` hands each back in its reply and it is put back under its name. One is
+    lost only if `netd` ended before it answered, or if the program had no room for the
+    answer (its job's memory or its handle table full) in the 10 s that `sumi-net` tries to
+    read it. One lock is held over the whole search, so another thread's `bind`, or its
+    `take` of a listen grant, waits rather than miss the one on loan; the handle table itself
+    is not locked meanwhile, so `take` of another name does not wait.
+    `bind_with_grant` shows the caller's grant and none of these.
+  - *Errors.* `sumi_net::NetError::kind` gives the kind (host-tested there), `net.rs` the
+    words. `netd` gone is `ConnectionReset` for a connection, and `NetworkDown`, for good, for
+    a listener and a UDP socket. `BUSY` from `bind` is `AddrInUse`, though it can also mean
+    that `netd` has no room for another socket: the words name both.
+  - *Not there.* IPv6, `Unsupported` without asking `netd` (so a list of addresses goes on to
+    its next one); multicast, `set_broadcast(true)` and `set_linger(Some(_))`,
+    `Unsupported` too. Connecting to 0.0.0.0 is `InvalidInput` (Unix takes it as this
+    machine), so a program reaches its own listener on 0.0.0.0 at 127.0.0.1, not at the
+    listener's `local_addr()`. `set_keepalive(true)` asks for a probe every 7200 s.
+    `UdpSocket::recv` and `peek` on a socket that is not connected are `NotConnected`, as
+    `std` documents (Unix takes any sender's). `lookup_host` waits up to 12 s, `dnsd`'s
+    default.
 - **Processes** (`process.rs`). `Command::spawn` resolves the program (a name with `/` as a
   path, else each `PATH` entry of the child's environment in order; since phase 7.8 Task 5 a
   relative one, name or entry, from the child's working directory when `current_dir` sets

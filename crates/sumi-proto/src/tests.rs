@@ -5051,6 +5051,40 @@ fn net_grow_blob(enc: &[u8], at: usize, expect: usize) -> Vec<u8> {
     out
 }
 
+/// `std::net` shows `netd` the start handles of these names alone.
+#[test]
+fn listen_grant_names_are_told_from_others() {
+    use crate::net::is_listen_grant_name;
+    for name in [
+        "net_listen",
+        "net_listen:1",
+        "net_listen:7",
+        "net_listen:12",
+    ] {
+        assert!(is_listen_grant_name(name.as_bytes()), "{name}");
+    }
+    for name in [
+        "",
+        "net",
+        "net_liste",
+        "net_listen:",
+        "net_listen:x",
+        "net_listen:1x",
+        "net_listen: 1",
+        "net_listen:-1",
+        "net_listen:1:2",
+        "net_listener",
+        "net_listen1",
+        "NET_LISTEN",
+        "my:net_listen",
+        "net_configure",
+        "ns",
+        "job",
+    ] {
+        assert!(!is_listen_grant_name(name.as_bytes()), "{name}");
+    }
+}
+
 /// Every bound and every closed set of values is refused by the decoder and, where a value of
 /// the Rust type can break it, by the encoder: what encodes decodes.
 #[test]

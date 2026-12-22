@@ -1055,8 +1055,9 @@ impl Table {
         Ok(Reply::Later)
     }
 
-    /// Drops every waiting `Accept` one of whose objects' peers is gone (the client's accept
-    /// timed out and it closed its ends): `true` if any was.
+    /// Drops every waiting `Accept` one of whose objects' peers is gone: `true` if any was. A
+    /// client keeps them while it has its listener, also when its accept ran out of time, and
+    /// closes them with it; the listener's own channel may be seen to close only later.
     fn sweep_accepts(&mut self, accepts: &mut VecDeque<PendingAccept>, sys: &mut impl Sys) -> bool {
         let mut dropped = false;
         for a in std::mem::take(accepts) {
@@ -1173,7 +1174,8 @@ impl Table {
             }
             s.watching &= !W_RX;
         }
-        // Writing: the client closes its write end next; FIN follows once it is drained.
+        // Writing: the client closed its write end before it asked; FIN follows once the
+        // stream is drained.
         Ok(Reply::Ok)
     }
 
@@ -1495,7 +1497,9 @@ impl Table {
             let mut conn = Conn::new(q.which, Some(q.smol), a.rx, a.tx, q.buffers);
             conn.last_state = state.unwrap_or(tcp::State::Established);
             if let Some(set) = stack.sockets(q.which) {
-                let sock = set.get::<tcp::Socket>(q.smol);
+                let sock = set.get_mut::<tcp::Socket>(q.smol);
+                // It was made while the listener may have had other options (`spares`).
+                s.opts.apply(sock);
                 conn.peer = sock.remote_endpoint().map(endpoint);
                 conn.local = sock.local_endpoint().map(endpoint);
             }
@@ -1734,7 +1738,8 @@ fn set_option(
             }
         }
     }
-    // What smoltcp keeps per socket applies at once.
+    // What smoltcp keeps per socket applies at once, but for a listener's: that goes to its
+    // connections as they are accepted (`pump_listener`), and to listening sockets made later.
     let ttl = s.opts.ttl;
     match &mut s.state {
         State::Conn(c) => {
@@ -3524,8 +3529,8 @@ mod tests {
         let _ = l2;
     }
 
-    /// A waiting `Accept` whose ends the client closed (its accept timed out) is dropped, not
-    /// accepted into, and the next `Accept` gets the connection.
+    /// A waiting `Accept` whose ends the client closed is dropped, not accepted into, and the
+    /// next `Accept` gets the connection.
     #[test]
     fn closed_pending_accept_is_dropped() {
         let mut h = H::new();
@@ -5670,6 +5675,50 @@ mod tests {
         h.stack.set_down(true, h.now);
         assert_eq!(renew(&mut h.stack, "net0", false, h.now), Err(invalid));
         assert!(h.stack.is_down());
+    }
+
+    /// An accepted connection has the options its listener has at the accept, though its
+    /// smoltcp socket was made before they were set: one still listening then, and one whose
+    /// connection already waited in the queue. Buffer sizes are fixed once listening, and a
+    /// later change of the listener's leaves the connection as it is.
+    #[test]
+    fn accepted_connections_have_the_listeners_options() {
+        let mut h = H::new();
+        let set = |h: &mut H, s: Handle, option: Opt, value: u32| {
+            let t = h.send(s, enc(|b| SetOption { option, value }.encode(b)), &[]);
+            h.status(s, t)
+        };
+        // The connection's hop limit, whether Nagle's algorithm is on, and its keep-alive.
+        let options = |h: &mut H, control: Handle| {
+            let conn = h.conn(control);
+            let (which, smol) = (conn.which, conn.smol.unwrap());
+            let sock = h.stack.sockets(which).unwrap().get::<tcp::Socket>(smol);
+            (sock.hop_limit(), sock.nagle_enabled(), sock.keep_alive())
+        };
+        let l = h.listener(LO, 8080, 4, false);
+        // One connection is established, and waits, before the options are set.
+        let (_c1, _rx1, _tx1, st) = h.connect(LO, 8080, 4096);
+        assert_eq!(st, OK);
+        assert_eq!(set(&mut h, l, Opt::Ttl, 7), OK);
+        assert_eq!(set(&mut h, l, Opt::NoDelay, 1), OK);
+        assert_eq!(set(&mut h, l, Opt::KeepAliveS, 60), OK);
+        assert_eq!(set(&mut h, l, Opt::RecvBuffer, 1 << 14), invalid());
+        let (_c2, _rx2, _tx2, st) = h.connect(LO, 8080, 4096);
+        assert_eq!(st, OK);
+        let want = (Some(7), false, Some(Duration::from_secs(60)));
+        let mut accepted = Vec::new();
+        for _ in 0..2 {
+            let (a, _, _, t) = h.accept(l, 4096);
+            assert_eq!(h.status(l, t), OK);
+            assert_eq!(options(&mut h, a), want);
+            accepted.push(a);
+        }
+        assert_eq!(set(&mut h, l, Opt::Ttl, 9), OK);
+        assert_eq!(options(&mut h, accepted[0]), want);
+        // One connection's own option is its own.
+        assert_eq!(set(&mut h, accepted[0], Opt::Ttl, 3), OK);
+        assert_eq!(options(&mut h, accepted[0]).0, Some(3));
+        assert_eq!(options(&mut h, accepted[1]), want);
     }
 
     /// `SetOption`: each option's range is enforced (`INVALID` outside it), an option of

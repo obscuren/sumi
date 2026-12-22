@@ -4,7 +4,7 @@
 //!
 //! [`ensure`] makes the copy once per overlay: `target/sumi/toolchain/<nightly>-<hash>/`, the
 //! nightly's whole sysroot cloned (`cp -c` on APFS; a plain copy, about 514 MB, elsewhere),
-//! with Sumi's four crates beside the library (`lib/rustlib/src/rust/sumi/`, the repository's
+//! with Sumi's five crates beside the library (`lib/rustlib/src/rust/sumi/`, the repository's
 //! layout, under a generated workspace manifest), `files/` laid over the library and
 //! `patches/` applied to it. A copied `rustc` finds its sysroot next to itself, so
 //! `-Zbuild-std` builds the overlaid sources. The hash covers everything laid in, so an edit
@@ -21,12 +21,14 @@ use std::process::Command;
 const OVERLAY: &str = "third_party/rust-std-sumi";
 /// The repository's crates `std` depends on, by their paths in the repository (the copy keeps
 /// them under the same paths below `lib/rustlib/src/rust/sumi/`).
-const CRATES: [&str; 4] = [
+const CRATES: [&str; 5] = [
     "crates/sumi-abi",
     "crates/sumi-proto",
     "user/sumi-sys",
     // The start's self-relocation and `Command::spawn`'s header check (phase 7.5b Task 3).
     "crates/sumi-elf",
+    // The client of `netd` and `dnsd` behind `std::net` (phase 11 milestone 5).
+    "crates/sumi-net",
 ];
 /// The library sources in a sysroot.
 const LIBRARY: &str = "lib/rustlib/src/rust/library";
@@ -693,7 +695,7 @@ mod tests {
         let root = "[workspace]\nmembers = [\"x\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[profile.release]\npanic = \"abort\"\n";
         let m = crates_manifest(root).unwrap();
         assert!(
-            m.contains("members = [\"crates/sumi-abi\", \"crates/sumi-proto\", \"user/sumi-sys\", \"crates/sumi-elf\"]")
+            m.contains("members = [\"crates/sumi-abi\", \"crates/sumi-proto\", \"user/sumi-sys\", \"crates/sumi-elf\", \"crates/sumi-net\"]")
         );
         assert!(m.ends_with(
             "[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n"

@@ -45,6 +45,13 @@ use crate::{ErrorState, Failure, Handle, Kernel, Message, NetError, SMALL, close
 pub const INBOX_MAX: usize = 256;
 pub const INBOX_BYTES: usize = 256 << 10;
 
+/// How long [`Control::bind`] goes on trying to read an answer that holds a listen grant when
+/// the read fails, as it does while the program has no room for it (its job's memory or its
+/// handle table is full), and how long it pauses between tries. Long enough for a passing
+/// shortage; past it a service had better fail and be started again than wait for ever.
+const GRANT_READ_NS: u64 = 10_000_000_000;
+const GRANT_READ_PAUSE_NS: u64 = 10_000_000;
+
 /// An event kept for a later `recv`. A UDP socket's are all datagrams, an echo socket's all
 /// echo replies.
 pub(crate) enum Inbound {
@@ -417,17 +424,67 @@ impl<K: Kernel> Held<'_, K> {
     fn reply(mut self, txid: u32, deadline_ns: u64) -> Result<(Status, Message), NetError> {
         let mut wait = Wait::until(deadline_ns);
         loop {
-            if let Some(Some(_)) = self.replies.get(&txid)
-                && let Some(reply) = self.replies.remove(&txid).flatten()
-            {
+            if let Some(reply) = self.take_reply(txid) {
                 return Ok(reply);
             }
             if let Err(e) = self.next(&mut wait) {
-                if let Some(Some((_, m))) = self.replies.remove(&txid) {
-                    close_all(&self.control.k, &m.handles);
-                }
+                self.give_up(txid);
                 return Err(e);
             }
+        }
+    }
+
+    /// As [`reply`](Self::reply), for a reply that brings back a handle the caller cannot do
+    /// without. A read that fails leaves the message in the channel with its handles, so
+    /// unless `netd` is gone or the deadline has passed it is tried again, until the deadline
+    /// or for [`GRANT_READ_NS`], whichever ends first; then the error is the read's.
+    fn reply_with_grant(
+        mut self,
+        txid: u32,
+        deadline_ns: u64,
+    ) -> Result<(Status, Message), NetError> {
+        let mut wait = Wait::until(deadline_ns);
+        // When to stop trying, while reads fail.
+        let mut until = None;
+        loop {
+            if let Some(reply) = self.take_reply(txid) {
+                return Ok(reply);
+            }
+            let e = match self.next(&mut wait) {
+                Ok(()) => {
+                    until = None;
+                    continue;
+                }
+                Err(e) => e,
+            };
+            let now = self.control.k.clock_ns();
+            let until = *until.get_or_insert(now.saturating_add(GRANT_READ_NS).min(deadline_ns));
+            if matches!(e, NetError::Reset | NetError::Deadline) || now >= until {
+                self.give_up(txid);
+                return Err(e);
+            }
+            self.pause(now.saturating_add(GRANT_READ_PAUSE_NS).min(until));
+        }
+    }
+
+    /// Sleeps until `deadline_ns`, without the lock.
+    fn pause(&mut self, deadline_ns: u64) {
+        let k = &self.control.k;
+        // Nobody knows the word, so nobody wakes it: only the deadline ends this.
+        let word = AtomicU32::new(0);
+        let _ = self.unlocked(|| k.futex_wait(&word, 0, deadline_ns));
+    }
+
+    /// The reply to `txid`, if it came: no longer waited for.
+    fn take_reply(&mut self, txid: u32) -> Option<(Status, Message)> {
+        self.replies.get(&txid)?.as_ref()?;
+        self.replies.remove(&txid).flatten()
+    }
+
+    /// Waits for the reply to `txid` no more.
+    fn give_up(&mut self, txid: u32) {
+        if let Some((_, m)) = self.replies.remove(&txid).flatten() {
+            close_all(&self.control.k, &m.handles);
         }
     }
 }
@@ -622,8 +679,9 @@ impl<K: Kernel> Control<K> {
 
     /// `Bind`, showing the listen grant `grant` if it holds one (spec §5.4). `netd` hands the
     /// grant back in its reply, `OK` or a refusal, and it is put back in `grant`; a `Bind` that
-    /// could not be sent leaves it there untouched. Only a `Bind` sent and never answered (the
-    /// deadline, or `netd` gone) leaves `grant` empty: the handle went with the request.
+    /// could not be sent leaves it there untouched. `grant` is empty afterwards only if the
+    /// `Bind` was sent and its answer never read: the deadline passed, `netd` is gone, or the
+    /// program had no room for the answer all the while [`Held::reply_with_grant`] tried.
     pub(crate) fn bind(
         &self,
         addr: Ipv4,
@@ -635,7 +693,11 @@ impl<K: Kernel> Control<K> {
             encode(SMALL, |b| Bind { addr, port }.encode(b)).map_err(NetError::from_status)?;
         let (state, txid) = self.ask(&mut msg, grant.as_slice(), deadline_ns)?;
         let sent = grant.take().is_some();
-        let (status, reply) = state.reply(txid, deadline_ns)?;
+        let (status, reply) = if sent {
+            state.reply_with_grant(txid, deadline_ns)?
+        } else {
+            state.reply(txid, deadline_ns)?
+        };
         let mut back = reply.handles.into_iter();
         if sent {
             *grant = back.next();

@@ -61,6 +61,18 @@ pub const NODE: &str = "net";
 /// view).
 pub const ADMIN_NODE: &str = "admin";
 
+/// Whether `name` is that of a start handle a service's listen grant comes under
+/// (`sumi_supervise::net_listen`): `net_listen`, or `net_listen:` and a number. `std::net`
+/// shows `netd` the handles of these names, and never another.
+#[must_use]
+pub fn is_listen_grant_name(name: &[u8]) -> bool {
+    match name.strip_prefix(b"net_listen") {
+        Some([]) => true,
+        Some([b':', number @ ..]) => !number.is_empty() && number.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
 /// [`Socket`] (answered by a bare status header).
 pub const SOCKET: u32 = 0x1700;
 /// [`GetStatus`] and its reply [`StatusReply`].

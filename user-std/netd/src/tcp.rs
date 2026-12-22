@@ -45,7 +45,9 @@
 //! listening socket that takes a SYN becomes that connection, and a spare takes the next SYN
 //! meanwhile. Connections that reach `ESTABLISHED` wait in the listener's queue, at most its
 //! backlog, for an `Accept`; with the queue full no spare is made and a further SYN finds no
-//! listener (RST).
+//! listener (RST). A listening socket is made with the options its listener has then; the
+//! accept gives the connection those the listener has by that time (buffer sizes are fixed
+//! once it listens).
 //!
 //! Buffers ([`TCP_BUFFER`] each way by default, [`TCP_BUFFER_MIN`]–[`TCP_BUFFER_MAX`] by
 //! `SetOption`) live in `netd`'s heap and are charged to the socket's app (`crate::limits`).

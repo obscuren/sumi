@@ -19,7 +19,8 @@
 //!   the kernel's `handle_info`; [`TcpListener::bind`] and [`UdpSocket::bind`] open the socket
 //!   on the plain connection as always and send the grant's end in `Bind`, so the socket may
 //!   bind the grant's protocol and port outside loopback. `netd` hands the end back in the
-//!   reply, `OK` or a refusal, and the caller holds its grant again for the next socket.
+//!   reply, `OK` or a refusal, and the caller holds its grant again for the next socket
+//!   ([`TcpListener::bind`] says when it does not).
 //! - **A service's listen grants** come from its configuration (`net_listen`): `init` asks
 //!   `netd` for them before the service is spawned and passes them as start handles named
 //!   `net_listen`, `net_listen:1`, `net_listen:2`, ... in the order the configuration lists
@@ -80,7 +81,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 pub use sumi_abi::{Error, Handle};
-use sumi_abi::{SIG_PEER_CLOSED, SIG_READABLE};
+use sumi_abi::{SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE};
 use sumi_proto::dir::{OnOpen, Open};
 use sumi_proto::dns::{self, Resolve, Resolved};
 use sumi_proto::header::{Header, set_txid};
@@ -449,9 +450,9 @@ pub struct Net<K: Kernel> {
 
 impl<K: Kernel> Net<K> {
     /// Opens [`PATH`] through the caller's view `view` (a directory connection to the root of
-    /// its view, which it keeps), waiting until `deadline_ns` for the open's answer. Returns
-    /// the open's status on failure: `NOT_FOUND` when the view does not hold `/svc/net`, a
-    /// kernel error's (`TimedOut`, `PeerClosed`) otherwise.
+    /// its view, which it keeps), waiting until `deadline_ns` for room on the view and for the
+    /// open's answer. Returns the open's status on failure: `NOT_FOUND` when the view does not
+    /// hold `/svc/net`, a kernel error's (`TimedOut`, `PeerClosed`) otherwise.
     pub fn open(k: K, view: Handle, deadline_ns: u64) -> Result<Net<K>, Status> {
         let conn = open_service(&k, view, PATH, deadline_ns)?;
         Ok(Net {
@@ -614,6 +615,9 @@ impl<K: Kernel> Drop for ConfigureGrant<K> {
 
 /// Opens the service at `path` through the view `view`, waiting until `deadline_ns` for the
 /// open's answer: the connection, or the open's status (nothing is left open on failure).
+///
+/// The view is often the process's start-up connection, where every thread's opens queue
+/// (at most 64): a full queue is waited out, until the same deadline (invariant P2).
 fn open_service<K: Kernel>(
     k: &K,
     view: Handle,
@@ -628,7 +632,17 @@ fn open_service<K: Kernel>(
     };
     let msg = encode(open.encoded_len(), |buf| open.encode(buf))?;
     let (client, server) = k.channel_create().map_err(from_error)?;
-    if let Err(e) = k.channel_write(view, &msg, &[server]) {
+    let sent = loop {
+        match k.channel_write(view, &msg, &[server]) {
+            Err(Error::ShouldWait) => {
+                if let Err(e) = k.wait_one(view, SIG_WRITABLE | SIG_PEER_CLOSED, deadline_ns) {
+                    break Err(e);
+                }
+            }
+            sent => break sent,
+        }
+    };
+    if let Err(e) = sent {
         close_all(k, &[client, server]);
         return Err(from_error(e));
     }
@@ -643,35 +657,40 @@ fn open_service<K: Kernel>(
 
 /// The IPv4 addresses of `name`, asked of `dnsd` (`/svc/dns`, opened through the caller's view
 /// `view`, which it keeps), waiting until `deadline_ns`. It opens the service, asks once with
-/// the time left as the request's `timeout_ms` (at least 1 ms, at most
+/// the time left after the open as the request's `timeout_ms` (at least 1 ms, at most
 /// [`dns::TIMEOUT_MAX_MS`]), and closes the connection.
 ///
 /// Errors: [`NetError::NotFound`] (the name has no address), [`NetError::TimedOut`] (`dnsd`'s
 /// verdict: no server answered in time), [`NetError::Unreachable`] (no server to ask, no
 /// `/svc/dns` in the view, or `dnsd` gone), [`NetError::Busy`] (too many queries outstanding),
 /// [`NetError::Invalid`] (the name breaks the name rules, or is over [`dns::NAME_MAX`] bytes),
-/// [`NetError::Deadline`] (the caller's deadline passed first, or had already passed: then
-/// nothing is asked).
+/// [`NetError::Deadline`] (the caller's deadline passed first; if it had passed before the
+/// request, nothing is asked).
 pub fn resolve<K: Kernel>(
     k: K,
     view: Handle,
     name: &str,
     deadline_ns: u64,
 ) -> Result<Resolved, NetError> {
-    let left_ns = deadline_ns.saturating_sub(k.clock_ns());
-    if left_ns == 0 {
-        return Err(NetError::Deadline);
-    }
-    // Rounded up, so time left is never asked as 0 (which means the default, 12 s).
-    let timeout_ms = left_ns
-        .div_ceil(1_000_000)
-        .min(u64::from(dns::TIMEOUT_MAX_MS)) as u32;
-    let ask = Resolve {
-        name: name.into(),
-        timeout_ms,
+    // The request, asking for the time left now.
+    let ask = || {
+        let left_ns = deadline_ns.saturating_sub(k.clock_ns());
+        if left_ns == 0 {
+            return Err(NetError::Deadline);
+        }
+        // Rounded up, so time left is never asked as 0 (which means the default, 12 s).
+        let timeout_ms = left_ns
+            .div_ceil(1_000_000)
+            .min(u64::from(dns::TIMEOUT_MAX_MS)) as u32;
+        let ask = Resolve {
+            name: name.into(),
+            timeout_ms,
+        };
+        encode(HEADER_LEN + 1 + dns::NAME_MAX + 4, |buf| ask.encode(buf))
+            .map_err(NetError::from_status)
     };
-    let mut msg = encode(HEADER_LEN + 1 + dns::NAME_MAX + 4, |buf| ask.encode(buf))
-        .map_err(NetError::from_status)?;
+    // A name that cannot be asked, or no time, opens nothing.
+    ask()?;
     const PEER_CLOSED: Status = from_error(Error::PeerClosed);
     const TIMED_OUT: Status = from_error(Error::TimedOut);
     let conn = open_service(&k, view, dns::PATH, deadline_ns).map_err(|status| match status {
@@ -679,6 +698,14 @@ pub fn resolve<K: Kernel>(
         NOT_FOUND | UNAVAILABLE | PEER_CLOSED => NetError::Unreachable,
         other => NetError::from_status(other),
     })?;
+    // Again: the open may have waited, and `dnsd` must not work past the caller's deadline.
+    let mut msg = match ask() {
+        Ok(msg) => msg,
+        Err(e) => {
+            k.close(conn);
+            return Err(e);
+        }
+    };
     let reply = call(&k, conn, &mut msg, &[], deadline_ns, |_, m| {
         close_all(&k, &m.handles)
     });

@@ -201,6 +201,8 @@ A stream has `local_addr`, `peer_addr` and `set_option`. The options are in
 `sumi_proto::net::Opt`: `NoDelay`, `KeepAliveS`, `Ttl`, `RecvBuffer` and
 `SendBuffer`. A TCP socket's buffers are 32 KiB each way by default, and
 can be set from 4 KiB to 256 KiB before the socket connects or listens.
+A listener has `set_option` too, and `netd` gives its options to each
+connection as it is accepted.
 
 ## Send and receive UDP
 
@@ -279,10 +281,11 @@ listener.listen(16, deadline_after(SECOND))?;
 
 `netd` hands the grant back with its answer, whether the bind succeeded or
 not, so `grant` holds it again afterwards and can be used for another bind.
-Only a bind that `netd` never answered, because the deadline passed or
-`netd` went away, leaves `grant` empty. A grant works only for sockets of
-the app it was made for. A listener keeps what its grant allowed for as
-long as the listener lives.
+`grant` is left empty only if the answer was never read: the deadline passed,
+`netd` went away, or your program had no room for the answer (its memory or
+its handle table was full) in about 10 seconds of trying. A grant works only
+for sockets of the app it was made for. A listener keeps what its grant
+allowed for as long as it lives.
 
 `UdpSocket::bind` takes a grant the same way. A UDP socket bound with a
 grant takes datagrams from any sender.

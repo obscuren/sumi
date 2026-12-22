@@ -262,5 +262,8 @@ mod tests {
         );
         assert!(names.iter().all(|n| n.len() <= SPAWN_NAME_MAX));
         assert_eq!(net_listen_name(0), NET_LISTEN_HANDLE);
+        // `std::net` finds them.
+        let found = |n: &String| sumi_proto::net::is_listen_grant_name(n.as_bytes());
+        assert!(names.iter().all(found));
     }
 }
