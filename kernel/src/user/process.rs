@@ -336,16 +336,13 @@ impl Process {
         let headroom = PROCESS_HEADROOM
             + heap::array_headroom::<u8>(name.len())
             + heap::array_headroom::<u8>(cmdline.len());
-        heap::charging(&job.clone(), headroom, move || {
-            Process::make(
-                job, slot, name, cmdline, image_tag, identity, space, handles,
-            )
+        heap::charging(&job, headroom, move || {
+            Process::make(slot, name, cmdline, image_tag, identity, space, handles)
         })?
     }
 
     /// [`Process::new`]'s process, in its job's charging scope.
     fn make(
-        job: Arc<Job>,
         slot: Charge,
         name: &str,
         cmdline: &str,
@@ -364,6 +361,7 @@ impl Process {
         };
         let owned = copy(name)?;
         let cmdline = copy(cmdline)?;
+        let job = slot.job().clone();
         let end = ExitSignal::new();
         let timers = TimerCount::new();
         let pid = next_pid();
