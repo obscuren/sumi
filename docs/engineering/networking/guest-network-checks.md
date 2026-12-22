@@ -350,17 +350,18 @@ lines are printed together with its result.
 
 The full run, `cargo xtask --arch x86_64 test` without `--boots`, adds the host
 and kernel tests. x86 has no command for all its kernel tests alone. **It does not
-reach QEMU at present.** Two host tests of `sumi-config` fail, on main too:
-`consoles_fit_the_memory` and
+reach QEMU at present.** Three host tests fail, on main too. Two are
+`sumi-config`'s `consoles_fit_the_memory` and
 `desktop_is_optional_and_only_windowd_keeps_registration`, both about the
-desktop's memory budgets. The command then stops with
+desktop's memory budgets. The third is xtask's `no_uid_gates`, since KuraFS
+stage 7. The command then stops with
 `xtask: host tests failed, kernel tests skipped`. The full `test` on aarch64 stops
 the same way. `test --boots` is not affected, because it runs no host tests.
 
-The full x86 run on record left these two out. xtask has no option for that. It starts
-Cargo through the `CARGO` environment variable, so for this run the variable named
+The full x86 runs on record left these out. xtask has no option for that. It starts
+Cargo through the `CARGO` environment variable, so for these runs the variable named
 a small wrapper script outside the repository. The script added
-`--skip tests::<name>` for each of the two to the plain `cargo test` and passed
+`--skip tests::<name>` for each of them to the plain `cargo test` and passed
 every other command on unchanged. All other host tests ran.
 
 To check the services boot alone, run `cargo xtask services-boot`, adding
@@ -396,7 +397,8 @@ as before.
 The same boots passed as in milestone 4. The six that failed on aarch64 and the
 four on x86 are in the list
 [below](#failures-you-can-expect-that-are-not-networkings). All kernel tests
-passed: 473 on aarch64, and 474 on x86 besides its boots of a single test.
+passed. aarch64 ran 473: 458 in one boot, and 15 in a boot each. x86 ran 474 in one
+boot, and more in a boot each.
 
 An earlier aarch64 run that day, on `712e637f`, shared the machine with builds.
 There `login-persist` stopped at step 54, with the menu of `kura restore` still
@@ -404,7 +406,14 @@ open. The script types into that menu after fixed pauses. In the quiet run it
 passed that step and failed at step 68, as always. So run the boots on a quiet
 machine before you look for a cause.
 
-One password check took 942 ms in the x86 run, over the 800 ms at which xtask
+The same runs were repeated the same day with KuraFS stage 7 merged in (commit
+`aaa8a993`): aarch64 in 1130.5 s, x86 in 1345.3 s, without the three host tests
+that fail on main. Every case of `stdnet` held again, and the kernel tests gave
+the same totals. `login-persist`, `rescue-export` and `rescue-export-pool` now
+passed. Only `graphical-hd`, `terminal` and `terminal-hd` failed, on both
+architectures, as in the list below.
+
+One password check took 942 ms in the x86 run on `4ad9f760`, over the 800 ms at which xtask
 warns. It was one of 212, and their median was about 510 ms, as in milestone 4.
 
 ### Milestone 4, 22 December 2026
@@ -466,10 +475,9 @@ ARM had no card then, so its checks took another form that no longer exists.
 
 ## Failures you can expect that are not networking's
 
-These observations apply to the milestone 4 revision. For new runs, compare
-against the actual starting revision. In particular, Stage 7 changes the
-Kura boots and gives the second ARM disk its own interrupt range. Recheck
-any failure using the [focused KuraFS cases](../kurafs/qualification.md).
+These observations come from the milestone 4 and 5 runs, the last of them with
+KuraFS stage 7 merged in (`aaa8a993`). For new runs, compare against the actual
+starting revision. Recheck any failure of a Kura boot using the [focused KuraFS cases](../kurafs/qualification.md).
 The
 [open items](../../superpowers/plans/2026-12-19-sumi-phase11-followups.md)
 record each one.
@@ -481,7 +489,7 @@ record each one.
   did not stop within 1 s. A short boot may log the same for `dnscheck`.
 - **Screen-pixel timeouts.** `terminal` and `terminal-hd` (both
   architectures, step 49) and `graphical-hd` (x86, step 153) failed with
-  `timed out waiting for screen pixels`. In the last run x86's `terminal`
+  `timed out waiting for screen pixels`. In milestone 4's last run x86's `terminal`
   said `monitor timed out` at that step. The cause is not established. The
   same boots failed in milestone 3, `graphical-hd` then at step 150: three
   steps have been added before it.
@@ -489,9 +497,10 @@ record each one.
   `admin box: bare desk behind the dialog`, after `dispd` logged
   `dialog backdrop: no memory, desk shown`. `desk-hd` logs that line too, and
   passes.
-- **Kura boots.** `login-persist` (both architectures) and
-  `rescue-export` and `rescue-export-pool` (aarch64) failed as they did in
-  milestones 2 and 3. The record names `kura.clean … failed (Kura plan rejected)`
+- **Kura boots, before stage 7 only.** `login-persist` (both architectures) and
+  `rescue-export` and `rescue-export-pool` (aarch64) failed in milestones 2 to 4.
+  They pass since KuraFS stage 7 was merged, so a failure there is new. The older
+  record names `kura.clean … failed (Kura plan rejected)`
   at step 68 and `cannot start virtio-blk1: device: Invalid`.
 
 A failure that is not on this list, or one of these that fails in a new

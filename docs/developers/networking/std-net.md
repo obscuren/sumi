@@ -25,6 +25,8 @@ sources:
   - user-std/netd/src/tcp.rs
   - user-std/netd/src/udp.rs
   - user-std/dnsd/src/limits.rs
+  - user-std/dnsd/src/cache.rs
+  - crates/sumi-proto/src/dns.rs
   - user-std/stdnet/src/main.rs
   - user-std/tools/src/bin/nc.rs
   - user-std/tools/src/bin/fetch.rs
@@ -86,11 +88,15 @@ fn serve(at: &str) -> io::Result<()> {
     loop {
         match listener.accept() {
             Ok((stream, peer)) => {
-                thread::spawn(move || {
+                // `thread::spawn` would end the program if there is no room for a thread.
+                let started = thread::Builder::new().spawn(move || {
                     if let Err(e) = answer(stream) {
                         eprintln!("lined: {peer}: {e}");
                     }
                 });
+                if let Err(e) = started {
+                    eprintln!("lined: {peer}: no thread: {e}");
+                }
             }
             // The network service has ended, and this listener with it.
             Err(e) if e.kind() == ErrorKind::NetworkDown => return Err(e),
@@ -147,9 +153,12 @@ to `members` in `user-std/Cargo.toml`, and give it a `Program` entry in
 - **Names**, through `ToSocketAddrs`. `TcpStream::connect("build.lan:80")`
   asks `dnsd` and tries each address in turn.
 - **Closing.** Dropping the last clone closes the socket. `netd` still sends
-  what you wrote to a connection, for at most 30 seconds.
+  what you wrote to a connection, for at most 30 seconds. If the other side
+  dropped its socket, your writes may go on without an error for as long.
 
-An accepted connection has its listener's `ttl`. It blocks, even if the
+An accepted connection has its listener's `ttl`. Set that before the first
+`accept`: a connection that an earlier `accept` waited for can keep the old
+value. It blocks, even if the
 listener does not.
 
 ## What does not work
@@ -157,8 +166,8 @@ listener does not.
 | You want | On Sumi |
 | --- | --- |
 | IPv6 | Every call with an IPv6 address is `Unsupported`. A list of addresses goes on to its next one. A name gives IPv4 addresses only. |
-| Multicast | `Unsupported` |
-| Broadcast | `set_broadcast(true)` is `Unsupported`. |
+| Multicast | Joining a group is `Unsupported`. Sending to a group's address is `InvalidInput`. |
+| Broadcast | `set_broadcast(true)` is `Unsupported`. Sending to 255.255.255.255 is `InvalidInput`. |
 | Linger | `set_linger(Some(_))` is `Unsupported`, and `linger()` is always `None`. |
 | Async runtimes such as `mio` and `tokio` | They do not know Sumi, and no call waits for many sockets at once. Use a thread for each connection, or non-blocking calls with a pause between them. |
 | TLS | There is no library for it on Sumi yet, so no `https`. |
@@ -177,7 +186,7 @@ instead.
 | `set_read_timeout` | `read`, `peek`, `recv`, `recv_from`, `peek_from` | `TimedOut` |
 | `set_write_timeout` | A TCP `write`, and a UDP send that waits for room | `TimedOut` |
 | `TcpStream::connect_timeout` | The whole connect to one address | `TimedOut` |
-| `set_nonblocking(true)` | The calls above, and `accept` | `WouldBlock` |
+| `set_nonblocking(true)` | Every read, write and send above, and `accept`. Not `connect`. | `WouldBlock` |
 
 - **Test for `TimedOut`, not only `WouldBlock`.** On Unix a read timeout
   usually gives `WouldBlock`. On Sumi it is always `TimedOut`.
@@ -194,6 +203,12 @@ instead.
 
 - `Ok` from `send` or `send_to` means that `netd` took the datagram. It does
   not mean that it arrived.
+- **No error comes back if nobody receives a datagram.** On Linux, `recv` can
+  then give `ConnectionRefused`. On Sumi it goes on waiting, so set a read
+  timeout.
+- A socket bound to 0.0.0.0 keeps 0.0.0.0 as its `local_addr()` after
+  `connect`. On Unix that shows the machine's own address, and some programs
+  look it up that way. It does not work here.
 - A datagram to another machine holds at most 1,472 bytes, and one on this
   machine 16,384. A longer one is `InvalidInput`.
 - `netd` holds 16 KiB or 32 datagrams for each socket until they are sent. When
@@ -290,15 +305,16 @@ Match on `io::Error::kind()`. The text of the error says the same in words.
 | `ConnectionReset` | The other side ended the connection abruptly, or `netd` ended | Open a new connection |
 | `BrokenPipe` | You write after either side has ended this direction | Stop writing |
 | `NotConnected` | UDP `send`, `recv`, `peek` or `peer_addr` without `connect` | Call `connect`, or use `send_to` and `recv_from` |
+| `NotConnected` | TCP `peer_addr`, `local_addr` or `shutdown` after the connection ended with an error | Ask for the addresses while it stands |
 | `NotFound` | The name has no IPv4 address | Report it. `dnsd` gives the same answer for 30 seconds. |
-| `InvalidInput` | Connecting or sending to 0.0.0.0 or to port 0, a datagram that is too long, a timeout of zero, a `ttl` of 0 or above 255, or a name that is not a legal host name | Fix the value |
+| `InvalidInput` | Connecting or sending to 0.0.0.0, to port 0 or to a multicast or broadcast address, sending to another machine from a UDP socket on 127.0.0.1, a datagram that is too long, a timeout of zero, a `ttl` of 0 or above 255, or a name that is not a legal host name | Fix the value |
 | `OutOfMemory` | You are at your [limit](#limits) of sockets or buffers, or your program is out of memory | Close sockets you do not need |
 | `ResourceBusy` | `netd` has no room for this now, or too many names are being looked up | Try again after a pause |
 | `Unsupported` | See [What does not work](#what-does-not-work) | Do without |
+| `Other` | The network service failed in a way that has no kind of its own | Report it |
 
 A TCP connection that ended with an error gives that error on every later
-`read` and `write`. `take_error` gives it once. An error stored on a UDP socket
-is given once, and the socket goes on.
+`read` and `write`. `take_error` gives it once.
 
 ## Limits
 
@@ -314,10 +330,12 @@ programs share these limits.
 
 - **What counts as a socket.** A listener, each connection, and each `accept`
   that waits. After a non-blocking `accept` that found nothing, one stays
-  counted until a connection uses it or the listener is dropped.
+  counted until a connection uses it or the listener is dropped. A connection
+  you dropped counts until `netd` has sent what you wrote, for at most 30
+  seconds.
 - **What takes buffers.** A TCP connection takes 64 KiB. A listener takes
-  128 KiB on 127.0.0.1 and 256 KiB on any other address. A UDP socket takes 36 KiB on
-  127.0.0.1 and 72 KiB on 0.0.0.0.
+  128 KiB on 127.0.0.1 and 256 KiB on any other address. A UDP socket takes
+  36 KiB on 127.0.0.1 and 72 KiB on 0.0.0.0.
 - **The backlog.** You cannot choose it in `std::net`. `std` asks for 128, and
   32 is the most there is.
 

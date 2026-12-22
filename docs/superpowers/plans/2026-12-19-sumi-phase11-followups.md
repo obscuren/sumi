@@ -412,7 +412,8 @@ machines have no way out.
   of reach afterwards. The plan decides, and removes `split()` if nothing uses it once `nc` has
   moved.
 
-**When KuraFS stage 7 merges into main** (from a trial merge with milestone 4):
+**When KuraFS stage 7 merges into main** (from a trial merge with milestone 4). Closed: it was merged
+on 22 December 2026 (`d2fd17e0`), with these points met:
 - `kernel/src/arch/aarch64/its.rs`: one comment conflicts.
 - `its/layout.rs` is added on both sides. Keep both rows (the network card and the export disk):
   length 6, the second new row at index 5, so its test's `4`/`12288` becomes `5`/`13312`. Keep
@@ -467,6 +468,8 @@ machines have no way out.
   budgets have moved. In the first, `desktop.conf` takes 74 826 frames and the test wants 16 384
   more for the other services: 91 210, which is 202 over its floor of 91 008. In the second,
   `appd` has 3088 frames (`user/testconf/desktop-clients.conf`) and the test expects 2064.
+  Since KuraFS stage 7 (`7c65adab`) xtask's `no_uid_gates` fails too, on main as well: it finds a
+  comparison of a uid with 0 in `private_file` in `crates/sumi-kurafs/src/pool/compat/data.rs`.
   aarch64's full `test` stops the same way, but has `ktest all` besides. x86 has no other command for all its
   kernel tests, so they need a run with the two left out until the budgets are settled.
 
@@ -478,9 +481,8 @@ machines have no way out.
   extended.
 
 **The documentation:**
-- The phase 11 row of the roadmap in `docs/superpowers/specs/2026-12-06-os-design.md` has been out
-  of date since milestone 3. Milestone 4 left the file alone, because another session had
-  uncommitted edits to it in the main checkout. Update it once those are committed.
+- (Closed in milestone 5.) The phase 11 row of the roadmap in
+  `docs/superpowers/specs/2026-12-06-os-design.md` was out of date since milestone 3.
 - `docs/users/networking/network-tools.md` has no picture of the admin box, though its guidance
   asks for real screenshots. No capture in the repository fits: the pictures under
   `docs/screenshots/` and `docs/users/kurafs/assets/` do not show the box, and
@@ -500,9 +502,17 @@ than milestone 4. The sections above describe them.
   milestone 4, at the same steps. The x86 run left out the two host tests of `sumi-config` that
   fail on main (`consoles_fit_the_memory`,
   `desktop_is_optional_and_only_windowd_keeps_registration`).
+- **The same runs with KuraFS stage 7 merged in** (22 December 2026, `aaa8a993`): aarch64 1130.5 s,
+  x86 1345.3 s, without those two host tests and `no_uid_gates`. The kernel test totals were the
+  same and every case of `stdnet` held. Three boots failed on each: graphical-hd, terminal and
+  terminal-hd. login-persist, rescue-export and rescue-export-pool now pass, so their older
+  entries in this file are closed.
 - `login-persist` types into the menu of `kura restore` after fixed pauses. On a busy machine it
   stopped there once (step 54, aarch64, `712e637f`), and not in the quiet run. Let the script wait
   for the menu instead.
+- `netd` drops an `Accept` without an answer if its buffers cannot be charged
+  (`user-std/netd/src/sockets.rs`, after `release_buffers` in the accept loop). It cannot happen
+  today, as the same amount was released just before. Answer it with an error all the same.
 - Two paths of `std::net` have no test in the repository: a `bind` over several addresses that
   loses its grant (`each_bind`; a harness outside the repository checked it), and `BUSY` from
   `listen` after the port is bound, which gives `ResourceBusy`. The `std` overlay has no host tests

@@ -481,11 +481,11 @@ These behaviours came after those boots: `-z` without `-v` printing its line,
 **Ctrl+C** in `fetch`, `net static`, `net dhcp`, `No route to host` from an
 interface that is up but has no gateway, and `ping` to an address that nobody
 has. They ran in later boots of that day, on both architectures, with the
-code of commit `9c132226`. `nc` and `fetch` moved onto `std::net` after that. The
-same steps passed again on both architectures with commit `4ad9f760`. That `net` and `net route` show no gateway when a
-lease's is outside its network is tested on the host only: no test boot has
-such a lease. `fetch` and `net save` on a full disk, and
-`ifconfig`'s changes, have not been tried in a guest.
+code of commit `9c132226`. `nc` and `fetch` moved onto `std::net` after that.
+The same steps passed again on both architectures with commit `4ad9f760`. That
+`net` and `net route` show no gateway when a lease's is outside its network is
+tested on the host only: no test boot has such a lease. `fetch` and `net save`
+on a full disk, and `ifconfig`'s changes, have not been tried in a guest.
 
 ## Related
 

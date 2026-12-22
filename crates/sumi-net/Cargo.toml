@@ -6,7 +6,7 @@ license.workspace = true
 
 # The socket client (phase 11 networking spec §5.3, §5.7): opens `/svc/net` and speaks
 # `sumi_proto::net` over control channels and one-way streams the client creates and pays for.
-# `no_std` + `alloc`, free of `sumi-rt`: tools, `dnsd` and later `std::net` (as `std`'s fifth
+# `no_std` + `alloc`, free of `sumi-rt`: tools, `dnsd` and `std::net` (as `std`'s fifth
 # Sumi crate) share it. The kernel calls go through the `Kernel` trait: `sumi-sys` on the target,
 # a fake in the host tests.
 

@@ -222,9 +222,10 @@ This is how `dnsd` sends each DNS query. A UDP socket on 0.0.0.0 with port
 `Datagram` with `addr`, `port` and `bytes`. `peek_from` returns the same
 datagram and leaves it for the next call.
 
-An error that arrives for a UDP socket is told once, by the next `recv_from`,
-`peek_from` or `take_error`. The socket then goes on. A TCP connection's error
-repeats on every `read` and `write`.
+`netd` sends no error for a datagram that nobody received, so give `recv_from` a
+deadline. The protocol allows an error on a UDP socket. The client would tell it
+once, by the next `recv_from`, `peek_from` or `take_error`, and the socket would
+go on. A TCP connection's error repeats on every `read` and `write`.
 
 `ping`, in `user-std/tools/src/ping.rs`, is a larger client of this crate. Its
 `Echo` socket sends and receives in the same way.

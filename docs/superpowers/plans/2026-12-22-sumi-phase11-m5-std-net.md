@@ -2,6 +2,12 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**Status (22 December 2026):** all tasks are done: `f6b41250` (`stream_peek`), `4d53e3a9` (shared
+sockets), `85270f80` (`std::net`), `1e111f7a` (`stdnet`), `712e637f` (`nc` and `fetch`) and
+`4ad9f760` (the fix wave), then the documentation. The guest checks passed on x86 and aarch64 with
+`4ad9f760`, and again with KuraFS stage 7 merged in (`aaa8a993`). What is left is in the follow-ups file, under "Left by milestone 5". The checkboxes
+below were not ticked; the commits and the follow-ups file are the record.
+
 **Goal:** A Rust program uses `std::net` on Sumi as it does elsewhere: `TcpStream`,
 `TcpListener`, `UdpSocket` and name lookup. `nc` and `fetch` are its first users. This closes
 phase 11.
