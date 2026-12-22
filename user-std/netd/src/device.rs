@@ -30,12 +30,28 @@
 //!   receive slots are posted once the pool is accepted. A pool answered `BUSY` (the dead
 //!   driver's DMA object is not gone yet, D2) is given up and a fresh one lent after
 //!   [`ATTACH_RETRY_NS`].
+//! - **Next hops** (invariant NET11). smoltcp sends every unicast packet to one made-up address
+//!   ([`crate::onehop::HOP_MAC`]), and the device finds the real one by the packet's IP
+//!   destination ([`crate::neigh`]): it asks, keeps the packet until the answer comes, and
+//!   writes the address in. A packet with no way to its destination is dropped and counted. All
+//!   ARP from the wire ends here, and so does any smoltcp would ever send. Asks and packets
+//!   whose hop answered take free slots before smoltcp gets one.
+//! - **ARP requests for our address** are answered here, a probe from 0.0.0.0 (RFC 5227) too,
+//!   never to a broadcast or multicast address. At most [`ANSWERS_MAX`] slots carry answers at a
+//!   time and as many requests wait; past that a request is dropped (whoever asks, asks
+//!   again), so a flood of them leaves the other slots to the programs.
+//! - **The network's broadcast address** is unknown to smoltcp, whose own network is a `/32`: a
+//!   packet to it is handed on as one to 255.255.255.255 ([`crate::frames::to_all_ones`]), and
+//!   one from it is dropped. The other filters see the packet as it came.
 //! - **Restart** (Review Focus 5, invariant NET7). When the connection closes,
 //!   [`NetDevice::gone`] closes `netd`'s handle to the pool at once and forgets every slot:
 //!   the dead driver's device may still write into slots it held until its DMA object's
 //!   quarantine ends, so that pool is never read, written or lent again. The next
 //!   [`NetDevice::open`] makes a fresh pool. smoltcp's interfaces and sockets are not here and
-//!   live on; TCP retransmits what was lost.
+//!   live on; TCP retransmits what was lost. What waits for a next hop is kept, within
+//!   [`crate::neigh`]'s bounds, and its hop asked for from the start once the next driver is
+//!   ready; the card's own address, which may be another one by then, is written into a packet
+//!   as it leaves.
 //!
 //! Nothing here calls the kernel: the pool and the connection go through [`Sys`], and the
 //! program reads the connection and hands each message to [`NetDevice::message`].
@@ -52,8 +68,12 @@ use sumi_proto::netdev::{
 use sumi_proto::{BUSY, NOT_FOUND, OK, Status};
 
 use crate::Ipv4;
+use crate::conf::gateway_on_network;
 use crate::echo::{broadcasts, drops_echo_request};
-use crate::iface::Applied;
+use crate::frames::{self, Arp, EVERYONE, Flow, Mac};
+use crate::iface::{Applied, ns};
+use crate::neigh::{Dropped, Neighbours, Net, Route, Share};
+use crate::onehop::{HOP_MAC, OneHop};
 use crate::sys::Sys;
 
 /// The bytes of one slot.
@@ -74,6 +94,13 @@ pub const ATTACH_RETRY_NS: u64 = 100_000_000;
 pub const PENDING_MAX: usize = 2 * SLOTS as usize;
 /// How long a send the driver's connection could not take waits to be tried again.
 pub const FLUSH_RETRY_NS: u64 = 10_000_000;
+
+/// The most transmit slots holding answers to ARP requests at a time, and the most requests
+/// waiting for one.
+pub const ANSWERS_MAX: usize = 4;
+
+/// Whose an outgoing packet is, asked only for one that has to wait.
+pub type Owners<'a> = &'a dyn Fn(Flow) -> Share;
 
 /// What `netd` does when its first open of `/dev/net0` fails with `status`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,15 +171,16 @@ pub enum Note {
 /// What the device counted since `netd` started (all connections together).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
-    /// Frames handed to smoltcp.
+    /// Frames taken: handed to smoltcp, or ARP.
     pub rx_frames: u64,
     /// Frames the driver reported sent.
     pub tx_frames: u64,
     /// Received frames dropped: too short or too long, naming a slot the driver did not
     /// hold, or unreadable.
     pub rx_dropped: u64,
-    /// Frames smoltcp made that were not sent: no free slot, a pool write that failed, or a
-    /// refused `Transmit`.
+    /// Frames made here that were not sent: no free slot, a pool write that failed, a refused
+    /// `Transmit`, or no way to their destination. What was dropped while it waited for a next
+    /// hop is counted apart ([`NetDevice::hops_dropped`]).
     pub tx_dropped: u64,
     /// Receive slots a refused `PostRx` held (each ends the connection: module docs).
     pub rx_refused: u64,
@@ -192,6 +220,14 @@ pub struct NetDevice {
     broadcasts: Vec<Ipv4>,
     /// The interface's own addresses now: a frame from one is forged ([`forged_source`], R7).
     own: Vec<Ipv4>,
+    /// The next hops, and what waits for them.
+    neighbours: Neighbours,
+    /// What smoltcp is told of its next hop.
+    one_hop: OneHop,
+    /// Whom to answer that asked for our address, at most [`ANSWERS_MAX`].
+    answers: VecDeque<(Mac, Ipv4)>,
+    /// The transmit slots that carry answers.
+    answer_slots: Vec<u32>,
 }
 
 impl Default for NetDevice {
@@ -224,6 +260,10 @@ impl NetDevice {
             answer_ping: true,
             broadcasts: broadcasts(None),
             own: Vec::new(),
+            neighbours: Neighbours::new(),
+            one_hop: OneHop::default(),
+            answers: VecDeque::new(),
+            answer_slots: Vec::new(),
         }
     }
 
@@ -235,11 +275,22 @@ impl NetDevice {
 
     /// What the receive path needs of the address on the interface (`None` while it has none,
     /// or is down): the broadcast addresses a ping to which is dropped ([`broadcasts`]), and
-    /// its own address, a source no frame from the wire may carry ([`forged_source`]). It
-    /// stands until the next call, driver restarts included.
+    /// its own address, a source no frame from the wire may carry ([`forged_source`]); and the
+    /// network it is on, for the next hops. It stands until the next call, driver restarts
+    /// included. Called right after [`crate::onehop::place`].
     pub fn set_applied(&mut self, applied: Option<&Applied>) {
         self.own = applied.map(|a| a.addr).into_iter().collect();
         self.broadcasts = broadcasts(applied.map(|a| (a.addr, a.prefix)));
+        self.one_hop.set(self.own.clone());
+        self.answers.clear();
+        self.neighbours.set_net(applied.map(|a| {
+            let usable = |g: &Ipv4| gateway_on_network(a.addr, a.prefix, *g);
+            Net {
+                addr: a.addr,
+                prefix: a.prefix,
+                gateway: a.gateway.filter(usable),
+            }
+        }));
     }
 
     pub fn phase(&self) -> Phase {
@@ -260,17 +311,25 @@ impl NetDevice {
         self.counters
     }
 
+    /// The packets dropped while they waited for a next hop.
+    pub fn hops_dropped(&self) -> Dropped {
+        self.neighbours.dropped()
+    }
+
     /// The connection, while there is one.
     pub fn conn(&self) -> Option<Handle> {
         self.conn
     }
 
-    /// When [`NetDevice::tick`] (or the next flush) has something to do.
+    /// When [`NetDevice::tick`] (or the next flush) has something to do. With no slot free an
+    /// ask waits for the driver's `Sent`.
     pub fn poll_at(&self) -> Option<u64> {
-        match (self.retry_at, self.flush_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let ready = self.phase == Phase::Ready;
+        let hops = ready.then(|| self.neighbours.poll_at(self.can_transmit()));
+        [self.retry_at, self.flush_at, hops.flatten()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// How many requests wait for the driver's answer.
@@ -312,6 +371,8 @@ impl NetDevice {
         self.rx_ready.clear();
         self.tx_free.clear();
         self.tx_queued.clear();
+        self.answers.clear();
+        self.answer_slots.clear();
         self.pending.clear();
         self.pending_order.clear();
         self.slot_txid.fill(0);
@@ -352,13 +413,48 @@ impl NetDevice {
         }
     }
 
-    /// Lends a fresh pool once a `BUSY` pool's wait is over.
+    /// Lends a fresh pool once a `BUSY` pool's wait is over, and asks for the next hops due.
     pub fn tick(&mut self, sys: &mut impl Sys, now: u64) {
         if self.retry_at.is_some_and(|at| at <= now) {
             self.retry_at = None;
             if self.attach(sys).is_err() {
                 self.phase = Phase::Refused;
             }
+        }
+        self.send_waiting(sys, now);
+    }
+
+    /// Sends what goes before smoltcp's frames, as long as slots are free: answers to ARP
+    /// requests, asks for next hops, and packets whose hop answered. Gives up the hops whose
+    /// time is over. Nothing without a driver: the asking stands still (module docs,
+    /// "Restart").
+    pub fn send_waiting(&mut self, sys: &mut impl Sys, now: u64) {
+        let (Phase::Ready, Some(mac)) = (self.phase, self.mac) else {
+            return;
+        };
+        if let Some(net) = self.neighbours.net() {
+            let arp = |request, to| Arp {
+                request,
+                mac,
+                from: net.addr,
+                to,
+            };
+            while self.answer_slots.len() < ANSWERS_MAX
+                && self.can_transmit()
+                && let Some((asker, to)) = self.answers.pop_front()
+            {
+                let slot = self.put(sys, &arp(false, to).frame(asker));
+                self.answer_slots.extend(slot);
+            }
+            while let Some(hop) = self.neighbours.next_ask(now, self.can_transmit()) {
+                self.put(sys, &arp(true, hop).frame(EVERYONE));
+            }
+        }
+        while self.can_transmit()
+            && let Some(mut frame) = self.neighbours.next_answered()
+        {
+            frame[6..12].copy_from_slice(&mac);
+            self.put(sys, &frame);
         }
     }
 
@@ -473,6 +569,7 @@ impl NetDevice {
                         self.phase = Phase::Ready;
                         self.rx_repost = (0..RX_SLOTS).collect();
                         self.tx_free = (RX_SLOTS..SLOTS).rev().collect();
+                        self.neighbours.restart();
                         notes.push(Note::Ready {
                             mac,
                             link_up: self.link_up,
@@ -502,8 +599,7 @@ impl NetDevice {
             }
             Pending::Tx(slots) if header.status != OK => {
                 for s in self.still_held(&slots, header.txid) {
-                    self.owner[s as usize] = Owner::Netd;
-                    self.tx_free.push(s);
+                    self.free_tx(s);
                     self.counters.tx_dropped += 1;
                 }
                 notes.push(refused("Transmit"));
@@ -546,11 +642,17 @@ impl NetDevice {
         for &s in slots {
             let ours = (RX_SLOTS..SLOTS).contains(&s) && self.owner[s as usize] == Owner::Driver;
             if ours {
-                self.owner[s as usize] = Owner::Netd;
-                self.tx_free.push(s);
+                self.free_tx(s);
                 self.counters.tx_frames += 1;
             }
         }
+    }
+
+    /// The transmit slot `s` is free again.
+    fn free_tx(&mut self, s: u32) {
+        self.owner[s as usize] = Owner::Netd;
+        self.tx_free.push(s);
+        self.answer_slots.retain(|&a| a != s);
     }
 
     /// Sends what waits: receive slots to post again, and frames to transmit. What the
@@ -602,18 +704,33 @@ impl NetDevice {
         }
     }
 
-    /// The next received frame's bytes (dropping frames that cannot be read, forged
-    /// sources: [`forged_source`], and echo requests: [`drops_echo_request`]); its slot is
-    /// posted again at the next flush.
-    fn next_frame(&mut self, sys: &mut impl Sys) -> Option<Vec<u8>> {
+    /// The next frame for smoltcp: what it must be told of its next hop, if that is due, else
+    /// the next received frame (without those that cannot be read, forged sources:
+    /// [`forged_source`], echo requests: [`drops_echo_request`], and ARP, which ends here); its
+    /// slot is posted again at the next flush.
+    fn next_frame(&mut self, sys: &mut impl Sys, now: u64) -> Option<Vec<u8>> {
+        // Before anything else, and with no pool or slot too: smoltcp must never miss it.
+        if let Some(told) = self.one_hop.next(HOP_MAC, now) {
+            return Some(told);
+        }
         let pool = self.pool?;
         while let Some(f) = self.rx_ready.pop_front() {
             self.rx_repost.push(f.slot);
             let mut bytes = vec![0u8; usize::from(f.len)];
             let at = u64::from(f.slot * SLOT_SIZE) + HDR_LEN as u64;
-            if sys.pool_read(pool, at, &mut bytes).is_ok()
+            let read = sys.pool_read(pool, at, &mut bytes).is_ok();
+            if read && frames::is_arp(&bytes) {
+                self.counters.rx_frames += 1;
+                if self.arp_in(&bytes, now) {
+                    // What waited for this answer goes before anything smoltcp sends now.
+                    self.send_waiting(sys, now);
+                }
+                continue;
+            }
+            if read
                 && !forged_source(&bytes, &self.own)
                 && !drops_echo_request(&bytes, self.answer_ping, &self.broadcasts)
+                && self.broadcast_in(&mut bytes)
             {
                 self.counters.rx_frames += 1;
                 return Some(bytes);
@@ -623,17 +740,95 @@ impl NetDevice {
         None
     }
 
+    /// Hands on a packet to the network's broadcast address as one to 255.255.255.255; `false`
+    /// for one that claims to come from it (module docs).
+    fn broadcast_in(&self, frame: &mut [u8]) -> bool {
+        let Some((src, dst)) = frames::addresses(frame) else {
+            return true;
+        };
+        if self.broadcasts.contains(&src) {
+            return false;
+        }
+        if dst != EVERY_ADDRESS && self.broadcasts.contains(&dst) {
+            frames::to_all_ones(frame);
+        }
+        true
+    }
+
+    /// An ARP frame from the wire: a request for our address is answered, an answer to an ask
+    /// of ours is taken, anything else is ignored. Whether it left something to send.
+    fn arp_in(&mut self, frame: &[u8], now: u64) -> bool {
+        let (Some(arp), Some(net), Some(own)) = (Arp::read(frame), self.neighbours.net(), self.mac)
+        else {
+            return false;
+        };
+        let to_us = frame[..6] == own || frame[..6] == EVERYONE;
+        if !to_us || arp.to != net.addr || !frames::machine(arp.mac, own) || arp.mac == HOP_MAC {
+            return false;
+        }
+        if !arp.request {
+            return self.neighbours.answer(arp.from, arp.mac, now);
+        }
+        let asker = (arp.mac, arp.from);
+        let from_net = net.has(arp.from) && arp.from != net.addr && !net.is_broadcast(arp.from);
+        let queued = (from_net || arp.from == [0; 4])
+            && self.answers.len() < ANSWERS_MAX
+            && !self.answers.contains(&asker);
+        if queued {
+            self.answers.push_back(asker);
+        }
+        queued
+    }
+
+    /// Sends a frame of `len` bytes that smoltcp makes with `f`, to where its next hop really
+    /// is, or keeps it until that is known; `owners` tells whose it is then.
+    fn send_frame<R>(
+        &mut self,
+        sys: &mut impl Sys,
+        owners: Owners,
+        now: u64,
+        len: usize,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> R {
+        let mut frame = vec![0u8; len];
+        let r = f(&mut frame);
+        if frames::is_arp(&frame) {
+            // smoltcp never asks (`crate::onehop`). If it ever did it is told again, and its
+            // made-up next hop stays off the wire.
+            self.one_hop.renew();
+            return r;
+        }
+        if frame.get(..6) == Some(&HOP_MAC[..]) {
+            let route = match frames::addresses(&frame) {
+                Some((_, dst)) => self.neighbours.route(dst, now),
+                None => Route::Nowhere,
+            };
+            match route {
+                Route::Send(mac) => frame[..6].copy_from_slice(&mac),
+                Route::Hold(hop) => {
+                    let share = owners(frames::flow(&frame));
+                    self.neighbours.hold(hop, share, frame, now);
+                    return r;
+                }
+                Route::Nowhere => {
+                    self.counters.tx_dropped += 1;
+                    return r;
+                }
+            }
+        }
+        self.put(sys, &frame);
+        r
+    }
+
     /// Whether smoltcp would get a transmit token now.
     pub fn can_transmit(&self) -> bool {
         self.phase == Phase::Ready && !self.tx_free.is_empty()
     }
 
-    /// Fills a free transmit slot with a frame of `len` bytes made by `f`, and queues it. With
-    /// no free slot, or a frame too long, `f` fills a scratch buffer that is dropped.
-    fn fill<R>(&mut self, sys: &mut impl Sys, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-        let mut buf = vec![0u8; HDR_LEN + len];
-        let r = f(&mut buf[HDR_LEN..]);
-        let slot = match (self.pool, len) {
+    /// Writes `frame` into a free transmit slot and queues it: the slot. With none free, or a
+    /// frame of no length to send, it is dropped and counted.
+    fn put(&mut self, sys: &mut impl Sys, frame: &[u8]) -> Option<u32> {
+        let slot = match (self.pool, frame.len()) {
             (Some(pool), MIN_FRAME..=MAX_FRAME) if self.phase == Phase::Ready => {
                 self.tx_free.pop().map(|s| (pool, s))
             }
@@ -641,30 +836,40 @@ impl NetDevice {
         };
         let Some((pool, slot)) = slot else {
             self.counters.tx_dropped += 1;
-            return r;
+            return None;
         };
         // The header bytes are zeros: no offloads (spec §5.1).
+        let mut buf = vec![0u8; HDR_LEN + frame.len()];
+        buf[HDR_LEN..].copy_from_slice(frame);
         if sys
             .pool_write(pool, u64::from(slot * SLOT_SIZE), &buf)
             .is_err()
         {
             self.tx_free.push(slot);
             self.counters.tx_dropped += 1;
-            return r;
+            return None;
         }
         self.tx_queued.push(Frame {
             slot,
             // At most MAX_FRAME: fits.
-            len: len as u16,
+            len: frame.len() as u16,
         });
-        r
+        Some(slot)
     }
 
-    /// smoltcp's view of this device for one poll.
-    pub fn phy<'a, S: Sys>(&'a mut self, sys: &'a mut S) -> Phy<'a, S> {
-        Phy { dev: self, sys }
+    /// smoltcp's view of this device for one poll. `owners` tells whose a packet is that has to
+    /// wait for its next hop.
+    pub fn phy<'a, S: Sys>(&'a mut self, sys: &'a mut S, owners: Owners<'a>) -> Phy<'a, S> {
+        Phy {
+            dev: self,
+            sys,
+            owners,
+        }
     }
 }
+
+/// 255.255.255.255.
+const EVERY_ADDRESS: Ipv4 = [0xff; 4];
 
 /// Whether `frame` is an IPv4 packet from a loopback address (127/8) or from one of `own`,
 /// the interface's own addresses: no such packet comes from the wire, since the machine
@@ -691,6 +896,7 @@ pub fn forged_source(frame: &[u8], own: &[Ipv4]) -> bool {
 pub struct Phy<'a, S: Sys> {
     dev: &'a mut NetDevice,
     sys: &'a mut S,
+    owners: Owners<'a>,
 }
 
 /// A received frame, already out of its slot.
@@ -705,10 +911,12 @@ impl phy::RxToken for RxToken {
     }
 }
 
-/// A frame to send, written into a free slot when consumed.
+/// A frame to send, routed when consumed: written into a free slot, or kept.
 pub struct TxToken<'a, S: Sys> {
     dev: &'a mut NetDevice,
     sys: &'a mut S,
+    owners: Owners<'a>,
+    now: u64,
 }
 
 impl<S: Sys> phy::TxToken for TxToken<'_, S> {
@@ -716,7 +924,7 @@ impl<S: Sys> phy::TxToken for TxToken<'_, S> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        self.dev.fill(self.sys, len, f)
+        self.dev.send_frame(self.sys, self.owners, self.now, len, f)
     }
 }
 
@@ -730,24 +938,29 @@ impl<S: Sys> phy::Device for Phy<'_, S> {
     where
         Self: 'b;
 
-    fn receive(&mut self, _: Instant) -> Option<(RxToken, TxToken<'_, S>)> {
-        let bytes = self.dev.next_frame(self.sys)?;
+    fn receive(&mut self, at: Instant) -> Option<(RxToken, TxToken<'_, S>)> {
+        let now = ns(at);
+        let bytes = self.dev.next_frame(self.sys, now)?;
         Some((
             RxToken(bytes),
             TxToken {
                 dev: self.dev,
                 sys: self.sys,
+                owners: self.owners,
+                now,
             },
         ))
     }
 
-    fn transmit(&mut self, _: Instant) -> Option<TxToken<'_, S>> {
+    fn transmit(&mut self, at: Instant) -> Option<TxToken<'_, S>> {
         if !self.dev.can_transmit() {
             return None;
         }
         Some(TxToken {
             dev: self.dev,
             sys: self.sys,
+            owners: self.owners,
+            now: ns(at),
         })
     }
 
@@ -770,8 +983,12 @@ pub(crate) mod testing {
     use sumi_proto::{OK, Status};
 
     use super::{HDR_LEN, NetDevice, Note, SLOT_SIZE};
+    use crate::frames::Flow;
+    use crate::neigh::Share;
     use crate::sys::Fake;
 
+    /// Every packet is `netd`'s own.
+    pub const NETD: fn(Flow) -> Share = |_| Share::Netd;
     pub const MAC: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
 
     /// The messages `netd` sent on `conn` since `from`: (header, bytes, handles).
@@ -925,17 +1142,17 @@ mod tests {
         // Not posted again while smoltcp has not taken it.
         dev.flush(&mut fake);
         assert!(posted(&fake, CONN, mark).is_empty());
-        let (rx, _) = dev.phy(&mut fake).receive(T0).expect("a frame");
+        let (rx, _) = dev.phy(&mut fake, &NETD).receive(T0).expect("a frame");
         let got = rx.consume(|b| b.to_vec());
         assert_eq!(got, frame);
-        assert!(dev.phy(&mut fake).receive(T0).is_none());
+        assert!(dev.phy(&mut fake, &NETD).receive(T0).is_none());
         dev.flush(&mut fake);
         assert_eq!(posted(&fake, CONN, mark), [3]);
         assert_eq!(dev.counters().rx_frames, 1);
         // A frame too short to be one is dropped and its slot posted again at once.
         let mark = fake.sent.len();
         dev.message(&received(&[(5, 13)]), 0);
-        assert!(dev.phy(&mut fake).receive(T0).is_none());
+        assert!(dev.phy(&mut fake, &NETD).receive(T0).is_none());
         dev.flush(&mut fake);
         assert_eq!(posted(&fake, CONN, mark), [5]);
         assert_eq!(dev.counters().rx_dropped, 3);
@@ -949,17 +1166,17 @@ mod tests {
         let mut dev = NetDevice::new();
         // No token before the pool is attached.
         dev.open(&mut fake, Handle(CONN)).unwrap();
-        assert!(dev.phy(&mut fake).transmit(T0).is_none());
+        assert!(dev.phy(&mut fake, &NETD).transmit(T0).is_none());
         dev.gone(&mut fake);
         bring_up(&mut dev, &mut fake, CONN, 0);
         let pool = fake.pools_made.last().unwrap().0;
         let tx_slots = (SLOTS - RX_SLOTS) as usize;
         for i in 0..tx_slots {
-            let mut phy = dev.phy(&mut fake);
+            let mut phy = dev.phy(&mut fake, &NETD);
             let tx = phy.transmit(T0).expect("a free slot");
             tx.consume(60, |b| b.fill(i as u8));
         }
-        assert!(dev.phy(&mut fake).transmit(T0).is_none());
+        assert!(dev.phy(&mut fake, &NETD).transmit(T0).is_none());
         let mark = fake.sent.len();
         dev.flush(&mut fake);
         let frames = transmitted(&fake, CONN, mark);
@@ -972,9 +1189,9 @@ mod tests {
         assert!(bytes[..HDR_LEN].iter().all(|&b| b == 0));
         assert!(bytes[HDR_LEN..].iter().all(|&b| b == 0));
         // Still no slot until the driver says one was sent.
-        assert!(dev.phy(&mut fake).transmit(T0).is_none());
+        assert!(dev.phy(&mut fake, &NETD).transmit(T0).is_none());
         dev.message(&sent(&[first]), 0);
-        assert!(dev.phy(&mut fake).transmit(T0).is_some());
+        assert!(dev.phy(&mut fake, &NETD).transmit(T0).is_some());
         assert_eq!(dev.counters().tx_frames, 1);
         // A `Sent` naming a slot `netd` holds frees nothing more.
         dev.message(&sent(&[first, 3]), 0);
@@ -986,14 +1203,14 @@ mod tests {
             0,
         );
         let mut free = 0;
-        while let Some(tx) = dev.phy(&mut fake).transmit(T0) {
+        while let Some(tx) = dev.phy(&mut fake, &NETD).transmit(T0) {
             tx.consume(60, |_| ());
             free += 1;
         }
         assert_eq!(free, tx_slots);
         // A token that finds no slot (taken by the receive token's reply) drops the frame.
         let before = dev.counters().tx_dropped;
-        dev.fill(&mut fake, 60, |_| ());
+        dev.put(&mut fake, &[0; 60]);
         assert_eq!(dev.counters().tx_dropped, before + 1);
     }
 
@@ -1013,13 +1230,16 @@ mod tests {
         // A frame waits and a transmit is queued when the driver goes.
         deliver(&mut fake, old, 0, &[1u8; 60]);
         dev.message(&received(&[(0, 60)]), 0);
-        dev.phy(&mut fake).transmit(T0).unwrap().consume(60, |_| ());
+        dev.phy(&mut fake, &NETD)
+            .transmit(T0)
+            .unwrap()
+            .consume(60, |_| ());
         dev.gone(&mut fake);
         assert_eq!(dev.phase(), Phase::Gone);
         assert!(fake.closed.contains(&CONN) && fake.closed.contains(&old));
         let touched = fake.pool_access.len();
-        assert!(dev.phy(&mut fake).receive(T0).is_none());
-        assert!(dev.phy(&mut fake).transmit(T0).is_none());
+        assert!(dev.phy(&mut fake, &NETD).receive(T0).is_none());
+        assert!(dev.phy(&mut fake, &NETD).transmit(T0).is_none());
         dev.flush(&mut fake);
         // The new driver: a fresh pool, lent on the new connection.
         let conn2 = CONN + 1;
@@ -1047,7 +1267,7 @@ mod tests {
         // Traffic on the new pool; the old one is never touched again.
         deliver(&mut fake, newer, 2, &[2u8; 60]);
         dev.message(&received(&[(2, 60)]), 0);
-        let mut phy = dev.phy(&mut fake);
+        let mut phy = dev.phy(&mut fake, &NETD);
         let (rx, tx) = phy.receive(T0).unwrap();
         assert_eq!(rx.consume(|b| b.to_vec()), vec![2u8; 60]);
         tx.consume(60, |_| ());
@@ -1060,7 +1280,7 @@ mod tests {
         );
         // Nothing of the old connection's slots carried over: every transmit slot is free.
         let mut free = 0;
-        while let Some(tx) = dev.phy(&mut fake).transmit(T0) {
+        while let Some(tx) = dev.phy(&mut fake, &NETD).transmit(T0) {
             tx.consume(60, |_| ());
             free += 1;
         }
@@ -1091,14 +1311,20 @@ mod tests {
         let mut fake = Fake::default();
         let mut dev = NetDevice::new();
         bring_up(&mut dev, &mut fake, CONN, 0);
-        dev.phy(&mut fake).transmit(T0).unwrap().consume(60, |_| ());
+        dev.phy(&mut fake, &NETD)
+            .transmit(T0)
+            .unwrap()
+            .consume(60, |_| ());
         dev.flush(&mut fake);
         let (first, _, _) = last(&fake, CONN, netdev::TRANSMIT);
         let slot = transmitted(&fake, CONN, 0)[0].slot;
         dev.message(&sent(&[slot]), 0);
         // The same slot goes out again, under a newer `Transmit`.
         let mark = fake.sent.len();
-        dev.phy(&mut fake).transmit(T0).unwrap().consume(60, |_| ());
+        dev.phy(&mut fake, &NETD)
+            .transmit(T0)
+            .unwrap()
+            .consume(60, |_| ());
         dev.flush(&mut fake);
         assert_eq!(transmitted(&fake, CONN, mark)[0].slot, slot);
         let before = dev.counters().tx_dropped;
@@ -1108,7 +1334,7 @@ mod tests {
         );
         assert_eq!(dev.counters().tx_dropped, before);
         let mut free = Vec::new();
-        while let Some(tx) = dev.phy(&mut fake).transmit(T0) {
+        while let Some(tx) = dev.phy(&mut fake, &NETD).transmit(T0) {
             tx.consume(60, |_| ());
             free.push(dev.tx_queued.last().unwrap().slot);
         }
@@ -1135,7 +1361,7 @@ mod tests {
         let mark = fake.sent.len();
         dev.flush(&mut fake);
         assert!(posted(&fake, CONN, mark).is_empty());
-        assert!(dev.phy(&mut fake).transmit(T0).is_none());
+        assert!(dev.phy(&mut fake, &NETD).transmit(T0).is_none());
     }
 
     /// A driver that hands slots back but never answers a request cannot grow what `netd`
@@ -1197,6 +1423,209 @@ mod tests {
         );
         assert!(matches!(notes[..], [Note::Trouble(_)]));
         assert_eq!(dev.phase(), Phase::Refused);
-        assert!(dev.phy(&mut fake).transmit(T0).is_none());
+        assert!(dev.phy(&mut fake, &NETD).transmit(T0).is_none());
+    }
+
+    const OUR: Ipv4 = [10, 0, 2, 15];
+    const PEER: Ipv4 = [10, 0, 2, 2];
+    const PEER_MAC: Mac = [0x52, 0x54, 0, 0, 0, 2];
+
+    /// A device that is up, on 10.0.2.15/24 with the gateway 10.0.2.2, its receive slots
+    /// posted.
+    fn on_net() -> (NetDevice, Fake, u64) {
+        let (mut dev, mut fake) = (NetDevice::new(), Fake::default());
+        bring_up(&mut dev, &mut fake, CONN, 0);
+        dev.set_applied(Some(&Applied {
+            addr: OUR,
+            prefix: 24,
+            gateway: Some(PEER),
+            dns: Vec::new(),
+            source: crate::iface::Source::Static,
+        }));
+        dev.flush(&mut fake);
+        let pool = dev.pool.unwrap().0;
+        (dev, fake, pool)
+    }
+
+    /// The driver receives `frame`: what smoltcp gets of it (what it is told of its next hop
+    /// left out).
+    fn receive(dev: &mut NetDevice, fake: &mut Fake, pool: u64, frame: &[u8]) -> Option<Vec<u8>> {
+        dev.flush(fake);
+        deliver(fake, pool, 0, frame);
+        dev.message(&received(&[(0, frame.len() as u16)]), 0);
+        let mut got = std::iter::from_fn(|| dev.next_frame(fake, 0));
+        got.find(|f| Arp::read(f).is_none_or(|a| a.mac != HOP_MAC))
+    }
+
+    /// smoltcp sends `frame`.
+    fn send(dev: &mut NetDevice, fake: &mut Fake, frame: &[u8]) {
+        let tx = dev.phy(fake, &NETD);
+        let tx = TxToken {
+            dev: tx.dev,
+            sys: tx.sys,
+            owners: tx.owners,
+            now: 0,
+        };
+        tx.consume(frame.len(), |b| b.copy_from_slice(frame));
+    }
+
+    /// The frames sent to the driver from its `from`-th on.
+    fn out(dev: &mut NetDevice, fake: &mut Fake, pool: u64, from: usize) -> Vec<Vec<u8>> {
+        dev.send_waiting(fake, 0);
+        dev.flush(fake);
+        let frames = transmitted(fake, CONN, 0);
+        let bytes = |f: &Frame| {
+            let at = (f.slot * SLOT_SIZE) as usize + HDR_LEN;
+            fake.pools[&pool][at..at + usize::from(f.len)].to_vec()
+        };
+        frames[from..].iter().map(bytes).collect()
+    }
+
+    /// A UDP packet, its Ethernet destination `to`.
+    fn packet(to: Mac, src: Ipv4, dst: Ipv4) -> Vec<u8> {
+        let mut f = vec![0u8; 42];
+        f[..6].copy_from_slice(&to);
+        f[12] = 8;
+        f[14] = 0x45;
+        f[23] = 17;
+        f[26..30].copy_from_slice(&src);
+        f[30..34].copy_from_slice(&dst);
+        f
+    }
+
+    fn arp(request: bool, mac: Mac, from: Ipv4, to: Ipv4) -> Arp {
+        Arp {
+            request,
+            mac,
+            from,
+            to,
+        }
+    }
+
+    /// Requests for our address are answered, a probe from 0.0.0.0 too, to the machine that
+    /// asked; never to an address that is not one machine's, nor for another address.
+    #[test]
+    fn arp_requests_for_us_are_answered() {
+        for from in [PEER, [0; 4]] {
+            for to in [MAC, EVERYONE] {
+                let (mut dev, mut fake, pool) = on_net();
+                let ask = arp(true, PEER_MAC, from, OUR).frame(to);
+                assert_eq!(receive(&mut dev, &mut fake, pool, &ask), None);
+                let answer = arp(false, MAC, OUR, from).frame(PEER_MAC);
+                assert_eq!(out(&mut dev, &mut fake, pool, 0), [answer]);
+            }
+        }
+        let multicast = [1, 0, 0x5e, 0, 0, 1];
+        for (mac, from, target, to) in [
+            (EVERYONE, PEER, OUR, MAC),
+            (multicast, PEER, OUR, MAC),
+            ([0; 6], PEER, OUR, MAC),
+            (MAC, PEER, OUR, MAC),
+            (HOP_MAC, PEER, OUR, MAC),
+            (PEER_MAC, OUR, OUR, EVERYONE),
+            (PEER_MAC, [10, 0, 2, 255], OUR, MAC),
+            (PEER_MAC, [10, 0, 3, 1], OUR, MAC),
+            (PEER_MAC, PEER, [10, 0, 2, 16], EVERYONE),
+            (PEER_MAC, PEER, OUR, PEER_MAC),
+        ] {
+            let (mut dev, mut fake, pool) = on_net();
+            let ask = arp(true, mac, from, target).frame(to);
+            assert_eq!(receive(&mut dev, &mut fake, pool, &ask), None);
+            assert!(out(&mut dev, &mut fake, pool, 0).is_empty(), "{ask:?}");
+        }
+    }
+
+    /// However many ask for our address, answers hold at most four slots at a time; the rest
+    /// stay the programs'.
+    #[test]
+    fn a_flood_of_arp_requests_leaves_the_slots() {
+        let (mut dev, mut fake, pool) = on_net();
+        for n in 0..200 {
+            let ask = arp(true, [2, 0, 0, 0, 1, n], [10, 0, 2, 20 + n], OUR);
+            receive(&mut dev, &mut fake, pool, &ask.frame(EVERYONE));
+        }
+        assert_eq!(out(&mut dev, &mut fake, pool, 0).len(), ANSWERS_MAX);
+        assert_eq!(dev.tx_free.len(), (SLOTS - RX_SLOTS) as usize - ANSWERS_MAX);
+        assert_eq!(dev.answers.len(), ANSWERS_MAX);
+        let slots: Vec<u32> = transmitted(&fake, CONN, 0).iter().map(|f| f.slot).collect();
+        dev.message(&sent(&slots), 0);
+        assert_eq!(
+            out(&mut dev, &mut fake, pool, 4).len(),
+            ANSWERS_MAX,
+            "the next"
+        );
+    }
+
+    /// Only an answer from the hop that was asked for, to us, with one machine's address, is
+    /// taken.
+    #[test]
+    fn forged_arp_answers_are_ignored() {
+        let (mut dev, mut fake, pool) = on_net();
+        send(&mut dev, &mut fake, &packet(HOP_MAC, OUR, [10, 0, 2, 50]));
+        let ask = arp(true, MAC, OUR, [10, 0, 2, 50]).frame(EVERYONE);
+        assert_eq!(out(&mut dev, &mut fake, pool, 0), [ask]);
+        let hop = [10, 0, 2, 50];
+        for (mac, from, target, to) in [
+            (PEER_MAC, PEER, OUR, MAC),
+            (PEER_MAC, OUR, OUR, MAC),
+            (PEER_MAC, hop, hop, EVERYONE),
+            (PEER_MAC, hop, OUR, PEER_MAC),
+            (MAC, hop, OUR, MAC),
+            (HOP_MAC, hop, OUR, MAC),
+            (EVERYONE, hop, OUR, MAC),
+            ([1, 0, 0x5e, 0, 0, 1], hop, OUR, MAC),
+            ([0; 6], hop, OUR, MAC),
+        ] {
+            let answer = arp(false, mac, from, target).frame(to);
+            assert_eq!(receive(&mut dev, &mut fake, pool, &answer), None);
+            assert!(out(&mut dev, &mut fake, pool, 1).is_empty(), "{answer:?}");
+        }
+        let answer = arp(false, PEER_MAC, hop, OUR).frame(MAC);
+        receive(&mut dev, &mut fake, pool, &answer);
+        let mut want = packet(PEER_MAC, OUR, hop);
+        want[6..12].copy_from_slice(&MAC);
+        assert_eq!(out(&mut dev, &mut fake, pool, 1), [want]);
+    }
+
+    /// An ARP request smoltcp should ever make stays here, and smoltcp is told again where its
+    /// next hop is.
+    #[test]
+    fn smoltcps_own_arp_stays_here() {
+        let (mut dev, mut fake, pool) = on_net();
+        let told = arp(false, HOP_MAC, OUR, OUR).frame(EVERYONE);
+        assert_eq!(dev.next_frame(&mut fake, 0), Some(told.clone()));
+        assert_eq!(dev.next_frame(&mut fake, 0), None);
+        send(
+            &mut dev,
+            &mut fake,
+            &arp(true, MAC, OUR, OUR).frame(EVERYONE),
+        );
+        assert_eq!(dev.next_frame(&mut fake, 0), Some(told.clone()));
+        assert!(out(&mut dev, &mut fake, pool, 0).is_empty());
+        // Every 30 s too, without a driver.
+        dev.gone(&mut fake);
+        assert_eq!(dev.next_frame(&mut fake, 29_999_999_999), None);
+        assert_eq!(dev.next_frame(&mut fake, 30_000_000_000), Some(told));
+        assert_eq!(dev.next_frame(&mut fake, 30_000_000_000), None);
+    }
+
+    /// A packet to the network's broadcast address is handed on as one to 255.255.255.255; the
+    /// filters see it as it came: a ping, or one from our own address or from the broadcast
+    /// address, is dropped.
+    #[test]
+    fn broadcasts_are_filtered_as_they_came() {
+        const ALL: Ipv4 = [10, 0, 2, 255];
+        let (mut dev, mut fake, pool) = on_net();
+        let mut got = receive(&mut dev, &mut fake, pool, &packet(EVERYONE, PEER, ALL)).unwrap();
+        assert_eq!(got[30..34], EVERY_ADDRESS);
+        got[24..26].fill(0);
+        assert_eq!(got, packet(EVERYONE, PEER, EVERY_ADDRESS));
+        for src in [OUR, ALL, EVERY_ADDRESS] {
+            let forged = packet(EVERYONE, src, ALL);
+            assert_eq!(receive(&mut dev, &mut fake, pool, &forged), None, "{src:?}");
+        }
+        let mut ping = packet(EVERYONE, PEER, ALL);
+        (ping[23], ping[34]) = (1, 8);
+        assert_eq!(receive(&mut dev, &mut fake, pool, &ping), None);
     }
 }

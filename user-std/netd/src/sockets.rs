@@ -62,8 +62,10 @@ use crate::Ipv4;
 use crate::access::{ListenGrant, ListenGrants, may_bind};
 use crate::echo::{self, ECHO_CHARGE, EchoSock};
 use crate::ends::{Held, check_tcp_ends};
+use crate::frames::Flow;
 use crate::iface::{Stack, Which};
 use crate::limits::{Ledger, SocketId};
+use crate::neigh::Share;
 use crate::ports::Ephemeral;
 use crate::sys::Sys;
 use crate::tcp::{
@@ -232,6 +234,17 @@ pub struct Socket {
     gone: bool,
 }
 
+/// An aborted smoltcp socket, whose RST the next poll sends.
+#[derive(Debug)]
+struct Dying {
+    which: Which,
+    h: smoltcp::iface::SocketHandle,
+    /// Whose it was, and its connection, for [`Table::share_of`].
+    app: u64,
+    port: u16,
+    peer: (Ipv4, u16),
+}
+
 /// Every socket and what they share (module docs).
 #[derive(Debug)]
 pub struct Table {
@@ -244,8 +257,8 @@ pub struct Table {
     /// Echo identifiers in use, and the next to try.
     idents: BTreeSet<u16>,
     next_ident: u16,
-    /// smoltcp sockets aborted, removed after the next poll (so their RST goes out).
-    dying: Vec<(Which, smoltcp::iface::SocketHandle)>,
+    /// Removed after the next poll.
+    dying: Vec<Dying>,
     /// The last turn did not settle: the next comes at once.
     again: bool,
     /// The listen grants `netd` serves, which a `Bind` may show (module docs).
@@ -338,6 +351,45 @@ impl Table {
                 }
             })
             .collect()
+    }
+
+    /// Whose an outgoing packet on `net0` is while it waits for its next hop (invariant NET11):
+    /// the app of the socket that sent it, also if this is the reset that ends it. A packet of
+    /// no socket (any more) is `netd`'s own, or the DHCP client's.
+    pub fn share_of(&self, flow: Flow) -> Share {
+        let find = |of: &dyn Fn(&State) -> bool| self.sockets.values().find(|s| of(&s.state));
+        // A port's holder on 127/8 sends nothing on `net0`.
+        let holder = |proto, port| {
+            let held = self.ports.get(&(proto, port))?;
+            let (_, id) = held.iter().find(|(addr, _)| addr[0] != 127)?;
+            self.sockets.get(id)
+        };
+        let app = |s: &Socket| s.app;
+        let owner = match flow {
+            // Of the connections on a listener's port, the one with this peer.
+            Flow::Tcp { port, peer } => find(&|s| match s {
+                State::Conn(c) => {
+                    c.peer == Some(peer) && c.local.map(|l| l.1).or(c.own_port) == Some(port)
+                }
+                _ => false,
+            })
+            .map(app)
+            .or_else(|| {
+                let ended = |d: &&Dying| (d.port, d.peer) == (port, peer);
+                self.dying.iter().find(ended).map(|d| d.app)
+            })
+            .or_else(|| holder(TCP, port).map(app)),
+            Flow::Udp { port, .. } => holder(UDP, port).map(app),
+            Flow::Echo { ident } => {
+                find(&|s| matches!(s, State::Echo(e) if e.ident == ident)).map(app)
+            }
+            Flow::Other => None,
+        };
+        match (owner, flow) {
+            (Some(app), _) => Share::App(app),
+            (None, Flow::Udp { port: 68, .. }) => Share::Dhcp,
+            (None, _) => Share::Netd,
+        }
     }
 
     /// Opens a socket of `kind` for `app` on `control`, the server end of its control channel
@@ -508,12 +560,12 @@ impl Table {
                     self.held.release(id);
                 }
                 if let Some(h) = c.smol {
-                    self.drop_tcp(stack, c.which, h);
+                    self.drop_tcp(stack, s.app, c.which, h);
                 }
             }
             State::Listening { l, accepts } => {
                 for q in l.listening.iter().chain(l.queue.iter()) {
-                    self.drop_tcp(stack, q.which, q.smol);
+                    self.drop_tcp(stack, s.app, q.which, q.smol);
                 }
                 for a in accepts {
                     self.drop_accept(a, sys);
@@ -540,8 +592,15 @@ impl Table {
         self.ledger.close(s.id);
     }
 
-    /// Aborts a TCP socket (one RST if it had a peer) and removes it after the next poll.
-    fn drop_tcp(&mut self, stack: &mut Stack, which: Which, h: smoltcp::iface::SocketHandle) {
+    /// Aborts a TCP socket of `app` (one RST if it had a peer) and removes it after the next
+    /// poll.
+    fn drop_tcp(
+        &mut self,
+        stack: &mut Stack,
+        app: u64,
+        which: Which,
+        h: smoltcp::iface::SocketHandle,
+    ) {
         let Some(set) = stack.sockets(which) else {
             return;
         };
@@ -549,8 +608,16 @@ impl Table {
         if s.state() == tcp::State::Closed {
             set.remove(h);
         } else {
+            let ends = s.local_endpoint().zip(s.remote_endpoint());
+            let (port, peer) = ends.map_or((0, ([0; 4], 0)), |(l, r)| (l.port, endpoint(r)));
             s.abort();
-            self.dying.push((which, h));
+            self.dying.push(Dying {
+                which,
+                h,
+                app,
+                port,
+                peer,
+            });
         }
     }
 
@@ -1242,7 +1309,7 @@ impl Table {
                     self.held.release(id);
                 }
                 if let Some(h) = c.smol {
-                    self.drop_tcp(stack, c.which, h);
+                    self.drop_tcp(stack, s.app, c.which, h);
                 }
             }
             s.watching &= !(W_RX | W_TX);
@@ -1396,7 +1463,7 @@ impl Table {
     ) -> bool {
         let (mut moved, gone) = l.sort(stack);
         for q in gone {
-            self.drop_tcp(stack, q.which, q.smol);
+            self.drop_tcp(stack, s.app, q.which, q.smol);
             self.ledger.release_buffers(s.id, q.buffers);
         }
         // Accepts whose client gave up go before a connection is handed to one (req. of the
@@ -1414,14 +1481,14 @@ impl Table {
                 .map(|set| set.get::<tcp::Socket>(q.smol).state());
             if matches!(state, None | Some(tcp::State::Closed)) {
                 // It ended while it waited: dropped; the accept waits for the next one.
-                self.drop_tcp(stack, q.which, q.smol);
+                self.drop_tcp(stack, s.app, q.which, q.smol);
                 self.ledger.release_buffers(s.id, q.buffers);
                 accepts.push_front(a);
                 continue;
             }
             self.ledger.release_buffers(s.id, q.buffers);
             if self.ledger.charge_buffers(a.id, q.buffers).is_err() {
-                self.drop_tcp(stack, q.which, q.smol);
+                self.drop_tcp(stack, s.app, q.which, q.smol);
                 self.drop_accept(a, sys);
                 continue;
             }
@@ -1713,11 +1780,10 @@ fn drop_outbox(s: &mut Socket, sys: &mut impl Sys) {
 pub fn turn(stack: &mut Stack, table: &mut Table, sys: &mut impl Sys, now: u64) {
     table.again = false;
     for _ in 0..ROUNDS {
-        let dying = std::mem::take(&mut table.dying);
-        stack.poll(sys, now);
-        for (w, h) in dying {
-            if let Some(set) = stack.sockets(w) {
-                set.remove(h);
+        stack.poll_for(sys, now, &|flow| table.share_of(flow));
+        for d in table.dying.drain(..) {
+            if let Some(set) = stack.sockets(d.which) {
+                set.remove(d.h);
             }
         }
         if !table.pump(stack, sys, now) && table.dying.is_empty() {
@@ -1730,7 +1796,10 @@ pub fn turn(stack: &mut Stack, table: &mut Table, sys: &mut impl Sys, now: u64) 
 #[cfg(test)]
 mod tests {
     //! Task 7's tests: the table over a fake kernel ([`Fake`]), with smoltcp over `lo` and,
-    //! for `net0`, a peer interface joined to the fake driver by a wire.
+    //! for `net0`, a peer interface joined to the fake driver by a wire. [`next_hops`] holds
+    //! the tests of NET11.
+
+    mod next_hops;
 
     use std::collections::VecDeque;
 
@@ -1827,6 +1896,12 @@ mod tests {
         seen: usize,
         /// The protocol and destination of every IPv4 packet `net0` sent.
         sent: Vec<(u8, Ipv4)>,
+        /// The driver's connection: another one after a driver restart.
+        conn: u64,
+        /// Every frame `net0` sent, and when.
+        frames: Vec<(u64, Vec<u8>)>,
+        /// The addresses nobody answers ARP for.
+        absent: fn(Ipv4) -> bool,
     }
 
     /// The harness: the stack, the table and the fake kernel, with a clock.
@@ -1934,6 +2009,9 @@ mod tests {
                 rx_free: VecDeque::new(),
                 seen: 0,
                 sent: Vec::new(),
+                conn: CONN,
+                frames: Vec::new(),
+                absent: |_| false,
             });
             h.run();
             h
@@ -2110,7 +2188,7 @@ mod tests {
             };
             let mut moved = false;
             let pool = self.fake.pools_made.last().unwrap().0;
-            let msgs = sent_on(&self.fake, CONN, w.seen);
+            let msgs = sent_on(&self.fake, w.conn, w.seen);
             w.seen = self.fake.sent.len();
             for (h, b, _) in msgs {
                 match h.ordinal {
@@ -2124,6 +2202,11 @@ mod tests {
                             if bytes[12..14] == [0x08, 0x00] {
                                 w.sent.push((bytes[23], bytes[30..34].try_into().unwrap()));
                             }
+                            // Nothing smoltcp says of its next hop reaches the wire.
+                            assert_ne!(bytes[..6], crate::onehop::HOP_MAC);
+                            let asked = bytes[12..14] == [8, 6] && bytes[20..22] == [0, 1];
+                            assert!(!asked || bytes[38..42] != bytes[28..32]);
+                            w.frames.push((self.now, bytes.clone()));
                             w.dev.rx.push_back(bytes);
                             slots.push(f.slot);
                         }
@@ -2141,6 +2224,10 @@ mod tests {
                     _ => {}
                 }
             }
+            let absent = w.absent;
+            w.dev
+                .rx
+                .retain(|f| f[12..14] != [0x08, 0x06] || !absent(f[38..42].try_into().unwrap()));
             w.iface.poll(inst(self.now), &mut w.dev, &mut w.sockets);
             while let Some(frame) = w.dev.tx.pop_front() {
                 let Some(slot) = w.rx_free.pop_front() else {
@@ -3068,7 +3155,7 @@ mod tests {
     /// says so at once, however often it asks: an echo and a datagram are `UNAVAILABLE`, a
     /// connect gets its `Error` (`Unreachable`). The network itself is still reached, and with
     /// a gateway the rest is too. A gateway off the network (only a lease can bring one) is
-    /// none: smoltcp takes no ARP reply from it.
+    /// none: `netd` never asks for its address.
     #[test]
     fn no_route_is_said_at_once() {
         let lease = |gateway| crate::iface::Lease {
@@ -3126,37 +3213,6 @@ mod tests {
         assert!(h.events(c).is_empty(), "still connecting");
     }
 
-    /// A machine that answers ARP late still gets everything that waited for it, however long
-    /// that was; a full socket is `BUSY` meanwhile and drops nothing.
-    #[test]
-    fn packets_wait_for_a_late_arp_answer() {
-        let mut h = H::with_net0();
-        h.clock = false;
-        let wire = h.wire.take();
-        let e = h.socket(Kind::Echo);
-        let u = h.socket(Kind::Udp);
-        for seq in 0..echo::ECHO_PACKETS as u16 {
-            assert_eq!(echo_to(&mut h, e, [10, 0, 2, 2], seq), OK);
-        }
-        for i in 0..udps::UDP_PACKETS {
-            let t = h.send(u, datagram([10, 0, 2, 2], 53, b"query"), &[]);
-            assert_eq!(h.status(u, t), OK, "{i}");
-        }
-        for _ in 0..2 {
-            assert_eq!(echo_to(&mut h, e, [10, 0, 2, 2], 99), BUSY);
-            let t = h.send(u, datagram([10, 0, 2, 2], 53, b"query"), &[]);
-            assert_eq!(h.status(u, t), BUSY);
-            h.advance(10_000 * MS);
-        }
-        h.wire = wire;
-        for _ in 0..3 {
-            h.advance(1_000 * MS);
-        }
-        let want: Vec<u16> = (0..echo::ECHO_PACKETS as u16).collect();
-        assert_eq!(echo_replies(&h, e), want);
-        assert_eq!(on_the_wire(&h, 17), [[10, 0, 2, 2]; udps::UDP_PACKETS]);
-    }
-
     /// With every transmit slot taken by the driver a full socket is `BUSY` for as long as that
     /// lasts, and what it holds goes out when slots come back.
     #[test]
@@ -3190,52 +3246,6 @@ mod tests {
         let sent = &h.wire.as_ref().unwrap().sent;
         let of = sent.iter().filter(|(p, _)| *p == proto);
         of.map(|&(_, dst)| dst).collect()
-    }
-
-    /// Six machines that are there but not in the ARP cache all get what is sent to them, in
-    /// order, though smoltcp asks for one address a second on the whole interface: from one
-    /// socket (where each waits behind the one before) and from a socket each, for datagrams
-    /// and for echoes.
-    #[test]
-    fn six_new_neighbours_are_all_reached() {
-        const LIVE: [Ipv4; 6] = [
-            [10, 0, 2, 50],
-            [10, 0, 2, 51],
-            [10, 0, 2, 52],
-            [10, 0, 2, 53],
-            [10, 0, 2, 54],
-            [10, 0, 2, 55],
-        ];
-        for (kind, proto) in [(Kind::Udp, 17), (Kind::Echo, 1)] {
-            for one in [true, false] {
-                let mut h = H::with_net0();
-                h.clock = false;
-                // The machine on the wire answers for every address.
-                h.wire.as_mut().unwrap().iface.set_any_ip(true);
-                let first = h.socket(kind);
-                let mut socks = vec![first];
-                for (n, dst) in LIVE.into_iter().enumerate() {
-                    if n > 0 && !one {
-                        socks.push(h.socket(kind));
-                    }
-                    let c = *socks.last().unwrap();
-                    if kind == Kind::Echo {
-                        assert_eq!(echo_to(&mut h, c, dst, n as u16), OK);
-                    } else {
-                        let t = h.send(c, datagram(dst, 53, b"query"), &[]);
-                        assert_eq!(h.status(c, t), OK);
-                    }
-                }
-                for n in 0..LIVE.len() {
-                    assert_eq!(on_the_wire(&h, proto), LIVE[..=n], "{kind:?}, one: {one}");
-                    h.advance(1_000 * MS);
-                }
-                if kind == Kind::Echo {
-                    let got: Vec<u16> = socks.iter().flat_map(|&c| echo_replies(&h, c)).collect();
-                    assert_eq!(got, [0, 1, 2, 3, 4, 5], "one: {one}");
-                }
-            }
-        }
     }
 
     /// R7: `lo` keeps `net0`'s address only while `net0` holds it. After `Down`, or a lost

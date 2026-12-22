@@ -22,10 +22,10 @@
 //! smoltcp sees it ([`drops_echo_request`]); an echo *reply* is never dropped, so the replies
 //! to a client's own requests still reach its sockets.
 //!
-//! **A request whose next hop answers no ARP** waits in the socket until it is answered or the
-//! socket closes, and so does everything sent after it, whatever its destination. At most
-//! [`ECHO_PACKETS`] wait; past that an `Echo` is `BUSY`. (It also holds up the new neighbours
-//! of other sockets: invariant NET6.)
+//! **A request whose next hop is not known** leaves the socket all the same and waits in
+//! [`crate::neigh`], at most 3 s; if the hop does not answer it is lost, as a ping without an
+//! answer is (NET11). An `Echo` is `BUSY` only while [`ECHO_PACKETS`] wait in the socket for a
+//! transmit slot.
 
 use std::collections::VecDeque;
 

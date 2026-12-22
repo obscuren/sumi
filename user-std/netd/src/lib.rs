@@ -15,6 +15,8 @@
 //!   kept (NET6).
 //! - [`device`]: the frame protocol to `/dev/net0` and smoltcp's device over it (NET3,
 //!   NET7: a fresh pool after every driver restart).
+//! - [`neigh`]: the next hops of `net0`: who is asked for, how long, and what waits (NET11);
+//!   [`frames`] reads and writes the frames for it, and [`onehop`] keeps smoltcp out of it.
 //! - [`iface`]: the interfaces `lo` and `net0`, DHCP, the static fallback, and the status.
 //! - [`serve`]: the rule that only a request is ever answered (so `netd` never answers its own
 //!   replies read back), and the status reply.
@@ -34,8 +36,11 @@ pub mod conns;
 pub mod device;
 pub mod echo;
 pub mod ends;
+pub mod frames;
 pub mod iface;
 pub mod limits;
+pub mod neigh;
+pub mod onehop;
 pub mod peers;
 pub mod ports;
 pub mod serve;

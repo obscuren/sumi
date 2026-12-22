@@ -146,6 +146,8 @@ impl Session {
             "net sockets\n",
             &["net  no open sockets", "net ended (exit code: 0)"],
         );
+        self.absent();
+        // The first packet to this machine, right after a ping that nothing answered.
         self.run(
             "fetch -o - http://web.test/hello\n",
             &["fetch  sumi fetch ok", "fetch ended (exit code: 0)"],
@@ -184,6 +186,22 @@ impl Session {
                 "host ended (exit code: 1)",
             ],
         );
+    }
+
+    /// A ping to an address nobody has: its requests are lost, and none is refused, though ten
+    /// are more than an echo socket holds (invariant NET11). It takes 10 s: `ping` sends no
+    /// faster than one a second, and waits 1 s for the last.
+    fn absent(&mut self) {
+        let (tag, text) = ("checker", "ping: sendto: ");
+        self.steps.push(Step::Forbid { tag, text });
+        self.run(
+            "ping -c 10 -W 1000 10.0.2.99\n",
+            &[
+                "ping  10 packets transmitted, 0 packets received, 100.0% packet loss",
+                "ping ended (exit code: 2)",
+            ],
+        );
+        self.steps.push(Step::Allow { tag, text });
     }
 
     /// The changes, each granted in the admin box. `net save` comes after `net down` and again
@@ -506,6 +524,7 @@ mod tests {
                 "ping -c 1 10.0.2.15\n",
                 "host web.test\n",
                 "net sockets\n",
+                "ping -c 10 -W 1000 10.0.2.99\n",
                 "fetch -o - http://web.test/hello\n",
                 "nc -z -v 127.0.0.1 80\n",
                 "nc -z -v 127.0.0.1 81\n",
@@ -664,6 +683,35 @@ mod tests {
         }
         let last = steps.iter().rposition(|s| matches!(s, Step::Type(_)));
         assert_eq!(awaited(&steps[last.unwrap()..])[0], awaited(&steps)[0]);
+    }
+
+    /// The ping to an absent address sends more than an echo socket holds, so a request that
+    /// waited in it would make a later one `BUSY`; what `ping` says then fails the boot while it
+    /// runs. The next command goes to a machine on the wire that nothing went to before.
+    #[test]
+    fn an_absent_address_holds_up_nothing() {
+        let steps = login_steps();
+        let line = "ping -c 10 -W 1000 10.0.2.99\n";
+        let typed_at = steps.iter().position(|s| *s == Step::Type(line)).unwrap();
+        let (tag, text) = ("checker", "ping: sendto: ");
+        assert_eq!(steps[typed_at - 1], Step::Forbid { tag, text });
+        let lines = typed(&steps[typed_at..]);
+        assert_eq!(lines[1], "fetch -o - http://web.test/hello\n");
+        let allowed = steps.iter().position(|s| *s == Step::Allow { tag, text });
+        let ended = steps
+            .iter()
+            .position(|s| *s == out("ping ended (exit code: 2)"));
+        assert!(typed_at < ended.unwrap() && ended < allowed);
+        for earlier in typed(&steps[..typed_at]) {
+            assert!(!earlier.contains("web.test") || earlier.starts_with("host "));
+        }
+        assert_ne!(crate::net::ECHO_ADDR, "10.0.2.99");
+        assert_ne!(crate::net::HTTP_ADDR, "10.0.2.99");
+        let echo = include_str!("../../user-std/netd/src/echo.rs");
+        assert!(echo.contains("pub const ECHO_PACKETS: usize = 8;"));
+        let ping = include_str!("../../user-std/tools/src/ping.rs");
+        assert!(ping.contains("Call::Send => \"sendto\""));
+        assert!(ping.contains("format!(\"ping: {call}: {why}\")"));
     }
 
     /// `net grants` says `no listen grants` with or without the grant of the `nc` that listens,

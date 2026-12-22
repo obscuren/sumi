@@ -42,10 +42,10 @@ use crate::{BAD_MESSAGE, HEADER_LEN, Status};
 pub type Ipv4 = [u8; 4];
 
 /// Whether an interface at `addr`/`prefix` can use `gateway`: another machine on its own
-/// network. `netd`'s smoltcp takes no ARP reply from outside the network, so a gateway there
-/// never answers; nor does the interface's own address, or the network's own address or
-/// broadcast address (which a /31 has none of). An interface with a /32 has no network, so no
-/// gateway. `netd` refuses any other gateway in a [`Configure`] with `INVALID`, and in
+/// network. `netd` asks for the address of no machine outside the network, so a gateway there
+/// is never found; nor is one at the interface's own address, or at the network's own address
+/// or broadcast address (which a /31 has none of). An interface with a /32 has no network, so
+/// no gateway. `netd` refuses any other gateway in a [`Configure`] with `INVALID`, and in
 /// `/etc/net.conf`; here so that a client can say so before it asks for a grant.
 #[must_use]
 pub fn gateway_on_network(addr: Ipv4, prefix: u8, gateway: Ipv4) -> bool {

@@ -2457,8 +2457,8 @@ length with a leading zero (`010.0.2.15`, `/024`; a lone `0` and `/0` are
 fine) with its line, and a gateway that is not another machine on the
 interface's own network (the interface's own address, the network's own or
 broadcast address, any address outside it, and so any gateway with a
-`/32`): `netd` cannot reach one, since smoltcp takes no ARP reply from
-outside the network. A `Configure` with such a gateway is `INVALID` from
+`/32`): `netd` cannot reach one, since it asks for the address of no
+machine outside the network (NET11). A `Configure` with such a gateway is `INVALID` from
 every caller and changes nothing, so `Save` never writes one. `Renew`
 starts `net0`'s DHCP client over (the lease held goes, its address dropped
 until a new lease comes; a lease is asked for at once); on a static
@@ -2493,8 +2493,9 @@ replies gets no endless exchange.
 `user-std/netd/src/access.rs`; `FileRead::of`, `Settings`,
 `Settings::file_state`, `apply`, `configure`, `up_without_device`,
 `save` and `renew` in `user-std/netd/src/configure.rs`;
-`NetConf::same_settings`, `NetConf::text`, `save`, `parse_ipv4` and
-`gateway_on_network` in `user-std/netd/src/conf.rs`; `Stack::renew_lease` in
+`NetConf::same_settings`, `NetConf::text`, `save` and `parse_ipv4` in
+`user-std/netd/src/conf.rs`; `gateway_on_network` in
+`crates/sumi-proto/src/net.rs`; `Stack::renew_lease` in
 `user-std/netd/src/iface.rs`; `is_request`, `get_status` and
 `outcome_reply` in `user-std/netd/src/serve.rs`; `Table::open`, `Table::rows`,
 `Table::packet` and `Table::request` in `user-std/netd/src/sockets.rs`;
@@ -2588,27 +2589,15 @@ the same turn they are made, so loopback never waits for an unrelated
 wake. Reopening `/dev/net0` after a driver restart sends the open and
 takes its answer on the port, so it never blocks the loop, and the
 driver's trouble is logged at most 8 lines per 10 s.
-**Known gap: one unanswered next hop holds up address resolution for the
-whole interface.** A datagram or an echo to a machine that answers no ARP waits
-in its socket until it is answered or the socket closes, with everything
-sent after it on that socket (32 datagrams or 8 echoes, `BUSY` past
-that). While it waits, smoltcp, which sends one ARP request a second for
-the whole interface, may give every one of them to that socket, so
-no app reaches a machine on `net0` that is not in the ARP cache yet or
-whose entry ran out (60 s without a packet from it), the gateway
-included. Machines in the cache are still reached. One `ping` of an
-absent address, left running, is enough. `lo` has the same gap: with a
-ping of 127.0.0.2 left waiting, a connection to 127.0.0.1 hangs once `lo`
-has been idle for 60 s. The fix is milestone 4 Task 17.
-Without anyone absent, several new neighbours are asked for one a second
-and all reached.
+A next hop that answers no ARP holds up only what is sent to it, for a
+datagram, an echo and a connect alike (NET11).
 
 *Where* — `Ledger`, `SOCKETS_PER_APP`, `SOCKETS_TOTAL`,
 `BUFFERS_PER_APP` and `BUFFERS_TOTAL` in `user-std/netd/src/limits.rs`,
 `Held` and `check_tcp_ends` in `user-std/netd/src/ends.rs`, `Table` (its
 outbox, `OUTBOX_MAX`, `BACKOFF_NS`) in `user-std/netd/src/sockets.rs`,
 `Conn::pump` and the buffer sizes in `user-std/netd/src/tcp.rs`,
-`LoopDev`, `Stack::poll` and `TROUBLE_LOG_MAX` in
+`LoopDev`, `Stack::poll_for` and `TROUBLE_LOG_MAX` in
 `user-std/netd/src/iface.rs`, `INBOX_MAX` and `INBOX_BYTES` in
 `crates/sumi-net/src/socket.rs`,
 `Loop::reopen` and `Loop::opened` in `user-std/netd/src/program.rs`.
@@ -2620,9 +2609,8 @@ decision's and the table's), `connect_refuses_bad_stream_ends`,
 `replies_read_back_never_loop`, `no_route_connect_holds_its_streams`,
 `listen_backlog_zero_is_refused`, `accepted_replies_respect_the_outbox`,
 `peer_fin_then_local_close_keeps_data`, `unread_bytes_outlive_time_wait`,
-`driver_trouble_is_rate_limited`, `packets_wait_for_a_late_arp_answer`,
-`full_echo_socket_waits_for_the_driver`,
-`six_new_neighbours_are_all_reached` (netd); `inbox_overflow_drops_by_count`,
+`driver_trouble_is_rate_limited`,
+`full_echo_socket_waits_for_the_driver` (netd); `inbox_overflow_drops_by_count`,
 `inbox_keeps_a_byte_budget` (sumi-net).
 *Status* — **tested** on the host. The reopen after a driver restart runs
 in the guest (x86 login boot, NET7); that it never blocks the loop while it
@@ -2644,7 +2632,8 @@ up to 32 s and starting again at 1 s once a driver brought `net0` up; the
 line it logs counts against the driver's trouble limit (8 lines per 10 s).
 The interfaces, their addresses and
 every smoltcp socket stay, so TCP retransmits what was lost in between
-and connections go on. Each time `netd`'s connection to `/dev/net0`
+and connections go on; packets waiting for a next hop are kept too,
+within NET11's bounds. Each time `netd`'s connection to `/dev/net0`
 brings `net0` up again after the first (a new driver after the old one's
 connection closed, or `netd` opening the node again after the driver
 refused it, which may be the same driver), `net0`'s `driver_restarts` in
@@ -2697,8 +2686,10 @@ without a card last ran in a guest on 22 December 2026, before milestone 4
 Task 16 gave the aarch64 machine its card; only host tests show it now
 (`up_without_device_under_r2`, `renew_without_a_device_is_not_found`).
 On the host, `ping` going on
-after it is `run_outlives_netd` (tools), over a stand-in for the network;
-that the real `ping` opens a new socket then is by reading only.
+after it is `run_outlives_netd` (tools), over a stand-in for the network,
+and `the_client_opens_a_new_socket_after_a_reset` runs `ping`'s real client
+over a fake service; only the few lines that join that client to `netd`
+(`Netd` in `user-std/tools/src/ping.rs`) are by reading only.
 
 **NET8. No socket sends or receives a raw frame or raw IP packet.** A
 client has TCP streams, UDP datagrams and echo, nothing else: no socket
@@ -2716,7 +2707,8 @@ an echo request addressed to the machine (ruling R3), on `net0` and on
 setting is `no`, on `net0`'s receive path and on `lo`'s queue. A request
 to a broadcast address (255.255.255.255, `net0`'s subnet broadcast,
 127.255.255.255 on `lo`) is dropped whatever the setting, so `netd` never
-answers a broadcast ping. `net save` keeps `answer_ping = no`, and
+answers a broadcast ping (the filter sees the address the packet came with,
+before NET11 rewrites it). `net save` keeps `answer_ping = no`, and
 `Status` shows the running setting.
 
 *Where* — `Kind` in `crates/sumi-proto/src/net.rs`, `EchoSock` in
@@ -2840,8 +2832,8 @@ it. `Stack::route` picks `lo` for 127.0.0.0/8 and for every address
 so does the rest while `net0` has a gateway on that subnet; without one
 there is no route (`Unreachable` for a connection, `UNAVAILABLE` for a
 datagram and an echo). A lease's gateway off its subnet counts as none and
-is logged. `lo` holds `net0`'s applied addresses as `/32` entries beside
-127.0.0.1/8 while they apply and drops them when they go: a lost lease,
+is logged. `lo` holds `net0`'s applied addresses beside 127.0.0.1
+while they apply and drops them when they go: a lost lease,
 `Down`, a reconfiguration, a new lease or the fallback. One function,
 `Stack::place_address`, puts the address `net0` has now (none while it is
 down) on `net0`, on `lo` and in the frame device's filters together,
@@ -2857,7 +2849,7 @@ unchanged (NET4): `may_bind` still decides over `Stack::frame_addrs`,
 needs a grant though `lo` holds it, and 127.0.0.1 needs none. A ping to
 `net0`'s address is answered on `lo` under the same `answer_ping` setting
 as any other (NET8). smoltcp's default of two addresses per interface
-fits 127.0.0.1/8 and `net0`'s one address. Since the machine reaches its
+fits 127.0.0.1 and `net0`'s one address, each a `/32` there (NET11). Since the machine reaches its
 own address only through `lo`, a packet arriving on `net0` whose source
 is `net0`'s applied address is forged, as a 127/8 source is (NET4): it is
 dropped before smoltcp sees it, whatever its protocol, and counted in
@@ -2886,6 +2878,129 @@ guest, `ping -c 1 10.0.2.15`, `net0`'s own address, got its reply in the
 x86 login boot of 22 December 2026 (milestone 4 Task 12); the log does not
 show which interface carried it. No guest boot sends TCP or UDP to that
 address, or forges it as a source on the wire.
+
+**NET11. A next hop that does not answer holds up only what is sent to
+it.** To send a packet on `net0` its next hop's Ethernet address is needed:
+the destination's on the network, else the gateway's. smoltcp would ask for
+them itself, with one ARP request a second for the whole interface, so one
+machine that does not answer could take every turn and keep every program
+from reaching a new neighbour, by a datagram, an echo or a TCP connect.
+So `netd` finds next hops itself (`neigh.rs`), and smoltcp has none: it
+holds each address of an interface as a `/32`, with everything else behind
+that address, whose own Ethernet address `netd` gives it in ARP replies of
+its own making, first after every change of address and every 30 s. smoltcp
+reads before it sends, so it never misses that entry, however long it was
+idle and with no transmit slot free. On `net0` that address is made up; the
+frame device replaces it by the packet's IP destination, and neither it nor
+an ARP request of smoltcp's reaches the wire (one would stop at the device).
+- *Asking.* A hop not known is asked for at once and then once a second,
+  three times; 3 s after the first ask what waits for it is dropped and
+  counted, and the next packet starts again. While a hop is in the table it
+  is asked for at most once a second, also if all its packets were dropped
+  meanwhile. Two exceptions: with another network, gateway or driver the
+  asking starts over, and a hop that was forgotten to make room is asked
+  for at once when it is needed, so nobody waits longer than its answer
+  takes. That cannot flood the network. To push out one hop, 256 others
+  must have answered or been sent to since it was last used, or in a full
+  table a packet must need a new hop; and to have it asked for again takes
+  one more packet, for it. Any program can send a broadcast packet for each
+  of those itself. A ping each second to an absent address is lost and never
+  `BUSY`. A connect to one ends by its own timeout (`TimedOut` after 75 s).
+- *Known hops.* An answer is good for 60 s. A hop used 30 s after its
+  answer is asked for again while the old address is still used. If it does
+  not answer, three asks at most, it is used to the end of its 60 s and is
+  then like one not known; packets that wait only for a transmit slot by
+  then are still sent to it. 256 are remembered, beside those with packets
+  waiting. Past that the least recently used goes, whoever used it. So a
+  program that reaches hundreds of machines makes the others ask again;
+  their packets then wait for one answer, no longer.
+- *Bounds.* A waiting packet counts for the program (the stamp's app)
+  whose socket sent it, the reset of a connection it gave up too. Packets of
+  no socket (echo replies, resets to a port nobody has) count for `netd`,
+  and the DHCP client's for a share of its own, both bounded like a
+  program's. At most 40 wait per hop
+  and program (a UDP and an echo socket's full buffers), 64 per program,
+  over at most 32 hops not known (a packet for a 33rd is dropped, so a
+  program that scans can hold up its own new neighbours, never another's),
+  and 1,024 in all. A program past its bound loses its own oldest packet;
+  past the total, the program that holds most does. The table has at most
+  4,096 hops, which takes close to a hundred programs. Past that, of the
+  hops only their asker waits for, one of the program asking for most is
+  given up early, so a program that waits for nothing always gets its hop.
+  Whoever forges sources on the network can fill the share of the program
+  that answers them (`netd`'s for echo replies and resets), never another's.
+- *Memory.* The waiting packets take at most 1.6 MB of `netd`'s heap and
+  the full table about 1 MB, charged to no socket. With NET6's 24 MiB of
+  buffers that is well below `netd`'s limit of 48 MiB (`frames:12288` in
+  `user/conf/services-system.conf`).
+- *What ARP is believed.* An address is taken only from a reply to us,
+  from a hop asked for and not yet answered, and only if it is one
+  machine's (not broadcast, multicast, zero, our own or the made-up one).
+  Requests teach nothing, so a forged frame cannot grow the table. Whoever
+  answers first for a hop asked for is believed, as ARP has it.
+- *ARP requests for our address* are answered by the device, a probe from
+  0.0.0.0 too (RFC 5227), never to a broadcast or multicast address.
+  Answers hold at most 4 of the 32 transmit slots at a time.
+- *Broadcast.* A packet to the network's broadcast address goes to every
+  machine. smoltcp, on its `/32`, does not know that address, so a received
+  one is handed on as sent to 255.255.255.255, its IP and UDP checksums
+  adjusted (no UDP checksum stays none, and a later fragment has none);
+  one that claims the address as its source is dropped. The filters of
+  NET8 and NET10 see the packet as it came, and no socket is told the
+  destination.
+- *Changes.* A renewed lease changes nothing. With a new gateway what waits
+  is routed again; without the address it was sent from it is dropped. While
+  the driver is gone what waits is kept and the asking stands still; with
+  the next driver it is routed again and the asking starts over. Whenever
+  packets are routed again, those past a program's 32 hops are dropped and
+  counted. The new card's address is written into each packet as it leaves
+  (NET7).
+- *What is shown* (`Status`, `net`, a socket's address, the choice of the
+  interface) is the real network and gateway, never the `/32`.
+- *`lo`* does the same with its own Ethernet address: a packet to an address
+  of 127/8 that is not the machine's comes round once and is ignored, and
+  never holds up 127.0.0.1 or `net0`'s address.
+
+*Where* — `Neighbours` in `user-std/netd/src/neigh.rs`; `place` and
+`OneHop` in `user-std/netd/src/onehop.rs`; `Arp`, `flow` and `to_all_ones`
+in `user-std/netd/src/frames.rs`; `NetDevice::send_frame`,
+`NetDevice::send_waiting`, `NetDevice::arp_in` and `NetDevice::next_frame`
+in `user-std/netd/src/device.rs`; `Stack::place_address` and `LoopDev` in
+`user-std/netd/src/iface.rs`; `Table::share_of` in
+`user-std/netd/src/sockets.rs`.
+*Checked by* — through the sockets (`sockets/tests/next_hops.rs`):
+`an_absent_hop_holds_up_nobody_else`, `an_open_connection_outlasts_a_scan`,
+`new_neighbours_are_all_reached_at_once` (which replaced
+`six_new_neighbours_are_all_reached`, where they went one a second),
+`packets_wait_for_an_answer_to_three_asks` (which replaced
+`packets_wait_for_a_late_arp_answer`, where they waited without end),
+`a_hop_is_asked_for_once_a_second`, `a_full_share_is_its_own_programs_loss`,
+`a_known_hop_is_asked_again_while_in_use`,
+`smoltcp_never_asks_after_idling_or_without_slots`,
+`held_packets_outlast_a_driver_restart`,
+`held_packets_follow_the_address_and_the_gateway`,
+`dhcp_renews_by_unicast`, `dhcp_rebinds_by_broadcast`,
+`the_networks_broadcast_address_works`, `los_broadcast_address_works`,
+`other_loopback_addresses_hold_up_nothing`, `status_shows_the_real_network`,
+`a_connect_to_an_absent_address_times_out`,
+`a_waiting_packet_is_its_programs`, `a_reset_is_its_programs`,
+`forged_sources_hold_up_no_program`; the device:
+`arp_requests_for_us_are_answered`,
+`a_flood_of_arp_requests_leaves_the_slots`,
+`forged_arp_answers_are_ignored`, `smoltcps_own_arp_stays_here`,
+`broadcasts_are_filtered_as_they_came`; and the tests of `neigh.rs` (each
+bound, the total, the full table, the times, a restart and a new network;
+`a_scan_that_is_answered_locks_out_nobody`,
+`a_program_that_pushes_hops_out_delays_nobody`,
+`a_hop_is_pushed_out_by_256_others`,
+`hops_shared_among_programs_do_not_lock_the_table`; and
+`a_random_walk_keeps_the_table_right`, which reaches the bounds and compares
+all its parts on the way) and `frames.rs` (the checksums).
+*Status* — **tested** on the host (phase 11 milestone 4 Task 17). The login
+boot has a step for it (`an_absent_address_holds_up_nothing` pins it, xtask):
+ten pings to an absent address are all lost and none refused, and the next
+command reaches a machine on the wire that nothing went to before. No guest
+boot has run it yet.
 
 ## Trust assumptions
 

@@ -14,9 +14,8 @@
 //!   in `netd` for the client.
 //! - **Datagrams out** are refused `BUSY` while smoltcp's send buffer is full, and `INVALID`
 //!   past what the route carries in one packet (no IP fragmentation: [`max_payload`]). One
-//!   whose next hop answers no ARP waits there until it is answered or the socket closes, and
-//!   so does everything sent after it, whatever its destination. (It also holds up the new
-//!   neighbours of other sockets: invariant NET6.)
+//!   whose next hop is not known leaves the socket all the same and waits in [`crate::neigh`],
+//!   at most 3 s; if the hop does not answer it is lost, and nobody else is held up (NET11).
 //!
 //! Buffers: [`UDP_BUFFER`] bytes each way per smoltcp socket, charged at the bind for every
 //! interface the socket serves.
