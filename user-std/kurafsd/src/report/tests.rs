@@ -140,3 +140,43 @@ fn a_closed_connection_is_forgotten() {
     assert_eq!(u.open(&args(Some(1), 2, "", 0)), Err(IO));
     assert!(u.at.is_empty());
 }
+
+/// A missing GPT can expose one service to rescued. It never gives
+/// the console a directory, a block device or an installation grant.
+#[test]
+fn only_blank_rescue_exposes_the_installation_endpoint() {
+    use sumi_proto::rescue::{RESCUE_GID, RESCUE_UID};
+    let who = sumi_abi::Stamp {
+        pid: 3,
+        app: 5,
+        uid: RESCUE_UID,
+        gid: RESCUE_GID,
+        ..Default::default()
+    };
+    let blank = StorageReport::NoPool(NoPoolClass::Blank);
+    for (mut u, allowed) in [
+        (Unmounted::new(blank), false),
+        (Unmounted::rescue(STOPPED), false),
+        (
+            Unmounted::rescue(StorageReport::NoPool(NoPoolClass::NoPartition)),
+            false,
+        ),
+        (Unmounted::rescue(blank), true),
+    ] {
+        assert_eq!(u.open(&args(None, 1, "sys", NODE)), Ok(kind::DIR));
+        let mut q = args(Some(1), 2, sumi_proto::kura::rescue::blank::NODE, 0);
+        assert_eq!(u.open(&q), Err(IO));
+        q.on_behalf_of = Some(&who);
+        q.flags = WRITE;
+        assert_eq!(u.open(&q), Err(IO));
+        q.flags = 0;
+        assert_eq!(
+            u.open(&q),
+            if allowed { Ok(kind::SERVICE) } else { Err(IO) }
+        );
+        assert_eq!(u.installer(2), allowed);
+        assert_eq!(u.open(&args(Some(2), 3, "", 0)), Err(IO));
+        u.closed(2);
+        assert!(!u.installer(2));
+    }
+}

@@ -100,6 +100,10 @@ cargo test --locked --offline -p sumi-kurafs --lib tests::snapshot::recovery
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p sumi-recovery -p tools
 ```
 
+Check that the filters ran the intended tests. The snapshot command skips
+two capacity tests by default, `eight_mib_copy_and_reopen` and
+`thousand_entry_publication`. Report those separately from the tests that ran.
+
 Run the [interruption experiment](../../engineering/kurafs/file-recovery.md)
 and the [qualification commands](../../superpowers/plans/2026-12-15-sumi-kura-stage5-m-restore-plan.md#test-selection)
 for the affected paths. In particular, use `cargo xtask desktop-pressure`

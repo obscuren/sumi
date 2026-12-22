@@ -123,13 +123,16 @@ pub struct Confirm {
 
 impl Confirm {
     /// The confirmation of `action` on `target`, or `None` when `action` needs no confirmation
-    /// ([`Confirmation::None`]) or is a rewind, whose code is its preview's
-    /// ([`Confirm::rewind`]), not the target's.
+    /// ([`Confirmation::None`]) or requires a separate preview. Rewind
+    /// gets its code from [`Confirm::rewind`]. Blank installation binds
+    /// a launch serial instead of a GPT device or pool identifier.
     pub fn new(action: Action, target: &Target) -> Option<Confirm> {
         let phrase = match action.confirmation() {
             Confirmation::None => return None,
             Confirmation::Affirm => None,
-            Confirmation::Typed if action == Action::Rewind => return None,
+            Confirmation::Typed if matches!(action, Action::Rewind | Action::InstallBlank) => {
+                return None;
+            }
             Confirmation::Typed => Some(format!("{} {}", action.verb()?, target.short_id())),
         };
         Some(Confirm {
@@ -147,14 +150,22 @@ impl Confirm {
     /// up, and the engine still compares its whole binding after the phrase matches.
     pub fn rewind(target: &Target, phrase: &str) -> Option<Confirm> {
         target.pool?;
-        let code = phrase.strip_prefix("REWIND ")?.as_bytes();
-        let hex = |b: &u8| b.is_ascii_digit() || (b'A'..=b'F').contains(b);
-        let ok = code.len() == 9 && code[4] == b'-' && code[..4].iter().chain(&code[5..]).all(hex);
-        ok.then(|| Confirm {
+        Self::is_rewind_phrase(phrase).then(|| Confirm {
             action: Action::Rewind,
             target: *target,
             phrase: Some(phrase.into()),
         })
+    }
+
+    /// Validate the shape of the phrase before showing it. The recovery
+    /// menu has a ticket only. Storage retains the actual [`Target`] and
+    /// checks both that binding and the typed bytes under exclusion.
+    pub fn is_rewind_phrase(phrase: &str) -> bool {
+        let Some(code) = phrase.strip_prefix("REWIND ").map(str::as_bytes) else {
+            return false;
+        };
+        let hex = |b: &u8| b.is_ascii_digit() || (b'A'..=b'F').contains(b);
+        code.len() == 9 && code[4] == b'-' && code[..4].iter().chain(&code[5..]).all(hex)
     }
 
     pub fn action(&self) -> Action {

@@ -1,8 +1,6 @@
-//! The menu program (6J-7): arguments, keys, the screens and their jobs, the gating by access
-//! (nothing that writes ever runs; ReadOnly and other read-only accesses still preview the
-//! rewind; Inspect and Check wait for the owner's recovery read, `ADMIN_READS`), the disabled
-//! entries with their reasons, and the jobs' questions over a fake link (only read-only
-//! requests are ever sent).
+//! Exercise the real key routes, including one explicit prompt per
+//! protected read, cancellation, stale replies and public-only workers.
+//! A fake pool checks the wire requests and their transport separately.
 
 use super::*;
 use std::sync::atomic::AtomicBool;
@@ -10,8 +8,8 @@ use std::sync::atomic::AtomicBool;
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::kura::rescue::RewindAsk;
 use sumi_proto::kura::{self, Op, Page, PoolState, Request, Row};
-use sumi_proto::{BAD_MESSAGE, BUSY, IO, OK, Status};
-use sumi_rescue::{ADMIN_READS, CONSOLE_ACCESS, NO_RECOVERY_READ, preview_gate};
+use sumi_proto::{BAD_MESSAGE, BUSY, CANCELLED, IO, NOT_FOUND, Status, UNAVAILABLE};
+use sumi_rescue::{CONSOLE_ACCESS, preview_gate};
 
 use link::Link;
 
@@ -35,23 +33,11 @@ fn list() -> RewindView {
     }
 }
 
-/// Enter on the rewind from the menu screen. While the administrator's reads are off it is
-/// disabled (Enter does nothing, with the recovery read's reason or a safety one), so the list
-/// screen is opened as Enter would open it with them on: the screens behind it are what the
-/// owner's "yes" enables.
+/// Without the local rescan route only a protected list is offered.
 fn open_rewind(app: &mut App) -> Job {
     focus(app, Action::Rewind);
-    let why = app.menu().focused().reason.expect("the rewind never runs");
-    if ADMIN_READS {
-        return app.key(Key::Enter);
-    }
-    assert_eq!(app.key(Key::Enter), Job::None);
-    assert!(matches!(app.screen, Screen::Menu));
-    assert_eq!(
-        preview_gate(app.menu().cause(), app.menu().access()),
-        app.menu().access().no_read().or(Some(NO_RECOVERY_READ))
-    );
-    app.roots(why)
+    assert!(!app.menu().focused().enabled());
+    app.key(Key::Enter)
 }
 
 /// Focus `action` in the menu screen (the test must be on it).
@@ -64,6 +50,82 @@ fn focus(app: &mut App, action: Action) {
         app.key(Key::Down);
     }
     panic!("{action:?} not found");
+}
+
+#[test]
+fn local_controls_require_a_live_route_and_explicit_choice() {
+    for (action, status) in [
+        (Action::Rescan, 11),
+        (Action::Restart, 12),
+        (Action::ShutDown, 13),
+    ] {
+        for access in Access::ALL {
+            let mut app = App::new(Cause::NoDevice, access);
+            assert!(!app.menu().item(action).enabled());
+            app = App::console(Cause::NoDevice, access, true, false);
+            assert!(app.menu().item(action).enabled());
+            focus(&mut app, action);
+            assert_eq!(app.key(Key::Enter), Job::None);
+            assert!(app.render(80, 25).join("\n").contains("> Cancel"));
+            assert!(!app.can_choose(None));
+            assert!(!app.can_choose(Some((20, 12))));
+            assert!(!app.can_choose(Some((80, 3))));
+            assert!(app.can_choose(Some((24, 12))));
+            assert_eq!(app.key(Key::Enter), Job::None);
+            assert!(matches!(app.screen, Screen::Menu));
+            for key in [Key::Enter, Key::Down, Key::Escape, Key::Enter, Key::Down] {
+                assert_eq!(app.key(key), Job::None);
+            }
+            assert_eq!(app.key(Key::Enter), Job::Exit(status));
+        }
+    }
+}
+
+#[test]
+fn the_smallest_confirmation_always_shows_what_will_happen() {
+    for (action, warning) in [
+        (Action::Rescan, "clear /tmp"),
+        (Action::Restart, "restart Sumi"),
+        (Action::ShutDown, "shut down"),
+    ] {
+        let mut app = App::console(Cause::BadSystemConfig, Access::Admitted, true, false);
+        focus(&mut app, action);
+        for key in [Key::Enter, Key::Down] {
+            assert_eq!(app.key(key), Job::None);
+            let lines = app.render(24, 12);
+            assert!(lines.len() <= 12);
+            let screen = lines.join(" ");
+            assert!(screen.contains(warning), "{screen}");
+            assert!(!screen.contains("Nothing is changed"));
+            assert!(screen.contains("Cancel"));
+            assert!(screen.contains(action.label()));
+            let choice = if key == Key::Enter {
+                "Cancel"
+            } else {
+                action.label()
+            };
+            assert!(screen.contains(&format!("> {choice}")));
+        }
+    }
+}
+
+#[test]
+fn a_missing_view_does_not_promise_browsing_or_start_a_read() {
+    let mut app = App::console(Cause::NoSystem, Access::Admitted, true, true);
+    assert_eq!(app.menu().cause(), Cause::NoSystem);
+    assert_eq!(app.start(), Job::None);
+    for action in [
+        Action::Browse,
+        Action::Inspect,
+        Action::Check,
+        Action::Rewind,
+    ] {
+        focus(&mut app, action);
+        assert!(!app.menu().focused().enabled());
+        assert_eq!(app.key(Key::Enter), Job::None);
+        assert!(matches!(app.screen, Screen::Menu));
+    }
+    assert!(app.render(80, 25).join("\n").contains("No pool view"));
 }
 
 #[test]
@@ -131,7 +193,13 @@ fn every_action_shows_with_its_reason() {
             let menu = app.menu().clone();
             let text = app.render(80, 60).join("\n");
             for item in menu.items() {
-                let off = if item.enabled() { "" } else { " (unavailable)" };
+                let off = if item.enabled() {
+                    ""
+                } else if item.action == Action::Rewind && preview_gate(cause, access).is_none() {
+                    " (preview only)"
+                } else {
+                    " (unavailable)"
+                };
                 assert!(
                     text.contains(&format!("{}{off}", item.action.label())),
                     "{cause:?} {access:?} {item:?}"
@@ -145,6 +213,13 @@ fn every_action_shows_with_its_reason() {
                 focus(&mut app, item.action);
                 let text = app.render(200, 60).join("\n");
                 match item.reason {
+                    Some(why) if item.action == Action::Rewind && app.reads() => {
+                        assert!(
+                            text.contains(&format!("Rewind is disabled. {why}")),
+                            "{text}"
+                        );
+                        assert!(!text.contains("Rewind the pool (unavailable)"), "{text}");
+                    }
                     Some(why) => assert!(text.contains(&format!("Unavailable: {why}")), "{text}"),
                     None => assert!(!text.contains("Unavailable: "), "{text}"),
                 }
@@ -154,9 +229,6 @@ fn every_action_shows_with_its_reason() {
     let app = App::new(Cause::Asked, Access::Admitted);
     for action in [
         Action::Repair,
-        Action::Export,
-        Action::Trial,
-        Action::Reinstall,
         Action::Format,
         Action::EraseInstall,
         Action::Rescan,
@@ -170,19 +242,18 @@ fn every_action_shows_with_its_reason() {
             "{action:?}"
         );
     }
-    let rewind = app.menu().item(Action::Rewind).reason;
-    if ADMIN_READS {
-        assert_eq!(rewind, Some(NOT_IN_THIS_VERSION));
-    } else {
-        assert_eq!(rewind, Some(NO_RECOVERY_READ));
+    for action in [Action::Trial, Action::Rewind, Action::Reinstall] {
+        assert_eq!(
+            app.menu().item(action).reason,
+            Some(sumi_rescue::LOCAL_ONLY)
+        );
     }
 }
 
-/// Under every cause and access, Enter on every item starts only read-only work, shows the
-/// console notice, or exits for the shell; nothing that writes runs or asks to confirm, and
-/// a pool is asked only when it may be read.
+/// Enter can ask the operator for an export only on a readable pool.
+/// Without control there is no rescan route after a source action.
 #[test]
-fn nothing_that_writes_ever_runs() {
+fn without_local_control_only_the_second_disk_can_be_offered_for_writes() {
     for cause in Cause::ALL {
         for access in ACCESSES {
             let probe = App::new(cause, access);
@@ -200,24 +271,28 @@ fn nothing_that_writes_ever_runs() {
                 }
                 let action = app.menu().focused().action;
                 let job = app.key(Key::Enter);
-                match job {
-                    Job::None => {}
-                    // Only with the owner's recovery read.
-                    Job::Start(_, Work::Inspect) if ADMIN_READS => {
-                        assert_eq!(action, Action::Inspect)
+                match (reads, action, job) {
+                    (true, Action::Export, Job::Export(id)) => {
+                        assert_eq!(id, app.job);
+                        app.update(id, Update::Done(vec!["Cancelled.".into()]));
+                        assert!(app.render(80, 25).join(" ").contains("Cancelled."));
+                        assert_eq!(app.key(Key::Escape), Job::None);
+                        assert_eq!(app.menu().focused().action, action);
                     }
-                    Job::Start(_, Work::Check) if ADMIN_READS => assert_eq!(action, Action::Check),
-                    Job::Start(_, Work::Rewind(None)) => {
-                        assert_eq!(action, Action::Rewind);
+                    (true, Action::Export, _) => panic!("missing export flow"),
+                    (true, Action::Inspect, Job::Prompt(_, Protected::Inspect)) => {}
+                    (true, Action::Check, Job::Start(_, Work::Check)) => {}
+                    (true, Action::Rewind, Job::Prompt(_, Protected::Rewind(None))) => {
                         assert_eq!(preview_gate(cause, access), None);
                     }
-                    other => panic!("{cause:?} {access:?} {action:?}: {other:?}"),
+                    (true, Action::Inspect | Action::Check | Action::Rewind, _) => {
+                        panic!("missing read for {cause:?} {access:?} {action:?}")
+                    }
+                    (_, _, Job::None) => {}
+                    _ => panic!("{cause:?} {access:?} {action:?}: {job:?}"),
                 }
-                if matches!(job, Job::Start(..)) {
-                    assert!(reads, "{cause:?} {access:?} {action:?}");
-                }
-                // A writer runs nothing; the rewind at most previews, read-only.
-                if action.writes() && action != Action::Rewind {
+                // A source writer runs nothing. Rewind at most previews.
+                if action.writes() && !matches!(action, Action::Rewind | Action::Export) {
                     assert_eq!(job, Job::None, "{action:?}");
                     assert!(matches!(app.screen, Screen::Menu));
                 }
@@ -226,35 +301,33 @@ fn nothing_that_writes_ever_runs() {
     }
 }
 
-/// A ReadOnly pool (and a degraded one, which the boot admits as Admitted) previews the
-/// rewind; the rewind's reason on ReadOnly is the safety one, not the version's. Inspect and
-/// Check say the recovery read is not built, and run nothing (with `ADMIN_READS` on, they run).
+/// The public scan, protected report and protected list are reachable from
+/// the real menu. The disabled write keeps its safety reason on ReadOnly.
 #[test]
 fn a_read_only_pool_reads_but_never_writes() {
     for access in [Access::ReadOnly, Access::Admitted] {
         let mut app = App::new(Cause::Asked, access);
-        for (action, work) in [
-            (Action::Inspect, Work::Inspect),
-            (Action::Check, Work::Check),
-        ] {
-            focus(&mut app, action);
-            let job = app.key(Key::Enter);
-            if ADMIN_READS {
-                assert!(matches!(job, Job::Start(_, w) if w == work), "{job:?}");
-                app.key(Key::Escape);
-                continue;
-            }
-            assert_eq!(job, Job::None, "{access:?} {action:?}");
-            assert!(matches!(app.screen, Screen::Menu));
-            let text = app.render(200, 60).join("\n");
-            assert!(
-                text.contains(&format!("Unavailable: {NO_RECOVERY_READ}")),
-                "{text}"
-            );
-        }
+        assert_eq!(app.menu().focused().action, Action::Browse);
+        focus(&mut app, Action::Inspect);
+        assert!(app.render(80, 25).join(" ").contains("administrator"));
+        assert!(matches!(
+            app.key(Key::Enter),
+            Job::Prompt(_, Protected::Inspect)
+        ));
+        assert_eq!(app.key(Key::Escape), Job::Cancel);
+        focus(&mut app, Action::Check);
+        assert!(app.render(80, 25).join(" ").contains("No password needed."));
+        assert!(matches!(app.key(Key::Enter), Job::Start(_, Work::Check)));
+        assert_eq!(app.key(Key::Escape), Job::Cancel);
+        focus(&mut app, Action::Rewind);
+        let text = app.render(80, 25).join(" ");
+        assert!(
+            text.contains("earlier states") && text.contains("administrator"),
+            "{text}"
+        );
         assert!(matches!(
             open_rewind(&mut app),
-            Job::Start(_, Work::Rewind(None))
+            Job::Prompt(_, Protected::Rewind(None))
         ));
         let text = app.render(200, 60).join("\n");
         let why = app.menu().item(Action::Rewind).reason.unwrap();
@@ -306,14 +379,12 @@ fn the_shell_and_browsing_say_what_the_console_reads() {
 /// A job's page shows progress, then its result; Escape stops a running one (its later
 /// updates are dropped) and leaves a finished one; the header's pool line comes from the
 /// status job whenever it answers.
-///
-/// Inspect and Check are disabled while `ADMIN_READS` is off, so their pages are opened
-/// directly here: the page logic is what the owner's "yes" would enable.
 #[test]
 fn jobs_update_their_page_and_stale_updates_are_dropped() {
     let mut app = App::new(Cause::Asked, Access::Admitted);
     assert!(app.render(80, 40).join("\n").contains("Pool: asking…"));
-    let Job::Start(id, Work::Check) = app.page("Check", Work::Check) else {
+    focus(&mut app, Action::Check);
+    let Job::Start(id, Work::Check) = app.key(Key::Enter) else {
         panic!()
     };
     app.update(
@@ -330,7 +401,7 @@ fn jobs_update_their_page_and_stale_updates_are_dropped() {
     assert!(!app.render(80, 40).join("\n").contains("late"));
     assert!(matches!(app.screen, Screen::Menu));
     // A new check's page takes none of the stopped one's answers.
-    let Job::Start(again, Work::Check) = app.page("Check", Work::Check) else {
+    let Job::Start(again, Work::Check) = app.key(Key::Enter) else {
         panic!()
     };
     assert_ne!(again, id);
@@ -350,27 +421,37 @@ fn jobs_update_their_page_and_stale_updates_are_dropped() {
     app.update(id, Update::Pool("wrong".into()));
     assert!(!app.render(80, 40).join("\n").contains("wrong"));
     // Inspect: done, then Enter goes back.
-    let Job::Start(id, Work::Inspect) = app.page("Inspect", Work::Inspect) else {
+    focus(&mut app, Action::Inspect);
+    let Job::Prompt(id, Protected::Inspect) = app.key(Key::Enter) else {
         panic!()
     };
     app.update(
         id,
         Update::Done(vec!["Pool healthy.".into(), "Report.".into()]),
     );
+    app.update(id, Update::Progress("stale".into()));
+    app.update(id, Update::Done(vec!["late".into()]));
     let text = app.render(80, 40).join("\n");
     assert!(text.contains("Report.") && text.contains("Enter or Escape goes back"));
     assert_eq!(app.key(Key::Down), Job::None);
     assert_eq!(app.key(Key::Enter), Job::None);
     assert!(matches!(app.screen, Screen::Menu));
+    assert!(!app.render(80, 40).join(" ").contains("Report."));
+    let Job::Prompt(fresh, Protected::Inspect) = app.key(Key::Enter) else {
+        panic!()
+    };
+    assert_ne!(id, fresh);
+    app.update(id, Update::Done(vec!["Report.".into()]));
+    assert!(!app.render(80, 40).join(" ").contains("Report."));
 }
 
 /// The rewind list starts on the first eligible state; Enter on a refused one does nothing,
 /// on an eligible one asks for its preview; the preview shows the export offer and the
-/// rewind's reason, never a confirmation; Escape goes back to the list, then the menu.
+/// rewind's reason, never a confirmation; Escape forgets the protected results.
 #[test]
 fn the_rewind_preview_is_read_only() {
     let mut app = App::new(Cause::Asked, Access::ReadOnly);
-    let Job::Start(id, Work::Rewind(None)) = open_rewind(&mut app) else {
+    let Job::Prompt(id, Protected::Rewind(None)) = open_rewind(&mut app) else {
         panic!()
     };
     assert!(app.render(80, 40).join("\n").contains("Asking…"));
@@ -384,11 +465,12 @@ fn the_rewind_preview_is_read_only() {
     assert!(text.contains(PREVIEW_ONLY));
     app.key(Key::Up);
     assert!(app.render(80, 40).join("\n").contains("> commit 9"));
+    assert!(app.render(32, 24).join(" ").contains("too new"));
     assert_eq!(app.key(Key::Enter), Job::None);
     app.key(Key::Down);
     app.key(Key::Down);
     assert!(app.render(80, 40).join("\n").contains("> commit 7"));
-    let Job::Start(pid, Work::Rewind(Some(r))) = app.key(Key::Enter) else {
+    let Job::Prompt(pid, Protected::Rewind(Some(r))) = app.key(Key::Enter) else {
         panic!()
     };
     assert_eq!(r, root(7));
@@ -408,20 +490,26 @@ fn the_rewind_preview_is_read_only() {
     assert!(text.contains(&format!("The rewind itself: {why}")));
     assert!(!text.contains("REWIND "), "{text}");
     assert_eq!(app.key(Key::Escape), Job::None);
-    assert!(app.render(80, 40).join("\n").contains("> commit 7"));
-    assert_eq!(app.key(Key::Escape), Job::None);
     assert!(matches!(app.screen, Screen::Menu));
-    // A refusal is text (a new menu: this one keeps the list it read).
-    let mut app = App::new(Cause::Asked, Access::ReadOnly);
-    let Job::Start(id, _) = open_rewind(&mut app) else {
+    assert!(!app.render(80, 40).join(" ").contains("commit"));
+    // A denial offers no retry by itself.
+    let Job::Prompt(id, _) = open_rewind(&mut app) else {
         panic!()
     };
-    app.update(
-        id,
-        Update::Rewind(Err("No answer: the disk could not be read (-105).".into())),
+    app.update(id, Update::Rewind(Err("Access remains locked.".into())));
+    assert!(
+        app.render(80, 40)
+            .join("\n")
+            .contains("Access remains locked.")
     );
-    assert!(app.render(80, 40).join("\n").contains("could not be read"));
     assert_eq!(app.key(Key::Enter), Job::None);
+    // A second answer must not replace the denial.
+    app.update(id, Update::Rewind(Ok(list())));
+    assert!(!app.render(80, 40).join(" ").contains("commit"));
+    assert_eq!(app.key(Key::Escape), Job::None);
+    let Job::Prompt(id, _) = open_rewind(&mut app) else {
+        panic!()
+    };
     // A list whose lines were cut gets a line per state.
     let mut cut = list();
     cut.text = "Pool X.\n(more not shown)".into();
@@ -433,107 +521,83 @@ fn the_rewind_preview_is_read_only() {
     );
 }
 
-/// One rewind question at a time: leaving the list while it is asked and coming back adopts
-/// the same job; once read, the list is shown again without asking; a preview asked while
-/// another is answered asks nothing and says so; a late preview after Escape changes nothing
-/// on the list, and still ends its question.
+/// Only Enter on a visible eligible state can start its own preview.
+/// Escape or a denial never redisplays a prior list or starts a new prompt.
 #[test]
-fn rewind_questions_are_asked_once() {
+fn each_rewind_read_needs_an_explicit_choice_and_fresh_proof() {
     let mut app = App::new(Cause::Asked, Access::ReadOnly);
-    let Job::Start(id, Work::Rewind(None)) = open_rewind(&mut app) else {
+    let Job::Prompt(first, Protected::Rewind(None)) = open_rewind(&mut app) else {
         panic!()
     };
-    assert_eq!(app.key(Key::Escape), Job::None);
-    // Back while the list is still asked: the same job, no new worker.
-    assert_eq!(open_rewind(&mut app), Job::None);
-    assert!(matches!(app.screen, Screen::Roots { view: None, .. }));
-    app.update(id, Update::Rewind(Ok(list())));
-    assert!(app.render(80, 40).join("\n").contains("> commit 8"));
-    assert_eq!(app.key(Key::Escape), Job::None);
-    // Once read, shown again without asking.
-    assert_eq!(open_rewind(&mut app), Job::None);
-    assert!(app.render(80, 40).join("\n").contains("> commit 8"));
-    // A preview; Escape before it comes; its late answer changes nothing on the list.
-    let Job::Start(p8, Work::Rewind(Some(r))) = app.key(Key::Enter) else {
-        panic!()
+    let hidden = |app: &App| {
+        let screen = app.render(80, 40).join(" ");
+        for private in ["commit", "Pool X", "08080808", "Preview text"] {
+            assert!(!screen.contains(private), "{screen}");
+        }
     };
-    assert_eq!(r, root(8));
-    assert_eq!(app.key(Key::Escape), Job::None);
-    let before = app.clone();
-    // Another state while the first preview is answered: nothing asked, and the reason shown.
-    app.key(Key::Down);
+    hidden(&app);
+    // Waiting cannot start a second request. A late list is never adopted.
     assert_eq!(app.key(Key::Enter), Job::None);
-    assert!(matches!(app.screen, Screen::Roots { .. }));
-    assert!(app.render(200, 40).join("\n").contains(STILL_ASKING));
-    // The same state again adopts its question.
-    app.key(Key::Up);
-    assert_eq!(app.key(Key::Enter), Job::None);
-    assert!(matches!(app.screen, Screen::Preview { text: None, .. }));
     assert_eq!(app.key(Key::Escape), Job::None);
-    app.update(
-        p8,
-        Update::Rewind(Ok(RewindView {
+    let mut last = first;
+    for selected in [8, 7, 8] {
+        let Job::Prompt(id, Protected::Rewind(None)) = open_rewind(&mut app) else {
+            panic!()
+        };
+        assert!(id > last);
+        app.update(first, Update::Rewind(Ok(list())));
+        hidden(&app);
+        app.update(id, Update::Rewind(Ok(list())));
+        let text = app.render(80, 40).join(" ");
+        assert!(
+            text.contains("> commit 8") && text.contains("administrator"),
+            "{text}"
+        );
+        assert!(!text.contains("Preview text"), "{text}");
+        if selected == 7 {
+            assert_eq!(app.key(Key::Down), Job::None);
+        }
+        let Job::Prompt(pid, Protected::Rewind(Some(r))) = app.key(Key::Enter) else {
+            panic!()
+        };
+        assert_eq!(r, root(selected));
+        assert!(pid > id);
+        // The list disappears even on a failed or cancelled preview.
+        hidden(&app);
+        assert_eq!(app.key(Key::Enter), Job::None);
+        app.update(last, Update::Rewind(Ok(list())));
+        hidden(&app);
+        let preview = Update::Rewind(Ok(RewindView {
             roots: vec![],
-            text: "late preview".into(),
-        })),
-    );
-    let text = app.render(200, 40).join("\n");
-    assert!(!text.contains("late preview"), "{text}");
-    assert_eq!(app.screen, before.screen);
-    // The question ended: another state now asks.
-    app.key(Key::Down);
-    assert!(matches!(
-        app.key(Key::Enter),
-        Job::Start(_, Work::Rewind(Some(r))) if r == root(7)
-    ));
-    // Another job's answer does not end that question.
-    app.key(Key::Escape);
-    app.update(p8, Update::Rewind(Ok(list())));
-    app.key(Key::Up);
-    assert_eq!(app.key(Key::Enter), Job::None);
-    assert!(app.render(200, 40).join("\n").contains(STILL_ASKING));
-    // A list that failed is asked again.
-    let mut app = App::new(Cause::Asked, Access::ReadOnly);
-    let Job::Start(id, _) = open_rewind(&mut app) else {
-        panic!()
-    };
-    app.update(id, Update::Rewind(Err("No answer.".into())));
-    app.key(Key::Escape);
-    assert!(matches!(
-        open_rewind(&mut app),
-        Job::Start(_, Work::Rewind(None))
-    ));
-    // A preview's answer is not kept as the list.
-    let mut app = App::new(Cause::Asked, Access::ReadOnly);
-    let Job::Start(id, _) = open_rewind(&mut app) else {
-        panic!()
-    };
-    app.update(id, Update::Rewind(Ok(list())));
-    let Job::Start(pid, Work::Rewind(Some(_))) = app.key(Key::Enter) else {
-        panic!()
-    };
-    app.update(
-        pid,
-        Update::Rewind(Ok(RewindView {
-            roots: vec![],
-            text: "Preview text 42".into(),
-        })),
-    );
-    app.key(Key::Escape);
-    app.key(Key::Escape);
-    assert_eq!(open_rewind(&mut app), Job::None);
-    let text = app.render(80, 40).join("\n");
-    assert!(
-        text.contains("> commit 8") && !text.contains("Preview text 42"),
-        "{text}"
-    );
+            text: "Preview text".into(),
+        }));
+        if last == first {
+            // Simulate cancellation before the answer.
+            assert_eq!(app.key(Key::Escape), Job::None);
+            app.update(pid, preview);
+        } else {
+            if selected == 7 {
+                app.update(pid, Update::Rewind(Err("Access refused.".into())));
+                app.update(pid, preview);
+                hidden(&app);
+            } else {
+                app.update(pid, preview);
+                assert!(app.render(80, 40).join(" ").contains("Preview text"));
+            }
+            assert_eq!(app.key(Key::Enter), Job::None);
+            assert_eq!(app.key(Key::Escape), Job::None);
+        }
+        assert!(matches!(app.screen, Screen::Menu));
+        hidden(&app);
+        last = pid;
+    }
 }
 
 #[test]
 fn screens_fit_the_console() {
     for (cols, rows) in [(80, 25), (40, 12), (20, 5)] {
         let mut app = App::new(Cause::NoSystem, Access::Admitted);
-        for _ in 0..16 {
+        for _ in 0..Action::ALL.len() {
             let lines = app.render(cols, rows);
             assert!(lines.len() <= rows, "{cols}x{rows}");
             assert!(lines.iter().all(|l| l.chars().count() <= cols), "{lines:?}");
@@ -551,7 +615,7 @@ fn screens_fit_the_console() {
     }
     // The rewind's screens and a job's page fit a small console too, the focused state kept.
     let mut app = App::new(Cause::Asked, Access::ReadOnly);
-    let Job::Start(id, _) = open_rewind(&mut app) else {
+    let Job::Prompt(id, _) = open_rewind(&mut app) else {
         panic!()
     };
     let fits = |app: &App, cols: usize, rows: usize| {
@@ -568,7 +632,7 @@ fn screens_fit_the_console() {
         lines.iter().any(|l| l.starts_with("> commit 7")),
         "{lines:?}"
     );
-    let Job::Start(pid, _) = app.key(Key::Enter) else {
+    let Job::Prompt(pid, _) = app.key(Key::Enter) else {
         panic!()
     };
     fits(&app, 20, 5);
@@ -582,8 +646,11 @@ fn screens_fit_the_console() {
     );
     fits(&app, 20, 5);
     app.key(Key::Escape);
-    app.key(Key::Escape);
-    app.page("A job", Work::Inspect);
+    focus(&mut app, Action::Inspect);
+    assert!(matches!(
+        app.key(Key::Enter),
+        Job::Prompt(_, Protected::Inspect)
+    ));
     fits(&app, 20, 5);
     // Narrower than the menu can draw: it says so, within the console.
     for cols in [1, 5, MIN_COLS - 1] {
@@ -600,6 +667,7 @@ fn screens_fit_the_console() {
 /// by its mark.
 fn rest_cut(rest: &str, label: &str) -> bool {
     format!("{label} (unavailable)").starts_with(rest)
+        || (label == Action::Rewind.label() && format!("{label} (preview only)").starts_with(rest))
 }
 
 /// A fake rescue pool: answers by ordinal, records every request's ordinal and `kura` op.
@@ -652,7 +720,26 @@ fn reply(h: &Header, reply: &mut [u8], body: Result<usize, Status>) -> Result<us
 
 impl Link for Fake {
     fn call(&mut self, msg: &[u8], out: &mut [u8]) -> Result<usize, Status> {
-        let n = self.answer(msg, out)?;
+        let q = Request::decode(msg)?;
+        assert!(matches!(q.op, Op::Health | Op::Check), "unprotected {q:?}");
+        self.answer(msg, out)
+    }
+}
+
+impl Fake {
+    fn prove(&mut self, msg: &mut [u8], out: &mut [u8]) -> Result<usize, Status> {
+        match Header::decode(msg)?.ordinal {
+            kura::MANAGE => assert_eq!(Request::decode(msg)?, Request::new(Op::PoolStatus)),
+            sumi_proto::kura::rescue::REWIND => {
+                RewindAsk::decode(msg)?;
+            }
+            other => panic!("unexpected protected ordinal {other}"),
+        }
+        self.answer(msg, out)
+    }
+
+    fn answer(&mut self, msg: &[u8], out: &mut [u8]) -> Result<usize, Status> {
+        let n = self.encode_answer(msg, out)?;
         if self.wrong_ordinal {
             let mut h = Header::decode(&out[..n])?;
             h.ordinal ^= 1;
@@ -660,26 +747,15 @@ impl Link for Fake {
         }
         Ok(n)
     }
-}
 
-impl Fake {
-    fn answer(&mut self, msg: &[u8], out: &mut [u8]) -> Result<usize, Status> {
+    fn encode_answer(&mut self, msg: &[u8], out: &mut [u8]) -> Result<usize, Status> {
         let h = Header::decode(msg)?;
-        let page = |row: Row, out: &mut [u8]| {
-            Page {
-                revision: if matches!(row, Row::Health { .. }) {
-                    0
-                } else {
-                    41
-                },
-                next: 0,
-                row,
-            }
-            .encode(out)
-        };
         match h.ordinal {
             kura::MANAGE => {
                 let q = Request::decode(msg)?;
+                let mut expected = Request::new(q.op);
+                expected.value = q.value;
+                assert_eq!(q, expected, "only the poll token changes");
                 self.asked.push((kura::MANAGE, Some(q.op)));
                 let row = match q.op {
                     Op::Health => self.health.clone(),
@@ -690,7 +766,7 @@ impl Fake {
                         if self.polls.is_empty() {
                             Ok(Row::Report {
                                 poll: 0,
-                                text: "Check of commit 41 clean.".into(),
+                                text: "Check completed. No damage found. No repairs.".into(),
                             })
                         } else {
                             self.polls.remove(0)
@@ -698,7 +774,15 @@ impl Fake {
                     }
                     op => panic!("the menu asked {op:?}"),
                 };
-                let body = row.and_then(|r| page(r, out));
+                let revision = if q.op == Op::PoolStatus { 41 } else { 0 };
+                let body = row.and_then(|row| {
+                    Page {
+                        revision,
+                        next: 0,
+                        row,
+                    }
+                    .encode(out)
+                });
                 reply(&h, out, body)
             }
             sumi_proto::kura::rescue::REWIND => {
@@ -746,7 +830,12 @@ fn the_jobs_ask_only_read_only_questions() {
         link::pool_line(&mut f),
         format!("Pool: {}", link::failed(BAD_MESSAGE))
     );
-    assert_eq!(link::rewind(&mut f, None), Err(link::failed(BAD_MESSAGE)));
+    let mut wrong = Fake::new();
+    wrong.wrong_ordinal = true;
+    assert_eq!(
+        link::rewind(|q, b| wrong.prove(q, b), None),
+        Err(link::failed(BAD_MESSAGE))
+    );
     // Even a refusal under another ordinal is not taken as this question's.
     f.health = Err(IO);
     assert_eq!(
@@ -755,10 +844,17 @@ fn the_jobs_ask_only_read_only_questions() {
     );
     f.health = Fake::new().health;
     f.wrong_ordinal = false;
-    let lines = link::inspect(&mut f);
+    let mut private = Fake::new();
+    let lines = link::inspect(&mut f, |q, b| private.prove(q, b));
+    assert_eq!(lines[0], "Pool state: read-only. New writes are refused.");
     assert_eq!(lines[1], "Pool healthy. Writes are refused.");
-    f.report = Err(IO);
-    assert_eq!(link::inspect(&mut f)[1], link::failed(IO));
+    assert_eq!(private.asked, [(kura::MANAGE, Some(Op::PoolStatus))]);
+    assert_eq!(f.asked.last(), Some(&(kura::MANAGE, Some(Op::Health))));
+    private.report = Err(IO);
+    assert_eq!(
+        link::inspect(&mut f, |q, b| private.prove(q, b))[1],
+        "Access remains locked."
+    );
     assert!(link::failed(IO).contains("could not be read"));
     // A check: started, polled with its token, progress passed on, the result returned.
     f.polls = vec![
@@ -776,7 +872,7 @@ fn the_jobs_ask_only_read_only_questions() {
         |t| seen.push(t.to_string()),
         || pauses += 1,
     );
-    assert_eq!(done, ["Check of commit 41 clean."]);
+    assert_eq!(done, ["Check completed. No damage found. No repairs."]);
     assert_eq!(
         seen,
         [
@@ -795,34 +891,237 @@ fn the_jobs_ask_only_read_only_questions() {
     let stop = link::check(&mut f, &AtomicBool::new(true), |_| {}, || {});
     assert!(stop[0].starts_with("Stopped."));
     assert_eq!(f.asked.len(), before);
+    // Cancelling progress never asks for the next page or reports clean.
+    let cancel = AtomicBool::new(false);
+    f.start = Fake::new().start;
+    let stop = link::check(
+        &mut f,
+        &cancel,
+        |_| cancel.store(true, std::sync::atomic::Ordering::Relaxed),
+        || {},
+    );
+    assert!(stop[0].starts_with("Stopped."));
+    assert_eq!(f.asked.len(), before + 1);
     // A poll that answers another token is refused.
-    f.start = Ok(Row::Report {
-        poll: 5,
-        text: "Checking.".into(),
-    });
     f.polls = vec![Ok(Row::Report {
         poll: 6,
-        text: "Checking.".into(),
+        text: "Checking. Coverage incomplete.".into(),
     })];
     assert_eq!(
         link::check(&mut f, &AtomicBool::new(false), |_| {}, || {}),
         [link::failed(sumi_proto::BAD_MESSAGE)]
     );
-    // The rewind view.
-    assert_eq!(link::rewind(&mut f, None), Ok(list()));
-    assert_eq!(link::rewind(&mut f, Some(root(7))), Ok(list()));
-    f.rewind = Err(IO);
-    assert_eq!(link::rewind(&mut f, None), Err(link::failed(IO)));
-    // Only these questions were ever sent.
-    for (ordinal, op) in &f.asked {
-        assert!(
-            matches!(
-                (*ordinal, op),
-                (kura::MANAGE, Some(Op::Health | Op::PoolStatus | Op::Check))
-                    | (sumi_proto::kura::rescue::REWIND, None)
-            ),
-            "{ordinal:#x} {op:?}"
-        );
+    assert!(f.asked.iter().all(
+        |(ordinal, op)| *ordinal == kura::MANAGE && matches!(op, Some(Op::Health | Op::Check))
+    ));
+    // Each rewind request reaches the private route exactly once, with
+    // the selected digest intact. A preview must not contain a list.
+    assert_eq!(link::rewind(|q, b| private.prove(q, b), None), Ok(list()));
+    assert_eq!(
+        link::rewind(|q, b| private.prove(q, b), Some(root(7))),
+        Err(link::failed(BAD_MESSAGE))
+    );
+    let preview = RewindView {
+        roots: vec![],
+        text: "Preview".into(),
+    };
+    private.rewind = Ok(preview.clone());
+    let ask = |q: &mut [u8], b: &mut [u8]| {
+        assert_eq!(RewindAsk::decode(q)?.root, Some(root(7)));
+        private.prove(q, b)
+    };
+    assert_eq!(link::rewind(ask, Some(root(7))), Ok(preview));
+    private.rewind = Err(IO);
+    assert_eq!(
+        link::rewind(|q, b| private.prove(q, b), None),
+        Err("Access remains locked.".into())
+    );
+    assert_eq!(private.asked.len(), 6);
+}
+
+#[test]
+fn denial_is_generic_and_never_retries_or_uses_a_public_fallback() {
+    let mut public = Fake::new();
+    for status in [
+        sumi_proto::screen::power::DENIED,
+        NOT_FOUND,
+        BUSY,
+        IO,
+        UNAVAILABLE,
+        CANCELLED,
+    ] {
+        let message = if status == CANCELLED {
+            "Request cancelled or timed out."
+        } else {
+            "Access remains locked."
+        };
+        let mut calls = 0;
+        let mut refuse = |_: &mut [u8], _: &mut [u8]| {
+            calls += 1;
+            Err(status)
+        };
+        assert_eq!(link::inspect(&mut public, &mut refuse)[1], message);
+        for root in [None, Some(root(7))] {
+            assert_eq!(link::rewind(&mut refuse, root), Err(message.to_string()));
+        }
+        assert_eq!(calls, 3);
     }
-    let _ = OK;
+    assert_eq!(public.asked, [(kura::MANAGE, Some(Op::Health)); 6]);
+}
+
+#[test]
+fn public_checks_reject_detailed_pages_and_incomplete_verdicts() {
+    let page = |poll, text: &str| Page {
+        revision: 0,
+        next: 0,
+        row: Row::Report {
+            poll,
+            text: text.into(),
+        },
+    };
+    let requested = "Check requested. Coverage incomplete.";
+    let running = "Checking. Coverage incomplete.";
+    let clean = "Check completed. No damage found. No repairs.";
+    let damaged = "Check completed with findings. No repairs.";
+    for text in [clean, damaged] {
+        assert_eq!(link::check_page(page(0, text), 5), Ok((0, text.into())));
+    }
+    for (response, token) in [
+        (
+            Page {
+                revision: 41,
+                ..page(5, requested)
+            },
+            0,
+        ),
+        (
+            Page {
+                next: 1,
+                ..page(0, clean)
+            },
+            5,
+        ),
+        (page(5, "commit 41"), 0),
+        (page(5, "owner 77"), 5),
+        (page(0, "Check of commit 41 clean."), 5),
+        (page(0, clean), 0),
+        (page(0, requested), 0),
+        (page(0, running), 5),
+        (page(6, running), 5),
+        (page(5, clean), 5),
+        (page(5, running), 0),
+        (page(5, requested), 5),
+    ] {
+        assert_eq!(link::check_page(response, token), Err(BAD_MESSAGE));
+    }
+}
+
+/// Only the local menu with both a readable mount and source admission
+/// may offer changes. A retained entry's full digest must survive the
+/// trip through the controls. Never retain the list behind a proposal.
+#[test]
+fn the_control_console_sends_only_an_eligible_target_for_review() {
+    for access in ACCESSES {
+        let mut app = App::console(Cause::Asked, access, true, false);
+        focus(&mut app, Action::Reinstall);
+        let reinstall = app.key(Key::Enter);
+        if access == Access::Admitted {
+            let Job::Review(id, change::Selection::Reinstall) = reinstall else {
+                panic!("{reinstall:?}")
+            };
+            app.update(id, Update::Done(vec!["Cancelled.".into()]));
+            assert_eq!(app.key(Key::Enter), Job::None);
+        } else {
+            assert_eq!(reinstall, Job::None);
+        }
+        focus(&mut app, Action::Trial);
+        let trial = app.key(Key::Enter);
+        if access == Access::Admitted {
+            let Job::Review(id, change::Selection::Trial) = trial else {
+                panic!("{trial:?}")
+            };
+            app.update(id, Update::Done(vec!["Cancelled.".into()]));
+            assert_eq!(app.key(Key::Enter), Job::None);
+        } else {
+            assert_eq!(trial, Job::None);
+        }
+        focus(&mut app, Action::Rewind);
+        let prompt = app.key(Key::Enter);
+        if access.no_read().is_some() {
+            assert_eq!(prompt, Job::None);
+            continue;
+        }
+        let Job::Prompt(id, Protected::Rewind(None)) = prompt else {
+            panic!("{prompt:?}")
+        };
+        app.update(id, Update::Rewind(Ok(list())));
+        app.key(Key::Up);
+        assert!(app.render(80, 40).join(" ").contains("> commit 9"));
+        assert_eq!(app.key(Key::Enter), Job::None);
+        app.key(Key::Down);
+        app.key(Key::Down);
+        let selected = app.key(Key::Enter);
+        if access == Access::Admitted {
+            assert!(
+                matches!(selected, Job::Review(_, change::Selection::Rewind(r)) if r == root(7))
+            );
+        } else {
+            assert!(matches!(selected, Job::Prompt(_, Protected::Rewind(Some(r))) if r == root(7)));
+        }
+        app.update(id, Update::Rewind(Ok(list())));
+        assert!(!app.render(80, 40).join(" ").contains("commit 9"));
+    }
+}
+
+#[test]
+fn a_submitted_action_retires_the_mount_and_keeps_only_local_controls() {
+    let mut app = App::console(Cause::Asked, Access::Admitted, true, false);
+    focus(&mut app, Action::Rewind);
+    let Job::Prompt(list_id, _) = app.key(Key::Enter) else {
+        panic!()
+    };
+    app.update(list_id, Update::Rewind(Ok(list())));
+    let Job::Review(id, _) = app.key(Key::Enter) else {
+        panic!()
+    };
+    app.update(id, Update::Retired(vec!["Unknown result.".into()]));
+    app.update(id, Update::Done(vec!["Replaced.".into()]));
+    app.update(STATUS_JOB, Update::Pool("Stale pool.".into()));
+    let text = app.render(80, 25).join(" ");
+    assert!(text.contains("Unknown result.") && text.contains("Look for disks again"));
+    assert!(!text.contains("Replaced.") && !text.contains("Stale pool."));
+    assert_eq!(app.start(), Job::None);
+    assert_eq!(app.key(Key::Enter), Job::None);
+    assert_eq!(app.menu().focused().action, Action::Rescan);
+    for action in Action::ALL {
+        let control = matches!(action, Action::Rescan | Action::ShutDown | Action::Restart);
+        assert_eq!(app.menu().item(action).enabled(), control);
+        if !control {
+            focus(&mut app, action);
+            assert_eq!(app.key(Key::Enter), Job::None);
+            assert!(matches!(app.screen, Screen::Menu));
+        }
+    }
+    focus(&mut app, Action::Rescan);
+    assert_eq!(app.key(Key::Enter), Job::None);
+    assert!(app.render(80, 25).join(" ").contains("> Cancel"));
+    assert_eq!(app.key(Key::Down), Job::None);
+    assert_eq!(
+        app.key(Key::Enter),
+        Job::Exit(sumi_rescue::MENU_EXIT_RESCAN)
+    );
+}
+
+#[test]
+fn the_old_blank_report_is_not_shown_after_installation() {
+    let mut app = App::console(Cause::Blank, Access::NoPool, true, false);
+    focus(&mut app, Action::InstallBlank);
+    let Job::InstallBlank(id) = app.key(Key::Enter) else {
+        panic!()
+    };
+    app.update(id, Update::Retired(vec!["Verified.".into()]));
+    let text = app.render(80, 25).join(" ");
+    assert!(text.contains("Verified."));
+    assert!(!text.contains(Cause::Blank.explain()));
+    assert!(!app.menu().item(Action::InstallBlank).enabled());
 }

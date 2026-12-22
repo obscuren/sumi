@@ -16,7 +16,7 @@
 //!   consumed, as for any failed trial: it is not booted again, and `kura system keep` refuses
 //!   it. A read-only pool cannot consume: the default. Whatever is served is to be
 //!   recorded in the latch ([`Choice::record`]).
-//! - [`Latch::System`]: a restart within the boot. It consumes nothing (a trial armed during
+//! - [`Latch::System`] or [`Latch::Trial`]: a restart within the boot. It consumes nothing (a trial armed during
 //!   this boot is for the next one) and serves the latched system again
 //!   (`Pool::system_to_serve_again`) as long as it is one usable sealed volume, else nothing:
 //!   never the default or another system swapped in under the running boot. A volume that
@@ -51,7 +51,7 @@ use std::fmt;
 
 use sumi_kurafs::{Disk, Error, Guid, Mode, Pool, ServedSystem, SystemError, SystemRole};
 use sumi_kurafs_serve::Fs;
-use sumi_proto::storage::latch::{LATCH_LEN, Latch, decode};
+use sumi_proto::storage::latch::{LATCH_LEN, Latch, decode, encode, encode_trial};
 
 /// Why nothing is served as `/sys`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +98,7 @@ pub fn choose<D: Disk>(pool: &mut Pool<D>, latch: Option<Latch>) -> Choice {
     };
     match latch {
         Some(Latch::Damaged) => choice.served = Err(NotServed::DamagedLatch),
-        Some(Latch::System(uuid)) => {
+        Some(Latch::System(uuid) | Latch::Trial(uuid)) => {
             choice.served = pool.system_to_serve_again(uuid).map_err(NotServed::System);
         }
         None => {
@@ -212,6 +212,24 @@ pub fn unrecorded_line<E: fmt::Debug>(e: E) -> String {
     )
 }
 
+/// Record the initial choice before publishing the tree. A failed
+/// write leaves later starts serving the default (K-L2). At offset
+/// zero all 32 bytes fit in one kernel `vmo_write` chunk and one VMO
+/// page. All fallible checks finish before that page is copied. A trial
+/// must therefore stop here, or the next storage restart could switch
+/// systems mid-session and login could miss its one-shot notice.
+pub fn record_choice<E: fmt::Debug>(
+    bytes: &[u8; LATCH_LEN],
+    write: impl FnOnce(&[u8; LATCH_LEN]) -> Result<(), E>,
+    warn: impl FnOnce(&str),
+) -> bool {
+    if let Err(e) = write(bytes) {
+        warn(&unrecorded_line(e));
+        return matches!(decode(bytes), Latch::System(_));
+    }
+    true
+}
+
 /// The uuid in 32 lowercase hex digits, for the log.
 pub fn hex(uuid: &Guid) -> String {
     uuid.iter().map(|b| format!("{b:02x}")).collect()
@@ -222,9 +240,12 @@ pub fn hex(uuid: &Guid) -> String {
 /// trial, a fallback, a restart serving its latched trial, a consume that failed, and every
 /// case that serves nothing (with the reason's text, `NoDefault`'s recreate text included).
 /// No latch is [`latch_to_use`]'s line, not one of these.
-pub fn start_system<D: Disk>(fs: &mut Fs<D>, latch: Option<Latch>) -> (Option<Guid>, Vec<String>) {
+pub fn start_system<D: Disk>(
+    fs: &mut Fs<D>,
+    latch: Option<Latch>,
+) -> (Option<[u8; LATCH_LEN]>, Vec<String>) {
     let mut lines = Vec::new();
-    let restart = matches!(latch, Some(Latch::System(_)));
+    let restart = matches!(latch, Some(Latch::System(_) | Latch::Trial(_)));
     let choice = choose(fs.pool_mut(), latch);
     if let Some(Err(e)) = choice.consumed {
         lines.push(format!("the trial selector could not be consumed: {e:?}"));
@@ -251,7 +272,13 @@ pub fn start_system<D: Disk>(fs: &mut Fs<D>, latch: Option<Latch>) -> (Option<Gu
                     )),
                     SystemRole::Default => {}
                 }
-                choice.record
+                // A failed attempt can consume a trial yet serve the
+                // default. Only the system handed to Fs sets the tag
+                // that init uses for the login notice (D17, D32).
+                choice.record.map(|uuid| match s.role {
+                    SystemRole::Trial => encode_trial(uuid),
+                    SystemRole::Default | SystemRole::Retained => encode(uuid),
+                })
             }
             Err(status) => {
                 lines.push(format!(

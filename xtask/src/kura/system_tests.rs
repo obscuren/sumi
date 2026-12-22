@@ -268,3 +268,68 @@ fn the_host_never_rewrites_sys_while_it_is_not_the_served_system() {
     assert_volume_is(&p, &third.name, &sys_list());
     std::fs::remove_file(&p).unwrap();
 }
+
+/// The next interactive launch must hand the guest both sealed systems
+/// untouched. Losing either one before the operator decides would make a
+/// failed trial or a return to the previous default unsafe.
+#[test]
+fn an_ordinary_launch_preserves_both_systems_until_the_trial_is_decided() {
+    use crate::guest::Guest;
+    let root = tempfile::tempdir().unwrap();
+    let disk = run_disk_path(root.path());
+    make_image(&disk, 64 << 20, true, 1, &seed()).unwrap();
+    sync_sys(&disk, &sys_list(), 2).unwrap();
+    let staged = stage_system(&disk, &next_list(), 3).unwrap();
+    let mut refresh = sys_list();
+    refresh[0].data = b"another build".to_vec();
+    for consumed in [false, true] {
+        let mut pool = open_pool(&disk, Mode::ReadWrite).unwrap();
+        if consumed {
+            assert_eq!(pool.consume_trial().unwrap().unwrap().uuid(), staged.uuid);
+        } else {
+            pool.arm_trial(staged.uuid).unwrap();
+        }
+        drop(pool);
+        let before = std::fs::read(&disk).unwrap();
+        for guest in [Guest::X86, Guest::Arm] {
+            let (_lock, selected) = RunMode::Ordinary
+                .attach(guest, &disk, Some(&refresh))
+                .unwrap();
+            assert_eq!(selected, Some(disk.as_path()));
+            assert!(
+                std::fs::read(&disk).unwrap() == before,
+                "{guest:?} trial consumed={consumed}"
+            );
+        }
+    }
+}
+
+/// The normal fixture has real synthetic password records before the
+/// first start has made the homes. Exercise the same writer and decoder
+/// as the two guest images without booting or reading local credentials.
+#[test]
+fn a_trial_understands_seeded_accounts_before_homes_are_made() {
+    let path = temp("stage-accounts");
+    let seed = super::tests::test_seed();
+    make_image(&path, KURA_DISK_BYTES, true, 1_000_000_000, &seed).unwrap();
+    sync_sys(&path, &sys_list(), 2_000_000_000).unwrap();
+    let staged = stage_system(&path, &next_list(), 3_000_000_000).unwrap();
+    let mut pool = open_pool(&path, Mode::ReadWrite).unwrap();
+    assert!(
+        pool.volumes()
+            .unwrap()
+            .iter()
+            .all(|v| !v.name.starts_with("home/"))
+    );
+    pool.arm_trial(staged.uuid).unwrap();
+    let started = pool.consume_trial().unwrap().unwrap();
+    assert_eq!(
+        pool.system_to_serve(Some(&started)).unwrap().uuid,
+        staged.uuid
+    );
+    assert_eq!(pool.promote_trial(), Ok(staged.uuid));
+    drop(pool);
+    assert_eq!(served(&path).uuid, staged.uuid);
+    assert!(check_image(&path).unwrap().is_clean());
+    std::fs::remove_file(path).unwrap();
+}

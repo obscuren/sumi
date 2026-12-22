@@ -229,6 +229,16 @@ impl Server {
         key >= KEY_BASE
     }
 
+    /// Check the live kernel signal before starting work for a queued
+    /// request. Port delivery can lag a disconnect while a handler waits
+    /// for another service. An absent key or a failed check is not live.
+    /// This is a point-in-time check and never pins the client.
+    pub fn peer_open(&self, key: u64) -> bool {
+        self.conns
+            .get(&key)
+            .is_some_and(|c| crate::wait_one(c.end, SIG_PEER_CLOSED, 0) == Err(Error::TimedOut))
+    }
+
     /// How many connections the server holds.
     pub fn connections(&self) -> usize {
         self.conns.len()

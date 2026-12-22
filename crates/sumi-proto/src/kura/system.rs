@@ -16,7 +16,7 @@
 //! whose name the row cannot carry, [`row_carries`]: the pool allows `.` and
 //! `..` components, a request does not); a count of the rest only when the
 //! row is full. A flag byte other than those defined is
-//! [`BAD_MESSAGE`](super::BAD_MESSAGE).
+//! [`BAD_MESSAGE`].
 //!
 //! Each row also carries what the trial compatibility check found
 //! ([`SystemCheck`], KuraFS 6L-3b, owner ruling 2026-12-19): not checked
@@ -64,10 +64,13 @@ pub enum SystemCheck {
     UnknownFeatures = 7,
     /// 8: it cannot read pool features this pool carries.
     MissingFeatures = 8,
+    /// 9: unknown data version or incompatible stored account or service data.
+    /// Older peers reject the entire row when this reason is present.
+    Data = 9,
 }
 
 impl SystemCheck {
-    const ALL: [SystemCheck; 9] = [
+    const ALL: [SystemCheck; 10] = [
         SystemCheck::NotChecked,
         SystemCheck::Compatible,
         SystemCheck::NoManifest,
@@ -77,6 +80,7 @@ impl SystemCheck {
         SystemCheck::Format,
         SystemCheck::UnknownFeatures,
         SystemCheck::MissingFeatures,
+        SystemCheck::Data,
     ];
 
     /// The check a byte names, else `None`.

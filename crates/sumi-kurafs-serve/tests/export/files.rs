@@ -870,6 +870,271 @@ fn a_copy_left_under_its_short_name_alone_is_left_and_reported() {
 }
 
 #[test]
+fn recovery_refuses_an_oversized_destination_listing_instead_of_planning_a_prefix() {
+    let mut dev = fresh();
+    let mut vol = Volume::open(&mut dev).unwrap();
+    let target = vol.create_dir(vol.root(), "Recovered", fat::t0()).unwrap();
+    for i in 0..16_385 {
+        let w = vol
+            .create_file(target, &format!("{i:X}"), fat::t0())
+            .unwrap();
+        vol.finish(w).unwrap();
+    }
+    vol.close().unwrap();
+    let writes = dev.writes;
+    let (mut src, files) = world(&[("a", vec![7])]);
+    let j = job(files);
+    let mut d = open(&mut dev);
+    let refused = export::prepare_verified(&mut d, &j, &mut src).err();
+    assert_eq!(refused, Some(Stop::DestinationTooLarge));
+    assert_eq!(export::prepare_review(&mut d, &j).err(), refused);
+    // The limit belongs to service planning. Direct 6K engine users
+    // can still open and list the same clean, structurally valid disk.
+    assert!(!d.damaged());
+    assert!(export::prepare(&mut d, &j).is_ok());
+    drop(d);
+    assert_eq!(dev.writes, writes);
+}
+
+#[test]
+fn bounded_planning_counts_short_entries_across_many_directories() {
+    let mut dev = fresh();
+    let mut vol = Volume::open(&mut dev).unwrap();
+    let target = vol.create_dir(vol.root(), "Recovered", fat::t0()).unwrap();
+    for (sub, count) in [("ONE", 16_384), ("TWO", 16_383)] {
+        let d = vol.create_dir(target, sub, fat::t0()).unwrap();
+        for i in 0..count {
+            let w = vol.create_file(d, &format!("{i:X}"), fat::t0()).unwrap();
+            vol.finish(w).unwrap();
+        }
+    }
+    vol.close().unwrap();
+    let writes = dev.writes;
+    let (mut src, files) = world(&[("ONE/new", vec![7]), ("TWO/new", vec![8])]);
+    let mut d = open(&mut dev);
+    // Exactly 16,384 entries in one folder are permitted. With the
+    // two parent entries, the full plan would visit 32,769 entries.
+    let first = job(files[..1].to_vec());
+    assert!(export::prepare_verified(&mut d, &first, &mut src).is_ok());
+    assert_eq!(
+        export::prepare_verified(&mut d, &job(files), &mut src).err(),
+        Some(Stop::DestinationTooLarge)
+    );
+    drop(d);
+    assert_eq!(dev.writes, writes);
+}
+
+#[test]
+fn bounded_planning_charges_names_across_directories_and_never_uses_a_prefix() {
+    let mut dev = fresh();
+    let mut vol = Volume::open(&mut dev).unwrap();
+    let target = vol.create_dir(vol.root(), "Recovered", fat::t0()).unwrap();
+    // Each directory fits separately. Every long name also needs a
+    // short alias. Together the names exhaust the 2 MiB path budget
+    // well before reaching either directory's entry limit.
+    for sub in ["one", "two"] {
+        let d = vol.create_dir(target, sub, fat::t0()).unwrap();
+        for i in 0..2000 {
+            let name = format!("{i:05}{}", "界".repeat(155));
+            let w = vol.create_file(d, &name, fat::t0()).unwrap();
+            vol.finish(w).unwrap();
+        }
+    }
+    vol.close().unwrap();
+    let writes = dev.writes;
+    let (mut src, files) = world(&[("one/a", vec![7]), ("two/b", vec![8])]);
+    let mut d = open(&mut dev);
+    for file in &files {
+        let j = job(vec![file.clone()]);
+        assert!(export::prepare_verified(&mut d, &j, &mut src).is_ok());
+    }
+    let j = job(files);
+    assert_eq!(
+        export::prepare_verified(&mut d, &j, &mut src).err(),
+        Some(Stop::DestinationTooLarge)
+    );
+    assert_eq!(
+        export::prepare_review(&mut d, &j).err(),
+        Some(Stop::DestinationTooLarge)
+    );
+    assert!(!d.damaged());
+    drop(d);
+    assert_eq!(dev.writes, writes);
+}
+
+#[test]
+fn recovery_cannot_credit_a_file_through_an_alias_of_its_parent() {
+    let mut dev = fresh();
+    let mut vol = Volume::open(&mut dev).unwrap();
+    let target = vol.create_dir(vol.root(), "Recovered", fat::t0()).unwrap();
+    let long = "A long directory name";
+    vol.create_dir(target, long, fat::t0()).unwrap();
+    let alias = vol.lookup(target, long).unwrap().unwrap().short_name();
+    vol.close().unwrap();
+    let (mut src, files) = world(&[(&format!("{alias}/a"), vec![7])]);
+    let j = job(files);
+    // The earlier planner allows merging through the alias. That
+    // spelling cannot serve as evidence of a separate directory.
+    let first = export(&mut dev, &mut src, &j);
+    assert_eq!(first.files[0].dir, [alias]);
+    let mut d = open(&mut dev);
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert!(p.kept.is_empty());
+    assert_eq!(p.plan.len(), 1);
+    assert!(p.plan[0].renamed);
+}
+
+#[test]
+fn recovery_reuses_a_verified_numbered_copy_without_writing_another_record() {
+    let (mut src, files) = world(&[("docs/a.txt", vec![7])]);
+    let j = job(files);
+    let mut dev = fresh();
+    plant(&mut dev, &["Recovered", "docs"], "a.txt", b"unrelated");
+    let first = export(&mut dev, &mut src, &j);
+    assert_eq!(first.files[0].name, "a (2).txt");
+    let mut d = open(&mut dev);
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert_eq!(p.kept.len(), 1);
+    let again = export::execute(&mut src, d, &j, p);
+    assert_eq!(again.record_generation, first.record_generation);
+    assert_eq!(again.files[0].outcome, Outcome::AlreadyExported);
+    let got = files_below(&oracle(&dev), "/Recovered");
+    assert_eq!(got.len(), 3);
+    assert_eq!(got["/Recovered/docs/a.txt"], b"unrelated");
+
+    // Even a matching job field can't import paths from another selection.
+    let mut changed = j.clone();
+    changed.files[0].path[0] = b"private".to_vec();
+    let mut d = open(&mut dev);
+    let p = export::prepare_verified(&mut d, &changed, &mut src).unwrap();
+    assert_eq!(p.record_generation(), None);
+    assert!(p.kept.is_empty());
+    assert_eq!(p.plan[0].dir, ["private"]);
+}
+
+#[test]
+fn recovery_resume_requires_the_authorized_source_to_match() {
+    let (mut src, sels) = world(&[("a", pattern(1, 200)), ("b", pattern(2, 300))]);
+    let mut dev = fresh();
+    let j = job(sels);
+    assert!(export(&mut dev, &mut src, &j).complete());
+    // The disk's record still matches every byte on that disk. Only a
+    // comparison to the requested source reveals the false credit.
+    src.files.get_mut(&10).unwrap().data[0] ^= 1;
+    let mut d = open(&mut dev);
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert_eq!(p.kept.len(), 1);
+    assert_eq!(p.kept[0].source, j.files[1].path);
+    assert_eq!(p.lost.len(), 1);
+    assert_eq!(p.plan.len(), 1);
+    assert!(p.plan[0].renamed);
+    let r = export::execute(&mut src, d, &j, p);
+    assert!(r.complete());
+    let files = files_below(&oracle(&dev), "/Recovered");
+    assert_eq!(files["/Recovered/a"], pattern(1, 200));
+    assert_eq!(files["/Recovered/a (2)"], src.files[&10].data);
+}
+
+#[test]
+fn recovery_rechecks_damage_even_when_the_bytes_match() {
+    let (mut src, sels) = world(&[("a", vec![0; 8192])]);
+    src.files.get_mut(&10).unwrap().unreadable = vec![0..4096];
+    let mut dev = fresh();
+    let mut j = job(sels);
+    j.options.best_effort = true;
+    let r = export(&mut dev, &mut src, &j);
+    assert!(matches!(outcome(&r, "a"), Outcome::Partial { .. }));
+    let mut d = open(&mut dev);
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert!(matches!(p.kept[0].outcome, Outcome::AlreadyPartial { .. }));
+    // Same bytes and counts, different damage map. The original report is now stale.
+    src.files.get_mut(&10).unwrap().unreadable = vec![4096..8192];
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert!(p.kept.is_empty());
+    // A readable source needs a whole copy under the ordinary name.
+    src.files.get_mut(&10).unwrap().unreadable.clear();
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert!(p.kept.is_empty());
+    let r = export::execute(&mut src, d, &j, p);
+    assert_eq!(outcome(&r, "a"), &Outcome::Exported);
+    let got = files_below(&oracle(&dev), "/Recovered");
+    for path in ["a.partial", "a.damage.txt", "a"] {
+        assert!(got.contains_key(&format!("/Recovered/{path}")));
+    }
+    // A destination checksum alone cannot prove a whole file when the
+    // current source no longer verifies, even if the damaged bytes are zero.
+    let mut d = open(&mut dev);
+    src.files.get_mut(&10).unwrap().unreadable = vec![0..4096];
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert!(p.kept.is_empty());
+    src.lost_after = Some(0);
+    assert_eq!(
+        export::prepare_verified(&mut d, &j, &mut src).err(),
+        Some(Stop::SourceLost(SourceFault::Lost))
+    );
+}
+
+#[test]
+fn recovery_never_treats_a_record_as_permission_to_delete() {
+    let (mut src, sels) = world(&[("a", vec![1])]);
+    let j = job(sels);
+    let mut dev = fresh();
+    assert!(export(&mut dev, &mut src, &j).complete());
+    let got = files_below(&oracle(&dev), "/Recovered");
+    let (name, record) = got.iter().find(|(k, _)| is_record(k)).unwrap();
+    // Forge a checksummed reservation of a foreign file in a one-cluster record.
+    assert!(record.len() < 512);
+    let at = dev
+        .data
+        .windows(8)
+        .enumerate()
+        .find(|(i, b)| {
+            *b == b"SUMIEXPR" && dev.data.get(*i..*i + record.len()) == Some(record.as_slice())
+        })
+        .unwrap()
+        .0;
+    let bytes = &mut dev.data[at..at + record.len()];
+    let (body, checksum) = bytes.split_at_mut(record.len() - 32);
+    body[60..68].copy_from_slice(&99u64.to_le_bytes());
+    body[68..76].copy_from_slice(&100u64.to_le_bytes());
+    checksum.copy_from_slice(&blake3::derive_key("org.sumi.export.record.v2", body));
+    let forged = bytes.to_vec();
+    plant(
+        &mut dev,
+        &["Recovered", FOLDER],
+        "00000099.TMP",
+        b"unrelated",
+    );
+    src.files.get_mut(&10).unwrap().data[0] = 2;
+    let mut d = open(&mut dev);
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert!(p.record_generation().is_some(), "the forgery decoded");
+    assert_eq!(p.lost.len(), 1);
+    let r = export::execute(&mut src, d, &j, p);
+    assert!(r.complete());
+    let got = files_below(&oracle(&dev), "/Recovered");
+    assert_eq!(got[name], forged);
+    assert_eq!(
+        got[&format!("/Recovered/{FOLDER}/00000099.TMP")],
+        b"unrelated"
+    );
+    assert_eq!(got["/Recovered/a"], [1]);
+}
+
+#[test]
+fn recovery_never_credits_a_file_unreadable_under_its_final_name() {
+    let (mut src, sels) = world(&[("a", pattern(1, 100))]);
+    let j = job(sels);
+    let mut dev = fresh();
+    let mut spy = Spy::new(open(&mut dev));
+    spy.damage_on_read = Some("a");
+    let p = export::prepare(&mut spy, &j).unwrap();
+    let r = export::execute(&mut src, spy, &j, p);
+    assert_eq!(r.stopped, Some(Stop::DestinationDamaged));
+    assert!(!r.files[0].outcome.recovered());
+}
+
+#[test]
 fn files_renamed_before_a_failed_flush_are_unconfirmed() {
     let (mut src, sels) = world(&[("a", pattern(1, 100)), ("b", pattern(2, 100))]);
     let mut dev = fresh();
@@ -1332,4 +1597,53 @@ fn a_damage_report_that_would_leave_no_record_room_is_refused_with_its_partial()
         assert_eq!(stopped, None, "{filler}");
         assert!(!partial || filler <= lo + 512, "{filler}");
     }
+}
+
+/// The same bounded damage map is required to credit an existing pair
+/// and to stage a new one. Use the original library planner to create a
+/// larger pair first. Its full report must survive a recovery attempt.
+#[test]
+fn recovery_never_publishes_or_credits_a_truncated_damage_map() {
+    let (mut src, sels) = world(&[
+        ("fragmented", vec![42; 16384]),
+        ("healthy", b"keep".to_vec()),
+    ]);
+    src.files.get_mut(&sels[0].file.obj.0).unwrap().unreadable =
+        (0..4096u64).map(|i| 2 * i..2 * i + 1).collect();
+    let mut j = job(sels);
+    j.options.best_effort = true;
+    let mut dev = fresh();
+    let first = export(&mut dev, &mut src, &j);
+    assert!(matches!(first.files[0].outcome, Outcome::Partial { .. }));
+    let original = files_below(&oracle(&dev), "/Recovered");
+    let mut d = open(&mut dev);
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    assert_eq!((p.kept.len(), p.lost.len()), (1, 1));
+    let report = export::execute(&mut src, d, &j, p);
+    assert!(matches!(
+        outcome(&report, "fragmented"),
+        Outcome::SourceError(SourceFault::DamageMapTooLarge)
+    ));
+    assert_eq!(outcome(&report, "healthy"), &Outcome::AlreadyExported);
+    let actual = oracle(&dev);
+    actual.assert_clean();
+    let contents = |tree: std::collections::BTreeMap<String, Vec<u8>>| {
+        tree.into_iter()
+            .filter(|(k, _)| !is_record(k))
+            .collect::<Vec<_>>()
+    };
+    assert!(contents(files_below(&actual, "/Recovered")) == contents(original));
+
+    let mut dev = fresh();
+    let mut d = open(&mut dev);
+    let p = export::prepare_verified(&mut d, &j, &mut src).unwrap();
+    let report = export::execute(&mut src, d, &j, p);
+    assert!(matches!(
+        outcome(&report, "fragmented"),
+        Outcome::SourceError(SourceFault::DamageMapTooLarge)
+    ));
+    assert_eq!(outcome(&report, "healthy"), &Outcome::Exported);
+    let actual = oracle(&dev);
+    actual.assert_clean();
+    assert!(!actual.tree.keys().any(|k| k.contains("fragmented")));
 }

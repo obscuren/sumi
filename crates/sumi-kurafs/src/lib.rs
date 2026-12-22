@@ -87,13 +87,14 @@ pub use format::install::{InstallRecord, TrialState};
 pub use format::system::{SystemArch, SystemManifest};
 pub use object::Stat;
 pub use pool::{
-    CHANGE_NODES, ChangeCount, Compatibility, FormatOptions, Incompatibility, Maintenance,
-    NAMED_SYSTEM, Pool, REWIND_ACTION, REWIND_WARNING, RewindError, RewindIneligible,
-    RewindPreview, RewindRefusal, RewindTarget, RewindTargets, RewindToken, Room, RootId, RootInfo,
-    STAGED_SYSTEM_PREFIX, ServedSystem, StartedTrial, SystemEntry, SystemError, SystemRole,
-    TrialChoice, TrialEffect, TrialError, TrialMark, TrialRefusal, Usage, VolumeChange,
-    VolumeEffect, confirm_rewind, preview_rewind, read_install_record, rewind_targets,
-    staged_system_name, staged_system_uuid,
+    BlankError, BlankPlan, BlankReceipt, BlankStep, CHANGE_NODES, ChangeCount, Compatibility,
+    FormatOptions, Incompatibility, Maintenance, NAMED_SYSTEM, Pool, REWIND_ACTION, REWIND_WARNING,
+    RecoveryError, RecoveryPlan, RecoveryReceipt, ReinstallError, ReinstallPlan, ReinstallReceipt,
+    ReinstallStep, RewindError, RewindIneligible, RewindPreview, RewindRefusal, RewindTarget,
+    RewindTargets, RewindToken, Room, RootId, RootInfo, STAGED_SYSTEM_PREFIX, ServedSystem,
+    StartedTrial, SystemEntry, SystemError, SystemRole, TrialChoice, TrialEffect, TrialError,
+    TrialMark, TrialRefusal, Usage, VolumeChange, VolumeEffect, confirm_rewind, preview_rewind,
+    read_install_record, rewind_targets, staged_system_name, staged_system_uuid,
 };
 pub use snapshot::timing::{
     Audit, Cadence, HealthDisposition, LiveHealth, NoticeFile, ReadOnlyWarning, Reason,

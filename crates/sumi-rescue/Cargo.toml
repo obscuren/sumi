@@ -8,7 +8,7 @@ license.workspace = true
 # docs/superpowers/specs/2026-12-17-sumi-kura-stage6-recovery.md): whether a start is normal or
 # goes to rescue and why, what rescue may do, the menu and the typed confirmation bound to a
 # target. `no_std` + `alloc`, no I/O and no system calls: `init`, `rescued` and the `rescue`
-# menu program feed it what they observed and apply what it decides; `kurafsd` and `kura` follow
-# its `ADMIN_READS` switch in rescue.
+# menu program feed it what they observed and apply what it decides.
+# The storage service independently authorizes each protected request.
 
 [dependencies]

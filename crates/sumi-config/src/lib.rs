@@ -35,6 +35,7 @@ use sumi_abi::{JOB_KERNEL_BYTES_MIN, JobLimits, PRIORITY_MAX};
 /// A `net_listen` item's protocol: the one a listen grant carries (`sumi_proto::net::Grant`).
 pub use sumi_proto::net::Proto;
 
+pub mod boot;
 pub mod console;
 pub mod session_view;
 
@@ -54,8 +55,11 @@ pub const BOOT: &str = "/boot";
 /// The sealed system (phase 10 stage 4, R93): `kurafsd`'s volume `sys`. A second-stage node's
 /// `program` may lie below it ([`two_stage`]).
 pub const SYS: &str = "/sys";
-/// The first stage of the service configuration (R93): what `init` starts from the ramdisk.
+/// The ordinary first stage of the service configuration (R93).
 pub const BOOT_CONFIG: &str = "/boot/etc/services.conf";
+/// The alternative first stage for an explicit recovery launch (KuraFS 7B).
+/// Only one of this path and [`BOOT_CONFIG`] may exist. See [`boot::load`].
+pub const RECOVERY_CONFIG: &str = "/boot/etc/recovery-v1.conf";
 /// The second stage of the service configuration (R93): what `init` starts once the first
 /// stage serves [`SYS`] ([`two_stage`]).
 pub const SYSTEM_CONFIG: &str = "/sys/etc/services.conf";
@@ -113,7 +117,8 @@ const STORAGE_VIEW_TOP: &str = "/var";
 /// The raw disk (phase 10 stage 4, R81, R85): only [`DISK_HOLDER`]'s view keeps it, and only
 /// this exact path. [`Config::check`] refuses any other keep of it, of a path below it, of
 /// `/dev` whole or of `/`, unless the node has `raw_disk = yes` in a configuration without
-/// [`DISK_HOLDER`].
+/// [`DISK_HOLDER`]. Only the rescue storage service may make it optional
+/// so that a missing source still produces a storage report.
 pub const RAW_DISK: &str = "/dev/blk0";
 /// The export disk (KuraFS 6K-1; owner ruling Q8: one export disk, blk1, in rescue only;
 /// `sumi_kurafs_serve::export::EXPORT_NODE`): no view keeps it, a path below it, `/dev` whole
@@ -1314,9 +1319,12 @@ pub const RESCUE_NODES: [&str; 8] = [
 /// 6J-5b; recovery contract "Entry and trust": rescue starts only what the contract lists).
 /// Since 6J-6 the one local console's pieces: `ramfsd` for the volatile `/tmp` (owner ruling
 /// Q7), the login piece [`RESCUE_LOGIN`] and the console `console1` that hands its session to
-/// it. The menu (6J-7) is a program `rescued` starts, not a node. No `logind`, `accountd`,
-/// network service or graphical session.
-pub const RESCUE_ADDED: &[&str] = &["ramfsd", RESCUE_LOGIN, "console1"];
+/// it. Stage 7B adds a boot-only password verifier with a private
+/// bootstrap connection. No installed account service, login service,
+/// network service or graphical session runs here.
+pub const RESCUE_ADDED: &[&str] = &["ramfsd", RESCUE_LOGIN, "console1", RESCUE_VERIFIER];
+/// This binary shares accountd's password policy and exposes no login service.
+pub const RESCUE_VERIFIER: &str = "account-check";
 
 /// The recovery console's login piece (KuraFS 6J-6; owner ruling Q2, 2026-12-19): the rescue
 /// stage's node that takes a console's session at [`LOGIN_NODE`], as `logind` does on a normal
@@ -1329,6 +1337,9 @@ pub const RESCUE_LOGIN: &str = "rescued";
 /// The bootstrap handle `init` gives each start of [`RESCUE_LOGIN`] (KuraFS 6J-6): a channel on
 /// which `init` writes the cause and access of the rescue (`sumi_proto::rescue::RescueBoot`).
 pub const RESCUE_HANDOFF: &str = "rescue";
+/// A separate, single-use channel back to init. This is never published in
+/// a namespace and must not be passed to any program started by rescued.
+pub const RESCUE_CONTROL: &str = "rescue:control";
 /// Where a console hands its session over (consoles spec §12.2): `logind`'s node on a normal
 /// start, [`RESCUE_LOGIN`]'s in rescue.
 pub const LOGIN_NODE: &str = "/admin/login";
@@ -1355,16 +1366,20 @@ impl Rescue {
     }
 }
 
-/// The rescue stage (KuraFS 6J-5): `first`, the text of [`BOOT_CONFIG`], and `rescue`, the
+/// The rescue stage (KuraFS 6J-5): `first`, the text of [`BOOT_CONFIG`] or
+/// [`RECOVERY_CONFIG`], and `rescue`, the
 /// text of [`RESCUE_CONFIG`]. A rescue-stage node whose name a first-stage node has replaces
 /// that node; any other is added. Both are parsed, then:
 /// - the first stage passes [`Config::check`] alone, holds [`DISK_HOLDER`] as a direct child of
 ///   `init` and publishes [`STORAGE_NODE`] (the boot decision reads the storage report there);
 /// - the rescue stage holds [`DISK_HOLDER`] with exactly `args = rescue` ([`RESCUE_ARG`]),
-///   publishing only [`RESCUE_NODES`] and the storage node at [`STORAGE_NODE`], so the storage
-///   service of rescue never opens the disk for writing (invariant K-R2), and without the
-///   code authority (nothing on the read-only pool runs); it may keep [`EXPORT_DISK`] (KuraFS
-///   6K-1), only with `ns_optional` naming it, and no other path as `ns_optional`;
+///   publishing only [`RESCUE_NODES`] and the storage node at [`STORAGE_NODE`]. Inspection
+///   is read-only and has no code authority. Under K-R2, only `kurafsd` can retire the mount
+///   and open a separate exclusive writer for a confirmed trial decision, rewind or
+///   preserving reinstall. Blank installation requires a confirmed, verified empty target
+///   with no pool mounted. If the service keeps [`EXPORT_DISK`],
+///   that path must be optional. [`RAW_DISK`] is the only other path it may make
+///   optional so it can report a missing source (KuraFS 7B).
 /// - its tree's nodes are published below [`RESCUE_POOL`];
 /// - every rescue-stage node is a service and a direct child of `init` (a supervisor reads its
 ///   children from `services.conf`, which does not name them), and takes no `storage = own`
@@ -1398,6 +1413,29 @@ pub fn rescue_stage(first: &str, rescue: &str) -> Result<Rescue, ConfigError> {
 /// for `/boot` alone; it runs as [`NodeIdentity::Rescue`] with no grant but `job` (6J-6b),
 /// and no other node takes `identity`.
 fn check_rescue_node(node: &Node, replaces: bool) -> Result<(), ConfigError> {
+    // The verifier survives rescans. Only its bootstrap channel may
+    // connect it to storage, and a crash must not reset its limiter.
+    if node.name == RESCUE_VERIFIER
+        && (replaces
+            || node.parent.as_deref() != Some(ROOT)
+            || node.program.as_deref() != Some("/boot/bin/account-check")
+            || node.restart != Restart::Never
+            || !node.args.is_empty()
+            || node.ns != [BOOT]
+            || !node.ns_optional.is_empty()
+            || !node.grants.is_empty()
+            || node.bind.is_some()
+            || node.storage.is_some()
+            || !node.publish.is_empty()
+            || node.keep_reserve
+            || node.raw_disk
+            || node.raw_net)
+    {
+        return error(
+            node.line,
+            "account-check requires the isolated verification profile".into(),
+        );
+    }
     let grants = node.at(node.key_lines.grants);
     if node.grants.contains(&Grant::CodeAuthority) {
         return error(
@@ -1535,9 +1573,10 @@ fn rescue_stage_with(first: &str, rescue: &str, added: &[&str]) -> Result<Rescue
             ),
         );
     }
-    // KuraFS 6K-1: the export disk is there only when one is attached, so the rescue storage
-    // service keeps it as optional (else it would never start without one), and nothing else:
-    // without the pool's disk or the clock it must not start.
+    // Both disk names share a single bounded keep wait. If the pool disk
+    // never binds, starting without it lets kurafsd rescue report NoDevice.
+    // The usual namespace checks still apply to every optional path. The
+    // ordinary writer is checked separately and has no optional disk keeps.
     let keeps_export = store.ns.iter().any(|k| k == EXPORT_DISK);
     if keeps_export && !store.ns_optional.iter().any(|k| k == EXPORT_DISK) {
         return error(
@@ -1548,12 +1587,16 @@ fn rescue_stage_with(first: &str, rescue: &str, added: &[&str]) -> Result<Rescue
             ),
         );
     }
-    if let Some(k) = store.ns_optional.iter().find(|&k| k != EXPORT_DISK) {
+    if let Some(k) = store
+        .ns_optional
+        .iter()
+        .find(|&k| k != RAW_DISK && k != EXPORT_DISK)
+    {
         return error(
             store.at(store.key_lines.ns_optional),
             format!(
                 "{DISK_HOLDER} in the rescue stage takes \"{k}\" as ns_optional: only \
-                 {EXPORT_DISK} may be missing at its start"
+                 {RAW_DISK} and {EXPORT_DISK} may be missing at its start"
             ),
         );
     }

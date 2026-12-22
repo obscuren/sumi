@@ -1,19 +1,16 @@
-//! The recovery console's read-only inspection (KuraFS 6J-7, `Fs::inspect_read_only`): only on
-//! a read-only mount; there the public state is answered, and with the administrator's reads
-//! allowed (`admin_reads`, off in rescue pending the owner) the report and a whole check, with
-//! no approval; every other operation is refused, polls belong to the starter, a check ends
-//! with its connection, and nothing is written.
+//! Read-only rescue inspection. A public check exposes only its outcome and
+//! a continuation token. The administrator's report requires separate permission.
 use super::*;
 use alloc::{string::String, vec, vec::Vec};
 
 const CONN: u64 = 9;
 
-/// With the administrator's reads allowed (the switch on).
+/// Ask for an administrator's report.
 fn ask(fs: &mut Fs<Device>, checks: &mut Checks, s: &Stamp, q: &Request) -> Result<Page, Status> {
     fs.inspect_read_only(checks, CONN, s, q, true, NOW, 1, || Ok([0x2a; 16]))
 }
 
-/// As rescue asks today: the administrator's reads not allowed.
+/// Ask on the public connection.
 fn public(fs: &mut Fs<Device>, checks: &mut Checks, q: &Request) -> Result<Page, Status> {
     fs.inspect_read_only(checks, CONN, &actor(), q, false, NOW, 1, || Ok([0x2a; 16]))
 }
@@ -64,6 +61,7 @@ fn only_a_read_only_mount_and_only_status_and_check() {
             Err(denied()),
             "{q:?}"
         );
+        assert_eq!(public(&mut fs, &mut checks, q), Err(denied()), "{q:?}");
     }
     assert_eq!(disk.io(), (0, 0));
     assert!(!checks.active());
@@ -159,10 +157,10 @@ fn a_check_needs_its_token() {
     assert!(!checks.active());
 }
 
-/// The switch off, as rescue runs pending the owner (ruling 20, the 6I audience): only the
-/// public state is answered; the report and a check are `ACCESS_DENIED` and start nothing.
+/// Public health is available. The administrative report, a poll without a
+/// session and every other management operation are denied.
 #[test]
-fn without_the_admin_reads_only_the_public_state() {
+fn a_public_reader_cannot_ask_for_details_or_change_the_pool() {
     let (fs, disk, ..) = fresh(1);
     drop(fs);
     let mut ro = mount(&disk, Mode::ReadOnly);
@@ -172,11 +170,133 @@ fn without_the_admin_reads_only_the_public_state() {
     assert!(matches!(health.row, Row::Health { .. }));
     let mut poll = Request::new(Op::Check);
     poll.value = 7;
-    for q in [Request::new(Op::PoolStatus), Request::new(Op::Check), poll] {
+    for q in [Request::new(Op::PoolStatus), poll] {
         assert_eq!(public(&mut ro, &mut checks, &q), Err(denied()), "{q:?}");
     }
     for q in &every_other_op() {
         assert_eq!(public(&mut ro, &mut checks, q), Err(denied()), "{q:?}");
+    }
+    assert!(!checks.active());
+    assert_eq!(disk.writes.get(), 0);
+}
+
+/// Compare the entire page, including its cursor and revision. Even a
+/// perfectly redacted sentence could accompany a leaked commit number.
+fn public_report(poll: u64, text: &str) -> Page {
+    Page {
+        revision: 0,
+        next: 0,
+        row: Row::Report {
+            poll,
+            text: text.into(),
+        },
+    }
+}
+
+fn start_public(ro: &mut Fs<Device>, checks: &mut Checks) -> Request {
+    let mut q = Request::new(Op::Check);
+    let token = u64::from_le_bytes([0x2a; 8]);
+    assert_eq!(
+        public(ro, checks, &q),
+        Ok(public_report(
+            token,
+            "Check requested. Coverage incomplete."
+        ))
+    );
+    q.value = token;
+    q
+}
+
+#[test]
+fn a_public_check_reveals_only_progress_and_a_completed_outcome() {
+    for damage in [false, true] {
+        let (fs, disk, ..) = fresh(1);
+        drop(fs);
+        if damage {
+            corrupt(&disk, &[0x5c; BLOCK]);
+        }
+        let mut ro = mount(&disk, Mode::ReadOnly);
+        let mut checks = Checks::default();
+        disk.quiet();
+        let q = start_public(&mut ro, &mut checks);
+        let pending = public_report(q.value, "Checking. Coverage incomplete.");
+        assert_eq!(public(&mut ro, &mut checks, &q).unwrap(), pending);
+        let expected = if damage {
+            "Check completed with findings. No repairs."
+        } else {
+            "Check completed. No damage found. No repairs."
+        };
+        for _ in 0..10_000 {
+            let page = public(&mut ro, &mut checks, &q).unwrap();
+            if !checks.active() {
+                assert_eq!(page, public_report(0, expected));
+                break;
+            }
+            assert_eq!(page, pending);
+        }
+        assert!(!checks.active());
+        assert_eq!(public(&mut ro, &mut checks, &q), Err(denied()));
+        assert_eq!(ro.pool().fault_recorded(), damage);
+        assert_eq!(ro.pool().repair_status().pending, 0);
+        assert_eq!(disk.writes.get(), 0, "including flush attempts");
+    }
+}
+
+#[test]
+fn a_public_check_cannot_change_reader_or_disclosure_on_a_poll() {
+    let (fs, disk, ..) = fresh(1);
+    drop(fs);
+    let mut ro = mount(&disk, Mode::ReadOnly);
+    let mut checks = Checks::default();
+    disk.quiet();
+    let mut extra = Request::new(Op::Check);
+    extra.revision = ro.pool().last_commit();
+    assert_eq!(public(&mut ro, &mut checks, &extra), Err(BAD_MESSAGE));
+    assert!(!checks.active());
+    let poll = start_public(&mut ro, &mut checks);
+    let changed = Stamp { gid: 88, ..actor() };
+    for (conn, stamp) in [(CONN + 1, actor()), (CONN, changed)] {
+        let got = ro.inspect_read_only(&mut checks, conn, &stamp, &poll, false, NOW, 2, || {
+            panic!("a poll never issues a token")
+        });
+        assert_eq!(got, Err(denied()));
+    }
+    assert_eq!(ask(&mut ro, &mut checks, &actor(), &poll), Err(denied()));
+    assert_eq!(
+        ro.poll_check_on(&mut checks, CONN, &actor(), &poll, 2),
+        Err(denied())
+    );
+    assert_eq!(disk.io(), (0, 0), "refusals never advance the scan");
+    assert!(!checks.closed(CONN + 1));
+    assert!(checks.closed(CONN));
+    assert_eq!(public(&mut ro, &mut checks, &poll), Err(denied()));
+    let q = start_public(&mut ro, &mut checks);
+    let deadline = checks.deadline().unwrap();
+    assert!(checks.expire(deadline));
+    assert_eq!(public(&mut ro, &mut checks, &q), Err(denied()));
+    assert_eq!(disk.io(), (0, 0));
+}
+
+/// Hiding the revision on the wire must not weaken the internal cut
+/// check. An otherwise clean scan of the wrong commit has no verdict.
+#[test]
+fn a_public_check_never_reports_success_for_a_mismatched_cut() {
+    let (fs, disk, ..) = fresh(1);
+    drop(fs);
+    let mut ro = mount(&disk, Mode::ReadOnly);
+    let mut checks = Checks::default();
+    disk.quiet();
+    let q = start_public(&mut ro, &mut checks);
+    let pending = public_report(q.value, "Checking. Coverage incomplete.");
+    assert_eq!(public(&mut ro, &mut checks, &q).unwrap(), pending);
+    checks.skew_revision();
+    for _ in 0..10_000 {
+        let result = public(&mut ro, &mut checks, &q);
+        if !checks.active() {
+            assert_eq!(result, Err(BUSY));
+            break;
+        }
+        assert_eq!(result.unwrap(), pending);
     }
     assert!(!checks.active());
     assert_eq!(disk.writes.get(), 0);

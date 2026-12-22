@@ -225,11 +225,7 @@ impl<H: Hooks> Hooks for Startup<H> {
     ) -> Result<Vec<(&'static str, Handle)>, StartError> {
         let mut extra = self.inner.before_start(ctx, i, node)?;
         extra.extend(self.latch_for(ctx, node));
-        if self.group.is_some()
-            && node.name == "logind"
-            && node.program.as_deref() == Some("/sys/services/logind")
-            && (node.args == ["graphical"] || node.args == ["graphical", "--desktop-capacity"])
-        {
+        if self.group.is_some() && sumi_supervise::latch::graphical_login(node) {
             self.graphical_login = true;
             let Ok((a, b)) = channel_create() else {
                 return Ok(extra);

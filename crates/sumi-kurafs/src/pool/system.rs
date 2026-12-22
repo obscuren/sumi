@@ -20,7 +20,7 @@
 //! an armed or consumed trial, and, with no default set, the sealed `sys`
 //! ([`Pool::protected_system`]; such a pool is to be recreated, and is kept
 //! as it was until then). A writable rewind keeps the record and its
-//! pointers consistent with the root it selects ([`Pool::rewind_keeps_default`],
+//! pointers consistent with the root it selects (`Pool::rewind_keeps_default`,
 //! [`Pool::reconcile_rewind`]; recovery spec "Selections across rewind"),
 //! and [`Pool::rewind_refusal`] previews a refusal on a read-only open of
 //! the target.
@@ -319,10 +319,11 @@ impl<D: Disk> Pool<D> {
     /// later rule is tried. A supervisor whose trial is refused may ask
     /// again with `None` for the default (the recovery spec's "a failed
     /// trial returns to the previous safe default or recovery"). Writes
-    /// nothing; reads from the disk only a trial's manifest (6L-3b), not
-    /// for the default. A read-only preview of an
-    /// older root answers for that root, so it shows whether a writable
-    /// rewind there would keep its default ([`Pool::rewind_keeps_default`]).
+    /// nothing. A trial requires its manifest and stored data to agree (7D).
+    /// The existing default does not require the new manifest. A
+    /// read-only preview of an older root answers for that root,
+    /// so it shows whether a writable
+    /// rewind there would keep its default (`Pool::rewind_keeps_default`).
     pub fn system_to_serve(
         &mut self,
         started_trial: Option<&StartedTrial>,

@@ -1,23 +1,29 @@
-//! The recovery menu's rewind view (KuraFS 6J-7; recovery spec "Three different ways back"
-//! item 3 and "Menu and confirmation"; invariant K-R5): what `kurafsd rescue` answers a
-//! `kura::rescue::RewindAsk` with, from the engine's read-only preview (6L-4, K-L3) on the disk
-//! it serves read-only. It lists every retained root but the newest, each with every reason a
+//! The recovery menu's rewind view (KuraFS 6J-7, 7B, invariants K-R5 and K-L3).
+//! The private handler checks the engine result against a consumed
+//! permission before calling [`list`] or [`preview_view`]. Neither formatter
+//! reopens the disk. The list shows every retained root but the newest, each with every reason a
 //! rewind there is refused, or previews one eligible root named by its commit and slot digest.
 //! The text is the menu's; the roots let it ask for a preview. Nothing here writes, and the
-//! typed confirmation (`RewindToken::confirmation`) is never sent: the rewind itself is 6L-5's.
-//! A refusal (no targets, a stale or refused root) is an answer whose text says why, not a
-//! status, so the menu shows it.
+//! ordinary inspection sends no confirmation. An executable review uses
+//! the full text and a separately bound ticket in `rescue::actions`.
+//! Only the legacy test helper returns a detailed refusal on stale input.
+//! Public requests cannot reach these operations.
 
 use sumi_kurafs::{
-    ChangeCount, Disk, Maintenance, REWIND_WARNING, RewindPreview, RewindTargets, RootId,
-    TrialEffect, VolumeEffect, preview_rewind, rewind_targets,
+    ChangeCount, Maintenance, REWIND_WARNING, RewindPreview, RewindTargets, TrialEffect,
+    VolumeEffect,
 };
-use sumi_proto::kura::rescue::{ROOTS_MAX, RewindAsk, RewindView, RootRef, TEXT_MAX};
+#[cfg(test)]
+use sumi_kurafs::{Disk, RootId, preview_rewind, rewind_targets};
+#[cfg(test)]
+use sumi_proto::kura::rescue::RewindAsk;
+use sumi_proto::kura::rescue::{ROOTS_MAX, RewindView, RootRef, TEXT_MAX};
 
 /// The line a view ends with when its text was cut to fit the wire.
 pub const CUT: &str = "(more not shown)";
 
-/// The answer to `ask` on `disk`, the read-only rescue pool's disk.
+/// Retain 6J-7's wire and formatter fixtures, including malformed asks.
+#[cfg(test)]
 pub fn answer<D: Disk>(disk: &mut D, ask: RewindAsk) -> RewindView {
     match ask.root {
         None => match rewind_targets(disk) {
@@ -30,7 +36,7 @@ pub fn answer<D: Disk>(disk: &mut D, ask: RewindAsk) -> RewindView {
                 digest: r.digest,
             };
             match preview_rewind(disk, &root) {
-                Ok(p) => text_only(preview(&p)),
+                Ok(p) => preview_view(&p),
                 Err(e) => text_only(format!("No preview: {e}.")),
             }
         }
@@ -92,7 +98,7 @@ pub fn uuid(id: &[u8; 16]) -> String {
 
 /// The list: the newest root, then every other retained root, newest first, eligible or
 /// with every reason it is not.
-fn list(t: &RewindTargets) -> RewindView {
+pub(crate) fn list(t: &RewindTargets) -> RewindView {
     let mut text = format!(
         "Pool {}, now at commit {} (saved {}).\n",
         uuid(&t.pool),
@@ -134,8 +140,14 @@ fn list(t: &RewindTargets) -> RewindView {
     }
 }
 
+/// Format just the reviewed result. The rewind token stays in the engine's
+/// result and never becomes part of the view.
+pub(crate) fn preview_view(p: &RewindPreview) -> RewindView {
+    text_only(preview(p))
+}
+
 /// The preview of one eligible root: what a rewind there drops and changes, then the warning.
-fn preview(p: &RewindPreview) -> String {
+pub(crate) fn preview(p: &RewindPreview) -> String {
     let mut out = vec![
         "Rewind preview. Nothing is changed.".to_string(),
         format!("Pool {}.", uuid(&p.pool)),
@@ -183,7 +195,9 @@ fn preview(p: &RewindPreview) -> String {
     });
     out.push(
         if p.credentials {
-            "Passwords and other account records change."
+            // The volume also contains login history. It can change
+            // even when all four settled account files are identical.
+            "Account service data changes. This can include login history."
         } else {
             "Account records do not change."
         }

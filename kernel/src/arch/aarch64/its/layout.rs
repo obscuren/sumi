@@ -20,12 +20,13 @@ const _: () = assert!(FIRST as usize + DEVICES.len() * EVENTS <= 1 << 14);
 // dword zero (device ID above vendor ID). The index selects both its translation
 // table and its own range of local peripheral interrupts. Keep existing indices
 // stable and the firmware disk at 00:03.0 out of this list.
-pub(crate) const DEVICES: [(u16, u32); 5] = [
+pub(crate) const DEVICES: [(u16, u32); 6] = [
     (0x10, 0x1042_1af4), // system disk
     (0x20, 0x1052_1af4), // keyboard
     (0x28, 0x1052_1af4), // mouse
     (0x30, 0x1050_1af4), // GPU
     (0x38, 0x1041_1af4), // network card
+    (0x40, 0x1042_1af4), // recovery export disk or installation media
 ];
 
 pub(crate) fn requester(bdf: u16) -> Option<usize> {
@@ -50,6 +51,7 @@ mod tests {
                 0x28 => Some((2, 0x1052_1af4)),
                 0x30 => Some((3, 0x1050_1af4)),
                 0x38 => Some((4, 0x1041_1af4)),
+                0x40 => Some((5, 0x1042_1af4)),
                 _ => None,
             };
             assert_eq!(
@@ -71,9 +73,22 @@ mod tests {
     }
 
     #[test]
+    fn export_has_a_separate_table_and_interrupt_range() {
+        let network = requester(0x38).unwrap();
+        let export = requester(0x40).unwrap();
+        let export_table = ITT_START + export * ITT_BYTES;
+        assert_eq!(ITT_START + (network + 1) * ITT_BYTES, export_table);
+        assert!(export_table + ITT_BYTES <= TABLE_BYTES);
+        assert_eq!(FIRST as usize + export * EVENTS, 13312);
+        assert_eq!(FIRST as usize + (export + 1) * EVENTS - 1, 14335);
+    }
+
+    #[test]
     fn six_device_id_bits_cover_slot_7() {
+        assert!(fits(5 << 13, 0x30));
         assert!(fits(5 << 13, 0x38));
         assert!(!fits(5 << 13, 0x40));
+        assert!(fits(6 << 13, 0x40));
         assert!(!fits(4 << 13, 0x20));
         // The other fields of GITS_TYPER do not count.
         assert!(!fits(!(31 << 13) | 4 << 13, 0x38));

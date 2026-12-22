@@ -5,6 +5,7 @@
 //! privd prepares before its password box, so a process that may ask privd
 //! could otherwise chain approvals, each holding for its whole lifetime,
 //! without ever typing a password.
+use std::{cell::Cell, rc::Rc};
 
 /// Most hold time before maintenance must run again: one approval lifetime.
 pub(crate) const BUDGET: u64 = 120_000_000_000;
@@ -28,8 +29,15 @@ pub(crate) fn hold<'a>(
 /// move its commit first: the client gets `BUSY` and nothing is applied
 /// (`kura` does not ask again on a `BUSY` after a password box; it says to
 /// run the command again).
+///
+/// The request handler and scheduler share one budget on the serving
+/// thread, like the validated Wall clock. A PREPARE can already defer
+/// NOTICE during the drain, before the next maintenance turn.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Waiting {
+pub(crate) struct Waiting(Rc<Cell<Budget>>);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Budget {
     /// The end of the hold in force, if any.
     end: Option<u64>,
     /// When the hold in force was last accounted.
@@ -40,9 +48,8 @@ pub(crate) struct Waiting {
     last_turn: Option<u64>,
 }
 
-impl Waiting {
-    /// The approvals waiting at `mono` hold until `until`, if the budget allows.
-    pub(crate) fn set(&mut self, until: Option<u64>, mono: u64) {
+impl Budget {
+    fn set(&mut self, until: Option<u64>, mono: u64) {
         // A hold still in force at `mono` has had no free time yet.
         let running = self.held(mono).is_some();
         if let Some(end) = self.end.take() {
@@ -70,23 +77,45 @@ impl Waiting {
     }
 
     /// The end of a hold in force at `mono`.
-    pub(crate) fn held(&self, mono: u64) -> Option<u64> {
+    fn held(&self, mono: u64) -> Option<u64> {
         self.end.filter(|&t| mono < t)
     }
+}
 
-    /// Whether approvals waiting until `until` would hold at `mono` under this budget, as
-    /// [`Waiting::set`] would decide, without accounting anything: `NOTICE` asks it between
-    /// the loop's own calls (a health acknowledgement is owed only while a hold is really in
-    /// force, K-I2, K-I3; KuraFS 6G-R).
-    #[cfg(any(target_os = "sumi", test))]
+impl Waiting {
+    /// The approvals waiting at `mono` hold until `until`, if the budget allows.
+    pub(crate) fn set(&mut self, until: Option<u64>, mono: u64) {
+        let mut budget = self.0.get();
+        budget.set(until, mono);
+        self.0.set(budget);
+    }
+
+    pub(crate) fn held(&self, mono: u64) -> Option<u64> {
+        self.0.get().held(mono)
+    }
+
+    /// Preview alternative approval sets without charging either to the
+    /// shared budget. The handler uses notice_hold to charge the real one.
+    #[cfg(test)]
     pub(crate) fn would_hold(&self, until: Option<u64>, mono: u64) -> bool {
-        let mut w = self.clone();
+        let mut w = self.0.get();
         w.set(until, mono);
         w.held(mono).is_some()
     }
 
+    /// An approval prepared just before refill can start holding at a
+    /// NOTICE in the same drain. Charge that time from this packet.
+    #[cfg(any(target_os = "sumi", test))]
+    pub(crate) fn notice_hold(&mut self, until: Option<u64>, mono: u64) -> bool {
+        self.set(until, mono);
+        self.held(mono).is_some()
+    }
+
     /// A maintenance turn ran at `mono`, with no hold in force.
     pub(crate) fn turned(&mut self, mono: u64) {
-        self.last_turn = Some(mono);
+        self.0.set(Budget {
+            last_turn: Some(mono),
+            ..self.0.get()
+        });
     }
 }

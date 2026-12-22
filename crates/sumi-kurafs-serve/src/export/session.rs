@@ -51,6 +51,11 @@
 //! the connection) makes it [`Stale::Lost`]. A check-only session refuses every write and
 //! flush at this layer too.
 //!
+//! A final verification can read before the next write phase. Recheck
+//! identity on that first read after a flush as well. A swap must stop
+//! the job as a stale session, even if the new disk holds identical files.
+//! A read check never grants the next write.
+//!
 //! Within one phase the session relies on its exclusive write connection: `sumi-blk` admits
 //! one writer alone (6J-5), and a detach is to end that connection. A medium swapped in the
 //! middle of a phase without the driver noticing would take that phase's writes; the next
@@ -102,9 +107,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use sumi_fat::{Device, DeviceError};
 use sumi_tz::Rule;
 
-use super::admit::{
-    Access, AdmitRefusal, Candidate, Consent, Context, Format, Identity, identity_digest,
-};
+use super::admit::{Access, AdmitRefusal, Candidate, Consent, Context, Format, Identity};
 use super::fat::{FatDestination, OpenRefusal};
 use super::kura::{ExportOwner, KuraDestination};
 
@@ -287,7 +290,7 @@ impl<Dv: Device> Session<Dv> {
         self.state().live() || self.shared.held.load(Ordering::Acquire)
     }
 
-    /// How many identity checks the guarded device made (one per write phase).
+    /// How many write phases the guard checked, excluding read checks.
     pub fn checks(&self) -> u32 {
         self.shared.checks.load(Ordering::Relaxed)
     }
@@ -317,8 +320,7 @@ impl<Dv: Device> Session<Dv> {
             });
         };
         let id = &self.identity;
-        let why = match identity_digest(&mut dev, &id.node, id.format, id.layout, id.offset, id.len)
-        {
+        let why = match id.current(&mut dev) {
             Ok(d) if d == id.digest => None,
             Ok(_) => Some(Stale::Changed),
             Err(e) => Some(stale_for(e)),
@@ -335,7 +337,7 @@ impl<Dv: Device> Session<Dv> {
             dev,
             identity: self.identity.clone(),
             write: self.access == Access::Write,
-            fresh: false,
+            fresh: Some(Access::Check),
             shared: self.shared.clone(),
         })
     }
@@ -402,11 +404,8 @@ impl<Dv: Device> Session<Dv> {
             return Err(SessionError::Format);
         }
         let guarded = self.open_device(now_ns)?;
-        let r = match self.access {
-            Access::Write => KuraDestination::open(guarded, ours, wall_ns),
-            Access::Check => KuraDestination::open_to_check(guarded, ours, wall_ns),
-        };
         let id = &self.identity;
+        let r = KuraDestination::open_confirmed(guarded, ours, wall_ns, self.access, id);
         let admitted = (id.offset, id.len, id.layout);
         let why = match r {
             Ok(d) if d.placed() == admitted && d.uuid() == id.pool => return Ok(d),
@@ -428,8 +427,9 @@ pub struct Guarded<Dv: Device> {
     identity: Identity,
     /// The session may write.
     write: bool,
-    /// The identity was checked since the last flush.
-    fresh: bool,
+    /// What has been checked since the last flush. Opening checks for
+    /// reads. Each write phase still needs its own fresh identity check.
+    fresh: Option<Access>,
     shared: Arc<Shared>,
 }
 
@@ -449,19 +449,15 @@ impl<Dv: Device> Guarded<Dv> {
             Ok(())
         }
     }
+}
 
-    /// Reads the identity sectors again and compares them with the bound identity.
+impl<Dv: Device> Device for Guarded<Dv> {
+    /// Also used before crediting earlier copies at Run. A disk may
+    /// change during review without a later write to reveal the swap.
     fn revalidate(&mut self) -> Result<(), DeviceError> {
-        self.shared.checks.fetch_add(1, Ordering::Relaxed);
+        self.live()?;
         let id = &self.identity;
-        match identity_digest(
-            &mut self.dev,
-            &id.node,
-            id.format,
-            id.layout,
-            id.offset,
-            id.len,
-        ) {
+        match id.current(&mut self.dev) {
             Ok(d) if d == id.digest => Ok(()),
             Ok(_) => {
                 self.shared.stale(Stale::Changed);
@@ -473,15 +469,17 @@ impl<Dv: Device> Guarded<Dv> {
             }
         }
     }
-}
 
-impl<Dv: Device> Device for Guarded<Dv> {
     fn size(&self) -> u64 {
         self.dev.size()
     }
 
     fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DeviceError> {
         self.live()?;
+        if self.fresh.is_none() {
+            self.revalidate()?;
+            self.fresh = Some(Access::Check);
+        }
         let r = self.dev.read(off, buf);
         self.seen(r)
     }
@@ -491,9 +489,10 @@ impl<Dv: Device> Device for Guarded<Dv> {
         if !self.write {
             return Err(DeviceError::Io);
         }
-        if !self.fresh {
+        if self.fresh != Some(Access::Write) {
+            self.shared.checks.fetch_add(1, Ordering::Relaxed);
             self.revalidate()?;
-            self.fresh = true;
+            self.fresh = Some(Access::Write);
         }
         let r = self.dev.write(off, buf);
         self.seen(r)
@@ -505,7 +504,7 @@ impl<Dv: Device> Device for Guarded<Dv> {
             return Err(DeviceError::Io);
         }
         // The next write starts a new phase, checked again.
-        self.fresh = false;
+        self.fresh = None;
         let r = self.dev.flush();
         self.seen(r)
     }
@@ -678,8 +677,20 @@ mod tests {
     fn guard(m: &Mem, offset: u64, write: bool) -> (Guarded<Mem>, Arc<Shared>) {
         let mut d = m.clone();
         let len = d.size() - offset;
-        let digest =
-            identity_digest(&mut d, "/dev/blk1", Format::Fat32, Layout::Mbr, offset, len).unwrap();
+        let super::super::admit::Digests {
+            digest,
+            stable,
+            generation,
+        } = super::super::admit::identity_digests(
+            &mut d,
+            "/dev/blk1",
+            Format::Fat32,
+            Layout::Mbr,
+            offset,
+            len,
+            [0; 16],
+        )
+        .unwrap();
         let shared = Arc::new(Shared::default());
         shared.state.store(OPEN, Ordering::Release);
         shared.held.store(true, Ordering::Release);
@@ -695,10 +706,13 @@ mod tests {
                 volume_id: 0,
                 label: [b' '; 11],
                 pool: [0; 16],
+                volume: [0; 16],
+                generation,
+                stable,
                 digest,
             },
             write,
-            fresh: false,
+            fresh: Some(Access::Check),
             shared: shared.clone(),
         };
         (g, shared)
@@ -706,6 +720,25 @@ mod tests {
 
     const SECTOR: usize = 512;
     const DATA: u64 = 64 * 512;
+
+    #[test]
+    fn verification_after_a_flush_checks_the_disk_without_admitting_a_write() {
+        let m = Mem::new(128 * SECTOR);
+        for before_read in [true, false] {
+            let (mut g, shared) = guard(&m, 8 * 512, true);
+            g.flush().unwrap();
+            if before_read {
+                m.poke(0);
+                assert_eq!(g.read(DATA, &mut [0; SECTOR]), Err(DeviceError::Gone));
+            } else {
+                g.read(DATA, &mut [0; SECTOR]).unwrap();
+                m.poke(0);
+                assert_eq!(g.write(DATA, &[0; SECTOR]), Err(DeviceError::Gone));
+            }
+            assert_eq!(shared.get(), SessionState::Stale(Stale::Changed));
+            assert_eq!(m.writes(), 0);
+        }
+    }
 
     #[test]
     fn each_phase_is_checked_and_a_change_latches() {

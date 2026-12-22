@@ -29,8 +29,8 @@
 //!   dies with the process.
 
 use sumi_abi::{Error, Stamp};
-use sumi_kurafs_serve::Node;
-use sumi_kurafs_serve::health::{Alerts, Instances, Waited, Waiters, Woken};
+use sumi_kurafs_serve::health::{Alerts, Health, Instances, Waited, Waiters, Woken};
+use sumi_kurafs_serve::{Fs, Node};
 use sumi_proto::header::Header;
 use sumi_proto::kura::{PoolState, Wait, Wake};
 use sumi_proto::{BAD_MESSAGE, BUSY, Status, dir, from_error};
@@ -81,10 +81,26 @@ pub fn request(
     }
 }
 
+/// Run before arming the timer on every pass, including during an approval
+/// hold. This samples only recorded evidence and the owner's notice count.
+/// Discovery and durable events have separate, hold-aware turns.
+pub fn dispatch<D: sumi_kurafs::Disk>(
+    fs: &mut Fs<D>,
+    health: &mut Health,
+    parked: &mut Parked,
+    seen: &mut u64,
+    mono: u64,
+    utc: u64,
+) -> Vec<Woken<Header>> {
+    health.observe(fs.pool(), utc);
+    fs.set_read_only_warning(health.read_only().is_some());
+    tick(health.alerts_mut(), parked, seen, fs.state(), mono, utc)
+}
+
 /// The loop's tick: the shown public `state` fed to the source at monotonic `mono` and
 /// validated `utc` (zero when unknown); then, if its `changes` moved since `seen`, every
 /// parked wait it can answer, removed.
-pub fn tick(
+fn tick(
     alerts: &mut Alerts,
     parked: &mut Parked,
     seen: &mut u64,

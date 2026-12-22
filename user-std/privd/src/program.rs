@@ -1674,18 +1674,7 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
                     ask.action = text;
                     Some(p)
                 }
-                Err(s) => {
-                    return ended(
-                        &mut run,
-                        &user,
-                        if s == NOT_FOUND {
-                            Outcome::NoTarget
-                        } else {
-                            Outcome::Failed("Kura plan rejected".into())
-                        },
-                        s,
-                    );
-                }
+                Err(s) => return ended(&mut run, &user, privd::kura_prepare_failure(s), s),
             }
         } else {
             None

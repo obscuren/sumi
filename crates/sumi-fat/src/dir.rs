@@ -44,6 +44,23 @@ pub(crate) struct DirImage {
 }
 
 impl DirImage {
+    /// Count visible short slots before allocating the parsed entries
+    /// or either name index. A VFAT long name occupies extra slots but
+    /// contributes just its final short entry. Stop at FAT's end marker.
+    pub fn exceeds_limit(bytes: &[u8], limit: usize) -> bool {
+        bytes
+            .chunks_exact(SLOT)
+            .take_while(|slot| slot[0] != 0)
+            .filter(|slot| {
+                slot[0] != DELETED
+                    && slot[11] & ATTR_VOLUME == 0
+                    && &slot[..11] != b".          "
+                    && &slot[..11] != b"..         "
+            })
+            .nth(limit)
+            .is_some()
+    }
+
     pub fn new(first: u32, clusters: Vec<u32>, bytes: Vec<u8>) -> Self {
         let mut d = DirImage {
             first,

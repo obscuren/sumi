@@ -30,17 +30,23 @@
 //! 4. it reads every incompat and ro_compat bit this pool carries (the
 //!    incompat bits the open admitted, which are exactly the required ones,
 //!    and the pool's current ro_compat bits).
+//! 5. its system data version matches the one supported by this boot
+//!    module, and the actual account and service stores pass the checks
+//!    in `compat::data` before the choice can be published (7D, D31).
 //!
 //! Anything else is an [`Incompatibility`], never a guess: no manifest,
 //! one that cannot be read, or one in any other form, unknown versions
-//! included. Account and service schemas and irreversible migrations are
-//! not covered: no schema version exists to compare yet.
+//! included. No trial can authorize a data migration.
 use super::{Disk, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, Pool, REQUIRED_INCOMPAT};
 use crate::format::FORMAT_VERSION;
 use crate::format::system::{
-    MANIFEST_DIR, MANIFEST_FILE, MANIFEST_MAX, MANIFEST_PATH, SystemArch, SystemManifest,
+    MANIFEST_DIR, MANIFEST_FILE, MANIFEST_MAX, MANIFEST_PATH, SYSTEM_DATA_VERSION, SystemArch,
+    SystemManifest,
 };
 use crate::{Error, ObjKind, ROOT_OBJ, VolId};
+
+mod data;
+pub(super) use data::DataIdentity;
 
 /// Why a sealed system is not compatible with this system and pool. Each
 /// `Display` says what it means for the operator.
@@ -82,11 +88,23 @@ pub enum Incompatibility {
     UnknownFeatures { incompat: u64, ro_compat: u64 },
     /// This pool carries feature bits it does not read.
     MissingFeatures { incompat: u64, ro_compat: u64 },
+    /// The trial requires a system data version this boot cannot validate.
+    DataVersion(u32),
+    /// The stored account or service schema could not be established.
+    /// No account, service name or private contents reach the requester.
+    Data,
 }
 
 impl core::fmt::Display for Incompatibility {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Incompatibility::DataVersion(version) => write!(
+                f,
+                "it requires system data version {version}, but this boot supports {SYSTEM_DATA_VERSION}"
+            ),
+            Incompatibility::Data => {
+                f.write_str("the account or service data cannot be verified for this system")
+            }
             Incompatibility::NoManifest => write!(
                 f,
                 "it carries no system manifest ({MANIFEST_PATH}), so what it was built for is \
@@ -170,6 +188,9 @@ pub(crate) fn judge(
             ro_compat,
         });
     }
+    if m.data != SYSTEM_DATA_VERSION {
+        return Err(Incompatibility::DataVersion(m.data));
+    }
     Ok(())
 }
 
@@ -215,16 +236,89 @@ impl<D: Disk> Pool<D> {
     /// The compatibility predicate ([module docs](self)) for the system in
     /// volume `vol`, which the caller found to be one usable sealed volume
     /// (`system_volume`): crate-internal, since it does not check that
-    /// itself. Reads its manifest; writes nothing.
+    /// itself. Reads the manifest and stored data. Writes nothing.
     pub(crate) fn compatibility(&mut self, vol: VolId) -> Result<(), Incompatibility> {
+        self.compatibility_in_view(vol, &mut None)
+    }
+
+    /// The caller can reuse a data verdict only while producing the
+    /// system list for one immutable view. Every other operation gets
+    /// a fresh check and every sealed volume needs its own manifest.
+    pub(super) fn compatibility_in_view(
+        &mut self,
+        vol: VolId,
+        data: &mut Option<Result<(), Incompatibility>>,
+    ) -> Result<(), Incompatibility> {
         let manifest = self.system_manifest(vol)?;
         judge(
             &manifest,
             self.label.version,
             REQUIRED_INCOMPAT,
             self.ro_compat,
-        )
+        )?;
+        *data.get_or_insert_with(|| self.trial_data())
     }
+}
+
+#[cfg(all(test, feature = "stage6-fixtures"))]
+pub(crate) fn put_account_files<D: Disk>(p: &mut Pool<D>, vol: VolId) {
+    // The production serializers produce all four texts, including retired
+    // IDs. Use a valid dummy credential so these are never usable logins.
+    let record =
+        sumi_accounts::Accounts::first_admin("alice", "Alice", sumi_accounts::dummy_hash())
+            .unwrap()
+            .record();
+    let owner = crate::Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o600,
+    };
+    for (name, body) in sumi_accounts::files::RECORD_FILES.into_iter().zip([
+        &record.passwd,
+        &record.group,
+        &record.hashes,
+        &record.retired,
+    ]) {
+        let obj = p
+            .create(vol, ROOT_OBJ, name.as_bytes(), ObjKind::File, owner, 1)
+            .unwrap();
+        p.write(vol, obj, 0, body.as_bytes(), 1).unwrap();
+    }
+}
+
+/// A complete private record and its two home bindings. The caller
+/// commits and marks the provisioning boundary.
+#[cfg(all(test, feature = "stage6-fixtures"))]
+pub(crate) fn put_accounts<D: Disk>(p: &mut Pool<D>) {
+    let owner = crate::Owner {
+        uid: 0,
+        gid: 0,
+        mode: 0o700,
+    };
+    let vol = p
+        .create_volume(
+            "service/accountd",
+            [0x51; 16],
+            crate::VolumeKind::Service,
+            owner,
+            1,
+        )
+        .unwrap();
+    put_account_files(p, vol);
+    p.create_volume("home/root", [0x52; 16], crate::VolumeKind::File, owner, 1)
+        .unwrap();
+    p.create_volume(
+        "home/alice",
+        [0x53; 16],
+        crate::VolumeKind::File,
+        crate::Owner {
+            uid: 1000,
+            gid: 1000,
+            mode: 0o700,
+        },
+        1,
+    )
+    .unwrap();
 }
 
 /// Test fixtures: put `bytes` as the manifest of `vol` (made if missing,

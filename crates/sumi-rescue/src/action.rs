@@ -23,9 +23,9 @@ impl Group {
 /// One action of the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Inspect health: the recorded evidence, no scan, no write.
+    /// Ask for the recorded evidence with a current administrator's password.
     Inspect,
-    /// Check for damage: the read-only scan of `kura check`; never repairs.
+    /// Run the public read-only scan. Only progress and a verdict are public.
     Check,
     /// Repair what a check found.
     Repair,
@@ -33,11 +33,11 @@ pub enum Action {
     Browse,
     /// Recover files to another disk (export, 6K).
     Export,
-    /// Start an earlier system once (trial, 6L).
+    /// Review keeping or discarding a trial that is already on disk.
     Trial,
-    /// Rewind the pool (6L).
+    /// Review a retained root. Rewinding also requires typed confirmation.
     Rewind,
-    /// Reinstall Sumi from trusted media (6M).
+    /// Stage a separate one-shot trial from trusted media, preserving user data.
     Reinstall,
     /// Create the first administrator of a fresh installation (6M).
     Provision,
@@ -45,6 +45,8 @@ pub enum Action {
     Shell,
     /// Look for disks again and report device state.
     Rescan,
+    /// Ask storage to verify a new whole disk and the matching medium.
+    InstallBlank,
     /// Format a disk (6M).
     Format,
     /// Erase the disk and install Sumi (6M).
@@ -59,7 +61,7 @@ pub enum Action {
 /// writes is [`Action::writes`]; every action that writes needs `Affirm` or `Typed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confirmation {
-    /// No confirmation: the action runs when chosen.
+    /// No write confirmation. A protected read still requires authentication.
     None,
     /// An explanation and an affirmative console confirmation.
     Affirm,
@@ -67,21 +69,16 @@ pub enum Confirmation {
     Typed,
 }
 
-/// What anyone at the physical console can read, said before browsing and before the shell
-/// (contract, "Entry and trust"), as it is served (KuraFS 6J-6b): the console's programs run
-/// as its own unprivileged identity (`sumi_proto::rescue::RESCUE_UID`, owner ruling of
-/// 2026-12-19), which owns no file and is in no account's group, and the rescue storage service
-/// applies each file's owner and mode as for anyone, with no special uid. So without a
-/// password the console reads only files open to everyone; home folders (each `0700`, its
-/// owner's), private files and service data cannot be read (no service volume is served at
-/// all). The contract's passwordless read of private files and service storage is a later
-/// step with its own narrow recovery-read permission (never a gate on uid 0); this text
-/// changes with it.
-pub const CONSOLE_ACCESS: &str = "Anyone at this console can read, without a password, only files open to everyone. Home folders, private files and service data cannot be read here.";
+/// Show before browsing or starting a shell (K-R4). A default `0700` home
+/// blocks even a public file below it. An owner may have changed that mode,
+/// so the notice promises privacy only for paths that remain private.
+/// The service checks public access as well as the console's own rights,
+/// even if an imported file happens to name the recovery uid or gid.
+pub const CONSOLE_ACCESS: &str = "Anyone at this console can read, without a password, only files open to everyone. Private homes, private files and service data cannot be read here.";
 
 impl Action {
     /// Every action, in menu order: by group, then as the contract lists them.
-    pub const ALL: [Action; 16] = [
+    pub const ALL: [Action; 17] = [
         Action::Inspect,
         Action::Check,
         Action::Repair,
@@ -93,6 +90,7 @@ impl Action {
         Action::Provision,
         Action::Shell,
         Action::Rescan,
+        Action::InstallBlank,
         Action::Format,
         Action::EraseInstall,
         Action::History,
@@ -108,6 +106,7 @@ impl Action {
             Action::Trial | Action::Rewind | Action::Reinstall | Action::Provision => Group::System,
             Action::Shell
             | Action::Rescan
+            | Action::InstallBlank
             | Action::Format
             | Action::EraseInstall
             | Action::History => Group::Advanced,
@@ -122,12 +121,13 @@ impl Action {
             Action::Repair => "Repair damage",
             Action::Browse => "Browse files",
             Action::Export => "Recover files to another disk",
-            Action::Trial => "Start an earlier system once",
+            Action::Trial => "Keep or discard a trial",
             Action::Rewind => "Rewind the pool",
             Action::Reinstall => "Reinstall Sumi",
             Action::Provision => "Create the first administrator",
             Action::Shell => "Recovery shell",
             Action::Rescan => "Look for disks again",
+            Action::InstallBlank => "Install Sumi on a blank disk",
             Action::Format => "Format a disk",
             Action::EraseInstall => "Erase and install",
             Action::History => "Diagnostic history",
@@ -159,6 +159,7 @@ impl Action {
                 | Action::Rewind
                 | Action::Reinstall
                 | Action::Provision
+                | Action::InstallBlank
                 | Action::Format
                 | Action::EraseInstall
         )
@@ -177,6 +178,7 @@ impl Action {
     pub(crate) fn verb(self) -> Option<&'static str> {
         match self {
             Action::Rewind => Some("REWIND"),
+            Action::InstallBlank => Some("INSTALL"),
             Action::Format => Some("FORMAT"),
             Action::EraseInstall => Some("ERASE"),
             _ => None,

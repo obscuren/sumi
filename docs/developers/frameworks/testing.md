@@ -10,6 +10,11 @@ sources:
   - docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md
   - docs/invariants.md
   - user-std/Cargo.toml
+  - user-std/sumi-gfx/Cargo.toml
+  - user-std/sumi-window/Cargo.toml
+  - user-std/sumi-ui/Cargo.toml
+  - user-std/sumi/Cargo.toml
+  - user-std/sumi/src/lib.rs
 verified_at: "4e757f7118c5008991c5d8350ca6291890ec89c7"
 ---
 
@@ -34,8 +39,9 @@ print(sorted(p["name"] for p in json.load(sys.stdin)["packages"] if p["name"] in
 ```
 
 Expect `['sumi', 'sumi-gfx', 'sumi-ui', 'sumi-window']`. The current
-`sumi` is the internal system client. This lists selected workspace members
-only. A future separate framework workspace would need its own query.
+`sumi` is the [internal system client](../../../user-std/sumi/src/lib.rs).
+The command lists selected members of `user-std` only. A future separate
+framework workspace would need its own query.
 If Cargo fails, inspect its diagnostic and check the toolchain and manifest
 path before interpreting any Python error.
 

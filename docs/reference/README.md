@@ -13,6 +13,18 @@ check its scope and status before relying on it.
 
 [Look up kura restore options, records and exit codes](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[Recovery commands and permissions](kurafs/independent-recovery.md).
+
+## Space and storage alerts
+
+[Space diagnostics and alert timing](kurafs/space-and-alerts.md).
+
+## KuraFS qualification
+
+[kura-qualify](kurafs/qualification.md).
+
 ## Networking
 
 - [`net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`](networking/network-commands.md)

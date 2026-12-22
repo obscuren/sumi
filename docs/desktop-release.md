@@ -13,7 +13,8 @@ graphics and the post-Stage 5 Kura review. Use the
 for results on this integration. The measurements and case tables under
 the original review below describe older builds.
 
-`cargo xtask run` uses persistent Kura storage and local accounts.
+`cargo xtask run` uses persistent Kura storage. New Stage 7F run images
+default to creating the first administrator on console 1.
 `--console` selects the text profile. Use the [desktop guide](desktop.md)
 for disposable images. Keep test accounts and grants isolated.
 
@@ -63,6 +64,22 @@ Kura through `38d6bdbe` and the remaining Stage 4 tasks. See the
    migrated service set. Do not copy the current frame budgets without
    measuring that configuration again.
 
+### Independent recovery on graphical images
+
+The [7B development checks](superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#s02-development-checks)
+exercise console 1 on graphical images with the installed desktop offline.
+Require the foreground console, a password for every protected inspection,
+redacted public check results and no attempted writes to the source.
+The boot verifier has its own frame limit. Recheck that limit after
+authentication and rescan using the [repeat procedure](engineering/kurafs/independent-recovery.md).
+These observations do not qualify desktop startup or its memory budget.
+The release decision above is unchanged.
+
+The [7E development checks](superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#stage-7e-preserving-reinstall)
+exercise preserving reinstall on disposable graphical images for both
+architectures. Repeat the [trial login and disk comparisons](engineering/kurafs/independent-recovery.md#verify-a-preserving-reinstall)
+separately from desktop release testing.
+
 ### Phase 10 starting points
 
 Use the [desktop guide](desktop.md) to start the real session.
@@ -78,6 +95,17 @@ terminal experience, the notification centre, I3 object scripting and
 a published SDK belong to Phase 10. The isolated editor, reader, tray
 fixture, gallery and diagnostic issuer are test inputs. None is a
 supported installed product.
+
+The [Stage 7G console checks](engineering/kurafs/space-and-alerts.md)
+on x86_64 and AArch64 exercised a known storage warning during a pending
+approval and a separate foreground save that invalidated an approved
+read. Desktop panel presentation and cross-account isolation need
+separate evidence. Repeat both console cases on the release revision.
+
+For the [7H rehearsal](engineering/kurafs/qualification.md) use the
+[open evidence map](superpowers/plans/2026-12-21-sumi-kura-stage7-evidence.md).
+Keep full suites and long runs held. A short script result cannot close
+a release gate.
 
 ## Shutdown integration on the Kura branch
 

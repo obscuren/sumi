@@ -74,6 +74,7 @@ fn refused_because(check: SystemCheck) -> Option<&'static str> {
         SystemCheck::Arch => "it was built for another architecture",
         SystemCheck::Format => "it was built for another pool format",
         SystemCheck::UnknownFeatures => "it uses pool features this system cannot read",
+        SystemCheck::Data => "the stored accounts or service data may be incompatible",
         SystemCheck::MissingFeatures => "it cannot read features this pool carries",
     })
 }

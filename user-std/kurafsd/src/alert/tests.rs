@@ -15,6 +15,8 @@ use sumi_ramfs::Who;
 use super::*;
 use crate::open::{At, Conn};
 
+mod hold;
+
 /// Everyone's instance, then the administrators'.
 const EVERYONE_ID: u64 = 0x5eed;
 const ADMIN_ID: u64 = 0xad;
@@ -565,7 +567,7 @@ fn the_tick_asks_parked_waits_only_when_the_source_changed() {
 /// `changes` moved before the tick (here by an alert raised outside it; in the service an
 /// owner's notice bump in the health turn moves it the same way) still wakes the parked waits
 /// at the next tick, though that tick's own `observe_state` sees no new state and raises
-/// nothing. No bump is driven here (K-I4 gaps).
+/// nothing. The held dispatch test also drives a real owner bump.
 #[test]
 fn the_tick_wakes_on_a_change_made_before_it() {
     let mut alerts = Alerts::new(IDS);

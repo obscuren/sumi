@@ -131,8 +131,9 @@ pub(super) fn init(redistributor: usize) {
     state.command(9, 0, 0, VALID | target);
     state.typer = typer;
     for (i, (bdf, _)) in DEVICES.into_iter().enumerate() {
-        // The six DeviceID bits asserted above cover slots 0 to 7. A requester
-        // past the controller's bits gets no table, and `validate` refuses it.
+        // Six DeviceID bits cover the network card at 00:07.0. The optional
+        // disk at 00:08.0 needs seven. Skip MAPD for any requester that
+        // cannot fit, and reject it again in `validate` on an IRQ request.
         if !fits(typer, bdf) {
             continue;
         }

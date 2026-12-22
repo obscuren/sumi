@@ -606,6 +606,57 @@ fn splash_acknowledges_the_log_without_repainting_over_it() {
 }
 
 #[test]
+fn recovery_log_replaces_a_detached_console_without_entering_shutdown() {
+    for detached in [true, false] {
+        let mut s = attached(false);
+        assert_eq!(s.front(), 1);
+        if detached {
+            assert_eq!(s.detach(101), Some(1));
+            assert!(s.take().contains(&Action::Clear));
+        }
+        assert_eq!(s.show_recovery_log(10), OK);
+        assert_eq!(s.front(), LOG_SCREEN);
+        let actions = s.take();
+        assert!(sent(&actions, 112, &Event::Front));
+        assert!(actions.contains(&Action::Copy {
+            screen: LOG_SCREEN,
+            rects: vec![s.whole()],
+        }));
+        if !detached {
+            assert_eq!(s.detach(101), Some(1));
+            assert!(!s.take().contains(&Action::Clear));
+        }
+        assert!(!s.shutting_down());
+        assert_eq!(s.attach(201, 1, ticket(1)), OK);
+        assert_eq!(s.front(), LOG_SCREEN);
+        chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F1]);
+        assert_eq!(s.front(), 1);
+    }
+}
+
+#[test]
+fn recovery_log_cancels_the_splash_and_pending_foreground_switch() {
+    let mut s = state(false);
+    s.require_login();
+    s.supervise_login_boot(0);
+    assert!(s.splash_visible());
+    assert_eq!(s.show_recovery_log(1), OK);
+    assert!(!s.splash_visible());
+    assert!(!s.take_start());
+    assert_eq!(s.start_deadline(), None);
+    assert_eq!(s.attach(112, LOG_SCREEN, ticket(LOG_SCREEN)), OK);
+    assert!(sent(&s.take(), 112, &Event::Front));
+    s.register_desktop().unwrap();
+    assert_eq!(s.poll_start(2), Ok(false));
+    assert_eq!(s.attach(101, 1, ticket(1)), OK);
+    assert_eq!(s.front(), LOG_SCREEN);
+    s.going_down(3);
+    assert_eq!(s.show_recovery_log(4), BUSY);
+    assert!(s.shutting_down());
+    assert_eq!(s.front(), LOG_SCREEN);
+}
+
+#[test]
 fn shutdown_during_a_splash_keeps_the_log_despite_late_registration() {
     let mut s = state(false);
     s.supervise_desktop(true, 0);

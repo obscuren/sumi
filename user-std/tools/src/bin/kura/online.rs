@@ -113,10 +113,8 @@ pub(super) fn rescue_tree(view: Handle) -> Option<Handle> {
         })
 }
 
-/// A maintenance command: on the installed system through `view` (privd's approval, the
-/// caller's `/home` for polls), or in the recovery console on `tree`, which answers the
-/// report and a check read-only with no approval once `sumi_rescue::ADMIN_READS` allows them
-/// (6J-7; off pending the owner, so `kura` does not route them there today).
+/// Installed maintenance uses privd approval and the caller's home for
+/// polls. Recovery offers a redacted check and a password-gated report.
 pub(super) fn maintain(
     view: Option<Handle>,
     q: Request,
@@ -132,11 +130,21 @@ pub(super) fn maintain(
         nonce,
         || std::thread::sleep(PREPARE_PACE),
         |route, q| match (route, view, tree) {
+            (_, _, Some(tree)) if q.op == Op::PoolStatus => {
+                let mut msg = [0; MAX];
+                let n = q.encode(&mut msg)?;
+                let mut reply = [0; MAX];
+                let n = rescue::proof::ask(tree, &mut msg[..n], &mut reply)?;
+                Ok(Page::decode(&reply[..n])?)
+            }
             (_, _, Some(tree)) => {
                 if route == Route::Poll {
                     std::thread::sleep(POLL_PACE);
                 }
-                Ok(ask(tree, |b| q.encode(b), Page::decode)?)
+                let page = ask(tree, |b| q.encode(b), Page::decode)?;
+                // Never print a detailed check from an older service.
+                rescue::link::check_page(page.clone(), q.value)?;
+                Ok(page)
             }
             (Route::Revision, Some(view), None) => Ok(unprivileged(view, q)?),
             (Route::Approval, Some(view), None) => approval(view, q),

@@ -141,7 +141,9 @@ impl Console {
             calls: BTreeMap::new(),
             term: None,
             job_txid: 0,
-            dialogue: Dialogue::new(n).with_password_idle(l.password_idle_ns),
+            dialogue: Dialogue::new(n)
+                .with_password_idle(l.password_idle_ns)
+                .with_trial_boot(l.trial_boot),
             // Known to be set up: straight to the login dialogue.
             setup: (l.known != Known::Established)
                 .then(|| Setup::new(n).with_password_idle(l.password_idle_ns)),

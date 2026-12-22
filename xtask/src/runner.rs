@@ -6,6 +6,9 @@
 //! earlier), and are started before any task that comes later. With one job the tasks therefore
 //! run one after another in exactly the order their results are reported.
 
+/// Explicit, sequential KuraFS evidence runs. Never part of automatic test discovery.
+pub(crate) mod qualification;
+
 use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Condvar, Mutex};

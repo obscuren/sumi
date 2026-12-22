@@ -363,3 +363,50 @@ fn every_cut_of_an_export_keeps_published_files_and_a_truthful_restart() {
         seen.clean
     );
 }
+
+/// Stage 7C uses stricter trust rules than the original cut campaign.
+/// Stop on either side of the first rename of each file and its next
+/// flush. Include a cut before any final name exists. Never repair a
+/// dirty test image in order to give its records credit.
+#[test]
+fn recovery_checks_cuts_at_staging_and_publication_without_writes() {
+    let s = script();
+    let mut cuts = BTreeSet::new();
+    let first = *s.published.values().min().unwrap();
+    cuts.insert(first / 2);
+    for &at in s.published.values() {
+        cuts.insert(at - 1);
+        cuts.insert(at);
+        let flush = s.ops[at..]
+            .iter()
+            .position(|op| matches!(op, fat::Op::Flush))
+            .unwrap();
+        cuts.insert(at + flush + 1);
+    }
+    let mut dirty = 0;
+    let mut credited = 0;
+    for cut in cuts {
+        let image = cut_image(&s.base, &s.ops, cut, &mut || true);
+        let listing = check(&image);
+        assert!(listing.damage().is_empty());
+        let mut dev = MemDevice::new(image.to_vec());
+        if listing
+            .problems
+            .iter()
+            .any(|e| matches!(e, fat::Problem::FatCopiesDiffer(_)))
+        {
+            assert!(FatDestination::open_to_check(&mut dev, Rule::UTC).is_err());
+        } else {
+            if listing.problems.contains(&fat::Problem::Dirty) {
+                dirty += 1;
+            }
+            let mut d = FatDestination::open_to_check(&mut dev, Rule::UTC).unwrap();
+            let p = export::prepare_verified(&mut d, &s.job, &mut s.src.clone()).unwrap();
+            let files = files_below(&listing, "/Recovered");
+            assert_truthful(&s, cut, &p.kept, &files);
+            credited += p.kept.len();
+        }
+        assert_eq!((dev.writes, dev.flushes), (0, 0));
+    }
+    assert!(dirty > 0 && credited > 0);
+}

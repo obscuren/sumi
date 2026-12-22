@@ -20,6 +20,14 @@ Private details require additional authority. Reported sizes are bytes.
   writes can fail before every block is occupied. Removing a large file
   can take multiple commits to release its storage.
 
+If a host refresh reports that retained pool rewind points hold
+space needed by a particular write, older commits still protect blocks
+the write could otherwise use. Deleting a named snapshot need not help.
+The launcher can still boot the previous system. Stop the guest
+before copying or inspecting the disk. A separate build sync can
+already have published earlier steps. Other refusals can still say only `NoSpace`.
+Follow the [space checklist](administration/kurafs/space-and-alerts.md).
+
 ## Save and recover a file
 
 Use `kura restore PATH` to browse saved versions and recover a file or
@@ -239,6 +247,13 @@ A logged-in user must also log out before removal.
 
 ## Pool health and maintenance
 
+A [storage warning](users/kurafs/space-and-alerts.md) can arrive while
+an approval is open. The service can deliver a known warning without
+scanning the disk. Waiting for approval can pause background work for
+at most 120 seconds in any 240 seconds across all requests. A save
+can still invalidate a pending `kura status --details`. On `BUSY`,
+review the current state before asking again.
+
 `kura status` prints the pool's state as one word and a plain line. Any
 user can run it. `kura status PATH` reports on one of your own files:
 whether its copies are good, when every byte was last read back, damaged
@@ -279,10 +294,10 @@ without its name. On the desktop the notice shows in the panel, in place
 of the clock for about 12 seconds, as soon as it is recorded; a console
 prints it before its next prompt, with the file's full path. Notices from
 before you logged in come at login. Showing the notice dismisses it, and
-dismissing it removes it. If the pool
-is busy, or an administrator's approval is waiting, the dismissal is
-applied a little later; until then the notice is not shown again and your
-next one is. If Kura restarts first, it can appear once more. Other users
+a dismissal can wait in memory if the pool is busy or an approval
+holds background work. It does not force an early save of other edits
+during the hold. Your next notice can appear while the first dismissal
+waits. If Kura restarts first, it can appear once more. Other users
 and administrators never see which file it was. The administrator's
 history records only that a file was repaired or damaged. Damage to
 service storage, or to a file that was removed, given to another owner or
@@ -356,14 +371,119 @@ The list prints `(name not shown)` for a system whose name has a `.` or
 `..` part, and `(no volume)` for one the record names that is gone. The
 password box names a system by its name, or by its uuid if the name is
 longer than a staged one.
-Compatibility of a system with this machine is not checked yet.
+Try, the first trial start and Keep require a compatible architecture,
+pool format and feature set. Since Stage 7D the sealed system must also
+declare data version 1 in manifest 2. Sumi checks the stored accounts
+and services. Older defaults still boot. You can discard an incompatible
+trial.
 
 A disk whose installation record names no default system (one made
 before KuraFS 6L-2) is not served at all: Sumi starts the recovery
 console, which says the disk must be recreated, and its files can still
 be looked at there. To recreate it, move it to a safe place first, then
-put a new pool at its path: for a run disk, `cargo xtask kura-image --run`
-writes a 512 MiB one under `target/sumi` (`run-disk.img`) to copy there.
+follow the [desktop guide](desktop.md#start-a-session) to create and
+copy a new staging image for your architecture. A new `kura-image --run`
+defaults to console setup. It can also keep an existing staging image.
+Confirm which file you have before copying it.
+
+To [install in recovery](administration/kurafs/independent-recovery.md#install-on-a-new-blank-disk)
+use only a new, empty disk. An absent partition table, a missing account
+or an interrupted installation never establishes that a disk is empty.
+
+## Start the independent recovery console
+
+Stop other users of the disk before starting QEMU. To preserve the disk
+as found, run `cargo xtask run --recovery` from its own worktree. Add
+`--arch x86_64` for `run/disk.img` or `--arch aarch64` for
+`run/aarch64/disk.img` on an interactive launch. Add `--console` to
+use the text boot profile. Both profiles open the same recovery console
+on screen 1. No local account file is needed for this launch.
+
+Explicit recovery takes the xtask run lock, skips the host system refresh
+and enters recovery before the ordinary storage service can start.
+Programs outside xtask may ignore the lock. Pass `--recovery` directly
+to `run`. It is rejected inside the `--cmdline` value.
+
+If there is no disk, the console reports that it is unavailable. Allow
+about ten seconds for device discovery and the read-only open in that case.
+Holding Shift during an ordinary boot also requests recovery. Hold it
+through the first 1.5 seconds after the keyboard attaches. The host
+may already have refreshed `/sys` before Shift is sampled.
+
+The console can inspect public files on a readable pool. A file must be
+publicly readable through publicly searchable directories. Private homes,
+service storage and historical paths under `.versions` stay inaccessible.
+The [recovery menu](users/kurafs/independent-recovery.md#copy-files-to-another-disk)
+can copy public folders and an authenticated owner's selected documents
+to a separately attached FAT32 or Kura export disk. Private access lasts
+for one selection or one copy. Browsing remains public. Administrators can
+[keep or discard a trial or rewind the pool](administration/kurafs/independent-recovery.md#decide-whether-to-change-the-source).
+To [reinstall the system while keeping existing data](administration/kurafs/independent-recovery.md#reinstall-from-the-running-build),
+start `cargo xtask run --recovery --install-media` with the architecture
+of the installed system. The second disk supplies a pinned copy of this
+build. Only a current administrator can stage the new system and try it
+once. Keep it explicitly after a successful login.
+For a single lost file on a working system, use
+[item recovery](#recover-an-item-or-a-tree).
+
+### Browse public files
+
+1. Wait until console 1 shows the storage result. If it says the disk is
+   unavailable, stop and check which disk was attached. A missing or
+   empty listing cannot establish that files are gone.
+2. At **Press Enter for the recovery menu**, press Enter. Choose **Browse
+   files** with the arrow keys. Read the access notice. Press Escape to
+   go back or Enter to start the recovery shell.
+3. Run `kura status` for the public state. Try `ls /pool/etc` to list
+   configuration files. On a readable Sumi installation,
+   `cat /pool/sys/etc/image` shows the system image marker. Avoid printing
+   unknown files to the terminal.
+4. Type `exit` to leave the shell and return to the console prompt.
+
+See the [menu and shell from the development checks](superpowers/plans/2026-12-21-sumi-kura-stage7-qualification.md#public-browsing-in-the-guest).
+
+### Check the pool or inspect an earlier state
+
+Choose **Check for damage** or run `kura check` in the recovery shell.
+Anyone at the console can start this read-only check. It reports progress
+and a final verdict. If you press Escape in the menu before it finishes,
+coverage is incomplete. A check makes no repairs.
+
+For more detail, choose **Inspect health** or run `kura status --details`.
+Enter a current administrator's name and password at the console. Both
+fields stay hidden. Escape cancels. The prompt expires after two minutes.
+Use **Rewind the pool** to list earlier states. Select an eligible state
+and press Enter to preview it. Each report, list and preview asks for
+the administrator's password again. The preview leaves the disk unchanged.
+A separate confirmation and password check can apply an eligible
+change. Copy current work first. A rewind can affect every user.
+After a change, rescan or restart before continuing.
+
+If Sumi cannot verify the current account record, restricted actions
+stay locked. Public browsing and damage checks remain available on a
+readable pool. Recovery cannot reset a password or create an account.
+
+### Look for disks again or leave recovery
+
+If the console reports **No pool view opened**, it cannot browse the
+disk. Check the attachment before trying again. An empty view tells
+you nothing about the files on the disk.
+
+On console 1, leave the shell with `exit` and press Enter for the menu.
+Choose **Look for disks again**, **Restart** or **Shut down**. The first
+choice on the confirmation screen is **Cancel**. Press Down to select
+the action, then Enter to confirm. Escape returns without acting.
+These choices work even when Sumi cannot read the accounts. They
+are unavailable if the menu has no connection back to the boot service.
+
+Looking for disks again ends this session and discards temporary files
+in `/tmp`. Wait for the new storage result before browsing again.
+Recovery will ask for a restart if the old storage service cannot stop
+or the source disk driver cannot confirm that earlier clients have
+finished. If the screen stays blank, use Ctrl+Alt+F12 or Super+F12
+to see the log. Start recovery again before
+trying to read the disk. A restart can return to normal startup, which
+may write to the disk.
 
 ## Inspect a stopped image
 
@@ -383,4 +503,5 @@ conflicts when it can load the pool.
 If a recognised partition refuses to open, preserve the original image
 and the exact error. Do not reinitialise it or clear a maintenance record
 by hand. Neither the host checker nor a rewind may bypass an uncertain
-maintenance state. Independent rescue boot remains Stage 6 work.
+maintenance state. Use [the recovery console](#start-the-independent-recovery-console)
+to see which operations are available.

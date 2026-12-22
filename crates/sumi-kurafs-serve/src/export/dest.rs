@@ -66,6 +66,8 @@ pub enum DestFault {
     NotDir,
     /// The directory holds the most entries the format allows.
     DirectoryFull,
+    /// This read would exceed the service's planning budget.
+    DirectoryLimit,
     /// The writer's entry changed underneath it.
     Stale,
     /// The disk failed or is gone: every later change is refused.
@@ -90,7 +92,11 @@ impl DestFault {
     pub fn stops_job(&self) -> bool {
         matches!(
             self,
-            DestFault::Lost | DestFault::ReadOnly | DestFault::WritersOpen | DestFault::Unexpected
+            DestFault::Lost
+                | DestFault::ReadOnly
+                | DestFault::WritersOpen
+                | DestFault::Unexpected
+                | DestFault::DirectoryLimit
         )
     }
 
@@ -150,6 +156,15 @@ pub trait Destination {
     /// A file being written. Never logged: FAT's prints its data buffer.
     type Writer;
 
+    /// Ask the live guard beneath every filesystem cache to confirm
+    /// this disk again at Run, including plans with no new copies.
+    fn revalidate(&mut self) -> Result<(), DestFault>;
+
+    /// Limit each directory read during service planning. Fail before
+    /// collecting an oversized directory. Never return a prefix.
+    /// `None` restores the ordinary format limits.
+    fn limit_directory_entries(&mut self, limit: Option<usize>);
+
     fn fidelity(&self) -> Fidelity;
     fn root(&self) -> Self::Dir;
     /// A valid name made from any source name (bytes), and what changed
@@ -181,6 +196,16 @@ pub trait Destination {
     /// The entry `name` answers to in `dir` (by its name or its alias, as the destination
     /// compares names).
     fn lookup(&mut self, dir: Self::Dir, name: &str) -> Result<Option<DestEntry>, DestFault>;
+    /// Reopen a published file by its exact name and compare all
+    /// representable attributes. The expected time is absent for a
+    /// generated damage report whose creation time is local to the run.
+    fn matches_file(
+        &mut self,
+        dir: Self::Dir,
+        name: &str,
+        owner: FileOwner,
+        mtime_ns: Option<u64>,
+    ) -> Result<bool, DestFault>;
     fn open_dir(&mut self, dir: Self::Dir, name: &str) -> Result<Self::Dir, DestFault>;
     /// Makes the directory `name` (one the export makes for itself: a Kura destination gives
     /// it the account it was opened for, mode `0700`; FAT keeps no owner).
@@ -230,7 +255,7 @@ pub trait Destination {
     /// staging and partial copy is created without set-id bits ([`NewFile`]). The file never
     /// has its final name without its mode: Kura sets the mode on the staging copy first, then
     /// renames it, so a failure or a cut leaves it at `from`, with its mode if that call went
-    /// through (a restart removes it there, as every staging file of an entry still staged),
+    /// through (verified recovery leaves earlier staging files in place),
     /// and refused for an existing `to` (`Exists`) before either call. The default, for a
     /// destination that keeps no mode (FAT), is [`Destination::rename`].
     fn publish(

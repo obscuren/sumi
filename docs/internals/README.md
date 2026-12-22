@@ -14,6 +14,14 @@ the existing VirtIO GPU design and its integration evidence.
 
 [Trace a saved file through an edit and a power cut](kurafs/file-recovery.md).
 
+## Independent recovery
+
+[How recovery authorizes one read](kurafs/independent-recovery.md).
+
+## Space and storage alerts
+
+[How KuraFS explains a refusal and schedules alerts](kurafs/space-and-alerts.md).
+
 ## Networking
 
 1. [Follow a frame through the `virtio-net` driver](networking/virtio-net.md).

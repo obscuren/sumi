@@ -1,9 +1,7 @@
-//! `rescue`, the recovery menu program (KuraFS 6J-7; see the library): `rescue <cause> <access>`
-//! on the console `rescued` hands over. It draws the menu in raw mode, runs each job on a
-//! worker thread with its own connection to the rescue pool (closing it ends a check in
-//! `kurafsd`), and exits with `MENU_EXIT_SHELL` when the shell is asked for. With arguments it
-//! does not know it says so, waits for Enter and exits 2; without a terminal it exits as the
-//! placeholder did (the shell when allowed).
+//! `rescue <cause> <access>` on the console handed over by `rescued`.
+//! Public reads run on workers. Only the main thread touches terminal
+//! input, including during a single protected request. The supervisor
+//! handles the menu's exit status for a shell or confirmed local control.
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 
 use std::io::{BufRead, Write};
@@ -42,15 +40,18 @@ fn run(cause: sumi_rescue::Cause, access: sumi_rescue::Access) -> u8 {
 #[cfg(target_os = "sumi")]
 mod guest {
     use std::io::{self, IsTerminal, Write};
+    use std::os::sumi::handle::IntoRawHandle;
     use std::os::sumi::terminal::{self, Modes, Ready, Terminal};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
+    use rescue::change;
+    use rescue::export::{self, Connection, Console};
     use rescue::link::{self, Link};
-    use rescue::{App, Decoder, Job, Update, Work};
+    use rescue::{App, Decoder, Job, Protected, Update, Work};
     use sumi_config::{RESCUE_NODES, RESCUE_POOL, STORAGE_NODE_NAME};
-    use sumi_proto::{BAD_MESSAGE, Status, UNAVAILABLE, dir};
+    use sumi_proto::{BAD_MESSAGE, CANCELLED, Status, UNAVAILABLE, dir};
     use sumi_rescue::{Access, Cause};
     use sumi_rt::{Handle, call, deadline_after, handle_close, ns};
 
@@ -105,7 +106,117 @@ mod guest {
         tree.ok_or(UNAVAILABLE)
     }
 
-    /// One job on its own thread and connection; its updates go to `tx` with `id`.
+    /// One menu action owns this connection and its export session.
+    /// A public selection uses the actual public folder as its anchor.
+    /// For an owner request the service resolves the path inside that
+    /// home, so even this menu never obtains a handle to a private node.
+    fn export_tree(public: Option<&str>) -> Result<Tree, Status> {
+        let Some(path) = public else {
+            return open();
+        };
+        let node = path
+            .strip_prefix(RESCUE_POOL)
+            .and_then(|p| p.strip_prefix('/'))
+            .and_then(|p| p.split('/').next())
+            .ok_or(BAD_MESSAGE)?;
+        if !RESCUE_NODES.contains(&node) || node == STORAGE_NODE_NAME {
+            return Err(BAD_MESSAGE);
+        }
+        let view = ns::root().ok_or(UNAVAILABLE)?;
+        let result = ns::open(view, path, dir::DIRECTORY, deadline_after(5_000_000_000));
+        let _ = handle_close(view);
+        result.map(|(tree, _)| Tree(tree))
+    }
+
+    impl change::Connection for Tree {
+        fn prove(&mut self, request: &mut [u8], reply: &mut [u8]) -> Result<usize, Status> {
+            rescue::proof::ask(self.0, request, reply)
+        }
+    }
+
+    impl Connection for Tree {
+        fn send(
+            &mut self,
+            request: &mut [u8],
+            reply: &mut [u8],
+            owner: Option<&str>,
+        ) -> Result<usize, Status> {
+            rescue::proof::send_export(self.0, request, reply, owner)
+        }
+    }
+
+    impl rescue::blank::Connection for Tree {
+        fn exchange(&mut self, request: &mut [u8], reply: &mut [u8]) -> Result<usize, Status> {
+            // A full-disk read can take longer than a directory lookup.
+            // The service sets a separate deadline after the review and
+            // checks it immediately before the first target write.
+            let info = call(
+                self.0,
+                request,
+                &[],
+                reply,
+                &mut [],
+                deadline_after(300_000_000_000),
+            )
+            .map_err(|_| UNAVAILABLE)?;
+            if info.handles != 0 {
+                return Err(BAD_MESSAGE);
+            }
+            Ok(info.bytes as usize)
+        }
+    }
+    struct Local(&'static Terminal);
+
+    impl Console for Local {
+        fn size(&self) -> Result<(usize, usize), Status> {
+            let size = self.0.size().map_err(|_| CANCELLED)?;
+            Ok((size.cols.into(), size.rows.into()))
+        }
+
+        fn show(&mut self, lines: &[String]) -> Result<(), Status> {
+            let mut out = io::stdout().lock();
+            write!(out, "\x1b[H\x1b[2J{}", lines.join("\r\n"))
+                .and_then(|_| out.flush())
+                .map_err(|_| CANCELLED)
+        }
+
+        fn byte(&mut self, timeout: Duration) -> Result<Option<u8>, Status> {
+            let mut byte = [0];
+            match self.0.wait(Some(timeout)).map_err(|_| CANCELLED)? {
+                Ready::Input if self.0.read_input(&mut byte).ok() == Some(1) => Ok(Some(byte[0])),
+                Ready::TimedOut => Ok(None),
+                Ready::Event => {
+                    // In particular a resize could hide a consequence
+                    // that must be visible when the operator confirms.
+                    self.0.next_event();
+                    Err(CANCELLED)
+                }
+                _ => Err(CANCELLED),
+            }
+        }
+    }
+
+    /// One protected request per tree. Dropping the handle on every exit
+    /// also discards a pending proof if input or verification failed.
+    fn prove(request: &mut [u8], reply: &mut [u8]) -> Result<usize, Status> {
+        let tree = open()?;
+        rescue::proof::ask(tree.0, request, reply)
+    }
+
+    /// Run on the main thread with the key loop suspended. Inspect also
+    /// asks for public health, using a separate ordinary connection.
+    fn prompt(read: Protected) -> Update {
+        match read {
+            Protected::Inspect => Update::Done(match open() {
+                Ok(mut tree) => link::inspect(&mut tree, prove),
+                Err(s) => vec![link::failed(s)],
+            }),
+            Protected::Rewind(root) => Update::Rewind(link::rewind(prove, root)),
+        }
+    }
+
+    /// One public job on its own thread and connection. Dropping the
+    /// connection ends a cancelled check in `kurafsd`.
     fn spawn(id: u64, work: Work, cancel: Arc<AtomicBool>, tx: mpsc::Sender<(u64, Update)>) {
         std::thread::spawn(move || {
             let send = |u| {
@@ -116,22 +227,19 @@ mod guest {
                 Err(s) => {
                     send(match work {
                         Work::Status => Update::Pool(format!("Pool: {}", link::failed(s))),
-                        Work::Rewind(_) => Update::Rewind(Err(link::failed(s))),
-                        _ => Update::Done(vec![link::failed(s)]),
+                        Work::Check => Update::Done(vec![link::failed(s)]),
                     });
                     return;
                 }
             };
             let update = match work {
                 Work::Status => Update::Pool(link::pool_line(&mut tree)),
-                Work::Inspect => Update::Done(link::inspect(&mut tree)),
                 Work::Check => Update::Done(link::check(
                     &mut tree,
                     &cancel,
                     |text| send(Update::Progress(text.into())),
                     || std::thread::sleep(POLL_PACE),
                 )),
-                Work::Rewind(root) => Update::Rewind(link::rewind(&mut tree, root)),
             };
             send(update);
         });
@@ -151,20 +259,26 @@ mod guest {
     }
 
     /// Draw `app` unless the screen already shows exactly that (`shown`).
-    fn draw(tty: &Terminal, app: &App, shown: &mut Vec<String>) {
-        let (cols, rows) = tty
+    fn draw(tty: &Terminal, app: &App, shown: &mut Vec<String>) -> io::Result<()> {
+        let size = tty
             .size()
-            .map_or((80, 25), |s| (usize::from(s.cols), usize::from(s.rows)));
+            .ok()
+            .map(|s| (usize::from(s.cols), usize::from(s.rows)));
+        if !app.can_choose(size) {
+            return Err(io::Error::other("recovery confirmation does not fit"));
+        }
+        let (cols, rows) = size.unwrap_or((80, 25));
         let lines = app.render(cols, rows);
         if lines == *shown {
-            return;
+            return Ok(());
         }
         let mut screen = String::from("\x1b[H\x1b[2J");
         screen.push_str(&lines.join("\r\n"));
         let mut out = io::stdout();
-        let _ = out.write_all(screen.as_bytes());
-        let _ = out.flush();
+        out.write_all(screen.as_bytes())?;
+        out.flush()?;
         *shown = lines;
+        Ok(())
     }
 
     pub fn run(cause: Cause, access: Access) -> u8 {
@@ -183,7 +297,15 @@ mod guest {
         }
         let _guard = Guard(tty, original);
         let _ = io::stdout().write_all(b"\x1b[?1049h\x1b[?25l");
-        let mut app = App::new(cause, access);
+        let enabled = |name| std::env::var(name).as_deref() == Ok("1");
+        let mut installer = std::os::sumi::startup::take(sumi_proto::kura::rescue::blank::HANDLE)
+            .map(|h| Tree(Handle(h.into_raw_handle())));
+        let mut app = App::console(
+            cause,
+            access,
+            enabled("SUMI_RESCUE_CONTROL"),
+            enabled("SUMI_RESCUE_NO_POOL"),
+        );
         let (tx, rx) = mpsc::channel();
         // The cancel flag of the running job (the status job has its own, never set).
         let mut cancel = Arc::new(AtomicBool::new(false));
@@ -202,6 +324,42 @@ mod guest {
                         cancel = Arc::new(AtomicBool::new(false));
                         spawn(id, work, cancel.clone(), tx.clone());
                     }
+                    Job::InstallBlank(id) => {
+                        let result = rescue::blank::run(&mut Local(tty), installer.as_mut());
+                        if matches!(result, Update::Retired(_)) {
+                            installer = None;
+                        }
+                        app.update(id, result);
+                        shown.clear();
+                    }
+                    Job::Export(id) => {
+                        let outcome = export::run(&mut Local(tty), export_tree);
+                        app.update(id, Update::Done(outcome));
+                        shown.clear();
+                    }
+                    Job::Review(id, selection) => {
+                        // Clear the previous list before asking for the
+                        // new proof. A change runs only on this thread.
+                        if draw(tty, &app, &mut shown).is_err() {
+                            return 0;
+                        }
+                        let update = change::run(&mut Local(tty), selection, open, |ui| {
+                            export::run(ui, export_tree)
+                        });
+                        app.update(id, update);
+                        shown.clear();
+                    }
+                    Job::Prompt(id, read) => {
+                        // Remove the previous view, especially the list of
+                        // earlier states, before even opening the new tree.
+                        if draw(tty, &app, &mut shown).is_err() {
+                            return 0;
+                        }
+                        app.update(id, prompt(read));
+                        // The prompt owns the screen during verification.
+                        // Redraw even if it ended with the same denial.
+                        shown.clear();
+                    }
                     Job::Cancel => cancel.store(true, Ordering::Relaxed),
                     Job::None => {}
                 }
@@ -209,7 +367,9 @@ mod guest {
             while let Ok((id, update)) = rx.try_recv() {
                 app.update(id, update);
             }
-            draw(tty, &app, &mut shown);
+            if draw(tty, &app, &mut shown).is_err() {
+                return 0;
+            }
             let wait = if decoder.pending() {
                 ESCAPE_WAIT
             } else {

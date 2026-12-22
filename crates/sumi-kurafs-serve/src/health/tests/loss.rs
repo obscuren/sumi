@@ -204,3 +204,43 @@ fn a_held_acknowledgement_is_owed_and_later_notices_still_show() {
     assert!(h.acks.is_empty());
     assert_eq!(fs.pool().notice(7), None);
 }
+
+#[test]
+fn a_held_acknowledgement_does_not_force_an_unrelated_foreground_commit() {
+    let (mut fs, disk, v, f) = fresh_on();
+    let quota = sumi_kurafs::quota::Limits {
+        limit: 0,
+        warning: 1,
+        reserve: 0,
+    };
+    fs.pool_mut().set_limits(v, quota, NOW).unwrap();
+    let mut h = Health::new(fs.pool(), IDS);
+    h.note(damaged(range(&mut fs, v, f)));
+    drain(&mut h, &mut fs, 0, 4);
+    let id = fs.pool().notice(7).unwrap().seq;
+    let before = fs.pool().last_commit();
+    let node = crate::Node::In { vol: v, obj: f };
+    fs.with_room(NOW, |fs| fs.write(node, 0, b"edit", NOW))
+        .unwrap();
+    assert!(!fs.commit_due(NOW));
+    let writes = disk.0.borrow().writes();
+    for _ in 0..2 {
+        fs.notice_reply(&mut h, &who(), id, (NOW, NOW, SECOND), true)
+            .unwrap();
+        assert_eq!(fs.pool().last_commit(), before);
+        assert_eq!(disk.0.borrow().writes(), writes);
+        assert!(h.acknowledged(7, id));
+    }
+    // The usual client sync still commits its edit under a hold. The
+    // acknowledgement is only applied on a later, unheld health turn.
+    fs.sync(NOW).unwrap();
+    assert_eq!(fs.pool().last_commit(), before + 1);
+    assert_eq!(fs.pool().notice(7).unwrap().seq, id);
+    assert_eq!(h.turn(fs.pool_mut(), 2 * SECOND, at(NOW)), Ok(true));
+    assert_eq!(fs.pool().notice(7), None);
+    // The quota check belongs to a separate, explicit foreground fetch.
+    let n = fs
+        .notice_reply(&mut h, &who(), 0, (NOW, NOW, 3 * SECOND), false)
+        .unwrap();
+    assert_eq!(n.kind, Reason::Warning as u8);
+}

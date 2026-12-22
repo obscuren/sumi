@@ -10,12 +10,10 @@
 //!   cleans it before it shows it anywhere.
 //! - [`Cancel`] `{ message }` cancels the pending one.
 //!
-//! Replies are bare statuses: [`OK`](crate::OK); [`BUSY`](crate::BUSY) (the system is already
-//! going down); [`NOT_FOUND`](crate::NOT_FOUND) (a cancel with nothing pending);
-//! [`INVALID`](crate::INVALID-less: see below) for a message or delay out of range.
-//!
-//! `INVALID` is the kernel's `Error::Invalid` status (`from_error`), as for every protocol
-//! whose request was well formed but refused.
+//! A bare [`OK`](crate::OK) confirms the request. Once shutdown starts,
+//! both operations return [`BUSY`](crate::BUSY). Cancel with nothing
+//! pending returns [`NOT_FOUND`](crate::NOT_FOUND). An invalid message,
+//! action or delay returns `Error::Invalid` via [`crate::from_error`].
 
 use crate::header::{Body, Header, Reader, Writer, codec};
 use crate::{BAD_MESSAGE, Status};

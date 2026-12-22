@@ -73,19 +73,7 @@ pub fn doctor(guest: Guest) -> Result<String, String> {
     if !version.status.success() {
         return Err(format!("{} --version failed", program.display()));
     }
-    let files = match guest {
-        Guest::Arm => [
-            "edk2-aarch64-code.fd",
-            "edk2-arm-vars.fd",
-            "vgabios-bochs-display.bin",
-        ],
-        Guest::X86 => [
-            "edk2-x86_64-code.fd",
-            "edk2-i386-vars.fd",
-            "vgabios-stdvga.bin",
-        ],
-    };
-    for file in files {
+    for file in firmware_files(guest) {
         let path = firmware(guest).join(file);
         if !path.is_file() {
             return Err(format!("{} missing, set SUMI_QEMU_SHARE", path.display()));
@@ -99,6 +87,22 @@ pub fn doctor(guest: Guest) -> Result<String, String> {
             .unwrap_or_default(),
         program.display()
     ))
+}
+
+/// Qualification fingerprints exactly the files the guest doctor requires.
+pub(crate) fn firmware_files(guest: Guest) -> [&'static str; 3] {
+    match guest {
+        Guest::Arm => [
+            "edk2-aarch64-code.fd",
+            "edk2-arm-vars.fd",
+            "vgabios-bochs-display.bin",
+        ],
+        Guest::X86 => [
+            "edk2-x86_64-code.fd",
+            "edk2-i386-vars.fd",
+            "vgabios-stdvga.bin",
+        ],
+    }
 }
 
 /// Exit code QEMU reports when the kernel wrote `QemuExit::Success` to the debug-exit port.
@@ -175,6 +179,7 @@ impl Files {
 #[derive(Clone)]
 pub struct Console {
     live: bool,
+    trace: Option<Arc<crate::runner::qualification::BootTrace>>,
     text: Arc<Mutex<String>>,
 }
 
@@ -184,6 +189,7 @@ impl Console {
         Console {
             live: true,
             text: Arc::default(),
+            trace: None,
         }
     }
 
@@ -192,6 +198,16 @@ impl Console {
         Console {
             live: false,
             text: Arc::default(),
+            trace: None,
+        }
+    }
+
+    /// The script observer sees only step kinds and detached files. Raw
+    /// console text remains in memory for the existing matchers.
+    pub(crate) fn recording(trace: Arc<crate::runner::qualification::BootTrace>) -> Self {
+        Self {
+            trace: Some(trace),
+            ..Self::kept()
         }
     }
 
@@ -249,14 +265,57 @@ pub(crate) fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
 /// The x86 run path uses only the locked image selected for this boot.
 /// In particular, never fall back to the shared screenshot disk. Its network is `run`'s
 /// ([`NetProfile::Run`]: full outgoing access).
-pub(crate) fn run_command(root: &Path, disk: Option<&Path>) -> Command {
+pub(crate) fn run_command(
+    root: &Path,
+    disk: Option<&Path>,
+    media: Option<&crate::install::Media>,
+) -> Result<Command, String> {
     let mut cmd = boot_devices(root, &Files::shared(), CORES, true, NetProfile::Run);
-    attach_disk(&mut cmd, Guest::X86, disk);
-    cmd
+    attach_run_disks(&mut cmd, Guest::X86, disk, media)?;
+    Ok(cmd)
+}
+
+/// Only a launch with fresh, read-only installation media identifies a blank
+/// target. The operator can compare this launch's ID with the console, even
+/// when two candidate images have identical sizes and all-zero contents.
+/// The ID belongs to one QEMU attachment, never to the persistent image.
+/// It cannot replace the guest's complete blank check under exclusive access.
+pub(crate) fn attach_run_disks(
+    cmd: &mut Command,
+    guest: Guest,
+    disk: Option<&Path>,
+    media: Option<&crate::install::Media>,
+) -> Result<(), String> {
+    use password_hash::rand_core::{OsRng, RngCore};
+
+    let Some(media) = media else {
+        attach_disk(cmd, guest, disk);
+        return Ok(());
+    };
+    if let Some(path) = disk {
+        let mut bytes = [0; 8];
+        OsRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|_| "cannot identify the installation target")?;
+        let serial = std::num::NonZeroU64::new(u64::from_be_bytes(bytes))
+            .ok_or("invalid installation target ID")?;
+        println!(
+            "xtask: installation target {} ID {serial:016X}",
+            path.display()
+        );
+        primary_device(cmd, guest, path, &format!(",serial={serial:016X}"));
+    }
+    attach_install_disk(cmd, media);
+    Ok(())
 }
 
 pub(crate) fn attach_disk(cmd: &mut Command, guest: Guest, disk: Option<&Path>) {
-    let Some(path) = disk else { return };
+    if let Some(path) = disk {
+        primary_device(cmd, guest, path, "");
+    }
+}
+
+fn primary_device(cmd: &mut Command, guest: Guest, path: &Path, serial: &str) {
     let slot = match guest {
         Guest::X86 => 3,
         Guest::Arm => 2,
@@ -265,7 +324,7 @@ pub(crate) fn attach_disk(cmd: &mut Command, guest: Guest, disk: Option<&Path>) 
         "-drive",
         &format!("if=none,id=disk0,format=raw,file={}", Files::arg(path)),
         "-device",
-        &format!("virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x{slot}"),
+        &format!("virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x{slot}{serial}"),
     ]);
 }
 
@@ -311,6 +370,20 @@ pub(crate) fn attach_export_disk(cmd: &mut Command, image: &ExportImage) {
     cmd.args([
         "-drive",
         &format!("if=none,id=disk1,format=raw,file={}", Files::arg(&image.0)),
+        "-device",
+        &format!("virtio-blk-pci,drive=disk1,disable-legacy=on,addr=0x{EXPORT_SLOT:x}"),
+    ]);
+}
+
+/// Reuse the recovery-only second slot for installation. QEMU reports
+/// VIRTIO_BLK_F_RO so even a guest writer cannot modify this payload.
+pub(crate) fn attach_install_disk(cmd: &mut Command, media: &crate::install::Media) {
+    cmd.args([
+        "-drive",
+        &format!(
+            "if=none,id=disk1,format=raw,readonly=on,file={}",
+            Files::arg(media.path())
+        ),
         "-device",
         &format!("virtio-blk-pci,drive=disk1,disable-legacy=on,addr=0x{EXPORT_SLOT:x}"),
     ]);
@@ -399,6 +472,15 @@ fn boot_devices(
 /// The QEMU command for a boot check: [`base_command`] on `cores` cores, without a display.
 pub fn headless_command(root: &Path, files: &Files, cores: u32) -> Command {
     headless_command_with(root, files, cores, NetProfile::Check)
+}
+
+/// Exercise the launcher's locked selection, including an absent device,
+/// without inheriting the interactive machine's network or reboot policy.
+pub(crate) fn recovery_check(root: &Path, files: &Files, disk: Option<&Path>) -> Command {
+    let mut cmd = boot_devices(root, files, CORES, false, NetProfile::Check);
+    attach_disk(&mut cmd, files.guest, disk);
+    cmd.args(["-display", "none"]);
+    cmd
 }
 
 /// [`headless_command`] with the network `net` (the login boot's forwards, phase 11
@@ -645,6 +727,13 @@ pub enum Step<'a> {
     },
     /// Wait for a log line with this tag (empty: any) whose message contains `text`.
     Expect { tag: &'a str, text: &'a str },
+    /// Require exactly this service diagnostic at this step, even when it
+    /// matches a general failure rule. Only this one occurrence qualifies.
+    /// Panic and explicit `Forbid` checks still apply.
+    ExpectFailure {
+        tag: &'a str,
+        text: &'a str,
+    },
     /// Like `Expect`, but in any order: met by a matching line at any time during the run,
     /// before or after the steps around it. The script is done when every step is met.
     Seen { tag: &'a str, text: &'a str },
@@ -1079,10 +1168,11 @@ enum Progress {
     Failed(String),
 }
 
-/// Walks `steps` over `lines` as a boot check does over its log, sending each `Monitor` and
-/// `Type` step as soon as the script reaches it (a script without `Within` and `NotWithin`
-/// steps): whether every step is met at the end, or the reason the first failing line fails
-/// the run. For tests of a boot's script against a log it must pass or fail.
+/// Replay a serial log, reporting the first failure or whether the script
+/// was complete at the last line. Include a line after the last command
+/// to observe its completion. Replay consumes `Monitor`, `Type`, `Secret`,
+/// `Screendump` and `Pause` immediately, without I/O, pixel checks or
+/// elapsed time. Use scripts without `Within`, `NotWithin` or `Ends`.
 #[cfg(test)]
 pub fn replay(steps: &[Step], fail_on: &[(&str, &str)], lines: &[&str]) -> Result<bool, String> {
     replay_tolerating(steps, fail_on, &[], lines)
@@ -1098,7 +1188,7 @@ pub fn replay_tolerating(
 ) -> Result<bool, String> {
     let mut script = Script::new(steps, fail_on, false).tolerating(tolerated);
     // A `Pause` holds up only the next command, never a line: met as soon as it is reached,
-    // as `run_until` meets it (KuraFS 6M-3b-2: the first-boot scripts pause after a switch).
+    // as `run_until` meets it.
     let send = |script: &mut Script| {
         loop {
             if script.monitor_commands().is_some() {
@@ -1196,7 +1286,14 @@ impl<'a> Script<'a> {
             }
             self.panics_allowed -= 1;
         }
-        if let Some((tag, text)) = self
+        // A missing-device test expects one precise failure of the normal
+        // writer. Do not waive all startup errors or tolerate a second
+        // failure of the same program in the recovery stage.
+        let expected_failure = matches!(
+            self.steps.get(self.next),
+            Some(&Step::ExpectFailure { tag, text }) if split_line(line) == Some((tag, text))
+        );
+        if !expected_failure && let Some((tag, text)) = self
             .fail_on
             .iter()
             .find(|(tag, text)| matches(line, tag, text))
@@ -1236,8 +1333,9 @@ impl<'a> Script<'a> {
             }
         }
         self.skip_met();
-        if let Some(Step::Expect { tag, text }) = self.steps.get(self.next)
-            && matches(line, tag, text)
+        if expected_failure
+            || matches!(self.steps.get(self.next),
+                Some(Step::Expect { tag, text }) if matches(line, tag, text))
         {
             self.met[self.next] = true;
             self.next += 1;
@@ -1576,6 +1674,13 @@ fn run_script(
             Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
         }
     }
+    // The script may just have replaced the initial pool with zeros. Take
+    // the baseline at the actual launch boundary, once per machine start.
+    let before = console
+        .trace
+        .as_ref()
+        .map(|trace| trace.before(script, &cmd))
+        .transpose()?;
     cmd.stdin(Stdio::null()).stdout(Stdio::piped());
     let mut child = KillOnDrop::spawn(&mut cmd)?;
     let out = child.stdout.take().ok_or("qemu has no stdout")?;
@@ -1817,6 +1922,9 @@ fn run_script(
     if let Some(path) = monitor {
         let _ = std::fs::remove_file(path);
     }
+    if let (Some(trace), Some(before)) = (&console.trace, before) {
+        trace.stopped(before, result.is_ok())?;
+    }
     result.map_err(|why| {
         let quoted: Vec<&str> = last.iter().map(String::as_str).collect();
         format!(
@@ -1991,7 +2099,7 @@ mod tests {
                 .collect()
         };
         let mut cmds = vec![(
-            run_command(Path::new("/"), Some(Path::new("disk.img"))),
+            run_command(Path::new("/"), Some(Path::new("disk.img")), None).unwrap(),
             false,
         )];
         for files in [&x86, &arm] {
@@ -2044,7 +2152,7 @@ mod tests {
                 None,
             );
             attach_disk(&mut arm, Guest::Arm, disk);
-            for (cmd, slot) in [(arm, 2), (run_command(root, disk), 3)] {
+            for (cmd, slot) in [(arm, 2), (run_command(root, disk, None).unwrap(), 3)] {
                 let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
                 assert!(args.iter().any(|arg| arg.starts_with("if=none,id=esp,")));
                 assert!(!args.iter().any(|arg| arg.contains(DISK_IMAGE)));
@@ -2367,6 +2475,39 @@ mod tests {
             s.feed("  0.400  init     hello from userspace"),
             Progress::Done
         );
+    }
+
+    #[test]
+    fn expected_failure_is_exact_ordered_and_consumed_once() {
+        let fail = [("", "cannot start ")];
+        let diagnostic = Step::ExpectFailure {
+            tag: "init",
+            text: "cannot start disk",
+        };
+        let begin = Step::Expect {
+            tag: "init",
+            text: "starting",
+        };
+        let steps = [begin, diagnostic];
+        let start = "  0.001  init     starting";
+        let line = "  5.001  init     cannot start disk";
+        assert_eq!(replay(&steps, &fail, &[start, line]), Ok(true));
+        assert_eq!(replay(&steps, &fail, &[start]), Ok(false));
+        assert!(replay(&steps, &fail, &[line, start]).is_err());
+        assert!(replay(&steps, &fail, &[start, line, line]).is_err());
+        for wrong in [
+            "  5.001  init     cannot start disk1",
+            "  5.001  devd     cannot start disk",
+            "  5.001  init     cannot start disk: IO",
+            "PANIC cannot start disk",
+        ] {
+            assert!(replay(&steps, &fail, &[start, wrong]).is_err());
+        }
+        let forbid = Step::Forbid {
+            tag: "init",
+            text: "cannot start",
+        };
+        assert!(replay(&[forbid, diagnostic], &fail, &[line]).is_err());
     }
 
     #[test]

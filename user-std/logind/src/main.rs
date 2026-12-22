@@ -51,12 +51,14 @@
 //!   removal, so `NOT_FOUND`. A session counted after that request starts its shell later
 //!   and is looked up after it too. No answer (`accountd` gone) ends nothing.
 //!
-//! Logs: `first administrator created on console 1` (no name: nothing typed is logged),
-//! `session 1 is app 24`, `test logged in on 2 (session 1)` and `session 1 ended`
-//! (`LOG_INFO`: `LOG_OK` is the kernel's own); `login incorrect for test on 2` and `too many
-//! sessions for test on 2` (`LOG_WARN`; a name with no account is `unknown user`: a password
-//! typed at the name prompt is never logged, ruling T4-I1, so a refusal waits for a
-//! `LOOKUP_NAME` on `/svc/accounts`, sent without waiting like the rest).
+//! `first administrator created on console 1` and `login ready on console 1` identify
+//! only the console. These lines and the session events (`session 1 is app 24`,
+//! `test logged in on 2 (session 1)`, `session 1 ended`) use `LOG_INFO`.
+//! Only the kernel uses `LOG_OK`. Refusals such as `login incorrect for test on 2`
+//! and `too many sessions for test on 2` use `LOG_WARN`. A failed password check
+//! waits for an asynchronous `LOOKUP_NAME` on `/svc/accounts` before logging.
+//! Printing `unknown user` for unrecognized names protects a password entered at
+//! the name prompt (ruling T4-I1).
 //!
 //! With the bootstrap handle `probe` it is instead a session's probe (see [`session`]): it
 //! writes one message on it and exits, so that `logind` learns the session's app id from the
@@ -351,6 +353,9 @@ mod program {
         pub history: logind::dialogue::LoginHistory,
         /// How long a password prompt waits for a line (`password_idle`, phase 7.6 Task 7).
         pub password_idle_ns: u64,
+        /// Init saw a trial in the boot latch. This only changes the
+        /// console prompt and the greeter's initial ready signal.
+        pub trial_boot: bool,
         desk: graphical::Desktop,
         verify: Client,
         marks: Client,
@@ -905,6 +910,9 @@ mod program {
             zone: logind::dialogue::session_zone(sumi_config::console::read_conf(|path| {
                 std::fs::read(path).map_err(|e| e.to_string())
             })),
+            trial_boot: std::env::args()
+                .skip(1)
+                .any(|arg| arg == sumi_proto::storage::latch::TRIAL_BOOT_ARG),
             password_idle_ns: logind::dialogue::idle_from_args(
                 std::env::args()
                     .skip(1)

@@ -6,9 +6,10 @@
 //! next line) for the next secret, so one is made per program and every secret is read from it.
 //! `passwd` reads its passwords through it (`sumi_accounts::read_password_line`).
 
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
+use std::process::ExitCode;
 
-use sumi_accounts::Zeroizing;
+use sumi_accounts::{PASSWORD_MAX, PasswordLine, Zeroizing, new_password_ok, read_password_line};
 
 /// The size of every read: `std`'s stdin buffer's (8 KiB), so that each goes past it.
 pub const READ_SIZE: usize = 8 * 1024;
@@ -29,6 +30,49 @@ impl<R: Read> SecretBytes<R> {
             at: 0,
             end: 0,
         }
+    }
+
+    /// Print `prompt` and read one line into a buffer cleared on drop.
+    /// The caller must disable terminal echo first. EOF before a line,
+    /// read failure or an overlong line returns `None`.
+    pub fn read_secret(&mut self, prompt: &str) -> Option<Zeroizing<Vec<u8>>> {
+        print!("{prompt}");
+        let _ = std::io::stdout().flush();
+        // One buffer of the longest password and its line end, never grown: a growing one would
+        // free earlier copies unzeroed (task 5 review M11, final re-review N5). Read past
+        // `std`'s stdin buffer, which would keep a copy (final review M2).
+        let read = read_password_line(self);
+        // The newline was not echoed.
+        println!();
+        match read {
+            Ok(PasswordLine::Line(line)) => Some(line),
+            Ok(PasswordLine::TooLong) => {
+                eprintln!("passwd: a password is at most {PASSWORD_MAX} bytes");
+                None
+            }
+            Ok(PasswordLine::End) | Err(_) => None,
+        }
+    }
+
+    /// Read and confirm a replacement password with the caller's echo
+    /// guard held. Both `passwd` paths stop with exit status 1 on invalid
+    /// input. Only the replacement is subject to the new-password policy.
+    pub fn new_password(&mut self) -> Result<Zeroizing<Vec<u8>>, ExitCode> {
+        let first = self
+            .read_secret("New password: ")
+            .ok_or(ExitCode::from(1))?;
+        let again = self
+            .read_secret("New password again: ")
+            .ok_or(ExitCode::from(1))?;
+        if !new_password_ok(&first) {
+            eprintln!("passwd: a password must contain 1 to {PASSWORD_MAX} bytes");
+            return Err(ExitCode::from(1));
+        }
+        if *first != *again {
+            eprintln!("passwd: passwords differ. Nothing changed.");
+            return Err(ExitCode::from(1));
+        }
+        Ok(first)
     }
 
     /// Where its buffer lies (tests: a read went straight into it).
@@ -66,7 +110,52 @@ mod tests {
     use std::cell::RefCell;
     use std::io::BufReader;
     use std::rc::Rc;
-    use sumi_accounts::{PasswordLine, read_password_line};
+
+    /// Both password-change paths use the same two prompts. Refuse even
+    /// matching out-of-range answers before constructing either RPC.
+    #[test]
+    fn passwd_only_accepts_matching_new_passwords_of_one_to_256_bytes() {
+        use sumi_proto::accounts::{ChangeOwn, SetPassword};
+
+        let longest = "é".repeat(128);
+        for value in ["x", longest.as_str()] {
+            let input = format!("{value}\r\n{value}\n");
+            let mut reader = SecretBytes::new(input.as_bytes());
+            let got = reader.new_password().expect("allowed length");
+            assert!(got.as_slice() == value.as_bytes());
+            // The same input must fit both request bodies, even when
+            // the old password also fills its entire field.
+            let mut bytes = Zeroizing::new([0; 1024]);
+            let own = ChangeOwn {
+                old: longest.as_bytes(),
+                new: &got,
+            };
+            let n = own.encode(&mut bytes[..]).unwrap();
+            assert_eq!(ChangeOwn::decode(&bytes[..n]).unwrap(), own);
+            let other = SetPassword {
+                name: "carol",
+                new: &got,
+            };
+            let n = other.encode(&mut bytes[..]).unwrap();
+            assert_eq!(SetPassword::decode(&bytes[..n]).unwrap(), other);
+        }
+        let over = format!("{longest}x");
+        for (first, again) in [
+            ("", ""),
+            (over.as_str(), over.as_str()),
+            (longest.as_str(), over.as_str()),
+            ("x", "y"),
+        ] {
+            let input = format!("{first}\n{again}\n");
+            let mut reader = SecretBytes::new(input.as_bytes());
+            assert!(
+                reader.new_password().is_err(),
+                "{} then {} bytes",
+                first.len(),
+                again.len()
+            );
+        }
+    }
 
     /// Hands out `text` a piece at a time and notes where each read was asked to go and how
     /// much room it had.

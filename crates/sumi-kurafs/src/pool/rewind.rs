@@ -1,9 +1,9 @@
 //! The whole-pool rewind preview (stage 6L-4; recovery spec "Three different
 //! ways back", item 3, "Selections across rewind" and "Menu and
 //! confirmation"). Read-only: nothing here writes, and nothing here rewinds.
-//! The rewind itself, a writable [`Pool::open_at`], is 6L-5's to call, and
-//! only after [`confirm_rewind`] has accepted the operator's typed
-//! confirmation against the preview the operator saw.
+//! Stage 7D binds the read-only preview to one [`super::RecoveryPlan`].
+//! The plan rechecks the full token and installation under exclusion,
+//! then publishes only the confirmed record and slot changes.
 //!
 //! - [`rewind_targets`] lists every retained root but the newest, newest
 //!   first, each with every reason a rewind there is refused (empty when it
@@ -16,13 +16,20 @@
 //!   accounts revert with a reliable count of changed files and directories
 //!   or an explicit [`ChangeCount::Unknown`], what happens to the trial
 //!   selector, and which maintenance records revert. Its [`RewindToken`]
-//!   binds the pool, the installation record, the newest root and the
-//!   target root; its [`RewindToken::confirmation`] is the phrase the
-//!   operator types (`REWIND 7C42-A891`), derived from that binding, so a
-//!   changed preview has another phrase.
+//!   binds the pool, the installation record, the newest root, the
+//!   target and the ordered retained roots. [`RewindToken::confirmation`]
+//!   is the phrase the operator types (`REWIND 7C42-A891`). It names
+//!   the installation and endpoints. The server compares the full
+//!   history even if the phrase stays the same.
 //! - [`confirm_rewind`] checks the typed phrase, then looks again and
 //!   answers [`RewindError::Stale`] unless the pool, the record, the newest
 //!   root and the target root are exactly those the token was made for.
+//!
+//! The newest open and the independent ring survey must agree on the
+//! pool, device, installation record and full head identity. Check every
+//! reopened slot against the survey before using its contents, including
+//! for a refusal or a change count. Mixed evidence invalidates the entire
+//! inspection. This does not replace the caller's media generation check.
 //!
 //! **Eligible** (every check is the one the writable open makes, or a
 //! stricter one): a retained root (a slot that counts) that is not the
@@ -60,6 +67,7 @@
 //! since the target moves that numbering and is counted in
 //! `snapshots_lost` and `snapshots_restored`, so on its own it lists no
 //! volume, account or credentials as changing.
+use super::compat::DataIdentity;
 use super::system::SystemError;
 use super::{Disk, KNOWN_RO_COMPAT, Pool, RootInfo, checked_header};
 use crate::btree::read_checked;
@@ -81,8 +89,8 @@ pub const CHANGE_NODES: usize = 4096;
 /// spec: "Warn that credentials, service state and user changes can
 /// revert. Offer external export first.").
 pub const REWIND_WARNING: &str = "Rewinding returns the whole pool to the chosen commit. \
-     Everything written since is lost: files, passwords and other account changes, \
-     and the state of services. Copy what you need to an external disk first.";
+     Newer file and service changes will be lost. Recovery refuses a rewind if passwords, \
+     account records or home ownership could revert. Copy what you need to an external disk first.";
 
 /// The word the operator types before the target identifier.
 pub const REWIND_ACTION: &str = "REWIND";
@@ -123,6 +131,9 @@ pub enum RewindIneligible {
     DefaultSystem(SystemError),
     /// The root is older than a purge the newest root records.
     PastPurge,
+    /// The installed service or account data is unsupported, or the
+    /// four settled files or ownership of homes cannot be proven equal.
+    AccountState,
 }
 
 impl core::fmt::Display for RewindIneligible {
@@ -151,6 +162,9 @@ impl core::fmt::Display for RewindIneligible {
             RewindIneligible::DefaultSystem(_) => f.write_str(
                 "this commit does not hold the current default system; choose a default it holds \
                  first, or pick a newer commit",
+            ),
+            RewindIneligible::AccountState => f.write_str(
+                "account records, home ownership or service data differ or cannot be verified",
             ),
             RewindIneligible::PastPurge => f.write_str(
                 "this commit is older than a purge, and a rewind never brings purged data back",
@@ -261,8 +275,9 @@ pub enum Maintenance {
 
 /// The binding a rewind's confirmation is made against: the pool, its
 /// installation record (the whole record, generation included), the newest
-/// root and the target root. Made only by [`preview_rewind`]; checked by
-/// [`confirm_rewind`], which 6L-5's rewind must call first.
+/// root, target root and complete ordered history shown in the preview.
+/// Made only by the preview routines. Checked by
+/// [`confirm_rewind`] and by [`super::RecoveryPlan::execute`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RewindToken {
     pool: Guid,
@@ -270,6 +285,10 @@ pub struct RewindToken {
     head: RootId,
     target: RootId,
     digest: [u8; 32],
+    // The operator sees the discarded history too. An intermediate
+    // slot can disappear without changing either endpoint. Keep its
+    // identity in the server token without changing the K-L3 phrase.
+    retained: Vec<RootId>,
 }
 
 impl RewindToken {
@@ -291,7 +310,8 @@ impl RewindToken {
         self.target
     }
 
-    /// The digest of the whole binding.
+    /// The K-L3 digest of the pool, selector and both endpoints.
+    /// Full token equality also compares the intervening history.
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -417,32 +437,78 @@ fn damaged() -> OpenError {
 }
 
 /// The ring as the newest root sees it, read after the newest root opened.
-struct Ring {
+#[derive(PartialEq, Eq)]
+pub(super) struct Ring {
+    /// Require every reopen to have the same head evidence. In
+    /// particular a complete password-backed survey cannot lose a slot.
+    uncertain: bool,
     /// Every retained root, oldest first, with its identity.
-    kept: Vec<(RootId, u64)>,
+    pub(super) kept: Vec<(RootId, u64)>,
     /// A `ro_compat` bit this build cannot write.
     unsupported: bool,
 }
 
-fn read_kept(disk: &mut impl Disk) -> Result<Ring, OpenError> {
+impl Ring {
+    /// Validate the complete retained set from this reopen, including
+    /// the digest of the *newest* slot while judging an older one.
+    pub(super) fn matches(&self, found: &crate::ring::Found) -> bool {
+        let held = found.ring.kept();
+        !found.conflicting_roots
+            && self.uncertain == found.ring.uncertain_at_open
+            && self.unsupported == (found.ro_compat & !KNOWN_RO_COMPAT != 0)
+            && held.len() == self.kept.len()
+            && held.iter().zip(&self.kept).all(|(item, (root, time))| {
+                item.commit == root.commit
+                    && item.time_ns == *time
+                    && found.slots.get(&item.commit).and_then(root_digest) == Some(root.digest)
+            })
+    }
+}
+
+fn read_kept(disk: &mut impl Disk, head: &Head) -> Result<Ring, OpenError> {
     let label = checked_header(disk)?;
     let found = read_ring(disk, label.pool_blocks).map_err(OpenError::Disk)?;
-    let mut kept = Vec::new();
-    for held in found.ring.kept() {
-        let slot = found.slots.get(&held.commit).ok_or_else(damaged)?;
-        let digest = root_digest(slot).ok_or_else(damaged)?;
-        kept.push((
-            RootId {
-                commit: held.commit,
-                digest,
-            },
-            held.time_ns,
-        ));
+    // The survey performs its own reads after the first pool closed.
+    // A changed installation record can leave every slot untouched.
+    let origin = head.origin;
+    if label.pool_uuid != origin.place.pool
+        || label.pool_blocks != origin.place.blocks
+        || found.ring.uncertain_at_open != origin.uncertain
+        || found.conflicting_roots
+        || !super::supports_incompat(found.incompat, found.common_incompat)
+        || (super::STAGE6
+            && (found.common_device.map(|d| d.uuid) != Some(origin.device)
+                || Some(super::install::read_install(disk, &label)?.record) != origin.record))
+    {
+        return Err(damaged());
     }
-    Ok(Ring {
-        kept,
-        unsupported: found.ro_compat & !KNOWN_RO_COMPAT != 0,
-    })
+    let ring = Ring::from_found(&found)?;
+    if ring.kept.last().map(|(root, _)| *root) != Some(head.root) {
+        return Err(damaged());
+    }
+    Ok(ring)
+}
+
+impl Ring {
+    pub(super) fn from_found(found: &crate::ring::Found) -> Result<Self, OpenError> {
+        let mut kept = Vec::new();
+        for held in found.ring.kept() {
+            let slot = found.slots.get(&held.commit).ok_or_else(damaged)?;
+            let digest = root_digest(slot).ok_or_else(damaged)?;
+            kept.push((
+                RootId {
+                    commit: held.commit,
+                    digest,
+                },
+                held.time_ns,
+            ));
+        }
+        Ok(Ring {
+            uncertain: found.ring.uncertain_at_open,
+            kept,
+            unsupported: found.ro_compat & !KNOWN_RO_COMPAT != 0,
+        })
+    }
 }
 
 /// A volume as one root holds it.
@@ -475,6 +541,73 @@ struct Side {
 }
 
 impl<D: Disk> Pool<D> {
+    /// Like [`rewind_targets`], but require the surveyed head to match this
+    /// read-only mount. In particular, the installation record used to
+    /// judge eligibility lives outside the commit ring. A separate read
+    /// before or after the survey cannot prove which record it used.
+    /// For an installed system with a default, also check service data
+    /// and compare the current account and home identity at every target.
+    /// A structural inspection of a pool without a default is still
+    /// possible. Such a pool cannot prepare a recovery action.
+    pub fn rewind_targets_for_mount(
+        &self,
+        disk: &mut impl Disk,
+    ) -> Result<RewindTargets, OpenError> {
+        list_if(disk, Scope::Recovery, |head| {
+            self.recovery_head().is_some() && head.origin.matches(self, head.root)
+        })
+    }
+
+    /// Preview only if this entire survey used the same complete ring
+    /// evidence as the installation that authorized the operation.
+    /// Require the same account and home checks as the mounted list.
+    pub fn preview_rewind_for_mount(
+        &self,
+        disk: &mut impl Disk,
+        target: &RootId,
+    ) -> Result<RewindPreview, RewindError> {
+        let s = survey(disk, target, Scope::Recovery)?;
+        if self.recovery_head().is_none() || !s.origin.matches(self, s.head) {
+            return Err(RewindError::Stale);
+        }
+        finish_preview(disk, s)
+    }
+
+    /// The device UUID and selected root of a read-only, single-device
+    /// mount. A failed pool or a slot without a canonical encoding cannot
+    /// establish this identity. The digest covers exactly the same bytes
+    /// as [`rewind_targets`], including when a commit number recurs.
+    ///
+    /// This describes the held view, even on an earlier [`Pool::open_at`].
+    /// It performs no I/O. Compare it with fresh media evidence before
+    /// returning the result of a protected read.
+    pub fn committed_root(&self) -> Option<(Guid, RootId)> {
+        let [device] = self.devices.as_slice() else {
+            return None;
+        };
+        let (held, bytes) = self.last_slot.as_ref()?;
+        if self.mode() != Mode::ReadOnly || self.is_failed() || held.commit != self.last_commit() {
+            return None;
+        }
+        let root = RootId {
+            commit: held.commit,
+            digest: blake3::derive_key(ROOT_CONTEXT, bytes.as_slice()),
+        };
+        Some((device.uuid, root))
+    }
+
+    /// Require the current head for password verification (K-R6).
+    /// Two opens can agree on the wrong account database when a slot
+    /// cannot be read. An explicitly selected older root also cannot
+    /// authorize a recovery operation. This leaves public read-only
+    /// admission and ordinary rewind eligibility unchanged.
+    pub fn recovery_head(&self) -> Option<(Guid, RootId)> {
+        if self.ring.uncertain_at_open || self.ring.newest()?.commit != self.last_commit() {
+            return None;
+        }
+        self.committed_root()
+    }
+
     fn rewind_side(&self) -> Side {
         let vols = self
             .vols
@@ -523,16 +656,36 @@ fn past_purge(head: &Side, target: &Side) -> bool {
         .any(|(row, mark)| target.traces.get(row) != Some(mark))
 }
 
-/// What the preview knows once both roots were opened.
-struct Survey {
-    pool: Guid,
+/// The installation and device are outside the history that changes
+/// between retained roots. All opens in one inspection must agree.
+#[derive(Clone, Copy)]
+struct Origin {
+    uncertain: bool,
+    device: Guid,
     place: Place,
     record: Option<InstallRecord>,
+}
+
+impl Origin {
+    /// Compare the actual selected slot, even on an earlier open. A
+    /// new image can have the same commit, device and installation IDs.
+    fn matches(self, pool: &Pool<impl Disk>, expected: RootId) -> bool {
+        pool.uuid() == self.place.pool
+            && pool.label.pool_blocks == self.place.blocks
+            && pool.ring.uncertain_at_open == self.uncertain
+            && pool.install_record() == self.record
+            && pool.committed_root() == Some((self.device, expected))
+    }
+}
+
+/// What the preview knows once both roots were opened.
+struct Survey {
+    origin: Origin,
     head: RootId,
     head_time_ns: u64,
     target: RootId,
     target_time_ns: u64,
-    kept: Vec<(RootId, u64)>,
+    ring: Ring,
     refusals: Vec<RewindIneligible>,
     head_side: Side,
     /// The target's side and the trial selector a rewind there leaves:
@@ -542,33 +695,47 @@ struct Survey {
 
 /// The newest root's facts, read from a read-only open of it.
 struct Head {
-    pool: Guid,
-    place: Place,
-    record: Option<InstallRecord>,
-    commit: u64,
+    origin: Origin,
+    root: RootId,
     side: Side,
+    // Offline inspection also covers pools without an installation. For
+    // an installed Sumi system a failed read blocks every target. Compare
+    // bytes in this scope only. The preview and token hold no account data.
+    accounts: Option<Result<DataIdentity, super::Incompatibility>>,
 }
 
-fn open_head<D: Disk>(disk: &mut D) -> Result<(Head, Ring), OpenError> {
-    let p = Pool::open(&mut *disk, Mode::ReadOnly)?;
+#[derive(Clone, Copy)]
+enum Scope {
+    Offline,
+    Recovery,
+}
+
+fn open_head<D: Disk>(disk: &mut D, scope: Scope) -> Result<(Head, Ring), OpenError> {
+    let mut p = Pool::open(&mut *disk, Mode::ReadOnly)?;
+    let (device, root) = p.committed_root().ok_or_else(damaged)?;
     let head = Head {
-        pool: p.uuid(),
-        place: Place {
-            pool: p.label.pool_uuid,
-            blocks: p.label.pool_blocks,
+        origin: Origin {
+            uncertain: p.ring.uncertain_at_open,
+            device,
+            place: Place {
+                pool: p.uuid(),
+                blocks: p.label.pool_blocks,
+            },
+            record: p.install_record(),
         },
-        record: p.install_record(),
-        commit: p.last_commit(),
+        root,
         side: p.rewind_side(),
+        accounts: (matches!(scope, Scope::Recovery)
+            && p.install_record()
+                .is_some_and(|r| r.provisioned.is_some() && r.default_system.is_some()))
+        .then(|| p.data_identity()),
     };
     drop(p);
-    let ring = read_kept(disk)?;
-    // The ring read again must end at the root the open selected.
-    if ring.kept.last().map(|(id, _)| id.commit) != Some(head.commit) {
-        return Err(damaged());
-    }
+    let ring = read_kept(disk, &head)?;
     Ok((head, ring))
 }
+
+type Judgement = (Vec<RewindIneligible>, Option<(Side, TrialState)>);
 
 /// Every reason a rewind to the retained root `target` is refused, and the
 /// target's side when it opened. Opens `target` read-only.
@@ -576,31 +743,47 @@ fn judge<D: Disk>(
     disk: &mut D,
     head: &Head,
     ring: &Ring,
-    target: u64,
-) -> (Vec<RewindIneligible>, Option<(Side, TrialState)>) {
+    target: RootId,
+) -> Result<Judgement, OpenError> {
     let mut out = Vec::new();
-    if target == head.commit {
+    if target == head.root {
         out.push(RewindIneligible::Current);
     }
     if ring.unsupported {
         out.push(RewindIneligible::Unsupported);
     }
-    let opened = Pool::open_at(&mut *disk, target, Mode::ReadOnly);
-    let boundary = head.record.and_then(|r| r.provisioned);
+    let opened = Pool::open_inner(
+        &mut *disk,
+        Some(target.commit),
+        super::Admission::Survey(ring),
+    )
+    .map(|(pool, _)| pool);
+    let boundary = head.origin.record.and_then(|r| r.provisioned);
     match opened {
-        Err(e) => {
+        Err(e @ (OpenError::Damaged(_) | OpenError::Disk(crate::DiskError::Io))) => {
+            // A damaged retained tree is still listed as unreadable. A
+            // missing or changed survey cannot support even that claim.
+            if read_kept(disk, head)? != *ring {
+                return Err(damaged());
+            }
             // The boundary is the record's, the same whatever the root.
-            if let Some(boundary) = boundary.filter(|&b| target < b) {
+            if let Some(boundary) = boundary.filter(|&b| target.commit < b) {
                 out.push(RewindIneligible::BeforeProvisioning { boundary });
             }
             // So is the fresh state (6M-3): any root but the newest.
-            if head.record.is_some_and(|r| r.fresh) && target != head.commit {
+            if head.origin.record.is_some_and(|r| r.fresh) && target != head.root {
                 out.push(RewindIneligible::AwaitingFirstAdministrator);
             }
             out.push(RewindIneligible::Unreadable(e));
-            (out, None)
+            Ok((out, None))
         }
-        Ok(p) => {
+        // A disappearing slot, lost device or changed format invalidates
+        // the survey even if the old contents return on the next read.
+        Err(e) => Err(e),
+        Ok(mut p) => {
+            if !head.origin.matches(&p, target) {
+                return Err(damaged());
+            }
             // The writable open's own checks, as the read-only open of
             // that root previews them (6L-2's `rewind_refusal`).
             if let Some(why) = p.rewind_refusal() {
@@ -616,6 +799,11 @@ fn judge<D: Disk>(
                     out.push(RewindIneligible::DefaultSystem(e));
                 }
             }
+            if let Some(current) = &head.accounts
+                && !matches!((current, p.data_identity()), (Ok(a), Ok(b)) if a == &b)
+            {
+                out.push(RewindIneligible::AccountState);
+            }
             let side = p.rewind_side();
             let trial = p
                 .install_record()
@@ -624,7 +812,7 @@ fn judge<D: Disk>(
             if past_purge(&head.side, &side) {
                 out.push(RewindIneligible::PastPurge);
             }
-            (out, Some((side, trial)))
+            Ok((out, Some((side, trial))))
         }
     }
 }
@@ -636,32 +824,48 @@ fn judge<D: Disk>(
 /// Opens the newest root and then each retained root read-only, one at a
 /// time; writes nothing. A pool that does not open read-only at its newest
 /// root (no pool, a guard that is not clear, damage) has no targets: the
-/// open's own error.
+/// open's own error. Discard the whole list on conflicting observations.
 pub fn rewind_targets<D: Disk>(disk: &mut D) -> Result<RewindTargets, OpenError> {
-    let (head, ring) = open_head(disk)?;
+    list_if(disk, Scope::Offline, |_| true)
+}
+
+fn list_if(
+    disk: &mut impl Disk,
+    scope: Scope,
+    accepts: impl FnOnce(&Head) -> bool,
+) -> Result<RewindTargets, OpenError> {
+    let (head, ring) = open_head(disk, scope)?;
+    if !accepts(&head) {
+        return Err(damaged());
+    }
     let (head_id, head_time_ns) = *ring.kept.last().ok_or_else(damaged)?;
     let mut targets = Vec::new();
     for &(root, time_ns) in ring.kept.iter().rev() {
-        if root.commit == head.commit {
+        if root == head.root {
             continue;
         }
-        let (refusals, _) = judge(disk, &head, &ring, root.commit);
+        let (refusals, _) = judge(disk, &head, &ring, root)?;
         targets.push(RewindTarget {
             root,
             time_ns,
             refusals,
         });
     }
+    // Older slots can be identical across images with different heads.
+    // The last target alone cannot vouch for the current ring.
+    if read_kept(disk, &head)? != ring {
+        return Err(damaged());
+    }
     Ok(RewindTargets {
-        pool: head.pool,
+        pool: head.origin.place.pool,
         head: head_id,
         head_time_ns,
         targets,
     })
 }
 
-fn survey<D: Disk>(disk: &mut D, target: &RootId) -> Result<Survey, RewindError> {
-    let (head, ring) = open_head(disk).map_err(RewindError::Pool)?;
+fn survey<D: Disk>(disk: &mut D, target: &RootId, scope: Scope) -> Result<Survey, RewindError> {
+    let (head, ring) = open_head(disk, scope).map_err(RewindError::Pool)?;
     let (head_id, head_time_ns) = *ring.kept.last().ok_or(RewindError::Pool(damaged()))?;
     let &(found, target_time_ns) = ring
         .kept
@@ -672,16 +876,14 @@ fn survey<D: Disk>(disk: &mut D, target: &RootId) -> Result<Survey, RewindError>
         // The number recurred after a rewind, or the root changed.
         return Err(RewindError::Stale);
     }
-    let (refusals, target_side) = judge(disk, &head, &ring, target.commit);
+    let (refusals, target_side) = judge(disk, &head, &ring, found).map_err(RewindError::Pool)?;
     Ok(Survey {
-        pool: head.pool,
-        place: head.place,
-        record: head.record,
+        origin: head.origin,
         head: head_id,
         head_time_ns,
         target: found,
         target_time_ns,
-        kept: ring.kept,
+        ring,
         refusals,
         head_side: head.side,
         target_side,
@@ -690,12 +892,16 @@ fn survey<D: Disk>(disk: &mut D, target: &RootId) -> Result<Survey, RewindError>
 
 fn token(s: &Survey) -> Result<RewindToken, RewindError> {
     let mut h = blake3::Hasher::new_derive_key(TOKEN_CONTEXT);
-    h.update(&s.pool);
-    match s.record {
+    h.update(&s.origin.place.pool);
+    match s.origin.record {
         Some(record) => {
-            let [first, _] = s.place.copies().map_err(|_| RewindError::Pool(damaged()))?;
+            let [first, _] = s
+                .origin
+                .place
+                .copies()
+                .map_err(|_| RewindError::Pool(damaged()))?;
             let page = record
-                .encode(s.place, first)
+                .encode(s.origin.place, first)
                 .map_err(|_| RewindError::Pool(damaged()))?;
             h.update(&[1]);
             h.update(&page);
@@ -709,11 +915,12 @@ fn token(s: &Survey) -> Result<RewindToken, RewindError> {
         h.update(&id.digest);
     }
     Ok(RewindToken {
-        pool: s.pool,
-        record: s.record,
+        pool: s.origin.place.pool,
+        record: s.origin.record,
         head: s.head,
         target: s.target,
         digest: *h.finalize().as_bytes(),
+        retained: s.ring.kept.iter().map(|(root, _)| *root).collect(),
     })
 }
 
@@ -833,7 +1040,7 @@ fn details_within<D: Disk>(
         return Err(RewindError::Pool(damaged()));
     };
     let head = s.head_side;
-    let trial = match (s.record.map(|r| r.trial), trial_after) {
+    let trial = match (s.origin.record.map(|r| r.trial), trial_after) {
         (Some(TrialState::Armed(t)), TrialState::None) => TrialEffect::Disarmed(t),
         (Some(TrialState::Consumed(t)), TrialState::None) => TrialEffect::Cleared(t),
         _ => TrialEffect::Unchanged,
@@ -882,8 +1089,9 @@ fn details_within<D: Disk>(
     // Count through the newest root's store (module header, "Counts"), every
     // volume that is not a sealed system first.
     changes.sort_by_key(|c| (c.2.kind == VolumeKind::Sealed, c.0));
-    let mut pool = Pool::open(&mut *disk, Mode::ReadOnly).map_err(RewindError::Pool)?;
-    if pool.last_commit() != s.head.commit {
+    let (mut pool, _) = Pool::open_inner(&mut *disk, None, super::Admission::Survey(&s.ring))
+        .map_err(RewindError::Pool)?;
+    if !s.origin.matches(&pool, s.head) {
         return Err(RewindError::Stale);
     }
     let mut budget = budget;
@@ -923,12 +1131,13 @@ fn details_within<D: Disk>(
         .any(|v| v.kind == VolumeKind::Service && v.name == "service/accountd");
     let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     Ok(RewindPreview {
-        pool: s.pool,
+        pool: s.origin.place.pool,
         head: s.head,
         head_time_ns: s.head_time_ns,
         target: s.target,
         target_time_ns: s.target_time_ns,
         discarded: s
+            .ring
             .kept
             .iter()
             .filter(|(id, _)| id.commit > s.target.commit)
@@ -960,7 +1169,11 @@ pub fn preview_rewind<D: Disk>(
     disk: &mut D,
     target: &RootId,
 ) -> Result<RewindPreview, RewindError> {
-    let s = survey(disk, target)?;
+    let s = survey(disk, target, Scope::Offline)?;
+    finish_preview(disk, s)
+}
+
+fn finish_preview<D: Disk>(disk: &mut D, s: Survey) -> Result<RewindPreview, RewindError> {
     if !s.refusals.is_empty() {
         return Err(RewindError::Ineligible(s.refusals));
     }
@@ -972,13 +1185,14 @@ pub fn preview_rewind<D: Disk>(
 /// before any read), and a fresh look must find the same pool, the same
 /// installation record (generation included), the same newest root and the
 /// same target root (else `Stale`: another pool plugged in, a commit, a
-/// record change, a root that went), and the target still eligible. Answers
+/// record change, any retained root that went), and the target still eligible. Answers
 /// the fresh preview, whose token equals `token`. The token names no
 /// device: the same pool unplugged and plugged back unchanged, or a
 /// byte-identical copy of it on another disk, is not stale here, so the
 /// rescue menu's own confirmation target (`sumi-rescue`'s `Confirm`, 6J-7)
-/// must bind the device. 6L-5's rewind calls this, then the writable
-/// `open_at`, with nothing written in between. Writes nothing.
+/// must bind the device. This offline comparison performs no writes.
+/// [`super::RecoveryPlan::execute`] additionally checks settled account
+/// and service data and the entire ring under exclusion.
 pub fn confirm_rewind<D: Disk>(
     disk: &mut D,
     token: &RewindToken,
@@ -987,7 +1201,26 @@ pub fn confirm_rewind<D: Disk>(
     if !token.confirms(typed) {
         return Err(RewindError::Unconfirmed);
     }
-    let s = match survey(disk, &token.target) {
+    let s = recheck(disk, token, Scope::Offline)?;
+    details(disk, s)
+}
+
+/// Share the complete token and eligibility check with the exclusive
+/// action. It needs no second expensive estimate of changed file counts.
+pub(super) fn recheck_recovery(
+    disk: &mut impl Disk,
+    token: &RewindToken,
+    expected: &Ring,
+) -> Result<(), RewindError> {
+    let s = recheck(disk, token, Scope::Recovery)?;
+    if &s.ring != expected {
+        return Err(RewindError::Stale);
+    }
+    Ok(())
+}
+
+fn recheck(disk: &mut impl Disk, token: &RewindToken, scope: Scope) -> Result<Survey, RewindError> {
+    let s = match survey(disk, &token.target, scope) {
         Ok(s) => s,
         Err(RewindError::NotRetained(_)) => return Err(RewindError::Stale),
         Err(e) => return Err(e),
@@ -1000,7 +1233,7 @@ pub fn confirm_rewind<D: Disk>(
     if !s.refusals.is_empty() {
         return Err(RewindError::Ineligible(s.refusals));
     }
-    details(disk, s)
+    Ok(s)
 }
 
 #[cfg(all(test, feature = "stage6-fixtures"))]

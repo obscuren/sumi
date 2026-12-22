@@ -1066,6 +1066,22 @@ impl Alloc {
         (meta, data)
     }
 
+    /// Reusable extents held by older rewind points alone. Already due
+    /// releases and blocks requiring a wipe cannot support that diagnosis.
+    pub(crate) fn rewind_blocks(&self, oldest: u64, floor: u64) -> Vec<(u64, u16)> {
+        let cb = self.map.chunk_blocks();
+        self.pending
+            .range(..=(floor, u64::MAX))
+            .filter(|&(&(commit, addr), _)| {
+                commit > oldest
+                    && !self.wipes(addr)
+                    && !self.is_held(addr)
+                    && self.usable_for_placement(addr / cb)
+            })
+            .map(|(&(_, addr), &blocks)| (addr, blocks))
+            .collect()
+    }
+
     /// What a keep shortened to `floor` would free: the blocks pending release in commits at
     /// or below it, in chunks usable for placement. A chunk whose every allocated block is
     /// among them comes back whole, as places (one for SINGLE data, two for the others), as

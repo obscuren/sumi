@@ -98,8 +98,30 @@ fn trial(fs: &Fs<SimDisk>) -> TrialState {
 }
 
 /// The latch bytes a start records, read back as the next start would.
-fn latched(record: Option<Guid>) -> Option<Latch> {
-    Some(decode(&encode(record.expect("a choice to record"))))
+fn latched(record: Option<[u8; LATCH_LEN]>) -> Option<Latch> {
+    Some(decode(&record.expect("a choice to record")))
+}
+
+/// The latch was writable when probed. Failure to record the actual
+/// trial must still stop handoff before the tree is published.
+#[test]
+fn no_trial_login_after_a_failed_latch_write() {
+    for record in [encode_trial(TRY), encode(SYS)] {
+        let mut warning = String::new();
+        assert_eq!(
+            record_choice(
+                &record,
+                |bytes| {
+                    assert_eq!(*bytes, record);
+                    Err("gone")
+                },
+                |s| warning.push_str(s),
+            ),
+            record == encode(SYS)
+        );
+        assert!(warning.contains("gone"));
+        assert!(record_choice(&record, |_| Ok::<_, ()>(()), |_| panic!()));
+    }
 }
 
 #[test]
@@ -108,7 +130,7 @@ fn a_first_start_consumes_the_trial_serves_it_and_records_it() {
     p.arm_trial(TRY).unwrap();
     let mut fs = fs_of(p);
     let (record, lines) = start_system(&mut fs, Some(Latch::Empty));
-    assert_eq!(record, Some(TRY));
+    assert_eq!(latched(record), Some(Latch::Trial(TRY)));
     assert_eq!(fs.served_system(), Some(vol(&mut fs, TRY)));
     assert_eq!(trial(&fs), TrialState::Consumed(TRY));
     assert_eq!(
@@ -181,7 +203,7 @@ fn a_restart_serves_the_latched_system_and_consumes_nothing() {
     // The next boot: an empty latch consumes the new trial.
     let mut fs = reopen(fs, Mode::ReadWrite);
     let (record, _) = start_system(&mut fs, Some(Latch::Empty));
-    assert_eq!(record, Some(LATE));
+    assert_eq!(latched(record), Some(Latch::Trial(LATE)));
     assert_eq!(fs.served_system(), Some(vol(&mut fs, LATE)));
     assert_eq!(trial(&fs), TrialState::Consumed(LATE));
 }
@@ -196,7 +218,7 @@ fn a_new_boot_serves_the_default_after_a_consumed_trial() {
     start_system(&mut fs, Some(Latch::Empty));
     let mut fs = reopen(fs, Mode::ReadWrite);
     let (record, lines) = start_system(&mut fs, Some(Latch::Empty));
-    assert_eq!(record, Some(SYS));
+    assert_eq!(latched(record), Some(Latch::System(SYS)));
     assert!(lines.is_empty(), "the default is served quietly: {lines:?}");
     assert_eq!(fs.served_system(), Some(vol(&mut fs, SYS)));
     assert_eq!(trial(&fs), TrialState::Consumed(TRY));
@@ -215,6 +237,7 @@ fn without_a_default_nothing_is_served_and_the_line_says_to_recreate() {
         Some(Latch::Empty),
         Some(Latch::System(SYS)),
         Some(Latch::System(TRY)),
+        Some(Latch::Trial(TRY)),
         None,
     ] {
         let mut fs = fs_of(pool(None));
@@ -245,7 +268,7 @@ fn a_broken_trial_falls_back_to_the_default_and_records_it() {
     p.commit(NOW + 1).unwrap();
     let mut fs = fs_of(p);
     let (record, lines) = start_system(&mut fs, Some(Latch::Empty));
-    assert_eq!(record, Some(SYS));
+    assert_eq!(latched(record), Some(Latch::System(SYS)));
     assert_eq!(fs.served_system(), Some(vol(&mut fs, SYS)));
     let broken = SystemError::Unusable {
         role: SystemRole::Trial,
@@ -297,7 +320,7 @@ fn a_missing_trial_falls_back_to_the_default_and_records_it() {
     const GONE: Guid = [0xe5; 16];
     let mut fs = fs_of(forge_trial(pool(Some(SYS)), TrialState::Armed(GONE)));
     let (record, lines) = start_system(&mut fs, Some(Latch::Empty));
-    assert_eq!(record, Some(SYS));
+    assert_eq!(latched(record), Some(Latch::System(SYS)));
     assert_eq!(fs.served_system(), Some(vol(&mut fs, SYS)));
     assert_eq!(trial(&fs), TrialState::Consumed(GONE));
     let gone = SystemError::Missing {
@@ -346,7 +369,7 @@ fn an_incompatible_trial_falls_back_to_the_default_and_records_it() {
         p.commit(NOW + 1).unwrap();
         let mut fs = fs_of(p);
         let (record, lines) = start_system(&mut fs, Some(Latch::Empty));
-        assert_eq!(record, Some(SYS), "{why:?}");
+        assert_eq!(latched(record), Some(Latch::System(SYS)), "{why:?}");
         assert_eq!(fs.served_system(), Some(vol(&mut fs, SYS)));
         assert_eq!(trial(&fs), TrialState::Consumed(TRY));
         let refused = SystemError::Incompatible {
@@ -367,7 +390,7 @@ fn an_incompatible_trial_falls_back_to_the_default_and_records_it() {
         // The next boot serves the default: the trial was consumed.
         let mut fs = reopen(fs, Mode::ReadWrite);
         let (next, _) = start_system(&mut fs, Some(Latch::Empty));
-        assert_eq!(next, Some(SYS));
+        assert_eq!(latched(next), Some(Latch::System(SYS)));
     }
 }
 
@@ -394,6 +417,10 @@ fn an_empty_latch_counts_only_once_it_is_proved_writable() {
     assert_eq!(
         latch_to_use(Some(Ok(encode(TRY))), never),
         (Some(Latch::System(TRY)), None)
+    );
+    assert_eq!(
+        latch_to_use(Some(Ok(encode_trial(TRY))), never),
+        (Some(Latch::Trial(TRY)), None)
     );
     let mut damaged = encode(TRY);
     damaged[1] = 1;
@@ -458,7 +485,7 @@ fn a_consume_refused_before_writing_hands_off_no_trial_and_serves_the_default() 
     assert!(!fs.pool().is_failed());
     let mut fs = reopen(fs, Mode::ReadWrite);
     let (record, lines) = start_system(&mut fs, Some(Latch::Empty));
-    assert_eq!(record, Some(SYS));
+    assert_eq!(latched(record), Some(Latch::System(SYS)));
     assert_eq!(fs.served_system(), Some(vol(&mut fs, SYS)));
     assert_eq!(trial(&fs), TrialState::Armed(TRY));
     assert_eq!(
@@ -527,7 +554,10 @@ fn a_read_only_start_serves_the_default_and_consumes_nothing() {
     assert_eq!(choice.consumed, None);
     assert_eq!(choice.record, Some(SYS));
     let (record, lines) = start_system(&mut fs, Some(Latch::Empty));
-    assert_eq!((record, lines.len()), (Some(SYS), 0));
+    assert_eq!(
+        (latched(record), lines.len()),
+        (Some(Latch::System(SYS)), 0)
+    );
     assert_eq!(fs.served_system(), Some(vol(&mut fs, SYS)));
     assert_eq!(trial(&fs), TrialState::Armed(TRY));
 }
@@ -566,7 +596,7 @@ fn no_latch_starts_no_trial_and_a_damaged_one_serves_nothing() {
 fn a_restart_keeps_the_boots_system_whatever_the_record_names_since() {
     let mut fs = fs_of(pool(Some(SYS)));
     let (record, _) = start_system(&mut fs, Some(Latch::Empty));
-    assert_eq!(record, Some(SYS));
+    assert_eq!(latched(record), Some(Latch::System(SYS)));
     fs.pool_mut().set_default_system(TRY).unwrap();
     let mut fs = reopen(fs, Mode::ReadWrite);
     let (_, lines) = start_system(&mut fs, latched(record));
@@ -576,7 +606,7 @@ fn a_restart_keeps_the_boots_system_whatever_the_record_names_since() {
     // The next boot serves the new default.
     let mut fs = reopen(fs, Mode::ReadWrite);
     let (record, _) = start_system(&mut fs, Some(Latch::Empty));
-    assert_eq!(record, Some(TRY));
+    assert_eq!(latched(record), Some(Latch::System(TRY)));
     // A latched system the pool no longer has, or one that is no system, serves nothing.
     for (gone, want) in [
         (

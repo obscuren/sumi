@@ -26,6 +26,10 @@ use super::*;
 use crate::decide::classify;
 use crate::report::{Answer as Unanswer, Unmounted};
 
+mod copying;
+mod owner_tests;
+pub(super) mod source;
+
 const NOW: u64 = 1_700_000_000_000_000_000;
 const DISK_BYTES: u64 = 40 << 20;
 const POOL_UUID: [u8; 16] = [3; 16];
@@ -537,7 +541,7 @@ fn rescue_sys_is_still_the_volume_named_sys() {
         let mut s = Served::new(pool, disk, random);
         assert_eq!(s.open(&args(None, 1, "sys", NODE, None)), Ok(kind::DIR));
         assert_eq!(
-            s.conns[&1].at,
+            s.conns.get(1).unwrap().at,
             At::TreeNode(sumi_kurafs_serve::Node::In {
                 vol: named,
                 obj: ROOT_OBJ
@@ -845,9 +849,21 @@ fn served_tree() -> Served<RescueDisk<NoWrites>> {
     s
 }
 
+#[test]
+fn the_close_counter_includes_a_late_flush_and_outlives_the_mount() {
+    let s = served_tree();
+    let refused = s.source_refusals();
+    assert_eq!(refused(), 0);
+    let mut device = s.view.clone().into_inner();
+    drop(s);
+    assert_eq!(device.flush(), Err(DiskError::Io));
+    drop(device);
+    assert_eq!(refused(), 1);
+}
+
 /// 6J-7: on a tree connection the menu's read-only requests are answered with no approval:
-/// the public state. The administrator's report, a check and the rewind view are
-/// `ACCESS_DENIED` while the rescue model's switch is off (pending the owner), as is every
+/// the public state and a redacted check. The administrator's report and the rewind view are
+/// `ACCESS_DENIED` on public connections, as is every
 /// other `kura` operation and `GetStatus`; a request with a handle is `BAD_MESSAGE`, a node
 /// connection answers none of them, and nothing is written or even tried.
 #[test]
@@ -855,13 +871,11 @@ fn the_menu_inspects_without_writing() {
     use sumi_proto::kura::rescue::RewindAsk;
     use sumi_proto::kura::{Control, Op, Request, Row};
     let mut s = served_tree();
-    assert_eq!(s.admin_reads, sumi_rescue::ADMIN_READS);
-    s.admin_reads = false;
     let health = manage_page(&mut s, 6, &Request::new(Op::Health)).unwrap();
     assert!(matches!(health.row, Row::Health { .. }));
     let status = msg(|b| GetStatus.encode(b));
     assert_eq!(status_of(&ask(&mut s, 6, &status)), denied());
-    // The administrator's reads wait for the owner; everything else is refused either way.
+    // Administrator-only reads and mutations alike must be refused.
     let mut poll = Request::new(Op::Check);
     poll.value = 5;
     let mut scrub = Request::new(Op::Scrub);
@@ -870,7 +884,6 @@ fn the_menu_inspects_without_writing() {
     scrub.nonce = 1;
     for q in [
         Request::new(Op::PoolStatus),
-        Request::new(Op::Check),
         poll,
         Request::new(Op::Usage),
         Request::new(Op::Volumes),
@@ -880,6 +893,16 @@ fn the_menu_inspects_without_writing() {
         assert_eq!(manage_page(&mut s, 6, &q), Err(denied()), "{q:?}");
     }
     assert!(!s.checks.active());
+    // The check deadline must wake a quiet service even if no export
+    // or verifier session is active. The public page carries no commit.
+    let start = manage_page(&mut s, 6, &Request::new(Op::Check)).unwrap();
+    assert_eq!(start.revision, 0);
+    assert!(matches!(start.row, Row::Report { poll, .. } if poll != 0));
+    let end = s.checks.deadline().unwrap();
+    assert_eq!(s.deadline(), Some(end));
+    s.expire(end);
+    assert!(!s.checks.active());
+    assert_eq!(s.deadline(), None);
     // The rewind view, the list and a preview alike.
     for root in [
         None,
@@ -903,22 +926,11 @@ fn the_menu_inspects_without_writing() {
     assert_eq!(s.into_pool().into_disk().into_inner().denied(), 0);
 }
 
-/// 6J-7, the switch on (as the owner's "yes" would make it): the report and a check are
-/// answered, the check is tied to the connection that started it (closing it ends the check,
-/// another connection's close does not), and the rewind list, a preview and a malformed ask
-/// get their answers; nothing is written or tried.
+/// A check is tied to its starter even on a public connection.
 #[test]
-fn with_the_admin_reads_the_menu_reports_checks_and_previews() {
-    use sumi_proto::header::HEADER_LEN;
-    use sumi_proto::kura::rescue::{REWIND_MAX, RewindAsk, RewindView, RootRef};
+fn only_closing_the_starting_connection_ends_a_public_check() {
     use sumi_proto::kura::{Op, Request, Row};
     let mut s = served_tree();
-    s.admin_reads = true;
-    let report = manage_page(&mut s, 6, &Request::new(Op::PoolStatus)).unwrap();
-    assert!(
-        matches!(report.row, Row::Report { poll: 0, .. }),
-        "{report:?}"
-    );
     let started = manage_page(&mut s, 6, &Request::new(Op::Check)).unwrap();
     assert!(matches!(started.row, Row::Report { poll, .. } if poll != 0));
     assert!(s.checks.active());
@@ -926,41 +938,486 @@ fn with_the_admin_reads_the_menu_reports_checks_and_previews() {
     assert!(s.checks.active());
     s.closed(6);
     assert!(!s.checks.active());
-    // The list, then a preview of its first root (or of a commit not kept).
-    assert_eq!(
-        s.open(&args(Some(1), 7, "", dir::DIRECTORY, None)),
-        Ok(kind::DIR)
-    );
-    let list = ask(&mut s, 7, &msg(|b| RewindAsk { root: None }.encode(b)));
-    assert!(list.len() <= REWIND_MAX);
-    let view = RewindView::decode(&list).unwrap();
-    assert!(view.text.starts_with("Pool "), "{}", view.text);
-    let root = view.roots.first().map_or(
-        RootRef {
-            commit: 999,
-            digest: [9; 32],
-        },
-        |r| r.0,
-    );
-    let reply = ask(
-        &mut s,
-        7,
-        &msg(|b| RewindAsk { root: Some(root) }.encode(b)),
-    );
-    let preview = RewindView::decode(&reply).unwrap();
-    assert!(preview.roots.is_empty());
-    assert!(
-        preview.text.contains("\nBack to commit ") || preview.text.starts_with("No preview: "),
-        "{}",
-        preview.text
-    );
-    assert!(!preview.text.contains("REWIND "), "{}", preview.text);
-    // A malformed ask.
-    let mut bad = msg(|b| RewindAsk { root: None }.encode(b));
-    bad[HEADER_LEN] = 2;
-    assert_eq!(status_of(&ask(&mut s, 7, &bad)), BAD_MESSAGE);
-    s.closed(7);
     assert_eq!(s.into_pool().into_disk().into_inner().denied(), 0);
+}
+
+/// A real read-only mount and a synthetic private verifier. The initial
+/// connection with the matching kernel opener is tree directory 6.
+mod protected {
+    use super::*;
+    use authority::{Action, Authority, Client, Principal, Request, Source, VerifiedRead};
+    use sumi_kurafs::{RootId, rewind_targets};
+    use sumi_proto::kura::{Op, Row};
+    use sumi_proto::rescue::{RESCUE_GID, RESCUE_UID};
+
+    type MountView = Served<RescueDisk<NoWrites>>;
+    const CONSOLE: Stamp = Stamp {
+        uid: RESCUE_UID,
+        gid: RESCUE_GID,
+        ..ASKER
+    };
+    const ADMIN: Principal = Principal::Administrator { uid: 1000 };
+
+    // Two disks with different second commits but identical pool, device,
+    // installation, commit numbers and installation generation.
+    fn mount(variant: u8) -> MountView {
+        mounted(NoWrites(medium(variant, 1)))
+    }
+
+    fn medium(variant: u8, boundary: u64) -> SimDisk {
+        let mut disk = SimDisk::new(DISK_BYTES);
+        let (start, len) = gpt::write_one(&mut disk, &KURA_POOL_TYPE, [1; 16], [2; 16]).unwrap();
+        let opts = FormatOptions {
+            pool_uuid: POOL_UUID,
+            device_uuid: [4; 16],
+            install_uuid: [0x49; 16],
+            now_ns: NOW,
+        };
+        let mut pool = Pool::format(Partition::new(disk, start, len).unwrap(), &opts).unwrap();
+        assert!(pool.committed_root().is_none());
+        pool.create_volume("etc", [5; 16], VolumeKind::File, owner(0, 0o755), NOW)
+            .unwrap();
+        assert_eq!(pool.commit(NOW), Ok(1));
+        if boundary == 1 {
+            assert_eq!(pool.mark_provisioned(), Ok(1));
+        }
+        pool.create_volume("var", [variant; 16], VolumeKind::File, owner(0, 0o755), NOW)
+            .unwrap();
+        assert_eq!(pool.commit(NOW + 1), Ok(2));
+        if boundary == 2 {
+            assert_eq!(pool.mark_provisioned(), Ok(2));
+        }
+        pool.into_disk().into_inner()
+    }
+
+    fn mounted<D: Disk + 'static>(disk: D) -> Served<RescueDisk<D>> {
+        let (pool, view) = open_read_only(disk).unwrap();
+        let mut s = Served::new(pool, view, random);
+        s.open(&args(None, 1, "etc", NODE, None)).unwrap();
+        s.open(&args(Some(1), 6, "", dir::DIRECTORY, Some(&CONSOLE)))
+            .unwrap();
+        s
+    }
+
+    fn request<D: Disk + 'static>(
+        s: &mut Served<RescueDisk<D>>,
+        operation: u64,
+        action: Action,
+    ) -> Request {
+        // Use the independent survey as the oracle for the mounted digest.
+        let root = rewind_targets(&mut s.view).unwrap().head;
+        assert_eq!(s.fs.pool().committed_root(), Some(([4; 16], root)));
+        Request {
+            operation,
+            client: Client {
+                connection: 6,
+                stamp: CONSOLE,
+                session: 11,
+            },
+            source: Source {
+                access: Access::Admitted,
+                mount: 42,
+                pool: POOL_UUID,
+                root,
+                device: [4; 16],
+                media_generation: 0,
+                installation: [0x49; 16],
+                install_generation: 2,
+            },
+            action,
+        }
+    }
+
+    fn approve<D: Disk + 'static>(s: &mut Served<RescueDisk<D>>, request: Request) {
+        let now = asker(&CONSOLE).clock;
+        let challenge = s.authority.begin(now, request).unwrap();
+        assert!(s.authority.verified(now, challenge, Some((request, ADMIN))));
+    }
+
+    fn read<D: Disk + 'static>(
+        s: &mut Served<RescueDisk<D>>,
+        request: Request,
+    ) -> Result<VerifiedRead, Status> {
+        s.verified_read(6, asker(&CONSOLE), request, Some(ADMIN))
+    }
+
+    #[test]
+    fn each_protected_wire_reply_requires_its_own_exact_verdict() {
+        use sumi_proto::kura::rescue::{REWIND_MAX, RewindAsk, RewindView};
+        let mut s = mount(6);
+        s.authority = Authority::connected();
+        let mut ask = |msg: Vec<u8>| {
+            let h = Header::decode(&msg).unwrap();
+            let action = password::action(&msg).unwrap();
+            let caller = asker(&CONSOLE);
+            s.prompt(6, caller, action, 42, 0).unwrap();
+            let (request, challenge) = s.resume(6, caller, action).unwrap();
+            assert!(
+                s.authority
+                    .verified(caller.clock, challenge, Some((request, ADMIN)))
+            );
+            let reply = password::answer(&h, read(&mut s, request).unwrap());
+            assert_eq!(Header::decode(&reply).unwrap(), h.reply(sumi_proto::OK));
+            assert_eq!(read(&mut s, request).err(), Some(denied()));
+            reply
+        };
+        let report = ask(msg(|b| KuraRequest::new(Op::PoolStatus).encode(b)));
+        let page = sumi_proto::kura::Page::decode(&report).unwrap();
+        assert!(matches!(page.row, Row::Report { poll: 0, .. }));
+        let list = ask(msg(|b| RewindAsk { root: None }.encode(b)));
+        assert!(list.len() <= REWIND_MAX);
+        let view = RewindView::decode(&list).unwrap();
+        assert!(view.text.starts_with("Pool "));
+        let root = Some(view.roots[0].0);
+        let reply = ask(msg(|b| RewindAsk { root }.encode(b)));
+        let preview = RewindView::decode(&reply).unwrap();
+        assert!(preview.roots.is_empty());
+        assert!(preview.text.contains("Back to commit "));
+        assert!(!preview.text.contains("REWIND "));
+        let mut bad = msg(|b| RewindAsk { root: None }.encode(b));
+        bad[HEADER_LEN] = 2;
+        assert_eq!(RewindAsk::decode(&bad), Err(BAD_MESSAGE));
+        assert!(password::action(&bad).is_none());
+        s.closed(6);
+        assert_eq!(s.source_refusals()(), 0);
+    }
+
+    #[test]
+    fn a_prompt_never_authorizes_a_second_or_different_request() {
+        let mut s = mount(6);
+        s.authority = Authority::connected();
+        let req = request(&mut s, 1, Action::ListRoots);
+        let asker = asker(&CONSOLE);
+        let stamp = *asker.stamp;
+        let conn = req.client.connection;
+        let begin = |s: &mut MountView| {
+            s.prompt(conn, asker, Action::ListRoots, 42, 0).unwrap();
+        };
+        begin(&mut s);
+        // A public message does not spend the grant. A mismatched
+        // protected request consumes the prompt, even on a live mount.
+        assert!(
+            s.resume(conn, asker, Action::Inspect { revision: 0 })
+                .is_none()
+        );
+        assert!(s.resume(conn, asker, Action::ListRoots).is_none());
+        begin(&mut s);
+        let other = Stamp {
+            pid: stamp.pid + 1,
+            ..stamp
+        };
+        assert!(
+            s.resume(
+                conn,
+                Asker {
+                    stamp: &other,
+                    ..asker
+                },
+                Action::ListRoots
+            )
+            .is_none()
+        );
+        assert!(s.resume(conn, asker, Action::ListRoots).is_none());
+        begin(&mut s);
+        s.expire(s.deadline().unwrap());
+        assert!(s.resume(conn, asker, Action::ListRoots).is_none());
+        assert_eq!(s.source_refusals()(), 0);
+    }
+
+    #[test]
+    fn a_provisioned_pool_without_accounts_allows_only_public_inspection() {
+        let mut s = mount(6);
+        s.authority = Authority::connected();
+        let req = request(&mut s, 1, Action::Inspect { revision: 2 });
+        let now = asker(&CONSOLE).clock;
+        let challenge = s.authority.begin(now, req).unwrap();
+        // The installation and exact root are known. With no private
+        // account volume the verifier cannot return a password verdict.
+        assert!(req.source.matches_pool(s.fs.pool()));
+        assert!(inputs::Inputs::open(s.fs.pool_mut(), req.source).is_none());
+        assert!(!s.authority.verified(now, challenge, None));
+        assert_eq!(read(&mut s, req).err(), Some(denied()));
+        assert_eq!(s.deadline(), None);
+
+        let m = msg(|b| KuraRequest::new(Op::Health).encode(b));
+        let reply = s
+            .request(6, &Header::decode(&m).unwrap(), &m, 0, asker(&CONSOLE))
+            .unwrap();
+        let page = sumi_proto::kura::Page::decode(&reply).unwrap();
+        assert!(matches!(page.row, Row::Health { .. }));
+        assert_eq!(s.source_refusals()(), 0);
+    }
+
+    #[test]
+    fn a_private_result_cannot_be_requested_or_spent_through_the_public_tree() {
+        let mut s = mount(6);
+        let inspect = request(&mut s, 1, Action::Inspect { revision: 2 });
+        assert!(s.authority.begin(1, inspect).is_none());
+        s.authority = Authority::connected();
+        approve(&mut s, inspect);
+        for m in [
+            msg(|b| KuraRequest::new(Op::PoolStatus).encode(b)),
+            msg(|b| rescue::RewindAsk { root: None }.encode(b)),
+        ] {
+            let reply = s
+                .request(6, &Header::decode(&m).unwrap(), &m, 0, asker(&CONSOLE))
+                .unwrap();
+            assert_eq!(status_of(&reply), denied());
+        }
+        let VerifiedRead::Report(report) = read(&mut s, inspect).unwrap() else {
+            panic!()
+        };
+        assert_eq!(report.revision, 2);
+        assert!(matches!(report.row, Row::Report { poll: 0, .. }));
+        assert_eq!(read(&mut s, inspect).err(), Some(denied()));
+        assert!(!s.checks.active());
+        assert_eq!(s.source_refusals()(), 0);
+    }
+
+    #[test]
+    fn a_list_is_not_a_preview_and_the_preview_requires_the_exact_retained_slot() {
+        let mut s = mount(6);
+        s.authority = Authority::connected();
+        let list = request(&mut s, 1, Action::ListRoots);
+        approve(&mut s, list);
+        let VerifiedRead::Rewind(view) = read(&mut s, list).unwrap() else {
+            panic!()
+        };
+        let (root, eligible) = view.roots[0];
+        assert!(eligible);
+        let target = RootId {
+            commit: root.commit,
+            digest: root.digest,
+        };
+        // An older read-only view keeps its selected slot even when the
+        // disk has since acquired a newer head.
+        let earlier = Pool::open_at(&mut s.view, target.commit, Mode::ReadOnly).unwrap();
+        assert_eq!(earlier.committed_root(), Some(([4; 16], target)));
+        assert!(!list.source.matches_pool(&earlier));
+        drop(earlier);
+        let preview = Request {
+            operation: 2,
+            action: Action::Preview(target),
+            ..list
+        };
+        assert_eq!(read(&mut s, preview).err(), Some(denied()));
+        approve(&mut s, preview);
+        let VerifiedRead::Rewind(view) = read(&mut s, preview).unwrap() else {
+            panic!()
+        };
+        assert!(view.text.contains("Back to commit 1 "));
+        assert!(!view.text.contains("REWIND "));
+        assert!(view.roots.is_empty());
+        let mut wrong = target;
+        wrong.digest[31] ^= 1;
+        let stale = Request {
+            operation: 3,
+            action: Action::Preview(wrong),
+            ..list
+        };
+        approve(&mut s, stale);
+        assert_eq!(read(&mut s, stale).err(), Some(denied()));
+        assert_eq!(s.deadline(), None);
+        assert_eq!(s.source_refusals()(), 0);
+    }
+
+    #[test]
+    fn only_the_list_survey_sees_a_changed_provisioning_boundary() {
+        // The same two commit slots have a different out-of-ring
+        // provisioning boundary. Only commit one changes eligibility.
+        // Restore the original before the service's final record check.
+        struct DuringList {
+            original: SimDisk,
+            other: SimDisk,
+            remaining: Rc<Cell<usize>>,
+        }
+        impl Disk for DuringList {
+            fn size(&self) -> u64 {
+                self.original.size()
+            }
+            fn read(&mut self, off: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+                if let Some(left) = self.remaining.get().checked_sub(1) {
+                    self.remaining.set(left);
+                    self.other.read(off, buf)
+                } else {
+                    self.original.read(off, buf)
+                }
+            }
+            fn write(&mut self, _: u64, _: &[u8]) -> Result<(), DiskError> {
+                panic!("write")
+            }
+            fn flush(&mut self) -> Result<(), DiskError> {
+                panic!("flush")
+            }
+        }
+        let remaining = Rc::new(Cell::new(0));
+        let mut s = mounted(DuringList {
+            original: medium(6, 1),
+            other: medium(6, 2),
+            remaining: remaining.clone(),
+        });
+        s.authority = Authority::connected();
+        let req = request(&mut s, 1, Action::ListRoots);
+        approve(&mut s, req);
+        // Measure one full survey instead of depending on how many
+        // times a particular block is read by the engine.
+        let before = rewind_targets(&mut s.view).unwrap();
+        remaining.set(usize::MAX);
+        let changed = rewind_targets(&mut s.view).unwrap();
+        assert_eq!(changed.head, before.head);
+        assert!(before.targets[0].eligible());
+        assert!(!changed.targets[0].eligible());
+        remaining.set(usize::MAX - remaining.get());
+        assert_eq!(read(&mut s, req).err(), Some(denied()));
+        let next = Request {
+            operation: 2,
+            ..req
+        };
+        assert!(s.authority.begin(2_000_000_000, next).is_none());
+        assert_eq!(s.source_refusals()(), 0);
+    }
+
+    #[test]
+    fn a_changed_disk_or_a_different_held_slot_invalidates_the_verifier() {
+        for action in [Action::Inspect { revision: 0 }, Action::ListRoots] {
+            let mut s = mount(6);
+            s.authority = Authority::connected();
+            let mut req = request(&mut s, 1, action);
+            // Replace only the disk view. Reusing the commit number must
+            // not expose a report or list for a different root.
+            let other = mount(7);
+            assert_eq!(s.mount, other.mount);
+            assert_ne!(
+                s.fs.pool().committed_root(),
+                other.fs.pool().committed_root()
+            );
+            if action == Action::ListRoots {
+                // This proof agrees with the disk but contradicts the held
+                // view. The report case agrees only with the held view.
+                req.source.root = other.fs.pool().committed_root().unwrap().1;
+            }
+            approve(&mut s, req);
+            s.view = other.view;
+            assert_eq!(read(&mut s, req).err(), Some(denied()));
+            let next = Request {
+                operation: 2,
+                ..req
+            };
+            assert!(s.authority.begin(2_000_000_000, next).is_none());
+            assert_eq!(s.source_refusals()(), 0);
+        }
+    }
+
+    #[test]
+    fn a_matching_callback_still_needs_the_actual_directory_opener() {
+        let mut s = mount(6);
+        s.authority = Authority::connected();
+        let mut req = request(&mut s, 1, Action::ListRoots);
+        // One opener with different credentials and one with the same
+        // credentials but a different kernel application identity.
+        for opener in [ASKER, Stamp { app: 41, ..CONSOLE }] {
+            s.closed(6);
+            s.open(&args(Some(1), 6, "", dir::DIRECTORY, Some(&opener)))
+                .unwrap();
+            approve(&mut s, req);
+            assert_eq!(read(&mut s, req).err(), Some(denied()));
+            assert_eq!(s.deadline(), None);
+            req.operation += 1;
+        }
+    }
+
+    #[test]
+    fn even_a_failed_preflight_spends_the_slot() {
+        let mut s = mount(6);
+        s.authority = Authority::connected();
+        let mut req = request(&mut s, 1, Action::ListRoots);
+        let wrong = Stamp { app: 41, ..CONSOLE };
+        for (conn, sender, proof) in [
+            (6, wrong, Some(ADMIN)),
+            (1, CONSOLE, Some(ADMIN)),
+            (6, CONSOLE, None),
+        ] {
+            approve(&mut s, req);
+            assert_eq!(
+                s.verified_read(conn, asker(&sender), req, proof).err(),
+                Some(denied())
+            );
+            assert_eq!(read(&mut s, req).err(), Some(denied()));
+            req.operation += 1;
+        }
+        // Even a valid password verdict for the administrator's own
+        // files cannot start a protected inspection or a scan.
+        let owner = authority::Owner {
+            uid: 1000,
+            home: [7; 16],
+        };
+        req.action = Action::Select(owner, [8; 32]);
+        let now = asker(&CONSOLE).clock;
+        let proof = Principal::Account(owner);
+        let challenge = s.authority.begin(now, req).unwrap();
+        assert!(s.authority.verified(now, challenge, Some((req, proof))));
+        assert_eq!(
+            s.verified_read(6, asker(&CONSOLE), req, Some(proof)).err(),
+            Some(denied())
+        );
+        assert!(!s.checks.active());
+        assert_eq!(s.deadline(), None);
+    }
+
+    #[test]
+    fn cancellation_expiry_and_close_end_the_read_before_reuse() {
+        let mut s = mount(6);
+        s.authority = Authority::connected();
+        let mut req = request(&mut s, 1, Action::ListRoots);
+        approve(&mut s, req);
+        s.authority.cancel(req);
+        assert_eq!(s.deadline(), None);
+        req.operation += 1;
+        approve(&mut s, req);
+        s.closed(1);
+        assert!(s.deadline().is_some());
+        s.closed(6);
+        assert_eq!(s.deadline(), None);
+        s.open(&args(None, 1, "etc", NODE, None)).unwrap();
+        s.open(&args(Some(1), 6, "", dir::DIRECTORY, Some(&CONSOLE)))
+            .unwrap();
+        assert_eq!(read(&mut s, req).err(), Some(denied()));
+        req.operation += 1;
+        approve(&mut s, req);
+        let end = s.deadline().unwrap();
+        s.expire(end - 1);
+        assert_eq!(s.deadline(), Some(end));
+        s.expire(end);
+        assert_eq!(s.deadline(), None);
+        assert_eq!(read(&mut s, req).err(), Some(denied()));
+    }
+
+    #[test]
+    fn both_live_deadlines_wake_the_serving_loop() {
+        use crate::export::tests::{T0, bay, opener};
+        use sumi_kurafs_serve::export::{Access as ExportAccess, Consent};
+        let disk = bay(9);
+        let mut s = mount(6).with_export(opener(&disk));
+        let req = request(&mut s, 1, Action::ListRoots);
+        s.authority = Authority::connected();
+        let export = s.export().unwrap();
+        let candidate = export.inspect().unwrap();
+        let consent = Consent::confirmed(candidate.identity(), ExportAccess::Write, T0);
+        let export_end = consent.expires_ns();
+        export.admit(candidate, consent, 7, T0 + 1).unwrap();
+        let challenge = s.authority.begin(T0 + 2, req).unwrap();
+        let read_end = s.authority.deadline().unwrap();
+        assert_ne!(export_end, read_end);
+        assert_eq!(s.deadline(), Some(export_end.min(read_end)));
+        s.expire(export_end.min(read_end));
+        assert_eq!(s.deadline(), Some(export_end.max(read_end)));
+        s.expire(export_end.max(read_end));
+        assert_eq!(s.deadline(), None);
+        assert!(
+            !s.authority
+                .verified(export_end.max(read_end), challenge, Some((req, ADMIN)))
+        );
+    }
 }
 
 /// 6K-1b: the export disk's admission is the mounted pool's (its context names `/dev/blk0`
@@ -1036,6 +1493,21 @@ fn the_export_is_asked_inspected_admitted_planned_and_ended() {
         access: ExportAccess::Write,
     };
     assert_eq!(export_ask(&mut s, 6, &admit), Ok(ExportAnswer::Admitted));
+    // A caller bypassing the wire decoder must not turn a malformed
+    // target into the disk root. The live admission remains unused.
+    let node = s.fs.volume_root("etc").unwrap();
+    let before = counts(&disk);
+    for bad in ["..", "/absolute", "a//b"] {
+        assert_eq!(
+            s.export_plan(6, node, bad, false, false, asker(&ASKER)),
+            ExportAnswer::Refused {
+                reason: rescue::ExportRefusal::Source,
+                text: "Choose a valid folder on the export disk.".into(),
+            }
+        );
+        assert_eq!(counts(&disk), before);
+        assert!(s.export().unwrap().planned(6).is_none());
+    }
     let plan = ExportAsk::Plan {
         target: "saved/etc".into(),
         best_effort: false,
@@ -1131,6 +1603,28 @@ fn the_export_asks_who_and_where() {
 /// 6K-6a: a pool with only the volume `etc` (mode `etc_mode`), holding `console.conf` with
 /// `conf` if given, served by rescue with the node `etc` (1) published.
 fn etc_pool(etc_mode: u32, conf: Option<&str>) -> Served<RescueDisk<NoWrites>> {
+    etc_with(etc_mode, |pool, etc| {
+        if let Some(conf) = conf {
+            let f = pool
+                .create(
+                    etc,
+                    ROOT_OBJ,
+                    b"console.conf",
+                    ObjKind::File,
+                    owner(0, 0o644),
+                    NOW,
+                )
+                .unwrap();
+            pool.write(etc, f, 0, conf.as_bytes(), NOW).unwrap();
+        }
+    })
+}
+
+/// Populate the synthetic source before opening it behind the no-write device.
+fn etc_with(
+    etc_mode: u32,
+    populate: impl FnOnce(&mut Pool<Partition<SimDisk>>, sumi_kurafs::VolId),
+) -> Served<RescueDisk<NoWrites>> {
     let mut disk = SimDisk::new(DISK_BYTES);
     let (start, len) = gpt::write_one(&mut disk, &KURA_POOL_TYPE, [1; 16], [2; 16]).unwrap();
     let part = Partition::new(disk, start, len).unwrap();
@@ -1144,25 +1638,387 @@ fn etc_pool(etc_mode: u32, conf: Option<&str>) -> Served<RescueDisk<NoWrites>> {
     let etc = pool
         .create_volume("etc", [5; 16], VolumeKind::File, owner(0, etc_mode), NOW)
         .unwrap();
-    if let Some(conf) = conf {
-        let f = pool
-            .create(
-                etc,
-                ROOT_OBJ,
-                b"console.conf",
-                ObjKind::File,
-                owner(0, 0o644),
-                NOW,
-            )
-            .unwrap();
-        pool.write(etc, f, 0, conf.as_bytes(), NOW).unwrap();
-    }
+    populate(&mut pool, etc);
     pool.commit(NOW).unwrap();
     let image = pool.into_disk().into_inner().image().to_vec();
     let (pool, view) = open_read_only(device(&image)).unwrap();
     let mut s = Served::new(pool, view, random);
     assert_eq!(s.open(&args(None, 1, "etc", NODE, None)), Ok(kind::DIR));
     s
+}
+
+fn plan_on(s: &mut Served<RescueDisk<NoWrites>>, conn: u64) -> rescue::PlanView {
+    use sumi_proto::kura::rescue::ExportAccess;
+    let ExportAnswer::Candidate(v) = export_ask(s, conn, &ExportAsk::Inspect).unwrap() else {
+        panic!("no candidate");
+    };
+    let admit = ExportAsk::Admit {
+        digest: v.digest,
+        access: ExportAccess::Write,
+    };
+    assert_eq!(export_ask(s, conn, &admit), Ok(ExportAnswer::Admitted));
+    let plan = ExportAsk::Plan {
+        target: String::new(),
+        best_effort: false,
+        skip_collisions: false,
+    };
+    let ExportAnswer::Planned(view) = export_ask(s, conn, &plan).unwrap() else {
+        panic!("no plan");
+    };
+    view
+}
+
+fn listed(s: &mut Served<RescueDisk<NoWrites>>, conn: u64) -> Vec<String> {
+    let bytes = ask(s, conn, &msg(|b| ReadDir { cursor: 0 }.encode(b)));
+    let page = ReadDirReply::decode(&bytes).unwrap();
+    assert_eq!(page.next_cursor, 0);
+    let mut names: Vec<_> = page.entries.iter().map(|e| e.name.to_owned()).collect();
+    names.sort();
+    names
+}
+
+/// S02. The old server returned Planned { files: 1, private: 0 } for each
+/// nested folder. Deny the open before either browsing or planning can use
+/// the connection. Planning a public parent must skip both subtrees.
+#[test]
+fn rescue_only_search_does_not_authorize_public_export() {
+    use crate::export::tests::{bay, counts, opener};
+    let disk = bay(2);
+    let mut s = etc_with(0o755, |pool, v| {
+        for (name, rights) in [
+            ("owner", owner(90, 0o700)),
+            (
+                "group",
+                Owner {
+                    uid: ALICE,
+                    gid: 90,
+                    mode: 0o750,
+                },
+            ),
+        ] {
+            let private = pool
+                .create(v, ROOT_OBJ, name.as_bytes(), ObjKind::Dir, rights, NOW)
+                .unwrap();
+            let folder = pool
+                .create(
+                    v,
+                    private,
+                    b"folder",
+                    ObjKind::Dir,
+                    owner(ALICE, 0o755),
+                    NOW,
+                )
+                .unwrap();
+            pool.create(v, folder, b"note", ObjKind::File, owner(ALICE, 0o644), NOW)
+                .unwrap();
+        }
+    })
+    .with_export(opener(&disk));
+    let console = stamp(90);
+    s.open(&args(Some(1), 5, "", 0, Some(&console))).unwrap();
+    for path in [
+        "owner/folder",
+        "group/folder",
+        "owner/folder/note",
+        "group",
+        "missing",
+    ] {
+        for from in [1, 5] {
+            assert_eq!(
+                s.open(&args(Some(from), 6, path, 0, Some(&console))),
+                Err(NOT_FOUND),
+                "{path}"
+            );
+            assert!(s.conns.get(6).is_none());
+        }
+    }
+    assert!(listed(&mut s, 5).is_empty());
+    let plan = plan_on(&mut s, 5);
+    assert_eq!((plan.files, plan.private), (0, 2));
+    for name in ["owner/", "group", "note"] {
+        assert!(!plan.text.contains(name), "{}", plan.text);
+    }
+    assert!(s.export().unwrap().planned(5).unwrap().job.files.is_empty());
+    assert_eq!(counts(&disk).0, 0);
+    assert_eq!(s.into_pool().into_disk().into_inner().denied(), 0);
+}
+
+/// Public rights never override F1 in either direction. The opener owns
+/// one file with no owner read bit and belongs to a group with no search
+/// bit on another subtree. A different opener may read both.
+#[test]
+fn browsing_and_selection_intersect_public_and_held_rights() {
+    use crate::export::tests::{bay, opener};
+    let disk = bay(2);
+    let mut s = etc_with(0o755, |pool, v| {
+        let grouped = Owner {
+            uid: ALICE,
+            gid: 80,
+            mode: 0o705,
+        };
+        let dir = pool
+            .create(v, ROOT_OBJ, b"shared", ObjKind::Dir, grouped, NOW)
+            .unwrap();
+        pool.create(v, dir, b"inside", ObjKind::File, owner(ALICE, 0o644), NOW)
+            .unwrap();
+        for (name, mode) in [("hidden", 0o6600), ("other", 0o004), ("visible", 0o6755)] {
+            pool.create(
+                v,
+                ROOT_OBJ,
+                name.as_bytes(),
+                ObjKind::File,
+                owner(90, mode),
+                NOW,
+            )
+            .unwrap();
+        }
+        let sticky = pool
+            .create(v, ROOT_OBJ, b"sticky", ObjKind::Dir, owner(90, 0o1777), NOW)
+            .unwrap();
+        pool.create(v, sticky, b"ok", ObjKind::File, owner(ALICE, 0o644), NOW)
+            .unwrap();
+    })
+    .with_export(opener(&disk));
+    let mut console = stamp(90);
+    console.groups[0] = 80;
+    console.ngroups = 1;
+    s.open(&args(Some(1), 5, "", 0, Some(&console))).unwrap();
+    assert_eq!(listed(&mut s, 5), ["sticky", "visible"]);
+    for path in ["shared/inside", "other", "hidden"] {
+        // A forwarded stamp cannot replace the held directory's opener.
+        assert_eq!(
+            s.open(&args(Some(5), 6, path, 0, Some(&stamp(0)))),
+            Err(NOT_FOUND)
+        );
+    }
+    let plan = plan_on(&mut s, 5);
+    assert_eq!((plan.files, plan.private), (2, 3));
+    for name in ["shared", "hidden", "inside", "  other"] {
+        assert!(!plan.text.contains(name), "{}", plan.text);
+    }
+    let job = &s.export().unwrap().planned(5).unwrap().job;
+    assert!(
+        job.files
+            .iter()
+            .any(|f| f.mode == 0o6755 && f.path == [b"visible".to_vec()])
+    );
+    assert!(
+        job.files
+            .iter()
+            .any(|f| f.path == [b"sticky".to_vec(), b"ok".to_vec()])
+    );
+    s.closed(5);
+    s.open(&args(Some(1), 5, "", 0, Some(&stamp(0)))).unwrap();
+    assert_eq!(listed(&mut s, 5), ["other", "shared", "sticky", "visible"]);
+    assert_eq!(
+        s.open(&args(Some(5), 6, "shared/inside", 0, None)),
+        Ok(kind::FILE)
+    );
+    assert_eq!(s.open(&args(Some(5), 7, "hidden", 0, None)), Err(NOT_FOUND));
+    let plan = plan_on(&mut s, 5);
+    assert_eq!((plan.files, plan.private), (4, 1));
+}
+
+/// An ancestor need only be searchable. Even a rescue-owned search-only
+/// directory cannot be listed, but its known public child may be selected.
+#[test]
+fn known_paths_cross_search_only_ancestors() {
+    use crate::export::tests::{bay, opener};
+    let disk = bay(2);
+    let mut s = etc_with(0o755, |pool, v| {
+        let parent = pool
+            .create(v, ROOT_OBJ, b"by-name", ObjKind::Dir, owner(90, 0o711), NOW)
+            .unwrap();
+        let folder = pool
+            .create(v, parent, b"folder", ObjKind::Dir, owner(ALICE, 0o755), NOW)
+            .unwrap();
+        pool.create(v, folder, b"ok", ObjKind::File, owner(ALICE, 0o644), NOW)
+            .unwrap();
+    })
+    .with_export(opener(&disk));
+    s.open(&args(Some(1), 5, "by-name", 0, Some(&stamp(90))))
+        .unwrap();
+    let reply = ask(&mut s, 5, &msg(|b| ReadDir { cursor: 0 }.encode(b)));
+    assert_eq!(status_of(&reply), denied());
+    s.open(&args(Some(5), 6, "folder", 0, None)).unwrap();
+    s.closed(5);
+    assert_eq!(listed(&mut s, 6), ["ok"]);
+    assert_eq!(plan_on(&mut s, 6).files, 1);
+    assert_eq!(
+        s.open(&args(Some(1), 7, "by-name/folder/ok", 0, Some(&stamp(90)))),
+        Ok(kind::FILE)
+    );
+}
+
+#[test]
+fn service_volumes_private_homes_and_the_bin_alias_do_not_bypass_the_walk() {
+    let mut s = etc_with(0o755, |pool, _| {
+        for (id, name, kind, mode) in [
+            (7, "service/accountd", VolumeKind::Service, 0o755),
+            (8, "home/service", VolumeKind::Service, 0o755),
+            (9, "var", VolumeKind::Service, 0o755),
+            (10, "home/private", VolumeKind::File, 0o700),
+            (11, "home/open", VolumeKind::File, 0o755),
+            (12, "sys", VolumeKind::Sealed, 0o700),
+        ] {
+            let vol = pool
+                .create_volume(name, [id; 16], kind, owner(90, mode), NOW)
+                .unwrap();
+            pool.create(vol, ROOT_OBJ, b"bin", ObjKind::Dir, owner(90, 0o755), NOW)
+                .unwrap();
+        }
+    });
+    for (id, name) in [(2, "home"), (3, "bin"), (4, "var"), (5, "sys")] {
+        s.open(&args(None, id, name, NODE, None)).unwrap();
+    }
+    let console = stamp(90);
+    s.open(&args(Some(2), 6, "", 0, Some(&console))).unwrap();
+    assert_eq!(listed(&mut s, 6), ["open"]);
+    // The only visible home is behind us. A supplied cursor must never
+    // become an index into the unfiltered home volume list.
+    let reply = ask(&mut s, 6, &msg(|b| ReadDir { cursor: 1 }.encode(b)));
+    let page = ReadDirReply::decode(&reply).unwrap();
+    assert!(page.entries.is_empty() && page.next_cursor == 0);
+    for (from, path) in [
+        (2, "service/bin"),
+        (6, "private/bin"),
+        (3, ""),
+        (4, "bin"),
+        (5, "bin"),
+    ] {
+        assert_eq!(
+            s.open(&args(Some(from), 7, path, 0, Some(&console))),
+            Err(NOT_FOUND)
+        );
+    }
+    assert_eq!(
+        s.open(&args(Some(6), 7, "open/bin", 0, None)),
+        Ok(kind::DIR)
+    );
+}
+
+// Name order follows the engine's cookies. Pick public entries in that
+// order, so the first entry beyond the raw page is definitely private.
+const PUBLIC_PAGE: usize = dir::READ_DIR_MAX / (dir::ENTRY_OVERHEAD + 240);
+
+fn mixed_listing(later: bool) -> (Served<RescueDisk<NoWrites>>, Vec<String>) {
+    let mut expected = Vec::new();
+    let mut s = etc_with(0o755, |pool, v| {
+        let count = PUBLIC_PAGE + 8;
+        for i in 0..count {
+            let name = format!("{i:0240}");
+            pool.create(
+                v,
+                ROOT_OBJ,
+                name.as_bytes(),
+                ObjKind::File,
+                owner(90, 0o600),
+                NOW,
+            )
+            .unwrap();
+        }
+        let raw = pool.read_dir(v, ROOT_OBJ, 0, count).unwrap();
+        for (i, entry) in raw.entries.into_iter().enumerate() {
+            if i == 0
+                || later && (i < PUBLIC_PAGE - 1 || i == PUBLIC_PAGE + 2 || i == PUBLIC_PAGE + 5)
+            {
+                pool.set_mode(v, entry.obj, 0o644, NOW).unwrap();
+                expected.push(String::from_utf8(entry.name).unwrap());
+            }
+        }
+    });
+    s.open(&args(Some(1), 5, "", 0, Some(&stamp(90)))).unwrap();
+    (s, expected)
+}
+
+/// A continuation would reveal both a private tail and its first cookie.
+#[test]
+fn public_listing_has_no_continuation_for_a_private_tail() {
+    let (mut s, expected) = mixed_listing(false);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(listed(&mut s, 5), expected);
+}
+
+/// The first public page crosses the raw page boundary. Only another
+/// visible file justifies a continuation, expressed in public entries.
+#[test]
+fn public_listing_paginates_only_visible_entries() {
+    let (mut s, expected) = mixed_listing(true);
+    assert_eq!(expected.len(), PUBLIC_PAGE + 1);
+    let read = |s: &mut Served<_>, cursor| {
+        let bytes = ask(s, 5, &msg(|b| ReadDir { cursor }.encode(b)));
+        let page = ReadDirReply::decode(&bytes).unwrap();
+        let names: Vec<_> = page.entries.iter().map(|e| e.name.to_owned()).collect();
+        (names, page.next_cursor)
+    };
+    let (mut names, next) = read(&mut s, 0);
+    assert_eq!(next, PUBLIC_PAGE as u64);
+    assert_eq!(names.len(), PUBLIC_PAGE);
+    let (rest, end) = read(&mut s, next);
+    assert_eq!(end, 0);
+    names.extend(rest);
+    assert_eq!(names, expected);
+    assert_eq!(read(&mut s, u64::MAX), (Vec::new(), 0));
+    assert_eq!(read(&mut s, 1), (expected[1..].to_vec(), 0));
+}
+
+/// A filtered page may be empty even while the engine has another page.
+/// Consume it here so clients never see an empty page with a continuation.
+#[test]
+fn public_listing_skips_pages_of_private_names() {
+    let mut s = etc_with(0o755, |pool, v| {
+        for i in 0..40 {
+            let name = format!("{i:0240}");
+            pool.create(
+                v,
+                ROOT_OBJ,
+                name.as_bytes(),
+                ObjKind::File,
+                owner(90, 0o600),
+                NOW,
+            )
+            .unwrap();
+        }
+    });
+    let root = s.fs.volume_root("etc").unwrap();
+    let who = Who::new(90, 90, &[]);
+    let (_, next) = s.fs.read_dir(root, &who, 0, dir::READ_DIR_MAX).unwrap();
+    assert_ne!(next, 0, "fixture must span pages");
+    s.open(&args(Some(1), 5, "", 0, Some(&stamp(90)))).unwrap();
+    assert!(listed(&mut s, 5).is_empty());
+    assert_eq!(
+        s.open(&args(Some(5), 6, ".versions", 0, None)),
+        Err(NOT_FOUND)
+    );
+}
+
+/// Even the FAT timezone helper cannot read a private file.
+#[test]
+fn a_private_zone_falls_back_to_utc() {
+    let mut s = etc_with(0o755, |pool, v| {
+        let conf = pool
+            .create(
+                v,
+                ROOT_OBJ,
+                b"console.conf",
+                ObjKind::File,
+                owner(90, 0o600),
+                NOW,
+            )
+            .unwrap();
+        pool.write(
+            v,
+            conf,
+            0,
+            b"timezone = AEST-10AEDT,M10.1.0,M4.1.0/3\n",
+            NOW,
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        pool_zone(&mut s.fs, &Who::new(90, 90, &[])),
+        sumi_tz::Rule::UTC
+    );
 }
 
 /// 6K-6a: a folder not open to everyone (here one others may search but not list, so the
@@ -1195,9 +2051,9 @@ fn a_private_folder_is_not_exported() {
         panic!("not refused");
     };
     assert_eq!(reason, ExportRefusal::Source);
-    assert!(
-        text.starts_with("Not everyone may read this folder"),
-        "{text}"
+    assert_eq!(
+        text,
+        "Not everyone may read this folder. Choose a public folder for this preview."
     );
     assert!(s.export().unwrap().busy());
     assert_eq!(

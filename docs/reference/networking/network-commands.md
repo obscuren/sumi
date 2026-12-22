@@ -28,6 +28,7 @@ sources:
   - user-std/tools/tests/nc.rs
   - user-std/tools/tests/fetch.rs
   - user-std/privd/src/lib.rs
+  - user-std/privd/src/program.rs
   - user/conf/policy.conf
 ---
 
@@ -78,8 +79,9 @@ the same meaning. It refuses any other option.
 | `nc -l` on an address outside 127.0.0.0/8 | `net.listen tcp:PORT` or `udp:PORT` |
 
 The shipped policy allows all three to the `admin` group with a password.
-The box waits up to 300 seconds. A text console session remembers an
-approval for 5 minutes, for that target only.
+The client allows up to 300 seconds for the request. Once `privd` sends
+the prompt, it waits up to 120 seconds for a reply. A text console
+session remembers an approval for 5 minutes, for that target only.
 
 ## net
 

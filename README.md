@@ -108,11 +108,12 @@ from a local checkout.
 
 From the repository root, run `cargo xtask doctor` to check your build
 tools and QEMU installation. Follow the [desktop guide](docs/desktop.md)
-to set up a local test account, then start a session with a fresh,
-disposable disk.
+to set up a local test account, then start a disposable x86_64 session.
+For a persistent guest on either architecture, follow the guide’s
+[first startup instructions](docs/desktop.md#start-a-session).
 
 ```sh
-cargo xtask desktop --login
+cargo xtask --arch x86_64 desktop --login
 ```
 
 See the [ARM guide](docs/arm64.md) for firmware and acceleration on

@@ -13,6 +13,8 @@
 //! renamed already are not there), then the marker is removed. Without it, any `NAME.new` is a
 //! stray of a change cut before its marker, and is removed: the four `NAME` are the last record
 //! saved. A record whose files are half old and half new is never read.
+//! A marked save missing both names for any file is damaged. Keep the
+//! marker in place so a restart cannot mistake it for an unused store.
 //!
 //! **A failed save** (ruling R76; [`SaveError`]): one that fails before its marker removes its
 //! `.new` files, and the last record saved stays the one read; one that fails at or after its
@@ -36,10 +38,8 @@ use sumi_accounts::{Record, Zeroizing};
 pub const STORAGE: &str = "/var/private/accountd";
 /// The public copies' directory (`kurafsd`'s `etc` volume).
 pub const ETC: &str = "/etc";
-/// The storage files, in the order they are written.
-pub const FILES: [&str; 4] = ["passwd", "group", "hashes", "retired"];
-/// The marker: present, every `NAME.new` there is the new record's.
-pub const MARKER: &str = "new.ready";
+// Use the same names at the writer and the independent read-only provider.
+pub use sumi_accounts::files::{RECORD_FILES as FILES, SAVE_MARKER as MARKER};
 /// The storage files' mode.
 const PRIVATE: u32 = 0o600;
 /// The public copies' mode.
@@ -193,12 +193,25 @@ pub(crate) fn mark(dir: &Path) -> io::Result<()> {
 /// C4 steps 4 and 5, and the start's recovery: each `NAME.new` there renamed over `NAME`, then
 /// the marker removed.
 fn finish_with(dir: &Path, fault: &impl Fn(Step) -> io::Result<()>) -> io::Result<()> {
+    // A cut after the marker can leave a mix of staged and renamed
+    // files. Accountd is the sole writer. Check all four before changing
+    // any names, because clearing the last evidence of a damaged first
+    // save would let a fresh installation offer setup again (K-R7).
+    let mut pending = Vec::with_capacity(FILES.len());
     for name in FILES {
         let new = dir.join(new_name(name));
         if present(&new)? {
-            fault(Step::Rename(name))?;
-            fs::rename(&new, dir.join(name))?;
+            pending.push((new, name));
+        } else if !present(&dir.join(name))? {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("incomplete marked account record: missing {name}"),
+            ));
         }
+    }
+    for (new, name) in pending {
+        fault(Step::Rename(name))?;
+        fs::rename(new, dir.join(name))?;
     }
     fault(Step::Unmark)?;
     remove(&dir.join(MARKER))
@@ -266,8 +279,9 @@ pub enum StartError {
 
 /// The record `accountd` starts from (KuraFS 6M-2): the start's recovery (module docs), then
 /// the four files.
-/// [`StartError::NoRecord`] only when none of them is there; any one of them missing beside
-/// the others is [`StartError::Io`] (`NotFound`), as is any other failure.
+/// [`StartError::NoRecord`] requires absence of the marker and all four
+/// files. A marked save with a missing file is [`StartError::Io`]
+/// (`InvalidData`). An incomplete unmarked record also fails (`NotFound`).
 pub fn start(dir: &Path) -> Result<Texts, StartError> {
     if present(&dir.join(MARKER)).map_err(StartError::Io)? {
         finish_with(dir, &no_fault).map_err(StartError::Io)?;
@@ -425,6 +439,73 @@ mod tests {
         let (code, line) = start_failure(&StartError::Io(io::Error::from(ErrorKind::NotFound)));
         assert_eq!(code, 5);
         assert!(line.starts_with("cannot read the record in /var/private/accountd: "));
+    }
+
+    /// K-R7. A synced marker proves the four staged names existed. If even
+    /// one has neither spelling, preserve the evidence across every restart.
+    /// Returning NoRecord on a fresh pool would invite another administrator.
+    #[test]
+    fn a_damaged_marked_first_save_never_reopens_setup() {
+        for missing in [None, Some("retired")] {
+            let dir = temp("damaged-first");
+            if let Some(gone) = missing {
+                write_new(&dir, &record(1000)).unwrap();
+                fs::remove_file(dir.join(new_name(gone))).unwrap();
+            }
+            mark(&dir).unwrap();
+            let before = names(&dir);
+            for _ in 0..2 {
+                assert!(matches!(start(&dir), Err(StartError::Io(_))));
+                assert_eq!(names(&dir), before);
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// C4 and K-R7 meet at the first save. Before the marker another
+    /// console may retry. At every rename boundary restart must finish
+    /// that same record and wait for provisioning before enabling login.
+    #[test]
+    fn first_save_cuts_reconcile_before_setup_or_login() {
+        use crate::setup::{Installation, Start, start as startup};
+        use sumi_accounts::{Accounts, SALT_LEN, hash};
+
+        let phc = hash(b"x", &[3; SALT_LEN]).unwrap();
+        let admin = Accounts::first_admin("carol", "", phc).unwrap().record();
+        for at in [Step::Mark]
+            .into_iter()
+            .chain(FILES.map(Step::Rename))
+            .chain([Step::Unmark])
+        {
+            let dir = temp("first-cut");
+            assert!(matches!(
+                save_with(&dir, &admin, &fault_at(at)),
+                Err(SaveError::AfterMarker(_))
+            ));
+            // A second restart must make the same decision even after
+            // the first restart removed the strays or completed renames.
+            for _ in 0..2 {
+                let record = load(&dir).unwrap();
+                let present = record.is_some();
+                let writable = startup(Installation::Fresh, true, present);
+                if at == Step::Mark {
+                    assert!(record.is_none());
+                    assert_eq!(writable, Start::Setup);
+                } else {
+                    assert_eq!(record.as_ref(), Some(&admin));
+                    assert_eq!(writable, Start::Serve { complete: true });
+                    assert_eq!(
+                        startup(Installation::Provisioned, true, present),
+                        Start::Serve { complete: false }
+                    );
+                }
+                assert!(matches!(
+                    startup(Installation::Fresh, false, present),
+                    Start::Exit(NO_RECORD_EXIT, _)
+                ));
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// A marker left behind is finished first, so a start reads the new record.
@@ -641,34 +722,15 @@ mod tests {
 /// Optional private history, independent of the credential transaction. Newest
 /// first. Refuse partial or unfamiliar records without replacing them.
 pub fn history(dir: &Path) -> io::Result<Vec<sumi_proto::accounts::RecordLogin>> {
-    use sumi_proto::accounts::{HISTORY_LIMIT, RecordLogin};
+    use sumi_accounts::files::{HISTORY_BYTES_MAX, parse_login_history};
     let file = match File::open(dir.join("last-login")) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         other => other?,
     };
     let mut bytes = Vec::new();
-    file.take((6 + 13 * HISTORY_LIMIT) as u64)
+    file.take((HISTORY_BYTES_MAX + 1) as u64)
         .read_to_end(&mut bytes)?;
-    if !bytes.starts_with(b"SLH1")
-        || bytes.len() < 5
-        || bytes.len() != 5 + 13 * usize::from(bytes[4])
-        || usize::from(bytes[4]) > HISTORY_LIMIT
-    {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    let mut rows = Vec::new();
-    for row in bytes[5..].chunks_exact(13) {
-        let entry = RecordLogin {
-            uid: u32::from_le_bytes(row[..4].try_into().unwrap()),
-            seconds: u64::from_le_bytes(row[4..12].try_into().unwrap()),
-            console: row[12],
-        };
-        if !entry.valid() || rows.iter().any(|old: &RecordLogin| old.uid == entry.uid) {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        rows.push(entry);
-    }
-    Ok(rows)
+    parse_login_history(&bytes).ok_or_else(|| ErrorKind::InvalidData.into())
 }
 
 pub fn record_login(

@@ -1,5 +1,24 @@
 # KuraFS: open owner questions after Stage 6 (2026-12-20)
 
+**Answered 21 December 2026.** The questions and defaults below record the
+handoff. Follow the [Stage 7 decisions](../specs/2026-12-21-sumi-kura-stage7-design.md#owner-decisions)
+and [implementation plan](2026-12-21-sumi-kura-stage7-plan.md).
+The original questions below are historical. The plan tracks implementation and verification.
+
+| Original question | Disposition |
+|---|---|
+| A1, A1b | D03, D21 · One confirmed source action and a preview-specific rewind code |
+| A2 | D01, D15, D19, D29 · Public checks and existing passwords for restricted actions |
+| A3, A4 | D12, D04 · Keep the optional wait and add graphical fallback |
+| A5, A6 | D02, D05, D08, D19, D30 · Menu export, disk and plan consents, private FAT32 warning |
+| A7, A9 | D07 · Read-only check or cancellation on dirty FAT32 with agreeing copies |
+| A8 | D06 · Verified resume or fresh export |
+| A10, A11 | D09–D11, D34 · Preserve retention and the hold budget, deliver known alerts |
+| A12, A13, A14 | D13, D14, D16 · First boot on new run disks, keep the password rule, include Edit on new desktops |
+| A15 | Already settled by Stage 4 R83–R85 and invariant K10 |
+| Part B | D20 · Keep consistent choices and flag conflicts |
+| Remaining handoff work | D31 governs rewind. D32–D33 narrow installation. D22–D24 and D35 govern review and tests. |
+
 Stage 6 was merged into main at `4c4dfb3d` on 2026-12-20, without guest
 suites, by the owner's choice ("Merge without"). The work it leaves is in
 the Stage 6 plan's last section, "Moved to Stage 7"

@@ -340,9 +340,10 @@ fn ordinals() {
             block::DETACH_VMO,
             block::READ,
             block::WRITE,
-            block::FLUSH
+            block::FLUSH,
+            block::CHECK_IDLE
         ],
-        [0x300, 0x301, 0x302, 0x303, 0x304, 0x305]
+        [0x300, 0x301, 0x302, 0x303, 0x304, 0x305, 0x306]
     );
     assert_eq!(DEVICE_INFO, 0x400);
     assert_eq!(
@@ -475,6 +476,7 @@ fn every_message_has_its_ordinal() {
     assert_eq!(one(&|b| io.encode(block::READ, b)), block::READ);
     assert_eq!(one(&|b| io.encode(block::WRITE, b)), block::WRITE);
     assert_eq!(one(&|b| Flush.encode(b)), block::FLUSH);
+    assert_eq!(one(&|b| block::CheckIdle.encode(b)), block::CHECK_IDLE);
     assert_eq!(one(&|b| device_info_pci().encode(b)), DEVICE_INFO);
     assert_eq!(one(&|b| List.encode(b)), devices::LIST);
     assert_eq!(
@@ -1361,6 +1363,27 @@ fn input_events() {
     .encode(&mut buf)
     .expect("encodes");
     assert_eq!(two - one, 16);
+}
+
+#[test]
+fn block_messages_keep_the_idle_probe_distinct_from_legacy_requests() {
+    // All three requests have the same size. Neither legacy operation
+    // can confirm a drain. The supervisor tests the older driver's
+    // UNSUPPORTED reply in rescan_requires_an_exact_idle_reply_even_if_a_reader_opened.
+    let mut b = [0; crate::HEADER_LEN];
+    assert_eq!(block::CheckIdle.encode(&mut b), Ok(crate::HEADER_LEN));
+    crate::header::set_txid(&mut b, 7).unwrap();
+    assert_eq!(block::CheckIdle::decode(&b), Ok(block::CheckIdle));
+    assert_eq!(GetInfo::decode(&b), Err(crate::BAD_MESSAGE));
+    assert_eq!(Flush::decode(&b), Err(crate::BAD_MESSAGE));
+    for ordinal in [block::GET_INFO, block::FLUSH] {
+        let header = crate::Header {
+            txid: 7,
+            ..crate::Header::new(ordinal)
+        };
+        header.encode(&mut b).unwrap();
+        assert_eq!(block::CheckIdle::decode(&b), Err(crate::BAD_MESSAGE));
+    }
 }
 
 #[test]
@@ -5531,6 +5554,7 @@ fn net_ordinals_are_unique() {
         crate::app::COMPLETE,
         crate::block::GET_INFO,
         crate::block::FLUSH,
+        crate::block::CHECK_IDLE,
         crate::ctl::INTERRUPT,
         crate::device::DEVICE_INFO,
         crate::devices::GRANT,
@@ -5545,6 +5569,9 @@ fn net_ordinals_are_unique() {
         crate::kura::MANAGE,
         crate::kura::VERSIONS,
         crate::kura::rescue::STATUS,
+        crate::kura::rescue::REWIND,
+        crate::kura::rescue::EXPORT,
+        crate::kura::rescue::ACTION,
         crate::lifecycle::STOP,
         crate::log::PANIC_REPORT,
         crate::netdev::GET_INFO,
@@ -5552,6 +5579,12 @@ fn net_ordinals_are_unique() {
         crate::power::SCHEDULE,
         crate::privilege::PROCESSES,
         crate::rescue::BOOT,
+        crate::rescue::CONTROL,
+        crate::rescue::BEGIN_READ,
+        crate::rescue::VERIFY_READ,
+        crate::rescue::VERDICT,
+        crate::rescue::VERIFY_OWNER,
+        crate::rescue::OWNER_VERDICT,
         crate::rtc::GET_TIME,
         crate::scanout::SET_MODE,
         crate::scanout::DISABLE,

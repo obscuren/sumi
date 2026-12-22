@@ -33,10 +33,13 @@ pub enum Kind {
     RequestLogout,
     /// From `logind`, serial 0, instead of `Ready` (KuraFS 6M-3b-2): the installation needs
     /// its first administrator, which is made on a text console; the greeter asks for no
-    /// login until a `Ready` follows. Last, so every older kind keeps its byte.
+    /// login until a `Ready` follows.
     Setup,
+    /// As `Ready`, with a notice that this boot started a one-shot trial.
+    /// No identifier, authority or ticket accompanies this signal.
+    TrialReady,
 }
-const ALL: [Kind; 20] = [
+const ALL: [Kind; 21] = [
     Kind::Attach,
     Kind::Ready,
     Kind::Verify,
@@ -57,6 +60,7 @@ const ALL: [Kind; 20] = [
     Kind::RequestLock,
     Kind::RequestLogout,
     Kind::Setup,
+    Kind::TrialReady,
 ];
 
 /// Borrow caller-owned, zeroising storage. Deliberately omit Debug.
@@ -80,7 +84,7 @@ impl<'a> Message<'a> {
     }
     fn validate(&self) -> Result<(), Status> {
         use Kind::*;
-        if (self.serial == 0) != matches!(self.kind, Attach | Ready | Setup)
+        if (self.serial == 0) != matches!(self.kind, Attach | Ready | Setup | TrialReady)
             || (self.kind == Link && !matches!(self.name.as_bytes(), [b'0'..=b'5']))
             || (self.ticket != [0; 16])
                 != (self.kind == Accepted || self.kind == Link && self.name != "0")
@@ -143,12 +147,33 @@ mod tests {
     use super::*;
     use crate::HEADER_LEN;
     #[test]
+    fn a_trial_notice_grants_no_ticket_and_uses_a_new_signal() {
+        let mut buf = [0; CAP];
+        let mut signal = Message::signal(Kind::TrialReady, 0);
+        let n = signal.encode(&mut buf).unwrap();
+        assert_eq!(&buf[HEADER_LEN + 2..HEADER_LEN + 4], &[21, 0]);
+        assert_eq!(
+            Message::decode(&buf[..n], 0).unwrap().kind,
+            Kind::TrialReady
+        );
+        signal.ticket = [7; 16];
+        assert_eq!(signal.encode(&mut buf), Err(BAD_MESSAGE));
+        assert_eq!(
+            Message::signal(Kind::TrialReady, 1).encode(&mut buf),
+            Err(BAD_MESSAGE)
+        );
+    }
+
+    #[test]
     fn exact_shape_and_one_transfer_only() {
         for kind in ALL {
             let count = usize::from(kind == Kind::Attach);
             let mut m = Message::signal(
                 kind,
-                if matches!(kind, Kind::Attach | Kind::Ready | Kind::Setup) {
+                if matches!(
+                    kind,
+                    Kind::Attach | Kind::Ready | Kind::Setup | Kind::TrialReady
+                ) {
                     0
                 } else {
                     7
@@ -184,10 +209,10 @@ mod tests {
             assert!(m.encode(&mut buf).is_err());
         }
     }
-    /// KuraFS 6M-3b-2: `Setup` is the last kind (byte 20), so every older kind keeps its byte,
+    /// KuraFS 6M-3b-2: `Setup` keeps byte 20, so every older kind keeps its byte,
     /// and it is a bare signal at serial 0 like `Ready`.
     #[test]
-    fn setup_is_a_new_last_signal() {
+    fn setup_preserves_its_signal_number() {
         let mut buf = [0; CAP];
         let n = Message::signal(Kind::Setup, 0).encode(&mut buf).unwrap();
         assert_eq!(&buf[HEADER_LEN + 2..HEADER_LEN + 4], &20u16.to_le_bytes());

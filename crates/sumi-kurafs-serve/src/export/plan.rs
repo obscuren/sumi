@@ -1,15 +1,16 @@
-//! [`prepare`]: restart validation and the plan, reading only.
+//! [`prepare_verified`] and [`prepare`]: restart validation and the plan, reading only.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::dest::{DestFault, Destination};
-use super::names::{Own, numbered, record_generation, staging_number};
+use super::dest::{DestEntry, DestFault, Destination};
+use super::names::{Own, numbered, record_generation, record_name, staging_number};
 use super::record::{self, MAX_RECORD, Record};
 use super::{
-    Collisions, FileReport, Job, Left, LeftReason, Outcome, Refusal, State, Stop, Warnings,
+    Collisions, FileReport, Job, Left, LeftReason, Outcome, Refusal, Source, State, Stop, Warnings,
+    resume,
 };
 
 /// One file of the job as planned: where it goes, or why it is refused.
@@ -28,8 +29,48 @@ pub struct Planned {
     pub refused: Option<Refusal>,
 }
 
+/// The service may see one destination name for a complete file or
+/// two for a partial pair. Leave room for both the target and the
+/// staging folder. The independent byte budget includes aliases and
+/// repeated path prefixes. These are work limits, not allocator sizes.
+const DIRECTORY_ENTRIES: usize = 16_384;
+
+/// Destination work left in a bounded recovery request.
+pub(crate) struct Budget {
+    entries: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self {
+            entries: 32_768,
+            bytes: 2 << 20,
+        }
+    }
+
+    fn name(&mut self, n: &str) -> Result<(), DestFault> {
+        // A String header and room for spare capacity in a path,
+        // plus the bytes of this component.
+        let charge = n.len().saturating_add(2 * core::mem::size_of::<String>());
+        self.bytes = self
+            .bytes
+            .checked_sub(charge)
+            .ok_or(DestFault::DirectoryLimit)?;
+        Ok(())
+    }
+
+    fn path(&mut self, path: &[String]) -> Result<(), Stop> {
+        for component in path {
+            self.name(component).map_err(lost)?;
+        }
+        Ok(())
+    }
+}
+
 /// What [`prepare`] found and planned; [`super::execute`] carries it out.
 pub struct Prepared<Dir> {
+    pub(crate) budget: Option<Budget>,
     /// The files to export, in job order (refused ones included, never written).
     pub plan: Vec<Planned>,
     /// Files an earlier run of this job published, validated again now: they are not
@@ -52,12 +93,14 @@ pub struct Prepared<Dir> {
     pub(crate) record_read: Option<u64>,
     /// The newest record generation on the disk (any of this job's record names).
     pub(crate) generation: u64,
-    /// The job folder's records that decode as this job's, removed once a newer one is
-    /// durable.
+    /// The job folder's matching records. Only the legacy planner
+    /// permits removing these once a newer one is durable.
     pub(crate) records: Vec<String>,
-    /// Staging files in the job folder that the newest record identifies (its reservation and
-    /// the staging names of its entries still staged): this job's, removed before anything is
-    /// written.
+    /// False for the recovery service. An unsigned record can help
+    /// identify a copy, but cannot authorize any deletion on restart.
+    pub(crate) retire_prior: bool,
+    /// Staging files identified for cleanup by the legacy planner.
+    /// Always empty for recovery.
     pub(crate) leftovers: Vec<String>,
     /// The first staging number the next reservation may use: past every staging number on
     /// the disk or in the record.
@@ -72,9 +115,16 @@ pub struct Prepared<Dir> {
 }
 
 impl<Dir> Prepared<Dir> {
+    /// The matching record read, if any. A read-only check can thus
+    /// distinguish an empty export from no earlier record at all.
+    pub fn record_generation(&self) -> Option<u64> {
+        self.record_read
+    }
+
     /// Nothing found and nothing planned yet.
     fn empty(target: Option<Dir>, free: u64) -> Self {
         Prepared {
+            budget: None,
             plan: Vec::new(),
             kept: Vec::new(),
             lost: Vec::new(),
@@ -88,6 +138,7 @@ impl<Dir> Prepared<Dir> {
             record_read: None,
             generation: 0,
             records: Vec::new(),
+            retire_prior: true,
             leftovers: Vec::new(),
             next_staging: 0,
             left: Vec::new(),
@@ -108,7 +159,9 @@ pub(crate) struct DirPlan<Dir> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
-    ExistingDir,
+    /// Recovery merges directories only under their actual spelling.
+    /// A FAT short alias can already refer to another selected parent.
+    ExistingDir(Option<String>),
     ExistingFile,
     /// The directory the plan gave this source directory; `true` when it exists on the disk
     /// (the plan merges into it).
@@ -120,6 +173,7 @@ pub(crate) enum Kind {
 pub(crate) fn lost(f: DestFault) -> Stop {
     match f {
         DestFault::Damaged => Stop::DestinationDamaged,
+        DestFault::DirectoryLimit => Stop::DestinationTooLarge,
         f => Stop::DestinationLost(f),
     }
 }
@@ -140,25 +194,81 @@ pub(crate) fn soft<T>(r: Result<T, DestFault>) -> Result<Option<T>, Stop> {
 /// directories and names (mapped to valid names, collision-free renames or refusals), files
 /// over the destination's largest file refused, and the warnings.
 ///
-/// Damage below the target is an entry's answer ([`Left`](super::Left),
+/// Damage below the target is an entry's answer ([`Left`],
 /// [`Refusal::DamagedDirectory`]); but a target path, target listing or job folder that does
 /// not read leaves nothing to validate or plan against, and is [`Stop::DestinationDamaged`].
+///
+/// This checks destination consistency only. For recovery use [`prepare_verified`].
 pub fn prepare<D: Destination>(dest: &mut D, job: &Job) -> Result<Prepared<D::Dir>, Stop> {
+    prepare_inner(dest, job, None, None)
+}
+
+/// Destination-only review for the legacy Plan request. Apply the same
+/// memory bounds as recovery. This review must never authorize a run.
+pub fn prepare_review<D: Destination>(dest: &mut D, job: &Job) -> Result<Prepared<D::Dir>, Stop> {
+    prepare_bounded(dest, job, None)
+}
+
+/// Plan a recovery export, or check a dirty destination read-only (D06,
+/// D07). First bind [`Job::id`] with [`super::resume_id`] on the current
+/// pinned source. Reopen each earlier copy and compare the selected
+/// object's current bytes, damage map and representable attributes.
+/// A lost source ends planning. A changed or unverifiable file gets no
+/// credit and stays in place. No file on either device is changed here.
+///
+/// The returned plan may be run only with that same job and pinned view,
+/// after the required consents. A check-only session must drop it.
+pub fn prepare_verified<D: Destination>(
+    dest: &mut D,
+    job: &Job,
+    source: &mut dyn Source,
+) -> Result<Prepared<D::Dir>, Stop> {
+    prepare_bounded(dest, job, Some(source))
+}
+
+fn prepare_bounded<D: Destination>(
+    dest: &mut D,
+    job: &Job,
+    source: Option<&mut dyn Source>,
+) -> Result<Prepared<D::Dir>, Stop> {
+    // FAT also builds a directory index for lookups. Install the
+    // bound before following the first target component. Restore the
+    // format's ordinary limits on both success and refusal.
+    dest.limit_directory_entries(Some(DIRECTORY_ENTRIES));
+    let result = prepare_inner(dest, job, source, Some(Budget::new()));
+    dest.limit_directory_entries(None);
+    result
+}
+
+fn prepare_inner<D: Destination>(
+    dest: &mut D,
+    job: &Job,
+    source: Option<&mut dyn Source>,
+    budget: Option<Budget>,
+) -> Result<Prepared<D::Dir>, Stop> {
     let own = Own::new(&job.id);
     let fid = dest.fidelity();
-    let cur = find_target(dest, job)?;
+    let cur = find_target(dest, job, budget.is_some())?;
     let mut p = Prepared::empty(cur, dest.free_bytes());
+    p.budget = budget;
+    if let Some(b) = &mut p.budget {
+        b.path(&job.target)?;
+    }
+    p.retire_prior = source.is_none();
     let mut root = DirPlan {
         handle: cur,
         names: BTreeMap::new(),
         damaged: false,
     };
     if let Some(t) = cur {
-        root.names = listed_names(dest, t)?;
+        root.names = listed_names(dest, t, &mut p.budget).map_err(lost)?;
         let (rec, tmps) = read_job_folder(dest, job, &own, t, &mut p)?;
-        sort_staging(&own, rec.as_ref(), tmps, &mut p);
+        // The disk can manufacture a valid-looking reservation. Only
+        // the legacy planner treats it as proof of staging ownership.
+        let reservation = rec.as_ref().filter(|_| p.retire_prior);
+        sort_staging(&own, reservation, tmps, &mut p);
         if let Some(r) = rec {
-            let maybe = validate_record(dest, t, r, &mut p)?;
+            let maybe = validate_record(dest, t, r, &mut p, job, source)?;
             leave_maybe_copies(maybe, &mut p);
         }
     }
@@ -179,7 +289,11 @@ pub fn prepare<D: Destination>(dest: &mut D, job: &Job) -> Result<Prepared<D::Di
 }
 
 /// The target directory, as far as it exists (`None`: a component is missing).
-fn find_target<D: Destination>(dest: &mut D, job: &Job) -> Result<Option<D::Dir>, Stop> {
+fn find_target<D: Destination>(
+    dest: &mut D,
+    job: &Job,
+    exact: bool,
+) -> Result<Option<D::Dir>, Stop> {
     let mut cur = Some(dest.root());
     for c in &job.target {
         if !dest.valid(c) {
@@ -187,7 +301,9 @@ fn find_target<D: Destination>(dest: &mut D, job: &Job) -> Result<Option<D::Dir>
         }
         let Some(d) = cur else { continue };
         cur = match dest.lookup(d, c).map_err(lost)? {
-            Some(e) if e.is_dir => Some(dest.open_dir(d, c).map_err(lost)?),
+            Some(e) if e.is_dir && (!exact || e.name == *c) => {
+                Some(dest.open_dir(d, c).map_err(lost)?)
+            }
             Some(_) => return Err(Stop::BadTarget),
             None => None,
         };
@@ -195,12 +311,40 @@ fn find_target<D: Destination>(dest: &mut D, job: &Job) -> Result<Option<D::Dir>
     Ok(cur)
 }
 
+/// Charge every listing, even a second pass for possible short-name
+/// copies. Neither duplicate names nor many small directories can
+/// evade the cumulative budget. No partial listing reaches the plan.
+fn listing<D: Destination>(
+    dest: &mut D,
+    d: D::Dir,
+    budget: &mut Option<Budget>,
+) -> Result<Vec<DestEntry>, DestFault> {
+    let entries = dest.list(d)?;
+    if let Some(b) = budget {
+        b.entries = b
+            .entries
+            .checked_sub(entries.len())
+            .ok_or(DestFault::DirectoryLimit)?;
+        for e in &entries {
+            b.name(&e.name)?;
+            if let Some(alias) = &e.alias {
+                b.name(alias)?;
+            }
+        }
+    }
+    Ok(entries)
+}
+
 /// The folded names (and aliases) a directory holds, as the planner sees them taken.
-fn listed_names<D: Destination>(dest: &mut D, d: D::Dir) -> Result<BTreeMap<String, Kind>, Stop> {
+fn listed_names<D: Destination>(
+    dest: &mut D,
+    d: D::Dir,
+    budget: &mut Option<Budget>,
+) -> Result<BTreeMap<String, Kind>, DestFault> {
     let mut names = BTreeMap::new();
-    for e in dest.list(d).map_err(lost)? {
+    for e in listing(dest, d, budget)? {
         let k = if e.is_dir {
-            Kind::ExistingDir
+            Kind::ExistingDir(budget.is_some().then(|| e.name.clone()))
         } else {
             Kind::ExistingFile
         };
@@ -226,7 +370,9 @@ fn read_job_folder<D: Destination>(
 ) -> Result<(Option<Record>, Vec<Staging>), Stop> {
     let folder = own.folder();
     let jd = match dest.lookup(t, &folder).map_err(lost)? {
-        Some(e) if e.is_dir => Some(dest.open_dir(t, &folder).map_err(lost)?),
+        Some(e) if e.is_dir && (p.budget.is_none() || e.name == folder) => {
+            Some(dest.open_dir(t, &folder).map_err(lost)?)
+        }
         Some(_) => return Err(Stop::BadTarget),
         None => None,
     };
@@ -237,7 +383,7 @@ fn read_job_folder<D: Destination>(
         return Ok((rec, tmps));
     };
     let mut found: Vec<(u64, String, u64)> = Vec::new();
-    for e in dest.list(jd).map_err(lost)? {
+    for e in listing(dest, jd, &mut p.budget).map_err(lost)? {
         if e.is_dir {
             continue;
         }
@@ -249,16 +395,43 @@ fn read_job_folder<D: Destination>(
             found.push((g, e.name.clone(), e.len));
         }
     }
-    // This job's records are removable once a newer one is durable.
+    // Recovery accepts only the writer's exact generation names. On
+    // Kura, different spellings could otherwise claim one generation.
     for (g, name, len) in found {
+        // The size in a listing can be stale. Also enforce it on the
+        // stream and reject short, oversized or noncanonical records.
+        let bounded = p.budget.is_some();
+        let limit = if bounded {
+            record::RECOVERY_BYTES
+        } else {
+            MAX_RECORD
+        };
         let mut bytes = Vec::new();
-        let read = if len > MAX_RECORD {
+        let mut excess = false;
+        let read = if len > limit || (bounded && name != record_name(g)) {
             None
         } else {
-            let r = dest.read_file(jd, &name, &mut |b| bytes.extend_from_slice(b));
+            let r = dest.read_file(jd, &name, &mut |b| {
+                if bytes.len().saturating_add(b.len()) as u64 > len {
+                    excess = true;
+                } else if !excess {
+                    bytes.extend_from_slice(b);
+                }
+            });
             soft(r)?
         };
-        let Some(r) = read.and_then(|_| Record::decode(&bytes, g)) else {
+        let decoded = read.and_then(|_| {
+            if excess || bytes.len() as u64 != len {
+                None
+            } else if bounded {
+                Record::decode_recovery(&bytes, g)
+            } else {
+                Record::decode(&bytes, g)
+            }
+        });
+        let Some(r) = decoded.filter(|r| {
+            p.retire_prior || (name == record_name(g) && r.job == job.id && r.source == job.source)
+        }) else {
             p.left.push(Left {
                 dir: vec![folder.clone()],
                 name,
@@ -281,10 +454,9 @@ fn read_job_folder<D: Destination>(
     Ok((rec, tmps))
 }
 
-/// Staging files the newest record identifies (its reservation, and the staging names of its
-/// entries still staged) are this job's and removed before anything is written; any other
-/// staging file is left and reported. A published entry's staging name is free again once
-/// renamed: a file there now is not the job's.
+/// Only the legacy planner supplies a record to identify staging files
+/// for cleanup. Verified recovery passes `None` and reports all previous
+/// staging files without treating a record as authority to delete them.
 fn sort_staging<Dir>(own: &Own, rec: Option<&Record>, tmps: Vec<Staging>, p: &mut Prepared<Dir>) {
     let mut mine: BTreeSet<u64> = BTreeSet::new();
     if let Some(r) = rec {
@@ -324,12 +496,52 @@ fn validate_record<D: Destination>(
     t: D::Dir,
     r: Record,
     p: &mut Prepared<D::Dir>,
+    job: &Job,
+    mut source: Option<&mut dyn Source>,
 ) -> Result<Vec<MaybeCopy>, Stop> {
     let mut maybe = Vec::new();
+    // Both service paths must reject foreign entries before expanding
+    // directory prefixes. A destination can submit a much deeper path
+    // than a bounded source walk could ever have selected.
+    let selected = if p.budget.is_some() {
+        let own = Own::new(&job.id);
+        let Some(files) = resume::selected(dest, &own, &job.files, &r.entries) else {
+            // Ambiguity invalidates the whole generation. Leave it and
+            // plan a fresh copy without importing any path from it.
+            let name = record_name(r.generation);
+            p.records.retain(|n| *n != name);
+            p.left.push(Left {
+                dir: vec![own.folder()],
+                name,
+                why: LeftReason::UnreadableRecord,
+            });
+            return Ok(maybe);
+        };
+        files
+    } else {
+        Vec::new()
+    };
     p.closed = r.closed;
     p.record_read = Some(r.generation);
-    for mut e in r.entries {
-        let v = validate(dest, t, &e)?;
+    for (i, mut e) in r.entries.into_iter().enumerate() {
+        if let Some(b) = &mut p.budget {
+            b.path(&e.dir)?;
+            b.name(&e.file.name).map_err(lost)?;
+            if let Some((report, _)) = &e.report {
+                b.name(&report.name).map_err(lost)?;
+            }
+        }
+        let current = if let Some(src) = source.as_deref_mut() {
+            let file = selected.get(i).ok_or(Stop::RecordForOtherSource)?;
+            if !resume::same_source(src, file, &e, job)? {
+                p.lost.push(entry_report(&e, false));
+                continue;
+            }
+            Some(*file)
+        } else {
+            None
+        };
+        let v = validate(dest, t, &e, &mut p.budget)?;
         for (dir, name) in v.unreadable {
             if !p.left.iter().any(|l| l.dir == dir && l.name == name) {
                 p.left.push(Left {
@@ -340,7 +552,11 @@ fn validate_record<D: Destination>(
             }
         }
         let (file, report, candidates) = (v.file, v.report, v.candidates);
-        let ok = file && report.unwrap_or(true);
+        let mut ok = file && report.unwrap_or(true);
+        if ok && let Some(current) = current {
+            let dir = v.dir.ok_or(Stop::DestinationDamaged)?;
+            ok = resume::attributes(dest, dir, current, &e)?;
+        }
         let line = entry_report(&e, ok);
         if ok {
             e.state = State::Published;
@@ -350,7 +566,9 @@ fn validate_record<D: Destination>(
         }
         maybe.extend(candidates);
         // Half a partial pair: it does not count, and it stays where it is.
-        if let Some((a, _)) = &e.report {
+        if let Some((a, _)) = &e.report
+            && file != report.unwrap_or(false)
+        {
             let halves = [(file, &e.file.name), (report == Some(true), &a.name)];
             for (_, name) in halves.into_iter().filter(|(found, _)| *found) {
                 p.left.push(Left {
@@ -419,7 +637,9 @@ fn entry_report(e: &record::Entry, ok: bool) -> FileReport {
 type Candidate = (Vec<String>, String, String);
 
 /// What [`validate`] found for one record entry.
-struct Validated {
+struct Validated<Dir> {
+    /// The actual containing directory when every component resolved.
+    dir: Option<Dir>,
     /// The file is on the disk under its final name with the recorded length and digest.
     file: bool,
     /// The same for a partial pair's report (`None`: not a pair).
@@ -443,8 +663,10 @@ fn validate<D: Destination>(
     dest: &mut D,
     target: D::Dir,
     e: &record::Entry,
-) -> Result<Validated, Stop> {
+    budget: &mut Option<Budget>,
+) -> Result<Validated<D::Dir>, Stop> {
     let mut v = Validated {
+        dir: None,
         file: false,
         report: e.report.as_ref().map(|_| false),
         candidates: Vec::new(),
@@ -452,7 +674,18 @@ fn validate<D: Destination>(
     };
     let mut d = target;
     for (i, c) in e.dir.iter().enumerate() {
-        match dest.open_dir(d, c) {
+        // On FAT, open_dir also accepts case variants and 8.3 aliases.
+        // Two distinct record paths could otherwise claim the same copy.
+        let opened = if budget.is_some() {
+            match dest.lookup(d, c) {
+                Ok(Some(entry)) if entry.is_dir && entry.name == *c => dest.open_dir(d, c),
+                Ok(_) => return Ok(v),
+                Err(f) => Err(f),
+            }
+        } else {
+            dest.open_dir(d, c)
+        };
+        match opened {
             Ok(n) => d = n,
             Err(DestFault::Damaged) => {
                 // The directory holding it does not read: named, and the file is not counted.
@@ -466,6 +699,7 @@ fn validate<D: Destination>(
             }
         }
     }
+    v.dir = Some(d);
     let mut judge = |dest: &mut D, name: &str, len: u64, hash: &[u8; 32]| {
         let b = read_back(dest, d, name, len, hash)?;
         if b == Back::Unreadable {
@@ -481,7 +715,7 @@ fn validate<D: Destination>(
     let mut found = Vec::new();
     let mut unreadable_dir = None;
     if !file || report == Some(false) {
-        let listing = match dest.list(d) {
+        let listing = match listing(dest, d, budget) {
             Ok(l) => l,
             Err(DestFault::Damaged) => {
                 unreadable_dir = e.dir.split_last().map(|(l, a)| (a.to_vec(), l.clone()));
@@ -498,6 +732,12 @@ fn validate<D: Destination>(
             for x in &listing {
                 if x.is_dir || x.alias.is_some() || x.len != a.len || !short_for(&x.name, &a.name) {
                     continue;
+                }
+                // Each candidate may retain another full path in
+                // either the unreadable list or the possible copies.
+                if let Some(b) = budget.as_mut() {
+                    b.path(&e.dir)?;
+                    b.name(&a.name).map_err(lost)?;
                 }
                 if judge(dest, &x.name, a.len, &a.hash)? {
                     found.push((e.dir.clone(), x.name.clone(), a.name.clone()));
@@ -694,11 +934,17 @@ fn plan_files<D: Destination>(
             continue;
         }
         let (m, ch) = dest.map_name(last);
+        if let Some(b) = &mut p.budget {
+            b.path(&placed.path)?;
+        }
         pl.dir = placed.path.clone();
         pl.name_changes = placed.changes | ch;
         pl.renamed = placed.renamed;
         match choose(dest, job, own, p, &placed.path, &m, Kind::PlannedFile)? {
             Ok((name, renamed)) => {
+                if let Some(b) = &mut p.budget {
+                    b.name(&name).map_err(lost)?;
+                }
                 pl.name = name;
                 pl.renamed |= renamed;
             }
@@ -754,6 +1000,9 @@ pub(crate) fn dir_state<'a, D: Destination>(
     path: &[String],
 ) -> Result<&'a mut DirPlan<D::Dir>, Stop> {
     if !p.dirs.contains_key(path) {
+        if let Some(b) = &mut p.budget {
+            b.path(path)?;
+        }
         let Some((name, parent)) = path.split_last() else {
             return Err(Stop::BadTarget);
         };
@@ -765,7 +1014,7 @@ pub(crate) fn dir_state<'a, D: Destination>(
                 ..
             }) if matches!(
                 names.get(&fold),
-                Some(Kind::ExistingDir | Kind::PlannedDir(_, true))
+                Some(Kind::ExistingDir(_) | Kind::PlannedDir(_, true))
             ) =>
             {
                 Some(*h)
@@ -784,21 +1033,11 @@ pub(crate) fn dir_state<'a, D: Destination>(
         };
         let mut names = BTreeMap::new();
         if let Some(h) = handle {
-            let listing = match dest.list(h) {
+            names = match listed_names(dest, h, &mut p.budget) {
                 Ok(l) => l,
                 Err(DestFault::Damaged) => return damaged_dir(p, path),
                 Err(f) => return Err(lost(f)),
             };
-            for e in listing {
-                let k = if e.is_dir {
-                    Kind::ExistingDir
-                } else {
-                    Kind::ExistingFile
-                };
-                for n in core::iter::once(&e.name).chain(e.alias.as_ref()) {
-                    names.insert(dest.fold(n), k.clone());
-                }
-            }
         }
         p.dirs.insert(
             path.to_vec(),
@@ -855,7 +1094,11 @@ fn choose<D: Destination>(
         }
         match s.names.get(&dest.fold(n)) {
             None => Some(false),
-            Some(Kind::ExistingDir) if is_dir => Some(true),
+            Some(Kind::ExistingDir(actual))
+                if is_dir && actual.as_deref().is_none_or(|a| a == n) =>
+            {
+                Some(true)
+            }
             Some(_) => None,
         }
     };

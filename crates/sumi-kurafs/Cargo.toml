@@ -9,6 +9,12 @@ license.workspace = true
 # `kurafsd` runs it on Sumi, xtask and the host tests run it on a `SimDisk`.
 
 [dependencies]
+# Same-build pin and manifest checks for the read-only installation source.
+sumi-install = { path = "../sumi-install" }
+# Use the account service's file parser for the trial and rewind data checks.
+sumi-accounts = { path = "../sumi-accounts" }
+# Reuse the desktop placement validator for its versioned service file.
+sumi-proto = { path = "../sumi-proto" }
 # Block checksums (Task 2). The pure Rust implementation: no C or assembly, no `std`.
 # Sumi's programs build for the soft-float `x86_64-unknown-none`, where blake3's SIMD paths
 # must not be used: `pure` still compiles its SSE2, SSE4.1 and AVX2 intrinsics and picks one at
