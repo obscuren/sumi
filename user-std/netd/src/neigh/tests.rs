@@ -501,8 +501,28 @@ fn hops_whose_packets_were_dropped_are_forgotten() {
     assert_eq!(known.count(), KNOWN_MAX);
 }
 
-/// A program that reaches thousands of machines within a second takes nothing from another: the
-/// known hops stay at their bound, and the other's new hop is asked for at once and reached.
+/// A hop whose packet waits for a slot is not the one forgotten, though it is the least recently
+/// used: another program's scan costs that packet nothing.
+#[test]
+fn a_hop_with_a_packet_waiting_is_not_forgotten() {
+    let mut n = table();
+    for i in 0..=360 {
+        let share = if i == 0 { B } else { A };
+        send_unchecked(&mut n, share, hop(i), i, i as u64);
+        asked(&mut n, i as u64);
+        assert!(n.answer(hop(i), MAC, i as u64));
+        assert!(n.hops.contains_key(&hop(0)), "forgotten at {i}");
+    }
+    check(&n);
+    assert!(!n.hops.contains_key(&hop(1)), "idle ones were forgotten");
+    // Only the scan's own packets past its bound were dropped.
+    assert_eq!(n.dropped().over, 360 - HELD_PER_SHARE as u64);
+    let left: Vec<usize> = (361 - HELD_PER_SHARE..=360).collect();
+    assert_eq!(released(&mut n), [vec![0], left].concat());
+}
+
+/// A program that reaches thousands of machines within a second locks nobody out: the known hops
+/// stay at their bound, and another's new hop is asked for at once and reached.
 #[test]
 fn a_scan_that_is_answered_locks_out_nobody() {
     let mut n = table();
