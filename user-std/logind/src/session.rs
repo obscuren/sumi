@@ -13,10 +13,11 @@
 //!   nothing in a session can start an app of its own.
 //! - **Its view** (decided; ruling K15; phase 7.7): derived from `logind`'s, keeping `/boot`,
 //!   `/sys` and `/bin` (the system image), `/svc/accounts`, `/svc/privilege`, `/svc/devices`,
-//!   `/svc/log`, `/tmp`, `/home` and `/dev/rtc0` ([`logind::view`]). A view keeps only what is bound when it is made, so the ones that may not be
-//!   (`/svc/privilege` before `privd`, `/dev/rtc0` before its driver, `/svc/devices` and
-//!   `/svc/log`) are looked up in `/svc` and `/dev` first and left out if missing (each logged
-//!   once); a derive that still finds one gone is tried once more.
+//!   `/svc/log`, `/tmp` and `/home` ([`logind::view`]). A view keeps only what is bound when it
+//!   is made, so the ones that may not be (`/svc/privilege` before `privd`, `/svc/devices` and
+//!   `/svc/log`) are looked up in `/svc` first and left out if missing (each logged once); a
+//!   derive that still finds one gone is tried once more. No path is kept for the time: the
+//!   kernel gives it to every program (phase 12 part A).
 //! - **The shell** (the account's): started through `std` as the user (uid, gid and groups from
 //!   `VERIFY`, through the identity authority: ruling K17), with the handles `tty` (the session
 //!   connection, moved: `logind` keeps no copy, ruling K19), `fd:0`–`fd:2` and `tty:job` (the

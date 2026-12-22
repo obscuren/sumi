@@ -1,7 +1,7 @@
 //! `privd`, the privilege service (consoles spec §16.5; plan 7d Task 5). It holds the identity
 //! authority (invariant A3: only it and `logind`), the process list (phase 7.6: it alone) and
 //! a view of `/boot`, `/sys`, `/bin`, `/svc`,
-//! `/tmp`, `/home`, `/dev` (what a session's view keeps, since phase 7.6 Task 1: it derives each
+//! `/tmp`, `/home` (what a session's view keeps, since phase 7.6 Task 1: it derives each
 //! root program's view from its own), `/admin/devices`, `/admin/accounts/verify` and
 //! `/admin/accounts/admin` (each by itself since KuraFS 6M-3b: `/admin/accounts` whole would
 //! hold the setup node, which only `logind`'s view keeps), `/admin/homes`

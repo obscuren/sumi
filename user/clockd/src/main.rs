@@ -21,11 +21,11 @@
 
 use sumi_proto::header::HEADER_LEN;
 use sumi_proto::rtc::{GetTime, Time};
-use sumi_proto::{NOT_FOUND, Status, from_error};
+use sumi_proto::{NOT_FOUND, Status, UNAVAILABLE, from_error};
 use sumi_rt::supervise::sleep;
 use sumi_rt::{
-    Handle, bootstrap, call, deadline_after, debug_format, debug_write, handle_close, ns,
-    wall_clock_set,
+    Handle, bootstrap, call, clock_get, deadline_after, debug_format, debug_write, handle_close,
+    ns, wall_clock_set,
 };
 use sumi_rtc::Answer;
 
@@ -34,14 +34,30 @@ const CLOCK: &str = "/dev/rtc0";
 /// How often the clock is asked, and how long each time may take, the open included.
 const TRIES: u32 = 3;
 const TRY_NS: u64 = 1_000_000_000;
-/// The pause before asking again: a torn reading is over by then, and a crashed driver may be
-/// back. Short, as the start of the system may be waiting for the date.
+/// The pause before asking again: a torn reading is over by then. Short, as the start of the
+/// system may be waiting for the date.
 const PAUSE_NS: u64 = 100_000_000;
+/// The pause between two opens within one try, while the driver restarts.
+const RETRY_NS: u64 = 50_000_000;
+
+/// Opens the clock through `view`. A driver that has just crashed leaves a dead mount, which
+/// answers `UNAVAILABLE` at once until `devd` has started the driver again: that is waited for
+/// until `deadline`, or all the tries would be over before it is back. A clock that is not
+/// there (`NOT_FOUND`, for which [`ns::open_wait`] would wait too) is said at once: the start
+/// has waited for it already, and the view does not change.
+fn open(view: Handle, deadline: u64) -> Result<Handle, Status> {
+    loop {
+        match ns::open(view, CLOCK, 0, deadline) {
+            Err(UNAVAILABLE) if clock_get().saturating_add(RETRY_NS) < deadline => sleep(RETRY_NS),
+            opened => return opened.map(|(clock, _)| clock),
+        }
+    }
+}
 
 /// One reading of the clock through the view `view`, in Unix seconds.
 fn read(view: Handle) -> Result<i64, Status> {
     let deadline = deadline_after(TRY_NS);
-    let (clock, _) = ns::open(view, CLOCK, 0, deadline)?;
+    let clock = open(view, deadline)?;
     let mut request = [0u8; HEADER_LEN];
     let mut reply = [0u8; 64];
     let time = GetTime.encode(&mut request).and_then(|n| {

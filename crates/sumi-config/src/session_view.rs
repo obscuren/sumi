@@ -27,6 +27,8 @@ pub const COMMAND_PATH: &str = "/bin:/usr/local/bin:/usr/bin";
 /// `/svc/net` is `netd`'s (phase 11): every session may open sockets (spec §5.4); kept when
 /// bound, as `/svc/privilege` is. `/svc/dns` is `dnsd`'s (phase 11 milestone 3): every session
 /// may resolve names (spec §5.5); kept when bound, as `/svc/net` is.
+/// Nothing of `/dev`: a session reads the date from the kernel, with no path for it (phase 12
+/// part A).
 pub const KEEP: &[&str] = &[
     "/boot",
     "/sys",
@@ -43,7 +45,6 @@ pub const KEEP: &[&str] = &[
     "/home",
     "/etc",
     "/var",
-    "/dev/rtc0",
 ];
 
 /// What the view `privd` derives for a program it starts as root keeps besides [`KEEP`]
@@ -72,14 +73,13 @@ pub const DESKTOP_VIEW: &[&str] = &[
     "/admin/display/consent",
 ];
 
-/// The ones looked up first (directory, name, path): they may not be bound yet.
-pub const OPTIONAL: &[(&str, &str, &str)] = &[
-    ("/svc", "privilege", "/svc/privilege"),
-    ("/svc", "devices", "/svc/devices"),
-    ("/svc", "log", "/svc/log"),
-    ("/svc", "net", "/svc/net"),
-    ("/svc", "dns", "/svc/dns"),
-    ("/dev", "rtc0", "/dev/rtc0"),
+/// The ones looked up in `/svc` first (name, path): they may not be bound yet.
+pub const OPTIONAL: &[(&str, &str)] = &[
+    ("privilege", "/svc/privilege"),
+    ("devices", "/svc/devices"),
+    ("log", "/svc/log"),
+    ("net", "/svc/net"),
+    ("dns", "/svc/dns"),
 ];
 
 /// The deposit a view takes, in pages (`nsd` refuses a view larger than 16 pages): the quota
@@ -87,17 +87,14 @@ pub const OPTIONAL: &[(&str, &str, &str)] = &[
 pub const VIEW_QUOTA_PAGES: u64 = 16;
 
 /// The paths a session's view can keep now, and the optional ones it cannot: [`KEEP`]
-/// without each of [`OPTIONAL`] whose name `names_in` does not list in its directory. A view
-/// keeps only what is bound when it is made.
+/// without each of [`OPTIONAL`] whose name `names_in` does not list in `/svc`. A view keeps
+/// only what is bound when it is made.
 pub fn keeps(names_in: impl Fn(&str) -> Vec<String>) -> (Vec<&'static str>, Vec<&'static str>) {
-    let (svc, dev) = (names_in("/svc"), names_in("/dev"));
+    let bound = names_in("/svc");
     let missing: Vec<&'static str> = OPTIONAL
         .iter()
-        .filter(|&&(dir, name, _)| {
-            let names = if dir == "/svc" { &svc } else { &dev };
-            !names.iter().any(|n| n == name)
-        })
-        .map(|&(_, _, path)| path)
+        .filter(|&&(name, _)| !bound.iter().any(|n| n == name))
+        .map(|&(_, path)| path)
         .collect();
     let kept = KEEP
         .iter()

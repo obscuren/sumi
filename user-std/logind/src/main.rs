@@ -5,7 +5,7 @@
 //! - **`/admin/login`** (published as its bare path): each console hands its session connection
 //!   over (`ATTACH_CONSOLE`), answered at once (ruling K19: nothing here ever waits on a
 //!   console, `accountd` or `dispd`; every answer comes as a packet on the one port). Starting a
-//!   session does wait on `nsd` (reading `/svc` and `/dev`, deriving the view, the programs,
+//!   session does wait on `nsd` (reading `/svc`, deriving the view, the programs,
 //!   each with a 2 s deadline, and `std`'s spawn, with none: task 4 review M7): a hung `nsd`
 //!   stops everything anyway, and a console's handover may be given up and tried again
 //!   meanwhile. A new

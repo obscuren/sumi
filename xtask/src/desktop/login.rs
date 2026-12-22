@@ -360,10 +360,13 @@ pub(crate) fn check_machine(
         // Phase 11 milestone 4, Tasks 12 and 15: Suzuri's view has `netd` and `dnsd` but no
         // `/boot` (`appd::terminal::VIEW`), and Fude's `only` narrows it all the same. Nothing
         // in the window reaches the log, so the window closes only if every command ended
-        // well; the capture shows what they said, `only net`'s `ping` last.
+        // well; the capture shows what they said, `uptime` too. The date is the kernel's
+        // (phase 12 part A), so `uptime` knows it in this view too, which never held a clock:
+        // `grep` wants a real year in its line, whatever the day is. Without one the window
+        // stays open, and the capture shows the date it said.
         Type(
             "ping -c 1 127.0.0.1 && host localhost && only /tmp -- ls /tmp \
-             && only net -- ping -c 1 127.0.0.1 && touch netcheck\n",
+             && only net -- ping -c 1 127.0.0.1 && touch netcheck && uptime\n",
         ),
         Pause(3000),
         // The function `ls` that Fude ships is here too, from `/sys`; the capture shows its
@@ -374,7 +377,10 @@ pub(crate) fn check_machine(
         ),
         Pause(1500),
         Monitor(&network_tools),
-        Type("grep '^reviewed$' pathcheck && ls netcheck lscheck && exit\n"),
+        Type(
+            "grep '^reviewed$' pathcheck && ls netcheck lscheck \
+             && uptime | grep ' 20[2-9][0-9] ' && exit\n",
+        ),
         Expect {
             tag: "windowd",
             text: "retired launch",

@@ -1035,6 +1035,13 @@ const RTC_BOUND: qemu::Step = qemu::Step::Seen {
     text: "rtc → /dev/rtc0",
 };
 
+/// The line `clockd` logs once it has set the kernel's clock (phase 12 part A). The century is
+/// part of it: every line that says why there is no date holds `the date is ` as well.
+const DATE_SET: qemu::Step = qemu::Step::Seen {
+    tag: "clockd",
+    text: "the date is 20",
+};
+
 /// The lines the device manager and the disk driver log once the virtio disk is up and bound.
 /// Since KuraFS 6K-1 the driver's line no longer names the disk (`blk0: …`): its log tag, the
 /// driver's node name, does; the text still matches the lines of runs before.
@@ -3430,6 +3437,8 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "logind",
         text: "5 session slots reserved",
     },
+    // Phase 12 part A: `clockd` has set the kernel's clock, which every program reads.
+    DATE_SET,
     qemu::Step::Seen {
         tag: "accountd",
         text: "4 users, 5 groups (from storage)",
@@ -4229,6 +4238,10 @@ const LOGIN_CHECK_MS_WARN: u64 = 800;
 /// of the log missed `logind`'s line), a picture not shown, `dispd` ending other than by the
 /// crash key, and any service crashed, not started or given up on.
 const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
+    // No date in the kernel (phase 12 part A): QEMU's machine always has a clock.
+    ("clockd", "the date is not known"),
+    ("clockd", "cannot set the clock"),
+    ("init", "clockd crashed"),
     ("verifytest", "FAILED"),
     ("checker", "FAILED"),
     ("checker", "log incomplete"),
@@ -4862,7 +4875,7 @@ const FUDE_SHELL: &[qemu::Step] = &[
 /// The `fude-keys` boot's command lines (phase 7.6 Task 8: the second half of the `fude` boot,
 /// moved as they were, so that each runs under 80 s): the terminal's keys (Ctrl+C to a program
 /// that handles it and to one that does not, Ctrl+Z, `jobs`, `fg`), then programs Fude starts:
-/// `id`, `whoami`, `ls -ld`, `uptime` in a view without the clock, `env`, `sleep`, the C
+/// `id`, `whoami`, `ls -ld`, `uptime` in two narrow views, `env`, `sleep`, the C
 /// program `chello` (its file, its arguments, its calls traced) and `devctl restart` through
 /// the admin box. Every file is named by its whole path, so the boot needs no `cd`.
 const FUDE_KEYS: &[qemu::Step] = &[
@@ -4944,13 +4957,31 @@ const FUDE_KEYS: &[qemu::Step] = &[
         tag: "checker",
         text: "ll.out: drwx------ shelltest shelltest ",
     },
-    // Ruling L21: in a view without `/dev/rtc0` `std`'s `SystemTime` falls back to 1970 plus
-    // the time since boot, without an error (the first `std` program that reads the time). The
-    // session's `TZ` is the test rule (phase 7.6 Task 3), CET at the epoch: 01:0x.
-    qemu::Step::Type("only /tmp -- uptime > /tmp/up.out\n"),
+    // Ruling L21, turned round in phase 12 part A: the date is the kernel's, so a program reads
+    // it whatever its view holds. `checker` shows each line of `uptime`; the day of the run is
+    // not known here, so `grep` counts the lines with a real year. 1970 is what a program
+    // without a date says.
+    qemu::Step::Forbid {
+        tag: "checker",
+        text: "Thu 1 Jan 1970",
+    },
+    qemu::Step::Type(
+        "only /tmp -- uptime > /tmp/up.out; grep -c ' 20[2-9][0-9] ' /tmp/up.out > /tmp/upy.out\n",
+    ),
     qemu::Step::Expect {
         tag: "checker",
-        text: "up.out: Thu 1 Jan 1970 01:0",
+        text: "upy.out: 1",
+    },
+    qemu::Step::Type(
+        "only net -- uptime > /tmp/upn.out; grep -c ' 20[2-9][0-9] ' /tmp/upn.out > /tmp/upny.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "upny.out: 1",
+    },
+    qemu::Step::Allow {
+        tag: "checker",
+        text: "Thu 1 Jan 1970",
     },
     // `env` runs its command (with its own flags: ruling T5-C7) in its job, with the change.
     qemu::Step::Type("env FUDE_T6=set env | grep FUDE_T6 > /tmp/env.out\n"),
@@ -9054,6 +9085,9 @@ fn pipeline_count() -> String {
 /// Lines that fail a fude boot at once (besides [`SERVICES_FAIL_ON`]; ruling L25): the login
 /// boot's, and any program killed by a fault (Fude's stack overflowing its guard page, say).
 const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
+    ("clockd", "the date is not known"),
+    ("clockd", "cannot set the clock"),
+    ("init", "clockd crashed"),
     ("verifytest", "FAILED"),
     ("checker", "FAILED"),
     ("checker", "log incomplete"),
@@ -12046,6 +12080,75 @@ mod tests {
             };
             assert!(at("kurafsd", "serving /sys /bin /usr /applications") < at("init", text));
         }
+    }
+
+    /// Phase 12 part A: the login boot waits for the date `clockd` set, and fails at once with
+    /// `clockd`'s own line when there is none (that line has `the date is ` in it too, so it
+    /// must not pass for one).
+    #[test]
+    fn the_login_boot_waits_for_the_date() {
+        assert!(LOGIN_BOOT.contains(&DATE_SET));
+        let replay = |line: &str| {
+            let line = format!("  1.000 clockd {line}");
+            qemu::replay(&[DATE_SET], LOGIN_BOOT_FAIL_ON, &[&line])
+        };
+        assert_eq!(replay("the date is 2026-12-22 14:03 UTC"), Ok(true));
+        assert_eq!(replay("the date is 2031-01-01 00:00 UTC"), Ok(true));
+        for refused in [
+            "no clock device: the date is not known",
+            "the clock does not answer: the date is not known",
+            "the clock says a time before 2026: the date is not known",
+            "cannot set the clock: AccessDenied",
+        ] {
+            assert!(replay(refused).is_err(), "{refused}");
+        }
+    }
+
+    /// Phase 12 part A: `uptime` says the real year in a view of `/tmp` alone and in one of the
+    /// network alone, whatever the day is: `checker` logs each line, the count of real years in
+    /// it is waited for, and a line from 1970 (what a program without a date says) fails the
+    /// boot at once.
+    #[test]
+    fn the_date_is_right_in_narrow_views() {
+        let old = qemu::Step::Forbid {
+            tag: "checker",
+            text: "Thu 1 Jan 1970",
+        };
+        let end = qemu::Step::Allow {
+            tag: "checker",
+            text: "Thu 1 Jan 1970",
+        };
+        let at = |step| FUDE_KEYS.iter().position(|s| *s == step).unwrap();
+        let steps = &FUDE_KEYS[at(old)..=at(end)];
+        let typed: Vec<&str> = steps
+            .iter()
+            .filter_map(|s| match s {
+                qemu::Step::Type(line) => Some(*line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed.len(), 2);
+        assert!(typed[0].starts_with("only /tmp -- uptime > /tmp/up.out; "));
+        assert!(typed[1].starts_with("only net -- uptime > /tmp/upn.out; "));
+        let good = [
+            "  1.000 checker up.out: Tue 22 Dec 2026 15:03:07 CET, up 0:01:23",
+            "  1.200 checker upy.out: 1",
+            "  2.000 checker upn.out: Sat 5 Jul 2031 16:03:09 CEST, up 0:01:25",
+            "  2.200 checker upny.out: 1",
+        ];
+        assert_eq!(qemu::replay(steps, &[], &good), Ok(true));
+        assert_eq!(qemu::replay(steps, &[], &good[..3]), Ok(false));
+        for i in [0, 2] {
+            let mut lines = good;
+            let old = lines[i].split("out: ").next().unwrap().to_string()
+                + "out: Thu 1 Jan 1970 01:01:23 CET, up 0:01:23";
+            lines[i] = &old;
+            let why = qemu::replay(steps, &[], &lines).unwrap_err();
+            assert!(why.contains("1970"), "{why}");
+        }
+        let mut lines = good;
+        lines[3] = "  2.200 checker upny.out: 0";
+        assert_eq!(qemu::replay(steps, &[], &lines), Ok(false));
     }
 
     /// The no-pool boot's disk: [`kura::KURA_DISK_BYTES`] of zeros, whatever was there.

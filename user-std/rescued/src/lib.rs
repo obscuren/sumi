@@ -10,7 +10,7 @@
 //!   recovery shell, and the hang-up when the program ends.
 //! - [`view`] checks which read-only pool directories open before announcing public
 //!   access and again when starting a program. The view always keeps the boot module
-//!   and can also keep `/tmp` and the clock. It excludes both raw disks.
+//!   and can also keep `/tmp`. It excludes both raw disks.
 //! - [`session`]: the programs' paths, arguments and environment.
 //!
 //! **Public access** (K-R4). The local console asks for no password. `init`

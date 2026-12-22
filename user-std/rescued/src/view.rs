@@ -3,7 +3,7 @@
 //! `/pool`; "A shell must have no unrestricted writable block handle"; invariant K-R4).
 //!
 //! - always the boot module, `/boot`, where every program of rescue lies;
-//! - `/tmp` (`ramfsd`, volatile) and the clock `/dev/rtc0` when they are bound;
+//! - `/tmp` (`ramfsd`, volatile) when it is bound;
 //! - the pool's tree below `/pool` (`kurafsd rescue`, read-only) only when the access allows
 //!   reads (`Access::no_read` is `None`: `ReadOnly` or `Admitted`; the caller passes the access
 //!   after the menu's hold, `crate::handoff::usable`, so a cause that stops the disk reads
@@ -23,8 +23,6 @@ use sumi_rescue::Access;
 pub const BOOT: &str = "/boot";
 /// The volatile files, when `ramfsd` serves them.
 pub const TMP: &str = "/tmp";
-/// The clock, when its driver is bound.
-pub const CLOCK: &str = "/dev/rtc0";
 
 /// The pool's tree below `/pool`: `kurafsd rescue`'s nodes but the storage node.
 pub fn pool_paths() -> Vec<String> {
@@ -54,19 +52,18 @@ pub fn readable_paths(
     pool_paths().into_iter().filter(move |p| reads && opens(p))
 }
 
-/// Keep the boot module, listed optional devices and directories, and the
-/// permitted pool roots that still open at handover. `None` withholds the pool.
+/// Keep the boot module, [`TMP`] when it is listed, and the permitted pool roots that still
+/// open at handover. `None` withholds the pool. No device is kept, the clock included: the
+/// kernel gives every program the date (phase 12 part A).
 pub fn keeps(
     access: Option<Access>,
     names_in: impl Fn(&str) -> Vec<String>,
     opens: impl FnMut(&str) -> bool,
 ) -> Vec<String> {
     let mut kept = vec![BOOT.to_string()];
-    for path in [TMP, CLOCK] {
-        let (dir, name) = split(path);
-        if names_in(dir).iter().any(|n| n == name) {
-            kept.push(path.to_string());
-        }
+    let (dir, name) = split(TMP);
+    if names_in(dir).iter().any(|n| n == name) {
+        kept.push(TMP.to_string());
     }
     kept.extend(readable_paths(access, opens));
     // Never the raw disk, by construction; kept as an assertion of the list's shape.
@@ -120,16 +117,13 @@ mod tests {
             let pool = kept.iter().any(|p| p.starts_with("/pool/"));
             assert_eq!(pool, access.no_read().is_none(), "{access:?}");
             if pool {
-                assert_eq!(kept.len(), 3 + 7, "{kept:?}");
+                assert_eq!(kept.len(), 2 + 7, "{kept:?}");
             }
         }
+        assert_eq!(keeps(None, all, |_| panic!("no report")), ["/boot", "/tmp"]);
         assert_eq!(
-            keeps(None, all, |_| panic!("no report")),
-            ["/boot", "/tmp", "/dev/rtc0"]
-        );
-        assert_eq!(
-            keeps(Some(Access::Admitted), all, |_| true)[..3],
-            ["/boot", "/tmp", "/dev/rtc0"]
+            keeps(Some(Access::Admitted), all, |_| true)[..2],
+            ["/boot", "/tmp"]
         );
     }
 
@@ -142,7 +136,7 @@ mod tests {
         );
         assert_eq!(
             keeps(Some(Access::Admitted), all, |_| false),
-            ["/boot", "/tmp", "/dev/rtc0"]
+            ["/boot", "/tmp"]
         );
         let some = |dir: &str| match dir {
             "/" => vec!["tmp".to_string()],
@@ -156,7 +150,7 @@ mod tests {
     }
 
     /// No list, for any access and anything bound, keeps the raw disk, a path below it or one
-    /// above it; the storage node is never kept.
+    /// above it, or any other device; the storage node is never kept.
     #[test]
     fn never_a_raw_device() {
         assert!(touches_raw_disk("/dev/blk0"));
@@ -171,7 +165,7 @@ mod tests {
         assert!(!touches_raw_disk("/dev/blk10"));
         for access in Access::ALL.map(Some).into_iter().chain([None]) {
             for p in keeps(access, all, |_| true) {
-                assert!(!touches_raw_disk(&p), "{p}");
+                assert!(!touches_raw_disk(&p) && !p.starts_with("/dev"), "{p}");
                 assert!(!p.contains("storage") && !p.starts_with("/admin"), "{p}");
             }
         }

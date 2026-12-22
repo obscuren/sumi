@@ -174,10 +174,17 @@
 //!     (from the seconds) is at least 2026 and whose nanoseconds are 0; a second `GetTime` is
 //!     not earlier than the first; an `Echo` on the same connection is `UNSUPPORTED`. A
 //!     second connection reads the clock too (any number of readers).
+//! 20. `wall_clock` (phase 12 part A; run early, after `startup_message`, so that the two
+//!     clocks have had little time to drift apart). `clockd` has set the kernel's clock within
+//!     [`WALL_CLOCK_NS`]: the year is at least 2026 and the time is within
+//!     [`WALL_CLOCK_APART_NS`] of what the driver says at `/dev/rtc0`, so what `clockd` read is
+//!     what the kernel was given. This program, which is root, cannot set the clock with a
+//!     handle that is not the clock authority (its `debug_log`: `WrongType`), and the time stays
+//!     as it was. `startup_child`, with no `ns`, reads the same clock.
 //!
 //! Bootstrap: `debug_log`, `ns` (`/boot /svc /dev /admin/devices`), `job` (its own).
 //!
-//! It learns its own app from the stamp on a message it sends itself ([`own_app`]), for the
+//! It learns its own app from the stamp on a message it sends itself ([`own_stamp`]), for the
 //! `Grant`s it asks for (ruling K4).
 //!
 //! Exit codes: 0 every check passed; 1 one failed; 2 a bootstrap handle is missing.
@@ -213,7 +220,8 @@ use sumi_rt::{
     channel_read, channel_write, clock_get, deadline_after, debug_format, debug_write, file,
     handle_close, handle_duplicate, job_create, job_info, job_kill, ns, port_create, port_wait,
     process_status, quota_create, quota_used, random_get, random_get_raw, rights, spawn,
-    timer_create, timer_set, vmo_create, vmo_read, vmo_write, wait_async, wait_one,
+    timer_create, timer_set, vmo_create, vmo_read, vmo_write, wait_async, wait_one, wall_clock_get,
+    wall_clock_set, wall_clock_wait,
 };
 
 const MS: u64 = 1_000_000;
@@ -294,13 +302,20 @@ const USAGE_A: u16 = 0x04;
 const USAGE_B: u16 = 0x05;
 const USAGE_LEFT_SHIFT: u16 = 0xE1;
 const USAGE_C: u16 = 0x06;
+/// How long `wall_clock` waits for `clockd` to set the kernel's clock.
+const WALL_CLOCK_NS: u64 = 10 * SECOND;
+/// How far apart the kernel's clock and the driver's may be. The driver gives whole seconds and
+/// `clockd` read one a moment before it set the kernel's, so up to a second each way is right.
+const WALL_CLOCK_APART_NS: i64 = 2 * SECOND as i64;
+/// How far ahead `wall_clock` asks for the time it may not set: far more than the check takes.
+const WALL_CLOCK_AHEAD_NS: u64 = 86_400 * SECOND;
 
 /// What a check needs.
 struct Env {
     log: Handle,
     view: Handle,
     job: Handle,
-    /// This program's app (the kernel's stamp, [`own_app`]).
+    /// This program's app (the kernel's stamp, [`own_stamp`]).
     app: u64,
     /// `input`'s reader of `/dev/kbd0`, kept open for `kbd_busy` (which closes it).
     kbd: Cell<Option<Handle>>,
@@ -312,15 +327,14 @@ fn deadline() -> u64 {
     deadline_after(ANSWER_NS)
 }
 
-/// This process's app: the stamp the kernel puts on a message it sends itself (as `own_pid`
-/// reads its pid).
-fn own_app() -> Result<u64, Error> {
+/// This process's stamp, which the kernel puts on a message it sends itself: its app and user.
+fn own_stamp() -> Result<Stamp, Error> {
     let (a, b) = channel_create()?;
     let mut info = MsgInfo::default();
     let result =
         channel_write(a, b"a", &[]).and_then(|()| channel_read(b, &mut [0; 1], &mut [], &mut info));
     close(&[a, b]);
-    result.map(|()| info.stamp.app)
+    result.map(|()| info.stamp)
 }
 
 fn close(handles: &[Handle]) {
@@ -2556,6 +2570,88 @@ fn rtc_time(env: &Env) -> Result<(), String> {
     result
 }
 
+/// The kernel's wall time now, in nanoseconds since 1970, which somebody has set.
+fn wall_now() -> Result<u64, String> {
+    match wall_clock_get() {
+        Ok(Some(ns)) => Ok(ns),
+        Ok(None) => Err("the kernel has no date: clockd found none (its line says why)".into()),
+        Err(Error::ShouldWait) => Err(format!(
+            "nobody set the kernel's clock within {} s: clockd did not",
+            WALL_CLOCK_NS / SECOND
+        )),
+        Err(e) => Err(format!("wall_clock_get: {e:?}")),
+    }
+}
+
+/// What `startup_child` reads from the wall clock, started with no `ns`.
+fn wall_clock_without_a_view(env: &Env) -> Result<u64, String> {
+    let startup = encode_startup(&Startup {
+        args: vec![b"startup_child".as_slice(), b"wall_clock"],
+        ..Startup::empty()
+    })?;
+    let (elf, _) = program(env, "/boot/bin/startup_child")
+        .map_err(|s| format!("GetVmo startup_child: {}", st(s)))?;
+    let report = startup_round_named(env, elf, "clock_child", &startup, None);
+    close(&[elf]);
+    let report = report?;
+    let read: [u8; 8] = report
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("a child without ns reported {} bytes", report.len()))?;
+    let read = i64::from_le_bytes(read);
+    ensure(read > 0, || {
+        format!("a child without ns got {read} from the wall clock (0: no date; below: an error)")
+    })?;
+    Ok(read as u64)
+}
+
+fn wall_clock(env: &Env) -> Result<(), String> {
+    // Only waited here: `wall_now` says why there is no time, if there is none.
+    let _ = wall_clock_wait(deadline_after(WALL_CLOCK_NS));
+    let year = year_of((wall_now()? / SECOND) as i64);
+    ensure(year >= 2026, || {
+        format!("the kernel's clock says year {year}")
+    })?;
+    // The driver's answer lies between two readings of the kernel's clock, however long it took.
+    let conn = open(env, "/dev/rtc0")?;
+    let before = wall_now();
+    let driver = get_time(conn);
+    let after = wall_now();
+    close(&[conn]);
+    let (before, driver, after) = (before?, driver?, after?);
+    let driver_ns = driver.unix_seconds.saturating_mul(SECOND as i64);
+    let (low, high) = (
+        before as i64 - WALL_CLOCK_APART_NS,
+        (after as i64).saturating_add(WALL_CLOCK_APART_NS),
+    );
+    ensure((low..=high).contains(&driver_ns), || {
+        format!(
+            "the kernel's clock says {before} to {after} ns, the driver {driver:?}: more than \
+             {WALL_CLOCK_APART_NS} ns apart"
+        )
+    })?;
+    // Root, and still refused: the right is the clock authority's, not a user's (N10). Run as
+    // anyone else, the refusal would show less than this check says.
+    let stamp = own_stamp().map_err(|e| format!("own stamp: {e:?}"))?;
+    ensure((stamp.uid, stamp.gid) == (0, 0), || {
+        format!("run as uid {} gid {}, not as root", stamp.uid, stamp.gid)
+    })?;
+    let set = wall_clock_set(env.log, Some(after.saturating_add(WALL_CLOCK_AHEAD_NS)));
+    ensure(set == Err(Error::WrongType), || {
+        format!("root setting the clock with its debug_log gave {set:?}, not WrongType")
+    })?;
+    let first = wall_now()?;
+    ensure(
+        first >= after && first - after < WALL_CLOCK_AHEAD_NS,
+        || format!("the refused setting moved the clock: {after} then {first} ns"),
+    )?;
+    let child = wall_clock_without_a_view(env)?;
+    let last = wall_now()?;
+    ensure((first..=last).contains(&child), || {
+        format!("a child without ns read {child} ns, not between {first} and {last}")
+    })
+}
+
 #[unsafe(no_mangle)]
 fn main() -> i64 {
     let mut boot = bootstrap();
@@ -2566,8 +2662,8 @@ fn main() -> i64 {
         let _ = debug_write(log, "FAILED: missing ns or job");
         return 2;
     };
-    let app = match own_app() {
-        Ok(app) => app,
+    let app = match own_stamp() {
+        Ok(stamp) => stamp.app,
         Err(e) => {
             let _ = debug_format(log, format_args!("FAILED: own app: {e:?}"));
             return 1;
@@ -2580,11 +2676,12 @@ fn main() -> i64 {
         app,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 30] = [
+    let checks: [(&str, Check); 31] = [
         ("boot_listing", boot_listing),
         ("boot_copies_are_frozen", boot_copies_are_frozen),
         ("narrowing", narrowing),
         ("startup_message", startup_message),
+        ("wall_clock", wall_clock),
         ("random", random),
         ("std_without_startup", std_without_startup),
         ("startup_garbled", startup_garbled),

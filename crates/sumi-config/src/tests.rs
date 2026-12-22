@@ -973,6 +973,77 @@ fn clockd_is_configured() {
     }
 }
 
+/// Every configuration a boot may run, by file name: the first stages, each with its second
+/// ([`whole`]), the two desktop images' and the rescue stage on each image that carries it.
+fn every_configuration() -> Vec<(&'static str, Config)> {
+    let mut all: Vec<(&str, Config)> = FIRST_STAGES.map(|(n, text)| (n, whole(text))).into();
+    all.push(("desktop-window.conf", whole(DESKTOP_CONFIG)));
+    all.push(("desktop-terminal.conf", whole(TERMINAL_CONFIG)));
+    for (name, first) in [
+        ("rescue.conf", SHIPPED_FIRST),
+        (
+            "rescue.conf (desktop)",
+            include_str!("../../../user/testconf/desktop.conf"),
+        ),
+    ] {
+        let stage = rescue_stage(first, SHIPPED_RESCUE).unwrap();
+        let mut config = stage.first;
+        config.nodes.extend(stage.rescue.nodes);
+        all.push((name, config));
+    }
+    all
+}
+
+/// The hardware clock is `clockd`'s alone (phase 12 part A): every other program reads the
+/// date from the kernel, with no node in its view. So no other view holds the device, `/dev`
+/// whole or `/`, and no view derived for a session, a root program or the desktop names it. In
+/// the services boot alone the test programs that keep `/dev` whole have it too: `selftest`
+/// checks the driver itself (`rtc_time`) and the kernel's clock against it (`wall_clock`).
+#[test]
+fn only_clockd_keeps_the_clock_device() {
+    for (name, config) in every_configuration() {
+        let holding = |scope: fn(&str) -> bool| -> Vec<&str> {
+            let nodes = config.nodes.iter();
+            nodes
+                .filter(|n| n.view_keeps().into_iter().any(scope))
+                .map(|n| n.name.as_str())
+                .collect()
+        };
+        let by_name = holding(|k| inside(k, CLOCK_DEVICE));
+        assert_eq!(by_name, [CLOCK_AUTHORITY_HOLDER], "{name}: by name");
+        let above: &[&str] = match name {
+            "testconf/services.conf" => &["tests", "devdemo", "selftest", "netraw"],
+            _ => &[],
+        };
+        let whole = holding(|k| k != CLOCK_DEVICE && inside(CLOCK_DEVICE, k));
+        assert_eq!(whole, above, "{name}: in a directory it keeps whole");
+    }
+    use session_view::{DESKTOP_VIEW, KEEP, OPTIONAL, ROOT_EXTRA};
+    let looked_up = OPTIONAL.iter().map(|(_, path)| path);
+    let kept = KEEP.iter().chain(DESKTOP_VIEW).chain(ROOT_EXTRA);
+    for path in kept.chain(looked_up) {
+        assert!(!inside(CLOCK_DEVICE, path), "a derived view keeps {path}");
+    }
+}
+
+/// A machine without a clock starts fully (phase 12 part A, Review Focus 3): a start waits for
+/// every path of its view but the `ns_optional` ones, and fails without it, so no node of any
+/// configuration may need the clock. `clockd` itself starts without one, to say that there is
+/// no date.
+#[test]
+fn no_start_needs_the_clock_device() {
+    for (name, config) in every_configuration() {
+        for node in &config.nodes {
+            let mut needs = node.ns.iter().filter(|k| !node.ns_optional.contains(k));
+            assert!(
+                !needs.any(|k| inside(k, CLOCK_DEVICE)),
+                "{name}: {} does not start without {CLOCK_DEVICE}",
+                node.name
+            );
+        }
+    }
+}
+
 /// Outside the rescue stage a start goes on without two devices alone: `netd`'s network card
 /// (`netd_may_keep_net0_optionally`) and `clockd`'s clock (phase 12 part A), so that a machine
 /// without a clock still has someone to say that there is no date. Not for another node, and
@@ -1003,7 +1074,7 @@ fn only_the_network_card_and_the_clock_may_be_optional() {
     for name in ["dispd", "kurafsd"] {
         let mut config = load(SHIPPED_FIRST).unwrap();
         let node = config.nodes.iter_mut().find(|n| n.name == name).unwrap();
-        assert!(node.ns.iter().any(|p| p == CLOCK_DEVICE), "{name}");
+        node.ns.push(CLOCK_DEVICE.to_string());
         node.ns_optional = vec![CLOCK_DEVICE.to_string()];
         let e = config.check("/").unwrap_err();
         assert!(e.reason.contains(both), "{name}: {e:?}");
@@ -1431,7 +1502,8 @@ fn shipped_configs_load() {
         );
     }
     // The display manager (plan 7c Task 4), the same in the normal and consoles boots: after
-    // `devd`, whose nodes it opens (and `clockd`, `clockd_is_configured`), and before anything that attaches a screen (ruling H2).
+    // `devd`, whose nodes it opens (and `clockd`, `clockd_is_configured`), and before anything
+    // that attaches a screen (ruling H2).
     let consoles = load(include_str!("../../../user/testconf/consoles.conf")).unwrap();
     for config in [&normal, &consoles] {
         let dispd = &config.nodes[2];
@@ -1442,11 +1514,7 @@ fn shipped_configs_load() {
         assert_eq!(dispd.grants, [Grant::Framebuffer]);
         // Ruling H2 kept `/dev` whole for nodes bound after it starts; R85 names them (its
         // start waits until they are bound).
-        assert_eq!(
-            dispd.ns,
-            ["/boot", "/dev/kbd0", "/dev/mouse0", "/dev/rtc0"],
-            "R85"
-        );
+        assert_eq!(dispd.ns, ["/boot", "/dev/kbd0", "/dev/mouse0"], "R85");
         assert_eq!(
             dispd.publish,
             [
@@ -1873,9 +1941,9 @@ fn accountd_is_configured() {
 }
 
 /// `ramfsd` (plan 7d Task 3): the same in the normal and the login configs; its cap is the one
-/// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` and
-/// `/dev/rtc0` for the wall clock (ruling K15, narrowed by R85), and no `/svc/accounts` (nothing it does waits
-/// on `accountd`). Since phase 10 stage 3 (Task 10) it publishes `/tmp` alone, and only it
+/// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` alone:
+/// no clock (the files' times are the kernel's, phase 12 part A), and no `/svc/accounts`
+/// (nothing it does waits on `accountd`). Since phase 10 stage 3 (Task 10) it publishes `/tmp` alone, and only it
 /// does: the homes and their node `/admin/homes` are `kurafsd`'s. Its one grant is the code
 /// authority (phase 7.8 Task 5): a program in `/tmp` runs from its snapshot.
 #[test]
@@ -1889,7 +1957,7 @@ fn ramfsd_is_configured() {
         assert_eq!(r.restart, Restart::Always);
         // The code authority alone (phase 7.8 Task 5): snapshots of files with the bit.
         assert_eq!(r.grants, [Grant::CodeAuthority]);
-        assert_eq!(r.ns, ["/boot", "/dev/rtc0"]);
+        assert_eq!(r.ns, ["/boot"]);
         assert_eq!(r.publish, [("tmp".to_string(), "/tmp".to_string())]);
         // Ruling T6-NC1: the cap it is given (`frames N`) is its `frames`, and the normal
         // configuration's is the whole of `CAP_FRAMES`.
@@ -1983,8 +2051,8 @@ fn kurafsd_is_configured() {
         assert_eq!(k.restart, Restart::Always);
         assert!(k.keep_reserve);
         assert_eq!(k.grants, [Grant::CodeAuthority]);
-        // The raw disk, which only its view keeps, and the clock (R85).
-        assert_eq!(k.ns, ["/boot", "/dev/blk0", "/dev/rtc0"]);
+        // The raw disk, which only its view keeps (R85).
+        assert_eq!(k.ns, ["/boot", "/dev/blk0"]);
         assert_eq!(
             k.publish,
             [
@@ -2121,8 +2189,7 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                 assert_eq!(exact(node.limits.frames), 4920);
                 assert_eq!(exact(node.limits.kernel_bytes), 20 << 20);
             } else if node.name == "appd" && text == TERMINAL_CONFIG {
-                // The system image supplies TCC's headers and runtime. Only
-                // appd samples the clock on the private display endpoint.
+                // The system image supplies TCC's headers and runtime.
                 assert_eq!(node.ns, [
                     "/boot", "/bin", "/sys", "/tmp", "/admin/window/admission",
                     "/admin/display/consent",
@@ -2602,8 +2669,8 @@ fn admin_homes_only_in_privds_view() {
 }
 
 /// The login service (plan 7d Task 4) as the plan gives it, the same in the normal and the
-/// login boots: its grants, its view (ruling K15: `/svc` whole; R85: `/dev/rtc0`), its two paths, and
-/// its caps (ruling K18), which its sessions share.
+/// login boots: its grants, its view (ruling K15: `/svc` whole), its two paths, and its caps
+/// (ruling K18), which its sessions share.
 #[test]
 fn logind_is_configured() {
     let normal = shipped_normal();
@@ -2627,7 +2694,6 @@ fn logind_is_configured() {
                 "/home",
                 "/etc",
                 "/var",
-                "/dev/rtc0",
                 "/admin/accounts/verify",
                 SETUP_NODE,
                 "/admin/display/marks"
@@ -2653,7 +2719,7 @@ fn logind_is_configured() {
 
 /// The privilege service (plan 7d Task 5), the same in the normal and the login boots: the
 /// identity authority (A3) and the process list (phase 7.6 Task 4c, spec §5.4), a view of `/boot`, the paths it decides with, and since phase 7.6
-/// Task 1 what a session's view keeps (`/svc` whole, `/dev/rtc0`, `/tmp`, `/home`: it derives
+/// Task 1 what a session's view keeps (`/svc` whole, `/tmp`, `/home`: it derives
 /// each root program's view from its own; it still hands out nothing it opened, carried note
 /// O1), `/svc/privilege`, and its place after `logind` (whose `/admin/sessions` it keeps) and
 /// before the consoles (ruling K16). The prompt connection is in its view only, in
@@ -2682,7 +2748,6 @@ fn privd_is_configured() {
                 "/home",
                 "/etc",
                 "/var",
-                "/dev/rtc0",
                 "/admin/devices",
                 "/admin/net",
                 "/admin/accounts/verify",
@@ -3582,7 +3647,7 @@ fn consoles_fit_the_memory() {
 fn session_keeps_sys_and_bin() {
     use session_view::{KEEP, OPTIONAL, keeps};
     assert!(KEEP.contains(&"/sys") && KEEP.contains(&"/bin"), "{KEEP:?}");
-    // Neither is optional: with nothing bound in `/svc` and `/dev`, and with everything.
+    // Neither is optional: with nothing bound in `/svc`, and with everything.
     let (bare, missing) = keeps(|_| Vec::new());
     assert_eq!(
         bare,
@@ -3606,16 +3671,12 @@ fn session_keeps_sys_and_bin() {
             "/svc/devices",
             "/svc/log",
             "/svc/net",
-            "/svc/dns",
-            "/dev/rtc0"
+            "/svc/dns"
         ]
     );
     let (all, missing) = keeps(|dir| {
-        let names: &[&str] = if dir == "/svc" {
-            &["accounts", "privilege", "devices", "log", "net", "dns"]
-        } else {
-            &["rtc0", "fb0"]
-        };
+        assert_eq!(dir, "/svc", "the one directory looked up");
+        let names = ["accounts", "privilege", "devices", "log", "net", "dns"];
         names.iter().map(|n| n.to_string()).collect()
     });
     assert_eq!(all, KEEP);
@@ -3625,7 +3686,7 @@ fn session_keeps_sys_and_bin() {
             assert!(!inside(a, b) && !inside(b, a), "{a} and {b} overlap");
         }
     }
-    for &(_, _, path) in OPTIONAL {
+    for &(_, path) in OPTIONAL {
         assert!(KEEP.contains(&path), "{path}");
     }
     for text in [
@@ -3644,8 +3705,8 @@ fn session_keeps_sys_and_bin() {
     }
 }
 
-/// `appd`'s view, path by path: what a console session keeps, but for the devices, the log and
-/// `/var`, and with two `/admin` nodes of its own. Both kinds of session keep the network
+/// `appd`'s view, path by path: what a console session keeps, but for the drivers' list, the log
+/// and `/var`, and with two `/admin` nodes of its own. Both kinds of session keep the network
 /// services (phase 11), and no two kept paths overlap (`nsd` would refuse the derive).
 #[test]
 fn the_desktop_view_is_a_sessions_and_two_nodes_more() {
@@ -3674,7 +3735,7 @@ fn the_desktop_view_is_a_sessions_and_two_nodes_more() {
         assert_ne!(KEEP.contains(path), own.contains(path), "{path}");
     }
     let left: Vec<_> = KEEP.iter().filter(|p| !DESKTOP_VIEW.contains(p)).collect();
-    assert_eq!(left, [&"/svc/devices", &"/svc/log", &"/var", &"/dev/rtc0"]);
+    assert_eq!(left, [&"/svc/devices", &"/svc/log", &"/var"]);
     for service in ["/svc/net", "/svc/dns"] {
         assert!(DESKTOP_VIEW.contains(&service), "graphical: {service}");
         assert!(KEEP.contains(&service), "console: {service}");
@@ -3695,7 +3756,7 @@ fn session_keeps_etc_and_var() {
     use session_view::{KEEP, OPTIONAL, keeps};
     for path in ["/etc", "/var"] {
         assert!(KEEP.contains(&path), "{path}");
-        assert!(!OPTIONAL.iter().any(|&(_, _, p)| p == path), "{path}");
+        assert!(!OPTIONAL.iter().any(|&(_, p)| p == path), "{path}");
         assert!(keeps(|_| Vec::new()).0.contains(&path), "{path}");
     }
     for text in [
@@ -3716,8 +3777,7 @@ fn session_keeps_etc_and_var() {
 /// starts as root from its own view with the session keep list, so its own view must hold
 /// every path of [`session_view::KEEP`], in both configurations that start it. `/svc` is kept
 /// whole (a whole-directory keep follows later binds: `/svc/privilege` is `privd`'s own node,
-/// bound after its view is made); `/dev/rtc0` by name (R85: its start waits until `devd` has
-/// bound it).
+/// bound after its view is made).
 #[test]
 fn privd_view_covers_the_session_keep_list() {
     for text in [
@@ -3733,13 +3793,7 @@ fn privd_view_covers_the_session_keep_list() {
                 privd.ns
             );
         }
-        for whole in ["/svc", "/dev/rtc0"] {
-            assert!(
-                privd.ns.iter().any(|p| p == whole),
-                "{whole}: {:?}",
-                privd.ns
-            );
-        }
+        assert!(privd.ns.iter().any(|p| p == "/svc"), "{:?}", privd.ns);
     }
 }
 
@@ -4271,30 +4325,27 @@ fn dnsd_is_configured() {
 }
 
 /// R81 (R85), P11: every shipped and test configuration checks, and the `/dev` keeps are the
-/// stage 4 table: `clockd` the clock (phase 12 part A), `dispd` the keyboard, the mouse and the
-/// clock, `kurafsd` the disk and the clock, `netd` the network device (phase 11, NET1), `ramfsd`, `logind` and `privd` the clock; only the services boot's `tests`,
-/// `devdemo` and `selftest` keep `/dev` whole, with `raw_disk = yes`, in a configuration
+/// stage 4 table: `clockd` the clock (phase 12 part A), `dispd` the keyboard and the mouse,
+/// `kurafsd` the disk, `netd` the network device (phase 11, NET1); only the services boot's
+/// `tests`, `devdemo`, `selftest` and `netraw` keep `/dev` whole, with `raw_disk = yes`, in a configuration
 /// without `kurafsd`.
 #[test]
 fn shipped_views_keep_no_raw_disk() {
-    let dispd = ("dispd", vec!["/dev/kbd0", "/dev/mouse0", "/dev/rtc0"]);
-    let kurafsd = ("kurafsd", vec!["/dev/blk0", "/dev/rtc0"]);
+    let dispd = ("dispd", vec!["/dev/kbd0", "/dev/mouse0"]);
+    let kurafsd = ("kurafsd", vec!["/dev/blk0"]);
     // Phase 11 milestone 2 (Task 6): the network service, in the second stages.
     let net0 = ("netd", vec!["/dev/net0"]);
-    let clock = |name| (name, vec!["/dev/rtc0"]);
+    let clockd = ("clockd", vec!["/dev/rtc0"]);
     let dev_whole = |name| (name, vec!["/dev"]);
     for (name, text, want, raw) in [
         (
             "services.conf",
             include_str!("../../../user/conf/services.conf"),
             vec![
-                clock("clockd"),
+                clockd.clone(),
                 dispd.clone(),
                 kurafsd.clone(),
                 net0.clone(),
-                clock("ramfsd"),
-                clock("logind"),
-                clock("privd"),
             ],
             &[][..],
         ),
@@ -4302,7 +4353,7 @@ fn shipped_views_keep_no_raw_disk() {
             "testconf/services.conf",
             include_str!("../../../user/testconf/services.conf"),
             vec![
-                clock("clockd"),
+                clockd.clone(),
                 dev_whole("tests"),
                 dev_whole("devdemo"),
                 dev_whole("selftest"),
@@ -4314,27 +4365,24 @@ fn shipped_views_keep_no_raw_disk() {
         (
             "consoles.conf",
             include_str!("../../../user/testconf/consoles.conf"),
-            vec![clock("clockd"), dispd.clone()],
+            vec![clockd.clone(), dispd.clone()],
             &[],
         ),
         (
             "login.conf",
             include_str!("../../../user/testconf/login.conf"),
             vec![
-                clock("clockd"),
+                clockd.clone(),
                 dispd.clone(),
                 kurafsd.clone(),
                 net0.clone(),
-                clock("ramfsd"),
-                clock("logind"),
-                clock("privd"),
             ],
             &[],
         ),
         (
             "kura.conf",
             include_str!("../../../user/testconf/kura.conf"),
-            vec![clock("clockd"), kurafsd.clone()],
+            vec![clockd.clone(), kurafsd.clone()],
             &[],
         ),
     ] {
@@ -5547,7 +5595,7 @@ fn shipped_rescue_with(from: &str, to: &str) -> String {
 
 /// 6J-6 (invariant K-R4): the shipped console's pieces. `rescued` publishes `/admin/login`
 /// alone, takes `job` alone, runs from the boot module, and its view keeps the boot module,
-/// `/tmp`, the clock and the pool's tree below `/pool`, and no raw device; `console1` hands its
+/// `/tmp` and the pool's tree below `/pool`, and no device; `console1` hands its
 /// session over there; `ramfsd` serves `/tmp` without the code authority. No node of the rescue
 /// stage but `kurafsd rescue` keeps the raw disk, and none takes the code authority.
 #[test]
@@ -5565,7 +5613,7 @@ fn the_shipped_rescue_console() {
     assert_eq!(rescued.parent.as_deref(), Some(ROOT));
     // 6J-6b: spawned as the recovery console's own identity, which owns nothing on the pool.
     assert_eq!(rescued.identity, Some(NodeIdentity::Rescue));
-    let mut keeps = vec!["/boot", "/tmp", "/dev/rtc0"];
+    let mut keeps = vec!["/boot", "/tmp"];
     let pool: Vec<String> = RESCUE_NODES
         .iter()
         .filter(|n| **n != STORAGE_NODE_NAME)
@@ -5616,7 +5664,7 @@ fn the_shipped_rescue_console() {
 /// path below it or above it is refused, `rescued` and the console included.
 #[test]
 fn rescue_stage_keeps_the_raw_disk_from_the_console() {
-    let ns = "ns = /boot /tmp /dev/rtc0 /pool/sys";
+    let ns = "ns = /boot /tmp /pool/sys";
     // (`/` is refused before that: it holds the storage node too.)
     for keeps in [
         "/boot /tmp /dev/blk0 /pool/sys",
@@ -5627,7 +5675,7 @@ fn rescue_stage_keeps_the_raw_disk_from_the_console() {
         // `ns_optional` follows (each of its paths is one of `ns`).
         let optional: Vec<&str> = keeps.split(' ').filter(|k| *k != "/boot").collect();
         let text = text.replace(
-            "ns_optional = /tmp /dev/rtc0 /pool/sys",
+            "ns_optional = /tmp /pool/sys",
             &format!("ns_optional = {}\n#", optional.join(" ")),
         );
         let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
@@ -5661,7 +5709,7 @@ fn only_rescue_storage_can_start_without_the_source_disk() {
     );
 
     // The shipped service drops either or both names after the same
-    // bounded keep wait. The boot module and clock remain mandatory.
+    // bounded keep wait. The boot module remains mandatory.
     fn disk(c: &Config) -> &Node {
         c.nodes.iter().find(|n| n.name == DISK_HOLDER).unwrap()
     }
@@ -5672,7 +5720,7 @@ fn only_rescue_storage_can_start_without_the_source_disk() {
         let stage = rescue_stage(first, SHIPPED_RESCUE).unwrap();
         assert!(disk(&stage.first).ns_optional.is_empty());
         let storage = disk(&stage.rescue);
-        assert_eq!(storage.ns, [BOOT, RAW_DISK, EXPORT_DISK, "/dev/rtc0"]);
+        assert_eq!(storage.ns, [BOOT, RAW_DISK, EXPORT_DISK]);
         assert_eq!(storage.ns_optional, [RAW_DISK, EXPORT_DISK]);
     }
 }
@@ -5736,13 +5784,10 @@ fn only_the_rescue_kurafsd_keeps_the_export_disk() {
     }
     // The console: not in `rescued`'s view, nor in `console1`'s.
     let text = shipped_rescue_with(
-        "ns = /boot /tmp /dev/rtc0 /pool/sys",
-        "ns = /boot /tmp /dev/blk1 /dev/rtc0 /pool/sys",
+        "ns = /boot /tmp /pool/sys",
+        "ns = /boot /tmp /dev/blk1 /pool/sys",
     )
-    .replace(
-        "ns_optional = /tmp /dev/rtc0",
-        "ns_optional = /tmp /dev/blk1 /dev/rtc0",
-    );
+    .replace("ns_optional = /tmp", "ns_optional = /tmp /dev/blk1");
     let e = rescue_stage(SHIPPED_FIRST, &text).unwrap_err();
     assert!(e.reason.contains("export disk"), "{e:?}");
     let text = shipped_rescue_with(
@@ -5958,12 +6003,12 @@ fn ns_optional_rules() {
     // `rescued` without one of its keeps in `ns_optional`.
     for missing in ["/tmp ", "/pool/var"] {
         let text = shipped_rescue_with(
-            "ns_optional = /tmp /dev/rtc0 /pool/sys /pool/bin /pool/usr /pool/applications \
-             /pool/home /pool/etc /pool/var",
+            "ns_optional = /tmp /pool/sys /pool/bin /pool/usr /pool/applications /pool/home \
+             /pool/etc /pool/var",
             &format!(
                 "ns_optional = {}",
-                "/tmp /dev/rtc0 /pool/sys /pool/bin /pool/usr /pool/applications /pool/home \
-                 /pool/etc /pool/var"
+                "/tmp /pool/sys /pool/bin /pool/usr /pool/applications /pool/home /pool/etc \
+                 /pool/var"
                     .replace(missing, "")
             ),
         );
