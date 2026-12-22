@@ -17,8 +17,8 @@ use sumi_initrd::Archive;
 
 use crate::boot;
 use crate::object::authority::{
-    self, CODE_AUTHORITY_RIGHTS, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS,
-    POWER_AUTHORITY_RIGHTS,
+    self, CLOCK_AUTHORITY_RIGHTS, CODE_AUTHORITY_RIGHTS, DEBUG_AUTHORITY_RIGHTS,
+    IDENTITY_AUTHORITY_RIGHTS, POWER_AUTHORITY_RIGHTS,
 };
 use crate::object::framebuffer;
 use crate::object::job::{Job, LiveJob};
@@ -396,10 +396,11 @@ pub fn initrd() -> (Arc<MemoryObject>, Archive<'static>) {
 /// [`INITRD_RIGHTS`]; no handle here has `EXECUTE` since the system image retired, phase 10
 /// stage 4), `log_source` (the system log's source, with `LOG_SOURCE_RIGHTS`: init
 /// passes it only to direct children granted `log_source`), `power_authority` (with
-/// POWER_AUTHORITY_RIGHTS, held only by init), `framebuffer` (with
-/// `FRAMEBUFFER_RIGHTS`, only if the kernel kept a framebuffer: init passes it only to direct
-/// children granted `framebuffer`, the display manager), then `debug_authority` only if SIP is
-/// off (see [`authority`]).
+/// POWER_AUTHORITY_RIGHTS, held only by init), `clock_authority` (with
+/// [`CLOCK_AUTHORITY_RIGHTS`]: init passes it on to the one service that sets the wall clock),
+/// `framebuffer` (with `FRAMEBUFFER_RIGHTS`, only if the kernel kept a framebuffer: init passes
+/// it only to direct children granted `framebuffer`, the display manager), then
+/// `debug_authority` only if SIP is off (see [`authority`]).
 pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>) {
     let mut handles = alloc::vec![
         (Object::DebugLog, DEBUG_LOG_RIGHTS),
@@ -423,9 +424,13 @@ pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>
             Object::PowerAuthority(authority::power_authority()),
             POWER_AUTHORITY_RIGHTS,
         ),
+        (
+            Object::ClockAuthority(authority::clock_authority()),
+            CLOCK_AUTHORITY_RIGHTS,
+        ),
     ];
     let mut names = b"debug_log\0root_job\0identity_authority\0hardware_authority\0\
-        code_authority\0initrd\0log_source\0power_authority\0"
+        code_authority\0initrd\0log_source\0power_authority\0clock_authority\0"
         .to_vec();
     // Give the clock service a read-only boot epoch. The common monotonic
     // clock supplies elapsed time, including time across driver restarts.
@@ -462,8 +467,8 @@ pub mod test_hooks {
     use alloc::vec::Vec;
 
     use sumi_abi::{
-        CODE_AUTHORITY_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle, POWER_AUTHORITY_RIGHTS,
-        VMO_FROZEN_RIGHTS, rights,
+        CLOCK_AUTHORITY_RIGHTS, CODE_AUTHORITY_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle,
+        POWER_AUTHORITY_RIGHTS, VMO_FROZEN_RIGHTS, rights,
     };
 
     use crate::object::job::Job;
@@ -553,6 +558,15 @@ pub mod test_hooks {
         (
             Object::PowerAuthority(authority::power_authority()),
             POWER_AUTHORITY_RIGHTS,
+        )
+    }
+
+    /// The clock authority, with the rights init gets ([`CLOCK_AUTHORITY_RIGHTS`]), for a
+    /// test's handle table.
+    pub fn clock_authority() -> (Object, u32) {
+        (
+            Object::ClockAuthority(authority::clock_authority()),
+            CLOCK_AUTHORITY_RIGHTS,
         )
     }
 

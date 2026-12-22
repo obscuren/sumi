@@ -84,6 +84,8 @@ pub enum Object {
     /// The power authority; `POWER` lets the holder power the machine off or restart it
     /// (`system_power`).
     PowerAuthority(&'static authority::PowerAuthority),
+    /// The clock authority; `SET_CLOCK` lets the holder set the wall clock (`wall_clock_set`).
+    ClockAuthority(&'static authority::ClockAuthority),
     /// The debug authority (only with SIP off); `INSPECT` lets the holder open any process
     /// with `INSPECT`.
     DebugAuthority(&'static authority::DebugAuthority),
@@ -129,6 +131,7 @@ impl Object {
             Object::HardwareAuthority(_) => (HANDLE_KIND_HARDWARE_AUTHORITY, 0, 0),
             Object::CodeAuthority(_) => (HANDLE_KIND_CODE_AUTHORITY, 0, 0),
             Object::PowerAuthority(_) => (HANDLE_KIND_POWER_AUTHORITY, 0, 0),
+            Object::ClockAuthority(_) => (HANDLE_KIND_CLOCK_AUTHORITY, 0, 0),
             Object::DebugAuthority(_) => (HANDLE_KIND_DEBUG_AUTHORITY, 0, 0),
             Object::LogSource(_) => (HANDLE_KIND_LOG_SOURCE, 0, 0),
             Object::LogReader(_) => (HANDLE_KIND_LOG_READER, 0, 0),

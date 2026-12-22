@@ -16,6 +16,9 @@
 //!   ([`init`]) and given to init alone, with `POWER` and nothing else (no `DUPLICATE`, no
 //!   `TRANSFER`: init cannot pass it on). With `POWER`, its holder powers the machine off or
 //!   restarts it (`system_power`, invariant O1).
+//! - The **clock authority** ([`ClockAuthority`], phase 12 part A): one, made at boot
+//!   ([`init`]) and given to init, which passes it on to the one service that sets the clock.
+//!   With `SET_CLOCK`, its holder sets the wall clock (`wall_clock_set`): no user id does.
 //! - The **debug authority** ([`DebugAuthority`]): turns any pid into a process handle with
 //!   `INSPECT` (`debug_open_process`). It exists only when the kernel was booted with
 //!   `sumi.sip=off`, system integrity protection off: [`init`] makes it then and only then,
@@ -23,11 +26,14 @@
 //!   no handle to it can exist, and only a spawner can read a process's memory.
 //!
 //! None has any state: what a handle to one allows lies in its rights. What each allows is
-//! a method on it, so only code holding one (from a handle) can do it.
+//! a method on it, so only code holding one (from a handle) can do it. The wall clock's one
+//! value ([`WALL_AT_BOOT`]) is here for that reason: nothing but [`ClockAuthority::set`]
+//! writes it, and anyone may read it ([`wall_clock`]).
 
 use alloc::sync::Arc;
 #[cfg(target_arch = "x86_64")]
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_abi::{Error, rights};
 
@@ -46,6 +52,7 @@ use crate::object::ioport::IoPorts;
 use crate::object::irq::Irq;
 use crate::object::job::Job;
 use crate::object::memory::MemoryObject;
+use crate::time;
 use crate::user::identity::Identity;
 use crate::user::process::Process;
 
@@ -201,6 +208,73 @@ fn stop_the_machine() {
     }
 }
 
+/// Holding it with `SET_CLOCK` allows setting the wall clock.
+#[derive(Debug)]
+pub struct ClockAuthority {
+    _private: (),
+}
+
+/// [`WALL_AT_BOOT`] while nobody has said what the time is. No time set is this large: they
+/// end at `i64::MAX`.
+const WALL_NOT_YET: u64 = u64::MAX;
+
+/// [`WALL_AT_BOOT`] when the system has no date. No time set is 0: they are after boot.
+const WALL_NO_DATE: u64 = 0;
+
+/// The wall time when the machine started, in nanoseconds since 1970 (UTC), or
+/// [`WALL_NOT_YET`] or [`WALL_NO_DATE`]. The wall time now is this plus the monotonic clock, so
+/// it runs on by itself once it is set. One word, for all three: a core that reads while
+/// another sets gets the old value or the new one, never a mix. Nothing else is published with
+/// it, so `Relaxed` is enough.
+static WALL_AT_BOOT: AtomicU64 = AtomicU64::new(WALL_NOT_YET);
+
+impl ClockAuthority {
+    /// Makes the wall time `ns` at the moment `now` of the monotonic clock
+    /// ([`time::nanos_since_boot`]), or says that there is no date (`ns` 0). `Invalid`, and
+    /// the time as it was, for any other `ns` that is not after boot (`ns <= now`) or is past
+    /// `i64::MAX`, where a system call's result ends.
+    pub fn set(&self, ns: u64, now: u64) -> Result<(), Error> {
+        let at_boot = if ns == 0 {
+            WALL_NO_DATE
+        } else if ns <= now || ns > i64::MAX as u64 {
+            return Err(Error::Invalid);
+        } else {
+            ns - now
+        };
+        WALL_AT_BOOT.store(at_boot, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// The wall time now, in nanoseconds since 1970 (UTC), held at `i64::MAX`; 0 when the system
+/// has no date, `ShouldWait` while nobody has said. Needs no authority: anyone may read it.
+pub fn wall_clock() -> Result<u64, Error> {
+    match WALL_AT_BOOT.load(Ordering::Relaxed) {
+        WALL_NOT_YET => Err(Error::ShouldWait),
+        WALL_NO_DATE => Ok(0),
+        at_boot => Ok(at_boot
+            .saturating_add(time::nanos_since_boot())
+            .min(i64::MAX as u64)),
+    }
+}
+
+/// Hooks for the wall clock's tests (ktest builds only): the raw [`WALL_AT_BOOT`], which they
+/// compare, put at "not yet" (no call goes back there) and put back at their end.
+#[cfg(feature = "ktest")]
+pub mod wall_hooks {
+    use super::*;
+
+    pub const NOT_YET: u64 = WALL_NOT_YET;
+
+    pub fn raw() -> u64 {
+        WALL_AT_BOOT.load(Ordering::Relaxed)
+    }
+
+    pub fn put(raw: u64) {
+        WALL_AT_BOOT.store(raw, Ordering::Relaxed);
+    }
+}
+
 /// Holding it with `INSPECT` allows opening any process with `INSPECT`. Exists only with SIP
 /// off.
 #[derive(Debug)]
@@ -232,6 +306,9 @@ pub const CODE_AUTHORITY_RIGHTS: u32 = sumi_abi::CODE_AUTHORITY_RIGHTS;
 /// The rights of init's power-authority handle (the shutdown phase): `POWER` alone.
 pub const POWER_AUTHORITY_RIGHTS: u32 = sumi_abi::POWER_AUTHORITY_RIGHTS;
 
+/// The rights of init's clock-authority handle (phase 12 part A).
+pub const CLOCK_AUTHORITY_RIGHTS: u32 = sumi_abi::CLOCK_AUTHORITY_RIGHTS;
+
 /// The rights of init's debug-authority handle (with SIP off).
 pub const DEBUG_AUTHORITY_RIGHTS: u32 = rights::INSPECT | rights::DUPLICATE | rights::TRANSFER;
 
@@ -239,16 +316,18 @@ static IDENTITY: spin::Once<IdentityAuthority> = spin::Once::new();
 static HARDWARE: spin::Once<HardwareAuthority> = spin::Once::new();
 static CODE: spin::Once<CodeAuthority> = spin::Once::new();
 static POWER: spin::Once<PowerAuthority> = spin::Once::new();
+static CLOCK: spin::Once<ClockAuthority> = spin::Once::new();
 static DEBUG: spin::Once<Option<DebugAuthority>> = spin::Once::new();
 
-/// Makes the identity, hardware, code and power authorities, and the debug authority if the
-/// kernel command line turns SIP off (logging a warning then). Call once, at boot, before any
+/// Makes the identity, hardware, code, power and clock authorities, and the debug authority if
+/// the kernel command line turns SIP off (logging a warning then). Call once, at boot, before any
 /// process starts.
 pub fn init() {
     IDENTITY.call_once(|| IdentityAuthority { _private: () });
     HARDWARE.call_once(|| HardwareAuthority { _private: () });
     CODE.call_once(|| CodeAuthority { _private: () });
     POWER.call_once(|| PowerAuthority { _private: () });
+    CLOCK.call_once(|| ClockAuthority { _private: () });
     DEBUG.call_once(|| {
         boot::sip_off(boot::cmdline()).then(|| {
             kwarn!(tag: "sip", "system integrity protection is off");
@@ -275,6 +354,11 @@ pub fn code_authority() -> &'static CodeAuthority {
 /// The power authority.
 pub fn power_authority() -> &'static PowerAuthority {
     POWER.get().expect("authority: used before init")
+}
+
+/// The clock authority.
+pub fn clock_authority() -> &'static ClockAuthority {
+    CLOCK.get().expect("authority: used before init")
 }
 
 /// The debug authority, if SIP is off.
@@ -426,6 +510,7 @@ mod tests {
                 "initrd",
                 "log_source",
                 "power_authority",
+                "clock_authority",
                 #[cfg(target_arch = "aarch64")]
                 "boot_time",
                 "framebuffer"
@@ -506,6 +591,38 @@ mod tests {
         assert!(core::ptr::eq(power_authority(), power_authority()));
     });
 
+    // Phase 12 part A: the clock authority is given to init, once, with `SET_CLOCK` and what
+    // init needs to pass it on, named `clock_authority`, right after `power_authority`.
+    ktest!(clock_authority_only_in_init_bootstrap, {
+        let (handles, _) = init_bootstrap(initrd().0);
+        let names = init_names();
+        assert_eq!(handles.len(), names.len(), "a name per handle");
+        let clock: Vec<(&str, u32)> = handles
+            .iter()
+            .zip(&names)
+            .filter(|((object, _), _)| matches!(object, Object::ClockAuthority(_)))
+            .map(|((_, rights), name)| (name.as_str(), *rights))
+            .collect();
+        assert_eq!(
+            clock,
+            [("clock_authority", CLOCK_AUTHORITY_RIGHTS)],
+            "init's bootstrap"
+        );
+        assert_eq!(
+            CLOCK_AUTHORITY_RIGHTS,
+            rights::SET_CLOCK | rights::DUPLICATE | rights::TRANSFER
+        );
+        // No other handle of init's carries the right.
+        let may_set = handles
+            .iter()
+            .filter(|(_, rights)| rights & rights::SET_CLOCK != 0);
+        assert_eq!(may_set.count(), 1, "handles with SET_CLOCK");
+        let power_at = names.iter().position(|n| n == "power_authority");
+        let clock_at = names.iter().position(|n| n == "clock_authority");
+        assert!(power_at.is_some());
+        assert_eq!(clock_at, power_at.map(|i| i + 1), "after power_authority");
+    });
+
     ktest!(authority_rules_hold, {
         let log = run_authority_rules(None);
         assert!(log.contains("authority_rules rules held"), "log:\n{log}");
@@ -568,6 +685,7 @@ mod tests {
                 "initrd",
                 "log_source",
                 "power_authority",
+                "clock_authority",
                 #[cfg(target_arch = "aarch64")]
                 "boot_time",
                 "framebuffer",

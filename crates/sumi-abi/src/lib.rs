@@ -1124,6 +1124,25 @@ pub const SYS_HANDLE_INFO: u64 = 82;
 /// empty and the peer is gone; `Fault` if `ptr` is not writable user memory before any byte was
 /// copied (a fault after some were copied ends the call with their count).
 pub const SYS_STREAM_PEEK: u64 = 83;
+/// `wall_clock_get()`: the wall time, in nanoseconds since 1970 (UTC), never more than
+/// `i64::MAX`; 0 when the system has no date (phase 12 part A). It is the monotonic clock
+/// ([`SYS_CLOCK_GET`]) plus one value that [`SYS_WALL_CLOCK_SET`] sets, so it may jump, either
+/// way, between two calls: a deadline counts on [`SYS_CLOCK_GET`], never on this. Needs no
+/// handle and no right: reading the time grants nothing.
+///
+/// Errors: `ShouldWait` while nobody has said yet what the time is, or that there is no date.
+pub const SYS_WALL_CLOCK_GET: u64 = 84;
+/// `wall_clock_set(authority, ns)`: makes the wall time now `ns` nanoseconds since 1970 (UTC)
+/// through the clock authority `authority`, which needs [`rights::SET_CLOCK`] (phase 12 part
+/// A); no user id allows it. `ns` 0 says that the system has no date, so that nobody waits for
+/// one. Returns 0. May be called again, and may move the time either way: every process sees
+/// the new time at its next [`SYS_WALL_CLOCK_GET`].
+///
+/// Errors, in order: for `authority` `BadHandle`, `WrongType` unless it names the clock
+/// authority, `AccessDenied` without `SET_CLOCK`; `Invalid` for an `ns` other than 0 that is
+/// not after the machine's start (not more than [`SYS_CLOCK_GET`] now) or is past `i64::MAX`.
+/// On any error the time stays as it was.
+pub const SYS_WALL_CLOCK_SET: u64 = 85;
 /// [`SYS_SYSTEM_POWER`]'s `op`: turn the machine off (ACPI S5).
 pub const POWER_OFF: u64 = 1;
 /// [`SYS_SYSTEM_POWER`]'s `op`: restart the machine.
@@ -1153,6 +1172,10 @@ pub const CODE_AUTHORITY_RIGHTS: u32 = rights::CODE | rights::DUPLICATE | rights
 /// The rights of init's power-authority handle (the shutdown phase): `POWER` alone, no
 /// `DUPLICATE` and no `TRANSFER`, so init cannot pass it on, even by mistake.
 pub const POWER_AUTHORITY_RIGHTS: u32 = rights::POWER;
+/// The rights of init's clock-authority handle (phase 12 part A): [`rights::SET_CLOCK`], to set
+/// the wall clock ([`SYS_WALL_CLOCK_SET`]), and duplicate and pass on, as init hands it to the
+/// one service that sets the clock.
+pub const CLOCK_AUTHORITY_RIGHTS: u32 = rights::SET_CLOCK | rights::DUPLICATE | rights::TRANSFER;
 
 /// Sizes and places in a program's address space that the kernel and the runtimes agree on.
 pub mod layout {
@@ -1431,6 +1454,8 @@ pub const HANDLE_KIND_FRAMEBUFFER: u32 = 20;
 pub const HANDLE_KIND_STREAM: u32 = 21;
 /// [`HandleInfo::kind`] of a suspend token (no id).
 pub const HANDLE_KIND_SUSPEND_TOKEN: u32 = 22;
+/// [`HandleInfo::kind`] of the clock authority (no id).
+pub const HANDLE_KIND_CLOCK_AUTHORITY: u32 = 23;
 
 /// What [`SYS_HANDLE_INFO`] writes.
 #[repr(C)]
@@ -1707,8 +1732,11 @@ pub mod rights {
     /// On the power authority: may power off or restart the machine
     /// ([`SYS_SYSTEM_POWER`](super::SYS_SYSTEM_POWER), the shutdown phase).
     pub const POWER: u32 = 1 << 14;
+    /// On the clock authority: may set the wall clock
+    /// ([`SYS_WALL_CLOCK_SET`](super::SYS_WALL_CLOCK_SET), phase 12 part A).
+    pub const SET_CLOCK: u32 = 1 << 15;
     /// Every defined right.
-    pub const ALL: u32 = (1 << 15) - 1;
+    pub const ALL: u32 = (1 << 16) - 1;
 }
 
 /// A reference to a kernel object in the calling process's handle table.
@@ -2602,7 +2630,7 @@ mod tests {
         use rights::*;
         let all = [
             READ, WRITE, MAP, EXECUTE, DUPLICATE, TRANSFER, WAIT, INSPECT, MANAGE, SPAWN, SPAWN_AS,
-            HARDWARE, APP, CODE, POWER,
+            HARDWARE, APP, CODE, POWER, SET_CLOCK,
         ];
         for (i, right) in all.into_iter().enumerate() {
             assert_eq!(right, 1 << i);
@@ -2610,7 +2638,8 @@ mod tests {
         assert_eq!(APP, 1 << 12);
         assert_eq!(CODE, 1 << 13);
         assert_eq!(POWER, 1 << 14);
-        assert_eq!(ALL, (1 << 15) - 1);
+        assert_eq!(SET_CLOCK, 1 << 15);
+        assert_eq!(ALL, (1 << 16) - 1);
     }
 
     #[test]
@@ -3657,6 +3686,7 @@ mod tests {
                 HANDLE_KIND_FRAMEBUFFER,
                 HANDLE_KIND_STREAM,
                 HANDLE_KIND_SUSPEND_TOKEN,
+                HANDLE_KIND_CLOCK_AUTHORITY,
             ],
             core::array::from_fn(|i| i as u32 + 1)
         );
@@ -3942,21 +3972,35 @@ mod tests {
     #[test]
     fn rights_all_holds_code() {
         assert_eq!(rights::ALL & rights::CODE, rights::CODE);
-        assert_eq!(rights::ALL >> 15, 0);
-        assert_eq!(rights::ALL.count_ones(), 15);
+        assert_eq!(rights::ALL >> 16, 0);
+        assert_eq!(rights::ALL.count_ones(), 16);
     }
 
-    /// The shutdown phase: `POWER` (the newest right) and the power authority's rights, which
+    /// The shutdown phase: `POWER` and the power authority's rights, which
     /// are `POWER` alone (no `DUPLICATE`, no `TRANSFER`: init cannot pass it on), and the
     /// `system_power` call's number and operations.
     #[test]
     fn power_right_and_all() {
         assert_eq!(rights::POWER, 1 << 14);
-        assert_eq!(rights::ALL, (1 << 15) - 1);
         assert_eq!(rights::ALL & rights::POWER, rights::POWER);
         assert_eq!(POWER_AUTHORITY_RIGHTS, rights::POWER);
         assert_eq!(SYS_SYSTEM_POWER, 79);
         assert_eq!((POWER_OFF, RESTART), (1, 2));
+    }
+
+    /// Phase 12 part A: the wall clock's two calls, the right to set it (the newest right), the
+    /// clock authority's kind and its rights: `DUPLICATE` and `TRANSFER` too, unlike the power
+    /// authority's, as init hands it on to the one service that sets the clock.
+    #[test]
+    fn wall_clock_numbers_are_stable() {
+        assert_eq!((SYS_WALL_CLOCK_GET, SYS_WALL_CLOCK_SET), (84, 85));
+        assert_eq!(rights::SET_CLOCK, 1 << 15);
+        assert_eq!(rights::ALL, (1 << 16) - 1);
+        assert_eq!(HANDLE_KIND_CLOCK_AUTHORITY, 23);
+        assert_eq!(
+            CLOCK_AUTHORITY_RIGHTS,
+            rights::SET_CLOCK | rights::DUPLICATE | rights::TRANSFER
+        );
     }
 
     /// Every system call has a number of its own, and the retired wait-set numbers (10..=13)
@@ -4043,6 +4087,8 @@ mod tests {
             SYS_STREAM_INFO,
             SYS_HANDLE_INFO,
             SYS_STREAM_PEEK,
+            SYS_WALL_CLOCK_GET,
+            SYS_WALL_CLOCK_SET,
         ];
         for (i, a) in all.iter().enumerate() {
             assert!(!(10..=13).contains(a), "{a} is a retired number");
@@ -4050,7 +4096,7 @@ mod tests {
                 assert_ne!(a, b, "two calls share number {a}");
             }
         }
-        assert_eq!(all.iter().max(), Some(&SYS_STREAM_PEEK));
+        assert_eq!(all.iter().max(), Some(&SYS_WALL_CLOCK_SET));
     }
 
     /// A frozen object's handle never has `WRITE` (invariant M15), and the authority's has

@@ -11,6 +11,7 @@ mod power;
 pub(crate) mod process;
 mod stream;
 pub(crate) mod thread;
+mod wall_clock;
 
 use core::fmt;
 
@@ -30,7 +31,7 @@ use sumi_abi::{
     SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VM_GIVE_BACK,
     SYS_VM_PROTECT, SYS_VM_UNMAP, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_CREATE_ON_TOUCH,
     SYS_VMO_FREEZE, SYS_VMO_MAP, SYS_VMO_MAP_RANGE, SYS_VMO_READ, SYS_VMO_SLICE, SYS_VMO_UNMAP,
-    SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_WALL_CLOCK_GET, SYS_WALL_CLOCK_SET, SYS_YIELD,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -60,6 +61,7 @@ use self::stream::{stream_create, stream_info, stream_peek, stream_read, stream_
 use self::thread::{
     futex_wait, futex_wake, thread_create, thread_self, thread_set_priority, thread_status,
 };
+use self::wall_clock::{wall_clock_get, wall_clock_set};
 use crate::object::Object;
 use crate::object::handle::HandleTable;
 use crate::user::usercopy::{check_user_bounds, copy_to_user};
@@ -160,6 +162,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_STREAM_INFO => stream_info(args[0], args[1]),
         SYS_RANDOM_GET => random_get(args[0], args[1]),
         SYS_SYSTEM_POWER => system_power(args[0], args[1]),
+        SYS_WALL_CLOCK_GET => wall_clock_get(),
+        SYS_WALL_CLOCK_SET => wall_clock_set(args[0], args[1]),
         #[cfg(feature = "ktest")]
         SYS_TEST_IRQ_ENABLED => Ok(crate::arch::interrupts::are_enabled() as u64),
         _ => Err(Error::BadSyscall),
@@ -179,7 +183,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
 /// (`Handle`: 16 bits of slot and 47 of generation, invariant H8); a signal set, interrupt
 /// count, I/O port or PCI configuration value, or a count of pinned pages; a user address
 /// below USER_TOP; a pid; a count of processes, of threads woken or of pages a quota holds;
-/// nanoseconds since boot (below 2^63 for 292 years); or 0. A quota's count includes the pages
+/// nanoseconds since boot (below 2^63 for 292 years); the wall time (held at `i64::MAX`,
+/// `authority::wall_clock`); or 0. A quota's count includes the pages
 /// reserved for objects still being made, before their frames are charged
 /// (`Quota::reserve`); each such object is at most as large as the root job's frame limit
 /// (`MemoryObject::create_charged`), and a thread makes one at a time, so the count stays far
@@ -415,6 +420,7 @@ mod tests {
             SYS_STREAM_INFO,
             SYS_HANDLE_INFO,
             SYS_SYSTEM_POWER,
+            SYS_WALL_CLOCK_SET,
             sumi_abi::SYS_PROCESS_IMAGE,
         ] {
             assert_eq!(

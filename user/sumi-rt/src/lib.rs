@@ -71,6 +71,27 @@ pub use sumi_proto::startup::{Startup, split_bootstrap};
 
 pub use sumi_sys::*;
 
+/// How long [`wall_clock_wait`] sleeps between two tries.
+const WALL_CLOCK_RETRY_NS: u64 = 10_000_000;
+
+/// The wall time in nanoseconds since 1970 (UTC), waiting for it until `deadline_ns` (on the
+/// [`clock_get`] clock) while nobody has said yet what the time is: for a program that starts
+/// before the clock is set. `None` when the system has no date, which ends the wait at once,
+/// or when the deadline passes. A deadline already past tries once.
+pub fn wall_clock_wait(deadline_ns: u64) -> Option<u64> {
+    loop {
+        match wall_clock_get() {
+            Err(Error::ShouldWait) => {}
+            answer => return answer.ok().flatten(),
+        }
+        let left = deadline_ns.saturating_sub(clock_get());
+        if left == 0 {
+            return None;
+        }
+        supervise::sleep(left.min(WALL_CLOCK_RETRY_NS));
+    }
+}
+
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
 /// clearing `rbp` ends frame-pointer walks, and each `call` gives its callee the ABI's
 /// alignment. Left out under feature `no-entry` (C programs: `sumi-posix` has the entry point).
