@@ -32,6 +32,13 @@ The mark is not part of the name. Leave it out when you type the name.
 If you send the list to another command or to a file, it has neither marks nor
 colours, so `ls | grep notes` sees the plain names.
 
+![A terminal lists hello in green followed by a star, letters and photos in blue, each followed by a slash, and notes.txt and todo.md with no colour or mark. The service /svc/dns is in magenta followed by an equals sign. The output of ls piped to grep notes is notes.txt, with no colour or mark.](assets/ls.png)
+
+**Figure 1. Marks, colours and a plain list.** This x86_64 test build
+lists two folders, a program and two other files, then a service. In the
+last command the list goes to `grep`, so the name comes out plain. Your
+files will differ.
+
 ## See the plain list once
 
 Put `command` in front:
