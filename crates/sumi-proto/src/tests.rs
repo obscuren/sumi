@@ -5853,3 +5853,24 @@ fn failed_reason_bounded() {
     with_ok[8..12].copy_from_slice(&OK.to_le_bytes());
     assert_eq!(Failed::decode(&with_ok), Err(BAD_MESSAGE));
 }
+
+/// `Failed` gets every check a message does, truncation and random input included, though its
+/// header is the refused request's.
+#[test]
+fn failed_truncated_or_random_is_refused() {
+    use crate::UNAVAILABLE;
+    use crate::net::{self, Failed};
+    for (seed, ordinal, reason) in [
+        (0x5EED_FA11, net::SAVE, "refused at boot (line 2)"),
+        (0x5EED_FA12, net::CONFIGURE, ""),
+    ] {
+        let failed = Failed {
+            reason: reason.into(),
+        };
+        check(
+            seed,
+            |buf| failed.encode(ordinal, UNAVAILABLE, buf),
+            |buf| Failed::decode(buf).map(|f| f == failed),
+        );
+    }
+}

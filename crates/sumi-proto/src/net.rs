@@ -16,15 +16,17 @@
 //! [`Connected`]. `netd` queues an [`Error`] before it closes a socket's stream ends, so a
 //! client that reads end of input finds it there (spec §5.3).
 //!
-//! On `/admin/net` there are [`Grant`], [`Configure`] and [`Sockets`]. A **grant** (spec §5.4)
-//! is a channel `netd` serves, made by [`Grant`] for one app. A **listen grant** is shown, not
-//! spoken on: its holder passes its client end in [`Bind`] on a socket of that app, `netd`
-//! recognises it (the kernel's `handle_info`: the end's peer is a grant end `netd` serves),
-//! lets the socket bind the grant's protocol and port outside loopback, and hands the end back
-//! in the reply, so the holder keeps it for the next socket. On a listen grant itself only
-//! [`GetStatus`] is taken. A **configure grant** takes [`Configure`] for its interface. Who may
-//! send what is `netd`'s to decide by the connection a request arrives on and the grant a
-//! `Bind` shows, never by the stamp's uid; the codec checks only the form.
+//! On `/admin/net` there are [`Grant`], [`Configure`], [`Save`], [`Renew`] and [`Sockets`]. A
+//! **grant** (spec §5.4) is a channel `netd` serves, made by [`Grant`] for one app. A **listen
+//! grant** is shown, not spoken on: its holder passes its client end in [`Bind`] on a socket of
+//! that app, `netd` recognises it (the kernel's `handle_info`: the end's peer is a grant end
+//! `netd` serves), lets the socket bind the grant's protocol and port outside loopback, and
+//! hands the end back in the reply, so the holder keeps it for the next socket. On a listen
+//! grant itself only [`GetStatus`] is taken. A **configure grant** takes [`Configure`] and
+//! [`Renew`] for its interface, and [`Save`], which writes every interface's settings. A
+//! refused `Configure` or `Save` may say why ([`Failed`]); a refused `Renew` is a bare status.
+//! Who may send what is `netd`'s to decide by the connection a request arrives on and the grant
+//! a `Bind` shows, never by the stamp's uid; the codec checks only the form.
 //!
 //! Addresses are IPv4 ([`Ipv4`], network order); ports are host numbers, little-endian on the
 //! wire like every other field. An `Option` is a bool byte and, when present, the value. Byte
@@ -49,6 +51,8 @@ pub const ADMIN_NODE: &str = "admin";
 pub const SOCKET: u32 = 0x1700;
 /// [`GetStatus`] and its reply [`StatusReply`].
 pub const STATUS: u32 = 0x1701;
+/// [`Grants`] and its reply [`GrantList`]: asked on a plain connection, like [`STATUS`].
+pub const GRANTS: u32 = 0x1702;
 /// [`Connect`] (answered by a bare status header).
 pub const CONNECT: u32 = 0x1710;
 /// [`Bind`] (answered by a bare status header).
@@ -87,8 +91,6 @@ pub const SOCKETS: u32 = 0x1782;
 pub const SAVE: u32 = 0x1783;
 /// [`Renew`] (answered by a bare status header).
 pub const RENEW: u32 = 0x1784;
-/// [`Grants`] and its reply [`GrantList`]: asked on a plain connection, like [`STATUS`].
-pub const GRANTS: u32 = 0x1702;
 
 /// The most interfaces in a [`StatusReply`]: `lo` and one per frame device.
 pub const MAX_IFACES: usize = 4;

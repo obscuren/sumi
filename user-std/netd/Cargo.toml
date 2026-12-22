@@ -27,7 +27,7 @@ smoltcp = { path = "../../third_party/smoltcp", default-features = false, featur
     "alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4",
     "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4",
     # Answers echo requests (R3): a compile-time switch, so `netd` drops the requests it must
-    # not answer before smoltcp sees them (`iface::drops_echo_request`).
+    # not answer before smoltcp sees them (`echo::drops_echo_request`).
     "auto-icmp-echo-reply",
 ] }
 

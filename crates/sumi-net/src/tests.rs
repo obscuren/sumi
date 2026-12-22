@@ -22,7 +22,7 @@ use sumi_proto::net::{
 use sumi_proto::net::{
     Configure, Failed, FileState, GrantList, Proto, Renew, Save, Setting, SocketList, SocketRow,
 };
-use sumi_proto::{BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, dns, from_error, kind};
+use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, dns, from_error, kind};
 
 use crate::{
     ConfigureGrant, INBOX_BYTES, INBOX_MAX, Kernel, Message, Net, NetError, TcpListener, TcpStream, UdpSocket,
@@ -1713,8 +1713,34 @@ fn refused_carries_the_reason() {
     );
 }
 
+/// A `Configure` refused with a reason is `Declined` with it, whatever the status; with a
+/// status alone it is that error, as a `Save` is.
 #[test]
-fn sockets_lists_own_app() {
+fn configure_refusal_carries_its_reason_too() {
+    let why = "net0 is down in /etc/net.conf; net save, then net up again";
+    for status in [UNAVAILABLE, from_error(Error::AccessDenied)] {
+        let fake = Fake::new(move |w: &mut World, req: &Written| {
+            let ordinal = req.header().ordinal;
+            let failed = Failed { reason: why.into() };
+            let m = event(|b| failed.encode(ordinal, status, b));
+            body_reply(w, req, m);
+        });
+        let grant = grant_of(&fake);
+        assert_eq!(
+            grant.configure("net0", Setting::Up, FOREVER),
+            Err(NetError::Declined(why.into()))
+        );
+        assert_eq!(grant.save(FOREVER), Err(NetError::Declined(why.into())));
+    }
+    let fake = Fake::new(|w: &mut World, req: &Written| status_reply(w, req, UNAVAILABLE));
+    let grant = grant_of(&fake);
+    assert_eq!(grant.save(FOREVER), Err(NetError::Unreachable));
+}
+
+/// `Net::sockets` asks `Sockets` on the plain connection and gives the list `netd` answered
+/// (whose rows it holds is `netd`'s to decide).
+#[test]
+fn sockets_are_asked_and_decoded() {
     let rows = SocketList {
         sockets: vec![SocketRow {
             app: 7,
@@ -1740,8 +1766,9 @@ fn sockets_lists_own_app() {
     });
 }
 
+/// `Net::grants` asks `Grants` on the plain connection and gives the list `netd` answered.
 #[test]
-fn grants_lists_own_app() {
+fn grants_are_asked_and_decoded() {
     let list = GrantList {
         grants: vec![(Proto::Tcp, 22), (Proto::Udp, 53)],
     };
@@ -1754,7 +1781,46 @@ fn grants_lists_own_app() {
     );
     let net = fake.net();
     assert_eq!(net.grants(FOREVER), Ok(list));
-    fake.with(|w| assert_eq!(w.written[0].header().ordinal, net::GRANTS));
+    // Sent on the plain connection.
+    fake.with(|w| {
+        assert_eq!(w.written[0].header().ordinal, net::GRANTS);
+        assert_eq!(w.written[0].on, net.conn);
+    });
+}
+
+/// A refused question is its status' error, not an empty list, and an `OK` with no list in it
+/// is a malformed answer; the connection answers the next question either way.
+#[test]
+fn refused_lists_are_errors() {
+    for (status, want) in [
+        (from_error(Error::AccessDenied), NetError::AccessDenied),
+        (UNAVAILABLE, NetError::Unreachable),
+        (BAD_MESSAGE, NetError::Invalid),
+        // The bare `OK` header.
+        (OK, NetError::Invalid),
+    ] {
+        let mut asked = 0;
+        let fake = Fake::new(move |w: &mut World, req: &Written| {
+            asked += 1;
+            match req.header().ordinal {
+                _ if asked <= 3 => status_reply(w, req, status),
+                net::SOCKETS => {
+                    let none = SocketList { sockets: vec![] };
+                    body_reply(w, req, event(|b| none.encode(b)));
+                }
+                _ => {
+                    let none = GrantList { grants: vec![] };
+                    body_reply(w, req, event(|b| none.encode(b)));
+                }
+            }
+        });
+        let net = fake.net();
+        assert_eq!(net.sockets(FOREVER), Err(want.clone()));
+        assert_eq!(net.grants(FOREVER), Err(want.clone()));
+        assert_eq!(net.status(FOREVER), Err(want));
+        assert_eq!(net.sockets(FOREVER), Ok(SocketList { sockets: vec![] }));
+        assert_eq!(net.grants(FOREVER), Ok(GrantList { grants: vec![] }));
+    }
 }
 
 /// Whether `T` may move to another thread.

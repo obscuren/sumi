@@ -52,7 +52,8 @@ use sumi_proto::netdev::{
 use sumi_proto::{BUSY, NOT_FOUND, OK, Status};
 
 use crate::Ipv4;
-use crate::iface::{Applied, drops_echo_request};
+use crate::echo::{broadcasts, drops_echo_request};
+use crate::iface::Applied;
 use crate::sys::Sys;
 
 /// The bytes of one slot.
@@ -157,9 +158,6 @@ pub struct Counters {
     pub rx_refused: u64,
 }
 
-/// The limited broadcast address.
-const LIMITED_BROADCAST: Ipv4 = [255, 255, 255, 255];
-
 /// `netd`'s side of one frame device (see the module docs).
 #[derive(Debug)]
 pub struct NetDevice {
@@ -192,7 +190,7 @@ pub struct NetDevice {
     /// [`drops_echo_request`] drops on the receive path (R3).
     answer_ping: bool,
     broadcasts: Vec<Ipv4>,
-    /// The interface's own address now: a frame from it is forged ([`forged_source`], R7).
+    /// The interface's own addresses now: a frame from one is forged ([`forged_source`], R7).
     own: Vec<Ipv4>,
 }
 
@@ -224,7 +222,7 @@ impl NetDevice {
             link_up: false,
             counters: Counters::default(),
             answer_ping: true,
-            broadcasts: vec![LIMITED_BROADCAST],
+            broadcasts: broadcasts(None),
             own: Vec::new(),
         }
     }
@@ -235,20 +233,13 @@ impl NetDevice {
         self
     }
 
-    /// What the receive path needs of the interface's address `applied`: the broadcast
-    /// addresses a ping to which is dropped (255.255.255.255 and the subnet broadcast of
-    /// `applied`; a /31 or /32 has none), and its own address, a source no frame from the wire
-    /// may carry ([`forged_source`]).
+    /// What the receive path needs of the address on the interface (`None` while it has none,
+    /// or is down): the broadcast addresses a ping to which is dropped ([`broadcasts`]), and
+    /// its own address, a source no frame from the wire may carry ([`forged_source`]). It
+    /// stands until the next call, driver restarts included.
     pub fn set_applied(&mut self, applied: Option<&Applied>) {
-        self.own.clear();
-        self.own.extend(applied.map(|a| a.addr));
-        self.broadcasts.clear();
-        self.broadcasts.push(LIMITED_BROADCAST);
-        if let Some(a) = applied.filter(|a| a.prefix <= 30) {
-            let host = u32::MAX >> a.prefix;
-            self.broadcasts
-                .push((u32::from_be_bytes(a.addr) | host).to_be_bytes());
-        }
+        self.own = applied.map(|a| a.addr).into_iter().collect();
+        self.broadcasts = broadcasts(applied.map(|a| (a.addr, a.prefix)));
     }
 
     pub fn phase(&self) -> Phase {

@@ -102,7 +102,7 @@ fn conf_parses_the_three_forms_and_refuses_the_rest() {
         ),
         ("net0 = static 10.0.2.15/24 mtu 1500\n", 1),
         (
-            "net0 = static 10.0.2.15/24 gateway 1.1.1.1 gateway 2.2.2.2\n",
+            "net0 = static 10.0.2.15/24 gateway 10.0.2.2 gateway 10.0.2.3\n",
             1,
         ),
         ("net0 = dhcp fallback\n", 1),
@@ -728,7 +728,7 @@ fn leading_zero_refuses_the_file() {
     ] {
         assert_eq!(parse(line).map_err(|e| e.line), Err(1), "{line}");
     }
-    assert!(parse("net0 = static 10.0.2.0/24 gateway 10.0.0.1 dns 10.0.0.3\n").is_ok());
+    assert!(parse("net0 = static 10.0.2.0/16 gateway 10.0.0.1 dns 10.0.0.3\n").is_ok());
     let (file, why) = FileRead::of(
         "/etc/net.conf",
         Ok("net0 = dhcp\nnet1 = static 010.0.2.15/24\n".into()),
@@ -896,7 +896,7 @@ fn ipv4_frame(proto: u8, icmp_type: u8, dst: [u8; 4], ihl: usize) -> Vec<u8> {
 /// broadcast address.
 #[test]
 fn drops_echo_request_matches_only_requests_to_us() {
-    use crate::iface::drops_echo_request;
+    use crate::echo::drops_echo_request;
     let bc: &[[u8; 4]] = &[[255, 255, 255, 255], [10, 0, 2, 255]];
     let us = [10, 0, 2, 15];
     let request = ipv4_frame(1, 8, us, 5);
@@ -935,10 +935,92 @@ fn drops_echo_request_matches_only_requests_to_us() {
     assert!(!drops_echo_request(&long, false, bc));
 }
 
+/// With answers off a request is dropped whatever its destination, one that is not this
+/// machine's included: smoltcp would not answer that one, but need not see it either.
+#[test]
+fn echo_requests_elsewhere_are_dropped_when_off() {
+    use crate::echo::{broadcasts, drops_echo_request};
+    let bc = broadcasts(Some(([10, 0, 2, 15], 24)));
+    for dst in [[10, 0, 2, 99], [10, 0, 3, 9], [8, 8, 8, 8], [224, 0, 0, 1]] {
+        assert!(drops_echo_request(&ipv4_frame(1, 8, dst, 5), false, &bc));
+        assert!(!drops_echo_request(&ipv4_frame(1, 8, dst, 5), true, &bc));
+    }
+}
+
+/// The broadcast addresses of an interface: always 255.255.255.255, and its network's, which
+/// a /31 and a /32 do not have.
+#[test]
+fn broadcasts_of_an_interface() {
+    use crate::echo::broadcasts;
+    const ALL: [u8; 4] = [255; 4];
+    assert_eq!(broadcasts(None), [ALL]);
+    for (prefix, own) in [
+        (24, Some([10, 0, 2, 255])),
+        (8, Some([10, 255, 255, 255])),
+        (30, Some([10, 0, 2, 7])),
+        (31, None),
+        (32, None),
+        (0, None),
+    ] {
+        let want: Vec<[u8; 4]> = [Some(ALL), own].into_iter().flatten().collect();
+        assert_eq!(broadcasts(Some(([10, 0, 2, 5], prefix))), want, "{prefix}");
+    }
+    assert_eq!(
+        broadcasts(Some(([127, 0, 0, 1], 8))),
+        [ALL, [127, 255, 255, 255]]
+    );
+}
+
+/// NET4 and NET10 at the frame: a source in 127/8 or one of the interface's own addresses is
+/// forged, whatever the protocol and header length; a neighbour's is not, nor anything that
+/// is no IPv4 packet or ends before its source address does.
+#[test]
+fn forged_source_reads_only_ipv4_sources() {
+    use crate::device::forged_source;
+    let own = [[10, 0, 2, 15]];
+    let from = |src: [u8; 4], proto, ihl| {
+        let mut f = ipv4_frame(proto, 8, [10, 0, 2, 15], ihl);
+        f[26..30].copy_from_slice(&src);
+        f
+    };
+    for (src, forged) in [
+        ([127, 0, 0, 1], true),
+        ([127, 255, 255, 255], true),
+        ([10, 0, 2, 15], true),
+        ([126, 255, 255, 255], false),
+        ([128, 0, 0, 1], false),
+        ([10, 0, 2, 14], false),
+        ([10, 0, 2, 16], false),
+        ([0, 0, 0, 0], false),
+    ] {
+        for (proto, ihl) in [(1, 5), (6, 5), (17, 5), (17, 15)] {
+            assert_eq!(
+                forged_source(&from(src, proto, ihl), &own),
+                forged,
+                "{src:?}"
+            );
+        }
+    }
+    // With no address only 127/8 is forged.
+    assert!(!forged_source(&from([10, 0, 2, 15], 17, 5), &[]));
+    assert!(forged_source(&from([127, 0, 0, 1], 17, 5), &[]));
+    let whole = from([127, 0, 0, 1], 17, 5);
+    for n in [0, 13, 14, 26, 29] {
+        assert!(!forged_source(&whole[..n], &own), "{n}");
+    }
+    assert!(forged_source(&whole[..30], &own));
+    // ARP and IPv6 carry their addresses elsewhere.
+    for ethertype in [[0x08, 0x06], [0x86, 0xdd]] {
+        let mut other = whole.clone();
+        other[12..14].copy_from_slice(&ethertype);
+        assert!(!forged_source(&other, &own));
+    }
+}
+
 /// R3: a request to a broadcast address is dropped whatever `answer_ping` says.
 #[test]
 fn broadcast_echo_always_dropped() {
-    use crate::iface::drops_echo_request;
+    use crate::echo::drops_echo_request;
     let bc: &[[u8; 4]] = &[[255, 255, 255, 255], [10, 0, 2, 255]];
     for dst in [[255, 255, 255, 255], [10, 0, 2, 255]] {
         for answer in [true, false] {
@@ -957,4 +1039,93 @@ fn broadcast_echo_always_dropped() {
         true,
         bc
     ));
+}
+
+/// A gateway that is not another machine on the interface's own network is refused, in the
+/// file with its line and in a `Configure` (`INVALID`, nothing changed): the interface's
+/// address itself, one outside the network (so any with a /32), and the network's own and
+/// broadcast addresses, which a /31 has none of.
+#[test]
+fn gateway_must_be_another_machine_on_the_network() {
+    use crate::configure::{FileRead, Settings, apply};
+    use crate::iface::Stack;
+    use sumi_proto::net::{Configure, Setting};
+    const WHY: &str = "the gateway is not another machine on the interface's network";
+    let cases: [([u8; 4], u8, [u8; 4], bool); 15] = [
+        ([10, 0, 2, 15], 24, [10, 0, 2, 2], true),
+        ([10, 0, 2, 15], 24, [10, 0, 2, 254], true),
+        ([10, 0, 2, 15], 24, [10, 0, 3, 1], false),
+        ([10, 0, 2, 15], 24, [192, 168, 1, 1], false),
+        ([10, 0, 2, 15], 24, [10, 0, 2, 15], false),
+        ([10, 0, 2, 15], 24, [10, 0, 2, 0], false),
+        ([10, 0, 2, 15], 24, [10, 0, 2, 255], false),
+        ([10, 0, 2, 15], 16, [10, 0, 3, 0], true),
+        ([10, 0, 2, 5], 30, [10, 0, 2, 6], true),
+        ([10, 0, 2, 5], 30, [10, 0, 2, 7], false),
+        ([10, 0, 2, 4], 31, [10, 0, 2, 5], true),
+        ([10, 0, 2, 5], 31, [10, 0, 2, 4], true),
+        ([10, 0, 2, 4], 32, [10, 0, 2, 5], false),
+        ([10, 0, 2, 4], 32, [10, 0, 2, 4], false),
+        ([10, 0, 2, 15], 0, [192, 168, 1, 1], true),
+    ];
+    for (addr, prefix, gateway, ok) in cases {
+        let dotted = crate::iface::dotted;
+        let fixed = format!("{}/{prefix} gateway {}", dotted(addr), dotted(gateway));
+        for setting in ["static", "down static", "dhcp fallback static"] {
+            let text = format!("# mine\nnet0 = {setting} {fixed}\n");
+            match parse(&text) {
+                Ok(_) => assert!(ok, "{text}"),
+                Err(e) => assert!(!ok && (e.line, e.why) == (2, WHY), "{text}{e:?}"),
+            }
+        }
+        let mut stack = Stack::new(&parse("").unwrap(), 1, 0);
+        let mut settings = Settings::new(FileRead::Missing);
+        let before = settings.running().clone();
+        let asked = Configure {
+            iface: "net0".into(),
+            setting: Setting::Static {
+                addr,
+                prefix,
+                gateway: Some(gateway),
+                dns: vec![],
+            },
+        };
+        let answer = apply(&mut stack, &mut settings, &asked, 0);
+        if ok {
+            assert_eq!(answer, Ok(true), "{fixed}");
+        } else {
+            assert_eq!(answer, Err(invalid()), "{fixed}");
+            assert_eq!(settings.running(), &before);
+            assert_eq!(stack.net0_conf(), before.get("net0").unwrap());
+        }
+    }
+}
+
+/// A file an earlier `netd` wrote with a gateway it now refuses: the whole file is refused at
+/// that line, so `net0` uses DHCP and `answer_ping` is its default, and `Save` leaves the file
+/// as it is until someone corrects it.
+#[test]
+fn file_with_an_unreachable_gateway_is_kept() {
+    use crate::configure::{FileRead, Outcome, Settings, save};
+    let text = "# Written by netd on net save: the settings running then.\n\
+                net0 = static 10.0.2.15/24 gateway 10.0.3.1\n\
+                answer_ping = no\n";
+    let (file, line) = FileRead::of("/etc/net.conf", Ok(text.into()));
+    assert_eq!(file, FileRead::Refused { line: 2 });
+    assert_eq!(
+        line.as_deref(),
+        Some(
+            "netd: /etc/net.conf line 2: the gateway is not another machine on the \
+             interface's network; net0 uses DHCP"
+        )
+    );
+    let mut settings = Settings::new(file);
+    assert!(settings.running().same_settings(&parse("").unwrap()));
+    let mut writes = 0;
+    let saved = save(&mut settings, |_| {
+        writes += 1;
+        Ok(())
+    });
+    assert_eq!(saved, Outcome::Failed("refused at boot (line 2)".into()));
+    assert_eq!(writes, 0);
 }

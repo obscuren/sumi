@@ -13,7 +13,10 @@
 //!   channel cannot take now is dropped and counted (UDP is lossy); a datagram never waits
 //!   in `netd` for the client.
 //! - **Datagrams out** are refused `BUSY` while smoltcp's send buffer is full, and `INVALID`
-//!   past what the route carries in one packet (no IP fragmentation: [`max_payload`]).
+//!   past what the route carries in one packet (no IP fragmentation: [`max_payload`]). One
+//!   whose next hop answers no ARP waits there until it is answered or the socket closes, and
+//!   so does everything sent after it, whatever its destination. (It also holds up the new
+//!   neighbours of other sockets: invariant NET6.)
 //!
 //! Buffers: [`UDP_BUFFER`] bytes each way per smoltcp socket, charged at the bind for every
 //! interface the socket serves.

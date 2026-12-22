@@ -15,9 +15,11 @@
 //!   `net0` up again after the first.
 //! - **Leases are untrusted.** A lease is applied only if its address, and its gateway if it
 //!   names one, are a host's (`conf`'s rule: not 0/8, 127/8 or 224/3); otherwise it is logged
-//!   and ignored. A DNS server outside `conf`'s DNS rule (0/8, 224/3) is logged and left out.
-//!   So `net0` never holds a loopback address, and since `any_ip` is never set it takes no
-//!   packet for 127.0.0.0/8: loopback is `lo`'s alone.
+//!   and ignored. A gateway that is not on the lease's own network cannot be used
+//!   ([`gateway_on_network`]): the lease is applied, this is logged, and [`Stack::route`] has
+//!   no way beyond the network. A DNS server outside `conf`'s DNS rule (0/8, 224/3) is logged
+//!   and left out. So `net0` never holds a loopback address, and since `any_ip` is never set
+//!   it takes no packet for 127.0.0.0/8: loopback is `lo`'s alone.
 //! - **Who may bind** ([`crate::access::may_bind`]) is decided over [`Stack::frame_addrs`]:
 //!   the frame devices' addresses, never `lo`'s.
 //! - **Changes** (`Configure`, [`crate::configure`]): [`Stack::reconfigure`] replaces `net0`'s
@@ -33,11 +35,12 @@
 //!   waiting for an unrelated wake, so loopback TCP does not stall (Task 6 review).
 //! - **Own addresses** (ruling R7, invariant NET10): traffic to one of `net0`'s addresses is
 //!   delivered through `lo`, as other systems do, never sent on the wire. [`Stack::route`]
-//!   picks `lo` for it, and `lo` holds `net0`'s applied addresses as `/32`s beside
-//!   127.0.0.1/8 while they apply (`Stack::sync_lo_addrs`, the one place they are kept in
-//!   step). A socket bound to `net0`'s address sits in both socket sets
-//!   ([`crate::tcp::Listener::serves`]). Who may bind is unchanged: still decided over
-//!   [`Stack::frame_addrs`], so `lo` holding the address makes it no loopback address.
+//!   picks `lo` for it, and `lo` holds the address `net0` has now as a `/32` beside
+//!   127.0.0.1/8. `Stack::place_address` puts it on `net0`, on `lo` and in the device's
+//!   filters together, and takes it off all three when `net0` loses it or goes down. A socket
+//!   bound to `net0`'s address sits in both socket sets ([`crate::tcp::Listener::serves`]).
+//!   Who may bind is unchanged: still decided over [`Stack::frame_addrs`]
+//!   ([`crate::access::may_bind`]), so `lo` holding the address makes it no loopback address.
 //! - **Sockets** live in each interface's socket set ([`Which`]); `crate::sockets` adds and
 //!   removes them through [`Stack::parts`] and [`Stack::sockets`].
 //!
@@ -54,8 +57,9 @@ use sumi_abi::{Error, Handle};
 use sumi_proto::net::Iface;
 
 use crate::Ipv4;
-use crate::conf::{IfaceConf, NetConf, Static, dns_address, host_address};
+use crate::conf::{IfaceConf, NetConf, Static, dns_address, gateway_on_network, host_address};
 use crate::device::{NetDevice, Note};
+use crate::echo::{broadcasts, drops_echo_request};
 use crate::sys::Sys;
 
 /// How long DHCP may go unanswered before a written fallback is applied.
@@ -168,6 +172,19 @@ impl Applied {
             dns: s.dns.clone(),
             source,
         }
+    }
+
+    fn cidr(&self) -> Ipv4Cidr {
+        Ipv4Cidr::new(Ipv4Address::from(self.addr), self.prefix)
+    }
+
+    /// Whether a packet to `dst` has a next hop: `dst` itself on the network, or a gateway the
+    /// interface can use ([`gateway_on_network`]; a lease may bring one it cannot).
+    fn reaches(&self, dst: Ipv4) -> bool {
+        self.cidr().contains_addr(&Ipv4Address::from(dst))
+            || self
+                .gateway
+                .is_some_and(|g| gateway_on_network(self.addr, self.prefix, g))
     }
 
     /// `A.B.C.D/N [gateway G] [dns D …]`.
@@ -306,10 +323,8 @@ fn apply(iface: &mut Interface, applied: Option<&Applied>) {
     iface.update_ip_addrs(|addrs| {
         addrs.clear();
         if let Some(a) = applied {
-            let [b0, b1, b2, b3] = a.addr;
-            let cidr = Ipv4Cidr::new(Ipv4Address::new(b0, b1, b2, b3), a.prefix);
             // One address in an empty list: always fits.
-            let _ = addrs.push(IpCidr::Ipv4(cidr));
+            let _ = addrs.push(IpCidr::Ipv4(a.cidr()));
         }
     });
     let routes = iface.routes_mut();
@@ -334,52 +349,33 @@ impl Which {
 
 /// `lo`'s device: what it sends is queued and received at the next poll, in order (as
 /// smoltcp's `Loopback`, but with the queue in sight; module docs, "Loopback").
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LoopDev {
     queue: VecDeque<Vec<u8>>,
-    /// Whether a ping is answered ([`drops_echo_request`]); set by [`Stack`] from the
-    /// settings. `Default` is `false` here, `Stack::new` sets it from the file.
+    /// Whether a ping is answered, and 127/8's broadcast addresses: what
+    /// [`drops_echo_request`] drops.
     answer_ping: bool,
+    broadcasts: Vec<Ipv4>,
 }
 
-/// `lo`'s broadcast addresses: the limited broadcast and 127/8's.
-const LO_BROADCASTS: [Ipv4; 2] = [[255, 255, 255, 255], [127, 255, 255, 255]];
+/// `lo`'s own address and prefix length.
+const LO_ADDR: (Ipv4, u8) = ([127, 0, 0, 1], 8);
 
-/// Whether `frame` is an IPv4 ICMP echo request ([`drops_echo_request`] drops it): `netd`
-/// answers pings only through smoltcp's `auto-icmp-echo-reply`, a compile-time feature with
-/// no runtime switch (R3, invariant NET8), so the frames it must not answer are dropped
-/// before smoltcp sees them, on `net0`'s receive path and on `lo`'s queue.
-///
-/// True for an echo request (IPv4, ICMP type 8) when `answer` is false, and, whatever
-/// `answer` says, when its destination is one of `broadcasts` (255.255.255.255 and the
-/// interface's subnet broadcast): as Linux does by default (`icmp_echo_ignore_broadcasts`),
-/// since smoltcp would otherwise answer a broadcast request. Anything else, a reply, another
-/// ICMP type or protocol, another EtherType, or a frame too short to tell, is not dropped.
-pub fn drops_echo_request(frame: &[u8], answer: bool, broadcasts: &[Ipv4]) -> bool {
-    const ETHERTYPE_IPV4: [u8; 2] = [0x08, 0x00];
-    const ICMP: u8 = 1;
-    const ECHO_REQUEST: u8 = 8;
-    const IP: usize = 14;
-    if frame.len() < IP + 20 || frame[12..14] != ETHERTYPE_IPV4 || frame[IP] >> 4 != 4 {
-        return false;
-    }
-    let header = usize::from(frame[IP] & 0x0f) * 4;
-    if header < 20 || frame.len() <= IP + header || frame[IP + 9] != ICMP {
-        return false;
-    }
-    if frame[IP + header] != ECHO_REQUEST {
-        return false;
-    }
-    let dst: Ipv4 = [
-        frame[IP + 16],
-        frame[IP + 17],
-        frame[IP + 18],
-        frame[IP + 19],
-    ];
-    !answer || broadcasts.contains(&dst)
+fn lo_cidr() -> IpCidr {
+    let (addr, prefix) = LO_ADDR;
+    IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::from(addr), prefix))
 }
 
 impl LoopDev {
+    /// An empty queue; pings are answered or not (`answer_ping`, R3).
+    pub fn new(answer_ping: bool) -> LoopDev {
+        LoopDev {
+            queue: VecDeque::new(),
+            answer_ping,
+            broadcasts: broadcasts(Some(LO_ADDR)),
+        }
+    }
+
     /// Whether frames wait to be received.
     pub fn busy(&self) -> bool {
         !self.queue.is_empty()
@@ -419,7 +415,7 @@ impl phy::Device for LoopDev {
 
     fn receive(&mut self, _: Instant) -> Option<(LoRx, LoTx<'_>)> {
         while let Some(frame) = self.queue.pop_front() {
-            if drops_echo_request(&frame, self.answer_ping, &LO_BROADCASTS) {
+            if drops_echo_request(&frame, self.answer_ping, &self.broadcasts) {
                 continue;
             }
             return Some((LoRx(frame), LoTx(&mut self.queue)));
@@ -481,15 +477,12 @@ impl Stack {
     /// `lo` alone (`net0` comes with its device), with `conf`'s settings for `net0` (down if
     /// its line is marked so) and smoltcp's random seed.
     pub fn new(conf: &NetConf, seed: u64, now: u64) -> Stack {
-        let mut dev = LoopDev {
-            answer_ping: conf.answer_ping(),
-            ..LoopDev::default()
-        };
+        let mut dev = LoopDev::new(conf.answer_ping());
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(LO_MAC)));
         config.random_seed = seed;
         let mut iface = Interface::new(config, &mut dev, instant(now));
         iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8)));
+            let _ = addrs.push(lo_cidr());
         });
         Stack {
             lo: Lo {
@@ -572,28 +565,37 @@ impl Stack {
             socket.reset();
             n.dhcp = Some(n.sockets.add(socket));
         }
-        apply(
-            &mut n.iface,
-            if down { None } else { n.addressing.applied() },
-        );
-        self.sync_lo_addrs();
+        self.place_address();
     }
 
-    /// Gives `lo` `net0`'s addresses now as `/32`s beside 127.0.0.1/8 (R7, module docs
-    /// "Own addresses"), dropping any `net0` no longer holds. The one place `lo`'s addresses
-    /// follow `net0`'s: called wherever `net0`'s are applied ([`apply`]). smoltcp's default
-    /// of two addresses per interface fits 127.0.0.1/8 and `net0`'s one address.
-    fn sync_lo_addrs(&mut self) {
-        let own = self.frame_addrs();
+    /// The address `net0` has now: none before its device answered, while it waits for DHCP,
+    /// or while it is down.
+    fn applied(&self) -> Option<&Applied> {
+        let n = self.net0.as_ref().filter(|_| !self.down)?;
+        n.addressing.applied()
+    }
+
+    /// Puts the address `net0` has now ([`Stack::applied`]) wherever it belongs, taking the
+    /// one before off: on `net0` with its default route, on `lo` as a `/32` beside 127.0.0.1/8
+    /// (R7, module docs "Own addresses"), and in what the frame device drops
+    /// ([`NetDevice::set_applied`]). Called whenever `net0`'s address or its being down may
+    /// have changed, so the three never disagree.
+    fn place_address(&mut self) {
+        let applied = self.applied().cloned();
+        if let Some(n) = &mut self.net0 {
+            apply(&mut n.iface, applied.as_ref());
+        }
         self.lo.iface.update_ip_addrs(|addrs| {
             addrs.clear();
-            let _ = addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8)));
-            for [b0, b1, b2, b3] in own {
-                let cidr = Ipv4Cidr::new(Ipv4Address::new(b0, b1, b2, b3), 32);
-                // `net0` holds one address: it fits beside 127.0.0.1/8.
-                let _ = addrs.push(IpCidr::Ipv4(cidr));
+            let _ = addrs.push(lo_cidr());
+            if let Some(a) = &applied {
+                let own = Ipv4Cidr::new(Ipv4Address::from(a.addr), 32);
+                // smoltcp's default of two addresses per interface fits both.
+                let pushed = addrs.push(IpCidr::Ipv4(own));
+                debug_assert!(pushed.is_ok(), "no room for net0's address on lo");
             }
         });
+        self.dev.set_applied(applied.as_ref());
     }
 
     /// The log lines since the last call.
@@ -688,7 +690,7 @@ impl Stack {
         }
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         config.random_seed = self.seed ^ 0x6e65_7430;
-        let mut iface = Interface::new(config, &mut self.dev.phy(sys), instant(now));
+        let iface = Interface::new(config, &mut self.dev.phy(sys), instant(now));
         let mut sockets = SocketSet::new(Vec::new());
         let addressing = Addressing::new(self.conf.clone(), now);
         let mut socket = dhcpv4::Socket::new();
@@ -700,15 +702,6 @@ impl Stack {
         } else {
             (None, Some(socket))
         };
-        let applied = if self.down {
-            None
-        } else {
-            addressing.applied()
-        };
-        apply(&mut iface, applied);
-        if let Some(a) = applied {
-            self.log.push(format!("netd: {NET0} static {}", a.text()));
-        }
         self.net0 = Some(Net0 {
             iface,
             sockets,
@@ -717,7 +710,10 @@ impl Stack {
             addressing,
             mac,
         });
-        self.sync_lo_addrs();
+        self.place_address();
+        if let Some(a) = self.applied().map(Applied::text) {
+            self.log.push(format!("netd: {NET0} static {a}"));
+        }
     }
 
     /// A lease from the DHCP client: checked, then applied or ignored (module docs).
@@ -738,16 +734,23 @@ impl Stack {
                         dotted(d)
                     ));
                 }
+                if let Some(g) = lease.gateway
+                    && !gateway_on_network(lease.addr, lease.prefix, g)
+                {
+                    self.log.push(format!(
+                        "netd: {NET0} lease: gateway {} not used: not on the network of {offered}",
+                        dotted(g)
+                    ));
+                }
                 let lease_s = lease.lease_s;
                 n.addressing.lease(lease, now);
-                apply(&mut n.iface, n.addressing.applied());
-                if let Some(a) = n.addressing.applied() {
+                self.place_address();
+                if let Some(a) = self.applied().map(Applied::text) {
                     self.log
-                        .push(format!("netd: {NET0} lease {} ({lease_s} s)", a.text()));
+                        .push(format!("netd: {NET0} lease {a} ({lease_s} s)"));
                 }
             }
         }
-        self.sync_lo_addrs();
     }
 
     /// The DHCP client lost its lease.
@@ -755,9 +758,8 @@ impl Stack {
         if let Some(n) = &mut self.net0
             && n.addressing.lost(now)
         {
-            apply(&mut n.iface, None);
+            self.place_address();
             self.log.push(format!("netd: {NET0} lease lost"));
-            self.sync_lo_addrs();
         }
     }
 
@@ -776,7 +778,6 @@ impl Stack {
         self.dev.tick(sys, now);
         let mut event = None;
         if let Some(n) = &mut self.net0 {
-            self.dev.set_applied(n.addressing.applied());
             n.iface.poll(t, &mut self.dev.phy(sys), &mut n.sockets);
             if let Some(h) = n.dhcp {
                 event = match n.sockets.get_mut::<dhcpv4::Socket>(h).poll() {
@@ -807,19 +808,16 @@ impl Stack {
             && !self.down
             && n.addressing.tick(now)
         {
-            apply(&mut n.iface, n.addressing.applied());
-            if let Some(a) = n.addressing.applied() {
+            self.place_address();
+            if let Some(a) = self.applied().map(Applied::text) {
                 self.log.push(format!(
-                    "netd: {NET0} fallback {} (no DHCP answer in {} s)",
-                    a.text(),
+                    "netd: {NET0} fallback {a} (no DHCP answer in {} s)",
                     FALLBACK_AFTER_NS / NS_PER_S
                 ));
             }
-            self.sync_lo_addrs();
         }
         // What this turn queued on `net0` goes out now.
         if let Some(n) = &mut self.net0 {
-            self.dev.set_applied(n.addressing.applied());
             n.iface.poll(t, &mut self.dev.phy(sys), &mut n.sockets);
         }
         self.dev.flush(sys);
@@ -888,16 +886,17 @@ impl Stack {
     }
 
     /// The interface a packet to `dst` leaves by: `lo` for 127.0.0.0/8 and for `net0`'s own
-    /// addresses (R7, module docs "Own addresses"); `net0` for anything else while it has an
-    /// address; `None` (no route) otherwise.
+    /// address (R7, module docs "Own addresses"); `net0` for the rest of its network, and for
+    /// anything else while it has a gateway it can use; `None` (no route) otherwise. A packet
+    /// smoltcp has no route for would wait in its socket for good, so every request asks here
+    /// first: with no route an echo and a datagram are `UNAVAILABLE` and a connect
+    /// `Unreachable`.
     pub fn route(&self, dst: Ipv4) -> Option<Which> {
-        let own = self.frame_addrs();
-        if dst[0] == 127 || own.contains(&dst) {
-            Some(Which::Lo)
-        } else if !own.is_empty() {
-            Some(Which::Net0)
-        } else {
-            None
+        match self.applied() {
+            _ if dst[0] == 127 => Some(Which::Lo),
+            Some(a) if a.addr == dst => Some(Which::Lo),
+            Some(a) if a.reaches(dst) => Some(Which::Net0),
+            _ => None,
         }
     }
 
@@ -919,11 +918,7 @@ impl Stack {
             driver_restarts: 0,
         }];
         if let Some(n) = &self.net0 {
-            let applied = if self.down {
-                None
-            } else {
-                n.addressing.applied()
-            };
+            let applied = self.applied();
             let c = self.dev.counters();
             let (dhcp, lease_s) = match applied.map(|a| a.source) {
                 Some(Source::Dhcp { since, lease_s }) => {
@@ -1425,7 +1420,10 @@ mod tests {
         stack.poll(&mut fake, 30 * S);
         let before = transmits(&fake, CONN);
         stack.take_log();
-        assert_eq!(crate::configure::renew(&mut stack, NET0, 30 * S), Ok(()));
+        assert_eq!(
+            crate::configure::renew(&mut stack, NET0, false, 30 * S),
+            Ok(())
+        );
         assert!(stack.frame_addrs().is_empty(), "the lease goes");
         assert!(!net0(&stack, 30 * S).dhcp);
         assert!(stack.net0.as_ref().unwrap().dhcp.is_some());

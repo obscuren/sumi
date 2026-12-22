@@ -2450,10 +2450,18 @@ Sumi a read-only pool or view answers `ACCESS_DENIED`, read as
 failure its error. A failed `Save` leaves no `net.conf.new` and changes
 nothing running. `/etc/net.conf` refuses an address part or a prefix
 length with a leading zero (`010.0.2.15`, `/024`; a lone `0` and `/0` are
-fine) with its line. `Renew` starts `net0`'s DHCP client over (the lease
-held goes, its address dropped until a new lease comes; a lease is asked
-for at once); on a static interface or one taken down it is `INVALID`, on `lo`
-`INVALID`, on a name that is no interface `NOT_FOUND`. A `Configure` that
+fine) with its line, and a gateway that is not another machine on the
+interface's own network (the interface's own address, the network's own or
+broadcast address, any address outside it, and so any gateway with a
+`/32`): `netd` cannot reach one, since smoltcp takes no ARP reply from
+outside the network. A `Configure` with such a gateway is `INVALID` from
+every caller and changes nothing, so `Save` never writes one. `Renew`
+starts `net0`'s DHCP client over (the lease held goes, its address dropped
+until a new lease comes; a lease is asked for at once); on a static
+interface or one taken down it is `INVALID`, on `lo` `INVALID`, on a name
+that is no interface `NOT_FOUND`, and so on `net0` where `netd` started
+without a device: no lease would come.
+A `Configure` that
 changes nothing (`Dhcp` on DHCP with no DNS servers set by hand, `Down`
 when down, `Up` when up) changes nothing; `Dhcp` on `dhcp dns D …`
 (milestone 3 Task 5) drops the line's servers, since `Dhcp` carries none,
@@ -2481,13 +2489,13 @@ replies gets no endless exchange.
 `user-std/netd/src/access.rs`; `FileRead::of`, `Settings`,
 `Settings::file_state`, `apply`, `configure`, `up_without_device`,
 `save` and `renew` in `user-std/netd/src/configure.rs`;
-`NetConf::same_settings`, `NetConf::text`, `save` and `parse_ipv4` in
-`user-std/netd/src/conf.rs`; `Stack::renew_lease` in
+`NetConf::same_settings`, `NetConf::text`, `save`, `parse_ipv4` and
+`gateway_on_network` in `user-std/netd/src/conf.rs`; `Stack::renew_lease` in
 `user-std/netd/src/iface.rs`; `is_request`, `get_status` and
 `outcome_reply` in `user-std/netd/src/serve.rs`; `Table::open`, `Table::rows`,
 `Table::packet` and `Table::request` in `user-std/netd/src/sockets.rs`;
 the wiring (`Conn`, `serve_grants`, `Netd::configure`, `Netd::save`,
-`read_settings`) in `user-std/netd/src/program.rs`.
+`Netd::renew`, `read_settings`) in `user-std/netd/src/program.rs`.
 *Checked by* — `grant_is_for_one_action_and_app`,
 `listen_grant_takes_only_get_status`,
 `configure_grant_is_for_its_interface`, `plain_connection_lists_only_its_app`,
@@ -2502,7 +2510,9 @@ the wiring (`Conn`, `serve_grants`, `Netd::configure`, `Netd::save`,
 `save_failure_leaves_running_settings`, `up_without_device_under_r2`,
 `grants_lists_own_app_only`, `save_and_renew_need_a_grant`,
 `renew_on_another_interfaces_grant_is_denied`, `renew_restarts_dhcp`,
-`renew_on_static_is_invalid`, `leading_zero_refuses_the_file`,
+`renew_on_static_is_invalid`, `renew_without_a_device_is_not_found`,
+`gateway_must_be_another_machine_on_the_network`,
+`file_with_an_unreachable_gateway_is_kept`, `leading_zero_refuses_the_file`,
 `refused_file_is_reported`, `missing_file_is_missing`,
 `missing_file_then_change_is_differs`, `leading_zero_prefix_refuses_the_file`,
 `plain_connection_as_control_channel_never_loops` (plain and grant
@@ -2574,6 +2584,20 @@ the same turn they are made, so loopback never waits for an unrelated
 wake. Reopening `/dev/net0` after a driver restart sends the open and
 takes its answer on the port, so it never blocks the loop, and the
 driver's trouble is logged at most 8 lines per 10 s.
+**Known gap: one unanswered next hop holds up address resolution for the
+whole interface.** A datagram or an echo to a machine that answers no ARP waits
+in its socket until it is answered or the socket closes, with everything
+sent after it on that socket (32 datagrams or 8 echoes, `BUSY` past
+that). While it waits, smoltcp, which sends one ARP request a second for
+the whole interface, may give every one of them to that socket, so
+no app reaches a machine on `net0` that is not in the ARP cache yet or
+whose entry ran out (60 s without a packet from it), the gateway
+included. Machines in the cache are still reached. One `ping` of an
+absent address, left running, is enough. `lo` has the same gap: with a
+ping of 127.0.0.2 left waiting, a connection to 127.0.0.1 hangs once `lo`
+has been idle for 60 s. The fix is milestone 4 Task 17.
+Without anyone absent, several new neighbours are asked for one a second
+and all reached.
 
 *Where* — `Ledger`, `SOCKETS_PER_APP`, `SOCKETS_TOTAL`,
 `BUFFERS_PER_APP` and `BUFFERS_TOTAL` in `user-std/netd/src/limits.rs`,
@@ -2592,7 +2616,9 @@ decision's and the table's), `connect_refuses_bad_stream_ends`,
 `replies_read_back_never_loop`, `no_route_connect_holds_its_streams`,
 `listen_backlog_zero_is_refused`, `accepted_replies_respect_the_outbox`,
 `peer_fin_then_local_close_keeps_data`, `unread_bytes_outlive_time_wait`,
-`driver_trouble_is_rate_limited` (netd); `inbox_overflow_drops_by_count`,
+`driver_trouble_is_rate_limited`, `packets_wait_for_a_late_arp_answer`,
+`full_echo_socket_waits_for_the_driver`,
+`six_new_neighbours_are_all_reached` (netd); `inbox_overflow_drops_by_count`,
 `inbox_keeps_a_byte_budget` (sumi-net).
 *Status* — **tested** on the host. The reopen after a driver restart runs
 in the guest (x86 login boot, NET7); that it never blocks the loop while it
@@ -2662,7 +2688,11 @@ lease. The aarch64 login boot has the same step since its machine has the
 card (milestone 4 Task 16); it has not run there yet. The `netd` restart
 half has no guest step, by ruling: a session can restart `netd` only with
 `net up` on a machine without a card (`netd` exits, and `init` starts it
-again), and every boot of xtask's that runs `netd` has a card. On the host, `ping` going on
+again), and every boot of xtask's that runs `netd` has a card. `netd`
+without a card last ran in a guest on 22 December 2026, before milestone 4
+Task 16 gave the aarch64 machine its card; only host tests show it now
+(`up_without_device_under_r2`, `renew_without_a_device_is_not_found`).
+On the host, `ping` going on
 after it is `run_outlives_netd` (tools), over a stand-in for the network;
 that the real `ping` opens a new socket then is by reading only.
 
@@ -2686,15 +2716,17 @@ answers a broadcast ping. `net save` keeps `answer_ping = no`, and
 `Status` shows the running setting.
 
 *Where* — `Kind` in `crates/sumi-proto/src/net.rs`, `EchoSock` in
-`user-std/netd/src/echo.rs`, `Table::echo` in
+`user-std/netd/src/echo.rs`, with `drops_echo_request` and `broadcasts`;
+`Table::echo` in
 `user-std/netd/src/sockets.rs`; `NetConf::answer_ping` in
-`user-std/netd/src/conf.rs`; `drops_echo_request` and `LoopDev` in
-`user-std/netd/src/iface.rs`; `NetDevice::next_frame` in
+`user-std/netd/src/conf.rs`; `LoopDev` in `user-std/netd/src/iface.rs`; `NetDevice::next_frame` in
 `user-std/netd/src/device.rs`.
 *Checked by* — `echo_reply_only_to_its_id`, `answer_ping_parses`,
 `text_keeps_answer_ping`, `drops_echo_request_matches_only_requests_to_us`,
 `broadcast_echo_always_dropped`, `echo_request_answered_by_default`,
-`echo_request_dropped_when_off`, `net0_answers_pings_unless_off`; in the
+`echo_request_dropped_when_off`, `net0_answers_pings_unless_off`,
+`echo_requests_elsewhere_are_dropped_when_off`, `broadcasts_of_an_interface`,
+`client_pings_work_with_answers_off`; in the
 guest, `ping` in the login, `fude-net` and `graphical` boots.
 *Status* — **tested** on the host, and in the guest for echo with the
 setting at its default (22 December 2026, milestone 4 Task 12). In the x86
@@ -2800,14 +2832,18 @@ decision 1).
 A packet `netd` sends to one of `net0`'s addresses is delivered through
 `lo`, as other systems do (ruling R7), and the frame device never sends
 it. `Stack::route` picks `lo` for 127.0.0.0/8 and for every address
-`net0` holds now; anything else on `net0`'s subnet or beyond still leaves
-by `net0`. `lo` holds `net0`'s applied addresses as `/32` entries beside
+`net0` holds now; anything else on `net0`'s subnet leaves by `net0`, and
+so does the rest while `net0` has a gateway on that subnet; without one
+there is no route (`Unreachable` for a connection, `UNAVAILABLE` for a
+datagram and an echo). A lease's gateway off its subnet counts as none and
+is logged. `lo` holds `net0`'s applied addresses as `/32` entries beside
 127.0.0.1/8 while they apply and drops them when they go: a lost lease,
 `Down`, a reconfiguration, a new lease or the fallback. One function,
-`Stack::sync_lo_addrs`, keeps them in step, called wherever `net0`'s
-addresses are applied. Once `net0` loses an address, `lo` no longer
+`Stack::place_address`, puts the address `net0` has now (none while it is
+down) on `net0`, on `lo` and in the frame device's filters together,
+called wherever it may have changed. Once `net0` loses an address, `lo` no longer
 takes it: with no address left on `net0` a connection to it finds no
-route (`Unreachable`), and otherwise it leaves by `net0`. A socket
+route (`Unreachable`), and otherwise it is routed as any other. A socket
 bound to `net0`'s address sits in `lo`'s socket set as well as `net0`'s,
 as a 0.0.0.0 socket does, so a TCP listener, a UDP socket and an echo to
 the machine's own address work from the machine itself. Such a socket's
@@ -2823,11 +2859,11 @@ is `net0`'s applied address is forged, as a 127/8 source is (NET4): it is
 dropped before smoltcp sees it, whatever its protocol, and counted in
 `net0`'s `rx_dropped`, so a peer on the wire never passes as the machine's
 own address that a grant-less UDP socket has sent to (Linux drops such
-packets too, `accept_local=0`). The device learns the address from
-`NetDevice::set_applied`, refreshed before each `net0` poll, the same
-place as its broadcast addresses.
+packets too, `accept_local=0`). The device learns the address, and the
+broadcast addresses that go with it, from `NetDevice::set_applied`, which
+`Stack::place_address` calls; while `net0` is down it has none.
 
-*Where* — `Stack::route` and `Stack::sync_lo_addrs` in
+*Where* — `Stack::route` and `Stack::place_address` in
 `user-std/netd/src/iface.rs`; `forged_source` and
 `NetDevice::set_applied` in `user-std/netd/src/device.rs`; `Listener::serves` in
 `user-std/netd/src/tcp.rs` (and `Udp::serves` in
@@ -2839,7 +2875,8 @@ a socket for each set it serves.
 `ping_own_address_answered`, `lo_drops_addresses_when_net0_loses_them`,
 `own_address_bind_rule_unchanged` and
 `socket_in_both_sets_charged_per_set`,
-`forged_own_source_on_net0_is_dropped` (sockets).
+`forged_own_source_on_net0_is_dropped`, `address_goes_everywhere_together`,
+`no_route_is_said_at_once` (sockets); `forged_source_reads_only_ipv4_sources`.
 *Status* — **tested** on the host (phase 11 milestone 4 Task 4). In the
 guest, `ping -c 1 10.0.2.15`, `net0`'s own address, got its reply in the
 x86 login boot of 22 December 2026 (milestone 4 Task 12); the log does not

@@ -1825,6 +1825,8 @@ mod tests {
         sockets: SocketSet<'static>,
         rx_free: VecDeque<u32>,
         seen: usize,
+        /// The protocol and destination of every IPv4 packet `net0` sent.
+        sent: Vec<(u8, Ipv4)>,
     }
 
     /// The harness: the stack, the table and the fake kernel, with a clock.
@@ -1866,10 +1868,17 @@ mod tests {
 
     impl H {
         fn new() -> H {
+            H::started_from(FileRead::Missing)
+        }
+
+        /// `netd` as it starts from what `/etc/net.conf` held, with no device: the stack runs
+        /// the settings, as in the program.
+        fn started_from(file: FileRead) -> H {
             let now = 1_000 * MS;
+            let settings = Settings::new(file);
             H {
-                stack: Stack::new(&parse("").unwrap(), 1, now),
-                settings: Settings::new(FileRead::Missing),
+                stack: Stack::new(settings.running(), 1, now),
+                settings,
                 table: Table::new(0x5eed_0000_0000),
                 fake: Fake {
                     now,
@@ -1894,10 +1903,12 @@ mod tests {
 
         /// As [`H::with_net0`], with `text` for `/etc/net.conf`.
         fn with_net0_file(text: &str) -> H {
-            let mut h = H::new();
-            let file = parse(text).unwrap();
-            h.stack = Stack::new(&file, 1, h.now);
-            h.settings = Settings::new(FileRead::Read(file));
+            H::with_net0_from(FileRead::Read(parse(text).unwrap()))
+        }
+
+        /// As [`H::started_from`], with `net0` up and the peer on its wire.
+        fn with_net0_from(file: FileRead) -> H {
+            let mut h = H::started_from(file);
             h.stack.attach(&mut h.fake, Handle(CONN)).unwrap();
             let (info, _, _) = last(&h.fake, CONN, netdev::GET_INFO);
             let (attach, _, _) = last(&h.fake, CONN, netdev::ATTACH_POOL);
@@ -1922,6 +1933,7 @@ mod tests {
                 sockets: SocketSet::new(Vec::new()),
                 rx_free: VecDeque::new(),
                 seen: 0,
+                sent: Vec::new(),
             });
             h.run();
             h
@@ -2109,6 +2121,9 @@ mod tests {
                             let at = (f.slot * SLOT_SIZE) as usize + HDR_LEN;
                             let bytes =
                                 self.fake.pools[&pool][at..at + usize::from(f.len)].to_vec();
+                            if bytes[12..14] == [0x08, 0x00] {
+                                w.sent.push((bytes[23], bytes[30..34].try_into().unwrap()));
+                            }
                             w.dev.rx.push_back(bytes);
                             slots.push(f.slot);
                         }
@@ -2641,8 +2656,8 @@ mod tests {
         assert!(h.events(e1).iter().all(|(o, _)| *o == net::ECHO_REPLY));
     }
 
-    /// An echo request from `from` to `dst` on `lo`'s wire: a request socket of a fake
-    /// client's own, which sees its reply (if any).
+    /// An echo request to `dst` on `lo`, sent by a smoltcp socket put straight into `lo`'s
+    /// set, and its reply (empty if none came).
     fn lo_ping(h: &mut H, dst: Ipv4) -> Vec<u8> {
         let ident = 0x4242;
         let sock = h.stack.sockets(Which::Lo).unwrap().add(echo::socket(ident));
@@ -2686,14 +2701,27 @@ mod tests {
     }
 
     /// R3: with `answer_ping = no` the request is dropped before smoltcp: no reply, on `lo`.
+    /// The same request with answers on is answered, so it is the setting that drops it; one
+    /// to 127/8's broadcast address is not answered either way.
     #[test]
     fn echo_request_dropped_when_off() {
-        let mut h = H::new();
-        h.stack = Stack::new(&parse("answer_ping = no\n").unwrap(), 1, h.now);
-        assert!(lo_ping(&mut h, LO).is_empty());
-        // Pings sent by a client reach their peer on `lo` still (a reply from a responder).
-        let mut h = H::new();
-        assert!(!lo_ping(&mut h, LO).is_empty());
+        let off = FileRead::Read(parse("answer_ping = no\n").unwrap());
+        for (file, answered) in [(off, false), (FileRead::Missing, true)] {
+            let mut h = H::started_from(file);
+            assert_eq!(!lo_ping(&mut h, LO).is_empty(), answered);
+            assert!(lo_ping(&mut h, [127, 255, 255, 255]).is_empty());
+        }
+    }
+
+    /// `answer_ping = no` is about pings to this machine: a client's own ping to another
+    /// machine still goes out, and its reply still comes back to it.
+    #[test]
+    fn client_pings_work_with_answers_off() {
+        let mut h = H::with_net0_file(&format!("{NET0_STATIC}answer_ping = no\n"));
+        let e = h.socket(Kind::Echo);
+        assert_eq!(echo_to(&mut h, e, [10, 0, 2, 2], 7), OK);
+        assert_eq!(echo_replies(&h, e), [7]);
+        assert!(wire_ping(&mut h, OWN).is_none(), "answers are off");
     }
 
     /// A ping from the wire (10.0.2.2) to `dst`, run, and its reply if any.
@@ -2839,7 +2867,8 @@ mod tests {
     /// `net0`'s address in `with_net0`.
     const OWN: Ipv4 = [10, 0, 2, 15];
 
-    /// The `TRANSMIT`s `netd` sent to `net0`'s fake driver so far.
+    /// The `TRANSMIT`s `netd` sent to `net0`'s fake driver so far. That it grows when
+    /// something does go on the wire is `udp_to_own_address_stays_local`'s last step.
     fn net0_transmits(h: &H) -> usize {
         h.fake
             .sent
@@ -2952,6 +2981,10 @@ mod tests {
                 .all(|r| r.addr == OWN && &r.bytes[..] == b"answer")
         );
         assert_eq!(net0_transmits(&h), before, "nothing went on the wire");
+        // The same socket to another machine: the count is of what goes on the wire.
+        let t = h.send(client, datagram([10, 0, 2, 2], 5353, b"query"), &[]);
+        assert_eq!(h.status(client, t), OK);
+        assert!(net0_transmits(&h) > before);
     }
 
     /// R7 with R3: a ping to `net0`'s own address is answered through `lo` (the frame device
@@ -2999,6 +3032,210 @@ mod tests {
         let before = net0_transmits(&h);
         assert!(ping(&mut h).is_empty());
         assert_eq!(net0_transmits(&h), before);
+    }
+
+    /// An `Echo` of `seq` to `addr` on `e`: its reply's status.
+    fn echo_to(h: &mut H, e: Handle, addr: Ipv4, seq: u16) -> Status {
+        let t = h.send(
+            e,
+            enc(|b| {
+                net::Echo {
+                    addr,
+                    id: 3,
+                    seq,
+                    payload: b"ping".to_vec(),
+                }
+                .encode(b)
+            }),
+            &[],
+        );
+        h.status(e, t)
+    }
+
+    /// The sequence numbers of the echo replies `e`'s client got.
+    fn echo_replies(h: &H, e: Handle) -> Vec<u16> {
+        h.events(e)
+            .into_iter()
+            .filter(|(o, _)| *o == net::ECHO_REPLY)
+            .map(|(_, b)| EchoReply::decode(&b).unwrap().seq)
+            .collect()
+    }
+
+    /// An address off `net0`'s network.
+    const FAR: Ipv4 = [8, 8, 8, 8];
+
+    /// With no gateway nothing off `net0`'s network can be reached, and each kind of socket
+    /// says so at once, however often it asks: an echo and a datagram are `UNAVAILABLE`, a
+    /// connect gets its `Error` (`Unreachable`). The network itself is still reached, and with
+    /// a gateway the rest is too. A gateway off the network (only a lease can bring one) is
+    /// none: smoltcp takes no ARP reply from it.
+    #[test]
+    fn no_route_is_said_at_once() {
+        let lease = |gateway| crate::iface::Lease {
+            addr: OWN,
+            prefix: 24,
+            gateway,
+            dns: vec![],
+            lease_s: 3600,
+        };
+        for file in [
+            "net0 = static 10.0.2.15/24\n",
+            // The lease below comes with a gateway that is not on its network.
+            "net0 = dhcp\n",
+        ] {
+            let mut h = H::with_net0_file(file);
+            h.clock = false;
+            if h.stack.frame_addrs().is_empty() {
+                h.stack.take_log();
+                h.stack.take_lease(lease(Some([10, 0, 3, 1])), h.now);
+                assert_eq!(
+                    h.stack.take_log()[0],
+                    "netd: net0 lease: gateway 10.0.3.1 not used: not on the network of \
+                     10.0.2.15/24"
+                );
+            }
+            let e = h.socket(Kind::Echo);
+            for seq in 0..20 {
+                assert_eq!(echo_to(&mut h, e, FAR, seq), UNAVAILABLE, "{file}{seq}");
+            }
+            let u = h.socket(Kind::Udp);
+            for _ in 0..40 {
+                let t = h.send(u, datagram(FAR, 53, b"query"), &[]);
+                assert_eq!(h.status(u, t), UNAVAILABLE, "{file}");
+            }
+            let (c, _, _, st) = h.connect(FAR, 80, 4096);
+            assert_eq!(st, OK);
+            let events = h.events(c);
+            assert_eq!(events.len(), 1, "{file}{events:?}");
+            assert_eq!(
+                net::Error::decode(&events[0].1).unwrap().kind,
+                ErrKind::Unreachable
+            );
+            // On the network.
+            assert_eq!(echo_to(&mut h, e, [10, 0, 2, 2], 50), OK);
+            assert_eq!(echo_replies(&h, e), [50], "{file}");
+        }
+        let mut h = H::with_net0();
+        h.clock = false;
+        let e = h.socket(Kind::Echo);
+        assert_eq!(echo_to(&mut h, e, FAR, 1), OK);
+        let u = h.socket(Kind::Udp);
+        let t = h.send(u, datagram(FAR, 53, b"query"), &[]);
+        assert_eq!(h.status(u, t), OK);
+        let (c, _, _, _) = h.connect(FAR, 80, 4096);
+        assert!(h.events(c).is_empty(), "still connecting");
+    }
+
+    /// A machine that answers ARP late still gets everything that waited for it, however long
+    /// that was; a full socket is `BUSY` meanwhile and drops nothing.
+    #[test]
+    fn packets_wait_for_a_late_arp_answer() {
+        let mut h = H::with_net0();
+        h.clock = false;
+        let wire = h.wire.take();
+        let e = h.socket(Kind::Echo);
+        let u = h.socket(Kind::Udp);
+        for seq in 0..echo::ECHO_PACKETS as u16 {
+            assert_eq!(echo_to(&mut h, e, [10, 0, 2, 2], seq), OK);
+        }
+        for i in 0..udps::UDP_PACKETS {
+            let t = h.send(u, datagram([10, 0, 2, 2], 53, b"query"), &[]);
+            assert_eq!(h.status(u, t), OK, "{i}");
+        }
+        for _ in 0..2 {
+            assert_eq!(echo_to(&mut h, e, [10, 0, 2, 2], 99), BUSY);
+            let t = h.send(u, datagram([10, 0, 2, 2], 53, b"query"), &[]);
+            assert_eq!(h.status(u, t), BUSY);
+            h.advance(10_000 * MS);
+        }
+        h.wire = wire;
+        for _ in 0..3 {
+            h.advance(1_000 * MS);
+        }
+        let want: Vec<u16> = (0..echo::ECHO_PACKETS as u16).collect();
+        assert_eq!(echo_replies(&h, e), want);
+        assert_eq!(on_the_wire(&h, 17), [[10, 0, 2, 2]; udps::UDP_PACKETS]);
+    }
+
+    /// With every transmit slot taken by the driver a full socket is `BUSY` for as long as that
+    /// lasts, and what it holds goes out when slots come back.
+    #[test]
+    fn full_echo_socket_waits_for_the_driver() {
+        let mut h = H::with_net0();
+        h.clock = false;
+        let e = h.socket(Kind::Echo);
+        assert_eq!(echo_to(&mut h, e, [10, 0, 2, 2], 0), OK);
+        assert_eq!(echo_replies(&h, e), [0]);
+        // The driver takes frames and gives no slot back.
+        let wire = h.wire.take();
+        let slots = (crate::device::SLOTS - crate::device::RX_SLOTS) as u16;
+        let holds = slots + echo::ECHO_PACKETS as u16;
+        for seq in 1..=holds {
+            assert_eq!(echo_to(&mut h, e, [10, 0, 2, 2], seq), OK, "{seq}");
+        }
+        assert_eq!(echo_to(&mut h, e, [10, 0, 2, 2], 99), BUSY);
+        h.advance(10_000 * MS);
+        assert_eq!(echo_to(&mut h, e, [10, 0, 2, 2], 99), BUSY);
+        h.wire = wire;
+        h.run();
+        // The machine answers all at once, more than the socket takes: the last ones show
+        // that what waited here was kept.
+        let want: Vec<u16> = (slots + 1..=holds).collect();
+        assert!(echo_replies(&h, e).ends_with(&want));
+    }
+
+    /// The destinations of the IPv4 packets of protocol `proto` the wire carried from `net0`,
+    /// in order.
+    fn on_the_wire(h: &H, proto: u8) -> Vec<Ipv4> {
+        let sent = &h.wire.as_ref().unwrap().sent;
+        let of = sent.iter().filter(|(p, _)| *p == proto);
+        of.map(|&(_, dst)| dst).collect()
+    }
+
+    /// Six machines that are there but not in the ARP cache all get what is sent to them, in
+    /// order, though smoltcp asks for one address a second on the whole interface: from one
+    /// socket (where each waits behind the one before) and from a socket each, for datagrams
+    /// and for echoes.
+    #[test]
+    fn six_new_neighbours_are_all_reached() {
+        const LIVE: [Ipv4; 6] = [
+            [10, 0, 2, 50],
+            [10, 0, 2, 51],
+            [10, 0, 2, 52],
+            [10, 0, 2, 53],
+            [10, 0, 2, 54],
+            [10, 0, 2, 55],
+        ];
+        for (kind, proto) in [(Kind::Udp, 17), (Kind::Echo, 1)] {
+            for one in [true, false] {
+                let mut h = H::with_net0();
+                h.clock = false;
+                // The machine on the wire answers for every address.
+                h.wire.as_mut().unwrap().iface.set_any_ip(true);
+                let first = h.socket(kind);
+                let mut socks = vec![first];
+                for (n, dst) in LIVE.into_iter().enumerate() {
+                    if n > 0 && !one {
+                        socks.push(h.socket(kind));
+                    }
+                    let c = *socks.last().unwrap();
+                    if kind == Kind::Echo {
+                        assert_eq!(echo_to(&mut h, c, dst, n as u16), OK);
+                    } else {
+                        let t = h.send(c, datagram(dst, 53, b"query"), &[]);
+                        assert_eq!(h.status(c, t), OK);
+                    }
+                }
+                for n in 0..LIVE.len() {
+                    assert_eq!(on_the_wire(&h, proto), LIVE[..=n], "{kind:?}, one: {one}");
+                    h.advance(1_000 * MS);
+                }
+                if kind == Kind::Echo {
+                    let got: Vec<u16> = socks.iter().flat_map(|&c| echo_replies(&h, c)).collect();
+                    assert_eq!(got, [0, 1, 2, 3, 4, 5], "one: {one}");
+                }
+            }
+        }
     }
 
     /// R7: `lo` keeps `net0`'s address only while `net0` holds it. After `Down`, or a lost
@@ -4152,6 +4389,49 @@ mod tests {
         assert_eq!(dropped(&h), before + 1);
     }
 
+    /// `net0`'s address is in every place it is put, or in none: on `net0`, on `lo`, in the
+    /// routes, and in what the frame device takes for a forged source. So with a fixed address
+    /// taken down and up, and with a lease, its loss and the fallback after it.
+    #[test]
+    fn address_goes_everywhere_together() {
+        const LEASED: Ipv4 = [10, 0, 2, 30];
+        const FALLBACK: Ipv4 = [10, 0, 2, 40];
+        /// `net0` has `now` of the addresses any test here gives it, and no other.
+        fn has(h: &mut H, now: Option<Ipv4>) {
+            assert_eq!(h.stack.frame_addrs(), Vec::from_iter(now));
+            let (lo, _) = h.stack.parts(Which::Lo).unwrap();
+            assert_eq!(lo.ip_addrs().len(), 1 + usize::from(now.is_some()));
+            for addr in [OWN, LEASED, FALLBACK] {
+                let own = now == Some(addr);
+                assert_eq!(h.stack.route(addr) == Some(Which::Lo), own, "{addr:?}");
+                let dropped = |h: &H| h.stack.interfaces(h.now)[1].rx_dropped;
+                let before = dropped(h);
+                inject_udp(h, (addr, 5353), 9, b"forged");
+                assert_eq!(dropped(h) - before, u64::from(own), "{addr:?} at {now:?}");
+            }
+        }
+        let mut h = H::with_net0();
+        for down in [false, true, false] {
+            h.stack.set_down(down, h.now);
+            has(&mut h, (!down).then_some(OWN));
+        }
+        let mut h = H::with_net0_file("net0 = dhcp fallback static 10.0.2.40/24\n");
+        h.clock = false;
+        let lease = crate::iface::Lease {
+            addr: LEASED,
+            prefix: 24,
+            gateway: Some([10, 0, 2, 2]),
+            dns: vec![],
+            lease_s: 3600,
+        };
+        h.stack.take_lease(lease, h.now);
+        has(&mut h, Some(LEASED));
+        h.stack.lease_lost(h.now);
+        has(&mut h, None);
+        h.advance(crate::iface::FALLBACK_AFTER_NS);
+        has(&mut h, Some(FALLBACK));
+    }
+
     // Task 8: grants, through `crate::conns` as the program hands it every request (reworked
     // after the owner's 2026-12-20 ruling: a listen grant is shown in `Bind`).
 
@@ -4769,11 +5049,7 @@ mod tests {
     #[test]
     fn configure_dhcp_drops_the_lines_servers() {
         use crate::configure::apply;
-        let mut h = H::with_net0();
-        let file = parse("net0 = dhcp dns 127.0.0.1 fallback static 192.168.1.9/16\n").unwrap();
-        h.stack
-            .reconfigure(file.get("net0").unwrap().clone(), h.now);
-        h.settings = Settings::new(FileRead::Read(file));
+        let mut h = H::with_net0_file("net0 = dhcp dns 127.0.0.1 fallback static 192.168.1.9/16\n");
         assert_eq!(h.stack.interfaces(h.now)[1].dns, [[127, 0, 0, 1]]);
         let dhcp = set(net::Setting::Dhcp);
         assert!(apply(&mut h.stack, &mut h.settings, &dhcp, h.now).unwrap());
@@ -4850,8 +5126,7 @@ mod tests {
         assert_eq!(h.settings.file(), &read);
         // Comments only, against an explicit `net0 = dhcp` line (`Down` then `Up` writes one
         // into the running settings): the same settings.
-        let mut h = H::new();
-        h.settings = Settings::new(FileRead::Read(parse("# by hand\n\n# no lines\n").unwrap()));
+        let mut h = H::started_from(FileRead::Read(parse("# by hand\n\n# no lines\n").unwrap()));
         assert_eq!(
             configure(
                 &mut h.stack,
@@ -4939,7 +5214,7 @@ mod tests {
             h.now,
         );
         assert_eq!(file_state(&mut h, &mut c), net::FileState::Missing);
-        h.settings = Settings::new(FileRead::Refused { line: 2 });
+        let mut h = H::started_from(FileRead::Refused { line: 2 });
         configure(&mut h.stack, &mut h.settings, &set(fixed(30)), false, h.now);
         assert_eq!(
             file_state(&mut h, &mut c),
@@ -4953,9 +5228,8 @@ mod tests {
     #[test]
     fn save_refused_after_a_refused_file() {
         use crate::configure::{configure, save};
-        let mut h = H::with_net0();
+        let mut h = H::with_net0_from(FileRead::Refused { line: 3 });
         let mut c = conns();
-        h.settings = Settings::new(FileRead::Refused { line: 3 });
         assert_eq!(
             file_state(&mut h, &mut c),
             net::FileState::Refused { line: 3 }
@@ -5016,8 +5290,7 @@ mod tests {
             FileRead::Missing,
             FileRead::Refused { line: 1 },
         ] {
-            let mut h = H::new();
-            h.settings = Settings::new(read.clone());
+            let mut h = H::started_from(read.clone());
             assert_eq!(
                 configure(&mut h.stack, &mut h.settings, &up, true, h.now),
                 Outcome::Restart,
@@ -5025,10 +5298,8 @@ mod tests {
             );
             assert_eq!(h.settings.file(), &read, "nothing written");
         }
-        let mut h = H::new();
         let file = parse("net0 = down dhcp\n").unwrap();
-        h.stack = Stack::new(&file, 1, h.now);
-        h.settings = Settings::new(FileRead::Read(file.clone()));
+        let mut h = H::started_from(FileRead::Read(file.clone()));
         let mut c = conns();
         assert_eq!(file_state(&mut h, &mut c), net::FileState::Same);
         let reason = "net0 is down in /etc/net.conf; net save, then net up again";
@@ -5175,7 +5446,7 @@ mod tests {
             "{a:?}"
         );
         assert_eq!(
-            crate::configure::renew(&mut h.stack, "net1", h.now),
+            crate::configure::renew(&mut h.stack, "net1", false, h.now),
             Err(sumi_proto::NOT_FOUND)
         );
         let a = ask(
@@ -5242,9 +5513,22 @@ mod tests {
         assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 20]]);
         assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
 
-        let dir = std::env::temp_dir().join(format!("netd-ro-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode;
+        /// The directory, made writable again and removed even when an assertion fails.
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let writable = std::fs::Permissions::from_mode(0o755);
+                let _ = std::fs::set_permissions(&self.0, writable);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let name = format!("netd-ro-{}", std::process::id());
+        let guard = Dir(std::env::temp_dir().join(name));
+        let dir = &guard.0;
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
         let path = dir.join("net.conf");
         std::fs::write(&path, NET0_STATIC).unwrap();
         // A directory in the way of the rename: the error's text is the reason.
@@ -5258,8 +5542,7 @@ mod tests {
         assert!(!dir.join("blocked.conf.new").exists());
         assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
         // The directory made read-only.
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(dir, mode(0o555)).unwrap();
         let refuses = std::fs::write(dir.join("probe"), "").is_err();
         if refuses {
             assert_eq!(
@@ -5271,11 +5554,32 @@ mod tests {
             assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 20]]);
             assert_eq!(file_state(&mut h, &mut c), net::FileState::Differs);
         }
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         if !refuses {
             eprintln!("the host let a read-only directory be written (root?): part skipped");
         }
+    }
+
+    /// `Renew` of `net0` on a `netd` that started without a device: there is no `net0`, so it
+    /// is `NOT_FOUND` whatever the settings say, and not an `OK` that no lease would follow.
+    #[test]
+    fn renew_without_a_device_is_not_found() {
+        use crate::configure::renew;
+        for text in ["", "net0 = down dhcp\n", NET0_STATIC] {
+            let mut h = H::started_from(FileRead::Read(parse(text).unwrap()));
+            assert_eq!(
+                renew(&mut h.stack, "net0", true, h.now),
+                Err(sumi_proto::NOT_FOUND),
+                "{text}"
+            );
+            assert!(h.stack.take_log().is_empty(), "nothing was renewed");
+            assert_eq!(
+                renew(&mut h.stack, "lo", true, h.now),
+                Err(from_error(Error::Invalid))
+            );
+        }
+        // The card is there but its driver has not answered yet: it asks once it does.
+        let mut h = H::new();
+        assert_eq!(renew(&mut h.stack, "net0", false, h.now), Ok(()));
     }
 
     /// R5: `Renew` on a static interface is `INVALID` (no DHCP client runs), as on a `net0`
@@ -5286,11 +5590,11 @@ mod tests {
         use crate::configure::renew;
         let mut h = H::with_net0();
         let invalid = from_error(Error::Invalid);
-        assert_eq!(renew(&mut h.stack, "net0", h.now), Err(invalid));
+        assert_eq!(renew(&mut h.stack, "net0", false, h.now), Err(invalid));
         assert_eq!(h.stack.frame_addrs(), [[10, 0, 2, 15]]);
-        assert_eq!(renew(&mut h.stack, "lo", h.now), Err(invalid));
+        assert_eq!(renew(&mut h.stack, "lo", false, h.now), Err(invalid));
         assert_eq!(
-            renew(&mut h.stack, "net7", h.now),
+            renew(&mut h.stack, "net7", false, h.now),
             Err(sumi_proto::NOT_FOUND)
         );
         h.stack.reconfigure(
@@ -5301,7 +5605,7 @@ mod tests {
             h.now,
         );
         h.stack.set_down(true, h.now);
-        assert_eq!(renew(&mut h.stack, "net0", h.now), Err(invalid));
+        assert_eq!(renew(&mut h.stack, "net0", false, h.now), Err(invalid));
         assert!(h.stack.is_down());
     }
 

@@ -19,15 +19,20 @@
 //! smoltcp is built with `auto-icmp-echo-reply` (R3): `netd` answers an echo request addressed
 //! to the machine, on `net0` and on `lo`, unless `answer_ping = no` in `/etc/net.conf`, and
 //! never one sent to a broadcast address. A request that must go unanswered is dropped before
-//! smoltcp sees it ([`crate::iface::drops_echo_request`]); an echo *reply* is never dropped,
-//! so the replies to a client's own requests still reach its sockets.
+//! smoltcp sees it ([`drops_echo_request`]); an echo *reply* is never dropped, so the replies
+//! to a client's own requests still reach its sockets.
+//!
+//! **A request whose next hop answers no ARP** waits in the socket until it is answered or the
+//! socket closes, and so does everything sent after it, whatever its destination. At most
+//! [`ECHO_PACKETS`] wait; past that an `Echo` is `BUSY`. (It also holds up the new neighbours
+//! of other sockets: invariant NET6.)
 
 use std::collections::VecDeque;
 
 use smoltcp::iface::SocketHandle;
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::socket::icmp;
-use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr};
+use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, Ipv4Address, Ipv4Cidr};
 
 use crate::Ipv4;
 use crate::iface::Which;
@@ -40,6 +45,50 @@ pub const ECHO_PACKETS: usize = 8;
 const ECHO_PACKET: usize = sumi_proto::net::MAX_ECHO_PAYLOAD + 8;
 /// What one smoltcp ICMP socket costs.
 pub const ECHO_CHARGE: usize = 2 * ECHO_PACKETS * (ECHO_PACKET + 64);
+
+/// The addresses a ping to which is never answered on an interface at `addr` (an address and
+/// its prefix length, if it has one): 255.255.255.255 and its network's broadcast address,
+/// which a /31 or a /32 has none of.
+pub fn broadcasts(addr: Option<(Ipv4, u8)>) -> Vec<Ipv4> {
+    let own = addr.and_then(|(a, prefix)| Ipv4Cidr::new(Ipv4Address::from(a), prefix).broadcast());
+    let own = own.filter(|b| *b != Ipv4Address::BROADCAST);
+    let all = [Some(Ipv4Address::BROADCAST), own];
+    all.into_iter().flatten().map(|b| b.octets()).collect()
+}
+
+/// Whether `frame` is an IPv4 ICMP echo request that must go unanswered: `netd` answers pings
+/// only through smoltcp's `auto-icmp-echo-reply`, a compile-time feature with no runtime switch
+/// (R3, invariant NET8), so the requests it must not answer are dropped before smoltcp sees
+/// them, on `net0`'s receive path and on `lo`'s queue.
+///
+/// True for an echo request (IPv4, ICMP type 8) when `answer` is false, whatever its
+/// destination, and, whatever `answer` says, when its destination is one of `broadcasts`
+/// ([`broadcasts`]): as Linux does by default (`icmp_echo_ignore_broadcasts`), since smoltcp
+/// would otherwise answer a broadcast request. Anything else, a reply, another ICMP type or
+/// protocol, another EtherType, or a frame too short to tell, is not dropped.
+pub fn drops_echo_request(frame: &[u8], answer: bool, broadcasts: &[Ipv4]) -> bool {
+    const ETHERTYPE_IPV4: [u8; 2] = [0x08, 0x00];
+    const ICMP: u8 = 1;
+    const ECHO_REQUEST: u8 = 8;
+    const IP: usize = 14;
+    if frame.len() < IP + 20 || frame[12..14] != ETHERTYPE_IPV4 || frame[IP] >> 4 != 4 {
+        return false;
+    }
+    let header = usize::from(frame[IP] & 0x0f) * 4;
+    if header < 20 || frame.len() <= IP + header || frame[IP + 9] != ICMP {
+        return false;
+    }
+    if frame[IP + header] != ECHO_REQUEST {
+        return false;
+    }
+    let dst: Ipv4 = [
+        frame[IP + 16],
+        frame[IP + 17],
+        frame[IP + 18],
+        frame[IP + 19],
+    ];
+    !answer || broadcasts.contains(&dst)
+}
 
 /// A fresh smoltcp ICMP socket bound to `ident`.
 pub fn socket(ident: u16) -> icmp::Socket<'static> {

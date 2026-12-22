@@ -319,6 +319,8 @@ impl<'a> Device<'a> {
                 return Err(Refused("it takes no MSI-X vector for its configuration"));
             }
         }
+        // The device must see the rings zeroed (`SplitQueue::new`) before a queue is enabled.
+        fence(Ordering::Release);
         for index in [RX, TX] {
             common.write16(common::QUEUE_SELECT, index)?;
             common.write16(common::QUEUE_ENABLE, 1)?;

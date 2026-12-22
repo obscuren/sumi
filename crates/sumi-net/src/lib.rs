@@ -156,8 +156,8 @@ pub enum NetError {
     Closed,
     /// The caller's deadline passed before the answer came.
     Deadline,
-    /// `netd` refused a `Configure`, `Save` or `Renew` and said why (a `Failed` followed the
-    /// refusing status). (Not [`Refused`](NetError::Refused), which is a peer refusing a
+    /// `netd` refused a `Configure` or `Save` and said why (a `Failed` followed the refusing
+    /// status). (Not [`Refused`](NetError::Refused), which is a peer refusing a
     /// connection.) A refusal with no reason is the ordinary status error.
     Declined(String),
     /// Any other status.
@@ -378,6 +378,22 @@ pub(crate) fn encode(
     Ok(buf)
 }
 
+/// Asks `ch` the request `f` encodes, which carries no handles, and waits until `deadline_ns`
+/// for its reply: the reply's bytes (every handle that came is closed).
+fn query<K: Kernel>(
+    k: &K,
+    ch: Handle,
+    f: impl Fn(&mut [u8]) -> Result<usize, Status>,
+    deadline_ns: u64,
+) -> Result<Vec<u8>, NetError> {
+    let mut msg = encode(SMALL, f).map_err(NetError::from_status)?;
+    let reply = call(k, ch, &mut msg, &[], deadline_ns, |_, m| {
+        close_all(k, &m.handles)
+    })?;
+    close_all(k, &reply.handles);
+    Ok(reply.bytes)
+}
+
 /// A connection to `netd`'s `/svc/net`: opens sockets and asks for the status.
 ///
 /// **One thread at a time.** Every request reads its reply from the one connection, so two
@@ -425,34 +441,22 @@ impl<K: Kernel> Net<K> {
 
     /// Every interface's settings and counters, waiting until `deadline_ns`.
     pub fn status(&self, deadline_ns: u64) -> Result<StatusReply, NetError> {
-        let mut msg = encode(SMALL, |buf| GetStatus.encode(buf)).map_err(NetError::from_status)?;
-        let reply = call(&self.k, self.conn, &mut msg, &[], deadline_ns, |_, m| {
-            close_all(&self.k, &m.handles)
-        })?;
-        close_all(&self.k, &reply.handles);
-        StatusReply::decode(&reply.bytes).map_err(NetError::from_status)
+        let reply = query(&self.k, self.conn, |b| GetStatus.encode(b), deadline_ns)?;
+        StatusReply::decode(&reply).map_err(NetError::from_status)
     }
 
     /// The open sockets of the asking app (`netd` lists only its own on a plain connection),
     /// waiting until `deadline_ns`.
     pub fn sockets(&self, deadline_ns: u64) -> Result<SocketList, NetError> {
-        let mut msg = encode(SMALL, |buf| Sockets.encode(buf)).map_err(NetError::from_status)?;
-        let reply = call(&self.k, self.conn, &mut msg, &[], deadline_ns, |_, m| {
-            close_all(&self.k, &m.handles)
-        })?;
-        close_all(&self.k, &reply.handles);
-        SocketList::decode(&reply.bytes).map_err(NetError::from_status)
+        let reply = query(&self.k, self.conn, |b| Sockets.encode(b), deadline_ns)?;
+        SocketList::decode(&reply).map_err(NetError::from_status)
     }
 
     /// The live listen grants of the asking app (protocol and port), waiting until
     /// `deadline_ns`.
     pub fn grants(&self, deadline_ns: u64) -> Result<GrantList, NetError> {
-        let mut msg = encode(SMALL, |buf| Grants.encode(buf)).map_err(NetError::from_status)?;
-        let reply = call(&self.k, self.conn, &mut msg, &[], deadline_ns, |_, m| {
-            close_all(&self.k, &m.handles)
-        })?;
-        close_all(&self.k, &reply.handles);
-        GrantList::decode(&reply.bytes).map_err(NetError::from_status)
+        let reply = query(&self.k, self.conn, |b| Grants.encode(b), deadline_ns)?;
+        GrantList::decode(&reply).map_err(NetError::from_status)
     }
 
     /// Opens a socket of `kind`: creates its control channel and hands `netd` the server end
@@ -523,41 +527,39 @@ impl<K: Kernel> ConfigureGrant<K> {
             iface: iface.into(),
             setting,
         };
-        let mut msg =
-            encode(SMALL, |b| req.encode(b)).map_err(NetError::from_status)?;
-        self.ask(&mut msg, deadline_ns)
+        self.ask(|b| req.encode(b), deadline_ns)
     }
 
     /// Writes the running settings to `/etc/net.conf`, waiting until `deadline_ns`. A refusal
     /// carries its reason as [`NetError::Declined`].
     pub fn save(&self, deadline_ns: u64) -> Result<(), NetError> {
-        let mut msg = encode(SMALL, |b| Save.encode(b)).map_err(NetError::from_status)?;
-        self.ask(&mut msg, deadline_ns)
+        self.ask(|b| Save.encode(b), deadline_ns)
     }
 
-    /// Asks `iface` to renew its DHCP lease, waiting until `deadline_ns`.
+    /// Asks `iface` to renew its DHCP lease, waiting until `deadline_ns`. `OK` is that it asks
+    /// again, not that a lease came. A refusal is a bare status, never a reason.
     pub fn renew(&self, iface: &str, deadline_ns: u64) -> Result<(), NetError> {
         let req = Renew {
             iface: iface.into(),
         };
-        let mut msg = encode(SMALL, |b| req.encode(b)).map_err(NetError::from_status)?;
-        self.ask(&mut msg, deadline_ns)
+        self.ask(|b| req.encode(b), deadline_ns)
     }
 
     /// Every interface's settings and counters, waiting until `deadline_ns`.
     pub fn status(&self, deadline_ns: u64) -> Result<StatusReply, NetError> {
-        let mut msg = encode(SMALL, |b| GetStatus.encode(b)).map_err(NetError::from_status)?;
-        let reply = call(&self.k, self.grant, &mut msg, &[], deadline_ns, |_, m| {
-            close_all(&self.k, &m.handles)
-        })?;
-        close_all(&self.k, &reply.handles);
-        StatusReply::decode(&reply.bytes).map_err(NetError::from_status)
+        let reply = query(&self.k, self.grant, |b| GetStatus.encode(b), deadline_ns)?;
+        StatusReply::decode(&reply).map_err(NetError::from_status)
     }
 
-    /// Sends `msg` on the grant and reads the whole reply: `OK`, or the refusal's status,
-    /// with the reason if a `Failed` came with it (which `call` would drop).
-    fn ask(&self, msg: &mut [u8], deadline_ns: u64) -> Result<(), NetError> {
-        let txid = send(&self.k, self.grant, msg, &[])?;
+    /// Sends the request `f` encodes on the grant and reads the whole reply: `OK`, or the
+    /// refusal's status, with the reason if a `Failed` came with it (which `call` would drop).
+    fn ask(
+        &self,
+        f: impl Fn(&mut [u8]) -> Result<usize, Status>,
+        deadline_ns: u64,
+    ) -> Result<(), NetError> {
+        let mut msg = encode(SMALL, f).map_err(NetError::from_status)?;
+        let txid = send(&self.k, self.grant, &mut msg, &[])?;
         let (status, m) = await_reply(&self.k, self.grant, txid, deadline_ns, |_, m| {
             close_all(&self.k, &m.handles)
         })?;

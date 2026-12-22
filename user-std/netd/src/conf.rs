@@ -25,7 +25,9 @@
 //! `dns` takes one to [`DNS_MAX`] addresses and ends the static part, so `gateway` comes
 //! before it; after `dhcp` it ends at `fallback` or the line's end. An
 //! interface's address and gateway must be a host's (not in 0/8, 127/8, multicast, reserved
-//! or broadcast); a DNS server may also be on loopback. Each part of an address is decimal,
+//! or broadcast); a DNS server may also be on loopback. A gateway must also be another machine
+//! on the interface's own network ([`gateway_on_network`]): `netd` could not reach any other,
+//! so nothing beyond the network would answer. Each part of an address is decimal,
 //! with no leading zero (`010.0.2.15` is refused, since some C libraries read `010` as octal;
 //! a lone `0` is fine), and so is a prefix length (`/024` is refused, `/0` fine). A key is an
 //! interface named
@@ -138,7 +140,8 @@ impl NetConf {
     }
 
     /// Whether `self` and `other` set every interface alike, its setting and its `down`
-    /// mark, and `answer_ping` alike, whatever lines each holds: `net0` with no line is on DHCP, as with `net0 = dhcp`.
+    /// mark, and `answer_ping` alike, whatever lines each holds: `net0` with no line is on
+    /// DHCP, as with `net0 = dhcp`.
     /// Comments are never part of the settings, so a comment-only difference is none.
     pub fn same_settings(&self, other: &NetConf) -> bool {
         self.answer_ping == other.answer_ping
@@ -346,11 +349,13 @@ fn parse_static(words: &[&str]) -> Result<Static, &'static str> {
         match *word {
             "gateway" if gateway.is_none() => {
                 let (g, after) = after.split_first().ok_or("missing gateway address")?;
-                gateway = Some(
-                    parse_ipv4(g)
-                        .filter(|&a| host_address(a))
-                        .ok_or("bad gateway address")?,
-                );
+                let g = parse_ipv4(g)
+                    .filter(|&a| host_address(a))
+                    .ok_or("bad gateway address")?;
+                if !gateway_on_network(addr, prefix, g) {
+                    return Err("the gateway is not another machine on the interface's network");
+                }
+                gateway = Some(g);
                 rest = after;
             }
             "gateway" => return Err("gateway named twice"),
@@ -374,6 +379,17 @@ fn parse_static(words: &[&str]) -> Result<Static, &'static str> {
 /// broadcast address). The DHCP client applies the same rule to a lease (`iface`).
 pub(crate) fn host_address(a: Ipv4) -> bool {
     a[0] != 0 && a[0] != 127 && a[0] < 224
+}
+
+/// Whether an interface at `addr`/`prefix` can use `gateway`: another machine on its own
+/// network. smoltcp takes no ARP reply from outside the network, so a gateway there never
+/// answers; nor does the interface's own address, or the network's own address or broadcast
+/// address (which a /31 has none of). An interface with a /32 has no network, so no gateway.
+pub(crate) fn gateway_on_network(addr: Ipv4, prefix: u8, gateway: Ipv4) -> bool {
+    let hosts = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
+    let (a, g) = (u32::from_be_bytes(addr), u32::from_be_bytes(gateway));
+    let no_host = prefix < 31 && (g & hosts == 0 || g & hosts == hosts);
+    a & !hosts == g & !hosts && a != g && !no_host
 }
 
 /// Whether `a` can be a DNS server's address: a host's ([`host_address`]) or a local resolver

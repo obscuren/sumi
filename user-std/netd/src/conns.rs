@@ -31,9 +31,9 @@
 //! no interface `netd` has (`net1` today, even through a grant made for it) `NOT_FOUND`.
 //!
 //! Anything an access does not allow among `Socket`, `Grant`, `Configure`, `Save`, `Renew`,
-//! `Sockets` and `Grants` is `ACCESS_DENIED`; any other request `UNSUPPORTED`. Only a request is answered
-//! ([`crate::serve::is_request`]), on every connection, grants included, and every handle a
-//! request carries is closed unless a socket keeps it.
+//! `Sockets` and `Grants` is `ACCESS_DENIED`; any other request `UNSUPPORTED`. Only a request
+//! is answered ([`crate::serve::is_request`]), on every connection, grants included, and every
+//! handle a request carries is closed unless a socket keeps it.
 //!
 //! (Until the owner's 2026-12-20 ruling added `handle_info`, a listen grant was a connection
 //! that took `Socket`, since `netd` could not tell which channel a passed handle named; the

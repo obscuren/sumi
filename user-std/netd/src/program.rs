@@ -189,7 +189,7 @@ impl Netd {
             Outcome::Failed(reason) => {
                 let _ = debug_format(
                     log,
-                    format_args!("netd: cannot write {CONF_PATH}: {reason}"),
+                    format_args!("netd: settings not saved to {CONF_PATH}: {reason}"),
                 );
             }
             _ => {
@@ -197,6 +197,13 @@ impl Netd {
             }
         }
         answer(header, &outcome)
+    }
+
+    /// A `Renew` of `iface` the connection may send (`configure::renew`): a bare status, since
+    /// its refusals carry no reason.
+    fn renew(&mut self, header: &Header, iface: &str) -> Reply {
+        let renewed = configure::renew(&mut self.stack, iface, self.no_device, clock_get());
+        Reply::status(header, renewed.err().unwrap_or(OK))
     }
 }
 
@@ -275,11 +282,7 @@ impl Handler for Conn<'_> {
             },
             Answer::Configure { header, configure } => Some(n.configure(&header, &configure)),
             Answer::Save { header } => Some(n.save(&header, self.log)),
-            Answer::Renew { header, iface } => {
-                let renewed = configure::renew(&mut n.stack, &iface, clock_get());
-                let status = renewed.err().unwrap_or(OK);
-                Some(Reply::status(&header, status))
-            }
+            Answer::Renew { header, iface } => Some(n.renew(&header, &iface)),
         }
     }
 

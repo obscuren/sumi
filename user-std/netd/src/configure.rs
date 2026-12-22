@@ -8,15 +8,17 @@
 //! file; `Save` writes the running settings to the file; `Status` says how the two stand
 //! ([`Settings::file_state`]: the settings are compared, not the text, so comments alone are
 //! no difference; with no file the running settings are compared with the defaults, so
-//! `Missing` turns `Differs` on a change and back on a return to the defaults). Unsaved changes are lost when `netd` starts again (owner's answer: it
-//! starts from the file, as a BSD system rereads `rc.conf`).
+//! `Missing` turns `Differs` on a change and back on a return to the defaults). Unsaved
+//! changes are lost when `netd` starts again (owner's answer: it starts from the file, as a
+//! BSD system rereads `rc.conf`).
 //!
 //! - `Dhcp`: `net0` moves to plain DHCP and asks again. If it already uses DHCP with no DNS
 //!   servers set by hand this is nothing, and the lease (or a written fallback) is kept. On
 //!   `dhcp dns D …` the line's servers are dropped (`Dhcp` carries none; milestone 3 Task 5)
 //!   and DHCP asked again, a written fallback kept.
-//! - `Static`: the address and gateway must be a host's and each DNS server a host's or on
-//!   loopback (`conf`'s rules); anything else is `INVALID` and changes nothing.
+//! - `Static`: the address and gateway must be a host's, the gateway another machine on the
+//!   address's network, and each DNS server a host's or on loopback (`conf`'s rules, so what
+//!   `Save` writes is read back); anything else is `INVALID` and changes nothing.
 //! - `Up` and `Down`: [`Stack::set_down`], and `net0`'s running line is marked `down` or not
 //!   ([`NetConf::set_down`]), so that a `Save` keeps it as it was left. Taking it down when it
 //!   is down (or up when up) is nothing.
@@ -33,7 +35,8 @@
 //! **`Renew`** ([`renew`], ruling R5) starts `net0`'s DHCP client over: the lease held goes
 //! (its address is dropped until the new lease comes, as smoltcp's reset deconfigures it) and
 //! a lease is asked for again. On a static interface, or one taken down, no DHCP client
-//! runs and it is `INVALID`; `lo` is `INVALID`, any other name `NOT_FOUND`.
+//! runs and it is `INVALID`; `lo` is `INVALID`, any other name `NOT_FOUND`. So is `net0` on a
+//! `netd` that started without a device: it has no such interface, and no lease would come.
 //!
 //! A `netd` that started without a device answers `Configure { net0, Up }` by starting again
 //! (exit code 7, `main.rs`; [`Outcome::Restart`]), since only `init` can give it `/dev/net0`.
@@ -48,7 +51,9 @@ use sumi_abi::Error;
 use sumi_proto::net::{Configure, FAILED_REASON_MAX, FileState, Setting};
 use sumi_proto::{NOT_FOUND, OK, Status, from_error};
 
-use crate::conf::{self, IfaceConf, NetConf, Static, dns_address, host_address};
+use crate::conf::{
+    self, IfaceConf, NetConf, Static, dns_address, gateway_on_network, host_address,
+};
 use crate::iface::{LO, NET0, Stack};
 
 /// What `netd` found in `/etc/net.conf` at its start.
@@ -194,7 +199,7 @@ pub fn apply(
         } => {
             let ok = host_address(*addr)
                 && *prefix <= 32
-                && gateway.is_none_or(host_address)
+                && gateway.is_none_or(|g| host_address(g) && gateway_on_network(*addr, *prefix, g))
                 && dns.len() <= crate::conf::DNS_MAX
                 && dns.iter().all(|&d| dns_address(d));
             if !ok {
@@ -281,12 +286,13 @@ fn write_failure(e: &io::Error) -> String {
     reason
 }
 
-/// `Renew { iface }` (module docs): `net0`'s DHCP client starts over at `now`.
-pub fn renew(stack: &mut Stack, iface: &str, now: u64) -> Result<(), Status> {
+/// `Renew { iface }` (module docs), on a `netd` that has its device or not (`no_device`):
+/// `net0`'s DHCP client starts over at `now`.
+pub fn renew(stack: &mut Stack, iface: &str, no_device: bool, now: u64) -> Result<(), Status> {
     if iface == LO {
         return Err(from_error(Error::Invalid));
     }
-    if iface != NET0 {
+    if iface != NET0 || no_device {
         return Err(NOT_FOUND);
     }
     if stack.is_down() || !matches!(stack.net0_conf(), IfaceConf::Dhcp { .. }) {

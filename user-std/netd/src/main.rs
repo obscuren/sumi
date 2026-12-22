@@ -16,7 +16,8 @@
 //!    card (the plan's recovery), without writing the file. If `/etc/net.conf` marks `net0`
 //!    down a restart would start it down again, so it answers `UNAVAILABLE` (`net0 is down in
 //!    /etc/net.conf; net save, then net up again`) and goes on, the running `down` mark
-//!    cleared for the next `net save` (milestone 4 plan decision 12). Any other failure (the driver restarting or slow, an earlier `netd`'s
+//!    cleared for the next `net save` (milestone 4 plan decision 12). A `Renew` is
+//!    `NOT_FOUND`. Any other failure (the driver restarting or slow, an earlier `netd`'s
 //!    connection still open) logs `netd: /dev/net0: <status>; retrying` and the node is
 //!    opened again every 200 ms, as after a driver restart.
 //! 3. Serves `/svc/net` (an open of `""` on `outgoing`: `Status`, `Sockets`, `Grants` and
@@ -33,11 +34,12 @@
 //!    (`iface::REFUSED_REOPEN_NS`). `net0` keeps its sockets and addresses (invariant NET7).
 //!
 //! Logs: `netd: net0 up, mac <mac>`; `netd: net0 lease <addr>/<n> gateway <g> dns <d> (<n> s)`;
+//! `netd: net0 lease: gateway <g> not used: not on the network of <addr>/<n>`;
 //! `netd: net0 lease lost`; `netd: driver gone; reopening /dev/net0`; `netd: net0: the driver
 //! refused; reopening /dev/net0`; `netd: net0: <trouble>` (at most 8 per 10 s, the rest
 //! counted); `netd: net0 renewing its DHCP lease`; `netd: settings saved to /etc/net.conf`;
-//! `netd: cannot write /etc/net.conf: <reason>` (a refused `Save`: the running settings
-//! stay).
+//! `netd: settings not saved to /etc/net.conf: <reason>` (a refused `Save`: the running
+//! settings stay, and so does the file).
 //!
 //! Exit codes: 0 a `STOP`; 1 a bootstrap handle is missing; 3 no port, timer or server; 4 the
 //! port failed; 7 `net0` was asked up while `netd` has no device (to be started again).

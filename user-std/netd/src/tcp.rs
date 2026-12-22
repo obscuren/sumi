@@ -501,6 +501,7 @@ impl Listener {
     /// The interfaces a listener bound to `addr` serves: `lo` for 127.0.0.0/8, and both for
     /// 0.0.0.0 and for `net0`'s address, which is reached through `lo` from this machine
     /// (R7, `crate::iface` module docs "Own addresses"). Its buffers are charged for each.
+    /// Whether it may bind `addr` at all is [`crate::access::may_bind`]'s to say, before this.
     pub fn serves(addr: Ipv4) -> &'static [Which] {
         if addr[0] == 127 {
             &[Which::Lo]

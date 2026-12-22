@@ -33,10 +33,9 @@ pub fn status_reply(header: &Header, status: sumi_proto::Status) -> Vec<u8> {
     b
 }
 
-/// The reply to a change request with `header` (`Configure` or `Save`, or `Renew`) as
-/// [`crate::configure`] decided it: a bare status, or `UNAVAILABLE` with the reason
-/// (`Failed`, on the request's ordinal); [`Outcome::Restart`] is `OK` (the program then
-/// exits).
+/// The reply to a `Configure` or `Save` with `header` as [`crate::configure`] decided it: a
+/// bare status, or `UNAVAILABLE` with the reason (`Failed`, on the request's ordinal);
+/// [`Outcome::Restart`] is `OK` (the program then exits).
 pub fn outcome_reply(header: &Header, outcome: &Outcome) -> Vec<u8> {
     let reason = match outcome {
         Outcome::Status(status) => return status_reply(header, *status),
@@ -54,8 +53,11 @@ pub fn outcome_reply(header: &Header, outcome: &Outcome) -> Vec<u8> {
             let _ = set_txid(&mut bytes, header.txid);
             bytes
         }
-        // A reason too long, or a request that carries none (`Renew`): the bare status.
-        Err(_) => status_reply(header, UNAVAILABLE),
+        // No such request, or a reason too long: `configure` makes neither.
+        Err(_) => {
+            debug_assert!(false, "no Failed for {:#x}: {reason}", header.ordinal);
+            status_reply(header, UNAVAILABLE)
+        }
     }
 }
 
