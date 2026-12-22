@@ -3081,6 +3081,7 @@ mod tests {
             "rtc",
             "virtio-blk",
             "virtio-net",
+            "clockd",
             "dispd",
             "consoled",
             "kurafsd",

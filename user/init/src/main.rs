@@ -22,6 +22,10 @@
 //!    It keeps a duplicate of the root job that can only list and describe (`READ`, phase
 //!    7.6) for the direct children granted `process_list` (`privd` alone, `sumi-config`
 //!    checks), each of which gets a `PROCESS_LIST_RIGHTS` duplicate at every start.
+//!    It keeps the clock authority (`clock_authority`, phase 12 part A: `SET_CLOCK`, with which
+//!    a holder sets the wall clock) for the direct child granted `clock_authority` (`clockd`
+//!    alone, `sumi-config` checks), which gets a duplicate at every start; `init` never sets
+//!    the clock itself.
 //!    A `Stat` of a `/boot` node names it: the node's index and 1, and this server's id.
 //! 4. Starts `nsd` in a job below `system` (spec §11.5's limits, with the reserve
 //!    `sumi_ns::nsd_reserve()` derives from its budgets) with `boot` and `admin`, and
@@ -546,6 +550,9 @@ fn main() -> i64 {
     // checks) gets a `PROCESS_LIST_RIGHTS` duplicate of it at every start. None if the
     // duplicate fails: `privd` then answers `processes.list` as unavailable.
     let process_list = handle_duplicate(root, PROCESS_LIST_RIGHTS | rights::DUPLICATE).ok();
+    // The clock authority (phase 12 part A): passed on only to the direct child granted
+    // `clock_authority` (`clockd` alone, which `sumi-config` checks).
+    let clock_authority = boot.take("clock_authority");
 
     let (Ok(system), Ok(port), Ok((boot_client, boot_server)), Ok((admin_client, admin_server))) = (
         // In the root's app, `init`'s own: `system` is no app, only the jobs below it are.
@@ -646,6 +653,7 @@ fn main() -> i64 {
         framebuffer,
         code_authority,
         process_list,
+        clock_authority,
         elf: Some(&elf),
         private: Some(&private),
         storage: Cell::new(None),

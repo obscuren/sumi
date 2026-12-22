@@ -5,3 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# The calendar of the date `clockd` logs.
+sumi-tz = { path = "../sumi-tz" }

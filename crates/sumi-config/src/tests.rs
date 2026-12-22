@@ -853,6 +853,163 @@ fn code_authority_only_for_its_holders() {
     }
 }
 
+/// The first stages that start `devd`, shipped and test, by file name.
+const FIRST_STAGES: [(&str, &str); 7] = [
+    (
+        "services.conf",
+        include_str!("../../../user/conf/services.conf"),
+    ),
+    (
+        "testconf/services.conf",
+        include_str!("../../../user/testconf/services.conf"),
+    ),
+    (
+        "consoles.conf",
+        include_str!("../../../user/testconf/consoles.conf"),
+    ),
+    (
+        "login.conf",
+        include_str!("../../../user/testconf/login.conf"),
+    ),
+    (
+        "kura.conf",
+        include_str!("../../../user/testconf/kura.conf"),
+    ),
+    (
+        "desktop.conf",
+        include_str!("../../../user/testconf/desktop.conf"),
+    ),
+    (
+        "arm-boot-services.conf",
+        include_str!("../../../user/testconf/arm-boot-services.conf"),
+    ),
+];
+
+/// `clock_authority` (phase 12 part A): the right to set the wall clock goes to `clockd` alone,
+/// a direct child of `init`: a node of any other name is refused, and so is a `clockd` below a
+/// supervisor. No shipped or test configuration grants it to another node.
+#[test]
+fn only_clockd_takes_the_clock_authority() {
+    assert_eq!(CLOCK_AUTHORITY_HOLDER, "clockd");
+    let config = load(
+        "[service clockd]\nparent = init\nprogram = /boot/bin/clockd\ngrants = clock_authority\n",
+    )
+    .unwrap();
+    assert_eq!(config.nodes[0].grants, [Grant::ClockAuthority]);
+    assert_eq!(Grant::ClockAuthority.word(), "clock_authority");
+    for (name, grants) in [
+        ("other", "clock_authority"),
+        ("other", "job clock_authority"),
+        ("privd", "identity_authority clock_authority"),
+        ("clockd2", "clock_authority"),
+    ] {
+        fails(
+            load(&format!(
+                "[service {name}]\nparent = init\nprogram = /boot/bin/{name}\ngrants = {grants}\n"
+            )),
+            4,
+            "grant clock_authority is only for clockd",
+        );
+    }
+    let child =
+        "[service clockd]\nparent = s\nprogram = /boot/bin/clockd\ngrants = clock_authority\n";
+    fails(
+        load(&under_supervisor("", child)),
+        8,
+        "grant clock_authority is only for init's direct children",
+    );
+    fails(
+        load(
+            "[service clockd]\nparent = init\nprogram = /boot/bin/clockd\ngrants = clock_authority clock_authority\n",
+        ),
+        4,
+        "duplicate grant clock_authority",
+    );
+    for (name, text) in FIRST_STAGES {
+        let config = whole(text);
+        let holders: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.grants.contains(&Grant::ClockAuthority))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(holders, [CLOCK_AUTHORITY_HOLDER], "{name}");
+    }
+}
+
+/// `clockd` (phase 12 part A), the same in every first stage: right after `devd`, whose clock
+/// it reads, and so before `dispd` and `kurafsd`, which want the date. It ends once the clock
+/// is set, so only a crash starts it again; it starts without a clock device, publishes nothing
+/// and holds no right but the clock's.
+#[test]
+fn clockd_is_configured() {
+    for (name, text) in FIRST_STAGES {
+        let config = load(text).unwrap();
+        let at = |n: &str| config.nodes.iter().position(|x| x.name == n);
+        assert_eq!((at("devd"), at("clockd")), (Some(0), Some(1)), "{name}");
+        for after in ["dispd", "kurafsd"] {
+            assert!(at(after).is_none_or(|i| i > 1), "{name}: {after}");
+        }
+        let c = &config.nodes[1];
+        assert_eq!(c.kind, Kind::Service, "{name}");
+        assert_eq!(c.parent.as_deref(), Some(ROOT), "{name}");
+        assert_eq!(c.program.as_deref(), Some("/boot/bin/clockd"), "{name}");
+        assert_eq!(c.restart, Restart::OnCrash, "{name}");
+        assert_eq!(c.grants, [Grant::ClockAuthority], "{name}");
+        assert_eq!(c.ns, [BOOT, CLOCK_DEVICE], "{name}");
+        assert_eq!(c.ns_optional, [CLOCK_DEVICE], "{name}");
+        assert!(c.args.is_empty() && c.publish.is_empty(), "{name}");
+        assert!(c.bind.is_none() && c.storage.is_none(), "{name}");
+        assert_eq!(
+            c.limits,
+            Limits {
+                kernel_bytes: Some(Amount::Exact(2 << 20)),
+                frames: Some(Amount::Exact(2048)),
+                max_priority: Some(16),
+                ..Limits::default()
+            },
+            "{name}"
+        );
+    }
+}
+
+/// Outside the rescue stage a start goes on without two devices alone: `netd`'s network card
+/// (`netd_may_keep_net0_optionally`) and `clockd`'s clock (phase 12 part A), so that a machine
+/// without a clock still has someone to say that there is no date. Not for another node, and
+/// not for another path of `clockd`'s.
+#[test]
+fn only_the_network_card_and_the_clock_may_be_optional() {
+    let svc = |name: &str, ns: &str, optional: &str| {
+        format!(
+            "[service {name}]\nparent = init\nprogram = /boot/bin/{name}\nns = {ns}\n\
+             ns_optional = {optional}\n"
+        )
+    };
+    let clockd = svc("clockd", "/boot /dev/rtc0", "/dev/rtc0");
+    assert_eq!(load(&clockd).unwrap().nodes[0].ns_optional, [CLOCK_DEVICE]);
+    load(&svc("netd", "/boot /dev/net0", "/dev/net0")).unwrap();
+    let both = "ns_optional is for the rescue stage alone (and netd's /dev/net0 and clockd's \
+                /dev/rtc0)";
+    for text in [
+        svc("other", "/boot /dev/rtc0", "/dev/rtc0"),
+        svc("netd", "/boot /dev/rtc0", "/dev/rtc0"),
+        svc("clockd", "/boot /dev/net0", "/dev/net0"),
+        svc("clockd", "/boot /etc", "/etc"),
+        svc("clockd", "/boot /etc /dev/rtc0", "/dev/rtc0 /etc"),
+    ] {
+        fails(load(&text), 5, both);
+    }
+    // Nor for any other node of the shipped first stage.
+    for name in ["dispd", "kurafsd"] {
+        let mut config = load(SHIPPED_FIRST).unwrap();
+        let node = config.nodes.iter_mut().find(|n| n.name == name).unwrap();
+        assert!(node.ns.iter().any(|p| p == CLOCK_DEVICE), "{name}");
+        node.ns_optional = vec![CLOCK_DEVICE.to_string()];
+        let e = config.check("/").unwrap_err();
+        assert!(e.reason.contains(both), "{name}: {e:?}");
+    }
+}
+
 /// `process_list` (phase 7.6 Task 4c, spec §5.4): a `READ`-only duplicate of the root job,
 /// with which its holder lists every process on the system. It goes to `privd` alone, which
 /// answers `processes.list` with a snapshot and never hands the handle on: a node of any other
@@ -1229,6 +1386,7 @@ fn shipped_configs_load() {
         names,
         [
             "devd",
+            "clockd",
             "dispd",
             "logscreen",
             "kurafsd",
@@ -1273,10 +1431,10 @@ fn shipped_configs_load() {
         );
     }
     // The display manager (plan 7c Task 4), the same in the normal and consoles boots: after
-    // `devd`, whose nodes it opens, and before anything that attaches a screen (ruling H2).
+    // `devd`, whose nodes it opens (and `clockd`, `clockd_is_configured`), and before anything that attaches a screen (ruling H2).
     let consoles = load(include_str!("../../../user/testconf/consoles.conf")).unwrap();
     for config in [&normal, &consoles] {
-        let dispd = &config.nodes[1];
+        let dispd = &config.nodes[2];
         assert_eq!(dispd.name, "dispd");
         assert_eq!(dispd.parent.as_deref(), Some(ROOT));
         assert_eq!(dispd.program.as_deref(), Some("/boot/bin/dispd"));
@@ -1322,6 +1480,7 @@ fn shipped_configs_load() {
         top,
         [
             "devd",
+            "clockd",
             "dispd",
             "logscreen",
             "warner",
@@ -1446,14 +1605,14 @@ fn shipped_configs_load() {
     assert_eq!(
         top,
         [
-            "devd", "crashy", "tests", "flaky", "hogs", "stoptest", "stopgone"
+            "devd", "clockd", "crashy", "tests", "flaky", "hogs", "stoptest", "stopgone"
         ]
     );
     for name in &top[1..] {
         let node = test.nodes.iter().find(|n| n.name == *name).unwrap();
         assert_eq!(node.limits.max_priority, Some(16), "{name}: ruling F42");
     }
-    let crashy = &test.nodes[1];
+    let crashy = &test.nodes[2];
     assert_eq!(
         (crashy.restart, crashy.max_restarts, crashy.window_s),
         (Restart::Always, 3, 60)
@@ -1607,6 +1766,7 @@ fn accountd_is_configured() {
         names,
         [
             "devd",
+            "clockd",
             "dispd",
             "logscreen",
             "kurafsd",
@@ -4111,8 +4271,8 @@ fn dnsd_is_configured() {
 }
 
 /// R81 (R85), P11: every shipped and test configuration checks, and the `/dev` keeps are the
-/// stage 4 table: `dispd` the keyboard, the mouse and the clock, `kurafsd` the disk and the
-/// clock, `netd` the network device (phase 11, NET1), `ramfsd`, `logind` and `privd` the clock; only the services boot's `tests`,
+/// stage 4 table: `clockd` the clock (phase 12 part A), `dispd` the keyboard, the mouse and the
+/// clock, `kurafsd` the disk and the clock, `netd` the network device (phase 11, NET1), `ramfsd`, `logind` and `privd` the clock; only the services boot's `tests`,
 /// `devdemo` and `selftest` keep `/dev` whole, with `raw_disk = yes`, in a configuration
 /// without `kurafsd`.
 #[test]
@@ -4128,6 +4288,7 @@ fn shipped_views_keep_no_raw_disk() {
             "services.conf",
             include_str!("../../../user/conf/services.conf"),
             vec![
+                clock("clockd"),
                 dispd.clone(),
                 kurafsd.clone(),
                 net0.clone(),
@@ -4141,6 +4302,7 @@ fn shipped_views_keep_no_raw_disk() {
             "testconf/services.conf",
             include_str!("../../../user/testconf/services.conf"),
             vec![
+                clock("clockd"),
                 dev_whole("tests"),
                 dev_whole("devdemo"),
                 dev_whole("selftest"),
@@ -4152,13 +4314,14 @@ fn shipped_views_keep_no_raw_disk() {
         (
             "consoles.conf",
             include_str!("../../../user/testconf/consoles.conf"),
-            vec![dispd.clone()],
+            vec![clock("clockd"), dispd.clone()],
             &[],
         ),
         (
             "login.conf",
             include_str!("../../../user/testconf/login.conf"),
             vec![
+                clock("clockd"),
                 dispd.clone(),
                 kurafsd.clone(),
                 net0.clone(),
@@ -4171,7 +4334,7 @@ fn shipped_views_keep_no_raw_disk() {
         (
             "kura.conf",
             include_str!("../../../user/testconf/kura.conf"),
-            vec![kurafsd.clone()],
+            vec![clock("clockd"), kurafsd.clone()],
             &[],
         ),
     ] {
@@ -4414,7 +4577,7 @@ fn shipped_login() -> Config {
 
 /// P2 (Task 8), Task 9 (R94): the shipped second stages, `user/conf/services-system.conf` and
 /// `user/testconf/login-system.conf`, load with their first stages. Stage 1 is the early set
-/// (`devd`, `dispd`, `logscreen`, `kurafsd`, which publishes `/sys`); stage 2 holds the rest,
+/// (`devd`, `clockd`, `dispd`, `logscreen`, `kurafsd`, which publishes `/sys`); stage 2 holds the rest,
 /// its services run from `/sys/services/NAME`, and `consoled` from `/boot`.
 #[test]
 fn shipped_two_stages_check() {
@@ -4449,7 +4612,10 @@ fn shipped_two_stages_check() {
     ] {
         let (first, second) = two_stage(first, second).unwrap();
         assert!(first.publishes(SYS));
-        assert_eq!(names(&first), ["devd", "dispd", "logscreen", "kurafsd"]);
+        assert_eq!(
+            names(&first),
+            ["devd", "clockd", "dispd", "logscreen", "kurafsd"]
+        );
         let mut want_roots = vec![
             "accountd", "netd", "dnsd", "ramfsd", "logind", "privd", "consoles",
         ];
@@ -5042,9 +5208,19 @@ fn the_shipped_rescue_stage_loads() {
     assert!(!normal.ns.iter().any(|k| k == EXPORT_DISK));
     assert_eq!(rescue.stop_wait_s, normal.stop_wait_s);
     assert!(stage.held(DISK_HOLDER));
-    for kept in ["devd", "dispd", "logscreen"] {
+    for kept in ["devd", "clockd", "dispd", "logscreen"] {
         assert!(!stage.held(kept), "{kept}");
     }
+    // `clockd` sets the clock in rescue too (phase 12 part A): the first stage's own, as the
+    // rescue stage neither replaces nor names it.
+    assert!(
+        stage
+            .first
+            .nodes
+            .iter()
+            .any(|n| n.name == CLOCK_AUTHORITY_HOLDER)
+    );
+    assert!(!names.contains(&CLOCK_AUTHORITY_HOLDER));
 }
 
 /// 6J-5: the rescue stage's `kurafsd` is `kurafsd rescue`, word for word, publishing only its
@@ -5292,7 +5468,7 @@ fn explicit_recovery_excludes_the_normal_storage_service() {
                 .children_of(ROOT)
                 .map(|n| n.name.as_str())
                 .collect::<Vec<_>>(),
-            ["devd", "dispd", "logscreen"]
+            ["devd", "clockd", "dispd", "logscreen"]
         );
         let rescue = stage.rescue.unwrap();
         let disk = rescue

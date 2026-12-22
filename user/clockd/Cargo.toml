@@ -1,0 +1,18 @@
+[package]
+name = "clockd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The clock service (phase 12 part A): sets the kernel's clock from the hardware clock, once.
+
+[[bin]]
+name = "clockd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rtc = { path = "../../crates/sumi-rtc" }
+sumi-rt = { path = "../sumi-rt" }

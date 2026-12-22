@@ -897,6 +897,7 @@ fn main() -> i64 {
         framebuffer: None,
         code_authority: None,
         process_list: None,
+        clock_authority: None,
         elf: None,
         private: None,
         // `storage = own` is for `init`'s direct children alone (`sumi-config`).

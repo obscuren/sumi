@@ -1,3 +1,5 @@
+use std::string::ToString;
+
 use super::*;
 
 const H24: u8 = 0x02;
@@ -353,4 +355,66 @@ fn rejects_dates_no_clock_shows() {
         }),
         None
     );
+}
+
+/// A clock that lost its time says a day before 2026: no date. So is one whose nanoseconds
+/// pass `i64::MAX`, the most the kernel's clock holds.
+#[test]
+fn a_date_is_from_2026_on_and_fits_the_clock() {
+    assert_eq!(EARLIEST, 1_767_225_600);
+    assert_eq!(date(1_767_225_599), None);
+    assert_eq!(date(-1), None);
+    assert_eq!(date(0), None);
+    assert_eq!(date(i64::MIN), None);
+    assert_eq!(date(1_767_225_600), Some(1_767_225_600_000_000_000));
+    assert_eq!(date(9_223_372_036), Some(9_223_372_036_000_000_000));
+    assert_eq!(date(9_223_372_037), None);
+    assert_eq!(date(i64::MAX), None);
+}
+
+/// What `clockd` logs, and what it tells the kernel, for each way that asking the clock ends.
+#[test]
+fn an_answer_has_its_line_and_its_date() {
+    for (answer, line, ns) in [
+        (
+            Answer::NoDevice,
+            "no clock device: the date is not known",
+            None,
+        ),
+        (
+            Answer::Silent,
+            "the clock does not answer: the date is not known",
+            None,
+        ),
+        (
+            Answer::Seconds(946_684_800),
+            "the clock says a time before 2026: the date is not known",
+            None,
+        ),
+        (
+            Answer::Seconds(-1),
+            "the clock says a time before 2026: the date is not known",
+            None,
+        ),
+        // Past what the kernel's clock holds: no time any clock shows, so no answer.
+        (
+            Answer::Seconds(i64::MAX),
+            "the clock does not answer: the date is not known",
+            None,
+        ),
+        (
+            Answer::Seconds(1_767_225_600),
+            "the date is 2026-01-01 00:00 UTC",
+            Some(1_767_225_600_000_000_000),
+        ),
+        // 2028-02-29 09:05:59: a leap day, and the seconds are not shown.
+        (
+            Answer::Seconds(1_835_427_959),
+            "the date is 2028-02-29 09:05 UTC",
+            Some(1_835_427_959_000_000_000),
+        ),
+    ] {
+        assert_eq!(answer.to_string(), line);
+        assert_eq!(answer.date(), ns, "{line}");
+    }
 }

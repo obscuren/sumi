@@ -50,9 +50,9 @@ use core::cell::Cell;
 use core::fmt;
 
 use sumi_abi::{
-    APP_JOB_RIGHTS, CODE_AUTHORITY_RIGHTS, FRAMEBUFFER_RIGHTS, HANDLE_KIND_JOB,
-    HARDWARE_AUTHORITY_RIGHTS, JOB_NEW_APP, JOB_RIGHTS, JobLimits, LOG_SOURCE_RIGHTS,
-    MSG_MAX_HANDLES, PROCESS_LIST_RIGHTS,
+    APP_JOB_RIGHTS, CLOCK_AUTHORITY_RIGHTS, CODE_AUTHORITY_RIGHTS, FRAMEBUFFER_RIGHTS,
+    HANDLE_KIND_JOB, HARDWARE_AUTHORITY_RIGHTS, JOB_NEW_APP, JOB_RIGHTS, JobLimits,
+    LOG_SOURCE_RIGHTS, MSG_MAX_HANDLES, PROCESS_LIST_RIGHTS,
 };
 use sumi_config::{
     BOOT, DEFAULT_CHILD_SHARE, Grant, Kind, NET_ADMIN_NODE, Node, Proto, SELF_RESERVE_FRAMES,
@@ -161,6 +161,11 @@ pub struct Ctx<'a> {
     /// `process_list`, with `PROCESS_LIST_RIGHTS` (list and describe, transfer), at every
     /// start.
     pub process_list: Option<Handle>,
+    /// The clock authority it may pass to its direct children (`init` only, phase 12 part A):
+    /// the grant `clock_authority`, which `sumi-config` accepts for `clockd` alone, with which
+    /// a child sets the wall clock (`wall_clock_set`). The child gets a duplicate named
+    /// `clock_authority`, with `CLOCK_AUTHORITY_RIGHTS`, at every start.
+    pub clock_authority: Option<Handle>,
     /// Where programs come from instead of `/boot` (`init`, which serves `/boot` itself and so
     /// cannot ask itself while it waits): a memory object holding the file at a `/boot` path,
     /// handed over as code (`spawn` runs nothing else) and as the source wants it loaded.
@@ -742,6 +747,12 @@ fn start_steps(
             PROCESS_LIST_RIGHTS,
             "process_list",
         ),
+        (
+            Grant::ClockAuthority,
+            ctx.clock_authority,
+            CLOCK_AUTHORITY_RIGHTS,
+            "clock_authority",
+        ),
     ] {
         if node.grants.contains(&grant) {
             let held = held.ok_or(StartError {
@@ -983,7 +994,7 @@ fn wait_for_keeps(ctx: &Ctx, node: &Node) -> Result<Vec<String>, StartError> {
                 status: sumi_proto::NOT_FOUND,
                 unbound: Some(path),
             };
-            // No `ns_optional` (every node but the rescue console's): the first unbound path.
+            // No `ns_optional`, as most nodes: the first unbound path.
             if node.ns_optional.is_empty() {
                 return Err(unbound(path));
             }

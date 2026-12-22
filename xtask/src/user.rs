@@ -234,6 +234,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/rtc", In::All)),
     },
+    // The clock service (phase 12 part A): every first stage starts it, and rescue keeps it.
+    Program {
+        package: "clockd",
+        bin: "clockd",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        place: Some((Where::Boot, "bin/clockd", In::All)),
+    },
     Program {
         package: "virtio-blk",
         bin: "virtio-blk",
@@ -1931,29 +1939,44 @@ pub fn build_for(
     Ok(built)
 }
 
+/// The `no_std` programs of the ARM boot check's boot module, kernel fixtures included. With
+/// [`ARM_BOOT_STD`], every program its `arm-boot-services.conf` starts.
+const ARM_BOOT_STABLE: [&str; 20] = [
+    "init",
+    "nsd",
+    "devd",
+    "rtc",
+    "clockd",
+    "virtio-blk",
+    "virtio-input",
+    "exit_zero",
+    "fault_null",
+    "interp_stub",
+    "relro_write",
+    "bad_ptr",
+    "copy_fault",
+    "read_fault",
+    "handle_rules",
+    "chan_rules",
+    "stack_small",
+    "deep_main",
+    "vmo_rules",
+    "cores",
+];
+
+/// The `std` programs of the ARM boot check's boot module, by package and name.
+const ARM_BOOT_STD: [(&str, &str); 6] = [
+    ("dispd", "dispd"),
+    ("consoled", "consoled"),
+    ("kurafsd", "kurafsd"),
+    ("hello-std", "hello-std"),
+    ("std-rules", "std-rules"),
+    ("std-child", "std-child"),
+];
+
 /// Use the same entry point, linker flags and ELF validation as the full catalogue.
 pub fn arm_boot_programs(root: &Path, archive: &mut sumi_initrd::Writer) -> Result<(), String> {
-    let names = [
-        "init",
-        "nsd",
-        "devd",
-        "rtc",
-        "virtio-blk",
-        "virtio-input",
-        "exit_zero",
-        "fault_null",
-        "interp_stub",
-        "relro_write",
-        "bad_ptr",
-        "copy_fault",
-        "read_fault",
-        "handle_rules",
-        "chan_rules",
-        "stack_small",
-        "deep_main",
-        "vmo_rules",
-        "cores",
-    ];
+    let names = ARM_BOOT_STABLE;
     let fixtures: Vec<_> = programs_for(crate::guest::Guest::Arm)
         .filter(|p| names.contains(&p.bin) && p.toolchain == Toolchain::Stable)
         .collect();
@@ -1979,14 +2002,7 @@ pub fn arm_boot_programs(root: &Path, archive: &mut sumi_initrd::Writer) -> Resu
     }
     let guest = crate::guest::Guest::Arm;
     let tc = crate::std_toolchain::ensure_for(root, guest)?;
-    let pairs = [
-        ("dispd", "dispd"),
-        ("consoled", "consoled"),
-        ("kurafsd", "kurafsd"),
-        ("hello-std", "hello-std"),
-        ("std-rules", "std-rules"),
-        ("std-child", "std-child"),
-    ];
+    let pairs = ARM_BOOT_STD;
     let dir = crate::std_toolchain::build(root, &tc, &pairs, &[], Ramdisk::Normal)?;
     for (_, name) in pairs {
         let path = dir.join(name);
@@ -2584,10 +2600,10 @@ mod tests {
     }
 
     /// Phase 10 stage 4, Task 9 (R94): the shipped boot module holds the early set alone,
-    /// `init`, `nsd`, `supervisor`, the device manager and its drivers, `dispd`, `consoled` and
-    /// `kurafsd`; the second stage's services start from `/sys`. Exactly these eleven: ten since
-    /// Task 10 retired the system image's file service, and the network card's driver since
-    /// phase 11.
+    /// `init`, `nsd`, `supervisor`, the device manager and its drivers, `clockd`, `dispd`,
+    /// `consoled` and `kurafsd`; the second stage's services start from `/sys`. Exactly these
+    /// twelve: ten since Task 10 retired the system image's file service, the network card's
+    /// driver since phase 11, and `clockd` since phase 12.
     #[test]
     fn boot_module_is_the_early_set() {
         // Since KuraFS 6J-6 the rescue set too (`the_boot_module_holds_the_rescue_set`).
@@ -2600,6 +2616,7 @@ mod tests {
             "rtc",
             "virtio-blk",
             "virtio-net",
+            "clockd",
             "dispd",
             "consoled",
             "kurafsd",
@@ -2618,6 +2635,24 @@ mod tests {
             arm_early
         );
         assert_eq!(boot_bin_names(Ramdisk::Normal), early);
+    }
+
+    /// The ARM boot check packs its boot module from a list of its own ([`arm_boot_programs`]),
+    /// not from the catalogue's places: that list holds every program its first stage starts.
+    #[test]
+    fn the_arm_boot_check_holds_its_first_stage() {
+        let config = include_str!("../../user/testconf/arm-boot-services.conf");
+        let named: Vec<&str> = config
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("program = /boot/bin/"))
+            .collect();
+        assert!(named.contains(&"devd") && named.contains(&"kurafsd"));
+        for name in named {
+            assert!(
+                ARM_BOOT_STABLE.contains(&name) || ARM_BOOT_STD.iter().any(|p| p.1 == name),
+                "{name}"
+            );
+        }
     }
 
     /// KuraFS 6J-6: the shipped build's `std` programs (both architectures) are built once each,
@@ -2704,6 +2739,8 @@ mod tests {
             ]
         );
         let early = [
+            // Phase 12: rescue keeps the first stage's clock service.
+            "clockd",
             "consoled",
             "devd",
             "dispd",

@@ -5,8 +5,8 @@
 //!
 //! The order, with a rescue stage (`sumi_config::rescue_stage`):
 //!
-//! 1. The first stage's nodes the rescue stage does not replace start (`devd`, `dispd`, the
-//!    log screen). The replaced ones (`kurafsd`) are held back on ordinary
+//! 1. The first stage's nodes the rescue stage does not replace start (`devd`, `clockd`,
+//!    `dispd`, the log screen). The replaced ones (`kurafsd`) are held back on ordinary
 //!    images and excluded entirely on explicit recovery images.
 //! 2. [`Decision::start`]: an explicit recovery image selects rescue immediately.
 //!    Otherwise ask `dispd` whether Shift was held (`STARTUP_KEY`), when the first

@@ -1,8 +1,13 @@
-//! The CMOS real-time clock's registers as a Unix time, for the `rtc` driver.
+//! The CMOS real-time clock's registers as a Unix time, for the `rtc` driver, and what a
+//! hardware clock's time is worth as a date, for `clockd` ([`date`], [`Answer`]).
 #![no_std]
 
 #[cfg(test)]
 extern crate std;
+
+use core::fmt;
+
+use sumi_tz::Rule;
 
 /// The CMOS registers' numbers (the index port 0x70 takes; data is at 0x71).
 pub const REG_SECONDS: u8 = 0x00;
@@ -152,6 +157,65 @@ pub fn read_stable(mut read: impl FnMut(u8) -> u8) -> Option<Cmos> {
         last = next;
     }
     None
+}
+
+/// The earliest Unix time that is a date: 2026-01-01 00:00:00 UTC, before the system existed. A
+/// clock that says less has lost its time (a dead battery, a machine that starts at 1970).
+pub const EARLIEST: i64 = 1_767_225_600;
+
+/// The time a hardware clock gave, in nanoseconds since 1970 (UTC), as the kernel's clock takes
+/// it. `None` if it is no date: before [`EARLIEST`], or past `i64::MAX` nanoseconds, the most
+/// the kernel's clock holds.
+pub fn date(unix_seconds: i64) -> Option<u64> {
+    if unix_seconds < EARLIEST {
+        return None;
+    }
+    let ns = unix_seconds.checked_mul(1_000_000_000)?;
+    u64::try_from(ns).ok()
+}
+
+/// What asking the hardware clock came to. Displayed, it is the line `clockd` logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The machine has no clock, or no driver for it.
+    NoDevice,
+    /// There is a clock, and it gave no time.
+    Silent,
+    /// The time it gave, in Unix seconds, whether or not that is a date.
+    Seconds(i64),
+}
+
+impl Answer {
+    /// The date for the kernel's clock ([`date`]); `None` if the system has none.
+    pub fn date(self) -> Option<u64> {
+        match self {
+            Answer::Seconds(s) => date(s),
+            Answer::NoDevice | Answer::Silent => None,
+        }
+    }
+}
+
+impl fmt::Display for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Answer::Seconds(s) if date(s).is_some() => {
+                let c = Rule::UTC.calendar(s);
+                write!(
+                    f,
+                    "the date is {:04}-{:02}-{:02} {:02}:{:02} UTC",
+                    c.year, c.month, c.day, c.hour, c.minute
+                )
+            }
+            Answer::Seconds(s) if s < EARLIEST => {
+                f.write_str("the clock says a time before 2026: the date is not known")
+            }
+            Answer::NoDevice => f.write_str("no clock device: the date is not known"),
+            // A time past what the kernel's clock holds is no answer either.
+            Answer::Silent | Answer::Seconds(_) => {
+                f.write_str("the clock does not answer: the date is not known")
+            }
+        }
+    }
 }
 
 #[cfg(test)]

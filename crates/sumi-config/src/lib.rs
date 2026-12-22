@@ -47,6 +47,9 @@ pub const PROCESS_LIST_HOLDER: &str = "privd";
 /// services that make snapshots of files with their execute bit, `ramfsd` for `/tmp` and
 /// `kurafsd` for the homes.
 pub const CODE_AUTHORITY_HOLDERS: &[&str] = &["ramfsd", "kurafsd"];
+/// The one node that may hold [`Grant::ClockAuthority`] (phase 12 part A): the service that
+/// reads the hardware clock once and sets the kernel's.
+pub const CLOCK_AUTHORITY_HOLDER: &str = "clockd";
 /// The namespace service's name: `init` starts it itself (§12.5), so no node may take it.
 pub const NAMESPACE: &str = "nsd";
 /// Where programs come from: a node's `program` lies below it (or, in the second stage, below
@@ -154,6 +157,9 @@ pub const NET_ADMIN_HOLDER: &str = "privd";
 /// service's app (at most 16 per app), passed as a start handle of its own (`net_listen`,
 /// `net_listen:1`, ... `net_listen:7`).
 pub const NET_LISTEN_MAX: usize = 8;
+/// The hardware clock, which `devd` binds when the machine has one. [`CLOCK_AUTHORITY_HOLDER`]
+/// may take it as `ns_optional` outside the rescue stage.
+pub const CLOCK_DEVICE: &str = "/dev/rtc0";
 /// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
 pub const KEEP_MAX: usize = 64;
 /// The most words a service's `args` holds (consoles spec §11.2: its supervisor passes them
@@ -277,6 +283,12 @@ pub enum Grant {
     /// snapshot after the admin box and never hands the handle on (a node of any other name
     /// is refused; `init`'s direct children only).
     ProcessList,
+    /// The clock authority (phase 12 part A): a handle with `SET_CLOCK`, with which its holder
+    /// sets the wall clock that every program reads (`wall_clock_set`), named
+    /// `clock_authority` in its bootstrap, with `CLOCK_AUTHORITY_RIGHTS`. It goes to
+    /// [`CLOCK_AUTHORITY_HOLDER`] alone, so that one small program holds the right (a node of
+    /// any other name is refused; `init`'s direct children only).
+    ClockAuthority,
 }
 
 impl Grant {
@@ -291,6 +303,7 @@ impl Grant {
             Grant::Private => "private",
             Grant::CodeAuthority => "code_authority",
             Grant::ProcessList => "process_list",
+            Grant::ClockAuthority => "clock_authority",
         }
     }
 }
@@ -513,9 +526,10 @@ pub struct Node {
     /// still unbound, which its view then lacks; a required path still unbound fails the start
     /// as before. Each is one of `ns`, so every rule on `ns` holds for it; none is `/boot`, a
     /// path in it or one holding it. Services of the rescue stage only ([`rescue_stage`];
-    /// [`Config::check`] and [`two_stage`] refuse it). The recovery console's `rescued` takes
-    /// everything but `/boot` this way, so that it appears when the rescue storage service or
-    /// `ramfsd` never binds.
+    /// [`Config::check`] and [`two_stage`] refuse it), but for two devices a machine may lack:
+    /// [`NET_HOLDER`]'s [`RAW_NET`] and [`CLOCK_AUTHORITY_HOLDER`]'s [`CLOCK_DEVICE`]. The
+    /// recovery console's `rescued` takes everything but `/boot` this way, so that it appears
+    /// when the rescue storage service or `ramfsd` never binds.
     pub ns_optional: Vec<String>,
     /// `identity = rescue` (KuraFS 6J-6b): the identity its supervisor spawns it as, with the
     /// identity authority, instead of the supervisor's own; `None` acts as its supervisor
@@ -776,6 +790,7 @@ fn grants(value: &str) -> Result<Vec<Grant>, String> {
             Grant::Private,
             Grant::CodeAuthority,
             Grant::ProcessList,
+            Grant::ClockAuthority,
         ]
         .into_iter()
         .find(|g| g.word() == word)
@@ -1759,7 +1774,10 @@ impl Config {
     /// - a service has a `program`, and every `program` lies below `/boot`;
     /// - `grants` other than `job` and `app` only for `init`'s direct children (`app` needs
     ///   `job` in the same list, checked as it is parsed); `process_list` only for
-    ///   [`PROCESS_LIST_HOLDER`], `code_authority` only for [`CODE_AUTHORITY_HOLDERS`];
+    ///   [`PROCESS_LIST_HOLDER`], `code_authority` only for [`CODE_AUTHORITY_HOLDERS`],
+    ///   `clock_authority` only for [`CLOCK_AUTHORITY_HOLDER`];
+    /// - `ns_optional` only for [`NET_HOLDER`]'s [`RAW_NET`] and [`CLOCK_AUTHORITY_HOLDER`]'s
+    ///   [`CLOCK_DEVICE`]: every other start waits for what its view names;
     /// - no reserve above the same node's cap of its kind (when both are exact, or both
     ///   shares), and no exact kernel-bytes cap below [`JOB_KERNEL_BYTES_MIN`];
     /// - a node's view keeps ([`Node::view_keeps`]) at most 64 paths, none inside another
@@ -1806,9 +1824,10 @@ impl Config {
     /// second stage's programs may lie below [`SYS`] ([`two_stage`]: yes; [`rescue_stage`]: no,
     /// rescue runs with no installed system). `second_rescue`: whether the second stage is the
     /// rescue stage ([`rescue_stage`] alone), whose nodes may take `ns_optional` (KuraFS 6J-6:
-    /// no other start goes on without what its view names; the one exception is
-    /// [`NET_HOLDER`]'s [`RAW_NET`], [`net_device_optional`]) and `identity` (6J-6b: no other
-    /// node is spawned as anyone but its supervisor).
+    /// no other start goes on without what its view names; the two exceptions are
+    /// [`NET_HOLDER`]'s [`RAW_NET`], [`net_device_optional`], and [`CLOCK_AUTHORITY_HOLDER`]'s
+    /// [`CLOCK_DEVICE`], [`clock_device_optional`]) and `identity` (6J-6b: no other node is
+    /// spawned as anyone but its supervisor).
     fn check_stages(
         &self,
         root_scope: &str,
@@ -1822,12 +1841,17 @@ impl Config {
             let earlier = &self.nodes[..at];
             check_name(node, earlier)?;
             let rescue = second_rescue && at >= second_from;
-            if !node.ns_optional.is_empty() && !rescue && !net_device_optional(node) {
+            if !node.ns_optional.is_empty()
+                && !rescue
+                && !net_device_optional(node)
+                && !clock_device_optional(node)
+            {
                 return error(
                     node.at(node.key_lines.ns_optional),
                     format!(
                         "ns_optional is for the rescue stage alone (and {NET_HOLDER}'s \
-                         {RAW_NET}): every other start waits for what its view names"
+                         {RAW_NET} and {CLOCK_AUTHORITY_HOLDER}'s {CLOCK_DEVICE}): every other \
+                         start waits for what its view names"
                     ),
                 );
             }
@@ -1919,6 +1943,17 @@ impl Config {
                         "grant {} is only for {}",
                         Grant::CodeAuthority.word(),
                         CODE_AUTHORITY_HOLDERS.join(" and ")
+                    ),
+                );
+            }
+            // The clock authority sets the time every program reads: one small service alone
+            // (phase 12 part A).
+            if node.grants.contains(&Grant::ClockAuthority) && node.name != CLOCK_AUTHORITY_HOLDER {
+                return error(
+                    node.at(node.key_lines.grants),
+                    format!(
+                        "grant {} is only for {CLOCK_AUTHORITY_HOLDER}",
+                        Grant::ClockAuthority.word()
                     ),
                 );
             }
@@ -2409,12 +2444,20 @@ fn check_raw_disk(node: &Node, disk_holder: bool, rescue: bool) -> Result<(), Co
 }
 
 /// Whether `node` is [`NET_HOLDER`] taking exactly [`RAW_NET`] as `ns_optional` (phase 11
-/// milestone 2, Task 6): the one optional keep outside the rescue stage. A machine without a
-/// network card, or whose driver failed, starts `netd` after the keep wait without the device,
-/// and it serves loopback alone; the path must still be in its `ns` ([`finish`]), so NET1's
-/// [`check_raw_net`] sees it as a keep.
+/// milestone 2, Task 6): with [`clock_device_optional`]'s, the only optional keeps outside the
+/// rescue stage. A machine without a network card, or whose driver failed, starts `netd` after
+/// the keep wait without the device, and it serves loopback alone; the path must still be in
+/// its `ns` ([`finish`]), so NET1's [`check_raw_net`] sees it as a keep.
 fn net_device_optional(node: &Node) -> bool {
     node.name == NET_HOLDER && node.ns_optional.iter().all(|p| p == RAW_NET)
+}
+
+/// Whether `node` is [`CLOCK_AUTHORITY_HOLDER`] taking exactly [`CLOCK_DEVICE`] as
+/// `ns_optional` (phase 12 part A). On a machine without a clock, or whose clock's driver
+/// failed, it must still start: it is the one that tells the kernel that there is no date, so
+/// that no program waits for one.
+fn clock_device_optional(node: &Node) -> bool {
+    node.name == CLOCK_AUTHORITY_HOLDER && node.ns_optional.iter().all(|p| p == CLOCK_DEVICE)
 }
 
 /// The network device (NET1), as [`check_raw_disk`] for the disk: `raw_net` only in a
