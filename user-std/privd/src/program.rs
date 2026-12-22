@@ -1079,7 +1079,7 @@ impl Shared {
     /// reader closed it, or every process that held it ended). Admitted before anything is
     /// made (`BUSY` past that; `decide` refuses before the box when the app is full).
     fn list_processes(&self, app: u64) -> Result<Handle, (Status, String)> {
-        self.hand_snapshot(app, Self::snapshot)
+        self.hand_snapshot(app, Self::process_snapshot)
     }
 
     /// `net.sockets`' grant (phase 11 milestone 4, plan decision 5): every app's sockets, as
@@ -1095,11 +1095,12 @@ impl Shared {
     /// A snapshot `take` makes for `app`, admitted first among `app`'s unread ones (`BUSY`
     /// past [`privd::SNAPSHOTS_PER_APP`]): `privd` keeps its own end of the channel and
     /// watches it ([`Shared::watch_list`]) until the requester's end closes; the place is
-    /// freed at once if nothing was made.
+    /// freed at once if nothing was made. The requester is answered `take`'s status, as
+    /// [`Shared::grant_net`] answers `netd`'s.
     fn hand_snapshot(
         &self,
         app: u64,
-        take: impl FnOnce(&Self) -> Result<(Handle, Handle), String>,
+        take: impl FnOnce(&Self) -> Result<(Handle, Handle), (Status, String)>,
     ) -> Result<Handle, (Status, String)> {
         let admitted = match self.snapshots.lock() {
             Ok(mut s) => s.admit(app),
@@ -1110,15 +1111,24 @@ impl Shared {
             self.watch_list(app, ours)
                 .map(|()| theirs)
                 .inspect_err(|_| close(&[theirs]))
+                .map_err(|why| (UNAVAILABLE, why))
         });
         if made.is_err() {
             self.list_closed_for(app);
         }
-        made.map_err(|why| (UNAVAILABLE, why))
+        made
     }
 
-    /// The snapshot itself, on a fresh channel: both its ends, `privd`'s first.
-    fn snapshot(&self) -> Result<(Handle, Handle), String> {
+    /// `processes.list`'s snapshot, on a fresh channel: both its ends, `privd`'s first.
+    /// Whatever goes wrong is `UNAVAILABLE`.
+    fn process_snapshot(&self) -> Result<(Handle, Handle), (Status, String)> {
+        self.process_parts()
+            .and_then(|parts| written(&parts))
+            .map_err(|why| (UNAVAILABLE, why))
+    }
+
+    /// The messages of a snapshot of every process, taken now.
+    fn process_parts(&self) -> Result<Vec<Vec<u8>>, String> {
         let job = self.process_list.ok_or("no process list")?;
         let mut pids = vec![0u64; privd::PROCESS_LIST_MAX];
         let count = job_list(job, &mut pids).map_err(|e| format!("job_list: {e:?}"))?;
@@ -1132,28 +1142,28 @@ impl Shared {
                 Err(e) => return Err(format!("process_info: {e:?}")),
             }
         }
-        let parts = privd::process_list_parts(&infos)
-            .map_err(|s| format!("its parts: {}", StatusName(s)))?;
-        written(&parts)
+        privd::process_list_parts(&infos).map_err(|s| format!("its parts: {}", StatusName(s)))
     }
 
     /// `net.sockets`' snapshot, on a fresh channel: both its ends, `privd`'s first. `netd`'s
-    /// answer is one message of at most `MSG_MAX_BYTES`; a refusal or anything but a
-    /// `SocketList` makes nothing.
-    fn socket_snapshot(&self) -> Result<(Handle, Handle), String> {
-        let mut req = encode(|b| Sockets.encode(b))?;
+    /// answer is one message of at most `MSG_MAX_BYTES`; a refusal, whose status the requester
+    /// gets, or anything but a `SocketList` makes nothing.
+    fn socket_snapshot(&self) -> Result<(Handle, Handle), (Status, String)> {
+        let mut req = encode(|b| Sockets.encode(b)).map_err(|w| (UNAVAILABLE, w))?;
         let mut reply = vec![0u8; sumi_abi::MSG_MAX_BYTES];
-        let (_, len, handles) = self.call(
-            NETD_PATH,
-            &mut req,
-            &[],
-            &mut reply,
-            deadline_after(CALL_NS),
-        )?;
+        let (status, len, handles) = self
+            .call(
+                NETD_PATH,
+                &mut req,
+                &[],
+                &mut reply,
+                deadline_after(CALL_NS),
+            )
+            .map_err(|w| (UNAVAILABLE, w))?;
         close(&handles);
-        let messages = privd::socket_list_snapshot(&reply[..len])
-            .map_err(|s| format!("netd: {}", StatusName(s)))?;
-        written(&messages)
+        let list = privd::socket_list_snapshot(status, &reply[..len])
+            .map_err(|s| (s, format!("netd: {}", StatusName(s))))?;
+        written(&[list]).map_err(|why| (UNAVAILABLE, why))
     }
 
     /// Watches `privd`'s end `ours` of a list made for `app` for `PEER_CLOSED` on the serving
@@ -1181,14 +1191,15 @@ impl Shared {
     }
 }
 
-/// A fresh channel holding `messages`, in order: both its ends, `privd`'s first. They fit the
-/// channel's queue (a snapshot's tests say so), so nothing waits for the reader.
+/// A fresh channel holding a list's `messages`, in order: both its ends, `privd`'s first. They
+/// fit the channel's queue (`process_list_parts_fit`; a socket list is one), so nothing waits
+/// for the reader.
 fn written(messages: &[Vec<u8>]) -> Result<(Handle, Handle), String> {
     let (ours, theirs) = channel_create().map_err(|e| format!("channel: {e:?}"))?;
     for message in messages {
         if let Err(e) = channel_write(ours, message, &[]) {
             close(&[ours, theirs]);
-            return Err(format!("its parts: {e:?}"));
+            return Err(format!("writing the list: {e:?}"));
         }
     }
     Ok((ours, theirs))

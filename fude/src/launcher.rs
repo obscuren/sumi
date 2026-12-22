@@ -176,8 +176,9 @@ impl<L: ProcessLauncher + HasView> FudeLauncher<L> {
     ///
     /// # Errors
     ///
-    /// When an [`ONLY_VAR`] doesn't decode, or when it lists the network and what the shell's
-    /// own view has cannot be found out. The command is then not started.
+    /// When an [`ONLY_VAR`] doesn't decode, or when what the shell's own view has cannot be
+    /// found out, where narrowing is enforced (a peek leaves that to the inner launcher). The
+    /// command is then not started.
     fn prepare(&self, kind: LaunchKind, request: &mut LaunchRequest) -> std::io::Result<Prepared> {
         let mut peek = None;
         let mut only = None;
@@ -234,15 +235,21 @@ impl<L: ProcessLauncher + HasView> FudeLauncher<L> {
         if self.hand_off
             && let Some(n) = &narrowing
         {
-            // A peek stays quiet; the inner launcher reads the view for itself.
-            let unsaid = n.net && peek.is_none();
-            if unsaid && n.lacks_network(&self.view_for_only()?) {
+            // The inner launcher reads the view for itself, but not knowing whether a rule
+            // narrows the command. So it is read here too, to name what narrows it when the
+            // view cannot be read or has no network. A peek says nothing, so not for one.
+            if peek.is_none() {
                 let who = if by_rule {
                     format!("fude: {}", request.argv0)
                 } else {
                     String::from("only")
                 };
-                let _ = writeln!(notice.get_or_insert_default(), "{who}: {NO_NETWORK}");
+                let shell = self
+                    .shell_view()
+                    .map_err(|e| std::io::Error::new(e.kind(), format!("{who}: {e}")))?;
+                if n.lacks_network(&shell) {
+                    let _ = writeln!(notice.get_or_insert_default(), "{who}: {NO_NETWORK}");
+                }
             }
             request.env.push((ONLY_VAR.to_owned(), n.encode()));
         }
@@ -270,13 +277,6 @@ impl<L: ProcessLauncher + HasView> FudeLauncher<L> {
         }
         self.log.push(record);
         Ok(Prepared::Go(peek))
-    }
-
-    /// What the shell's own view has, to start a narrowed command with.
-    fn view_for_only(&self) -> std::io::Result<ShellView> {
-        self.inner
-            .shell_view()
-            .map_err(|e| std::io::Error::new(e.kind(), format!("only: {e}")))
     }
 
     /// The narrowing the user's rule for this command gives, if there is a rule, with the
@@ -332,6 +332,12 @@ fn say(request: &mut LaunchRequest, text: Option<&str>) {
     }
 }
 
+impl<L: HasView> HasView for FudeLauncher<L> {
+    fn shell_view(&self) -> std::io::Result<ShellView> {
+        self.inner.shell_view()
+    }
+}
+
 impl<L: HasView> HasPolicy for FudeLauncher<L> {
     fn policy(&self) -> &SharedPolicy {
         &self.policy
@@ -339,10 +345,6 @@ impl<L: HasView> HasPolicy for FudeLauncher<L> {
 
     fn enforces(&self) -> bool {
         self.hand_off
-    }
-
-    fn shell_view(&self) -> std::io::Result<ShellView> {
-        self.inner.shell_view()
     }
 }
 

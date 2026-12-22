@@ -11131,6 +11131,21 @@ mod tests {
         }
     }
 
+    /// The admin box has a monogram of its own for every program that can be named in it: a name
+    /// added to `SYSTEM_IMAGES` without one in `dispd` fails here instead of showing `?`.
+    #[test]
+    fn every_system_image_has_a_monogram() {
+        let dispd = include_str!("../../user-std/dispd/src/adminbox.rs");
+        let (_, rest) = dispd.split_once("fn monogram(program: &str)").unwrap();
+        let (arms, _) = rest.split_once("_ => \"?\",").unwrap();
+        // Each arm is `"name" => "mark",`: the odd pieces between quotes, in pairs.
+        let quoted: Vec<&str> = arms.split('"').skip(1).step_by(2).collect();
+        let (names, marks): (Vec<_>, std::collections::BTreeSet<_>) =
+            quoted.chunks(2).map(|arm| (arm[0], arm[1])).unzip();
+        assert_eq!(names, sumi_abi::SYSTEM_IMAGES);
+        assert_eq!(marks.len(), names.len(), "two programs share a mark");
+    }
+
     /// KuraFS 6M-3b-2, the `normal-firstboot` boots (written, not yet run): each script
     /// passes over the log it expects, waits without its last line, and fails on a login
     /// before the first administrator exists, the password in any line, a second setup or a
@@ -12200,7 +12215,9 @@ mod tests {
         assert_eq!(walk_in(LOGIN_SUDO, &eight), Ok(false));
         // Phase 7.6 Task 8 (l3, ruling 76-T4c-snap): a box for the third unread list fails the
         // script there; without `privd`'s refusal, or with the third granted, it waits.
-        // The words are `privd`'s own (`snapshots_busy`), so the step follows its line.
+        // The words in the brackets are read from `privd`'s source (`snapshots_busy`), so this
+        // fails if they change there; the line around them is checked by `privd`'s own tests
+        // (`outcome_line`).
         let privd = include_str!("../../user-std/privd/src/lib.rs");
         let words = "unread process or socket lists of this session";
         assert!(privd.contains("pub const SNAPSHOTS_PER_APP: usize = 2;"));
@@ -13986,8 +14003,9 @@ mod tests {
         assert!(addresses_differ(&[("login", "nothing")]).is_err());
     }
 
-    /// The x86 login boot is tried again only when QEMU exited before the guest printed a
-    /// line; a failure the guest took part in, a matched fail line or a timeout never is.
+    /// The login boot is tried again, on either architecture, only when QEMU exited before the
+    /// guest printed a line; a failure the guest took part in, a matched fail line or a timeout
+    /// never is.
     #[test]
     fn only_a_qemu_that_never_started_is_retried() {
         let never = "QEMU exited with exit status: 1, waiting for step 1 Expect { tag: \"nsd\", \
@@ -14049,10 +14067,14 @@ mod tests {
             .nth(1)
             .expect("login-system.conf has netcheck");
         assert!(service.contains(&format!("net_listen = tcp:{}", net::GUEST_LISTEN_PORT)));
-        // `netd`'s lease line starts with the step's text.
+        // `netd`'s lease line, as its own test has it, starts with the step's text.
         let netd = include_str!("../../user-std/netd/src/iface.rs");
-        assert!(netd.contains("format!(\"netd: {NET0} lease {} ({lease_s} s)\", a.text())"));
-        assert!(netd.contains("let mut t = format!(\"{}/{}\", dotted(self.addr), self.prefix);"));
+        let qemu::Step::Seen { text, .. } = NETD_LEASE else {
+            panic!("{NETD_LEASE:?}")
+        };
+        assert!(netd.contains(&format!(
+            "\"{text} gateway 10.0.2.2 dns 10.0.2.3 (86400 s)\""
+        )));
         // Both architectures check the lease and every step.
         for guest in [guest::Guest::X86, guest::Guest::Arm] {
             let steps = guest_steps(guest, LOGIN_BOOT);

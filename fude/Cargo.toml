@@ -53,6 +53,8 @@ getrandom = "0.4.4"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# What a session's view has (`session_view`), for the tests of `only`.
+sumi-config = { path = "../crates/sumi-config" }
 
 # The 0.29.0 and 0.53.0 releases from Cargo's cache, vendored byte for byte, with Sumi's changes
 # after (each tree's `SUMI.md`; invariant T7). The Mac builds the same trees.

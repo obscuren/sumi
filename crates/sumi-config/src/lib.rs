@@ -141,8 +141,9 @@ pub const NET_HOLDER: &str = "netd";
 /// keeps it exactly ([`Config::check`]); `/admin` and `/` are kept by nobody. `init`'s view
 /// holds it implicitly: `init` asks it for its `net_listen` children's grants.
 pub const NET_ADMIN_NODE: &str = "/admin/net";
-/// The one node whose view may keep [`NET_ADMIN_NODE`]: `privd`, which asks for people's
-/// grants (`net.listen`, `net.configure`).
+/// The one node whose view may keep [`NET_ADMIN_NODE`]: `privd`, which asks there for people's
+/// grants (`net.listen`, `net.configure`) and for the list of every app's sockets
+/// (`net.sockets`).
 pub const NET_ADMIN_HOLDER: &str = "privd";
 /// The most ports one service's `net_listen` lists: each is a grant `netd` counts for the
 /// service's app (at most 16 per app), passed as a start handle of its own (`net_listen`,

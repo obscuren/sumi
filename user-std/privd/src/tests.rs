@@ -2249,11 +2249,12 @@ fn net_sockets_box_line() {
 
 /// What `privd` writes on a `net.sockets` grant's channel: one `SocketList` message, built
 /// from `netd`'s answer to `Sockets`, the same rows, which fits one channel message at
-/// `MAX_SOCKETS` rows of the longest shape and the channel's queue; nothing else follows it
-/// (the reader reads one message). An answer that is not an `OK` `SocketList` gives nothing.
+/// `MAX_SOCKETS` rows of the longest shape; nothing else follows it (the reader reads one
+/// message). An answer that is not an `OK` `SocketList` gives nothing: `netd`'s own refusal is
+/// passed on, as for its grants, and anything else is `BAD_MESSAGE`.
 #[test]
 fn net_sockets_writes_one_snapshot_and_nothing_after() {
-    use sumi_abi::{CHANNEL_QUEUE_MAX, MSG_MAX_BYTES};
+    use sumi_abi::MSG_MAX_BYTES;
     use sumi_proto::net::{Kind, MAX_SOCKETS, SocketList, SocketRow, Sockets};
     let row = |i: usize| SocketRow {
         app: u64::MAX - i as u64,
@@ -2271,28 +2272,30 @@ fn net_sockets_writes_one_snapshot_and_nothing_after() {
         // `netd`'s reply carries the txid of `privd`'s call; the snapshot is a message of its
         // own.
         sumi_proto::header::set_txid(&mut reply[..n], 41).unwrap();
-        let messages = socket_list_snapshot(&reply[..n]).unwrap();
-        assert_eq!(messages.len(), 1);
-        assert!(messages.len() <= CHANNEL_QUEUE_MAX);
-        let message = &messages[0];
+        let message = socket_list_snapshot(OK, &reply[..n]).unwrap();
         assert!(message.len() <= MSG_MAX_BYTES, "{}", message.len());
-        assert_eq!(SocketList::decode(message), Ok(list));
+        assert_eq!(Header::decode(&message).unwrap().txid, 0);
+        assert_eq!(SocketList::decode(&message), Ok(list));
     }
     // A refusal, a request, a truncated body: nothing is written.
     let mut buf = vec![0u8; 64];
     let n = Sockets.encode(&mut buf).unwrap();
-    assert!(socket_list_snapshot(&buf[..n]).is_err());
+    assert_eq!(socket_list_snapshot(OK, &buf[..n]), Err(BAD_MESSAGE));
     let mut reply = vec![0u8; MSG_MAX_BYTES];
     let n = SocketList {
         sockets: vec![row(0)],
     }
     .encode(&mut reply)
     .unwrap();
-    assert!(socket_list_snapshot(&reply[..n - 1]).is_err());
-    let denied = Header::new(sumi_proto::net::SOCKETS).reply(UNAVAILABLE);
-    let mut buf = vec![0u8; 64];
-    let n = denied.encode(&mut buf).unwrap();
-    assert_eq!(socket_list_snapshot(&buf[..n]), Err(UNAVAILABLE));
+    assert_eq!(socket_list_snapshot(OK, &reply[..n - 1]), Err(BAD_MESSAGE));
+    for status in [UNAVAILABLE, BUSY] {
+        let refusal = Header::new(sumi_proto::net::SOCKETS).reply(status);
+        let mut buf = vec![0u8; 64];
+        let n = refusal.encode(&mut buf).unwrap();
+        assert_eq!(socket_list_snapshot(status, &buf[..n]), Err(status));
+    }
+    // A refusal's status is believed even over a list.
+    assert_eq!(socket_list_snapshot(BUSY, &reply[..n]), Err(BUSY));
 }
 
 /// `net.sockets` makes a snapshot as `processes.list` does: both count against the same

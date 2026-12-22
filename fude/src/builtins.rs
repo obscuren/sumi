@@ -1,30 +1,23 @@
 //! Fude's builtins: `only`, `reach`, `profile`, `always` (see [`crate::narrow`]).
 
 use std::io::Write as _;
+use std::path::PathBuf;
 
 use brush_core::builtins::{
     self, ContentOptions, ContentType, Invocation, Registration, UsageError,
 };
 use brush_core::{ExecutionContext, ExecutionResult, ShellExtensions};
 
-use crate::narrow::{
-    self, NO_NETWORK, Narrowing, ONLY_VAR, Rule, SharedPolicy, ShellView, quote, split_only,
-};
+use crate::launcher::HasView;
+use crate::narrow::{self, NO_NETWORK, Narrowing, ONLY_VAR, Rule, SharedPolicy, quote, split_only};
 
-/// A launcher that carries Fude's narrowing policy.
-pub trait HasPolicy {
+/// A launcher that carries Fude's narrowing policy, and can say what the shell's own view has.
+pub trait HasPolicy: HasView {
     /// The shared policy.
     fn policy(&self) -> &SharedPolicy;
 
     /// Whether narrowing is enforced: on Sumi, not on the host.
     fn enforces(&self) -> bool;
-
-    /// What the shell's own view has, where narrowing is enforced.
-    ///
-    /// # Errors
-    ///
-    /// If that cannot be found out.
-    fn shell_view(&self) -> std::io::Result<ShellView>;
 }
 
 fn words(invocation: Invocation<'_>) -> Vec<String> {
@@ -68,6 +61,22 @@ fn not_a_program<SE: ShellExtensions>(
 
 fn status(code: u8) -> ExecutionResult {
     ExecutionResult::new(code)
+}
+
+/// Says which folders an `only` inside another lists in vain ([`Narrowing::within`]).
+fn write_left_out(
+    to: &mut impl std::io::Write,
+    who: &str,
+    left_out: &[PathBuf],
+) -> std::io::Result<()> {
+    for path in left_out {
+        writeln!(
+            to,
+            "{who}: {}: outside the enclosing only; left out",
+            path.display()
+        )?;
+    }
+    Ok(())
 }
 
 macro_rules! words_builtin {
@@ -207,13 +216,7 @@ where
                 return Ok(status(2));
             };
             let (inside, left_out) = n.within(&outer);
-            for path in left_out {
-                writeln!(
-                    context.stderr(),
-                    "only: {}: outside the enclosing only; left out",
-                    path.display()
-                )?;
-            }
+            write_left_out(&mut context.stderr(), "only", &left_out)?;
             n = inside;
         }
         // Where the launcher enforces it (plan 7e Task 4), it also says what cannot be given.
@@ -256,15 +259,24 @@ where
         let cwd = context.shell.working_dir().to_owned();
         let reached = narrow::lock(&policy(&context)).reach(&self.args, &cwd);
         match reached {
-            Ok(Some((cmd, n, why))) if !context.shell.process_launcher().enforces() => {
-                writeln!(context.stdout(), "{cmd}: {}  ({why})", n.describe())?;
+            Ok(Some(reach)) if !context.shell.process_launcher().enforces() => {
                 writeln!(
                     context.stdout(),
-                    "reach: not enforced on this host; here {cmd} still gets everything your account can reach"
+                    "{}: {}  ({})",
+                    reach.command,
+                    reach.narrowing.describe(),
+                    reach.why
+                )?;
+                write_left_out(&mut context.stdout(), "reach", &reach.left_out)?;
+                writeln!(
+                    context.stdout(),
+                    "reach: not enforced on this host; here {} still gets everything your \
+                     account can reach",
+                    reach.command
                 )?;
             }
             // Exactly what its view keeps (plan 7e Task 4).
-            Ok(Some((cmd, n, why))) => {
+            Ok(Some(reach)) => {
                 let shell = match context.shell.process_launcher().shell_view() {
                     Ok(shell) => shell,
                     Err(e) => {
@@ -274,10 +286,13 @@ where
                 };
                 writeln!(
                     context.stdout(),
-                    "{cmd}: {}  ({why})",
-                    n.describe_view(&shell)
+                    "{}: {}  ({})",
+                    reach.command,
+                    reach.narrowing.describe_view(&shell),
+                    reach.why
                 )?;
-                if n.lacks_network(&shell) {
+                write_left_out(&mut context.stdout(), "reach", &reach.left_out)?;
+                if reach.narrowing.lacks_network(&shell) {
                     writeln!(context.stdout(), "reach: {NO_NETWORK}")?;
                 }
             }

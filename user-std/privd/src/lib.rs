@@ -133,9 +133,9 @@ pub enum Wanted {
     NetConfigure {
         iface: String,
     },
-    /// `net.sockets` (phase 11 milestone 4, plan decision 5, `net sockets -a`; no target): one snapshot
-    /// of every app's network sockets, as `netd` answers `Sockets` on `/admin/net`, which only
-    /// `privd`'s view keeps; never a connection to that node.
+    /// `net.sockets` (phase 11 milestone 4, plan decision 5, `net sockets -a`; no target): one
+    /// snapshot of every app's network sockets, as `netd` answers `Sockets` on `/admin/net`,
+    /// which only `privd`'s view keeps; never a connection to that node.
     ListSockets,
 }
 
@@ -1607,20 +1607,18 @@ pub fn process_list_parts(infos: &[ProcessInfo]) -> Result<Vec<Vec<u8>>, Status>
         .collect()
 }
 
-/// The messages of a `net.sockets` snapshot (phase 11 milestone 4, plan decision 5), from
-/// `reply`, `netd`'s whole answer to `Sockets` on `/admin/net`: exactly one, the
+/// The one message of a `net.sockets` snapshot (phase 11 milestone 4, plan decision 5), from
+/// `reply`, `netd`'s whole answer to `Sockets` on `/admin/net`, and its `status`: the
 /// [`net::SocketList`] it carries written anew (`txid` 0: a message of its own, not the reply
 /// to `privd`'s call), so only a well-formed list of at most [`net::MAX_SOCKETS`] rows reaches
-/// the requester. One message always fits (at most 512 rows of 23 bytes after the header,
-/// well under `MSG_MAX_BYTES`) and the channel's queue, so `privd` writes it before the
-/// requester reads, and nothing follows it.
+/// the requester. It always fits (at most 512 rows of 23 bytes after the header, well under
+/// `MSG_MAX_BYTES`), so `privd` writes it before the requester reads, and nothing follows it.
 ///
 /// # Errors
 ///
-/// The reply's status if it is not `OK` (a refusal carries no list); `BAD_MESSAGE` if it is
-/// not a `SocketList`.
-pub fn socket_list_snapshot(reply: &[u8]) -> Result<Vec<Vec<u8>>, Status> {
-    let status = Header::decode(reply)?.status;
+/// `status` if it is not `OK` (a refusal carries no list); `BAD_MESSAGE` if the reply is not a
+/// `SocketList`.
+pub fn socket_list_snapshot(status: Status, reply: &[u8]) -> Result<Vec<u8>, Status> {
     if status != OK {
         return Err(status);
     }
@@ -1628,7 +1626,7 @@ pub fn socket_list_snapshot(reply: &[u8]) -> Result<Vec<Vec<u8>>, Status> {
     let mut bytes = vec![0u8; sumi_abi::MSG_MAX_BYTES];
     let n = list.encode(&mut bytes)?;
     bytes.truncate(n);
-    Ok(vec![bytes])
+    Ok(bytes)
 }
 
 #[test]

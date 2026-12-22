@@ -9,9 +9,9 @@ use sumi_exchange::{Error, Result, program::Message};
 
 /// What the view of a terminal started on the desktop keeps of `appd`'s own, for its shell and
 /// everything the shell starts. `/svc/net` and `/svc/dns` are there as in a console session's
-/// view (ruling R8). `init` gives `appd` a view that holds every path here (`DESKTOP_VIEW`,
-/// user/init/src/graphical.rs), without which the derive would fail. The shell components and
-/// the other applications `appd` launches start from an empty view instead.
+/// view (ruling R8). `appd`'s own view ([`sumi_config::session_view::DESKTOP_VIEW`], which
+/// `init` makes) holds every path here, without which the derive would fail. The shell
+/// components and the other applications `appd` launches start from an empty view instead.
 pub const VIEW: &[&str] = &[
     "/bin",
     "/usr",
@@ -224,6 +224,22 @@ mod tests {
                 "/svc/dns",
             ]
         );
+    }
+    /// A terminal gets only what `appd` has, and neither of the two nodes that are `appd`'s
+    /// alone.
+    #[test]
+    fn the_terminal_view_is_within_appds() {
+        use sumi_config::session_view::DESKTOP_VIEW;
+        for path in VIEW {
+            assert!(DESKTOP_VIEW.contains(path), "{path}");
+        }
+        for path in ["/admin/window/admission", "/admin/display/consent"] {
+            assert!(
+                DESKTOP_VIEW.contains(&path) && !VIEW.contains(&path),
+                "{path}"
+            );
+        }
+        assert!(!VIEW.iter().any(|path| path.starts_with("/admin")));
     }
     #[test]
     fn label_aliases_stale_keys_and_lock_cannot_open_a_system_shell() {

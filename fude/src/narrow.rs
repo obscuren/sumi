@@ -12,7 +12,10 @@
 //! Task 4): the launcher asks `nsd` for a view of the shell's own that keeps only
 //! [`Narrowing::keeps`] and gives it to the program as its `ns`, beside its terminal
 //! and standard streams. The view keeps:
-//! - the folders and files named. One the shell's own view lacks refuses the start;
+//! - the folders and files named. `only` and a rule look first, and refuse the start naming
+//!   one that is not there. One that gets past them (gone since, or named by an [`ONLY_VAR`]
+//!   set by hand) is `nsd`'s to refuse if no service's mount holds it; inside a mount, which
+//!   `nsd` never looks into, the program starts and finds nothing there;
 //! - [`ALWAYS_KEPT`], each if the shell's own view has it ([`ShellView`]): a desktop
 //!   terminal's has no `/boot`;
 //! - with `net`, [`NETWORK`] (sockets and names), each if the shell's own view has it. In a
@@ -150,8 +153,8 @@ impl Narrowing {
     /// The paths a view for this narrowing keeps on Sumi: the folders, and what `shell`, the
     /// shell's own view, has of [`ALWAYS_KEPT`] and, with `net`, of [`NETWORK`]; normalised, in
     /// order, leaving out any path at or inside another one (a view's keeps may not overlap:
-    /// `nsd` refuses them); only `/` if it is among them. A folder the shell's view lacks is
-    /// still here, so that `nsd` refuses the view.
+    /// `nsd` refuses them); only `/` if it is among them. A folder is here whether the shell's
+    /// view has it or not, never dropped: the module docs say who refuses one that is missing.
     #[must_use]
     pub fn keeps(&self, shell: &ShellView) -> Vec<String> {
         let root = Path::new("/");
@@ -291,6 +294,19 @@ impl Rule {
             self.items.join(" ")
         )
     }
+}
+
+/// What a command line would be given ([`Policy::reach`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reach {
+    /// The program, after every `only` before it.
+    pub command: String,
+    /// What it would get.
+    pub narrowing: Narrowing,
+    /// What says so, as written: `only . -- only src`, or `rule: always npm = .`.
+    pub why: String,
+    /// What an `only` lists outside the one around it, and so gives nothing of.
+    pub left_out: Vec<PathBuf>,
 }
 
 /// Profiles and rules, shared by the builtins, the launcher and the editor.
@@ -476,41 +492,53 @@ impl Policy {
         Ok(())
     }
 
-    /// What `words` (a command line, already split) would be given, run in
-    /// `cwd`: an explicit `only`, a rule, or `None` for everything.
+    /// What `words` (a command line, already split) would be given, run in `cwd`: by an
+    /// explicit `only`, one inside another included; by a rule; or `None` for everything.
+    ///
+    /// It is what the launcher would be handed for the line. What it does not look at: whether
+    /// `only` would refuse the command itself (a name the shell runs, an assignment), and an
+    /// [`ONLY_VAR`] set by hand.
     ///
     /// # Errors
     ///
-    /// For a malformed `only` or a bad profile.
-    pub fn reach(
-        &self,
-        words: &[String],
-        cwd: &Path,
-    ) -> Result<Option<(String, Narrowing, String)>, String> {
+    /// For what keeps the command from starting: a malformed `only`, a bad profile, a folder
+    /// or file that does not exist.
+    pub fn reach(&self, words: &[String], cwd: &Path) -> Result<Option<Reach>, String> {
         let Some(first) = words.first() else {
             return Ok(None);
         };
-        if first == "only" {
-            let (what, cmd) = split_only(&words[1..])?;
-            let n = self.resolve(what, cwd)?;
-            return Ok(Some((
-                cmd[0].clone(),
-                n,
-                format!("only {}", what.join(" ")),
-            )));
-        }
-        match self.rule_for(first) {
-            Some(rule) => {
-                let n = self.resolve(&rule.items, cwd)?;
-                let why = format!(
+        if first != "only" {
+            let Some(rule) = self.rule_for(first) else {
+                return Ok(None);
+            };
+            return Ok(Some(Reach {
+                command: first.clone(),
+                narrowing: self.resolve_existing(&rule.items, cwd)?,
+                why: format!(
                     "rule: always {} = {}",
                     rule.commands.join(" "),
                     rule.items.join(" ")
-                );
-                Ok(Some((first.clone(), n, why)))
-            }
-            None => Ok(None),
+                ),
+                left_out: Vec::new(),
+            }));
         }
+        let (mut what, mut command) = split_only(&words[1..])?;
+        let mut narrowing = self.resolve_existing(what, cwd)?;
+        let mut why = format!("only {}", what.join(" "));
+        let mut left_out = Vec::new();
+        while command[0] == "only" {
+            (what, command) = split_only(&command[1..])?;
+            let (inside, outside) = self.resolve_existing(what, cwd)?.within(&narrowing);
+            narrowing = inside;
+            left_out.extend(outside);
+            why.push_str(&format!(" -- only {}", what.join(" ")));
+        }
+        Ok(Some(Reach {
+            command: command[0].clone(),
+            narrowing,
+            why,
+            left_out,
+        }))
     }
 
     /// The marker shown in the line for a command whose first word is `first`

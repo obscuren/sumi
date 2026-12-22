@@ -181,6 +181,29 @@ pub fn fields(rows: u32, w: u32) -> (Rect, Rect) {
     (at(y), at(y + 34))
 }
 
+/// The box's monogram for a system program: fixed here, no caller-supplied pixels or fonts;
+/// `?` for a requester that is none (`sumi_abi::SYSTEM_IMAGES` lists them).
+fn monogram(program: &str) -> &'static str {
+    match program {
+        "appd" => "Ap",
+        "sudo" => "Su",
+        "passwd" => "Pw",
+        "devctl" => "Dv",
+        "kura" => "Ku",
+        "useradd" => "U+",
+        "userdel" => "U−",
+        "usermod" => "Um",
+        "shutdown" => "Sd",
+        "poweroff" => "Po",
+        "reboot" => "Re",
+        "ps" => "Ps",
+        "net" => "Ne",
+        "ifconfig" => "If",
+        "nc" => "Nc",
+        _ => "?",
+    }
+}
+
 /// Draws the box for `view` centred on the `width` × `height` area at the top left of `dst`
 /// (rows of `stride` pixels, in `format`). Nothing outside the box is touched; parts outside
 /// `dst` are skipped.
@@ -205,27 +228,11 @@ pub fn draw(
     let (x, y) = (f.x, f.y);
     let at = |r: Rect| (x + r.x, y + r.y, r.w, r.h);
     p.window((x, y, f.w, f.h), TITLE);
-    // A fixed system monogram. No caller-supplied pixels or fonts.
-    let mark = match view.program {
-        "appd" => "Ap",
-        "sudo" => "Su",
-        "passwd" => "Pw",
-        "devctl" => "Dv",
-        "kura" => "Ku",
-        "useradd" => "U+",
-        "userdel" => "U−",
-        "usermod" => "Um",
-        "shutdown" => "Sd",
-        "poweroff" => "Po",
-        "reboot" => "Re",
-        "ps" => "Ps",
-        _ => "?",
-    };
     p.rect(x + 20, y + ACTION_Y, 32, 32, OUTLINE);
     p.rect(x + 21, y + ACTION_Y + 1, 30, 30, TITLE_ACTIVE);
     p.text(
         (x + 21, y + ACTION_Y + 1, 30, 30),
-        mark,
+        monogram(view.program),
         BOLD,
         rgb(sumi_style::TITLE_ACTIVE_TEXT),
         Align::Centre,
@@ -426,6 +433,24 @@ mod tests {
             user: "test",
             action: "restart the driver i8042",
             typed,
+        }
+    }
+
+    /// Each system program that can ask has a monogram of its own, two characters; any other
+    /// name gets the `?`.
+    #[test]
+    fn system_programs_have_their_own_monograms() {
+        let programs = [
+            "appd", "sudo", "passwd", "devctl", "kura", "useradd", "userdel", "usermod",
+            "shutdown", "poweroff", "reboot", "ps", "net", "ifconfig", "nc",
+        ];
+        let marks = programs.map(monogram);
+        for (i, mark) in marks.iter().enumerate() {
+            assert_eq!(mark.chars().count(), 2, "{}", programs[i]);
+            assert!(!marks[..i].contains(mark), "{}: {mark}", programs[i]);
+        }
+        for other in ["session 4", "Net", "net ", "ncat", ""] {
+            assert_eq!(monogram(other), "?", "{other:?}");
         }
     }
 

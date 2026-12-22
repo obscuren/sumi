@@ -742,6 +742,7 @@ dependencies = [
  "reedline",
  "sumi-abi",
  "sumi-bundle",
+ "sumi-config",
  "sumi-elf",
  "sumi-exchange",
  "sumi-proto",

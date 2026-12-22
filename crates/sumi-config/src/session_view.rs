@@ -1,11 +1,14 @@
 //! What a session's view keeps of the view it is derived from (decided; ruling K15; phase 7.7
-//! Task 3), with no system calls: the list, and which of it can be kept now.
+//! Task 3), with no system calls: the list, and which of it can be kept now; and what `appd`'s
+//! view keeps.
 //!
-//! One owner for two users (phase 7.6 Task 1; ruling 76-D1): `logind` derives each session's
-//! view with it, and `privd` derives the view of every program it starts as root with it, so a
-//! root program's files and its children's are the system's as a session sees them (invariant
-//! A8). Both services' own views hold every path of [`KEEP`] in the shipped configurations
-//! (the tests `session_keeps_sys_and_bin` and `privd_view_covers_the_session_keep_list`).
+//! One owner for three users. [`KEEP`] (phase 7.6 Task 1; ruling 76-D1): `logind` derives each
+//! session's view with it, and `privd` derives the view of every program it starts as root with
+//! it, so a root program's files and its children's are the system's as a session sees them
+//! (invariant A8). Both services' own views hold every path of [`KEEP`] in the shipped
+//! configurations (the tests `session_keeps_sys_and_bin` and
+//! `privd_view_covers_the_session_keep_list`). [`DESKTOP_VIEW`] (phase 11 milestone 4): `init`
+//! derives `appd`'s view with it.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -47,6 +50,27 @@ pub const KEEP: &[&str] = &[
 /// (shutdown spec §5.4): the power node, which no session's view keeps, so `sudo` then
 /// `shutdown` works. `logind` does not keep it; only `privd`'s own view does.
 pub const ROOT_EXTRA: &[&str] = &[crate::POWER_NODE];
+
+/// What `appd`'s view keeps, which `init` derives when `logind` starts a graphical session.
+/// Each terminal's view is derived from it (`appd::terminal::VIEW`). As [`KEEP`] does, it has
+/// the two network services: every session may open sockets and resolve names. The two
+/// `/admin` nodes are `appd`'s alone; no program it starts gets them.
+pub const DESKTOP_VIEW: &[&str] = &[
+    "/boot",
+    "/bin",
+    "/usr",
+    "/applications",
+    "/sys",
+    "/tmp",
+    "/etc",
+    "/home",
+    crate::ACCOUNTS_NODE,
+    "/svc/privilege",
+    "/svc/net",
+    "/svc/dns",
+    "/admin/window/admission",
+    "/admin/display/consent",
+];
 
 /// The ones looked up first (directory, name, path): they may not be bound yet.
 pub const OPTIONAL: &[(&str, &str, &str)] = &[

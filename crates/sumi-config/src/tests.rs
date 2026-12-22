@@ -2103,6 +2103,45 @@ fn reserves_fit(config: &Config, drivers: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// The reserves of the test boots fit too, each with the drivers of the machines it runs on,
+/// with and without the virtio GPU's: the Kura boot and the desktop (alone, with its terminal
+/// and with its test clients) on both architectures, and the ARM boot test on ARM.
+#[test]
+fn test_boot_reserves_fit() {
+    let every = every_drivers_conf();
+    let arm: Vec<Config> = every_drivers_conf()
+        .into_iter()
+        .filter(|drivers| drivers.nodes.iter().any(|n| n.name == "keyboard"))
+        .collect();
+    assert_eq!((every.len(), arm.len()), (4, 2));
+    for (name, text, machines) in [
+        (
+            "kura.conf",
+            include_str!("../../../user/testconf/kura.conf"),
+            &every,
+        ),
+        (
+            "desktop.conf",
+            include_str!("../../../user/testconf/desktop.conf"),
+            &every,
+        ),
+        ("the terminal's desktop", TERMINAL_CONFIG, &every),
+        ("the test clients' desktop", DESKTOP_CONFIG, &every),
+        (
+            "arm-boot-services.conf",
+            include_str!("../../../user/testconf/arm-boot-services.conf"),
+            &arm,
+        ),
+    ] {
+        let config = whole(text);
+        assert!(config.nodes.iter().any(|n| n.name == "devd"), "{name}");
+        for drivers in machines {
+            let fits = reserves_fit(&config, drivers);
+            assert_eq!(fits, Ok(()), "{name}");
+        }
+    }
+}
+
 /// `reserves_fit` catches what it is for: a reserve sum past the pools, and a cap that cannot
 /// hold its children's reserves.
 #[test]
@@ -3409,6 +3448,48 @@ fn session_keeps_sys_and_bin() {
                 "{keep} is not in logind's view: {:?}",
                 logind.ns
             );
+        }
+    }
+}
+
+/// `appd`'s view, path by path: what a console session keeps, but for the devices, the log and
+/// `/var`, and with two `/admin` nodes of its own. Both kinds of session keep the network
+/// services (phase 11), and no two kept paths overlap (`nsd` would refuse the derive).
+#[test]
+fn the_desktop_view_is_a_sessions_and_two_nodes_more() {
+    use session_view::{DESKTOP_VIEW, KEEP};
+    let own = ["/admin/window/admission", "/admin/display/consent"];
+    assert_eq!(
+        DESKTOP_VIEW,
+        [
+            "/boot",
+            "/bin",
+            "/usr",
+            "/applications",
+            "/sys",
+            "/tmp",
+            "/etc",
+            "/home",
+            "/svc/accounts",
+            "/svc/privilege",
+            "/svc/net",
+            "/svc/dns",
+            own[0],
+            own[1],
+        ]
+    );
+    for path in DESKTOP_VIEW {
+        assert_ne!(KEEP.contains(path), own.contains(path), "{path}");
+    }
+    let left: Vec<_> = KEEP.iter().filter(|p| !DESKTOP_VIEW.contains(p)).collect();
+    assert_eq!(left, [&"/svc/devices", &"/svc/log", &"/var", &"/dev/rtc0"]);
+    for service in ["/svc/net", "/svc/dns"] {
+        assert!(DESKTOP_VIEW.contains(&service), "graphical: {service}");
+        assert!(KEEP.contains(&service), "console: {service}");
+    }
+    for (i, a) in DESKTOP_VIEW.iter().enumerate() {
+        for b in &DESKTOP_VIEW[i + 1..] {
+            assert!(!inside(a, b) && !inside(b, a), "{a} and {b} overlap");
         }
     }
 }

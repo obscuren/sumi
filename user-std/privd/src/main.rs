@@ -79,9 +79,10 @@
 //!      part marked last; `privd` holds its own end, watched for `PEER_CLOSED`, until the
 //!      reader closes the grant (at most [`privd::SNAPSHOTS_PER_APP`] unread per requesting
 //!      app). Never the handle: one look, which is what the box asked about.
-//!    - `net.sockets` (phase 11 milestone 4, plan decision 5, `net sockets -a`; no target, "list every
-//!      program's network connections"): `privd` asks `netd` for `Sockets` on `/admin/net`
-//!      (its own connection, opened for the one call and closed; it holds no grant) and
+//!    - `net.sockets` (phase 11 milestone 4, plan decision 5, `net sockets -a`; no target,
+//!      "list every program's network connections"): `privd` asks `netd` for `Sockets` on
+//!      `/admin/net` (its own connection, opened for the one call and closed; it holds no
+//!      grant; a refusal's status is the requester's answer, as for `netd`'s grants) and
 //!      writes the answer as one `SocketList` message, nothing after it, on a fresh channel
 //!      whose other end is the grant; `privd` holds its own end, watched for `PEER_CLOSED`,
 //!      until the reader closes the grant. Never a connection to `/admin/net`. It counts with

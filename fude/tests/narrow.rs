@@ -11,31 +11,14 @@ use brush_core::extensions::{DefaultErrorFormatter, ProcessLauncher, ShellExtens
 use brush_core::openfiles::{OpenFile, OpenFiles};
 use brush_core::processes::{ChildProcess, LaunchRequest};
 use fude::builtins::HasPolicy as _;
-use fude::launcher::{FudeLauncher, HasView, LaunchLog, LaunchRecord};
-use fude::narrow::{NO_NETWORK, Narrowing, ONLY_VAR, Policy, ShellView, quote};
+use fude::launcher::{FudeLauncher, HasView, LaunchLog, LaunchRecord, PEEK_VAR};
+use fude::narrow::{NETWORK, NO_NETWORK, Narrowing, ONLY_VAR, Policy, ShellView, quote};
 
 /// A launch's environment.
 type Env = Vec<(String, String)>;
 
-/// What a console session's view has (`sumi_config::session_view::KEEP`).
-const CONSOLE: &[&str] = &[
-    "/boot",
-    "/sys",
-    "/bin",
-    "/usr",
-    "/applications",
-    "/svc/accounts",
-    "/svc/privilege",
-    "/svc/devices",
-    "/svc/log",
-    "/svc/net",
-    "/svc/dns",
-    "/tmp",
-    "/home",
-    "/etc",
-    "/var",
-    "/dev/rtc0",
-];
+/// What a console session's view has.
+const CONSOLE: &[&str] = sumi_config::session_view::KEEP;
 
 /// What a desktop terminal's view has (`appd::terminal::VIEW`): no `/boot`.
 const DESKTOP: &[&str] = &[
@@ -865,6 +848,18 @@ fn a_view_that_cannot_be_read_is_an_error() {
     assert_eq!(*asked.lock().unwrap(), ["/", "/svc", "/"]);
 }
 
+/// What Fude keeps unasked, and what `net` adds, is in every session's view: a console's, and
+/// `appd`'s, which a desktop terminal's is made from (its own has no `/boot`). So a narrowed
+/// command lacks one only where the session does.
+#[test]
+fn every_session_has_what_only_keeps_unasked() {
+    use sumi_config::session_view::{DESKTOP_VIEW, KEEP};
+    for path in fude::narrow::ALWAYS_KEPT.iter().chain(&NETWORK) {
+        assert!(KEEP.contains(path), "a console session: {path}");
+        assert!(DESKTOP_VIEW.contains(path), "appd: {path}");
+    }
+}
+
 /// Where narrowing is enforced, `net` in a session without the network runs the command
 /// without it, and says so once on the command's stderr: from `only`, nested or not, and from
 /// a rule. With the network, or without `net`, nothing is said.
@@ -898,6 +893,115 @@ async fn a_session_without_the_network_says_so_once() {
     assert_eq!(t.launches().len(), 2);
 }
 
+/// A peek of a command narrowed with `net` says nothing about a session without the network,
+/// whether an `only` or a rule narrowed it, and gets the same narrowing as the command would.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peek_is_quiet_about_a_missing_network() {
+    let mut t = T::in_view(Some(without(DESKTOP, &["/svc/net", "/svc/dns"]))).await;
+    t.run("always ruled = net").await;
+    for script in ["only net -- ./prog", "./ruled"] {
+        let (_, _, err) = t.run(script).await;
+        assert!(
+            err.ends_with(&format!(": {NO_NETWORK}\n")),
+            "{script}: {err}"
+        );
+        let (code, _, err) = t.run(&format!("{PEEK_VAR}=1 {script}")).await;
+        assert_eq!((code, err.as_str()), (0, ""), "{script}");
+        let launches = t.launches();
+        let [.., run, peek] = &launches[..] else {
+            panic!("{launches:?}")
+        };
+        assert!(!run.peek && peek.peek, "{script}");
+        assert!(peek.narrowing.as_ref().is_some_and(|n| n.net), "{script}");
+        assert_eq!(run.narrowing, peek.narrowing, "{script}");
+    }
+}
+
+/// A shell that cannot read its own view starts nothing narrowed, and names what narrowed it:
+/// `only`, or the program whose rule it is, with the network or without.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_view_is_said_by_who_narrows() {
+    const CANNOT: &str = "cannot tell what this shell's view has: nsd answered nothing";
+    let mut t = T::in_view(None).await;
+    t.run("always ruled = net; always held = project").await;
+    for (script, who) in [
+        ("./ruled", "fude: ./ruled: "),
+        ("./held", "fude: ./held: "),
+        ("only net -- ./ruled", "only: "),
+        ("only project -- ./prog", "only: "),
+    ] {
+        let (code, _, err) = t.run(script).await;
+        assert_ne!(code, 0, "{script}");
+        assert!(err.contains(&format!("{who}{CANNOT}")), "{script}: {err}");
+        assert_eq!(err.matches(CANNOT).count(), 1, "{script}: {err}");
+        assert_eq!(err.contains("only: "), who == "only: ", "{script}: {err}");
+    }
+    assert!(t.fake.env.lock().unwrap().is_empty());
+}
+
+/// `reach` of an `only` inside another shows what the program at the end gets: the narrowing
+/// the launcher is handed for the same line, with the folders left out named, as `only` names
+/// them; and no line for one that would not start, since a folder is not there.
+#[tokio::test(flavor = "multi_thread")]
+async fn reach_follows_an_only_inside_another() {
+    let mut t = T::in_view(Some(DESKTOP.to_vec())).await;
+    std::fs::create_dir(t.dir.path().join("other")).unwrap();
+    std::fs::create_dir(t.dir.path().join("project/src")).unwrap();
+    for (line, why, left_out) in [
+        (
+            "only . net -- only project -- ./prog",
+            "only . net -- only project",
+            None,
+        ),
+        (
+            "only project/src net -- only . net -- ./prog",
+            "only project/src net -- only . net",
+            None,
+        ),
+        (
+            "only project -- only other net -- ./prog",
+            "only project -- only other net",
+            Some("other"),
+        ),
+        (
+            "only . net -- only project net -- only project/src -- ./prog",
+            "only . net -- only project net -- only project/src",
+            None,
+        ),
+    ] {
+        let (code, _, said) = t.run(line).await;
+        assert_eq!(code, 0, "{line}: {said}");
+        let handed = t.fake.values(ONLY_VAR).pop().unwrap().unwrap();
+        let given = Narrowing::decode(&handed).unwrap();
+        let mut want = format!("./prog: {}  ({why})\n", given.describe_view(&view(DESKTOP)));
+        if let Some(name) = left_out {
+            let path = t.cwd().join(name);
+            let line = format!("{}: outside the enclosing only; left out\n", path.display());
+            assert_eq!(said, format!("only: {line}"));
+            want.push_str(&format!("reach: {line}"));
+        }
+        let (code, out, err) = t.run(&format!("reach {line}")).await;
+        assert_eq!((code, err.as_str()), (0, ""), "{line}");
+        assert_eq!(out, want, "{line}");
+    }
+
+    let before = t.launches().len();
+    t.run("always ruled = project/nope").await;
+    for (line, why) in [
+        ("only project/nope -- ./prog", "project/nope does not exist"),
+        ("only . -- only nope -- ./prog", "nope does not exist"),
+        ("./ruled", "project/nope does not exist"),
+        ("only . -- only project --", "only: no command after --"),
+    ] {
+        let (code, _, _) = t.run(line).await;
+        assert_ne!(code, 0, "{line}");
+        let (code, out, err) = t.run(&format!("reach {line}")).await;
+        assert_eq!((code, out.as_str()), (2, ""), "{line}");
+        assert_eq!(err, format!("reach: {why}\n"), "{line}");
+    }
+    assert_eq!(t.launches().len(), before);
+}
+
 /// `reach`, where narrowing is enforced, shows the very paths the launcher asks `nsd` for,
 /// and says when the session has no network to give; a view it cannot read is an error.
 #[tokio::test(flavor = "multi_thread")]
@@ -914,6 +1018,15 @@ async fn reach_shows_what_the_view_would_keep() {
     assert_eq!(
         out,
         "claude: ◇ /bin /svc/accounts /sys /tmp +terminal  (only /tmp)\n"
+    );
+
+    // The line the guest boot `fude-net` waits for (xtask/src/net_tools.rs).
+    let mut t = T::in_view(Some(CONSOLE.to_vec())).await;
+    let (code, out, _) = t.run("reach only net -- ping").await;
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "ping: ◇ /bin /boot /svc/accounts /svc/dns /svc/net /sys +terminal  (only net)\n"
     );
 
     let mut t = T::in_view(Some(without(CONSOLE, &["/svc/net", "/svc/dns"]))).await;

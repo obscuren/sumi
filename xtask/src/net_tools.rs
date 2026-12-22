@@ -14,8 +14,10 @@
 
 use crate::qemu::{Protected, Step};
 
-/// Seconds a tool may take for each line awaited of it, and to end: longer than any of their
-/// own waits here, so a wrong answer fails the boot while it is among its last lines.
+/// Seconds a tool may take for each line awaited of it, and to end, so a wrong answer fails the
+/// boot while it is among its last lines. The tools' own waits here are shorter, but for
+/// `fetch`'s, 60 s where no `-T` gives another: if a server never answers it, the boot may fail
+/// on this limit before `fetch` says that it timed out.
 const ANSWER_S: u64 = 60;
 
 /// The fixture accounts' password, for the admin box.
@@ -558,7 +560,8 @@ mod tests {
             "\"netd: {NET0} taken {word}\"",
             "if down { \"down\" } else { \"up\" }",
             "\"netd: {NET0} renewing its DHCP lease\"",
-            "\"netd: {NET0} lease {} ({lease_s} s)\"",
+            // Its own test's line, whole.
+            "\"netd: net0 lease 10.0.2.15/24 gateway 10.0.2.2 dns 10.0.2.3 (86400 s)\"",
         ] {
             assert!(iface.contains(text), "{text}");
         }
@@ -701,10 +704,11 @@ mod tests {
         let mut keeps = [listed("ALWAYS_KEPT"), listed("NETWORK")].concat();
         keeps.sort();
         assert!(narrow.contains("pub const MARK: char = '◇';"));
-        assert!(narrow.contains("\"{MARK} {} +terminal\", self.keeps(shell).join(\" \")"));
-        let builtins = include_str!("../../fude/src/builtins.rs");
-        assert!(builtins.contains("\"{cmd}: {}  ({why})\""));
-        let line = format!("n22.out: ping: ◇ {} +terminal  (only net)", keeps.join(" "));
+        let line = format!("ping: ◇ {} +terminal  (only net)", keeps.join(" "));
+        // How Fude puts the line together is its own test's to check: the same line is there.
+        let fude = include_str!("../../fude/tests/narrow.rs");
+        assert!(fude.contains(&format!("\"{line}\\n\"")), "{line}");
+        let line = format!("n22.out: {line}");
         assert!(waits.contains(&&*line), "{line}");
 
         let ping = include_str!("../../user-std/tools/src/ping.rs");
