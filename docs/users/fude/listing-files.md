@@ -4,7 +4,8 @@ description: Read the marks and colours of ls, choose your own colours, or turn 
 audience: users
 subsystem: fude
 topic: listing-files
-status: draft
+status: current
+verified_at: "e9b2d05b5cac016723ab5c3bd2ac9a8de44990e6"
 order: 10
 sources:
   - fude/share/functions/

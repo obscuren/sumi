@@ -91,8 +91,9 @@ The check matters: `-F` alone would put marks into pipes. fish makes the same ch
 
 **Loading.** An interactive Fude reads the files in `/sys/share/fude/functions/`, in name order,
 before the user's init file, so init always wins. Scripts and `fude -c` read none. Folders in
-it and names that start with a dot are skipped. A missing folder is fine. A file with an error is reported and the shell still starts. `$FUDE_FUNCTIONS`
-names another folder, for tests. [proposed]
+it and names that start with a dot or a hyphen are skipped. A missing folder is fine. A file with an
+error is reported and the shell still starts. `$FUDE_FUNCTIONS` names another folder, for tests.
+[proposed]
 
 ## 6. `only` and `always`
 
@@ -111,7 +112,7 @@ shell's whole view. Unchanged, the wrapper would break `only project -- ls` and 
 
 The function must be skipped both in the check and when the command is run: `only` runs its command
 as shell text, which would otherwise find the function again. It goes through the builtin `command`,
-and is refused if the user has a function or alias of that name.
+and is refused if the user has a function or alias of that name, or has turned the builtin off.
 
 ## 7. Checks
 

@@ -17,7 +17,7 @@ Start with the page for your role. Each says which revision it was checked again
 
 <!-- sumi:topics:start -->
 
-- users · [Change how ls shows your files](../../users/fude/listing-files.md) (draft)
+- users · [Change how ls shows your files](../../users/fude/listing-files.md) (current)
 
 <!-- sumi:topics:end -->
 
