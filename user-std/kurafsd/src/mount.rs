@@ -16,7 +16,7 @@ use sumi_kurafs_serve::{Fs, SkelEntry};
 use sumi_proto::Status;
 use sumi_proto::storage::StorageReport;
 use sumi_rt::supervise::StatusName;
-use sumi_rt::{Handle, deadline_after, debug_format, debug_write, wall_clock_wait};
+use sumi_rt::{Handle, clock_get, deadline_after, debug_format, debug_write, wall_clock_wait};
 
 use crate::admins::Admins;
 use crate::blk::{BlkDisk, Channel, NORMAL_BLK_FLAGS, RESCUE_BLK_FLAGS, open_blk0};
@@ -99,6 +99,8 @@ pub fn mount(log: Handle, read_only: bool) -> Result<Fs<PoolDisk>, StorageReport
     let _ = debug_format(log, format_args!("pool on blk0 at commit {n}{ro}"));
     let uuid = pool.uuid();
     let mut fs = Fs::new(pool, uuid, random_id);
+    // The start's own changes (homes) are timed from here.
+    fs.tick(clock_get());
     if fs.pool().mode() == Mode::ReadOnly
         && let Err(s) = fs.observe_read_only_mount()
     {

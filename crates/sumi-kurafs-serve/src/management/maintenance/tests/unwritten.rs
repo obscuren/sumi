@@ -5,6 +5,9 @@ use super::degraded::{health, refused, repair, word};
 use super::*;
 use sumi_kurafs::RepairProgress;
 
+/// The monotonic clock in these tests, far from [`NOW`], the wall clock.
+const MONO: u64 = 100_000_000_000;
+
 /// A refusal dirties nothing, yet a clean stop records it: the restart is still degraded.
 #[test]
 fn a_clean_stop_with_nothing_to_commit_records_a_refusal() {
@@ -30,7 +33,7 @@ fn a_clean_stop_with_nothing_to_commit_records_a_refusal() {
 fn a_running_service_records_a_refusal_at_its_next_background_commit() {
     let (mut fs, disk, ..) = refused();
     assert_eq!(fs.next_commit_at(), Some(0));
-    assert!(fs.commit_due(NOW));
+    assert!(fs.commit_due(MONO));
     fs.commit(NOW).unwrap();
     assert!(!fs.pool().fault_unwritten());
     assert_eq!(fs.next_commit_at(), None, "nothing left to commit for");
@@ -46,10 +49,11 @@ fn a_mark_without_room_is_tried_again_one_interval_later() {
     let (mut fs, ..) = refused();
     fs.mark_without_room = true;
     assert_eq!(fs.next_commit_at(), Some(0));
+    fs.tick(MONO);
     fs.commit(NOW).unwrap();
-    assert_eq!(fs.next_commit_at(), Some(NOW + crate::COMMIT_INTERVAL_NS));
-    assert!(!fs.commit_due(NOW + 1));
-    assert!(fs.commit_due(NOW + crate::COMMIT_INTERVAL_NS));
+    assert_eq!(fs.next_commit_at(), Some(MONO + crate::COMMIT_INTERVAL_NS));
+    assert!(!fs.commit_due(MONO + 1));
+    assert!(fs.commit_due(MONO + crate::COMMIT_INTERVAL_NS));
     fs.mark_without_room = false;
     fs.commit(NOW + crate::COMMIT_INTERVAL_NS).unwrap();
     assert_eq!(fs.next_commit_at(), None);
@@ -90,8 +94,8 @@ fn a_known_fault_waits_for_a_runnable_repair() {
     let (mut fs, v, f, g) = two_copy_faults();
     fault(&mut fs, v, f);
     let before = fs.pool().last_commit();
-    assert!(!fs.commit_due(NOW));
-    let bound = NOW + crate::COMMIT_INTERVAL_NS;
+    assert!(!fs.commit_due(MONO));
+    let bound = MONO + crate::COMMIT_INTERVAL_NS;
     assert_eq!(fs.next_commit_at(), Some(bound));
     assert!(!fs.commit_due(bound - 1));
     assert!(fs.commit_due(bound), "a waiting fault is bounded");
@@ -105,10 +109,10 @@ fn a_known_fault_waits_for_a_runnable_repair() {
         "the repair ran before any commit"
     );
     assert_eq!(fs.pool().repair_status().pending, 0);
-    assert!(!fs.commit_due(NOW + 1));
+    assert!(!fs.commit_due(MONO + 1));
     fs.commit(NOW + 1).unwrap();
     assert_eq!(health(&mut fs), word(PoolState::Healthy));
-    let later = NOW + 7 * crate::COMMIT_INTERVAL_NS;
+    let later = MONO + 7 * crate::COMMIT_INTERVAL_NS;
     fault(&mut fs, v, g);
     assert!(!fs.commit_due(later));
     assert_eq!(fs.next_commit_at(), Some(later + crate::COMMIT_INTERVAL_NS));
@@ -121,13 +125,13 @@ fn a_known_fault_waits_for_a_runnable_repair() {
 fn a_second_fault_waits_from_its_own_arrival() {
     let (mut fs, v, f, g) = two_copy_faults();
     fault(&mut fs, v, f);
-    assert!(!fs.commit_due(NOW));
+    assert!(!fs.commit_due(MONO));
     assert!(matches!(
         repair(&mut fs),
         RepairProgress::Verified | RepairProgress::Relocated
     ));
     let before = fs.pool().last_commit();
-    let second = NOW + 2 * crate::COMMIT_INTERVAL_NS;
+    let second = MONO + 2 * crate::COMMIT_INTERVAL_NS;
     fault(&mut fs, v, g);
     assert_eq!(
         fs.next_commit_at(),
@@ -152,12 +156,12 @@ fn a_second_fault_waits_from_its_own_arrival() {
 fn more_faults_in_one_filling_do_not_renew_the_wait() {
     let (mut fs, v, f, g) = two_copy_faults();
     fault(&mut fs, v, f);
-    assert!(!fs.commit_due(NOW));
+    assert!(!fs.commit_due(MONO));
     let mut buf = [0; 16];
     fs.pool_mut().read(v, g, 0, &mut buf).unwrap();
     assert_eq!(fs.pool().repair_status().pending, 2);
-    let bound = NOW + crate::COMMIT_INTERVAL_NS;
-    assert!(!fs.commit_due(NOW + 1));
+    let bound = MONO + crate::COMMIT_INTERVAL_NS;
+    assert!(!fs.commit_due(MONO + 1));
     assert_eq!(fs.next_commit_at(), Some(bound));
     assert!(fs.commit_due(bound));
 }
@@ -172,7 +176,7 @@ fn a_blocked_repair_does_not_delay_the_commit() {
         .write(v, g, BLOCK as u64, &[0x2a; 16], NOW)
         .unwrap();
     assert!(!fs.pool().repair_runnable());
-    assert!(fs.commit_due(NOW));
+    assert!(fs.commit_due(MONO));
     assert_eq!(fs.next_commit_at(), Some(0));
 }
 
@@ -191,7 +195,7 @@ fn a_pending_attributed_request_alone_makes_no_commit_due() {
     assert!(fs.pool_mut().read(v, f, 0, &mut buf).is_err());
     assert_eq!(fs.pool().repair_status().pending, 1);
     assert!(!fs.pool().fault_unwritten());
-    assert!(!fs.commit_due(NOW));
+    assert!(!fs.commit_due(MONO));
     assert_eq!(fs.next_commit_at(), None);
 }
 

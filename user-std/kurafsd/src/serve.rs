@@ -252,6 +252,8 @@ fn handle(
     own: Option<Handle>,
 ) -> bool {
     let mut stopping = false;
+    // A change this packet makes is committed within the interval from here.
+    k.fs.tick(clock_get());
     match packet.key {
         KEY_TIMER => {
             cadence.watched = false;
@@ -474,7 +476,7 @@ pub fn run(mut k: Kurafsd, serving: Serving) -> ExitCode {
             wall,
         );
         k.send_wakes(&mut server, woken);
-        cadence.arm(&k, k.fs.next_commit_at(), &mut maintenance);
+        cadence.arm(&k, &mut maintenance);
         let packet = match port_wait(port, WAIT_FOREVER) {
             Ok(p) => p,
             Err(e) => {
@@ -532,9 +534,7 @@ pub fn run(mut k: Kurafsd, serving: Serving) -> ExitCode {
         hold(&k, &mut maintenance);
         let mut stop = None;
         let mut result: Result<(), Status> = Ok(());
-        if !k.fs.pool().is_failed()
-            && (maintenance.commit_due(&k.fs, clock_get(), now()) || client_sync)
-        {
+        if !k.fs.pool().is_failed() && (maintenance.commit_due(&k.fs, clock_get()) || client_sync) {
             result = cadence.commit(&mut k, client_sync).map(|s| stop = s);
             // The commit's rebind emptied the repair queue: owed health work goes next,
             // so pending repairs hold an event back only until a commit; a refusal's

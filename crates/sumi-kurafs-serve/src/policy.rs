@@ -3,6 +3,11 @@
 //! For ordinary writes, `kurafsd` asks [`Fs::commit_due`] after each request and arms
 //! its timer at [`Fs::next_commit_at`].
 //!
+//! - **Two clocks.** The interval is counted on the monotonic clock, which `kurafsd` gives with
+//!   [`Fs::tick`] before each request, and [`Fs::commit_due`] and [`Fs::next_commit_at`] are on
+//!   that clock too. The `now` of every other call is the wall clock, and only dates what is
+//!   stored. *Why:* the date can be set at any moment (phase 12). Counted on it, a date set
+//!   back by an hour would leave a change uncommitted for that hour, for a power cut to lose.
 //! - **A commit is due** when the oldest change since the last commit is
 //!   [`COMMIT_INTERVAL_NS`] old, after [`BATCH_OPS`] changing calls, or once the pool holds
 //!   [`DIRTY_COMMIT_BLOCKS`] dirty blocks ([`Pool::dirty_blocks`](sumi_kurafs::Pool)).
@@ -50,16 +55,24 @@ impl<D: Disk> Fs<D> {
         self.changed
     }
 
-    /// Whether a commit is due at `now` (module header).
-    pub fn commit_due(&self, now: u64) -> bool {
-        self.note_deferral(now);
-        self.changed >= BATCH_OPS
-            || self.pool.dirty_blocks() >= DIRTY_COMMIT_BLOCKS
-            || self.next_commit_at().is_some_and(|at| now >= at)
+    /// The monotonic clock reads `mono`: what is changed or committed from here on is timed
+    /// from then (module header, "Two clocks"). `kurafsd` calls it before each request and each
+    /// commit. A call left out makes the next commit early, never late: the time kept is then an
+    /// older one, and boot (0) before the first call.
+    pub fn tick(&mut self, mono: u64) {
+        self.mono = mono;
     }
 
-    /// When the oldest change since the last commit is [`COMMIT_INTERVAL_NS`] old (or the
-    /// interval [`Fs::set_commit_interval`] set). The same timer advances a pending
+    /// Whether a commit is due when the monotonic clock reads `mono` (module header).
+    pub fn commit_due(&self, mono: u64) -> bool {
+        self.note_deferral(mono);
+        self.changed >= BATCH_OPS
+            || self.pool.dirty_blocks() >= DIRTY_COMMIT_BLOCKS
+            || self.next_commit_at().is_some_and(|at| mono >= at)
+    }
+
+    /// When, on the monotonic clock, the oldest change since the last commit is
+    /// [`COMMIT_INTERVAL_NS`] old (or the interval [`Fs::set_commit_interval`] set). The same timer advances a pending
     /// background job after a restart or idle interval, and records a known fault no commit
     /// has written yet (a refusal on an idle pool, K-I2): due at once, then, should that
     /// commit find no room for it, one interval after each attempt. While the repair worker
@@ -89,13 +102,14 @@ impl<D: Disk> Fs<D> {
         Some(0)
     }
 
-    /// Starts the wait for the repair worker (see [`Fs::next_commit_at`]) at the first `now`
+    /// Starts the wait for the repair worker (see [`Fs::next_commit_at`]) at the first `mono`
     /// that sees a runnable repair of the current filling of the queue: the earliest a known
     /// fault it bounds can have waited from. A wait from an earlier filling, since drained,
     /// is stale and counts as none, whether or not any call saw the queue empty.
-    fn note_deferral(&self, now: u64) {
+    fn note_deferral(&self, mono: u64) {
         if self.pool.repair_runnable() && self.waiting_since().is_none() {
-            self.fault_waiting.set(Some((now, self.pool.repair_fill())));
+            self.fault_waiting
+                .set(Some((mono, self.pool.repair_fill())));
         }
     }
 
@@ -134,10 +148,10 @@ impl<D: Disk> Fs<D> {
         self.pool.fault_unwritten_at_stop()
     }
 
-    /// After a commit or publication at `now`: the timer runs again only for work only a
-    /// commit can advance or record, one interval from `now`.
-    pub(crate) fn rearm(&mut self, now: u64) {
-        self.first_change = self.background().then_some(now);
+    /// After a commit or publication: the timer runs again only for work only a commit can
+    /// advance or record, one interval from the last [`Fs::tick`].
+    pub(crate) fn rearm(&mut self) {
+        self.first_change = self.background().then_some(self.mono);
         // The commit's rebind dropped the queue: any later request is a new filling. Also
         // clear it here, so no wait outlives a commit.
         self.fault_waiting.set(None);
@@ -149,7 +163,7 @@ impl<D: Disk> Fs<D> {
     pub fn commit(&mut self, now: u64) -> Result<u64, Status> {
         let n = self.pool.commit(now).map_err(commit_status)?;
         self.changed = 0;
-        self.rearm(now);
+        self.rearm();
         Ok(n)
     }
 
@@ -186,7 +200,8 @@ impl<D: Disk> Fs<D> {
         Ok(self.pool.last_commit())
     }
 
-    /// One calendar decision between drains, always outside client edits.
+    /// One calendar decision between drains, always outside client edits: `now` is the
+    /// calendar's wall time, `mono` the monotonic clock.
     pub fn history_tick(
         &mut self,
         timer: &mut sumi_kurafs::Cadence,
@@ -207,13 +222,13 @@ impl<D: Disk> Fs<D> {
             })
             .map_err(crate::status)?;
         if self.pool.has_background_work() {
-            self.first_change.get_or_insert(now);
+            self.first_change.get_or_insert(mono);
         }
         Ok(result.is_some())
     }
     /// Calls `f`, a changing call, by items 55 and 58 (module header): answered `NO_SPACE`, it
     /// commits once and calls `f` once more, and that answer is the answer. `Ok` counts as a
-    /// change made at `now`. A failed commit is its status (`IO`), and `f` is not called again.
+    /// change, dated `now` and timed from the last [`Fs::tick`]. A failed commit is its status (`IO`), and `f` is not called again.
     pub fn with_room<T>(
         &mut self,
         now: u64,
@@ -237,7 +252,7 @@ impl<D: Disk> Fs<D> {
                     };
                     match self.pool.trim_one(now, op) {
                         Ok(true) => {
-                            self.rearm(now);
+                            self.rearm();
                             f(self)
                         }
                         _ if self.pool.is_failed() => Err(IO),
@@ -251,7 +266,7 @@ impl<D: Disk> Fs<D> {
         };
         if r.is_ok() {
             self.changed = self.changed.saturating_add(1);
-            self.first_change.get_or_insert(now);
+            self.first_change.get_or_insert(self.mono);
         }
         r
     }

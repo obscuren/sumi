@@ -220,9 +220,10 @@ fn a_held_acknowledgement_does_not_force_an_unrelated_foreground_commit() {
     let id = fs.pool().notice(7).unwrap().seq;
     let before = fs.pool().last_commit();
     let node = crate::Node::In { vol: v, obj: f };
+    fs.tick(SECOND);
     fs.with_room(NOW, |fs| fs.write(node, 0, b"edit", NOW))
         .unwrap();
-    assert!(!fs.commit_due(NOW));
+    assert!(!fs.commit_due(SECOND));
     let writes = disk.0.borrow().writes();
     for _ in 0..2 {
         fs.notice_reply(&mut h, &who(), id, (NOW, NOW, SECOND), true)

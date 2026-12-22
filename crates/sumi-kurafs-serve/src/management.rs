@@ -359,7 +359,7 @@ impl<D: Disk> Fs<D> {
                 .map_err(status)?;
             self.watch_detach(v.id);
             self.changed = 0;
-            self.rearm(now);
+            self.rearm();
             return Ok(Page {
                 revision: commit,
                 next: 0,
@@ -382,7 +382,7 @@ impl<D: Disk> Fs<D> {
                 .map_err(status)?;
             self.cleaned(&plan);
             self.changed = 0;
-            self.rearm(now);
+            self.rearm();
             return Ok(Page {
                 revision: result.commit,
                 next: 0,
@@ -523,7 +523,7 @@ impl<D: Disk> Fs<D> {
                 self.watch_detach(v);
             }
             self.changed = 0;
-            self.rearm(now);
+            self.rearm();
             return Ok(Page {
                 revision: result.commit,
                 next: 0,

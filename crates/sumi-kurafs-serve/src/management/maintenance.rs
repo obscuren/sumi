@@ -22,8 +22,8 @@ use sumi_proto::{
     kura::{Control, Op, Page, Prepare, REPORT_MAX, Request, Row},
 };
 
-/// The three clocks of an approved request. `now` is the raw wall time the
-/// commit policy uses. `wall` is the validated wall time (zero when the
+/// The three clocks of an approved request. `now` is the raw wall time
+/// commits are recorded at. `wall` is the validated wall time (zero when the
 /// clock is invalid or ran backward) that persisted ages and scrub records
 /// use (design Q6–Q8: "validated wall time for persisted age"). `clock` is
 /// monotonic and bounds approvals and checks.
@@ -291,7 +291,7 @@ impl<D: Disk> Fs<D> {
         at: Clocks,
         checks: Option<&mut Checks>,
     ) -> Result<Page, Status> {
-        let Clocks { now, wall, clock } = at;
+        let Clocks { wall, clock, .. } = at;
         if matches!(plan, Plan::Status) {
             // An abandoned check is not reported active past its deadline.
             let active = checks.is_some_and(|c| {
@@ -375,7 +375,7 @@ impl<D: Disk> Fs<D> {
             Plan::Status => return Err(BAD_MESSAGE),
         };
         self.changed = 0;
-        self.rearm(now);
+        self.rearm();
         let commit = self.pool.last_commit();
         Ok(Page {
             revision: commit,

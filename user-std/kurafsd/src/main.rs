@@ -114,7 +114,9 @@
 //!    `DIRTY_COMMIT_BLOCKS`) or a `SYNC` came: every `SYNC` drained is answered with that one
 //!    commit's result (none needed when nothing changed), and `IO` whenever the pool has
 //!    failed (`decide::sync_status`: what was written may be lost). A timer is armed at
-//!    `Fs::next_commit_at` or the earliest pending maintenance deadline.
+//!    `Fs::next_commit_at` or the earliest pending maintenance deadline. All of these are on
+//!    the monotonic clock, which `Fs::tick` gets before each packet: the wall clock can be set
+//!    at any moment and only dates what is stored.
 //!    After the drain's replies, one maintenance turn may run. A due
 //!    repair takes priority over scrub and conversion. No worker runs
 //!    after a stop request or a failed commit. While a connection holds an

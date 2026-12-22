@@ -20,6 +20,9 @@ use crate::policy::commit_status;
 use crate::{BATCH_OPS, COMMIT_INTERVAL_NS, DIRTY_COMMIT_BLOCKS, Node};
 
 const MIB: usize = 1 << 20;
+/// The monotonic clock in these tests: far from [`NOW`], the wall clock, so that a time taken
+/// from the wrong one shows.
+const MONO: u64 = 100_000_000_000;
 
 /// A changing call as `kurafsd` makes one: `who` sets the time of `node` to `when`.
 fn touch<D: Disk>(fs: &mut Fs<D>, node: Node, who: &Who, when: u64) -> Result<(), Status> {
@@ -60,16 +63,18 @@ fn idle_recovery(entries: u64) -> usize {
     }
     fs.with_room(NOW, |fs| fs.unlink(tmp, "gone", &test(), NOW))
         .unwrap();
+    fs.tick(MONO);
     fs.commit(NOW).unwrap();
     assert_eq!(fs.read(file, 0, 1), Err(sumi_proto::NOT_FOUND));
-    assert_eq!(fs.next_commit_at(), Some(NOW + COMMIT_INTERVAL_NS));
+    assert_eq!(fs.next_commit_at(), Some(MONO + COMMIT_INTERVAL_NS));
     let pool = Pool::open(fs.into_pool().into_disk(), Mode::ReadWrite).unwrap();
     let mut fs = Fs::new(pool, POOL_UUID, super::test_uuid);
     let mut steps = 0;
     while let Some(at) = fs.next_commit_at() {
         assert_eq!(fs.changed_calls(), 0);
         assert!(fs.commit_due(at));
-        fs.commit(at).unwrap();
+        fs.tick(at);
+        fs.commit(NOW + at).unwrap();
         steps += 1;
         assert!(steps <= 50);
     }
@@ -84,25 +89,28 @@ fn commit_after_five_seconds() {
     let file = put(&mut fs, tmp, "f", &test(), b"").unwrap();
     fs.commit(NOW).unwrap();
     assert_eq!((fs.changed_calls(), fs.next_commit_at()), (0, None));
-    assert!(!fs.commit_due(NOW + 3600 * COMMIT_INTERVAL_NS));
-    let t = NOW + 7;
-    fs.with_room(t, |fs| fs.write(file, 0, b"x", t)).unwrap();
+    assert!(!fs.commit_due(MONO + 3600 * COMMIT_INTERVAL_NS));
+    let t = MONO + 7;
+    fs.tick(t);
+    fs.with_room(NOW, |fs| fs.write(file, 0, b"x", NOW))
+        .unwrap();
     assert_eq!(fs.changed_calls(), 1);
     assert!(!fs.commit_due(t + 4_900_000_000));
     assert!(fs.commit_due(t + 5_000_000_000));
     assert_eq!(COMMIT_INTERVAL_NS, 5_000_000_000);
     assert_eq!(fs.next_commit_at(), Some(t + COMMIT_INTERVAL_NS));
     // A later change does not move the timer: the oldest change counts.
-    let later = t + 1_000_000_000;
+    fs.tick(t + 1_000_000_000);
+    let later = NOW + 1_000_000_000;
     fs.with_room(later, |fs| fs.write(file, 1, b"y", later))
         .unwrap();
     assert_eq!(fs.next_commit_at(), Some(t + COMMIT_INTERVAL_NS));
     let before = fs.pool().last_commit();
-    assert_eq!(fs.commit(t + COMMIT_INTERVAL_NS), Ok(before + 1));
+    assert_eq!(fs.commit(NOW + COMMIT_INTERVAL_NS), Ok(before + 1));
     assert_eq!((fs.changed_calls(), fs.next_commit_at()), (0, None));
     assert!(!fs.commit_due(t + 3600 * COMMIT_INTERVAL_NS));
     // A refused call is no change.
-    let refused = fs.with_room(t, |_| Err::<(), _>(EXISTS));
+    let refused = fs.with_room(NOW, |_| Err::<(), _>(EXISTS));
     assert_eq!(refused, Err(EXISTS));
     assert_eq!((fs.changed_calls(), fs.next_commit_at()), (0, None));
 }
@@ -113,16 +121,17 @@ fn commit_after_a_batch() {
     let file = put(&mut fs, tmp, "f", &test(), b"").unwrap();
     fs.commit(NOW).unwrap();
     assert_eq!(BATCH_OPS, 64);
+    fs.tick(MONO);
     for n in 0..BATCH_OPS {
-        assert!(!fs.commit_due(NOW), "after {n}");
+        assert!(!fs.commit_due(MONO), "after {n}");
         let when = NOW + u64::from(n);
         fs.with_room(NOW, |fs| touch(fs, file, &test(), when))
             .unwrap();
     }
     assert_eq!(fs.changed_calls(), BATCH_OPS);
-    assert!(fs.commit_due(NOW));
+    assert!(fs.commit_due(MONO));
     fs.commit(NOW).unwrap();
-    assert!(!fs.commit_due(NOW));
+    assert!(!fs.commit_due(MONO));
 }
 
 #[test]
@@ -133,11 +142,12 @@ fn commit_after_dirty_blocks() {
     let data = vec![5u8; 9 * MIB];
     let file = put(&mut fs, tmp, "f", &test(), b"").unwrap();
     fs.commit(NOW).unwrap();
+    fs.tick(MONO);
     fs.with_room(NOW, |fs| fs.write(file, 0, &data, NOW))
         .unwrap();
     assert!(fs.pool().dirty_blocks() >= DIRTY_COMMIT_BLOCKS);
     assert_eq!(fs.changed_calls(), 1);
-    assert!(fs.commit_due(NOW));
+    assert!(fs.commit_due(MONO));
 }
 
 #[test]
@@ -478,16 +488,18 @@ fn commit_interval_set() {
     fs.commit(NOW).unwrap();
     let hour = 3600 * 1_000_000_000;
     fs.set_commit_interval(hour);
-    let t = NOW + 7;
-    fs.with_room(t, |fs| fs.write(file, 0, b"x", t)).unwrap();
+    let t = MONO + 7;
+    fs.tick(t);
+    fs.with_room(NOW, |fs| fs.write(file, 0, b"x", NOW))
+        .unwrap();
     assert!(!fs.commit_due(t + COMMIT_INTERVAL_NS));
     assert!(!fs.commit_due(t + hour - 1));
     assert!(fs.commit_due(t + hour));
     assert_eq!(fs.next_commit_at(), Some(t + hour));
-    fs.commit(t).unwrap();
+    fs.commit(NOW).unwrap();
     for n in 0..BATCH_OPS {
         let when = NOW + u64::from(n);
-        fs.with_room(t, |fs| touch(fs, file, &test(), when))
+        fs.with_room(NOW, |fs| touch(fs, file, &test(), when))
             .unwrap();
     }
     assert!(fs.commit_due(t));
@@ -544,4 +556,155 @@ fn close_of_a_failed_pool_is_io() {
     assert_eq!(fs.close(NOW), Err(IO));
     assert!(fs.pool().is_failed());
     assert_eq!(fs.close(NOW), Err(IO));
+}
+
+const SECOND: u64 = 1_000_000_000;
+
+/// The two clocks `kurafsd` reads: the monotonic one the interval is counted on, and the wall
+/// clock, which can be set to anything at any moment (phase 12) and only dates what is stored.
+struct Clocks {
+    mono: u64,
+    wall: u64,
+}
+
+impl Clocks {
+    /// 100 s after boot, on a system that has the date.
+    fn new() -> Self {
+        Clocks {
+            mono: MONO,
+            wall: NOW,
+        }
+    }
+
+    fn run(&mut self, ns: u64) {
+        self.mono += ns;
+        self.wall = self.wall.saturating_add(ns);
+    }
+
+    fn due<D: Disk>(&self, fs: &Fs<D>) -> bool {
+        fs.commit_due(self.mono)
+    }
+
+    /// A client's write, as `kurafsd` serves one.
+    fn write<D: Disk>(&self, fs: &mut Fs<D>, file: Node) {
+        fs.tick(self.mono);
+        fs.with_room(self.wall, |fs| fs.write(file, 0, b"x", self.wall))
+            .unwrap();
+    }
+
+    /// `kurafsd`'s loop for `ns`, waking every quarter second: how long after the start each
+    /// commit came.
+    fn serve<D: Disk>(&mut self, fs: &mut Fs<D>, ns: u64) -> Vec<u64> {
+        let start = self.mono;
+        let mut commits = Vec::new();
+        while self.mono - start < ns {
+            self.run(SECOND / 4);
+            if self.due(fs) {
+                fs.tick(self.mono);
+                fs.commit(self.wall).unwrap();
+                commits.push(self.mono - start);
+            }
+        }
+        commits
+    }
+}
+
+/// A file in a fresh world, everything committed.
+fn settled_file() -> (Fs<SimDisk>, Node) {
+    let World { mut fs, tmp, .. } = world();
+    let file = put(&mut fs, tmp, "f", &test(), b"").unwrap();
+    fs.commit(NOW).unwrap();
+    (fs, file)
+}
+
+/// The date set back by an hour right after a change: the commit still comes one interval of
+/// real time after the change, not an hour later (a power cut in that hour lost the write).
+#[test]
+fn a_clock_set_back_does_not_delay_the_commit() {
+    let (mut fs, file) = settled_file();
+    let mut clocks = Clocks::new();
+    clocks.write(&mut fs, file);
+    clocks.wall -= 3600 * SECOND;
+    assert_eq!(clocks.serve(&mut fs, 3600 * SECOND), [COMMIT_INTERVAL_NS]);
+    // What is stored keeps the wall time it was given.
+    assert_eq!(fs.stat(file).unwrap().mtime_ns, NOW);
+    // The next change is counted, and dated, on the clocks as they are now.
+    clocks.write(&mut fs, file);
+    let written = clocks.wall;
+    assert_eq!(clocks.serve(&mut fs, 60 * SECOND), [COMMIT_INTERVAL_NS]);
+    assert_eq!(fs.stat(file).unwrap().mtime_ns, written);
+}
+
+/// Steps back each shorter than the interval add up: a clock corrected by two seconds every
+/// second never reaches a deadline kept in wall time.
+#[test]
+fn small_steps_back_do_not_add_up() {
+    let (mut fs, file) = settled_file();
+    let mut clocks = Clocks::new();
+    clocks.write(&mut fs, file);
+    let mut waited = 0;
+    while !clocks.due(&fs) {
+        clocks.run(SECOND);
+        clocks.wall -= 2 * SECOND;
+        waited += SECOND;
+        assert!(waited <= COMMIT_INTERVAL_NS, "late by {waited} ns");
+    }
+    assert_eq!(waited, COMMIT_INTERVAL_NS);
+}
+
+/// The date set far ahead, to the end of the clock, or lost (it then counts from boot) and
+/// found again, right after a change: one commit, on time, and none after it.
+#[test]
+fn a_clock_that_jumps_makes_one_commit() {
+    let year = 365 * 24 * 3600 * SECOND;
+    for (before, after) in [
+        (NOW, NOW + year),
+        (NOW, u64::MAX),
+        (NOW, 100 * SECOND),
+        (100 * SECOND, NOW),
+        (0, 0),
+    ] {
+        let (mut fs, file) = settled_file();
+        let mut clocks = Clocks::new();
+        clocks.wall = before;
+        clocks.write(&mut fs, file);
+        clocks.wall = after;
+        assert_eq!(
+            clocks.serve(&mut fs, 60 * SECOND),
+            [COMMIT_INTERVAL_NS],
+            "{before} to {after}"
+        );
+        assert!(!fs.pool().is_failed());
+    }
+}
+
+/// A change made before any [`Fs::tick`] is due at once: a call `kurafsd` forgot makes a commit
+/// early, never late.
+#[test]
+fn a_change_without_the_clock_is_due_at_once() {
+    let (mut fs, file) = settled_file();
+    fs.with_room(NOW, |fs| fs.write(file, 0, b"x", NOW))
+        .unwrap();
+    assert!(fs.commit_due(MONO));
+}
+
+/// Cleanup work a history decision finds is timed on the monotonic clock too, not from the
+/// calendar's date.
+#[test]
+fn a_history_decision_times_its_cleanup_on_the_monotonic_clock() {
+    let (mut fs, tmp) = small_world();
+    let file = put(&mut fs, tmp, "gone", &test(), b"").unwrap();
+    for i in 0..1200 {
+        fs.write(file, i * 8192, &[1; 4096], NOW).unwrap();
+        if i % 10 == 9 {
+            fs.commit(NOW).unwrap();
+        }
+    }
+    fs.unlink(tmp, "gone", &test(), NOW).unwrap();
+    fs.commit(NOW).unwrap();
+    assert!(fs.pool().has_background_work());
+    // As when the work appeared with no change and no commit of this tree's.
+    fs.first_change = None;
+    fs.history_tick(&mut Default::default(), NOW, MONO).unwrap();
+    assert_eq!(fs.next_commit_at(), Some(MONO + COMMIT_INTERVAL_NS));
 }

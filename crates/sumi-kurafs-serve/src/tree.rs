@@ -152,7 +152,7 @@ impl<D: Disk> Fs<D> {
             .advance_clone(&mut copy.session, now, admit)
             .map_err(status)?;
         self.changed = 0;
-        self.rearm(now);
+        self.rearm();
         if let Some(obj) = published {
             self.watch_name(copy.dir, w::CREATE, obj, &copy.name, "");
         }
@@ -257,8 +257,11 @@ pub struct Fs<D: Disk> {
     pub(crate) random_id: fn() -> Result<[u8; 16], Status>,
     /// The commit policy's count (policy.rs): changing calls since the last commit.
     pub(crate) changed: u32,
-    /// The commit policy's timer (policy.rs): when the first of those calls was made.
+    /// The commit policy's timer (policy.rs): when the first of those calls was made, on the
+    /// monotonic clock.
     pub(crate) first_change: Option<u64>,
+    /// The monotonic clock at the last [`Fs::tick`] (policy.rs).
+    pub(crate) mono: u64,
     /// Each volume's kind, learned on first use (volumes are not re-kinded while the server
     /// runs): the cache behind [`Fs::sealed`] and [`Fs::version_of`].
     kinds: BTreeMap<u64, VolumeKind>,
@@ -298,6 +301,7 @@ impl<D: Disk> Fs<D> {
             pool,
             pool_uuid,
             changed: 0,
+            mono: 0,
             interval_ns: crate::COMMIT_INTERVAL_NS,
             kinds: BTreeMap::new(),
             served_system: None,

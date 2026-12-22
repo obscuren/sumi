@@ -128,8 +128,8 @@ impl Maintenance {
 
     /// A commit due solely to background work waits for approval. Ask the
     /// policy even under a hold so its repair grace period still runs.
-    pub(crate) fn commit_due<D: Disk>(&self, fs: &Fs<D>, mono: u64, now: u64) -> bool {
-        fs.commit_due(now) && (foreground_changes(fs) || self.held(mono).is_none())
+    pub(crate) fn commit_due<D: Disk>(&self, fs: &Fs<D>, mono: u64) -> bool {
+        fs.commit_due(mono) && (foreground_changes(fs) || self.held(mono).is_none())
     }
 
     /// Only durable health work competes with the calendar and approvals.

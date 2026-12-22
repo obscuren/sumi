@@ -29,12 +29,12 @@ pub struct Cadence {
 }
 
 impl Cadence {
-    /// Wake for the next commit (wall time), expiry or maintenance (monotonic).
-    pub fn arm(&mut self, k: &Kurafsd, at: Option<u64>, maintenance: &mut Maintenance) {
+    /// Wake for the next commit, expiry or maintenance, all on the monotonic clock: the date
+    /// can be set back meanwhile, and moves none of them.
+    pub fn arm(&mut self, k: &Kurafsd, maintenance: &mut Maintenance) {
         let hold = maintenance.held(clock_get());
-        let commit = at.map(|t| clock_get().saturating_add(t.saturating_sub(now())));
         // A held background commit and history cut wait for the hold's end.
-        let commit = commit.map(|t| match hold {
+        let commit = k.fs.next_commit_at().map(|t| match hold {
             Some(h) if !foreground_changes(&k.fs) => t.max(h),
             _ => t,
         });
@@ -87,6 +87,7 @@ impl Cadence {
     /// that was the commit the test argument stops after.
     pub fn commit(&mut self, k: &mut Kurafsd, client_sync: bool) -> Result<Option<u64>, Status> {
         let t = now();
+        k.fs.tick(clock_get());
         let stops = client_sync && self.exit_after == Some(self.commits + 1);
         if stops && let Err(why) = make_marker(&mut k.fs, t) {
             let _ = debug_format(k.log, format_args!("test marker: {why}"));

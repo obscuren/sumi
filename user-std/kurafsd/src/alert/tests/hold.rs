@@ -200,11 +200,8 @@ fn held_dispatch_wakes_admin_and_owner_before_any_scan_or_publication() {
 
     // A public state change still wakes the remaining session at once.
     fs.pool_mut().note_diagnosed_fault();
-    assert!(fs.commit_due(NOW));
-    assert!(
-        !m.commit_due(&fs, at + 1, NOW),
-        "only a background task is due"
-    );
+    assert!(fs.commit_due(at + 1));
+    assert!(!m.commit_due(&fs, at + 1), "only a background task is due");
     let wakes = dispatch(&mut fs, &mut h, &mut parked, &mut seen, at + 1, NOW);
     assert_eq!(wakes.len(), 1);
     let public = wakes[0].wake;
