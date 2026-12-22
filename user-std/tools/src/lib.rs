@@ -37,6 +37,9 @@ mod cloning;
 
 pub mod platform;
 
+/// How a listing shows what a name is: marks and colours (`ls -F`, `ls --color`).
+pub mod look;
+
 pub mod bootlog;
 pub mod system;
 
@@ -347,20 +350,30 @@ impl Drop for Out {
 /// terminal): the lines, each name padded to the widest but the last of a line.
 #[must_use]
 pub fn columns(names: &[&str], width: usize) -> Vec<String> {
-    let col = names.iter().map(|n| n.chars().count()).max().unwrap_or(0) + 2;
+    let cells: Vec<(String, usize)> = names
+        .iter()
+        .map(|n| ((*n).to_owned(), n.chars().count()))
+        .collect();
+    columns_of(&cells, width)
+}
+
+/// [`columns`] of cells `(text, how many characters of it are seen)`: colour codes in a text
+/// take no room.
+#[must_use]
+pub fn columns_of(cells: &[(String, usize)], width: usize) -> Vec<String> {
+    let col = cells.iter().map(|(_, seen)| *seen).max().unwrap_or(0) + 2;
     let cols = (width / col).max(1);
-    let rows = names.len().div_ceil(cols);
+    let rows = cells.len().div_ceil(cols);
     (0..rows)
         .map(|r| {
-            let row: Vec<&str> = (0..cols)
-                .filter_map(|c| names.get(c * rows + r).copied())
+            let row: Vec<&(String, usize)> = (0..cols)
+                .filter_map(|c| cells.get(c * rows + r))
                 .collect();
             let mut line = String::new();
-            for (i, name) in row.iter().enumerate() {
+            for (i, (text, seen)) in row.iter().enumerate() {
+                line.push_str(text);
                 if i + 1 < row.len() {
-                    line.push_str(&format!("{name:<col$}"));
-                } else {
-                    line.push_str(name);
+                    line.push_str(&" ".repeat(col - seen));
                 }
             }
             line

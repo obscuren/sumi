@@ -115,7 +115,8 @@ const FUNCTION_DEPTH_MAX: Option<usize> = Some(sumi::FUNCTION_DEPTH_MAX);
 const FUNCTION_DEPTH_MAX: Option<usize> = None;
 
 /// Builds a Fude shell with the given launcher and extra builtins. bash's profile and rc files are
-/// never read; Fude's init file is loaded separately ([`config::load_init`]).
+/// never read; Fude's function files and init file are loaded separately
+/// ([`config::load_startup`]).
 ///
 /// # Errors
 ///

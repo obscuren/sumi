@@ -9,6 +9,7 @@ mod desktop_memory;
 mod doctor;
 mod docs;
 mod doom;
+mod functions;
 mod gpu;
 mod guest;
 mod image;
@@ -4479,8 +4480,8 @@ fn monitored_login_boot_with(
 /// `fude-wait` `fude-jobs`'s ([`FUDE_WAIT`]), appended so that the others keep their places.
 ///
 /// Phase 11 milestone 4 Task 12 adds `fude-net` ([`net_tools::FUDE`]): the network tools with
-/// files, pipes, jobs and keys.
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 22] = [
+/// files, pipes, jobs and keys. `fude-ls` ([`FUDE_LS`]) is the wrapper of `ls` Fude ships.
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 23] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
@@ -4503,6 +4504,146 @@ const FUDE_BOOTS: [(&str, &[qemu::Step]); 22] = [
     ("fude-wait", FUDE_WAIT),
     ("fude-usr", FUDE_USR),
     ("fude-net", net_tools::FUDE),
+    ("fude-ls", FUDE_LS),
+];
+
+/// `fude-ls`: the function `ls` that Fude ships (`fude/share/functions/ls`) is there, dresses
+/// up the program on the console only, and stands for it under `only` and `always`.
+const FUDE_LS: &[qemu::Step] = &[
+    // Read from `/sys` at the start of an interactive shell.
+    qemu::Step::Type("cd /tmp; type -t ls > a.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "a.out: function",
+    },
+    // On the console it asks for colours and marks: seen through a function in `command`'s
+    // place, since nothing reads the screen here (`fude-eye` shows it).
+    qemu::Step::Type("command() { echo \"$@\" > b.out; }; ls /sys; unset -f command\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "b.out: ls --color=auto -F /sys",
+    },
+    // In a pipe it does not.
+    qemu::Step::Type("ls -d /sys | grep -c '^/sys$' > c.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "c.out: 1",
+    },
+    // Asked for, a folder, a program and a service have their marks and colours.
+    qemu::Step::Type(
+        "command ls -dF /sys /bin/ls /svc/accounts > d.txt; grep -c -E '^(/sys/|/bin/ls[*]|/svc/accounts=)$' d.txt > d.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "d.out: 3",
+    },
+    qemu::Step::Type(
+        "command ls -d --color=always /sys /bin/ls > e.txt; grep -c -E '01;34m/sys|01;32m/bin/ls' e.txt > e.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "e.out: 2",
+    },
+    // `only` and `always` narrow the program behind it: `/home` is not in its view.
+    qemu::Step::Type("only -- ls /home 2> f.out; echo $? > g.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "f.out: ls: /home: not found",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "g.out: 1",
+    },
+    qemu::Step::Type("always ls = /tmp; ls /home 2> h.out; echo $? > i.out; always -r ls\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "h.out: ls: /home: not found",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "i.out: 1",
+    },
+    // `&` runs a function in a Fude of its own.
+    qemu::Step::Type("ls -d /sys > j.txt & wait $!; echo $? $(cat j.txt) > j.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "j.out: 0 /sys",
+    },
+    // A program started by a function of the wrapper's shape takes Ctrl+C and Ctrl+Z.
+    qemu::Step::Type(
+        "w() { if [ -t 1 ]; then command sessiontest \"$@\"; fi; }; w rawmode; echo $? > k.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "raw mode set",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "k.out: 130",
+    },
+    qemu::Step::Type("w rawmode\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "raw mode set",
+    },
+    qemu::Step::Monitor("sendkey ctrl-z"),
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " in front",
+    },
+    // The program is a job although `command` started it (brush patch 23).
+    qemu::Step::Type("jobs > l.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "l.out: [1]+  Stopped",
+    },
+    qemu::Step::Type("fg; echo $? > m.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "resumed (modes kept)",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m.out: 130",
+    },
+    // So too when the function is a stage of a pipeline: one job, with both programs in it.
+    qemu::Step::Type("v() { command sessiontest \"$@\"; }; v rawmode | cat\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "raw mode set",
+    },
+    qemu::Step::Monitor("sendkey ctrl-z"),
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " in front",
+    },
+    qemu::Step::Type("jobs > o.txt; grep -c Stopped o.txt > o.out; cat o.txt > p.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "o.out: 1",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p.out: [1]+  Stopped\\x09v rawmode |",
+    },
+    qemu::Step::Type("fg; echo $? > q.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "resumed (modes kept)",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "q.out: 130",
+    },
+    // The user's `unset -f` leaves the program.
+    qemu::Step::Type("unset -f ls; type -t ls > n.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "n.out: file",
+    },
 ];
 
 /// The boots of the login image whose shell is Fude but which are not [`FUDE_BOOTS`] (phase
@@ -9305,6 +9446,7 @@ fn fude_eye(root: &Path, guest: guest::Guest) -> Result<ExitCode, String> {
         "history-search",
         "sudo-fude-running",
         "sudo-fude-after-ctrl-c",
+        "ls-colours",
     ]
     .iter()
     .map(|n| {
@@ -9323,6 +9465,13 @@ fn fude_eye(root: &Path, guest: guest::Guest) -> Result<ExitCode, String> {
             text: "e1.out: ok",
         },
         dump(0),
+        // The marks and colours of `ls`: folders, programs and services, in columns and rows.
+        qemu::Step::Type("ls -d /svc/* /sys /bin/[a-f]*; ls -l /; echo ok > /tmp/e1l.out\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "e1l.out: ok",
+        },
+        dump(12),
         qemu::Step::Type("sessiontest rawmode\n"),
         qemu::Step::Expect {
             tag: "checker",
@@ -12872,7 +13021,7 @@ mod tests {
     /// are matched in order, after the commands that make them.
     #[test]
     fn fude_code_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 22);
+        assert_eq!(FUDE_BOOTS.len(), 23);
         let (name, lines) = FUDE_BOOTS[6];
         assert_eq!(name, "fude-code");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -12995,7 +13144,7 @@ mod tests {
     /// `wait.c`'s first line before the overwrite is typed (pre-flight A3).
     #[test]
     fn fude_tcc_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 22);
+        assert_eq!(FUDE_BOOTS.len(), 23);
         let (name, lines) = FUDE_BOOTS[7];
         assert_eq!(name, "fude-tcc");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC));
@@ -13106,7 +13255,7 @@ mod tests {
     /// crash). Every result it waits for is `checker`'s.
     #[test]
     fn fude_tcc_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 22);
+        assert_eq!(FUDE_BOOTS.len(), 23);
         let (name, lines) = FUDE_BOOTS[8];
         assert_eq!(name, "fude-tcc-libs");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_LIBS));
@@ -13142,7 +13291,7 @@ mod tests {
     /// `relro_libc: stored` from before those lines are typed.
     #[test]
     fn fude_tcc_static_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 22);
+        assert_eq!(FUDE_BOOTS.len(), 23);
         let (name, lines) = FUDE_BOOTS[9];
         assert_eq!(name, "fude-tcc-static");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_STATIC));
@@ -13253,7 +13402,7 @@ mod tests {
     /// command.
     #[test]
     fn fude_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 22);
+        assert_eq!(FUDE_BOOTS.len(), 23);
         let (name, lines) = FUDE_BOOTS[5];
         assert_eq!(name, "fude-libs");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -13286,7 +13435,8 @@ mod tests {
                 "fude-ps",
                 "fude-wait",
                 "fude-usr",
-                "fude-net"
+                "fude-net",
+                "fude-ls"
             ]
         );
         let count = pipeline_count();
@@ -14427,7 +14577,7 @@ mod tests {
     /// login on.
     #[test]
     fn fude_net_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 22);
+        assert_eq!(FUDE_BOOTS.len(), 23);
         let (name, lines) = FUDE_BOOTS[21];
         assert_eq!(name, "fude-net");
         assert_eq!(steps_text(lines), steps_text(net_tools::FUDE));

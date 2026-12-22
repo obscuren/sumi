@@ -32,6 +32,18 @@ pub const LS: sumi_args::Spec = sumi_args::Spec {
             value: None,
             about: "list folders themselves, not their entries",
         },
+        sumi_args::Flag {
+            short: Some('F'),
+            long: "classify",
+            value: None,
+            about: "mark each name's kind: / * = @ |",
+        },
+        sumi_args::Flag {
+            short: None,
+            long: "color",
+            value: Some("WHEN"),
+            about: "colour names by kind: auto, always or never",
+        },
     ],
     operands: "[FILE]...",
     commands: &[],

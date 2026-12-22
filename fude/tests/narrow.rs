@@ -1296,6 +1296,172 @@ async fn always_refuses_what_is_not_a_program() {
     assert_eq!(t.run("always").await.1, "always prog = .\n");
 }
 
+impl T {
+    /// [`Self::new`], where Fude ships a function `prog` (a file in `$FUDE_FUNCTIONS`) and a
+    /// program `prog` is on `$PATH`.
+    async fn shipping_prog() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let mut t = Self::new().await;
+        for folder in ["functions", "bin"] {
+            std::fs::create_dir(t.dir.path().join(folder)).unwrap();
+        }
+        std::fs::write(t.dir.path().join("functions/prog"), "").unwrap();
+        let prog = t.dir.path().join("bin/prog");
+        std::fs::write(&prog, "").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = t.dir.path().display().to_string();
+        t.run(&format!(
+            "FUDE_FUNCTIONS='{dir}/functions' PATH='{dir}/bin'"
+        ))
+        .await;
+        t
+    }
+}
+
+/// A function Fude ships dresses up the program of its name (`ls`), so `only` narrows the
+/// program itself, never the function: also when the user has put another function or an alias
+/// in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_runs_the_program_behind_a_shipped_function() {
+    for put in ["prog() { ./inner; }", "alias prog=./inner"] {
+        let mut t = T::shipping_prog().await;
+        t.run("shopt -s expand_aliases").await;
+        t.run(put).await;
+        let (code, _, err) = t.run("only project -- prog a 'b c'").await;
+        assert_eq!(code, 0, "{put}: {err}");
+        let l = t.launches();
+        assert_eq!(l.len(), 1, "{put}: {l:?}");
+        assert_eq!(l[0].program.file_name().unwrap(), "prog", "{put}");
+        assert_eq!(l[0].args, ["a", "b c"], "{put}");
+        assert_eq!(
+            l[0].narrowing.as_ref().unwrap().folders,
+            [t.cwd().join("project")],
+            "{put}"
+        );
+        // Fude's marker variable never reaches the program.
+        assert!(
+            !t.fake.env.lock().unwrap()[0]
+                .iter()
+                .any(|(n, _)| n.starts_with("__FUDE")),
+            "{put}"
+        );
+    }
+}
+
+/// `always` takes such a name too: its rule applies to the program, which the function starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn always_takes_a_shipped_functions_name() {
+    let mut t = T::shipping_prog().await;
+    t.run("prog() { command prog x; }").await;
+    let (code, _, err) = t.run("always prog = project").await;
+    assert_eq!(code, 0, "{err}");
+    t.run("prog").await;
+    let l = t.launches();
+    assert_eq!(l.len(), 1, "{l:?}");
+    assert_eq!(l[0].args, ["x"]);
+    assert!(l[0].by_rule);
+    assert_eq!(
+        l[0].narrowing.as_ref().unwrap().folders,
+        [t.cwd().join("project")]
+    );
+}
+
+/// `only` reaches past the function through `command`; a function or alias of that name would
+/// run in the shell itself, with the shell's whole view, so `only` refuses. (An interactive
+/// shell expands aliases in the text `only` runs.)
+#[tokio::test(flavor = "multi_thread")]
+async fn only_refuses_when_command_is_not_the_builtin() {
+    for (put, what) in [
+        ("command() { ./inner; }", "a shell function"),
+        ("alias command=eval", "an alias"),
+        ("alias command='eval '", "an alias"),
+    ] {
+        let mut t = T::shipping_prog().await;
+        t.run("shopt -s expand_aliases; prog() { ./inner; }").await;
+        t.run(put).await;
+        let (code, _, err) = t.run("only project -- prog").await;
+        assert_eq!(code, 2, "{put}: {err}");
+        assert!(
+            err.contains(&format!("only: command is {what}")),
+            "{put}: {err}"
+        );
+        assert!(t.launches().is_empty(), "{put}");
+    }
+}
+
+/// Nor does `only` start whatever program is called `command` when the builtin is off.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_refuses_when_the_command_builtin_is_off() {
+    let mut t = T::shipping_prog().await;
+    t.run("prog() { ./inner; }; enable -n command").await;
+    let (code, _, err) = t.run("only project -- prog").await;
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("only: command is turned off"), "{err}");
+    assert!(t.launches().is_empty());
+}
+
+/// A name that `command` would read as its option is no shipped one: the word after it would
+/// run in the shell itself, a builtin too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shipped_name_is_never_an_option() {
+    for name in ["-p", "--"] {
+        let mut t = T::shipping_prog().await;
+        std::fs::write(t.dir.path().join("functions").join(name), "").unwrap();
+        t.run(&format!("alias -- {name}=x")).await;
+        let (code, _, err) = t
+            .run(&format!("only project -- {name} eval 'echo ran > outside'"))
+            .await;
+        assert_eq!(code, 2, "{name}: {err}");
+        assert!(!t.cwd().join("outside").exists(), "{name}");
+        assert!(t.launches().is_empty(), "{name}");
+    }
+}
+
+/// The folder may change while `only` runs: the function is refused or passed by, never run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changing_folder_never_lets_the_function_run() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut t = T::shipping_prog().await;
+    t.run("prog() { echo ran >> outside; }").await;
+    let file = t.dir.path().join("functions/prog");
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let flipping = std::thread::spawn({
+        let done = done.clone();
+        move || {
+            while !done.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&file);
+                let _ = std::fs::write(&file, "");
+            }
+        }
+    });
+    for _ in 0..2000 {
+        t.run("only project -- prog").await;
+    }
+    done.store(true, Ordering::Relaxed);
+    flipping.join().unwrap();
+    assert!(!t.cwd().join("outside").exists());
+}
+
+/// Every other function is refused as before, and a file in the folder does not make a program
+/// of a builtin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shipped_name_excuses_no_other() {
+    let mut t = T::shipping_prog().await;
+    std::fs::write(t.dir.path().join("functions/cd"), "").unwrap();
+    t.run("f() { ./inner; }; cd() { ./inner; }").await;
+    for (script, says) in [
+        ("only project -- f", "only: f is a shell function"),
+        ("only project -- cd /", "only: cd is a shell builtin"),
+        ("always f = project", "always: f is a shell function"),
+        ("always cd = project", "always: cd is a shell builtin"),
+    ] {
+        let (code, _, err) = t.run(script).await;
+        assert_eq!(code, 2, "{script}: {err}");
+        assert!(err.contains(says), "{script}: {err}");
+    }
+    assert!(t.launches().is_empty());
+}
+
 /// 7e final re-review (carried into 7.5): an explicit narrowing (a typed `only`, or a
 /// `__FUDE_ONLY=` value) replaces the command's `always` rule rather than narrowing it
 /// further, so Fude says so in one line; with no rule for the command, or no explicit

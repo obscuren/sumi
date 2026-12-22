@@ -290,6 +290,95 @@ async fn child_with_id_reported_in_jobs() -> Result<()> {
     Ok(())
 }
 
+/// A program started through `command` and stopped is a job like any other, also in a function
+/// (Sumi patch 23): `jobs` lists it, `fg` continues it and gives its status, `kill` reaches it.
+#[tokio::test]
+async fn a_program_stopped_under_command_is_a_job() -> Result<()> {
+    let script = |start: &str| {
+        std::format!(
+            "f() {{ {start} \"$@\"; }}\nf 9\necho \"stopped=$?\"\njobs\nfg\necho \"fg=$?\"\njobs"
+        )
+    };
+    let (_, out, err) = run(&IdLauncher::new(4400), &script("command ./stops")).await?;
+    assert!(err.contains("[1]+  Stopped\tcommand ./stops 9"), "{err:?}");
+    assert!(
+        out.starts_with("stopped=148\n[1]+  Stopped\tcommand ./stops 9\n"),
+        "{out:?}"
+    );
+    assert!(out.contains("fg=7\n"), "{out:?}");
+
+    // All else as for the program itself.
+    let (_, plain, _) = run(&IdLauncher::new(4420), &script("./stops")).await?;
+    assert_eq!(
+        out.replace("command ./stops 9", ""),
+        plain.replace("./stops \"$@\"", "").replace("./stops 9", "")
+    );
+
+    // A name that holds a line's end, or an escape, is quoted.
+    let (_, _, err) = run(
+        &IdLauncher::new(4440),
+        "command ./stops $'a\\nb' $'\\e[31m' 'c d'",
+    )
+    .await?;
+    assert!(
+        err.contains("[1]+  Stopped\tcommand ./stops $'a\\nb' $'\\E[31m' 'c d'\n"),
+        "{err:?}"
+    );
+
+    let launcher = IdLauncher::new(4450);
+    let _ = run(&launcher, "command ./stops 9\nkill %1").await?;
+    assert!(
+        control()
+            .calls_about(4450)
+            .iter()
+            .any(|call| matches!(call, Call::Kill(..))),
+        "kill %1 reached it"
+    );
+
+    Ok(())
+}
+
+/// A program stopped in a function that is a stage of a pipeline is in the pipeline's one job,
+/// with `command` or without (Sumi patch 23): `fg` and `kill` reach its group and the others'.
+#[tokio::test]
+async fn a_program_stopped_in_a_function_stage_is_in_the_pipelines_job() -> Result<()> {
+    for (first, body) in [(4600, "command ./stops"), (4650, "./stops")] {
+        let launcher = IdLauncher::new(first);
+        let script = std::format!("f() {{ {body}; }}\nf | ./stops 2\njobs\nfg\necho \"fg=$?\"");
+        let (shell, out, err) = run(&launcher, &script).await?;
+        assert_eq!(err.matches("Stopped").count(), 1, "{err:?}");
+        assert!(err.contains("[1]+  Stopped\tf |./stops 2"), "{err:?}");
+        assert_eq!(out.matches("Stopped").count(), 1, "{out:?}");
+        assert!(out.contains("fg=7\n"), "{out:?}");
+        drop(shell);
+        let continued = |pid| {
+            control()
+                .calls_about(pid)
+                .iter()
+                .any(|call| matches!(call, Call::Continue(_)))
+        };
+        assert!(continued(first) && continued(first + 1), "{body}");
+    }
+
+    let launcher = IdLauncher::new(4700);
+    let _ = run(
+        &launcher,
+        "f() { command ./stops; }\nf | ./stops 2\nkill %1",
+    )
+    .await?;
+    for pid in [4700, 4701] {
+        assert!(
+            control()
+                .calls_about(pid)
+                .iter()
+                .any(|call| matches!(call, Call::Kill(..))),
+            "kill %1 reached {pid}"
+        );
+    }
+
+    Ok(())
+}
+
 /// Plain `jobs` pads the annotation to three columns, as bash does (`[1]+  Stopped`; Sumi
 /// patch 8), and so does the line the shell prints when a job stops.
 #[tokio::test]

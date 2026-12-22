@@ -1,0 +1,11 @@
+# Colours and marks for `ls` on a terminal. In a pipe or a file, `ls` stays plain.
+#
+# To change this, define your own `ls` in ~/.config/fude/init.
+# To remove it, put `unset -f ls` there. LS_COLORS changes the colours.
+ls() {
+    if [ -t 1 ]; then
+        command ls --color=auto -F "$@"
+    else
+        command ls "$@"
+    fi
+}

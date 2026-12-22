@@ -1911,10 +1911,12 @@ fn arm_contents(
 /// The files xtask makes for a system image: Fude's completion files for the tools
 /// ([`crate::completions::files`], plan 7e Task 5), which every image holds as it holds the
 /// tools (`/sys/share/fude/completions/`, phase 7.7 Task 4), and kibi's syntax files
-/// ([`crate::kibi::syntax_files`], phase 7.6: `/sys/share/kibi/syntax.d/`).
+/// ([`crate::kibi::syntax_files`], phase 7.6: `/sys/share/kibi/syntax.d/`), and Fude's shell
+/// functions ([`crate::functions::files`]: `/sys/share/fude/functions/`).
 fn made_sys_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files = crate::completions::files();
     files.extend(crate::kibi::syntax_files(root)?);
+    files.extend(crate::functions::files(root)?);
     Ok(files)
 }
 
@@ -3359,6 +3361,24 @@ mod tests {
             assert_eq!(ours.data, theirs, "{path}");
             assert_eq!(ours.mode, 0o644, "{path}");
         }
+    }
+
+    /// Fude's shell functions, byte for byte as in `fude/share/functions`, under
+    /// `share/fude/functions/` of `/sys` (`/sys/share/fude/functions/`, where Fude looks): the
+    /// wrapper of `ls`, and nothing else.
+    #[test]
+    fn the_image_holds_fudes_functions() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = sys_files(&[], &made_sys_files(&root).unwrap(), None).unwrap();
+        let functions: Vec<&str> = paths(&files)
+            .into_iter()
+            .filter(|p| p.starts_with("share/fude/functions/"))
+            .collect();
+        assert_eq!(functions, ["share/fude/functions/ls"]);
+        let ours = sys_file(&files, "share/fude/functions/ls");
+        let theirs = fs::read(root.join("fude/share/functions/ls")).unwrap();
+        assert_eq!(ours.data, theirs);
+        assert_eq!(ours.mode, 0o644);
     }
 
     /// Phase 7.8 Task 1 (invariant B2): the kernel backs the module's memory object with the

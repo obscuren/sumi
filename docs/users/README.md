@@ -13,6 +13,10 @@ If someone has already set up Sumi for you, begin with step 2.
 
 [See your connection, test it, download a page and limit what a command can reach](networking/network-tools.md).
 
+## Terminal
+
+[Change how ls shows your files](fude/listing-files.md).
+
 ## File recovery
 
 [Get an earlier copy of a file and keep today’s edits](kurafs/file-recovery.md).

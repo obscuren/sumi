@@ -1,0 +1,21 @@
+[subsystem]
+id = "fude"
+name = "Fude"
+description = "Sumi's shell, and the commands it dresses up for a terminal"
+
+[documentation]
+users = ["listing-files"]
+developers = []
+administration = []
+internals = []
+contributing = []
+engineering = []
+reference = []
+
+[exclusions]
+developers = "Fude offers programs no interface of its own. Revisit if one is published."
+administration = "Fude has no system-wide settings to manage. Revisit if one is added."
+internals = "The design and the invariants still hold this material. Revisit when it moves to a page."
+contributing = "The design and the plans still hold this material. Revisit when it moves to a page."
+engineering = "The guest boots are described where they are defined, in xtask. Revisit with the first measurement worth repeating."
+reference = "Each command's --help is its reference today. Revisit when the shell's own commands get pages."

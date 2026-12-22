@@ -366,8 +366,15 @@ pub(crate) fn check_machine(
              && only net -- ping -c 1 127.0.0.1 && touch netcheck\n",
         ),
         Pause(3000),
+        // The function `ls` that Fude ships is here too, from `/sys`; the capture shows its
+        // colours and marks, and the piped one bare.
+        Type(
+            "[ \"$(type -t ls)\" = function ] && ls -d /sys /svc/dns /bin/c* \
+             && ls -d /sys | grep '^/sys$' && touch lscheck\n",
+        ),
+        Pause(1500),
         Monitor(&network_tools),
-        Type("grep '^reviewed$' pathcheck && ls netcheck && exit\n"),
+        Type("grep '^reviewed$' pathcheck && ls netcheck lscheck && exit\n"),
         Expect {
             tag: "windowd",
             text: "retired launch",

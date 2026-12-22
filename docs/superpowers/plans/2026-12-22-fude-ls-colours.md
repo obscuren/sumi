@@ -26,9 +26,9 @@
 
 ## Review Focus
 
-1. A user's own function called `command` exists: `only` must refuse, not run that function inside the shell. (Task 3)
+1. A user's own function or alias called `command` exists: `only` must refuse, not run that function inside the shell. (Task 3)
 2. A name given with its slash, `ls -dF docs/`: prints `docs/`, not `docs//`. (Task 1)
-3. A symlink whose target is gone: listed as a link, no error. (Task 1)
+3. A symlink in a folder whose target is gone: listed as a link, no error. (Given by name, it is not found, as today.) (Task 1)
 4. An editor's leftovers or a subfolder in the functions folder (`.ls.swp`, `old/`): skipped. (Task 2)
 5. `ls --color src`, with the value forgotten: a clear usage error that names the three values. (Task 1)
 
@@ -229,8 +229,8 @@ Each sets `FUDE_FUNCTIONS` in the shell to a folder holding a file `prog`.
 
 - `only_runs_the_program_behind_a_shipped_function`: after `prog() { ./inner; }`, `only project -- prog a 'b c'` exits 0 and launches once, with program name `prog`, args `["a", "b c"]`, and its narrowing's folders `[cwd/project]`. Repeat with `alias prog=./inner` instead of the function.
 - `always_takes_a_shipped_functions_name`: after `prog() { command prog x; }`, `always prog = project` exits 0, and running `prog` launches `prog` once, with `by_rule` true.
-- `only_refuses_when_command_is_a_function`: after `prog() { ./inner; }; command() { ./inner; }`, `only project -- prog` exits 2, says `only: command is a shell function`, and launches nothing.
-- `other_functions_are_still_refused`: with `f() { ./inner; }`, both `only project -- f` and `always f = project` exit 2, with today's messages.
+- `only_refuses_when_command_is_not_the_builtin`: with `expand_aliases` on and `prog() { ./inner; }`, after `command() { ./inner; }` and after `alias command=eval`, `only project -- prog` exits 2, says `only: command is a shell function` or `an alias`, and launches nothing.
+- `a_shipped_name_excuses_no_other`: with `f() { ./inner; }`, both `only project -- f` and `always f = project` exit 2, with today's messages.
 
 `prog` must resolve through `PATH`: make an executable `prog` in the test's folder and set `PATH` in the shell to it.
 
@@ -242,7 +242,7 @@ Expected: the first three new tests FAIL, with `is a shell function` for a statu
 - [ ] **Step 3: Implement**
 
 - `not_a_program` skips its alias and function checks when the name is shipped. The builtin and keyword checks still apply, so a file called `cd` changes nothing.
-- When `only` skipped a function or alias, its script runs `<ONLY_VAR>=… command <words>`, because `command` does not look at functions. First refuse if `command` itself is a function. Every other command keeps today's script.
+- When `only` skipped a function or alias, its script runs `<ONLY_VAR>=… command <words>`, because `command` does not look at functions. First refuse if `command` itself is a function or an alias. Every other command keeps today's script.
 - Extend the comments that say why programs only are narrowed, and `only`'s and `always`'s help text: a name with a file in the functions folder means the program.
 
 - [ ] **Step 4: Run Fude's tests**
@@ -262,20 +262,28 @@ As `kibi_syntax_files_in_the_image`: `share/fude/functions/ls` in `/sys` equals 
 
 - [ ] **Step 2: Implement `functions::files`, then run** `cargo test -p xtask image`. Expected: PASS.
 
-- [ ] **Step 3: Add the guest boot `fude-ls`** (`FUDE_LS`), last in `FUDE_BOOTS`, so the length becomes 23. Update the test that lists the boots' names. It types these lines, and `checker` must report each result:
+- [ ] **Step 3: Add the guest boot `fude-ls`** (`FUDE_LS`), last in `FUDE_BOOTS`, so the length becomes 23. Update the test that lists the boots' names and the six that count them. It types these lines, and `checker` must report each result:
 
 | Typed | Expected |
 | --- | --- |
-| `cd /tmp; type ls > a.out` | `a.out: ls is a function` |
-| `if [ -t 1 ]; then echo yes > b.out; fi` | `b.out: yes` |
-| `ls -d /sys \| cat > c.out` | `c.out: /sys` and no `/sys/` |
-| `command ls -dF /sys /bin/ls /svc/log > d.out; grep -c -e '^/sys/$' -e '^/bin/ls[*]$' -e '^/svc/log=$' d.out > e.out` | `e.out: 3` |
-| `only -- ls /home 2> f.out; echo $? > g.out` | `g.out: 1`; `f.out` does not say `shell function` |
-| `ls -d /sys > h.out & wait; echo $? > i.out` | `h.out: /sys`, `i.out: 0` |
-| `always ls = /tmp; ls /home 2> j.out; echo $? > k.out; always -r ls` | `k.out: 1` |
-| `unset -f ls; type ls > l.out` | `l.out` does not say `function` |
+| `cd /tmp; type -t ls > a.out` | `a.out: function` |
+| `command() { echo "$@" > b.out; }; ls /sys; unset -f command` | `b.out: ls --color=auto -F /sys` |
+| `ls -d /sys \| grep -c '^/sys$' > c.out` | `c.out: 1` |
+| `command ls -dF /sys /bin/ls /svc/accounts`, its lines counted | `d.out: 3` |
+| `command ls -d --color=always /sys /bin/ls`, its colours counted | `e.out: 2` |
+| `only -- ls /home 2> f.out; echo $? > g.out` | `f.out: ls: /home: not found`, `g.out: 1` |
+| `always ls = /tmp; ls /home 2> h.out; echo $? > i.out; always -r ls` | `h.out: ls: /home: not found`, `i.out: 1` |
+| `ls -d /sys > j.txt & wait $!`, its status and output | `j.out: 0 /sys` |
+| a function of the wrapper's shape around `sessiontest rawmode`: Ctrl+C | `k.out: 130` |
+| the same: Ctrl+Z, `jobs`, `fg`, Ctrl+C | `l.out: [1]+  Stopped`, `m.out: 130` |
+| the same as a stage of a pipeline | one job (`o.out: 1`), `q.out: 130` |
+| `unset -f ls; type -t ls > n.out` | `n.out: file` |
 
-Also type `ls -lF /bin` and Ctrl+C, then a line whose output proves that the prompt came back. Do the same with Ctrl+Z and `kill %1`.
+`sessiontest rawmode` stands for a long listing, which `ls` ends too fast to interrupt. The rows differ from the approved plan's in names and files only, so that each result is one line `checker` can report.
+
+**Found by this boot and the review after it (2026-12-22):** a program stopped under the `command` builtin was lost: `jobs` did not list it and `fg` could not reach it; so was one stopped in a function that is a stage of a pipeline. The wrapper starts `ls` through `command`, so brush patch 23 (`third_party/brush/SUMI.md`) keeps both.
+
+**In Suzuri:** the `graphical` boot (`xtask/src/desktop/login.rs`) types `ls` after a real login, on the terminal and in a pipe, and its window closes only if the wrapper is there; its `network-tools.png` shows the colours and marks. The `terminal` boot's Suzuri has no `/sys` in its view, so `ls` is bare there.
 
 If a row's literal output differs on Sumi for a reason unrelated to this change, correct the row and record why.
 
@@ -298,7 +306,7 @@ Then, with xtask free: `cargo xtask fude-check`, `cargo xtask docs check`, `carg
 
 - [ ] **Step 6: Guest runs.** With the QEMU lock held: `cargo xtask test --boots`. Expected: every boot passes, `fude-ls` and the existing `fude-*` boots included. Then run `cargo xtask fude-eye` with `ls /sys` on screen, and look at the screenshot for colours, marks and alignment.
 
-- [ ] **Step 7: Measure the cost.** In a guest, time `command ls` and `command ls --color=always -F` over a directory of 1,000 files, five runs each. Record both medians in the session. There is no target; report the result to the owner.
+- [ ] **Step 7: Measure the cost.** In a guest, time `command ls` and `command ls --color=always -F` over a directory of 1,000 files, five runs each. Record both medians in the session. There is no target; report the result to the owner. Measured 2026-12-22 (aarch64 guest under TCG, a home on Kura, six runs each): 0.012 s bare, 0.67 s with both options, about 0.66 ms for each file looked up.
 
 ### Task 5: Review and commit
 

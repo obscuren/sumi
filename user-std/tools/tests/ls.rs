@@ -140,3 +140,133 @@ fn ls_dash_l_time_is_local() {
     assert_eq!(time_in("Europe/Amsterdam"), "2026-07-07 14:03");
     assert_eq!(time_in("<-03>3"), "2026-07-07 11:03");
 }
+
+/// A folder with a name of each kind the Mac can make: `docs/`, `link` (its target gone),
+/// `notes`, `run` (executable) and the socket `sock`.
+fn kinds() -> (Dir, std::os::unix::net::UnixListener) {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Dir::new();
+    d.folder("docs");
+    d.file("notes", "");
+    let run = d.file("run", "");
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("gone", d.path().join("link")).unwrap();
+    // Bound under a short name and moved: a socket's path may not be long.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let short = std::env::temp_dir().join(format!("ls{}-{n}", std::process::id()));
+    let sock = std::os::unix::net::UnixListener::bind(&short).unwrap();
+    std::fs::rename(&short, d.path().join("sock")).unwrap();
+    (d, sock)
+}
+
+/// `ls` in `d` with `args` and no colour settings but `env`: its status, stdout and stderr.
+fn ls_with(d: &Dir, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+    let out = std::process::Command::new(LS)
+        .args(args)
+        .current_dir(d.path())
+        .env_remove("LS_COLORS")
+        .env_remove("NO_COLOR")
+        .env_remove("COLUMNS")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+const BARE: &str = "docs\nlink\nnotes\nrun\nsock\n";
+
+#[test]
+fn ls_bare_is_unchanged() {
+    let (d, _sock) = kinds();
+    assert_eq!(ls_with(&d, &[], &[]), (0, BARE.into(), String::new()));
+    // The variable alone turns nothing on.
+    assert_eq!(ls_with(&d, &[], &[("LS_COLORS", "di=31")]).1, BARE);
+}
+
+#[test]
+fn ls_dash_f_marks_each_kind() {
+    let (d, _sock) = kinds();
+    let marked = "docs/\nlink@\nnotes\nrun*\nsock=\n";
+    assert_eq!(ls_with(&d, &["-F"], &[]), (0, marked.into(), String::new()));
+    assert_eq!(ls_with(&d, &["--classify"], &[]).1, marked);
+}
+
+#[test]
+fn ls_color_always_colours_the_name_only() {
+    let (d, _sock) = kinds();
+    let args = ["--color=always", "-F", "-d", "docs", "run", "notes"];
+    assert_eq!(
+        ls_with(&d, &args, &[]).1,
+        "\x1b[01;34mdocs\x1b[0m/\nnotes\n\x1b[01;32mrun\x1b[0m*\n"
+    );
+    assert_eq!(
+        ls_with(
+            &d,
+            &["--color=always", "-d", "docs"],
+            &[("LS_COLORS", "di=4")]
+        )
+        .1,
+        "\x1b[4mdocs\x1b[0m\n"
+    );
+}
+
+#[test]
+fn ls_color_auto_is_plain_without_a_terminal() {
+    let (d, _sock) = kinds();
+    assert_eq!(ls_with(&d, &["--color=auto"], &[]).1, BARE);
+    assert_eq!(ls_with(&d, &["--color=never"], &[]).1, BARE);
+}
+
+#[test]
+fn ls_color_always_ignores_no_color() {
+    let (d, _sock) = kinds();
+    assert_eq!(
+        ls_with(&d, &["--color=always", "-d", "docs"], &[("NO_COLOR", "1")]).1,
+        "\x1b[01;34mdocs\x1b[0m\n"
+    );
+}
+
+#[test]
+fn ls_does_not_double_a_slash() {
+    let (d, _sock) = kinds();
+    assert_eq!(ls_with(&d, &["-dF", "docs/"], &[]).1, "docs/\n");
+}
+
+#[test]
+fn ls_dash_l_marks_the_name_only() {
+    let (d, _sock) = kinds();
+    let plain = ls_with(&d, &["-l", "run"], &[]).1;
+    let marked = ls_with(&d, &["-lF", "run"], &[]).1;
+    assert!(plain.ends_with(" run\n"), "{plain}");
+    assert_eq!(marked, plain.replace(" run\n", " run*\n"));
+}
+
+/// An entry that cannot be looked up is shown by its name alone, and is no error.
+#[test]
+fn ls_shows_what_it_cannot_look_up_bare() {
+    use std::os::unix::fs::PermissionsExt;
+    let (d, _sock) = kinds();
+    let locked = d.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::create_dir(locked.join("sub")).unwrap();
+    // Its names may be read, but nothing in it reached.
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let ran = ls_with(&d, &["-F", "--color=always", "locked"], &[]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(ran, (0, "sub\n".into(), String::new()));
+}
+
+#[test]
+fn ls_color_needs_a_known_value() {
+    let (d, _sock) = kinds();
+    for args in [&["--color", "docs"][..], &["--color=yes"]] {
+        let (code, out, err) = ls_with(&d, args, &[]);
+        assert_eq!((code, out.as_str()), (2, ""), "{err}");
+        assert!(err.contains("auto, always or never"), "{err}");
+    }
+}

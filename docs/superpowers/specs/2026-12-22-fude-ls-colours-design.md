@@ -1,7 +1,7 @@
 # Colours and marks for `ls` in Fude (design)
 
-Written 2026-12-22, on main at cecb03fc. Status: approved by the owner on 2026-12-22; nothing is
-built. **[decided]** is the owner's, **[proposed]** is mine.
+Written 2026-12-22, on main at cecb03fc. Status: approved by the owner on 2026-12-22, and built
+on the branch `claude/fude-ls-colours`. **[decided]** is the owner's. **[proposed]** was mine, and the owner's approval covers it.
 
 ## 1. Intent
 
@@ -14,7 +14,7 @@ pipes and so on. How that looks belongs to the person using the shell.
 - **The wrapper is a system function file.** [decided]
 
 **Not included:** wrappers for other tools (`grep` is the likely next one), icons, a separate
-settings format, named pipes and symlinks themselves (phase 13).
+settings format, named pipes and symlinks themselves (later, with the POSIX work).
 
 **It has failed if** a script or a pipe ever gets colours or marks it did not ask for, or if a
 command that works today stops working.
@@ -56,19 +56,21 @@ Two new options, both off unless given:
 | Directory | `/` | bold blue (`01;34`) | yes |
 | Program (a file with any `x` bit) | `*` | bold green (`01;32`) | yes |
 | Service or socket | `=` | bold magenta (`01;35`) | yes (services) |
-| Symlink | `@` | bold teal (`01;36`) | phase 13 |
-| Named pipe | `\|` | yellow (`33`) | phase 13 |
+| Symlink | `@` | bold teal (`01;36`) | not yet |
+| Named pipe | `\|` | yellow (`33`) | not yet |
 | Other file | none | none | yes |
 
 - The defaults use the terminal's 16 colours, so they follow the Sumi theme. [proposed]
 - **`LS_COLORS`** changes them, in the usual format: `di`, `ex`, `so`, `ln`, `pi`, `fi` and
-  `*.ext`. Keys it leaves out keep their defaults, unknown keys are ignored, and a file's kind
-  wins over its extension. A value may hold only digits and `;`, so the variable cannot send other
+  `*.ext`. Keys it leaves out keep their defaults, unknown keys are ignored, and
+  only names that are no folder, program, service, link or pipe are matched by extension
+  (`*.ext` wins over `fi`). A value may hold only digits and `;`, so the variable cannot send other
   escape codes to the terminal; any other value is ignored. [proposed]
 - Columns line up by what is visible: marks count, colour codes do not. `-l` colours and marks
   only the name.
 - `ls` looks up each name's metadata only when `-l`, `-F` or active colouring needs it. Bare `ls`
   makes no extra requests. A name whose lookup fails is printed plain, without an error.
+  A name given to `ls` is still followed if it is a link, and still not found if its target is gone.
 - Colour code goes in a shared module of `tools`, for later tools to use.
 
 ## 5. The wrapper
@@ -87,9 +89,9 @@ ls() {
 
 The check matters: `-F` alone would put marks into pipes. fish makes the same check.
 
-**Loading.** An interactive Fude reads every file in `/sys/share/fude/functions/`, in name order,
-before the user's init file, so init always wins. Scripts and `fude -c` read none. A missing
-folder is fine. A file with an error is reported and the shell still starts. `$FUDE_FUNCTIONS`
+**Loading.** An interactive Fude reads the files in `/sys/share/fude/functions/`, in name order,
+before the user's init file, so init always wins. Scripts and `fude -c` read none. Folders in
+it and names that start with a dot are skipped. A missing folder is fine. A file with an error is reported and the shell still starts. `$FUDE_FUNCTIONS`
 names another folder, for tests. [proposed]
 
 ## 6. `only` and `always`
@@ -108,7 +110,8 @@ shell's whole view. Unchanged, the wrapper would break `only project -- ls` and 
 - Every other function and alias is refused as before.
 
 The function must be skipped both in the check and when the command is run: `only` runs its command
-as shell text, which would otherwise find the function again.
+as shell text, which would otherwise find the function again. It goes through the builtin `command`,
+and is refused if the user has a function or alias of that name.
 
 ## 7. Checks
 

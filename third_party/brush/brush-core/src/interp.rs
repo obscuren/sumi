@@ -51,9 +51,62 @@ pub struct ExecutionParameters {
     /// process substitutions (`prog 3<f`, `prog 3<&4`), not inherited from the shell or an
     /// enclosing command (Sumi patch 19; [`processes::LaunchRequest::own_fds`]).
     pub own_fds: Vec<ShellFd>,
+    /// In a stage of a pipeline of more than one command, where a program the stage's own shell
+    /// started and that stopped goes: to the pipeline's job (Sumi patch 23).
+    stopped: Option<StoppedInStages>,
+}
+
+/// The programs stopped in the stages of one pipeline that run in shells of their own.
+type StoppedInStages = std::sync::Arc<std::sync::Mutex<Vec<processes::ChildProcess>>>;
+
+/// Takes what `stopped` holds.
+fn take_stopped(stopped: Option<&StoppedInStages>) -> Vec<processes::ChildProcess> {
+    stopped.map_or_else(Vec::new, |stopped| {
+        std::mem::take(
+            &mut *stopped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    })
 }
 
 impl ExecutionParameters {
+    /// Keeps `children`, stopped while running `command_line`, for `fg`, `bg` and `kill` (Sumi
+    /// patch 23): as a job of `shell`, which it says; or, in a stage of a pipeline, whose shell
+    /// goes when the stage ends, with the pipeline's, which says it once.
+    ///
+    /// # Arguments
+    ///
+    /// * `shell` - The shell that started them.
+    /// * `children` - The stopped processes.
+    /// * `command_line` - What the job is shown as.
+    pub fn keep_stopped(
+        &self,
+        shell: &mut Shell<impl extensions::ShellExtensions>,
+        children: Vec<processes::ChildProcess>,
+        command_line: String,
+    ) -> Result<(), error::Error> {
+        if let Some(stopped) = &self.stopped {
+            stopped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(children);
+            return Ok(());
+        }
+
+        let job = shell.jobs_mut().add_as_current(jobs::Job::new(
+            children.into_iter().map(jobs::JobTask::External),
+            command_line,
+            jobs::JobState::Stopped,
+        ));
+        let formatted = job.to_string();
+
+        // N.B. We use the '\r' to overwrite any ^Z output.
+        writeln!(self.stderr(shell), "\r{formatted}")?;
+
+        Ok(())
+    }
+
     /// Returns the standard input file; usable with `write!` et al.
     ///
     /// # Arguments
@@ -381,7 +434,7 @@ async fn spawn_async_pipeline<SE: extensions::ShellExtensions>(
     }
     params.background = true;
 
-    let spawned = spawn_pipeline_processes(pipeline, shell, &params, true).await?;
+    let spawned = spawn_pipeline_processes(pipeline, shell, &params, None, true).await?;
     let mut last_pid = None;
     let tasks: Vec<jobs::JobTask> = spawned
         .into_iter()
@@ -643,12 +696,19 @@ impl Execute for ast::Pipeline {
 
         // Spawn all the processes required for the pipeline, connecting outputs/inputs with pipes
         // as needed.
-        let spawn_results = spawn_pipeline_processes(self, shell, &params, false).await?;
+        let stopped = (self.seq.len() > 1).then(StoppedInStages::default);
+        let spawn_results =
+            spawn_pipeline_processes(self, shell, &params, stopped.as_ref(), false).await?;
 
         // Wait for the processes. This also has a side effect of updating pipeline status.
-        let mut result =
-            wait_for_pipeline_processes_and_update_status(self, spawn_results, shell, &params)
-                .await?;
+        let mut result = wait_for_pipeline_processes_and_update_status(
+            self,
+            spawn_results,
+            shell,
+            &params,
+            stopped.as_ref(),
+        )
+        .await?;
 
         // Invert the exit code if requested.
         if self.bang {
@@ -724,6 +784,7 @@ async fn spawn_pipeline_processes(
     pipeline: &ast::Pipeline,
     shell: &mut Shell<impl extensions::ShellExtensions>,
     params: &ExecutionParameters,
+    stopped: Option<&StoppedInStages>,
     own_shells: bool,
 ) -> Result<VecDeque<ExecutionSpawnResult>, error::Error> {
     let pipeline_len = pipeline.seq.len();
@@ -768,6 +829,7 @@ async fn spawn_pipeline_processes(
         // A stage of a pipeline of more than one command runs beside the others (Sumi patch 19).
         if pipeline_len > 1 {
             cmd_params.in_pipeline = true;
+            cmd_params.stopped = stopped.cloned();
         }
 
         // Install pipes.
@@ -839,6 +901,7 @@ async fn wait_for_pipeline_processes_and_update_status(
     mut process_spawn_results: VecDeque<ExecutionSpawnResult>,
     shell: &mut Shell<impl extensions::ShellExtensions>,
     params: &ExecutionParameters,
+    stopped: Option<&StoppedInStages>,
 ) -> Result<ExecutionResult, error::Error> {
     let mut result = ExecutionResult::success();
     let mut stopped_children = vec![];
@@ -866,6 +929,9 @@ async fn wait_for_pipeline_processes_and_update_status(
                 if !result.is_success() {
                     last_failure_exit_code = Some(result.exit_code);
                 }
+
+                // A stage in a shell of its own: what stopped in it.
+                stopped_children.extend(take_stopped(stopped));
             }
             ExecutionWaitResult::Stopped(child) => {
                 result = ExecutionResult::stopped();
@@ -874,7 +940,7 @@ async fn wait_for_pipeline_processes_and_update_status(
                     .last_pipeline_statuses_mut()
                     .push(result.exit_code.into());
 
-                stopped_children.push(jobs::JobTask::External(child));
+                stopped_children.push(child);
             }
         }
     }
@@ -893,16 +959,7 @@ async fn wait_for_pipeline_processes_and_update_status(
     // If there were stopped jobs, then encapsulate the pipeline as a managed job and hand it
     // off to the job manager.
     if !stopped_children.is_empty() {
-        let job = shell.jobs_mut().add_as_current(jobs::Job::new(
-            stopped_children,
-            pipeline.to_string(),
-            jobs::JobState::Stopped,
-        ));
-
-        let formatted = job.to_string();
-
-        // N.B. We use the '\r' to overwrite any ^Z output.
-        writeln!(params.stderr(shell), "\r{formatted}")?;
+        params.keep_stopped(shell, stopped_children, pipeline.to_string())?;
     }
 
     Ok(result)

@@ -1190,6 +1190,39 @@ fn suspend_saves_and_restores_modes() {
     );
 }
 
+/// A pipeline whose first stage is a function (Fude's `ls`) is one job when stopped, its
+/// program included (brush patch 23): `fg` resumes every stage and Ctrl+C ends them all.
+#[test]
+fn suspend_reaches_a_function_stage() {
+    let mut h = Harness::new(true);
+    h.run("f() { command ./wait; }; f | ./wait", |_, launcher| {
+        running(launcher, 2);
+        launcher.key(Key::Suspend);
+    });
+    let said = h.read("stderr");
+    assert_eq!(said.matches("Stopped").count(), 1, "{said}");
+    assert!(said.contains("[1]+  Stopped\tf |./wait"), "{said}");
+    let tokens: Vec<Call> = h
+        .world
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Suspend(id) => Some(Call::CloseToken(id)),
+            _ => None,
+        })
+        .collect();
+    assert!(!tokens.is_empty());
+
+    let status = h.run("fg", move |world, launcher| {
+        world.wait_for("every token closed", |calls| {
+            tokens.iter().all(|t| calls.contains(t))
+        });
+        launcher.key(Key::Interrupt);
+    });
+    assert_eq!(status, 130);
+    assert_eq!(h.launcher.running(), 0);
+}
+
 /// Spec §12.7: `bg` closes the token and leaves the pipeline behind: Ctrl+C no longer reaches
 /// it; `jobs` shows it running.
 #[test]

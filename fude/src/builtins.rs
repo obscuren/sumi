@@ -8,6 +8,7 @@ use brush_core::builtins::{
 };
 use brush_core::{ExecutionContext, ExecutionResult, ShellExtensions};
 
+use crate::config;
 use crate::launcher::HasView;
 use crate::narrow::{self, NO_NETWORK, Narrowing, ONLY_VAR, Rule, SharedPolicy, quote, split_only};
 
@@ -35,18 +36,30 @@ where
     context.shell.process_launcher().policy().clone()
 }
 
+/// Whether the shell has a function or alias `name` that dresses up the program of that name:
+/// one Fude ships ([`config::is_shipped`]), or what the user put in its place. `only` and
+/// `always` look past it, to the program.
+fn dresses_up<SE: ShellExtensions>(context: &ExecutionContext<'_, SE>, name: &str) -> bool {
+    let shell = &context.shell;
+    (shell.aliases().contains_key(name) || shell.funcs().get(name).is_some())
+        && config::is_shipped(&config::functions_dir(shell), name)
+}
+
 /// What `name` is when the shell would run it itself rather than start a program, looked up
 /// as brush does: an alias, a function, a builtin (special ones included), a keyword. `None`
-/// for a program. `only` itself is let through, unless a function or alias has taken its
-/// name: an `only` inside another narrows it further (final review I2).
+/// for a program. `past` looks past an alias or function: the caller's one answer of
+/// [`dresses_up`], which it must also act on (the folder may change between two). `only`
+/// itself is let through, unless a function or alias has taken its name: an `only` inside
+/// another narrows it further (final review I2).
 fn not_a_program<SE: ShellExtensions>(
     context: &ExecutionContext<'_, SE>,
     name: &str,
+    past: bool,
 ) -> Option<&'static str> {
     let shell = &context.shell;
-    if shell.aliases().contains_key(name) {
+    if !past && shell.aliases().contains_key(name) {
         Some("an alias")
-    } else if shell.funcs().get(name).is_some() {
+    } else if !past && shell.funcs().get(name).is_some() {
         Some("a shell function")
     } else if name == "only" {
         None
@@ -112,11 +125,11 @@ macro_rules! words_builtin {
 
 /// `only`'s help on the host, where nothing is enforced.
 #[cfg(not(target_os = "sumi"))]
-const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal. It narrows programs: a builtin, function or alias is refused (give the program's path), and so is a variable assignment before the command (give the program a variable through env: only . -- env V=1 prog). Inside another only, it narrows that one further. On this host it is not enforced: the command runs with everything your account can reach, and Fude says so.";
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal. It narrows programs: a builtin, function or alias is refused (give the program's path), except that a function Fude ships (ls) stands for its program, run bare; and so is a variable assignment before the command (give the program a variable through env: only . -- env V=1 prog). Inside another only, it narrows that one further. On this host it is not enforced: the command runs with everything your account can reach, and Fude says so.";
 
 /// `only`'s help on Sumi, where it is enforced (plan 7e Task 4).
 #[cfg(target_os = "sumi")]
-const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal, plus what the shell itself has of programs (/boot, /bin), the system's files (/sys) and the account query (/svc/accounts); nothing else is in its view. It narrows programs: a builtin, function or alias is refused (give the program's path), and so is a variable assignment before the command (give the program a variable through env: only . -- env V=1 prog). Inside another only, it narrows that one further. The network is sockets and names (/svc/net, /svc/dns), never the right to listen for other machines or to change its settings; in a session without it the command runs without it, and Fude says so.";
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal, plus what the shell itself has of programs (/boot, /bin), the system's files (/sys) and the account query (/svc/accounts); nothing else is in its view. It narrows programs: a builtin, function or alias is refused (give the program's path), except that a function Fude ships (ls) stands for its program, run bare; and so is a variable assignment before the command (give the program a variable through env: only . -- env V=1 prog). Inside another only, it narrows that one further. The network is sockets and names (/svc/net, /svc/dns), never the right to listen for other machines or to change its settings; in a session without it the command runs without it, and Fude says so.";
 
 words_builtin!(
     OnlyCommand,
@@ -140,7 +153,7 @@ words_builtin!(
     AlwaysCommand,
     "Narrow every run of some commands.",
     "always [<command>... = <folder|net|@profile>...]   or   always -r <command>...",
-    "`always npm npx = .` gives every npm and npx run only the folder it runs in. A rule narrows programs: a builtin, function, alias or keyword is refused. An only typed for the command replaces its rule for that run. With no arguments, lists the rules; -r removes them. No rules ship by default."
+    "`always npm npx = .` gives every npm and npx run only the folder it runs in. A rule narrows programs: a builtin, function, alias or keyword is refused, except that a function Fude ships (`ls`) stands for its program: the rule narrows the program it starts, not what the function itself does. An only typed for the command replaces its rule for that run. With no arguments, lists the rules; -r removes them. No rules ship by default."
 );
 
 impl<SE: ShellExtensions> builtins::Builtin<SE> for OnlyCommand
@@ -178,10 +191,36 @@ where
             )?;
             return Ok(status(2));
         }
-        if let Some(what) = not_a_program(&context, &cmd[0]) {
+        // Asked once: what is excused here is started through `command` below.
+        let past = dresses_up(&context, &cmd[0]);
+        if let Some(what) = not_a_program(&context, &cmd[0], past) {
             writeln!(
                 context.stderr(),
                 "only: {name} is {what}; only narrows programs (give its path, e.g. /bin/{name})",
+                name = cmd[0]
+            )?;
+            return Ok(status(2));
+        }
+        // `command` runs the program behind such a function, but only the builtin does: a
+        // function or alias named `command` would run in the shell itself, with its whole view.
+        let taken = if context.shell.aliases().contains_key("command") {
+            Some("an alias")
+        } else if context.shell.funcs().get("command").is_some() {
+            Some("a shell function")
+        } else if !context
+            .shell
+            .builtins()
+            .get("command")
+            .is_some_and(|b| b.is_enabled())
+        {
+            Some("turned off")
+        } else {
+            None
+        };
+        if past && let Some(taken) = taken {
+            writeln!(
+                context.stderr(),
+                "only: command is {taken}; only needs the builtin to run the program {name} (undo that, or give the program's path, e.g. /bin/{name})",
                 name = cmd[0]
             )?;
             return Ok(status(2));
@@ -230,8 +269,9 @@ where
         }
 
         let script = format!(
-            "{ONLY_VAR}={} {}",
+            "{ONLY_VAR}={} {}{}",
             quote(&n.encode()),
+            if past { "command -- " } else { "" },
             cmd.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ")
         );
         let source = context.shell.call_stack().current_pos_as_source_info();
@@ -397,7 +437,7 @@ where
                     let what = if name == "only" {
                         Some("a shell builtin")
                     } else {
-                        not_a_program(&context, name)
+                        not_a_program(&context, name, dresses_up(&context, name))
                     };
                     if let Some(what) = what {
                         writeln!(

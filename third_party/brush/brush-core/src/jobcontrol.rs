@@ -85,7 +85,8 @@ pub trait JobControl: Send + Sync {
         Err(error::ErrorKind::NotSupportedOnThisPlatform("killing process").into())
     }
 
-    /// Gives the terminal to the job led by `pgid`, or back to the shell itself (`None`).
+    /// Gives the terminal to the job led by `pgid` (or that process, if it has no group), or back
+    /// to the shell itself (`None`). Called for each group of a job in turn, each continued next.
     /// Default: the terminal stays where it is.
     fn move_to_foreground(&self, _pgid: Option<ProcessId>) -> Result<(), error::Error> {
         Ok(())

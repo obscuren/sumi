@@ -543,12 +543,24 @@ impl Job {
         // background and stop again on reading from the terminal. (Without a terminal, as in a
         // script that enables job control, there's none to give it, and it's continued anyway.)
         // A launcher's job is the embedder's to move (Sumi patch 3).
-        if let Some(pgid) = self.own_process_group()
-            && let Err(err) = if self.is_launched() {
-                jobcontrol::move_to_foreground(Some(pgid))
-            } else {
-                sys::terminal::move_to_foreground(pgid)
+        if self.is_launched() {
+            // In turn, each before it's continued: beside a stage that is a function, each
+            // stage is on its own (Sumi patch 23).
+            for target in self.targets() {
+                let (JobTarget::Group(id) | JobTarget::Process(id)) = target;
+                if let Err(err) = jobcontrol::move_to_foreground(Some(id)) {
+                    tracing::debug!(target: trace_categories::JOBS, "not giving job {} the terminal: {err}", self.id);
+                }
+                let continued = jobcontrol::continue_processes(target);
+                if matches!(self.state, JobState::Stopped) {
+                    continued?;
+                }
             }
+            self.state = JobState::Running;
+            return Ok(());
+        }
+        if let Some(pgid) = self.own_process_group()
+            && let Err(err) = sys::terminal::move_to_foreground(pgid)
         {
             tracing::debug!(target: trace_categories::JOBS, "not giving job {} the terminal: {err}", self.id);
         }
@@ -570,13 +582,19 @@ impl Job {
         Ok(())
     }
 
-    /// Continues the job's stopped processes: all of its process group, if it has one.
+    /// Continues the job's stopped processes: all of its process groups, if it has any.
     fn continue_processes(&self) -> Result<(), error::Error> {
         if self.is_launched() {
-            return jobcontrol::continue_processes(self.target()?);
+            return self
+                .targets()
+                .into_iter()
+                .try_for_each(jobcontrol::continue_processes);
         }
-        if let Some(pgid) = self.own_process_group() {
-            sys::signal::continue_process_group(pgid)
+        let groups = self.own_process_groups();
+        if !groups.is_empty() {
+            groups
+                .into_iter()
+                .try_for_each(sys::signal::continue_process_group)
         } else if let Some(pid) = self.representative_pid() {
             sys::signal::continue_process(pid)
         } else {
@@ -598,7 +616,7 @@ impl Job {
         }
     }
 
-    /// Kills the job: sends the signal to all of its process group, if it has one. A job sent
+    /// Kills the job: sends the signal to all of its process groups, if it has any. A job sent
     /// SIGTERM or SIGHUP is also continued, so that it acts on it if it's stopped.
     ///
     /// # Arguments
@@ -606,9 +624,13 @@ impl Job {
     /// * `signal` - The signal to send to the job.
     pub fn kill(&mut self, signal: traps::TrapSignal) -> Result<(), error::Error> {
         if self.is_launched() {
-            jobcontrol::kill(self.target()?, signal)?;
-        } else if let Some(pgid) = self.own_process_group() {
-            sys::signal::kill_process_group(pgid, signal)?;
+            for target in self.targets() {
+                jobcontrol::kill(target, signal)?;
+            }
+        } else if self.own_process_group().is_some() {
+            for pgid in self.own_process_groups() {
+                sys::signal::kill_process_group(pgid, signal)?;
+            }
         } else if let Some(pid) = self.representative_pid() {
             sys::signal::kill_process(pid, signal)?;
         } else {
@@ -644,6 +666,42 @@ impl Job {
         } else {
             Err(error::ErrorKind::FailedToSendSignal.into())
         }
+    }
+
+    /// All that job control of the job is for: each process group in it, and each process
+    /// without one. More than one when a stage of its pipeline is a function, whose program has
+    /// a group of its own (Sumi patch 23).
+    fn targets(&self) -> Vec<JobTarget> {
+        let mut targets = vec![];
+        for task in &self.tasks {
+            let JobTask::External(child) = task else {
+                continue;
+            };
+            let target = child
+                .pgid()
+                .map(JobTarget::Group)
+                .or_else(|| child.pid().map(JobTarget::Process));
+            if let Some(target) = target
+                && !targets.contains(&target)
+            {
+                targets.push(target);
+            }
+        }
+        targets
+    }
+
+    /// Returns the process groups the job's processes are in, each once.
+    fn own_process_groups(&self) -> Vec<sys::process::ProcessId> {
+        let mut groups = vec![];
+        for task in &self.tasks {
+            if let JobTask::External(child) = task
+                && let Some(pgid) = child.pgid()
+                && !groups.contains(&pgid)
+            {
+                groups.push(pgid);
+            }
+        }
+        groups
     }
 
     /// Returns the job's line for `jobs -l`: as its plain line, with its representative pid

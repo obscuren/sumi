@@ -1,7 +1,8 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use brush_core::{ExecutionResult, builtins, commands, sys};
+use brush_core::results::ExecutionWaitResult;
+use brush_core::{ExecutionResult, builtins, commands, escape, sys};
 
 use crate::lookup::{self, Resolved};
 use crate::write_alias_definition;
@@ -118,8 +119,9 @@ impl CommandCommand {
             .iter()
             .map(brush_core::CommandArg::from);
 
+        let params = context.params.clone();
         let mut cmd = commands::SimpleCommand::new(
-            commands::ShellForCommand::ParentShell(context.shell),
+            commands::ShellForCommand::ParentShell(&mut *context.shell),
             context.params,
             context.command_name,
             command_and_args,
@@ -129,6 +131,23 @@ impl CommandCommand {
 
         let spawn_result = cmd.execute().await?;
         let wait_result = spawn_result.wait().await?;
+
+        // A program stopped here is a job, as one started without `command` is; its child
+        // would otherwise be dropped, stopped for good.
+        if let ExecutionWaitResult::Stopped(child) = wait_result {
+            let words = self
+                .command_and_args
+                .iter()
+                .map(|word| escape::quote_if_needed(word, escape::QuoteMode::SingleQuote))
+                .collect::<Vec<_>>();
+            params.keep_stopped(
+                context.shell,
+                vec![child],
+                std::format!("command {}", words.join(" ")),
+            )?;
+
+            return Ok(ExecutionResult::stopped());
+        }
 
         Ok(wait_result.into())
     }

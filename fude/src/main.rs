@@ -198,8 +198,8 @@ async fn run(command: Input) -> Result<u8, ShellError> {
 
     let policy = fude::builtins::HasPolicy::policy(&launcher).clone();
     let mut shell = fude::build_fude_shell::<FudeExtensions>(&options, launcher).await?;
-    if interactive && let Some(init) = fude::config::init_path() {
-        fude::config::load_init(&mut shell, &init).await;
+    if interactive {
+        fude::config::load_startup(&mut shell, fude::config::init_path().as_deref()).await;
     }
     if let Some(status) = run_given(&mut shell, command).await? {
         return Ok(status);
@@ -322,8 +322,8 @@ async fn run_sumi(
     if let Some(vt) = vt.as_ref().filter(|_| !want_reedline) {
         vt.install_key_bindings(&mut shell);
     }
-    if interactive && let Some(init) = fude::config::init_path() {
-        fude::config::load_init(&mut shell, &init).await;
+    if interactive {
+        fude::config::load_startup(&mut shell, fude::config::init_path().as_deref()).await;
     }
     let shell = Arc::new(Mutex::new(shell));
     let hooks: Option<Arc<dyn fude::backend::LineHooks>> =
