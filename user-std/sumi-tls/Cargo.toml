@@ -12,6 +12,8 @@ publish = false
 # Without the default features, which would bring in `aws-lc-rs`. `ring` is the workspace's
 # vendored copy (`[patch.crates-io]`, invariant T11).
 rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+# The day in "expired on DATE", as `date` reckons it.
+sumi-tz = { path = "../../crates/sumi-tz" }
 
 # `ring` gets its random numbers through `getrandom` 0.2, which knows no Sumi: `src/random.rs`
 # gives it the kernel's.

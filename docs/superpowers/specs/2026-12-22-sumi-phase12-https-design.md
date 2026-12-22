@@ -161,9 +161,10 @@ The library refuses to make a configuration, and so no connection is made, when:
 - `/etc/certs/trusted` or `/etc/certs/blocked` cannot be read. **Missing counts as this**, because a
   program cannot tell "no such folder" from "not in my view";
 - any `.pem` file in them cannot be read, holds no certificate, or holds something broken: a
-  certificate that does not decode, or a line that contains `-----` and is not part of a matching
-  pair of `CERTIFICATE` markers. The message names the file. An empty file or a typing mistake must
-  not unblock an authority;
+  certificate that does not decode or has no usable key, a NUL byte (so UTF-16), or a line that
+  contains `-----`, `BEGIN CERTIFICATE` or `END CERTIFICATE` and is not part of a matching pair of
+  `CERTIFICATE` markers. The message names the file. An empty file or a typing mistake must not
+  unblock an authority;
 - `blocked` holds anything whose name does not end in `.pem`, a folder too;
 - the date is not known.
 

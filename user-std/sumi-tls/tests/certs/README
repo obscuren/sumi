@@ -1,0 +1,9 @@
+TEST KEYS AND TEST CERTIFICATES ONLY. Never trust them anywhere else.
+
+`server.key` is the one private key here, and it is public: everybody who has this repository has
+it. All the servers of the tests use it. The keys of the authorities are not kept.
+
+`make.sh` made every file, and says what each is for. It needs OpenSSL 3.4 or newer and no network.
+Running it again replaces all of them, with new keys; the tests go on working, because none knows
+a key or a fingerprint. The dates are fixed in the script: what is valid is so from 2020 to 2200,
+what is expired ended on 1 January 2021, and what is not valid yet starts on 1 January 2190.
