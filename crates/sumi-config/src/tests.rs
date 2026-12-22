@@ -1628,7 +1628,9 @@ fn accountd_is_configured() {
             "dnsfake",
             "dnscheck",
             "httpfake",
-            "ncpeer"
+            "ncpeer",
+            "stdnet",
+            "stdnet-nonet"
         ]
     );
     // `netd`'s guest check (phase 11 milestone 2, Task 10): `/svc/net` and its one listen
@@ -1651,6 +1653,26 @@ fn accountd_is_configured() {
         assert!(n.grants.is_empty(), "{name}");
         assert_eq!(n.ns, ns, "{name}");
         assert!(n.net_listen.is_empty(), "{name}");
+        assert_eq!(n.restart, Restart::Never, "{name}");
+        assert_eq!(n.parent.as_deref(), Some(ROOT), "{name}");
+    }
+    // The guest check of `std::net` (milestone 5, Task 4): the network, names and one listen
+    // grant; and a second run of it, in whose view there is no network.
+    for (name, args, ns, listen) in [
+        (
+            "stdnet",
+            &[][..],
+            &["/boot", "/svc/net", "/svc/dns"][..],
+            &[(Proto::Tcp, 7072)][..],
+        ),
+        ("stdnet-nonet", &["nonet"][..], &["/boot"][..], &[][..]),
+    ] {
+        let n = login.nodes.iter().find(|n| n.name == name).unwrap();
+        assert!(n.grants.is_empty(), "{name}");
+        assert_eq!(n.program.as_deref(), Some("/boot/bin/stdnet"), "{name}");
+        assert_eq!(n.args, args, "{name}");
+        assert_eq!(n.ns, ns, "{name}");
+        assert_eq!(n.net_listen, listen, "{name}");
         assert_eq!(n.restart, Restart::Never, "{name}");
         assert_eq!(n.parent.as_deref(), Some(ROOT), "{name}");
     }
@@ -4410,6 +4432,8 @@ fn shipped_two_stages_check() {
                 "dnscheck",
                 "httpfake",
                 "ncpeer",
+                "stdnet",
+                "stdnet-nonet",
             ][..],
         ),
     ] {
@@ -4444,6 +4468,8 @@ fn shipped_two_stages_check() {
                     assert_eq!(program, Some("/boot/bin/consoled"));
                     assert!(!node.view_keeps().contains(&SYS), "{name}");
                 }
+                // `stdnet` again, without the network.
+                "stdnet-nonet" => assert_eq!(program, Some("/boot/bin/stdnet")),
                 name => assert_eq!(program, Some(format!("/boot/bin/{name}").as_str())),
             }
         }

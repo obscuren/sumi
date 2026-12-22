@@ -47,6 +47,7 @@ members = [
     "std-child",
     "std-rules",
     "stdfs",
+    "stdnet",
     "sumi-args",
     "sumi-gfx",
     "sumi-ui",
@@ -136,6 +137,13 @@ strip = "symbols"
 # The disposable desktop image carries three clients in this package.
 # Reduce their permanent boot pages while keeping server optimisations.
 [profile.release.package.windowtest]
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"
+
+# The login image's check of `std::net` is in its ramdisk, whose pages the machine holds for
+# good: built small, as the tools below are.
+[profile.release.package.stdnet]
 opt-level = "s"
 codegen-units = 1
 strip = "symbols"

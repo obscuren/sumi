@@ -26,7 +26,7 @@ const PASSWORD: &str = "sumi-test-password\n";
 /// The lines of the login boot's session for the tools.
 pub fn login_steps() -> Vec<Step<'static>> {
     let mut s = Session::default();
-    // `net down` would take the card from under both.
+    // `net down` would take the card from under each.
     s.steps.extend([
         Step::Await {
             tag: "netcheck",
@@ -35,6 +35,10 @@ pub fn login_steps() -> Vec<Step<'static>> {
         Step::Await {
             tag: "dnscheck",
             text: "dnscheck: done",
+        },
+        Step::Await {
+            tag: "stdnet",
+            text: "stdnet: done",
         },
     ]);
     s.card();

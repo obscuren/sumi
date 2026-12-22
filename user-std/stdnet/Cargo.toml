@@ -1,0 +1,15 @@
+[package]
+name = "stdnet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The login boot's check of `std::net` (phase 11 milestone 5, Task 4). No dependency: whatever
+# it does, a program that knows only `std` can do.
+
+[[bin]]
+name = "stdnet"
+path = "src/main.rs"
+test = false
+bench = false

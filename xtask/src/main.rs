@@ -1169,6 +1169,50 @@ const DNSCHECK_FAIL_ON: &[(&str, &str)] = &[
     ("init", "dnsd crashed"),
 ];
 
+/// `stdnet`'s lines (phase 11 milestone 5, Task 4; user-std/stdnet/src/main.rs), in the order it
+/// logs them: a case of `std::net` each.
+const STDNET: qemu::Step = qemu::Step::InOrder(&[
+    ("stdnet", "stdnet: tcp_loopback ok"),
+    ("stdnet", "stdnet: try_clone_both_ways ok"),
+    ("stdnet", "stdnet: shutdown_ends_a_read ok"),
+    ("stdnet", "stdnet: read_timeout ok"),
+    ("stdnet", "stdnet: peek ok"),
+    ("stdnet", "stdnet: nonblocking_accept ok"),
+    ("stdnet", "stdnet: options ok"),
+    ("stdnet", "stdnet: refused ok"),
+    ("stdnet", "stdnet: bind_refused ok"),
+    ("stdnet", "stdnet: granted_bind ok"),
+    ("stdnet", "stdnet: udp ok"),
+    ("stdnet", "stdnet: udp_two_threads ok"),
+    ("stdnet", "stdnet: lookup ok"),
+    ("stdnet", "stdnet: ipv6_unsupported ok"),
+    ("stdnet", "stdnet: page ok"),
+    ("stdnet", "stdnet: done"),
+]);
+
+/// Both runs of `stdnet` over, before anything is typed that takes the network from under the
+/// first ([`NETCHECK_RESTART`], and `net down` in [`net_tools::login_steps`]). They run side by
+/// side, so the second's one line is not among [`STDNET`]'s.
+const STDNET_OVER: [qemu::Step; 2] = [
+    qemu::Step::Await {
+        tag: "stdnet",
+        text: "stdnet: done",
+    },
+    qemu::Step::Await {
+        tag: "stdnet-nonet",
+        text: "stdnet: no_network ok",
+    },
+];
+
+/// Lines that fail the login boot (not the other boots of its image, where `stdnet` runs
+/// unchecked): a case of either run failing, or either ending any way but as planned.
+const STDNET_FAIL_ON: &[(&str, &str)] = &[
+    ("stdnet", "stdnet: FAIL "),
+    ("stdnet-nonet", "stdnet: FAIL "),
+    ("init", "stdnet crashed"),
+    ("init", "stdnet-nonet crashed"),
+];
+
 /// What the host sends through `hostfwd` in `netcheck`'s listen step, and gets back: 30
 /// bytes, the count [`NETCHECK`]'s line names (`netcheck_steps_match_the_program`).
 const NETCHECK_HOST_PAYLOAD: &[u8] = b"netcheck: hello from the host\n";
@@ -1294,8 +1338,8 @@ const NORMAL_SECOND_STAGE: &str = "second stage: 7 services from /sys/etc/servic
 
 /// `init`'s line for the login boot's second stage (Task 9): the shipped seven, `checker`,
 /// `verifytest`, (phase 11 milestone 2) `netcheck`, and (milestone 3) `dnsfake` and
-/// `dnscheck`, and (milestone 4) `httpfake` and `ncpeer`.
-const LOGIN_SECOND_STAGE: &str = "second stage: 14 services from /sys/etc/services.conf";
+/// `dnscheck`, (milestone 4) `httpfake` and `ncpeer`, and (milestone 5) `stdnet` twice.
+const LOGIN_SECOND_STAGE: &str = "second stage: 16 services from /sys/etc/services.conf";
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
 /// gives it: every boot but the copy-cost and consoles boots runs in it (pre-flight ruling F17
@@ -3446,6 +3490,8 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     DNSD_SERVING,
     DNSFAKE_READY,
     DNSCHECK,
+    // Phase 11 milestone 5, Task 4: `std::net`.
+    STDNET,
     qemu::Step::Expect {
         tag: "dispd",
         text: "claimed the screen 1920x1200",
@@ -3540,6 +3586,9 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "dispd",
         text: "screen 2 mark login",
     },
+    // Phase 11 milestone 5, Task 4: `stdnet` is done before the network goes.
+    STDNET_OVER[0],
+    STDNET_OVER[1],
     // Phase 11 milestone 3, Task 9 (ruling R1): the driver restart under `netcheck`'s
     // transfer, typed in `test`'s new session ([`NETCHECK_RESTART`]).
     NETCHECK_RESTART[0],
@@ -4263,6 +4312,7 @@ fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
             NETCHECK_FAIL_ON,
             DNSCHECK_FAIL_ON,
             NET_PEERS_FAIL_ON,
+            STDNET_FAIL_ON,
         ]
         .concat(),
     );
@@ -14212,8 +14262,8 @@ mod tests {
 
     /// Phase 11 milestone 4, Task 12: the network tools run in the login boot in `test`'s first
     /// session on console 2, before its other commands: right after the driver restart under
-    /// `netcheck`'s transfer ([`NETCHECK_RESTART`]), and only once `netcheck` and `dnscheck` are
-    /// done, whose connections `net down` would take.
+    /// `netcheck`'s transfer ([`NETCHECK_RESTART`]), and only once `netcheck`, `dnscheck` and
+    /// `stdnet` are done, whose connections `net down` would take.
     #[test]
     fn tool_steps_follow_the_first_login() {
         use qemu::Step;
@@ -14246,6 +14296,7 @@ mod tests {
                 NETCHECK_FAIL_ON,
                 DNSCHECK_FAIL_ON,
                 NET_PEERS_FAIL_ON,
+                STDNET_FAIL_ON,
                 SERVICES_FAIL_ON,
             ]
             .concat();
@@ -14256,6 +14307,7 @@ mod tests {
         for (tag, text) in [
             ("netcheck", "netcheck: done"),
             ("dnscheck", "dnscheck: done"),
+            ("stdnet", "stdnet: done"),
         ] {
             let done = tools.iter().position(|s| *s == Step::Await { tag, text });
             let down = tools
@@ -14408,6 +14460,137 @@ mod tests {
         for line in DNSCHECK_FAIL_ON {
             assert!(!LOGIN_BOOT_FAIL_ON.contains(line), "{line:?}");
         }
+    }
+
+    /// `stdnet`'s steps (phase 11 milestone 5, Task 4) are the program's cases, all of them and in
+    /// its order; its limits end a case before the boot is given up for its silence
+    /// ([`qemu::QUIET`]); both runs are over before anything is typed in the login boot; no line
+    /// waited for fails the boot, and only the login boot fails on `stdnet`'s failures; the
+    /// configuration gives the first run the grant the program binds with and the second no
+    /// network; and the program's addresses and its page are the ones the others serve.
+    #[test]
+    fn stdnet_steps_match_the_program() {
+        use qemu::Step;
+        let program = include_str!("../../user-std/stdnet/src/main.rs");
+        let conf = include_str!("../../user/testconf/login-system.conf");
+        // The names in a table of cases: `("name", function),` a line.
+        let cases = |table: &str| -> Vec<&str> {
+            let at = program.find(&format!("const {table}: ")).expect(table);
+            let body = program[at..].split_once("&[(&str, Case)] = &[").unwrap().1;
+            let body = body.split_once("];").unwrap().0;
+            body.split("(\"")
+                .skip(1)
+                .map(|c| c.split_once('"').unwrap().0)
+                .collect()
+        };
+        // A case that hangs, or waits in vain for something to start, says so before the boot is
+        // given up for its silence: nothing is typed until `stdnet` is done.
+        let limit = |name: &str| -> Duration {
+            let start = format!("const {name}: Duration = Duration::from_");
+            let (_, rest) = program.split_once(&start).expect(name);
+            let (unit, rest) = rest.split_once('(').unwrap();
+            let n = rest.split_once(')').unwrap().0.parse().unwrap();
+            match unit {
+                "secs" => Duration::from_secs(n),
+                "millis" => Duration::from_millis(n),
+                _ => panic!("{name}: from_{unit}"),
+            }
+        };
+        let (case, step) = (limit("CASE_WAIT"), limit("STEP_WAIT"));
+        assert!(
+            case + Duration::from_secs(5) <= qemu::QUIET.between,
+            "{case:?}"
+        );
+        let lookup = Duration::from_millis(sumi_proto::dns::TIMEOUT_DEFAULT_MS.into());
+        // A wait's last try, a connect or a lookup, and then a connection's next step.
+        let started = limit("START_WAIT") + limit("RETRY");
+        assert!(started + lookup.max(step) < case, "{started:?}, {case:?}");
+        assert!(started + step + step < case, "{started:?}, {case:?}");
+
+        let line = |name: &str| ("stdnet", format!("stdnet: {name} ok"));
+        assert!(program.contains("\"stdnet: {name} ok\""));
+        assert!(program.contains("\"stdnet: FAIL {name}: {why}\""));
+        assert!(program.contains("\"stdnet: done\""));
+
+        let Step::InOrder(lines) = STDNET else {
+            panic!("{STDNET:?}")
+        };
+        let mut want: Vec<(&str, String)> = cases("CASES").into_iter().map(line).collect();
+        want.push(("stdnet", "stdnet: done".to_string()));
+        let got: Vec<_> = lines.iter().map(|&(g, t)| (g, t.to_string())).collect();
+        assert_eq!(got, want);
+        assert_eq!(cases("NONET_CASES"), ["no_network"]);
+        assert_eq!(
+            STDNET_OVER,
+            [
+                Step::Await {
+                    tag: "stdnet",
+                    text: lines.last().unwrap().1
+                },
+                Step::Await {
+                    tag: "stdnet-nonet",
+                    text: &line("no_network").1
+                },
+            ]
+        );
+
+        let fail = [
+            LOGIN_BOOT_FAIL_ON,
+            NETCHECK_FAIL_ON,
+            DNSCHECK_FAIL_ON,
+            NET_PEERS_FAIL_ON,
+            STDNET_FAIL_ON,
+            SERVICES_FAIL_ON,
+        ]
+        .concat();
+        for guest in [guest::Guest::X86, guest::Guest::Arm] {
+            let steps = guest_steps(guest, &login_boot_script());
+            assert!(steps.contains(&STDNET), "{guest:?}");
+            let over = steps
+                .windows(STDNET_OVER.len())
+                .position(|w| w == STDNET_OVER)
+                .expect("the login boot waits for both");
+            for typed in ["devctl restart virtio-net\n", "net down net0\n"] {
+                let at = steps.iter().position(|s| *s == Step::Type(typed));
+                assert!(over < at.expect(typed), "{guest:?}: {typed}");
+            }
+            fude_boot_never_fails_on_what_it_expects(&[STDNET], &fail);
+            fude_boot_never_fails_on_what_it_expects(&STDNET_OVER, &fail);
+        }
+        assert!(!LOGIN_ADMIN_BOOT.contains(&STDNET));
+        for line in STDNET_FAIL_ON {
+            assert!(!LOGIN_BOOT_FAIL_ON.contains(line), "{line:?}");
+        }
+
+        let section = |name: &str| -> Vec<&str> {
+            let at = conf.find(&format!("[service {name}]\n")).expect(name);
+            conf[at..].split("\n\n").next().unwrap().lines().collect()
+        };
+        let (first, second) = (section("stdnet"), section("stdnet-nonet"));
+        for service in [&first, &second] {
+            for line in [
+                "parent = init",
+                "program = /boot/bin/stdnet",
+                "restart = never",
+            ] {
+                assert!(service.contains(&line), "{service:?}: {line}");
+            }
+        }
+        assert!(first.contains(&"ns = /boot /svc/net /svc/dns"));
+        assert!(first.contains(&"net_listen = tcp:7072"));
+        assert!(second.contains(&"ns = /boot"));
+        assert!(second.contains(&"args = nonet"));
+        assert!(!second.iter().any(|l| l.starts_with("net_listen")));
+        assert!(program.contains("const GRANTED_PORT: u16 = 7072;"));
+        assert!(!conf.contains("7073"), "a port that no grant is for");
+
+        // `httpfake`'s page, and `echo.test` where the login disk's `/etc/hosts` has it.
+        let page = include_str!("../../user/testprogs/src/pages.rs");
+        let text = r#"&str = "sumi fetch ok\n";"#;
+        assert!(page.contains(&format!("pub const PAGE: {text}")));
+        assert!(program.contains(&format!("const PAGE: {text}")));
+        let echo = net::ECHO_ADDR.replace('.', ", ");
+        assert!(program.contains(&format!("const ECHO: Ipv4Addr = Ipv4Addr::new({echo});")));
     }
 
     /// No line the login boot waits for would fail it: no fail-on text of its tag (or of any

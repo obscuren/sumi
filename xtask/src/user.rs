@@ -1356,6 +1356,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/ncpeer", In::Login)),
     },
+    // The guest check of `std::net` (phase 11 milestone 5, Task 4), run twice by the login
+    // boot: with the network in its view and without.
+    Program {
+        package: "stdnet",
+        bin: "stdnet",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/stdnet", In::Login)),
+    },
     // `std`'s file cases as `test`, and the per-user limit as `guest`, both run in the login
     // boot's sessions (plan 7d Task 3, ruling K14; Task 4).
     Program {
