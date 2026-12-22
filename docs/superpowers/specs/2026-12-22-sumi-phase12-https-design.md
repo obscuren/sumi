@@ -161,13 +161,14 @@ The library refuses to make a configuration, and so no connection is made, when:
 - `/etc/certs/trusted` or `/etc/certs/blocked` cannot be read. **Missing counts as this**, because a
   program cannot tell "no such folder" from "not in my view";
 - any `.pem` file in them cannot be read, holds no certificate, or holds something broken: a
-  certificate that does not decode, or a line that begins with `-----` and is not part of a matching
+  certificate that does not decode, or a line that contains `-----` and is not part of a matching
   pair of `CERTIFICATE` markers. The message names the file. An empty file or a typing mistake must
   not unblock an authority;
-- `blocked` holds a file whose name does not end in `.pem`;
+- `blocked` holds anything whose name does not end in `.pem`, a folder too;
 - the date is not known.
 
-The file given to `--ca-cert` follows the same rules.
+The file given to `--ca-cert` follows the same rules. With it `trusted.pem` and `/etc/certs/trusted`
+are not read, so a fault in those does not stop it. `/etc/certs/blocked` is always read.
 
 ### 5.3 Who can see the files
 
@@ -175,7 +176,8 @@ Whoever is given the network is given the certificates:
 - `only net` also keeps `/etc/certs`. `/sys` it keeps already. The files' modes protect them there,
   as in any other view.
 - Terminals, console sessions and `sudo` see `/sys` and `/etc` already.
-- A service that uses TLS lists `/sys` and `/etc/certs` in its view. None does yet.
+- A service that uses TLS lists `/sys` and `/etc` in its view. It cannot list `/etc/certs` alone:
+  `init` refuses a path inside a folder that another service serves. No service uses TLS yet.
 
 ### 5.4 The library: `sumi-tls` [call]
 
@@ -216,6 +218,7 @@ The other crates are ordinary pinned dependencies. All are on the Mac already.
 | `fetch: HOST: the certificate's authority is blocked in /etc/certs/blocked` | Blocked |
 | `fetch: HOST: the certificate expired on DATE` | Expired |
 | `fetch: HOST: the certificate is not valid before DATE` | Not valid yet |
+| `fetch: HOST: the secure connection failed: WHY` | Any other TLS failure |
 | `fetch: this system does not know the date, so it cannot check certificates` | Clock not set |
 | `fetch: cannot use /etc/certs/blocked/FILE: WHY` | The files, 5.2 |
 
@@ -258,7 +261,7 @@ its limit of 107,000. The plan decides between a smaller test image and a new li
    given its own list, what the admin added.
 3. A blocked key is refused wherever it stands in a chain.
 4. A view that is given the network for a person's programs (`only net`, terminals, sessions) holds
-   `/etc/certs` too. A service that uses TLS names it.
+   `/etc/certs` too. A service that uses TLS keeps `/etc`.
 
 ## 9. Order of work
 
@@ -285,5 +288,7 @@ The owner approved the text before these changes. None of them changes a decisio
 6. The way for an admin to add a file is not plain `sudo cp` (5.1).
 7. `--ca-cert` does not get around a block (5.4).
 8. "Read-only" is gone from 5.3: views have no such thing.
-9. An empty file, a broken one or one with another name in `blocked` is refused (5.1, 5.2). The first
+9. An empty file, a broken one or anything with another name in `blocked` is refused (5.1, 5.2). The first
    text would have let an empty file block nothing.
+10. A service that uses TLS keeps `/etc`, not `/etc/certs` alone (5.3): `init` refuses the latter.
+11. One more message, for TLS failures the table did not name (5.5).
