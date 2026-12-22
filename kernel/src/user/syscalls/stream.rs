@@ -1,5 +1,5 @@
-//! Stream system calls: `stream_create`, `stream_write`, `stream_read` (invariant C6) and
-//! `stream_info` (invariant C7).
+//! Stream system calls: `stream_create`, `stream_write`, `stream_read`, `stream_peek`
+//! (invariant C6) and `stream_info` (invariant C7).
 
 use alloc::sync::Arc;
 
@@ -141,6 +141,22 @@ pub(super) fn stream_read(h: u64, ptr: u64, len: u64) -> Result<u64, Error> {
     let result = fill_first(ptr, len, true).and_then(|()| {
         // Within user space, so it fits a `usize`.
         end.read_with(len as usize, |at, bytes| {
+            copy_to_user(ptr + at as u64, bytes)
+        })
+    });
+    // With no lock held, as in `stream_write`.
+    drop(end);
+    result.map(|n| n as u64)
+}
+
+/// `stream_peek(h, ptr, len)`: copies up to `len` bytes from the stream end `h` into `ptr` and
+/// leaves them in the ring ([`End::peek_with`]); returns how many it copied. Order of checks
+/// and errors: [`stream_read`]'s.
+pub(super) fn stream_peek(h: u64, ptr: u64, len: u64) -> Result<u64, Error> {
+    let end = stream_end(handle_arg(h)?, rights::READ)?;
+    let result = fill_first(ptr, len, true).and_then(|()| {
+        // Within user space, so it fits a `usize`.
+        end.peek_with(len as usize, |at, bytes| {
             copy_to_user(ptr + at as u64, bytes)
         })
     });

@@ -30,10 +30,10 @@ use sumi_rt::{
     job_info_raw, job_list_raw, job_usage, job_usage_raw, log_panic_report_raw, log_read_raw,
     log_reader_create, port_create, port_queue, port_wait, port_wait_raw, process_kill,
     process_read_memory, process_read_memory_raw, process_status_raw, random_get_raw, rights,
-    spawn, spawn_raw, stream_create, stream_create_raw, stream_read, stream_read_raw, stream_write,
-    stream_write_raw, thread_self, thread_status_raw, touch_stack, vm_give_back, vmo_create,
-    vmo_create_on_touch, vmo_map, vmo_read, vmo_read_raw, vmo_unmap, vmo_write, vmo_write_raw,
-    wait_one, yield_now,
+    spawn, spawn_raw, stream_create, stream_create_raw, stream_peek_raw, stream_read,
+    stream_read_raw, stream_write, stream_write_raw, thread_self, thread_status_raw, touch_stack,
+    vm_give_back, vmo_create, vmo_create_on_touch, vmo_map, vmo_read, vmo_read_raw, vmo_unmap,
+    vmo_write, vmo_write_raw, wait_one, yield_now,
 };
 
 macro_rules! check {
@@ -451,8 +451,10 @@ fn rules(job: Handle, elf: Handle, source: Handle) -> i64 {
     );
     check!(115, port_wait(port, 0).is_ok_and(|got| got.key == 0));
 
-    // stream_read into it; stream_write from it (zeros); a read across two pages.
+    // stream_peek and stream_read into it; stream_write from it (zeros); a read across two pages.
     check!(116, stream_write(s0, b"stream") == Ok(6));
+    let p = fresh.page();
+    check!(151, stream_peek_raw(s1, p, 100) == 6 && peek(p) == b's');
     let p = fresh.page();
     check!(117, stream_read_raw(s1, p, 100) == 6 && peek(p) == b's');
     let p = fresh.page();
@@ -539,7 +541,7 @@ fn rules(job: Handle, elf: Handle, source: Handle) -> i64 {
     let f = frames(job);
     check!(138, handle_close(arena).is_ok() && vmo_unmap(C) == Ok(()));
     let freed = f - frames(job);
-    // Exactly the pages handed out (30 here), less the one `job_create` was refused before
+    // Exactly the pages handed out (31 here), less the one `job_create` was refused before
     // it read (check 132): a frame a page. (The page tables under the arena stay until the
     // address space is dropped, invariant M11.)
     check!(139, freed + u64::from(made < 0) == used);
@@ -896,6 +898,10 @@ fn budget(job: Handle) -> i64 {
         vmo_read_raw(h, 0, untouched, 1) == Error::NoMemory as i64
     );
     check!(217, stream_write(s0, b"data") == Ok(4));
+    check!(
+        240,
+        stream_peek_raw(s1, untouched, 4) == Error::NoMemory as i64
+    );
     check!(
         218,
         stream_read_raw(s1, untouched, 4) == Error::NoMemory as i64

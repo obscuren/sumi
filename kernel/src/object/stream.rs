@@ -35,6 +35,11 @@
 //!   grows while its writer holds its turn), copies user → buffer, and publishes only once
 //!   that copy succeeded; a fault publishes nothing for that round. So one write call's bytes
 //!   go in together, never interleaved with another writer's.
+//! - **A peek is a read that takes nothing** ([`End::peek_with`], phase 11 M5): the same
+//!   checks, errors, reader's turn and rounds, through the same loop ([`End::deliver`]), but
+//!   each round is copied from behind the one before and stays in the ring. The room does not
+//!   change, so a peek raises no signal and wakes nobody, and the next read gets the same
+//!   bytes.
 //! - **Accounting.** A stream (its shared state, both rings and both ends; a one-way stream's
 //!   one ring, [`ONE_WAY_HEADROOM`]) is charged to the job that created it, whoever writes,
 //!   until both ends are gone and nothing watches it ([`create`], [`STREAM_HEADROOM`]).
@@ -169,13 +174,15 @@ impl Ring {
         self.len == STREAM_CAPACITY
     }
 
-    /// Copies the oldest `out.len()` bytes (at most `len`) into `out`, leaving them in the
-    /// ring. At most two copies: up to the end of the storage, then from its start.
-    fn peek(&self, out: &mut [u8]) {
+    /// Copies the `out.len()` bytes that follow the oldest `skip` into `out` (together at most
+    /// `len`), leaving them in the ring. At most two copies: up to the end of the storage,
+    /// then from its start.
+    fn peek(&self, skip: usize, out: &mut [u8]) {
         let n = out.len();
-        assert!(n <= self.len, "stream: peeked past the bytes held");
-        let first = n.min(STREAM_CAPACITY - self.head);
-        out[..first].copy_from_slice(&self.bytes[self.head..self.head + first]);
+        assert!(skip + n <= self.len, "stream: peeked past the bytes held");
+        let from = (self.head + skip) % STREAM_CAPACITY;
+        let first = n.min(STREAM_CAPACITY - from);
+        out[..first].copy_from_slice(&self.bytes[from..from + first]);
         out[first..].copy_from_slice(&self.bytes[..n - first]);
     }
 
@@ -468,6 +475,29 @@ impl End {
     pub fn read_with(
         &self,
         len: usize,
+        sink: impl FnMut(usize, &[u8]) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        self.deliver(len, true, sink)
+    }
+
+    /// Copies what [`End::read_with`] would read, up to `len` bytes, and leaves it in the ring:
+    /// the next read, or peek, gets the same bytes. The same checks, errors, rounds and turn;
+    /// the room does not change, so nothing is signalled and nobody is woken.
+    pub fn peek_with(
+        &self,
+        len: usize,
+        sink: impl FnMut(usize, &[u8]) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        self.deliver(len, false, sink)
+    }
+
+    /// The loop of [`End::read_with`] (`consume`) and [`End::peek_with`] (not): gives `sink`
+    /// the oldest bytes of this end's ring, a round at a time, and takes each round off the
+    /// ring once `sink` took it, if `consume`.
+    fn deliver(
+        &self,
+        len: usize,
+        consume: bool,
         mut sink: impl FnMut(usize, &[u8]) -> Result<(), Error>,
     ) -> Result<usize, Error> {
         if !self.directions().1 {
@@ -500,15 +530,21 @@ impl End {
                     limit = len.min(ring.len);
                 }
                 // The bytes held only grow while this reader holds its turn (only writes
-                // change the ring meanwhile), so at least `limit - done` are there: every
+                // change the ring meanwhile), so at least `limit - done` more are there: every
                 // round but the last is a full one.
                 let n = BOUNCE_BYTES.min(limit - done);
+                // What went before is still in the ring if it was only peeked at.
+                let skip = if consume { 0 } else { done };
                 // At most 4 KiB copied with interrupts off: constant work (L7).
-                ring.peek(&mut bounce[..n]);
+                ring.peek(skip, &mut bounce[..n]);
                 n
             };
             if let Err(e) = sink(done, &bounce[..n]) {
                 return partial(done, e);
+            }
+            done += n;
+            if !consume {
+                continue;
             }
             let was_full = {
                 let mut state = self.core.state.lock();
@@ -521,7 +557,6 @@ impl End {
                 ring.consume(n);
                 was_full
             };
-            done += n;
             if was_full {
                 // The peer is writable again.
                 self.core.changed(self.peer());
@@ -714,6 +749,98 @@ mod tests {
         assert_eq!(read, Ok(BOUNCE_BYTES), "the first round was delivered");
         assert_eq!(b.read(&mut got[BOUNCE_BYTES..]), Ok(5000 - BOUNCE_BYTES));
         assert_eq!(got, bytes, "nothing lost, nothing twice");
+    });
+
+    /// Peeks at what `end`'s ring holds into `dst`, up to its length ([`End::peek_with`]).
+    fn peek(end: &End, dst: &mut [u8]) -> Result<usize, Error> {
+        end.peek_with(dst.len(), |at, bytes| {
+            dst[at..at + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    ktest!(peek_leaves_the_bytes, {
+        // A peek shows the oldest bytes, as often as asked, and the read after it gets them
+        // all; one that faults ends as a read does, and takes nothing either.
+        let job = job();
+        let (a, b) = create(&job).expect("room for a stream");
+        assert_eq!(a.write(b"abc"), Ok(3));
+        let mut buf = [0u8; 8];
+        for _ in 0..2 {
+            assert_eq!(peek(&b, &mut buf[..2]), Ok(2));
+            assert_eq!(&buf[..2], b"ab");
+        }
+        assert_eq!(b.peek_with(3, |_, _| Err(Error::Fault)), Err(Error::Fault));
+        assert_eq!(b.signals(), SIG_READABLE | SIG_WRITABLE);
+        assert_eq!(b.read(&mut buf[..3]), Ok(3));
+        assert_eq!(&buf[..3], b"abc");
+        assert_eq!(b.signals(), SIG_WRITABLE, "the read took them");
+    });
+
+    ktest!(peek_past_a_bounce, {
+        // A full ring whose bytes wrap in the middle of a round, peeked at whole: the bytes
+        // written, in order, in rounds of at most `BOUNCE_BYTES`, and then the same ones read.
+        let job = job();
+        let (a, b) = create(&job).expect("room for a stream");
+        let mut got = vec![0u8; STREAM_CAPACITY + 1];
+        let skipped = BOUNCE_BYTES + 10;
+        assert_eq!(a.write(&pattern(0, skipped)), Ok(skipped));
+        assert_eq!(b.read(&mut got), Ok(skipped));
+        let bytes = pattern(skipped, STREAM_CAPACITY);
+        assert_eq!(a.write(&bytes), Ok(STREAM_CAPACITY));
+        let mut rounds = 0;
+        let peeked = b.peek_with(got.len(), |at, chunk| {
+            rounds += 1;
+            assert!(chunk.len() <= BOUNCE_BYTES);
+            got[at..at + chunk.len()].copy_from_slice(chunk);
+            Ok(())
+        });
+        assert_eq!(peeked, Ok(STREAM_CAPACITY));
+        assert_eq!(rounds, ROUNDS_MAX);
+        assert!(got[..STREAM_CAPACITY] == bytes[..], "peeked other bytes");
+        // A fault in the second round ends the peek with the first one's count.
+        let faulted = b.peek_with(STREAM_CAPACITY, |at, _| {
+            if at == 0 { Ok(()) } else { Err(Error::Fault) }
+        });
+        assert_eq!(faulted, Ok(BOUNCE_BYTES));
+        got.fill(0);
+        assert_eq!(b.read(&mut got), Ok(STREAM_CAPACITY));
+        assert!(got[..STREAM_CAPACITY] == bytes[..], "read other bytes");
+        assert_eq!(b.read(&mut got), Err(Error::ShouldWait));
+    });
+
+    ktest!(peek_errors_as_read, {
+        // `ShouldWait` while empty and the writer lives, `PeerClosed` once empty and it is
+        // gone (not before), `AccessDenied` first on an end with no direction to read from,
+        // and `Ok(0)` for zero bytes otherwise.
+        let job = job();
+        let (w, r) = create_one_way(&job).expect("room for a stream");
+        let mut buf = [0u8; 8];
+        assert_eq!(peek(&r, &mut buf), Err(Error::ShouldWait));
+        assert_eq!(peek(&r, &mut []), Ok(0));
+        assert_eq!(peek(&w, &mut buf), Err(Error::AccessDenied));
+        assert_eq!(peek(&w, &mut []), Err(Error::AccessDenied));
+        assert_eq!(w.write(b"last"), Ok(4));
+        drop(w);
+        assert_eq!(peek(&r, &mut buf), Ok(4));
+        assert_eq!(&buf[..4], b"last");
+        assert_eq!(r.read(&mut buf), Ok(4));
+        assert_eq!(peek(&r, &mut buf), Err(Error::PeerClosed));
+        assert_eq!(peek(&r, &mut []), Ok(0));
+    });
+
+    ktest!(peek_keeps_a_full_ring_full, {
+        // A peek makes no room: the writer stays unwritable until a read takes bytes.
+        let job = job();
+        let (a, b) = create(&job).expect("room for a stream");
+        assert_eq!(a.write(&pattern(0, STREAM_CAPACITY)), Ok(STREAM_CAPACITY));
+        assert_eq!(a.signals(), 0, "full: not writable");
+        let mut buf = vec![0u8; STREAM_CAPACITY];
+        assert_eq!(peek(&b, &mut buf), Ok(STREAM_CAPACITY));
+        assert_eq!(a.signals() & SIG_WRITABLE, 0, "a peek made room");
+        assert_eq!(a.write(b"x"), Err(Error::ShouldWait));
+        assert_eq!(b.read(&mut buf[..1]), Ok(1));
+        assert_eq!(a.signals(), SIG_WRITABLE);
     });
 
     /// The end [`peer`] reads or writes, and how it does.

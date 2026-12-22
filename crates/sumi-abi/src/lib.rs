@@ -1107,6 +1107,19 @@ pub const SYS_STREAM_INFO: u64 = 81;
 /// `out` lies in a page of a fill-on-touch object ([`SYS_VMO_CREATE_ON_TOUCH`]) that is not
 /// there yet and the job has no room for it.
 pub const SYS_HANDLE_INFO: u64 = 82;
+/// `stream_peek(h, ptr, len)`: [`SYS_STREAM_READ`] that takes nothing (phase 11 M5): copies up
+/// to `len` bytes from the ring toward the stream end `h` (which needs [`rights::READ`]) into
+/// `ptr`, the oldest first, and returns how many it copied: what was there when the call began,
+/// up to `len`. The bytes stay in the ring, so the next read or peek gets them again, and the
+/// peer gains no room: no signal changes and nobody is woken. `len` 0 copies nothing and
+/// returns 0.
+///
+/// Errors, in the same order as [`SYS_STREAM_READ`]: for `h` `BadHandle`, `WrongType` or
+/// `AccessDenied`; `Fault` if the range leaves user space; `ShouldWait` if the ring is empty
+/// and the peer lives; `PeerClosed` if it is empty and the peer is gone; `Fault` if `ptr` is
+/// not writable user memory before any byte was copied (a fault after some were copied ends
+/// the call with their count).
+pub const SYS_STREAM_PEEK: u64 = 83;
 /// [`SYS_SYSTEM_POWER`]'s `op`: turn the machine off (ACPI S5).
 pub const POWER_OFF: u64 = 1;
 /// [`SYS_SYSTEM_POWER`]'s `op`: restart the machine.
@@ -3579,6 +3592,8 @@ mod tests {
             (SYS_STREAM_CREATE, SYS_STREAM_WRITE, SYS_STREAM_READ),
             (66, 67, 68)
         );
+        // Phase 11 M5: `stream_read` that leaves the bytes.
+        assert_eq!(SYS_STREAM_PEEK, 83);
         assert_eq!(STREAM_CAPACITY, 65_536);
         assert_eq!(
             STREAM_RIGHTS,
@@ -4023,6 +4038,7 @@ mod tests {
             SYS_PROCESS_IMAGE,
             SYS_STREAM_INFO,
             SYS_HANDLE_INFO,
+            SYS_STREAM_PEEK,
         ];
         for (i, a) in all.iter().enumerate() {
             assert!(!(10..=13).contains(a), "{a} is a retired number");
@@ -4030,7 +4046,7 @@ mod tests {
                 assert_ne!(a, b, "two calls share number {a}");
             }
         }
-        assert_eq!(all.iter().max(), Some(&SYS_HANDLE_INFO));
+        assert_eq!(all.iter().max(), Some(&SYS_STREAM_PEEK));
     }
 
     /// A frozen object's handle never has `WRITE` (invariant M15), and the authority's has

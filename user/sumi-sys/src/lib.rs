@@ -45,8 +45,8 @@ use sumi_abi::{
     SYS_LOG_WRITE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
     SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_INFO, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY,
     SYS_PROCESS_STATUS, SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_RANDOM_GET, SYS_SET_FS_BASE,
-    SYS_SPAWN, SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_SYSTEM_POWER,
-    SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
+    SYS_SPAWN, SYS_STREAM_CREATE, SYS_STREAM_PEEK, SYS_STREAM_READ, SYS_STREAM_WRITE,
+    SYS_SYSTEM_POWER, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
     SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VM_GIVE_BACK,
     SYS_VM_PROTECT, SYS_VM_UNMAP, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_CREATE_ON_TOUCH,
     SYS_VMO_FREEZE, SYS_VMO_MAP, SYS_VMO_MAP_RANGE, SYS_VMO_READ, SYS_VMO_SLICE, SYS_VMO_UNMAP,
@@ -315,6 +315,24 @@ pub fn stream_read(h: Handle, buf: &mut [u8]) -> Result<usize, Error> {
 /// negative [`Error`] code.
 pub fn stream_read_raw(h: Handle, ptr: u64, len: u64) -> i64 {
     syscall6(SYS_STREAM_READ, [h.0, ptr, len, 0, 0, 0])
+}
+
+/// Copies what the stream end `h` has waiting into `buf`, up to its length, and leaves it
+/// there: the next [`stream_read`] gets the same bytes. Returns how much it copied; errors as
+/// [`stream_read`].
+pub fn stream_peek(h: Handle, buf: &mut [u8]) -> Result<usize, Error> {
+    check(stream_peek_raw(
+        h,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    ))
+    .map(|n| n as usize)
+}
+
+/// The raw `stream_peek(h, ptr, len)` system call, with any arguments: returns the count or a
+/// negative [`Error`] code.
+pub fn stream_peek_raw(h: Handle, ptr: u64, len: u64) -> i64 {
+    syscall6(SYS_STREAM_PEEK, [h.0, ptr, len, 0, 0, 0])
 }
 
 /// Removes `h` from this process's handle table.

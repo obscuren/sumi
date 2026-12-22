@@ -7,9 +7,10 @@
 //! nothing and a fault copying out loses nothing; `wait_async` posts after a write; a one-way
 //! stream's ends have one direction each and `stream_info` tells what an end is (phase 11 M2,
 //! invariant C7); `handle_info` tells each end of a channel or stream its own id and its
-//! peer's (phase 11 M2, invariant H9).
+//! peer's (phase 11 M2, invariant H9); `stream_peek` copies what a read would and leaves it,
+//! with a read's errors, and makes no room for the writer (phase 11 M5).
 //! Exits with 0 if every rule held, otherwise with the number of the first check that failed
-//! (one number per check, never shared: 1 to 84 and 100 to 119; 61 to 65: the reader thread
+//! (one number per check, never shared: 1 to 84 and 100 to 135; 61 to 65: the reader thread
 //! of the first checks; 99: no debug log).
 //!
 //! Its bootstrap passes the debug log as `debug_log`.
@@ -22,8 +23,9 @@ use sumi_rt::{
     Error, Handle, PACKET_SIGNAL, ProcessStatus, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE,
     STATUS_EXITED, STREAM_CAPACITY, bootstrap, channel_create, deadline_after, debug_write,
     handle_close, handle_duplicate, port_create, port_wait, rights, spawn_thread, stream_create,
-    stream_create_one_way, stream_create_raw, stream_info, stream_info_raw, stream_read,
-    stream_read_raw, stream_write, stream_write_raw, thread_exit, wait_async, wait_one,
+    stream_create_one_way, stream_create_raw, stream_info, stream_info_raw, stream_peek,
+    stream_peek_raw, stream_read, stream_read_raw, stream_write, stream_write_raw, thread_exit,
+    wait_async, wait_one,
 };
 use sumi_rt::{
     HANDLE_KIND_CHANNEL, HANDLE_KIND_DEBUG_LOG, HANDLE_KIND_PORT, HANDLE_KIND_STREAM, MsgInfo,
@@ -122,6 +124,9 @@ fn main() -> i64 {
     let mut code = rules();
     if code == 0 {
         code = handle_ids(log);
+    }
+    if code == 0 {
+        code = peeks();
     }
     if code == 0 {
         let _ = debug_write(log, "rules held");
@@ -483,5 +488,76 @@ fn handle_ids(log: Handle) -> i64 {
         check!(118, handle_close(h).is_ok());
     }
     check!(119, handle_info(c0).map(|_| ()) == Err(Error::BadHandle));
+    0
+}
+
+/// 120–135 (phase 11 M5, invariant C6): `stream_peek` copies what a read would and leaves it in
+/// the ring, a whole ring's worth too, across the ring's end; its errors are a read's; it makes
+/// no room for the writer.
+fn peeks() -> i64 {
+    let Ok((w, r)) = stream_create_one_way() else {
+        return 120;
+    };
+    // Nothing waits; then three bytes, peeked at twice and read once.
+    let mut buf = [0u8; 16];
+    check!(121, stream_peek(r, &mut buf) == Err(Error::ShouldWait));
+    check!(122, stream_write(w, b"abc") == Ok(3));
+    for _ in 0..2 {
+        check!(
+            123,
+            stream_peek(r, &mut buf[..2]) == Ok(2) && buf[..2] == *b"ab"
+        );
+    }
+    // The end without the direction, the wrong kind of handle, no handle, no bytes; a copy out
+    // that faults, and a range that leaves user space.
+    let Ok((c, d)) = channel_create() else {
+        return 124;
+    };
+    check!(
+        125,
+        stream_peek(w, &mut buf) == Err(Error::AccessDenied)
+            && stream_peek(c, &mut buf) == Err(Error::WrongType)
+            && stream_peek(Handle(0x7777), &mut buf) == Err(Error::BadHandle)
+            && stream_peek(r, &mut []) == Ok(0)
+    );
+    check!(
+        126,
+        stream_peek_raw(r, 0x10, 3) == Error::Fault as i64
+            && stream_peek_raw(r, 0xFFFF_8000_0000_0000, 3) == Error::Fault as i64
+    );
+    check!(
+        127,
+        stream_read(r, &mut buf) == Ok(3) && buf[..3] == *b"abc"
+    );
+
+    // A full ring that wraps (the three bytes above moved its start): peeked at whole, still
+    // full, and then read, the same bytes both times.
+    let mut ring = [0u8; STREAM_CAPACITY];
+    for (i, b) in ring.iter_mut().enumerate() {
+        *b = byte(i);
+    }
+    check!(128, stream_write(w, &ring) == Ok(STREAM_CAPACITY));
+    ring.fill(0xff);
+    check!(129, stream_peek(r, &mut ring) == Ok(STREAM_CAPACITY));
+    check!(130, ring.iter().enumerate().all(|(i, &b)| b == byte(i)));
+    check!(
+        131,
+        wait_one(w, SIG_WRITABLE, deadline_after(0)) == Err(Error::TimedOut)
+            && stream_write(w, b"x") == Err(Error::ShouldWait)
+    );
+
+    // The writer goes: what it wrote is still peeked at and read; then end of input for both.
+    check!(132, handle_close(w).is_ok());
+    ring.fill(0xff);
+    check!(
+        133,
+        stream_peek(r, &mut buf) == Ok(16)
+            && stream_read(r, &mut ring) == Ok(STREAM_CAPACITY)
+            && ring.iter().enumerate().all(|(i, &b)| b == byte(i))
+    );
+    check!(134, stream_peek(r, &mut buf) == Err(Error::PeerClosed));
+    for h in [r, c, d] {
+        check!(135, handle_close(h).is_ok());
+    }
     0
 }
