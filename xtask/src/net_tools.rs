@@ -1,0 +1,660 @@
+//! The guest checks of the network tools (phase 11 milestone 4, Task 12): `net`, `ifconfig`,
+//! `ping`, `host`, `nc` and `fetch`, run as a person runs them. Every line awaited here is one
+//! the tools themselves write (`user-std/tools/src`), and [`tests`] keeps it so.
+//!
+//! - **The login boot** ([`login_steps`]) types the tools into `sessiontest`, which answers with
+//!   each line a program wrote and how it ended: what they say of the network card, the changes
+//!   behind the admin box, and one connection of each kind.
+//! - **The boot `fude-net`** ([`FUDE`]) has what needs a shell: files, pipes, jobs and keys. Its
+//!   two scripts (`user/testprogs/scripts`) compare what `fetch` and `nc` did in the guest,
+//!   where the files are, and say what went wrong before they fail the boot.
+//!
+//! The other sides are `httpfake` and `ncpeer` in the guest, and on x86 the host's web server
+//! ([`crate::net::HostServer::http`]), which only the login boot reaches.
+
+use crate::guest::Guest;
+use crate::qemu::{Protected, Step};
+
+/// Seconds a tool may take for each line awaited of it, and to end: longer than any of their
+/// own waits here, so a wrong answer fails the boot while it is among its last lines.
+const ANSWER_S: u64 = 60;
+
+/// The fixture accounts' password, for the admin box.
+const PASSWORD: &str = "sumi-test-password\n";
+
+/// The lines of the login boot's session for the tools, on `guest`: those that need the network
+/// card on x86 alone, as the ARM machine has none.
+pub fn login_steps(guest: Guest) -> Vec<Step<'static>> {
+    let mut s = Session::default();
+    match guest {
+        Guest::X86 => {
+            // `net down` would take the card from under both.
+            s.steps.extend([
+                Step::Await {
+                    tag: "netcheck",
+                    text: "netcheck: done",
+                },
+                Step::Await {
+                    tag: "dnscheck",
+                    text: "dnscheck: done",
+                },
+            ]);
+            s.card();
+            s.loopback("10.0.2.101");
+            s.dns();
+            s.changes();
+        }
+        Guest::Arm => s.loopback("127.0.0.1"),
+    }
+    s.steps
+}
+
+/// Lines typed into `sessiontest`, and its answers.
+#[derive(Default)]
+struct Session {
+    steps: Vec<Step<'static>>,
+}
+
+impl Session {
+    /// Types `line`; `answers` must come, in order. `sessiontest` begins each with the
+    /// program's name and says at last how it ended, so a failed step shows both.
+    fn run(&mut self, line: &'static str, answers: &[&'static str]) {
+        self.steps.push(Step::Type(line));
+        self.answers(answers);
+    }
+
+    /// [`Session::run`] of a command that asks for `action`, which the person grants.
+    fn granted(&mut self, line: &'static str, action: &'static str, answers: &[&'static str]) {
+        self.ask(line, action);
+        self.answers(answers);
+    }
+
+    /// [`Session::granted`] of a change to `net0`. `did` is what `netd` logs as it makes the
+    /// change: what `net` shows afterwards can be what it showed before.
+    fn change(&mut self, line: &'static str, did: &[&'static str], answers: &[&'static str]) {
+        self.ask(line, "net.configure net0 for test: granted (password)");
+        for text in did {
+            self.steps
+                .extend([LIMIT, Step::Expect { tag: "netd", text }]);
+        }
+        self.answers(answers);
+    }
+
+    /// Types `line` and, in the box it brings up, the password: `action` is granted.
+    fn ask(&mut self, line: &'static str, action: &'static str) {
+        self.steps.extend([
+            Step::Type(line),
+            LIMIT,
+            BOX,
+            Step::Secret(Protected(PASSWORD)),
+            LIMIT,
+            Step::Expect {
+                tag: "privd",
+                text: action,
+            },
+        ]);
+    }
+
+    fn answers(&mut self, answers: &[&'static str]) {
+        for text in answers {
+            self.steps.extend([LIMIT, out(text)]);
+        }
+    }
+
+    /// The card as DHCP set it up, and pings through it.
+    fn card(&mut self) {
+        self.run(
+            "net\n",
+            &[
+                "net  net0  up  52:54:00:12:34:56  10.0.2.15/24  dhcp, lease ",
+                "net  settings: same as /etc/net.conf",
+                "net ended (exit code: 0)",
+            ],
+        );
+        self.run(
+            "ifconfig net0\n",
+            &[
+                "ifconfig  net0: flags=<UP> mtu 1500",
+                // A tab, as the log shows it.
+                r"ifconfig  \x09inet 10.0.2.15 netmask 0xffffff00 broadcast 10.0.2.255",
+                "ifconfig ended (exit code: 0)",
+            ],
+        );
+        self.run(
+            "ping -c 2 10.0.2.2\n",
+            &[
+                "ping  2 packets transmitted, 2 packets received, 0.0% packet loss",
+                "ping ended (exit code: 0)",
+            ],
+        );
+        // The machine's own address: rulings R3 and R7.
+        self.run(
+            "ping -c 1 10.0.2.15\n",
+            &[
+                "ping  1 packets transmitted, 1 packets received, 0.0% packet loss",
+                "ping ended (exit code: 0)",
+            ],
+        );
+    }
+
+    /// What needs no card. `web` is where `/etc/hosts` has `web.test`.
+    fn loopback(&mut self, web: &str) {
+        let address = match web {
+            "10.0.2.101" => "host  web.test has address 10.0.2.101",
+            _ => "host  web.test has address 127.0.0.1",
+        };
+        self.run("host web.test\n", &[address, "host ended (exit code: 0)"]);
+        // The services' sockets are open, and are not this session's to see.
+        self.run(
+            "net sockets\n",
+            &["net  no open sockets", "net ended (exit code: 0)"],
+        );
+        self.run(
+            "fetch -o - http://web.test/hello\n",
+            &["fetch  sumi fetch ok", "fetch ended (exit code: 0)"],
+        );
+        self.run(
+            "nc -z -v 127.0.0.1 80\n",
+            &[
+                "nc  Connection to 127.0.0.1 80 port [tcp/*] succeeded!",
+                "nc ended (exit code: 0)",
+            ],
+        );
+        self.run(
+            "nc -z -v 127.0.0.1 81\n",
+            &[
+                "nc  nc: connect to 127.0.0.1 port 81 (tcp) failed: Connection refused",
+                "nc ended (exit code: 1)",
+            ],
+        );
+        self.run(
+            "nc -l 127.0.0.1 7000\n",
+            &["nc  hello from ncpeer", "nc ended (exit code: 0)"],
+        );
+    }
+
+    /// A name that `dnsfake` says there is none of.
+    fn dns(&mut self) {
+        self.run(
+            "host nx.test\n",
+            &[
+                "host  Host nx.test not found: 3(NXDOMAIN)",
+                "host ended (exit code: 1)",
+            ],
+        );
+    }
+
+    /// The changes, each granted in the admin box. `net save` comes after `net down` and again
+    /// after `net up`: down and up again alone would leave it nothing to save.
+    fn changes(&mut self) {
+        const DOWN: &str = "net  net0  down  52:54:00:12:34:56";
+        const UP: &str = "net  net0  up  52:54:00:12:34:56  10.0.2.15/24  dhcp, lease ";
+        const CHANGED: &str = "net  settings: changed since boot; net save keeps them";
+        const SAME: &str = "net  settings: same as /etc/net.conf";
+        const ENDED: &str = "net ended (exit code: 0)";
+        const SAVED: &str = "netd: settings saved to /etc/net.conf";
+        const LEASE: &str = "netd: net0 lease 10.0.2.15/24 ";
+        self.change(
+            "net down net0\n",
+            &["netd: net0 taken down"],
+            &[DOWN, CHANGED, ENDED],
+        );
+        self.run(
+            "ping -c 1 10.0.2.2\n",
+            &[
+                "ping  ping: sendto: No route to host",
+                "ping  1 packets transmitted, 0 packets received, 100.0% packet loss",
+                "ping ended (exit code: 2)",
+            ],
+        );
+        self.change("net save\n", &[SAVED], &[DOWN, SAME, ENDED]);
+        self.change(
+            "net up net0\n",
+            &["netd: net0 taken up", LEASE],
+            &[UP, CHANGED, ENDED],
+        );
+        self.change("net save\n", &[SAVED], &[UP, SAME, ENDED]);
+        self.change(
+            "net renew net0\n",
+            &["netd: net0 renewing its DHCP lease", LEASE],
+            &[UP, SAME, ENDED],
+        );
+        self.run("net\n", &[UP, SAME, ENDED]);
+        self.granted(
+            "net sockets -a\n",
+            "net.sockets  for test: granted (password)",
+            &["  udp  127.0.0.1:53", ENDED],
+        );
+    }
+}
+
+const fn out(text: &'static str) -> Step<'static> {
+    Step::Expect {
+        tag: "checker",
+        text,
+    }
+}
+
+const LIMIT: Step<'static> = Step::Within(ANSWER_S);
+
+const BOX: Step<'static> = Step::Expect {
+    tag: "dispd",
+    text: "prompt on 2",
+};
+
+/// The command lines of the boot `fude-net`, typed as `shelltest` into Fude; the same on both
+/// architectures, as all of it is on loopback. In `/tmp`, whose `*.out` files `checker` logs.
+///
+/// 1. What `fetch` leaves of files that were there, in `/tmp` and in the home
+///    (`scripts/fetch.sh`).
+/// 2. Much data through `fetch` and `nc` (`scripts/nc.sh`); `ncpeer` says what it got.
+/// 3. `nc -l` on every address needs a grant. Cancelled, it says so. Granted, it listens: its
+///    grant is not listed any more, its socket is, and a second `nc` gets through.
+/// 4. When the other side of `nc -l` ends, the prompt is back though no input ended, and the
+///    next line reaches the shell whole.
+/// 5. Ctrl+C on `ping`: the statistics, once, and the exit code of a run with replies.
+pub const FUDE: &[Step] = &[
+    // The peers' failures, from before the login on ([`crate::NET_PEERS_FAIL_ON`]).
+    Step::Forbid {
+        tag: "httpfake",
+        text: "httpfake: FAIL ",
+    },
+    Step::Forbid {
+        tag: "ncpeer",
+        text: "ncpeer: FAIL ",
+    },
+    Step::Forbid {
+        tag: "init",
+        text: "httpfake crashed",
+    },
+    Step::Forbid {
+        tag: "init",
+        text: "ncpeer crashed",
+    },
+    Step::Type("cd /tmp; pwd > n01.out\n"),
+    LIMIT,
+    out("n01.out: /tmp"),
+    // 1.
+    Step::Type("fude /sys/share/test/net/fetch.sh /tmp > n02.out 2>&1\n"),
+    LIMIT,
+    out("n02.out: /tmp/net-check: replaced a file of mode 600"),
+    LIMIT,
+    out("n02.out: /tmp/net-check: replaced a file of mode 444"),
+    LIMIT,
+    out("n02.out: /tmp/net-check: a cut chunked page changed nothing"),
+    LIMIT,
+    out("n02.out: /tmp/net-check: a silent server changed nothing"),
+    LIMIT,
+    out("n02.out: /tmp/net-check: a page that ended early is kept beside the old one"),
+    LIMIT,
+    out("n02.out: /tmp/net-check: no file for a 404 or a page on https"),
+    Step::Type("fude /sys/share/test/net/fetch.sh ~ > n03.out 2>&1\n"),
+    LIMIT,
+    out("n03.out: /home/shelltest/net-check: replaced a file of mode 600"),
+    LIMIT,
+    out("n03.out: /home/shelltest/net-check: replaced a file of mode 444"),
+    LIMIT,
+    out("n03.out: /home/shelltest/net-check: a cut chunked page changed nothing"),
+    LIMIT,
+    out("n03.out: /home/shelltest/net-check: a silent server changed nothing"),
+    LIMIT,
+    out("n03.out: /home/shelltest/net-check: a page that ended early is kept beside the old one"),
+    LIMIT,
+    out("n03.out: /home/shelltest/net-check: no file for a 404 or a page on https"),
+    // 2.
+    Step::InOrder(&[
+        ("ncpeer", "ncpeer: sink: 163840 bytes, all right"),
+        ("ncpeer", "ncpeer: sink: 163840 bytes, all right"),
+        ("ncpeer", "ncpeer: both ways: 163840 bytes, all right"),
+        ("ncpeer", "ncpeer: sink: 163840 bytes, all right"),
+    ]),
+    Step::Type("fude /sys/share/test/net/nc.sh > n04.out 2>&1\n"),
+    LIMIT,
+    out("n04.out: fetched 163840 bytes by length, and sent them"),
+    LIMIT,
+    out("n04.out: fetched 163840 bytes in chunks, and sent them"),
+    LIMIT,
+    out("n04.out: 163840 bytes went both ways at once"),
+    LIMIT,
+    out("n04.out: 8192 bytes in datagrams came back"),
+    // 3.
+    Step::Type("nc -l 7000 2> n05.out; echo $? > n06.out\n"),
+    LIMIT,
+    BOX,
+    Step::Monitor("sendkey esc"),
+    LIMIT,
+    Step::Expect {
+        tag: "privd",
+        text: "net.listen tcp:7000 for shelltest: cancelled",
+    },
+    LIMIT,
+    out("n05.out: nc: listen on 0.0.0.0 port 7000 (tcp) failed: cancelled"),
+    LIMIT,
+    out("n06.out: 1"),
+    Step::Type("nc -v -l 7001 > n07.out 2>&1 & p=$!\n"),
+    LIMIT,
+    BOX,
+    Step::Type(PASSWORD),
+    LIMIT,
+    Step::Expect {
+        tag: "privd",
+        text: "net.listen tcp:7001 for shelltest: granted (password)",
+    },
+    LIMIT,
+    out("n07.out: Listening on 0.0.0.0 7001"),
+    Step::Type("net grants > n08.out\n"),
+    LIMIT,
+    out("n08.out: no listen grants"),
+    Step::Type("net sockets > n09.out\n"),
+    LIMIT,
+    out("n09.out: tcp  0.0.0.0:7001  listen"),
+    Step::Type("echo hi | nc -N 127.0.0.1 7001; wait $p; echo $? > n10.out\n"),
+    LIMIT,
+    out("n07.out: Connection received on 127.0.0.1 "),
+    LIMIT,
+    out("n07.out: hi"),
+    LIMIT,
+    out("n10.out: 0"),
+    // 4.
+    Step::Type("nc -l 127.0.0.1 7000 > n11.out; echo $? > n12.out\n"),
+    LIMIT,
+    out("n11.out: hello from ncpeer"),
+    LIMIT,
+    out("n12.out: 0"),
+    Step::Type("echo not a letter lost > n13.out\n"),
+    LIMIT,
+    out("n13.out: not a letter lost"),
+    // 5.
+    Step::Type("ping 127.0.0.1 > n14.out\n"),
+    LIMIT,
+    out("n14.out: 64 bytes from 127.0.0.1: icmp_seq=1 "),
+    Step::Monitor("sendkey ctrl-c"),
+    LIMIT,
+    out("n14.out: --- 127.0.0.1 ping statistics ---"),
+    Step::Type("echo $? > n15.out; grep -c statistics n14.out > n16.out\n"),
+    LIMIT,
+    out("n15.out: 0"),
+    LIMIT,
+    out("n16.out: 1"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The texts of the steps that await a tool's line.
+    fn awaited<'a>(steps: &[Step<'a>]) -> Vec<&'a str> {
+        steps
+            .iter()
+            .filter_map(|s| match *s {
+                Step::Expect {
+                    tag: "checker",
+                    text,
+                } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn typed<'a>(steps: &[Step<'a>]) -> Vec<&'a str> {
+        steps
+            .iter()
+            .filter_map(|s| match *s {
+                Step::Type(text) => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What is typed in the login boot, in order, on each architecture.
+    #[test]
+    fn login_steps_type_the_tools() {
+        let loopback = [
+            "host web.test\n",
+            "net sockets\n",
+            "fetch -o - http://web.test/hello\n",
+            "nc -z -v 127.0.0.1 80\n",
+            "nc -z -v 127.0.0.1 81\n",
+            "nc -l 127.0.0.1 7000\n",
+        ];
+        assert_eq!(typed(&login_steps(Guest::Arm)), loopback);
+        let x86 = [
+            &[
+                "net\n",
+                "ifconfig net0\n",
+                "ping -c 2 10.0.2.2\n",
+                "ping -c 1 10.0.2.15\n",
+            ][..],
+            &loopback,
+            &[
+                "host nx.test\n",
+                "net down net0\n",
+                "ping -c 1 10.0.2.2\n",
+                "net save\n",
+                "net up net0\n",
+                "net save\n",
+                "net renew net0\n",
+                "net\n",
+                "net sockets -a\n",
+            ],
+        ]
+        .concat();
+        assert_eq!(typed(&login_steps(Guest::X86)), x86);
+    }
+
+    /// Each command's end is awaited before the next is typed, with the program's name, so a
+    /// failure is that command's; every answer has a limit; and the password is typed only once
+    /// the box is on the requester's screen.
+    #[test]
+    fn login_steps_wait_for_each_command() {
+        for guest in [Guest::X86, Guest::Arm] {
+            let steps = login_steps(guest);
+            let mut running: Option<&str> = None;
+            for (i, step) in steps.iter().enumerate() {
+                match *step {
+                    Step::Type(line) => {
+                        assert_eq!(running, None, "{line:?} typed too soon");
+                        running = line.split_whitespace().next();
+                    }
+                    Step::Expect { tag, text } => {
+                        assert_eq!(steps[i - 1], Step::Within(ANSWER_S), "{text}");
+                        if tag == "checker" && text.contains(" ended (exit code: ") {
+                            assert!(text.starts_with(running.unwrap()), "{text}");
+                            running = None;
+                        }
+                    }
+                    Step::Secret(_) => assert_eq!(steps[i - 1], BOX),
+                    _ => {}
+                }
+            }
+            assert_eq!(running, None);
+        }
+    }
+
+    /// What `net` shows after a change can be what it showed before it (a renewed lease, a
+    /// file saved again), so for every change the boot also waits for what `netd` logged, in
+    /// order, after the grant and before `net`'s own lines: a change that did nothing fails it.
+    #[test]
+    fn each_change_is_seen_in_netd() {
+        let changes = [
+            ("net down net0\n", &["netd: net0 taken down"][..]),
+            ("net save\n", &["netd: settings saved to /etc/net.conf"]),
+            (
+                "net up net0\n",
+                &["netd: net0 taken up", "netd: net0 lease 10.0.2.15/24 "],
+            ),
+            ("net save\n", &["netd: settings saved to /etc/net.conf"]),
+            (
+                "net renew net0\n",
+                &[
+                    "netd: net0 renewing its DHCP lease",
+                    "netd: net0 lease 10.0.2.15/24 ",
+                ],
+            ),
+        ];
+        let steps = login_steps(Guest::X86);
+        let mut asked = Vec::new();
+        for (i, step) in steps.iter().enumerate() {
+            let Step::Type(line) = *step else { continue };
+            let lines: Vec<(&str, &str)> = steps[i + 1..]
+                .iter()
+                .take_while(|s| !matches!(s, Step::Type(_)))
+                .filter_map(|s| match *s {
+                    Step::Expect { tag, text } => Some((tag, text)),
+                    _ => None,
+                })
+                .collect();
+            let Some(grant) = lines
+                .iter()
+                .position(|&(tag, text)| tag == "privd" && text.starts_with("net.configure "))
+            else {
+                continue;
+            };
+            let did = lines[grant + 1..]
+                .iter()
+                .take_while(|(tag, _)| *tag == "netd")
+                .map(|&(_, text)| text)
+                .collect::<Vec<_>>();
+            asked.push((line, did));
+        }
+        assert_eq!(asked, changes.map(|(line, did)| (line, did.to_vec())));
+        // The texts are `netd`'s.
+        let iface = include_str!("../../user-std/netd/src/iface.rs");
+        for text in [
+            "const NET0: &str = \"net0\";",
+            "\"netd: {NET0} taken {word}\"",
+            "if down { \"down\" } else { \"up\" }",
+            "\"netd: {NET0} renewing its DHCP lease\"",
+            "\"netd: {NET0} lease {} ({lease_s} s)\"",
+        ] {
+            assert!(iface.contains(text), "{text}");
+        }
+        let program = include_str!("../../user-std/netd/src/program.rs");
+        assert!(program.contains("\"netd: settings saved to {CONF_PATH}\""));
+    }
+
+    /// `net grants` says `no listen grants` with or without the grant of the `nc` that listens,
+    /// so the boot also asks for its socket, while it is there.
+    #[test]
+    fn the_granted_listener_is_listed() {
+        let at = |step: Step| FUDE.iter().position(|s| *s == step).unwrap();
+        let listens = at(out("n07.out: Listening on 0.0.0.0 7001"));
+        let asked = at(Step::Type("net sockets > n09.out\n"));
+        let listed = at(out("n09.out: tcp  0.0.0.0:7001  listen"));
+        let served = at(Step::Type(
+            "echo hi | nc -N 127.0.0.1 7001; wait $p; echo $? > n10.out\n",
+        ));
+        assert!(listens < asked && asked < listed && listed < served);
+    }
+
+    /// The names, ports and addresses the steps use are those of the services and the disk.
+    #[test]
+    fn steps_match_the_peers() {
+        let peer = include_str!("../../user/testprogs/src/bin/ncpeer.rs");
+        assert!(peer.contains("const HELLO: &[u8] = b\"hello from ncpeer\\n\";"));
+        assert!(peer.contains("const CALLED: u16 = 7000;"));
+        assert!(peer.contains("const BOTH_BYTES: usize = 160 << 10;"));
+        assert_eq!(160 << 10, 163_840);
+        assert!(peer.contains("\"ncpeer: {name}: {at} bytes, all right\""));
+        let nc = include_str!("../../user/testprogs/scripts/nc.sh");
+        assert!(nc.contains("bytes=163840\n"));
+        for (name, port) in [("SINK", 7010), ("BOTH", 7011), ("ECHO", 7012)] {
+            assert!(peer.contains(&format!("const {name}: u16 = {port};")));
+            assert!(nc.contains(&format!("127.0.0.1 {port} <")), "{port}");
+        }
+        for guest in [Guest::X86, Guest::Arm] {
+            let hosts = crate::image::login_hosts(guest);
+            let web = hosts
+                .lines()
+                .find_map(|l| l.strip_suffix(" web.test"))
+                .unwrap();
+            let line = format!("host  web.test has address {web}");
+            assert!(awaited(&login_steps(guest)).contains(&&*line), "{line}");
+        }
+    }
+
+    /// The scripts say every line `fude-net` waits for, in this order, and run from where the
+    /// image has them.
+    #[test]
+    fn fude_net_waits_for_what_the_scripts_say() {
+        for (out, script, says) in [
+            (
+                "n02.out: /tmp/net-check: ",
+                include_str!("../../user/testprogs/scripts/fetch.sh"),
+                "echo \"$dir: ",
+            ),
+            (
+                "n03.out: /home/shelltest/net-check: ",
+                include_str!("../../user/testprogs/scripts/fetch.sh"),
+                "echo \"$dir: ",
+            ),
+            (
+                "n04.out: ",
+                include_str!("../../user/testprogs/scripts/nc.sh"),
+                "\necho \"",
+            ),
+        ] {
+            let said: Vec<String> = script
+                .split(says)
+                .skip(1)
+                .map(|rest| rest.split('"').next().unwrap().replace("$bytes", "163840"))
+                .collect();
+            let waits: Vec<&str> = awaited(FUDE)
+                .into_iter()
+                .filter_map(|text| text.strip_prefix(out))
+                .collect();
+            assert_eq!(waits, said, "{out}");
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = crate::user::test_sources(&root, crate::image::Ramdisk::Login).unwrap();
+        for line in typed(FUDE) {
+            if let Some(rest) = line.strip_prefix("fude /sys/") {
+                let path = rest.split(' ').next().unwrap();
+                assert!(files.iter().any(|(p, _)| p == path), "{path}");
+            }
+        }
+    }
+
+    /// The log shows a control character as `\xNN` (the kernel's `Sanitized`), so a line that
+    /// is awaited with one never comes.
+    #[test]
+    fn awaited_lines_are_as_the_log_shows_them() {
+        for text in [
+            awaited(&login_steps(Guest::X86)),
+            awaited(&login_steps(Guest::Arm)),
+            awaited(FUDE),
+        ]
+        .concat()
+        {
+            assert!(!text.contains(char::is_control), "{text:?}");
+        }
+    }
+
+    /// Each file `checker` logs is one the line before it made, and no line is matched by what
+    /// an earlier file said.
+    #[test]
+    fn fude_net_names_its_files_once() {
+        let mut made = Vec::new();
+        for step in FUDE {
+            match *step {
+                Step::Type(line) => {
+                    for word in line.split([' ', ';', '\n']) {
+                        if word.ends_with(".out") && !line.contains(&format!("statistics {word}")) {
+                            assert!(!made.contains(&word), "{word} is made twice");
+                            made.push(word);
+                        }
+                    }
+                }
+                Step::Expect {
+                    tag: "checker",
+                    text,
+                } => {
+                    let file = text.split(": ").next().unwrap();
+                    assert!(made.contains(&file), "{text}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(made.len(), 16);
+    }
+}

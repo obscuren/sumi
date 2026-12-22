@@ -556,16 +556,19 @@ the spec's wording needs; each is marked *[plan]* where used):
   (`hello from ncpeer`), `net down net0` with the admin box and password (`settings: changed
   since boot; net save keeps them`), `net up net0` with the box, `net save` with the box
   (`settings: same as /etc/net.conf`), `net sockets -a` with the box (a row for `dnsfake`'s
-  socket). aarch64 (no card): `net` shows `lo` only, `host web.test` (127.0.0.1), the fetch,
-  `nc -z -v 127.0.0.1 80` (`httpfake`), `nc -l 127.0.0.1 7000`, and
-  `ping -c 1 10.0.2.2` (`ping: sendto: No route to host`, `ping ended (exit status: 2)`). The
-  internet check (`fetch -o - http://example.com/` in `cargo xtask run`) is the owner's, per
-  spec §8.
+  socket). aarch64 (no card): `host web.test` (127.0.0.1), the fetch,
+  `nc -z -v 127.0.0.1 80` (`httpfake`) and `nc -l 127.0.0.1 7000`. Dropped, because ARM gets the
+  card later in this milestone: `net` with `lo` only, and `ping -c 1 10.0.2.2` with no route
+  (`ping: sendto: No route to host`, `ping ended (exit code: 2)`; the x86 login boot has it after
+  `net down net0`). Both architectures also get the boot `fude-net`: `fetch` over files, much
+  data through `nc`, a listen grant cancelled and granted, and Ctrl+C on `ping`, in Fude. The
+  internet check (`fetch -o - http://example.com/` in `cargo xtask --arch x86_64 run`) is
+  the owner's, per spec §8.
 - [ ] **Step 3:** xtask's tests pass (`cargo test -p xtask --lib`, alone in the worktree).
 - [ ] **Step 4: Guest run (owner's go first; take the QEMU lock):**
-  `cargo xtask test --boots` and `cargo xtask --arch aarch64 test --boots`. Expected: the login
-  boot passes with every tool step; record the frame counts and failures that also fail on
-  main.
+  `cargo xtask --arch x86_64 test --boots` and `cargo xtask --arch aarch64 test --boots`.
+  Expected: the login boot passes with every tool step; record the frame counts and
+  failures that also fail on main.
 - [ ] **Step 5:** Full review (boot config), commit with the run's results in NET7/NET8 and
   the follow-ups: `test: check the network tools in the login boot`.
 

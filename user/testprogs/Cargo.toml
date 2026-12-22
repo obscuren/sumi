@@ -462,3 +462,15 @@ name = "dnsfake"
 path = "src/bin/dnsfake.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "httpfake"
+path = "src/bin/httpfake.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ncpeer"
+path = "src/bin/ncpeer.rs"
+test = false
+bench = false

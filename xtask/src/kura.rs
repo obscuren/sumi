@@ -2288,7 +2288,8 @@ mod tests {
     fn seeded_pool_holds_the_seeds_etc_files() {
         let p = temp("seeded-etc");
         let mut seed = test_seed();
-        seed.etc_files = crate::image::login_etc_files(crate::image::Ramdisk::Login);
+        seed.etc_files =
+            crate::image::login_etc_files(crate::guest::Guest::X86, crate::image::Ramdisk::Login);
         assert!(!seed.etc_files.is_empty());
         make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &seed).unwrap();
         assert!(check_image(&p).unwrap().is_clean());

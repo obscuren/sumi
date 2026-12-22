@@ -229,7 +229,9 @@ named; R1 and R2 are recorded in the sections above):
   bind, connect and send wait up to 500 ms per socket in turn, so a slow `netd` can delay
   the loop by that much per query in one pass. The query ids and ports come from
   xorshift64*, not a cryptographic generator (decision 3). The fix wave's program changes
-  to `dnsd`, the supervisor's id 0 refusal and `init`'s view check ran in no guest boot.
+  to `dnsd`, the supervisor's id 0 refusal and `init`'s view check ran in no guest boot of
+  milestone 3. The changed `dnsd` has run since, in milestone 4's boots of 22 December 2026
+  (NET9 says which of its paths did not).
   `sumi-args`' `command_help_has_sections_and_fits_the_console` fails in a default-members
   run; phase 11 does not change the crate (`git diff main...claude/phase11-m3 --
   crates/sumi-args` is empty), so the failure comes with main. `consoles_fit_the_memory`
@@ -267,6 +269,70 @@ named; R1 and R2 are recorded in the sections above):
   loopback "still needs a grant"; since no grant can name port 0 (`may_bind`, `Grant`,
   `privd` and `net_listen` all refuse it), it is always refused, and NET4 should say so the
   next time the invariants change.
+
+## From milestone 4's guest runs (Task 12, 22 December 2026)
+
+The network tools' checks (`xtask/src/net_tools.rs`) ran once on each architecture, on this
+Mac, whose default architecture is aarch64: `cargo xtask test --boots` (aarch64, 1 086.7 s) and
+`cargo xtask --arch x86_64 test --boots` (x86, 942.6 s; without `--arch` the command does not
+test x86 here). Both ended with exit 1 because of the failures listed below; none is in a step
+Task 12 added.
+
+- **Passed on both:** the login boot (62.1 s on x86, 45.0 s on aarch64), the new `fude-net`
+  boot (45.5 s and 54.1 s), `graphical` with `ping` and `host` in a Suzuri window (D7j), and
+  every boot not named below. The x86 login boot runs all six tools, and the changes
+  behind the admin box; `fetch`'s two connections, one after the other over QEMU's one
+  `guestfwd`, both worked. The aarch64 login boot has no card: `host`, `net sockets`, `fetch`
+  and `nc` ran over loopback. `fude-net` is loopback only, on both.
+- **Rulings with guest evidence now** (x86 login boot unless named): R2 (a change is `changed
+  since boot` until `net save`), R3 (`pings: answered`; the setting `no` is a host test), R5
+  (`net renew`), R7 (a `ping` to 10.0.2.15 is answered), R8 (`graphical`, both architectures).
+  The details are in NET4, NET5 and NET7 to NET10.
+- **Frames.** The login boot's root job has 107 741 frames on x86 and 108 052 on aarch64, 58
+  and 62 fewer than in milestone 3's run (107 799 and 108 114). The floor of 107 000 holds, so
+  no frame floor changed (V5); 741 frames are left above it on x86.
+- **Failures on both architectures:**
+  - terminal and terminal-hd: `timed out waiting for screen pixels` at step 49 (`loan.ppm`), as
+    in milestone 3's runs. Cause not established.
+  - login-persist: step 68, `kura.clean approved cleanup for shelltest: failed (Kura plan
+    rejected)`, as in milestones 2 and 3.
+- **Failure on x86 only:** graphical-hd, `timed out waiting for screen pixels` at step 153
+  (`source.ppm`). It is milestone 3's step 150: Task 12 added three steps before it. Cause not
+  established.
+- **Failures on aarch64 only:** rescue-export and rescue-export-pool, `cannot start
+  virtio-blk1: device: Invalid`, as in milestones 2 and 3. Both passed on x86.
+- **Failure seen on aarch64 only, but not a fault of aarch64:** graphical-hd, `admin box: bare
+  desk behind the dialog: 0 of 1603680 pixels differ from the desk`. `dispd` logged `dialog
+  backdrop: no memory, desk shown` at 1920x1200, so it could not get the memory for the copy of
+  the desktop (D7j); which limit it met is not established. By the coordinator's comparison,
+  milestone 3's aarch64 capture of 21 December shows the same bare backdrop, so it is older
+  than milestone 4. The same `no memory` line is in the log of desk-hd on both architectures,
+  which passes with it, and x86's graphical-hd stopped before its admin box, so it did not get
+  that far. It belongs to the desktop work.
+- **Left out, with the reason:**
+  - `ping` across a restart of `netd`. Ruled out: a session can restart `netd` only with
+    `net up` on a machine without a card (`netd` exits, and `init` starts it again), and later
+    in this milestone every boot gets a card. The host test `run_outlives_netd` (tools) covers
+    what `ping` says, its numbers and its exit code, over a stand-in for the network. No test
+    covers the real client opening a new echo socket after the reset
+    (`user-std/tools/src/ping.rs`, `Client`); sumi-net's `netd_gone_is_reset` and
+    `only_peer_closed_means_netd_gone` cover the reset itself for TCP and UDP sockets only.
+  - The plan's two aarch64 steps without a card (`net` with `lo` alone, `ping` with no route):
+    dropped, because ARM gets the card later in this milestone. The x86 login boot has `ping`
+    with no route, after `net down`.
+- **Changed after these runs (fix round 1), and not yet run in a guest:** every change to `net0`
+  in the login boot also waits for what `netd` logs as it makes it, since a `net renew` that did
+  nothing would have shown the same; `fude-net` lists the socket of its granted listener; `ncpeer`
+  serves until stopped. `httpfake` and `ncpeer` do not read their `STOP`, so every stop of a
+  login-image boot kills each after its `stop_wait` of 1 s.
+- **Still unproven in a guest:**
+  - `fetch` or `net save` on a full disk, and `net save` with a read-only `/etc` (R2; a host
+    test covers the refusal).
+  - A listener that `privd` granted, reached from outside the machine: `nc`'s peer came over
+    loopback.
+  - A DNS query on the wire through `net0` (NET9), and a fetch from the internet, which is the
+    owner's check (spec §8).
+  - Anything on a network card on aarch64.
 
 ## Minor review findings
 

@@ -17,6 +17,7 @@ mod kibi;
 mod kura;
 mod musl;
 mod net;
+mod net_tools;
 mod pie;
 mod qemu;
 mod runner;
@@ -1236,6 +1237,16 @@ const NETCHECK_FAIL_ON: &[(&str, &str)] = &[
     // "cannot start netcheck" is covered by LOGIN_BOOT_FAIL_ON's ("", "cannot start ").
 ];
 
+/// Lines that fail the login boot and `fude-net` (phase 11 milestone 4, Task 12): the other
+/// sides of the network tools failing or ending any way but as planned. Not the other boots of
+/// the image, which do not use them.
+const NET_PEERS_FAIL_ON: &[(&str, &str)] = &[
+    ("httpfake", "httpfake: FAIL "),
+    ("ncpeer", "ncpeer: FAIL "),
+    ("init", "httpfake crashed"),
+    ("init", "ncpeer crashed"),
+];
+
 /// Also failing the x86 login boot, which has a card: `netcheck` saying there is none (a card
 /// that went undetected), instead of waiting out the timeout. Not on ARM, where it is expected.
 const NETCHECK_X86_FAIL_ON: &[(&str, &str)] = &[("netcheck", "netcheck: no network card")];
@@ -1340,8 +1351,8 @@ const NORMAL_SECOND_STAGE: &str = "second stage: 7 services from /sys/etc/servic
 
 /// `init`'s line for the login boot's second stage (Task 9): the shipped seven, `checker`,
 /// `verifytest`, (phase 11 milestone 2) `netcheck`, and (milestone 3) `dnsfake` and
-/// `dnscheck`.
-const LOGIN_SECOND_STAGE: &str = "second stage: 12 services from /sys/etc/services.conf";
+/// `dnscheck`, and (milestone 4) `httpfake` and `ncpeer`.
+const LOGIN_SECOND_STAGE: &str = "second stage: 14 services from /sys/etc/services.conf";
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
 /// gives it: every boot but the copy-cost and consoles boots runs in it (pre-flight ruling F17
@@ -4277,6 +4288,19 @@ const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
 /// Seconds the login boot may take (ruling K8).
 const LOGIN_BOOT_TIMEOUT: u64 = 300;
 
+/// The login boot's script on `guest`: [`LOGIN_BOOT`] with the network tools' steps (phase 11
+/// milestone 4, Task 12: [`net_tools::login_steps`]) in `test`'s first session, before the
+/// first command typed there on both architectures. On x86 that is after the driver restart
+/// under `netcheck`'s transfer ([`NETCHECK_RESTART`]), which must not wait.
+fn login_boot_script(guest: guest::Guest) -> Vec<qemu::Step<'static>> {
+    let first = LOGIN_BOOT
+        .iter()
+        .position(|step| *step == qemu::Step::Type("env\n"))
+        .expect("the first session's first command");
+    let (before, after) = LOGIN_BOOT.split_at(first);
+    [before, &net_tools::login_steps(guest), after].concat()
+}
+
 /// Boots the normal kernel with the login ramdisk (`image`: `user/testconf/login.conf`, the
 /// test fixture's accounts and `user/testconf/console.conf`) at 1920×1200 in `place`, with a
 /// QEMU monitor, and checks [`LOGIN_BOOT`].
@@ -4285,14 +4309,24 @@ const LOGIN_BOOT_TIMEOUT: u64 = 300;
 /// [`net::Forwards`]): a host echo server started before QEMU, reached by `guestfwd`, and a
 /// free port for `hostfwd`, through which [`net::host_echo`] runs beside the boot, trying
 /// until `netcheck` listens; the boot passes only if that echo came back too. `netcheck`'s
-/// failures fail this boot alone ([`NETCHECK_FAIL_ON`]). The ARM machine has no card: no
+/// failures fail this boot alone ([`NETCHECK_FAIL_ON`]). A second `guestfwd` reaches a host web
+/// server for the network tools' steps ([`login_boot_script`]). The ARM machine has no card: no
 /// forwards, and `netcheck` says so ([`guest_steps`]).
 fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    let fail = fail_on(&[LOGIN_BOOT_FAIL_ON, NETCHECK_FAIL_ON, DNSCHECK_FAIL_ON].concat());
+    let script = login_boot_script(image.guest);
+    let fail = fail_on(
+        &[
+            LOGIN_BOOT_FAIL_ON,
+            NETCHECK_FAIL_ON,
+            DNSCHECK_FAIL_ON,
+            NET_PEERS_FAIL_ON,
+        ]
+        .concat(),
+    );
     if image.guest != guest::Guest::X86 {
-        return monitored_login_boot(place, image, LOGIN_BOOT, &fail, LOGIN_BOOT_TIMEOUT);
+        return monitored_login_boot(place, image, &script, &fail, LOGIN_BOOT_TIMEOUT);
     }
     let fail = fail_on(
         &[
@@ -4301,10 +4335,12 @@ fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
             NETCHECK_X86_FAIL_ON,
             DNSCHECK_FAIL_ON,
             DNSCHECK_X86_FAIL_ON,
+            NET_PEERS_FAIL_ON,
         ]
         .concat(),
     );
-    let echo = net::EchoServer::start()?;
+    let echo = net::HostServer::echo()?;
+    let http = net::HostServer::http()?;
     // QEMU binds the `hostfwd` port when it starts; another program may take the port in
     // between ([`net::free_port`]). Only a QEMU that exited before the guest said anything
     // ([`qemu_never_started`]) is tried again, with another port (three tries in all), and
@@ -4315,6 +4351,7 @@ fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
         let forwards = net::Forwards {
             host_port: net::free_port()?,
             echo_port: echo.port(),
+            http_port: http.port(),
         };
         let stop = Arc::new(AtomicBool::new(false));
         let host = {
@@ -4327,7 +4364,7 @@ fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
         let booted = monitored_login_boot_with(
             place,
             image,
-            LOGIN_BOOT,
+            &script,
             &fail,
             LOGIN_BOOT_TIMEOUT,
             net::NetProfile::Forwarded(forwards),
@@ -4469,7 +4506,10 @@ fn monitored_login_boot_with(
 /// first steps ([`FUDE_STACKS`]), `fude-nested` `fude-editor`'s second half ([`FUDE_NESTED`]),
 /// `fude-sudo` `fude-libs`'s ([`FUDE_SUDO`]), `fude-ps` `fude-tools`'s ([`FUDE_PS`]) and
 /// `fude-wait` `fude-jobs`'s ([`FUDE_WAIT`]), appended so that the others keep their places.
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 21] = [
+///
+/// Phase 11 milestone 4 Task 12 adds `fude-net` ([`net_tools::FUDE`]): the network tools with
+/// files, pipes, jobs and keys.
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 22] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
@@ -4491,6 +4531,7 @@ const FUDE_BOOTS: [(&str, &[qemu::Step]); 21] = [
     ("fude-ps", FUDE_PS),
     ("fude-wait", FUDE_WAIT),
     ("fude-usr", FUDE_USR),
+    ("fude-net", net_tools::FUDE),
 ];
 
 /// The boots of the login image whose shell is Fude but which are not [`FUDE_BOOTS`] (phase
@@ -12420,6 +12461,8 @@ mod tests {
                 qemu::Step::Expect { tag: "dispd", text } if text.starts_with("prompt on 2") => {
                     boxed = true;
                 }
+                // Esc cancels the box: the next line is the shell's again.
+                qemu::Step::Monitor("sendkey esc") if boxed => boxed = false,
                 qemu::Step::Monitor(keys) => {
                     if let Some(n) = keys.strip_prefix("sendkey ctrl-alt-f") {
                         front = n.parse().unwrap_or(0);
@@ -12779,7 +12822,7 @@ mod tests {
     /// are matched in order, after the commands that make them.
     #[test]
     fn fude_code_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 21);
+        assert_eq!(FUDE_BOOTS.len(), 22);
         let (name, lines) = FUDE_BOOTS[6];
         assert_eq!(name, "fude-code");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -12895,7 +12938,7 @@ mod tests {
     /// `wait.c`'s first line before the overwrite is typed (pre-flight A3).
     #[test]
     fn fude_tcc_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 21);
+        assert_eq!(FUDE_BOOTS.len(), 22);
         let (name, lines) = FUDE_BOOTS[7];
         assert_eq!(name, "fude-tcc");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC));
@@ -13006,7 +13049,7 @@ mod tests {
     /// crash). Every result it waits for is `checker`'s.
     #[test]
     fn fude_tcc_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 21);
+        assert_eq!(FUDE_BOOTS.len(), 22);
         let (name, lines) = FUDE_BOOTS[8];
         assert_eq!(name, "fude-tcc-libs");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_LIBS));
@@ -13042,7 +13085,7 @@ mod tests {
     /// `relro_libc: stored` from before those lines are typed.
     #[test]
     fn fude_tcc_static_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 21);
+        assert_eq!(FUDE_BOOTS.len(), 22);
         let (name, lines) = FUDE_BOOTS[9];
         assert_eq!(name, "fude-tcc-static");
         assert_eq!(steps_text(lines), steps_text(FUDE_TCC_STATIC));
@@ -13153,7 +13196,7 @@ mod tests {
     /// command.
     #[test]
     fn fude_libs_is_a_fude_boot() {
-        assert_eq!(FUDE_BOOTS.len(), 21);
+        assert_eq!(FUDE_BOOTS.len(), 22);
         let (name, lines) = FUDE_BOOTS[5];
         assert_eq!(name, "fude-libs");
         let text = |steps: &[qemu::Step]| -> Vec<String> {
@@ -13185,7 +13228,8 @@ mod tests {
                 "fude-sudo",
                 "fude-ps",
                 "fude-wait",
-                "fude-usr"
+                "fude-usr",
+                "fude-net"
             ]
         );
         let count = pipeline_count();
@@ -14226,6 +14270,128 @@ mod tests {
         }
     }
 
+    /// Phase 11 milestone 4, Task 12: the network tools run in the login boot in `test`'s first
+    /// session on console 2, before its other commands: on x86 right after the driver restart
+    /// under `netcheck`'s transfer ([`NETCHECK_RESTART`]), and only once `netcheck` and
+    /// `dnscheck` are done, whose connections `net down` would take; on ARM, which has no card,
+    /// right after the login, those that need none.
+    #[test]
+    fn tool_steps_follow_the_first_login() {
+        use qemu::Step;
+        let shell_up = Step::Expect {
+            tag: "dispd",
+            text: "screen 2 user test",
+        };
+        for guest in [guest::Guest::X86, guest::Guest::Arm] {
+            let steps = guest_steps(guest, &login_boot_script(guest));
+            let tools = net_tools::login_steps(guest);
+            let at = steps
+                .windows(tools.len())
+                .position(|w| w == tools)
+                .expect("the login boot has them whole");
+            let before = &steps[..at];
+            let login = before.iter().position(|s| *s == shell_up).unwrap();
+            assert_eq!(steps[at + tools.len()], Step::Type("env\n"));
+            let restart: &[Step] = match guest {
+                guest::Guest::X86 => &NETCHECK_RESTART,
+                guest::Guest::Arm => &[],
+            };
+            assert!(before.ends_with(restart));
+            // Nothing else is typed first, and no other console is in front.
+            for s in &before[login..at - restart.len()] {
+                assert!(!matches!(s, Step::Monitor(_) | Step::Type(_)), "{s:?}");
+            }
+            assert!(!tools.iter().any(|s| matches!(s, Step::Monitor(_))));
+            // They are all there is besides the boot's own steps.
+            let own: Vec<Step> = [before, &steps[at + tools.len()..]].concat();
+            assert_eq!(own, guest_steps(guest, LOGIN_BOOT));
+            // Any line they wait for would not fail the boot.
+            let fail = [
+                LOGIN_BOOT_FAIL_ON,
+                NETCHECK_FAIL_ON,
+                DNSCHECK_FAIL_ON,
+                NET_PEERS_FAIL_ON,
+                SERVICES_FAIL_ON,
+            ]
+            .concat();
+            fude_boot_never_fails_on_what_it_expects(&tools, &fail);
+        }
+        // Before `net down`, whoever uses the card is done.
+        let x86 = net_tools::login_steps(guest::Guest::X86);
+        for (tag, text) in [
+            ("netcheck", "netcheck: done"),
+            ("dnscheck", "dnscheck: done"),
+        ] {
+            let done = x86.iter().position(|s| *s == Step::Await { tag, text });
+            let down = x86.iter().position(|s| *s == Step::Type("net down net0\n"));
+            assert!(done.unwrap() < down.unwrap(), "{text}");
+        }
+        for steps in [LOGIN_ADMIN_BOOT, LOGIN_BOOT] {
+            assert!(!steps.contains(&Step::Type("net\n")));
+        }
+    }
+
+    /// Phase 11 milestone 4, Task 12: the web server and `nc`'s other side start in every login
+    /// image, each once and with a view of `netd` alone; their failures fail the login boot and
+    /// `fude-net`, which use them, on both architectures.
+    #[test]
+    fn the_tools_peers_are_services_of_the_login_images() {
+        let conf = include_str!("../../user/testconf/login-system.conf");
+        for (name, program) in [
+            (
+                "httpfake",
+                include_str!("../../user/testprogs/src/bin/httpfake.rs"),
+            ),
+            (
+                "ncpeer",
+                include_str!("../../user/testprogs/src/bin/ncpeer.rs"),
+            ),
+        ] {
+            let at = conf.find(&format!("[service {name}]\n")).expect(name);
+            let section: Vec<&str> = conf[at..].split("\n\n").next().unwrap().lines().collect();
+            for line in [
+                "parent = init",
+                &format!("program = /boot/bin/{name}"),
+                "restart = never",
+                "ns = /boot /svc/net",
+            ] {
+                assert!(section.contains(&line), "{name}: {line}");
+            }
+            assert!(program.contains(&format!("\"{name}: ready\"")));
+            for want in [
+                (name, &*format!("{name}: FAIL ")),
+                ("init", &format!("{name} crashed")),
+            ] {
+                assert!(NET_PEERS_FAIL_ON.contains(&want), "{want:?}");
+                let (tag, text) = want;
+                assert!(net_tools::FUDE.contains(&qemu::Step::Forbid { tag, text }));
+            }
+        }
+    }
+
+    /// Phase 11 milestone 4, Task 12: `fude-net` is a fude boot like the others, allowing
+    /// nothing of the fail-on list. Its first steps forbid the peers' failures from before the
+    /// login on.
+    #[test]
+    fn fude_net_is_a_fude_boot() {
+        assert_eq!(FUDE_BOOTS.len(), 22);
+        let (name, lines) = FUDE_BOOTS[21];
+        assert_eq!(name, "fude-net");
+        assert_eq!(steps_text(lines), steps_text(net_tools::FUDE));
+        let count = pipeline_count();
+        let script = fude_boot_script(lines, &count);
+        assert!(
+            steps_text(&script[NET_PEERS_FAIL_ON.len()..]).starts_with(&steps_text(FUDE_LOGIN))
+                && steps_text(&script).ends_with(&steps_text(FUDE_LOGOUT))
+        );
+        fude_boot_types_what_it_can(name, &script);
+        fude_boot_never_fails_on_what_it_expects(&script, &fude_fail_on(lines));
+        assert_eq!(fude_fail_on(lines), fail_on(FUDE_BOOT_FAIL_ON));
+        // The same on both architectures: loopback alone.
+        let x86 = guest_steps(guest::Guest::X86, lines);
+        assert_eq!(x86, guest_steps(guest::Guest::Arm, lines));
+    }
+
     /// `dnscheck`'s and `dnsfake`'s steps (phase 11 milestone 3, Task 9) are lines the programs
     /// log (and `dnsd`'s its program's), in the login boot on x86 and as the no-card lines on
     /// ARM; no step's line fails the boot; the fail lines are the login boot's alone; the
@@ -14282,10 +14448,6 @@ mod tests {
         assert!(fake.contains("const FORGED: [u8; 4] = [10, 0, 2, 66];"));
         assert!(fake.contains("reply(q, q.id ^ 1, Some(FORGED))"));
         assert_eq!(image::LOGIN_NET_CONF, "net0 = dhcp dns 127.0.0.1\n");
-        assert_eq!(
-            image::LOGIN_HOSTS,
-            format!("{} echo.test\n", net::ECHO_ADDR)
-        );
         // The services: `dnsfake` first, each started once, with the plan's views.
         let fake_at = conf.find("[service dnsfake]").expect("dnsfake configured");
         let check_at = conf

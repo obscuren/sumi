@@ -515,7 +515,7 @@ fn image_of(
             accounts,
             console_conf: console_conf_of(&initrd)?,
             applications: Vec::new(),
-            etc_files: login_etc_files(which),
+            etc_files: login_etc_files(guest, which),
         },
         initrd,
         sys: holds_sys(which, ktest).then_some(sys),
@@ -526,20 +526,28 @@ fn image_of(
 /// DHCP as before, with the DNS server set by hand to `dnsfake` on 127.0.0.1:53, since QEMU's
 /// `guestfwd` forwards TCP only and a DNS query is UDP.
 pub const LOGIN_NET_CONF: &str = "net0 = dhcp dns 127.0.0.1\n";
-/// The login test disk's `/etc/hosts`: `dnscheck`'s `echo.test`, the host echo's address.
-pub const LOGIN_HOSTS: &str = "10.0.2.100 echo.test\n";
+/// The login test disk's `/etc/hosts`: `dnscheck`'s `echo.test`, the host echo's address, and
+/// `web.test`, the web server of the network tools' steps (phase 11 milestone 4, Task 12): the
+/// host's on x86; on the ARM machine, which has no network card, `httpfake` in the guest.
+pub fn login_hosts(guest: crate::guest::Guest) -> String {
+    let web = match guest {
+        crate::guest::Guest::X86 => crate::net::HTTP_ADDR,
+        crate::guest::Guest::Arm => "127.0.0.1",
+    };
+    format!("{} echo.test\n{web} web.test\n", crate::net::ECHO_ADDR)
+}
 
-/// The `/etc` files a new disk of a `which` image gets besides the accounts and
+/// The `/etc` files a new disk of `guest`'s `which` image gets besides the accounts and
 /// `console.conf` ([`crate::kura::Seed::etc_files`]): `net.conf` ([`LOGIN_NET_CONF`]) and
-/// `hosts` ([`LOGIN_HOSTS`]) for the images that hold `dnsd`'s guest check (the login
+/// `hosts` ([`login_hosts`]) for the images that hold `dnsd`'s guest check (the login
 /// ramdisk's, and the Doom boot's, which is the login ramdisk with Doom added and runs the same
 /// second stage); none for any other, the shipped image included, so the owner's run disk
 /// (`cargo xtask kura-image`, [`normal_seed`]) keeps slirp's DNS forwarder, 10.0.2.3.
-pub fn login_etc_files(which: Ramdisk) -> Vec<(String, Vec<u8>)> {
+pub fn login_etc_files(guest: crate::guest::Guest, which: Ramdisk) -> Vec<(String, Vec<u8>)> {
     match which {
         Ramdisk::Login | Ramdisk::Doom => vec![
             ("net.conf".to_string(), LOGIN_NET_CONF.as_bytes().to_vec()),
-            ("hosts".to_string(), LOGIN_HOSTS.as_bytes().to_vec()),
+            ("hosts".to_string(), login_hosts(guest).into_bytes()),
         ],
         _ => Vec::new(),
     }
@@ -1933,6 +1941,20 @@ pub fn build(
 mod tests {
     use super::*;
 
+    const RAMDISKS: [Ramdisk; 10] = [
+        Ramdisk::Normal,
+        Ramdisk::Services,
+        Ramdisk::Consoles,
+        Ramdisk::Login,
+        Ramdisk::Desktop,
+        Ramdisk::DesktopControl,
+        Ramdisk::Terminal,
+        Ramdisk::Graphical,
+        Ramdisk::Doom,
+        Ramdisk::Kura,
+    ];
+    const GUESTS: [crate::guest::Guest; 2] = [crate::guest::Guest::X86, crate::guest::Guest::Arm];
+
     #[test]
     fn interactive_desktop_uses_the_shipped_policy_and_console() {
         let local = config_files(Ramdisk::Graphical, true);
@@ -2902,7 +2924,10 @@ mod tests {
         assert!(image.seed().accounts.hashes == given.hashes);
         assert_eq!(image.seed().console_conf, conf);
         // Phase 11 milestone 3, Task 9: the login image's disks get `dnsd`'s check files.
-        assert_eq!(image.seed().etc_files, login_etc_files(Ramdisk::Login));
+        assert_eq!(
+            image.seed().etc_files,
+            login_etc_files(Guest::X86, Ramdisk::Login)
+        );
         // Planted files are ignored.
         let planted = root_accounts();
         let bytes = archive_of(&[
@@ -2931,40 +2956,57 @@ mod tests {
     /// Phase 11 milestone 3, Task 9 (plan decision 1): only the images that hold `dnsd`'s guest
     /// check (the login ramdisk's and the Doom boot's: those that hold `In::Login` programs)
     /// seed `/etc/net.conf` (DHCP with the DNS server set by hand to `dnsfake`, 127.0.0.1) and
-    /// `/etc/hosts` (`echo.test`); every other image, the shipped one included, seeds none, and
-    /// the run disk's seed has none ([`normal_seed_reads_the_owner_file_of_its_root`]). The
-    /// lines are those `dnscheck` and `dnsfake` expect.
+    /// `/etc/hosts` ([`only_the_login_images_list_web_test`]); every other image, the shipped
+    /// one included, seeds none, and the run disk's seed has none
+    /// ([`normal_seed_reads_the_owner_file_of_its_root`]). The lines are those `dnscheck` and
+    /// `dnsfake` expect.
     #[test]
     fn only_the_login_images_seed_dns_check_files() {
-        let all = [
-            Ramdisk::Normal,
-            Ramdisk::Services,
-            Ramdisk::Consoles,
-            Ramdisk::Login,
-            Ramdisk::Desktop,
-            Ramdisk::DesktopControl,
-            Ramdisk::Terminal,
-            Ramdisk::Graphical,
-            Ramdisk::Doom,
-            Ramdisk::Kura,
-        ];
-        for which in all {
-            let files = login_etc_files(which);
-            if matches!(which, Ramdisk::Login | Ramdisk::Doom) {
-                let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
-                assert_eq!(names, ["net.conf", "hosts"], "{which:?}");
-                assert_eq!(files[0].1, b"net0 = dhcp dns 127.0.0.1\n", "{which:?}");
-                assert_eq!(files[1].1, b"10.0.2.100 echo.test\n", "{which:?}");
-            } else {
-                assert!(files.is_empty(), "{which:?}");
+        for which in RAMDISKS {
+            for guest in GUESTS {
+                let files = login_etc_files(guest, which);
+                if matches!(which, Ramdisk::Login | Ramdisk::Doom) {
+                    let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+                    assert_eq!(names, ["net.conf", "hosts"], "{which:?}");
+                    assert_eq!(files[0].1, b"net0 = dhcp dns 127.0.0.1\n", "{which:?}");
+                } else {
+                    assert!(files.is_empty(), "{which:?}");
+                }
             }
         }
         let check = include_str!("../../user/testprogs/src/bin/dnscheck.rs");
-        assert!(check.contains("const ECHO: [u8; 4] = [10, 0, 2, 100];"));
         assert!(check.contains("\"echo.test\""));
         let fake = include_str!("../../user/testprogs/src/bin/dnsfake.rs");
         assert!(fake.contains("const LOOPBACK: [u8; 4] = [127, 0, 0, 1];"));
         assert!(fake.contains("const DNS_PORT: u16 = 53;"));
+    }
+
+    /// The whole `/etc/hosts` of the login images: `echo.test`, the host echo's address, which
+    /// `dnscheck` wants; and `web.test`, the web server of the network tools' checks (phase 11
+    /// milestone 4, Task 12), on x86 the host's, through `guestfwd`, and on the ARM machine,
+    /// which has no card, `httpfake` in the guest. No other image has a `web.test`.
+    #[test]
+    fn only_the_login_images_list_web_test() {
+        let hosts = [
+            "10.0.2.100 echo.test\n10.0.2.101 web.test\n",
+            "10.0.2.100 echo.test\n127.0.0.1 web.test\n",
+        ];
+        for which in RAMDISKS {
+            for (guest, hosts) in GUESTS.into_iter().zip(hosts) {
+                let files = login_etc_files(guest, which);
+                let file = files.iter().find(|(name, _)| name == "hosts");
+                let text = file.map(|(_, text)| std::str::from_utf8(text).unwrap());
+                let login = matches!(which, Ramdisk::Login | Ramdisk::Doom);
+                assert_eq!(text, login.then_some(hosts), "{guest:?} {which:?}");
+            }
+        }
+        assert_eq!(crate::net::ECHO_ADDR, "10.0.2.100");
+        let check = include_str!("../../user/testprogs/src/bin/dnscheck.rs");
+        assert!(check.contains("const ECHO: [u8; 4] = [10, 0, 2, 100];"));
+        assert_eq!(crate::net::HTTP_ADDR, "10.0.2.101");
+        let fake = include_str!("../../user/testprogs/src/bin/httpfake.rs");
+        assert!(fake.contains("const LOOPBACK: [u8; 4] = [127, 0, 0, 1];"));
+        assert!(fake.contains(&format!("const PORT: u16 = {};", crate::net::HTTP_PORT)));
     }
 
     /// KuraFS 6M-2: the shutdown test image, its ramdisk rewritten, keeps its seed, the

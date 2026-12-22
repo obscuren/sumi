@@ -1340,6 +1340,23 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/dnscheck", In::Login)),
     },
+    // The other sides of the network tools' guest checks (phase 11 milestone 4, Task 12): the
+    // web server `fetch` asks and the peers of `nc`, both on loopback; the login image only,
+    // for the login boot and `fude-net`.
+    Program {
+        package: "testprogs",
+        bin: "httpfake",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        place: Some((Where::Boot, "bin/httpfake", In::Login)),
+    },
+    Program {
+        package: "testprogs",
+        bin: "ncpeer",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        place: Some((Where::Boot, "bin/ncpeer", In::Login)),
+    },
     // `std`'s file cases as `test`, and the per-user limit as `guest`, both run in the login
     // boot's sessions (plan 7d Task 3, ruling K14; Task 4).
     Program {
@@ -1586,35 +1603,38 @@ pub fn bin_names(ramdisk: Ramdisk) -> Vec<&'static str> {
 /// ([`crate::tcc::check`]).
 pub const TEST_SOURCES: &str = "user/c/tcctest";
 
-/// Where the test sources go in the system image (`/sys/share/test/tcc/` on Sumi).
-pub const TEST_SOURCES_IN_IMAGE: &str = "share/test/tcc";
+/// The files that go into the system image as they are, for the tests of the login image: a
+/// folder from the repository's root, and its place in the image (`/sys/share/test/…` on Sumi).
+/// The C sources the fude-tcc boots compile, and the scripts the fude-net boot runs (phase 11
+/// milestone 4, Task 12).
+const TEST_FILES: [(&str, &str); 2] = [
+    ("user/testprogs/scripts", "share/test/net"),
+    (TEST_SOURCES, "share/test/tcc"),
+];
 
-/// The C test sources the system image of `ramdisk`'s build holds, as `(image path, bytes)`:
-/// every file of [`TEST_SOURCES`] under [`TEST_SOURCES_IN_IMAGE`], in the login image only
-/// (and so the Doom boot's), as the session test programs are; none elsewhere. Read as data
-/// (mode `0o644` in the image), not built.
+/// The test files the system image of `ramdisk`'s build holds, as `(image path, bytes)`: every
+/// file of [`TEST_FILES`]' folders, in the login image only (and so the Doom boot's), as the
+/// session test programs are; none elsewhere. Read as data (mode `0o644` in the image), not
+/// built.
 pub fn test_sources(root: &Path, ramdisk: Ramdisk) -> Result<Vec<(String, Vec<u8>)>, String> {
     if !In::Login.holds(ramdisk) {
         return Ok(Vec::new());
     }
-    let dir = root.join(TEST_SOURCES);
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
-        if path.is_file() {
-            names.push(path);
+    let mut files = Vec::new();
+    for (folder, place) in TEST_FILES {
+        let dir = root.join(folder);
+        for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+            if path.is_file() {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                files.push((format!("{place}/{name}"), bytes));
+            }
         }
     }
-    names.sort();
-    names
-        .into_iter()
-        .map(|path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let bytes =
-                std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            Ok((format!("{TEST_SOURCES_IN_IMAGE}/{name}"), bytes))
-        })
-        .collect()
+    files.sort();
+    Ok(files)
 }
 
 /// The names of the programs `ramdisk` holds in its own `bin/` folder (`/boot/bin` on Sumi),
@@ -2280,17 +2300,22 @@ mod tests {
     /// `user/c/tcctest` (the fude-tcc boots' sources, and
     /// `wait.c`, which is `cwait`'s own source) goes into the login image under
     /// `share/test/tcc/`, the bytes as they are, and into the Doom boot's, which is the login
-    /// image's; into no other.
+    /// image's; into no other. So do the scripts of `user/testprogs/scripts`, under
+    /// `share/test/net/`.
     #[test]
     fn the_test_sources_are_in_the_login_image_only() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let login = test_sources(&root, Ramdisk::Login).unwrap();
-        let names: Vec<&str> = login
-            .iter()
-            .map(|(path, _)| path.strip_prefix("share/test/tcc/").unwrap())
-            .collect();
+        let names = |folder: &str| -> Vec<&str> {
+            login
+                .iter()
+                .filter_map(|(path, _)| path.strip_prefix(folder))
+                .collect()
+        };
+        // The network tools' scripts (phase 11 milestone 4, Task 12).
+        assert_eq!(names("share/test/net/"), ["fetch.sh", "nc.sh"]);
         assert_eq!(
-            names,
+            names("share/test/tcc/"),
             [
                 "a.c",
                 "ab.c",
@@ -2311,9 +2336,14 @@ mod tests {
         );
         for (path, bytes) in &login {
             let name = path.rsplit('/').next().unwrap();
+            let folder = if path.starts_with("share/test/net/") {
+                "user/testprogs/scripts"
+            } else {
+                TEST_SOURCES
+            };
             assert_eq!(
                 bytes,
-                &std::fs::read(root.join(TEST_SOURCES).join(name)).unwrap(),
+                &std::fs::read(root.join(folder).join(name)).unwrap(),
                 "{path}"
             );
         }

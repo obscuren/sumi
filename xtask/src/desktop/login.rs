@@ -168,6 +168,7 @@ pub(crate) fn check_machine(
     let sumi_menu = shot("sumi-menu");
     let path_result = shot("path-result");
     let path_draft = shot("path-draft");
+    let network_tools = shot("network-tools");
     let dvorak = shot("dvorak");
     let terminal = shot("suzuri");
     let launcher = dir.join("login-launcher.ppm");
@@ -356,7 +357,13 @@ pub(crate) fn check_machine(
         Monitor(&path_draft),
         Type(" -c 'echo reviewed > pathcheck'\n"),
         Pause(500),
-        Type("grep '^reviewed$' pathcheck && exit\n"),
+        // Phase 11 milestone 4, Task 12: Suzuri's view has `netd` and `dnsd`
+        // (`appd::terminal::VIEW`). Nothing in the window reaches the log, so the window closes
+        // only if both tools ended well; the capture shows what they said.
+        Type("ping -c 1 127.0.0.1 && host localhost && touch netcheck\n"),
+        Pause(1500),
+        Monitor(&network_tools),
+        Type("grep '^reviewed$' pathcheck && ls netcheck && exit\n"),
         Expect {
             tag: "windowd",
             text: "retired launch",
