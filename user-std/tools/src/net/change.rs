@@ -163,9 +163,13 @@ fn not_up(change: &Change, iface: &Iface) -> String {
         Change::Configure { setting, .. } => match setting {
             Setting::Up => link,
             Setting::Down => String::new(),
-            Setting::Dhcp | Setting::Static { .. } => format!(
-                "{name} is set, but it has no link or was taken down; net up {name} brings it up \
-                 again\n"
+            // Its address would show if it had not been taken down.
+            Setting::Static { .. } => {
+                format!("{name} is set, but it was taken down; net up {name} brings it up again\n")
+            }
+            Setting::Dhcp => format!(
+                "{name} is set, but it has no link or was taken down; if it was taken down, \
+                 net up {name} brings it up again\n"
             ),
         },
         Change::Save => String::new(),
@@ -234,8 +238,8 @@ fn find_iface<'a>(status: &'a StatusReply, name: &str) -> Result<&'a Iface, Stri
 /// # Errors
 ///
 /// That the gateway, or every DNS server, has gone, for the person. While a lease is renewed
-/// `netd` shows neither, and an address set just then would drop both. If they are gone for
-/// good, the next try finds nothing to miss.
+/// `netd` shows neither its gateway nor its servers (only those set by hand), and an address
+/// set just then would drop them. If they are gone for good, the next try finds nothing to miss.
 fn still_there(before: &Iface, now: &Iface) -> Result<(), String> {
     let gone = if before.gateway.is_some() && now.gateway.is_none() {
         "gateway has"
@@ -849,12 +853,13 @@ mod tests {
             dns: vec![],
         });
         const LINK: &str = "net0 is set up, but it has no link, or its driver is starting again\n";
-        const EITHER: &str = "net0 is set, but it has no link or was taken down; net up net0 \
-                              brings it up again\n";
+        const EITHER: &str = "net0 is set, but it has no link or was taken down; if it was taken \
+                              down, net up net0 brings it up again\n";
+        const DOWN: &str = "net0 is set, but it was taken down; net up net0 brings it up again\n";
         for (change, says) in [
             (&renew, LINK),
             (&on_net0(Setting::Dhcp), EITHER),
-            (&fixed, EITHER),
+            (&fixed, DOWN),
             (&on_net0(Setting::Down), ""),
             (&Change::Save, ""),
         ] {
