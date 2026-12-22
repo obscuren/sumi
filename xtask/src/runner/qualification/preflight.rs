@@ -328,7 +328,7 @@ fn guest_graph(
     manifest: &str,
     out: &Path,
 ) -> Result<(), String> {
-    let mut cmd = crate::std_toolchain::build_command(root, tools, Path::new(manifest), out);
+    let mut cmd = crate::std_toolchain::build_command(root, tools, Path::new(manifest), out)?;
     let status = cmd
         .args([
             "--offline",

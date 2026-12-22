@@ -55,6 +55,7 @@ members = [
     "sumi-glyphs",
     "sumi-posix",
     "sumi-term",
+    "sumi-tls",
     "termtest",
     "tools",
     "ttytest",
@@ -88,6 +89,7 @@ default-members = [
     "sumi-exchange",
     "sumi-glyphs",
     "sumi-term",
+    "sumi-tls",
     "tools",
 ]
 
@@ -95,6 +97,10 @@ default-members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+
+# `ring` knows no Sumi: the vendored copy does (invariant T11, `third_party/ring/SUMI.md`).
+[patch.crates-io]
+ring = { path = "../third_party/ring" }
 
 [profile.release]
 panic = "abort"

@@ -13,9 +13,12 @@
 //! xtask never runs `rustup` to install anything: without the nightly (or its `rust-src`) it
 //! fails with the command that installs it.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::doctor::{CLANG, LlvmTools};
 
 /// The overlay, relative to the repository root.
 const OVERLAY: &str = "third_party/rust-std-sumi";
@@ -363,7 +366,7 @@ impl Fnv {
 /// The cargo command that builds `user-std/` with `toolchain` for `x86_64-unknown-sumi`,
 /// release, without debuginfo, into `target/user-std` (position-independent, linked by
 /// `user-std.ld`); the caller adds what to build.
-fn cargo_build(root: &Path, toolchain: &Toolchain) -> Command {
+fn cargo_build(root: &Path, toolchain: &Toolchain) -> Result<Command, String> {
     build_command(
         root,
         toolchain,
@@ -372,12 +375,43 @@ fn cargo_build(root: &Path, toolchain: &Toolchain) -> Command {
     )
 }
 
+/// What the `cc` crate reads to compile the C and assembly of a crate's build script (`ring`'s:
+/// `third_party/ring/SUMI.md`) for `<arch>-unknown-sumi`: the compiler, its flags and the
+/// archiver. The Mac's clang knows no Sumi, so it compiles for [`Guest::c_target`], as it does
+/// Sumi's other C (`crate::c`). `-U__musl__`: where that is defined, clang's own `<stddef.h>`
+/// looks for the system's, which a freestanding build does not have.
+/// `-fstack-clash-protection`: a function with a large frame touches each page of it in turn,
+/// so the guard page below the stack cannot be jumped over (invariant M10). clang drops that
+/// flag for targets it does not support it on (`-none-elf`, say) with only a warning, which
+/// cargo hides: `-Werror=unused-command-line-argument` makes that an error. No red zone on x86,
+/// as in Sumi's Rust target.
+///
+/// [`Guest::c_target`]: crate::guest::Guest::c_target
+pub fn c_compiler(guest: crate::guest::Guest, tools: &LlvmTools) -> Vec<(String, OsString)> {
+    let mut flags = format!(
+        "--target={} -U__musl__ -ffreestanding -fPIC -fstack-clash-protection -Werror=unused-command-line-argument",
+        guest.c_target()
+    );
+    if guest == crate::guest::Guest::X86 {
+        flags.push_str(" -mno-red-zone");
+    }
+    let name = |var: &str| format!("{var}_{}_unknown_sumi", guest.name());
+    vec![
+        (name("CC"), CLANG.into()),
+        (name("CFLAGS"), flags.into()),
+        (name("AR"), tools.ar.clone().into()),
+    ]
+}
+
+/// The cargo command that builds the workspace or package of `manifest` with `toolchain` into
+/// `output`, as [`cargo_build`] builds `user-std/`; an error if the LLVM tools are missing
+/// ([`c_compiler`]).
 pub(crate) fn build_command(
     root: &Path,
     toolchain: &Toolchain,
     manifest: &Path,
     output: &Path,
-) -> Command {
+) -> Result<Command, String> {
     let script = root.join(OVERLAY).join("user-std.ld");
     let mut cmd = Command::new("rustup");
     cmd.current_dir(root)
@@ -409,11 +443,12 @@ pub(crate) fn build_command(
         )
         .env("CARGO_PROFILE_RELEASE_DEBUG", "false")
         .env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
+        .envs(c_compiler(toolchain.guest, &LlvmTools::find()?))
         // The stable toolchain's, from `cargo xtask`: not for this cargo.
         .env_remove("CARGO")
         .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("CARGO_ENCODED_RUSTFLAGS");
-    cmd
+    Ok(cmd)
 }
 
 /// Builds the `std` programs `packages` (`(package, bin)` pairs) of `user-std/` for
@@ -428,7 +463,7 @@ pub fn build(
     libs: &[String],
     image: crate::image::Ramdisk,
 ) -> Result<PathBuf, String> {
-    let mut cmd = cargo_build(root, toolchain);
+    let mut cmd = cargo_build(root, toolchain)?;
     if crate::sdk::acceptance::enabled() && packages.contains(&("appd", "appd")) {
         cmd.args(["--features", "appd/application-check"]);
     }
@@ -449,7 +484,7 @@ pub fn build(
     }
     run(&mut cmd)?;
     if !libs.is_empty() {
-        let mut cmd = cargo_build(root, toolchain);
+        let mut cmd = cargo_build(root, toolchain)?;
         for p in libs {
             cmd.args(["-p", p]);
         }
@@ -745,7 +780,7 @@ mod tests {
             nightly: "nightly-2026-12-01".into(),
             sysroot: PathBuf::from("/repo/target/sumi/toolchain/copy"),
         };
-        let cmd = cargo_build(root, &toolchain);
+        let cmd = cargo_build(root, &toolchain).unwrap();
         let rustflags = cmd
             .get_envs()
             .find(|(k, _)| *k == "RUSTFLAGS")
@@ -757,6 +792,55 @@ mod tests {
             rustflags,
             "-C link-arg=-T/repo/third_party/rust-std-sumi/user-std.ld -C link-arg=-zpack-relative-relocs"
         );
+    }
+
+    /// Phase 12 part B: C and assembly in a `user-std` crate's build script (`ring`'s) are
+    /// compiled as Sumi's other C is: for the guest, position-independent, with every page of a
+    /// large frame touched (M10), and no flag dropped without an error.
+    #[test]
+    fn c_compiler_is_set_for_both_targets() {
+        let tools = LlvmTools {
+            ar: "/llvm/llvm-ar".into(),
+            nm: "/llvm/llvm-nm".into(),
+            objdump: "/llvm/llvm-objdump".into(),
+        };
+        let set = |guest| {
+            c_compiler(guest, &tools)
+                .into_iter()
+                .map(|(k, v)| (k, v.into_string().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let want = |arch: &str, flags: &str| {
+            [("CC", "clang"), ("CFLAGS", flags), ("AR", "/llvm/llvm-ar")]
+                .map(|(k, v)| (format!("{k}_{arch}_unknown_sumi"), v.to_string()))
+        };
+        assert_eq!(
+            set(crate::guest::Guest::X86),
+            want(
+                "x86_64",
+                "--target=x86_64-unknown-linux-musl -U__musl__ -ffreestanding -fPIC -fstack-clash-protection -Werror=unused-command-line-argument -mno-red-zone"
+            )
+        );
+        assert_eq!(
+            set(crate::guest::Guest::Arm),
+            want(
+                "aarch64",
+                "--target=aarch64-unknown-linux-musl -U__musl__ -ffreestanding -fPIC -fstack-clash-protection -Werror=unused-command-line-argument"
+            )
+        );
+        // Every `user-std` build has them.
+        for guest in [crate::guest::Guest::X86, crate::guest::Guest::Arm] {
+            let toolchain = Toolchain {
+                guest,
+                ..toolchain()
+            };
+            let cmd = cargo_build(Path::new("/repo"), &toolchain).unwrap();
+            let (_, env) = parts(&cmd);
+            for (key, value) in c_compiler(guest, &LlvmTools::find().unwrap()) {
+                let value = value.into_string().unwrap();
+                assert!(env.contains(&(key.clone(), Some(value))), "{key}: {env:?}");
+            }
+        }
     }
 
     /// `fude-check` checks brush-core and brush-builtins for Sumi offline, with `getrandom`'s

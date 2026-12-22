@@ -21,7 +21,7 @@ pub(crate) fn editor_files(
     let project = root.join("apps/Edit");
     let tools = std_toolchain::ensure_for(root, guest)?;
     let out = project.join(if slow { "target/slow-storage" } else { "target" });
-    let mut build = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out);
+    let mut build = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)?;
     if slow {
         build.args(["--features", "slow-storage-test"]);
     }
@@ -89,7 +89,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     };
     let tools = std_toolchain::ensure_for(&root, guest)?;
     let output = project.join("target");
-    let status = std_toolchain::build_command(&root, &tools, &manifest, &output)
+    let status = std_toolchain::build_command(&root, &tools, &manifest, &output)?
         .args(["--bin", name])
         .status()
         .map_err(|e| format!("building {name}: {e}"))?;

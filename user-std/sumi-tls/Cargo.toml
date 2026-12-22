@@ -1,0 +1,24 @@
+[package]
+name = "sumi-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# TLS for Sumi's programs (phase 12 https design §5): `rustls` over `ring`, with random numbers
+# from the kernel on Sumi. A library with host tests.
+
+[dependencies]
+# Without the default features, which would bring in `aws-lc-rs`. `ring` is the workspace's
+# vendored copy (`[patch.crates-io]`, invariant T11).
+rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+
+# `ring` gets its random numbers through `getrandom` 0.2, which knows no Sumi: `src/random.rs`
+# gives it the kernel's.
+[target.'cfg(target_os = "sumi")'.dependencies]
+getrandom = { version = "0.2.17", features = ["custom"] }
+sumi-sys = { path = "../../user/sumi-sys" }
+
+# `target_os = "sumi"` is the custom target's: the host's `rustc` does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

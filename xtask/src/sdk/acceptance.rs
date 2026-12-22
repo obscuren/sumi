@@ -42,7 +42,7 @@ caller="user"
             fs::write(spec, manifest).map_err(|e| e.to_string())?;
         }
         let out = root.join(crate::boot_parent(guest)).join("sketch-target");
-        let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)
+        let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)?
             .args(["--bin", name])
             .status()
             .map_err(|e| e.to_string())?;

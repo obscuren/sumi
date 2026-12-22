@@ -254,6 +254,7 @@ const LINUX_ABI: &[&str] = &[
     "linux",
     "redox",
     "solaris",
+    "sumi",
 ];
 
 const WIN32N: &str = "win32n";
@@ -594,6 +595,7 @@ fn configure_cc(c: &mut cc::Build, target: &Target, c_root_dir: &Path, include_d
     // Allow cross-compiling without a target sysroot for these targets.
     if (target.arch == WASM32)
         || (target.os == "linux" && target.env == "musl" && target.arch != X86_64)
+        || target.os == "sumi"
     {
         // TODO: Expand this to non-clang compilers in 0.17.0 if practical.
         if compiler.is_like_clang() {

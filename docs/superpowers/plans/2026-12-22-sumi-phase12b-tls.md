@@ -67,13 +67,14 @@ else.
 - On Sumi `getrandom` 0.2 gets its bytes from the kernel's `random_get`, as Fude's does.
 - `std_toolchain::c_compiler(guest, tools) -> Vec<(String, OsString)>`: `CC_…`, `CFLAGS_…` and
   `AR_…` for `<arch>_unknown_sumi`, used by `build_command` and so by every `user-std` build.
-  `CFLAGS`: `--target=` with `guest.c_target()`, the target of Sumi's other C code, then
-  `-ffreestanding -fPIC -fstack-clash-protection -Werror=unused-command-line-argument`, and
-  `-mno-red-zone` on x86. `-fstack-clash-protection` keeps a large frame from jumping the guard
-  page, as in every C program for Sumi (`xtask/src/c.rs`, M10). `clang` ignores it for the
-  `-none-elf` targets the trial used, and the last flag makes such a silence an error. `AR` is
-  `LlvmTools::find()`'s `ar`. `build_command` then answers a `Result`, and its callers (`sdk.rs`
-  too) pass the error on. Fude's and kibi's builds do not use it and stay as they are.
+  `CFLAGS`: `--target=` with `guest.c_target()`, the target of Sumi's other C code, `-U__musl__`
+  (else clang's own `<stddef.h>` looks for a system header that is not there), then `-ffreestanding
+  -fPIC -fstack-clash-protection -Werror=unused-command-line-argument`, and `-mno-red-zone` on x86.
+  `-fstack-clash-protection` keeps a large frame from jumping the guard page, as in every C program
+  for Sumi (`xtask/src/c.rs`, M10). `clang` ignores it for the `-none-elf` targets the trial used,
+  and the last flag makes such a silence an error. `AR` is `LlvmTools::find()`'s `ar`.
+  `build_command` then answers a `Result`, and its callers (`sdk.rs` too) pass the error on. Fude's
+  and kibi's builds do not use it and stay as they are.
 
 - [ ] Vendor `ring` 0.17.14: unpack the `.crate` in the Cargo cache (`registry/cache`; the unpacked
       copy in `registry/src` has a file of Cargo's own). Its sha256 is
