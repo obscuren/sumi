@@ -18,7 +18,7 @@
 //! `getuid`, `geteuid`, `getgid` and `getegid` (the uid and gid the kernel stamps on the
 //! process's messages; the real and the effective id are one, Sumi has no set-uid files),
 //! `arch_prctl` (`ARCH_SET_FS` only), `set_tid_address`, `clock_gettime` (the monotonic
-//! clocks; the real-time ones from `/dev/rtc0`, read once), `exit_group`, `openat`
+//! clocks; the real-time ones ask the kernel's wall clock each time), `exit_group`, `openat`
 //! (`AT_FDCWD`, or an absolute path) and `getrandom`; since phase 7.8 `chmod`, `umask` and
 //! `readlink` (below; `fchmod` stays unanswered). `madvise` and `mremap` are `ENOSYS`
 //! quietly (musl copes). Anything else is `ENOSYS`, written once per number to stderr as
@@ -493,8 +493,9 @@ pub trait Os: Space {
     fn rename(&mut self, road: Road, dir: &str, from: &str, to: &str) -> Result<(), Errno>;
     /// The monotonic clock, in nanoseconds since boot.
     fn monotonic_ns(&mut self) -> u64;
-    /// The wall-clock time at boot, in nanoseconds since 1970 (0 if it cannot be read).
-    fn wall_at_boot_ns(&mut self) -> u64;
+    /// The wall-clock time now, in nanoseconds since 1970 (the time since boot when the
+    /// system has no date).
+    fn wall_ns(&mut self) -> u64;
     /// Sleeps until the monotonic clock reaches `deadline_ns`.
     fn sleep_until(&mut self, deadline_ns: u64);
     /// Fills `buf` with random bytes.
@@ -544,8 +545,6 @@ pub struct Posix<O: Os> {
     traced: BTreeSet<i64>,
     /// The unknown numbers already written to stderr.
     warned: BTreeSet<i64>,
-    /// The wall clock at boot, read at the first real-time `clock_gettime`.
-    wall_at_boot: Option<u64>,
     /// The termios the process last set (`TCSETS`); Linux's cooked defaults until then.
     termios: Option<Termios>,
     /// Whether `sumi_interrupt_fd` has given its descriptor.
@@ -768,7 +767,6 @@ impl<O: Os> Posix<O> {
             trace,
             traced: BTreeSet::new(),
             warned: BTreeSet::new(),
-            wall_at_boot: None,
             termios: None,
             interrupts: false,
             umask: UMASK_AT_START,
@@ -1093,19 +1091,12 @@ impl<O: Os> Posix<O> {
             nr::ARCH_PRCTL if a[0] == ARCH_SET_FS => self.os.set_fs_base(a[1]).map(|()| 0),
             nr::ARCH_PRCTL => Err(EINVAL),
             nr::CLOCK_GETTIME => {
-                let now = self.os.monotonic_ns();
                 let ns = match a[0] {
                     CLOCK_MONOTONIC
                     | CLOCK_MONOTONIC_RAW
                     | CLOCK_MONOTONIC_COARSE
-                    | CLOCK_BOOTTIME => now,
-                    CLOCK_REALTIME | CLOCK_REALTIME_COARSE => {
-                        let os = &mut self.os;
-                        let boot = *self
-                            .wall_at_boot
-                            .get_or_insert_with(|| os.wall_at_boot_ns());
-                        boot.saturating_add(now)
-                    }
+                    | CLOCK_BOOTTIME => self.os.monotonic_ns(),
+                    CLOCK_REALTIME | CLOCK_REALTIME_COARSE => self.os.wall_ns(),
                     _ => return Err(EINVAL),
                 };
                 let mut ts = [0u8; 16];

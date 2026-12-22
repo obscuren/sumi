@@ -10,9 +10,10 @@
 //! 3. Measures the copies and logs `copy: frame N ms, xS N ms` ([`dispd::copy::measure`], each
 //!    start: ruling H23), clears the screen area and draws the status row.
 //! 4. Opens `/dev/kbd0` and `/dev/mouse0` (`open_wait`, 10 s each; logs `keyboard open` and
-//!    `mouse open`) and `/dev/rtc0` (`open_wait`, 10 s, then closed: it is there when
-//!    `SystemTime::now` reads it, once). The wall clock is that reading plus the monotonic
-//!    clock since; the row's clock is redrawn on each minute.
+//!    `mouse open`) and waits up to 10 s for the kernel's wall clock to be set. After that it
+//!    asks the kernel whenever it needs the time, so a clock that is set or changed meanwhile
+//!    is followed; the row's clock is redrawn on each minute. Without a date the row counts
+//!    from 1970.
 //! 5. Serves on `outgoing` (`serve::Server`): an open of `""` is a screen connection
 //!    (`/svc/display`); the node `marks` (an open with `NODE`, only from its supervisor: `nsd`
 //!    forwards no `NODE` open) and an open of `""` on that node's connection is the marks

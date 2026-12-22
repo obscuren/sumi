@@ -111,14 +111,11 @@ impl Task {
             c.env("SUMI_TERMINAL", "1");
         }
         if channel_name == "bar" {
-            let epoch = crate::consent::clock_sample(view).map_err(err)?;
             let zone =
                 sumi_config::console::load(std::fs::read(sumi_config::console::PATH).map_err(err))
                     .0
                     .timezone;
-            c.env("SUMI_BOOT_UTC", epoch.to_string())
-                .env("TZ", zone.to_string())
-                .env("USER", "root");
+            c.env("TZ", zone.to_string()).env("USER", "root");
         }
         if let Some(window) = window {
             c.handle(

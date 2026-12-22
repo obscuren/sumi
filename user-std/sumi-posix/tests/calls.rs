@@ -135,6 +135,8 @@ struct Fake {
     chmods: Vec<(String, u16)>,
     /// What [`Os::set_mode`] answers instead of working.
     refuse_set_mode: Option<i32>,
+    /// The system's wall time now ([`Os::wall_ns`]).
+    wall: u64,
 }
 
 impl Fake {
@@ -142,6 +144,7 @@ impl Fake {
         let mut f = Fake {
             next: 100,
             next_addr: 0x2000_0000_0000,
+            wall: 1_700_000_005_000_000_123,
             ..Fake::default()
         };
         f.dirs = vec!["/".into(), "/tmp".into(), "/boot".into()];
@@ -484,8 +487,8 @@ impl Os for Fake {
         5_000_000_123
     }
 
-    fn wall_at_boot_ns(&mut self) -> u64 {
-        1_700_000_000_000_000_000
+    fn wall_ns(&mut self) -> u64 {
+        self.wall
     }
 
     fn sleep_until(&mut self, deadline_ns: u64) {
@@ -1155,6 +1158,32 @@ fn time_sleep_and_randomness() {
         9
     );
     assert_eq!(r, [7; 9]);
+}
+
+/// Phase 12 part A: the real-time clocks are asked at every call, so a program that has read
+/// the time before sees a clock that was set since, whichever way it moved.
+#[test]
+fn realtime_follows_a_changed_clock() {
+    let mut p = posix();
+    let mut ts = [0i64; 2];
+    let mut read = |p: &mut Posix<Fake>, clock: u64| {
+        assert_eq!(
+            call(p, nr::CLOCK_GETTIME, &[clock, ts.as_mut_ptr() as u64]),
+            0
+        );
+        ts
+    };
+    // 0 is `CLOCK_REALTIME`, 5 `CLOCK_REALTIME_COARSE`, 1 `CLOCK_MONOTONIC`.
+    assert_eq!(read(&mut p, 0), [1_700_000_005, 123]);
+    for (wall, want) in [
+        (1_800_000_000_000_000_007, [1_800_000_000, 7]),
+        (1_790_000_000_000_000_000, [1_790_000_000, 0]),
+    ] {
+        p.os_mut().wall = wall;
+        assert_eq!(read(&mut p, 0), want);
+        assert_eq!(read(&mut p, 5), want);
+        assert_eq!(read(&mut p, 1), [5, 123]);
+    }
 }
 
 /// Final review F-M4: an object of C's that would run past the end of memory is `EFAULT`,

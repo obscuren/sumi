@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dispd::copy::{self, Image};
 use dispd::outbox::{Delivered, Outbox, Unsent};
@@ -31,7 +31,7 @@ use sumi_rt::{
     SIG_SIGNALED, WAIT_FOREVER, bootstrap, channel_create, channel_read, channel_write, clock_get,
     deadline_after, debug_format, debug_write, framebuffer_claim, handle_close, handle_duplicate,
     ns, port_create, port_wait, random_get, rights, timer_create, timer_set, vm, vmo_create,
-    vmo_create_charged, vmo_read, wait_async, wait_one,
+    vmo_create_charged, vmo_read, wait_async, wait_one, wall_clock_wait,
 };
 use sumi_style::{ANSI, BAR_HEIGHT_PX, FONT_MONO_PX, Rgb, TERM_BG};
 
@@ -81,7 +81,7 @@ mod power;
 mod prompt;
 mod startup_key;
 
-use devices::{open_device, wall_clock};
+use devices::{open_device, wait_for_clock, wall};
 
 pub fn main() -> ExitCode {
     let worker = std::thread::Builder::new()
@@ -227,9 +227,6 @@ struct Display {
     announcements: Vec<status::Announcement>,
     pixels: BTreeMap<u8, Pixels>,
     devices: [Device; 2],
-    /// The wall clock: Unix seconds at the monotonic time `mono_ns`.
-    wall_s: i64,
-    mono_ns: u64,
     minute: Handle,
     retry: Handle,
     retry_watched: bool,
@@ -334,14 +331,14 @@ impl Display {
 
     /// Unix seconds now.
     fn now_s(&self) -> i64 {
-        let since = clock_get().saturating_sub(self.mono_ns) / SECOND;
-        self.wall_s.saturating_add(since as i64)
+        wall().as_secs() as i64
     }
 
-    /// Arms the minute timer for the next minute of the wall clock.
+    /// Arms the minute timer for the next minute of the wall clock, from the time as it is now.
+    /// Timers follow the monotonic clock, so when the clock is set meanwhile the row may show
+    /// the old time until this one fires, a minute at most; then it is right again.
     fn arm_minute(&self) {
-        let into = self.now_s().rem_euclid(60) as u64;
-        let at = deadline_after((60 - into) * SECOND);
+        let at = deadline_after(status::to_next_minute(wall()).as_nanos() as u64);
         let armed = timer_set(self.minute, at)
             .and_then(|()| wait_async(self.minute, SIG_SIGNALED, self.port, KEY_MINUTE));
         if let Err(e) = armed {
@@ -382,13 +379,16 @@ impl Display {
             w: self.width,
             h: BAR,
         });
+        // One reading of each clock for all of the row: a countdown's end is the time now and
+        // what the monotonic clock says is left, so it follows a clock that is set meanwhile.
+        let (mono, now) = (clock_get(), self.now_s());
         // Phase 9.11 K1 (V03-1): on F6 while the protected form is up, the login screen's
         // desktop-style bar replaces the status row; it keeps the row's `■ login` (D8).
-        let desk = status::desk_clock(self.now_s(), &self.settings.timezone);
+        let desk = status::desk_clock(now, &self.settings.timezone);
         if let Some(mut bar) = dispd::login::Bar::of(&self.state, &self.settings.hostname, &desk) {
             bar.notice = self
                 .countdown
-                .map(|c| c.label(clock_get(), self.now_s(), &self.settings.timezone));
+                .map(|c| c.label(mono, now, &self.settings.timezone));
             dispd::login::draw_bar(
                 &bar,
                 &mut self.text,
@@ -399,10 +399,10 @@ impl Display {
                 bands.row.start,
             );
         } else {
-            let clock = status::clock(self.now_s(), &self.settings.timezone);
+            let clock = status::clock(now, &self.settings.timezone);
             let mut row = status::row(&self.state, &self.settings.hostname, &clock);
             if let Some(c) = self.countdown {
-                c.add(&mut row, clock_get(), self.now_s(), &self.settings.timezone);
+                c.add(&mut row, mono, now, &self.settings.timezone);
             }
             status::draw(
                 &row,
@@ -781,31 +781,6 @@ impl Handler for Display {
                 if owner != info.stamp || !handles.is_empty() {
                     return Some(Reply::status(&header, BAD_MESSAGE));
                 }
-                // The session issuer can seed a clock without delegating a
-                // device or granting the component this private endpoint.
-                if header.ordinal == sumi_proto::rtc::GET_TIME {
-                    if header.status != OK
-                        || header.flags != 0
-                        || sumi_proto::rtc::GetTime::decode(msg).is_err()
-                    {
-                        return Some(Reply::status(&header, BAD_MESSAGE));
-                    }
-                    let mut b = [0; 32];
-                    let sample = sumi_proto::rtc::Time {
-                        unix_seconds: self.now_s(),
-                        nanos: 0,
-                    };
-                    let Ok(n) = sample.encode(&mut b) else {
-                        return Some(Reply::status(&header, BAD_MESSAGE));
-                    };
-                    if set_txid(&mut b, header.txid).is_err() {
-                        return Some(Reply::status(&header, BAD_MESSAGE));
-                    }
-                    return Some(Reply {
-                        bytes: b[..n].to_vec(),
-                        handles: Vec::new(),
-                    });
-                }
                 self.ask_consent(conn, header, msg)
                     .err()
                     .map(|s| Reply::status(&header, s))
@@ -1136,8 +1111,6 @@ fn run() -> u8 {
                 generation: 0,
             },
         ],
-        wall_s: 0,
-        mono_ns: clock_get(),
         minute,
         retry,
         retry_watched: false,
@@ -1193,15 +1166,14 @@ fn run() -> u8 {
             d.later(i);
         }
     }
-    let (wall_s, mono_ns) = wall_clock(log, view);
-    d.wall_s = wall_s;
-    d.mono_ns = mono_ns;
-    let clock = status::clock(wall_s, &d.settings.timezone);
+    wait_for_clock(log);
+    let now = d.now_s();
+    let clock = status::clock(now, &d.settings.timezone);
     let _ = debug_format(
         log,
         format_args!(
             "the time is {clock} {}",
-            d.settings.timezone.local(wall_s).abbreviation
+            d.settings.timezone.local(now).abbreviation
         ),
     );
     if splash.is_none() {

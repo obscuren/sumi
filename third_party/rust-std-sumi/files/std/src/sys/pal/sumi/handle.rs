@@ -45,7 +45,7 @@ impl Drop for OwnedHandle {
 /// `AccessDenied` counts as "not held"; any other error is returned.
 pub(crate) fn duplicate(h: Handle) -> Result<OwnedHandle, Error> {
     let mut held = 0;
-    // One step per defined right (13).
+    // One step per defined right.
     for bit in 0..rights::ALL.count_ones() {
         let right = 1u32 << bit;
         match sumi_sys::handle_duplicate(h, right) {

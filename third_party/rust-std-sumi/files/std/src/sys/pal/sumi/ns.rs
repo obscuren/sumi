@@ -21,9 +21,8 @@
 //!   a late reply, is dropped). One thread at a time makes requests on a connection: its
 //!   owner (`File`, `ReadDir`, stdin) holds a lock or a `&mut` while it does.
 //! - **Waits** have no deadline, as a read of a file does not on Unix; a server that is gone
-//!   ends them (`PeerClosed`, `BrokenPipe`). The exceptions are the PAL's own read of the
-//!   wall clock (`time.rs`, ruling H20), which uses [`open_until`] and [`call_until`], and
-//!   `TcpStream::connect_timeout` (`net.rs`), whose open of `/svc/net` uses [`open_until`].
+//!   ends them (`PeerClosed`, `BrokenPipe`). The exception is `TcpStream::connect_timeout`
+//!   (`net.rs`), whose open of `/svc/net` uses [`open_until`].
 //! - **Statuses** map to `io::ErrorKind`s ([`status_error`]).
 
 use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
@@ -89,8 +88,7 @@ pub fn open_flags_mode(path: &str, flags: u32, mode: u16) -> io::Result<(OwnedHa
 }
 
 /// [`open_flags`] giving up (`TimedOut`) once the monotonic clock reaches `deadline`
-/// ([`WAIT_FOREVER`]: never). For the PAL's own clock read (ruling H20) and
-/// `TcpStream::connect_timeout`.
+/// ([`WAIT_FOREVER`]: never). For `TcpStream::connect_timeout`.
 pub(crate) fn open_until(path: &str, flags: u32, deadline: u64) -> io::Result<(OwnedHandle, u32)> {
     open_mode_until(path, flags, CREATE_MODE, deadline)
 }
@@ -192,18 +190,8 @@ static NEXT_TXID: AtomicU32 = AtomicU32::new(1);
 /// `reply`; the reply's length. A reply whose status is not `OK` is that status's error. Any
 /// handles that come with the reply are closed.
 pub(crate) fn call(conn: Handle, request: &mut [u8], reply: &mut [u8]) -> io::Result<usize> {
-    call_until(conn, request, reply, WAIT_FOREVER)
-}
-
-/// [`call`], giving up (`TimedOut`) once the monotonic clock reaches `deadline`.
-pub(crate) fn call_until(
-    conn: Handle,
-    request: &mut [u8],
-    reply: &mut [u8],
-    deadline: u64,
-) -> io::Result<usize> {
     let mut handles = [Handle(0); MSG_MAX_HANDLES];
-    let (len, count) = call_with(conn, request, None, reply, &mut handles, deadline)?;
+    let (len, count) = call_with(conn, request, None, reply, &mut handles)?;
     close(&handles[..count]);
     Ok(len)
 }
@@ -217,7 +205,6 @@ fn call_with(
     give: Option<OwnedHandle>,
     reply: &mut [u8],
     keep: &mut [Handle; MSG_MAX_HANDLES],
-    deadline: u64,
 ) -> io::Result<(usize, usize)> {
     let txid = loop {
         // Relaxed: only uniqueness matters, which the atomic increment gives on any core.
@@ -249,7 +236,7 @@ fn call_with(
                 (info.handles as usize).min(MSG_MAX_HANDLES),
             ),
             Err(Error::ShouldWait) => {
-                sumi_sys::wait_one(conn, SIG_READABLE | SIG_PEER_CLOSED, deadline)
+                sumi_sys::wait_one(conn, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)
                     .map_err(error)?;
                 continue;
             }
@@ -291,7 +278,6 @@ pub(crate) fn get_vmo(conn: Handle) -> io::Result<(OwnedHandle, u64)> {
         Some(quota),
         &mut reply,
         &mut handles,
-        WAIT_FOREVER,
     )?;
     let got: Vec<OwnedHandle> = handles[..count]
         .iter()
@@ -318,14 +304,7 @@ pub(crate) fn get_slice(conn: Handle) -> io::Result<(Option<OwnedHandle>, u64)> 
     let n = GetSlice.encode(&mut request).map_err(status_error)?;
     let mut reply = [0u8; HEADER_LEN + 8];
     let mut handles = [Handle(0); MSG_MAX_HANDLES];
-    let (len, count) = call_with(
-        conn,
-        &mut request[..n],
-        None,
-        &mut reply,
-        &mut handles,
-        WAIT_FOREVER,
-    )?;
+    let (len, count) = call_with(conn, &mut request[..n], None, &mut reply, &mut handles)?;
     let mut got: Vec<OwnedHandle> = handles[..count]
         .iter()
         .map(|h| OwnedHandle::from_raw(h.0))
@@ -363,7 +342,6 @@ pub(crate) fn get_snapshot(conn: Handle) -> io::Result<(Option<OwnedHandle>, u64
         Some(quota),
         &mut reply,
         &mut handles,
-        WAIT_FOREVER,
     )?;
     let mut got: Vec<OwnedHandle> = handles[..count]
         .iter()

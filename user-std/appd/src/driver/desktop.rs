@@ -481,10 +481,7 @@ impl Driver {
             if self.desktop.as_ref().is_some_and(|d| d.doom) {
                 cmd.env("SUMI_SHORTCUT", "Doom");
             }
-            cmd.env("USER", env("USER")?).env("TZ", env("TZ")?).env(
-                "SUMI_BOOT_UTC",
-                crate::consent::clock_sample(self.view)?.to_string(),
-            );
+            cmd.env("USER", env("USER")?).env("TZ", env("TZ")?);
         }
         let child = cmd.spawn().map_err(|_| Error::Invalid)?;
         let mut ids = [0; 2];

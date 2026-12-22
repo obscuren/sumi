@@ -322,7 +322,7 @@ program could ask for).
   (`opens_outrun_the_queue`: 80 opens at once). Requests on an opened connection (`Stat`,
   `Read`, `ReadDir`, `GetVmo`, `GetSlice`, and the writes below) carry a fresh `txid`, and a reply with another one is dropped.
   Waits have no deadline, as a read on Unix; a server that is gone ends them (the one
-  exception is the wall-clock read, see Time). Statuses map to
+  exception is the open of `/svc/net` by `TcpStream::connect_timeout`). Statuses map to
   `ErrorKind`s:
   `NOT_FOUND` `NotFound`, `NOT_DIR` `NotADirectory`, `BAD_PATH` `InvalidInput`,
   `ACCESS_DENIED` `PermissionDenied`, `UNSUPPORTED` `Unsupported`, `BUSY` `ResourceBusy`,
@@ -514,17 +514,14 @@ program could ask for).
   block straight from `std`'s heap is still given apart from the global allocations and
   `sumi-rt`'s.
 - **Time.** `Instant` is `clock_get`'s monotonic time since boot. `SystemTime::now()` is the
-  wall clock: the first call in a process reads `/dev/rtc0` (`GetTime`, plan 7c Task 1) once,
-  under a `OnceLock`, and every call is that reading less the monotonic time then, plus the
-  monotonic time now. The read (the open and the request together) has a deadline of 1 s
-  (ruling H20: a clock read must not block a program, so `ns.rs` has `open_until` and
-  `call_until`, the only waits with a deadline); a missing `ns` or `/dev/rtc0`, a gone or slow
-  driver, or an answer that is no time falls back to `UNIX_EPOCH` plus the monotonic clock,
-  quietly, and the `OnceLock` keeps that answer: such a process keeps 1970 times until it
-  restarts. Other threads that call `SystemTime::now()` while the first read runs wait for
-  it in the `OnceLock`, up to the same 1 s. The CMOS clock counts whole seconds and the
-  driver assumes years 2000 to 2099; a torn or stuck reading of the chip is `IO`, which
-  falls back the same way.
+  kernel's wall clock (`wall_clock_get`; phase 12 part A), asked at each call and kept nowhere
+  in the process. It needs no handle and no `ns`, so it works in a program with an empty view,
+  and it never waits. A program that runs for long follows a clock that is set or changed
+  meanwhile, so two readings may go either way: measure with `Instant`. While nobody has set
+  the clock yet (`ShouldWait`: early in the start of the system), or when the system has no
+  date, it gives `UNIX_EPOCH` plus the monotonic clock, quietly, because it cannot fail; the
+  next call asks again. A program that starts that early and needs the date waits for it with
+  `sumi_rt::wall_clock_wait`.
 - **Threads** (`thread.rs`). `Thread::new` maps one fill-on-touch memory object in `std`'s
   zone: the stack (the asked size in whole pages, 64 KiB to 256 MiB; `std`'s default is
   2 MiB, as on Linux), then the thread-local area (`.tdata` copied, `.tbss` zeroed, the

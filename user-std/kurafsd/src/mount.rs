@@ -1,4 +1,4 @@
-//! The start (crate docs, items 1 and 2): the wall clock read once, the pool on `/dev/blk0`'s
+//! The start (crate docs, items 1 and 2): the wait for the wall clock, the pool on `/dev/blk0`'s
 //! Kura partition opened read-write or, with `mount_read_only`, read-only (and then opted in to
 //! keeping its findings in memory), with bounded retries of a transient failure and the
 //! report of a start that gave no pool (6J-4a, `decide::next_step`), the files read from it,
@@ -16,7 +16,7 @@ use sumi_kurafs_serve::{Fs, SkelEntry};
 use sumi_proto::Status;
 use sumi_proto::storage::StorageReport;
 use sumi_rt::supervise::StatusName;
-use sumi_rt::{Handle, deadline_after, debug_format, debug_write, handle_close, ns};
+use sumi_rt::{Handle, deadline_after, debug_format, debug_write, wall_clock_wait};
 
 use crate::admins::Admins;
 use crate::blk::{BlkDisk, Channel, NORMAL_BLK_FLAGS, RESCUE_BLK_FLAGS, open_blk0};
@@ -26,8 +26,8 @@ use crate::rescue::{RescueDisk, Served, open_read_only};
 const SECOND: u64 = 1_000_000_000;
 /// How long `/dev/blk0` may take to appear.
 const BLK_WAIT_NS: u64 = 5 * SECOND;
-/// How long the wall clock may take to appear (as `ramfsd`).
-const RTC_WAIT_NS: u64 = 2 * SECOND;
+/// How long the wall clock may take to be set (as `ramfsd`).
+const CLOCK_WAIT_NS: u64 = 2 * SECOND;
 /// `privd`'s policy: its `kura.maintenance` rule names who gets Damage alerts.
 const POLICY: &str = "/boot/etc/policy.conf";
 /// Where a new home's start files come from, and the ones it copies.
@@ -54,7 +54,7 @@ pub type PoolDisk = crate::device::Device;
 /// below a disk that refuses every write (`rescue::ReadOnlyDisk`).
 pub type RescuePoolDisk = RescueDisk<BlkDisk<Channel>>;
 
-/// Nanoseconds since 1970 now (since boot if the wall clock was not read).
+/// Nanoseconds since 1970 now (since boot while the system has no date).
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -68,22 +68,13 @@ pub fn random_id() -> Result<[u8; 16], Status> {
     Ok(id)
 }
 
-/// Reads the wall clock once, after waiting for `/dev/rtc0` (std keeps its first reading).
-pub fn read_clock(log: Handle) {
-    let rtc = ns::root().map(|view| {
-        let got = ns::open_wait(view, "/dev/rtc0", 0, deadline_after(RTC_WAIT_NS));
-        let _ = handle_close(view);
-        got
-    });
-    match rtc {
-        Some(Ok((conn, _))) => {
-            let _ = handle_close(conn);
-        }
-        _ => {
-            let _ = debug_write(log, "no wall clock: file times count from 1970");
-        }
+/// Waits until the kernel has the date or knows that there is none (`clockd`), so that the
+/// first times given are right. [`now`] asks the kernel each time: a clock set later than this
+/// wait is followed too.
+pub fn wait_for_clock(log: Handle) {
+    if wall_clock_wait(deadline_after(CLOCK_WAIT_NS)).is_none() {
+        let _ = debug_write(log, "no wall clock: file times count from 1970");
     }
-    let _ = SystemTime::now();
 }
 
 /// The pool, in `Fs`, read-only when `read_only` (the test argument), with its line logged;

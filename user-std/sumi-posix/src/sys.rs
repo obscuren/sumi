@@ -20,7 +20,6 @@ use sumi_proto::ctl::Message;
 use sumi_proto::dir::{Mkdir, Rename, SetMode, Unlink};
 use sumi_proto::file::{READ_MAX, Read, ReadReply, Stat, StatReply, WRITE_MAX, Write, WriteReply};
 use sumi_proto::header::{HEADER_LEN, Header};
-use sumi_proto::rtc::{GetTime, Time};
 use sumi_proto::term::{CurrentModes, GetModes, GetSize, Modes, SetModes, Size};
 use sumi_proto::{OK, Status, kind};
 use sumi_rt::sync::Mutex;
@@ -37,10 +36,6 @@ static POSIX: Mutex<Option<Posix<Sumi>>> = Mutex::new(None);
 /// The job connection the process was started with (`tty`), 0 if none.
 static TTY: AtomicU64 = AtomicU64::new(0);
 
-/// Where the wall clock is served, and how long its first read may take (`std`'s rule, plan
-/// 7c ruling H20).
-const RTC_PATH: &str = "/dev/rtc0";
-const RTC_READ_NS: u64 = 1_000_000_000;
 /// The bytes a reply to `Read` takes at most.
 const READ_REPLY_MAX: usize = HEADER_LEN + 4 + READ_MAX;
 /// The bytes a `Write` request takes at most.
@@ -462,30 +457,12 @@ impl Os for Sumi {
         sumi_rt::clock_get()
     }
 
-    /// The CMOS clock's time less the monotonic time, from `/dev/rtc0` within a second; 0 (and
-    /// so 1970 plus the time since boot) if it cannot be read, as `std` on Sumi does.
-    fn wall_at_boot_ns(&mut self) -> u64 {
-        let deadline = sumi_rt::deadline_after(RTC_READ_NS);
-        let Ok((conn, _)) = self.open_until(Road::View, RTC_PATH, 0, 0, deadline) else {
-            return 0;
-        };
-        let mut request = [0u8; HEADER_LEN];
-        let mut reply = [0u8; 64];
-        let time = GetTime
-            .encode(&mut request)
-            .map_err(from_status)
-            .and_then(|n| request_on(conn, &mut request[..n], &mut reply, deadline))
-            .and_then(|len| Time::decode(&reply[..len]).map_err(from_status));
-        let _ = sumi_rt::handle_close(conn);
-        match time {
-            Ok(Time {
-                unix_seconds,
-                nanos,
-            }) if unix_seconds >= 0 => (unix_seconds as u64)
-                .saturating_mul(1_000_000_000)
-                .saturating_add(u64::from(nanos))
-                .saturating_sub(sumi_rt::clock_get()),
-            _ => 0,
+    /// Asked at each call, so a clock that is set later is followed. Without a date, 1970 plus
+    /// the time since boot, as `std` on Sumi gives.
+    fn wall_ns(&mut self) -> u64 {
+        match sumi_rt::wall_clock_get() {
+            Ok(Some(ns)) => ns,
+            Ok(None) | Err(_) => sumi_rt::clock_get(),
         }
     }
 

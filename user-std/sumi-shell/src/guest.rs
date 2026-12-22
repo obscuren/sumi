@@ -35,24 +35,28 @@ fn session_appearance(generation: u64) -> std::rc::Rc<sumi_gfx::appearance::Snap
     )
     .snapshot()
 }
+/// What the panel's clock is written with. The time itself is the kernel's, asked for at each
+/// turn of the loop: it needs nothing in the panel's empty view, and a clock that is set while
+/// the panel runs shows at its next turn, at the latest when the minute it waits for ends.
 struct Clock {
-    epoch: i64,
     zone: sumi_tz::Rule,
     user: String,
 }
 impl Clock {
     fn new() -> Result<Self> {
         let read = |key| std::env::var(key).map_err(|_| BAD_MESSAGE);
-        let epoch = read("SUMI_BOOT_UTC")?.parse().map_err(|_| BAD_MESSAGE)?;
         let zone = sumi_tz::Rule::parse(&read("TZ")?).map_err(|_| BAD_MESSAGE)?;
         let user = read("USER")?;
         if user.len() > 64 || user.chars().any(char::is_control) {
             return Err(BAD_MESSAGE);
         }
-        Ok(Self { epoch, zone, user })
+        Ok(Self { zone, user })
     }
+    /// Unix seconds now (since boot when the system has no date).
     fn now(&self) -> i64 {
-        self.epoch.saturating_add((clock_get() / SECOND) as i64)
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64)
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

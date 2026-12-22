@@ -165,21 +165,19 @@ pub(super) fn open_device(log: Handle, view: Handle, path: &str, name: &str) -> 
     }
 }
 
-/// The wall clock: `/dev/rtc0` is waited for (so `std`'s one read finds it), then
-/// `SystemTime::now()` reads it. Unix seconds, and the monotonic time they were read at.
-pub(super) fn wall_clock(log: Handle, view: Handle) -> (i64, u64) {
-    match ns::open_wait(view, "/dev/rtc0", 0, deadline_after(OPEN_NS)) {
-        Ok((conn, _)) => close(&[conn]),
-        Err(s) => {
-            let _ = debug_format(
-                log,
-                format_args!("cannot open /dev/rtc0: {}", StatusName(s)),
-            );
-        }
+/// Waits, up to [`OPEN_NS`], until the kernel has the date or knows that there is none
+/// (`clockd`), so that the first row shows the right time. Without a date the row counts from
+/// 1970; [`wall`] asks each time, so a date that comes later is shown too.
+pub(super) fn wait_for_clock(log: Handle) {
+    if wall_clock_wait(deadline_after(OPEN_NS)).is_none() {
+        let _ = debug_write(log, "no wall clock: the time counts from 1970");
     }
-    let mono = clock_get();
-    let wall = SystemTime::now()
+}
+
+/// The time now, since 1970 (since boot when the system has no date): the kernel's clock,
+/// asked at each call, as it may be set or changed while `dispd` runs.
+pub(super) fn wall() -> Duration {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    (wall, mono)
+        .unwrap_or_default()
 }

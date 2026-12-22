@@ -77,18 +77,20 @@ const WALL_CLOCK_RETRY_NS: u64 = 10_000_000;
 /// The wall time in nanoseconds since 1970 (UTC), waiting for it until `deadline_ns` (on the
 /// [`clock_get`] clock) while nobody has said yet what the time is: for a program that starts
 /// before the clock is set. `None` when the system has no date, which ends the wait at once,
-/// or when the deadline passes. A deadline already past tries once.
+/// or when the deadline passes. A deadline already past tries once. `None` too, before the
+/// deadline, when the process can make no timer to sleep on between two tries, as
+/// [`ns::open_wait`] gives up then: it would otherwise spin until the deadline.
 pub fn wall_clock_wait(deadline_ns: u64) -> Option<u64> {
     loop {
         match wall_clock_get() {
             Err(Error::ShouldWait) => {}
             answer => return answer.ok().flatten(),
         }
-        let left = deadline_ns.saturating_sub(clock_get());
-        if left == 0 {
+        let now = clock_get();
+        let next = now.saturating_add(WALL_CLOCK_RETRY_NS).min(deadline_ns);
+        if next <= now || !ns::sleep_until(next) {
             return None;
         }
-        supervise::sleep(left.min(WALL_CLOCK_RETRY_NS));
     }
 }
 

@@ -17,9 +17,10 @@
 //!    and nothing reaches the pool before it is open. When the start ends the thread stops and
 //!    its connections and held requests go to the handler that serves from then on (the pool,
 //!    the no-pool or stopped state, rescue), and the held nodes are watched again.
-//! 1. **Start.** Reads the wall clock once (`/dev/rtc0`, waited for up to 2 s, as `ramfsd`:
-//!    the times it gives files). Waits up to `BLK_WAIT_NS` for `/dev/blk0` (each try's reply
-//!    waited for until then and no longer: `blk::BLK0_REPLY_FLOOR_NS`, unchanged by 6K-1b),
+//! 1. **Start.** Waits up to 2 s for the kernel's wall clock to be set, as `ramfsd` does: the
+//!    times it gives files, asked for each time. Waits up to `BLK_WAIT_NS` for `/dev/blk0`
+//!    (each try's reply waited for until then and no longer: `blk::BLK0_REPLY_FLOOR_NS`,
+//!    unchanged by 6K-1b),
 //!    opens it exclusively, finds the Kura partition and opens the last commit. Hardware
 //!    write protection or `mount_read_only` forces a read-only open. It logs `pool on blk0 at
 //!    commit {n}`. A read-write start first runs the purge guard replay (`purge::resume`).
@@ -228,7 +229,7 @@ fn main() -> std::process::ExitCode {
     use crate::conn::Kurafsd;
     use crate::decide::{Start, TestArgs, start_args};
     use crate::maintenance::dispatch::Maintenance;
-    use crate::mount::{TEST_MARKER, homes, mount, now, pool_file, read_clock};
+    use crate::mount::{TEST_MARKER, homes, mount, now, pool_file, wait_for_clock};
     use crate::serve::{
         Early, KEY_LIFECYCLE, Serving, hand_over, run, serve_no_pool, serve_rescue,
     };
@@ -258,7 +259,7 @@ fn main() -> std::process::ExitCode {
         Ok(early) => early,
         Err(code) => return code,
     };
-    read_clock(log);
+    wait_for_clock(log);
     let TestArgs {
         exit_after_commit: exit_after,
         commit_interval_ns,

@@ -14,6 +14,8 @@
 //! date and time are right-aligned, `TERM_PADDING_PX` from the edge; the left part starts as
 //! far from the left edge.
 
+use std::time::Duration;
+
 use sumi_blit::Format;
 use sumi_glyphs::{GlyphCache, fill};
 use sumi_proto::screen::LOG_SCREEN;
@@ -252,6 +254,12 @@ pub fn desk_clock(unix_seconds: i64, zone: &sumi_tz::Rule) -> String {
         Some((date, time)) => format!("{date} · {time}"),
         None => row,
     }
+}
+
+/// How long after `wall` (since 1970) the next minute begins: a minute when one begins now.
+pub fn to_next_minute(wall: Duration) -> Duration {
+    const MINUTE: Duration = Duration::from_secs(60);
+    MINUTE - Duration::new(wall.as_secs() % 60, wall.subsec_nanos())
 }
 
 #[derive(Clone, Copy)]
@@ -598,6 +606,30 @@ mod tests {
             let _ = clock(t, &zone("<-12>12"));
             let _ = clock(t, &zone("CET-1CEST,M3.5.0,M10.5.0/3"));
         }
+    }
+
+    /// The row's minute timer fires as the minute begins, never before it, whatever part of a
+    /// second the clock is at.
+    #[test]
+    fn the_minute_timer_ends_with_the_minute() {
+        let minute = 1_796_652_180;
+        for (wall, want) in [
+            (Duration::new(minute, 0), Duration::from_secs(60)),
+            (
+                Duration::new(minute, 900_000_000),
+                Duration::from_millis(59_100),
+            ),
+            (
+                Duration::new(minute + 59, 999_999_999),
+                Duration::from_nanos(1),
+            ),
+            // No date: the time since boot.
+            (Duration::from_secs(5), Duration::from_secs(55)),
+            (Duration::ZERO, Duration::from_secs(60)),
+        ] {
+            assert_eq!(to_next_minute(wall), want, "{wall:?}");
+        }
+        assert!(to_next_minute(Duration::MAX) <= Duration::from_secs(60));
     }
 
     /// Phase 7.6 Task 3: the row follows the rule, summer time included.

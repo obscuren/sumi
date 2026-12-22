@@ -183,7 +183,7 @@ pub(crate) fn open_with(
 }
 
 /// Sleeps until `deadline_ns` (on a timer). `false` if no timer could be made.
-fn sleep_until(deadline_ns: u64) -> bool {
+pub(crate) fn sleep_until(deadline_ns: u64) -> bool {
     let Ok(timer) = timer_create() else {
         return false;
     };

@@ -1,8 +1,8 @@
 //! `uptime`: the wall time in the local zone (`TZ`, else `console.conf`'s `timezone`, else UTC:
 //! [`tools::system::local_zone`]) and the time since boot ([`tools::system::uptime_line`]).
-//! The wall time is `std`'s `SystemTime`: on Sumi `/dev/rtc0` read once, or, in a view without
-//! it, the time since 1970 counted from boot (`std`'s fallback; plan 7e ruling L21). The time
-//! since boot is the kernel's clock (`clock_get`).
+//! The wall time is `std`'s `SystemTime`: on Sumi the kernel's wall clock, whatever the view
+//! holds, or, when the system has no date, the time since 1970 counted from boot (`std`'s
+//! fallback). The time since boot is the kernel's monotonic clock (`clock_get`).
 
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};

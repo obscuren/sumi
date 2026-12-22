@@ -2,8 +2,9 @@
 //! limits are `sumi-ramfs`'s (host-tested). Its job pays for every page. The homes, and their
 //! node `/admin/homes`, are `kurafsd`'s since phase 10 stage 3 (Task 10).
 //!
-//! 1. Makes `/tmp` (root's, mode `1777`) and reads the wall clock once (`/dev/rtc0`, waited
-//!    for up to 2 s: the times it gives files; without it, times from 1970). It logs
+//! 1. Waits up to 2 s for the kernel's wall clock to be set (the times it gives files, asked
+//!    for each time; while there is no date, times from 1970), then makes `/tmp` (root's, mode
+//!    `1777`). It logs
 //!    `/tmp: 64 MiB and at most 43662 files per user` at the full cap (the most nodes a
 //!    quarter holds, below spec §23's 65 536: task 3 re-review N3; the login boot's smaller
 //!    cap gives `61 MiB and at most 41615`).
@@ -81,13 +82,13 @@ use sumi_ramfs::{
 };
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
-    Error, Handle, MsgInfo, bootstrap, deadline_after, debug_format, debug_write, handle_close, ns,
-    port_create, vmo_create, vmo_create_charged, vmo_freeze, vmo_write,
+    Error, Handle, MsgInfo, bootstrap, deadline_after, debug_format, debug_write, handle_close,
+    port_create, vmo_create, vmo_create_charged, vmo_freeze, vmo_write, wall_clock_wait,
 };
 
 const SECOND: u64 = 1_000_000_000;
-/// How long the wall clock may take to appear (devd binds `/dev/rtc0` as it starts).
-const RTC_WAIT_NS: u64 = 2 * SECOND;
+/// How long the wall clock may take to be set (`clockd` sets it once `devd` has its driver).
+const CLOCK_WAIT_NS: u64 = 2 * SECOND;
 
 fn close(handles: &[Handle]) {
     for &h in handles {
@@ -121,7 +122,7 @@ struct Ramfsd {
     code: Option<Handle>,
 }
 
-/// Nanoseconds since 1970 now (since boot if the wall clock was not read).
+/// Nanoseconds since 1970 now (since boot while the system has no date).
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -513,21 +514,13 @@ impl Handler for Ramfsd {
     }
 }
 
-/// Reads the wall clock once, after waiting for `/dev/rtc0` (std keeps its first reading).
-fn read_clock(log: Handle) {
-    let rtc = ns::root().map(|view| {
-        let got = ns::open_wait(view, "/dev/rtc0", 0, deadline_after(RTC_WAIT_NS));
-        close(&[view]);
-        got
-    });
-    match rtc {
-        Some(Ok((conn, _))) => close(&[conn]),
-        _ => {
-            let _ = debug_write(log, "no wall clock: file times count from 1970");
-        }
+/// Waits until the kernel has the date or knows that there is none (`clockd`), so that the
+/// first times given are right. [`now`] asks the kernel each time: a clock set later than this
+/// wait is followed too.
+fn wait_for_clock(log: Handle) {
+    if wall_clock_wait(deadline_after(CLOCK_WAIT_NS)).is_none() {
+        let _ = debug_write(log, "no wall clock: file times count from 1970");
     }
-    // The first reading fixes the clock for the process.
-    let _ = SystemTime::now();
 }
 
 fn main() -> ExitCode {
@@ -553,7 +546,7 @@ fn main() -> ExitCode {
     };
     let limits = Limits::of_cap(cap);
     let mut fs = Fs::new(limits);
-    read_clock(log);
+    wait_for_clock(log);
     let t = now();
     // The root: nothing is there yet, so it is made.
     let Ok(tmp) = fs.make_root(0, 0, 0o1777, t) else {
