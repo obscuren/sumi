@@ -91,6 +91,7 @@ echo "$dir: a page that ended early is kept beside the old one"
 
 rm "$page"
 get nothing 1 "fetch: $site/nothing: 404 Not Found"
-get secure 1 'fetch: https is not supported until phase 12 (TLS)'
+# Nothing listens there. That it was asked at all says that the trusted certificates were read.
+get secure 1 'fetch: https://127.0.0.1/page: cannot connect to 127.0.0.1: Connection refused'
 [ -z "$(ls -a "$dir" | grep page)" ] || fail 'a page was made' 'none'
-echo "$dir: no file for a 404 or a page on https"
+echo "$dir: no file for a 404 or a missing https server"

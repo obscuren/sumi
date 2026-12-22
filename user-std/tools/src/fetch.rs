@@ -1,4 +1,5 @@
-//! `fetch` (phase 11 spec §5.6): a subset of FreeBSD's, over [`crate::http`].
+//! `fetch` (phase 11 spec §5.6, phase 12 https design §5.5): a subset of FreeBSD's, over
+//! [`crate::http`].
 //!
 //! - **Reading** the command line: [`parse`].
 //! - **The run**: [`run`], over [`Network`], which makes the connections.
@@ -18,7 +19,11 @@
 //! Unlike there, a page that cannot take its place is removed too, and the file's time is not
 //! set to the page's. A `fetch` that is killed leaves its unfinished file.
 //!
-//! The sockets themselves, `std::net`'s, are in the binary.
+//! For `https` ([`crate::http::secure`]) it reads whom to trust before it asks anybody anything.
+//! There is no way to skip the check of the server's certificate: FreeBSD's `--no-verify-peer`
+//! and `--no-verify-hostname` are left out.
+//!
+//! The sockets themselves, `std::net`'s, and `sumi-tls`'s files are in the binary.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -55,6 +60,8 @@ pub struct Options {
     pub quiet: bool,
     /// `-T`: for connecting, and for each wait on the server.
     pub timeout: Duration,
+    /// `--ca-cert`: the file with the only authorities to trust.
+    pub ca_cert: Option<PathBuf>,
 }
 
 /// Reads `fetch`'s arguments.
@@ -80,6 +87,10 @@ pub fn parse(args: &sumi_args::Parsed) -> Result<Options, String> {
         timeout: args
             .value("T")
             .map_or(Ok(Duration::from_secs(60)), parse_timeout)?,
+        ca_cert: match args.value("ca-cert") {
+            Some("") => return Err("--ca-cert: empty file name".into()),
+            file => file.map(PathBuf::from),
+        },
     })
 }
 
@@ -90,6 +101,8 @@ pub trait Network {
     /// A TCP connection. A read or write that waits for longer than the limit it was made with
     /// fails with [`io::ErrorKind::TimedOut`] or [`io::ErrorKind::WouldBlock`].
     type Stream: Read + Write;
+    /// The same over TLS.
+    type Secure: Read + Write;
 
     /// The addresses of `name`.
     ///
@@ -105,6 +118,21 @@ pub trait Network {
     ///
     /// Why it did not.
     fn connect(&mut self, to: SocketAddrV4, limit: Duration) -> io::Result<Self::Stream>;
+
+    /// Reads whom to trust: only the authorities in the file `ca_cert`, or those of the system.
+    ///
+    /// # Errors
+    ///
+    /// Why that cannot be known, for the person.
+    fn trust(&mut self, ca_cert: Option<&Path>) -> Result<(), String>;
+
+    /// Makes `stream` a secure connection with `host`, its handshake done. [`Network::trust`]
+    /// came before.
+    ///
+    /// # Errors
+    ///
+    /// Why it is none, for the person, without the host.
+    fn secure(&mut self, stream: Self::Stream, host: &str) -> Result<Self::Secure, String>;
 }
 
 /// Does what `options` says, a file's name being relative to `folder`: the exit code. Only the
@@ -138,7 +166,8 @@ pub fn run(
         },
         unfinished,
     };
-    match save(&url, network, options.timeout, &mut output) {
+    let ca_cert = options.ca_cert.as_ref().map(|file| folder.join(file));
+    match save(&url, network, options.timeout, ca_cert, &mut output) {
         Ok(bytes) => {
             if !options.quiet {
                 say(format!("{}: {bytes} bytes", output.name()));
@@ -159,14 +188,24 @@ pub fn run(
     }
 }
 
-/// Writes what `url` gives to `output`: how many bytes.
+/// Writes what `url` gives to `output`: how many bytes. Whom to trust, the authorities in
+/// `ca_cert` or the system's, is read before the first `https` server's name is looked up.
 fn save(
     url: &Url,
     network: &mut impl Network,
     limit: Duration,
+    ca_cert: Option<PathBuf>,
     output: &mut Output<'_, impl Write>,
 ) -> Result<u64, Failure> {
-    let response = crate::http::fetch(url, |url| connect(network, url, limit), output)?;
+    let mut trusted = false;
+    let connect = |url: &Url| {
+        if url.secure() && !trusted {
+            network.trust(ca_cert.as_deref())?;
+            trusted = true;
+        }
+        connect(network, url, limit)
+    };
+    let response = crate::http::fetch(url, connect, output)?;
     if !(200..300).contains(&response.status) {
         let answer = format!("{} {}", response.status, response.reason);
         return Err(Failure::Failed(format!(
@@ -181,12 +220,55 @@ fn save(
     Ok(response.bytes)
 }
 
-/// Connects to the first address of `url`'s host that takes it.
-fn connect<N: Network>(network: &mut N, url: &Url, limit: Duration) -> Result<N::Stream, String> {
+/// A connection to a server.
+enum Connection<N: Network> {
+    Plain(N::Stream),
+    Secure(N::Secure),
+}
+
+impl<N: Network> Read for Connection<N> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Connection::Plain(s) => s.read(buf),
+            Connection::Secure(s) => s.read(buf),
+        }
+    }
+}
+
+impl<N: Network> Write for Connection<N> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Connection::Plain(s) => s.write(bytes),
+            Connection::Secure(s) => s.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Connection::Plain(s) => s.flush(),
+            Connection::Secure(s) => s.flush(),
+        }
+    }
+}
+
+/// Connects to the first address of `url`'s host that takes it. For `https` the connection is
+/// then made secure, and if that fails no other address is tried.
+fn connect<N: Network>(
+    network: &mut N,
+    url: &Url,
+    limit: Duration,
+) -> Result<Connection<N>, String> {
     let mut failed = String::new();
     for addr in addresses(url.host(), |name| network.resolve(name))? {
         match network.connect(SocketAddrV4::new(addr, url.port()), limit) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) if url.secure() => {
+                let host = url.host().label();
+                let secured = network.secure(stream, &host);
+                return secured
+                    .map(Connection::Secure)
+                    .map_err(|why| format!("{host}: {why}"));
+            }
+            Ok(stream) => return Ok(Connection::Plain(stream)),
             Err(e) => failed = format!("{url}: cannot connect to {addr}: {}", why(&e)),
         }
     }
@@ -394,11 +476,19 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
     use std::thread;
 
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::version::{TLS12, TLS13};
+    use rustls::{
+        ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+        SupportedProtocolVersion,
+    };
+
     use super::*;
-    use crate::{platform, specs};
+    use crate::{http, platform, specs};
 
     fn options(line: &str) -> Result<Options, String> {
         let words = line.split_whitespace().map(String::from);
@@ -418,6 +508,7 @@ mod tests {
             to: To::Named,
             quiet: false,
             timeout: Duration::from_secs(60),
+            ca_cert: None,
         };
         assert_eq!(options("http://a/b"), Ok(plain.clone()));
         assert_eq!(
@@ -433,9 +524,20 @@ mod tests {
             options("http://a/b -o -"),
             Ok(Options {
                 to: To::Stdout,
-                ..plain
+                ..plain.clone()
             })
         );
+        for line in [
+            "--ca-cert=x/ca.pem http://a/b",
+            "--ca-cert x/ca.pem http://a/b",
+        ] {
+            let ca_cert = Some("x/ca.pem".into());
+            let want = Options {
+                ca_cert,
+                ..plain.clone()
+            };
+            assert_eq!(options(line), Ok(want), "{line}");
+        }
         for (line, why) in [
             ("", "missing URL"),
             ("http://a/ http://b/", "too many operands"),
@@ -448,6 +550,16 @@ mod tests {
             ("-v http://a/", "unknown option -v"),
             ("-qa http://a/", "unknown option -a"),
             ("--output x http://a/", "unknown option --output"),
+            ("--ca-cert= http://a/", "--ca-cert: empty file name"),
+            // FreeBSD's, left out: there is no way to skip the check.
+            (
+                "--no-verify-peer https://a/",
+                "unknown option --no-verify-peer",
+            ),
+            (
+                "--no-verify-hostname https://a/",
+                "unknown option --no-verify-hostname",
+            ),
         ] {
             assert_eq!(options(line), Err(why.into()), "{line}");
         }
@@ -548,6 +660,11 @@ mod tests {
         answers: VecDeque<Answer>,
         connected: Vec<(SocketAddrV4, Duration)>,
         sent: Rc<RefCell<Vec<u8>>>,
+        /// Why it cannot know whom to trust, and why no connection is secure.
+        no_trust: Option<&'static str>,
+        no_secure: Option<&'static str>,
+        /// What was asked of it, in order.
+        calls: Vec<String>,
     }
 
     const FIRST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 7);
@@ -555,8 +672,10 @@ mod tests {
 
     impl Network for Web {
         type Stream = Server;
+        type Secure = Server;
 
         fn resolve(&mut self, name: &str) -> io::Result<Vec<Ipv4Addr>> {
+            self.calls.push(format!("resolve {name}"));
             match name {
                 "web.test" => Ok(vec![FIRST, SECOND]),
                 "none.test" => Ok(Vec::new()),
@@ -567,12 +686,25 @@ mod tests {
 
         fn connect(&mut self, to: SocketAddrV4, limit: Duration) -> io::Result<Server> {
             self.connected.push((to, limit));
+            self.calls.push(format!("connect {to}"));
             let (answer, fails) = self.answers.pop_front().expect("one connection too many")?;
             Ok(Server {
                 answer: answer.bytes().collect(),
                 fails,
                 sent: Rc::clone(&self.sent),
             })
+        }
+
+        fn trust(&mut self, ca_cert: Option<&Path>) -> Result<(), String> {
+            let file = ca_cert.map(|file| file.file_name().unwrap().display());
+            let whom = file.map_or("the system's".into(), |file| file.to_string());
+            self.calls.push(format!("trust {whom}"));
+            self.no_trust.map_or(Ok(()), |why| Err(why.into()))
+        }
+
+        fn secure(&mut self, stream: Server, host: &str) -> Result<Server, String> {
+            self.calls.push(format!("secure {host}"));
+            self.no_secure.map_or(Ok(stream), |why| Err(why.into()))
         }
     }
 
@@ -737,6 +869,100 @@ mod tests {
         assert_eq!(web.connected[1].0, last);
     }
 
+    // https.
+
+    /// Whom to trust is read once, before the first secure server's name is looked up, and only
+    /// if there is such a server. Each connection to one is made secure for its own host.
+    #[test]
+    fn who_is_trusted_is_known_first() {
+        let to_web = Ok((
+            "HTTP/1.1 302 X\r\nLocation: https://web.test/b\r\n\r\n",
+            None,
+        ));
+        let to_other = Ok((
+            "HTTP/1.1 302 X\r\nLocation: https://10.0.2.9:81/c\r\n\r\n",
+            None,
+        ));
+        let web_test = [
+            "resolve web.test",
+            "connect 10.0.2.7:443",
+            "secure web.test",
+        ];
+        let other = ["connect 10.0.2.9:81", "secure 10.0.2.9"];
+        let plain = ["resolve web.test", "connect 10.0.2.7:80"];
+        for (line, answers, calls) in [
+            ("http://web.test/a", vec![HELLO], plain.to_vec()),
+            (
+                "https://web.test/a",
+                vec![HELLO],
+                [&["trust the system's"], &web_test[..]].concat(),
+            ),
+            (
+                "--ca-cert ca.pem https://web.test/a",
+                vec![to_other, HELLO],
+                [&["trust ca.pem"], &web_test[..], &other].concat(),
+            ),
+            (
+                "http://web.test/a",
+                vec![to_web, to_other, HELLO],
+                [&plain[..], &["trust the system's"], &web_test, &other].concat(),
+            ),
+        ] {
+            let folder = Folder::new();
+            let mut web = web(&answers);
+            assert_eq!(ran(line, &mut web, &folder), done("", "a: 5 bytes\n"));
+            assert_eq!(web.calls, calls, "{line}");
+            assert_eq!(folder.files(), [file("a", "hello")]);
+        }
+    }
+
+    /// Nobody is asked anything then, not even a name server.
+    #[test]
+    fn without_trust_nobody_is_connected_to() {
+        let blocked = sumi_tls::Error::File {
+            path: "/etc/certs/blocked/a.pem".into(),
+            why: "it holds no certificate".into(),
+        };
+        for (error, said) in [
+            (
+                sumi_tls::Error::NoDate,
+                "fetch: this system does not know the date, so it cannot check certificates\n",
+            ),
+            (
+                blocked,
+                "fetch: cannot use /etc/certs/blocked/a.pem: it holds no certificate\n",
+            ),
+        ] {
+            let folder = Folder::new();
+            let mut web = Web {
+                no_trust: Some(error.to_string().leak()),
+                ..Web::default()
+            };
+            assert_eq!(ran("https://web.test/a", &mut web, &folder), failed(said));
+            assert_eq!(web.calls, ["trust the system's"]);
+            assert_eq!(folder.files(), []);
+        }
+    }
+
+    /// The host, not the URL, is what is wrong. No other address is tried, and nothing is sent.
+    #[test]
+    fn a_server_that_is_not_who_it_should_be_gets_no_request() {
+        let why = "the certificate's authority is blocked in /etc/certs/blocked";
+        let folder = Folder::new();
+        folder.put("a", "old");
+        let mut web = Web {
+            no_secure: Some(why),
+            ..web(&[HELLO, HELLO])
+        };
+        assert_eq!(
+            ran("https://web.test/a", &mut web, &folder),
+            failed(&format!("fetch: web.test: {why}\n"))
+        );
+        assert_eq!(web.connected.len(), 1);
+        assert_eq!(web.sent.take(), []);
+        assert_eq!(folder.files(), [file("a", "old")]);
+    }
+
     // Failures.
 
     /// Nothing usable came: no file is made, and one of that name keeps what it had. `-q` does
@@ -746,9 +972,16 @@ mod tests {
         let answer = |text| Ok((text, None));
         for (url, answers, said) in [
             (
-                "https://web.test/a",
+                "ftp://web.test/a",
                 vec![],
-                "https is not supported until phase 12 (TLS)",
+                "ftp://web.test/a: not an http:// or https:// URL",
+            ),
+            (
+                "https://web.test/a",
+                vec![answer(
+                    "HTTP/1.1 302 Found\r\nLocation: http://web.test/b\r\n\r\n",
+                )],
+                "https://web.test/a: refused a redirect to http://web.test/b, which is not encrypted",
             ),
             (
                 "http://nowhere.test/a",
@@ -970,6 +1203,7 @@ mod tests {
 
     impl<F: FnMut()> Network for Once<F> {
         type Stream = Meanwhile<F>;
+        type Secure = Meanwhile<F>;
 
         fn resolve(&mut self, _: &str) -> io::Result<Vec<Ipv4Addr>> {
             Ok(vec![FIRST])
@@ -980,6 +1214,14 @@ mod tests {
                 parts: vec![b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel", b"lo"],
                 does: self.0.take().expect("one connection too many"),
             })
+        }
+
+        fn trust(&mut self, _: Option<&Path>) -> Result<(), String> {
+            unreachable!("only http")
+        }
+
+        fn secure(&mut self, _: Meanwhile<F>, _: &str) -> Result<Meanwhile<F>, String> {
+            unreachable!("only http")
         }
     }
 
@@ -1262,13 +1504,52 @@ mod tests {
 
     // Real sockets, `std::net`'s.
 
-    struct Loopback;
+    /// This machine, whatever the name, and one trusted authority of `sumi-tls`'s tests. The
+    /// authorities of the system, and its blocks, only Sumi has.
+    struct Loopback {
+        trusts: &'static str,
+        config: Option<Arc<ClientConfig>>,
+    }
+
+    fn loopback(trusts: &'static str) -> Loopback {
+        Loopback {
+            trusts,
+            config: None,
+        }
+    }
+
+    /// A file of `sumi-tls`'s test certificates, which its `README` tells about.
+    fn test_cert(file: &str) -> PathBuf {
+        let certs = concat!(env!("CARGO_MANIFEST_DIR"), "/../sumi-tls/tests/certs");
+        Path::new(certs).join(file)
+    }
+
+    fn certificate(name: &str) -> CertificateDer<'static> {
+        CertificateDer::from_pem_file(test_cert(&format!("{name}.pem"))).unwrap()
+    }
 
     impl Network for Loopback {
         type Stream = TcpStream;
+        type Secure = StreamOwned<ClientConnection, TcpStream>;
 
         fn resolve(&mut self, _: &str) -> io::Result<Vec<Ipv4Addr>> {
-            Err(ErrorKind::NotFound.into())
+            Ok(vec![Ipv4Addr::LOCALHOST])
+        }
+
+        fn trust(&mut self, _: Option<&Path>) -> Result<(), String> {
+            let mut roots = RootCertStore::empty();
+            roots.add(certificate(self.trusts)).unwrap();
+            let config = ClientConfig::builder_with_provider(sumi_tls::provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            self.config = Some(Arc::new(config));
+            Ok(())
+        }
+
+        fn secure(&mut self, stream: TcpStream, host: &str) -> Result<Self::Secure, String> {
+            http::secure(stream, self.config.clone().unwrap(), host)
         }
 
         fn connect(&mut self, to: SocketAddrV4, limit: Duration) -> io::Result<TcpStream> {
@@ -1306,7 +1587,10 @@ mod tests {
         let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
         let (url, serving) = serve(answer, true);
         let folder = Folder::new();
-        assert_eq!(ran(&url, &mut Loopback, &folder), done("", "a: 5 bytes\n"));
+        assert_eq!(
+            ran(&url, &mut loopback("root-a"), &folder),
+            done("", "a: 5 bytes\n")
+        );
         assert_eq!(folder.files(), [file("a", "hello")]);
         serving.join().unwrap();
     }
@@ -1317,11 +1601,206 @@ mod tests {
         let (url, serving) = serve(answer, true);
         let folder = Folder::new();
         assert_eq!(
-            ran(&format!("-T 1 {url}"), &mut Loopback, &folder),
+            ran(&format!("-T 1 {url}"), &mut loopback("root-a"), &folder),
             failed(&format!(
                 "fetch: {url}: timed out, after 5 of 9 bytes; a was removed\n"
             ))
         );
+        serving.join().unwrap();
+    }
+
+    /// How a server over TLS ends its connection.
+    #[derive(Clone, Copy, PartialEq)]
+    enum End {
+        /// As TLS does.
+        Told,
+        /// It just closes it.
+        Untold,
+    }
+
+    /// A server over TLS for one request, with the certificate `name`. Its port, and what it
+    /// saw: the name the client asked for, or that the client went before a request.
+    fn serve_tls(
+        name: &str,
+        version: &'static SupportedProtocolVersion,
+        answer: &'static [u8],
+        end: End,
+    ) -> (u16, thread::JoinHandle<io::Result<Option<String>>>) {
+        let key = PrivateKeyDer::from_pem_file(test_cert("server.key")).unwrap();
+        let config = ServerConfig::builder_with_provider(sumi_tls::provider())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate(name)], key)
+            .unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serving = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let connection = ServerConnection::new(Arc::new(config)).unwrap();
+            let mut stream = StreamOwned::new(connection, stream);
+            let (mut request, mut chunk) = (Vec::new(), [0; 1024]);
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut chunk)? {
+                    0 => return Err(ErrorKind::UnexpectedEof.into()),
+                    n => request.extend(&chunk[..n]),
+                }
+            }
+            stream.write_all(answer)?;
+            if end == End::Told {
+                stream.conn.send_close_notify();
+            }
+            // A client that knew the length may have gone already.
+            let _ = stream.flush();
+            Ok(stream.conn.server_name().map(String::from))
+        });
+        (port, serving)
+    }
+
+    const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+
+    /// Review Focus 4: the certificate is for `sumi.test` and 127.0.0.1. However the person
+    /// writes the name, the server is asked for it as certificates have it, and never for an
+    /// address.
+    #[test]
+    fn fetches_over_tls() {
+        for version in [&TLS13, &TLS12] {
+            for (host, asked) in [
+                ("sumi.test", Some("sumi.test")),
+                ("Sumi.TEST", Some("sumi.test")),
+                ("sumi.test.", Some("sumi.test")),
+                ("127.0.0.1", None),
+            ] {
+                let (port, serving) = serve_tls("good", version, PAGE, End::Told);
+                let folder = Folder::new();
+                let url = format!("https://{host}:{port}/a");
+                assert_eq!(
+                    ran(&url, &mut loopback("root-a"), &folder),
+                    done("", "a: 5 bytes\n"),
+                    "{host}"
+                );
+                assert_eq!(folder.files(), [file("a", "hello")]);
+                let seen = serving.join().unwrap().unwrap();
+                assert_eq!(seen.as_deref(), asked, "{host}");
+            }
+        }
+    }
+
+    /// The page is not asked for, and no file is made.
+    #[test]
+    fn a_server_that_cannot_be_believed_is_refused() {
+        for (name, trusts, host, why) in [
+            (
+                "good",
+                "root-a",
+                "other.test",
+                "the certificate is for another name (sumi.test, 127.0.0.1)",
+            ),
+            (
+                "from-b",
+                "root-b",
+                "127.0.0.1",
+                "the certificate is for another name (sumi.test)",
+            ),
+            (
+                "good",
+                "root-b",
+                "sumi.test",
+                "the certificate is from an authority this system does not trust",
+            ),
+            (
+                "expired",
+                "root-a",
+                "sumi.test",
+                "the certificate expired on Fri 1 Jan 2021",
+            ),
+            (
+                "not-yet",
+                "root-a",
+                "sumi.test",
+                "the certificate is not valid before Fri 1 Jan 2190",
+            ),
+            (
+                "self-authority",
+                "root-a",
+                "sumi.test",
+                "the secure connection failed: invalid peer certificate: \
+                 Other(OtherError(CaUsedAsEndEntity))",
+            ),
+        ] {
+            let (port, serving) = serve_tls(name, &TLS13, PAGE, End::Told);
+            let folder = Folder::new();
+            let url = format!("https://{host}:{port}/a");
+            assert_eq!(
+                ran(&url, &mut loopback(trusts), &folder),
+                failed(&format!("fetch: {host}: {why}\n")),
+                "{name}"
+            );
+            assert_eq!(folder.files(), []);
+            assert!(serving.join().unwrap().is_err(), "{name}: it was asked");
+        }
+    }
+
+    /// Review Focus 5: a page whose length is known needs no more than that. One of unknown
+    /// length is whole only if TLS says so, and otherwise leaves no file.
+    #[test]
+    fn an_end_that_tls_did_not_tell() {
+        const OPEN: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhello";
+        for version in [&TLS13, &TLS12] {
+            for (answer, end, why, left) in [
+                (PAGE, End::Untold, None, Some("hello")),
+                (OPEN, End::Told, None, Some("hello")),
+                (
+                    OPEN,
+                    End::Untold,
+                    Some("ended early, after 5 bytes; a was removed"),
+                    None,
+                ),
+                (
+                    PART.as_bytes(),
+                    End::Untold,
+                    Some("ended early, after 5 of 9 bytes; what came is in a"),
+                    Some("hello"),
+                ),
+                (
+                    PART.as_bytes(),
+                    End::Told,
+                    Some("ended early, after 5 of 9 bytes; what came is in a"),
+                    Some("hello"),
+                ),
+            ] {
+                let (port, serving) = serve_tls("good", version, answer, end);
+                let folder = Folder::new();
+                let url = format!("https://sumi.test:{port}/a");
+                let want = match why {
+                    None => done("", "a: 5 bytes\n"),
+                    Some(why) => failed(&format!("fetch: {url}: {why}\n")),
+                };
+                assert_eq!(ran(&url, &mut loopback("root-a"), &folder), want);
+                let left: Vec<_> = left.iter().map(|page| file("a", page)).collect();
+                assert_eq!(folder.files(), left);
+                serving.join().unwrap().unwrap();
+            }
+        }
+    }
+
+    /// It takes the connection and never says a word of TLS.
+    #[test]
+    fn a_silent_handshake_times_out() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serving = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Until the client has gone.
+            let _ = stream.read_to_end(&mut Vec::new());
+        });
+        let folder = Folder::new();
+        let line = format!("-T 1 https://sumi.test:{port}/a");
+        assert_eq!(
+            ran(&line, &mut loopback("root-a"), &folder),
+            failed("fetch: sumi.test: Operation timed out\n")
+        );
+        assert_eq!(folder.files(), []);
         serving.join().unwrap();
     }
 }

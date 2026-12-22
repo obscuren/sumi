@@ -352,7 +352,7 @@ pub const FUDE: &[Step] = &[
     LIMIT,
     out("n02.out: /tmp/net-check: a page that ended early is kept beside the old one"),
     LIMIT,
-    out("n02.out: /tmp/net-check: no file for a 404 or a page on https"),
+    out("n02.out: /tmp/net-check: no file for a 404 or a missing https server"),
     Step::Type("fude /sys/share/test/net/fetch.sh ~ > n03.out 2>&1\n"),
     LIMIT,
     out("n03.out: /home/shelltest/net-check: replaced a file of mode 600"),
@@ -365,7 +365,7 @@ pub const FUDE: &[Step] = &[
     LIMIT,
     out("n03.out: /home/shelltest/net-check: a page that ended early is kept beside the old one"),
     LIMIT,
-    out("n03.out: /home/shelltest/net-check: no file for a 404 or a page on https"),
+    out("n03.out: /home/shelltest/net-check: no file for a 404 or a missing https server"),
     // 2.
     Step::InOrder(&[
         ("ncpeer", "ncpeer: sink: 163840 bytes, all right"),

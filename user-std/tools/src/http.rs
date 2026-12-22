@@ -1,6 +1,7 @@
 //! HTTP/1.1, the client's side (phase 11 spec §5.6), as much of it as `fetch` needs: a [`Url`],
-//! one request on one connection ([`get`]), and redirects ([`fetch`]). It works over any
-//! [`Read`] and [`Write`], so it knows nothing of sockets.
+//! one request on one connection ([`get`]), and redirects ([`fetch`]). For `https` the
+//! connection is [`secure`]'s. It works over any [`Read`] and [`Write`], so it knows nothing of
+//! sockets.
 //!
 //! **The server is not trusted.** What it sends is read a line or a buffer at a time, and a
 //! line has a limit, so nothing it claims reserves memory or makes a read longer. Only the body
@@ -17,11 +18,16 @@
 //!   not asked for, is final.
 //! - A 204 has no body, whatever its headers say. The body of an answer that is not 2xx is not
 //!   read. 206, a part that was not asked for, is refused.
-//! - Without a length or chunks, the end of the connection is the end of the body, and an early
-//!   one cannot be told from it.
+//! - Without a length or chunks, the end of the connection is the end of the body. Over `http`
+//!   an early one cannot be told from it. TLS has an end of its own: without that the body is not
+//!   whole. One whose length is known needs no such end.
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::sync::Arc;
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::host_port::{Target, parse_port, parse_target, whole};
 use crate::sockets::why;
@@ -40,14 +46,13 @@ const REDIRECTS_MAX: usize = 5;
 const SHOWN_MAX: usize = 200;
 /// The most bytes of a host's name (RFC 1035 §2.3.4).
 const HOST_MAX: usize = 253;
-/// Why an `https://` URL is refused.
-const NO_TLS: &str = "https is not supported until phase 12 (TLS)";
 
 // URLs.
 
-/// An `http://` URL, all of it visible ASCII.
+/// An `http://` or `https://` URL, all of it visible ASCII.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Url {
+    secure: bool,
     host: Target,
     port: u16,
     /// The path, which starts with `/`, and the query: what the request asks for.
@@ -68,12 +73,10 @@ impl Url {
                  (a space is written %20)"
             ));
         }
-        let rest = match text.split_once("://") {
-            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => rest,
-            Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => {
-                return Err(NO_TLS.into());
-            }
-            _ => return Err(format!("{shown}: not an http:// URL")),
+        let (secure, rest) = match text.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => (false, rest),
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (true, rest),
+            _ => return Err(format!("{shown}: not an http:// or https:// URL")),
         };
         let rest = without_fragment(rest);
         let (authority, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
@@ -92,9 +95,10 @@ impl Url {
             return Err(format!("{}: not a host name", plain(host)));
         }
         Ok(Url {
+            secure,
             host: parse_target(host)?,
             port: if port.is_empty() {
-                80
+                own_port(secure)
             } else {
                 parse_port(&plain(port))?
             },
@@ -104,6 +108,12 @@ impl Url {
                 format!("/{path}")
             },
         })
+    }
+
+    /// Whether it is an `https` one.
+    #[must_use]
+    pub fn secure(&self) -> bool {
+        self.secure
     }
 
     #[must_use]
@@ -122,11 +132,16 @@ impl Url {
         &self.path
     }
 
-    /// The host, and the port unless it is `http`'s own.
+    fn scheme(&self) -> &'static str {
+        if self.secure { "https" } else { "http" }
+    }
+
+    /// The host, and the port unless it is the scheme's own.
     fn authority(&self) -> String {
-        match self.port {
-            80 => self.host.label(),
-            port => format!("{}:{port}", self.host.label()),
+        if self.port == own_port(self.secure) {
+            self.host.label()
+        } else {
+            format!("{}:{}", self.host.label(), self.port)
         }
     }
 
@@ -137,7 +152,7 @@ impl Url {
             return Url::parse(reference);
         }
         if reference.starts_with("//") {
-            return Url::parse(&format!("http:{reference}"));
+            return Url::parse(&format!("{}:{reference}", self.scheme()));
         }
         let (own_path, own_query) = split_query(&self.path);
         let (path, query) = split_query(without_fragment(reference));
@@ -150,14 +165,21 @@ impl Url {
             let folder = own_path.rfind('/').map_or("/", |end| &own_path[..=end]);
             (without_dots(&format!("{folder}{path}")), query)
         };
-        Url::parse(&format!("http://{}{path}{query}", self.authority()))
+        let (scheme, authority) = (self.scheme(), self.authority());
+        Url::parse(&format!("{scheme}://{authority}{path}{query}"))
     }
+}
+
+/// The port of `https`, or of `http`.
+fn own_port(secure: bool) -> u16 {
+    if secure { 443 } else { 80 }
 }
 
 /// For the person: a long one is cut ([`plain`]).
 impl fmt::Display for Url {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&plain(&format!("http://{}{}", self.authority(), self.path)))
+        let (scheme, authority) = (self.scheme(), self.authority());
+        f.write_str(&plain(&format!("{scheme}://{authority}{}", self.path)))
     }
 }
 
@@ -244,6 +266,8 @@ enum Stop {
     Ended,
     /// Nothing came for as long as the connection waits.
     TimedOut,
+    /// A failure of TLS, in `sumi_tls`'s words.
+    Tls(String),
     /// Anything else, for the person.
     Broken(String),
     /// The output's failure.
@@ -253,7 +277,12 @@ enum Stop {
 impl From<io::Error> for Stop {
     /// An error of the connection.
     fn from(e: io::Error) -> Stop {
+        if let Some(why) = sumi_tls::explain(&e) {
+            return Stop::Tls(why);
+        }
         match e.kind() {
+            // `rustls`'s, where the end came without TLS's own.
+            ErrorKind::UnexpectedEof => Stop::Ended,
             // Which of the two a read limit gives depends on the system.
             ErrorKind::WouldBlock | ErrorKind::TimedOut => Stop::TimedOut,
             _ => Stop::Broken(why(&e)),
@@ -264,6 +293,31 @@ impl From<io::Error> for Stop {
 /// `why` as a [`Stop`].
 fn broken<T>(why: impl Into<String>) -> Result<T, Stop> {
     Err(Stop::Broken(why.into()))
+}
+
+/// Does TLS's handshake with the server `host` on the new connection `s`: `config` says whom to
+/// trust. How long the server may be silent is the connection's to limit.
+///
+/// # Errors
+///
+/// Why there is no secure connection, for the person.
+pub fn secure<S: Read + Write>(
+    mut s: S,
+    config: Arc<ClientConfig>,
+    host: &str,
+) -> Result<StreamOwned<ClientConnection, S>, String> {
+    let failed = |e: io::Error| match e.into() {
+        Stop::Ended => "the secure connection failed: the server ended it".into(),
+        Stop::TimedOut => "Operation timed out".into(),
+        Stop::Tls(why) | Stop::Broken(why) | Stop::Output(why) => why,
+    };
+    let name = ServerName::try_from(host.to_owned())
+        .map_err(|e| format!("the secure connection failed: {e}"))?;
+    let mut tls = ClientConnection::new(config, name).map_err(|e| failed(io::Error::other(e)))?;
+    while tls.is_handshaking() {
+        tls.complete_io(&mut s).map_err(failed)?;
+    }
+    Ok(StreamOwned::new(tls, s))
 }
 
 /// Asks for `url` on the new connection `s`, and writes the body of a 2xx answer to `out`.
@@ -282,6 +336,7 @@ pub fn get<S: Read + Write>(
         Failure::Failed(match stop {
             Stop::Ended => format!("{url}: the server closed the connection within the headers"),
             Stop::TimedOut => format!("{url}: Operation timed out"),
+            Stop::Tls(why) => format!("{}: {why}", url.host.label()),
             Stop::Broken(why) | Stop::Output(why) => format!("{url}: {why}"),
         })
     };
@@ -449,7 +504,10 @@ fn parse_header(line: &[u8]) -> Option<(String, String)> {
 /// longer than that.
 fn read_line(from: &mut impl BufRead, left: &mut usize) -> Result<Option<Vec<u8>>, Stop> {
     let mut line = Vec::new();
-    *left -= from.take(*left as u64).read_until(b'\n', &mut line)?;
+    let result = from.take(*left as u64).read_until(b'\n', &mut line);
+    // Also what came before an error.
+    *left -= line.len();
+    result?;
     if line.pop() != Some(b'\n') {
         return if *left == 0 {
             Ok(None)
@@ -533,7 +591,9 @@ fn copy(
 ///
 /// # Errors
 ///
-/// As [`get`]'s, and for a redirect that is one too many or leads where `http` does not.
+/// As [`get`]'s, and for a redirect that is one too many, leads to neither `http` nor `https`, or
+/// leads from `https` to `http`, where whoever controls the network could read or change the
+/// rest. The second server is then asked nothing.
 pub fn fetch<S: Read + Write>(
     url: &Url,
     mut connect: impl FnMut(&Url) -> Result<S, String>,
@@ -545,13 +605,15 @@ pub fn fetch<S: Read + Write>(
         let response = get(&mut connection, &url, out)?;
         match &response.location {
             Some(to) if matches!(response.status, 301 | 302 | 303 | 307 | 308) => {
-                url = url.join(to).map_err(|why| {
-                    Failure::Failed(if why == NO_TLS {
-                        why
-                    } else {
-                        format!("{url}: a bad redirect: {why}")
-                    })
-                })?;
+                let next = url
+                    .join(to)
+                    .map_err(|why| Failure::Failed(format!("{url}: a bad redirect: {why}")))?;
+                if url.secure && !next.secure {
+                    return Err(Failure::Failed(format!(
+                        "{url}: refused a redirect to {next}, which is not encrypted"
+                    )));
+                }
+                url = next;
             }
             _ => return Ok(response),
         }
@@ -655,30 +717,39 @@ mod tests {
             // What follows a # is the reader's, never the server's.
             ("http://example.com/a?b#c?d", "example.com", 80, "/a?b"),
             ("http://example.com#c", "example.com", 80, "/"),
+            ("https://example.com/", "example.com", 443, "/"),
+            ("https://example.com:8443/a?b", "example.com", 8443, "/a?b"),
+            ("HTTPS://10.0.2.2:/x", "10.0.2.2", 443, "/x"),
         ] {
             let url = Url::parse(text).unwrap_or_else(|why| panic!("{text}: {why}"));
             assert_eq!(url.host().label(), host, "{text}");
             assert_eq!((url.port(), url.path()), (port, path), "{text}");
+            let secure = text.to_lowercase().starts_with("https:");
+            assert_eq!(url.secure(), secure, "{text}");
         }
         assert_eq!(url("http://10.0.2.2/").host(), &Target::Addr([10, 0, 2, 2]));
         assert_eq!(url("http://a:8080").to_string(), "http://a:8080/");
         assert_eq!(url("http://a:80/x?y").to_string(), "http://a/x?y");
+        assert_eq!(url("https://a:8443/x").to_string(), "https://a:8443/x");
+        assert_eq!(url("https://a:443/x?y").to_string(), "https://a/x?y");
+        // Each has the other's port only when it is said.
+        assert_eq!(url("https://a:80/").to_string(), "https://a:80/");
+        assert_eq!(url("http://a:443/").to_string(), "http://a:443/");
     }
 
     #[test]
     fn url_refuses_the_rest() {
         for (text, why) in [
             (
-                "https://example.com/",
-                "https is not supported until phase 12 (TLS)",
-            ),
-            ("HTTPS://e", "https is not supported until phase 12 (TLS)"),
-            (
                 "ftp://example.com/",
-                "ftp://example.com/: not an http:// URL",
+                "ftp://example.com/: not an http:// or https:// URL",
             ),
-            ("example.com/x", "example.com/x: not an http:// URL"),
-            ("", ": not an http:// URL"),
+            (
+                "example.com/x",
+                "example.com/x: not an http:// or https:// URL",
+            ),
+            ("", ": not an http:// or https:// URL"),
+            ("https://", "https://: no host in the URL"),
             ("http://", "http://: no host in the URL"),
             ("http:///x", "http:///x: no host in the URL"),
             ("http://:80/", "http://:80/: no host in the URL"),
@@ -775,7 +846,15 @@ mod tests {
              User-Agent: sumi-fetch/0.1\r\n\
              Connection: close\r\n\r\n"
         );
-        assert!(sent("http://10.0.2.2:8080").contains("\r\nHost: 10.0.2.2:8080\r\n"));
+        for (text, host) in [
+            ("http://10.0.2.2:8080", "10.0.2.2:8080"),
+            ("https://example.com/", "example.com"),
+            ("https://example.com:443/", "example.com"),
+            ("https://example.com:80/", "example.com:80"),
+        ] {
+            let sent = sent(text);
+            assert!(sent.contains(&format!("\r\nHost: {host}\r\n")), "{sent}");
+        }
     }
 
     // Answers.
@@ -1107,6 +1186,126 @@ mod tests {
         }
     }
 
+    /// Review Focus 5: `rustls` fails with `UnexpectedEof` where a connection ended without TLS's
+    /// own end. A body that came whole does not need that end, and one without a length does.
+    #[test]
+    fn an_end_that_tls_did_not_announce() {
+        let web = url("https://web.test/");
+        let ended = |answer: &str| {
+            let mut server = Server {
+                fails: Some(ErrorKind::UnexpectedEof),
+                ..server(answer.as_bytes())
+            };
+            let mut out = Vec::new();
+            let result = get(&mut server, &web, &mut out);
+            (result.map(|response| response.bytes), out)
+        };
+        for whole in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
+        ] {
+            assert_eq!(ended(whole), (Ok(5), b"hello".to_vec()), "{whole:?}");
+        }
+        let after = "https://web.test/: ended early, after";
+        assert_eq!(
+            ended("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello").0,
+            Err(Failure::CutShort(format!("{after} 5 of 9 bytes")))
+        );
+        for open in [
+            "HTTP/1.1 200 OK\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0",
+        ] {
+            let why = format!("{after} 5 bytes");
+            assert_eq!(ended(open).0, Err(Failure::Failed(why)), "{open:?}");
+        }
+        for (head, how) in [
+            ("", "without an answer"),
+            ("HTTP/1.1 200", "within the headers"),
+            ("HTTP/1.1 200 OK\r\nContent-Le", "within the headers"),
+        ] {
+            let why = format!("https://web.test/: the server closed the connection {how}");
+            assert_eq!(ended(head).0, Err(Failure::Failed(why)), "{head:?}");
+        }
+    }
+
+    /// A connection whose reads fail as `rustls`'s do.
+    struct Broken<'a>(&'a [u8], rustls::Error);
+
+    impl Read for Broken<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(io::Error::new(ErrorKind::InvalidData, self.1.clone())),
+                n => Ok(n),
+            }
+        }
+    }
+
+    impl Write for Broken<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Also after the handshake, before the answer and within the page.
+    #[test]
+    fn a_failure_of_tls_has_its_own_words() {
+        for answer in ["", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello"] {
+            let mut server = Broken(answer.as_bytes(), rustls::Error::DecryptError);
+            assert_eq!(
+                get(&mut server, &url("https://web.test/a"), &mut Vec::new()),
+                Err(Failure::Failed(
+                    "web.test: the secure connection failed: cannot decrypt peer's message".into()
+                ))
+            );
+        }
+    }
+
+    /// What the person reads of a handshake that gets `answer` and then the end, or `fails`.
+    fn handshake(answer: &[u8], fails: Option<ErrorKind>, host: &str) -> String {
+        let config = ClientConfig::builder_with_provider(sumi_tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let server = Server {
+            fails,
+            ..server(answer)
+        };
+        secure(server, Arc::new(config), host)
+            .map(drop)
+            .unwrap_err()
+    }
+
+    #[test]
+    fn a_handshake_that_fails_says_why() {
+        for (fails, why) in [
+            (None, "the secure connection failed: the server ended it"),
+            (Some(ErrorKind::ConnectionReset), "Connection reset by peer"),
+            (Some(ErrorKind::TimedOut), "Operation timed out"),
+            (Some(ErrorKind::WouldBlock), "Operation timed out"),
+        ] {
+            // Before an answer, and within one.
+            for answer in [&b""[..], b"\x16\x03\x03\x00\x7a\x02"] {
+                assert_eq!(handshake(answer, fails, "a"), why, "{answer:?} {fails:?}");
+            }
+        }
+        // A server that knows no TLS.
+        assert_eq!(
+            handshake(b"HTTP/1.1 400 Bad Request\r\n\r\n", None, "a"),
+            "the secure connection failed: received corrupt message of type InvalidContentType"
+        );
+        // A name no certificate can have.
+        assert_eq!(
+            handshake(b"", None, "a-.test"),
+            "the secure connection failed: invalid dns name"
+        );
+    }
+
     /// `std`'s sockets say either of the two when a wait is over.
     #[test]
     fn a_silent_server_times_out() {
@@ -1243,15 +1442,31 @@ mod tests {
     }
 
     #[test]
-    fn https_redirect_is_refused() {
-        let (result, out, asked) = fetched("http://a/", &[redirect("https://a/"), OK.to_vec()]);
-        assert_eq!(
-            result,
-            Err(Failure::Failed(
-                "https is not supported until phase 12 (TLS)".into()
-            ))
-        );
-        assert_eq!((out.len(), asked.len()), (0, 1));
+    fn a_redirect_to_https_is_followed() {
+        let answers = [redirect("https://b/x"), redirect("/y"), OK.to_vec()];
+        let (response, out, asked) = fetched("http://a/", &answers);
+        assert_eq!(response.unwrap().status, 200);
+        assert_eq!(out, b"hello");
+        assert_eq!(asked, ["http://a/", "https://b/x", "https://b/y"]);
+    }
+
+    /// The rest of the way would be open to whoever controls the network. Nobody is asked.
+    #[test]
+    fn a_redirect_away_from_https_is_refused() {
+        for (first, answers) in [
+            ("https://a/", vec![redirect("http://b/")]),
+            (
+                "http://c/",
+                vec![redirect("https://a/"), redirect("HTTP://b")],
+            ),
+        ] {
+            let count = answers.len();
+            let answers = [answers, vec![OK.to_vec()]].concat();
+            let (result, out, asked) = fetched(first, &answers);
+            let why = "https://a/: refused a redirect to http://b/, which is not encrypted";
+            assert_eq!(result, Err(Failure::Failed(why.into())));
+            assert_eq!((out.len(), asked.len()), (0, count));
+        }
     }
 
     /// A Location is a URL like any other: it adds nothing to the next request.
@@ -1323,7 +1538,7 @@ mod tests {
         assert_eq!(
             fetched("http://a/", &answers).0,
             Err(Failure::Failed(
-                "http://b/c: a bad redirect: ftp://d/: not an http:// URL".into()
+                "http://b/c: a bad redirect: ftp://d/: not an http:// or https:// URL".into()
             ))
         );
     }
@@ -1381,6 +1596,18 @@ mod tests {
             ("./g:h", "http://a:81/b/c/g:h"),
             ("/g:h", "http://a:81/g:h"),
             ("?u=http://x/", "http://a:81/b/c/d?u=http://x/"),
+        ] {
+            let joined = from.join(reference).map(|url| url.to_string());
+            assert_eq!(joined, Ok(to.into()), "{reference}");
+        }
+        // The page's own scheme and port.
+        let from = url("https://a/b?q");
+        for (reference, to) in [
+            ("/x", "https://a/x"),
+            ("x", "https://a/x"),
+            ("?q", "https://a/b?q"),
+            ("//host/x", "https://host/x"),
+            ("http://a/x", "http://a/x"),
         ] {
             let joined = from.join(reference).map(|url| url.to_string());
             assert_eq!(joined, Ok(to.into()), "{reference}");

@@ -1330,6 +1330,7 @@ dependencies = [
  "consoled",
  "regex",
  "rescue",
+ "rustls",
  "sumi-abi",
  "sumi-accounts",
  "sumi-args",
@@ -1339,6 +1340,7 @@ dependencies = [
  "sumi-recovery",
  "sumi-rt",
  "sumi-term",
+ "sumi-tls",
  "sumi-tz",
  "unicode-width",
 ]

@@ -873,10 +873,10 @@ pub const NC: sumi_args::Spec = sumi_args::Spec {
     number_flag: None,
 };
 
-/// `fetch` (phase 11 spec §5.6): FreeBSD's subset.
+/// `fetch` (phase 11 spec §5.6, phase 12 https design §5.5): FreeBSD's subset.
 pub const FETCH: sumi_args::Spec = sumi_args::Spec {
     name: "fetch",
-    about: "Save the page or file at URL (http:// only) in the current folder, under the last name in the URL, or as fetch.out if it has none. Up to 5 redirects are followed. An existing file is replaced only once all of the new one has come; until then that is in .fetch.XXXXXX.NAME beside it. On a failure fetch exits 1, leaves an existing file as it was and removes the unfinished one, unless the connection ended early and the length was known: then it says which file holds what came. Ctrl+C removes the unfinished file too.",
+    about: "Save the page or file at URL (http:// or https://) in the current folder, under the last name in the URL, or as fetch.out if it has none. Up to 5 redirects are followed, but none from https to http. An existing file is replaced only once all of the new one has come; until then that is in .fetch.XXXXXX.NAME beside it. On a failure fetch exits 1, leaves an existing file as it was and removes the unfinished one, unless the connection ended early and the length was known: then it says which file holds what came. Ctrl+C removes the unfinished file too.",
     flags: &[
         sumi_args::Flag {
             short: Some('o'),
@@ -895,6 +895,12 @@ pub const FETCH: sumi_args::Spec = sumi_args::Spec {
             long: "",
             value: Some("SECONDS"),
             about: "give up on connecting, or on a server that sends nothing, after SECONDS (default 60)",
+        },
+        sumi_args::Flag {
+            short: None,
+            long: "ca-cert",
+            value: Some("FILE"),
+            about: "https: trust only the authorities in the PEM file FILE, not the system's; one that an admin blocked stays blocked",
         },
     ],
     operands: "URL",

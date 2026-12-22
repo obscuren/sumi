@@ -11,7 +11,7 @@
 //! - `/early`: [`PART`] bytes of the [`WHOLE`] it promised, then the connection ends.
 //! - `/cut`: one chunk of [`PART`] bytes, then the connection ends with no last chunk.
 //! - `/silent`: as `/early`, but the connection stays and nothing more comes.
-//! - `/secure`: `302` to an `https` page.
+//! - `/secure`: `302` to an `https` page of this machine, where nothing listens.
 //! - anything else: `404`.
 
 extern crate alloc;
@@ -114,7 +114,7 @@ pub fn answer(path: &str) -> Answer {
                 then: Then::End,
             }
         }
-        "/secure" => whole("302 Found", "Location: https://web.test/page\r\n", b""),
+        "/secure" => whole("302 Found", "Location: https://127.0.0.1/page\r\n", b""),
         _ => whole("404 Not Found", "", b"no such page\n"),
     }
 }
