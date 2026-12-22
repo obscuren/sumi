@@ -224,8 +224,12 @@ impl NetError {
 }
 
 /// One socket's error state (spec §5.3): what the events on its control channel said, kept
-/// apart from replies. Shared (`Arc`) by every handle of the socket in this process, and
-/// written only by the thread that sorts the event, with the socket's lock held.
+/// apart from replies, and whether `netd` is gone. The socket has it in an `Arc`, which a caller
+/// may keep (`state()`).
+///
+/// The thread that sorts an event writes it here, with the socket's lock held; so does one that
+/// finds `netd` gone as it reads or sends. An error is taken without the lock
+/// ([`UdpSocket::take_error`]): the swap alone lets one thread have it.
 #[derive(Debug, Default)]
 pub struct ErrorState {
     /// 0, or the first `Error` event's kind (a UDP socket's: the first not told yet).

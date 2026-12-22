@@ -28,7 +28,8 @@
 //! - `nonblocking_accept`: `WouldBlock` with no connection; a loop that polls gets every one;
 //!   the connections themselves block until told not to.
 //! - `options`: `nodelay`, `ttl` and the timeouts of a connection, which its clone shares; the
-//!   `ttl` of a listener, which the connections it accepts then have.
+//!   `ttl` of a listener, which the connections it accepts then have. It checks that `netd` takes
+//!   each option and what `std` then says of it, not the packets.
 //! - `refused`: a port nobody listens on is `ConnectionRefused`.
 //! - `bind_refused` (invariant NET4): 0.0.0.0:7073 is `PermissionDenied`, and so is UDP on
 //!   0.0.0.0:7072, for which the grant shown is of the wrong protocol. The grant is still there.
@@ -75,9 +76,10 @@ const CASE_WAIT: Duration = Duration::from_secs(50);
 /// How long a connect, or one read or write of a socket, may wait where the case expects it to
 /// end. Short enough that a case that waited [`START_WAIT`] first still names the step after it.
 const STEP_WAIT: Duration = Duration::from_secs(10);
-/// How long another service, or `net0`'s lease, is waited for. The last try begins by then, and
-/// may take [`STEP_WAIT`], or for a lookup the 12 s `std` gives it: both end before
-/// [`CASE_WAIT`].
+/// How long another service, or `net0`'s lease, is waited for. Enough: a login boot has been seen
+/// to have its lease 1.1 s (aarch64) and 4.5 s (x86) after its start, nine cases run before the
+/// first of these waits, and `dnscheck` gives `dnsd` 20 s. The last try begins by then, and may
+/// take [`STEP_WAIT`], or for a lookup the 12 s `std` gives it: both end before [`CASE_WAIT`].
 const START_WAIT: Duration = Duration::from_secs(25);
 /// How long between two tries of something that is not there yet.
 const RETRY: Duration = Duration::from_millis(250);
@@ -149,12 +151,13 @@ fn exit(held: bool) -> ExitCode {
 /// failed case may still wait for something; they end with the process.
 fn run(cases: &'static [(&'static str, Case)]) -> bool {
     for &(name, case) in cases {
-        // A panic, in any thread of the case, ends this program at once (`panic = "abort"`), so
-        // it is told here or never.
+        // A panic, in any thread of the case, ends this program at once (`panic = "abort"`).
+        // `std`'s own message would reach the log too, but without the case's name, and not as
+        // the line that every other failure is.
         panic::set_hook(Box::new(move |info| {
             let why = info.payload_as_str().unwrap_or("no reason");
-            let line = info.location().map_or(0, |at| at.line());
-            println!("stdnet: FAIL {name}: the case panicked at line {line}: {why}");
+            let at = info.location().map_or("?".to_string(), |at| at.to_string());
+            println!("stdnet: FAIL {name}: the case panicked at {at}: {why}");
             process::exit(1);
         }));
         let (tell, told) = mpsc::channel();

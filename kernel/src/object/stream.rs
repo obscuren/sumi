@@ -809,6 +809,56 @@ mod tests {
         assert_eq!(b.read(&mut got), Err(Error::ShouldWait));
     });
 
+    ktest!(peek_copies_what_was_there, {
+        // The ring grows in the middle of a peek: the call copies what the ring held when it
+        // began and no more, and the bytes written meanwhile are there for the next one.
+        let job = job();
+        let (a, b) = create(&job).expect("room for a stream");
+        let held = 2 * BOUNCE_BYTES + 10;
+        let bytes = pattern(0, held + 100);
+        assert_eq!(a.write(&bytes[..held]), Ok(held));
+        let mut got = vec![0u8; held + 200];
+        let peeked = b.peek_with(got.len(), |at, chunk| {
+            if at == 0 {
+                // From here this thread has both turns, which no system call does; nobody else
+                // uses this stream.
+                assert_eq!(a.write(&bytes[held..]), Ok(100));
+            }
+            got[at..at + chunk.len()].copy_from_slice(chunk);
+            Ok(())
+        });
+        assert_eq!(peeked, Ok(held));
+        assert!(got[..held] == bytes[..held], "peeked other bytes");
+        assert!(got[held..].iter().all(|&b| b == 0), "peeked past the start");
+        assert_eq!(peek(&b, &mut got), Ok(bytes.len()));
+        assert!(got[..bytes.len()] == bytes[..], "the next peek got others");
+        assert_eq!(b.read(&mut got), Ok(bytes.len()));
+        assert!(got[..bytes.len()] == bytes[..], "read other bytes");
+    });
+
+    ktest!(peek_outlives_the_writer, {
+        // The writer closes in the middle of a peek: the peek still copies all the ring held,
+        // the read after it gets the same bytes, and only then is it end of input.
+        let job = job();
+        let (w, r) = create_one_way(&job).expect("room for a stream");
+        let bytes = pattern(0, 2 * BOUNCE_BYTES + 10);
+        assert_eq!(w.write(&bytes), Ok(bytes.len()));
+        let mut writer = Some(w);
+        let mut got = vec![0u8; bytes.len()];
+        let peeked = r.peek_with(got.len(), |at, chunk| {
+            drop(writer.take());
+            got[at..at + chunk.len()].copy_from_slice(chunk);
+            Ok(())
+        });
+        assert_eq!(peeked, Ok(bytes.len()));
+        assert!(got == bytes, "peeked other bytes");
+        assert_eq!(r.signals(), SIG_READABLE | SIG_PEER_CLOSED);
+        got.fill(0);
+        assert_eq!(r.read(&mut got), Ok(bytes.len()));
+        assert!(got == bytes, "read other bytes");
+        assert_eq!(peek(&r, &mut got), Err(Error::PeerClosed));
+    });
+
     ktest!(peek_errors_as_read, {
         // `ShouldWait` while empty and the writer lives, `PeerClosed` once empty and it is
         // gone (not before), `AccessDenied` first on an end with no direction to read from,

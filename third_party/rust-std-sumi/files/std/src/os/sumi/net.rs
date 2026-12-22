@@ -19,8 +19,9 @@ pub impl(self) trait TcpListenerExt: Sized {
     /// `netd` hands the grant back whatever it answers, so it is in `grant` again afterwards,
     /// to listen again with later; the listener does not need it any more. The grant is lost,
     /// and `grant` `None`, only if `netd` ends before it answers, or if the program has no room
-    /// for the answer (its memory or its handle table is full) in about 10 s of trying.
-    /// `None` given is no grant: enough for a loopback address.
+    /// for the answer (its memory or its handle table is full) in about 10 s of trying. No
+    /// further address is tried then, and the error is the one that lost it. `None` given is no
+    /// grant: enough for a loopback address.
     fn bind_with_grant<A: ToSocketAddrs>(
         addr: A,
         grant: &mut Option<OwnedHandle>,

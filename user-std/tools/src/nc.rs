@@ -605,10 +605,9 @@ fn receive(incoming: &mut dyn Read, out: &mut dyn Write, shared: &Shared) -> Res
 /// split one over several packets.
 const DATAGRAM_MAX: usize = 1500 - 28;
 
-/// Whether `e` only means that there was no room for one datagram: it is lost, as others may be
-/// on their way, and the socket goes on.
-fn one_lost(e: &io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::OutOfMemory | ErrorKind::ResourceBusy)
+/// Whether `e` only means that there was no memory for one datagram just now: the socket goes on.
+fn no_room(e: &io::Error) -> bool {
+    e.kind() == ErrorKind::OutOfMemory
 }
 
 /// The sending direction of a UDP socket, over what sends one datagram to its peer. What is
@@ -619,7 +618,8 @@ impl<F: FnMut(&[u8]) -> io::Result<()>> Write for DatagramWriter<F> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let datagram = &bytes[..bytes.len().min(DATAGRAM_MAX)];
         match (self.0)(datagram) {
-            Err(e) if !one_lost(&e) => Err(e),
+            Err(e) if !no_room(&e) => Err(e),
+            // Without room it is lost, as others may be on their way.
             _ => Ok(datagram.len()),
         }
     }
@@ -663,8 +663,8 @@ impl<F: FnMut() -> io::Result<(SocketAddrV4, Vec<u8>)>> Read for DatagramReader<
             match (self.receive)() {
                 Ok((from, bytes)) if from == self.peer => self.unread = bytes,
                 Ok(_) => {}
-                // No room to take it in just now: tried again.
-                Err(e) if one_lost(&e) => {}
+                // It is not lost: it waits in the socket, and is asked for again.
+                Err(e) if no_room(&e) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -1380,32 +1380,32 @@ mod tests {
         assert_eq!(sent, [1472, 1472, 56, 2]);
     }
 
-    /// For want of room, one datagram is lost and the socket goes on; anything else is told.
+    /// For want of memory a datagram to send is lost and one to receive is asked for again, and
+    /// the socket goes on; anything else is told.
     #[test]
-    fn no_room_loses_one_datagram() {
-        for kind in [ErrorKind::OutOfMemory, ErrorKind::ResourceBusy] {
-            let mut results = vec![Err(kind), Ok(())].into_iter();
-            let mut writer =
-                DatagramWriter(|_: &[u8]| Ok(results.next().ok_or(ErrorKind::BrokenPipe)??));
-            writer.write_all(b"lost").unwrap();
-            writer.write_all(b"sent").unwrap();
-            assert_eq!(
-                writer.write_all(b"x").unwrap_err().kind(),
-                ErrorKind::BrokenPipe
-            );
+    fn no_room_for_a_datagram_is_no_failure() {
+        let kind = ErrorKind::OutOfMemory;
+        let mut results = vec![Err(kind), Ok(())].into_iter();
+        let mut writer =
+            DatagramWriter(|_: &[u8]| Ok(results.next().ok_or(ErrorKind::BrokenPipe)??));
+        writer.write_all(b"lost").unwrap();
+        writer.write_all(b"sent").unwrap();
+        assert_eq!(
+            writer.write_all(b"x").unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
 
-            let peer = SocketAddrV4::new(LOCAL, 53);
-            let mut results = vec![Err(kind), Ok((peer, b"next".to_vec()))].into_iter();
-            let mut reader = DatagramReader::new(peer, Vec::new(), || {
-                Ok(results.next().ok_or(ErrorKind::HostUnreachable)??)
-            });
-            let mut buf = [0; 4];
-            assert_eq!(reader.read(&mut buf).unwrap(), 4);
-            assert_eq!(
-                reader.read(&mut buf).unwrap_err().kind(),
-                ErrorKind::HostUnreachable
-            );
-        }
+        let peer = SocketAddrV4::new(LOCAL, 53);
+        let mut results = vec![Err(kind), Ok((peer, b"next".to_vec()))].into_iter();
+        let mut reader = DatagramReader::new(peer, Vec::new(), || {
+            Ok(results.next().ok_or(ErrorKind::HostUnreachable)??)
+        });
+        let mut buf = [0; 4];
+        assert_eq!(reader.read(&mut buf).unwrap(), 4);
+        assert_eq!(
+            reader.read(&mut buf).unwrap_err().kind(),
+            ErrorKind::HostUnreachable
+        );
     }
 
     #[test]

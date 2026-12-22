@@ -274,7 +274,9 @@ impl<K: Kernel> TcpStream<K> {
 
     /// Why the connection ended, if it ended with an error (`netd` gone is
     /// [`NetError::Reset`]), without waiting. It is told once; `read` and `write` go on
-    /// saying it.
+    /// saying it. While another thread waits for `netd`'s answer to a request, that thread alone
+    /// reads what `netd` says, so an error that has only just come may be missed until the next
+    /// call.
     pub fn take_error(&self) -> Option<NetError> {
         self.control.poll();
         let errors = &self.control.errors;
@@ -387,7 +389,7 @@ impl<K: Kernel> TcpListener<K> {
             // Looked at again after every wake: when another thread has taken a connection,
             // one request fewer is outstanding.
             let few = state.accepts.len() < state.accepting.min(ACCEPTS_MAX);
-            if few && !wait.spent() && !self.ask(state)? {
+            if few && !self.ask(state)? {
                 state.next_or_room(&mut wait)?;
             } else {
                 state.next(&mut wait)?;
@@ -513,7 +515,9 @@ impl<K: Kernel> UdpSocket<K> {
     /// is returned once no datagram is waiting, to one call, and the socket goes on. Once
     /// `netd` is gone every call is [`NetError::Reset`]. With a deadline already past (0
     /// included) it never blocks: a datagram or event already queued, else
-    /// [`NetError::Deadline`].
+    /// [`NetError::Deadline`]. While another thread waits on the socket, that thread alone reads
+    /// what comes, so such a call may miss a datagram or event that has only just come and is
+    /// not sorted yet; it is not lost.
     pub fn recv_from(&self, deadline_ns: u64) -> Result<Datagram, NetError> {
         self.datagram(deadline_ns, Inbox::pop_datagram)
     }
@@ -539,7 +543,9 @@ impl<K: Kernel> UdpSocket<K> {
     }
 
     /// The error of an `Error` event no call has told yet, without waiting; or, once,
-    /// [`NetError::Reset`] if `netd` is gone. Datagrams wait on.
+    /// [`NetError::Reset`] if `netd` is gone. Datagrams wait on. While another thread waits on
+    /// the socket an event that has only just come may be missed, as by
+    /// [`recv_from`](Self::recv_from).
     pub fn take_error(&self) -> Option<NetError> {
         self.control.poll();
         let errors = &self.control.errors;

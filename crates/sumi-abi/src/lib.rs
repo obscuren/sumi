@@ -790,7 +790,10 @@ pub const SYS_STREAM_CREATE: u64 = 66;
 /// returns 0.
 ///
 /// Errors, in order: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if the range
-/// leaves user space; `PeerClosed` if the peer end is gone; `ShouldWait` if the ring is full;
+/// leaves user space; `NoMemory` if its first [`STREAM_CAPACITY`] bytes (what one call can use)
+/// lie in pages of a fill-on-touch object ([`SYS_VMO_CREATE_ON_TOUCH`]) that are not there yet
+/// and the job has no room for them, whatever the ring holds: nothing is written then;
+/// `PeerClosed` if the peer end is gone; `ShouldWait` if the ring is full;
 /// `Fault` if the bytes are not readable user memory before any was written (a fault after
 /// some were written ends the call with their count; the bytes of the round that faulted are
 /// never written).
@@ -801,11 +804,12 @@ pub const SYS_STREAM_WRITE: u64 = 67;
 /// meanwhile. `len` 0 reads nothing and returns 0.
 ///
 /// Errors, in order: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if the range
-/// leaves user space; `ShouldWait` if the ring is empty and the peer lives; `PeerClosed` if
-/// it is empty and the peer is gone (end of input: what the peer wrote before it went is read
-/// first); `Fault` if `ptr` is not writable user memory before any byte was read. A fault
-/// loses nothing: the bytes whose copy faulted stay in the ring (and a fault after some were
-/// read ends the call with their count).
+/// leaves user space; `NoMemory` for pages of it that are not there yet, as for
+/// [`SYS_STREAM_WRITE`]: nothing is read then; `ShouldWait` if the ring is empty and the peer
+/// lives; `PeerClosed` if it is empty and the peer is gone (end of input: what the peer wrote
+/// before it went is read first); `Fault` if `ptr` is not writable user memory before any byte
+/// was read. A fault loses nothing: the bytes whose copy faulted stay in the ring (and a fault
+/// after some were read ends the call with their count).
 pub const SYS_STREAM_READ: u64 = 68;
 /// `job_suspend(job)`: suspends the job `job` (which needs [`rights::MANAGE`]) and every job
 /// below it, and returns a handle to a **suspend token** with [`SUSPEND_TOKEN_RIGHTS`]. While
@@ -1111,14 +1115,14 @@ pub const SYS_HANDLE_INFO: u64 = 82;
 /// to `len` bytes from the ring toward the stream end `h` (which needs [`rights::READ`]) into
 /// `ptr`, the oldest first, and returns how many it copied: what was there when the call began,
 /// up to `len`. The bytes stay in the ring, so the next read or peek gets them again, and the
-/// peer gains no room: no signal changes and nobody is woken. `len` 0 copies nothing and
-/// returns 0.
+/// peer gains no room: no signal changes, nobody is woken, and nothing is posted to a port that
+/// watches either end. `len` 0 copies nothing and returns 0.
 ///
 /// Errors, in the same order as [`SYS_STREAM_READ`]: for `h` `BadHandle`, `WrongType` or
-/// `AccessDenied`; `Fault` if the range leaves user space; `ShouldWait` if the ring is empty
-/// and the peer lives; `PeerClosed` if it is empty and the peer is gone; `Fault` if `ptr` is
-/// not writable user memory before any byte was copied (a fault after some were copied ends
-/// the call with their count).
+/// `AccessDenied`; `Fault` if the range leaves user space; `NoMemory` for pages of it that are
+/// not there yet; `ShouldWait` if the ring is empty and the peer lives; `PeerClosed` if it is
+/// empty and the peer is gone; `Fault` if `ptr` is not writable user memory before any byte was
+/// copied (a fault after some were copied ends the call with their count).
 pub const SYS_STREAM_PEEK: u64 = 83;
 /// [`SYS_SYSTEM_POWER`]'s `op`: turn the machine off (ACPI S5).
 pub const POWER_OFF: u64 = 1;

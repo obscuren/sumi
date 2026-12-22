@@ -32,10 +32,9 @@ workspace) and are built by `cargo xtask build`/`test` like every other program
    `crates/sumi-elf`, `crates/sumi-net`: `sumi-elf` since phase 7.5b Task 3, for the start's
    relocation and the header check of `Command::spawn`; `sumi-net`, the client of `netd` and
    `dnsd`, since phase 11 milestone 5, for `std::net`) and writes a `Cargo.toml` there: a
-   workspace of the five
-   with the repository's `[workspace.package]`
-   table, which their `version.workspace = true` lines inherit from (ruling G3). Their
-   relative paths to each other hold as in the repository.
+   workspace of the five with the repository's `[workspace.package]` table, which their
+   `version.workspace = true` lines inherit from (ruling G3). Their relative paths to each
+   other hold as in the repository.
 5. It lays `files/` over `library/` (refusing to replace a file that exists: an upstream file
    is changed only by a patch), applies `patches/` (with `GIT_CEILING_DIRECTORIES`, so `git`
    never finds the repository around `target/`) and writes `.done`.
@@ -393,17 +392,19 @@ program could ask for).
   - *Listen grants* (invariant NET4). `bind` asks without a grant. Refused, it shows `netd`
     the handles named `net_listen` and `net_listen:<number>` that the process was started
     with and has not taken, one after another, until the answer is not `ACCESS_DENIED`.
-    `netd` hands each back in its reply and it is put back under its name. One is
-    lost only if `netd` ended before it answered, or if the program had no room for the
-    answer (its job's memory or its handle table full) in the 10 s that `sumi-net` tries to
-    read it. One lock is held over the whole search, so another thread's `bind`, or its
+    `netd` hands each back in its reply and it is put back under its name. One is lost only
+    if `netd` ended before it answered, or if the program had no room for the answer (its
+    job's memory or its handle table full) in the 10 s that `sumi-net` tries to read it. A
+    `bind` that lost a grant tries no further address, and its error is the one that lost it.
+    One lock is held over the whole search, so another thread's `bind`, or its
     `take` of a listen grant, waits rather than miss the one on loan; the handle table itself
     is not locked meanwhile, so `take` of another name does not wait.
     `bind_with_grant` shows the caller's grant and none of these.
   - *Errors.* `sumi_net::NetError::kind` gives the kind (host-tested there), `net.rs` the
     words. `netd` gone is `ConnectionReset` for a connection, and `NetworkDown`, for good, for
     a listener and a UDP socket. `BUSY` from `bind` is `AddrInUse`, though it can also mean
-    that `netd` has no room for another socket: the words name both.
+    that `netd` has no room for another socket: the words name both. From the `listen` that
+    follows it in `TcpListener::bind` it is `ResourceBusy`: the port is bound by then.
   - *Not there.* IPv6, `Unsupported` without asking `netd` (so a list of addresses goes on to
     its next one); multicast, `set_broadcast(true)` and `set_linger(Some(_))`,
     `Unsupported` too. Connecting to 0.0.0.0 is `InvalidInput` (Unix takes it as this

@@ -17,10 +17,10 @@ pub enum During {
     Stream,
     /// A UDP socket's datagrams, and choosing its peer.
     Datagram,
-    /// A connection's own calls that need one that stands: `local_addr`, `peer_addr` and
-    /// `shutdown`.
+    /// The calls that need a connection that stands, or a peer: a connection's `local_addr`,
+    /// `peer_addr` and `shutdown`, and a UDP socket's `peer_addr`.
     Peer,
-    /// Any other request: an option, or a listener's or UDP socket's local address.
+    /// Any other request: `listen`, an option, or a listener's or UDP socket's local address.
     Request,
 }
 
@@ -60,7 +60,8 @@ impl NetError {
     pub fn kind(self, during: During, netd_gone: bool) -> Kind {
         match self {
             NetError::Reset => match during {
-                During::Connect | During::Stream | During::Peer => Kind::ConnectionReset,
+                // Only a connection's.
+                During::Connect | During::Stream => Kind::ConnectionReset,
                 _ if netd_gone => Kind::NetworkDown,
                 _ => Kind::ConnectionReset,
             },
@@ -127,10 +128,16 @@ mod tests {
                 Peer => Kind::NotConnected,
                 _ => Kind::InvalidInput,
             };
-            // `netd` gone, for a listener or a UDP socket. A connection is reset.
+            // `netd` gone. What only a connection does is reset; `Peer` can be a UDP socket's
+            // `peer_addr`.
             let gone = match during {
-                Connect | Stream | Peer => Kind::ConnectionReset,
-                Bind | Accept | Datagram | Request => Kind::NetworkDown,
+                Connect => Kind::ConnectionReset,
+                Bind => Kind::NetworkDown,
+                Accept => Kind::NetworkDown,
+                Stream => Kind::ConnectionReset,
+                Datagram => Kind::NetworkDown,
+                Peer => Kind::NetworkDown,
+                Request => Kind::NetworkDown,
             };
             assert_eq!(E::Busy.kind(during, false), busy, "{during:?}");
             assert_eq!(E::Invalid.kind(during, false), invalid, "{during:?}");

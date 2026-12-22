@@ -552,6 +552,7 @@ fn peeks() -> i64 {
     check!(
         133,
         stream_peek(r, &mut buf) == Ok(16)
+            && buf.iter().enumerate().all(|(i, &b)| b == byte(i))
             && stream_read(r, &mut ring) == Ok(STREAM_CAPACITY)
             && ring.iter().enumerate().all(|(i, &b)| b == byte(i))
     );

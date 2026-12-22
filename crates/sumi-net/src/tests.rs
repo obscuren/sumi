@@ -31,6 +31,7 @@ use sumi_proto::net::{
 };
 use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, dns, from_error, kind};
 
+use crate::control::GRANT_READ_PAUSE_NS;
 use crate::{
     ConfigureGrant, INBOX_BYTES, INBOX_MAX, Kernel, Message, Net, NetError, Opt, TcpListener,
     TcpStream, UdpSocket,
@@ -98,6 +99,11 @@ struct World {
     read_error: BTreeMap<u64, Error>,
     /// The time from which reads fail no more, if they ever stop.
     read_error_ends: Option<u64>,
+    /// The time from which one read goes through although reads fail.
+    one_read_at: Option<u64>,
+    /// What `netd` sends as the client's next waits begin, on the channel each waits on: the
+    /// messages of the first wait, then those of the next.
+    arrivals: VecDeque<Vec<Vec<u8>>>,
     /// How many more channel writes find the queue full (`ShouldWait`).
     full_writes: usize,
     /// Channel ends whose peer's queue is full until a test says otherwise: a write is
@@ -438,7 +444,10 @@ impl Kernel for Fake {
             let e = w.end(h)?;
             let failing = w.read_error_ends.is_none_or(|end| w.now < end);
             if let Some(&err) = w.read_error.get(&h.0).filter(|_| failing) {
-                return Err(err);
+                let now = w.now;
+                if w.one_read_at.take_if(|at| now >= *at).is_none() {
+                    return Err(err);
+                }
             }
             let Obj::Chan(i) = e.obj else {
                 return Err(Error::WrongType);
@@ -473,6 +482,9 @@ impl Kernel for Fake {
         self.jitter();
         let mut w = self.lock();
         w.waits.push((h, deadline_ns));
+        for bytes in w.arrivals.pop_front().unwrap_or_default() {
+            w.deliver_to(h, bytes, vec![]);
+        }
         let mut listed = false;
         let result = loop {
             // The wait follows the handle: closed by another thread, it is `BadHandle`.
@@ -604,6 +616,18 @@ fn event<F: Fn(&mut [u8]) -> Result<usize, Status>>(f: F) -> Vec<u8> {
 
 fn error_event(kind: ErrKind) -> Vec<u8> {
     event(|b| net::Error { kind }.encode(b))
+}
+
+const LATE: LocalAddrReply = LocalAddrReply {
+    addr: [9, 9, 9, 9],
+    port: 9,
+};
+
+/// A reply to a request nobody waits for any more.
+fn late_reply() -> Vec<u8> {
+    let mut reply = event(|b| LATE.encode(b));
+    sumi_proto::header::set_txid(&mut reply, u32::MAX).unwrap();
+    reply
 }
 
 /// A bare status reply that hands `req`'s handles back, as `netd` answers every `Bind`.
@@ -1116,9 +1140,10 @@ fn grant_comes_back_once_the_answer_can_be_read() {
                 };
                 assert_eq!(error, want);
                 assert_eq!(grant.map(|g| fake.with(|w| ident(w, g))), Some(gid));
-                // It did not wait much longer than it had to.
+                // It waited less than one pause longer than it had to.
                 let now = fake.with(|w| w.now);
-                assert!((3 * SECOND..4 * SECOND).contains(&now), "{now}");
+                let latest = 3 * SECOND + GRANT_READ_PAUSE_NS;
+                assert!((3 * SECOND..latest).contains(&now), "{now}");
             }
         }
     }
@@ -1145,6 +1170,27 @@ fn unreadable_answer_loses_the_grant_in_the_end() {
             assert_eq!(w.handles.len(), before);
         });
     }
+}
+
+/// The 10 s count from the first read that failed, also when one goes through meanwhile: here a
+/// late reply, read after 8 s, and then the answer cannot be read either.
+#[test]
+fn a_read_that_goes_through_gives_no_fresh_start() {
+    let fake = Fake::new(|w: &mut World, req: &Written| {
+        if req.header().ordinal == net::BIND {
+            w.deliver_to(req.on, late_reply(), vec![]);
+            handing_back(w, req, OK);
+            w.read_error.insert(req.on.0, Error::NoMemory);
+            w.one_read_at = Some(8 * SECOND);
+        } else {
+            netd(None)(w, req);
+        }
+    });
+    let mut grant = Some(fake.with(|w| w.new_channel()).0);
+    let bound = TcpListener::bind(&fake.net(), [0; 4], 8080, &mut grant, FOREVER);
+    assert_eq!(bound.err(), Some(NetError::NoMemory));
+    assert_eq!(grant, None);
+    fake.with(|w| assert_eq!((w.now, w.one_read_at), (10 * SECOND, None)));
 }
 
 /// Without a grant there is nothing to lose: `bind` fails at once.
@@ -1250,6 +1296,25 @@ fn dropping_a_stream_closes_the_client_ends() {
         assert!(!w.peer_open(w.end(rx_w).unwrap()));
         assert!(!w.peer_open(w.end(tx_r).unwrap()));
     });
+}
+
+#[test]
+fn dropping_a_udp_socket_closes_its_channel() {
+    let fake = Fake::new(netd(None));
+    let s = UdpSocket::bind(&fake.net(), [0; 4], 0, &mut None, FOREVER).unwrap();
+    assert_eq!(s.send_to(PEER, 53, b"q", FOREVER), Ok(()));
+    let ctl = fake.with(|w| {
+        let sent = SendTo::decode(&w.written.last().unwrap().bytes).unwrap();
+        assert_eq!(
+            (sent.addr, sent.port, sent.bytes),
+            (PEER, 53, b"q".to_vec())
+        );
+        let ctl = w.controls[0];
+        assert!(w.peer_open(w.end(ctl).unwrap()));
+        ctl
+    });
+    drop(s);
+    fake.with(|w| assert!(!w.peer_open(w.end(ctl).unwrap())));
 }
 
 #[test]
@@ -1499,6 +1564,72 @@ fn stale_reply_with_handles_closes_them() {
             "the stale handle is closed"
         )
     });
+}
+
+/// The answer to a request that ran out of time is not kept when it comes, nor what it carries:
+/// the call that reads it closes the handle.
+#[test]
+fn an_answer_nobody_waits_for_any_more_is_closed() {
+    let fake = Fake::new(|w: &mut World, req: &Written| match req.header().ordinal {
+        net::LOCAL_ADDR => w.held.push((req.clone(), event(|b| LATE.encode(b)))),
+        _ => netd(None)(w, req),
+    });
+    let s = UdpSocket::bind(&fake.net(), [0; 4], 0, &mut None, FOREVER).unwrap();
+    assert_eq!(s.local_addr(0), Err(NetError::Deadline));
+    let keep = fake.with(|w| {
+        let (give, keep) = w.new_channel();
+        let (req, mut answer) = w.held.remove(0);
+        sumi_proto::header::set_txid(&mut answer, req.header().txid).unwrap();
+        w.deliver_to(req.on, answer, vec![give]);
+        keep
+    });
+    assert_eq!(s.recv_from(0), Err(NetError::Deadline));
+    fake.with(|w| assert!(!w.peer_open(w.end(keep).unwrap()), "it is kept"));
+}
+
+/// No event carries a handle. One that comes with an event all the same is closed, and the event
+/// counts.
+#[test]
+fn a_handle_sent_with_an_event_is_closed() {
+    let fake = Fake::new(netd(None));
+    let s = UdpSocket::bind(&fake.net(), [0; 4], 0, &mut None, FOREVER).unwrap();
+    let datagram = Received {
+        addr: PEER,
+        port: 53,
+        bytes: b"a".to_vec(),
+    };
+    let keep = fake.with(|w| {
+        let (give, keep) = w.new_channel();
+        let client = client_of(w, w.controls[0]);
+        w.deliver_to(client, event(|b| datagram.encode(b)), vec![give]);
+        keep
+    });
+    assert_eq!(s.recv_from(0).unwrap().bytes, b"a");
+    fake.with(|w| assert!(!w.peer_open(w.end(keep).unwrap()), "it is kept"));
+}
+
+/// Messages for others that go on coming do not hold a thread past its deadline: once that has
+/// passed it takes what has come, if it is its own, and waits no more.
+#[test]
+fn others_messages_hold_nobody_past_its_deadline() {
+    let fake = Fake::new(netd(None));
+    let s = UdpSocket::bind(&fake.net(), [0; 4], 0, &mut None, FOREVER).unwrap();
+    let datagram = Received {
+        addr: PEER,
+        port: 53,
+        bytes: b"a".to_vec(),
+    };
+    fake.with(|w| {
+        w.now = 100;
+        w.waits.clear();
+        w.arrivals = vec![vec![late_reply()]; 1000].into();
+    });
+    assert_eq!(s.recv_from(100), Err(NetError::Deadline));
+    fake.with(|w| {
+        assert_eq!(w.waits.len(), 1);
+        w.arrivals = vec![vec![late_reply(), event(|b| datagram.encode(b))]].into();
+    });
+    assert_eq!(s.recv_from(100).unwrap().bytes, b"a");
 }
 
 /// An `Accept` whose wait runs out stays with the listener, its objects open for the answer to

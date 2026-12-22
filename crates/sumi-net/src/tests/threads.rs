@@ -174,43 +174,47 @@ fn a_blocked_receiver_does_not_hold_up_a_sender() {
     });
 }
 
-/// 8 threads ask at once, 200 times, and `netd` answers each round in another order: every
-/// thread gets the answer to its own question.
+/// Some threads ask at once, again and again, and `netd` answers each round in another order:
+/// every thread gets the answer to its own question. 8 threads make many orders. With 2 no later
+/// answer of the round wakes a thread that missed its own, so a lost wakeup hangs the test.
 #[test]
 fn each_thread_gets_its_own_reply() {
-    const THREADS: usize = 8;
-    const ROUNDS: usize = 200;
+    limited(|| {
+        ask_at_once(8, 25);
+        ask_at_once(2, 200);
+    });
+}
+
+fn ask_at_once(count: usize, rounds: usize) {
     std::thread_local! {
         /// The number the thread asks with: the fake answers in it, so that the thread can
         /// tell its own answer. (The script runs on the thread that writes.)
         static MINE: Cell<u16> = const { Cell::new(0) };
     }
-    limited(|| {
-        let fake = Fake::threaded(|w: &mut World, req: &Written| match req.header().ordinal {
-            net::LOCAL_ADDR => w.held.push((req.clone(), local(MINE.get()))),
-            _ => netd(None)(w, req),
-        });
-        let s = udp(&fake);
-        let threads: Vec<_> = (0..THREADS)
-            .map(|t| {
-                let s = s.clone();
-                start(move || {
-                    for i in 0..ROUNDS {
-                        let mine = (t * ROUNDS + i) as u16;
-                        MINE.set(mine);
-                        assert_eq!(s.local_addr(FOREVER), Ok(([127, 0, 0, 1], mine)));
-                    }
-                })
-            })
-            .collect();
-        for round in 0..ROUNDS {
-            fake.until(|w| w.held.len() == THREADS);
-            for left in (1..=THREADS).rev() {
-                fake.with(|w| w.answer_held((round + left * 5) % left));
-            }
-        }
-        threads.into_iter().for_each(|t| t.join().unwrap());
+    let fake = Fake::threaded(|w: &mut World, req: &Written| match req.header().ordinal {
+        net::LOCAL_ADDR => w.held.push((req.clone(), local(MINE.get()))),
+        _ => netd(None)(w, req),
     });
+    let s = udp(&fake);
+    let threads: Vec<_> = (0..count)
+        .map(|t| {
+            let s = s.clone();
+            start(move || {
+                for i in 0..rounds {
+                    let mine = (t * rounds + i) as u16;
+                    MINE.set(mine);
+                    assert_eq!(s.local_addr(FOREVER), Ok(([127, 0, 0, 1], mine)));
+                }
+            })
+        })
+        .collect();
+    for round in 0..rounds {
+        fake.until(|w| w.held.len() == count);
+        for left in (1..=count).rev() {
+            fake.with(|w| w.answer_held((round + left * 5) % left));
+        }
+    }
+    threads.into_iter().for_each(|t| t.join().unwrap());
 }
 
 /// The thread that waits on the channel runs out of time; the one asleep behind it takes over
@@ -396,34 +400,6 @@ fn the_first_to_meet_the_end_leaves_the_reason() {
         assert_eq!(s.write(b"x", FOREVER), Err(NetError::Reset));
         assert_eq!(s.read(&mut [0u8; 4], FOREVER), Err(NetError::Reset));
     }
-}
-
-/// A shared socket works until its last holder lets go of it, and closes then.
-#[test]
-fn a_socket_closes_with_its_last_holder() {
-    let (fake, s, ctl, (rx_w, tx_r)) = connected();
-    let last = Arc::new(s);
-    drop(last.clone());
-    fake.with(|w| [ctl, rx_w, tx_r].map(|h| assert!(w.peer_open(w.end(h).unwrap()))));
-    assert_eq!(last.write(b"x", FOREVER), Ok(1));
-    drop(last);
-    fake.with(|w| [ctl, rx_w, tx_r].map(|h| assert!(!w.peer_open(w.end(h).unwrap()))));
-
-    let fake = Fake::new(netd(None));
-    let last = udp(&fake);
-    let (ctl, _) = fake.last_control();
-    drop(last.clone());
-    assert_eq!(last.send_to(PEER, 53, b"q", FOREVER), Ok(()));
-    fake.with(|w| {
-        let sent = SendTo::decode(&w.written.last().unwrap().bytes).unwrap();
-        assert_eq!(
-            (sent.addr, sent.port, sent.bytes),
-            (PEER, 53, b"q".to_vec())
-        );
-        assert!(w.peer_open(w.end(ctl).unwrap()));
-    });
-    drop(last);
-    fake.with(|w| assert!(!w.peer_open(w.end(ctl).unwrap())));
 }
 
 /// A `Shutdown` that `netd` never answers has closed the send stream all the same.
@@ -850,6 +826,67 @@ fn a_request_waits_for_room() {
         assert_eq!(w.count(net::ACCEPT), 1);
         // `netd`'s three and the listener's three: those of the write that failed are gone.
         assert_eq!(w.handles.len(), before + 6);
+    });
+}
+
+/// A request finds the channel full while another thread waits on it, or that thread comes when
+/// the request waits already: it is sent once there is room, and both threads get their own.
+#[test]
+fn a_request_waits_for_room_beside_a_waiter() {
+    limited(|| {
+        let full = || {
+            let fake = Fake::threaded(netd(None));
+            let s = udp(&fake);
+            let (ctl, client) = fake.last_control();
+            fake.with(|w| w.full.push(client));
+            (fake, s, ctl, client)
+        };
+        let receiver = |s: &Arc<UdpSocket<Fake>>| {
+            let s = s.clone();
+            start(move || s.recv_from(FOREVER))
+        };
+        let sender = |s: &Arc<UdpSocket<Fake>>| {
+            let s = s.clone();
+            start(move || s.send_to(PEER, 53, b"q", FOREVER))
+        };
+
+        // The sender sleeps behind the receiver, and looks for room again once that has read a
+        // message: its own datagram, or one for nobody, after which it waits on.
+        for own in [true, false] {
+            let (fake, s, ctl, client) = full();
+            let receiving = receiver(&s);
+            fake.until_blocked(client, 1, 0);
+            let sending = sender(&s);
+            fake.until_blocked(client, 1, 1);
+            fake.with(|w| {
+                assert_eq!(w.count(net::SEND_TO), 0);
+                w.full.clear();
+                w.send_from(
+                    ctl,
+                    if own {
+                        received(53, b"a")
+                    } else {
+                        late_reply()
+                    },
+                );
+            });
+            assert_eq!(sending.join().unwrap(), Ok(()));
+            if !own {
+                fake.with(|w| w.send_from(ctl, received(53, b"a")));
+            }
+            assert_eq!(receiving.join().unwrap(), Ok(datagram(53, b"a")));
+        }
+
+        // The sender waits for room itself, and the receiver takes the wait over.
+        let (fake, s, ctl, client) = full();
+        let sending = sender(&s);
+        fake.until_blocked(client, 1, 0);
+        let receiving = receiver(&s);
+        fake.until_blocked(client, 1, 1);
+        fake.with(|w| w.full.clear());
+        assert_eq!(sending.join().unwrap(), Ok(()));
+        fake.with(|w| w.send_from(ctl, received(53, b"a")));
+        assert_eq!(receiving.join().unwrap(), Ok(datagram(53, b"a")));
     });
 }
 

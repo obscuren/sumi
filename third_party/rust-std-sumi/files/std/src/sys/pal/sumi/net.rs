@@ -165,18 +165,69 @@ fn net(deadline_ns: u64) -> io::Result<Net<Sys>> {
     }
 }
 
+/// Why an address was not bound.
+struct Unbound {
+    error: io::Error,
+    /// The listen grant shown for it did not come back.
+    grant_lost: bool,
+}
+
+impl Unbound {
+    fn new(e: NetError, grant_lost: bool) -> Unbound {
+        Unbound {
+            // A socket that is not there yet can only have lost its `netd`.
+            error: error(e, During::Bind, true),
+            grant_lost,
+        }
+    }
+}
+
+impl From<io::Error> for Unbound {
+    fn from(error: io::Error) -> Unbound {
+        Unbound {
+            error,
+            grant_lost: false,
+        }
+    }
+}
+
+/// Tries `bind` with each of the addresses of `addr` until one is bound, as `each_addr` does,
+/// but not past one that lost a grant: the next would only be refused for want of it, and that
+/// error hide the one that says what happened.
+fn each_bind<A: ToSocketAddrs, T>(
+    addr: A,
+    mut bind: impl FnMut(&SocketAddr) -> Result<T, Unbound>,
+) -> io::Result<T> {
+    let mut last = io::Error::NO_ADDRESSES;
+    for addr in addr.to_socket_addrs()? {
+        match bind(&addr) {
+            Ok(bound) => return Ok(bound),
+            Err(Unbound { error, grant_lost }) => {
+                last = error;
+                if grant_lost {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
 /// Opens a socket bound to `addr` with `ask`: without a listen grant, and if that is refused
 /// with each one the process was started with, until one is for this port.
 fn bind<S>(
     addr: &SocketAddr,
     ask: impl Fn(&Net<Sys>, Ipv4, u16, &mut Option<Handle>, u64) -> Result<S, NetError>,
-) -> io::Result<S> {
+) -> Result<S, Unbound> {
     let (ip, port) = v4(addr)?;
     let net = net(WAIT_FOREVER)?;
     let mut bound = ask(&net, ip, port, &mut None, WAIT_FOREVER);
+    let mut grant_lost = false;
     if let Err(NetError::AccessDenied) = bound {
         bound = startup::with_listen_grants(|grant| {
-            match ask(&net, ip, port, grant, WAIT_FOREVER) {
+            let answer = ask(&net, ip, port, grant, WAIT_FOREVER);
+            grant_lost = grant.is_none();
+            match answer {
                 // A grant for another port or protocol.
                 Err(NetError::AccessDenied) => None,
                 answer => Some(answer),
@@ -184,8 +235,7 @@ fn bind<S>(
         })
         .unwrap_or(Err(NetError::AccessDenied));
     }
-    // A socket that is not there yet can only have lost its `netd`.
-    bound.map_err(|e| error(e, During::Bind, true))
+    bound.map_err(|e| Unbound::new(e, grant_lost))
 }
 
 /// As [`bind`], but showing `grant` and nothing else. It is back in `grant` afterwards unless
@@ -195,13 +245,14 @@ fn bind_showing<S>(
     addr: &SocketAddr,
     grant: &mut Option<OwnedHandle>,
     ask: impl Fn(&Net<Sys>, Ipv4, u16, &mut Option<Handle>, u64) -> Result<S, NetError>,
-) -> io::Result<S> {
+) -> Result<S, Unbound> {
     let (ip, port) = v4(addr)?;
     let net = net(WAIT_FOREVER)?;
+    let given = grant.is_some();
     let mut shown = grant.take().map(|h| Handle(h.into_inner().into_raw()));
     let bound = ask(&net, ip, port, &mut shown, WAIT_FOREVER);
     *grant = shown.map(|h| OwnedHandle::from_inner(PalHandle::from_raw(h.0)));
-    bound.map_err(|e| error(e, During::Bind, true))
+    bound.map_err(|e| Unbound::new(e, given && grant.is_none()))
 }
 
 /// How long one call may wait.
@@ -526,7 +577,8 @@ impl TcpListener {
     fn listen(socket: sumi_net::TcpListener<Sys>) -> io::Result<TcpListener> {
         socket
             .listen(BACKLOG, WAIT_FOREVER)
-            .map_err(|e| error(e, During::Bind, true))?;
+            // The port is bound by now: `BUSY` is no room to listen, not a port that is taken.
+            .map_err(|e| error(e, During::Request, true))?;
         Ok(TcpListener(Arc::new(Listener {
             socket,
             nonblocking: AtomicBool::new(false),
@@ -535,8 +587,9 @@ impl TcpListener {
     }
 
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
-        each_addr(addr, |addr| {
-            TcpListener::listen(bind(addr, sumi_net::TcpListener::bind)?)
+        each_bind(addr, |addr| {
+            let socket = bind(addr, sumi_net::TcpListener::bind)?;
+            Ok(TcpListener::listen(socket)?)
         })
     }
 
@@ -545,8 +598,9 @@ impl TcpListener {
         addr: A,
         grant: &mut Option<OwnedHandle>,
     ) -> io::Result<TcpListener> {
-        each_addr(addr, |addr| {
-            TcpListener::listen(bind_showing(addr, grant, sumi_net::TcpListener::bind)?)
+        each_bind(addr, |addr| {
+            let socket = bind_showing(addr, grant, sumi_net::TcpListener::bind)?;
+            Ok(TcpListener::listen(socket)?)
         })
     }
 
@@ -655,7 +709,7 @@ impl UdpSocket {
     }
 
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<UdpSocket> {
-        each_addr(addr, |addr| {
+        each_bind(addr, |addr| {
             bind(addr, sumi_net::UdpSocket::bind).map(UdpSocket::new)
         })
     }
@@ -665,7 +719,7 @@ impl UdpSocket {
         addr: A,
         grant: &mut Option<OwnedHandle>,
     ) -> io::Result<UdpSocket> {
-        each_addr(addr, |addr| {
+        each_bind(addr, |addr| {
             bind_showing(addr, grant, sumi_net::UdpSocket::bind).map(UdpSocket::new)
         })
     }

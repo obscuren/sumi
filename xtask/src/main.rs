@@ -1093,20 +1093,20 @@ const NETCHECK: qemu::Step = qemu::Step::InOrder(&[
 ]);
 
 /// The driver restart under `netcheck`'s transfer (phase 11 milestone 3, Task 9; ruling R1,
-/// plan decision 2): in the login boot, right after `test logged in on 2 (session 1)` with
-/// console 2 in front and `test`'s shell at its prompt, `test` asks `devctl restart virtio-net`;
-/// `privd`'s policy (`user/testconf/policy.conf`: `devices.restart group=admin password=yes`)
-/// puts `dispd`'s admin box on 2, the steps type the password there (never logged: the boot's
-/// `Forbid` on it stands), `privd` grants one restart, and `devctl` restarts the driver. Then
-/// `netcheck`, which kept a transfer going through the host echo since
-/// `netcheck: transfer started` ([`NETCHECK`]), sees `net0`'s `driver_restarts` grow and every
-/// byte back. The guards are `LOGIN_ADMIN_BOOT`'s: the box only on the requester's screen in
-/// front (`prompt on 2`), and the password typed only after it. Console 2 is in front already
-/// (the login typed there), and `dispd` logs no `front 2` line for a switch to the screen in
-/// front, so no switch is sent. The restart waits for `netcheck: transfer started` (an
-/// `Await`: the `InOrder` line in [`NETCHECK`] holds nothing up), so it always lands under the
-/// transfer; `netcheck`'s two lines after it are `InOrder`, as they may come before or after
-/// `checker`'s line.
+/// plan decision 2): in the login boot, after `test logged in on 2 (session 1)` and once
+/// `stdnet` is done ([`STDNET_OVER`]), with console 2 in front and `test`'s shell at its
+/// prompt, `test` asks `devctl restart virtio-net`; `privd`'s policy
+/// (`user/testconf/policy.conf`: `devices.restart group=admin password=yes`) puts `dispd`'s
+/// admin box on 2, the steps type the password there (never logged: the boot's `Forbid` on it
+/// stands), `privd` grants one restart, and `devctl` restarts the driver. Then `netcheck`,
+/// which kept a transfer going through the host echo since `netcheck: transfer started`
+/// ([`NETCHECK`]), sees `net0`'s `driver_restarts` grow and every byte back. The guards are
+/// `LOGIN_ADMIN_BOOT`'s: the box only on the requester's screen in front (`prompt on 2`), and
+/// the password typed only after it. Console 2 is in front already (the login typed there), and
+/// `dispd` logs no `front 2` line for a switch to the screen in front, so no switch is sent.
+/// The restart waits for `netcheck: transfer started` (an `Await`: the `InOrder` line in
+/// [`NETCHECK`] holds nothing up), so it always lands under the transfer; `netcheck`'s two
+/// lines after it are `InOrder`, as they may come before or after `checker`'s line.
 const NETCHECK_RESTART: [qemu::Step; 7] = [
     qemu::Step::Await {
         tag: "netcheck",
@@ -4292,6 +4292,20 @@ fn login_boot_script() -> Vec<qemu::Step<'static>> {
     [before, &net_tools::login_steps(), after].concat()
 }
 
+/// Every line that fails the login boot.
+fn login_boot_fail_on() -> Vec<(&'static str, &'static str)> {
+    fail_on(
+        &[
+            LOGIN_BOOT_FAIL_ON,
+            NETCHECK_FAIL_ON,
+            DNSCHECK_FAIL_ON,
+            NET_PEERS_FAIL_ON,
+            STDNET_FAIL_ON,
+        ]
+        .concat(),
+    )
+}
+
 /// Boots the normal kernel with the login ramdisk (`image`: `user/testconf/login.conf`, the
 /// test fixture's accounts and `user/testconf/console.conf`) at 1920×1200 in `place`, with a
 /// QEMU monitor, and checks [`LOGIN_BOOT`].
@@ -4306,16 +4320,7 @@ fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     let script = login_boot_script();
-    let fail = fail_on(
-        &[
-            LOGIN_BOOT_FAIL_ON,
-            NETCHECK_FAIL_ON,
-            DNSCHECK_FAIL_ON,
-            NET_PEERS_FAIL_ON,
-            STDNET_FAIL_ON,
-        ]
-        .concat(),
-    );
+    let fail = login_boot_fail_on();
     let echo = net::HostServer::echo()?;
     let http = net::HostServer::http()?;
     // QEMU binds the `hostfwd` port when it starts; another program may take the port in
@@ -14291,15 +14296,7 @@ mod tests {
             let own: Vec<Step> = [before, &steps[at + tools.len()..]].concat();
             assert_eq!(own, guest_steps(guest, LOGIN_BOOT));
             // Any line they wait for would not fail the boot.
-            let fail = [
-                LOGIN_BOOT_FAIL_ON,
-                NETCHECK_FAIL_ON,
-                DNSCHECK_FAIL_ON,
-                NET_PEERS_FAIL_ON,
-                STDNET_FAIL_ON,
-                SERVICES_FAIL_ON,
-            ]
-            .concat();
+            let fail = login_boot_fail_on();
             fude_boot_never_fails_on_what_it_expects(&tools, &fail);
         }
         // Before `net down`, whoever uses the card is done.
@@ -14464,10 +14461,10 @@ mod tests {
 
     /// `stdnet`'s steps (phase 11 milestone 5, Task 4) are the program's cases, all of them and in
     /// its order; its limits end a case before the boot is given up for its silence
-    /// ([`qemu::QUIET`]); both runs are over before anything is typed in the login boot; no line
-    /// waited for fails the boot, and only the login boot fails on `stdnet`'s failures; the
-    /// configuration gives the first run the grant the program binds with and the second no
-    /// network; and the program's addresses and its page are the ones the others serve.
+    /// ([`qemu::QUIET`]); the login boot types nothing after `test`'s login until both runs are
+    /// over; no line waited for fails the boot, and only the login boot fails on `stdnet`'s
+    /// failures; the configuration gives the first run the grant the program binds with and the
+    /// second no network; and the program's addresses and its page are the ones the others serve.
     #[test]
     fn stdnet_steps_match_the_program() {
         use qemu::Step;
@@ -14484,7 +14481,7 @@ mod tests {
                 .collect()
         };
         // A case that hangs, or waits in vain for something to start, says so before the boot is
-        // given up for its silence: nothing is typed until `stdnet` is done.
+        // given up for its silence: after the login nothing is typed until `stdnet` is done.
         let limit = |name: &str| -> Duration {
             let start = format!("const {name}: Duration = Duration::from_");
             let (_, rest) = program.split_once(&start).expect(name);
@@ -14534,15 +14531,7 @@ mod tests {
             ]
         );
 
-        let fail = [
-            LOGIN_BOOT_FAIL_ON,
-            NETCHECK_FAIL_ON,
-            DNSCHECK_FAIL_ON,
-            NET_PEERS_FAIL_ON,
-            STDNET_FAIL_ON,
-            SERVICES_FAIL_ON,
-        ]
-        .concat();
+        let fail = login_boot_fail_on();
         for guest in [guest::Guest::X86, guest::Guest::Arm] {
             let steps = guest_steps(guest, &login_boot_script());
             assert!(steps.contains(&STDNET), "{guest:?}");
@@ -14591,6 +14580,37 @@ mod tests {
         assert!(program.contains(&format!("const PAGE: {text}")));
         let echo = net::ECHO_ADDR.replace('.', ", ");
         assert!(program.contains(&format!("const ECHO: Ipv4Addr = Ipv4Addr::new({echo});")));
+    }
+
+    /// The login boot fails on every line `stdnet` or `init` logs when a run of `stdnet` goes
+    /// wrong, and on none it logs when it goes well.
+    #[test]
+    fn the_login_boot_fails_when_stdnet_does() {
+        let fail = login_boot_fail_on();
+        let script = login_boot_script();
+        let feed = |line: &str| qemu::replay(&script, &fail, &[line]);
+        for name in ["stdnet", "stdnet-nonet"] {
+            for line in [
+                format!("{name}  stdnet: FAIL peek: not done after 50 s"),
+                format!("{name}  stdnet: FAIL udp: the case panicked at src/main.rs:1:2: why"),
+                format!("init  {name} crashed (exited with 1); not restarted"),
+                format!("init  {name} crashed (killed by 14); not restarted"),
+                format!("init  cannot start {name}: NotFound"),
+            ] {
+                let end = feed(&format!("  9.000  {line}"));
+                assert!(
+                    end.as_ref().is_err_and(|e| e.contains(&line)),
+                    "{line}: {end:?}"
+                );
+            }
+            for line in [
+                format!("{name}  stdnet: peek ok"),
+                format!("{name}  stdnet: done"),
+                format!("init  {name} ended (exited with 0); not restarted"),
+            ] {
+                assert_eq!(feed(&format!("  9.000  {line}")), Ok(false), "{line}");
+            }
+        }
     }
 
     /// No line the login boot waits for would fail it: no fail-on text of its tag (or of any

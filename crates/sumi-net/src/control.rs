@@ -45,12 +45,13 @@ use crate::{ErrorState, Failure, Handle, Kernel, Message, NetError, SMALL, close
 pub const INBOX_MAX: usize = 256;
 pub const INBOX_BYTES: usize = 256 << 10;
 
-/// How long [`Control::bind`] goes on trying to read an answer that holds a listen grant when
-/// the read fails, as it does while the program has no room for it (its job's memory or its
-/// handle table is full), and how long it pauses between tries. Long enough for a passing
-/// shortage; past it a service had better fail and be started again than wait for ever.
+/// How long after the first read that failed [`Control::bind`] goes on trying to read an answer
+/// that holds a listen grant. Reads fail while the program has no room for it (its job's memory
+/// or its handle table is full). Long enough for a passing shortage; past it a service had
+/// better fail and be started again than wait for ever.
 const GRANT_READ_NS: u64 = 10_000_000_000;
-const GRANT_READ_PAUSE_NS: u64 = 10_000_000;
+/// How long [`Control::bind`] pauses between two of those tries.
+pub(crate) const GRANT_READ_PAUSE_NS: u64 = 10_000_000;
 
 /// An event kept for a later `recv`. A UDP socket's are all datagrams, an echo socket's all
 /// echo replies.
@@ -180,9 +181,10 @@ impl Wait {
         }
     }
 
-    /// Whether the deadline was seen to pass.
-    pub(crate) fn spent(&self) -> bool {
-        self.spent
+    /// Looks at the clock after a wait that something ended: messages for others may go on
+    /// coming, and do not keep this thread past its deadline.
+    fn look_at_clock<K: Kernel>(&mut self, k: &K) {
+        self.spent = self.deadline_ns != WAIT_FOREVER && k.clock_ns() >= self.deadline_ns;
     }
 }
 
@@ -284,6 +286,7 @@ impl<K: Kernel> Held<'_, K> {
                 self.sort(m);
                 Ok(())
             }
+            Err(Error::ShouldWait) if wait.spent => Err(NetError::Deadline),
             Err(Error::ShouldWait) => {
                 self.waiter = true;
                 let waited = self.unlocked(|| {
@@ -295,7 +298,9 @@ impl<K: Kernel> Held<'_, K> {
                 // Whether this thread leaves now or waits again, the others look whether one
                 // of them must take over.
                 self.changed = true;
-                waited.map(|_| ()).map_err(NetError::from_error)
+                waited.map_err(NetError::from_error)?;
+                wait.look_at_clock(&control.k);
+                Ok(())
             }
             Err(e) => Err(self.unreadable(e)),
         }
@@ -313,11 +318,8 @@ impl<K: Kernel> Held<'_, K> {
         let woken = self.unlocked(|| control.k.futex_wait(&control.turn, turn, wait.deadline_ns));
         self.sleepers -= 1;
         match woken {
-            // Others' messages may go on moving `turn`: they do not keep this thread here
-            // past its deadline.
             Ok(()) | Err(Error::ValueChanged) => {
-                wait.spent =
-                    wait.deadline_ns != WAIT_FOREVER && control.k.clock_ns() >= wait.deadline_ns;
+                wait.look_at_clock(&control.k);
                 Ok(())
             }
             // The caller looks once more: something may have come as the deadline passed.
@@ -433,33 +435,32 @@ impl<K: Kernel> Held<'_, K> {
     /// As [`reply`](Self::reply), for a reply that brings back a handle the caller cannot do
     /// without. A read that fails leaves the message in the channel with its handles, so
     /// unless `netd` is gone or the deadline has passed it is tried again, until the deadline
-    /// or for [`GRANT_READ_NS`], whichever ends first; then the error is the read's.
+    /// or [`GRANT_READ_NS`] after the first failure, whichever comes first; then the error is
+    /// the read's.
     fn reply_with_grant(
         mut self,
         txid: u32,
         deadline_ns: u64,
     ) -> Result<(Status, Message), NetError> {
         let mut wait = Wait::until(deadline_ns);
-        // When to stop trying, while reads fail.
-        let mut until = None;
+        // Set by the first read that fails.
+        let mut give_up_at = None;
         loop {
             if let Some(reply) = self.take_reply(txid) {
                 return Ok(reply);
             }
             let e = match self.next(&mut wait) {
-                Ok(()) => {
-                    until = None;
-                    continue;
-                }
+                Ok(()) => continue,
                 Err(e) => e,
             };
             let now = self.control.k.clock_ns();
-            let until = *until.get_or_insert(now.saturating_add(GRANT_READ_NS).min(deadline_ns));
-            if matches!(e, NetError::Reset | NetError::Deadline) || now >= until {
+            let give_up_at =
+                *give_up_at.get_or_insert(now.saturating_add(GRANT_READ_NS).min(deadline_ns));
+            if matches!(e, NetError::Reset | NetError::Deadline) || now >= give_up_at {
                 self.give_up(txid);
                 return Err(e);
             }
-            self.pause(now.saturating_add(GRANT_READ_PAUSE_NS).min(until));
+            self.pause(now.saturating_add(GRANT_READ_PAUSE_NS).min(give_up_at));
         }
     }
 
