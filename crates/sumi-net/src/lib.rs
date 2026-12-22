@@ -96,10 +96,7 @@ use sumi_proto::{BAD_MESSAGE, BUSY, HEADER_LEN, NOT_FOUND, OK, Status, UNAVAILAB
 
 pub use control::{INBOX_BYTES, INBOX_MAX};
 pub use error::{During, Kind};
-pub use socket::{
-    Datagram, Echo, TcpListener, TcpReceiver, TcpSender, TcpStream, UdpReceiver, UdpSender,
-    UdpSocket, backlog,
-};
+pub use socket::{Datagram, Echo, TcpListener, TcpStream, UdpSocket, backlog};
 
 /// The path [`Net::open`] opens through the caller's view.
 pub const PATH: &str = "/svc/net";

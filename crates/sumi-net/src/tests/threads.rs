@@ -356,6 +356,76 @@ fn shutdown_from_another_thread() {
     });
 }
 
+/// Shutting down writing ends that direction alone: what arrives is still read, by whichever
+/// holder.
+#[test]
+fn shutting_down_writing_leaves_reading() {
+    let (fake, s, ctl, (rx_w, tx_r)) = connected();
+    let sender = Arc::new(s);
+    let receiver = sender.clone();
+    assert_eq!(sender.shutdown(net::SHUT_WRITE, FOREVER), Ok(()));
+    fake.with(|w| {
+        assert!(!w.peer_open(w.end(tx_r).unwrap()));
+        w.stream_write(rx_w, b"late").unwrap();
+    });
+    assert_eq!(sender.write(b"x", FOREVER), Err(NetError::Closed));
+    let mut buf = [0u8; 8];
+    assert_eq!(receiver.read(&mut buf, FOREVER), Ok(4));
+    assert_eq!(&buf[..4], b"late");
+    drop(sender);
+    assert_eq!(receiver.read(&mut buf, 0), Err(NetError::Deadline));
+    fake.with(|w| assert!(w.peer_open(w.end(ctl).unwrap())));
+}
+
+/// A writer that meets the end before any reader does learns why itself, and leaves the
+/// reason for the reader.
+#[test]
+fn the_first_to_meet_the_end_leaves_the_reason() {
+    for event in [true, false] {
+        let (fake, s, ctl, (rx_w, tx_r)) = connected();
+        fake.with(|w| {
+            if event {
+                w.send_from(ctl, error_event(ErrKind::Reset));
+            } else {
+                // `netd` gone.
+                w.close(ctl);
+            }
+            w.close(rx_w);
+            w.close(tx_r);
+        });
+        assert_eq!(s.write(b"x", FOREVER), Err(NetError::Reset));
+        assert_eq!(s.read(&mut [0u8; 4], FOREVER), Err(NetError::Reset));
+    }
+}
+
+/// A shared socket works until its last holder lets go of it, and closes then.
+#[test]
+fn a_socket_closes_with_its_last_holder() {
+    let (fake, s, ctl, (rx_w, tx_r)) = connected();
+    let last = Arc::new(s);
+    drop(last.clone());
+    fake.with(|w| [ctl, rx_w, tx_r].map(|h| assert!(w.peer_open(w.end(h).unwrap()))));
+    assert_eq!(last.write(b"x", FOREVER), Ok(1));
+    drop(last);
+    fake.with(|w| [ctl, rx_w, tx_r].map(|h| assert!(!w.peer_open(w.end(h).unwrap()))));
+
+    let fake = Fake::new(netd(None));
+    let last = udp(&fake);
+    let (ctl, _) = fake.last_control();
+    drop(last.clone());
+    assert_eq!(last.send_to(PEER, 53, b"q", FOREVER), Ok(()));
+    fake.with(|w| {
+        let sent = SendTo::decode(&w.written.last().unwrap().bytes).unwrap();
+        assert_eq!(
+            (sent.addr, sent.port, sent.bytes),
+            (PEER, 53, b"q".to_vec())
+        );
+        assert!(w.peer_open(w.end(ctl).unwrap()));
+    });
+    drop(last);
+    fake.with(|w| assert!(!w.peer_open(w.end(ctl).unwrap())));
+}
+
 /// A `Shutdown` that `netd` never answers has closed the send stream all the same.
 #[test]
 fn a_shutdown_without_an_answer_leaves_no_writer_blocked() {

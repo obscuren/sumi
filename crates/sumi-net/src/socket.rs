@@ -8,9 +8,6 @@
 //! **Any number of threads** may use a socket at once, by reference: one may wait for a
 //! datagram, a connection or bytes while others send, ask and shut down, and each keeps its
 //! own deadline. How they share the control channel is in the `control` module.
-//!
-//! [`TcpStream::split`] and [`UdpSocket::split`] are the older way to use two threads, still
-//! used by `nc`: a receiver and a sender, where only the receiver reads the control channel.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -23,7 +20,7 @@ use sumi_proto::net::{
 use sumi_proto::{HEADER_LEN, OK, Status};
 
 use crate::control::{Answered, Control, Held, Inbound, Inbox, KeptAccept, Owned, Wait};
-use crate::{ErrorState, Failure, Handle, Kernel, Net, NetError, SMALL, close_all, encode, send};
+use crate::{ErrorState, Handle, Kernel, Net, NetError, SMALL, close_all, encode};
 
 /// The backlog [`TcpListener::listen`] sends for `asked`: at least 1 (0 means "the smallest"),
 /// at most [`MAX_BACKLOG`] (`std` asks for 128).
@@ -290,20 +287,6 @@ impl<K: Kernel> TcpStream<K> {
         (!self.told.swap(true, Ordering::Relaxed)).then_some(error)
     }
 
-    /// The connection's two directions, for a thread each (module docs). An option is set and
-    /// an address asked for before the split.
-    pub fn split(self) -> (TcpReceiver<K>, TcpSender<K>) {
-        let TcpStream {
-            rx, tx, control, ..
-        } = self;
-        let control = Arc::new(control);
-        let sender = TcpSender {
-            tx,
-            control: control.clone(),
-        };
-        (TcpReceiver { rx, control }, sender)
-    }
-
     /// The connection's own address and port.
     pub fn local_addr(&self, deadline_ns: u64) -> Result<(Ipv4, u16), NetError> {
         self.control.local_addr(deadline_ns)
@@ -317,51 +300,6 @@ impl<K: Kernel> TcpStream<K> {
     /// Sets one of the connection's options.
     pub fn set_option(&self, option: Opt, value: u32, deadline_ns: u64) -> Result<(), NetError> {
         self.control.set_option(option, value, deadline_ns)
-    }
-}
-
-/// The receiving direction of a split connection ([`TcpStream::split`]).
-pub struct TcpReceiver<K: Kernel> {
-    rx: Owned<K>,
-    /// The socket closes with the last half: dropped after `rx`.
-    control: Arc<Control<K>>,
-}
-
-impl<K: Kernel> TcpReceiver<K> {
-    /// As [`TcpStream::read`].
-    pub fn read(&mut self, buf: &mut [u8], deadline_ns: u64) -> Result<usize, NetError> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        receive(&self.control, &self.rx, deadline_ns, |k, h| {
-            k.stream_read(h, buf)
-        })
-    }
-}
-
-/// The sending direction of a split connection ([`TcpStream::split`]). Dropped, it ends its
-/// direction as [`shutdown`](Self::shutdown) does.
-pub struct TcpSender<K: Kernel> {
-    tx: SendEnd<K>,
-    /// Keeps the socket open while only the sender is left; dropped after `tx`.
-    control: Arc<Control<K>>,
-}
-
-impl<K: Kernel> TcpSender<K> {
-    /// As [`TcpStream::write`], but why `netd` no longer reads is known here only once the
-    /// receiver has met the end; until then it is [`NetError::Closed`].
-    pub fn write(&mut self, bytes: &[u8], deadline_ns: u64) -> Result<usize, NetError> {
-        let errors = &self.control.errors;
-        self.tx.write(bytes, deadline_ns, || match errors.error() {
-            Some(kind) => NetError::from_kind(kind),
-            None if errors.netd_gone() => NetError::Reset,
-            None => NetError::Closed,
-        })
-    }
-
-    /// Ends this direction: `netd` sends what was written, then FIN. The other goes on.
-    pub fn shutdown(&mut self) {
-        self.tx.close();
     }
 }
 
@@ -630,16 +568,6 @@ impl<K: Kernel> UdpSocket<K> {
         self.control.request_ok(msg, &[], deadline_ns)
     }
 
-    /// The socket's two directions, for a thread each (module docs). An option is set, an
-    /// address asked for and a peer connected to before the split.
-    pub fn split(self) -> (UdpReceiver<K>, UdpSender<K>) {
-        let control = Arc::new(self.control);
-        let sender = UdpSender {
-            control: control.clone(),
-        };
-        (UdpReceiver { control }, sender)
-    }
-
     /// The socket's own address and port.
     pub fn local_addr(&self, deadline_ns: u64) -> Result<(Ipv4, u16), NetError> {
         self.control.local_addr(deadline_ns)
@@ -658,66 +586,6 @@ impl<K: Kernel> UdpSocket<K> {
     /// The socket's error state.
     pub fn state(&self) -> &Arc<ErrorState> {
         &self.control.errors
-    }
-}
-
-/// The receiving direction of a split UDP socket ([`UdpSocket::split`]).
-pub struct UdpReceiver<K: Kernel> {
-    control: Arc<Control<K>>,
-}
-
-impl<K: Kernel> UdpReceiver<K> {
-    /// As [`UdpSocket::recv_from`]. A datagram of the sender's that `netd` refused is an error
-    /// here too, once, after which the socket goes on: e.g. [`NetError::Unreachable`] (no
-    /// route) or [`NetError::Busy`] (its buffer was full, and the datagram is lost).
-    pub fn recv_from(&mut self, deadline_ns: u64) -> Result<Datagram, NetError> {
-        let errors = &self.control.errors;
-        self.control.until(deadline_ns, |state| {
-            if let Some(d) = state.inbox.pop_datagram() {
-                return Some(Ok(d));
-            }
-            if let Some(kind) = errors.take_error() {
-                return Some(Err(NetError::from_kind(kind)));
-            }
-            let status = state.refused.take()?;
-            Some(Err(NetError::from_status(status)))
-        })
-    }
-}
-
-/// The sending direction of a split UDP socket ([`UdpSocket::split`]).
-pub struct UdpSender<K: Kernel> {
-    control: Arc<Control<K>>,
-}
-
-impl<K: Kernel> UdpSender<K> {
-    /// Hands `netd` one datagram (at most `net::MAX_DATAGRAM` bytes) for `addr:port`, waiting
-    /// until `deadline_ns` for room in the control channel. If `netd` refuses it, the receiver
-    /// is told ([`UdpReceiver::recv_from`]).
-    ///
-    /// The receiver must go on reading. Every send leaves a reply for it; once those fill the
-    /// channel `netd` stops taking requests, and when the channel is full that way too this
-    /// waits until `deadline_ns`: for good with `WAIT_FOREVER`, and also after the receiver was
-    /// dropped, since nobody reads then.
-    pub fn send_to(
-        &mut self,
-        addr: Ipv4,
-        port: u16,
-        bytes: &[u8],
-        deadline_ns: u64,
-    ) -> Result<(), NetError> {
-        let mut msg = encode_send_to(addr, port, bytes).map_err(NetError::from_status)?;
-        let Owned { k, h } = &self.control.socket;
-        loop {
-            match send(k, *h, &mut msg, &[]) {
-                Ok(_) => return Ok(()),
-                Err(Failure::Kernel(Error::ShouldWait)) => {
-                    k.wait_one(*h, SIG_WRITABLE | SIG_PEER_CLOSED, deadline_ns)
-                        .map_err(NetError::from_error)?;
-                }
-                Err(f) => return Err(f.into()),
-            }
-        }
     }
 }
 

@@ -1,19 +1,18 @@
-//! What `nc` and `fetch` share: the words for a host that cannot be found and a network call
-//! that failed, and on Sumi the sockets themselves ([`Sockets`]), over `sumi-net`. The
-//! connection to `netd` ([`net`]) is every network tool's.
-//!
-//! The words are for [`io::Error`]s, so they stay when the sockets become `std::net`'s; the
-//! Sumi part goes then.
+//! What `nc` and `fetch` share over `std::net`: the words for a host that cannot be found and a
+//! network call that failed, and the addresses of a name ([`resolve`]). On Sumi also the
+//! connection to `netd` (`net`) of the tools that ask it more than `std::net` can: `ping`,
+//! `net` and `ifconfig`, over `sumi-net`.
 
 use std::io::{self, ErrorKind};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 
 use crate::host_port::Target;
 
 #[cfg(target_os = "sumi")]
-pub use service::{CALL_NS, Sockets, error, net, until};
+pub use service::{CALL_NS, net};
 
-/// Why a network call failed, in BSD's words.
+/// Why a network call failed, in BSD's words. A network that is down
+/// ([`ErrorKind::NetworkDown`]) is told in the error's own, which say how.
 pub(crate) fn why(e: &io::Error) -> String {
     match e.kind() {
         ErrorKind::ConnectionRefused => "Connection refused".into(),
@@ -25,6 +24,8 @@ pub(crate) fn why(e: &io::Error) -> String {
         ErrorKind::AddrNotAvailable => "Can't assign requested address".into(),
         ErrorKind::OutOfMemory => "Cannot allocate memory".into(),
         ErrorKind::ResourceBusy => "No buffer space available".into(),
+        // The kind's words, not the error's own.
+        ErrorKind::BrokenPipe | ErrorKind::InvalidInput => e.kind().to_string(),
         _ => crate::reason(e),
     }
 }
@@ -55,19 +56,30 @@ pub(crate) fn addresses(
     Err(format!("cannot resolve {name}: {why}"))
 }
 
-/// The network, through `netd` and `dnsd`.
+/// The IPv4 addresses of `name`, for [`addresses`]. An IPv6 one is left out.
+///
+/// # Errors
+///
+/// [`ErrorKind::NotFound`] or [`ErrorKind::InvalidInput`] if there is no such host; anything
+/// else means that it could not be found out.
+pub fn resolve(name: &str) -> io::Result<Vec<Ipv4Addr>> {
+    // Any port will do: only the addresses are wanted.
+    let found = (name, 0).to_socket_addrs()?;
+    Ok(found
+        .filter_map(|addr| match addr {
+            SocketAddr::V4(addr) => Some(*addr.ip()),
+            SocketAddr::V6(_) => None,
+        })
+        .collect())
+}
+
+/// The connection to `netd`.
 #[cfg(target_os = "sumi")]
 mod service {
-    use std::io::{self, ErrorKind};
-    use std::net::{Ipv4Addr, SocketAddrV4};
-    use std::time::Duration;
-
-    use sumi_abi::WAIT_FOREVER;
-    use sumi_net::{Kernel, Net, NetError, Sys, TcpStream};
-    use sumi_proto::dns::TIMEOUT_DEFAULT_MS;
+    use sumi_net::{Net, Sys};
     use sumi_proto::{NOT_FOUND, UNAVAILABLE};
     use sumi_rt::supervise::StatusName;
-    use sumi_rt::{Handle, deadline_after, ns};
+    use sumi_rt::{Handle, deadline_after};
 
     /// How long `netd` may take to answer.
     pub const CALL_NS: u64 = 5_000_000_000;
@@ -85,90 +97,58 @@ mod service {
             other => format!("/svc/net: {}", StatusName(other)),
         })
     }
+}
 
-    /// `limit` from now, or never.
-    #[must_use]
-    pub fn until(limit: Option<Duration>) -> u64 {
-        limit.map_or(WAIT_FOREVER, |limit| {
-            deadline_after(u64::try_from(limit.as_nanos()).unwrap_or(WAIT_FOREVER))
-        })
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    /// `e` as `std`'s sockets give it.
-    #[must_use]
-    pub fn error(e: NetError) -> io::Error {
-        match e {
-            NetError::Reset => ErrorKind::ConnectionReset.into(),
-            NetError::Refused => ErrorKind::ConnectionRefused.into(),
-            NetError::TimedOut | NetError::Deadline => ErrorKind::TimedOut.into(),
-            NetError::Unreachable => ErrorKind::HostUnreachable.into(),
-            NetError::AccessDenied => ErrorKind::PermissionDenied.into(),
-            NetError::NoMemory => ErrorKind::OutOfMemory.into(),
-            NetError::NotFound => ErrorKind::NotFound.into(),
-            NetError::Invalid => ErrorKind::InvalidInput.into(),
-            NetError::Closed => ErrorKind::BrokenPipe.into(),
-            NetError::Busy => ErrorKind::ResourceBusy.into(),
-            other => io::Error::other(format!("{other:?}")),
+    /// `std`'s sockets give each error a text of their own. The person reads the same words
+    /// whatever that text is, but for the kinds that only the text explains.
+    #[test]
+    fn a_sockets_own_text_does_not_change_the_words() {
+        for (kind, words) in [
+            (ErrorKind::ConnectionRefused, "Connection refused"),
+            (ErrorKind::ConnectionReset, "Connection reset by peer"),
+            (ErrorKind::TimedOut, "Operation timed out"),
+            (ErrorKind::HostUnreachable, "No route to host"),
+            (ErrorKind::PermissionDenied, "Permission denied"),
+            (ErrorKind::AddrInUse, "Address already in use"),
+            (
+                ErrorKind::AddrNotAvailable,
+                "Can't assign requested address",
+            ),
+            (ErrorKind::OutOfMemory, "Cannot allocate memory"),
+            (ErrorKind::ResourceBusy, "No buffer space available"),
+            (ErrorKind::BrokenPipe, "broken pipe"),
+            (ErrorKind::InvalidInput, "invalid input parameter"),
+        ] {
+            assert_eq!(why(&io::Error::new(kind, "its own text")), words);
+            assert_eq!(why(&kind.into()), words);
         }
     }
 
-    /// What makes a program's connections, through its view.
-    pub struct Sockets {
-        view: Handle,
-    }
-
-    impl Sockets {
-        /// `None` if the program has no view.
-        #[must_use]
-        pub fn open() -> Option<Sockets> {
-            ns::root().map(|view| Sockets { view })
-        }
-
-        /// The view, which stays this one's to close.
-        #[must_use]
-        pub fn view(&self) -> Handle {
-            self.view
-        }
-
-        /// [`net`], through the program's view.
-        ///
-        /// # Errors
-        ///
-        /// Why there is none.
-        pub fn net(&self) -> io::Result<Net<Sys>> {
-            net(self.view).map_err(io::Error::other)
-        }
-
-        /// The addresses of `name`.
-        ///
-        /// # Errors
-        ///
-        /// [`ErrorKind::NotFound`] or [`ErrorKind::InvalidInput`] if there is no such host;
-        /// anything else means that it could not be found out.
-        pub fn resolve(&self, name: &str) -> io::Result<Vec<Ipv4Addr>> {
-            let deadline = deadline_after(u64::from(TIMEOUT_DEFAULT_MS) * 1_000_000);
-            let found = sumi_net::resolve(Sys, self.view, name, deadline).map_err(error)?;
-            Ok(found.addrs.into_iter().map(Ipv4Addr::from).collect())
-        }
-
-        /// A TCP connection to `to`, made within `limit`.
-        ///
-        /// # Errors
-        ///
-        /// Why there is none.
-        pub fn connect(
-            &self,
-            to: SocketAddrV4,
-            limit: Option<Duration>,
-        ) -> io::Result<TcpStream<Sys>> {
-            TcpStream::connect(&self.net()?, to.ip().octets(), to.port(), until(limit))
-                .map_err(error)
+    /// There are three ways to have no network, and only the text tells which one it is.
+    #[test]
+    fn a_network_that_is_down_says_how() {
+        for text in [
+            "this program has no network: /svc/net is not in its view",
+            "the network service is not running, is still starting, or has no room now",
+            "the network service has stopped, and the socket with it",
+        ] {
+            assert_eq!(why(&io::Error::new(ErrorKind::NetworkDown, text)), text);
         }
     }
 
-    impl Drop for Sockets {
-        fn drop(&mut self) {
-            Sys.close(self.view);
+    /// An IPv6 address reads as a name, and has no address that can be used.
+    #[test]
+    fn an_ipv6_address_is_an_unknown_host() {
+        for name in ["::1", "fe80::1", "::ffff:10.0.2.2"] {
+            assert_eq!(resolve(name).unwrap(), Vec::<Ipv4Addr>::new());
+            assert_eq!(
+                addresses(&Target::Name(name.into()), resolve),
+                Err(format!("cannot resolve {name}: Unknown host"))
+            );
         }
     }
 }

@@ -2,7 +2,7 @@
 //! documented subset of FreeBSD's.
 //!
 //! `fetch URL` saves the page or file under its own name, or as `fetch.out`; `-o` says where
-//! instead. The connection is `netd`'s, on `/svc/net`; a name's address comes from `dnsd`.
+//! instead. The connection is `std::net`'s.
 //! Ctrl+C removes the unfinished file: `fetch` handles interrupts
 //! (`std::os::sumi::interrupt`), so its pipeline is not killed; a second Ctrl+C kills it.
 //!
@@ -32,27 +32,21 @@ mod sumi {
     }
 }
 
-/// The network, through `netd` and `dnsd`.
+/// The network, and Ctrl+C.
 #[cfg(target_os = "sumi")]
 mod sumi {
-    use std::io::{self, Read, Write, stderr, stdout};
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::io::{self, stderr, stdout};
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
     use std::os::sumi::interrupt::on_interrupt;
     use std::path::Path;
     use std::process::ExitCode;
     use std::sync::Arc;
     use std::time::Duration;
 
-    use sumi_net::{Sys, TcpStream};
     use tools::fetch::{Network, Options, Unfinished};
-    use tools::sockets::{Sockets, error, until};
 
     /// Does what `options` says.
     pub fn run(options: &Options) -> ExitCode {
-        let Some(sockets) = Sockets::open() else {
-            eprintln!("fetch: no namespace");
-            return ExitCode::from(1);
-        };
         let unfinished = Arc::new(Unfinished::default());
         let interrupted = Arc::clone(&unfinished);
         // Without a starter to hear from, Ctrl+C kills `fetch` as it does most tools.
@@ -61,7 +55,7 @@ mod sumi {
         });
         ExitCode::from(tools::fetch::run(
             options,
-            &mut Web(sockets),
+            &mut Web,
             Path::new(""),
             &mut stdout(),
             &mut stderr(),
@@ -70,44 +64,21 @@ mod sumi {
     }
 
     /// What makes `fetch`'s connections.
-    struct Web(Sockets);
+    struct Web;
 
     impl Network for Web {
-        type Stream = Limited;
+        type Stream = TcpStream;
 
         fn resolve(&mut self, name: &str) -> io::Result<Vec<Ipv4Addr>> {
-            self.0.resolve(name)
+            tools::sockets::resolve(name)
         }
 
-        fn connect(&mut self, to: SocketAddrV4, limit: Duration) -> io::Result<Limited> {
-            let stream = self.0.connect(to, Some(limit))?;
-            Ok(Limited { stream, limit })
-        }
-    }
-
-    /// A connection where each wait has a limit.
-    struct Limited {
-        stream: TcpStream<Sys>,
-        limit: Duration,
-    }
-
-    impl Read for Limited {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.stream
-                .read(buf, until(Some(self.limit)))
-                .map_err(error)
-        }
-    }
-
-    impl Write for Limited {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.stream
-                .write(bytes, until(Some(self.limit)))
-                .map_err(error)
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+        /// A connection where each wait has the limit too.
+        fn connect(&mut self, to: SocketAddrV4, limit: Duration) -> io::Result<TcpStream> {
+            let stream = TcpStream::connect_timeout(&to.into(), limit)?;
+            stream.set_read_timeout(Some(limit))?;
+            stream.set_write_timeout(Some(limit))?;
+            Ok(stream)
         }
     }
 }

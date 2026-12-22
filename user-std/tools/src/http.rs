@@ -1,6 +1,6 @@
 //! HTTP/1.1, the client's side (phase 11 spec §5.6), as much of it as `fetch` needs: a [`Url`],
 //! one request on one connection ([`get`]), and redirects ([`fetch`]). It works over any
-//! [`Read`] and [`Write`], so it stays as it is when the sockets become `std::net`'s.
+//! [`Read`] and [`Write`], so it knows nothing of sockets.
 //!
 //! **The server is not trusted.** What it sends is read a line or a buffer at a time, and a
 //! line has a limit, so nothing it claims reserves memory or makes a read longer. Only the body

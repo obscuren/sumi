@@ -146,8 +146,6 @@ pub(crate) struct State<K: Kernel> {
     pub(crate) accepts: Vec<KeptAccept<K>>,
     /// How many threads are in `accept`.
     pub(crate) accepting: usize,
-    /// The last refusal among the replies nobody waits for (a split UDP socket's sends).
-    pub(crate) refused: Option<Status>,
     /// A thread waits on the channel in the kernel, and alone may read it.
     waiter: bool,
     /// How many threads sleep on [`Control::turn`], or are about to.
@@ -380,8 +378,6 @@ impl<K: Kernel> Held<'_, K> {
         let asked = |a: &&mut KeptAccept<K>| a.txid == h.txid && a.answer.is_none();
         if let Some(accept) = self.accepts.iter_mut().find(asked) {
             accept.answer = Some((h.status, m.bytes));
-        } else if h.status != OK {
-            self.refused = Some(h.status);
         }
     }
 
@@ -497,7 +493,6 @@ impl<K: Kernel> Control<K> {
             replies: BTreeMap::new(),
             accepts: Vec::new(),
             accepting: 0,
-            refused: None,
             waiter: false,
             sleepers: 0,
             changed: false,

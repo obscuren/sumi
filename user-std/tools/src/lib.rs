@@ -61,8 +61,8 @@ pub mod nc;
 /// What `ping`, `nc` and `fetch` read alike: a host, a port, a time limit.
 pub mod host_port;
 
-/// What `nc` and `fetch` share: the words for network errors, and their sockets on Sumi; and
-/// every network tool's connection to `netd`.
+/// What `nc` and `fetch` share: the words for network errors, and the addresses of a name; and
+/// on Sumi the connection to `netd` of `ping`, `net` and `ifconfig`.
 pub mod sockets;
 
 /// HTTP/1.1, the client's side (phase 11 milestone 4): URLs, one request and its answer, and

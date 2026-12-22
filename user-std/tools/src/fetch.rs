@@ -18,8 +18,7 @@
 //! Unlike there, a page that cannot take its place is removed too, and the file's time is not
 //! set to the page's. A `fetch` that is killed leaves its unfinished file.
 //!
-//! The sockets themselves are in the binary, which is all that changes when they become
-//! `std::net`'s.
+//! The sockets themselves, `std::net`'s, are in the binary.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -1261,7 +1260,7 @@ mod tests {
         }
     }
 
-    // Real sockets, as `std::net`'s will be.
+    // Real sockets, `std::net`'s.
 
     struct Loopback;
 

@@ -8,8 +8,7 @@
 //!   which is `Write` with the one call it lacks. [`DatagramReader`] and [`DatagramWriter`] make
 //!   them of a UDP socket.
 //!
-//! The sockets themselves are in the binary, which is all that changes when they become
-//! `std::net`'s.
+//! The sockets themselves, `std::net`'s, are in the binary.
 //!
 //! When it ends is OpenBSD's rule. A listener ends when the other side does, once it has sent
 //! what it had read. A client goes on sending until its input ends too: the other side may have
@@ -664,7 +663,7 @@ impl<F: FnMut() -> io::Result<(SocketAddrV4, Vec<u8>)>> Read for DatagramReader<
             match (self.receive)() {
                 Ok((from, bytes)) if from == self.peer => self.unread = bytes,
                 Ok(_) => {}
-                // One of ours, which `netd` had no room for.
+                // No room to take it in just now: tried again.
                 Err(e) if one_lost(&e) => {}
                 Err(e) => return Err(e),
             }
