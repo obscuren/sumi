@@ -9,8 +9,9 @@
 //!   two scripts (`user/testprogs/scripts`) compare what `fetch` and `nc` did in the guest,
 //!   where the files are, and say what went wrong before they fail the boot.
 //!
-//! The other sides are `httpfake`, `ncpeer` and, for `https`, `tlsfake` in the guest, and the
-//! host's web server ([`crate::net::HostServer::http`]), which only the login boot reaches.
+//! The other sides are `httpfake`, `ncpeer`, for `https` `tlsfake`, and for `ask`, which `fude-net`
+//! has too, `modelfake` in the guest, and the host's web server ([`crate::net::HostServer::http`]),
+//! which only the login boot reaches.
 
 use crate::qemu::{Protected, Step};
 
@@ -364,6 +365,10 @@ const fn out(text: &'static str) -> Step<'static> {
 
 const LIMIT: Step<'static> = Step::Within(ANSWER_S);
 
+/// Seconds that an answer broken off with Ctrl+C may take to give its place back. It takes
+/// milliseconds; what frees a place late takes `netd`'s 30 s for a closed connection, or minutes.
+const FREED_S: u64 = 10;
+
 const TLSFAKE_READY: Step<'static> = Step::Await {
     tag: "tlsfake",
     text: "tlsfake: ready",
@@ -395,6 +400,11 @@ const BOX: Step<'static> = Step::Expect {
 /// 9. An admin adds an authority with `sudo tee`, as the manual says, and then blocks it. `fetch`
 ///    follows both, also under `only net`, and `--ca-cert` does not get around the block. Here and
 ///    not in the login boot: `sessiontest` has neither pipes nor `only`.
+/// 10. `ask`, through `modeld`, of `modelfake`: whole answers, one whose letters are cut in two, a
+///    piped question, an answer that breaks off, a server with a bad certificate, an address that
+///    may not be used, and a view without `/svc/model`. Ctrl+C on an answer without an end, between
+///    its lines and in a silence, frees the user's place for the next question. A question that the
+///    server refuses before it has read it gets the refusal.
 pub const FUDE: &[Step] = &[
     // The peers' failures, from before the login on ([`crate::NET_PEERS_FAIL_ON`]).
     Step::Forbid {
@@ -410,6 +420,10 @@ pub const FUDE: &[Step] = &[
         text: "tlsfake: FAIL ",
     },
     Step::Forbid {
+        tag: "modelfake",
+        text: "modelfake: FAIL ",
+    },
+    Step::Forbid {
         tag: "init",
         text: "httpfake crashed",
     },
@@ -420,6 +434,10 @@ pub const FUDE: &[Step] = &[
     Step::Forbid {
         tag: "init",
         text: "tlsfake crashed",
+    },
+    Step::Forbid {
+        tag: "init",
+        text: "modelfake crashed",
     },
     Step::Type("cd /tmp; pwd > n01.out\n"),
     LIMIT,
@@ -635,6 +653,151 @@ pub const FUDE: &[Step] = &[
     Step::Type("only net -- fetch -o - https://127.0.0.1:8443/hello > n40.out 2>&1\n"),
     LIMIT,
     out("n40.out: fetch: 127.0.0.1: the certificate's authority is blocked in /etc/certs/blocked"),
+    // 10. Nothing that is asked or answered is in `modeld`'s log.
+    Step::Forbid {
+        tag: "modeld",
+        text: "fake model",
+    },
+    Step::Forbid {
+        tag: "modeld",
+        text: "log line",
+    },
+    Step::Forbid {
+        tag: "modeld",
+        text: "twee",
+    },
+    Step::Await {
+        tag: "modeld",
+        text: "modeld: serving /svc/model",
+    },
+    Step::Await {
+        tag: "modelfake",
+        text: "modelfake: ready",
+    },
+    Step::Type("ask hello > n41.out 2>&1; echo $? >> n41.out\n"),
+    LIMIT,
+    out("n41.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n41.out: Hello from the fake model."),
+    LIMIT,
+    out("n41.out: 0"),
+    Step::Type("ask pieces > n42.out 2>&1; echo $? >> n42.out\n"),
+    LIMIT,
+    out("n42.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n42.out: één, twee, drie"),
+    LIMIT,
+    out("n42.out: 0"),
+    Step::Type("echo log line | ask echo > n43.out 2>&1; echo $? >> n43.out\n"),
+    LIMIT,
+    out("n43.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n43.out: user: echo"),
+    LIMIT,
+    // The empty line. If there is none, this takes the next one, and that one is then missing.
+    out("n43.out:"),
+    LIMIT,
+    out("n43.out: log line"),
+    LIMIT,
+    out("n43.out: 0"),
+    Step::Type("ask broken > n44.out 2>&1; echo $? >> n44.out\n"),
+    LIMIT,
+    out("n44.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n44.out: ask: The test server: the answer ended early"),
+    LIMIT,
+    out("n44.out: 1"),
+    // It knows none of the authorities of 9, and is asked for nothing.
+    Step::Forbid {
+        tag: "tlsfake",
+        text: "tlsfake: 8445 /",
+    },
+    Step::Type("ask -m badcert hello > n45.out 2>&1; echo $? >> n45.out\n"),
+    LIMIT,
+    out("n45.out: ask: asking badcert on this computer"),
+    LIMIT,
+    out(
+        "n45.out: ask: The untrusted server: the certificate is from an authority this system does \
+         not trust",
+    ),
+    LIMIT,
+    out("n45.out: 1"),
+    LIMIT,
+    Step::Await {
+        tag: "tlsfake",
+        text: "tlsfake: 8445: no request: received fatal alert: UnknownCA",
+    },
+    Step::Type("ask -m plain hello > n46.out 2>&1; echo $? >> n46.out\n"),
+    LIMIT,
+    out("n46.out: ask: plain: plain http is not allowed for this address"),
+    LIMIT,
+    out("n46.out: 1"),
+    Step::Type("ask endless > n47.out 2>&1\n"),
+    LIMIT,
+    out("n47.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n47.out: more"),
+    Step::Monitor("sendkey ctrl-c"),
+    Step::Within(FREED_S),
+    Step::Expect {
+        tag: "modelfake",
+        text: "modelfake: client left",
+    },
+    // It may have come before the server's line.
+    Step::Within(FREED_S),
+    Step::Await {
+        tag: "modeld",
+        text: ", cancelled",
+    },
+    Step::Type("ask hello > n48.out 2>&1; echo $? >> n48.out\n"),
+    LIMIT,
+    out("n48.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n48.out: Hello from the fake model."),
+    LIMIT,
+    out("n48.out: 0"),
+    Step::Type("only net -- ask hello > n49.out 2>&1; echo $? >> n49.out\n"),
+    LIMIT,
+    out("n49.out: ask: there is no model service here"),
+    LIMIT,
+    out("n49.out: 1"),
+    // `endless` ends at its next line even if `modeld` does not break the connection: here it has
+    // to, for there is none.
+    Step::Type("ask silent > n50.out 2>&1\n"),
+    LIMIT,
+    out("n50.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n50.out: wait"),
+    Step::Monitor("sendkey ctrl-c"),
+    Step::Within(FREED_S),
+    Step::Expect {
+        tag: "modelfake",
+        text: "modelfake: left during the silence",
+    },
+    // By its sizes: the end of `endless` is in the log already.
+    Step::Within(FREED_S),
+    Step::Await {
+        tag: "modeld",
+        text: "modeld: fake: 6 bytes, 5 bytes, ",
+    },
+    Step::Type("ask hello > n51.out 2>&1; echo $? >> n51.out\n"),
+    LIMIT,
+    out("n51.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n51.out: Hello from the fake model."),
+    LIMIT,
+    out("n51.out: 0"),
+    // The server answers and closes while the question is still on its way. `netd` takes the rest
+    // for it and sends no reset, so a server elsewhere that does send one is not checked here.
+    Step::Type(
+        "fetch -q -o - http://127.0.0.1/bytes/204800 | ask > n52.out 2>&1; echo $? >> n52.out\n",
+    ),
+    LIMIT,
+    out("n52.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n52.out: ask: The test server answered 413 Payload Too Large"),
+    LIMIT,
+    out("n52.out: 1"),
 ];
 
 /// `privd` lets `tee` run as root, once the password was typed in the box.
@@ -646,6 +809,7 @@ const TEE_GRANTED: Step<'static> = Step::Expect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qemu;
 
     /// The texts of the steps that await a tool's line.
     fn awaited<'a>(steps: &[Step<'a>]) -> Vec<&'a str> {
@@ -1066,8 +1230,10 @@ mod tests {
             .iter()
             .position(|s| matches!(s, Step::Type(line) if line.starts_with(FETCH)))
             .unwrap();
+        // The steps of `ask` come after.
+        let asks = FUDE.iter().position(|s| *s == Step::Type(ASK_HELLO));
         let mut did = Vec::new();
-        for (i, step) in FUDE.iter().enumerate().skip(start) {
+        for (i, step) in FUDE.iter().enumerate().take(asks.unwrap()).skip(start) {
             let Step::Type(line) = *step else { continue };
             if line == PASSWORD {
                 continue;
@@ -1131,14 +1297,20 @@ mod tests {
     }
 
     /// Each file `checker` logs is one the line before it made, and no line is matched by what
-    /// an earlier file said.
+    /// an earlier file said. A line may add to the file that it made (`>>`).
     #[test]
     fn fude_net_names_its_files_once() {
         let mut made = Vec::new();
         for step in FUDE {
             match *step {
                 Step::Type(line) => {
+                    let earlier = made.len();
                     for word in line.split([' ', ';', '\n']) {
+                        if line.ends_with(&format!(">> {word}\n"))
+                            && made[earlier..].contains(&word)
+                        {
+                            continue;
+                        }
                         if word.ends_with(".out") && !line.contains(&format!("statistics {word}")) {
                             assert!(!made.contains(&word), "{word} is made twice");
                             made.push(word);
@@ -1149,13 +1321,13 @@ mod tests {
                     tag: "checker",
                     text,
                 } => {
-                    let file = text.split(": ").next().unwrap();
+                    let file = text.split(':').next().unwrap();
                     assert!(made.contains(&file), "{text}");
                 }
                 _ => {}
             }
         }
-        assert_eq!(made.len(), 40);
+        assert_eq!(made.len(), 52);
     }
 
     /// What `fude-net` waits for of narrowed commands is what the tools and Fude say: `ping`
@@ -1248,5 +1420,372 @@ mod tests {
         let allowed = at(Step::Allow { tag, text });
         assert!(forbidden < typed && typed < ended && ended < allowed);
         assert!(!FUDE[forbidden..allowed].contains(&BOX));
+    }
+
+    /// The first question to the model.
+    const ASK_HELLO: &str = "ask hello > n41.out 2>&1; echo $? >> n41.out\n";
+
+    /// The steps of `ask`: from what they forbid of `modeld`'s log to the end.
+    fn asks() -> &'static [Step<'static>] {
+        let from = FUDE
+            .iter()
+            .position(|s| matches!(s, Step::Forbid { tag: "modeld", .. }));
+        &FUDE[from.unwrap()..]
+    }
+
+    /// What is typed to ask, each line with all that is awaited of its file.
+    fn files() -> Vec<(&'static str, Vec<&'static str>)> {
+        let mut files: Vec<(&str, Vec<&str>)> = Vec::new();
+        for step in asks() {
+            match *step {
+                Step::Type(line) => files.push((line, Vec::new())),
+                Step::Expect {
+                    tag: "checker",
+                    text,
+                } => {
+                    let (line, said) = files.last_mut().unwrap();
+                    let (file, text) = text.split_once(':').unwrap();
+                    assert!(line.contains(&format!(" > {file} 2>&1")), "{text}");
+                    said.push(text.strip_prefix(' ').unwrap_or(text));
+                }
+                _ => {}
+            }
+        }
+        files
+    }
+
+    /// Each file is awaited from its first line to the exit code at its end, but for the two that
+    /// Ctrl+C ends. What `ask` prints of an answer is what it prints in `modelfake`'s tests, which
+    /// run it, `modeld`'s worker and the server against each other on the Mac.
+    #[test]
+    fn ask_steps_match_the_fake_model() {
+        let files = files();
+        let typed: Vec<&str> = files.iter().map(|(line, _)| *line).collect();
+        assert_eq!(
+            typed,
+            [
+                ASK_HELLO,
+                "ask pieces > n42.out 2>&1; echo $? >> n42.out\n",
+                "echo log line | ask echo > n43.out 2>&1; echo $? >> n43.out\n",
+                "ask broken > n44.out 2>&1; echo $? >> n44.out\n",
+                "ask -m badcert hello > n45.out 2>&1; echo $? >> n45.out\n",
+                "ask -m plain hello > n46.out 2>&1; echo $? >> n46.out\n",
+                "ask endless > n47.out 2>&1\n",
+                "ask hello > n48.out 2>&1; echo $? >> n48.out\n",
+                "only net -- ask hello > n49.out 2>&1; echo $? >> n49.out\n",
+                "ask silent > n50.out 2>&1\n",
+                "ask hello > n51.out 2>&1; echo $? >> n51.out\n",
+                "fetch -q -o - http://127.0.0.1/bytes/204800 | ask > n52.out 2>&1; \
+                 echo $? >> n52.out\n",
+            ]
+        );
+        let tests = include_str!("../../user-std/modelfake/tests/modeld.rs");
+        let asking = "ask: asking fake on this computer";
+        assert!(tests.contains(&format!("const ASKING: &str = \"{asking}\\n\";")));
+        let mut compared = 0;
+        for (line, said) in &files {
+            let code = if line.contains("$?") {
+                said.last().copied()
+            } else {
+                None
+            };
+            let Some(answer) = said.strip_prefix(&[asking]) else {
+                // The two that the Mac cannot have, and the one that is asked of nobody.
+                let whole: &[&str] = match line.split(" > ").next().unwrap() {
+                    "ask -m badcert hello" => &[
+                        "ask: asking badcert on this computer",
+                        "ask: The untrusted server: the certificate is from an authority this \
+                         system does not trust",
+                        "1",
+                    ],
+                    "ask -m plain hello" => &[
+                        "ask: plain: plain http is not allowed for this address",
+                        "1",
+                    ],
+                    "only net -- ask hello" => &["ask: there is no model service here", "1"],
+                    _ => panic!("{line}"),
+                };
+                assert_eq!(said, whole);
+                continue;
+            };
+            let Some(code) = code else {
+                let text = format!("\"{}\\n\"", answer.concat());
+                assert!(tests.contains(&text), "{line}: {text}");
+                continue;
+            };
+            let answer = &answer[..answer.len() - 1];
+            let text = format!("\"{}\\n\"", answer.join("\\n"));
+            assert!(tests.contains(&text), "{line}: {text}");
+            let failed = answer[0].starts_with("ask: ");
+            assert_eq!(code, if failed { "1" } else { "0" }, "{line}");
+            compared += 1;
+        }
+        assert_eq!(compared, 7);
+
+        // The words that the Mac's tests do not have.
+        assert!(
+            tests.contains("Found::Bad(\"plain: plain http is not allowed for this address\")")
+        );
+        let words = include_str!("../../frameworks/ai/src/error.rs");
+        assert!(words.contains("\"there is no model service here\""));
+        let tls = include_str!("../../user-std/tlsfake/src/tests.rs");
+        let why = "the certificate is from an authority this system does not trust";
+        let tls = tls.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(tls.contains(&format!("8445, \"{why}\",")));
+        // The list that the tests read is the disk's.
+        assert!(tests.contains("\"../../../user/testconf/models.toml\""));
+        let listed = crate::image::login_etc_files(crate::image::Ramdisk::Login);
+        let (_, models) = listed
+            .iter()
+            .find(|(name, _)| name == "models.toml")
+            .unwrap();
+        assert_eq!(models, include_bytes!("../../user/testconf/models.toml"));
+    }
+
+    /// `modeld` and the server are up before the first question, and `modeld`'s log tells nothing
+    /// of a question or an answer from then on. The steps after it await lines of the same tag, so
+    /// a log without any would not pass.
+    #[test]
+    fn modeld_logs_no_words() {
+        let asks = asks();
+        let (forbidden, rest) = asks.split_at(3);
+        let words = ["fake model", "log line", "twee"];
+        for (step, text) in forbidden.iter().zip(words) {
+            let tag = "modeld";
+            assert_eq!(*step, Step::Forbid { tag, text });
+            assert!(!asks.contains(&Step::Allow { tag, text }));
+        }
+        let first = rest
+            .iter()
+            .position(|s| matches!(s, Step::Type(_)))
+            .unwrap();
+        assert_eq!(rest[first], Step::Type(ASK_HELLO));
+        for (tag, text, logged, program) in [
+            (
+                "modeld",
+                "modeld: serving /svc/model",
+                "\"modeld: serving {PATH}\"",
+                include_str!("../../user-std/modeld/src/program.rs"),
+            ),
+            (
+                "modelfake",
+                "modelfake: ready",
+                "\"modelfake: ready\"",
+                include_str!("../../user-std/modelfake/src/main.rs"),
+            ),
+        ] {
+            assert!(rest[..first].contains(&Step::Await { tag, text }), "{text}");
+            assert!(program.contains(logged), "{text}");
+        }
+        let awaited = rest
+            .iter()
+            .filter(|s| matches!(s, Step::Await { tag: "modeld", .. }));
+        assert_eq!(awaited.count(), 3);
+    }
+
+    /// The line that `tlsfake` logs of a question of `modeld`'s on `port`, in the server's own
+    /// form.
+    fn question_logged(port: &str) -> String {
+        let form = "{port} {path}: {bytes} bytes in {} ms, handshake {} ms";
+        let path = "/v1/chat/completions";
+        let server = include_str!("../../user-std/tlsfake/src/lib.rs");
+        assert!(server.contains(&format!("\"{form}\"")));
+        let tests = include_str!("../../user-std/tlsfake/src/tests.rs");
+        assert!(tests.contains(&format!("\"8443 {path}: 0 bytes in \"")));
+        let line = form
+            .replace("{port}", port)
+            .replace("{path}", path)
+            .replace("{bytes}", "0")
+            .replace("{}", "1");
+        format!("tlsfake: {line}")
+    }
+
+    /// The server with the bad certificate is told why, and is asked for nothing: this is the only
+    /// connection to its port, so no earlier line is the one awaited.
+    #[test]
+    fn nothing_is_asked_over_a_bad_certificate() {
+        let asks = asks();
+        let at = |step: Step| asks.iter().position(|s| *s == step).unwrap();
+        let line = "ask -m badcert hello > n45.out 2>&1; echo $? >> n45.out\n";
+        let (tag, text) = ("tlsfake", "tlsfake: 8445 /");
+        assert!(at(Step::Forbid { tag, text }) < at(Step::Type(line)));
+        assert!(!asks.contains(&Step::Allow { tag, text }));
+        let text = "tlsfake: 8445: no request: received fatal alert: UnknownCA";
+        assert!(at(Step::Type(line)) < at(Step::Await { tag, text }));
+        assert!(login_steps().contains(&Step::Await { tag, text }));
+        assert!(!typed(FUDE).iter().any(|line| line.contains(":8445")));
+        // A question would be logged with its path: `tlsfake`'s tests ask one.
+        assert!(question_logged("8445").starts_with("tlsfake: 8445 /"));
+        let models = include_str!("../../user/testconf/models.toml");
+        assert!(models.contains("address = \"https://127.0.0.1:8445/v1\""));
+    }
+
+    /// After Ctrl+C the next question is typed only when the server has seen `modeld` leave and
+    /// `modeld` has said that the answer ended, which it does as it frees the user's place. Both
+    /// have [`FREED_S`], so a place that is freed late fails there: the time that typing takes
+    /// cannot hide it. The question after it then gets its answer, and no `BUSY`.
+    #[test]
+    fn a_broken_off_answer_frees_its_place() {
+        for (line, said, left, ended, next) in [
+            (
+                "ask endless > n47.out 2>&1\n",
+                "n47.out: more",
+                "modelfake: client left",
+                ", cancelled",
+                "ask hello > n48.out 2>&1; echo $? >> n48.out\n",
+            ),
+            (
+                "ask silent > n50.out 2>&1\n",
+                "n50.out: wait",
+                "modelfake: left during the silence",
+                "modeld: fake: 6 bytes, 5 bytes, ",
+                "ask hello > n51.out 2>&1; echo $? >> n51.out\n",
+            ),
+        ] {
+            let typed = FUDE.iter().position(|s| *s == Step::Type(line)).unwrap();
+            let ctrl_c = typed
+                + FUDE[typed..]
+                    .iter()
+                    .position(|s| *s == Step::Monitor("sendkey ctrl-c"))
+                    .unwrap();
+            assert_eq!(FUDE[ctrl_c - 1], out(said));
+            let left = Step::Expect {
+                tag: "modelfake",
+                text: left,
+            };
+            let ended = Step::Await {
+                tag: "modeld",
+                text: ended,
+            };
+            let freed = Step::Within(FREED_S);
+            assert_eq!(FUDE[ctrl_c + 1..ctrl_c + 5], [freed, left, freed, ended]);
+            // `modelfake`'s tests have the line from `modeld`'s own code, and see there that the
+            // place is free with it, and not before.
+            let tests = include_str!("../../user-std/modelfake/tests/modeld.rs");
+            let Step::Await { text, .. } = ended else {
+                unreachable!()
+            };
+            assert!(tests.contains("fn a_client_that_goes_frees_its_place()"));
+            assert!(tests.contains(&format!("\"{text}")), "{text}");
+            // An `Await` is met by an earlier line too, and no answer before this one ended so.
+            assert_eq!(FUDE.iter().filter(|s| **s == ended).count(), 1);
+            let after = FUDE[ctrl_c..].iter().find(|s| matches!(s, Step::Type(_)));
+            assert_eq!(after, Some(&Step::Type(next)));
+        }
+        let server = include_str!("../../user-std/modelfake/src/lib.rs");
+        for text in [
+            "\"client left\"",
+            "\"left during the silence\"",
+            "\"wait\\n\"",
+            "\"more\\n\"",
+        ] {
+            assert!(server.contains(text), "{text}");
+        }
+        assert_eq!(("silent".len(), "wait\n".len()), (6, 5));
+        // Less than what would end a broken connection without anybody's help.
+        assert!(FREED_S < 30);
+        let netd = include_str!("../../user-std/netd/src/tcp.rs");
+        assert!(netd.contains("pub const LINGER_NS: u64 = 30_000_000_000;"));
+    }
+
+    /// The steps of `ask` over a log as it should be, and over logs with one fault each, which must
+    /// not pass.
+    #[test]
+    fn a_wrong_answer_never_passes() {
+        let steps: Vec<Step> = asks()
+            .iter()
+            .filter(|s| !matches!(s, Step::Within(_)))
+            .copied()
+            .collect();
+        let mut log = vec![
+            ("modeld", "modeld: serving /svc/model".to_owned()),
+            ("modelfake", "modelfake: ready".to_owned()),
+        ];
+        for (line, said) in files() {
+            let (_, file) = line.split_once(" > ").unwrap();
+            let file = file.split(' ').next().unwrap();
+            log.extend(
+                said.iter()
+                    .map(|text| ("checker", format!("{file}: {text}"))),
+            );
+            let (server, modeld) = match file {
+                "n45.out" => ("", "0 bytes, 0 s, failed"),
+                "n47.out" => ("client left", "50 bytes, 1 s, cancelled"),
+                "n50.out" => ("left during the silence", "5 bytes, 0 s, cancelled"),
+                "n46.out" | "n49.out" => continue,
+                _ => ("answered hello", "26 bytes, 0 s, whole"),
+            };
+            if server.is_empty() {
+                let alert = "tlsfake: 8445: no request: received fatal alert: UnknownCA";
+                log.push(("tlsfake", alert.into()));
+            } else {
+                log.push(("modelfake", format!("modelfake: {server}")));
+            }
+            let words = line
+                .split(" > ")
+                .next()
+                .unwrap()
+                .split(' ')
+                .next_back()
+                .unwrap();
+            let asked = words.len();
+            log.push(("modeld", format!("modeld: fake: {asked} bytes, {modeld}")));
+        }
+        let passes = |log: &[(&str, String)]| {
+            let lines: Vec<String> = log
+                .iter()
+                .map(|(tag, text)| format!(" 1.000  {tag}  {text}"))
+                .collect();
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            qemu::replay(&steps, crate::NET_PEERS_FAIL_ON, &lines) == Ok(true)
+        };
+        assert!(passes(&log));
+        // Any line of a file missing, or of the servers that is awaited.
+        for (i, (tag, text)) in log.iter().enumerate() {
+            let needed = *tag == "checker"
+                || text.ends_with("UnknownCA")
+                || text.contains(" left")
+                || text.ends_with(", cancelled")
+                || i < 2;
+            let mut without = log.clone();
+            without.remove(i);
+            assert_eq!(passes(&without), !needed, "without {text}");
+        }
+        // An answer that is another, or a line more.
+        for (from, to) in [
+            (
+                "n42.out: één, twee, drie",
+                "n42.out: \u{fffd}\u{fffd}n, twee, drie",
+            ),
+            (
+                "n48.out: Hello from the fake model.",
+                "n48.out: ask: the model service is busy; try again in a moment",
+            ),
+            ("n48.out: 0", "n48.out: 1"),
+            (
+                "n52.out: ask: The test server answered 413 Payload Too Large",
+                "n52.out: ask: The test server: Connection reset by peer",
+            ),
+        ] {
+            let mut wrong = log.clone();
+            wrong
+                .iter_mut()
+                .find(|(_, text)| text == from)
+                .expect(from)
+                .1 = to.into();
+            assert!(!passes(&wrong), "{to}");
+        }
+        for (tag, text) in [
+            ("modeld", "modeld: hello: Hello from the fake model."),
+            ("modeld", "modeld: echo log line"),
+            ("tlsfake", &question_logged("8445")),
+            ("modelfake", "modelfake: FAIL accept: no"),
+            ("init", "modelfake crashed (exit code: 1)"),
+        ] {
+            let mut more = log.clone();
+            more.insert(log.len() - 1, (tag, text.into()));
+            // The window for the alert's port is open from its question on.
+            assert!(!passes(&more), "{text}");
+        }
     }
 }

@@ -1281,15 +1281,18 @@ const NETCHECK_FAIL_ON: &[(&str, &str)] = &[
 ];
 
 /// Lines that fail the login boot and `fude-net` (phase 11 milestone 4, Task 12; `tlsfake`,
-/// phase 12 part B): the other sides of the network tools failing or ending any way but as
-/// planned. Not the other boots of the image, which do not use them.
+/// phase 12 part B; `modelfake`, assistant design §4.1): the other sides of the network tools
+/// failing or ending any way but as planned. Not the other boots of the image, which do not use
+/// them.
 const NET_PEERS_FAIL_ON: &[(&str, &str)] = &[
     ("httpfake", "httpfake: FAIL "),
     ("ncpeer", "ncpeer: FAIL "),
     ("tlsfake", "tlsfake: FAIL "),
+    ("modelfake", "modelfake: FAIL "),
     ("init", "httpfake crashed"),
     ("init", "ncpeer crashed"),
     ("init", "tlsfake crashed"),
+    ("init", "modelfake crashed"),
 ];
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
@@ -1393,8 +1396,8 @@ const NORMAL_SECOND_STAGE: &str = "second stage: 8 services from /sys/etc/servic
 /// `init`'s line for the login boot's second stage (Task 9): the shipped eight, `checker`,
 /// `verifytest`, (phase 11 milestone 2) `netcheck`, and (milestone 3) `dnsfake` and
 /// `dnscheck`, (milestone 4) `httpfake` and `ncpeer`, (milestone 5) `stdnet` twice, and (phase
-/// 12) `tlsfake`.
-const LOGIN_SECOND_STAGE: &str = "second stage: 18 services from /sys/etc/services.conf";
+/// 12) `tlsfake`, and `modelfake`, which `modeld` asks.
+const LOGIN_SECOND_STAGE: &str = "second stage: 19 services from /sys/etc/services.conf";
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
 /// gives it: every boot but the copy-cost and consoles boots runs in it (pre-flight ruling F17
@@ -14742,8 +14745,9 @@ mod tests {
     }
 
     /// Phase 11 milestone 4, Task 12: the web server and `nc`'s other side, and the `https` server
-    /// (phase 12 part B, Task 6), start in every login image, each once and with a view of `netd`
-    /// alone; their failures fail the login boot and `fude-net`, which use them.
+    /// (phase 12 part B, Task 6) and the language model (assistant design §4.1), start in every
+    /// login image, each once and with a view of `netd` alone; their failures fail the login boot
+    /// and `fude-net`, which use them.
     #[test]
     fn the_tools_peers_are_services_of_the_login_images() {
         let conf = include_str!("../../user/testconf/login-system.conf");
@@ -14762,6 +14766,11 @@ mod tests {
                 "/sys/services",
                 "tlsfake",
                 include_str!("../../user-std/tlsfake/src/main.rs"),
+            ),
+            (
+                "/sys/services",
+                "modelfake",
+                include_str!("../../user-std/modelfake/src/main.rs"),
             ),
         ] {
             let at = conf.find(&format!("[service {name}]\n")).expect(name);

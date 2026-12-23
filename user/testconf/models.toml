@@ -1,0 +1,27 @@
+# The login test disk's /etc/models.toml: the models of the guest checks of `modeld` and `ask`
+# (xtask/src/net_tools.rs). Each place is what `ask` says a failure is of.
+default = "fake"
+
+# `modelfake` (user-std/modelfake).
+[model.fake]
+kind = "chat-completions"
+address = "http://127.0.0.1:8081/v1"
+model = "fake"
+place = "The test server"
+plain_http = true
+
+# `tlsfake`'s port with a certificate from an authority that nobody trusts.
+[model.badcert]
+kind = "chat-completions"
+address = "https://127.0.0.1:8445/v1"
+model = "fake"
+place = "The untrusted server"
+
+# Refused: plain http is for this computer and for the one that runs QEMU, and this address is
+# neither, whatever plain_http says.
+[model.plain]
+kind = "chat-completions"
+address = "http://10.0.2.101/v1"
+model = "fake"
+place = "The web server"
+plain_http = true

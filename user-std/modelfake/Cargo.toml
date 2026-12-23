@@ -1,0 +1,37 @@
+[package]
+name = "modelfake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The language model of the login image's boots (assistant design §4.1): a server that `modeld`
+# asks, with set answers. The server is a library with host tests; the program binds its port.
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "modelfake"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
+
+[dependencies]
+# The question, read as `Value`: no derive.
+serde_json = { version = "1", default-features = false, features = ["std"] }
+
+# `tests/modeld.rs` runs `modeld`'s worker against this server, and `ask` on what came of it. The
+# worker is a file of `modeld`'s program, so what that file needs is here too.
+[dev-dependencies]
+modeld = { path = "../modeld" }
+tools = { path = "../tools" }
+sumi-ai = { path = "../../frameworks/ai" }
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-http = { path = "../sumi-http" }
+sumi-tls = { path = "../sumi-tls" }
+rustls = { version = "0.23.43", default-features = false, features = ["std"] }

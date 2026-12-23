@@ -101,7 +101,8 @@ pub struct Seed {
     pub applications: Vec<crate::image::SysFile>,
     /// More files for the root of a new disk's `/etc`, `(name, bytes)`, each `0/0/0o644`
     /// (phase 11 milestone 3, Task 9). The login ramdisk's images have some
-    /// ([`crate::image::login_etc_files`]: `net.conf` and `hosts` for `dnsd`'s guest check), and
+    /// ([`crate::image::login_etc_files`]: `net.conf` and `hosts` for `dnsd`'s guest check, and
+    /// `models.toml` for `modeld`'s), and
     /// so has a run disk ([`run_etc_files`]: `models.toml` for `modeld`). Every other seed has
     /// none. A name is one path component and none of the files the seed writes there itself
     /// ([`SEED_ETC_NAMES`]).
@@ -2591,7 +2592,7 @@ mod tests {
         make_image(&p, KURA_DISK_BYTES, false, 1_000_000_000, &test_seed()).unwrap();
         let mut pool = open_pool(&p, Mode::ReadOnly).unwrap();
         let etc = pool.volume("etc").unwrap().unwrap();
-        for name in ["net.conf", "hosts"] {
+        for name in ["net.conf", "hosts", "models.toml"] {
             let there = pool
                 .lookup(etc, sumi_kurafs::ROOT_OBJ, name.as_bytes())
                 .unwrap();

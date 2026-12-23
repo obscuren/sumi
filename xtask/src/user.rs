@@ -1433,6 +1433,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "services/tlsfake", In::Login)),
     },
+    // The language model of the guest checks of `modeld` and `ask` (assistant design §4.1), on
+    // loopback. In `/sys` as `tlsfake`, for the same reason.
+    Program {
+        package: "modelfake",
+        bin: "modelfake",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "services/modelfake", In::Login)),
+    },
     // `std`'s file cases as `test`, and the per-user limit as `guest`, both run in the login
     // boot's sessions (plan 7d Task 3, ruling K14; Task 4).
     Program {
@@ -2619,7 +2628,15 @@ mod tests {
         assert_eq!(
             services,
             [
-                "accountd", "dnsd", "logind", "modeld", "netd", "privd", "ramfsd", "tlsfake"
+                "accountd",
+                "dnsd",
+                "logind",
+                "modeld",
+                "modelfake",
+                "netd",
+                "privd",
+                "ramfsd",
+                "tlsfake"
             ]
         );
         for name in &services {
@@ -2900,6 +2917,21 @@ mod tests {
         for ramdisk in RAMDISKS {
             let login = matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom);
             let path = login.then_some("services/tlsfake");
+            assert_eq!(p.in_image(ramdisk), path, "{ramdisk:?}");
+            assert_eq!(p.in_ramdisk(ramdisk), None, "{ramdisk:?}");
+        }
+    }
+
+    /// The assistant's round 1: `modelfake`, the language model of the guest checks, is in the
+    /// login image and the Doom boot's alone, in their `sys` as `tlsfake` is: nothing that a person
+    /// asks on another image can reach a model that is none.
+    #[test]
+    fn modelfake_is_in_the_login_image_only() {
+        let p = PROGRAMS.iter().find(|p| p.bin == "modelfake").unwrap();
+        assert!(p.embed.is_none());
+        for ramdisk in RAMDISKS {
+            let login = matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom);
+            let path = login.then_some("services/modelfake");
             assert_eq!(p.in_image(ramdisk), path, "{ramdisk:?}");
             assert_eq!(p.in_ramdisk(ramdisk), None, "{ramdisk:?}");
         }

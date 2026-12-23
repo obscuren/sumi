@@ -101,6 +101,55 @@ fn each_fault_is_told_apart() {
     }
 }
 
+/// A question of `modeld`'s is logged with its path as soon as its headers have come: a boot
+/// forbids that line for a server whose certificate is refused (`xtask/src/net_tools.rs`). What of
+/// the body was not read harms neither the answer nor the line.
+#[test]
+fn a_post_is_logged_with_its_path() {
+    let body = |length: usize| [b"{\"stream\":true", &*vec![b' '; length], b"}"].concat();
+    for body in [body(0), body(200 << 10)] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let to = listener.local_addr().unwrap();
+        let serving =
+            thread::spawn(move || Server::new(&SITES[0]).serve(listener.accept().unwrap().0));
+        let socket = TcpStream::connect(to).unwrap();
+        socket.set_read_timeout(Some(CLIENT_WAIT)).unwrap();
+        let mut client = sumi_http::secure(socket, trusting(), "127.0.0.1").unwrap();
+        let question = Post {
+            agent: "sumi-modeld/0.1.0",
+            content_type: "application/json",
+            accept: "text/event-stream",
+            body: &body,
+        };
+        let url = Url::parse("https://127.0.0.1:8443/v1/chat/completions").unwrap();
+        let result = sumi_http::post(&mut client, &url, &question, &mut Vec::new());
+        drop(client);
+        let log = serving.join().unwrap();
+        assert!(
+            log.starts_with("8443 /v1/chat/completions: 0 bytes in "),
+            "{log}"
+        );
+        assert_eq!(result.map(|response| response.status), Ok(404));
+    }
+}
+
+/// The same line, in its other form, for a client that leaves in the middle of its question.
+#[test]
+fn a_post_that_breaks_off_is_logged_with_its_path() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let to = listener.local_addr().unwrap();
+    let serving = thread::spawn(move || Server::new(&SITES[0]).serve(listener.accept().unwrap().0));
+    let socket = TcpStream::connect(to).unwrap();
+    let mut client = sumi_http::secure(socket, trusting(), "127.0.0.1").unwrap();
+    client
+        .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 9\r\n\r\n{")
+        .unwrap();
+    client.flush().unwrap();
+    drop(client);
+    let log = serving.join().unwrap();
+    assert!(log.starts_with("8443 /v1/chat/completions: "), "{log}");
+}
+
 #[test]
 fn an_end_without_tlss_own_is_early() {
     let (got, log) = fetch(8448, "/hello");

@@ -570,6 +570,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "modelfake"
+version = "0.1.0"
+dependencies = [
+ "modeld",
+ "rustls",
+ "serde_json",
+ "sumi-abi",
+ "sumi-ai",
+ "sumi-http",
+ "sumi-proto",
+ "sumi-tls",
+ "tools",
+]
+
+[[package]]
 name = "netd"
 version = "0.1.0"
 dependencies = [

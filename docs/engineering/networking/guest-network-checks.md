@@ -22,8 +22,10 @@ sources:
   - user/testprogs/src/bin/ncpeer.rs
   - user-std/stdnet/src/main.rs
   - user-std/tlsfake/src/
+  - user-std/modelfake/src/
   - user/testprogs/scripts/
   - user/testconf/login-system.conf
+  - user/testconf/models.toml
   - user/testconf/policy.conf
   - user/testconf/services.conf
 ---
@@ -47,7 +49,7 @@ steps.
   checks that QEMU's router answers ARP three times: on the first connection,
   after the driver reset the card for a new client, and after
   `devd` restarted the driver.
-- **The login boot** runs `netd`, `dnsd` and eight test services from
+- **The login boot** runs `netd`, `dnsd` and nine test services from
   [`login-system.conf`](../../../user/testconf/login-system.conf):
   - `netcheck` has a listen grant for TCP 7070 (`net_listen = tcp:7070`);
   - `dnsfake` is a fake DNS server on UDP 127.0.0.1:53;
@@ -56,6 +58,8 @@ steps.
   - `ncpeer` is the other side of `nc`, on 127.0.0.1:7000 and 7010 to 7012;
   - `tlsfake` is an `https` server on 127.0.0.1:8443 to 8448, with test certificates
     (since phase 12 part B);
+  - `modelfake` is a language model with set answers, on 127.0.0.1:8081. `modeld` asks it for the
+    command `ask`. Of the boots that have it, only `fude-net` types `ask`;
   - `stdnet` uses the network through Rust's `std::net`. It has a listen grant for
     TCP 7072 (`net_listen = tcp:7072`);
   - `stdnet-nonet` is the same program with the argument `nonet` and no
@@ -68,8 +72,9 @@ steps.
 
   The login boot's disk gets `/etc/net.conf` with
   `net0 = dhcp dns 127.0.0.1` and `/etc/hosts` with `10.0.2.100 echo.test`
-  and `10.0.2.101 web.test`.
-  Both files are written only into new disks of the login images
+  and `10.0.2.101 web.test`. It also gets `/etc/models.toml`, a copy of
+  [`models.toml`](../../../user/testconf/models.toml), with `modelfake` as the default model.
+  All three files are written only into new disks of the login images
   (`login_etc_files` in [`image.rs`](../../../xtask/src/image.rs)).
 
 - **The `fude-net` boot** uses the login image and types into Fude, over
@@ -77,12 +82,15 @@ steps.
   existing files, 160 KiB through `fetch` and `nc`, a listen grant cancelled
   and granted, **Ctrl+C** on `ping` and on `fetch`, and `only net` with
   `reach`. Since phase 12 part B it also has steps for 8 MiB over `https` and for an
-  authority that is added and then blocked.
+  authority that is added and then blocked. Its last steps, for `ask` and `modeld`, have not run in
+  a guest yet.
 - **The `graphical` boot** runs `ping` and `host` in a Suzuri window, whose session is
   one of its own (D7j in the
-  [invariants](../../invariants.md#11-services-phase-6)).
+  [invariants](../../invariants.md#11-services-phase-6)). It runs `ask` there too, which must say that
+  there is no default model: `modeld` runs in this boot, and its disk has no `/etc/models.toml`.
+  This step for `ask` has not run in a guest yet either.
 
-Every boot of the login image starts the eight test services. Only the login
+Every boot of the login image starts the nine test services. Only the login
 boot has the network forwards and checks every one's lines.
 
 ## Environment and controls
@@ -199,8 +207,9 @@ The boots must print these lines, on both architectures:
    `unexpected end of file` in place of the alert means that `fetch` closed the
    connection without giving its reason.
 8. **The network tools** (`fude-net` boot): the lines of the files `n01.out`
-   to `n40.out` in `/tmp`, in the order of `FUDE`. `tlsfake` logs an alert here too,
+   to `n52.out` in `/tmp`, in the order of `FUDE`. `tlsfake` logs an alert here too,
    `CertificateUnknown` for a blocked authority, but the boot does not wait for it.
+   The files from `n41.out` on are [`ask`'s](#the-cases-of-ask).
 
 Each `netcheck`, `dnscheck` and `stdnet` line starts with the program's name and a
 colon, for example `netcheck: ping 10.0.2.2 ok`. The lists leave the
@@ -215,15 +224,18 @@ bytes back. Otherwise the login boot fails with
 These lines fail the login boot:
 
 - any line starting `netcheck: FAIL `, `dnscheck: FAIL `, `dnsfake: FAIL `,
-  `httpfake: FAIL `, `ncpeer: FAIL `, `tlsfake: FAIL ` or `stdnet: FAIL `;
+  `httpfake: FAIL `, `ncpeer: FAIL `, `tlsfake: FAIL `, `modelfake: FAIL ` or `stdnet: FAIL `;
 - `init` logging that `netcheck`, `dnscheck`, `dnsfake`, `httpfake`, `ncpeer`,
-  `tlsfake`, `stdnet`, `stdnet-nonet` or `dnsd` crashed;
+  `tlsfake`, `modelfake`, `stdnet`, `stdnet-nonet` or `dnsd` crashed;
 - `netcheck: no network card` and `dnscheck: no DNS server`. These mean an
   undetected card, not a slow one;
 - `clockd: the date is not known` and `clockd: cannot set the clock`, or `init`
   logging that `clockd` crashed.
 
-`clockd`'s lines and those of `httpfake`, `ncpeer` and `tlsfake` fail `fude-net` too.
+`clockd`'s lines and those of `httpfake`, `ncpeer`, `tlsfake` and `modelfake` fail `fude-net` too.
+In `fude-net`, so does a line of `modeld` with words of a question or an answer (`fake model`,
+`log line`, `twee`), and one of `tlsfake` that starts `tlsfake: 8445 /`: a question sent to a server
+whose certificate was refused.
 A tool that prints something else than expected fails its step after 60 s, and its
 real lines are among the last ones shown.
 
@@ -274,6 +286,36 @@ the network from under them.
 No case restarts `netd`, so what a program on `std::net` sees then is checked
 on the host only, and only in part. No case makes a `bind` lose its grant, or
 `netd` run out of room at `listen`.
+
+## The cases of ask
+
+`fude-net` ends with questions to `modelfake`
+([`user-std/modelfake/src/lib.rs`](../../../user-std/modelfake/src/lib.rs)). Each file holds what `ask`
+printed, both outputs, and then its exit code. `n47.out` and `n50.out` have no exit code:
+**Ctrl+C** ends `ask` there. The host tests of `modelfake` run `modeld`'s worker, `ask` and the server
+against each other and compare the same text, but not for `n45.out`, `n46.out` and `n49.out`. For
+these three, a test of xtask looks for the words in the sources and tests that have them.
+
+| File | Question | What must hold |
+| --- | --- | --- |
+| `n41.out` | `hello` | The answer, whole |
+| `n42.out` | `pieces` | `één, twee, drie`, although the server's writes cut letters in two |
+| `n43.out` | `echo`, with a line piped in | The words, an empty line and the piped line reached the server |
+| `n44.out` | `broken` | An answer that stops within an object is a failure: `the answer ended early` |
+| `n45.out` | `hello` to `badcert`, port 8445 of `tlsfake` | The certificate is refused, `tlsfake` gets the alert `UnknownCA`, and no question |
+| `n46.out` | `hello` to `plain` | Plain `http` is refused for 10.0.2.101 |
+| `n47.out` | `endless`, then **Ctrl+C** | Within 10 s the server sees `modeld` leave, and `modeld` logs `cancelled` |
+| `n48.out` | `hello` | The user's place is free again: an answer, and not that the service is busy |
+| `n49.out` | `hello` under `only net` | `ask: there is no model service here` |
+| `n50.out`, `n51.out` | `silent`, then **Ctrl+C**, then `hello` | The same as `n47.out` and `n48.out` when no more of the answer comes, so only a broken connection can end it |
+| `n52.out` | 200 KiB, piped in from `fetch` | The server refuses it unread, and `ask` says so: `answered 413 Payload Too Large` |
+
+`modeld` frees the place in the same step in which it logs how the answer ended. The boot waits for
+that line, at most 10 s, before it types the next question, so the time that typing takes cannot hide
+a place that is freed late.
+
+**Not covered in a guest:** a server that resets the connection. In `n52.out` `modelfake` leaves most
+of the question unread, but `netd` sends no reset for that.
 
 ## The driver restart under a transfer (R1)
 
@@ -573,8 +615,8 @@ record each one.
 - **Other boots of the login image.** They have no forwards, so they log a `netcheck: FAIL echo through 10.0.2.100:7: …` line and
   `netcheck crashed (exited with 1)`. Their checks ignore this by design.
   Every stop of a login-image boot also logs
-  `dnsfake did not stop within 2 s; killed`, and that `httpfake`, `ncpeer`
-  and `tlsfake` did not stop within 1 s. A short boot may log the same for `dnscheck`.
+  `dnsfake did not stop within 2 s; killed`, and that `httpfake`, `ncpeer`,
+  `tlsfake` and `modelfake` did not stop within 1 s. A short boot may log the same for `dnscheck`.
 - **Screen-pixel timeouts.** `terminal` and `terminal-hd` (both
   architectures, step 49) and `graphical-hd` (x86, step 153) failed with
   `timed out waiting for screen pixels`. In milestone 4's last run x86's `terminal`

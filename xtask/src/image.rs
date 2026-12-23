@@ -533,17 +533,23 @@ pub fn login_hosts() -> String {
     format!("{ECHO_ADDR} echo.test\n{HTTP_ADDR} web.test\n")
 }
 
+/// The login test disk's `/etc/models.toml`: `modelfake` as the default, a server whose certificate
+/// nobody trusts, and an address that is refused. `modelfake`'s tests read the same file.
+const LOGIN_MODELS: &[u8] = include_bytes!("../../user/testconf/models.toml");
+
 /// The `/etc` files a new disk of a `which` image gets besides the accounts and
-/// `console.conf` ([`crate::kura::Seed::etc_files`]): `net.conf` ([`LOGIN_NET_CONF`]) and
-/// `hosts` ([`login_hosts`]) for the images that hold `dnsd`'s guest check (the login
-/// ramdisk's, and the Doom boot's, which is the login ramdisk with Doom added and runs the same
-/// second stage); none for any other, the shipped image included, so the owner's run disk
-/// (`cargo xtask kura-image`, [`normal_seed`]) keeps slirp's DNS forwarder, 10.0.2.3.
+/// `console.conf` ([`crate::kura::Seed::etc_files`]): `net.conf` ([`LOGIN_NET_CONF`]), `hosts`
+/// ([`login_hosts`]) and `models.toml` ([`LOGIN_MODELS`]) for the images that hold the guest checks
+/// of `dnsd` and `modeld` (the login ramdisk's, and the Doom boot's, which is the login ramdisk
+/// with Doom added and runs the same second stage); none for any other, the shipped image included,
+/// so the owner's run disk (`cargo xtask kura-image`, [`normal_seed`]) keeps slirp's DNS forwarder,
+/// 10.0.2.3.
 pub fn login_etc_files(which: Ramdisk) -> Vec<(String, Vec<u8>)> {
     match which {
         Ramdisk::Login | Ramdisk::Doom => vec![
             ("net.conf".to_string(), LOGIN_NET_CONF.as_bytes().to_vec()),
             ("hosts".to_string(), login_hosts().into_bytes()),
+            ("models.toml".to_string(), LOGIN_MODELS.to_vec()),
         ],
         _ => Vec::new(),
     }
@@ -3184,9 +3190,10 @@ mod tests {
         assert!(e.contains("no etc/console.conf"), "{e}");
     }
 
-    /// Phase 11 milestone 3, Task 9 (plan decision 1): only the images that hold `dnsd`'s guest
-    /// check (the login ramdisk's and the Doom boot's: those that hold `In::Login` programs)
-    /// seed `/etc/net.conf` (DHCP with the DNS server set by hand to `dnsfake`, 127.0.0.1) and
+    /// Phase 11 milestone 3, Task 9 (plan decision 1), and the assistant's round 1 for
+    /// `models.toml` (`modelfake`'s tests read it): only the images that hold `dnsd`'s guest check
+    /// (the login ramdisk's and the Doom boot's: those that hold `In::Login` programs) seed
+    /// `/etc/net.conf` (DHCP with the DNS server set by hand to `dnsfake`, 127.0.0.1) and
     /// `/etc/hosts` ([`only_the_login_images_list_web_test`]); every other image, the shipped
     /// one included, seeds none, and the run disk's seed has none
     /// ([`normal_seed_reads_the_owner_file_of_its_root`]). The lines are those `dnscheck` and
@@ -3197,7 +3204,7 @@ mod tests {
             let files = login_etc_files(which);
             if matches!(which, Ramdisk::Login | Ramdisk::Doom) {
                 let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
-                assert_eq!(names, ["net.conf", "hosts"], "{which:?}");
+                assert_eq!(names, ["net.conf", "hosts", "models.toml"], "{which:?}");
                 assert_eq!(files[0].1, b"net0 = dhcp dns 127.0.0.1\n", "{which:?}");
             } else {
                 assert!(files.is_empty(), "{which:?}");

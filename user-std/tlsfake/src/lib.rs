@@ -119,8 +119,8 @@ impl Server {
         }
     }
 
-    /// Does the handshake and reads the request: the path it asks for, and how long the handshake
-    /// took.
+    /// Does the handshake and reads the request up to the end of its headers: the path it asks for,
+    /// and how long the handshake took.
     fn asked(&self, mut client: TcpStream) -> io::Result<(Stream, String, Duration)> {
         client.set_read_timeout(Some(CLIENT_WAIT))?;
         client.set_write_timeout(Some(CLIENT_WAIT))?;
@@ -133,7 +133,8 @@ impl Server {
         let mut stream = StreamOwned::new(tls, client);
         let mut request = Vec::new();
         let mut buf = [0; 1024];
-        while !request.ends_with(b"\r\n\r\n") {
+        // The headers are enough: what follows them, a question's body, is not read.
+        while !request.windows(4).any(|end| end == b"\r\n\r\n") {
             let n = stream.read(&mut buf)?;
             if n == 0 || request.len() + n > REQUEST_MAX {
                 return Err(ErrorKind::InvalidData.into());
