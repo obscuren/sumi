@@ -28,7 +28,7 @@ pub const PERMISSIONS: &[&str] = &["geometry", "overlay", "desktop"];
 // What is wrong, in the words of the launcher.
 const MANIFEST: &str = "Check app.toml";
 const PERMISSION: &str = "Check required permissions";
-const CODE: &str = "Check executable and libraries";
+pub const CODE: &str = "Check code, libraries and icon";
 
 /// A request without its connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,11 +296,11 @@ impl Chosen {
             Unstarted::Submit(Code::Stale) => {
                 broken(&format!("{app} changed or could not be checked, try again"))
             }
-            Unstarted::Code(Error::Missing) => {
-                broken(&format!("{app} is missing its executable or a library"))
-            }
+            Unstarted::Code(Error::Missing) => broken(&format!(
+                "{app} is missing its executable, its icon or a library"
+            )),
             Unstarted::Code(Error::Unavailable) => broken(&format!(
-                "{app} or a library that it needs could not be read"
+                "A part of {app}, or a library that it needs, could not be read"
             )),
             Unstarted::Code(_) => wrong(&self.entry, CODE),
             Unstarted::Submit(Code::Busy) => Answer::Busy,

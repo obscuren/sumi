@@ -3,8 +3,8 @@
 use super::*;
 use appd::opening::Unstarted;
 use appd::policy::{Check, Subject, store};
-use std::rc::Rc;
-use sumi_bundle::{catalogue::Entry, code::CodeSet, guest::Program, installation::Record};
+use std::{io::Write, rc::Rc};
+use sumi_bundle::{catalogue::Entry, code::CodeSet, guest, guest::Program, installation::Record};
 use sumi_exchange::program::Message as Request;
 
 fn applications_path(origin: Origin) -> Result<String, Code> {
@@ -25,6 +25,30 @@ fn applications(view: Handle, origin: Origin, until: u64) -> Result<OwnedHandle,
         Err(_) => Err(Code::Failed),
     }
 }
+/// Makes `~/applications` if it is missing, as the user, for `cp -r` to copy an app
+/// into. Whatever goes wrong, the session goes on.
+pub(super) fn make_applications(view: Handle) {
+    use sumi_proto::{NOT_FOUND, dir::DIRECTORY};
+    use sumi_rt::ns;
+    let until = deadline_after(appd::home::TIME);
+    // Without a home there is no place for it, which `applications` reports.
+    let home = std::env::var("HOME").ok().filter(|h| h.starts_with('/'));
+    let look = || {
+        let home = home.as_ref().ok_or(NOT_FOUND)?;
+        let (h, kind) = ns::open(view, &format!("{home}/applications"), 0, until)?;
+        drop(own(h));
+        Ok(kind)
+    };
+    let make = || {
+        let home = home.as_ref().ok_or(NOT_FOUND)?;
+        let parent = own(ns::open(view, home, DIRECTORY, until)?.0);
+        crate::files::mkdir(raw(&parent), "applications", appd::home::MODE, until)
+    };
+    if let Err(why) = appd::home::applications(look, make) {
+        // Unlike `eprintln`, this cannot fail if nobody reads the log.
+        let _ = writeln!(std::io::stderr(), "appd: {why}");
+    }
+}
 /// Both folders of apps. One that is missing has none. One that cannot be read
 /// is not online in the list. Also called by the workers in `open.rs`.
 pub(super) fn folders(view: Handle, until: u64) -> Catalogue {
@@ -37,6 +61,16 @@ pub(super) fn folders(view: Handle, until: u64) -> Catalogue {
         };
     }
     list
+}
+
+/// For all the code of one app.
+const CODE_MAX: u64 = 8 << 20;
+
+pub(super) fn refusal(why: Unstarted) -> Code {
+    match why {
+        Unstarted::Submit(code) => code,
+        Unstarted::Code(_) => Code::Denied,
+    }
 }
 
 impl Driver {
@@ -89,28 +123,39 @@ impl Driver {
         Ok(())
     }
 
+    /// All that a start needs.
     pub(super) fn pin_application(
         &self,
         entry: &Entry,
         until: u64,
-    ) -> Result<CodeSet<Program>, Code> {
-        self.pin(entry, until).map_err(|why| match why {
-            Unstarted::Submit(code) => code,
-            Unstarted::Code(_) => Code::Denied,
+    ) -> Result<CodeSet<Program>, Unstarted> {
+        self.bundle(entry, until, |root| {
+            guest::pin(root, self.view, entry, CODE_MAX, until)
         })
     }
-    /// As above, and says what is wrong with the app.
-    pub(super) fn pin(&self, entry: &Entry, until: u64) -> Result<CodeSet<Program>, Unstarted> {
+    /// Without the icon, which only a new process needs. Before one starts, ask
+    /// for [`Driver::icon`].
+    pub(super) fn pin_code(
+        &self,
+        entry: &Entry,
+        until: u64,
+    ) -> Result<CodeSet<Program>, Unstarted> {
+        self.bundle(entry, until, |root| {
+            guest::pin_code(root, self.view, entry, CODE_MAX, until)
+        })
+    }
+    pub(super) fn icon(&self, entry: &Entry, until: u64) -> Result<(), Unstarted> {
+        self.bundle(entry, until, |root| guest::icon(root, entry, until))
+    }
+    fn bundle<T>(
+        &self,
+        entry: &Entry,
+        until: u64,
+        read: impl FnOnce(Handle) -> sumi_bundle::Result<T>,
+    ) -> Result<T, Unstarted> {
         let root = self.applications(entry.location.origin, until);
         let root = root.map_err(Unstarted::Submit)?;
-        sumi_bundle::guest::pin(
-            root.as_ref().map(raw).unwrap_or(self.root),
-            self.view,
-            entry,
-            8 << 20,
-            until,
-        )
-        .map_err(Unstarted::Code)
+        read(root.as_ref().map(raw).unwrap_or(self.root)).map_err(Unstarted::Code)
     }
 
     pub(super) fn current(&self, entry: &Entry, check: &Check) -> bool {
@@ -118,7 +163,7 @@ impl Driver {
             .get(&entry.location)
             .is_some_and(|r| r.installation == check.who.installation)
             && self
-                .pin_application(entry, deadline_after(STARTUP))
+                .pin_code(entry, deadline_after(STARTUP))
                 .is_ok_and(|set| set.digest() == check.who.code && set.source() == check.manifest)
     }
 
@@ -240,9 +285,9 @@ impl Driver {
                     invalid.push((e.location.clone(), "Check required permissions"));
                     continue;
                 }
-                let Ok(set) = self.pin_application(e, until) else {
+                let Ok(set) = self.pin_code(e, until) else {
                     self.unavailable(&e.location);
-                    invalid.push((e.location.clone(), "Check executable and libraries"));
+                    invalid.push((e.location.clone(), appd::opening::CODE));
                     continue;
                 };
                 let generation = if self.desktop.is_some() {
@@ -256,6 +301,20 @@ impl Driver {
                 } else {
                     None
                 };
+                // One that runs can be shown without its icon, and keeps its rights.
+                let icon = || self.icon(e, until);
+                let whole = match self.registry.get(&e.location) {
+                    Some(r) => {
+                        let profile = Self::profile(e, r);
+                        let to = self.broker.route(profile, None, Intent::Launch, icon);
+                        to.map(drop)
+                    }
+                    None => icon(),
+                };
+                if whole.is_err() {
+                    invalid.push((e.location.clone(), appd::opening::CODE));
+                    continue;
+                }
                 rows.push((e, Some(set.digest()), generation));
             }
             for (name, _) in list.rejected(origin) {

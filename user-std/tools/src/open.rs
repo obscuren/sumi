@@ -150,9 +150,10 @@ impl Args {
         let mut app = self.app.is_none() && self.keep == Keep::No;
         let bundled = app && path.extension().is_some_and(|e| e == "app");
         app &= !word.contains('/');
+        let directory = bundle(word);
         if app && matches!(&seen, Err(e) if e.kind() == ErrorKind::NotFound) {
             let directory =
-                bundle(word).ok_or("There is no such file here, and no app can have this name")?;
+                directory.ok_or("There is no such file here, and no app can have this name")?;
             return Ok(Target::App(Named {
                 origin: None,
                 directory,
@@ -165,7 +166,7 @@ impl Args {
         if seen.is_dir() {
             return Err(match (bundled, app) {
                 (true, _) => self.elsewhere(),
-                (_, true) => {
+                (_, true) if directory.is_some() => {
                     "Nothing opens folders yet. If you mean an app, name it with -a".into()
                 }
                 _ => "Nothing opens folders yet".into(),
@@ -612,7 +613,9 @@ fn told(answer: Answer, about: About) -> Result<(), Failure> {
             format!("{app} was built for an older Sumi and cannot be given a file")
         }
         Answer::Ended { app } if file => format!(
-            "{app} ended before it took the file. It may have crashed, or be too old for this Sumi"
+            "{app} ended before it took the file. It may have crashed, or be too old for this Sumi. \
+             Files saved only inside it are lost if you replace it, so export them first, as the \
+             desktop guide says"
         ),
         Answer::Ended { app } => {
             format!("{app} ended while it was starting. It may have crashed. Try again")

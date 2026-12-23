@@ -10,7 +10,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use sumi_proto::{NOT_FOUND, dir, kind};
+use sumi_proto::{NOT_FOUND, Status, dir, kind};
 use sumi_rt::{Error, Handle, ns, quota_create, random_get};
 pub(super) struct Scratch(PathBuf);
 fn random() -> Result<String, Error> {
@@ -121,6 +121,20 @@ impl Drop for Scratch {
             stack.push(p);
             stack.push(child.path());
         }
+    }
+}
+
+/// Make the folder `name` in `parent`. `std` would wait for ever for a silent service.
+pub(super) fn mkdir(parent: Handle, name: &str, mode: u16, until: u64) -> Result<(), Status> {
+    use sumi_proto::{BAD_MESSAGE, HEADER_LEN, Header, OK, from_error};
+    let mut b = vec![0; HEADER_LEN + 4 + name.len()];
+    let n = dir::Mkdir { path: name, mode }.encode(&mut b)?;
+    let mut reply = [0; HEADER_LEN];
+    sumi_rt::call(parent, &mut b[..n], &[], &mut reply, &mut [], until).map_err(from_error)?;
+    match Header::decode(&reply)? {
+        h if h.ordinal != dir::MKDIR => Err(BAD_MESSAGE),
+        h if h.status != OK => Err(h.status),
+        _ => Ok(()),
     }
 }
 

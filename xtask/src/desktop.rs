@@ -557,6 +557,10 @@ pub(super) fn check(
             },
             Await {
                 tag: "appd",
+                text: "application without its icon refused",
+            },
+            Await {
+                tag: "appd",
                 text: "bundle replacement and both entry points passed",
             },
         ]);

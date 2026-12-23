@@ -10,7 +10,7 @@ use sumi_proto::{BAD_MESSAGE, BAD_PATH, EXISTS, NOT_EMPTY, NOT_FOUND, kind};
 use sumi_ramfs::{CREATE_MODE, HOME_MODE, SKEL_DIR_MODE, Who};
 
 use super::*;
-use crate::homes::WALK_PAGES;
+use crate::homes::{WALK_PAGES, skel_dirs, skeleton};
 use crate::tree::PAGE_ENTRIES;
 use crate::{Node, SkelEntry};
 
@@ -261,6 +261,89 @@ fn remove_home_keeps_a_home_that_is_more_than_the_skeleton() {
     assert_eq!(fs.remove_home("dan", 1005, false, &skel, NOW), Ok(()));
     fs.make_home("eve", 1006, 1006, &skel, false, NOW).unwrap();
     assert_eq!(fs.remove_home("eve", 1006, false, &[], NOW), Err(NOT_EMPTY));
+}
+
+/// What `kurafsd` gives a new home: its start files and `skel_dirs`.
+fn whole_skel() -> Vec<SkelEntry> {
+    let mut all = skel();
+    all.extend(skel_dirs());
+    all
+}
+
+/// What `kurafsd` puts in a new home. A start file that cannot be read is left out.
+#[test]
+fn the_skeleton_holds_the_folders_and_the_files_that_are_there() {
+    let read = |rel: &str| (rel == ".config/fude/init").then(|| b"hi".to_vec());
+    let all = skeleton(&[".config/fude/init", "gone"], read);
+    let file = SkelEntry {
+        path: ".config/fude/init".into(),
+        dir: false,
+        data: b"hi".to_vec(),
+    };
+    let mut expected = skel_dirs();
+    assert!(!expected.is_empty());
+    expected.push(file);
+    assert_eq!(all, expected);
+}
+
+/// `cp -r Edit.app ~/applications` needs the folder. Without it, `cp` would make the bundle
+/// itself `~/applications`.
+#[test]
+fn a_new_home_has_an_applications_folder() {
+    let World { mut fs, home, .. } = world();
+    let skel = whole_skel();
+    fs.make_home("bob", 1003, 1003, &skel, false, NOW).unwrap();
+    // The homes made at start have it too.
+    let passwd = "alice:1001:1001:Alice:/home/alice:/bin/fude\n";
+    assert_eq!(fs.homes_from(passwd, &skel, NOW), Ok((1, 1)));
+    for (name, uid) in [("bob", 1003), ("alice", 1001)] {
+        let who = Who::new(uid, uid, &[uid]);
+        let at = fs.lookup(home, name, &who).unwrap();
+        let apps = fs.lookup(at, "applications", &who).unwrap();
+        let st = fs.stat(apps).unwrap();
+        assert_eq!(
+            (st.uid, st.gid, st.mode, st.kind),
+            (uid, uid, 0o755, kind::DIR),
+            "{name}"
+        );
+        assert_eq!(fs.read_dir(apps, &who, 0, 8192), Ok((Vec::new(), 0)));
+        fs.mkdir(apps, "Edit.app", 0o755, &who, NOW).unwrap();
+    }
+}
+
+/// A plain `userdel` still removes a home that nobody used: a new one, and one made before new
+/// homes got the folder. An app in the folder is the user's, and keeps the home.
+#[test]
+fn an_untouched_home_with_the_folder_counts_as_skeleton_only() {
+    let World { mut fs, home, .. } = world();
+    let skel = whole_skel();
+    for made_with in [&skel, &self::skel()] {
+        fs.make_home("bob", 1003, 1003, made_with, false, NOW)
+            .unwrap();
+        assert_eq!(fs.remove_home("bob", 1003, false, &skel, NOW), Ok(()));
+    }
+    fs.make_home("bob", 1003, 1003, &skel, false, NOW).unwrap();
+    let me = bob();
+    let root_bob = fs.lookup(home, "bob", &me).unwrap();
+    let refused = |fs: &mut Fs<SimDisk>, what: &str| {
+        let r = fs.remove_home("bob", 1003, false, &skel, NOW);
+        assert_eq!(r, Err(NOT_EMPTY), "{what}");
+    };
+    // Even an empty folder or file in it.
+    fs.mkdir(root_bob, "applications/Edit.app", 0o755, &me, NOW)
+        .unwrap();
+    refused(&mut fs, "an app");
+    fs.unlink(root_bob, "applications/Edit.app", &me, NOW)
+        .unwrap();
+    put(&mut fs, root_bob, "applications/note", &me, b"").unwrap();
+    refused(&mut fs, "a file in the folder");
+    fs.unlink(root_bob, "applications/note", &me, NOW).unwrap();
+    // A file with the folder's name.
+    fs.unlink(root_bob, "applications", &me, NOW).unwrap();
+    put(&mut fs, root_bob, "applications", &me, b"").unwrap();
+    refused(&mut fs, "a file for the folder");
+    fs.unlink(root_bob, "applications", &me, NOW).unwrap();
+    assert_eq!(fs.remove_home("bob", 1003, false, &skel, NOW), Ok(()));
 }
 
 /// Review Focus 5: a home removed and made again for a new uid holds only the skeleton, never

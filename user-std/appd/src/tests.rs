@@ -470,6 +470,91 @@ fn shared_admission_coalesces_but_never_retargets_a_live_request() {
     assert_eq!(s.running().count(), 0);
 }
 
+/// Only a request that starts a process needs the icon. An app that runs is
+/// never refused because its icon is gone.
+#[test]
+fn only_a_new_process_needs_the_check() {
+    use crate::launch::Destination::{self, *};
+    use sumi_proto::app::control::ResultCode as Code;
+    let kinds = [
+        Intent::Launch,
+        Intent::Documents,
+        Intent::Action,
+        Intent::Reopen,
+        Intent::Quit,
+    ];
+    // Whether the request goes on without the icon.
+    let passes =
+        |s: &Session<u64>, p, target, intent| s.route(p, target, intent, || Err("no icon")).is_ok();
+    let mut s = Session::<u64>::new(1, 7).unwrap();
+    let p = profile();
+    for intent in kinds {
+        // Nothing runs, so to show or to quit it has no effect, as before.
+        let harmless = matches!(intent, Intent::Reopen | Intent::Quit);
+        assert_eq!(passes(&s, p, None, intent), harmless, "{intent:?}");
+    }
+    let Ok::<_, ()>(to) = s.route(p, None, Intent::Launch, || Ok(())) else {
+        panic!("checked")
+    };
+    let a = s.admit(to, Intent::Launch, 1, 100, 0).unwrap();
+    assert!(a.startup.is_some());
+    // It is still starting, then it runs.
+    for step in 0..2 {
+        for intent in kinds {
+            for target in [None, Some(a.instance)] {
+                assert!(passes(&s, p, target, intent), "{step} {intent:?}");
+            }
+        }
+        if step == 0 {
+            ready(&mut s, a.instance);
+        }
+    }
+    let reuse =
+        |s: &Session<u64>, intent| -> Destination { s.route(p, None, intent, || Err(())).unwrap() };
+    let to = reuse(&s, Intent::Documents);
+    let b = s.admit(to, Intent::Documents, 2, 100, 0).unwrap();
+    assert_eq!((b.instance, b.startup), (a.instance, None));
+    // Another installation, for example a changed copy, is not the one that runs.
+    let other = Profile {
+        installation: [9; 32],
+        ..p
+    };
+    assert!(!passes(&s, other, None, Intent::Launch));
+
+    // It ends between the decision and the start: nothing new may start.
+    for intent in kinds {
+        let mut s = Session::<u64>::new(1, 7).unwrap();
+        let a = s.admit(Bundle(p, None), Intent::Launch, 1, 100, 0).unwrap();
+        ready(&mut s, a.instance);
+        let to = reuse(&s, intent);
+        s.retire(a.instance);
+        assert_eq!(s.admit(to, intent, 2, 100, 0), Err(Code::Stale));
+        assert_eq!(s.running().count(), 0);
+    }
+}
+/// Such an app starts again for each file, unless one instance was named.
+#[test]
+fn a_new_instance_needs_the_check_beside_one_that_runs() {
+    use crate::launch::Destination::*;
+    let mut s = Session::<u64>::new(1, 7).unwrap();
+    let p = Profile {
+        multiple: true,
+        ..profile()
+    };
+    let a = s.admit(Bundle(p, None), Intent::Launch, 1, 100, 0).unwrap();
+    ready(&mut s, a.instance);
+    for (target, intent, passes) in [
+        (None, Intent::Launch, false),
+        (None, Intent::Documents, false),
+        (None, Intent::Action, true),
+        (None, Intent::Reopen, true),
+        (Some(a.instance), Intent::Documents, true),
+    ] {
+        let to = s.route(p, target, intent, || Err(()));
+        assert_eq!(to.is_ok(), passes, "{target:?} {intent:?}");
+    }
+}
+
 #[test]
 fn shared_admission_respects_lock_targets_and_failed_starts() {
     use crate::launch::Destination::*;

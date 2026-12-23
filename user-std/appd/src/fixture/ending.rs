@@ -160,7 +160,7 @@ pub(super) fn exercise(
         let dir = format!("{path}/{name}.app");
         fs::create_dir(&dir).map_err(err)?;
         fs::create_dir(format!("{dir}/bin")).map_err(err)?;
-        let text = include_str!("../../../sumi-bundle/fixtures/Notes.app/app.toml")
+        let text = super::without_icon()
             .replace("notes", &name.to_ascii_lowercase())
             .replace("Notes", name);
         fs::write(format!("{dir}/app.toml"), text).map_err(err)?;

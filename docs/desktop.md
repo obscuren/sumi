@@ -335,6 +335,11 @@ app run --home Edit
 ```
 
 Install copies files into `~/applications` and refuses an occupied name.
+A new account has that folder from the start. An older account without it
+gets it when it next starts a desktop session. An application whose
+`app.toml` names an icon does not start while that file is missing. The
+launcher and `app list` then show `Check code, libraries and icon`. A copy
+that runs already is not affected.
 Use `app remove --home Edit` to remove that installation. This leaves its
 private data in place. The system location is `/applications`. The
 `--system` option selects that location and still requires write access.

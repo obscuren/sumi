@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use sumi_kurafs::format::history::fence_blocks;
 use sumi_kurafs::gpt::{self, GptError, KURA_POOL_TYPE};
 use sumi_kurafs::{BLOCK, Disk, Mode, ObjKind, Owner, Partition, Pool, ROOT_OBJ};
-use sumi_kurafs_serve::{Fs, Mono, SkelEntry};
+use sumi_kurafs_serve::{Fs, Mono, SkelEntry, skeleton};
 use sumi_proto::Status;
 use sumi_proto::storage::StorageReport;
 use sumi_rt::supervise::StatusName;
@@ -400,19 +400,11 @@ pub fn make_marker(fs: &mut Fs<PoolDisk>, now: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// The start files of a new home, read once.
+/// What a new home holds: its empty directories, and its start files, read once.
 fn skel_files() -> Vec<SkelEntry> {
-    let mut out = Vec::new();
-    for &rel in SKEL_FILES {
+    skeleton(SKEL_FILES, |rel| {
         let path = format!("{SKEL}/{rel}");
         let small = std::fs::metadata(&path).is_ok_and(|m| m.len() <= FILE_MAX);
-        if small && let Ok(data) = std::fs::read(&path) {
-            out.push(SkelEntry {
-                path: rel.to_string(),
-                dir: false,
-                data,
-            });
-        }
-    }
-    out
+        small.then(|| std::fs::read(&path).ok()).flatten()
+    })
 }

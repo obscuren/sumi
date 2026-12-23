@@ -325,6 +325,16 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
                         }
                         out = format!("{}\n", a.instance)
                     }
+                    // The answer does not say why, but the list of apps does if
+                    // something is wrong with this one.
+                    Reply::Answer(a) if *verb == "run" && a.result == Code::Denied => {
+                        return Err(match self.lookup(name, None) {
+                            Ok(p) if !p.available && !p.problem.is_empty() => {
+                                format!("{}: {}", safe(&p.directory), safe(&p.problem))
+                            }
+                            _ => failure(Reply::Answer(a)),
+                        });
+                    }
                     other => return Err(failure(other)),
                 }
             }
@@ -902,6 +912,47 @@ mod tests {
             ]))
             .unwrap();
         assert_eq!(s, "\\u{1b}[2J\\n\n");
+    }
+    /// `appd` only answers that it refused. Its list of apps says why.
+    #[test]
+    fn an_app_that_cannot_start_says_what_is_wrong_with_it() {
+        let row = |available, problem: &str| Program {
+            id: 1,
+            title: "Edit.app".into(),
+            bundle: if available { "org.sumi.edit" } else { "" }.into(),
+            directory: "Edit.app".into(),
+            available,
+            home: true,
+            problem: problem.into(),
+        };
+        let run = |refusal, rows: Option<Vec<Program>>| {
+            let mut c = Client {
+                serial: 0,
+                exchange: |b: &[u8]| {
+                    if let Ok(q) = Open::decode(b, 0) {
+                        return Ok(answer(q.serial, refusal));
+                    }
+                    let Ok(Request::Scan(serial)) = Request::decode(b) else {
+                        panic!("unexpected request")
+                    };
+                    Ok(match rows.clone() {
+                        Some(rows) => Request::List(serial, rows).encode().unwrap(),
+                        None => answer(serial, Code::Denied),
+                    })
+                },
+            };
+            c.execute(&words(&["run", "Edit"])).unwrap_err()
+        };
+        let problem = "Check code, libraries and icon";
+        let broken = Some(vec![row(false, problem)]);
+        assert_eq!(
+            run(Code::Denied, broken.clone()),
+            format!("Edit.app: {problem}")
+        );
+        // Refused for another reason: the user said no, or the screen is locked.
+        assert_eq!(run(Code::Denied, Some(vec![row(true, "")])), "Denied");
+        assert_eq!(run(Code::Denied, None), "Denied");
+        assert_eq!(run(Code::Busy, broken), "Busy");
     }
     #[test]
     fn invalid_commands_send_nothing() {

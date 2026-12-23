@@ -70,7 +70,7 @@ load library code through the trusted system connection (A8).
 |---|---|---|---|---|
 | `/home` | the homes, one per person (root's, `0755`) | (its entries are volumes) | `kurafsd` | 7d, phase 10 [decided] |
 | `/home/NAME` | a person's files (`0700`) | that person (F1) | `kurafsd` (Kura volume `home/NAME`) | phase 10 [decided] |
-| `~/applications` | per-user Sumi App Bundles in `~/applications/NAME.app/` | that person | (their home) | phase 10 [decided] |
+| `~/applications` | per-user Sumi App Bundles in `~/applications/NAME.app/`; in every new home, and added to an older one when a desktop session starts | that person | (their home) | phase 10 [decided] |
 | `~/.config` | a person's settings (`~/.config/fude/init`, `~/.config/sumi/…`) | that person | (their home) | 7e, desktop design |
 | `/tmp` | scratch, in RAM, lost at every start (`1777`) | anyone (sticky) | `ramfsd` | 7d [decided] |
 

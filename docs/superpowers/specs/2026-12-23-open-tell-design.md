@@ -4,7 +4,9 @@ Written 2026-12-23, on main at 5ea70a4f. Status: checked once by a fresh reviewe
 **approved by the owner on 2026-12-23**, including that all three are programs and that only they
 get desktop access from the shell (§3).
 **[decided]** is the owner's (design talk of 2026-12-23). **[proposed]** is a call made while
-writing, which the approval covers. Nothing here is built.
+writing, which the approval covers. **[added while building]** is a rule written after the
+approval, which does not cover it: these await the owner's word. Parts of this design are now built
+on the branch `claude/open-tell-design`. None of it is merged.
 
 ## 1. Intent
 
@@ -106,7 +108,7 @@ security apps reset Glaze geometry
   remembers the answer. Without a terminal it lists them, opens nothing and fails.
 - `--ask` takes exactly one file, and its word is always a file. With a second file of the same
   type, the second question would forget the answer to the first. More than one is a usage error
-  (exit status 2), before anything is sent. [proposed]
+  (exit status 2), before anything is sent. [added while building]
 - A program is never run. `open build.sh` opens the script as text.
 
 **`tell`** covers today's `send`, `actions`, `quit`, `activate` and `list --running`. Values are
@@ -169,20 +171,26 @@ kind_of = "text/plain"
   them. [decided]
 - **An app cannot redefine a type or claim an extension the system table has**, nor a longer form
   of one: with `txt` in the table, no app can claim `notes.txt`. Such an entry is
-  ignored, and the app still works. [decided for the rule, proposed for the handling]
+  ignored, and the app still works. [decided for the rule, proposed for the handling] A longer form
+  of another app's extension was refused too in the approved text. It is allowed now.
+  [added while building]
 - **Each app speaks only for itself.** Its definitions are never merged with another app's, so an
-  app can add an answer but cannot change or remove one. `kind_of` names one parent, which is looked
-  up in the system's table and then in the same manifest. Another app's type can be a parent, but the
-  chain ends there. A loop or a chain longer than 8 ends too. [proposed]
+  app can add an answer but cannot change or remove one. This replaces the approved rule for two
+  apps that define one new type: "their extensions are combined", with the parent from one of them.
+  [added while building]
+- `kind_of` names one parent. A loop or a chain longer than 8 is ignored from that point. [proposed]
+  The parent is looked up in the system's table and then in the same manifest. Another app's type
+  can be a parent, but the chain ends there. [added while building]
 - A type that several apps define is shown under the name given in `/applications`, before one in
-  `~/applications`, then by app ID. The name is only for display. [proposed]
+  `~/applications`, then by app ID. [proposed] The name is only for display. [added while building]
 - Declaring a type gives an app no access to anything. [decided]
 
 **Working out a file's type**, always in `appd`:
 
 1. The extension, ignoring case, longest match first (`tar.gz` before `gz`). A leading dot does
-   not start an extension. For extensions only apps define, each app answers with its own longest
-   match and what it says that type is a kind of. All the answers count. [proposed]
+   not start an extension. [proposed] For extensions only apps define, each app answers with its own
+   longest match and what it says that type is a kind of. All the answers count.
+   [added while building]
 2. If that finds nothing, the first 4 KiB: known signatures (PNG, JPEG, PDF, ELF, archives), then
    `text/plain` for valid UTF-8 without zero bytes. An empty file is text.
 3. Otherwise the type is unknown, and `open` says so and suggests `-a`.
@@ -196,7 +204,7 @@ kind_of = "text/plain"
    the same distance: ask.
 
 The terminal opens no files. An app in a bundle with the terminal's name, `Suzuri.app`, is never
-offered or used for one, in either folder and whatever it accepts. [proposed]
+offered or used for one, in either folder and whatever it accepts. [added while building]
 
 So a newly installed Rust editor opens `.rs` files if the user never chose an app for them or for
 plain text. If they chose Edit for plain text, Edit stays. Installing never overrides a choice.
@@ -205,25 +213,34 @@ after any app is added, it opens in an app the user chose for it, or `open` asks
 user chose first and the earlier one among them. The exception is an older, more exact choice that
 applies again, for example because its app was copied back: it takes over from the earlier one. An app
 that is the first to define an extension does give those files a type of their own. It then also
-wins over `--always` on such a file, whose type had come from its contents. [proposed]
+wins over `--always` on such a file, whose type had come from its contents. [added while building]
 
 An answer for a file with an extension that only apps define also settles what that extension means.
 So after `--always`, that app opens the file without a question, whatever is added or copied back
 later. What the promise does not cover is a change to the app that defines the type. If that app is
 deleted, or an update of it no longer calls the type a kind of what the chosen app opens, the
-choice no longer applies, and the rules above decide as if it had not been made. [proposed]
+choice no longer applies, and the rules above decide as if it had not been made.
+[added while building]
 
-If apps give a name different types (`sketch` for two types, or `sketch` in one app and
-`old.sketch` in another), the apps for all of them are offered together.
-The answer remembers two things: which type the extension means, and the app for that type. `--always`
-writes both. `--ask` clears both for every ending of the file's name, so asking again about
-`x.notes.sketch` also forgets the answer for `sketch`. It also clears the apps for every other type
-that the file can have now. If the user is asked, that happens before the question. If an app is
-used without a question, it happens once the app has taken the file. A request that is refused, fails
-or ends without a clear answer clears nothing. [proposed] If another request stores an answer for one
-of these types while an `--ask` is still under way, the `--ask` clears that answer too once it
-succeeds: the last request wins. [proposed] What the extension means counts only while the app chosen
-for that type is there and accepts it or one of its parents.
+If two apps claim one new extension for different types, the apps for both are offered together.
+[proposed] The same goes for types that come from different endings of the name, such as `sketch` in
+one app and `old.sketch` in another. [added while building]
+
+The answer remembers two things: which type the extension means, and the app for that type.
+`--always` writes both and `--ask` clears both. [proposed]
+
+What `--ask` clears, in exact terms: [added while building]
+
+- Both answers for every ending of the file's name, so asking again about `x.notes.sketch` also
+  forgets the answer for `sketch`. Also the apps for every other type that the file can have now.
+- If the user is asked, that happens before the question. If an app is used without a question, it
+  happens once the app has taken the file. A request that is refused, fails or ends without a clear
+  answer clears nothing.
+- If another request stores an answer for one of these types while an `--ask` is still under way, the
+  `--ask` clears that answer too once it succeeds: the last request wins.
+
+What the extension means counts only while the app chosen for that type is there and accepts it or
+one of its parents. [added while building]
 
 `--ask` always asks when more than one app accepts the type or one of its parents, even if a choice
 for a parent, or a nearer app, would otherwise decide. [proposed]
@@ -249,8 +266,10 @@ another app     ─┘
 - The answer is one of: opened, these apps can open it, nothing opens this type, unknown type,
   refused, or the outcome is unknown. A caller can show each properly. An unknown outcome is not
   retried, as today.
-- A file that cannot be read is an error with the reason, and nothing starts. [proposed]
-- A file whose service cannot limit the access to it (§6) is refused. [proposed]
+- A file that cannot be read is an error with the reason, and nothing starts. [added while building]
+- A file whose service cannot limit the access to it (§6) is refused. [added while building]
+- An app whose manifest names an icon needs it only when a new process would start (§7). An app that
+  runs already still takes files and requests if its icon is gone. [added while building]
 - A caller can only pass on access it already has. [proposed]
 - `appd` reads the file away from its main loop and within a deadline, because a caller controls
   what is behind the connection.

@@ -2382,10 +2382,13 @@ mod tests {
     }
 
     /// What is wrong with `programs` for the trusted `path`: more than one program there, or one
-    /// from another toolchain than `Std`, which makes only static programs ([`check_pie`]).
+    /// from another toolchain than `Std`, which makes only static programs ([`check_pie`]). A
+    /// path outside `bin/` is wrong too, since this does not look there.
     /// Nothing is wrong with a program that does not exist yet.
     fn untrusted(programs: &[Program], path: &str) -> Option<String> {
-        let name = path.strip_prefix("bin/")?;
+        let Some(name) = path.strip_prefix("bin/") else {
+            return Some(format!("{path} is not in bin/"));
+        };
         let named: Vec<&Program> = programs
             .iter()
             .filter(|p| p.bin == name || p.place.is_some_and(|(_, at, _)| at == path))
@@ -2424,6 +2427,9 @@ mod tests {
             &[tell(Toolchain::Std, path), tell(Toolchain::Std, path)],
         ] {
             assert!(untrusted(programs, path).is_some());
+        }
+        for path in ["tell", "sbin/tell", "/bin/tell"] {
+            assert!(untrusted(&[tell(Toolchain::Std, path)], path).is_some());
         }
     }
 

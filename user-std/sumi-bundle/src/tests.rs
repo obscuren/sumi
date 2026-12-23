@@ -74,7 +74,7 @@ fn path_and_metadata_limits_are_applied_to_untrusted_display_names() {
 }
 use crate::{
     catalogue::{Catalogue, Entry, Location, MAX_ENTRIES, Origin::*},
-    code::{CodeSet, Frozen, MAX_CODE_BYTES},
+    code::{CodeSet, Frozen, MAX_CODE_BYTES, icon_present},
 };
 fn notes() -> Entry {
     Entry::parse(Location::new(Home, "Notes.app").unwrap(), NOTES.as_bytes()).unwrap()
@@ -143,6 +143,26 @@ fn elf(tag: u8) -> Box<[u8]> {
     }
     b[512] = tag;
     b.into_boxed_slice()
+}
+/// `cp -r` can be anywhere when the app is started.
+#[test]
+fn an_app_without_its_named_icon_does_not_start() {
+    let named = notes();
+    let gone = |path: &str| {
+        assert_eq!(path, "icon.svg");
+        Err(Error::Missing)
+    };
+    assert_eq!(icon_present(&named, gone), Err(Error::Missing));
+    assert_eq!(icon_present(&named, |_| Ok(())), Ok(()));
+    // Whatever else is wrong with it is said as it is.
+    let folder = Err(Error::Invalid("node kind"));
+    assert_eq!(icon_present(&named, |_| folder.clone()), folder);
+
+    let text = NOTES.replace("icon = \"icon.svg\"\n", "");
+    let plain = Entry::parse(named.location.clone(), text.as_bytes()).unwrap();
+    assert_eq!(plain.manifest.application.icon, None);
+    let never = |path: &str| panic!("asked for {path}");
+    assert_eq!(icon_present(&plain, never), Ok(()));
 }
 #[test]
 fn approval_is_bound_to_the_actual_frozen_executable_and_library_set() {

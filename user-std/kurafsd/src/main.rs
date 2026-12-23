@@ -63,9 +63,10 @@
 //!    tree is served, `init` reads NoSystem, and the serving line drops `/sys /bin`.
 //! 2. **Made at start,** on a writable pool only.
 //!    **Homes.** Every missing home of root and of each person in the `etc` volume's `passwd`
-//!    (never `/boot`'s since KuraFS 6M-2: with none, no home) is made, with the skeleton from
-//!    `/boot/share/skel` (`Fs::homes_from`): `homes made: {m}` when it made any, nothing when
-//!    every home is there.
+//!    (never `/boot`'s since KuraFS 6M-2: with none, no home) is made, with the skeleton: the
+//!    start files from `/boot/share/skel` and an empty `applications` (`skeleton`,
+//!    `Fs::homes_from`). `homes made: {m}` when it made any, nothing when every home is there.
+//!    A home that is there is not changed.
 //!    **The certificate folders** (phase 12 part B), after the homes: `/etc/certs`,
 //!    `/etc/certs/trusted` and `/etc/certs/blocked`, root's and 0755, where they are missing
 //!    (`Fs::certificate_folders`; nothing that is there is changed). No line when they are made.

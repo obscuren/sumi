@@ -9,6 +9,7 @@ pub mod choices;
 pub mod delivery;
 pub mod direct;
 pub mod exchange;
+pub mod home;
 pub mod kura_feed;
 pub mod launch;
 pub mod notices;
@@ -160,6 +161,40 @@ impl<T> Session<T> {
         self.results.insert(ticket.id, None);
         Ok(ticket)
     }
+    /// The running copy that takes the request. None if it needs a new one.
+    fn existing(
+        &self,
+        profile: Profile,
+        target: Option<Instance>,
+        intent: Intent,
+    ) -> Result<Option<Instance>, Refusal> {
+        if let Some(i) = target {
+            if self.live.get(&i).is_none_or(|r| r.profile != profile) {
+                return Err(Refusal::Stale);
+            }
+            Ok(Some(i))
+        } else if profile.multiple
+            && matches!(
+                intent,
+                Intent::Launch | Intent::Restore | Intent::Direct | Intent::Documents
+            )
+        {
+            Ok(None)
+        } else {
+            let mut choices = self
+                .live
+                .iter()
+                .filter(|(_, r)| r.profile.installation == profile.installation);
+            let first = choices.next();
+            if choices.next().is_some() {
+                return Err(Refusal::Ambiguous);
+            }
+            if first.is_some_and(|(_, r)| r.profile != profile) {
+                return Err(Refusal::Stale);
+            }
+            Ok(first.map(|(i, _)| *i))
+        }
+    }
     fn reserve(
         &mut self,
         profile: Profile,
@@ -188,32 +223,7 @@ impl<T> Session<T> {
             .checked_add(1)
             .filter(|v| *v < (1 << 60)) // upper key ranges belong to desktop and review ports
             .ok_or(Refusal::Busy)?;
-        let existing = if let Some(i) = target {
-            if self.live.get(&i).is_none_or(|r| r.profile != profile) {
-                return Err(Refusal::Stale);
-            }
-            Some(i)
-        } else if profile.multiple
-            && matches!(
-                intent,
-                Intent::Launch | Intent::Restore | Intent::Direct | Intent::Documents
-            )
-        {
-            None
-        } else {
-            let mut choices = self
-                .live
-                .iter()
-                .filter(|(_, r)| r.profile.installation == profile.installation);
-            let first = choices.next();
-            if choices.next().is_some() {
-                return Err(Refusal::Ambiguous);
-            }
-            if first.is_some_and(|(_, r)| r.profile != profile) {
-                return Err(Refusal::Stale);
-            }
-            first.map(|(i, _)| *i)
-        };
+        let existing = self.existing(profile, target, intent)?;
         let mut kind = intent;
         let (instance, startup) = if let Some(i) = existing {
             let r = &self.live[&i];

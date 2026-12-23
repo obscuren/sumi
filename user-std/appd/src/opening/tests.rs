@@ -1288,15 +1288,15 @@ fn every_end_of_a_request_has_its_answer() {
         (Unstarted::Code(Error::Changed), broken(changed)),
         (
             Unstarted::Code(Error::Missing),
-            broken("Edit is missing its executable or a library"),
+            broken("Edit is missing its executable, its icon or a library"),
         ),
         (
             Unstarted::Code(Error::Unavailable),
-            broken("Edit or a library that it needs could not be read"),
+            broken("A part of Edit, or a library that it needs, could not be read"),
         ),
         (
             Unstarted::Code(Error::Limit),
-            broken("Edit: Check executable and libraries"),
+            broken("Edit: Check code, libraries and icon"),
         ),
     ] {
         assert_eq!(chosen.refused(&why), expected);

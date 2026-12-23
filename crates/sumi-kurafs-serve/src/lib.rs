@@ -64,7 +64,7 @@ pub mod versions;
 #[cfg(test)]
 mod tests;
 
-pub use homes::{STORAGE_PREFIX, SkelEntry};
+pub use homes::{STORAGE_PREFIX, SkelEntry, skel_dirs, skeleton};
 pub use install::Completed;
 pub use policy::{BATCH_OPS, COMMIT_INTERVAL_NS, DIRTY_COMMIT_BLOCKS, Mono};
 pub use status::status;

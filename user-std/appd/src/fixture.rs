@@ -11,7 +11,7 @@ use appd::{Outcome, Profile, STARTUP};
 use std::{fs, os::sumi::fs::PermissionsExt};
 use sumi_bundle::{
     catalogue::{Catalogue, Location, Origin},
-    guest::pin_static,
+    guest::{icon, pin, pin_code, pin_static},
     installation::Registry,
 };
 use sumi_proto::app::{Intent, Reply};
@@ -397,6 +397,11 @@ fn confined(log: Handle, view: Handle, base: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The manifest of Notes for the other bundles made here. They have no icon.
+fn without_icon() -> String {
+    include_str!("../../sumi-bundle/fixtures/Notes.app/app.toml")
+        .replace("icon = \"icon.svg\"\n", "")
+}
 pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Result<(), String> {
     let tmp = own(ns::open_wait(view, "/tmp", 0, deadline_after(STARTUP))
         .map_err(err)?
@@ -420,6 +425,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     )
     .map_err(err)?;
     let exe = format!("{dir}/bin/notes");
+    let named_icon = format!("{dir}/icon.svg");
     let root = own(ns::open(view, &path, 0, deadline_after(STARTUP))
         .map_err(err)?
         .0);
@@ -504,17 +510,26 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).map_err(err)?;
     let resources = format!("{dir}/resources");
     fs::create_dir(&resources).map_err(err)?;
-    let icon = format!("{resources}/icon");
-    fs::write(&icon, b"original").map_err(err)?;
+    let private_icon = format!("{resources}/icon");
+    fs::write(&private_icon, b"original").map_err(err)?;
+    // As in the middle of a copy: only the icon that the manifest names is missing.
+    let start = || pin(raw(&root), view, entry, 2 << 20, deadline_after(STARTUP)).map(drop);
+    require(start() == Err(sumi_bundle::Error::Missing))?;
+    let whole = icon(raw(&root), entry, deadline_after(STARTUP));
+    require(whole == Err(sumi_bundle::Error::Missing))?;
+    pin_code(raw(&root), view, entry, 2 << 20, deadline_after(STARTUP)).map_err(err)?;
+    fs::write(&named_icon, b"<svg/>").map_err(err)?;
+    start().map_err(err)?;
+    let _ = debug_write(log, "application without its icon refused");
     issuer_test(log, view, raw(&root), parent, "Notes.app", false, None)?;
-    require(fs::read(&icon).map_err(err)? == b"original")?;
+    require(fs::read(&private_icon).map_err(err)? == b"original")?;
 
     let snow = format!("{path}/Snow.app");
     fs::create_dir(&snow).map_err(err)?;
     fs::create_dir(format!("{snow}/bin")).map_err(err)?;
     let frozen = format!("{snow}/bin/snow");
     let file = format!("{snow}/app.toml");
-    let text = include_str!("../../sumi-bundle/fixtures/Notes.app/app.toml")
+    let text = without_icon()
         .replace("Notes", "Snow")
         .replace("notes", "snow");
     fs::write(&file,format!("{text}\n[permissions.essential]\noverlay = \"Draw snow.\"\ngeometry = \"Follow visible windows.\"\n")).map_err(err)?;
@@ -542,7 +557,7 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     fs::create_dir(format!("{map}/bin")).map_err(err)?;
     let executable = format!("{map}/bin/map");
     let spec = format!("{map}/app.toml");
-    let optional = include_str!("../../sumi-bundle/fixtures/Notes.app/app.toml")
+    let optional = without_icon()
         .replace("Notes", "Map")
         .replace("notes", "map")
         .replace("hotkey =", "geometry =")
@@ -566,10 +581,10 @@ pub fn run(log: Handle, view: Handle, parent: Handle, outgoing: Handle) -> Resul
     actions::exercise(log, view, raw(&root), parent, &path, &exe)?;
     ending::exercise(log, view, raw(&root), parent, &path, &exe)
         .map_err(|e| format!("session {e}"))?;
-    fs::remove_file(icon).map_err(err)?;
+    fs::remove_file(private_icon).map_err(err)?;
     fs::remove_dir(resources).map_err(err)?;
     drop(root);
-    for f in [exe, manifest, frozen, file, executable, spec] {
+    for f in [exe, named_icon, manifest, frozen, file, executable, spec] {
         fs::remove_file(f).map_err(err)?;
     }
     for d in [

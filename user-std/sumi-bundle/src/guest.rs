@@ -3,7 +3,7 @@
 //! that the files will have the same contents at launch.
 use super::{
     catalogue::{Catalogue, Entry, Location, MAX_ENTRIES, Origin},
-    code::{CodeSet, Frozen, MAX_CODE_BYTES},
+    code::{CodeSet, Frozen, MAX_CODE_BYTES, icon_present},
     *,
 };
 use std::os::sumi::handle::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -127,12 +127,15 @@ impl Program {
 }
 /// Reopen relative to the original authority, check the review and pin
 /// the exact executable. Never use GetVmo as a fallback for a mutable file.
+/// Only the disposable boot uses this, on bundles that it wrote itself, so it
+/// does not look for the icon.
 pub fn pin_static(root: Handle, e: &Entry, limit: u64, until: u64) -> Result<CodeSet<Program>> {
     pin_from(root, e, limit, until, false)
 }
 /// Only for the immutable /boot/applications connection held by the login
 /// broker. Bootfs freezes its GetVmo copy. No writable origin falls back
-/// to this path on an unavailable snapshot.
+/// to this path on an unavailable snapshot. Nobody copies apps there, and a
+/// missing icon must not cost the user the desktop, so it is not looked for.
 pub fn pin_boot(root: Handle, e: &Entry, limit: u64, until: u64) -> Result<CodeSet<Program>> {
     if e.location.origin != Origin::System {
         return Err(Error::Invalid("boot origin"));
@@ -196,6 +199,7 @@ fn snapshot(dir: Handle, name: &str, limit: u64, until: u64, boot: bool) -> Resu
 
 /// Pin the main file and every executable mapping before authorizing a
 /// launch. The child never gets the broker's system or bundle directory.
+/// [`Error::Missing`] also if the icon that the manifest names is not there.
 pub fn pin(
     root: Handle,
     view: Handle,
@@ -204,8 +208,36 @@ pub fn pin(
     until: u64,
 ) -> Result<CodeSet<Program>> {
     let dir = reviewed(root, e, until)?;
+    icon_in(&dir, e, until)?;
+    code(&dir, view, e, limit, until)
+}
+/// [`pin`] without the icon, for an app that may run already. It must still be
+/// able to open files, save and quit if its icon is gone. See [`icon`].
+pub fn pin_code(
+    root: Handle,
+    view: Handle,
+    e: &Entry,
+    limit: u64,
+    until: u64,
+) -> Result<CodeSet<Program>> {
+    code(&reviewed(root, e, until)?, view, e, limit, until)
+}
+/// What [`pin`] checks and [`pin_code`] does not. Nothing may start without it.
+pub fn icon(root: Handle, e: &Entry, until: u64) -> Result<()> {
+    icon_in(&reviewed(root, e, until)?, e, until)
+}
+fn icon_in(dir: &OwnedHandle, e: &Entry, until: u64) -> Result<()> {
+    icon_present(e, |path| open(raw(dir), path, kind::FILE, until).map(drop))
+}
+fn code(
+    dir: &OwnedHandle,
+    view: Handle,
+    e: &Entry,
+    limit: u64,
+    until: u64,
+) -> Result<CodeSet<Program>> {
     let main = snapshot(
-        raw(&dir),
+        raw(dir),
         &e.manifest.application.executable,
         limit,
         until,
@@ -213,7 +245,7 @@ pub fn pin(
     )?;
     CodeSet::resolve(e, main, |path| {
         if !path.starts_with("/sys/lib/") {
-            return snapshot(raw(&dir), path, limit, until, false);
+            return snapshot(raw(dir), path, limit, until, false);
         }
         let (h, k) = ns::open(view, path, 0, until).map_err(|status| {
             if status == sumi_proto::NOT_FOUND {

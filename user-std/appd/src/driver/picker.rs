@@ -139,7 +139,7 @@ fn prepare(
     };
     let end = deadline_after(STARTUP).min(until);
     let root = directory(raw(&view), &path, end)?;
-    let code = sumi_bundle::guest::pin(raw(&root), raw(&view), &entry, 8 << 20, end).ok()?;
+    let code = sumi_bundle::guest::pin_code(raw(&root), raw(&view), &entry, 8 << 20, end).ok()?;
     if code.digest() != who.code || code.source() != entry.source {
         return None;
     }

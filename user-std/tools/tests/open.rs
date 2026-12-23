@@ -219,8 +219,12 @@ fn a_file_comes_before_an_app_of_the_same_name() {
     let err = refused(&dir, &["Edit"]);
     assert!(err.contains("Nothing opens folders yet"), "{err}");
     assert!(err.contains("If you mean an app, name it with -a"), "{err}");
-    let err = refused(&dir, &["./Edit"]);
-    assert!(!err.contains("If you mean"), "{err}");
+    // These cannot be an app.
+    for word in ["./Edit", ".", ".."] {
+        let err = refused(&dir, &[word]);
+        let expected = format!("open: {word}: Nothing opens folders yet\n");
+        assert_eq!(err, expected);
+    }
 }
 
 #[test]
@@ -792,10 +796,12 @@ fn every_answer_says_what_to_do() {
                 &[
                     r"Od\u{1b}d ended before it took the file",
                     "may have crashed, or be too old",
+                    "Files saved only inside it are lost if you replace it, so export them first",
                 ],
                 &[
                     r"Od\u{1b}d ended before it took the file",
                     "may have crashed, or be too old",
+                    "Files saved only inside it are lost if you replace it, so export them first",
                 ],
                 &[r"Od\u{1b}d ended while it was starting", "crashed"],
             ],

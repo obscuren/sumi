@@ -32,6 +32,18 @@ pub struct CodeSet<F> {
     dynamic: bool,
     resolved: bool,
 }
+/// Whether the icon that the manifest names is there, which `open` finds out. An
+/// app is installed by copying it, so this catches some starts in the middle of a
+/// copy. It does not catch an icon that is still empty, or other resources that
+/// are still missing.
+pub fn icon_present(entry: &Entry, open: impl FnOnce(&str) -> Result<()>) -> Result<()> {
+    entry
+        .manifest
+        .application
+        .icon
+        .as_deref()
+        .map_or(Ok(()), open)
+}
 fn append(h: &mut blake3::Hasher, part: &[u8]) {
     h.update(&(part.len() as u64).to_le_bytes());
     h.update(part);

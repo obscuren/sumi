@@ -223,7 +223,7 @@ pub(super) fn exercise(
     fs::create_dir(format!("{dir}/bin")).map_err(err)?;
     let executable = format!("{dir}/bin/meter");
     let spec = format!("{dir}/app.toml");
-    let text = include_str!("../../../sumi-bundle/fixtures/Notes.app/app.toml")
+    let text = super::without_icon()
         .replace("notes", "meter")
         .replace("Notes", "Meter")
         .replace("background = false", "background = true");

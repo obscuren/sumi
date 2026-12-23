@@ -1,5 +1,6 @@
 //! All named opens use the catalogue held by this session. The source
 //! comes from an authenticated channel, never a field in a client packet.
+use super::catalogue::refusal;
 use super::*;
 use appd::checkpoint::{Entry as Saved, Snapshot};
 use appd::opening::{Named, Unstarted};
@@ -123,20 +124,14 @@ impl Driver {
             .manifest
             .supported(appd::opening::PERMISSIONS)
             .map_err(|_| Code::Denied)?;
-        let set = self.pin_application(entry, until)?;
+        let set = self.pin_code(entry, until).map_err(refusal)?;
         if selected.is_some_and(|choice| !choice.matches(entry, set.digest())) {
             return Err(Code::Stale);
         }
         let target = self.target(&open);
-        let destination = |profile| {
-            if starts {
-                Destination::Bundle(profile, target)
-            } else {
-                Destination::Running(profile, target)
-            }
-        };
         let transfer = transfer.map(Transfer::connection);
-        self.admit(entry, set, destination, open.intent, until, transfer)
+        self.admit(entry, set, target, starts, open.intent, until, transfer)
+            .map_err(refusal)
     }
 
     /// Give the app what `appd::opening` decided on. The file is one that a
@@ -162,38 +157,49 @@ impl Driver {
         let list = list.ok_or(Unstarted::Submit(Code::Stale))?;
         self.reclaim(&list, until).map_err(Unstarted::Submit)?;
         let entry = app.entry(&list)?;
-        let set = self.pin(entry, until)?;
+        let set = self.pin_code(entry, until)?;
         let transfer = file.map(|f| Transfer::document(f.file.into_inner().0, &f.name));
-        let destination = |profile| Destination::Bundle(profile, None);
-        self.admit(entry, set, destination, app.intent(), until, transfer)
-            .map_err(Unstarted::Submit)
+        self.admit(entry, set, None, true, app.intent(), until, transfer)
     }
 
+    /// `set` comes from `pin_code`. If the app `starts` for this request, its icon
+    /// is checked here. Nothing else happens between that and the reservation.
+    #[allow(clippy::too_many_arguments)]
     fn admit(
         &mut self,
         entry: &Entry,
         set: CodeSet<Program>,
-        destination: impl FnOnce(Profile) -> Destination,
+        target: Option<Instance>,
+        starts: bool,
         intent: Intent,
         until: u64,
         transfer: Option<Transfer<OwnedHandle>>,
-    ) -> Result<Ticket, Code> {
-        self.register(entry, &set)?;
+    ) -> Result<Ticket, Unstarted> {
+        // This may end a running copy of older code, so it comes first.
+        self.register(entry, &set).map_err(Unstarted::Submit)?;
         let at = &entry.location;
-        let record = self.registry.get(at).ok_or(Code::Stale)?;
+        let record = self.registry.get(at);
+        let record = record.ok_or(Unstarted::Submit(Code::Stale))?;
+        let profile = Self::profile(entry, record);
+        let destination = if starts {
+            self.broker
+                .route(profile, target, intent, || self.icon(entry, until))?
+        } else {
+            Destination::Running(profile, target)
+        };
         let program = self
             .registry
             .launch_bound(at, record, set)
-            .map_err(|_| Code::Stale)?;
-        let destination = destination(Self::profile(entry, record));
+            .map_err(|_| Unstarted::Submit(Code::Stale))?;
         let ticket = self
             .broker
-            .admit(destination, intent, clock_get(), until, transfer)?;
+            .admit(destination, intent, clock_get(), until, transfer)
+            .map_err(Unstarted::Submit)?;
         self.start_verified(ticket, entry, program, intent, None);
         Ok(ticket)
     }
 
-    fn profile(entry: &Entry, record: &Record) -> Profile {
+    pub(super) fn profile(entry: &Entry, record: &Record) -> Profile {
         Profile {
             installation: record.installation,
             multiple: !entry.manifest.lifecycle.single_instance,

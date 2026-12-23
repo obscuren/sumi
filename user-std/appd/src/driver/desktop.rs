@@ -440,6 +440,9 @@ pub(crate) fn serve(
     }
     d.watch_issuer()?;
     send(login, Login::signal(Kind::Ready, 0))?;
+    // After `Ready`, which `logind` waits for only so long, and before the first
+    // list of apps, which sets the watches.
+    super::catalogue::make_applications(view);
     d.restore_terminals();
     d.run()
 }

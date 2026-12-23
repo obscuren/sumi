@@ -52,14 +52,38 @@ std::thread_local! {
     pub(crate) static WALK_PAGES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-/// One entry of the skeleton a new home gets (`/boot/share/skel`, read once by `kurafsd`): a
-/// directory, or a file and its bytes, at `path` below the home. The directories above an
-/// entry are made too, so they need no entries of their own.
+/// One entry of the skeleton a new home gets (the start files of `/boot/share/skel`, read once
+/// by `kurafsd`, and [`skel_dirs`]): a directory, or a file and its bytes, at `path` below the
+/// home. The directories above an entry are made too, so they need no entries of their own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkelEntry {
     pub path: String,
     pub dir: bool,
     pub data: Vec<u8>,
+}
+
+/// The empty directories of the skeleton. `applications` is where a person's apps go: copying
+/// one there installs it, and `cp -r` needs the directory to be there. A home that was made
+/// without it is not changed here. `appd` adds it when a desktop session starts.
+pub fn skel_dirs() -> Vec<SkelEntry> {
+    Vec::from([SkelEntry {
+        path: String::from("applications"),
+        dir: true,
+        data: Vec::new(),
+    }])
+}
+
+/// The whole skeleton: [`skel_dirs`] and those of `files` that `read` finds.
+pub fn skeleton(files: &[&str], mut read: impl FnMut(&str) -> Option<Vec<u8>>) -> Vec<SkelEntry> {
+    let mut all = skel_dirs();
+    all.extend(files.iter().filter_map(|&rel| {
+        Some(SkelEntry {
+            path: rel.into(),
+            dir: false,
+            data: read(rel)?,
+        })
+    }));
+    all
 }
 
 /// Whether `rel` is one of the skeleton's directories: an entry of its own, or above one.

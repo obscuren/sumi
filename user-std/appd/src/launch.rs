@@ -4,8 +4,11 @@ use crate::{Instance, Intent, Profile, Refusal, Session, Ticket};
 use sumi_proto::app::control::ResultCode as Code;
 
 pub enum Destination {
-    /// A freshly verified installation. Only this route may start a job.
+    /// A freshly verified installation with all that a start needs. Only this
+    /// one may start a job.
     Bundle(Profile, Option<Instance>),
+    /// For the copy that runs already, see [`Session::route`]. It never starts one.
+    Reuse(Profile, Option<Instance>),
     /// An action from `tell`, for an app that already runs. It never starts one.
     Running(Profile, Option<Instance>),
     /// An authenticated tray item or notification. Never restart its owner.
@@ -34,6 +37,27 @@ impl<T> Session<T> {
         Ok(())
     }
 
+    /// Where a request for an installed app goes. `check` says whether a new
+    /// process may start, and only a request that would start one needs it.
+    pub fn route<E>(
+        &self,
+        profile: Profile,
+        target: Option<Instance>,
+        intent: Intent,
+        check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Destination, E> {
+        if !self.starts(profile, target, intent) {
+            return Ok(Destination::Reuse(profile, target));
+        }
+        check()?;
+        Ok(Destination::Bundle(profile, target))
+    }
+    /// Whether the request needs a new process, and does not just fail.
+    fn starts(&self, profile: Profile, target: Option<Instance>, intent: Intent) -> bool {
+        !matches!(intent, Intent::Reopen | Intent::Quit)
+            && self.existing(profile, target, intent) == Ok(None)
+    }
+
     pub fn admit(
         &mut self,
         destination: Destination,
@@ -45,6 +69,13 @@ impl<T> Session<T> {
         self.check_launch()?;
         let (profile, target) = match destination {
             Destination::Bundle(profile, target) => (profile, target),
+            Destination::Reuse(profile, target) => {
+                // The copy that ran has ended since.
+                if self.starts(profile, target, intent) {
+                    return Err(Code::Stale);
+                }
+                (profile, target)
+            }
             Destination::Running(profile, target) => {
                 if intent != Intent::Action {
                     return Err(Code::Denied);
