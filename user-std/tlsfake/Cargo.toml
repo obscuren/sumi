@@ -1,0 +1,26 @@
+[package]
+name = "tlsfake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The `https` server of the login image's boots (phase 12 part B, Task 6). The server is a library
+# with host tests; the program binds its ports.
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tlsfake"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-tls = { path = "../sumi-tls" }
+rustls = { version = "0.23.43", default-features = false, features = ["std"] }
+
+# `fetch`'s side of a connection, for the messages it gives.
+[dev-dependencies]
+tools = { path = "../tools" }

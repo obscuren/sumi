@@ -57,6 +57,7 @@ members = [
     "sumi-term",
     "sumi-tls",
     "termtest",
+    "tlsfake",
     "tools",
     "ttytest",
     "verifytest",
@@ -90,6 +91,7 @@ default-members = [
     "sumi-glyphs",
     "sumi-term",
     "sumi-tls",
+    "tlsfake",
     "tools",
 ]
 

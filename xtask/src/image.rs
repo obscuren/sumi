@@ -3427,6 +3427,55 @@ mod tests {
         }
     }
 
+    /// Phase 12 part B, Task 6: no data file of an ordinary image has a certificate or the key of
+    /// `sumi-tls`'s tests in it, whose key everybody has. The login image, and the Doom boot's,
+    /// have the authority `ca.pem`, in the tests' folder and never among the trusted. Programs
+    /// are not read here: `tlsfake` holds the key, and `user.rs` tests which images have it.
+    #[test]
+    fn the_test_certificates_are_in_no_ordinary_image() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        // The third line of each: base64 that no other file of an image has.
+        let marks: Vec<String> = fs::read_dir(root.join("user-std/sumi-tls/tests/certs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "pem" || e == "key"))
+            .map(|path| fs::read_to_string(path).unwrap().lines().nth(2).unwrap().into())
+            .collect();
+        assert!(
+            marks.len() > 10 && marks.iter().all(|m| m.len() > 20),
+            "{marks:?}"
+        );
+        for which in [
+            Ramdisk::Normal,
+            Ramdisk::Graphical,
+            Ramdisk::Terminal,
+            Ramdisk::Desktop,
+            Ramdisk::DesktopControl,
+            Ramdisk::Services,
+            Ramdisk::Consoles,
+            Ramdisk::Kura,
+            Ramdisk::Login,
+            Ramdisk::Doom,
+        ] {
+            let holding: Vec<String> = system_data(&root, which)
+                .unwrap()
+                .into_iter()
+                .filter(|(_, bytes)| {
+                    let text = String::from_utf8_lossy(bytes);
+                    marks.iter().any(|mark| text.contains(mark.as_str()))
+                })
+                .map(|(path, _)| path)
+                .collect();
+            let login = matches!(which, Ramdisk::Login | Ramdisk::Doom);
+            let want: &[&str] = if login {
+                &["share/test/tls/ca.pem"]
+            } else {
+                &[]
+            };
+            assert_eq!(holding, want, "{which:?}");
+        }
+    }
+
     /// Phase 7.8 Task 1 (invariant B2): the kernel backs the module's memory object with the
     /// module's own frames, so the file xtask writes, the ramdisk, is whole pages, padded with
     /// zeros after its end (a tar reader stops at its zero blocks). (The system image, the

@@ -1279,14 +1279,16 @@ const NETCHECK_FAIL_ON: &[(&str, &str)] = &[
     // "cannot start netcheck" is covered by LOGIN_BOOT_FAIL_ON's ("", "cannot start ").
 ];
 
-/// Lines that fail the login boot and `fude-net` (phase 11 milestone 4, Task 12): the other
-/// sides of the network tools failing or ending any way but as planned. Not the other boots of
-/// the image, which do not use them.
+/// Lines that fail the login boot and `fude-net` (phase 11 milestone 4, Task 12; `tlsfake`,
+/// phase 12 part B): the other sides of the network tools failing or ending any way but as
+/// planned. Not the other boots of the image, which do not use them.
 const NET_PEERS_FAIL_ON: &[(&str, &str)] = &[
     ("httpfake", "httpfake: FAIL "),
     ("ncpeer", "ncpeer: FAIL "),
+    ("tlsfake", "tlsfake: FAIL "),
     ("init", "httpfake crashed"),
     ("init", "ncpeer crashed"),
+    ("init", "tlsfake crashed"),
 ];
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
@@ -1389,8 +1391,9 @@ const NORMAL_SECOND_STAGE: &str = "second stage: 7 services from /sys/etc/servic
 
 /// `init`'s line for the login boot's second stage (Task 9): the shipped seven, `checker`,
 /// `verifytest`, (phase 11 milestone 2) `netcheck`, and (milestone 3) `dnsfake` and
-/// `dnscheck`, (milestone 4) `httpfake` and `ncpeer`, and (milestone 5) `stdnet` twice.
-const LOGIN_SECOND_STAGE: &str = "second stage: 16 services from /sys/etc/services.conf";
+/// `dnscheck`, (milestone 4) `httpfake` and `ncpeer`, (milestone 5) `stdnet` twice, and (phase
+/// 12) `tlsfake`.
+const LOGIN_SECOND_STAGE: &str = "second stage: 17 services from /sys/etc/services.conf";
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
 /// gives it: every boot but the copy-cost and consoles boots runs in it (pre-flight ruling F17
@@ -14637,33 +14640,41 @@ mod tests {
         }
     }
 
-    /// Phase 11 milestone 4, Task 12: the web server and `nc`'s other side start in every login
-    /// image, each once and with a view of `netd` alone; their failures fail the login boot and
-    /// `fude-net`, which use them.
+    /// Phase 11 milestone 4, Task 12: the web server and `nc`'s other side, and the `https` server
+    /// (phase 12 part B, Task 6), start in every login image, each once and with a view of `netd`
+    /// alone; their failures fail the login boot and `fude-net`, which use them.
     #[test]
     fn the_tools_peers_are_services_of_the_login_images() {
         let conf = include_str!("../../user/testconf/login-system.conf");
-        for (name, program) in [
+        for (folder, name, program) in [
             (
+                "/boot/bin",
                 "httpfake",
                 include_str!("../../user/testprogs/src/bin/httpfake.rs"),
             ),
             (
+                "/boot/bin",
                 "ncpeer",
                 include_str!("../../user/testprogs/src/bin/ncpeer.rs"),
+            ),
+            (
+                "/sys/services",
+                "tlsfake",
+                include_str!("../../user-std/tlsfake/src/main.rs"),
             ),
         ] {
             let at = conf.find(&format!("[service {name}]\n")).expect(name);
             let section: Vec<&str> = conf[at..].split("\n\n").next().unwrap().lines().collect();
             for line in [
                 "parent = init",
-                &format!("program = /boot/bin/{name}"),
+                &format!("program = {folder}/{name}"),
                 "restart = never",
                 "ns = /boot /svc/net",
             ] {
                 assert!(section.contains(&line), "{name}: {line}");
             }
             assert!(program.contains(&format!("\"{name}: ready\"")));
+            assert!(program.contains(&format!("\"{name}: FAIL ")));
             for want in [
                 (name, &*format!("{name}: FAIL ")),
                 ("init", &format!("{name} crashed")),

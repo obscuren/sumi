@@ -9,8 +9,8 @@
 //!   two scripts (`user/testprogs/scripts`) compare what `fetch` and `nc` did in the guest,
 //!   where the files are, and say what went wrong before they fail the boot.
 //!
-//! The other sides are `httpfake` and `ncpeer` in the guest, and the host's web server
-//! ([`crate::net::HostServer::http`]), which only the login boot reaches.
+//! The other sides are `httpfake`, `ncpeer` and, for `https`, `tlsfake` in the guest, and the
+//! host's web server ([`crate::net::HostServer::http`]), which only the login boot reaches.
 
 use crate::qemu::{Protected, Step};
 
@@ -40,9 +40,11 @@ pub fn login_steps() -> Vec<Step<'static>> {
             tag: "stdnet",
             text: "stdnet: done",
         },
+        TLSFAKE_READY,
     ]);
     s.card();
     s.connections();
+    s.secure();
     s.changes();
     s.steps
 }
@@ -192,6 +194,57 @@ impl Session {
         );
     }
 
+    /// `https`, against `tlsfake`: the good page, and what is said of each fault. The addresses in
+    /// the URLs are numbers, so no name is looked up. The last is the good page again, for one who
+    /// was not told of its authority.
+    fn secure(&mut self) {
+        const FAILED: &str = "fetch ended (exit code: 1)";
+        const UNKNOWN: &str = "fetch  fetch: 127.0.0.1: the certificate is from an authority this \
+                               system does not trust";
+        self.run(
+            "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8443/hello\n",
+            &["fetch  sumi tls ok", "fetch ended (exit code: 0)"],
+        );
+        self.run(
+            "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8444/hello\n",
+            &[
+                "fetch  fetch: 127.0.0.1: the certificate is for another name (sumi.tr)",
+                FAILED,
+            ],
+        );
+        self.run(
+            "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8445/hello\n",
+            &[UNKNOWN, FAILED],
+        );
+        self.run(
+            "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8446/hello\n",
+            &[
+                "fetch  fetch: 127.0.0.1: the certificate expired on Fri 1 Jan 2021",
+                FAILED,
+            ],
+        );
+        self.run(
+            "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8447/hello\n",
+            &[
+                "fetch  fetch: 127.0.0.1: the certificate is not valid before Fri 1 Jan 2190",
+                FAILED,
+            ],
+        );
+        // Into a file, which goes again: nothing said that the page was whole.
+        self.run(
+            "fetch --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8448/hello\n",
+            &[
+                "fetch  fetch: https://127.0.0.1:8448/hello: ended early, after 12 bytes; hello \
+                 was removed",
+                FAILED,
+            ],
+        );
+        self.run(
+            "fetch -o - https://127.0.0.1:8443/hello\n",
+            &[UNKNOWN, FAILED],
+        );
+    }
+
     /// A ping to an address nobody has: its requests are lost, and none is refused, though ten
     /// are more than an echo socket holds (invariant NET11). It takes 10 s: `ping` sends no
     /// faster than one a second, and waits 1 s for the last.
@@ -297,6 +350,11 @@ const fn out(text: &'static str) -> Step<'static> {
 
 const LIMIT: Step<'static> = Step::Within(ANSWER_S);
 
+const TLSFAKE_READY: Step<'static> = Step::Await {
+    tag: "tlsfake",
+    text: "tlsfake: ready",
+};
+
 const BOX: Step<'static> = Step::Expect {
     tag: "dispd",
     text: "prompt on 2",
@@ -318,6 +376,11 @@ const BOX: Step<'static> = Step::Expect {
 ///    address is refused with no admin box.
 /// 7. Ctrl+C on `fetch`, once a part of the page is in its file: it says so, fails, and the file
 ///    is gone.
+/// 8. 8 MiB over `https`, whole. `tlsfake` logs how long they took: as a server sends them, and
+///    with `set_nodelay(true)`.
+/// 9. An admin adds an authority with `sudo tee`, as the manual says, and then blocks it. `fetch`
+///    follows both, also under `only net`, and `--ca-cert` does not get around the block. Here and
+///    not in the login boot: `sessiontest` has neither pipes nor `only`.
 pub const FUDE: &[Step] = &[
     // The peers' failures, from before the login on ([`crate::NET_PEERS_FAIL_ON`]).
     Step::Forbid {
@@ -329,12 +392,20 @@ pub const FUDE: &[Step] = &[
         text: "ncpeer: FAIL ",
     },
     Step::Forbid {
+        tag: "tlsfake",
+        text: "tlsfake: FAIL ",
+    },
+    Step::Forbid {
         tag: "init",
         text: "httpfake crashed",
     },
     Step::Forbid {
         tag: "init",
         text: "ncpeer crashed",
+    },
+    Step::Forbid {
+        tag: "init",
+        text: "tlsfake crashed",
     },
     Step::Type("cd /tmp; pwd > n01.out\n"),
     LIMIT,
@@ -488,7 +559,75 @@ pub const FUDE: &[Step] = &[
     out("n27.out: 1"),
     LIMIT,
     out("n28.out: 0"),
+    // 8. What `fetch` says goes to a file of its own: the count comes from the pipe.
+    TLSFAKE_READY,
+    Step::InOrder(&[
+        ("tlsfake", "tlsfake: 8443 /big: 8388608 bytes in "),
+        ("tlsfake", "tlsfake: 8443 /big-nodelay: 8388608 bytes in "),
+    ]),
+    Step::Type(
+        "fetch -q -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8443/big \
+         2> n29.out | wc -c > n30.out\n",
+    ),
+    LIMIT,
+    out("n30.out: 8388608"),
+    Step::Type(
+        "fetch -q -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8443/big-nodelay \
+         2> n31.out | wc -c > n32.out\n",
+    ),
+    LIMIT,
+    out("n32.out: 8388608"),
+    // 9.
+    Step::Type("fetch -o - https://127.0.0.1:8443/hello > n33.out 2>&1\n"),
+    LIMIT,
+    out(
+        "n33.out: fetch: 127.0.0.1: the certificate is from an authority this system does not \
+         trust",
+    ),
+    Step::Type(
+        "cat /sys/share/test/tls/ca.pem | sudo tee /etc/certs/trusted/test.pem; echo $? > n34.out\n",
+    ),
+    LIMIT,
+    BOX,
+    Step::Type(PASSWORD),
+    LIMIT,
+    TEE_GRANTED,
+    LIMIT,
+    out("n34.out: 0"),
+    Step::Type("fetch -o - https://127.0.0.1:8443/hello > n35.out 2>&1\n"),
+    LIMIT,
+    out("n35.out: sumi tls ok"),
+    Step::Type("only net -- fetch -o - https://127.0.0.1:8443/hello > n36.out 2>&1\n"),
+    LIMIT,
+    out("n36.out: sumi tls ok"),
+    Step::Type(
+        "cat /sys/share/test/tls/ca.pem | sudo tee /etc/certs/blocked/test.pem; echo $? > n37.out\n",
+    ),
+    LIMIT,
+    BOX,
+    Step::Type(PASSWORD),
+    LIMIT,
+    TEE_GRANTED,
+    LIMIT,
+    out("n37.out: 0"),
+    Step::Type("fetch -o - https://127.0.0.1:8443/hello > n38.out 2>&1\n"),
+    LIMIT,
+    out("n38.out: fetch: 127.0.0.1: the certificate's authority is blocked in /etc/certs/blocked"),
+    Step::Type(
+        "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8443/hello > n39.out 2>&1\n",
+    ),
+    LIMIT,
+    out("n39.out: fetch: 127.0.0.1: the certificate's authority is blocked in /etc/certs/blocked"),
+    Step::Type("only net -- fetch -o - https://127.0.0.1:8443/hello > n40.out 2>&1\n"),
+    LIMIT,
+    out("n40.out: fetch: 127.0.0.1: the certificate's authority is blocked in /etc/certs/blocked"),
 ];
+
+/// `privd` lets `tee` run as root, once the password was typed in the box.
+const TEE_GRANTED: Step<'static> = Step::Expect {
+    tag: "privd",
+    text: "run-as-root tee for shelltest: granted (password)",
+};
 
 #[cfg(test)]
 mod tests {
@@ -537,6 +676,13 @@ mod tests {
                 "nc -z 127.0.0.1 80\n",
                 "nc -l 127.0.0.1 7000\n",
                 "host nx.test\n",
+                "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8443/hello\n",
+                "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8444/hello\n",
+                "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8445/hello\n",
+                "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8446/hello\n",
+                "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8447/hello\n",
+                "fetch --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8448/hello\n",
+                "fetch -o - https://127.0.0.1:8443/hello\n",
                 "net down net0\n",
                 "ping -c 1 10.0.2.2\n",
                 "net save\n",
@@ -800,6 +946,126 @@ mod tests {
         }
     }
 
+    /// What the boots wait for over `https` is what `fetch` says to each of `tlsfake`'s ports in
+    /// its own tests, which run the two against each other on the Mac, and in `sumi-tls`'s.
+    #[test]
+    fn https_steps_match_tlsfake() {
+        let server = include_str!("../../user-std/tlsfake/src/lib.rs");
+        let tests = include_str!("../../user-std/tlsfake/src/tests.rs");
+        let steps = login_steps();
+        let asked: Vec<_> = steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match *s {
+                Step::Type(line) if line.contains(" https://") => {
+                    Some((line, awaited(&steps[i..i + 5])[0]))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked.len(), 7);
+        for (line, answer) in asked {
+            let port = line.split(':').nth(2).unwrap().split('/').next().unwrap();
+            assert!(server.contains(&format!("    site({port}, ")), "{port}");
+            let said = answer.strip_prefix("fetch  ").unwrap();
+            match said.strip_prefix("fetch: 127.0.0.1: ") {
+                Some(why) => assert!(tests.contains(&format!("\"{why}\"")), "{why}"),
+                None if port == "8448" => {
+                    let why = said.strip_prefix("fetch: ").unwrap();
+                    let why = why.strip_suffix("; hello was removed").unwrap();
+                    assert!(tests.contains(&format!("\"{why}\"")), "{why}");
+                }
+                None => assert!(
+                    server.contains(&format!("pub const PAGE: &str = \"{said}\\n\";")),
+                    "{said}"
+                ),
+            }
+        }
+        // The big pages: their size, and the time in the log.
+        assert!(server.contains("pub const BIG: usize = 8 << 20;"));
+        assert_eq!(8 << 20, 8_388_608);
+        assert!(server.contains("\"{port} {path}: {bytes} bytes in {} ms, handshake {} ms\""));
+        assert!(include_str!("../../user-std/tlsfake/src/main.rs").contains("\"tlsfake: {}\""));
+        // The file with the authority is where the steps have it.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = crate::user::test_sources(&root, crate::image::Ramdisk::Login).unwrap();
+        for line in [typed(&steps), typed(FUDE)].concat() {
+            if let Some((_, rest)) = line.split_once("/sys/share/test/tls/") {
+                let name = rest.split(' ').next().unwrap();
+                let path = format!("share/test/tls/{name}");
+                assert!(files.iter().any(|(p, _)| *p == path), "{path}");
+            }
+        }
+    }
+
+    /// The admin's changes to whom the system trusts are seen in `fude-net` by the same `fetch`
+    /// before and after each: refused, then trusted, then blocked, the last also with
+    /// `--ca-cert`, and all but the first and that one also under `only net`. Each file is in its
+    /// place, the exit code says, before the next line is typed.
+    #[test]
+    fn an_admin_adds_an_authority_and_blocks_it() {
+        const FETCH: &str = "fetch -o - https://127.0.0.1:8443/hello > ";
+        const WITH: &str =
+            "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8443/";
+        let start = FUDE
+            .iter()
+            .position(|s| matches!(s, Step::Type(line) if line.starts_with(FETCH)))
+            .unwrap();
+        let mut did = Vec::new();
+        for (i, step) in FUDE.iter().enumerate().skip(start) {
+            let Step::Type(line) = *step else { continue };
+            if line == PASSWORD {
+                continue;
+            }
+            let end = FUDE[i + 1..]
+                .iter()
+                .position(|s| matches!(s, Step::Type(line) if *line != PASSWORD))
+                .map_or(FUDE.len(), |n| i + 1 + n);
+            let answers = awaited(&FUDE[i..end]);
+            assert_eq!(answers.len(), 1, "{line}");
+            let (narrowed, line) = match line.strip_prefix("only net -- ") {
+                Some(line) => ("only net ", line),
+                None => ("", line),
+            };
+            let what = if line.starts_with(FETCH) {
+                "fetch"
+            } else if line.starts_with(WITH) {
+                "fetch --ca-cert"
+            } else {
+                let (_, file) = line.split_once("/ca.pem | sudo tee /etc/certs/").unwrap();
+                let granted = "run-as-root tee for shelltest: granted (password)";
+                let (tag, text) = ("privd", granted);
+                assert!(FUDE[i..end].contains(&Step::Expect { tag, text }));
+                file.split(';').next().unwrap()
+            };
+            let (_, answer) = answers[0].split_once(": ").unwrap();
+            did.push((format!("{narrowed}{what}"), answer));
+        }
+        let unknown = "fetch: 127.0.0.1: the certificate is from an authority this system does not \
+                       trust";
+        let blocked = "the certificate's authority is blocked in /etc/certs/blocked";
+        let refused = format!("fetch: 127.0.0.1: {blocked}");
+        assert_eq!(
+            did,
+            [
+                ("fetch".into(), unknown),
+                ("trusted/test.pem".into(), "0"),
+                ("fetch".into(), "sumi tls ok"),
+                ("only net fetch".into(), "sumi tls ok"),
+                ("blocked/test.pem".into(), "0"),
+                ("fetch".into(), &refused),
+                ("fetch --ca-cert".into(), &refused),
+                ("only net fetch".into(), &refused),
+            ]
+        );
+        let said = include_str!("../../user-std/sumi-tls/src/error.rs");
+        assert!(said.contains(&format!("\"{blocked}\"")));
+        let places = include_str!("../../user-std/sumi-tls/src/trust.rs");
+        for folder in ["trusted", "blocked"] {
+            assert!(places.contains(&format!("\"/etc/certs/{folder}\"")));
+        }
+    }
+
     /// The log shows a control character as `\xNN` (the kernel's `Sanitized`), so a line that
     /// is awaited with one never comes.
     #[test]
@@ -834,7 +1100,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(made.len(), 28);
+        assert_eq!(made.len(), 40);
     }
 
     /// What `fude-net` waits for of narrowed commands is what the tools and Fude say: `ping`

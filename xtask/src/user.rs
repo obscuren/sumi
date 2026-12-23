@@ -1406,6 +1406,16 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Boot, "bin/stdnet", In::Login)),
     },
+    // The `https` server of `fetch`'s guest checks (phase 12 part B, Task 6), on loopback, with
+    // test certificates in it. In the login image's `/sys`: the ramdisk's pages are the machine's
+    // for good, and it is over a megabyte.
+    Program {
+        package: "tlsfake",
+        bin: "tlsfake",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "services/tlsfake", In::Login)),
+    },
     // `std`'s file cases as `test`, and the per-user limit as `guest`, both run in the login
     // boot's sessions (plan 7d Task 3, ruling K14; Task 4).
     Program {
@@ -1653,32 +1663,42 @@ pub fn bin_names(ramdisk: Ramdisk) -> Vec<&'static str> {
 pub const TEST_SOURCES: &str = "user/c/tcctest";
 
 /// The files that go into the system image as they are, for the tests of the login image: a
-/// folder from the repository's root, and its place in the image (`/sys/share/test/…` on Sumi).
-/// The C sources the fude-tcc boots compile, and the scripts the fude-net boot runs (phase 11
-/// milestone 4, Task 12).
-const TEST_FILES: [(&str, &str); 2] = [
+/// folder or a file from the repository's root, and its place in the image (`/sys/share/test/…`
+/// on Sumi). The C sources the fude-tcc boots compile, the scripts the fude-net boot runs (phase
+/// 11 milestone 4, Task 12), and the authority of `tlsfake`'s certificates (phase 12 part B,
+/// Task 6).
+const TEST_FILES: [(&str, &str); 3] = [
     ("user/testprogs/scripts", "share/test/net"),
+    (
+        "user-std/sumi-tls/tests/certs/root-a.pem",
+        "share/test/tls/ca.pem",
+    ),
     (TEST_SOURCES, "share/test/tcc"),
 ];
 
-/// The test files the system image of `ramdisk`'s build holds, as `(image path, bytes)`: every
-/// file of [`TEST_FILES`]' folders, in the login image only (and so the Doom boot's), as the
+/// The test files the system image of `ramdisk`'s build holds, as `(image path, bytes)`: those
+/// of [`TEST_FILES`], every file of a folder, in the login image only (and so the Doom boot's), as the
 /// session test programs are; none elsewhere. Read as data (mode `0o644` in the image), not
 /// built.
 pub fn test_sources(root: &Path, ramdisk: Ramdisk) -> Result<Vec<(String, Vec<u8>)>, String> {
     if !In::Login.holds(ramdisk) {
         return Ok(Vec::new());
     }
+    let read = |path: &Path| {
+        std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
     let mut files = Vec::new();
-    for (folder, place) in TEST_FILES {
-        let dir = root.join(folder);
+    for (from, place) in TEST_FILES {
+        let dir = root.join(from);
+        if dir.is_file() {
+            files.push((place.into(), read(&dir)?));
+            continue;
+        }
         for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
             let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
             if path.is_file() {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-                files.push((format!("{place}/{name}"), bytes));
+                files.push((format!("{place}/{name}"), read(&path)?));
             }
         }
     }
@@ -2371,6 +2391,8 @@ mod tests {
         };
         // The network tools' scripts (phase 11 milestone 4, Task 12).
         assert_eq!(names("share/test/net/"), ["fetch.sh", "nc.sh"]);
+        // The authority of `tlsfake`'s certificates (phase 12 part B, Task 6), and no key.
+        assert_eq!(names("share/test/tls/"), ["ca.pem"]);
         assert_eq!(
             names("share/test/tcc/"),
             [
@@ -2393,16 +2415,14 @@ mod tests {
         );
         for (path, bytes) in &login {
             let name = path.rsplit('/').next().unwrap();
-            let folder = if path.starts_with("share/test/net/") {
-                "user/testprogs/scripts"
+            let from = if path == "share/test/tls/ca.pem" {
+                "user-std/sumi-tls/tests/certs/root-a.pem".into()
+            } else if path.starts_with("share/test/net/") {
+                format!("user/testprogs/scripts/{name}")
             } else {
-                TEST_SOURCES
+                format!("{TEST_SOURCES}/{name}")
             };
-            assert_eq!(
-                bytes,
-                &std::fs::read(root.join(folder).join(name)).unwrap(),
-                "{path}"
-            );
+            assert_eq!(bytes, &std::fs::read(root.join(from)).unwrap(), "{path}");
         }
         let wait = &login
             .iter()
@@ -2579,7 +2599,9 @@ mod tests {
         let services = conf_programs("/sys/services/");
         assert_eq!(
             services,
-            ["accountd", "dnsd", "logind", "netd", "privd", "ramfsd"]
+            [
+                "accountd", "dnsd", "logind", "netd", "privd", "ramfsd", "tlsfake"
+            ]
         );
         for name in &services {
             let path = format!("services/{name}");
@@ -2844,6 +2866,21 @@ mod tests {
             }
             assert_eq!(crate::image::program_mode(&path), 0o755, "{path}");
             assert!(!bin_names(Ramdisk::Normal).contains(&name), "{name}");
+        }
+    }
+
+    /// Phase 12 part B, Task 6: `tlsfake`, which has a test certificate for this machine and its
+    /// key in it, is in the login image and the Doom boot's alone. It is in their `sys` and no
+    /// ramdisk: it is large, and a ramdisk's pages are the machine's for good.
+    #[test]
+    fn the_test_https_server_is_in_the_login_image_only() {
+        let p = PROGRAMS.iter().find(|p| p.bin == "tlsfake").unwrap();
+        assert!(p.embed.is_none());
+        for ramdisk in RAMDISKS {
+            let login = matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom);
+            let path = login.then_some("services/tlsfake");
+            assert_eq!(p.in_image(ramdisk), path, "{ramdisk:?}");
+            assert_eq!(p.in_ramdisk(ramdisk), None, "{ramdisk:?}");
         }
     }
 

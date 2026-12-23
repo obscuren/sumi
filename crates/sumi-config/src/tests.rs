@@ -1859,7 +1859,8 @@ fn accountd_is_configured() {
             "httpfake",
             "ncpeer",
             "stdnet",
-            "stdnet-nonet"
+            "stdnet-nonet",
+            "tlsfake"
         ]
     );
     // `netd`'s guest check (phase 11 milestone 2, Task 10): `/svc/net` and its one listen
@@ -1877,6 +1878,8 @@ fn accountd_is_configured() {
         ("dnscheck", &["/boot", "/svc/net", "/svc/dns"][..]),
         ("httpfake", &["/boot", "/svc/net"][..]),
         ("ncpeer", &["/boot", "/svc/net"][..]),
+        // The `https` server (phase 12 part B, Task 6), which has its certificates in itself.
+        ("tlsfake", &["/boot", "/svc/net"][..]),
     ] {
         let n = login.nodes.iter().find(|n| n.name == name).unwrap();
         assert!(n.grants.is_empty(), "{name}");
@@ -1905,8 +1908,8 @@ fn accountd_is_configured() {
         assert_eq!(n.restart, Restart::Never, "{name}");
         assert_eq!(n.parent.as_deref(), Some(ROOT), "{name}");
     }
-    // Neither reads its `STOP`, so each is killed at every stop: after 1 s, not the usual 2.
-    for name in ["httpfake", "ncpeer"] {
+    // None of them reads its `STOP`, so each is killed at every stop: after 1 s, not the usual 2.
+    for name in ["httpfake", "ncpeer", "tlsfake"] {
         let n = login.nodes.iter().find(|n| n.name == name).unwrap();
         assert_eq!(n.stop_wait_s, 1, "{name}");
     }
@@ -4652,6 +4655,7 @@ fn shipped_two_stages_check() {
                 "ncpeer",
                 "stdnet",
                 "stdnet-nonet",
+                "tlsfake",
             ][..],
         ),
     ] {
@@ -4676,10 +4680,13 @@ fn shipped_two_stages_check() {
         for node in &second.nodes {
             let program = node.program.as_deref();
             match node.name.as_str() {
-                "accountd" | "netd" | "dnsd" | "ramfsd" | "logind" | "privd" => assert_eq!(
-                    program,
-                    Some(format!("/sys/services/{}", node.name).as_str())
-                ),
+                // `tlsfake` too, a test's: its size stays out of the memory a boot holds for good.
+                "accountd" | "netd" | "dnsd" | "ramfsd" | "logind" | "privd" | "tlsfake" => {
+                    assert_eq!(
+                        program,
+                        Some(format!("/sys/services/{}", node.name).as_str())
+                    )
+                }
                 "consoles" => {
                     assert_eq!(program, None);
                     // It reads its children from `/sys/etc/services.conf`.
