@@ -6,13 +6,13 @@
 
 use std::fs;
 use std::io::{self, ErrorKind, Write};
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sumi_apps::{Answer, App, Choice, File, Keep, Origin};
+use sumi_apps::{Answer, App, Choice, File, Keep};
 use sumi_args::Parsed;
 
-use crate::desktop::{Voice, bundle, folder, path_of};
+use crate::desktop::{Folders, Named, Unnamed, Voice, both, bundle, path_of};
 use crate::reason;
 
 /// A file that is open for reading only.
@@ -101,8 +101,7 @@ pub struct Args {
     /// `-a`'s app.
     app: Option<String>,
     keep: Keep,
-    folder: PathBuf,
-    home: Option<PathBuf>,
+    folders: Folders,
 }
 impl Args {
     /// Relative paths start at `folder`, and `home` holds the user's `applications`. The error
@@ -133,9 +132,7 @@ impl Args {
             words,
             app,
             keep,
-            folder,
-            // An empty one would make every `applications` the user's.
-            home: home.filter(|h| h.has_root()),
+            folders: Folders::new(folder, home),
         })
     }
 
@@ -144,7 +141,7 @@ impl Args {
         if word.is_empty() {
             return Err("The name is empty".into());
         }
-        let path = self.folder.join(word);
+        let path = self.folders.path(word);
         let seen = fs::metadata(&path);
         // Whether the word could have been an app.
         let mut app = self.app.is_none() && self.keep == Keep::No;
@@ -159,13 +156,13 @@ impl Args {
                 directory,
             }));
         }
-        if bundled && let Some(app) = self.installed(&path) {
+        if bundled && let Some(app) = self.folders.installed(&path) {
             return Ok(Target::App(app));
         }
         let seen = seen.map_err(|e| reason(&e))?;
         if seen.is_dir() {
             return Err(match (bundled, app) {
-                (true, _) => self.elsewhere(),
+                (true, _) => unnamed(self.folders.elsewhere()),
                 (_, true) if directory.is_some() => {
                     "Nothing opens folders yet. If you mean an app, name it with -a".into()
                 }
@@ -181,54 +178,15 @@ impl Args {
 
     /// The app that `-a` names, by its name or by its path.
     fn named(&self, word: &str) -> Result<Named, String> {
-        if word.contains('/') {
-            let app = self.installed(&self.folder.join(word));
-            return app.ok_or_else(|| self.elsewhere());
-        }
-        let directory = bundle(word).ok_or("No app can have this name")?;
-        Ok(Named {
-            origin: None,
-            directory,
-        })
-    }
-
-    /// The app at `path`, with or without `.app`, if that is directly in one of the two folders
-    /// for apps. Whether it is there is for the desktop to say.
-    fn installed(&self, path: &Path) -> Option<Named> {
-        let name = path.file_name()?.to_str()?;
-        let directory = bundle(name)?;
-        let parent = full(path.parent()?);
-        let system = Some(PathBuf::from("/applications"));
-        let home = self.home.as_ref().map(|h| h.join("applications"));
-        [(Origin::System, system), (Origin::Home, home)]
-            .into_iter()
-            .find(|(_, folder)| folder.as_ref().is_some_and(|f| full(f) == parent))
-            .map(|(origin, _)| Named {
-                origin: Some(origin),
-                directory,
-            })
-    }
-    /// What to say about an app that is not [`Args::installed`].
-    fn elsewhere(&self) -> String {
-        match self.home {
-            Some(_) => {
-                "This app is not in /applications or ~/applications. Copy it to one of them first"
-            }
-            None => "This app is not in /applications. HOME does not say where ~/applications is",
-        }
-        .into()
+        self.folders.named(word).map_err(unnamed)
     }
 }
-/// `path` in the one way that every path to the same folder has.
-fn full(path: &Path) -> PathBuf {
-    let path = if path.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        path
-    };
-    fs::canonicalize(path)
-        .or_else(|_| path::absolute(path))
-        .unwrap_or_else(|_| path.to_owned())
+/// What to say about a word or a path that names no app.
+fn unnamed(why: Unnamed) -> String {
+    match why {
+        Unnamed::Elsewhere { home: true } => format!("{why}. Copy it to one of them first"),
+        _ => why.to_string(),
+    }
 }
 #[cfg(target_os = "sumi")]
 fn for_reading(path: &Path) -> io::Result<Handed> {
@@ -243,27 +201,6 @@ enum Target {
     App(Named),
     /// Its name without the folder, and its path.
     File(String, PathBuf),
-}
-/// An app that the user named. Without `origin` it must be in only one of the two folders.
-struct Named {
-    origin: Option<Origin>,
-    directory: String,
-}
-impl Named {
-    fn app(&self) -> App<'_> {
-        App {
-            origin: self.origin,
-            directory: &self.directory,
-        }
-    }
-    /// `Edit.app in /applications`.
-    fn place(&self) -> String {
-        let folder = match self.origin {
-            None => "/applications or ~/applications",
-            Some(origin) => folder(origin),
-        };
-        format!("{} in {folder}", self.directory)
-    }
 }
 
 /// Why a word was not opened, in words for the user.
@@ -513,16 +450,12 @@ fn told(answer: Answer, about: About) -> Result<(), Failure> {
             "The apps changed while it was being opened, so it was not opened. Try again".into()
         }
         Answer::Ambiguous(places) => {
-            let places: Vec<_> = places.iter().map(path_of).collect();
             let how = if file {
                 "Name one with -a and its path"
             } else {
                 "Open one by its path"
             };
-            format!(
-                "This app is in both folders: {}. {how}",
-                places.join(" and ")
-            )
+            format!("{}. {how}", both(&places))
         }
         Answer::Nothing { kind } => format!(
             "No app here opens this type of file: {kind}. Copy one that does to ~/applications"

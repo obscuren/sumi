@@ -2,7 +2,7 @@
 use super::*;
 use std::io;
 use sumi_exchange::open::{ANSWER_MAX, Request};
-use sumi_proto::app::tool::BUSY;
+use sumi_proto::app::{permissions::Identity, tool::BUSY};
 
 /// The connection to `appd`.
 pub trait Wire {
@@ -29,6 +29,8 @@ pub struct Talk<W> {
     serial: u64,
     /// From the list of running apps, 0 before that. `appd`'s numbers count within it.
     session: u64,
+    /// From the last list of rights. A reset names one of these.
+    installed: Vec<(Place, Identity)>,
 }
 impl<W: Wire> Talk<W> {
     pub fn new(wire: W) -> Self {
@@ -36,6 +38,7 @@ impl<W: Wire> Talk<W> {
             wire: Some(wire),
             serial: 0,
             session: 0,
+            installed: Vec::new(),
         }
     }
     pub fn open(&mut self, file: W::File, q: File) -> io::Result<Answer> {
@@ -103,6 +106,7 @@ impl<W: Wire> Talk<W> {
     }
 }
 
+mod security;
 mod tell;
 #[cfg(test)]
 mod tests;

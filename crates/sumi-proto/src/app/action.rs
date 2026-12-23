@@ -207,7 +207,9 @@ pub enum Body {
     /// Asks for the running app with the lowest number above this one, which is
     /// that of the last app seen, and 0 at first. The answer is `Running`, or
     /// `Stale` if there is none. Numbers only rise and are not used again, so an
-    /// app that runs all along is found, whatever else starts or ends.
+    /// app that is running from the first request to the last is found, whatever
+    /// else starts or ends. An app that waits for its permission question has its
+    /// number already, so it can still turn up below the last number seen.
     List(u64),
     Running {
         directory: String,

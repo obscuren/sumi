@@ -9,7 +9,7 @@ use sumi_proto::app::{
     action::{Body, Call, MAX, MAX_ARGS, Message, Value},
     consent::{BACKGROUND, GEOMETRY, OVERLAY},
     control::{Answer, Open, ResultCode as Code},
-    permissions::{Operation, Query, Record},
+    permissions::{Operation, Place, Query, Record},
 };
 const NONE: Instance = Instance {
     session: 0,
@@ -418,24 +418,28 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
                     None
                 };
                 let mut identity = None;
-                let limit = u16::try_from(sumi_bundle::installation::MAX_INSTALLATIONS)
-                    .map_err(|_| "permission list too large")?;
-                for index in 0..=limit {
+                let mut seen: Option<(bool, String)> = None;
+                loop {
+                    let last = seen.as_ref().map(|(home, directory)| Place {
+                        home: *home,
+                        directory,
+                    });
                     match self.ask(|serial, b| {
                         Query {
                             serial,
-                            op: Operation::List(index),
+                            op: Operation::List(last),
                         }
                         .encode(b)
                     })? {
-                        Reply::Answer(a) if a.result == Code::Stale => break,
                         // Only the end marker proves we scanned for every
                         // matching name. A truncated list may hide a duplicate.
-                        Reply::Record(_) if index == limit => {
-                            return Err("incomplete permission list".into());
-                        }
+                        Reply::Answer(a) if a.result == Code::Stale => break,
                         Reply::Record(bytes) => {
                             let r = Record::decode(&bytes).map_err(|_| "bad record")?;
+                            // So the list always ends.
+                            if Some(r.place()) <= last {
+                                return Err("permission list changed".into());
+                            }
                             if let Some((name, _)) = &reset {
                                 if name == r.directory && identity.replace(r.identity).is_some() {
                                     return Err("ambiguous installation".into());
@@ -451,6 +455,7 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
                                     scopes(r.live)
                                 );
                             }
+                            seen = Some((r.place().home, r.directory.into()));
                         }
                         other => return Err(failure(other)),
                     }
@@ -692,6 +697,10 @@ mod tests {
         installation: [31; 32],
         code: [57; 32],
     };
+    const GLAZE_AT: Place = Place {
+        home: true,
+        directory: "Glaze.app",
+    };
 
     fn permission_record(
         serial: u64,
@@ -751,10 +760,10 @@ mod tests {
                 exchange: |bytes: &[u8]| {
                     let q = Query::decode(bytes).unwrap();
                     Ok(match q.op {
-                        Operation::List(0) => {
+                        Operation::List(None) => {
                             permission_record(q.serial, "Glaze.app", GLAZE, false, rights)
                         }
-                        Operation::List(1) => answer(q.serial, Code::Stale),
+                        Operation::List(Some(_)) => answer(q.serial, Code::Stale),
                         _ => panic!("unexpected permission query"),
                     })
                 },
@@ -778,20 +787,20 @@ mod tests {
                 exchange: |bytes: &[u8]| {
                     let q = Query::decode(bytes).unwrap();
                     Ok(match (q.serial, q.op) {
-                        (1, Operation::List(0)) => {
+                        (1, Operation::List(None)) => {
                             permission_record(1, "Glaze.app", GLAZE, false, (0, bit, 0))
                         }
-                        (2, Operation::List(1)) => permission_record(
+                        (2, Operation::List(Some(GLAZE_AT))) => permission_record(
                             2,
                             "Other.app",
                             Identity {
                                 installation: [12; 32],
                                 code: [13; 32],
                             },
-                            true,
+                            false,
                             (bit, 0, 0),
                         ),
-                        (3, Operation::List(2)) => answer(3, Code::Stale),
+                        (3, Operation::List(Some(_))) => answer(3, Code::Stale),
                         (4, Operation::Reset(id, mask)) => {
                             assert_eq!((id, mask), (GLAZE, bit));
                             answer(4, result)
@@ -827,20 +836,20 @@ mod tests {
                 exchange: |bytes: &[u8]| {
                     let q = Query::decode(bytes).unwrap();
                     Ok(match q.op {
-                        Operation::List(0) => {
-                            permission_record(q.serial, name, GLAZE, false, (0, 0, 0))
+                        Operation::List(None) => {
+                            permission_record(q.serial, name, GLAZE, true, (0, 0, 0))
                         }
-                        Operation::List(1) => permission_record(
+                        Operation::List(Some(last)) if !last.home => permission_record(
                             serial,
                             second,
                             Identity {
                                 installation: [12; 32],
                                 ..GLAZE
                             },
-                            true,
+                            false,
                             (0, 0, 0),
                         ),
-                        Operation::List(2) => answer(q.serial, Code::Stale),
+                        Operation::List(_) => answer(q.serial, Code::Stale),
                         _ => panic!("unexpected reset"),
                     })
                 },
@@ -852,28 +861,54 @@ mod tests {
         }
     }
 
+    /// A list that is not complete could hide a second app of the same name.
     #[test]
     fn reset_requires_a_complete_permission_list() {
+        for second in ["App.app", "Aaa.app"] {
+            let mut c = Client {
+                serial: 0,
+                exchange: |bytes: &[u8]| {
+                    let q = Query::decode(bytes).unwrap();
+                    let name = match q.op {
+                        Operation::List(None) => "App.app",
+                        Operation::List(Some(_)) => second,
+                        _ => panic!("reset on an incomplete list"),
+                    };
+                    Ok(permission_record(q.serial, name, GLAZE, false, (0, 0, 0)))
+                },
+            };
+            assert_eq!(
+                c.execute(&words(&["reset", "App", "geometry"])),
+                Err("permission list changed".into())
+            );
+        }
+    }
+
+    #[test]
+    fn the_permission_list_misses_nothing_when_an_app_goes() {
+        let mut apps = vec![(false, "Snow.app"), (true, "Glaze.app"), (true, "Snow.app")];
         let mut c = Client {
             serial: 0,
             exchange: |bytes: &[u8]| {
                 let q = Query::decode(bytes).unwrap();
-                let Operation::List(index) = q.op else {
-                    panic!("reset on an incomplete list")
+                let Operation::List(last) = q.op else {
+                    panic!("reset although two apps have the name")
                 };
-                Ok(permission_record(
-                    q.serial,
-                    &format!("App{index}.app"),
-                    Identity {
-                        installation: [(index >> 8) as u8 + 1; 32],
-                        code: [index as u8; 32],
-                    },
-                    false,
-                    (0, 0, 0),
-                ))
+                if q.serial == 3 {
+                    apps.retain(|app| *app != (true, "Glaze.app"));
+                }
+                let place = |&(home, directory)| Place { home, directory };
+                let next = apps.iter().map(place).find(|p| Some(*p) > last);
+                Ok(match next {
+                    Some(p) => permission_record(q.serial, p.directory, GLAZE, !p.home, (0, 0, 0)),
+                    None => answer(q.serial, Code::Stale),
+                })
             },
         };
-        assert!(c.execute(&words(&["reset", "App0", "geometry"])).is_err());
+        assert_eq!(
+            c.execute(&words(&["reset", "Snow", "geometry"])),
+            Err("ambiguous installation".into())
+        );
     }
 
     #[test]

@@ -1047,12 +1047,20 @@ A replaced or removed bundle still loses its rights when the broker next
 reads the folders, as the launcher makes it do when a folder changes. An
 instance number reaches only its own copy, and a name that does not match
 it is refused. The list of running apps is read by number, so an app that
-runs all along is in it, whatever else starts or ends. If `tell` ends
-before the app has its request, the broker takes that back. The
-connection ends with the process or with Fude, and when it breaks these
-rules. It may also end when the screen is unlocked. One Fude has at most
-eight. A program narrowed with `only` gets none, and neither does one
-that another program started. Delivery requires a declared and
+is running from the first request to the last is in it, whatever else
+starts or ends. An app that waits for its permission question has its
+number but does not run yet, so that list can miss it. If `tell` ends
+before the app has its request, the broker takes that back. The list of
+permissions is read by place in the same way: each request names the last
+folder and bundle seen, so an app that stays where it is from the first
+request to the last is in it. A reset names the installation and its code
+and never a place. If the app was replaced since it was listed, nothing is
+reset. A reset forgets the remembered decision, and before the broker
+answers it takes the right from the running app, or ends the app if that
+fails. The connection ends with the process or with Fude, and when it
+breaks these rules. It may also end when the screen is unlocked. One Fude
+has at most eight. A program narrowed with `only` gets none, and neither
+does one that another program started. Delivery requires a declared and
 registered method on the intended generation. Loss after dispatch yields
 an uncertain outcome. A selected file carries no parent. A staged
 replacement depends on its original directory and prior version. Neither
@@ -1064,9 +1072,12 @@ The connections of the three programs are checked by the tests in
 `appd::tool`, by `appd`'s `an_action_for_a_running_app_never_starts_one`,
 `a_request_for_a_running_app_reaches_exactly_that_copy`,
 `a_request_for_a_running_app_can_be_taken_back_until_it_is_delivered`,
-`an_instance_number_finds_its_own_copy` and
-`the_next_running_app_has_the_next_higher_number`, by
-`what_runs_all_along_is_listed_whatever_else_starts_or_ends` in
+`an_instance_number_finds_its_own_copy`,
+`the_next_running_app_has_the_next_higher_number` and
+`the_permission_list_goes_on_after_the_last_place_whatever_is_gone`, by
+`what_runs_all_along_is_listed_whatever_else_starts_or_ends`,
+`a_place_that_does_not_come_later_ends_the_connection` and
+`a_reset_names_the_installation_that_was_listed` in
 `sumi-apps`, and by Fude's
 `offers_the_desktop_to_three_programs_only`. No boot covers them yet.
 Installed and dynamically linked bundles remain gated by storage integration.

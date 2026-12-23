@@ -263,6 +263,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "security"
+path = "src/bin/security.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "kura"
 path = "src/bin/kura.rs"
 bench = false

@@ -140,6 +140,17 @@ remembered (`approvals`), which scripts may control which apps (`scripts`), and 
 (`keys`). Settings would get a Privacy & Security page with the same parts. That page is not in the
 desktop design's list (§8.10) and needs adding there when Settings is designed. [proposed]
 
+- `security apps` shows only apps with a right that is allowed, denied or live. A row ends in three
+  fields without spaces, so a script can split it from the right although an app's name can have
+  spaces. [added while building]
+- `security apps reset Glaze`, without a right, resets all three. [added while building]
+- An app that is in both folders is refused with both paths, also if only one of them has a right.
+  The path of one picks it, by the rule that `open -a` has. [added while building]
+- A reset also ends the right of a running app, at once. Resetting a right that nobody decided about
+  succeeds. If the app was replaced after `security` looked, nothing is reset. [added while building]
+- The apps are read by folder and name, so none is missed when another one goes meanwhile. [added
+  while building]
+
 **Gone without a replacement:** `install`, `remove`, `info`, `list` and `refresh`. `cp -r`,
 `rm -r` and `ls` do those jobs. [decided] There is no `app` alias. [proposed]
 

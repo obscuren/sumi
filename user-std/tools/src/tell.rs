@@ -176,7 +176,7 @@ fn told(args: &Args, desk: &mut dyn Desk) -> Result<Vec<String>, Failure> {
         app,
         instance: args.number,
     };
-    let running = pick(&all, &wanted)?;
+    let running = pick(&all, &wanted, args.action.is_some())?;
     // From here on it is exactly this copy, whatever else starts or ends.
     let target = Target {
         app: Some(running.place.directory.clone()),
@@ -234,19 +234,22 @@ fn rows(all: &[Running]) -> Vec<String> {
     sorted.iter().map(row).collect()
 }
 
-/// The one running app that is meant.
-fn pick<'a>(all: &'a [Running], wanted: &Target) -> Result<&'a Running, Failure> {
+/// The one running app that is meant. `action`: an action was given too.
+fn pick<'a>(all: &'a [Running], wanted: &Target, action: bool) -> Result<&'a Running, Failure> {
     let found: Vec<_> = all.iter().filter(|r| wanted.fits(r)).collect();
     match (&found[..], wanted.instance) {
         ([one], _) if one.ready => Ok(one),
         ([_], _) => Err("This app is still starting. Nothing was sent. Try again".into()),
         ([], None) => Err("This app is not running. Nothing was sent".into()),
         ([], Some(n)) => Err(match all.iter().find(|r| r.instance == n) {
-            // The word may have been meant as the action.
-            Some(other) => format!(
-                "Number {n} is {}, and an action comes after the name of the app. Nothing was sent",
-                name(other)
-            ),
+            Some(other) => {
+                // The word may have been meant as the action.
+                let hint = match action {
+                    true => "",
+                    false => ", and an action comes after the name of the app",
+                };
+                format!("Number {n} is {}{hint}. Nothing was sent", name(other))
+            }
             None => format!("No app with the number {n} is running. Nothing was sent"),
         }
         .into()),

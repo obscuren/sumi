@@ -958,11 +958,30 @@ pub const TELL: sumi_args::Spec = sumi_args::Spec {
     number_flag: None,
 };
 
+/// `security` (the `open`, `tell` and `security` design §3).
+pub const SECURITY: sumi_args::Spec = sumi_args::Spec {
+    name: "security",
+    about: "Show what you have chosen to trust, and take it back. It never grants anything. Without a COMMAND, list what it can show. The RIGHTs of an app are overlay (draw above other windows), geometry (read where all windows are) and desktop (draw on the desktop, behind the windows). security apps works only when you type it in a Suzuri window, not in a script or behind an &.",
+    flags: &[],
+    operands: "[COMMAND]",
+    commands: &[
+        (
+            "apps",
+            "List the apps with a RIGHT that you allowed or denied for good, or that is live: the app runs and has it now.",
+        ),
+        (
+            "apps reset APP [RIGHT]",
+            "Forget what you decided about RIGHT, or about all three, and end it at once if APP has it now. APP is a name, or a path if both applications folders have it. It has to ask you again.",
+        ),
+    ],
+    number_flag: None,
+};
+
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
     &PASSWD, &SUDO, &KURA, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
     &NET, &IFCONFIG, &PING, &HOST, &NC, &FETCH, &OPEN,
-    &TELL,
+    &TELL, &SECURITY,
 ];

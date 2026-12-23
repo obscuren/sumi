@@ -142,8 +142,10 @@ fn what_runs_all_along_is_listed_whatever_else_starts_or_ends() {
         (vec![(2, 2, None)], &[2, 3, 4]),
         (vec![(2, 3, None)], &[2, 4]),
         (vec![(2, 4, None)], &[2, 3]),
-        // A new one has a higher number than all before it.
+        // One that starts. It is missed if it had its number for long already, because the
+        // user had to answer its permission question first.
         (vec![(2, 7, Some("Clock.app"))], &[2, 3, 4, 7]),
+        (vec![(3, 1, Some("Clock.app"))], &[2, 3, 4]),
         (vec![(4, 7, Some("Clock.app"))], &[2, 3, 4, 7]),
         (
             vec![(2, 2, None), (2, 7, Some("Clock.app")), (4, 3, None)],

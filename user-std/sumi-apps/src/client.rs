@@ -92,4 +92,17 @@ impl Client {
     pub fn quit(&mut self, app: &Target) -> io::Result<()> {
         self.0.quit(app)
     }
+
+    /// Every installed app with its rights, also one that has none.
+    pub fn rights(&mut self) -> io::Result<Vec<Rights>> {
+        self.0.rights()
+    }
+    /// Forget what the user decided about `right`, one of [`RIGHTS`], or about all of them, and
+    /// end it at once if the app has it now. The app is the one that [`Client::rights`] found
+    /// there last. If another has taken its place, the error is a [`Refused`] with
+    /// [`ResultCode::Stale`], and nothing is reset. After [`UNCLEAR`](crate::UNCLEAR) it may or
+    /// may not be reset.
+    pub fn reset(&mut self, app: &Place, right: Option<&str>) -> io::Result<()> {
+        self.0.reset(app, right)
+    }
 }

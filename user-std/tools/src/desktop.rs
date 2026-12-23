@@ -1,10 +1,13 @@
 //! What the programs that ask the desktop for something share: how they report a failure, and
 //! the names and folders of apps.
 
+use std::fmt;
+use std::fs;
 use std::io::Write;
+use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
 
-use sumi_apps::{Origin, Place};
+use sumi_apps::{App, Origin, Place};
 use sumi_args::safe;
 
 /// Standard error, for all that `tool` says there. Everything goes through [`safe`]: an app, a
@@ -61,4 +64,114 @@ pub(crate) fn folder(origin: Origin) -> &'static str {
 }
 pub(crate) fn path_of(place: &Place) -> String {
     format!("{}/{}", folder(place.origin), place.directory)
+}
+/// What to say about an app that is in both folders.
+pub(crate) fn both(places: &[Place]) -> String {
+    let places: Vec<_> = places.iter().map(path_of).collect();
+    format!("This app is in both folders: {}", places.join(" and "))
+}
+
+/// An app that the user named. Without `origin` it must be in only one of the two folders.
+pub(crate) struct Named {
+    pub(crate) origin: Option<Origin>,
+    pub(crate) directory: String,
+}
+impl Named {
+    pub(crate) fn app(&self) -> App<'_> {
+        App {
+            origin: self.origin,
+            directory: &self.directory,
+        }
+    }
+    /// `Edit.app in /applications`.
+    pub(crate) fn place(&self) -> String {
+        let folder = match self.origin {
+            None => "/applications or ~/applications",
+            Some(origin) => folder(origin),
+        };
+        format!("{} in {folder}", self.directory)
+    }
+}
+/// Why a word names no app.
+pub(crate) enum Unnamed {
+    Name,
+    /// The path of something else. `home`: it is known where `~/applications` is.
+    Elsewhere {
+        home: bool,
+    },
+}
+impl fmt::Display for Unnamed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Name => "No app can have this name",
+            Self::Elsewhere { home: true } => "This app is not in /applications or ~/applications",
+            Self::Elsewhere { home: false } => {
+                "This app is not in /applications. HOME does not say where ~/applications is"
+            }
+        })
+    }
+}
+
+/// Where the paths on the command line start, and where the user's apps are.
+pub(crate) struct Folders {
+    current: PathBuf,
+    home: Option<PathBuf>,
+}
+impl Folders {
+    /// Relative paths start at `current`, and `home` holds the user's `applications`.
+    pub(crate) fn new(current: PathBuf, home: Option<PathBuf>) -> Self {
+        Folders {
+            current,
+            // An empty one would make every `applications` the user's.
+            home: home.filter(|h| h.has_root()),
+        }
+    }
+    pub(crate) fn path(&self, word: &str) -> PathBuf {
+        self.current.join(word)
+    }
+    /// The app that `word` names: by its path if it has a `/`, else by its name.
+    pub(crate) fn named(&self, word: &str) -> Result<Named, Unnamed> {
+        if word.contains('/') {
+            let app = self.installed(&self.path(word));
+            return app.ok_or_else(|| self.elsewhere());
+        }
+        let directory = bundle(word).ok_or(Unnamed::Name)?;
+        Ok(Named {
+            origin: None,
+            directory,
+        })
+    }
+    /// The app at `path`, with or without `.app`, if that is directly in one of the two folders
+    /// for apps. Whether it is there is for the desktop to say.
+    pub(crate) fn installed(&self, path: &Path) -> Option<Named> {
+        let name = path.file_name()?.to_str()?;
+        let directory = bundle(name)?;
+        let parent = full(path.parent()?);
+        let system = Some(PathBuf::from("/applications"));
+        let home = self.home.as_ref().map(|h| h.join("applications"));
+        [(Origin::System, system), (Origin::Home, home)]
+            .into_iter()
+            .find(|(_, folder)| folder.as_ref().is_some_and(|f| full(f) == parent))
+            .map(|(origin, _)| Named {
+                origin: Some(origin),
+                directory,
+            })
+    }
+    /// About an app that is not [`Folders::installed`].
+    pub(crate) fn elsewhere(&self) -> Unnamed {
+        Unnamed::Elsewhere {
+            home: self.home.is_some(),
+        }
+    }
+}
+/// `path` in the one way that every path to the same folder has.
+fn full(path: &Path) -> PathBuf {
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    fs::canonicalize(path)
+        .or_else(|_| path::absolute(path))
+        .unwrap_or_else(|_| path.to_owned())
 }

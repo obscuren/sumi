@@ -1,6 +1,7 @@
 //! Three senders reach this code, each with its stamp checked first: the private
 //! session issuer, Fude in a Suzuri window, and `security` (`appd::tool`).
-//! List indices are never accepted as revocation authority.
+//! A reset names an installation and its code. A place in the list is no
+//! authority for it.
 use super::*;
 use appd::policy::{Decision, Rights, Scope, Subject, store};
 use sumi_proto::app::{
@@ -13,8 +14,9 @@ impl Driver {
             return Self::answer_to(to, q.serial, 0, Code::Failed);
         };
         match q.op {
-            Operation::List(n) => {
-                let Some((at, r)) = self.registry.entries().nth(n as usize) else {
+            Operation::List(last) => {
+                let next = appd::programs::next_installation(&self.registry, last);
+                let Some((at, r)) = next else {
                     return Self::answer_to(to, q.serial, 0, Code::Stale);
                 };
                 let who = Subject {

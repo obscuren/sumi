@@ -1,10 +1,14 @@
 //! Connection-local program identities. A rescan preserves a key only
 //! while all identity inputs agree. Invalidated keys cannot name a new app.
-use sumi_bundle::catalogue::{Catalogue, Entry, Location, Origin};
+use sumi_bundle::{
+    catalogue::{Catalogue, Entry, Location, Origin},
+    installation::{Record, Registry},
+};
 use sumi_exchange::{
     Error, Result,
     program::{Message, Program},
 };
+use sumi_proto::app::permissions::Place;
 
 fn present(list: &Catalogue, at: &Location) -> bool {
     list.get(at).is_ok()
@@ -23,11 +27,7 @@ pub fn confirmed_absent(list: &Catalogue, at: &Location) -> bool {
 
 /// Collect removals before allocation so adding a bundle and removing
 /// another in one scan also works at the installation limit.
-pub fn removals(
-    list: &Catalogue,
-    registry: &sumi_bundle::installation::Registry,
-    boot: &Location,
-) -> Vec<Location> {
+pub fn removals(list: &Catalogue, registry: &Registry, boot: &Location) -> Vec<Location> {
     registry
         .entries()
         .filter(|(at, _)| *at != boot && confirmed_absent(list, at))
@@ -77,12 +77,26 @@ pub fn running<'a, T>(
 }
 
 /// The app with the lowest number above `last`: the next one of a list that is
-/// read one by one, while apps start and end.
-pub fn next<T>(copies: impl Iterator<Item = (u64, T)>, last: u64) -> Option<T> {
-    copies
-        .filter(|(n, _)| *n > last)
+/// read one by one, while apps start and end. A list of installed apps has
+/// places instead of numbers.
+pub fn next<K: Copy + Ord, T>(apps: impl Iterator<Item = (K, T)>, last: K) -> Option<T> {
+    apps.filter(|(n, _)| *n > last)
         .min_by_key(|(n, _)| *n)
-        .map(|(_, copy)| copy)
+        .map(|(_, app)| app)
+}
+/// The first installed app after `last`, or the first of all.
+pub fn next_installation<'a>(
+    registry: &'a Registry,
+    last: Option<Place>,
+) -> Option<(&'a Location, &'a Record)> {
+    let apps = registry.entries().map(|(at, record)| {
+        let place = Place {
+            home: at.origin == Origin::Home,
+            directory: &at.directory,
+        };
+        (Some(place), (at, record))
+    });
+    next(apps, last)
 }
 
 type Digest = [u8; 32];
@@ -340,6 +354,54 @@ mod tests {
         }
         assert_eq!(next([(2, ()), (3, ())].into_iter(), 3), None);
         assert_eq!(next([(u64::MAX, ())].into_iter(), u64::MAX), None);
+    }
+    #[test]
+    fn the_permission_list_goes_on_after_the_last_place_whatever_is_gone() {
+        let places = [
+            (Origin::System, "Glaze.app"),
+            (Origin::System, "Zoom.app"),
+            (Origin::Home, "A b.app"),
+            (Origin::Home, "Glaze.app"),
+        ];
+        let registry = |places: &[(Origin, &str)]| {
+            let records = places.iter().enumerate().map(|(n, (origin, name))| {
+                let record = Record {
+                    installation: [n as u8 + 1; 32],
+                    code: [1; 32],
+                    manifest: [1; 32],
+                    id: "org.sumi.test".into(),
+                };
+                (Location::new(*origin, name).unwrap(), record)
+            });
+            Registry::restore(1, [1; 32], 9, records.collect()).unwrap()
+        };
+        let place = |(origin, directory)| Place {
+            home: origin == Origin::Home,
+            directory,
+        };
+        let after = |registry: &Registry, last: Option<Place>| {
+            let (at, _) = next_installation(registry, last)?;
+            Some((at.origin, at.directory.clone()))
+        };
+        let full = registry(&places);
+        for n in 0..=places.len() {
+            let last = n.checked_sub(1).map(|n| place(places[n]));
+            let expected = places
+                .get(n)
+                .map(|(origin, name)| (*origin, (*name).into()));
+            assert_eq!(after(&full, last), expected, "{n}");
+            // The app that was seen last is gone, or one before it.
+            for gone in 0..n {
+                let mut left = places.to_vec();
+                left.remove(gone);
+                assert_eq!(
+                    after(&registry(&left), last),
+                    expected,
+                    "{n} without {gone}"
+                );
+            }
+        }
+        assert_eq!(after(&registry(&[]), None), None);
     }
     #[test]
     fn identical_copies_and_reinstalls_have_distinct_keys() {

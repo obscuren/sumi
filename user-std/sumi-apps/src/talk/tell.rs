@@ -1,10 +1,11 @@
-//! The requests of `tell`.
+//! The requests of `tell`, and how those of `security` are sent.
 use super::*;
 use crate::UNCLEAR;
 use sumi_proto::app::{
     Instance, Intent,
     action::{ACTION, Body, Call, MAX, Message},
     control::{self, Open, ResultCode as Code},
+    permissions::{Identity, RECORD, Record},
 };
 use sumi_proto::{Header, Status};
 
@@ -12,23 +13,32 @@ const NONE: Instance = Instance {
     session: 0,
     serial: 0,
 };
-enum Said {
+pub(super) enum Said {
     /// With the number of the app that it is about.
     Code(Code, u64),
     Action(Instance, Body),
+    Rights(Identity, Rights),
 }
 fn read(b: &[u8]) -> Option<(u64, Said)> {
-    if Header::decode(b).ok()?.ordinal == ACTION {
-        let m = Message::decode(b, 0).ok()?;
-        return Some((m.serial, Said::Action(m.target, m.body)));
-    }
-    let a = control::Answer::decode(b).ok()?;
-    Some((a.serial, Said::Code(a.result, a.instance)))
+    Some(match Header::decode(b).ok()?.ordinal {
+        ACTION => {
+            let m = Message::decode(b, 0).ok()?;
+            (m.serial, Said::Action(m.target, m.body))
+        }
+        RECORD => {
+            let r = Record::decode(b).ok()?;
+            (r.serial, Said::Rights(r.identity, security::rights(&r)))
+        }
+        _ => {
+            let a = control::Answer::decode(b).ok()?;
+            (a.serial, Said::Code(a.result, a.instance))
+        }
+    })
 }
 
 impl<W: Wire> Talk<W> {
     /// None if nobody knows what came of it.
-    fn exchange(
+    pub(super) fn exchange(
         &mut self,
         encode: impl FnOnce(u64, &mut [u8]) -> Result<usize, Status>,
     ) -> io::Result<Option<Said>> {
@@ -51,7 +61,7 @@ impl<W: Wire> Talk<W> {
         })
     }
     /// The answer to a request that changes nothing was not clear.
-    fn lost<T>(&mut self) -> io::Result<T> {
+    pub(super) fn lost<T>(&mut self) -> io::Result<T> {
         self.wire = None;
         Err(io::ErrorKind::NotConnected.into())
     }
@@ -176,7 +186,7 @@ impl<W: Wire> Talk<W> {
         }
     }
     /// Why something was not done. A success that is not for this request says nothing.
-    fn refused(&mut self, said: Option<Said>) -> io::Error {
+    pub(super) fn refused(&mut self, said: Option<Said>) -> io::Error {
         match said {
             Some(Said::Code(code, _)) if !matches!(code, Code::Handled | Code::Reset) => {
                 Refused(code).into()

@@ -1,5 +1,5 @@
 //! Private per-session permission inspection and reset. The caller cannot
-//! manufacture approvals. Pagination is advisory, mutation uses both keys.
+//! manufacture approvals. A place in the list is no authority, mutation uses both keys.
 use super::{VERSION, consent::ALL};
 use crate::{
     BAD_MESSAGE, Header, Status,
@@ -32,15 +32,54 @@ impl Identity {
         Ok(Self { installation, code })
     }
 }
+/// Where an app is installed. The list has this order: the apps of `/applications` first,
+/// and in each folder by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Place<'a> {
+    /// In `~/applications`, not in `/applications`.
+    pub home: bool,
+    /// The name of its bundle, such as `Edit.app`.
+    pub directory: &'a str,
+}
+impl<'a> Place<'a> {
+    fn check(self) -> Result<Self, Status> {
+        if !self.directory.ends_with(".app")
+            || self.directory.starts_with('.')
+            || self.directory.contains(['/', '\\'])
+            || self.directory.chars().any(char::is_control)
+        {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(self)
+    }
+    fn write(self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.check()?;
+        w.bool(self.home)?;
+        w.str8(self.directory, 255)
+    }
+    fn read(r: &mut Reader<'a>) -> Result<Self, Status> {
+        let place = Self {
+            home: r.bool()?,
+            directory: r.str8(255)?,
+        };
+        place.check()
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Operation {
-    List(u16),
+pub enum Operation<'a> {
+    /// Asks for the first app after this place, which is that of the last app seen, and none
+    /// at first. The answer is a `Record`, or `Stale` if there is none. An app that stays
+    /// where it is from the first request to the last is found, whatever else is added or
+    /// removed.
+    List(Option<Place<'a>>),
+    /// Forgets the decisions about these rights and ends the live ones. It names the
+    /// installation and never a place, so it cannot reach an app that came there later.
     Reset(Identity, u16),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Query {
+pub struct Query<'a> {
     pub serial: u64,
-    pub op: Operation,
+    pub op: Operation<'a>,
 }
 fn write(w: &mut Writer<'_>, kind: u32, serial: u64) -> Result<(), Status> {
     if serial == 0 {
@@ -60,14 +99,17 @@ fn read(r: &mut Reader<'_>, kind: u32) -> Result<u64, Status> {
     }
     Ok(s)
 }
-impl Query {
+impl<'a> Query<'a> {
     pub fn encode(self, b: &mut [u8]) -> Result<usize, Status> {
         let mut w = Writer::new(b);
         write(&mut w, INSPECT, self.serial)?;
         match self.op {
-            Operation::List(index) => {
+            Operation::List(last) => {
                 w.u16(0)?;
-                w.u16(index)?;
+                w.bool(last.is_some())?;
+                if let Some(last) = last {
+                    last.write(&mut w)?;
+                }
             }
             Operation::Reset(who, mask) if mask != 0 && mask & !ALL == 0 => {
                 w.u16(mask)?;
@@ -77,11 +119,12 @@ impl Query {
         }
         Ok(w.len())
     }
-    pub fn decode(b: &[u8]) -> Result<Self, Status> {
+    pub fn decode(b: &'a [u8]) -> Result<Self, Status> {
         let mut r = Reader::new(b);
         let serial = read(&mut r, INSPECT)?;
         let op = match r.u16()? {
-            0 => Operation::List(r.u16()?),
+            0 if r.bool()? => Operation::List(Some(Place::read(&mut r)?)),
+            0 => Operation::List(None),
             mask if mask & !ALL == 0 => Operation::Reset(Identity::read(&mut r)?, mask),
             _ => return Err(BAD_MESSAGE),
         };
@@ -100,16 +143,17 @@ pub struct Record<'a> {
     pub live: u16,
 }
 impl<'a> Record<'a> {
+    pub fn place(&self) -> Place<'a> {
+        Place {
+            home: !self.system,
+            directory: self.directory,
+        }
+    }
     fn check(self) -> Result<Self, Status> {
-        if (self.allowed | self.denied | self.live) & !ALL != 0
-            || self.allowed & self.denied != 0
-            || !self.directory.ends_with(".app")
-            || self.directory.starts_with('.')
-            || self.directory.contains(['/', '\\'])
-            || self.directory.chars().any(char::is_control)
-        {
+        if (self.allowed | self.denied | self.live) & !ALL != 0 || self.allowed & self.denied != 0 {
             return Err(BAD_MESSAGE);
         }
+        self.place().check()?;
         Ok(self)
     }
     pub fn encode(self, b: &mut [u8]) -> Result<usize, Status> {
@@ -199,7 +243,14 @@ mod tests {
     #[test]
     fn private_mutation_requires_both_keys_and_known_scope() {
         let mut b = [0; SIZE];
-        for op in [Operation::List(0), Operation::Reset(ID, ALL)] {
+        let long = alloc::format!("{}.app", "x".repeat(251));
+        let after = |home, directory| Operation::List(Some(Place { home, directory }));
+        for op in [
+            Operation::List(None),
+            after(false, "Snow.app"),
+            after(true, &long),
+            Operation::Reset(ID, ALL),
+        ] {
             let q = Query { serial: 2, op };
             let n = q.encode(&mut b).unwrap();
             assert_eq!(Query::decode(&b[..n]), Ok(q));
@@ -217,6 +268,10 @@ mod tests {
                 .encode(&mut b)
                 .is_err()
             );
+        }
+        for directory in ["", ".app", "Snow", "../Snow.app", "a/b.app", "a\n.app"] {
+            let op = after(false, directory);
+            assert!(Query { serial: 1, op }.encode(&mut b).is_err());
         }
     }
     #[test]

@@ -210,7 +210,7 @@ mod tests {
     use sumi_proto::app::{
         Instance,
         action::{Call, Caller, MAX, Value},
-        permissions::{Identity, Operation},
+        permissions::{Identity, Operation, Place},
         tool::{BUSY, Offer},
     };
 
@@ -352,6 +352,10 @@ mod tests {
             installation: [1; 32],
             code: [2; 32],
         };
+        let last = Place {
+            home: true,
+            directory: "Edit.app",
+        };
         let [(file, one), (start, none)] = opens();
         for (packet, handles, expected) in [
             (file, one, Kind::Open),
@@ -368,7 +372,8 @@ mod tests {
                 0,
                 Kind::Send,
             ),
-            (rights(Operation::List(0)), 0, Kind::Rights),
+            (rights(Operation::List(None)), 0, Kind::Rights),
+            (rights(Operation::List(Some(last))), 0, Kind::Rights),
             (rights(Operation::Reset(id, 1)), 0, Kind::Rights),
         ] {
             assert_eq!(kind(&packet, handles), Some(expected));
@@ -481,7 +486,7 @@ mod tests {
             }
             assert!(c.permits(tell, tag("open"), &packet, handles));
         }
-        assert!(!c.permits(tell, tag("tell"), &rights(Operation::List(0)), 0));
+        assert!(!c.permits(tell, tag("tell"), &rights(Operation::List(None)), 0));
         assert!(!c.permits(tell, tag("tell"), &Offer(11).encode(), 2));
         assert!(!c.permits(tell, tag("tell"), b"", 0));
     }

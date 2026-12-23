@@ -5,7 +5,7 @@
 //!   `bootlog`, `devctl`, `kura`, `shutdown`, `poweroff`, `reboot`;
 //! - accounts: `passwd`, `sudo`, `useradd`, `userdel`, `usermod`;
 //! - the network (phase 11 spec §5.6): `net`, `ifconfig`, `ping`, `host`, `nc`, `fetch`;
-//! - the desktop: `open`, `tell`.
+//! - the desktop: `open`, `tell`, `security`.
 //!
 //! Each is a `std` program that builds for the Mac too, where the host tests run them against
 //! temporary folders. Those that need Sumi's services, as `passwd`, `devctl` and the network's
@@ -18,7 +18,7 @@
 //! [`remove_tree_reporting`]) and the platform parts ([`platform`]: modes, owners and times
 //! through `std::os::sumi` on Sumi, and `std::os::unix` on the Mac; Sumi's services), and the
 //! logic of the system tools ([`system`], [`bootlog`]) and of the network's ([`net`], [`ping`],
-//! [`host`], [`nc`], [`fetch`]), and of [`open`] and [`tell`].
+//! [`host`], [`nc`], [`fetch`]), and of [`open`], [`tell`] and [`security`].
 //!
 //! Exit statuses: 0 done, 1 a failure the tool reported, 2 a usage error (`grep` keeps its own:
 //! 0 a line matched, 1 none did, 2 trouble; and [`ping`] BSD's).
@@ -84,6 +84,10 @@ pub mod open;
 /// `tell`: its command line, its output and its texts, host-tested over a seam; the desktop on
 /// Sumi.
 pub mod tell;
+
+/// `security`: its command line, its list and its texts, host-tested over a seam; the desktop
+/// on Sumi.
+pub mod security;
 
 mod desktop;
 

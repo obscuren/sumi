@@ -162,7 +162,7 @@ fn revoke(h: Handle, instance: u64) -> Result<(), String> {
     use sumi_proto::app::{
         consent::{GEOMETRY, OVERLAY},
         control::{Answer, Open, ResultCode},
-        permissions::{Operation, Query, Record, SIZE},
+        permissions::{Operation, Place, Query, Record, SIZE},
     };
     use sumi_rt::{MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, wait_one};
     let exchange = |b: &mut [u8], n| -> Result<usize, String> {
@@ -174,23 +174,33 @@ fn revoke(h: Handle, instance: u64) -> Result<(), String> {
     };
     let mut b = [0; SIZE];
     // Enumeration order is never authority. Locate Snow from its record.
-    let mut index = None;
-    for n in 0..16 {
-        let serial = 4 + n;
+    // `last` stops at the app before it, so the list goes on to Snow again.
+    let mut last: Option<(bool, String)> = None;
+    fn after(last: &Option<(bool, String)>) -> Operation<'_> {
+        Operation::List(last.as_ref().map(|(home, directory)| Place {
+            home: *home,
+            directory,
+        }))
+    }
+    let mut found = false;
+    for serial in 4..20 {
         let len = Query {
             serial,
-            op: Operation::List(n as u16),
+            op: after(&last),
         }
         .encode(&mut b)
         .map_err(err)?;
         let len = exchange(&mut b, len)?;
         let r = Record::decode(&b[..len]).map_err(err)?;
         if r.directory == "Snow.app" {
-            index = Some(n as u16);
+            found = true;
             break;
         }
+        last = Some((r.place().home, r.directory.into()));
     }
-    let index = index.ok_or("no Snow record")?;
+    if !found {
+        return Err("no Snow record".into());
+    }
     let reopen = |serial, b: &mut [u8]| -> Result<(), String> {
         let n = Open {
             serial,
@@ -213,7 +223,7 @@ fn revoke(h: Handle, instance: u64) -> Result<(), String> {
     for (serial, expected) in [(21, GEOMETRY | OVERLAY), (24, OVERLAY)] {
         let n = Query {
             serial,
-            op: Operation::List(index),
+            op: after(&last),
         }
         .encode(&mut b)
         .map_err(err)?;

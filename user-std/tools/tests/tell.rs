@@ -339,9 +339,13 @@ fn a_number_means_exactly_that_copy() {
         ),
         (
             &["--instance", "5", "Edit", "quit"],
+            "tell: Edit: Number 5 is Meter. Nothing was sent\n",
+        ),
+        // The word could be a name or an action.
+        (
+            &["--instance", "5", "Edit"],
             "tell: Edit: Number 5 is Meter, and an action comes after the name of the app. Nothing was sent\n",
         ),
-        // Without the name.
         (
             &["--instance", "3", "quit"],
             "tell: quit: Number 3 is Edit, and an action comes after the name of the app. Nothing was sent\n",

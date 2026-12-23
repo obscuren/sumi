@@ -7,6 +7,8 @@
 //! name, and never a path. So it can only pass on access that it has.
 //!
 //! `tell` lists the apps that run, and sends them requests. It never starts one.
+//!
+//! `security` lists what the installed apps may do, and takes rights back. It never grants one.
 use std::{fmt, io};
 pub use sumi_exchange::open::{Answer, App, Choice, Keep, Origin, Place};
 pub use sumi_proto::app::{
@@ -67,11 +69,25 @@ pub struct Method {
     pub about: String,
 }
 
-/// The kind of the error if no clear answer came to a request of `tell` that changes something.
+/// The rights that an app can have beyond its own window, in the order of [`Rights`].
+pub const RIGHTS: [&str; 3] = ["overlay", "geometry", "desktop"];
+/// What an installed app may do. Each list has names of [`RIGHTS`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rights {
+    pub place: Place,
+    /// The user allowed these for good.
+    pub allowed: Vec<String>,
+    /// The user denied these for good.
+    pub denied: Vec<String>,
+    /// The app runs and has these now, also if the user allowed them only once.
+    pub live: Vec<String>,
+}
+
+/// The kind of the error if no clear answer came to a request that changes something.
 /// It may or may not have been done, so do not send it again. The connection is over.
 pub const UNCLEAR: io::ErrorKind = io::ErrorKind::ConnectionAborted;
-/// In an [`io::Error`]: the desktop's answer to a request of `tell` that was not done, or not
-/// surely. Any other error but [`UNCLEAR`] means that the desktop did not get the request.
+/// In an [`io::Error`]: the desktop's answer to a request of `tell` or `security` that was not
+/// done, or not surely. Any other error but [`UNCLEAR`] means that the desktop did not get the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refused(pub ResultCode);
 impl Refused {
