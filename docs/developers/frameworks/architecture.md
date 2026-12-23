@@ -6,7 +6,7 @@ subsystem: frameworks
 topic: architecture
 status: current
 order: 10
-verified_at: "dcb303850e0ceb26527cdc66b9166746eb3bd8b7"
+verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
 sources:
   - docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md
   - Cargo.toml

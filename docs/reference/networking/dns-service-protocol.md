@@ -20,7 +20,7 @@ sources:
   - crates/sumi-net/src/lib.rs
   - crates/sumi-net/src/tests.rs
 status: current
-verified_at: "dcb303850e0ceb26527cdc66b9166746eb3bd8b7"
+verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
 ---
 
 # The /svc/dns protocol
