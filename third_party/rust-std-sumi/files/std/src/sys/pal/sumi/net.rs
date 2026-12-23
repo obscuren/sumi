@@ -444,11 +444,15 @@ impl TcpStream {
     }
 
     pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        io::default_write_vectored(|buf| self.write(buf), bufs)
+        let wait = self.0.waits.write();
+        self.0
+            .socket
+            .write_vectored(bufs.iter().map(|buf| &**buf), wait.deadline_ns)
+            .map_err(|e| wait.error(e, During::Stream, false))
     }
 
     pub fn is_write_vectored(&self) -> bool {
-        false
+        true
     }
 
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {

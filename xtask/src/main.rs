@@ -1225,6 +1225,7 @@ const DNSCHECK_FAIL_ON: &[(&str, &str)] = &[
 const STDNET: qemu::Step = qemu::Step::InOrder(&[
     ("stdnet", "stdnet: tcp_loopback ok"),
     ("stdnet", "stdnet: try_clone_both_ways ok"),
+    ("stdnet", "stdnet: write_vectored ok"),
     ("stdnet", "stdnet: shutdown_ends_a_read ok"),
     ("stdnet", "stdnet: read_timeout ok"),
     ("stdnet", "stdnet: peek ok"),

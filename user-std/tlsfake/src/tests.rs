@@ -63,22 +63,36 @@ fn the_big_pages_are_timed() {
     }
 }
 
-/// Each fault has the message that the login boot waits for (`xtask/src/net_tools.rs`), and is
-/// found before anything is asked for.
+/// Each fault has the message and the alert that the login boot waits for
+/// (`xtask/src/net_tools.rs`), and is found before anything is asked for.
 #[test]
 fn each_fault_is_told_apart() {
-    for (port, why) in [
-        (8444, "the certificate is for another name (sumi.tr)"),
+    for (port, why, alert) in [
+        (
+            8444,
+            "the certificate is for another name (sumi.tr)",
+            "BadCertificate",
+        ),
         (
             8445,
             "the certificate is from an authority this system does not trust",
+            "UnknownCA",
         ),
-        (8446, "the certificate expired on Fri 1 Jan 2021"),
-        (8447, "the certificate is not valid before Fri 1 Jan 2190"),
+        (
+            8446,
+            "the certificate expired on Fri 1 Jan 2021",
+            "CertificateExpired",
+        ),
+        (
+            8447,
+            "the certificate is not valid before Fri 1 Jan 2190",
+            "CertificateExpired",
+        ),
     ] {
         let (got, log) = fetch(port, "/hello");
         assert_eq!(got, Err(why.into()), "{port}");
-        assert!(log.starts_with(&format!("{port}: no request: ")), "{log}");
+        let told = format!("{port}: no request: received fatal alert: {alert}");
+        assert_eq!(log, told);
     }
 }
 

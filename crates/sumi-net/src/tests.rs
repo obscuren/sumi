@@ -728,6 +728,78 @@ fn bytes_flow_both_ways() {
     assert_eq!(stream.read(&mut buf, 0), Err(NetError::Deadline));
 }
 
+/// What `netd` finds in the send stream whose read end is `tx_r`.
+fn sent(fake: &Fake, tx_r: Handle) -> Vec<u8> {
+    let mut buf = vec![0; STREAM_CAPACITY];
+    let n = fake.stream_read(tx_r, &mut buf).unwrap_or(0);
+    buf.truncate(n);
+    buf
+}
+
+#[test]
+fn a_vectored_write_sends_every_buffer() {
+    let (fake, stream, _, (_, tx_r)) = connected();
+    let bufs: [&[u8]; 5] = [b"", b"change", b"", b" cipher", b" alert"];
+    assert_eq!(stream.write_vectored(bufs, FOREVER), Ok(19));
+    assert_eq!(sent(&fake, tx_r), b"change cipher alert");
+    // Nothing to write is written at once.
+    assert_eq!(stream.write_vectored([], FOREVER), Ok(0));
+    assert_eq!(stream.write_vectored([&b""[..], b""], FOREVER), Ok(0));
+    assert_eq!(sent(&fake, tx_r), b"");
+}
+
+/// A buffer written in part is the last: what follows it may not go out before its rest.
+#[test]
+fn a_vectored_write_ends_with_a_short_one() {
+    let (fake, stream, _, (_, tx_r)) = connected();
+    let most = vec![1; STREAM_CAPACITY - 4];
+    let bufs: [&[u8]; 3] = [&most, b"123456", b"after"];
+    assert_eq!(stream.write_vectored(bufs, FOREVER), Ok(STREAM_CAPACITY));
+    assert!(fake.with(|w| w.waits.iter().all(|&(h, _)| h != stream.tx.h)));
+    assert!(sent(&fake, tx_r).ends_with(b"\x011234"));
+}
+
+/// The stream is full after the first buffer: the wait for the second is the call's own, and
+/// once it ran out the first still counts. With nothing written, it is `write`'s error.
+#[test]
+fn a_vectored_write_has_one_deadline() {
+    for deadline in [0, 500] {
+        let (fake, stream, _, (_, tx_r)) = connected();
+        let all = vec![1; STREAM_CAPACITY];
+        let bufs: [&[u8]; 2] = [&all, b"more"];
+        assert_eq!(stream.write_vectored(bufs, deadline), Ok(STREAM_CAPACITY));
+        assert_eq!(
+            stream.write_vectored(bufs, deadline),
+            Err(NetError::Deadline)
+        );
+        let waited = |w: &mut World| {
+            let on_tx = w.waits.iter().filter(|(h, _)| *h == stream.tx.h);
+            on_tx.map(|&(_, until)| until).collect::<Vec<_>>()
+        };
+        assert_eq!(fake.with(waited), [deadline; 2]);
+        assert_eq!(sent(&fake, tx_r), all);
+    }
+}
+
+/// `netd` goes between two buffers: the first one's bytes count, and the next write has the
+/// error.
+#[test]
+fn a_vectored_write_keeps_an_error_for_the_next() {
+    let (fake, stream, ctl, (rx_w, tx_r)) = connected();
+    let bufs = [&b"first"[..], b"second"].into_iter().enumerate();
+    let bufs = bufs.map(|(i, buf)| {
+        if i == 1 {
+            fake.with(|w| [ctl, rx_w, tx_r].map(|h| w.close(h)));
+        }
+        buf
+    });
+    assert_eq!(stream.write_vectored(bufs, FOREVER), Ok(5));
+    assert_eq!(
+        stream.write_vectored([&b"x"[..], b"y"], FOREVER),
+        Err(NetError::Reset)
+    );
+}
+
 #[test]
 fn error_event_becomes_reset_at_eof() {
     let (fake, stream, ctl, (rx_w, tx_r)) = connected();

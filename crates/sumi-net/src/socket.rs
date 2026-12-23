@@ -260,6 +260,31 @@ impl<K: Kernel> TcpStream<K> {
         })
     }
 
+    /// Writes `bufs` in order, each as [`write`](Self::write) does, until one is not written
+    /// whole: how many bytes went out in all. All its waits end by `deadline_ns`. An error after
+    /// the first byte only ends the call: the count is returned, and the next write meets the
+    /// error itself. What another thread writes meanwhile may come between two of `bufs`.
+    pub fn write_vectored<'a>(
+        &self,
+        bufs: impl IntoIterator<Item = &'a [u8]>,
+        deadline_ns: u64,
+    ) -> Result<usize, NetError> {
+        let mut sent = 0;
+        for buf in bufs {
+            match self.write(buf, deadline_ns) {
+                Ok(n) => {
+                    sent += n;
+                    if n < buf.len() {
+                        break;
+                    }
+                }
+                Err(_) if sent > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(sent)
+    }
+
     /// Shuts down reading, writing or both (`net::SHUT_*`). Shutting down writing closes the
     /// send stream's write end here, so `netd` sends FIN once it has drained the stream, and a
     /// `write` that waits for room in another thread ends with [`NetError::Closed`]. That

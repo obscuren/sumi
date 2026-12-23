@@ -194,9 +194,10 @@ impl Session {
         );
     }
 
-    /// `https`, against `tlsfake`: the good page, and what is said of each fault. The addresses in
-    /// the URLs are numbers, so no name is looked up. The last is the good page again, for one who
-    /// was not told of its authority.
+    /// `https`, against `tlsfake`: the good page, and what is said of each fault, by `fetch` and
+    /// by the server, which `fetch` tells why it refuses it. The addresses in the URLs are
+    /// numbers, so no name is looked up. The last is the good page again, for one who was not
+    /// told of its authority.
     fn secure(&mut self) {
         const FAILED: &str = "fetch ended (exit code: 1)";
         const UNKNOWN: &str = "fetch  fetch: 127.0.0.1: the certificate is from an authority this \
@@ -205,30 +206,34 @@ impl Session {
             "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8443/hello\n",
             &["fetch  sumi tls ok", "fetch ended (exit code: 0)"],
         );
-        self.run(
+        self.refused(
             "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8444/hello\n",
             &[
                 "fetch  fetch: 127.0.0.1: the certificate is for another name (sumi.tr)",
                 FAILED,
             ],
+            "tlsfake: 8444: no request: received fatal alert: BadCertificate",
         );
-        self.run(
+        self.refused(
             "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8445/hello\n",
             &[UNKNOWN, FAILED],
+            "tlsfake: 8445: no request: received fatal alert: UnknownCA",
         );
-        self.run(
+        self.refused(
             "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8446/hello\n",
             &[
                 "fetch  fetch: 127.0.0.1: the certificate expired on Fri 1 Jan 2021",
                 FAILED,
             ],
+            "tlsfake: 8446: no request: received fatal alert: CertificateExpired",
         );
-        self.run(
+        self.refused(
             "fetch -o - --ca-cert=/sys/share/test/tls/ca.pem https://127.0.0.1:8447/hello\n",
             &[
                 "fetch  fetch: 127.0.0.1: the certificate is not valid before Fri 1 Jan 2190",
                 FAILED,
             ],
+            "tlsfake: 8447: no request: received fatal alert: CertificateExpired",
         );
         // Into a file, which goes again: nothing said that the page was whole.
         self.run(
@@ -239,10 +244,19 @@ impl Session {
                 FAILED,
             ],
         );
-        self.run(
+        self.refused(
             "fetch -o - https://127.0.0.1:8443/hello\n",
             &[UNKNOWN, FAILED],
+            "tlsfake: 8443: no request: received fatal alert: UnknownCA",
         );
+    }
+
+    /// [`Session::run`] of a `fetch` that refuses the server, which logs `alert`: before `fetch`'s
+    /// own lines or after them, so it is awaited last.
+    fn refused(&mut self, line: &'static str, answers: &[&'static str], alert: &'static str) {
+        self.run(line, answers);
+        let (tag, text) = ("tlsfake", alert);
+        self.steps.extend([LIMIT, Step::Await { tag, text }]);
     }
 
     /// A ping to an address nobody has: its requests are lost, and none is refused, though ten
@@ -981,6 +995,47 @@ mod tests {
                 ),
             }
         }
+        // Each refusal is awaited of the server too, once: an `Await` is met by an earlier line as
+        // well. The names are the tests' for each port, but the last's, whose port has no fault:
+        // that is the unknown authority's.
+        let mut alerts = Vec::new();
+        for (i, step) in steps.iter().enumerate() {
+            let Step::Await {
+                tag: "tlsfake",
+                text,
+            } = *step
+            else {
+                continue;
+            };
+            if *step == TLSFAKE_READY {
+                continue;
+            }
+            let (port, alert) = text
+                .strip_prefix("tlsfake: ")
+                .and_then(|line| line.split_once(": no request: received fatal alert: "))
+                .expect(text);
+            let asked = typed(&steps[..i]).pop().unwrap();
+            assert!(asked.ends_with(&format!(":{port}/hello\n")), "{text}");
+            assert_eq!(steps[i - 1], LIMIT, "{text}");
+            alerts.push((port, alert));
+        }
+        assert_eq!(
+            alerts,
+            [
+                ("8444", "BadCertificate"),
+                ("8445", "UnknownCA"),
+                ("8446", "CertificateExpired"),
+                ("8447", "CertificateExpired"),
+                ("8443", "UnknownCA"),
+            ]
+        );
+        for (port, alert) in &alerts[..4] {
+            let (_, of_port) = tests.split_once(&format!("            {port},\n")).unwrap();
+            let told = of_port.split('"').nth(3);
+            assert_eq!(told, Some(*alert), "{port}");
+        }
+        assert!(tests.contains("\"{port}: no request: received fatal alert: {alert}\""));
+        assert!(server.contains("\"{port}: no request: {why}\""));
         // The big pages: their size, and the time in the log.
         assert!(server.contains("pub const BIG: usize = 8 << 20;"));
         assert_eq!(8 << 20, 8_388_608);

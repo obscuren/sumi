@@ -19,6 +19,8 @@
 //!   each side sees; the end of input when the client goes.
 //! - `try_clone_both_ways`: 256 KiB through an echo server, written to a connection while a
 //!   thread reads its clone; the clone goes on once the original is dropped.
+//! - `write_vectored`: one call sends every buffer it was given, not only the first; after
+//!   `shutdown(Write)` it is `BrokenPipe`.
 //! - `shutdown_ends_a_read`: the peer's `shutdown(Write)` is the end of input, and the other
 //!   direction goes on. `shutdown` in one thread ends another's `read` (no more input) and
 //!   `write` (`BrokenPipe`), also when the peer never reads.
@@ -59,7 +61,7 @@
 
 #![feature(sumi_ext)]
 
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, IoSlice, Read, Write};
 use std::net::{
     Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
 };
@@ -107,6 +109,7 @@ type Case = fn() -> Outcome;
 const CASES: &[(&str, Case)] = &[
     ("tcp_loopback", tcp_loopback),
     ("try_clone_both_ways", try_clone_both_ways),
+    ("write_vectored", write_vectored),
     ("shutdown_ends_a_read", shutdown_ends_a_read),
     ("read_timeout", read_timeout),
     ("peek", peek),
@@ -350,6 +353,22 @@ fn try_clone_both_ways() -> Outcome {
         Ok(())
     };
     both(client(), echo)
+}
+
+fn write_vectored() -> Outcome {
+    let (client, server) = pair()?;
+    // Less than a connection holds before anybody reads, so none is written in part.
+    let sent = pattern(4, 9000);
+    let bufs = [&sent[..0], &sent[..6], &[], &sent[6..5000], &sent[5000..]].map(IoSlice::new);
+    let n = (&client).write_vectored(&bufs).doing("write_vectored")?;
+    same("bytes written at once", n, sent.len())?;
+    let n = (&client).write_vectored(&[]).doing("write nothing")?;
+    same("bytes of no buffers", n, 0)?;
+    client.shutdown(Shutdown::Write).doing("shutdown(Write)")?;
+    read_same(&server, "read the buffers", &sent)?;
+    read_end(&server, "the end after them")?;
+    let what = "write_vectored after shutdown(Write)";
+    fails_as(what, (&client).write_vectored(&bufs), ErrorKind::BrokenPipe)
 }
 
 fn shutdown_ends_a_read() -> Outcome {
