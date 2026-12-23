@@ -349,16 +349,17 @@ change that, and record the value. With more than one job, a boot's serial
 lines are printed together with its result.
 
 The full run, `cargo xtask --arch x86_64 test` without `--boots`, adds the host
-and kernel tests. x86 has no command for all its kernel tests alone. **It does not
-reach QEMU at present.** Three host tests fail, on main too. Two are
+and kernel tests. x86 has no command for all its kernel tests alone. At
+`cecb03fc`, three host tests prevented the command from reaching QEMU. Two were
 `sumi-config`'s `consoles_fit_the_memory` and
 `desktop_is_optional_and_only_windowd_keeps_registration`, both about the
 desktop's memory budgets. The third is xtask's `no_uid_gates`, since KuraFS
-stage 7. The command then stops with
-`xtask: host tests failed, kernel tests skipped`. The full `test` on aarch64 stops
-the same way. `test --boots` is not affected, because it runs no host tests.
+stage 7. The command stopped with
+`xtask: host tests failed, kernel tests skipped`. The full `test` on aarch64 stopped
+the same way. `test --boots` runs no host tests. Use `cargo xtask test --all-arch`
+for the complete suite on both architectures and its additional checks.
 
-The full x86 runs on record left these out. xtask has no option for that. It starts
+The earlier x86 milestone runs omitted those three tests. xtask has no option for that. It starts
 Cargo through the `CARGO` environment variable, so for these runs the variable named
 a small wrapper script outside the repository. The script added
 `--skip tests::<name>` for each of them to the plain `cargo test` and passed
@@ -373,7 +374,35 @@ No command runs the login boot alone.
 
 The runs are recorded in [the invariants](../../invariants.md#18-network-phase-11)
 and in the [open items](../../superpowers/plans/2026-12-19-sumi-phase11-followups.md).
-This page's author ran no guest boot.
+The milestone observations below were taken from the recorded runs.
+
+### Housekeeping, 23 December 2026
+
+The working changes based on `cecb03fc` passed both full per-architecture
+suites with `cargo xtask --arch x86_64 test --jobs 2` and
+`cargo xtask --arch aarch64 test --jobs 2`. Both ran the same code diff
+and every configured host test. Each reported 5,201 host tests passed,
+17 ignored and zero failures. x86 passed 474 normal kernel tests, 18
+expected panics and four individual kernel checks, with 78 timed boot
+cases in 1,994.0 s. ARM passed 458 normal kernel tests, 11 expected
+panics and four individual kernel checks, with 51 timed service boots
+in 1,654.6 s.
+
+Both resolutions of the terminal and graphical login passed on both
+architectures. The terminal checks follow the cascaded window positions
+and the command-draft prompt, and the graphical selection check moves
+the pointer clear of the compared text. The HD graphical login
+freezes its protected backdrop within the revised display quota.
+
+The separate `desktop-pressure --arch x86_64` qualification case remains
+open. The standard 128 MiB fixture refused the 8 MiB restore with
+`NO_SPACE`. An experiment with a 144 MiB disk restored the file. The scratch
+fill reached exhaustion, removed its files and committed its proof.
+The later Veto launch timed out. The stopped pool was clean, but the
+C source contained only its final line and no executable had been
+installed. The cause of the incomplete source is unverified. The
+fixture still uses 128 MiB. The additional all-architecture qualification
+checks have no fresh pass.
 
 ### Milestone 5, 22 December 2026
 
@@ -490,13 +519,15 @@ record each one.
 - **Screen-pixel timeouts.** `terminal` and `terminal-hd` (both
   architectures, step 49) and `graphical-hd` (x86, step 153) failed with
   `timed out waiting for screen pixels`. In milestone 4's last run x86's `terminal`
-  said `monitor timed out` at that step. The cause is not established. The
+  said `monitor timed out` at that step. The housekeeping checks above traced the failures to stale
+  window coordinates and the pointer covering the compared word. The
   same boots failed in milestone 3, `graphical-hd` then at step 150: three
   steps have been added before it.
 - **The admin box without its backdrop.** `graphical-hd` (aarch64) failed with
   `admin box: bare desk behind the dialog`, after `dispd` logged
-  `dialog backdrop: no memory, desk shown`. `desk-hd` logs that line too, and
-  passes.
+  `dialog backdrop: no memory, desk shown`. `desk-hd` logged that line too and
+  passed. The housekeeping graphical login adds 2,560 display frames and
+  passed the full backdrop check on both architectures.
 - **Kura boots, before stage 7 only.** `login-persist` (both architectures) and
   `rescue-export` and `rescue-export-pool` (aarch64) failed in every run before
   KuraFS stage 7 was merged, milestone 5's on `4ad9f760` included. They pass

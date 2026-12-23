@@ -264,7 +264,12 @@ console slots, both client families and the existing copy credits.
 candidate copies, plus its verified seat charge. Kernel memory remains
 34 MiB. Six console images and service overhead fit in 16,384 display
 pages. The VirtIO profile budgets 17,920 including the padded private
-scanout. Pixel loans charge the borrower's quota.
+scanout. Graphical login adds 2,560 display pages for a frozen HD
+dialog backdrop and allocator overhead, at both memory sizes. In the
+512 MiB graphical image the resulting minimum root-frame budget is
+95,104 for x86 VirtIO, 97,354 for ARM VirtIO and 95,818 for a linear
+display. These floors retain the 16,384-page margin. Pixel loans charge
+the borrower's quota.
 
 | Profile | Maximum windowd pages | 1280×800 slots | 1920×1200 slots |
 | --- | ---: | ---: | ---: |

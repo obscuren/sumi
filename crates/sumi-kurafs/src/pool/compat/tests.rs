@@ -993,6 +993,93 @@ fn a_provisioned_pool_cannot_claim_no_accounts() {
 }
 
 #[test]
+fn private_account_files_require_service_ownership() {
+    let mut p = provisioned();
+    let v = p.volume("service/accountd").unwrap().unwrap();
+    let file = p.lookup(v, ROOT_OBJ, b"passwd").unwrap().unwrap();
+    assert!(p.data_identity().is_ok());
+
+    for (uid, gid) in [(0, 1000), (1000, 0)] {
+        p.set_owner(v, file, uid, gid, 3 * S).unwrap();
+        p.commit(3 * S).unwrap();
+        refused_everywhere(&mut p, Incompatibility::Data);
+        assert!(p.data_identity().is_err());
+    }
+}
+
+#[test]
+fn private_desktop_files_require_the_storage_ownership() {
+    for (scoped, account_uid, owner_uid, accepts_other_group) in [
+        (false, 1000u32, 0, false),
+        (true, 0, 0, false),
+        (true, 1000, 1000, true),
+    ] {
+        let mut p = provisioned();
+        let storage = Owner {
+            mode: 0o700,
+            ..ROOT
+        };
+        let name = if scoped {
+            "desktop/state"
+        } else {
+            "service/appd"
+        };
+        let vol = p
+            .create_volume(name, [0x71; 16], VolumeKind::Service, storage, 1)
+            .unwrap();
+        let owner = Owner {
+            uid: owner_uid,
+            ..storage
+        };
+        let root = if scoped {
+            p.create(
+                vol,
+                ROOT_OBJ,
+                format!("user-{account_uid}").as_bytes(),
+                ObjKind::Dir,
+                owner,
+                1,
+            )
+            .unwrap()
+        } else {
+            ROOT_OBJ
+        };
+        let user = p
+            .create(
+                vol,
+                root,
+                format!("{account_uid}").as_bytes(),
+                ObjKind::Dir,
+                owner,
+                1,
+            )
+            .unwrap();
+        let mut record = b"SAH1".to_vec();
+        record.extend(account_uid.to_le_bytes());
+        record.extend(blake3::hash(&record).as_bytes());
+        let file = private_file(&mut p, vol, user, b"handlers", &record, owner_uid);
+        p.commit(3 * S).unwrap();
+        assert!(p.data_identity().is_ok());
+        assert_eq!(p.trial_refusal(TrialChoice::Try(TRY)), None);
+
+        p.set_owner(vol, file, owner_uid, 42, 4 * S).unwrap();
+        p.commit(4 * S).unwrap();
+        if accepts_other_group {
+            assert!(p.data_identity().is_ok());
+            assert_eq!(p.trial_refusal(TrialChoice::Try(TRY)), None);
+        } else {
+            refused_everywhere(&mut p, Incompatibility::Data);
+            assert!(p.data_identity().is_err());
+        }
+
+        p.set_owner(vol, file, 42, 0, 5 * S).unwrap();
+        p.commit(5 * S).unwrap();
+        refused_everywhere(&mut p, Incompatibility::Data);
+        assert!(p.data_identity().is_err());
+    }
+}
+
+#[test]
 fn desktop_storage_checks_the_envelopes_and_does_not_read_app_files() {
     for scoped in [true, false] {
         let mut p = provisioned();

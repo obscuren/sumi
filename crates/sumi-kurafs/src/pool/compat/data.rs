@@ -33,6 +33,32 @@ struct Home {
     gid: u32,
 }
 
+/// Expected ownership of a private record in the stored service schema.
+/// Service records require both numeric IDs; other desktop scopes require
+/// their recorded user, with no restriction on the file's group.
+#[derive(Clone, Copy)]
+struct PrivateOwnership {
+    uid: u32,
+    gid: Option<u32>,
+}
+
+impl PrivateOwnership {
+    const SERVICE: Self = Self {
+        uid: 0,
+        gid: Some(0),
+    };
+
+    fn scoped(uid: u32) -> Self {
+        if uid == Self::SERVICE.uid {
+            // A desktop scope owned by the service identity keeps the
+            // same group requirement as the service-owned store.
+            Self::SERVICE
+        } else {
+            Self { uid, gid: None }
+        }
+    }
+}
+
 impl<D: Disk> Pool<D> {
     /// A trial changes no home binding. A new disk can legitimately lack
     /// homes until its first login. A bare, unprovisioned engine pool can
@@ -167,7 +193,7 @@ impl<D: Disk> Pool<D> {
             if !seen.insert(e.obj) {
                 return None;
             }
-            let size = self.private_file(vol, ROOT_OBJ, &e, 0)?;
+            let size = self.private_file(vol, ROOT_OBJ, &e, PrivateOwnership::SERVICE)?;
             if e.name == b"last-login" {
                 if history.is_some() || size > files::HISTORY_BYTES_MAX as u64 {
                     return None;
@@ -195,12 +221,18 @@ impl<D: Disk> Pool<D> {
         Some(out)
     }
 
-    fn private_file(&mut self, vol: VolId, dir: ObjId, e: &DirEntry, uid: u32) -> Option<u64> {
+    fn private_file(
+        &mut self,
+        vol: VolId,
+        dir: ObjId,
+        e: &DirEntry,
+        ownership: PrivateOwnership,
+    ) -> Option<u64> {
         let st = self.stat(vol, e.obj).ok()?;
         (e.kind == ObjKind::File
             && st.kind == ObjKind::File
-            && st.uid == uid
-            && (uid != 0 || st.gid == 0)
+            && st.uid == ownership.uid
+            && ownership.gid.is_none_or(|gid| st.gid == gid)
             && st.mode == 0o600
             && st.nlink == 1
             && self.lookup(vol, dir, &e.name).ok()?? == e.obj)

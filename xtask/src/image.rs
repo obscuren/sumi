@@ -691,11 +691,11 @@ impl DesktopBudget {
         let expanded = graphical && memory == crate::desktop_memory::Memory::EightGiB;
         Self {
             expanded,
-            // The expanded login keeps five consoles and the log screen
+            // Graphical login keeps five consoles and the log screen
             // live while dispd freezes a protected dialog backdrop. Allow
             // 2250 pages for its HD copy and 310 for allocator and font
-            // overhead. The 512 MiB profile keeps its measured floor.
-            display: (if virtio { 17_920 } else { 16_384 }) + if expanded { 2560 } else { 0 },
+            // overhead, including in the low-memory graphical profile.
+            display: (if virtio { 17_920 } else { 16_384 }) + if graphical { 2560 } else { 0 },
             window: if compact {
                 11_320
             } else if expanded {
@@ -2253,10 +2253,15 @@ mod tests {
                     assert_eq!(frames("dispd"), budget.display);
                     // The graphical login must still take its own private
                     // 1920 × 1200 copy while all console slots are live.
-                    if expanded {
-                        let base = if gpu { 17_920 } else { 16_384 };
-                        assert!(frames("dispd") >= base + 2250);
-                    }
+                    // This includes the HD copy's 2,250 pages and the
+                    // additional allocator and font overhead.
+                    let display_cap = match (graphical, gpu) {
+                        (true, true) => 20_480,
+                        (true, false) => 18_944,
+                        (false, true) => 17_920,
+                        (false, false) => 16_384,
+                    };
+                    assert_eq!(frames("dispd"), display_cap);
                     assert!(frames("dispd") >= 6 * 2194 + 1792 + if gpu { 2400 } else { 0 });
                     assert_eq!(
                         node("dispd").limits.reserve_frames,
@@ -2289,10 +2294,28 @@ mod tests {
                         + frames("logscreen")
                         + (1..=5).map(|i| frames(&format!("console{i}"))).sum::<u64>();
                     assert!(total + 16_384 <= budget.floor());
+                    if graphical && memory == Memory::Low {
+                        let floor = match (guest, gpu) {
+                            (_, false) => 95_818,
+                            (crate::guest::Guest::X86, true) => 95_104,
+                            (crate::guest::Guest::Arm, true) => 97_354,
+                        };
+                        assert_eq!(budget.floor(), floor);
+                    }
+                    // Bootloader memory reclamation leaves room for the
+                    // graphical backdrop within these low-memory bounds.
+                    // The guest boot checks that the actual root has at
+                    // least the selected profile's floor.
                     assert!(
                         budget.floor()
                             <= if memory == Memory::EightGiB {
                                 7 * 1024 * 1024 * 1024 / 4096
+                            } else if graphical {
+                                if guest == crate::guest::Guest::Arm {
+                                    98_000
+                                } else {
+                                    96_000
+                                }
                             } else if guest == crate::guest::Guest::Arm {
                                 96_000
                             } else if gpu {

@@ -27,15 +27,21 @@ pub(crate) fn check(
     };
     let (first, second, restored) = (shot("first"), shot("second"), shot("restored"));
     let launcher = dir.join("terminal-launcher.ppm");
-    let center = if large { (960, 600) } else { (640, 400) };
+    let launcher_origin = if large { (710, 220) } else { (390, 147) };
     let siblings = dir.join("siblings.ppm");
+    let first_strip = (112, 228);
+    let wider_second_strip = (470, 228);
+    let taller_second_strip = (340, 324);
+    let wider_colour = [0x30, 0x4b, 0x61];
+    let taller_colour = [0x6a, 0x40, 0x4a];
     let title = dir.join("first-title.ppm");
     let switched = dir.join("first-switched.ppm");
     let exposed = dir.join("first-exposed.ppm");
     let returned = dir.join("first-returned.ppm");
     let pixels = dir.join("loan.ppm");
     let resized = dir.join("loan-resized.ppm");
-    let original = (100, 108, 720, 440);
+    // The borrower runs in the second Suzuri, cascaded 32 pixels down and right.
+    let borrower_content = (132, 140, 720, 440);
     let tiled = if large {
         (4, 28, 952, 1168)
     } else {
@@ -153,7 +159,7 @@ pub(crate) fn check(
             text: "borrower presenting",
         },
         Within(4),
-        capture_sample(&pixels, original),
+        capture_sample(&pixels, borrower_content),
         Monitor("sendkey ctrl-alt-f1"),
         Expect {
             tag: "dispd",
@@ -441,14 +447,15 @@ pub(crate) fn check(
         Within(4),
         launcher_face(&launcher, large),
         Monitor("sendkey tab"),
-        // The first glyph of Command draft replaces Programs here.
+        // The draft's dollar prefix replaces the program search chevron.
+        // Wait for a solid ink pixel in its top stroke before typing.
         Within(4),
         Screendump {
             capture: &launcher,
             wait_for: Some(qemu::PixelMatch {
-                reference: qemu::PixelSource::Solid([0x26, 0x26, 0x24]),
+                reference: qemu::PixelSource::Solid([0x55, 0x54, 0x50]),
                 from: (0, 0),
-                to: (center.0 - 209, center.1 - 136),
+                to: (launcher_origin.0 + 20, launcher_origin.1 + 18),
                 alternate: None,
                 size: (1, 1),
             }),
@@ -484,16 +491,17 @@ pub(crate) fn check(
             tag: "appd",
             text: "two direct siblings visible",
         },
-        // Only the wider child reaches x=440. Only the taller child
-        // reaches y=324. Check both strips in the same captured frame.
+        // The first window exposes a left strip. The cascaded second window
+        // extends to the right if wider or below if taller. Either can map first.
+        // Check both strips in the same captured frame.
         Within(4),
         Screendump {
             capture: &siblings,
             wait_for: Some(qemu::PixelMatch {
-                reference: qemu::PixelSource::Solid([0x30, 0x4b, 0x61]),
+                reference: qemu::PixelSource::Solid(wider_colour),
                 from: (0, 0),
-                to: (440, 228),
-                alternate: None,
+                to: first_strip,
+                alternate: Some(wider_second_strip),
                 size: (1, 1),
             }),
         },
@@ -541,11 +549,15 @@ pub(crate) fn check(
     )?;
     let bytes = std::fs::read(siblings).map_err(|e| e.to_string())?;
     let (width, height, rgb) = qemu::ppm(&bytes)?;
-    let at = (324 * width + 340) * 3;
-    if width <= 340 || height <= 324 || rgb[at..at + 3] != [0x6a, 0x40, 0x4a] {
-        return Err("missing taller sibling at (340,324)".into());
+    let matches = |(x, y): (usize, usize), colour: [u8; 3]| {
+        width > x && height > y && rgb[(y * width + x) * 3..][..3] == colour
+    };
+    if !(matches(first_strip, wider_colour) && matches(taller_second_strip, taller_colour)
+        || matches(first_strip, taller_colour) && matches(wider_second_strip, wider_colour))
+    {
+        return Err("missing wider or taller sibling in the same capture".into());
     }
-    check_pixels(&pixels, original)?;
+    check_pixels(&pixels, borrower_content)?;
     check_pixels(&resized, tiled)
 }
 

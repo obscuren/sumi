@@ -560,7 +560,7 @@ They use separate disks and never load `conf/accounts.local`.
 | `SUMI_LOGIN_SOAK=1 cargo xtask desktop --login --headless --timeout 450` | After the second boot, alternate the two test accounts for 12 more sessions. Check each terminal redraw, snap, restore, logout and resource drain. |
 | `cargo xtask shutdown-boot` | Refusal, cancellation, reboot and an unsynced file read back after power-off |
 | `cargo xtask desktop-power` | Session menu, Fude countdown, warm restart, second login and power-off. Restarts from the lock screen: with nothing unsaved, cancelled while an app refuses, and forced |
-| `cargo xtask test --jobs 4` | Full project regression. Stops at the host tests at present: see [the guest network checks](engineering/networking/guest-network-checks.md#run-and-record). |
+| `cargo xtask test --jobs 2` | Run the host, kernel and guest tests for one architecture. See [the recorded runs on both architectures](engineering/networking/guest-network-checks.md#housekeeping-23-december-2026). |
 
 The default desktop command without `--login` exercises the isolated
 window tests. The editor, gallery, extension and reader tests are

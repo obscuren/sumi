@@ -1972,7 +1972,9 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
             } else if node.name == "appd" {
                 assert!(live);
                 assert_eq!(node.ns, ["/boot", "/bin", "/tmp", "/admin/window/admission", "/admin/display/consent"]);
-                assert_eq!(exact(node.limits.frames), 2064);
+                // The tray exercise adds a panel job to the isolated launcher (K2).
+                assert_eq!(exact(node.limits.frames), 3088);
+                assert_eq!(exact(node.limits.kernel_bytes), 11 << 20);
             } else {
                 for keep in &node.ns {
                     assert!(!matches!(
@@ -3323,6 +3325,11 @@ fn consoles_fit_the_memory() {
     const LOG_SCREEN_FRAMES: u64 = 7168;
     const SUPERVISOR_FRAMES: u64 = 5 * CONSOLE_FRAMES + 2048;
     const OTHERS_MIN: u64 = 16384;
+    // xtask's DesktopBudget::floor for the 512 MiB scripted profiles without
+    // VirtIO GPU: 32,768 console frames, 4,096 devd, 16,384 dispd, 13,570
+    // windowd, 8,008 for the larger client set (desktop), and 16,384 spare.
+    // The runner checks the generated profiles and the actual boot's floor.
+    const SCRIPTED_DESKTOP_FRAMES: u64 = 91_210;
     for (name, text) in [
         ("desktop.conf", DESKTOP_CONFIG),
         ("terminal.conf", TERMINAL_CONFIG),
@@ -3392,9 +3399,12 @@ fn consoles_fit_the_memory() {
             } else {
                 0
             };
-        // The extra guest binaries in the disposable desktop image occupy
-        // physical frames. Check its measured floor separately from normal.
-        let floor = if matches!(name, "desktop.conf" | "terminal.conf") { 91_008 } else { ROOT_FRAMES };
+        // Both scripted desktop and terminal boots require the same floor.
+        let floor = if matches!(name, "desktop.conf" | "terminal.conf") {
+            SCRIPTED_DESKTOP_FRAMES
+        } else {
+            ROOT_FRAMES
+        };
         assert!(
             taken + OTHERS_MIN <= floor,
             "{name}: {taken} frames of {floor}"

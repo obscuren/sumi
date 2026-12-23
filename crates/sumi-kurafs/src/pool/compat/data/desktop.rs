@@ -3,7 +3,7 @@
 //! policy entries, grants and placements. The app-specific files inside
 //! `state-<installation>` are opaque user data and are never opened here.
 
-use super::{DirEntry, Disk, ObjId, ObjKind, Pool, ROOT_OBJ, VolId};
+use super::{DirEntry, Disk, ObjId, ObjKind, Pool, PrivateOwnership, ROOT_OBJ, VolId};
 use alloc::collections::BTreeSet;
 use alloc::string::ToString;
 use sumi_proto::window::placement::Placement;
@@ -35,10 +35,16 @@ impl<D: Disk> Pool<D> {
                     if account(&sub.name)? != uid {
                         return None;
                     }
-                    p.app_directory(vol, sub.obj, uid, uid, left)
+                    p.app_directory(vol, sub.obj, uid, PrivateOwnership::scoped(uid), left)
                 })
             } else {
-                p.app_directory(vol, e.obj, account(&e.name)?, 0, left)
+                p.app_directory(
+                    vol,
+                    e.obj,
+                    account(&e.name)?,
+                    PrivateOwnership::SERVICE,
+                    left,
+                )
             }
         })
     }
@@ -48,11 +54,11 @@ impl<D: Disk> Pool<D> {
         vol: VolId,
         dir: ObjId,
         uid: u32,
-        owner: u32,
+        ownership: PrivateOwnership,
         left: &mut usize,
     ) -> Option<()> {
         let st = self.stat(vol, dir).ok()?;
-        if st.kind != ObjKind::Dir || st.uid != owner {
+        if st.kind != ObjKind::Dir || st.uid != ownership.uid {
             return None;
         }
         self.walk_store(vol, dir, left, |p, e, _| {
@@ -62,7 +68,7 @@ impl<D: Disk> Pool<D> {
                     && id
                         .iter()
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                    && (st.kind, st.uid, st.mode) == (ObjKind::Dir, owner, 0o700))
+                    && (st.kind, st.uid, st.mode) == (ObjKind::Dir, ownership.uid, 0o700))
                     .then_some(());
             }
             // Bounds, tags and UID fields match appd's policy/store.rs,
@@ -74,7 +80,7 @@ impl<D: Disk> Pool<D> {
                 b"reopen" => (b"SUMIRE\0\x01", 8192),
                 _ => return None,
             };
-            let len = p.private_file(vol, dir, &e, owner)?;
+            let len = p.private_file(vol, dir, &e, ownership)?;
             if len > limit {
                 return None;
             }

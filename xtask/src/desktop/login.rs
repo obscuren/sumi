@@ -500,13 +500,15 @@ pub(crate) fn check_machine(
             wait_for: Some(active_title((132, 119))),
         },
         Type("printf '\\033[2J\\033[Hsuminine\\n'\n"),
-        // The source cells must already contain the word before selection.
+        // Keep the software pointer outside the source cells before comparing
+        // the complete word. Move back to its selection origin afterwards.
+        Monitor("mouse_move -32 0"),
         Within(4),
         Screendump {
             capture: &source,
             wait_for: Some(word_at((140, 148))),
         },
-        Monitor("mouse_move 8 11"),
+        Monitor("mouse_move 40 11"),
         Monitor("mouse_button 1"),
         Monitor("mouse_move 56 0"),
         Monitor("mouse_button 0"),
