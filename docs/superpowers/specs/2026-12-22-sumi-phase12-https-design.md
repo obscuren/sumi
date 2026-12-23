@@ -294,3 +294,10 @@ The owner approved the text before these changes. None of them changes a decisio
    text would have let an empty file block nothing.
 10. A service that uses TLS keeps `/etc`, not `/etc/certs` alone (5.3): `init` refuses the latter.
 11. One more message, for TLS failures the table did not name (5.5).
+12. A block has a limit (5.1, the end of "Blocked wins over trusted"). It goes by the key of an authority in the chain. If a
+    trusted authority signed the same go-between key, its sites are still accepted until that key is
+    blocked too.
+13. More damaged files are refused (5.2): one with a NUL byte, or with `BEGIN CERTIFICATE` or
+    `END CERTIFICATE` outside a pair.
+14. `kurafsd` and `ramfsd` wait up to 4 s for the date. 4.3 keeps the old limit, 2 s, but `clockd` may
+    take up to 3.2 s to set it.

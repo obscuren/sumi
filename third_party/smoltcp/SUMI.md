@@ -10,14 +10,16 @@ milestone 2: `user-std/netd`). Sumi's own network code lives in `user-std/netd` 
 - Vendored: 2026-12-20, from the crate as published on crates.io (sha256
   `b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f`, the index's checksum;
   the pin is recorded on the build machine in `.superpowers/fetched/PINS.md`), every file,
-  **byte for byte**: commit `b1a5c0d`. The crate's own `.gitignore` hides its `Cargo.lock`,
+  **byte for byte**, in a commit of its own. The folder in it is git's tree
+  `211b540317f270c0641b6de15536a148c4573d2b`: made of the content, so a rebase keeps it. The
+  crate's own `.gitignore` hides its `Cargo.lock`,
   which was added anyway; it is upstream's and unused (`user-std/Cargo.lock` decides). No file
   ends its lines with CR LF; `.gitattributes` marks the tree `-text` all the same, so git
   keeps every byte whatever `core.autocrlf` says.
 
 ## The check (invariant T10)
 
-    git diff b1a5c0d -- third_party/smoltcp
+    git diff 211b540317f270c0641b6de15536a148c4573d2b HEAD:third_party/smoltcp
 
 shows every change Sumi made to upstream's release, and nothing else: today only this file.
 Each change is listed below; a change that is not listed here is a mistake.
@@ -59,5 +61,6 @@ None.
 ## Updating
 
 Copy the new release over this tree in one commit (byte for byte, as above), then apply the
-changes above again in a second one, and put the new vendor commit's hash in this file and in
-invariant T10 (`docs/invariants.md`).
+changes above again in a second one. Put the id of the new release's tree in this file and in
+invariant T10 (`docs/invariants.md`): `git rev-parse COMMIT:third_party/smoltcp`, where COMMIT is
+the first of the two.

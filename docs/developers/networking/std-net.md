@@ -492,9 +492,8 @@ the search for a grant, the timeouts and the wait for room in a UDP send.
 
 **In a guest.** `user-std/stdnet` checks this page's behavior in the login
 boot: [the guest network checks](../../engineering/networking/guest-network-checks.md)
-list its cases. All but `write_vectored`, which is newer, held on 22 December 2026,
-on x86 and aarch64, with the code of commit `4ad9f760`. On 23 December 2026 all of
-them, `write_vectored` included, held in a `fude-net` boot on aarch64. No check
+list its cases. All of them held on 23 December 2026, on x86 and aarch64, with the
+code of commit `25b58573`. No check
 ends `netd` under a program that uses `std::net`. None makes a `bind` lose its
 grant, or `netd` run out of room at the moment a program starts to listen.
 

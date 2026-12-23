@@ -72,6 +72,11 @@ the same meaning. It refuses any other option.
 | `netd` is not running | `the network service is not running, or still starting` | `the network service is not running, is still starting, or has no room now` |
 | It cannot be opened for another reason | `/svc/net: STATUS` | The reason, such as `Permission denied` |
 
+  `fetch` with an `https` URL first reads whom to trust. Where the view lacks
+  `/etc/certs` too, as under Fude's `only` without `net`, it says
+  `cannot use /etc/certs/trusted: REASON` instead (with `--ca-cert`,
+  `/etc/certs/blocked`).
+
 - **No name service.** `host` talks only to `dnsd`, through `/svc/dns`, and
   prints neither of those two messages. Without `dnsd` it says
   `;; no servers could be reached`. `nc` and `fetch` look a name up before they

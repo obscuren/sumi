@@ -10,8 +10,9 @@ This is a vendored copy of ring 0.17.14, the cryptography under `rustls` in `sum
   not in upstream's repository, `pregenerated/`).
 - Vendored: 2026-12-23, from the crate as published on crates.io (sha256
   `a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7`, the index's checksum),
-  every file (391), **byte for byte**: commit `f17a0984`. The crate has no
-  `.gitignore`, and no rule of this repository hides any of its files. Its `Cargo.lock` is
+  every file (391), **byte for byte**, in a commit of its own. The folder in it is git's tree
+  `1b13f04bce36551a106cccbd8b403f4b2035f02e`: made of the content, so a rebase keeps it. The
+  crate has no `.gitignore`, and no rule of this repository hides any of its files. Its `Cargo.lock` is
   upstream's and unused (`user-std/Cargo.lock` decides). No text file ends its lines with
   CR LF; `.gitattributes` marks the tree `-text` all the same, so git keeps every byte
   whatever `core.autocrlf` says.
@@ -20,7 +21,7 @@ This is a vendored copy of ring 0.17.14, the cryptography under `rustls` in `sum
 
 ## The check (invariant T11)
 
-    git diff f17a0984 -- third_party/ring
+    git diff 1b13f04bce36551a106cccbd8b403f4b2035f02e HEAD:third_party/ring
 
 shows every change Sumi made to upstream's release, and nothing else: today the three lines
 below and this file. A change that is not listed here is a mistake.
@@ -89,5 +90,6 @@ of each build that uses ring, or the old objects stay. For `cargo xtask` these a
 `target/user-std-host` (the tests on the Mac).
 
 Copy the new release over this tree in one commit (byte for byte, as above), then apply the
-changes above again in a second one, and put the new vendor commit's hash in this file and in
-invariant T11 (`docs/invariants.md`).
+changes above again in a second one. Put the id of the new release's tree in this file and in
+invariant T11 (`docs/invariants.md`): `git rev-parse COMMIT:third_party/ring`, where COMMIT is
+the first of the two.

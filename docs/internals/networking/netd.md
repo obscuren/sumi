@@ -735,8 +735,8 @@ its step for them since, on both architectures and on the same day: ten pings
 to 10.0.2.99, which nobody has, were all lost and none was refused, and the
 `fetch` right after them reached 10.0.2.101.
 
-ACKs without a delay on `lo` came later still. The `fude-net` boot passed with them
-on aarch64 on 23 December 2026. The
+ACKs without a delay on `lo` came later still. The login and `fude-net` boots passed
+with them on x86 and on aarch64 on 23 December 2026. The
 [guest network checks](../../engineering/networking/guest-network-checks.md#phase-12-23-december-2026)
 have the times before and after. No boot holds a limit on them.
 

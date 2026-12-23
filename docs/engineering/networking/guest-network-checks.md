@@ -219,11 +219,13 @@ These lines fail the login boot:
 - `init` logging that `netcheck`, `dnscheck`, `dnsfake`, `httpfake`, `ncpeer`,
   `tlsfake`, `stdnet`, `stdnet-nonet` or `dnsd` crashed;
 - `netcheck: no network card` and `dnscheck: no DNS server`. These mean an
-  undetected card, not a slow one.
+  undetected card, not a slow one;
+- `clockd: the date is not known` and `clockd: cannot set the clock`, or `init`
+  logging that `clockd` crashed.
 
-The lines of `httpfake`, `ncpeer` and `tlsfake` fail `fude-net` too. A tool that prints
-something else than expected fails its step after 60 s, and its real lines are
-among the last ones shown.
+`clockd`'s lines and those of `httpfake`, `ncpeer` and `tlsfake` fail `fude-net` too.
+A tool that prints something else than expected fails its step after 60 s, and its
+real lines are among the last ones shown.
 
 A failing step names itself, as in `netcheck: FAIL <step>: <reason>`. The
 step names are `lease`, `ping`, `loopback tcp`,
@@ -427,40 +429,40 @@ checks have no fresh pass.
 
 ### Phase 12, 23 December 2026
 
-These runs came before the branch was rebased, so their commits are not in `main`.
-Both architectures ran `test --boots` with the kernel's clock and `https` (the
-code of `706794b1` with `tlsfake`), under TCG and three boots at a time: aarch64 in 1135.0 s, x86 in 1107.4 s. On each, 46
-passed. `graphical-hd`, `terminal` and `terminal-hd` failed, as in the list
-[below](#failures-you-can-expect-that-are-not-networkings). All kernel tests
-passed on aarch64. On x86 the six that touch the clock were run, each in a boot
-of its own, and passed.
+Both architectures ran with the code of `25b58573`, under TCG, three boots at a
+time. aarch64 ran every kernel test and then `test --boots`, and all passed: 461
+normal kernel tests, 11 expected panics, the four checks that need a boot of their own,
+and every boot (1222.6 s). x86 ran the full `test` (1517.8 s): 5,350 host tests
+passed and 17 were ignored, 477 normal kernel tests, 18 expected panics and the
+four checks passed, and so did every boot but `graphical-hd`
+([below](#failures-you-can-expect-that-are-not-networkings)).
 
 - **The clock.** `clockd` logged the date in every boot: that day's, or in
   `login-accounts` the one the boot sets. `selftest wall_clock passed` came in
-  the services boot. In `fude-keys`, `uptime` gave the real year under
-  `only /tmp` and under `only net`.
-- **Login boot** (110.6 s and 129.6 s). `fetch` got `sumi tls ok` from port 8443. It
-  refused 8444 to 8447, each with its own message, and removed the page that 8448
-  cut short. Without `--ca-cert` it did not trust 8443. `net sockets -a` listed
-  all six ports. Free frames at the start: 107,129 on x86, where
-  the boot fails below 107,000, and 107,502 on aarch64.
-- **`fude-net`** (125.6 s and 120.4 s). 8 MiB came whole over `https`, twice. An
+  the services boot. In `fude-keys` and in the desktop terminal, `uptime` gave the real
+  year.
+- **Login boot** (aarch64 110.6 s, x86 110.3 s). `fetch` got `sumi tls ok` from port
+  8443. It refused 8444 to 8447, each with its own message, and removed the page that
+  8448 cut short. Without `--ca-cert` it did not trust 8443. `tlsfake` logged the
+  alert of the table above for each. `net sockets -a` listed all six ports. The root job
+  had 107,127 frames on x86, where the boot fails below 107,000, and 107,501 on aarch64.
+- **`fude-net`** (aarch64 125.4 s, x86 116.7 s). 8 MiB came whole over `https`, twice. An
   authority was added with `sudo tee` and the page came, also under `only net`.
   Then it was blocked, and the page was refused, also with `--ca-cert` and under
   `only net`.
-- **Speed.** `/big` took 3058 ms on aarch64 and 3081 ms on x86. The cause was
-  delayed ACKs on `lo` ([`netd`](../../internals/networking/netd.md#loopback-and-the-machines-own-address)).
-  After the fix, `fude-net` ran again alone on aarch64, with the Mac's own CPU
-  (HVF), and passed. There `/big` took 139 ms, against 3078 ms and 3113 ms before the
-  fix. x86 was not part of that run. These times are measurements: they depend on
-  the machine, and no boot checks them. The host test
-  `loopback_bulk_never_waits_for_a_delayed_ack` guards the cause.
-- **Alerts.** In the runs above, `tlsfake` logged `unexpected end of file` for each
-  server that `fetch` refused: `write_vectored` sent only its first buffer, so the
-  alert stayed behind. With that changed, `fude-net` ran once more alone on aarch64
-  (HVF) and passed. `stdnet` logged `write_vectored ok`, `tlsfake` logged `UnknownCA`
-  once and `CertificateUnknown` three times, and `/big` took 132 ms. That run did not
-  cover the login boot's wait for the alerts, nor x86.
+- **Speed.** `/big`, 8 MiB, took 142 ms on x86 and 1409 ms on aarch64, both under TCG.
+  With the Mac's own CPU (HVF) it took 135 ms on aarch64, in a `fude-net` boot alone.
+  These times are measurements: they depend on the machine, and no boot checks them.
+
+Two faults showed in earlier runs of the same day, on the branch before its last
+rebase (those commits are not in `main`):
+
+- `/big` took about 3.1 s on both architectures. The cause was delayed ACKs on `lo`
+  ([`netd`](../../internals/networking/netd.md#loopback-and-the-machines-own-address)).
+  The host test `loopback_bulk_never_waits_for_a_delayed_ack` guards it.
+- `tlsfake` logged `unexpected end of file` for each server that `fetch` refused.
+  `write_vectored` sent only its first buffer, so the alert stayed behind. The login
+  boot now waits for the alerts.
 
 ### Milestone 5, 22 December 2026
 
@@ -580,6 +582,14 @@ record each one.
   window coordinates and the pointer covering the compared word. The
   same boots failed in milestone 3, `graphical-hd` then at step 150: three
   steps have been added before it.
+- **`graphical-hd` types before the window has switched.** On x86 it failed in the full
+  run of phase 12 with `timed out waiting for screen pixels` (`switched.ppm`), and once
+  more alone, waiting for `mapped: 2`. Near its end the first login sends Super-Tab, waits a
+  fixed 430 ms and types `exit`. When the switch takes longer, the first letters are
+  lost, so the terminal stays open and the windows that come back are not the expected ones. In
+  the first failure, `before-lock-menu.ppm` shows `command not found: xit`. Alone it passed 7
+  times of 8 with phase 12 and 5 of 5 on `5ea70a4f`, without it. In the runs that
+  passed, the switch took as long on both. aarch64 passed.
 - **The admin box without its backdrop.** `graphical-hd` (aarch64) failed with
   `admin box: bare desk behind the dialog`, after `dispd` logged
   `dialog backdrop: no memory, desk shown`. `desk-hd` logged that line too and

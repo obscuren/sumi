@@ -1,5 +1,5 @@
 //! `tlsfake`: an `https` server for the guest checks of `fetch` (phase 12 part B, Task 6), on
-//! loopback, which needs no listen grant (invariant NET4). It is in the login image only.
+//! loopback, which needs no listen grant (invariant NET4). It is in the test images only.
 //!
 //! Each of [`SITES`] is a port with a fault of its own, or none. They are asked for as
 //! `127.0.0.1`. All give the same pages:

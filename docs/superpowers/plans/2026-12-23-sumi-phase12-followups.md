@@ -41,6 +41,13 @@ Open items from part A (the kernel's wall clock) and part B (TLS) and their revi
 - **`fetch https://…` under `only` without `net` blames the wrong thing.** It says `cannot use
   /etc/certs/trusted: …` (with `--ca-cert`, `/etc/certs/blocked`), because it reads the files before it
   asks for the network. The person should hear that there is no network.
+- **A certificate file has no size limit.** `sumi-tls` reads each file whole (`trust.rs`, `read_file`).
+  A huge file in `/etc/certs`, or an endless one given to `--ca-cert`, fills the program's memory up to
+  its limit. Only an admin or the person who runs `fetch` can cause it, never a server. Refuse a
+  file above a few MiB.
+- **The filter for a server's text exists twice:** `plain` and `SHOWN_MAX` in `sumi-tls/src/error.rs` and
+  in `tools/src/http.rs`. It keeps a server's terminal commands off the screen, so a fix to one must
+  reach the other. Give them one home.
 
 ## Speed
 
@@ -56,10 +63,20 @@ Open items from part A (the kernel's wall clock) and part B (TLS) and their revi
   handshake, so it may wait once per connection for the server's ACK. `set_nodelay(true)` would end
   that. Read in the code, not measured.
 - **Many small buffers in one `write_vectored` cost a system call each.** `TcpStream` says that it takes
-  several buffers, so a `BufWriter` no longer copies small ones together first. The data is right. If it
+  several buffers, so a `BufWriter` passes a call straight on when its buffers together reach its
+  capacity, however small each one is. The data is right. If it
   ever matters, copy small buffers into one block before the call.
+
+## For the desktop's work
+
+- **Keys typed while Super-Tab switches windows can be lost.** The `graphical-hd` boot
+  sends Super-Tab and types `exit` 430 ms later. When the switch took longer, the terminal
+  got `xit`. Decide whether `windowd` should keep such keys for the new window.
+- **That boot should wait for the switch, not for 430 ms** (`xtask/src/desktop/login.rs`, before
+  `Type("exit\n")`): for the active title, as it does at `switched-drag.ppm`. Until then it fails
+  now and then on x86 (2 of 9 runs on 23 December 2026).
 
 ## Memory
 
-- **The login boot on x86 is close to its floor.** It had 107,129 free frames at the start on 23 December
-  2026, and fails below 107,000 (`ROOT_FRAMES_FLOOR`). Phase 12 cost 11 of them.
+- **The login boot on x86 is close to its floor.** Its root job had 107,127 frames on 23 December 2026, and
+  the boot fails below 107,000 (`ROOT_FRAMES_FLOOR`).

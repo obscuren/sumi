@@ -362,7 +362,8 @@ they need the owner's go and the shared QEMU lock.
   alert with which `fetch` tells `tlsfake` why it refused it. The `fude-net`
   boot fetches 8 MiB, then adds the test authority with `sudo tee`, blocks it, and
   tries again each time, also under `only net` (NET12 to NET14). `tlsfake` and
-  the test authority are in the login image only.
+  the test authority are in the login image and in the Doom boot's, which is made
+  from it. No image for users has them.
 
 A regression shows up in one of the following ways:
 
