@@ -11,6 +11,7 @@ mod document;
 pub use document::{DOCUMENT_MAX, Document, NAME_MAX, UNNAMED, deliverable, label};
 pub mod permissions;
 pub mod termination;
+pub mod tool;
 pub const CONTEXT: u32 = 0x1500;
 pub const READY: u32 = 0x1501;
 pub const DELIVER: u32 = 0x1502;

@@ -109,7 +109,7 @@ pub const PUMP_CHUNK: usize = 32 * 1024;
 
 /// The most descriptors from 3 up a program is given (phase 7.6 spec §5.5.4): past that its
 /// start is refused ([`too_many_fds`]). With [`FIXED_HANDLES`] they fit one spawn's
-/// `SPAWN_MAX_HANDLES` (64): 8 + 32 = 40.
+/// `SPAWN_MAX_HANDLES` (64): 11 + 32 = 43.
 pub const FDS_PASSED_MAX: usize = 32;
 
 /// Which of a start-up's handle names a Fude takes as its descriptors from 3 up (`given_fds`;
@@ -152,9 +152,12 @@ pub fn given_fd_names<'a>(
 }
 
 /// The handles a program may be started with besides its descriptors from 3 up (pre-flight
-/// A24): the pipeline's `job`, its view `ns`, its console connection `tty`, the `session`,
-/// `std`'s own `ctl`, and `fd:0`-`fd:2`.
-pub const FIXED_HANDLES: [&str; 8] = ["job", "ns", "tty", "session", "ctl", "fd:0", "fd:1", "fd:2"];
+/// A24): the pipeline's `job`, its view `ns`, its console connection `tty`, the `session`, its
+/// window channel `direct`, an `&` list's `list`, the desktop connection `apps` of `open`,
+/// `tell` and `security`, `std`'s own `ctl`, and `fd:0`-`fd:2`. No program gets all of them.
+pub const FIXED_HANDLES: [&str; 11] = [
+    "job", "ns", "tty", "session", "direct", "list", "apps", "ctl", "fd:0", "fd:1", "fd:2",
+];
 
 /// The status of a start refused for its descriptors (bash's "cannot execute").
 const REFUSED_STATUS: u8 = 126;

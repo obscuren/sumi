@@ -18,9 +18,17 @@ use sumi_rt::{
 mod clients;
 mod commands;
 mod kura;
+mod tools;
 use appd::admission::shell::{Event, Listener};
 use sumi_exchange::link::{Link, PREFIX};
 const CONSOLE: u64 = 3 << 60;
+/// Each kind of connection has its own range of port keys, in this order.
+/// Below them all are the applications, with twice a serial under 1 << 60.
+const _: () = {
+    use appd::tool::KEYS;
+    assert!(1 << 61 <= commands::SHELLS && commands::SHELLS < KEYS.start);
+    assert!(KEYS.start < KEYS.end && KEYS.end == CONSOLE && CONSOLE < CLIENTS);
+};
 pub(super) mod reopen;
 use appd::terminal::{Role, Route, Selection};
 use sumi_bundle::{catalogue::Entry, guest::pin_boot, installation::Record};
@@ -298,8 +306,10 @@ impl Driver {
             if !matches!(self.panel_request(), Ok(()) | Err(Error::ShouldWait)) {
                 self.desktop.as_mut().unwrap().panel = None;
             }
-        } else if (commands::SHELLS..CONSOLE).contains(&key) {
+        } else if (commands::SHELLS..appd::tool::KEYS.start).contains(&key) {
             self.shell_command(key);
+        } else if appd::tool::KEYS.contains(&key) {
+            self.tool_event(key);
         } else if (CONSOLE..CLIENTS).contains(&key) {
             let d = self.desktop.as_mut().unwrap();
             if let Some((base, l)) = &mut d.console
@@ -344,6 +354,7 @@ pub(super) struct Desktop {
     doom: bool,
     appearance: String,
     shells: BTreeMap<Instance, commands::Shell>,
+    tools: appd::tool::Connections<tools::Program>,
     console: Option<(u64, Listener)>,
     attempts: Option<reopen::Attempts>,
     pub(super) entry: Entry,
@@ -402,6 +413,7 @@ pub(crate) fn serve(
         doom: std::path::Path::new("/sys/bin/doom").is_file(),
         appearance: appd::settings::appearance(std::path::Path::new(&env("HOME")?)),
         shells: BTreeMap::new(),
+        tools: Default::default(),
         console: None,
         attempts: None,
         entry,
@@ -657,11 +669,12 @@ impl Driver {
                 if !shell.queued() {
                     return true;
                 }
-                if let Some(t) = shell.pending {
+                if let Some(t) = shell.pending() {
                     desktop.panel_tickets.push(t.id);
                 }
                 false
             });
+            desktop.unlock_tools();
         }
         desktop.locked = !desktop.locked;
         let frames = self.broker.lock(desktop.locked);

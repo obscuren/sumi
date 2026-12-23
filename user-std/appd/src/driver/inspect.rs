@@ -1,4 +1,5 @@
-//! Only requests on the private, stamped session issuer reach this code.
+//! Three senders reach this code, each with its stamp checked first: the private
+//! session issuer, Fude in a Suzuri window, and `security` (`appd::tool`).
 //! List indices are never accepted as revocation authority.
 use super::*;
 use appd::policy::{Decision, Rights, Scope, Subject, store};

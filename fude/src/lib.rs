@@ -19,6 +19,8 @@ pub mod builtins;
 pub mod capture;
 pub mod completions;
 pub mod config;
+#[cfg(any(test, target_os = "sumi"))]
+mod desktop;
 pub mod editor;
 pub mod history;
 pub mod launcher;

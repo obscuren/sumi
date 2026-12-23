@@ -667,13 +667,26 @@ fn direct_child(command: &mut Command) -> Option<(std::sync::Arc<OwnedHandle>, O
     Some((desktop, owned(a)))
 }
 
-fn offer_direct(desktop: Handle, channel: OwnedHandle, child: &std::process::Child) {
+/// For `open`, `tell` and `security` alone ([`crate::desktop::wants_apps`]): a channel of the
+/// program's own to appd. The shell keeps its own channel, `app-issuer`, on which it offers the
+/// other end once the program runs. None if this shell was not started by Suzuri, or if appd
+/// closed the channel. Then the program starts without `apps`, and says so itself.
+fn apps_child(command: &mut Command) -> Option<(std::sync::Arc<OwnedHandle>, OwnedHandle)> {
+    let issuer = crate::application::issuer()?;
+    let (a, b) = sumi_rt::channel_create().ok()?;
+    command.handle(sumi_proto::app::tool::HANDLE, owned(b));
+    Some((issuer, owned(a)))
+}
+
+/// Sends `offer`, the message that names `child`, with `channel` and a wait-only handle on the
+/// process. If that fails, the program finds its channel closed. It never waits, and never stops
+/// the program.
+fn offer_channel(to: Handle, offer: &[u8], channel: OwnedHandle, child: &std::process::Child) {
     let Ok(wait) = handle_duplicate(Handle(child.process()), rights::WAIT | rights::TRANSFER) else {
         return;
     };
     let process = owned(wait);
-    let offer = sumi_proto::window::direct::Offer(u64::from(child.id())).encode();
-    if channel_write(desktop, &offer, &[Handle(channel.as_raw_handle()), wait]).is_ok() {
+    if channel_write(to, offer, &[Handle(channel.as_raw_handle()), wait]).is_ok() {
         let _ = channel.into_raw_handle();
         let _ = process.into_raw_handle();
     }
@@ -1136,10 +1149,21 @@ impl launcher::Spawner for SumiSpawner {
         }
         // Never widen a narrowed launch. The child never gets the issuer.
         let direct = if launch.session { direct_child(&mut command) } else { None };
+        let apps = if crate::desktop::wants_apps(&launch.program, launch.session) {
+            apps_child(&mut command)
+        } else {
+            None
+        };
         // A failed spawn consumes the handles (`std` 7b follow-up); it is not tried again.
         let child = command.spawn()?;
+        let pid = u64::from(child.id());
         if let Some((desktop, channel)) = direct {
-            offer_direct(Handle(desktop.as_raw_handle()), channel, &child);
+            let offer = sumi_proto::window::direct::Offer(pid).encode();
+            offer_channel(Handle(desktop.as_raw_handle()), &offer, channel, &child);
+        }
+        if let Some((issuer, channel)) = apps {
+            let offer = sumi_proto::app::tool::Offer(pid).encode();
+            offer_channel(Handle(issuer.as_raw_handle()), &offer, channel, &child);
         }
         let pid = i32::try_from(child.id()).map_err(|_| io::Error::other("a pid past i32"))?;
         let (process, ctl) = child.into_handles();

@@ -2122,18 +2122,34 @@ fn thirty_three_fds_refuse_the_start() {
     assert_eq!(more[0].1.last(), Some(&(34, "stream")));
 }
 
-/// Pre-flight A24: the handles every spawn may carry besides the fds from 3 up (`job`, `ns`,
-/// `tty`, `session`, `std`'s own `ctl` and `fd:0`-`fd:2`), with [`FDS_PASSED_MAX`] of those,
-/// fit one spawn's handles, and their names its names.
+/// Pre-flight A24: the handles every spawn may carry besides the fds from 3 up
+/// ([`FIXED_HANDLES`]), with [`FDS_PASSED_MAX`] of those, fit one spawn's handles, and their
+/// names its names. The guest's `spawn` is only in Sumi's build, so its source is read here:
+/// a name it gives a program and the list lacks fails.
 #[test]
 fn fixed_handles_and_fds_fit_a_spawn() {
     assert_eq!(
         FIXED_HANDLES,
-        ["job", "ns", "tty", "session", "ctl", "fd:0", "fd:1", "fd:2"]
+        [
+            "job", "ns", "tty", "session", "direct", "list", "apps", "ctl", "fd:0", "fd:1", "fd:2"
+        ]
     );
+    assert!(FIXED_HANDLES.contains(&sumi_proto::app::tool::HANDLE));
+    let given: Vec<&str> = include_str!("../src/sumi/mod.rs")
+        .split(".handle(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(
+        given.contains(&"direct") && given.contains(&"list"),
+        "{given:?}"
+    );
+    for name in given {
+        assert!(FIXED_HANDLES.contains(&name), "{name}");
+    }
     assert_eq!(FDS_PASSED_MAX, 32);
     let handles = FIXED_HANDLES.len() + FDS_PASSED_MAX;
-    assert_eq!(handles, 40);
+    assert_eq!(handles, 43);
     assert!(handles <= sumi_abi::SPAWN_MAX_HANDLES);
     // The longest names: `fd:N` for N up to brush's last descriptor, 1023.
     let names: usize = FIXED_HANDLES.iter().map(|n| n.len() + 1).sum::<usize>()

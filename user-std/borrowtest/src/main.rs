@@ -275,6 +275,7 @@ fn direct(name: &str) -> Result<(), sumi_proto::Status> {
         || [
             "application",
             "app-issuer",
+            "apps",
             "direct-issuer",
             "exchange",
             "window",
@@ -336,6 +337,7 @@ fn main() -> ExitCode {
         let private = [
             "application",
             "app-issuer",
+            "apps",
             "direct-issuer",
             "window",
             "editor-draft",

@@ -200,6 +200,9 @@ fn monogram(program: &str) -> &'static str {
         "net" => "Ne",
         "ifconfig" => "If",
         "nc" => "Nc",
+        "open" => "Op",
+        "tell" => "Te",
+        "security" => "Se",
         _ => "?",
     }
 }
@@ -442,7 +445,8 @@ mod tests {
     fn system_programs_have_their_own_monograms() {
         let programs = [
             "appd", "sudo", "passwd", "devctl", "kura", "useradd", "userdel", "usermod",
-            "shutdown", "poweroff", "reboot", "ps", "net", "ifconfig", "nc",
+            "shutdown", "poweroff", "reboot", "ps", "net", "ifconfig", "nc", "open", "tell",
+            "security",
         ];
         let marks = programs.map(monogram);
         for (i, mark) in marks.iter().enumerate() {

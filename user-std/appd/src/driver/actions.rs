@@ -143,7 +143,7 @@ impl Driver {
                 }
             }
             Body::Send { directory, call } => {
-                let ticket = match self.start_action(serial, target, directory, call, doc) {
+                let ticket = match self.start_action(serial, target, directory, call, doc, true) {
                     Ok(t) => t,
                     Err(e) => return self.answer(serial, 0, e),
                 };
@@ -156,6 +156,8 @@ impl Driver {
     }
     /// Both issuer routes use Caller::User. Keep the reply on the originating
     /// channel, even when two shells have the same local request serial.
+    /// `starts` is whether the app may be started for it. If not, and it does
+    /// not run, the answer is `Stale`.
     pub(super) fn start_action(
         &mut self,
         serial: u64,
@@ -163,6 +165,7 @@ impl Driver {
         directory: String,
         call: Call,
         doc: Option<OwnedHandle>,
+        starts: bool,
     ) -> Result<Ticket, Code> {
         if target.session != 0 && target.session != self.generation {
             return Err(Code::Stale);
@@ -181,7 +184,15 @@ impl Driver {
             intent: Intent::Action,
         };
         let mut method = None;
-        let ticket = self.submit(open, Some(own(rx)), Source::Action(&call, &mut method))?;
+        let ticket = self.submit(
+            open,
+            Some(own(rx)),
+            Source::Action {
+                call: &call,
+                method: &mut method,
+                starts,
+            },
+        )?;
         let id = ticket.id;
         let msg = Message {
             serial: id,

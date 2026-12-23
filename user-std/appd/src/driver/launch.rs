@@ -10,7 +10,12 @@ pub(super) enum Source<'a> {
     Fude,
     Default(&'a sumi_bundle::catalogue::Location, &'a Record, &'a str),
     Launcher(&'a appd::programs::Choice),
-    Action(&'a Call, &'a mut Option<Method>),
+    Action {
+        call: &'a Call,
+        method: &'a mut Option<Method>,
+        /// Whether the app may be started for it.
+        starts: bool,
+    },
 }
 
 pub(super) fn terminal_profile(record: &Record) -> Profile {
@@ -87,11 +92,12 @@ impl Driver {
             self.registry
                 .launch_static(&at, &d.record, set)
                 .map_err(|_| Code::Stale)?;
-            return self.reserve_open(
-                terminal_profile(&d.record),
-                open,
-                None,
+            return self.broker.admit(
+                Destination::Bundle(terminal_profile(&d.record), self.target(&open)),
+                open.intent,
+                clock_get(),
                 deadline_after(STARTUP),
+                None,
             );
         }
         let entry = catalogue.get(&at).map_err(|_| Code::Stale)?;
@@ -100,11 +106,18 @@ impl Driver {
         } else {
             None
         };
-        if let Source::Action(q, method) = source {
+        let mut starts = true;
+        if let Source::Action {
+            call,
+            method,
+            starts: allowed,
+        } = source
+        {
+            starts = allowed;
             *method = Some(appd::actions::validate(
                 &entry.manifest,
                 action::Caller::User,
-                q,
+                call,
             )?);
         }
         // A document request can transfer only the selected data file.
@@ -153,7 +166,15 @@ impl Driver {
                 Transfer::connection(h)
             }
         });
-        let ticket = self.reserve_open(profile, open, transfer, until)?;
+        let target = self.target(&open);
+        let destination = if starts {
+            Destination::Bundle(profile, target)
+        } else {
+            Destination::Running(profile, target)
+        };
+        let ticket = self
+            .broker
+            .admit(destination, open.intent, clock_get(), until, transfer)?;
         self.start_verified(ticket, entry, program, open.intent, None);
         Ok(ticket)
     }
@@ -239,24 +260,11 @@ impl Driver {
         }
     }
 
-    fn reserve_open(
-        &mut self,
-        profile: Profile,
-        open: Open<'_>,
-        transfer: Option<Transfer<OwnedHandle>>,
-        until: u64,
-    ) -> Result<Ticket, Code> {
-        let target = (open.target != 0).then_some(Instance {
+    fn target(&self, open: &Open<'_>) -> Option<Instance> {
+        (open.target != 0).then_some(Instance {
             session: self.generation,
             serial: open.target,
-        });
-        self.broker.admit(
-            Destination::Bundle(profile, target),
-            open.intent,
-            clock_get(),
-            until,
-            transfer,
-        )
+        })
     }
 }
 

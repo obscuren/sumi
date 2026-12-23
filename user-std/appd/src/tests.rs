@@ -361,6 +361,115 @@ fn shared_admission_respects_lock_targets_and_failed_starts() {
     assert_eq!(start(&mut s), Err(Code::Denied));
 }
 
+/// `tell`: a refusal reads as "is not running". The payload is the app's end of
+/// the reply channel, so it must be dropped as well.
+#[test]
+fn an_action_for_a_running_app_never_starts_one() {
+    use crate::launch::Destination::*;
+    use std::rc::Rc;
+    use sumi_proto::app::control::ResultCode as Code;
+    let action = Intent::Action;
+    for multiple in [false, true] {
+        let p = Profile {
+            multiple,
+            ..profile()
+        };
+        let mut s = Session::<Rc<()>>::new(1, 7).unwrap();
+        let reply = Rc::new(());
+        let nothing_left = |s: &Session<Rc<()>>, live: usize| {
+            assert_eq!(s.running().count(), live);
+            assert!(s.results.is_empty());
+            assert_eq!(Rc::strong_count(&reply), 1);
+        };
+        let stale = Err(Code::Stale);
+        // Never started, by name and by a number that means nothing.
+        let nowhere = Instance {
+            session: 1,
+            serial: 9,
+        };
+        for target in [None, Some(nowhere)] {
+            assert_eq!(
+                s.admit(Running(p, target), action, 1, 100, reply.clone()),
+                stale
+            );
+            nothing_left(&s, 0);
+            assert_eq!(s.deadline(), None);
+        }
+        // Waiting for its start, which may still be refused.
+        let a = s
+            .admit(Bundle(p, None), Intent::Launch, 1, 100, reply.clone())
+            .unwrap();
+        for target in [None, Some(a.instance)] {
+            assert_eq!(
+                s.admit(Running(p, target), action, 1, 100, reply.clone()),
+                stale
+            );
+        }
+        s.bind(a.instance, Owner::from(&stamp())).unwrap();
+        let event = |s: &mut Session<Rc<()>>, request, event| {
+            let instance = a.instance;
+            let packet = Packet {
+                instance,
+                request,
+                event,
+            };
+            s.receive(instance, &stamp(), packet, 3).unwrap();
+        };
+        event(&mut s, 0, Event::Ready(Intent::ALL));
+        drop(s.next(a.instance, 3).unwrap());
+        event(&mut s, a.id, Event::Complete(Reply::Handled));
+        s.take(a.id).unwrap();
+        // Another app does not count as this one.
+        let other = Profile {
+            installation: [2; 32],
+            ..p
+        };
+        for target in [None, Some(a.instance)] {
+            assert_eq!(
+                s.admit(Running(other, target), action, 4, 100, reply.clone()),
+                stale
+            );
+            nothing_left(&s, 1);
+        }
+        // Running: it gets the action, by name and by number.
+        for target in [None, Some(a.instance)] {
+            let t = s
+                .admit(Running(p, target), action, 4, 100, reply.clone())
+                .unwrap();
+            assert_eq!((t.instance, t.startup), (a.instance, None));
+            let (packet, _) = s.next(a.instance, 5).unwrap();
+            assert_eq!(packet.event, Event::Deliver(action));
+            event(&mut s, t.id, Event::Complete(Reply::Handled));
+            assert_eq!(s.take(t.id), Some(Outcome::Replied(Reply::Handled)));
+        }
+        // It ends after `tell` listed it, with one action accepted already.
+        let t = s
+            .admit(Running(p, None), action, 6, 100, reply.clone())
+            .unwrap();
+        s.retire(a.instance);
+        assert_eq!(s.take(t.id), Some(Outcome::Lost));
+        for target in [None, Some(a.instance)] {
+            assert_eq!(
+                s.admit(Running(p, target), action, 7, 100, reply.clone()),
+                stale
+            );
+            nothing_left(&s, 0);
+        }
+        // Nothing but an action goes this way, and the shell still starts apps.
+        for intent in [Intent::Launch, Intent::Documents, Intent::New] {
+            assert_eq!(
+                s.admit(Running(p, None), intent, 8, 100, reply.clone()),
+                Err(Code::Denied)
+            );
+            nothing_left(&s, 0);
+        }
+        let cold = s
+            .admit(Bundle(p, None), action, 9, 100, reply.clone())
+            .unwrap();
+        assert!(cold.startup.is_some());
+    }
+}
+
 #[test]
 fn late_or_locked_acknowledgements_cannot_move_focus() {
     let mut s = Session::<u64>::new(1, 7).unwrap();

@@ -1,0 +1,138 @@
+//! The connections of `open`, `tell` and `security`. The shell that starts one
+//! offers its process on the command channel (`commands.rs`). `appd::tool`
+//! decides who gets access and to what. A connection never outlives its process
+//! or its shell.
+use super::*;
+use appd::tool::Connection;
+use commands::Line;
+use sumi_proto::app::tool::BUSY;
+
+pub(super) struct Program {
+    line: Line,
+    /// Wait-only. The connection ends with this process.
+    process: OwnedHandle,
+}
+impl Program {
+    fn arm(&self, port: Handle, key: u64) -> Result<(), Error> {
+        self.line.arm(port, key + 1)
+    }
+}
+
+impl Driver {
+    /// Nothing that goes wrong here is the shell's fault, so it only closes the
+    /// new connection. A locked or ending session accepts an offer too: then the
+    /// program gets `Denied` as its answer and can say why.
+    pub(super) fn connect_tool(
+        &mut self,
+        terminal: Instance,
+        shell: Owner,
+        offered: u64,
+        channel: OwnedHandle,
+        process: OwnedHandle,
+    ) {
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        if !desktop.tools.room(terminal) {
+            let _ = channel_write(raw(&channel), BUSY, &[]);
+            return;
+        }
+        let port = raw(&self.port);
+        let program = Program {
+            line: Line::new(channel, false),
+            process,
+        };
+        let Some(key) = desktop.tools.add(terminal, shell, offered, program) else {
+            return;
+        };
+        // The connection is only useful if both its end and its messages are seen.
+        if let Some(c) = desktop.tools.take(key)
+            && wait_async(raw(&c.program.process), SIG_EXITED, port, key).is_ok()
+            && c.program.arm(port, key).is_ok()
+        {
+            desktop.tools.put(key, c);
+        }
+    }
+
+    pub(super) fn tool_event(&mut self, key: u64) {
+        let Some(mut c) = self.desktop.as_mut().and_then(|d| d.tools.take(key)) else {
+            return;
+        };
+        let ended = key & 1 == 0;
+        let key = key & !1;
+        let live = !ended
+            && self.tool_request(&mut c).is_ok()
+            && (c.program.line.pending.is_some() || c.program.arm(raw(&self.port), key).is_ok());
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        if live {
+            desktop.tools.put(key, c);
+        } else if let Some(t) = c.program.line.pending {
+            // The outcome still has to be collected, or it would count
+            // against the session for ever.
+            desktop.panel_tickets.push(t.id);
+        }
+    }
+
+    fn tool_request(&mut self, c: &mut Connection<Program>) -> Result<(), Error> {
+        let mut b = vec![0; action::MAX];
+        let (sender, n, end) = read(c.program.line.handle(), &mut b)?;
+        let packet = &b[..n];
+        // The notice that the process or the shell ended may still be queued.
+        let shell = self
+            .desktop
+            .as_ref()
+            .and_then(|d| d.shells.get(&c.terminal));
+        if shell.is_none_or(commands::Shell::closed)
+            || !matches!(
+                wait_one(raw(&c.program.process), SIG_EXITED, 0),
+                Err(Error::TimedOut)
+            )
+        {
+            return Err(Error::PeerClosed);
+        }
+        let terminal = self.children.get(&c.terminal).ok_or(Error::PeerClosed)?;
+        let image = terminal.image(sender.pid);
+        if !c.permits(
+            Owner::from(&sender),
+            image,
+            packet,
+            usize::from(end.is_some()),
+        ) {
+            return Err(Error::AccessDenied);
+        }
+        c.program.line.request(self, packet, end)
+    }
+
+    /// Runs before every wait, so no message of a program is read after its
+    /// shell is gone.
+    pub(super) fn settle_tools(&mut self) {
+        let Some(d) = &mut self.desktop else { return };
+        let port = raw(&self.port);
+        d.tools.retain(|key, c| {
+            let line = &mut c.program.line;
+            if d.shells.contains_key(&c.terminal) {
+                return line.settle(&mut self.broker, &mut self.actions, port, key + 1);
+            }
+            if let Some(t) = line.pending {
+                d.panel_tickets.push(t.id);
+            }
+            false
+        });
+    }
+}
+impl Desktop {
+    /// As for the shells: nothing that was queued behind the lock may run.
+    pub(super) fn unlock_tools(&mut self) {
+        self.tools.retain(|_, c| {
+            if c.survives_unlock(c.program.line.queued()) {
+                return true;
+            }
+            if let Some(t) = c.program.line.pending {
+                self.panel_tickets.push(t.id);
+            }
+            false
+        });
+    }
+}

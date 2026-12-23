@@ -1,5 +1,6 @@
 //! Typed I2 commands. Only the shell started with the session's issuer
-//! can reach appd. The endpoint stays in this process.
+//! can reach appd. The endpoint stays in this process. The shell also uses it
+//! to offer a connection for each `open`, `tell` and `security` that it starts.
 mod install;
 use sumi_exchange::association::{Operation as Handler, Request as Association};
 use sumi_exchange::program::{Message as Request, Program};
@@ -528,6 +529,26 @@ fn offline_management_does_not_grant_desktop_access() {
         .is_err()
     );
 }
+/// The channel to appd that Suzuri gave this shell, until appd closes it. The
+/// first call takes it. A request of `app` and an offer can use it at once:
+/// each is one message, and only a request gets an answer. So starting a
+/// program never waits for `app`.
+#[cfg(target_os = "sumi")]
+pub(crate) fn issuer() -> Option<std::sync::Arc<std::os::sumi::handle::OwnedHandle>> {
+    use std::{
+        os::sumi::{
+            handle::{AsRawHandle, OwnedHandle},
+            startup,
+        },
+        sync::{Arc, OnceLock},
+    };
+    use sumi_rt::{Handle, SIG_PEER_CLOSED, wait_one};
+    static CHANNEL: OnceLock<Option<Arc<OwnedHandle>>> = OnceLock::new();
+    let channel = CHANNEL.get_or_init(|| startup::take("app-issuer").map(Arc::new));
+    let channel = channel.as_ref()?;
+    let closed = wait_one(Handle(channel.as_raw_handle()), SIG_PEER_CLOSED, 0).is_ok();
+    (!closed).then(|| channel.clone())
+}
 #[cfg(target_os = "sumi")]
 pub(crate) fn execute(
     args: &[String],
@@ -535,25 +556,22 @@ pub(crate) fn execute(
     cwd: &std::path::Path,
 ) -> Result<String, String> {
     use std::{
-        os::sumi::{
-            handle::{AsRawHandle, IntoRawHandle, OwnedHandle},
-            startup,
-        },
-        sync::{Mutex, OnceLock},
+        os::sumi::handle::{AsRawHandle, IntoRawHandle, OwnedHandle},
+        sync::{Arc, Mutex, OnceLock},
     };
     use sumi_rt::{
         Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write,
         deadline_after, handle_close, wait_one,
     };
     struct Issuer {
-        channel: OwnedHandle,
+        channel: Arc<OwnedHandle>,
         serial: u64,
         stamp: Option<sumi_proto::Stamp>,
     }
     static SESSION: OnceLock<Mutex<Option<Issuer>>> = OnceLock::new();
     let mut slot = SESSION
         .get_or_init(|| {
-            Mutex::new(startup::take("app-issuer").map(|channel| Issuer {
+            Mutex::new(issuer().map(|channel| Issuer {
                 channel,
                 serial: 0,
                 stamp: None,
@@ -628,6 +646,8 @@ pub(crate) fn execute(
     let result = client.execute_in(args, home, cwd);
     issuer.serial = client.serial;
     if failed {
+        // `app` cannot know which answer comes next, so it stops here. The
+        // channel stays open for offers, which have no answer.
         *slot = None
     }
     result

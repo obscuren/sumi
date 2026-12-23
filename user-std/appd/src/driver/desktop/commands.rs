@@ -1,18 +1,28 @@
-//! A separate endpoint for the verified terminal's Fude process. The
+//! A separate endpoint for the verified terminal's Fude process, and the
+//! requests that it shares with the programs it connects (`tools.rs`). The
 //! private login controller, shell role attachment and arbitrary
-//! paths are deliberately unreachable from this command channel.
+//! paths are deliberately unreachable from these channels.
 use super::*;
+use actions::Actions;
 use sumi_exchange::association::{Operation as Handler, Request as Association};
 use sumi_exchange::program::Message as ProgramRequest;
-use sumi_proto::app::{action::Body, control, permissions};
+use sumi_proto::app::{action::Body, control, permissions, tool};
+/// The shells' keys end where those of the programs they connect begin.
 pub(super) const SHELLS: u64 = 2 << 60;
-pub(super) struct Shell {
+/// One caller's channel. It has one request at a time, and nothing more is read
+/// from it until that is answered.
+pub(super) struct Line {
     channel: OwnedHandle,
-    terminal: Owner,
-    sender: Option<Stamp>,
     last: u64,
     book: appd::programs::Book,
     pub(super) pending: Option<Ticket>,
+    /// Whether an action may start its app. Only the shell's `app send` does.
+    starts: bool,
+}
+pub(super) struct Shell {
+    line: Line,
+    terminal: Owner,
+    sender: Option<Stamp>,
 }
 impl Shell {
     pub(super) fn new(
@@ -21,27 +31,108 @@ impl Shell {
         port: Handle,
         i: Instance,
     ) -> Result<Self, Error> {
+        if i.serial >= appd::tool::KEYS.start - SHELLS {
+            return Err(Error::Invalid);
+        }
         let s = Self {
-            channel,
+            line: Line::new(channel, true),
             terminal,
             sender: None,
+        };
+        s.line.arm(port, SHELLS | i.serial)?;
+        Ok(s)
+    }
+    pub(super) fn queued(&self) -> bool {
+        self.line.queued()
+    }
+    /// The shell has ended, even if its channel is not being read now.
+    pub(super) fn closed(&self) -> bool {
+        self.line.closed()
+    }
+    pub(super) fn pending(&self) -> Option<Ticket> {
+        self.line.pending
+    }
+    fn request(&mut self, d: &mut Driver, i: Instance) -> Result<(), Error> {
+        let mut b = vec![0; action::MAX];
+        let mut info = MsgInfo::default();
+        let mut handles = [Handle(0); 2];
+        channel_read(self.line.handle(), &mut b, &mut handles, &mut info)?;
+        let [first, second] = [0, 1].map(|n| (n < info.handles).then(|| own(handles[n as usize])));
+        let sender = info.stamp;
+        if sender.pid == 0
+            || self.sender.is_some_and(|s| sender != s)
+            || sender.uid != self.terminal.uid
+            || sender.app != self.terminal.app
+            || sender.pid == self.terminal.pid
+            || d.children
+                .get(&i)
+                .is_none_or(|child| child.owner != self.terminal)
+        {
+            return Err(Error::AccessDenied);
+        }
+        self.sender = Some(sender);
+        let packet = &b[..info.bytes as usize];
+        if packet.starts_with(tool::Offer::PREFIX) {
+            let offer =
+                tool::Offer::decode(packet, info.handles as usize).map_err(|_| Error::Invalid)?;
+            let (Some(channel), Some(process)) = (first, second) else {
+                return Err(Error::Invalid);
+            };
+            d.connect_tool(i, Owner::from(&sender), offer.0, channel, process);
+            return Ok(());
+        }
+        if second.is_some() {
+            return Err(Error::AccessDenied);
+        }
+        self.line.request(d, packet, first)
+    }
+}
+impl Line {
+    pub(super) fn new(channel: OwnedHandle, starts: bool) -> Self {
+        Self {
+            channel,
             last: 0,
             book: Default::default(),
             pending: None,
-        };
-        s.arm(port, i)?;
-        Ok(s)
+            starts,
+        }
     }
-    fn arm(&self, port: Handle, i: Instance) -> Result<(), Error> {
-        wait_async(
-            raw(&self.channel),
-            SIG_READABLE | SIG_PEER_CLOSED,
-            port,
-            SHELLS | i.serial,
-        )
+    pub(super) fn handle(&self) -> Handle {
+        raw(&self.channel)
+    }
+    pub(super) fn arm(&self, port: Handle, key: u64) -> Result<(), Error> {
+        wait_async(self.handle(), SIG_READABLE | SIG_PEER_CLOSED, port, key)
     }
     pub(super) fn queued(&self) -> bool {
-        wait_one(raw(&self.channel), SIG_READABLE | SIG_PEER_CLOSED, 0).is_ok()
+        wait_one(self.handle(), SIG_READABLE | SIG_PEER_CLOSED, 0).is_ok()
+    }
+    pub(super) fn closed(&self) -> bool {
+        wait_one(self.handle(), SIG_PEER_CLOSED, 0).is_ok()
+    }
+    /// Answers the request once its outcome is known, and then reads on. False
+    /// if the channel cannot be used any more.
+    pub(super) fn settle(
+        &mut self,
+        broker: &mut Broker,
+        actions: &mut Actions,
+        port: Handle,
+        key: u64,
+    ) -> bool {
+        let Some(t) = self.pending else { return true };
+        let Some(result) = broker.take(t.id) else {
+            return true;
+        };
+        self.pending = None;
+        actions
+            .finish(
+                Some(self.handle()),
+                t.id,
+                self.last,
+                t.instance.serial,
+                code(result),
+            )
+            .is_ok()
+            && self.arm(port, key).is_ok()
     }
     fn next(&mut self, serial: u64) -> Result<(), Error> {
         if serial <= self.last {
@@ -100,22 +191,15 @@ impl Shell {
         associations::update(&d.access.dir, uid, q.mime, id).map_err(|_| Code::Failed)?;
         Ok(None)
     }
-    fn request(&mut self, d: &mut Driver, i: Instance) -> Result<(), Error> {
+    /// The caller has checked who sent `packet`. The lock, a session that is
+    /// ending and the policy are checked here, the same for every caller.
+    pub(super) fn request(
+        &mut self,
+        d: &mut Driver,
+        packet: &[u8],
+        end: Option<OwnedHandle>,
+    ) -> Result<(), Error> {
         let h = raw(&self.channel);
-        let mut b = vec![0; action::MAX];
-        let (sender, n, end) = read(h, &mut b)?;
-        if self.sender.is_some_and(|s| sender != s)
-            || sender.uid != self.terminal.uid
-            || sender.app != self.terminal.app
-            || sender.pid == self.terminal.pid
-            || d.children
-                .get(&i)
-                .is_none_or(|child| child.owner != self.terminal)
-        {
-            return Err(Error::AccessDenied);
-        }
-        self.sender = Some(sender);
-        let packet = &b[..n];
         if end.is_some()
             && !packet.starts_with(Association::PREFIX)
             && sumi_proto::Header::decode(packet).map(|h| h.ordinal) != Ok(control::OPEN)
@@ -206,7 +290,14 @@ impl Shell {
                     return reply(m.serial, Code::Denied);
                 }
                 if let Body::Send { directory, call } = m.body {
-                    return match d.start_action(m.serial, m.target, directory, call, None) {
+                    return match d.start_action(
+                        m.serial,
+                        m.target,
+                        directory,
+                        call,
+                        None,
+                        self.starts,
+                    ) {
                         Ok(ticket) => {
                             self.pending = Some(ticket);
                             Ok(())
@@ -256,7 +347,7 @@ impl Driver {
     pub(in crate::driver) fn invalidate_shell_books(&mut self) {
         if let Some(desktop) = &mut self.desktop {
             for shell in desktop.shells.values_mut() {
-                shell.book.invalidate();
+                shell.line.book.invalidate();
             }
         }
     }
@@ -273,35 +364,25 @@ impl Driver {
             return;
         };
         if shell.request(self, i).is_ok()
-            && (shell.pending.is_some() || shell.arm(raw(&self.port), i).is_ok())
+            && (shell.line.pending.is_some() || shell.line.arm(raw(&self.port), key).is_ok())
         {
             self.desktop.as_mut().unwrap().shells.insert(i, shell);
         }
     }
     pub(in crate::driver) fn settle_shells(&mut self) {
         let Some(d) = &mut self.desktop else { return };
+        let port = raw(&self.port);
         d.shells.retain(|i, shell| {
             if !self.children.contains_key(i) {
-                if let Some(t) = shell.pending {
+                if let Some(t) = shell.line.pending {
                     d.panel_tickets.push(t.id);
                 }
                 return false;
             }
-            let Some(t) = shell.pending else { return true };
-            let Some(result) = self.broker.take(t.id) else {
-                return true;
-            };
-            shell.pending = None;
-            self.actions
-                .finish(
-                    Some(raw(&shell.channel)),
-                    t.id,
-                    shell.last,
-                    t.instance.serial,
-                    code(result),
-                )
-                .is_ok()
-                && shell.arm(raw(&self.port), *i).is_ok()
+            shell
+                .line
+                .settle(&mut self.broker, &mut self.actions, port, SHELLS | i.serial)
         });
+        self.settle_tools();
     }
 }

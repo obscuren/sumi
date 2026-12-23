@@ -106,6 +106,11 @@ impl ChildJob {
             .ok_or(Error::AccessDenied)?
             .placement(until)
     }
+    /// The kernel's tag of the code that the live process `pid` runs, if it is
+    /// in this instance's job. 0 for every other process, and once it has ended.
+    pub fn image(&self, pid: u64) -> u64 {
+        sumi_rt::process_image(raw(&self._job.0), pid).unwrap_or(0)
+    }
     pub fn launch_id(&self) -> Option<u64> {
         self._lease.as_ref().map(|l| l.identity().1)
     }

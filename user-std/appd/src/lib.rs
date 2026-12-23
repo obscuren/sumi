@@ -21,6 +21,7 @@ pub mod programs;
 pub mod settings;
 pub mod terminal;
 pub mod termination;
+pub mod tool;
 pub mod tray;
 use std::collections::{BTreeMap, VecDeque};
 use sumi_bundle::code::Digest;
