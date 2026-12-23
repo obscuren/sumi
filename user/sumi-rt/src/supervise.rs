@@ -596,7 +596,11 @@ fn start_steps(
                 let path = alloc::format!("{STORAGE_VIEW_PREFIX}{}", node.name);
                 Some((
                     path,
-                    open_storage(ctx, StorageTarget::Service(&node.name, cap))?,
+                    open_storage(
+                        ctx,
+                        StorageTarget::Service(&node.name, cap),
+                        deadline_after(STORAGE_WAIT_NS),
+                    )?,
                 ))
             }
             None => None,
@@ -1131,8 +1135,10 @@ fn open_waiting(ctx: &Ctx, dir: Handle, path: &str) -> Result<Handle, StartError
 
 /// Only init has access to the storage publisher. Give the resulting
 /// node to nsd in Derive, never to the login or the broker directly.
-pub fn desktop_storage(ctx: &Ctx, uid: u32) -> Result<Handle, StartError> {
-    open_storage(ctx, StorageTarget::Desktop(uid))
+/// It waits at most [`STORAGE_WAIT_NS`], and not past `deadline_ns`.
+pub fn desktop_storage(ctx: &Ctx, uid: u32, deadline_ns: u64) -> Result<Handle, StartError> {
+    let deadline = deadline_after(STORAGE_WAIT_NS).min(deadline_ns);
+    open_storage(ctx, StorageTarget::Desktop(uid), deadline)
 }
 
 #[derive(Clone, Copy)]
@@ -1147,15 +1153,14 @@ enum StorageTarget<'a> {
 /// volume `service/NAME`. A kept connection whose server is gone is closed and opened again,
 /// once.
 ///
-/// Every wait here, and the retries, end at one deadline, [`STORAGE_WAIT_NS`] from the call.
+/// Every wait here, and the retries, end at `deadline`, at most [`STORAGE_WAIT_NS`] from the call.
 /// `UNAVAILABLE`, from the open or the request, is tried again every
 /// `sumi_supervise::STORAGE_AGAIN_NS` until then (`sumi_supervise::storage_again`, KuraFS
 /// 6J-5b): a starting `kurafsd` holds the request until its pool is open (invariant K-R3) and
 /// answers it only past `starting::HELD_MAX` held requests, and its mount answers it while it
 /// restarts.
-fn open_storage(ctx: &Ctx, target: StorageTarget<'_>) -> Result<Handle, StartError> {
+fn open_storage(ctx: &Ctx, target: StorageTarget<'_>, deadline: u64) -> Result<Handle, StartError> {
     let gone = from_error(Error::PeerClosed);
-    let deadline = deadline_after(STORAGE_WAIT_NS);
     let mut fresh = false;
     loop {
         let result = match ctx.storage.get() {

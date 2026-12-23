@@ -117,3 +117,41 @@ pub fn bound<'a>(
 pub fn keeps(names_in: impl Fn(&str) -> Vec<String>) -> (Vec<&'static str>, Vec<&'static str>) {
     bound(KEEP, names_in)
 }
+
+/// [`bound`] where looking can fail. Then all of `paths` are kept and none is missing, and the
+/// caller gets the error to tell: a service is not left out because nobody could look for it. If one
+/// is not bound the derive fails, and says so.
+pub fn bound_or_all<'a, E>(
+    paths: &[&'a str],
+    names_in: impl Fn(&str) -> Result<Vec<String>, E>,
+) -> (Vec<&'a str>, Vec<&'static str>, Option<E>) {
+    match names_in("/svc") {
+        Ok(names) => {
+            let (kept, missing) = bound(paths, |_| names.clone());
+            (kept, missing, None)
+        }
+        Err(e) => (paths.to_vec(), Vec::new(), Some(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A look-up that fails leaves nothing out, and is told; one that finds nothing does.
+    #[test]
+    fn a_failed_look_up_leaves_no_service_out() {
+        let (kept, missing, failed) = bound_or_all(DESKTOP_VIEW, |dir| {
+            assert_eq!(dir, "/svc");
+            Err(-9)
+        });
+        assert_eq!((kept.as_slice(), failed), (DESKTOP_VIEW, Some(-9)));
+        assert!(missing.is_empty());
+
+        let some = |_: &str| Ok::<_, i32>(Vec::from(["net", "dns"].map(String::from)));
+        let (kept, missing, failed) = bound_or_all(DESKTOP_VIEW, some);
+        assert_eq!(missing, ["/svc/privilege", "/svc/model"]);
+        assert!(kept.contains(&"/svc/net") && !kept.contains(&"/svc/model"));
+        assert_eq!(failed, None);
+    }
+}

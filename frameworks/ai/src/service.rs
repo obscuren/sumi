@@ -24,6 +24,7 @@ const REQUEST_MAX: usize = HEADER_LEN + 4 + TURN_TEXT_MAX;
 const PEER_CLOSED: Status = from_error(Kernel::PeerClosed);
 const TIMED_OUT: Status = from_error(Kernel::TimedOut);
 const NO_MEMORY: Status = from_error(Kernel::NoMemory);
+const INVALID: Status = from_error(Kernel::Invalid);
 
 /// The models of the service `/svc/model`, over a new connection for each call.
 ///
@@ -105,7 +106,12 @@ fn next(link: &mut impl Link) -> Result<Piece> {
 }
 
 fn call(link: &mut impl Link, request: &mut [u8], limit: Option<Duration>) -> Result<Vec<u8>> {
-    link.call(request, limit).map_err(refused)
+    link.call(request, limit).map_err(|status| match status {
+        // Every request has a header, so what the kernel's call found wrong is the reply: too long,
+        // or with handles. As a status in a reply the same number is a refusal.
+        INVALID => Error::Failed("the model service sent a reply that does not fit".into()),
+        status => refused(status),
+    })
 }
 
 /// A turn as the messages that carry it: one, or as many as its text needs.
@@ -552,6 +558,24 @@ mod tests {
         ] {
             assert_eq!(refused(status), Error::Failed(words.into()));
         }
+    }
+
+    /// It has the kernel's number for a bad argument, which the service has for a refusal too.
+    #[test]
+    fn a_reply_that_does_not_fit_is_no_refusal() {
+        struct Large;
+        impl Link for Large {
+            fn call(&mut self, _: &mut [u8], _: Option<Duration>) -> Reply {
+                Err(INVALID)
+            }
+        }
+        let failed = |why: &str| Error::Failed(why.into());
+        let too_long = failed("the model service sent a reply that does not fit");
+        assert_eq!(list(&mut Large), Err(too_long.clone()));
+        assert_eq!(next(&mut Large), Err(too_long));
+        let (mut link, _) = script([bare(LIST, INVALID)]);
+        let refused = failed("the model service did not accept the request (status -3)");
+        assert_eq!(list(&mut link), Err(refused));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use sumi_proto::model::{ANSWER_MAX, PIECE_MAX, Piece, Role};
 
 use crate::models::Entry;
-use crate::why;
+use crate::why_without;
 
 /// The most tokens a model is asked to make, thinking included.
 pub const TOKENS_MAX: u32 = 8192;
@@ -72,6 +72,8 @@ pub fn request(entry: &Entry, turns: &[(Role, String)]) -> Vec<u8> {
 /// word. [`Reader::finish`] tells which.
 pub struct Reader<F: FnMut(Piece) -> bool> {
     give: F,
+    /// The server's name, which its words must not tell. Empty if nobody said.
+    host: String,
     /// The last piece was given.
     over: bool,
     /// How many bytes were written here.
@@ -90,6 +92,7 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
     pub fn new(give: F) -> Self {
         Reader {
             give,
+            host: String::new(),
             over: false,
             came: 0,
             told: 0,
@@ -97,6 +100,13 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
             line: Vec::new(),
             data: Vec::new(),
         }
+    }
+
+    /// Takes the server's name out of its words, as [`why_without`] does.
+    #[must_use]
+    pub fn hiding(mut self, host: &str) -> Self {
+        self.host = host.into();
+        self
     }
 
     /// For when all of the body has come: gives the last piece if none was given, which is `Failed`
@@ -163,10 +173,12 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
         let Ok(event @ Value::Object(_)) = serde_json::from_slice(data) else {
             return self.fail("the server's answer cannot be read");
         };
-        // What is missing, or of another type, reads as null here and as no text below.
+        // What is missing, or of another type, reads as null here and as no text below. Some servers
+        // send `false` or null with every event that has no error.
         let error = &event["error"];
-        if !error.is_null() {
-            let told = why(error.as_str().unwrap_or(words(&error["message"])));
+        if !error.is_null() && *error != false {
+            let told = error.as_str().unwrap_or(words(&error["message"]));
+            let told = why_without(told, &self.host);
             return self.fail(if told.is_empty() {
                 "the server reported an error"
             } else {
@@ -411,6 +423,7 @@ mod tests {
             r#"{"choices":[]}"#,
             r#"{"choices":[],"usage":{"total_tokens":5}}"#,
             r#"{"choices":null,"error":null}"#,
+            r#"{"choices":[],"error":false}"#,
             r#"{}"#,
             r#"{"choices":[{"delta":{"role":"assistant","content":null}}]}"#,
             r#"{"choices":[{"delta":{"content":"","reasoning":""},"finish_reason":null}]}"#,
@@ -484,7 +497,9 @@ mod tests {
             (json!({"message": long}), &long[..WHY_MAX]),
             (json!(""), "the server reported an error"),
             (json!({"code": 5}), "the server reported an error"),
+            (json!({}), "the server reported an error"),
             (json!({"message": null}), "the server reported an error"),
+            (json!(true), "the server reported an error"),
         ] {
             let event = json!({"error": error, "choices": [{"delta": {"content": "b"}}]});
             let stream = format!("{}data: {event}\n\n{}", said("a"), said("c"));
@@ -493,6 +508,23 @@ mod tests {
                 (vec![text("a"), failed(told)], false)
             );
         }
+    }
+
+    /// The whole of an error's words is looked at for the server's name, not only what is told.
+    #[test]
+    fn an_error_does_not_name_the_host() {
+        let start = "a ".repeat((WHY_MAX - 4) / 2);
+        let event = json!({"error": format!("{start}localhost")});
+        let mut came = Vec::new();
+        let mut reader = Reader::new(|piece| {
+            came.push(piece);
+            true
+        })
+        .hiding("localhost");
+        let event = format!("data: {event}\n\n");
+        assert!(reader.write(event.as_bytes()).is_err());
+        reader.finish();
+        assert_eq!(came, [failed(&format!("{start}(add"))]);
     }
 
     #[test]

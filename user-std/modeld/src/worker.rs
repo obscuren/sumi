@@ -16,7 +16,7 @@ use std::time::Duration;
 use modeld::chat::{self, Reader};
 use modeld::models::Entry;
 use modeld::pipe::{Pipe, Put};
-use modeld::why;
+use modeld::why_without;
 use rustls::ClientConfig;
 use sumi_http::connect::{self, Network};
 use sumi_http::{Failure, Post, Response, Secure};
@@ -29,8 +29,8 @@ use crate::questions::{SILENCE, Work, failed};
 const CONNECT: Duration = Duration::from_secs(10);
 
 /// Does `work`. `wake` tells the loop that the pipe has a piece, and must not lose that. `ended` is
-/// called once, at the end, with the answer's last piece, also if this panics: none then, and none
-/// after a cancel. The connection is closed by then.
+/// called once, at the end, with the answer's last piece, also if this panics: none then. After a
+/// cancel there may be one or none, and it is for nobody. The connection is closed by then.
 pub fn run(work: Work, wake: impl Fn(), ended: impl FnOnce(Option<Piece>)) {
     let mut end = End {
         pipe: work.pipe.clone(),
@@ -57,8 +57,8 @@ impl<F: FnOnce(Option<Piece>)> Drop for End<F> {
     }
 }
 
-/// Asks, and puts the answer in the pipe up to its last piece, which it returns. None after a
-/// cancel.
+/// Asks, and puts the answer in the pipe up to its last piece, which it returns. After a cancel that
+/// is none, or how the broken connection failed.
 fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
     let Work {
         entry,
@@ -105,7 +105,8 @@ fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
             wake();
         }
         put != Put::Refused
-    });
+    })
+    .hiding(&entry.address.host().label());
     let post = Post {
         agent: concat!("sumi-modeld/", env!("CARGO_PKG_VERSION")),
         content_type: "application/json",
@@ -129,7 +130,12 @@ fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
 
 /// The last piece when the server gives no answer but another status.
 fn refused(entry: &Entry, response: &Response) -> Piece {
-    let reason = fit_to_read(&response.reason, entry);
+    // `sumi_http` cuts a long reason, and the last word can then be the start of the host's name.
+    let reason = match response.reason.strip_suffix("...") {
+        Some(cut) => cut.rsplit_once(' ').map_or("", |(whole, _)| whole),
+        None => &response.reason,
+    };
+    let reason = fit_to_read(reason, entry);
     let told = format!("{} answered {} {reason}", entry.place, response.status);
     failed(told.trim_end())
 }
@@ -139,26 +145,9 @@ fn went_wrong(entry: &Entry, why: &str) -> Piece {
     failed(&format!("{}: {}", entry.place, fit_to_read(why, entry)))
 }
 
-/// `words`, which may be a server's, without anything that tells where `entry` is. [`why`] knows
-/// addresses by their form, and a host's bare name has none.
+/// `words`, which may be a server's, without anything that tells where `entry` is.
 fn fit_to_read(words: &str, entry: &Entry) -> String {
-    let words = why(words);
-    let host = entry.address.host().label().to_ascii_lowercase();
-    // The same length, byte for byte.
-    let lower = words.to_ascii_lowercase();
-    let in_word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
-    let mut shown = String::new();
-    let mut from = 0;
-    for (at, _) in lower.match_indices(&host) {
-        let end = at + host.len();
-        if !lower[..at].ends_with(in_word) && !lower[end..].starts_with(in_word) {
-            shown.push_str(&words[from..at]);
-            shown.push_str("(address)");
-            from = end;
-        }
-    }
-    shown.push_str(&words[from..]);
-    shown
+    why_without(words, &entry.address.host().label())
 }
 
 /// The network, for one answer. It looks for a cancel before and after every step.
@@ -419,7 +408,21 @@ mod tests {
         }
         let long = format!("HTTP/1.1 404 {}\r\n\r\n", "localhost ".repeat(100));
         assert!(told(&long).len() <= WHY_MAX);
-        assert!(!told(&long).contains("localhost"));
+        // The reason comes here cut, with the start of a name at its end.
+        assert!(!told(&long).contains("localho"), "{}", told(&long));
+    }
+
+    /// The place takes room before a server's words, so what is left of a name that was cut first is
+    /// no word that could still be found.
+    #[test]
+    fn an_errors_words_are_told_without_the_start_of_the_host() {
+        let start = "a ".repeat(508);
+        let (address, _got) = server(&format!("{OK}data: {{\"error\":\"{start}localhost\"}}\n\n"));
+        let mut work = work(&address);
+        work.entry.place = "P".into();
+        let told = format!("P: {start}(addr");
+        assert_eq!(told.len(), WHY_MAX);
+        assert_eq!(last(work), Some(Piece::Failed(told)));
     }
 
     #[test]

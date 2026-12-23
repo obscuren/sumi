@@ -6,9 +6,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use modeld::pipe::Pipe;
+use modeld::pipe::{Pipe, queue_again};
 use sumi_proto::model::{PATH, Piece};
 use sumi_proto::{NOT_FOUND, Status, UNSUPPORTED, dir, kind};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
@@ -223,9 +223,8 @@ impl Modeld {
     }
 }
 
-/// Tells the loop that there is news of the answer on `conn`: a piece, or the worker's end. A full
-/// port is tried again until it takes the packet, because no other will come for this; only
-/// `given_up` ends that.
+/// Tells the loop that there is news of the answer on `conn`: a piece, or the worker's end. While the
+/// port is full it tries again, unless `given_up` says that nobody needs the news.
 fn tell(port: Handle, conn: u64, given_up: impl Fn() -> bool) {
     let packet = Packet {
         key: KEY_WORKER,
@@ -233,11 +232,11 @@ fn tell(port: Handle, conn: u64, given_up: impl Fn() -> bool) {
         reserved: 0,
         data: [conn, 0, 0, 0],
     };
-    let mut wait = Duration::from_millis(10);
-    while port_queue(port, &packet).is_err() && !given_up() {
-        thread::sleep(wait);
-        wait = (wait * 2).min(Duration::from_millis(500));
-    }
+    queue_again(
+        || port_queue(port, &packet).is_ok(),
+        given_up,
+        thread::sleep,
+    );
 }
 
 /// The helper: breaks the connections of cancelled answers, one after the other.

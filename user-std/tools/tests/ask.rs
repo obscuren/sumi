@@ -202,6 +202,46 @@ fn the_line_is_said_before_the_question_leaves() {
     assert_eq!(asked(&models.fake), ["hi"]);
 }
 
+/// Standard error that fails: only when it is flushed, or only before. On Sumi a flush never fails.
+struct Unsaid {
+    at_flush: bool,
+}
+
+impl Write for Unsaid {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.at_flush {
+            Ok(bytes.len())
+        } else {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.at_flush {
+            Err(ErrorKind::BrokenPipe.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn a_question_whose_line_cannot_be_said_stays_here() {
+    for at_flush in [false, true] {
+        let fake = mac().answers(vec![text("yes"), END]);
+        let mut out = Vec::new();
+        let mut said = Unsaid { at_flush };
+        let code = tools::ask::run(&words("hi"), &fake, None, &mut out, &mut said);
+        assert_eq!((code, out), (1, Vec::new()));
+        assert!(fake.asked().is_empty());
+    }
+    // Someone who throws standard error away has chosen not to know.
+    let fake = mac().answers(vec![text("yes"), END]);
+    let mut out = Vec::new();
+    let code = tools::ask::run(&words("hi"), &fake, None, &mut out, &mut io::sink());
+    assert_eq!((code, out), (0, b"yes\n".to_vec()));
+}
+
 /// Standard output that notes each write and flush, and how many pieces had been read by then.
 struct Noting<'a> {
     fake: &'a Fake,
@@ -353,6 +393,14 @@ fn line_and_paragraph_separators_and_old_controls() {
 fn bytes_that_are_not_text_are_said_to_be_longer_as_text() {
     let fake = Fake::new();
     let bytes = vec![0xff; Conversation::MAX_BYTES / 2];
+    assert_eq!(
+        ask(&fake, &words(""), Some(&bytes)).2,
+        "ask: the question is longer than 256 KiB as text\n"
+    );
+    // Also as many bytes as there may be, of which one is no text.
+    let mut bytes = vec![b'a'; Conversation::MAX_BYTES];
+    bytes[7] = 0xff;
+    assert_eq!(bytes.len(), 262_144);
     assert_eq!(
         ask(&fake, &words(""), Some(&bytes)).2,
         "ask: the question is longer than 256 KiB as text\n"
@@ -544,7 +592,7 @@ fn control_characters_never_reach_the_terminal() {
 
 #[test]
 fn what_cannot_be_seen_is_taken_out_too() {
-    let gone = "\u{7f}\u{ad}\u{61c}\u{200b}\u{200e}\u{200f}\u{202a}\u{202e}\u{2060}\u{2069}\u{feff}\u{e0000}\u{e007f}";
+    let gone = "\u{7f}\u{ad}\u{61c}\u{200b}\u{200e}\u{200f}\u{202a}\u{202e}\u{2060}\u{2069}\u{206f}\u{feff}\u{e0000}\u{e007f}";
     // Joiners stay: joined emoji and some scripts need them.
     let kept = "\u{200c}\u{200d}\u{2010}\u{e0080}é";
     let fake = Fake::new().answers(vec![text(gone), text(kept), END]);

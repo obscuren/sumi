@@ -72,7 +72,9 @@ fn asked(question: &str) -> (Vec<Piece>, String) {
     take();
     let mut pieces = pieces.take();
     pieces.extend(end);
-    (pieces, line.recv_timeout(LONG).unwrap())
+    let line = line.recv_timeout(LONG);
+    let line = line.unwrap_or_else(|e| panic!("no line of the server's, {e}: {pieces:?}"));
+    (pieces, line)
 }
 
 /// Both outputs of `ask WORDS`, with `piped` on its input, and its exit code: the files of the

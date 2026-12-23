@@ -2,7 +2,7 @@
 
 use std::mem;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sumi_proto::model::{PIECE_MAX, Piece};
 
@@ -109,6 +109,8 @@ impl Pipe {
             Piece::End { .. } | Piece::Failed(_) => {
                 state.last = Some(piece);
                 state.over = true;
+                // It can wait for its reader for minutes, and does not grow any more.
+                state.text.shrink_to_fit();
             }
         }
         state.last_put = Some(Instant::now());
@@ -146,8 +148,7 @@ impl Pipe {
         Some(Piece::Text(text))
     }
 
-    /// Ends the answer: what waits is dropped, and a waiting or later [`put`](Pipe::put) is
-    /// refused.
+    /// Ends the answer: what waits is dropped, and a waiting or later [`put`](Pipe::put) is refused.
     /// The connection is still to be broken, by the helper or, if there is none yet, by
     /// [`connected`](Pipe::connected).
     pub fn cancel(&self) {
@@ -192,13 +193,28 @@ impl Pipe {
     }
 }
 
+/// Does `queue`, which queues a packet for the loop, until it says that the packet is in: no other
+/// comes for the same news, so a full port must not lose it (see [`Pipe`]). Only `given_up` ends
+/// that. `wait` lets a time pass between two tries, longer each time.
+pub fn queue_again(
+    mut queue: impl FnMut() -> bool,
+    given_up: impl Fn() -> bool,
+    mut wait: impl FnMut(Duration),
+) {
+    let mut time = Duration::from_millis(10);
+    while !queue() && !given_up() {
+        wait(time);
+        time = (time * 2).min(Duration::from_millis(500));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
     use std::thread;
-    use std::time::Duration;
 
     use super::*;
 
@@ -265,6 +281,47 @@ mod tests {
         assert_eq!(pipe.take(), Some(text("a")));
         assert_eq!(pipe.take(), Some(Piece::End { cut_short: false }));
         assert_eq!(pipe.take(), None);
+    }
+
+    /// Nobody may ask for it for long, and there can be many of them.
+    #[test]
+    fn a_whole_answer_takes_no_more_room_than_its_text() {
+        let pipe = Pipe::default();
+        for _ in 0..40 {
+            assert_ne!(pipe.put(text(&"a".repeat(1000))), Put::Refused);
+        }
+        assert!(pipe.state().text.capacity() > 50_000);
+        assert_eq!(pipe.put(Piece::End { cut_short: false }), Put::Waits);
+        assert!(pipe.state().text.capacity() < 41_000);
+        assert_eq!(pipe.take(), Some(text(&"a".repeat(PIECE_MAX))));
+    }
+
+    #[test]
+    fn a_packet_is_queued_again_until_it_is_in() {
+        let (mut tried, mut waited) = (0, Vec::new());
+        let queue = || {
+            tried += 1;
+            tried == 9
+        };
+        queue_again(queue, || false, |time| waited.push(time.as_millis()));
+        assert_eq!(tried, 9);
+        assert_eq!(waited, [10, 20, 40, 80, 160, 320, 500, 500]);
+    }
+
+    #[test]
+    fn a_packet_that_nobody_needs_is_given_up() {
+        let (mut tried, waited) = (0, Cell::new(0));
+        let queue = || {
+            tried += 1;
+            false
+        };
+        // Cancelled while it waits for the third time.
+        queue_again(
+            queue,
+            || waited.get() == 3,
+            |_| waited.set(waited.get() + 1),
+        );
+        assert_eq!(tried, 4);
     }
 
     #[test]

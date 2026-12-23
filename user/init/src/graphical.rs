@@ -3,10 +3,13 @@
 //! can request the fixed application service view for a new session.
 //! Normal restart budgets apply after the first start.
 use super::*;
-use sumi_config::{Desktop, Node};
-use sumi_rt::supervise::{Hooks, StartError};
+use sumi_config::{Desktop, Node, session_view};
+use sumi_proto::{NOT_FOUND, Status};
+use sumi_rt::supervise::{Hooks, STORAGE_WAIT_NS, StartError};
 
 const REQUEST: u64 = 5;
+/// How long `nsd` may take to look for the services of `appd`'s view and to derive it.
+const VIEW_WAIT_NS: u64 = 2_000_000_000;
 const VIEW: u64 = 6;
 // Children::owns covers its timer and one key per configured service.
 const GROUP: u64 = 1 << 32;
@@ -151,22 +154,20 @@ impl<H: Hooks> Startup<H> {
                 // passes directly to nsd. Losing storage must not
                 // prevent recovery through a fresh, stateless session.
                 let uid = u32::from_le_bytes(request[4..].try_into().unwrap());
-                let store = sumi_rt::supervise::desktop_storage(ctx, uid)
-                    .ok()
-                    .map(|h| ("/var/private/appd", h));
-                if store.is_none() {
-                    ctx.log(format_args!("desktop state unavailable"))
+                // A derive gives its quota away, also when it fails.
+                let again = sumi_rt::handle_duplicate(quota[0], sumi_rt::QUOTA_RIGHTS);
+                // Both tries together take no longer than one may: the loop waits for them.
+                let until = sumi_rt::deadline_after(STORAGE_WAIT_NS + VIEW_WAIT_NS);
+                let mut view = desktop_view(ctx, uid, quota[0], until);
+                if let Ok(quota) = again {
+                    if view == Err(NOT_FOUND) {
+                        // One was unbound since it was looked up.
+                        view = desktop_view(ctx, uid, quota, until);
+                    } else {
+                        close(&[quota]);
+                    }
                 }
-                let until = sumi_rt::deadline_after(2_000_000_000);
-                // A service that is missing or down costs the session that service, not the view.
-                let (keep, missing) = sumi_config::session_view::bound(
-                    sumi_config::session_view::DESKTOP_VIEW,
-                    |dir| sumi_rt::ns::names_in(ctx.view, dir, until),
-                );
-                for path in missing {
-                    ctx.log(format_args!("desktop view lacks {path} (not bound)"));
-                }
-                match sumi_rt::ns::derive(ctx.view, &keep, store.as_slice(), quota[0], until) {
+                match view {
                     Ok(v) => {
                         if sumi_rt::channel_write(h, number, &[v]).is_err() {
                             close(&[v])
@@ -219,6 +220,32 @@ impl<H: Hooks> Startup<H> {
         false
     }
 }
+
+/// Derives `appd`'s view, for a session of the user `uid`, from what is bound now. `quota` is given
+/// away whatever happens. Nothing waits past `until`.
+fn desktop_view(ctx: &Ctx, uid: u32, quota: Handle, until: u64) -> Result<Handle, Status> {
+    let store = sumi_rt::supervise::desktop_storage(ctx, uid, until)
+        .ok()
+        .map(|h| ("/var/private/appd", h));
+    if store.is_none() {
+        ctx.log(format_args!("desktop state unavailable"))
+    }
+    let until = sumi_rt::deadline_after(VIEW_WAIT_NS).min(until);
+    // A service that is missing or down costs the session that service, not the view.
+    let look = |dir: &str| sumi_rt::ns::names_in(ctx.view, dir, until);
+    let (keep, missing, failed) = session_view::bound_or_all(session_view::DESKTOP_VIEW, look);
+    for path in missing {
+        ctx.log(format_args!("desktop view lacks {path} (not bound)"));
+    }
+    if let Some(e) = failed {
+        ctx.log(format_args!(
+            "desktop view: cannot look up what is bound: {}",
+            sumi_rt::supervise::StatusName(e)
+        ));
+    }
+    sumi_rt::ns::derive(ctx.view, &keep, store.as_slice(), quota, until)
+}
+
 impl<H: Hooks> Hooks for Startup<H> {
     fn before_start(
         &mut self,

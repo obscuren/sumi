@@ -1,13 +1,14 @@
 //! `ask`: its command line, and its run over [`sumi_ai::Models`].
 //!
-//! A question can leave this computer, so where it goes is said before it is sent: the person's
-//! words go to no model that the list does not have. Everything
-//! that comes from outside (the answer, the reasons, the names) is filtered before it reaches
-//! the terminal; what goes to the model is not.
+//! A question can leave this computer, so where it goes is said before it is sent, and it is not
+//! sent if that cannot be said: the person's words go to no model that the list does not have.
+//! Everything that comes from outside (the answer, the reasons, the names) is filtered before it
+//! reaches the terminal; what goes to the model is not.
 
 use std::io::{self, ErrorKind, Read, Write};
 
 use sumi_ai::{Conversation, Error, Model, Models, Piece};
+use sumi_proto::model::is_unseen;
 
 use crate::specs::ASK;
 
@@ -105,11 +106,15 @@ pub fn run(
         return why_not(models, options.model.as_deref(), &mut say);
     };
     let place = model.place.to_string();
-    say(format!(
-        "ask: asking {} on {}",
-        one_line(&model.name),
-        one_line(&place)
-    ));
+    let (name, place) = (one_line(&model.name), one_line(&place));
+    // A person who throws it away, with `2>/dev/null`, is no failure to write.
+    if writeln!(said, "ask: asking {name} on {place}")
+        .and_then(|()| said.flush())
+        .is_err()
+    {
+        return 1;
+    }
+    let mut say = |line: String| drop(writeln!(said, "{line}"));
     let mut conversation = Conversation::default();
     conversation.user(question.text);
     // By its name, so that the question goes where the line above says.
@@ -244,14 +249,9 @@ fn reason(e: &Error) -> String {
     }
 }
 
-/// Whether `c` can drive the terminal, cannot be seen, or changes the direction of text. The
-/// joiners U+200C and U+200D are not among them: joined emoji and some scripts need them.
+/// Whether `c` can drive the terminal, cannot be seen, or changes the direction of text.
 fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{ad}' | '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
-            | '\u{e0000}'..='\u{e007f}')
+    c.is_control() || is_unseen(c)
 }
 
 /// Text of an answer for the terminal: its lines and tabs, and what can be seen. The line and

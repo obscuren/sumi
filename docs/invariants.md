@@ -1149,7 +1149,9 @@ code and the terminal's view, `appd::terminal::VIEW`: `/bin`, `/usr`,
 `/svc/privilege`, the two network services, `/svc/net` and
 `/svc/dns`, and the model service, `/svc/model`, which a console session's
 view keeps too. A service among them that is not bound when the view is made
-is left out, and the terminal starts without it. What runs in the
+is left out, and the terminal starts without it. If what is bound cannot be
+looked up, nothing is left out: `init` logs that, and the view is refused if a
+service is not there. What runs in the
 terminal inherits that view unless `only` narrows it, so it does reach
 the network and model services: the programs its shell starts, windowed ones
 included, and Doom, which the panel's shortcut starts in the shell's
@@ -1180,11 +1182,13 @@ control, fault cases and the appd, logind, dispd, privd and Kura
 service tests. The terminal's view is pinned path by path by the appd
 test `desktop_terminal_view_keeps_the_network` and held within `appd`'s
 by `the_terminal_view_is_within_appds`; `only_a_terminal_gets_the_model`
-holds that other applications keep nothing of `appd`'s view; `appd`'s is
+holds that other applications keep nothing of `appd`'s view (the list, and
+from the text of `files.rs` that their views are made with it); `appd`'s is
 pinned by the sumi-config test
 `the_desktop_view_is_a_sessions_and_two_nodes_more`,
 which also has both network services in it. What is left out when it is not
-bound is held by `a_path_that_is_not_bound_is_left_out` (sumi-config) and
+bound is held by `a_path_that_is_not_bound_is_left_out` and
+`a_failed_look_up_leaves_no_service_out` (sumi-config) and
 `a_terminal_starts_without_the_services_that_are_not_there` (appd), on the
 host only. In the guest, the
 `graphical` boot types `ping -c 1 127.0.0.1 && host localhost && only

@@ -5,8 +5,10 @@ use super::*;
 use appd::Owner;
 use std::os::sumi::process::{ChildExt, CommandExt};
 use std::process::{Child, Command, Stdio};
+use sumi_config::session_view;
 use sumi_exchange::program::Menu;
 use sumi_proto::{
+    NOT_FOUND,
     screen::login::{CAP, Kind, Message as Login},
     window::admission::Component,
 };
@@ -128,19 +130,21 @@ impl Driver {
             state,
         )?;
         let launch = || -> Result<(), Error> {
-            // What is not bound is left out. `appd` has no log to say so (invariant A4): `init`
-            // did, when it made the view this one comes from.
-            let (keep, _) = sumi_config::session_view::bound(appd::terminal::VIEW, |dir| {
-                ns::names_in(self.view, dir, until)
-            });
-            let ns = own(ns::derive(
-                self.view,
-                &keep,
-                &[],
-                quota_create(64)?,
-                until,
-            )
-            .map_err(|_| Error::AccessDenied)?);
+            let mut tries = 2;
+            let ns = loop {
+                tries -= 1;
+                // What is not bound is left out, and nothing if that cannot be looked up. `appd`
+                // has no log to say either (invariant A4). `init`'s log has only what was so when
+                // it made the view this one comes from.
+                let look = |dir: &str| ns::names_in(self.view, dir, until);
+                let (keep, ..) = session_view::bound_or_all(appd::terminal::VIEW, look);
+                match ns::derive(self.view, &keep, &[], quota_create(64)?, until) {
+                    Ok(view) => break own(view),
+                    // One was unbound since it was looked up.
+                    Err(NOT_FOUND) if tries > 0 => {}
+                    Err(_) => return Err(Error::AccessDenied),
+                }
+            };
             let (issuer, peer) = pair()?;
             let (local, exchange) = pair()?;
             let (control, commands) = pair()?;

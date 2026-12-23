@@ -11,9 +11,11 @@
 //!   ([`Questions::ended`]), however the answer ended, so there are never more threads and
 //!   connections to servers than slots.
 //! - The worker hands its last piece over with its end, not through the pipe. So a client that has
-//!   seen the end of an answer can ask the next question at once.
+//!   seen an answer end can ask the next question at once. An answer that is given up here, for a
+//!   silent server or because nobody read it, is the exception: its worker still has to end, and
+//!   until then the next question can be `BUSY`.
 //! - The bytes of a question count as being sent ([`Waiting`]) until it is asked, refused or
-//!   dropped, or has waited for [`UNASKED`].
+//!   dropped, or [`UNASKED`] is over.
 //!
 //! The log tells of each answer its model's name, sizes, the time and how it ended. Nothing here
 //! puts a question, an answer or a server's words in a line.
@@ -41,8 +43,9 @@ use sumi_proto::{BUSY, NOT_FOUND, OK, Status, UNSUPPORTED, from_error};
 pub const SILENCE: Duration = Duration::from_secs(300);
 /// How long an answer waits for its client to ask for the next piece.
 pub const UNREAD: Duration = Duration::from_secs(300);
-/// How long a question that is being sent waits for its next `Turn` or its `Ask`. Its bytes count
-/// until then, and enough such questions would keep every other user from asking.
+/// How long after its first `Turn` a question must be asked. Its bytes count until then, and enough
+/// such questions would keep every other user from asking. A later `Turn` does not start the time
+/// again: a client could then hold them for as long as it likes.
 pub const UNASKED: Duration = Duration::from_secs(60);
 /// The most connections one user may have. More than one is for questions typed while an answer
 /// comes, and for asking which models there are.
@@ -109,12 +112,12 @@ struct Question {
     unfinished: bool,
     /// The bytes of its text, all of them counted in [`Waiting`].
     bytes: usize,
-    /// When its last `Turn` came, if there was one.
+    /// When its first `Turn` came, if there was one.
     since: Option<Instant>,
 }
 
 impl Question {
-    /// When to end it if nothing more is sent. Without a turn it holds nothing, and may stay.
+    /// When to end it if it is not asked. Without a turn it holds nothing, and may stay.
     fn deadline(&self) -> Option<Instant> {
         self.since.map(|since| since + UNASKED)
     }
@@ -286,7 +289,7 @@ impl Questions {
             None => question.turns.push((role, text)),
         }
         question.unfinished = more;
-        question.since = Some(now);
+        question.since.get_or_insert(now);
         Ok(())
     }
 
@@ -406,8 +409,8 @@ impl Questions {
     }
 
     /// The worker of `conn` has ended, or could not start. `last` is the answer's last piece, or
-    /// none if the worker did not get that far. That is so after a cancel; otherwise something in
-    /// `modeld` went wrong.
+    /// none if the worker did not get that far. After a cancel both are possible, and neither is
+    /// told; otherwise none means that something in `modeld` went wrong.
     pub fn ended(&mut self, conn: u64, last: Option<Piece>, now: Instant) -> Vec<Act> {
         let Some(running) = self.running.remove(&conn) else {
             return Vec::new();
@@ -417,7 +420,7 @@ impl Questions {
             last.unwrap_or_else(|| failed(&format!("{}: asking it went wrong", running.place)));
         let result = match &last {
             _ if running.silent => "failed",
-            // The pipe takes a last piece at once, and none after a cancel.
+            // The pipe takes a last piece at once, and refuses it after a cancel.
             _ if running.pipe.put(last.clone()) == Put::Refused => "cancelled",
             Piece::End { cut_short: false } => "whole",
             Piece::End { cut_short: true } => "cut short",
@@ -1120,9 +1123,9 @@ place = "Afar"
         let mut s = Service::with_turns(&[1]);
         s.ask(1, "");
         assert_eq!(s.next(1), None);
-        s.wait(SILENCE - Duration::from_secs(1));
+        s.wait(SILENCE / 2);
         assert_eq!(s.replies, []);
-        s.wait(Duration::from_secs(2));
+        s.wait(SILENCE / 2);
         assert_eq!(
             s.piece(),
             Some(Ok(failed("My Mac sent nothing for 5 minutes")))
@@ -1142,19 +1145,17 @@ place = "Afar"
         let mut s = Service::with_turns(&[1]);
         s.ask(1, "");
         assert_eq!(s.next(1), None);
-        let began = s.now;
-        s.now -= SILENCE;
-        // As if the client had asked long ago, and the server sent something just now.
-        let State::Answering(answer) = &mut s.questions.connections.get_mut(&1).unwrap().state
-        else {
-            panic!("an answer is under way");
-        };
-        answer.since -= SILENCE;
-        let _ = answer.pipe.put(text(""));
-        assert!(s.questions.next_wake().unwrap() >= began + SILENCE);
-        s.now = Instant::now();
-        let acts = s.questions.tick(s.now);
-        assert!(acts.is_empty());
+        let asked = s.now;
+        // The pipe looks at the real clock, which has to go on first.
+        while Instant::now() <= asked {
+            std::thread::yield_now();
+        }
+        let _ = s.work[0].pipe.put(text(""));
+        let put = s.work[0].pipe.last_put().unwrap();
+        assert!(put > asked);
+        assert_eq!(s.questions.next_wake(), Some(put + SILENCE));
+        // When it would be over without that piece, it is not.
+        assert!(s.questions.tick(asked + SILENCE).is_empty());
         s.put(0, text("a"));
         assert_eq!(s.piece(), Some(Ok(text("a"))));
     }
@@ -1164,14 +1165,14 @@ place = "Afar"
         let mut s = Service::with_turns(&[1]);
         s.ask(1, "");
         s.put(0, text("a"));
-        s.wait(UNREAD - Duration::from_secs(1));
+        s.wait(UNREAD / 2);
         assert!(!s.work[0].pipe.cancelled());
         // Reading starts the time again.
         assert_eq!(s.next(1), Some(Ok(text("a"))));
         s.put(0, text("b"));
-        s.wait(UNREAD - Duration::from_secs(1));
+        s.wait(UNREAD / 2);
         assert!(!s.work[0].pipe.cancelled());
-        s.wait(Duration::from_secs(2));
+        s.wait(UNREAD / 2);
         assert!(s.work[0].pipe.cancelled());
         assert_eq!(s.broken.len(), 1);
         assert_eq!(s.replies, []);
@@ -1203,29 +1204,31 @@ place = "Afar"
 
     #[test]
     fn a_question_that_is_not_asked_is_ended() {
-        let second = Duration::from_secs(1);
         let mut s = Service::with_turns(&[1]);
         let sent = s.now;
-        assert_eq!(s.questions.next_wake(), Some(sent + UNASKED));
-        // Each turn starts the time again, and a turn's parts do.
+        // The time that `sumi_proto::model` promises.
+        let ends = sent + Duration::from_secs(60);
+        assert_eq!(s.questions.next_wake(), Some(ends));
+        // Neither a further turn nor a part of one starts the time again.
+        s.wait(UNASKED / 4);
         for more in [true, false] {
-            s.wait(UNASKED - second);
             assert_eq!(s.turn(1, Role::User, more, "a"), Some(OK));
-            assert_eq!(s.questions.next_wake(), Some(s.now + UNASKED));
+            assert_eq!(s.questions.next_wake(), Some(ends));
         }
-        // Just before the end it can still be asked.
-        s.wait(UNASKED - second);
+        // Before the end it can still be asked.
+        s.wait(UNASKED / 4);
         assert_eq!(s.ask(1, ""), Some(OK));
         s.end(0, Some(END));
 
-        // Just after it cannot, finished or not, and asking for the models does not help.
+        // After it cannot, finished or not, and asking for the models or sending more does not help.
         for (conn, more) in [(2, false), (3, true)] {
             s.questions.open(conn, conn as u32).unwrap();
             let full = "a".repeat(TURN_TEXT_MAX);
             assert_eq!(s.turn(conn, Role::User, more, &full), Some(OK));
-            s.wait(UNASKED - second);
+            s.wait(UNASKED / 2);
             s.list(conn);
-            s.wait(second * 2);
+            assert_eq!(s.turn(conn, Role::User, more, ""), Some(OK));
+            s.wait(UNASKED / 2);
             assert_eq!(s.replies, []);
             let uid = conn as u32;
             assert_eq!(s.questions.waiting.add(uid, WAITING_PER_USER), Ok(()));

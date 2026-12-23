@@ -32,9 +32,9 @@
 //! - [`TURNS_MAX`] counts turns, not messages, and is checked at a turn's first part.
 //! - [`QUESTION_MAX`] counts the bytes of text of all parts and roles, and is checked at every
 //!   part.
-//! - A question that waits 60 seconds for its next [`Turn`] or its [`Ask`] ends as after a refusal:
-//!   what was sent is dropped, and the next request but [`List`] gets `INVALID`. Each [`Turn`]
-//!   starts the time again, and a connection without one may wait.
+//! - A question that is not asked within 60 seconds of its first [`Turn`] ends as after a refusal:
+//!   what was sent is dropped, and the next request but [`List`] gets `INVALID`. A connection
+//!   without a [`Turn`] may wait.
 //! - An answer that reaches [`ANSWER_MAX`] ends with `End { cut_short: true }`.
 //! - The service bounds how long a [`Next`] waits, so a client needs no time limit of its own.
 //!   An answer that nobody reads for long is ended, and the next [`Next`] gets
@@ -108,6 +108,25 @@ pub const ANSWER_MAX: usize = 256 * 1024;
 pub const PIECE_MAX: usize = 16 * 1024;
 /// The most text in a [`Piece::Failed`], in bytes.
 pub const WHY_MAX: usize = 1024;
+
+/// Whether `c` cannot be seen, or only sets the direction of the text around it. Neither may be in
+/// what a person reads to know whom they ask, or why that failed: the service sends none in a
+/// [`Model::place`] or a [`Piece::Failed`], and a client shows none, of an answer either. Control
+/// characters are not among them. Nor are the joiners U+200C and U+200D, which joined emoji and
+/// some scripts need.
+pub fn is_unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{200b}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
 
 empty_message!(
     /// Asks which models there are.
@@ -437,6 +456,16 @@ mod tests {
             here: false,
             default,
         }
+    }
+
+    #[test]
+    fn what_cannot_be_seen_is_known() {
+        let unseen = "\u{ad}\u{61c}\u{200b}\u{200e}\u{200f}\u{202a}\u{202e}\u{2060}\u{206f}\u{feff}\u{e0000}\u{e007f}";
+        assert!(unseen.chars().all(is_unseen));
+        // Joiners, control characters, and the neighbours of those above.
+        let others =
+            "\u{200c}\u{200d}\n\u{1b} \u{ae}\u{61b}\u{2010}\u{2029}\u{202f}\u{2070}\u{e0080}é";
+        assert!(!others.chars().any(is_unseen));
     }
 
     /// A list of [`MODELS_MAX`] models with the longest names and places.

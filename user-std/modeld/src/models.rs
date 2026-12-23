@@ -28,10 +28,8 @@
 
 use sumi_http::Url;
 use sumi_http::host_port::Target;
-use sumi_proto::model::{MODELS_MAX, Model, NAME_MAX, PLACE_MAX};
+use sumi_proto::model::{MODELS_MAX, Model, NAME_MAX, PLACE_MAX, is_unseen};
 use toml::de::{DeTable, DeValue};
-
-use crate::is_unseen;
 
 /// The longest file that is read, in bytes.
 pub const FILE_MAX: usize = 64 * 1024;

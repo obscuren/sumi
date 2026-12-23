@@ -26,7 +26,7 @@ pub struct Fake {
     /// Behind a lock because asking takes `&self`. An [`Answer`] owns its script, so nothing
     /// holds the lock while one is read.
     state: Mutex<State>,
-    /// Shared with the answers, which outlive no borrow of this.
+    /// Shared with the answers, which do not borrow this.
     read: Arc<AtomicUsize>,
 }
 
@@ -89,8 +89,8 @@ impl Fake {
         state.asked.iter().map(|(model, _)| model.clone()).collect()
     }
 
-    /// How many pieces, errors included, have been read from all its answers so far. It tells
-    /// a program that shows each piece as it comes from one that collects them first.
+    /// How many pieces of its scripts have been read from all its answers so far. It tells a
+    /// program that shows each piece as it comes from one that collects them first.
     #[must_use]
     pub fn pieces_read(&self) -> usize {
         // Relaxed: it is only a count.
