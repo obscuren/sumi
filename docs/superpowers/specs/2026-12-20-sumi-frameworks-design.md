@@ -164,6 +164,9 @@ and runtime compatibility require their own policies and tests.
 
 ## 6. Implementation handoff
 
+> **Changed by the owner on 2026-12-23:** the private AI framework (`sumi-ai`) comes first and sets up the `frameworks/` workspace
+> ([assistant design](2026-12-23-assistant-design.md) §4.6). Asobi is the second. Moving existing libraries still waits for the Asobi pilot.
+
 ### First milestone — Asobi
 
 1. Establish the workspace and demonstrate discovery with Cargo metadata. Verify independent

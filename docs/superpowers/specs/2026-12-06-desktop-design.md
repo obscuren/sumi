@@ -126,6 +126,8 @@ Shown at true 1:1 pixels: pixel fonts (Terminus, Cozette) vs smooth fonts (JetBr
 - **Structure you can see.** Raised edges (light top-left, dark bottom-right, 1 px each) for things you can press or
   move; sunken edges for things that hold content (text fields, terminal areas, lists, the clock box). Solid title bars.
   A 1-pixel dark outline around every window.
+- **Exceptions of 23 December 2026:** Kokoro's marks use the seal colour, and the desktop slides when Kokoro opens. See the
+  [assistant design](2026-12-23-assistant-design.md), §4.5. [decided]
 - **One accent.** The vermilion **seal** marks only: the active window's title bar, the Sumi button, and the logo. It is
   never used for decoration, and never for errors (errors have their own red).
 - **No motion.** No animations, fades or slides. The only things that move are the boot progress bar and the terminal cursor.
