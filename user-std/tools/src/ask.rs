@@ -8,7 +8,7 @@
 use std::io::{self, ErrorKind, Read, Write};
 
 use sumi_ai::{Conversation, Error, Model, Models, Piece};
-use sumi_proto::model::is_unseen;
+use sumi_proto::llm::is_unseen;
 
 use crate::specs::ASK;
 

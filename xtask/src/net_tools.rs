@@ -10,7 +10,7 @@
 //!   where the files are, and say what went wrong before they fail the boot.
 //!
 //! The other sides are `httpfake`, `ncpeer`, for `https` `tlsfake`, and for `ask`, which `fude-net`
-//! has too, `modelfake` in the guest, and the host's web server ([`crate::net::HostServer::http`]),
+//! has too, `llmfake` in the guest, and the host's web server ([`crate::net::HostServer::http`]),
 //! which only the login boot reaches.
 
 use crate::qemu::{Protected, Step};
@@ -400,9 +400,9 @@ const BOX: Step<'static> = Step::Expect {
 /// 9. An admin adds an authority with `sudo tee`, as the manual says, and then blocks it. `fetch`
 ///    follows both, also under `only net`, and `--ca-cert` does not get around the block. Here and
 ///    not in the login boot: `sessiontest` has neither pipes nor `only`.
-/// 10. `ask`, through `modeld`, of `modelfake`: whole answers, one whose letters are cut in two, a
+/// 10. `ask`, through `llmd`, of `llmfake`: whole answers, one whose letters are cut in two, a
 ///    piped question, an answer that breaks off, a server with a bad certificate, an address that
-///    may not be used, and a view without `/svc/model`. Ctrl+C on an answer without an end, between
+///    may not be used, and a view without `/svc/llm`. Ctrl+C on an answer without an end, between
 ///    its lines and in a silence, frees the user's place for the next question. A question that the
 ///    server refuses before it has read it gets the refusal.
 pub const FUDE: &[Step] = &[
@@ -420,8 +420,8 @@ pub const FUDE: &[Step] = &[
         text: "tlsfake: FAIL ",
     },
     Step::Forbid {
-        tag: "modelfake",
-        text: "modelfake: FAIL ",
+        tag: "llmfake",
+        text: "llmfake: FAIL ",
     },
     Step::Forbid {
         tag: "init",
@@ -437,7 +437,7 @@ pub const FUDE: &[Step] = &[
     },
     Step::Forbid {
         tag: "init",
-        text: "modelfake crashed",
+        text: "llmfake crashed",
     },
     Step::Type("cd /tmp; pwd > n01.out\n"),
     LIMIT,
@@ -653,26 +653,26 @@ pub const FUDE: &[Step] = &[
     Step::Type("only net -- fetch -o - https://127.0.0.1:8443/hello > n40.out 2>&1\n"),
     LIMIT,
     out("n40.out: fetch: 127.0.0.1: the certificate's authority is blocked in /etc/certs/blocked"),
-    // 10. Nothing that is asked or answered is in `modeld`'s log.
+    // 10. Nothing that is asked or answered is in `llmd`'s log.
     Step::Forbid {
-        tag: "modeld",
+        tag: "llmd",
         text: "fake model",
     },
     Step::Forbid {
-        tag: "modeld",
+        tag: "llmd",
         text: "log line",
     },
     Step::Forbid {
-        tag: "modeld",
+        tag: "llmd",
         text: "twee",
     },
     Step::Await {
-        tag: "modeld",
-        text: "modeld: serving /svc/model",
+        tag: "llmd",
+        text: "llmd: serving /svc/llm",
     },
     Step::Await {
-        tag: "modelfake",
-        text: "modelfake: ready",
+        tag: "llmfake",
+        text: "llmfake: ready",
     },
     Step::Type("ask hello > n41.out 2>&1; echo $? >> n41.out\n"),
     LIMIT,
@@ -740,13 +740,13 @@ pub const FUDE: &[Step] = &[
     Step::Monitor("sendkey ctrl-c"),
     Step::Within(FREED_S),
     Step::Expect {
-        tag: "modelfake",
-        text: "modelfake: client left",
+        tag: "llmfake",
+        text: "llmfake: client left",
     },
     // It may have come before the server's line.
     Step::Within(FREED_S),
     Step::Await {
-        tag: "modeld",
+        tag: "llmd",
         text: ", cancelled",
     },
     Step::Type("ask hello > n48.out 2>&1; echo $? >> n48.out\n"),
@@ -761,7 +761,7 @@ pub const FUDE: &[Step] = &[
     out("n49.out: ask: there is no model service here"),
     LIMIT,
     out("n49.out: 1"),
-    // `endless` ends at its next line even if `modeld` does not break the connection: here it has
+    // `endless` ends at its next line even if `llmd` does not break the connection: here it has
     // to, for there is none.
     Step::Type("ask silent > n50.out 2>&1\n"),
     LIMIT,
@@ -771,14 +771,14 @@ pub const FUDE: &[Step] = &[
     Step::Monitor("sendkey ctrl-c"),
     Step::Within(FREED_S),
     Step::Expect {
-        tag: "modelfake",
-        text: "modelfake: left during the silence",
+        tag: "llmfake",
+        text: "llmfake: left during the silence",
     },
     // By its sizes: the end of `endless` is in the log already.
     Step::Within(FREED_S),
     Step::Await {
-        tag: "modeld",
-        text: "modeld: fake: 6 bytes, 5 bytes, ",
+        tag: "llmd",
+        text: "llmd: fake: 6 bytes, 5 bytes, ",
     },
     Step::Type("ask hello > n51.out 2>&1; echo $? >> n51.out\n"),
     LIMIT,
@@ -1425,11 +1425,11 @@ mod tests {
     /// The first question to the model.
     const ASK_HELLO: &str = "ask hello > n41.out 2>&1; echo $? >> n41.out\n";
 
-    /// The steps of `ask`: from what they forbid of `modeld`'s log to the end.
+    /// The steps of `ask`: from what they forbid of `llmd`'s log to the end.
     fn asks() -> &'static [Step<'static>] {
         let from = FUDE
             .iter()
-            .position(|s| matches!(s, Step::Forbid { tag: "modeld", .. }));
+            .position(|s| matches!(s, Step::Forbid { tag: "llmd", .. }));
         &FUDE[from.unwrap()..]
     }
 
@@ -1455,8 +1455,8 @@ mod tests {
     }
 
     /// Each file is awaited from its first line to the exit code at its end, but for the two that
-    /// Ctrl+C ends. What `ask` prints of an answer is what it prints in `modelfake`'s tests, which
-    /// run it, `modeld`'s worker and the server against each other on the Mac.
+    /// Ctrl+C ends. What `ask` prints of an answer is what it prints in `llmfake`'s tests, which
+    /// run it, `llmd`'s worker and the server against each other on the Mac.
     #[test]
     fn ask_steps_match_the_fake_model() {
         let files = files();
@@ -1479,7 +1479,7 @@ mod tests {
                  echo $? >> n52.out\n",
             ]
         );
-        let tests = include_str!("../../user-std/modelfake/tests/modeld.rs");
+        let tests = include_str!("../../user-std/llmfake/tests/llmd.rs");
         let asking = "ask: asking fake on this computer";
         assert!(tests.contains(&format!("const ASKING: &str = \"{asking}\\n\";")));
         let mut compared = 0;
@@ -1542,16 +1542,16 @@ mod tests {
         assert_eq!(models, include_bytes!("../../user/testconf/models.toml"));
     }
 
-    /// `modeld` and the server are up before the first question, and `modeld`'s log tells nothing
+    /// `llmd` and the server are up before the first question, and `llmd`'s log tells nothing
     /// of a question or an answer from then on. The steps after it await lines of the same tag, so
     /// a log without any would not pass.
     #[test]
-    fn modeld_logs_no_words() {
+    fn llmd_logs_no_words() {
         let asks = asks();
         let (forbidden, rest) = asks.split_at(3);
         let words = ["fake model", "log line", "twee"];
         for (step, text) in forbidden.iter().zip(words) {
-            let tag = "modeld";
+            let tag = "llmd";
             assert_eq!(*step, Step::Forbid { tag, text });
             assert!(!asks.contains(&Step::Allow { tag, text }));
         }
@@ -1562,16 +1562,16 @@ mod tests {
         assert_eq!(rest[first], Step::Type(ASK_HELLO));
         for (tag, text, logged, program) in [
             (
-                "modeld",
-                "modeld: serving /svc/model",
-                "\"modeld: serving {PATH}\"",
-                include_str!("../../user-std/modeld/src/program.rs"),
+                "llmd",
+                "llmd: serving /svc/llm",
+                "\"llmd: serving {PATH}\"",
+                include_str!("../../user-std/llmd/src/program.rs"),
             ),
             (
-                "modelfake",
-                "modelfake: ready",
-                "\"modelfake: ready\"",
-                include_str!("../../user-std/modelfake/src/main.rs"),
+                "llmfake",
+                "llmfake: ready",
+                "\"llmfake: ready\"",
+                include_str!("../../user-std/llmfake/src/main.rs"),
             ),
         ] {
             assert!(rest[..first].contains(&Step::Await { tag, text }), "{text}");
@@ -1579,11 +1579,11 @@ mod tests {
         }
         let awaited = rest
             .iter()
-            .filter(|s| matches!(s, Step::Await { tag: "modeld", .. }));
+            .filter(|s| matches!(s, Step::Await { tag: "llmd", .. }));
         assert_eq!(awaited.count(), 3);
     }
 
-    /// The line that `tlsfake` logs of a question of `modeld`'s on `port`, in the server's own
+    /// The line that `tlsfake` logs of a question of `llmd`'s on `port`, in the server's own
     /// form.
     fn question_logged(port: &str) -> String {
         let form = "{port} {path}: {bytes} bytes in {} ms, handshake {} ms";
@@ -1620,8 +1620,8 @@ mod tests {
         assert!(models.contains("address = \"https://127.0.0.1:8445/v1\""));
     }
 
-    /// After Ctrl+C the next question is typed only when the server has seen `modeld` leave and
-    /// `modeld` has said that the answer ended, which it does as it frees the user's place. Both
+    /// After Ctrl+C the next question is typed only when the server has seen `llmd` leave and
+    /// `llmd` has said that the answer ended, which it does as it frees the user's place. Both
     /// have [`FREED_S`], so a place that is freed late fails there: the time that typing takes
     /// cannot hide it. The question after it then gets its answer, and no `BUSY`.
     #[test]
@@ -1630,15 +1630,15 @@ mod tests {
             (
                 "ask endless > n47.out 2>&1\n",
                 "n47.out: more",
-                "modelfake: client left",
+                "llmfake: client left",
                 ", cancelled",
                 "ask hello > n48.out 2>&1; echo $? >> n48.out\n",
             ),
             (
                 "ask silent > n50.out 2>&1\n",
                 "n50.out: wait",
-                "modelfake: left during the silence",
-                "modeld: fake: 6 bytes, 5 bytes, ",
+                "llmfake: left during the silence",
+                "llmd: fake: 6 bytes, 5 bytes, ",
                 "ask hello > n51.out 2>&1; echo $? >> n51.out\n",
             ),
         ] {
@@ -1650,18 +1650,18 @@ mod tests {
                     .unwrap();
             assert_eq!(FUDE[ctrl_c - 1], out(said));
             let left = Step::Expect {
-                tag: "modelfake",
+                tag: "llmfake",
                 text: left,
             };
             let ended = Step::Await {
-                tag: "modeld",
+                tag: "llmd",
                 text: ended,
             };
             let freed = Step::Within(FREED_S);
             assert_eq!(FUDE[ctrl_c + 1..ctrl_c + 5], [freed, left, freed, ended]);
-            // `modelfake`'s tests have the line from `modeld`'s own code, and see there that the
+            // `llmfake`'s tests have the line from `llmd`'s own code, and see there that the
             // place is free with it, and not before.
-            let tests = include_str!("../../user-std/modelfake/tests/modeld.rs");
+            let tests = include_str!("../../user-std/llmfake/tests/llmd.rs");
             let Step::Await { text, .. } = ended else {
                 unreachable!()
             };
@@ -1672,7 +1672,7 @@ mod tests {
             let after = FUDE[ctrl_c..].iter().find(|s| matches!(s, Step::Type(_)));
             assert_eq!(after, Some(&Step::Type(next)));
         }
-        let server = include_str!("../../user-std/modelfake/src/lib.rs");
+        let server = include_str!("../../user-std/llmfake/src/lib.rs");
         for text in [
             "\"client left\"",
             "\"left during the silence\"",
@@ -1698,8 +1698,8 @@ mod tests {
             .copied()
             .collect();
         let mut log = vec![
-            ("modeld", "modeld: serving /svc/model".to_owned()),
-            ("modelfake", "modelfake: ready".to_owned()),
+            ("llmd", "llmd: serving /svc/llm".to_owned()),
+            ("llmfake", "llmfake: ready".to_owned()),
         ];
         for (line, said) in files() {
             let (_, file) = line.split_once(" > ").unwrap();
@@ -1708,7 +1708,7 @@ mod tests {
                 said.iter()
                     .map(|text| ("checker", format!("{file}: {text}"))),
             );
-            let (server, modeld) = match file {
+            let (server, llmd) = match file {
                 "n45.out" => ("", "0 bytes, 0 s, failed"),
                 "n47.out" => ("client left", "50 bytes, 1 s, cancelled"),
                 "n50.out" => ("left during the silence", "5 bytes, 0 s, cancelled"),
@@ -1719,7 +1719,7 @@ mod tests {
                 let alert = "tlsfake: 8445: no request: received fatal alert: UnknownCA";
                 log.push(("tlsfake", alert.into()));
             } else {
-                log.push(("modelfake", format!("modelfake: {server}")));
+                log.push(("llmfake", format!("llmfake: {server}")));
             }
             let words = line
                 .split(" > ")
@@ -1729,7 +1729,7 @@ mod tests {
                 .next_back()
                 .unwrap();
             let asked = words.len();
-            log.push(("modeld", format!("modeld: fake: {asked} bytes, {modeld}")));
+            log.push(("llmd", format!("llmd: fake: {asked} bytes, {llmd}")));
         }
         let passes = |log: &[(&str, String)]| {
             let lines: Vec<String> = log
@@ -1776,11 +1776,11 @@ mod tests {
             assert!(!passes(&wrong), "{to}");
         }
         for (tag, text) in [
-            ("modeld", "modeld: hello: Hello from the fake model."),
-            ("modeld", "modeld: echo log line"),
+            ("llmd", "llmd: hello: Hello from the fake model."),
+            ("llmd", "llmd: echo log line"),
             ("tlsfake", &question_logged("8445")),
-            ("modelfake", "modelfake: FAIL accept: no"),
-            ("init", "modelfake crashed (exit code: 1)"),
+            ("llmfake", "llmfake: FAIL accept: no"),
+            ("init", "llmfake crashed (exit code: 1)"),
         ] {
             let mut more = log.clone();
             more.insert(log.len() - 1, (tag, text.into()));

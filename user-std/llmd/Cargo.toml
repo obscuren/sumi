@@ -1,19 +1,19 @@
 [package]
-name = "modeld"
+name = "llmd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
 # The model service (assistant design §4.1): holds the connection to a language model for programs
-# that may not, and serves `/svc/model`. What it decides (the administrator's list of models, the
+# that may not, and serves `/svc/llm`. What it decides (the administrator's list of models, the
 # form of a question and its answer, the limits) is a library with no system calls, host-tested.
 
 [lib]
 path = "src/lib.rs"
 
 [[bin]]
-name = "modeld"
+name = "llmd"
 path = "src/main.rs"
 bench = false
 
@@ -22,7 +22,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))
 
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
-# The messages and limits of `/svc/model`.
+# The messages and limits of `/svc/llm`.
 sumi-proto = { path = "../../crates/sumi-proto" }
 # A model's address, and the request that a `chat::Reader` reads the answer of.
 sumi-http = { path = "../sumi-http" }

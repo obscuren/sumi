@@ -9,7 +9,7 @@ use sumi_exchange::{Error, Result, program::Message};
 
 /// What the view of a terminal started on the desktop keeps of `appd`'s own, for its shell and
 /// everything the shell starts. `/svc/net` and `/svc/dns` are there as in a console session's
-/// view (ruling R8), and so is `/svc/model`, for `ask` (assistant design §4.1). `appd`'s own view
+/// view (ruling R8), and so is `/svc/llm`, for `ask` (assistant design §4.1). `appd`'s own view
 /// ([`sumi_config::session_view::DESKTOP_VIEW`], which `init` makes) holds every path here that is
 /// bound; [`sumi_config::session_view::bound_or_all`] leaves the others out, without which the
 /// derive would fail. The shell components and the other applications `appd` launches start from an
@@ -26,7 +26,7 @@ pub const VIEW: &[&str] = &[
     "/svc/privilege",
     "/svc/net",
     "/svc/dns",
-    "/svc/model",
+    "/svc/llm",
 ];
 /// What the view of any other application keeps of `appd`'s own: nothing. It has only what is
 /// added to it (its data, scratch and resources).
@@ -228,7 +228,7 @@ mod tests {
                 "/svc/privilege",
                 "/svc/net",
                 "/svc/dns",
-                "/svc/model",
+                "/svc/llm",
             ]
         );
     }
@@ -237,7 +237,7 @@ mod tests {
     /// components start from an empty view, and an application's additions do not name it.
     #[test]
     fn only_a_terminal_gets_the_model() {
-        assert!(VIEW.contains(&"/svc/model"));
+        assert!(VIEW.contains(&"/svc/llm"));
         assert!(ORDINARY.is_empty());
         // `files.rs`, which makes those applications' views, builds only for Sumi, and so does
         // `desktop.rs`, which makes a terminal's and the components'. Their text shows that each view
@@ -265,7 +265,7 @@ mod tests {
         let (kept, missing) = bound(VIEW, |_| Vec::new());
         assert_eq!(
             missing,
-            ["/svc/privilege", "/svc/net", "/svc/dns", "/svc/model"]
+            ["/svc/privilege", "/svc/net", "/svc/dns", "/svc/llm"]
         );
         let stay: Vec<_> = VIEW
             .iter()

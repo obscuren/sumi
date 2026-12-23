@@ -1,5 +1,5 @@
-//! `modeld`, the model service (assistant design §4.1): the parts with no system calls, tested on
-//! the host. The program around them serves `/svc/model` ([`sumi_proto::model`]) and makes the
+//! `llmd`, the model service (assistant design §4.1): the parts with no system calls, tested on
+//! the host. The program around them serves `/svc/llm` ([`sumi_proto::llm`]) and makes the
 //! connections.
 //!
 //! - [`models`]: `/etc/models.toml`, the models the administrator lists, and which of them may be
@@ -17,7 +17,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 
-use sumi_proto::model::{WHY_MAX, is_unseen};
+use sumi_proto::llm::{WHY_MAX, is_unseen};
 
 pub mod chat;
 pub mod models;

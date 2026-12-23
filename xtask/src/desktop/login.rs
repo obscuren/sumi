@@ -377,7 +377,7 @@ pub(crate) fn check_machine(
         ),
         Pause(1500),
         Monitor(&network_tools),
-        // The view has `modeld` too, and this disk has no list of models, which `ask` says. It must
+        // The view has `llmd` too, and this disk has no list of models, which `ask` says. It must
         // not wait for the terminal to give it more of a question.
         Type("ask hello 2>&1 | grep '^ask: there is no default model; ' && touch askcheck\n"),
         Pause(1500),

@@ -1,4 +1,4 @@
-//! The client of `/svc/model` (`sumi_proto::model` has the messages and their order).
+//! The client of `/svc/llm` (`sumi_proto::llm` has the messages and their order).
 //!
 //! What it says and how it reads the replies needs only a [`Link`], which the tests script. The
 //! system calls are in `platform`.
@@ -7,7 +7,7 @@ use std::iter;
 use std::time::Duration;
 
 use sumi_abi::Error as Kernel;
-use sumi_proto::model::{self as wire, Ask, List, Next, TURN_TEXT_MAX, Turn};
+use sumi_proto::llm::{self as wire, Ask, List, Next, TURN_TEXT_MAX, Turn};
 use sumi_proto::{
     ACCESS_DENIED, BUSY, HEADER_LEN, Header, NOT_FOUND, OK, Status, UNAVAILABLE, from_error,
 };
@@ -26,7 +26,7 @@ const TIMED_OUT: Status = from_error(Kernel::TimedOut);
 const NO_MEMORY: Status = from_error(Kernel::NoMemory);
 const INVALID: Status = from_error(Kernel::Invalid);
 
-/// The models of the service `/svc/model`, over a new connection for each call.
+/// The models of the service `/svc/llm`, over a new connection for each call.
 ///
 /// It is there on Sumi only. On another system every call is [`Error::NoService`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -195,7 +195,7 @@ fn unwritten(_: Status) -> Error {
 mod platform {
     use std::time::Duration;
 
-    use sumi_proto::model::{PATH, PIECE_MAX};
+    use sumi_proto::llm::{PATH, PIECE_MAX};
     use sumi_proto::{HEADER_LEN, NOT_FOUND, Status, from_error};
     use sumi_rt::{Handle, WAIT_FOREVER, deadline_after, handle_close, ns};
 
@@ -240,7 +240,7 @@ mod platform {
     }
 }
 
-/// Another system has no `/svc/model`, so there is never a connection.
+/// Another system has no `/svc/llm`, so there is never a connection.
 #[cfg(not(target_os = "sumi"))]
 mod platform {
     use std::time::Duration;
@@ -271,7 +271,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use sumi_proto::BAD_MESSAGE;
-    use sumi_proto::model::{ASK, LIST, NAME_MAX, NEXT, TURN, WHY_MAX};
+    use sumi_proto::llm::{ASK, LIST, NAME_MAX, NEXT, TURN, WHY_MAX};
 
     use super::*;
 

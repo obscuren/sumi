@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use modeld::models::{FILE_MAX, List};
+use llmd::models::{FILE_MAX, List};
 
 use crate::questions::Listed;
 
@@ -85,7 +85,7 @@ fn parse(bytes: &[u8]) -> Result<List, String> {
 mod tests {
     use std::time::Duration;
 
-    use modeld::models::Found;
+    use llmd::models::Found;
 
     use super::*;
 
@@ -97,7 +97,7 @@ mod tests {
 
     impl Scratch {
         fn new(name: &str) -> Scratch {
-            let file = format!("modeld-{name}-{}.toml", std::process::id());
+            let file = format!("llmd-{name}-{}.toml", std::process::id());
             Scratch(std::env::temp_dir().join(file))
         }
 

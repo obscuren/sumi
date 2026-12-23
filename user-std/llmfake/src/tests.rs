@@ -30,7 +30,7 @@ fn post(body: &str) -> String {
     )
 }
 
-/// A question as `modeld` sends one.
+/// A question as `llmd` sends one.
 fn asking(question: &str) -> String {
     let question = serde_json::Value::from(question);
     post(&format!(
@@ -156,7 +156,7 @@ fn read_until(client: &mut TcpStream, end: &str) -> String {
     String::from_utf8(got).unwrap()
 }
 
-/// `modeld` leaves as soon as an answer says that it is whole, before `[DONE]`.
+/// `llmd` leaves as soon as an answer says that it is whole, before `[DONE]`.
 #[test]
 fn a_client_may_leave_before_done() {
     let (mut client, line) = client();

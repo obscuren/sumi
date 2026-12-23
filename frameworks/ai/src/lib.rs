@@ -2,7 +2,7 @@
 //!
 //! A program keeps a [`Conversation`], gives it to something that implements [`Models`], and
 //! reads the [`Answer`] piece by piece. [`Service`] asks the models that the administrator set
-//! up, through the service `/svc/model`. [`Fake`](fake::Fake) answers from a script, so that a
+//! up, through the service `/svc/llm`. [`Fake`](fake::Fake) answers from a script, so that a
 //! program can be tested on any system and without a model.
 //!
 //! ```
@@ -29,7 +29,7 @@
 //! # Ok::<(), sumi_ai::Error>(())
 //! ```
 //!
-//! Linking this crate gives no access to a model. A program has it only if `/svc/model` is in
+//! Linking this crate gives no access to a model. A program has it only if `/svc/llm` is in
 //! its view.
 
 mod conversation;
@@ -40,12 +40,12 @@ mod service;
 use std::fmt;
 use std::iter::FusedIterator;
 
-use sumi_proto::model::NAME_MAX;
+use sumi_proto::llm::NAME_MAX;
 
 pub use conversation::Conversation;
 pub use error::{Error, Result};
 pub use service::Service;
-pub use sumi_proto::model::Role;
+pub use sumi_proto::llm::Role;
 
 /// The computer a model runs on.
 #[derive(Clone, Debug, PartialEq, Eq)]

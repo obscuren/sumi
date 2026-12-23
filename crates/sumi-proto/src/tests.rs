@@ -5630,7 +5630,7 @@ fn net_ordinals_are_unique() {
         crate::term::OPEN_JOB,
         crate::term::RETICKET,
         crate::dns::RESOLVE,
-        crate::model::LIST,
+        crate::llm::LIST,
     ];
     for o in others {
         assert!(!block.contains(&o), "{o:#x}");
@@ -5724,10 +5724,10 @@ fn dns_ordinals_are_unique() {
 fn model_ordinals_are_unique() {
     let block = 0x1a00..0x1a10;
     for ordinal in [
-        crate::model::LIST,
-        crate::model::TURN,
-        crate::model::ASK,
-        crate::model::NEXT,
+        crate::llm::LIST,
+        crate::llm::TURN,
+        crate::llm::ASK,
+        crate::llm::NEXT,
     ] {
         assert!(block.contains(&ordinal), "{ordinal:#x}");
     }
@@ -5739,7 +5739,7 @@ fn model_ordinals_are_unique() {
                 continue;
             }
             if path.extension().is_none_or(|e| e != "rs")
-                || path.ends_with("src/model.rs")
+                || path.ends_with("src/llm.rs")
                 || path.ends_with("src/tests.rs")
             {
                 continue;

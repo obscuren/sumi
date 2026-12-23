@@ -17,7 +17,7 @@ layer = "application"
 [dependencies]
 # The kernel's errors, as the statuses that opening and calling fail with.
 sumi-abi = { workspace = true }
-# The messages of `/svc/model`, their limits, and `Role`.
+# The messages of `/svc/llm`, their limits, and `Role`.
 sumi-proto = { workspace = true }
 
 # The system calls under `Service`. Everything else works, and is tested, without them.

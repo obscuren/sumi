@@ -364,14 +364,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "services/dnsd", In::Sessions)),
     },
-    // The model service (assistant design §4.1): /svc/model, an ordinary client of `netd` and
+    // The model service (assistant design §4.1): /svc/llm, an ordinary client of `netd` and
     // `dnsd`; second stage, after `dnsd`.
     Program {
-        package: "modeld",
-        bin: "modeld",
+        package: "llmd",
+        bin: "llmd",
         toolchain: Toolchain::Std,
         embed: None,
-        place: Some((Where::Sys, "services/modeld", In::Sessions)),
+        place: Some((Where::Sys, "services/llmd", In::Sessions)),
     },
     // Files in RAM: /tmp and /home (plan 7d Task 3).
     Program {
@@ -769,7 +769,7 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/fetch", In::All)),
     },
-    // A question to a language model, asked of `modeld` (assistant round 1).
+    // A question to a language model, asked of `llmd` (assistant round 1).
     Program {
         package: "tools",
         bin: "ask",
@@ -1433,14 +1433,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "services/tlsfake", In::Login)),
     },
-    // The language model of the guest checks of `modeld` and `ask` (assistant design §4.1), on
+    // The language model of the guest checks of `llmd` and `ask` (assistant design §4.1), on
     // loopback. In `/sys` as `tlsfake`, for the same reason.
     Program {
-        package: "modelfake",
-        bin: "modelfake",
+        package: "llmfake",
+        bin: "llmfake",
         toolchain: Toolchain::Std,
         embed: None,
-        place: Some((Where::Sys, "services/modelfake", In::Login)),
+        place: Some((Where::Sys, "services/llmfake", In::Login)),
     },
     // `std`'s file cases as `test`, and the per-user limit as `guest`, both run in the login
     // boot's sessions (plan 7d Task 3, ruling K14; Task 4).
@@ -2497,7 +2497,7 @@ mod tests {
         // The second stage's services are in neither `bin/` (phase 10 stage 4, Task 9): in
         // the image's `services/`.
         for name in [
-            "accountd", "netd", "dnsd", "modeld", "ramfsd", "logind", "privd",
+            "accountd", "netd", "dnsd", "llmd", "ramfsd", "logind", "privd",
         ] {
             assert!(!boot.contains(&name) && !login.contains(&name), "{name}");
         }
@@ -2628,14 +2628,7 @@ mod tests {
         assert_eq!(
             services,
             [
-                "accountd",
-                "dnsd",
-                "logind",
-                "modeld",
-                "modelfake",
-                "netd",
-                "privd",
-                "ramfsd",
+                "accountd", "dnsd", "llmd", "llmfake", "logind", "netd", "privd", "ramfsd",
                 "tlsfake"
             ]
         );
@@ -2892,7 +2885,7 @@ mod tests {
     #[test]
     fn services_live_in_sys() {
         for name in [
-            "accountd", "netd", "dnsd", "modeld", "ramfsd", "logind", "privd",
+            "accountd", "netd", "dnsd", "llmd", "ramfsd", "logind", "privd",
         ] {
             let path = format!("services/{name}");
             let p = PROGRAMS.iter().find(|p| p.bin == name).unwrap();
@@ -2922,16 +2915,16 @@ mod tests {
         }
     }
 
-    /// The assistant's round 1: `modelfake`, the language model of the guest checks, is in the
+    /// The assistant's round 1: `llmfake`, the language model of the guest checks, is in the
     /// login image and the Doom boot's alone, in their `sys` as `tlsfake` is: nothing that a person
     /// asks on another image can reach a model that is none.
     #[test]
-    fn modelfake_is_in_the_login_image_only() {
-        let p = PROGRAMS.iter().find(|p| p.bin == "modelfake").unwrap();
+    fn llmfake_is_in_the_login_image_only() {
+        let p = PROGRAMS.iter().find(|p| p.bin == "llmfake").unwrap();
         assert!(p.embed.is_none());
         for ramdisk in RAMDISKS {
             let login = matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom);
-            let path = login.then_some("services/modelfake");
+            let path = login.then_some("services/llmfake");
             assert_eq!(p.in_image(ramdisk), path, "{ramdisk:?}");
             assert_eq!(p.in_ramdisk(ramdisk), None, "{ramdisk:?}");
         }

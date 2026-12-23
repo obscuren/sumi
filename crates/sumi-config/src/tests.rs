@@ -1465,7 +1465,7 @@ fn shipped_configs_load() {
             "accountd",
             "netd",
             "dnsd",
-            "modeld",
+            "llmd",
             "ramfsd",
             "logind",
             "privd",
@@ -1843,7 +1843,7 @@ fn accountd_is_configured() {
             "accountd",
             "netd",
             "dnsd",
-            "modeld",
+            "llmd",
             "ramfsd",
             "logind",
             "privd",
@@ -1863,7 +1863,7 @@ fn accountd_is_configured() {
             "stdnet",
             "stdnet-nonet",
             "tlsfake",
-            "modelfake"
+            "llmfake"
         ]
     );
     // `netd`'s guest check (phase 11 milestone 2, Task 10): `/svc/net` and its one listen
@@ -1883,9 +1883,9 @@ fn accountd_is_configured() {
         ("ncpeer", &["/boot", "/svc/net"][..]),
         // The `https` server (phase 12 part B, Task 6), which has its certificates in itself.
         ("tlsfake", &["/boot", "/svc/net"][..]),
-        // The language model that `modeld` asks (assistant design §4.1). Not `/svc/model`: it is
+        // The language model that `llmd` asks (assistant design §4.1). Not `/svc/llm`: it is
         // the other end.
-        ("modelfake", &["/boot", "/svc/net"][..]),
+        ("llmfake", &["/boot", "/svc/net"][..]),
     ] {
         let n = login.nodes.iter().find(|n| n.name == name).unwrap();
         assert!(n.grants.is_empty(), "{name}");
@@ -1915,7 +1915,7 @@ fn accountd_is_configured() {
         assert_eq!(n.parent.as_deref(), Some(ROOT), "{name}");
     }
     // None of them reads its `STOP`, so each is killed at every stop: after 1 s, not the usual 2.
-    for name in ["httpfake", "ncpeer", "tlsfake", "modelfake"] {
+    for name in ["httpfake", "ncpeer", "tlsfake", "llmfake"] {
         let n = login.nodes.iter().find(|n| n.name == name).unwrap();
         assert_eq!(n.stop_wait_s, 1, "{name}");
     }
@@ -3687,7 +3687,7 @@ fn session_keeps_sys_and_bin() {
             "/svc/log",
             "/svc/net",
             "/svc/dns",
-            "/svc/model"
+            "/svc/llm"
         ]
     );
     let (all, missing) = keeps(|dir| {
@@ -3699,7 +3699,7 @@ fn session_keeps_sys_and_bin() {
             "log",
             "net",
             "dns",
-            "model",
+            "llm",
         ];
         names.iter().map(|n| n.to_string()).collect()
     });
@@ -3751,7 +3751,7 @@ fn the_desktop_view_is_a_sessions_and_two_nodes_more() {
             "/svc/privilege",
             "/svc/net",
             "/svc/dns",
-            "/svc/model",
+            "/svc/llm",
             own[0],
             own[1],
         ]
@@ -3761,7 +3761,7 @@ fn the_desktop_view_is_a_sessions_and_two_nodes_more() {
     }
     let left: Vec<_> = KEEP.iter().filter(|p| !DESKTOP_VIEW.contains(p)).collect();
     assert_eq!(left, [&"/svc/devices", &"/svc/log", &"/var"]);
-    for service in ["/svc/net", "/svc/dns", "/svc/model"] {
+    for service in ["/svc/net", "/svc/dns", "/svc/llm"] {
         assert!(DESKTOP_VIEW.contains(&service), "graphical: {service}");
         assert!(KEEP.contains(&service), "console: {service}");
     }
@@ -3786,14 +3786,14 @@ fn a_path_that_is_not_bound_is_left_out() {
     assert_eq!(missing, left_out);
     assert_eq!(
         missing,
-        ["/svc/privilege", "/svc/net", "/svc/dns", "/svc/model"]
+        ["/svc/privilege", "/svc/net", "/svc/dns", "/svc/llm"]
     );
     // One service down: that one alone.
     let (kept, missing) = bound(DESKTOP_VIEW, |dir| {
         assert_eq!(dir, "/svc");
         ["net", "dns", "privilege"].map(String::from).into()
     });
-    assert_eq!(missing, ["/svc/model"]);
+    assert_eq!(missing, ["/svc/llm"]);
     assert_eq!(kept.len(), DESKTOP_VIEW.len() - 1);
     // Nothing optional, nothing left out.
     assert_eq!(bound(&["/home"], |_| Vec::new()), (vec!["/home"], vec![]));
@@ -4376,32 +4376,32 @@ fn dnsd_is_configured() {
     }
 }
 
-/// Assistant design §4.1: `modeld` in the shipped and test second stages, as the plan gives it:
+/// Assistant design §4.1: `llmd` in the shipped and test second stages, as the plan gives it:
 /// from `/sys/services`, restarted always, with no grant, its view the certificates and its list
-/// of models (`/sys`, `/etc`) and the two network services, publishing `/svc/model`, after `dnsd`
+/// of models (`/sys`, `/etc`) and the two network services, publishing `/svc/llm`, after `dnsd`
 /// and before `logind`. No service that the system starts may ask a model: only `logind` and
 /// `privd`, which keep `/svc` whole for the sessions and programs they start, have it at all.
 #[test]
-fn modeld_is_configured() {
+fn llmd_is_configured() {
     for config in [shipped_normal(), shipped_login(), whole(DESKTOP_CONFIG)] {
-        let n = config.nodes.iter().find(|n| n.name == "modeld").unwrap();
+        let n = config.nodes.iter().find(|n| n.name == "llmd").unwrap();
         assert_eq!(n.parent.as_deref(), Some(ROOT));
-        assert_eq!(n.program.as_deref(), Some("/sys/services/modeld"));
+        assert_eq!(n.program.as_deref(), Some("/sys/services/llmd"));
         assert_eq!(n.restart, Restart::Always);
         assert!(n.grants.is_empty());
         assert!(n.net_listen.is_empty());
         assert_eq!(n.ns, ["/boot", "/sys", "/etc", "/svc/net", "/svc/dns"]);
         assert!(n.ns_optional.is_empty());
-        assert_eq!(n.publish, [(String::new(), "/svc/model".to_string())]);
+        assert_eq!(n.publish, [(String::new(), "/svc/llm".to_string())]);
         assert_eq!(n.limits.frames, Some(Amount::Exact(16384)));
         assert_eq!(n.limits.max_priority, Some(16));
         assert_eq!(n.limits.reserve_frames, None);
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
-        assert!(at("dnsd") < at("modeld") && at("modeld") < at("logind"));
+        assert!(at("dnsd") < at("llmd") && at("llmd") < at("logind"));
         let holders: Vec<&str> = config
             .nodes
             .iter()
-            .filter(|n| n.view_keeps().iter().any(|k| inside("/svc/model", k)))
+            .filter(|n| n.view_keeps().iter().any(|k| inside("/svc/llm", k)))
             .map(|n| n.name.as_str())
             .collect();
         assert_eq!(holders, ["logind", "privd"]);
@@ -4731,7 +4731,7 @@ fn shipped_two_stages_check() {
                 "stdnet",
                 "stdnet-nonet",
                 "tlsfake",
-                "modelfake",
+                "llmfake",
             ][..],
         ),
     ] {
@@ -4742,7 +4742,7 @@ fn shipped_two_stages_check() {
             ["devd", "clockd", "dispd", "logscreen", "kurafsd"]
         );
         let mut want_roots = vec![
-            "accountd", "netd", "dnsd", "modeld", "ramfsd", "logind", "privd", "consoles",
+            "accountd", "netd", "dnsd", "llmd", "ramfsd", "logind", "privd", "consoles",
         ];
         want_roots.extend(extra);
         assert_eq!(roots(&second), want_roots);
@@ -4756,10 +4756,10 @@ fn shipped_two_stages_check() {
         for node in &second.nodes {
             let program = node.program.as_deref();
             match node.name.as_str() {
-                // `tlsfake` and `modelfake` too, a test's: their size stays out of the memory a boot
+                // `tlsfake` and `llmfake` too, a test's: their size stays out of the memory a boot
                 // holds for good.
-                "accountd" | "netd" | "dnsd" | "modeld" | "ramfsd" | "logind" | "privd"
-                | "tlsfake" | "modelfake" => {
+                "accountd" | "netd" | "dnsd" | "llmd" | "ramfsd" | "logind" | "privd"
+                | "tlsfake" | "llmfake" => {
                     assert_eq!(
                         program,
                         Some(format!("/sys/services/{}", node.name).as_str())

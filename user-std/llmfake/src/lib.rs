@@ -1,8 +1,8 @@
-//! `modelfake`: a server with the interface of a language model, for the guest checks of `modeld`
+//! `llmfake`: a server with the interface of a language model, for the guest checks of `llmd`
 //! and `ask` (assistant design §4.1), on loopback, which needs no listen grant (invariant NET4).
 //! It is in the test images only.
 //!
-//! It takes `POST /v1/chat/completions` as `modeld` sends it, and answers by the last thing that
+//! It takes `POST /v1/chat/completions` as `llmd` sends it, and answers by the last thing that
 //! the user said:
 //!
 //! - `hello`: `Hello from the fake model.`
@@ -204,7 +204,7 @@ fn whole(client: &mut TcpStream, parts: &[&str], pause: Duration) -> io::Result<
     }
     let end = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
     client.write_all(format!("data: {end}\n\n").as_bytes())?;
-    // `modeld` has its answer now, and may be gone.
+    // `llmd` has its answer now, and may be gone.
     let _ = client.write_all(b"data: [DONE]\n\n");
     Ok(())
 }
@@ -241,7 +241,7 @@ fn until_left(client: &mut TcpStream, line: &str, pause: Duration) -> io::Result
     loop {
         match client.read(&mut buf) {
             Ok(0) => return Ok(()),
-            // `modeld` sends nothing after its question.
+            // `llmd` sends nothing after its question.
             Ok(_) => {}
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 if client.write_all(event.as_bytes()).is_err() {

@@ -1089,7 +1089,7 @@ mod tests {
         let mut s = server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         let mut out = Vec::new();
         let post = Post {
-            agent: "sumi-modeld/0.1",
+            agent: "sumi-llmd/0.1",
             content_type: "application/json",
             accept: "text/event-stream",
             body: b"{}",
@@ -1100,7 +1100,7 @@ mod tests {
             s.got,
             b"POST /v1/chat HTTP/1.1\r\n\
               Host: web.test\r\n\
-              User-Agent: sumi-modeld/0.1\r\n\
+              User-Agent: sumi-llmd/0.1\r\n\
               Content-Type: application/json\r\n\
               Accept: text/event-stream\r\n\
               Content-Length: 2\r\n\
@@ -1328,7 +1328,7 @@ mod tests {
     }
 
     const QUESTION: Post<'_> = Post {
-        agent: "sumi-modeld/0.1",
+        agent: "sumi-llmd/0.1",
         content_type: "application/json",
         accept: "text/event-stream",
         body: b"{}",

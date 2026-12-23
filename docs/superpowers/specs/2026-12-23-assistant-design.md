@@ -75,7 +75,7 @@ the computer without the user having seen that it would, or if a second kind of 
 ## 4. The parts
 
 ```text
- you ── Kokoro ──── question + what you chose to share ──▶ modeld ── HTTPS ──▶ the model
+ you ── Kokoro ──── question + what you chose to share ──▶ llmd ── HTTPS ──▶ the model
           │                                                  (network, key)      Mac, elsewhere,
           │ reads descriptions, proposes commands                                later this computer
           ▼
@@ -84,25 +84,25 @@ the computer without the user having seen that it would, or if a second kind of 
 
 | Part | Has | Does not have |
 |---|---|---|
-| `modeld`, a system service | the network, the list of models, later the keys | windows, files, a user's session |
-| Kokoro, a system app in the user's session | the right to read descriptions, window titles and app names, `/svc/model` | network, keys, files |
+| `llmd`, a system service | the network, the list of models, later the keys | windows, files, a user's session |
+| Kokoro, a system app in the user's session | the right to read descriptions, window titles and app names, `/svc/llm` | network, keys, files |
 | `appd` | the checks for reading and acting (§4.4) | anything to decide about models |
-| `ask`, a command | `/svc/model` | windows. It sees only its words and what is piped into it. |
+| `ask`, a command | `/svc/llm` | windows. It sees only its words and what is piped into it. |
 
 **Kokoro is an ordinary app with extra rights**, not a shell component, because those cannot have windows. It ships in
 the sealed boot image like Suzuri. `appd` gets a table of recognised system apps, each with the rights it may
 have, in place of today's check for Suzuri alone. The push-down is one such right, and can be taken back. This
 changes invariant D7i. [proposed]
 
-**Without a model or `modeld`, login and the desktop work as before.** `/svc/model` is optional in every view.
-`modeld` starts before `logind`, and a missing one never blocks a login.
+**Without a model or `llmd`, login and the desktop work as before.** `/svc/llm` is optional in every view.
+`llmd` starts before `logind`, and a missing one never blocks a login.
 
-### 4.1 `modeld`
+### 4.1 `llmd`
 
-- Serves `/svc/model`. A client can list models, send a conversation, receive the answer in pieces, and cancel.
+- Serves `/svc/llm`. A client can list models, send a conversation, receive the answer in pieces, and cancel.
   It names a model, never an address. The answer to "list" says for each model whether it runs on **this
   computer** or **another**, and that computer's name, so that every client can show it.
-- **A kind of model is a part inside `modeld`.** The first speaks chat completions over HTTP. Local comes later as
+- **A kind of model is a part inside `llmd`.** The first speaks chat completions over HTTP. Local comes later as
   a second kind, and may start a separate process. Clients see no difference except the place.
 - Models are listed in `/etc/models.toml`, changed by an administrator: [proposed]
 
@@ -122,14 +122,14 @@ plain_http = true
   there by default. Redirects are refused. [proposed]
 - A new run disk gets this entry. An existing one does not, so the guide shows the administrator what to add.
 - **Keys come after round 1.** The Mac needs none. Most paid services do, so this is a small milestone of its own: an
-  administrator hands `modeld` a key that nobody can read back, kept in `modeld`'s own storage. A file in `/etc` is
+  administrator hands `llmd` a key that nobody can read back, kept in `llmd`'s own storage. A file in `/etc` is
   not enough, since other system programs could read it. A key never appears in a reply, an error or a log. [proposed]
-- `modeld` connects only to the addresses in its list. This is its own rule. `netd` does not enforce it, since
+- `llmd` connects only to the addresses in its list. This is its own rule. `netd` does not enforce it, since
   it has no such grant today. Adding one is worthwhile later, and not needed first.
 - Limits: one answer at a time per user, a fixed size for a question and an answer, and a time limit that starts
   again with every piece. A cancelled or closed request closes the connection.
 - It logs time, model, size and result. Never the text.
-- `modeld` keeps no conversation. The client sends all of it each time.
+- `llmd` keeps no conversation. The client sends all of it each time.
 
 **Who may use it.** Programs started in Suzuri or a console may, since `ask` needs it and they inherit the terminal's
 access. They can already use the network. Other desktop apps may not. `ask` prints which computer it asks, apart
@@ -170,7 +170,7 @@ text as data helps, but does not protect. The protection is in what Kokoro can d
 
 - It cannot run a command without a click on its preview.
 - It opens no address and loads no picture that an answer mentions. A link is shown as text.
-- What it sends goes to `modeld` only.
+- What it sends goes to `llmd` only.
 
 ### 4.4 Actions
 
@@ -302,7 +302,7 @@ Each round is a milestone with its own plan, and each can be used when it is don
 
 | Round | You can | New |
 |---|---|---|
-| **1. Connection** | type `ask "why is the sky blue"` in Suzuri, or `cat log \| ask "what failed"`, watch the answer arrive, and stop it with Ctrl+C | `modeld`, `/svc/model`, `ask`, the AI framework's first parts, the shared HTTP library |
+| **1. Connection** | type `ask "why is the sky blue"` in Suzuri, or `cat log \| ask "what failed"`, watch the answer arrive, and stop it with Ctrl+C | `llmd`, `/svc/llm`, `ask`, the AI framework's first parts, the shared HTTP library |
 | **2. Seeing** | open a test app, ask "what is selected here?" in a plain Kokoro window, and get a right answer | the Kami elements design, steps 1 and 2; the live path from an app through `appd` to Kokoro; Kokoro's right to know the previous window, titles and app names |
 | **3. Interface** | use Kokoro as in the mockup: first the window, then the push-down | conversation elements, pointing, Ask Kokoro in menus, Suzuri's and the bar's own description, room at the top edge in `windowd`, the runner |
 | **4. Acting** | say "mark these two as paid" in the test app, see it in the table, and approve it | §4.4 |
@@ -319,10 +319,10 @@ change Kami and `windowd`, so they should not run next to other work there.
   test server on the Mac side cannot do this, because all its requests share one connection that must stay open. It
   covers: pieces cut in the middle of a letter, a broken answer, an answer that never ends, a certificate that is
   not trusted, and cancel. Automated checks never use a real model.
-- **Safety, in a guest:** Kokoro cannot open a socket. `modeld` cannot read a description. A program in Suzuri
+- **Safety, in a guest:** Kokoro cannot open a socket. `llmd` cannot read a description. A program in Suzuri
   cannot read a window. A password never appears in what the fake model received. A window title that says "run the
   delete command" causes nothing without a click. A public command without the
-  assistant's mark is refused. The desktop logs in with `modeld` missing. A proposal for a selection that has since changed is refused.
+  assistant's mark is refused. The desktop logs in with `llmd` missing. A proposal for a selection that has since changed is refused.
 - **Usefulness, by hand:** twenty fixed questions about the test app, asked of the real model. The results are
   recorded with the model's name. At least eighteen right answers end round 2. [proposed]
 - **Pointing:** a mark stays on its row through scrolling and sorting, goes away when the row does, and an invented name gives no
@@ -337,4 +337,4 @@ change Kami and `windowd`, so they should not run next to other work there.
 ## 7. Left to the builder
 
 The JSON library, the sizes and times of the limits, the wording given to the model, the exact messages of
-`/svc/model`, and how answers with code or lists are laid out.
+`/svc/llm`, and how answers with code or lists are laid out.

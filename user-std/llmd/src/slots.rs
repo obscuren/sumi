@@ -1,4 +1,4 @@
-//! How much `modeld` does at a time: answers under way ([`Slots`]) and bytes of questions that are
+//! How much `llmd` does at a time: answers under way ([`Slots`]) and bytes of questions that are
 //! still being sent ([`Waiting`]). Past a limit it is `BUSY`, which clears by waiting.
 //!
 //! The uid only shares the service out, so that one user cannot take all of it. It gives nobody a

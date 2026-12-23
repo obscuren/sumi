@@ -1,4 +1,4 @@
-//! `modeld`'s worker asks the fake server, and `ask` prints what came of it: each file that the
+//! `llmd`'s worker asks the fake server, and `ask` prints what came of it: each file that the
 //! boot `fude-net` waits for (`xtask/src/net_tools.rs`), as far as the Mac can have it. The disk's
 //! own list of models is read. What is left for the boot is the service between the two, `netd`,
 //! and the views.
@@ -13,20 +13,20 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use modeld::models::{Found, List};
-use modeld::pipe::Pipe;
+use llmd::models::{Found, List};
+use llmd::pipe::Pipe;
 use questions::{Act, Listed, Questions, Work};
 use sumi_ai::fake::Fake;
 use sumi_proto::header::{Header, set_txid};
-use sumi_proto::model::{Ask, Piece, Role, Turn};
+use sumi_proto::llm::{Ask, Piece, Role, Turn};
 use sumi_proto::{BUSY, OK, Status};
 use tools::ask::Options;
 
-// Files of `modeld`'s program, which has no library for them. Their own tests run here once more.
+// Files of `llmd`'s program, which has no library for them. Their own tests run here once more.
 #[allow(dead_code)]
-#[path = "../../modeld/src/questions.rs"]
+#[path = "../../llmd/src/questions.rs"]
 mod questions;
-#[path = "../../modeld/src/worker.rs"]
+#[path = "../../llmd/src/worker.rs"]
 mod worker;
 
 /// Long enough for any machine: only a failure takes it.
@@ -38,10 +38,10 @@ const LISTED: &str = include_str!("../../../user/testconf/models.toml");
 fn server() -> (List, Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let here = listener.local_addr().unwrap().to_string();
-    let listed = LISTED.replace(&format!("127.0.0.1:{}", modelfake::PORT), &here);
+    let listed = LISTED.replace(&format!("127.0.0.1:{}", llmfake::PORT), &here);
     assert!(listed.contains(&here));
     let (log, line) = channel();
-    thread::spawn(move || log.send(modelfake::serve(listener.accept().unwrap().0)));
+    thread::spawn(move || log.send(llmfake::serve(listener.accept().unwrap().0)));
     (List::parse(&listed).unwrap(), line)
 }
 
@@ -215,7 +215,7 @@ fn send(
 }
 
 /// A client that goes while the answer has no end, between its lines and in a silence: the worker
-/// ends soon, and the server sees it leave. The user's place is free once `modeld` logs that the
+/// ends soon, and the server sees it leave. The user's place is free once `llmd` logs that the
 /// answer ended, and that line does not come sooner. The boot waits for it before the next
 /// question.
 #[test]
@@ -226,7 +226,7 @@ fn a_client_that_goes_frees_its_place() {
             "silent",
             "wait\n",
             "left during the silence",
-            "modeld: fake: 6 bytes, 5 bytes, 0 s, cancelled",
+            "llmd: fake: 6 bytes, 5 bytes, 0 s, cancelled",
         ),
     ] {
         let (list, line) = server();
@@ -267,7 +267,7 @@ fn a_client_that_goes_frees_its_place() {
             panic!("one line, and nobody to tell");
         };
         assert!(
-            said.starts_with("modeld: fake: ") && said.ends_with(told),
+            said.starts_with("llmd: fake: ") && said.ends_with(told),
             "{said}"
         );
         assert_eq!(send(&mut questions, &listed, 3, "hello", now).0, OK);

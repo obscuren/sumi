@@ -82,14 +82,14 @@ Things to know:
 | --- | --- |
 | `lib.rs` | `Models`, `Model`, `Place`, `Answer`, `Piece`, and the checks before a question is sent |
 | `conversation.rs` | The turns, their limits, `shorten` |
-| `service.rs` | `Service`: the client of `/svc/model` |
+| `service.rs` | `Service`: the client of `/svc/llm` |
 | `fake.rs` | `Fake`: answers from a script |
 | `error.rs` | `Error`, in words for a person |
 
 `Service` makes a new connection for each call. A question is sent as turns, a long one in parts, and
 then the name of the model. After that every step of the `Answer` asks the service for one piece, so
 a slow program holds back the model and nothing piles up. The messages and their order are in
-`crates/sumi-proto/src/model.rs`.
+`crates/sumi-proto/src/llm.rs`.
 
 Only opening the connection, one call on it and closing it need Sumi. They are in the `platform` module
 of `service.rs`. The rest is the same on every system, and the host tests cover it:
@@ -108,7 +108,7 @@ From the [frameworks design](../../docs/superpowers/specs/2026-12-20-sumi-framew
   limits, errors and stand-in for tests. There is no older framework that could own it: this is the
   first. No other crate has these types. `Role` and the limits are `sumi-proto`'s own.
 - **Outside its scope.** The connection to a model's server, the list of models, and who may ask:
-  `modeld`. How a conversation looks: Kami. Memory, searching in documents, and agents that work on
+  `llmd`. How a conversation looks: Kami. Memory, searching in documents, and agents that work on
   their own: nobody, until something needs them. Describing what is on the screen, and actions that a
   person approves, come in later rounds of the
   [assistant design](../../docs/superpowers/specs/2026-12-23-assistant-design.md) §4.6.
@@ -118,7 +118,7 @@ From the [frameworks design](../../docs/superpowers/specs/2026-12-20-sumi-framew
   one. There are no optional features and no exceptions to the rules.
 - **Visibility and stability.** Private, Experimental. It becomes public when an app outside Sumi's own
   needs it, after a new review.
-- **Capabilities.** `Service` needs `/svc/model` in the program's view. Without it every call is
+- **Capabilities.** `Service` needs `/svc/llm` in the program's view. Without it every call is
   `Error::NoService`, and the program can go on. `Conversation` and `Fake` need nothing.
 - **Authority.** Linking this crate gives no access to a model, and neither does its metadata. What
   starts the program decides, by what it puts in the view. The crate asks for nothing more.

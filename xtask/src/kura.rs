@@ -102,8 +102,8 @@ pub struct Seed {
     /// More files for the root of a new disk's `/etc`, `(name, bytes)`, each `0/0/0o644`
     /// (phase 11 milestone 3, Task 9). The login ramdisk's images have some
     /// ([`crate::image::login_etc_files`]: `net.conf` and `hosts` for `dnsd`'s guest check, and
-    /// `models.toml` for `modeld`'s), and
-    /// so has a run disk ([`run_etc_files`]: `models.toml` for `modeld`). Every other seed has
+    /// `models.toml` for `llmd`'s), and
+    /// so has a run disk ([`run_etc_files`]: `models.toml` for `llmd`). Every other seed has
     /// none. A name is one path component and none of the files the seed writes there itself
     /// ([`SEED_ETC_NAMES`]).
     pub etc_files: Vec<(String, Vec<u8>)>,
@@ -1441,8 +1441,8 @@ fn make_usr_dirs_retrying<D: Disk>(
 /// disk for tests or development has none, so nothing in a boot check reaches for the network.
 fn run_etc_files() -> Vec<(String, Vec<u8>)> {
     const MODELS: &str = "\
-# The language models that programs may ask, through modeld (/svc/model). Only an administrator
-# changes this file. modeld reads it again when it changes.
+# The language models that programs may ask, through llmd (/svc/llm). Only an administrator
+# changes this file. llmd reads it again when it changes.
 default = \"mac\"
 
 [model.mac]

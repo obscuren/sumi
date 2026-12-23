@@ -685,7 +685,7 @@ pub fn launch(
             // desktop attaches an existing run disk. Never repopulate its
             // applications volume, even when the pinned sys carries Edit.
             applications,
-            // The guest check files of `dnsd` and `modeld` on a Fude boot's disk; none on any
+            // The guest check files of `dnsd` and `llmd` on a Fude boot's disk; none on any
             // other, which keeps slirp's DNS forwarder.
             etc_files: image::login_etc_files(which),
         };

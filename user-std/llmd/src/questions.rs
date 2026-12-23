@@ -1,5 +1,5 @@
-//! What each connection to `/svc/model` may do next, and what is then to be done: the order, the
-//! limits and the times of [`sumi_proto::model`], without a system call. The program hands in what
+//! What each connection to `/svc/llm` may do next, and what is then to be done: the order, the
+//! limits and the times of [`sumi_proto::llm`], without a system call. The program hands in what
 //! arrives and carries out the [`Act`]s.
 //!
 //! # What ends an answer, and what frees what
@@ -26,12 +26,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use modeld::models::{Entry, Found, List};
-use modeld::pipe::{Pipe, Put};
-use modeld::slots::{SlotId, Slots, Waiting};
+use llmd::models::{Entry, Found, List};
+use llmd::pipe::{Pipe, Put};
+use llmd::slots::{SlotId, Slots, Waiting};
 use sumi_abi::Error;
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
-use sumi_proto::model::{
+use sumi_proto::llm::{
     ASK, Ask, LIST, List as ListModels, MODELS_MAX, Models, NAME_MAX, NEXT, Next, PIECE_MAX,
     PLACE_MAX, Piece, QUESTION_MAX, Role, TURN, TURNS_MAX, Turn, WHY_MAX,
 };
@@ -167,7 +167,7 @@ impl Running {
         let seconds = now.saturating_duration_since(self.began).as_secs();
         let told = self.told.load(Ordering::Relaxed);
         Act::Log(format!(
-            "modeld: {}: {} bytes, {told} bytes, {seconds} s, {result}",
+            "llmd: {}: {} bytes, {told} bytes, {seconds} s, {result}",
             self.model, self.asked
         ))
     }
@@ -410,7 +410,7 @@ impl Questions {
 
     /// The worker of `conn` has ended, or could not start. `last` is the answer's last piece, or
     /// none if the worker did not get that far. After a cancel both are possible, and neither is
-    /// told; otherwise none means that something in `modeld` went wrong.
+    /// told; otherwise none means that something in `llmd` went wrong.
     pub fn ended(&mut self, conn: u64, last: Option<Piece>, now: Instant) -> Vec<Act> {
         let Some(running) = self.running.remove(&conn) else {
             return Vec::new();
@@ -546,9 +546,9 @@ fn bare(conn: u64, header: &Header, status: Status) -> Act {
 
 #[cfg(test)]
 mod tests {
-    use modeld::slots::{ANSWERS_TOTAL, WAITING_PER_USER};
+    use llmd::slots::{ANSWERS_TOTAL, WAITING_PER_USER};
     use sumi_proto::BAD_MESSAGE;
-    use sumi_proto::model::{ANSWER_MAX, Model, TURN_TEXT_MAX};
+    use sumi_proto::llm::{ANSWER_MAX, Model, TURN_TEXT_MAX};
 
     use super::*;
 
@@ -777,7 +777,7 @@ place = "Afar"
         s.now += Duration::from_secs(12);
         s.end(0, Some(END));
         assert_eq!(s.piece(), Some(Ok(END)));
-        assert_eq!(s.log, ["modeld: mac: 8 bytes, 2 bytes, 12 s, whole"]);
+        assert_eq!(s.log, ["llmd: mac: 8 bytes, 2 bytes, 12 s, whole"]);
         assert!(s.broken.is_empty());
         s.holds_nothing(&[1]);
     }
@@ -897,7 +897,7 @@ place = "Afar"
         assert_eq!(s.ask(2, ""), Some(BUSY));
         s.end(0, Some(END));
         assert_eq!(s.replies, []);
-        assert_eq!(s.log, ["modeld: mac: 2 bytes, 1 bytes, 0 s, cancelled"]);
+        assert_eq!(s.log, ["llmd: mac: 2 bytes, 1 bytes, 0 s, cancelled"]);
         over(&mut s, 1);
         s.holds_nothing(&[1, 2]);
     }
@@ -1084,7 +1084,7 @@ place = "Afar"
             let acts = s.questions.told(1, s.now);
             assert!(acts.is_empty());
             s.end(0, Some(END));
-            assert_eq!(s.log, ["modeld: mac: 2 bytes, 3 bytes, 0 s, cancelled"]);
+            assert_eq!(s.log, ["llmd: mac: 2 bytes, 3 bytes, 0 s, cancelled"]);
             // An end comes once.
             s.end(0, Some(END));
             assert_eq!(s.log.len(), 1);
@@ -1110,7 +1110,7 @@ place = "Afar"
             s.end(0, last);
             assert_eq!(
                 s.log,
-                [format!("modeld: mac: 2 bytes, 0 bytes, 0 s, {result}")]
+                [format!("llmd: mac: 2 bytes, 0 bytes, 0 s, {result}")]
             );
             assert_eq!(s.next(1), Some(Ok(piece)));
             over(&mut s, 1);
@@ -1206,7 +1206,7 @@ place = "Afar"
     fn a_question_that_is_not_asked_is_ended() {
         let mut s = Service::with_turns(&[1]);
         let sent = s.now;
-        // The time that `sumi_proto::model` promises.
+        // The time that `sumi_proto::llm` promises.
         let ends = sent + Duration::from_secs(60);
         assert_eq!(s.questions.next_wake(), Some(ends));
         // Neither a further turn nor a part of one starts the time again.
@@ -1269,8 +1269,8 @@ place = "Afar"
         assert_eq!(
             s.log,
             [
-                "modeld: mac: 2 bytes, 0 bytes, 3 s, cancelled",
-                "modeld: mac: 2 bytes, 3 bytes, 3 s, cancelled"
+                "llmd: mac: 2 bytes, 0 bytes, 3 s, cancelled",
+                "llmd: mac: 2 bytes, 3 bytes, 3 s, cancelled"
             ]
         );
     }

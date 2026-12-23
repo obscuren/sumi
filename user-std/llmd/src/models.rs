@@ -28,7 +28,7 @@
 
 use sumi_http::Url;
 use sumi_http::host_port::Target;
-use sumi_proto::model::{MODELS_MAX, Model, NAME_MAX, PLACE_MAX, is_unseen};
+use sumi_proto::llm::{MODELS_MAX, Model, NAME_MAX, PLACE_MAX, is_unseen};
 use toml::de::{DeTable, DeValue};
 
 /// The longest file that is read, in bytes.
@@ -136,7 +136,7 @@ impl List {
     }
 
     /// The models that can be asked, in the file's order. They always fit in a
-    /// [`Models`](sumi_proto::model::Models).
+    /// [`Models`](sumi_proto::llm::Models).
     #[must_use]
     pub fn models(&self) -> Vec<Model> {
         let default = match &self.default {
@@ -283,7 +283,7 @@ fn is_here(host: &Target) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use sumi_proto::model::{Models, WHY_MAX};
+    use sumi_proto::llm::{Models, WHY_MAX};
 
     use super::*;
 

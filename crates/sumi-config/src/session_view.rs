@@ -26,7 +26,7 @@ pub const COMMAND_PATH: &str = "/bin:/usr/local/bin:/usr/bin";
 /// volume of its own, added only to that service's view).
 /// `/svc/net` is `netd`'s (phase 11): every session may open sockets (spec §5.4); kept when
 /// bound, as `/svc/privilege` is. `/svc/dns` is `dnsd`'s (phase 11 milestone 3): every session
-/// may resolve names (spec §5.5); kept when bound, as `/svc/net` is. `/svc/model` is `modeld`'s
+/// may resolve names (spec §5.5); kept when bound, as `/svc/net` is. `/svc/llm` is `llmd`'s
 /// (assistant design §4.1), for `ask`; kept when bound, too.
 /// Nothing of `/dev`: a session reads the date from the kernel, with no path for it (phase 12
 /// part A).
@@ -42,7 +42,7 @@ pub const KEEP: &[&str] = &[
     "/svc/log",
     "/svc/net",
     "/svc/dns",
-    "/svc/model",
+    "/svc/llm",
     "/tmp",
     "/home",
     "/etc",
@@ -72,7 +72,7 @@ pub const DESKTOP_VIEW: &[&str] = &[
     "/svc/privilege",
     "/svc/net",
     "/svc/dns",
-    "/svc/model",
+    "/svc/llm",
     "/admin/window/admission",
     "/admin/display/consent",
 ];
@@ -84,7 +84,7 @@ pub const OPTIONAL: &[(&str, &str)] = &[
     ("log", "/svc/log"),
     ("net", "/svc/net"),
     ("dns", "/svc/dns"),
-    ("model", "/svc/model"),
+    ("llm", "/svc/llm"),
 ];
 
 /// The deposit a view takes, in pages (`nsd` refuses a view larger than 16 pages): the quota
@@ -150,8 +150,8 @@ mod tests {
 
         let some = |_: &str| Ok::<_, i32>(Vec::from(["net", "dns"].map(String::from)));
         let (kept, missing, failed) = bound_or_all(DESKTOP_VIEW, some);
-        assert_eq!(missing, ["/svc/privilege", "/svc/model"]);
-        assert!(kept.contains(&"/svc/net") && !kept.contains(&"/svc/model"));
+        assert_eq!(missing, ["/svc/privilege", "/svc/llm"]);
+        assert!(kept.contains(&"/svc/net") && !kept.contains(&"/svc/llm"));
         assert_eq!(failed, None);
     }
 }

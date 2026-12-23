@@ -1,6 +1,6 @@
 //! The turns of a conversation, and what goes when it is too long.
 
-use sumi_proto::model::{QUESTION_MAX, TURNS_MAX};
+use sumi_proto::llm::{QUESTION_MAX, TURNS_MAX};
 
 use crate::{Error, Result, Role};
 

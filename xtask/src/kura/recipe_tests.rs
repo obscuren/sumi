@@ -296,8 +296,8 @@ fn only_the_run_disk_names_the_mac() {
         assert_eq!(
             str::from_utf8(&file.data).unwrap(),
             "\
-# The language models that programs may ask, through modeld (/svc/model). Only an administrator
-# changes this file. modeld reads it again when it changes.
+# The language models that programs may ask, through llmd (/svc/llm). Only an administrator
+# changes this file. llmd reads it again when it changes.
 default = \"mac\"
 
 [model.mac]

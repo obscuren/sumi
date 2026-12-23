@@ -4,7 +4,7 @@ use std::mem;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use sumi_proto::model::{PIECE_MAX, Piece};
+use sumi_proto::llm::{PIECE_MAX, Piece};
 
 /// The most text that waits for a client, in bytes. The thread that reads the answer waits then,
 /// and so the server does.

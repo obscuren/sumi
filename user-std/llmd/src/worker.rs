@@ -13,14 +13,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use modeld::chat::{self, Reader};
-use modeld::models::Entry;
-use modeld::pipe::{Pipe, Put};
-use modeld::why_without;
+use llmd::chat::{self, Reader};
+use llmd::models::Entry;
+use llmd::pipe::{Pipe, Put};
+use llmd::why_without;
 use rustls::ClientConfig;
 use sumi_http::connect::{self, Network};
 use sumi_http::{Failure, Post, Response, Secure};
-use sumi_proto::model::Piece;
+use sumi_proto::llm::Piece;
 
 use crate::questions::{SILENCE, Work, failed};
 
@@ -108,7 +108,7 @@ fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
     })
     .hiding(&entry.address.host().label());
     let post = Post {
-        agent: concat!("sumi-modeld/", env!("CARGO_PKG_VERSION")),
+        agent: concat!("sumi-llmd/", env!("CARGO_PKG_VERSION")),
         content_type: "application/json",
         accept: "text/event-stream",
         body: &body,
@@ -264,8 +264,8 @@ mod tests {
     use std::sync::mpsc::{Receiver, channel};
     use std::thread;
 
-    use modeld::models::{Found, List};
-    use sumi_proto::model::{Role, WHY_MAX};
+    use llmd::models::{Found, List};
+    use sumi_proto::llm::{Role, WHY_MAX};
 
     use super::*;
 
@@ -370,7 +370,7 @@ mod tests {
         let sent = got.recv_timeout(LONG).unwrap();
         assert!(sent.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
         for part in [
-            "\r\nUser-Agent: sumi-modeld/0.1.0\r\n",
+            "\r\nUser-Agent: sumi-llmd/0.1.0\r\n",
             "\r\nContent-Type: application/json\r\n",
             "\r\nAccept: text/event-stream\r\n",
             r#"{"content":"hi","role":"user"}"#,

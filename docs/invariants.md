@@ -1147,7 +1147,7 @@ filesystem views. Each Suzuri.app instance uses verified static boot
 code and the terminal's view, `appd::terminal::VIEW`: `/bin`, `/usr`,
 `/applications`, `/sys`, `/etc`, `/home`, `/tmp`, `/svc/accounts` and
 `/svc/privilege`, the two network services, `/svc/net` and
-`/svc/dns`, and the model service, `/svc/model`, which a console session's
+`/svc/dns`, and the model service, `/svc/llm`, which a console session's
 view keeps too. A service among them that is not bound when the view is made
 is left out, and the terminal starts without it. If what is bound cannot be
 looked up, nothing is left out: `init` logs that, and the view is refused if a
@@ -3810,8 +3810,8 @@ without the blocks. In every view the files' modes protect them: everyone
 reads them, root changes them. A service that uses TLS keeps
 `/sys` and all of `/etc` in its `ns` line. `/etc/certs` alone is refused when
 the configuration is read, because it lies inside a path that `kurafsd`
-serves. The one shipped service that uses TLS is `modeld`, whose `ns` line
-`modeld_is_configured` (sumi-config) pins; nothing checks this for another.
+serves. The one shipped service that uses TLS is `llmd`, whose `ns` line
+`llmd_is_configured` (sumi-config) pins; nothing checks this for another.
 
 *Why* — a program that cannot see the folders refuses every secure
 connection (NET12). That is safe, and useless: the network without the
@@ -3829,7 +3829,7 @@ console session and of `appd` hold all that `only net` keeps),
 `a_narrowed_view_keeps_what_the_shells_own_view_has` (fude).
 *Status* — **tested** for `only net`, on the host and in the `fude-net` boot of 23
 December 2026 on x86 and aarch64: a page came with an authority that an admin
-had added, and was refused once it was blocked. For `modeld`'s view, on the host.
+had added, and was refused once it was blocked. For `llmd`'s view, on the host.
 **convention** for any other service.
 
 ## Trust assumptions

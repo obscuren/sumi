@@ -101,7 +101,7 @@ fn each_fault_is_told_apart() {
     }
 }
 
-/// A question of `modeld`'s is logged with its path as soon as its headers have come: a boot
+/// A question of `llmd`'s is logged with its path as soon as its headers have come: a boot
 /// forbids that line for a server whose certificate is refused (`xtask/src/net_tools.rs`). What of
 /// the body was not read harms neither the answer nor the line.
 #[test]
@@ -116,7 +116,7 @@ fn a_post_is_logged_with_its_path() {
         socket.set_read_timeout(Some(CLIENT_WAIT)).unwrap();
         let mut client = sumi_http::secure(socket, trusting(), "127.0.0.1").unwrap();
         let question = Post {
-            agent: "sumi-modeld/0.1.0",
+            agent: "sumi-llmd/0.1.0",
             content_type: "application/json",
             accept: "text/event-stream",
             body: &body,
@@ -217,7 +217,7 @@ fn an_early_refusal_comes_through_tls() {
         let mut client =
             sumi_http::secure(Choked { stream, room }, trusting(), "127.0.0.1").unwrap();
         let question = Post {
-            agent: "sumi-modeld/0.1",
+            agent: "sumi-llmd/0.1",
             content_type: "application/json",
             accept: "text/event-stream",
             body: &[b' '; 256 << 10],

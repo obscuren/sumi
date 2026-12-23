@@ -1,4 +1,4 @@
-//! The model service's protocol (assistant design §4.1), served by `modeld` on `/svc/model`
+//! The model service's protocol (assistant design §4.1), served by `llmd` on `/svc/llm`
 //! ([`PATH`]).
 //!
 //! # Order
@@ -65,7 +65,7 @@
 //! # Form and growth
 //!
 //! The codec checks the form of one message: lengths, counts, and in [`Models`] the names and
-//! the default. The order and the limits over a whole question and answer are `modeld`'s to
+//! the default. The order and the limits over a whole question and answer are `llmd`'s to
 //! hold. No message carries handles.
 //!
 //! The ordinals `0x1a00` to `0x1a0f` are this protocol's. An older client refuses a kind of
@@ -79,7 +79,7 @@ use crate::header::{Body, Header, Reader, Writer, codec, empty_message};
 use crate::{BAD_MESSAGE, Status};
 
 /// The path a client opens through its view.
-pub const PATH: &str = "/svc/model";
+pub const PATH: &str = "/svc/llm";
 
 /// [`List`] and its reply [`Models`].
 pub const LIST: u32 = 0x1a00;
@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn model_round_trips() {
-        assert_eq!(PATH, "/svc/model");
+        assert_eq!(PATH, "/svc/llm");
         assert_eq!((LIST, TURN, ASK, NEXT), (0x1a00, 0x1a01, 0x1a02, 0x1a03));
         assert_eq!((NAME_MAX, PLACE_MAX, MODELS_MAX), (32, 64, 32));
         assert_eq!((TURN_TEXT_MAX, TURNS_MAX), (32 * 1024, 256));

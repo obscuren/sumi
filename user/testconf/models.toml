@@ -1,8 +1,8 @@
-# The login test disk's /etc/models.toml: the models of the guest checks of `modeld` and `ask`
+# The login test disk's /etc/models.toml: the models of the guest checks of `llmd` and `ask`
 # (xtask/src/net_tools.rs). Each place is what `ask` says a failure is of.
 default = "fake"
 
-# `modelfake` (user-std/modelfake).
+# `llmfake` (user-std/llmfake).
 [model.fake]
 kind = "chat-completions"
 address = "http://127.0.0.1:8081/v1"

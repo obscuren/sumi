@@ -3,7 +3,7 @@
 //!
 //! `ask WORDS...` asks the default model, `-m` another; what is piped in goes with the words;
 //! `-l` shows the models. What it reads, says and prints is [`tools::ask`]; the models are the
-//! ones `/svc/model` has. Ctrl+C kills `ask` as it does most tools, which closes its connection
+//! ones `/svc/llm` has. Ctrl+C kills `ask` as it does most tools, which closes its connection
 //! and so stops the model. Exit codes: 0 the whole answer; 1 a failure, or an answer cut
 //! short; 2 a bad command line, or nothing to ask; 141 standard output was closed; 3 on the
 //! Mac, which has no model service, for every command line that is good. `--help` and a bad

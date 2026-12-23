@@ -39,7 +39,7 @@ sources:
   - user-std/sumi-tls/
   - user-std/sumi-http/
   - user-std/tlsfake/
-  - user-std/modelfake/
+  - user-std/llmfake/
   - third_party/ring/SUMI.md
   - third_party/mozilla-certs/SUMI.md
   - crates/sumi-kurafs-serve/src/certs.rs
@@ -305,8 +305,8 @@ cargo test --locked --offline --manifest-path user-std/Cargo.toml -p sumi-tls
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p tlsfake
 
 # the model service, and its worker against the language model of the guest checks
-cargo test --locked --offline --manifest-path user-std/Cargo.toml -p modeld
-cargo test --locked --offline --manifest-path user-std/Cargo.toml -p modelfake
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p llmd
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p llmfake
 
 # the certificate folders, and what Fude's `only net` keeps
 cargo test --locked --offline -p sumi-kurafs-serve --lib certs
@@ -373,8 +373,8 @@ they need the owner's go and the shared QEMU lock.
   tries again each time, also under `only net` (NET12 to NET14). `tlsfake` and
   the test authority are in the login image and in the Doom boot's, which is made
   from it. No image for users has them.
-- **`modelfake`** is a language model with set answers, on 127.0.0.1:8081, in the same images. The
-  `fude-net` boot asks it through `modeld` with `ask`: whole and broken answers, a refused
+- **`llmfake`** is a language model with set answers, on 127.0.0.1:8081, in the same images. The
+  `fude-net` boot asks it through `llmd` with `ask`: whole and broken answers, a refused
   certificate, **Ctrl+C**, and a question that is refused before it is read. These steps have not
   run in a guest yet.
 
@@ -383,8 +383,8 @@ A regression shows up in one of the following ways:
 - a line `netcheck: FAIL <step>: <reason>`, `dnscheck: FAIL <step>: <reason>`
   or `stdnet: FAIL <case>: <reason>`;
 - `init` logging that `netcheck`, `dnscheck`, `dnsfake`, `httpfake`, `ncpeer`,
-  `tlsfake`, `modelfake`, `stdnet`, `stdnet-nonet` or `dnsd` crashed;
-- a line `httpfake: FAIL …`, `ncpeer: FAIL …`, `tlsfake: FAIL …` or `modelfake: FAIL …`;
+  `tlsfake`, `llmfake`, `stdnet`, `stdnet-nonet` or `dnsd` crashed;
+- a line `httpfake: FAIL …`, `ncpeer: FAIL …`, `tlsfake: FAIL …` or `llmfake: FAIL …`;
 - an expected line that never arrives before the boot's timeout.
 
 xtask then reports `xtask: login boot failed:` with the matched line or

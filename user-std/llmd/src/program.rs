@@ -8,8 +8,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::Instant;
 
-use modeld::pipe::{Pipe, queue_again};
-use sumi_proto::model::{PATH, Piece};
+use llmd::pipe::{Pipe, queue_again};
+use sumi_proto::llm::{PATH, Piece};
 use sumi_proto::{NOT_FOUND, Status, UNSUPPORTED, dir, kind};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
@@ -40,7 +40,7 @@ const DRAIN: usize = 64;
 /// A worker's end: the client's connection, and the answer's last piece.
 type Ended = (u64, Option<Piece>);
 
-struct Modeld {
+struct Llmd {
     questions: Questions,
     file: ModelsFile,
     /// What is not carried out yet.
@@ -59,9 +59,9 @@ struct Modeld {
     unarmed: bool,
 }
 
-impl Handler for Modeld {
+impl Handler for Llmd {
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
-        // Anyone whose view keeps `/svc/model` may ask; nothing opens below it, or on a connection.
+        // Anyone whose view keeps `/svc/llm` may ask; nothing opens below it, or on a connection.
         match (open.from, open.path, open.flags & dir::NODE != 0) {
             (None, "", false) => {}
             (None, _, _) => return Err(NOT_FOUND),
@@ -82,7 +82,7 @@ impl Handler for Modeld {
         let mut listed = || {
             let (listed, news) = file.now();
             if let Some(why) = news {
-                let _ = debug_format(log, format_args!("modeld: {MODELS_PATH}: {why}"));
+                let _ = debug_format(log, format_args!("llmd: {MODELS_PATH}: {why}"));
             }
             listed
         };
@@ -99,7 +99,7 @@ impl Handler for Modeld {
     }
 }
 
-impl Modeld {
+impl Llmd {
     /// Carries out what is to be done, answering clients through `server`.
     fn run(&mut self, server: &mut Server) {
         while let Some(act) = self.acts.pop_front() {
@@ -135,7 +135,7 @@ impl Modeld {
         };
         let started = thread::Builder::new().stack_size(WORKER_STACK).spawn(ask);
         if let Err(e) = started {
-            let _ = debug_format(self.log, format_args!("modeld: no worker: {e}"));
+            let _ = debug_format(self.log, format_args!("llmd: no worker: {e}"));
             let last = failed(&format!("{place}: there is no memory to ask it"));
             let acts = self.questions.ended(conn, Some(last), Instant::now());
             self.acts.extend(acts);
@@ -173,7 +173,7 @@ impl Modeld {
         if let Err(e) = set
             && !self.unarmed
         {
-            let _ = debug_format(self.log, format_args!("modeld: timer: {e:?}"));
+            let _ = debug_format(self.log, format_args!("llmd: timer: {e:?}"));
         }
         self.unarmed = set.is_err();
     }
@@ -264,28 +264,28 @@ pub fn main() -> ExitCode {
         return ExitCode::from(1);
     };
     let Some(outgoing) = boot.take("outgoing") else {
-        let _ = debug_write(log, "modeld: a bootstrap handle is missing");
+        let _ = debug_write(log, "llmd: a bootstrap handle is missing");
         return ExitCode::from(1);
     };
     let (Ok(port), Ok(timer)) = (port_create(), timer_create()) else {
-        let _ = debug_write(log, "modeld: no port or timer");
+        let _ = debug_write(log, "llmd: no port or timer");
         return ExitCode::from(3);
     };
     let own = sumi_rt::lifecycle::take();
     if let Some(own) = own
         && let Err(e) = sumi_rt::lifecycle::watch(own, port, KEY_LIFECYCLE)
     {
-        let _ = debug_format(log, format_args!("modeld: cannot watch lifecycle: {e:?}"));
+        let _ = debug_format(log, format_args!("llmd: cannot watch lifecycle: {e:?}"));
     }
     let (breaks, cancelled) = channel();
     let helper = thread::Builder::new()
         .stack_size(HELPER_STACK)
         .spawn(|| break_all(cancelled));
     if let Err(e) = helper {
-        let _ = debug_format(log, format_args!("modeld: no helper: {e}"));
+        let _ = debug_format(log, format_args!("llmd: no helper: {e}"));
         return ExitCode::from(3);
     }
-    let mut m = Modeld {
+    let mut m = Llmd {
         questions: Questions::default(),
         file: ModelsFile::new(MODELS_PATH),
         acts: VecDeque::new(),
@@ -299,15 +299,15 @@ pub fn main() -> ExitCode {
         unarmed: false,
     };
     let Ok(mut server) = Server::new(port, outgoing) else {
-        let _ = debug_format(log, format_args!("modeld: cannot serve {PATH}"));
+        let _ = debug_format(log, format_args!("llmd: cannot serve {PATH}"));
         return ExitCode::from(3);
     };
     server.set_log(log);
-    let _ = debug_format(log, format_args!("modeld: serving {PATH}"));
+    let _ = debug_format(log, format_args!("llmd: serving {PATH}"));
     match m.serve(&mut server, own) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = debug_format(log, format_args!("modeld: port failed: {e:?}"));
+            let _ = debug_format(log, format_args!("llmd: port failed: {e:?}"));
             ExitCode::from(4)
         }
     }

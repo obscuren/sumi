@@ -1281,18 +1281,18 @@ const NETCHECK_FAIL_ON: &[(&str, &str)] = &[
 ];
 
 /// Lines that fail the login boot and `fude-net` (phase 11 milestone 4, Task 12; `tlsfake`,
-/// phase 12 part B; `modelfake`, assistant design §4.1): the other sides of the network tools
+/// phase 12 part B; `llmfake`, assistant design §4.1): the other sides of the network tools
 /// failing or ending any way but as planned. Not the other boots of the image, which do not use
 /// them.
 const NET_PEERS_FAIL_ON: &[(&str, &str)] = &[
     ("httpfake", "httpfake: FAIL "),
     ("ncpeer", "ncpeer: FAIL "),
     ("tlsfake", "tlsfake: FAIL "),
-    ("modelfake", "modelfake: FAIL "),
+    ("llmfake", "llmfake: FAIL "),
     ("init", "httpfake crashed"),
     ("init", "ncpeer crashed"),
     ("init", "tlsfake crashed"),
-    ("init", "modelfake crashed"),
+    ("init", "llmfake crashed"),
 ];
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
@@ -1389,14 +1389,14 @@ const KURAFSD_SERVING: qemu::Step = qemu::Step::Seen {
 };
 
 /// `init`'s line for the shipped second stage (phase 10 stage 4, Task 9, R94): its eight
-/// children of `init`, `accountd`, `netd` and `dnsd` (phase 11), `modeld`, `ramfsd`, `logind`,
+/// children of `init`, `accountd`, `netd` and `dnsd` (phase 11), `llmd`, `ramfsd`, `logind`,
 /// `privd` and `consoles`, from `/sys`.
 const NORMAL_SECOND_STAGE: &str = "second stage: 8 services from /sys/etc/services.conf";
 
 /// `init`'s line for the login boot's second stage (Task 9): the shipped eight, `checker`,
 /// `verifytest`, (phase 11 milestone 2) `netcheck`, and (milestone 3) `dnsfake` and
 /// `dnscheck`, (milestone 4) `httpfake` and `ncpeer`, (milestone 5) `stdnet` twice, and (phase
-/// 12) `tlsfake`, and `modelfake`, which `modeld` asks.
+/// 12) `tlsfake`, and `llmfake`, which `llmd` asks.
 const LOGIN_SECOND_STAGE: &str = "second stage: 19 services from /sys/etc/services.conf";
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
@@ -14769,8 +14769,8 @@ mod tests {
             ),
             (
                 "/sys/services",
-                "modelfake",
-                include_str!("../../user-std/modelfake/src/main.rs"),
+                "llmfake",
+                include_str!("../../user-std/llmfake/src/main.rs"),
             ),
         ] {
             let at = conf.find(&format!("[service {name}]\n")).expect(name);

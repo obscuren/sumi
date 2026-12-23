@@ -13,7 +13,7 @@ use std::io::{self, Write};
 use std::mem;
 
 use serde_json::{Value, json};
-use sumi_proto::model::{ANSWER_MAX, PIECE_MAX, Piece, Role};
+use sumi_proto::llm::{ANSWER_MAX, PIECE_MAX, Piece, Role};
 
 use crate::models::Entry;
 use crate::why_without;
@@ -27,7 +27,7 @@ pub const STREAM_MAX: usize = 32 * 1024 * 1024;
 
 /// The most `{`, `[` and `,` outside strings in one event. Every object, array and further value has
 /// one of them, so this bounds how many the parser makes. Without it 256 KiB of objects of one key,
-/// each over 600 bytes once parsed, take up to 33 MB, which is all that `modeld` may have. With it
+/// each over 600 bytes once parsed, take up to 33 MB, which is all that `llmd` may have. With it
 /// reading the worst event takes 1.9 MB at its peak, text and copies included (measured on a 64-bit
 /// host). An ordinary event has a dozen or so.
 pub const PARTS_MAX: usize = 1024;
@@ -287,7 +287,7 @@ mod tests {
     use std::io::{ErrorKind, Read};
 
     use sumi_http::{Failure, Post, Url, post};
-    use sumi_proto::model::WHY_MAX;
+    use sumi_proto::llm::WHY_MAX;
 
     use super::*;
 
