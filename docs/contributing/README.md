@@ -32,5 +32,6 @@ evidence that would demonstrate it.
 ## Networking
 
 [Change networking without widening who can reach what](networking/networking-changes.md).
+The same page covers [whom programs trust for `https`](networking/networking-changes.md#change-whom-programs-trust).
 
 [All Sumi documentation](../README.md)

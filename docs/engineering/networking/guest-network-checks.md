@@ -21,6 +21,7 @@ sources:
   - user/testprogs/src/bin/httpfake.rs
   - user/testprogs/src/bin/ncpeer.rs
   - user-std/stdnet/src/main.rs
+  - user-std/tlsfake/src/
   - user/testprogs/scripts/
   - user/testconf/login-system.conf
   - user/testconf/policy.conf
@@ -46,13 +47,15 @@ steps.
   checks that QEMU's router answers ARP three times: on the first connection,
   after the driver reset the card for a new client, and after
   `devd` restarted the driver.
-- **The login boot** runs `netd`, `dnsd` and seven test services from
+- **The login boot** runs `netd`, `dnsd` and eight test services from
   [`login-system.conf`](../../../user/testconf/login-system.conf):
   - `netcheck` has a listen grant for TCP 7070 (`net_listen = tcp:7070`);
   - `dnsfake` is a fake DNS server on UDP 127.0.0.1:53;
   - `dnscheck` asks `dnsd` for names through `sumi_net::resolve`;
   - `httpfake` is a web server on 127.0.0.1:80;
   - `ncpeer` is the other side of `nc`, on 127.0.0.1:7000 and 7010 to 7012;
+  - `tlsfake` is an `https` server on 127.0.0.1:8443 to 8448, with test certificates
+    (since phase 12 part B);
   - `stdnet` uses the network through Rust's `std::net`. It has a listen grant for
     TCP 7072 (`net_listen = tcp:7072`);
   - `stdnet-nonet` is the same program with the argument `nonet` and no
@@ -73,12 +76,13 @@ steps.
   loopback only (`FUDE` in the same file). It checks what `fetch` leaves of
   existing files, 160 KiB through `fetch` and `nc`, a listen grant cancelled
   and granted, **Ctrl+C** on `ping` and on `fetch`, and `only net` with
-  `reach`.
+  `reach`. Since phase 12 part B it also has steps for 8 MiB over `https` and for an
+  authority that is added and then blocked.
 - **The `graphical` boot** runs `ping` and `host` in a Suzuri window, whose session is
   one of its own (D7j in the
   [invariants](../../invariants.md#11-services-phase-6)).
 
-Every boot of the login image starts the seven test services. Only the login
+Every boot of the login image starts the eight test services. Only the login
 boot has the network forwards and checks every one's lines.
 
 ## Environment and controls
@@ -179,8 +183,24 @@ The boots must print these lines, on both architectures:
    holds, so one that waited in it would make a later one `BUSY`. Then
    `fetch -o - http://web.test/hello` must print `sumi fetch ok`. That is the
    first packet to 10.0.2.101.
+
+   `fetch` must refuse a server of `tlsfake` five times, and each time tell it why.
+   So the boot also waits for the server's line, which may come before or after
+   `fetch`'s own: `tlsfake: PORT: no request: received fatal alert: NAME`.
+
+   | Port | Fault | `NAME` |
+   | --- | --- | --- |
+   | 8444 | The certificate is for another name | `BadCertificate` |
+   | 8445 | An unknown authority | `UnknownCA` |
+   | 8446 | The certificate expired | `CertificateExpired` |
+   | 8447 | The certificate is not valid yet | `CertificateExpired` |
+   | 8443, without `--ca-cert` | An unknown authority | `UnknownCA` |
+
+   `unexpected end of file` in place of the alert means that `fetch` closed the
+   connection without giving its reason.
 8. **The network tools** (`fude-net` boot): the lines of the files `n01.out`
-   to `n28.out` in `/tmp`, in the order of `FUDE`.
+   to `n40.out` in `/tmp`, in the order of `FUDE`. `tlsfake` logs an alert here too,
+   `CertificateUnknown` for a blocked authority, but the boot does not wait for it.
 
 Each `netcheck`, `dnscheck` and `stdnet` line starts with the program's name and a
 colon, for example `netcheck: ping 10.0.2.2 ok`. The lists leave the
@@ -195,13 +215,13 @@ bytes back. Otherwise the login boot fails with
 These lines fail the login boot:
 
 - any line starting `netcheck: FAIL `, `dnscheck: FAIL `, `dnsfake: FAIL `,
-  `httpfake: FAIL `, `ncpeer: FAIL ` or `stdnet: FAIL `;
+  `httpfake: FAIL `, `ncpeer: FAIL `, `tlsfake: FAIL ` or `stdnet: FAIL `;
 - `init` logging that `netcheck`, `dnscheck`, `dnsfake`, `httpfake`, `ncpeer`,
-  `stdnet`, `stdnet-nonet` or `dnsd` crashed;
+  `tlsfake`, `stdnet`, `stdnet-nonet` or `dnsd` crashed;
 - `netcheck: no network card` and `dnscheck: no DNS server`. These mean an
   undetected card, not a slow one.
 
-The lines of `httpfake` and `ncpeer` fail `fude-net` too. A tool that prints
+The lines of `httpfake`, `ncpeer` and `tlsfake` fail `fude-net` too. A tool that prints
 something else than expected fails its step after 60 s, and its real lines are
 among the last ones shown.
 
@@ -222,6 +242,7 @@ promises. Its source is
 | --- | --- |
 | `tcp_loopback` | 64 KiB each way, the addresses each side sees, and the end of input |
 | `try_clone_both_ways` | One thread writes 256 KiB while another reads the clone |
+| `write_vectored` | One call sends all of its buffers, 9000 bytes in five, two of them empty. No buffers give 0. `BrokenPipe` after `shutdown(Write)`. |
 | `shutdown_ends_a_read` | `shutdown` ends the peer's input, and a `read` or `write` that waits in another thread |
 | `read_timeout` | `TimedOut`, not too early, and the connection still works |
 | `peek` | The bytes stay for the next `read` |
@@ -404,6 +425,43 @@ installed. The cause of the incomplete source is unverified. The
 fixture still uses 128 MiB. The additional all-architecture qualification
 checks have no fresh pass.
 
+### Phase 12, 23 December 2026
+
+These runs came before the branch was rebased, so their commits are not in `main`.
+Both architectures ran `test --boots` with the kernel's clock and `https` (the
+code of `706794b1` with `tlsfake`), under TCG and three boots at a time: aarch64 in 1135.0 s, x86 in 1107.4 s. On each, 46
+passed. `graphical-hd`, `terminal` and `terminal-hd` failed, as in the list
+[below](#failures-you-can-expect-that-are-not-networkings). All kernel tests
+passed on aarch64. On x86 the six that touch the clock were run, each in a boot
+of its own, and passed.
+
+- **The clock.** `clockd` logged the date in every boot: that day's, or in
+  `login-accounts` the one the boot sets. `selftest wall_clock passed` came in
+  the services boot. In `fude-keys`, `uptime` gave the real year under
+  `only /tmp` and under `only net`.
+- **Login boot** (110.6 s and 129.6 s). `fetch` got `sumi tls ok` from port 8443. It
+  refused 8444 to 8447, each with its own message, and removed the page that 8448
+  cut short. Without `--ca-cert` it did not trust 8443. `net sockets -a` listed
+  all six ports. Free frames at the start: 107,129 on x86, where
+  the boot fails below 107,000, and 107,502 on aarch64.
+- **`fude-net`** (125.6 s and 120.4 s). 8 MiB came whole over `https`, twice. An
+  authority was added with `sudo tee` and the page came, also under `only net`.
+  Then it was blocked, and the page was refused, also with `--ca-cert` and under
+  `only net`.
+- **Speed.** `/big` took 3058 ms on aarch64 and 3081 ms on x86. The cause was
+  delayed ACKs on `lo` ([`netd`](../../internals/networking/netd.md#loopback-and-the-machines-own-address)).
+  After the fix, `fude-net` ran again alone on aarch64, with the Mac's own CPU
+  (HVF), and passed. There `/big` took 139 ms, against 3078 ms and 3113 ms before the
+  fix. x86 was not part of that run. These times are measurements: they depend on
+  the machine, and no boot checks them. The host test
+  `loopback_bulk_never_waits_for_a_delayed_ack` guards the cause.
+- **Alerts.** In the runs above, `tlsfake` logged `unexpected end of file` for each
+  server that `fetch` refused: `write_vectored` sent only its first buffer, so the
+  alert stayed behind. With that changed, `fude-net` ran once more alone on aarch64
+  (HVF) and passed. `stdnet` logged `write_vectored ok`, `tlsfake` logged `UnknownCA`
+  once and `CertificateUnknown` three times, and `/big` took 132 ms. That run did not
+  cover the login boot's wait for the alerts, nor x86.
+
 ### Milestone 5, 22 December 2026
 
 Both architectures ran with the milestone's code, commit `4ad9f760`, and nothing
@@ -504,18 +562,17 @@ ARM had no card then, so its checks took another form that no longer exists.
 
 ## Failures you can expect that are not networking's
 
-These observations come from the milestone 4 and 5 runs, the last of them with
-KuraFS stage 7 merged in (`aaa8a993`). For new runs, compare against the actual
-starting revision. Recheck any failure of a Kura boot using the [focused KuraFS cases](../kurafs/qualification.md).
-The
+These observations come from the runs of milestones 4 and 5 and of phase 12. For
+new runs, compare against the actual starting revision. Recheck any failure of a
+Kura boot using the [focused KuraFS cases](../kurafs/qualification.md). The
 [open items](../../superpowers/plans/2026-12-19-sumi-phase11-followups.md)
 record each one.
 
 - **Other boots of the login image.** They have no forwards, so they log a `netcheck: FAIL echo through 10.0.2.100:7: …` line and
   `netcheck crashed (exited with 1)`. Their checks ignore this by design.
   Every stop of a login-image boot also logs
-  `dnsfake did not stop within 2 s; killed`, and that `httpfake` and `ncpeer`
-  did not stop within 1 s. A short boot may log the same for `dnscheck`.
+  `dnsfake did not stop within 2 s; killed`, and that `httpfake`, `ncpeer`
+  and `tlsfake` did not stop within 1 s. A short boot may log the same for `dnscheck`.
 - **Screen-pixel timeouts.** `terminal` and `terminal-hd` (both
   architectures, step 49) and `graphical-hd` (x86, step 153) failed with
   `timed out waiting for screen pixels`. In milestone 4's last run x86's `terminal`

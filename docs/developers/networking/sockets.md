@@ -174,6 +174,9 @@ Some details:
 
 - Port 0 asks for a random free port. `local_addr` tells you which.
 - `write` may write fewer bytes than given and returns how many, so loop.
+- `write_vectored` writes several buffers in order, all by one deadline, until one
+  is not written whole. An error after the first byte gives the count, and the next
+  write meets the error.
 - `read` returns `Ok(0)` at a clean end: the peer shut down its sending
   side, as `shutdown(SHUT_WRITE, …)` does here.
 - `peek` is a `read` that leaves the bytes for the next one.
@@ -384,6 +387,7 @@ so that you can tell a slow peer from a deadline you set too short.
 The client's behavior is checked on the host in
 `crates/sumi-net/src/tests.rs`, among others by
 `connect_sends_two_one_way_ends`, `bytes_flow_both_ways`,
+`a_vectored_write_sends_every_buffer`, `a_vectored_write_has_one_deadline`,
 `refused_connect_is_refused_and_leaves_nothing_open`,
 `statuses_map_to_errors`, `bind_hands_over_the_grant`,
 `refused_bind_hands_the_grant_back`, `unanswered_bind_loses_the_grant`,

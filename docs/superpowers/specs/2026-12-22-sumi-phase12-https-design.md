@@ -147,7 +147,8 @@ network would go later.
   is refused (5.2), because a block that does nothing must not look like one that works.
 - **Blocked wins over trusted.** An authority is blocked by its public key, so it stays blocked when
   the same key comes in another certificate. A server's chain that contains a blocked key anywhere is
-  refused, also if it leads to a trusted authority.
+  refused, also if it leads to a trusted authority. The chain is what the server sends and the
+  authority it leads to: NET13 in `docs/invariants.md` states what a block therefore does not reach.
 
 There is no new tool **[call]**. On Sumi root cannot read another user's home, so `sudo cp` from a
 home is refused. The manual shows `cat ca.pem | sudo tee /etc/certs/trusted/ca.pem`, and `sudo rm`

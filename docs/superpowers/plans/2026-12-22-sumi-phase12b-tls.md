@@ -135,7 +135,8 @@ TUBITAK's is also the line `Names: .tr`.
 **Behaviour:**
 - **PEM.** A line is a marker only if, without its line end and trailing blanks, it is exactly
   `-----BEGIN CERTIFICATE-----` or `-----END CERTIFICATE-----`. Any other line that contains `-----`
-  is an error, as are a marker out of place, an end that is missing, and a body that does not
+  is an error (design 5.2 has the full rule: also a line with `BEGIN CERTIFICATE` or `END
+  CERTIFICATE`, and a NUL byte), as are a marker out of place, an end that is missing, and a body that does not
   decode: neither as base64 nor as a certificate. Each certificate is read with
   `webpki::anchor_from_trusted_cert`, and its failure is an error that names the file. Never use
   `add_parsable_certificates`: it skips what it cannot read. Lines outside a pair are text. `Names:
@@ -244,22 +245,27 @@ TUBITAK's is also the line `Names: .tr`.
 - Modify: `user/testconf/login-system.conf`, `xtask/src/{user,net_tools,main}.rs`; for the speed,
   what the cause names
 
-- [ ] `tlsfake` serves `/hello` and an 8 MiB page on `127.0.0.1`: 8443 good (`localhost`), 8444
+- [x] `tlsfake` serves `/hello` and an 8 MiB page on `127.0.0.1`: 8443 good (for
+      `sumi.test` and `127.0.0.1`; the steps ask for `127.0.0.1`), 8444
       wrong name, 8445 unknown authority, 8446 expired, 8447 not valid yet, 8448 ends without TLS's
       own end. The test authority is at `/sys/share/test/tls/ca.pem`, in test images only.
-- [ ] Login boot steps, both architectures: the good page with `--ca-cert`; each refusal's message;
+- [x] Login boot steps, both architectures: the good page with `--ca-cert`; each refusal's message;
       a refusal without `--ca-cert`; the admin adds the authority with `cat
       /sys/share/test/tls/ca.pem | sudo tee /etc/certs/trusted/test.pem` and the page comes without
       `--ca-cert`, also under `only net`; the admin blocks it and it is refused, also with
       `--ca-cert` and under `only net`. If `sudo` does not pass its input on, use `/tmp` and say so
       in the manual.
-- [ ] **Speed**, with superpowers:systematic-debugging: find where the time goes with 8 MiB over TLS
+      Done, with the admin's steps in the `fude-net` boot, whose shell has pipes and `only`.
+- [x] **Speed**, with superpowers:systematic-debugging: find where the time goes with 8 MiB over TLS
       on loopback (about 3 s in the trial, 0.1 s without TLS) before any change. First measurement:
       the same with `set_nodelay(true)`. Fix the cause where it is. Aim: under 0.5 s on ARM with the
       Mac's own CPU. `tlsfake`'s time is logged, not checked, on x86.
-- [ ] **Size:** measure the free frames of the login boot on x86. If they are under
+      Done: the cause was delayed ACKs on `lo`, fixed in `netd` (NET6). Measured 139 ms after it; no
+      boot checks a limit, `loopback_bulk_never_waits_for_a_delayed_ack` guards the cause.
+- [x] **Size:** measure the free frames of the login boot on x86. If they are under
       `ROOT_FRAMES_FLOOR`, first keep `tlsfake` out of the RAM image; lower the limit only for what
       `fetch` and the certificates themselves take, and write why beside the number.
+      Done: 107,129 frames, over the limit, which stays at 107,000.
 
 ### Task 7: Manuals and rules
 

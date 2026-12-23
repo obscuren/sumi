@@ -27,6 +27,9 @@ sources:
   - user-std/tools/tests/host.rs
   - user-std/tools/tests/nc.rs
   - user-std/tools/tests/fetch.rs
+  - user-std/sumi-tls/src/
+  - fude/src/narrow.rs
+  - third_party/mozilla-certs/SUMI.md
   - user-std/privd/src/lib.rs
   - user-std/privd/src/program.rs
   - user/conf/policy.conf
@@ -35,7 +38,8 @@ sources:
 # Network commands
 
 This page describes `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch` at
-revision `dcb30385` (phase 11, milestone 5). They are in `/bin`. For what to
+revision `dcb30385` (phase 11, milestone 5), and `fetch` with `https` as of
+phase 12 part B. They are in `/bin`. For what to
 type when, see [Use the network](../../users/networking/network-tools.md).
 
 | Command | Purpose | Modelled on |
@@ -45,7 +49,7 @@ type when, see [Use the network](../../users/networking/network-tools.md).
 | [`ping`](#ping) | Send echo requests | FreeBSD |
 | [`host`](#host) | Look up a name's addresses | BIND |
 | [`nc`](#nc) | Copy bytes over TCP or UDP | OpenBSD |
-| [`fetch`](#fetch) | Download over HTTP | FreeBSD |
+| [`fetch`](#fetch) | Download over HTTP or HTTPS | FreeBSD |
 
 A command with a borrowed name has a subset of the original's options, with
 the same meaning. It refuses any other option.
@@ -406,20 +410,56 @@ no proxies, no Unix sockets and no TLS.
 ## fetch
 
 ```text
-fetch [-q] [-o FILE] [-T SECONDS] URL
+fetch [-q] [-o FILE] [-T SECONDS] [--ca-cert=FILE] URL
 ```
 
 | Option | Meaning |
 | --- | --- |
 | `-o FILE` | Save to `FILE`, or into it if it is a folder. `-` is standard output. |
 | `-q` | Print nothing but errors |
-| `-T SECONDS` | Whole seconds, at least 1, default 60. The limit on connecting and on each wait for the server. |
+| `-T SECONDS` | Whole seconds, at least 1, default 60. The limit on connecting and on each wait for the server, the TLS handshake included. |
+| `--ca-cert=FILE` | For `https`: trust only the authorities in the PEM file `FILE`, not the system's. What an admin blocked stays blocked. |
 
 `-T` applies to each wait anew. A download has no limit as a whole.
 
-**URLs.** `http://HOST[:PORT][/PATH]`, in visible ASCII. `https` is refused
-with `https is not supported until phase 12 (TLS)`. A user name in the URL
-and an IPv6 address are refused. At most 5 redirects are followed.
+**URLs.** `http://HOST[:PORT][/PATH]` or `https://HOST[:PORT][/PATH]`, in visible
+ASCII. Without `PORT` it is 80 for `http` and 443 for `https`. Any other scheme is
+refused with `not an http:// or https:// URL`. A user name in the URL and an IPv6
+address are refused.
+
+**Redirects.** At most 5 are followed, on the same scheme or from `http` to
+`https`. One from `https` to `http` is refused before the second server is
+contacted, because anybody on the way could read or change the rest.
+
+**`https`.** `fetch` offers TLS 1.3 and 1.2, and nothing older. It sends its
+request only after it has checked the server's certificate: that it leads to a
+trusted authority, that no key in what the server sent is blocked, and its dates
+and its name. No option skips a check. A server that `fetch` refuses gets the reason
+as a TLS alert, which its log may show. If the handshake fails, no other address of
+the host is tried.
+
+**Files that decide whom to trust.** `fetch` reads them once in a run, before it
+looks up the first `https` server's name.
+
+| Path | What | Read |
+| --- | --- | --- |
+| `/sys/share/certs/trusted.pem` | Mozilla's authorities for websites | Without `--ca-cert` |
+| `/etc/certs/trusted/*.pem` | Authorities an admin added. Other names are ignored. | Without `--ca-cert` |
+| `/etc/certs/blocked/*.pem` | Authorities an admin blocked. Any other name in the folder is a fault. | Always |
+| `FILE` of `--ca-cert` | The only authorities to trust. A relative path starts at the current folder. | With `--ca-cert` |
+
+- A file holds one or more certificates in PEM form. A marker is a line that is
+  exactly `-----BEGIN CERTIFICATE-----` or `-----END CERTIFICATE-----`. Blanks after
+  it and a Windows line end are allowed. Other lines outside a pair are text, but
+  none may contain `-----`, `BEGIN CERTIFICATE`, `END CERTIFICATE` or a NUL byte.
+- In `trusted.pem` alone, the line `Names: .tr` limits the next certificate to
+  names under `.tr`.
+- A block holds for the public key, in whatever certificate it comes.
+  [What a block covers](../../administration/networking/trusted-authorities.md#what-a-block-covers)
+  has its limit.
+- A path that is missing or cannot be read, a file without a certificate and any
+  other fault stop `fetch`. Under Fude's `only`, the folders are there only with
+  `net`. A `FILE` must lie in a folder that `only` names.
 
 **File name.** The last part of the URL's path, as written. A path with no
 last part, and a URL with no path, save `fetch.out`. After a save, `fetch`
@@ -442,9 +482,11 @@ the server marks the end of the page.
 | --- | --- |
 | Gives a length (`Content-Length`) | Exit 1. What came is kept, and the message says where: `ended early, after X of Y bytes; what came is in FILE`. |
 | Sends in chunks (`Transfer-Encoding: chunked`) | Exit 1, `ended early, after N bytes`. What came is removed. |
-| Does neither, and closes the connection at the end | It looks like the end of the page. `fetch` succeeds, and the part that came replaces an existing file. |
+| Does neither, and closes the connection at the end, over `http` | It looks like the end of the page. `fetch` succeeds, and the part that came replaces an existing file. |
+| The same over `https` | TLS has an end of its own. Without it: exit 1, `ended early, after N bytes`. What came is removed. |
 
-Every other failure, a timeout included, removes what came.
+A page that came whole by its length or its chunks is a success, with or without
+TLS's own end. Every other failure, a timeout included, removes what came.
 
 **Ctrl+C** prints `fetch: transfer interrupted; NAME was removed`, or
 `NAME is unchanged` when it was replacing a file, and exits 1. A second one
@@ -455,6 +497,16 @@ kills the program, which can leave the unfinished file behind.
 | `fetch: URL: 404 Not Found` | Any status other than success or a redirect. Nothing is saved. |
 | `…; NAME was removed`, `…; NAME is unchanged` | What became of the file |
 | `NAME: Permission denied` | You may not write there. The message names the file even when it is the folder that refuses. |
+| `fetch: URL: refused a redirect to URL, which is not encrypted` | From `https` to `http` |
+| `fetch: HOST: the certificate is for another name (NAME)` | `HOST` is not among the certificate's names. At most three are shown, then `and N more`. `none` if it has none. |
+| `fetch: HOST: the certificate is from an authority this system does not trust` | It leads to none of the trusted authorities, or the server did not send what lies between |
+| `fetch: HOST: the certificate's authority is blocked in /etc/certs/blocked` | A certificate the server sent has a blocked key, its own included, or it leads to a blocked authority and to no trusted one |
+| `fetch: HOST: the certificate expired on DATE` | `DATE` is a day in UTC, as in `Fri 11 Dec 2026` |
+| `fetch: HOST: the certificate is not valid before DATE` | The same |
+| `fetch: HOST: the secure connection failed: WHY` | Any other failure of TLS, in the TLS library's words. In the handshake also `the server ended it` or a failure of the network, such as `Connection reset by peer`. |
+| `fetch: HOST: Operation timed out` | The server was silent in the handshake for longer than `-T` |
+| `fetch: this system does not know the date, so it cannot check certificates` | The kernel has no date ([X11](../../invariants.md#9-hardware)) |
+| `fetch: cannot use PATH: WHY` | A fault in one of the files above. [What each `WHY` means](../../administration/networking/trusted-authorities.md#when-https-refuses-every-site). |
 
 | Code | Meaning |
 | --- | --- |
@@ -462,7 +514,9 @@ kills the program, which can leave the unfinished file behind.
 | 1 | Any failure, a URL it cannot use included |
 | 2 | Bad command line |
 
-**Differences from FreeBSD.** One URL per run. HTTP only. No resume (`-r`,
+**Differences from FreeBSD.** One URL per run. `http` and `https` only. No
+`--no-verify-peer` and no `--no-verify-hostname`: the check of the certificate
+cannot be switched off. `--ca-cert` is there for a private server. No resume (`-r`,
 `-R`), no `-a`, no `-m`, no progress display, and the file's time is not set
 from the server's.
 
@@ -487,9 +541,18 @@ The same steps passed again on both architectures with commit `4ad9f760`. That
 tested on the host only: no test boot has such a lease. `fetch` and `net save`
 on a full disk, and `ifconfig`'s changes, have not been tried in a guest.
 
+`fetch` with `https` came after all of these. It is tested on the host, against
+servers on the same machine with test certificates, in `user-std/tools/src/http.rs`,
+`user-std/tools/src/fetch.rs` and `user-std/sumi-tls/src/tests/`. In test boots of 23
+December 2026, on both architectures, it fetched good pages and gave the messages
+for another name, an unknown and a blocked authority, both dates and an early end.
+`cannot use PATH`, a missing date and a refused redirect were not tried there, and no
+real website was contacted. NET12 to NET14 give the rules.
+
 ## Related
 
 - [Use the network](../../users/networking/network-tools.md)
 - [How the network gets its settings](../../administration/networking/network-settings.md)
 - [Decide who may listen on the network](../../administration/networking/listen-grants.md)
+- [Decide whom programs trust for https](../../administration/networking/trusted-authorities.md)
 - [`/etc/net.conf`](net-conf.md) and [the `/svc/net` protocol](net-service-protocol.md)

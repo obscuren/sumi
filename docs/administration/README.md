@@ -23,10 +23,10 @@ the time zone in `TZ`, which each login sets from `timezone` in `/etc/console.co
 
 1. Run `date`, and `date -u` for UTC.
 2. If `date -u` is right and `date` is not, only the time zone is wrong. Leave
-   the clock alone. Correct `timezone` in `/etc/console.conf` through `sudo`, and
-   restart Sumi: the file is read only at the start. The status row of the consoles
-   takes its zone from the image's own copy, `/boot/etc/console.conf`, and changes
-   only with a new image.
+   the clock alone. Correct `timezone` with `sudo kibi /etc/console.conf`, and restart
+   Sumi. Sumi reads the file once, when it starts. The status row of the consoles
+   reads the image's own copy instead, `/boot/etc/console.conf`, also once at the
+   start. That copy changes only with a new image.
 3. If `date -u` is wrong, see what the start found:
 
    ```sh
@@ -42,7 +42,8 @@ the time zone in `TZ`, which each login sets from `timezone` in `/etc/console.co
 | `cannot set the clock: …` | A fault in Sumi: the kernel refused the date. |
 
 Without a date the system runs, and its clocks count from 1 January 1970. New files
-get such dates too, and [automatic versions of homes](../kura.md) can pause.
+get such dates too, and [automatic versions of homes](../kura.md) can pause. `https`
+refuses every site, because certificates are valid between two dates.
 
 To correct the date, set the hardware clock to UTC outside Sumi (in the machine's
 firmware or on the host) and restart Sumi. A clock that appears later than those
@@ -54,8 +55,9 @@ Changing the clock also affects storage:
   homes pause, and disk checks and storage notices carry no date.
 - **Set ahead:** automatic versions of homes count as older and can be deleted early.
 
-This describes the code of 22 December 2026. Host tests cover it, and it has not
-run in a guest yet. [Rule X11](../invariants.md#9-hardware) has the details.
+Host tests cover this. Test boots of 23 December 2026, on x86 and ARM, showed the
+right date. None had a missing clock, or a date that changed.
+[Rule X11](../invariants.md#9-hardware) has the details.
 
 ## File recovery
 
@@ -74,5 +76,7 @@ run in a guest yet. [Rule X11](../invariants.md#9-hardware) has the details.
 1. [Set the network's address and DNS servers](networking/network-settings.md).
 2. [Check how names are resolved](networking/name-resolution.md).
 3. [Decide who may listen for outside connections](networking/listen-grants.md).
+4. [Decide whom programs trust for `https`](networking/trusted-authorities.md): add,
+   remove and block certificate authorities.
 
 [All Sumi documentation](../README.md)

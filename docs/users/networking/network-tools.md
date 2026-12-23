@@ -20,6 +20,7 @@ sources:
   - user-std/tools/src/bin/host.rs
   - user-std/tools/src/bin/nc.rs
   - user-std/tools/src/bin/fetch.rs
+  - user-std/sumi-tls/src/
   - fude/src/narrow.rs
   - fude/src/builtins.rs
   - fude/src/sumi/launcher.rs
@@ -106,10 +107,11 @@ Go through these in order.
    them.
 
 3. **Does the other machine take connections on that port?** Web servers
-   use 80. If step 2 failed, use an address in place of the name.
+   use 443 for `https` and 80 for `http`. If step 2 failed, use an address in
+   place of the name.
 
    ```sh
-   nc -z example.com 80
+   nc -z example.com 443
    ```
 
    `succeeded!` means yes. If it says nothing, the answer is no. Add `-v`
@@ -123,33 +125,86 @@ probably the problem.
 ## Download a page or a file
 
 ```sh
-fetch http://example.com/notes.txt
+fetch https://example.com/notes.txt
 ```
 
+Use an `https` address where the site has one. Nobody on the way can then read or
+change the page, and Sumi checks that the site is the one you named. With `http`
+neither is true.
+
 The file lands in the folder you are in, as `notes.txt`. `fetch` then tells
-you its size. An address with no file name, such as `http://example.com/`,
+you its size. An address with no file name, such as `https://example.com/`,
 is saved as `fetch.out`. Use `-o` to choose a name, or `-o -` to read the
 page in the terminal.
 
 ```sh
-fetch -o plan.txt http://example.com/notes.txt
-fetch -o - http://example.com/
+fetch -o plan.txt https://example.com/notes.txt
+fetch -o - https://example.com/
 ```
 
 > **Warning.** `fetch` replaces a file that has the same name, and does not
-> ask first. The old file is gone once the new one is complete. Some servers
-> do not say how long a page is. If such a connection breaks off, `fetch`
+> ask first. The old file is gone once the new one is complete. Some `http`
+> servers do not say how long a page is. If such a connection breaks off, `fetch`
 > cannot tell, takes the part it got for the whole page, and replaces your
-> file with it. Choose another name with `-o` if you want to keep both.
+> file with it. With `https` it notices. Choose another name with `-o` if you
+> want to keep both.
 
 If `fetch` reports an error, the file you had is still there, unchanged. Press
 **Ctrl+C** to stop a download. The unfinished file is removed.
 
-- `https` addresses do not work yet. Neither do `ftp` ones.
+- `ftp` addresses do not work.
+- If a site sends you on to another address, `fetch` follows, but never from
+  `https` to `http`. It then says `refused a redirect to http://…, which is not
+  encrypted`. If you want that page all the same, fetch the address it names
+  yourself. Anybody on the way can then read the page and change it.
 - If a connection ends early, `fetch` may keep what came and tell you the
   file's name. Do not take that file for the whole one.
 - A slow server is given up after 60 seconds of silence. There is no limit
   on a download that keeps moving, however slowly.
+
+### When an https site is refused
+
+An `https` site proves who it is with a *certificate*. An *authority* that this
+system trusts must have signed it. If something is wrong, `fetch` stops before it
+asks for the page, and names the site and the reason.
+
+```text
+fetch: example.com: the certificate expired on Fri 11 Dec 2026
+```
+
+**There is no way to skip this check.** If it fails, you may be talking to somebody
+who only pretends to be the site. Do not use the site's `http` address instead:
+anybody on the way could then change the page, and nothing would tell you.
+
+| After the site's name, it says | What it means | What to do |
+| --- | --- | --- |
+| `the certificate is for another name (NAME)` | The site is `NAME`, not what you typed. | Check the spelling. If you typed a number such as `192.0.2.1`, use the name. If `NAME` is not the site you want, stop. |
+| `the certificate is from an authority this system does not trust` | Nobody Sumi trusts vouches for this site. | For a public site, stop. For a site of your own organisation, ask an administrator to [add its authority](../../administration/networking/trusted-authorities.md). |
+| `the certificate's authority is blocked in /etc/certs/blocked` | An administrator of this machine has refused it. | Ask them why. |
+| `the certificate expired on DATE` | The site did not renew it in time, or this machine's date is wrong. | Run `date -u`. If the date is right, only the site can repair this. If it is wrong, tell an administrator. |
+| `the certificate is not valid before DATE` | The site uses it too early. More often this machine's date is behind. | Run `date -u`. If it is wrong, tell an administrator. |
+| `the secure connection failed: WHY` | Anything else, for example a server that ended the connection. | Try again later. Check that the address is really an `https` one. |
+
+Dates in these messages are in UTC, as `date -u` shows it. `date` shows your own
+time zone, so near midnight the day can differ.
+
+Two messages name no site. They mean that this machine cannot check any site.
+Give the whole line to an administrator.
+
+- `this system does not know the date, so it cannot check certificates`
+- `cannot use /etc/certs/…: …`, or another file's name. A file of certificates is
+  missing or faulty. If it is the one you gave with `--ca-cert`, get a new copy
+  from the person who gave it to you. If you started `fetch` with `only`, first see
+  whether you named [`net`](#give-one-command-the-network-or-keep-it-away).
+
+If somebody you trust gave you the file of an authority, you can use it for one
+download. `fetch` then trusts only what is in that file. Never use a file that
+came from the site that was refused, or in a message you did not expect. Whoever
+made it could then pretend to be the site.
+
+```sh
+fetch --ca-cert=our-company.pem https://intranet.example/plan.txt
+```
 
 ## Send text between two programs or machines
 
@@ -251,14 +306,16 @@ name. Use it for a program that you do not fully trust.
 ```sh
 only . -- sort notes.txt
 only net -- ping -c 1 10.0.2.2
-only net ~/downloads -- fetch -o ~/downloads/notes.txt http://example.com/notes.txt
+only net ~/downloads -- fetch -o ~/downloads/notes.txt https://example.com/notes.txt
 ```
 
 The first command gets this folder and no network. The second gets the
 network and none of your files. The third gets both.
 
 **What `net` gives.** The command can connect to other machines, look up
-names and listen on `127.0.0.1`. It cannot ask for your password. So it
+names and listen on `127.0.0.1`. It can also read `/etc/certs`, where the
+administrators say whom to trust and whom not, so `https` works and their blocks
+hold. It cannot ask for your password. So it
 cannot listen where other machines reach it, or change a network setting,
 even if you would have allowed it.
 
@@ -273,7 +330,9 @@ ping: no /svc/net here
 ```
 
 `host` says `;; no servers could be reached` instead. `nc` and `fetch` say
-`Host name lookup failure` if you gave them a name.
+`Host name lookup failure` if you gave them a name. For an `https` address `fetch`
+says `cannot use /etc/certs/trusted: …`, because it cannot see that folder
+either.
 
 `reach` shows what a command would get, and does not run it.
 
@@ -282,7 +341,7 @@ reach only net -- ping
 ```
 
 ```text
-ping: ◇ /bin /boot /svc/accounts /svc/dns /svc/net /sys +terminal  (only net)
+ping: ◇ /bin /boot /etc/certs /svc/accounts /svc/dns /svc/net /sys +terminal  (only net)
 ```
 
 The `◇` marks a command that `only` or a rule limits. After it comes all that
@@ -321,3 +380,8 @@ This page was checked against the tools' source and tests. Test boots of
 `reach` on both x86 and ARM machines, against servers of their own. None of
 them reached the internet, and the exact lines on this page were not all
 typed there. A picture of the admin box is still missing here.
+
+`https`, and `/etc/certs` under `only net`, are newer. They ran in test boots of 23
+December 2026, on both x86 and ARM machines, against a server in the machine
+itself. It showed each message of the table above except the last. No real website
+was contacted.

@@ -31,6 +31,9 @@ sources:
   - user-std/stdnet/src/main.rs
   - user-std/tools/src/bin/nc.rs
   - user-std/tools/src/bin/fetch.rs
+  - user-std/tools/src/http.rs
+  - user-std/sumi-tls/src/
+  - user-std/sumi-tls/Cargo.toml
   - crates/sumi-config/src/session_view.rs
   - user-std/appd/src/terminal.rs
   - user/testconf/login-system.conf
@@ -151,6 +154,11 @@ to `members` in `user-std/Cargo.toml`, and give it a `Program` entry in
   thread may read while another writes. `shutdown` in one thread ends a `read`
   or `write` that waits in another. A clone is the same socket, so it shares
   the timeouts and the non-blocking setting.
+- **`write_vectored` on a `TcpStream`** sends all the buffers of one call, in
+  order, until one goes out only in part. It returns how many bytes went out. If
+  an error or a timeout comes after some bytes, you get the count, and the next
+  write meets the error. What another thread writes to the same connection may
+  land between two buffers.
 - **Names**, through `ToSocketAddrs`. `TcpStream::connect("build.lan:80")`
   asks `dnsd` and tries each address in turn.
 - **Closing.** Dropping the last clone closes the socket. `netd` still sends
@@ -170,9 +178,11 @@ value. An accepted connection blocks, even if the listener does not.
 | Broadcast | `set_broadcast(true)` is `Unsupported`. Sending to 255.255.255.255 is `InvalidInput`. |
 | Linger | `set_linger(Some(_))` is `Unsupported`, and `linger()` is always `None`. |
 | Async runtimes such as `mio` and `tokio` | They do not know Sumi, and no call waits for many sockets at once. Use a thread for each connection, or non-blocking calls with a pause between them. |
-| TLS | There is no library for it on Sumi yet, so no `https`. |
+| TLS in `std::net` itself | Use the `sumi-tls` library: [Connect over TLS](#connect-over-tls). |
+| TLS in C programs | There is no library for it yet. |
 | Sockets in C programs | There are none yet. |
 | `ping`, or reading the network settings | `std::net` has no call for these. Programs in this repository use the [`sumi-net` crate](sockets.md). |
+| All buffers in one `read_vectored`, or in one `write_vectored` on anything but a `TcpStream` | `read_vectored` fills only the first buffer that is not empty, on a `TcpStream` too. For pipes, files, standard output and standard error, `write_vectored` writes only the first one. `std` allows both, so use the count that comes back. |
 
 **You cannot connect to 0.0.0.0.** It is `InvalidInput`. Some other systems
 take that address as "this machine". A listener bound to 0.0.0.0 gives
@@ -184,7 +194,7 @@ instead.
 | Setting | What it limits | When it runs out |
 | --- | --- | --- |
 | `set_read_timeout` | `read`, `peek`, `recv`, `recv_from`, `peek_from` | `TimedOut` |
-| `set_write_timeout` | A TCP `write`, and a UDP send that waits for room | `TimedOut` |
+| `set_write_timeout` | A TCP `write`, a whole `write_vectored`, and a UDP send that waits for room | `TimedOut` |
 | `TcpStream::connect_timeout` | The whole connect to one address | `TimedOut` |
 | `set_nonblocking(true)` | Every read, write and send above, and `accept`. Not `connect`. | `WouldBlock` |
 
@@ -219,6 +229,130 @@ instead.
   addresses it has sent to.
 - `send`, `recv` and `peek` need a `connect` first. Without one they are
   `NotConnected`.
+
+## Connect over TLS
+
+For `https` and other secure connections, use the `sumi-tls` library with
+[`rustls`](https://docs.rs/rustls/0.23.43/rustls/). `sumi-tls` decides whom to trust. It
+reads the system's authorities and what administrators added and blocked, and
+gives you `rustls`'s own `ClientConfig`. So a Rust library that takes a
+`ClientConfig` works with it too. The TLS runs over an ordinary `TcpStream`.
+
+**What the program needs:**
+
+- **The two crates.** A package in `user-std` adds these lines:
+
+  ```toml
+  [dependencies]
+  sumi-tls = { path = "../sumi-tls" }
+  rustls = { version = "0.23.43", default-features = false, features = ["std"] }
+  ```
+
+  A package in a workspace of its own needs its own path to `sumi-tls`, and also a
+  `[patch.crates-io]` section with the path to this repository's
+  `third_party/ring`. The `ring` from the registry does not build for Sumi.
+- **The files in its view.** Terminals, console sessions and Fude's `only net`
+  have them. A service lists all of `/etc` and `/sys` beside the network, for example
+  `ns = /boot /sys /etc /svc/net /svc/dns`. `init` does not accept `/etc/certs`
+  alone, because it lies inside a folder that another service serves.
+- **A date.** On a machine without a working clock there is no TLS. A service that
+  starts with the system can also ask too early. It first calls
+  `sumi_rt::wall_clock_wait(deadline)`, from the crate
+  [`sumi-rt`](../../../user/sumi-rt/src/lib.rs), for example with
+  `sumi_rt::deadline_after(ns)` as the deadline. A program that uses `std` takes the
+  crate with `features = ["std"]`. `None` means that there is no date: the system
+  has none, or it did not come in time.
+
+This program prints a server's answer to a request for its first page.
+
+```rust
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+
+/// The server's whole answer, headers included, to a request for its first page.
+fn first_page(config: Arc<ClientConfig>, host: &str) -> io::Result<Vec<u8>> {
+    let name = ServerName::try_from(host.to_owned()).map_err(io::Error::other)?;
+    let tls = ClientConnection::new(config, name).map_err(io::Error::other)?;
+    let tcp = TcpStream::connect((host, 443))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut server = StreamOwned::new(tls, tcp);
+    let request = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    server.write_all(request.as_bytes())?;
+    server.flush()?;
+    let mut answer = Vec::new();
+    server.read_to_end(&mut answer)?;
+    Ok(answer)
+}
+
+fn main() -> ExitCode {
+    let host = std::env::args().nth(1).unwrap_or("example.com".into());
+    // Once for the whole program: every connection can share it.
+    let config = match sumi_tls::client_config() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("firstpage: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match first_page(config, &host) {
+        Ok(answer) => {
+            println!("{}", String::from_utf8_lossy(&answer));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let why = sumi_tls::explain(&e).unwrap_or_else(|| e.to_string());
+            eprintln!("firstpage: {host}: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+```
+
+**`client_config()`** reads the files, or gives an `Error` that says which file is
+at fault, or that there is no date. Print it and make no connection. Call it once
+and share the result between connections and threads. It does not notice later
+changes to the files. A service that runs for long follows a new block only after
+a restart, or if it calls `client_config` again.
+
+**`client_config_with(path)`** trusts only the authorities in one PEM file, for a
+server of your own. What an administrator blocked stays blocked.
+
+**`explain(&error)`** turns a failure of TLS into a sentence without the server's
+name, such as `the certificate expired on Fri 11 Dec 2026`. It gives `None` if the
+failure is not TLS's, for example a refused connection or a timeout: then use the
+error's own text, as above. The end of the connection during the handshake is also
+`None`.
+
+Some things to know.
+
+- **There is no way to skip the check.** Use `client_config_with` for a test
+  server.
+- `rustls` does the handshake with the first `read` or `write`, so a bad certificate
+  shows up there. `write` can hold an error back until the next call. The `flush`
+  in the example brings it out before the program waits for an answer.
+- **`UnexpectedEof` from `read` means that the end was not announced.** The server, or
+  somebody on the way, cut the connection. What came may be only a part. It is
+  harmless only if the protocol itself says where the answer ends, and all of it
+  came. In HTTP that is a `Content-Length`, or the last chunk. `fetch` stops
+  reading there, so it takes such a page as whole.
+- If your program refuses the server's certificate, `rustls` tells the server why, in
+  a TLS alert such as `UnknownCA`. The server's log may show it.
+- The timeouts of the `TcpStream` hold for the handshake too.
+- TLS 1.3 and 1.2 are offered, and nothing older. There are no client
+  certificates and no check for revoked ones. `sumi-tls` is only for connections
+  that a program makes, not for a server.
+
+[`fetch`](../../../user-std/tools/src/http.rs) uses the library this way (`secure`).
+The messages are in [Network commands](../../reference/networking/network-commands.md#fetch).
+How administrators change the files is in
+[Decide whom programs trust for https](../../administration/networking/trusted-authorities.md).
 
 ## Listen where other machines can reach you
 
@@ -347,7 +481,8 @@ programs share these limits.
 socket by several threads is checked in `crates/sumi-net/src/tests/threads.rs`,
 among others by `shutdown_from_another_thread`,
 `polling_accepts_every_connection`, `netd_gone_ends_accept_and_recv` and
-`take_error_once`. The binding rule is checked by
+`take_error_once`. `write_vectored` is checked in `crates/sumi-net/src/tests.rs`,
+in the four tests whose names start with `a_vectored_write_`. The binding rule is checked by
 `bind_needs_a_grant_outside_loopback` in `user-std/netd/src/tests.rs`. See NET4
 in the [invariants](../../invariants.md#18-network-phase-11). How `std` is built
 for Sumi is [T2](../../invariants.md#14-third-party-code) there.
@@ -357,13 +492,21 @@ the search for a grant, the timeouts and the wait for room in a UDP send.
 
 **In a guest.** `user-std/stdnet` checks this page's behavior in the login
 boot: [the guest network checks](../../engineering/networking/guest-network-checks.md)
-list its cases. All of them held on 22 December 2026, on x86 and aarch64, with
-the code of commit `4ad9f760`. No check ends `netd` under a program that uses
-`std::net`. None makes a `bind` lose its grant, or `netd` run out of room at the
-moment a program starts to listen.
+list its cases. All but `write_vectored`, which is newer, held on 22 December 2026,
+on x86 and aarch64, with the code of commit `4ad9f760`. On 23 December 2026 all of
+them, `write_vectored` included, held in a `fude-net` boot on aarch64. No check
+ends `netd` under a program that uses `std::net`. None makes a `bind` lose its
+grant, or `netd` run out of room at the moment a program starts to listen.
 
 **The examples** on this page were compiled for x86 and aarch64. They have not
 run on Sumi.
+
+**TLS** ran in the login and `fude-net` boots of 23 December 2026, on x86 and
+aarch64: `fetch` used the library against a test server on 127.0.0.1. No real
+website was contacted. On the host, `user-std/sumi-tls/src/tests/` checks the
+library against servers on the same machine (NET12 and NET13). The function `first_page` of the example ran on a Mac
+against a test server, with another configuration, because a Mac has no
+`/etc/certs`.
 
 **Further reading:**
 [Sockets with the internal sumi-net crate](sockets.md),

@@ -210,7 +210,7 @@ smallest its neighbours of that size use.
   `ns_optional` is for `netd` alone (K-R4 and the one near line 3258). `docs/hierarchy.md`,
   `docs/naming-inventory.md`, and the pages for the affected readers in `docs/README.md` (system
   calls, services, the start-up order). Follow `docs/AGENTS.md` and each audience's own.
-- [ ] **Step 2:** With the owner's word and the QEMU lock, on x86 and ARM: the kernel tests of Task 1,
+- [x] **Step 2:** With the owner's word and the QEMU lock, on x86 and ARM: the kernel tests of Task 1,
   the services boot (`selftest`), the login boot, the rescue boot and the desktop boot. Compare with
   `main`'s known failures (`graphical-hd`, `terminal`, `terminal-hd`).
 - [ ] **Step 3:** `cargo xtask docs check` is green.

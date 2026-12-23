@@ -365,8 +365,8 @@ impl Fnv {
 
 /// The cargo command that builds `user-std/` with `toolchain` for `x86_64-unknown-sumi`,
 /// release, without debuginfo, into `target/user-std` (position-independent, linked by
-/// `user-std.ld`); the caller adds what to build. What a developer set for the `cc` crate does not
-/// reach it, as it does an app that `cargo sumi` builds.
+/// `user-std.ld`); the caller adds what to build. The compilers, archivers and flags that a
+/// developer set for the `cc` crate do not reach it, as they do an app that `cargo sumi` builds.
 fn cargo_build(root: &Path, toolchain: &Toolchain) -> Result<Command, String> {
     let mut cmd = build_command(
         root,
@@ -868,7 +868,7 @@ mod tests {
         }
     }
 
-    /// What a developer set for the `cc` crate reaches no `user-std` build.
+    /// No compiler, archiver or flags that a developer set for the `cc` crate reach `user-std`.
     #[test]
     fn no_other_c_settings_are_read() {
         for (guest, arch) in [

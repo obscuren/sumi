@@ -209,6 +209,17 @@ fn a_blocked_key_through_a_second_trusted_path() {
     assert_eq!(visit(&system, &["good", "root-b-by-a"]), no(BLOCKED));
 }
 
+/// The limit of a block: B's key, signed by A too, with A blocked and B trusted. Nothing the
+/// server sends has A's key, though A signed one of them, and the way to B is good. To refuse
+/// this server, B's key must be blocked as well.
+#[test]
+fn a_key_that_a_blocked_and_a_trusted_authority_signed() {
+    let system = System::new().blocking("root-a");
+    assert_eq!(visit(&system, &["from-b", "root-b-by-a"]), Ok(()));
+    let system = system.with("blocked/shared.pem", cert("root-b-by-a"));
+    assert_eq!(visit(&system, &["from-b", "root-b-by-a"]), no(BLOCKED));
+}
+
 /// A trusted authority with the blocked one's name, and a key of the same kind or of another.
 #[test]
 fn a_blocked_authority_beside_a_trusted_one_of_its_name() {

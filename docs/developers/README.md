@@ -61,6 +61,7 @@ Only build projects you trust. Build scripts execute on your host.
 | Package an app | Inspect `app.toml`, choose a unique application ID and follow the [bundle instructions](../desktop.md#build-a-rust-application-from-the-host). |
 | Share a development API across applications | [Frameworks](frameworks/README.md) |
 | Connect, listen or look up a host name | [Use the network with std::net](networking/std-net.md) |
+| Make a secure connection, as for `https` | [Connect over TLS](networking/std-net.md#connect-over-tls) |
 
 If Cargo cannot find `sumi`, check that the checkout's `target/debug` is on
 `PATH` in the same shell. If Sketch already exists, choose another name or a fresh
@@ -86,7 +87,8 @@ fn main() {
   program runs, so it can jump forward or back. `Instant` cannot.
 - `SystemTime::now()` never waits or fails. On a machine without a working clock
   it gives 1970 plus the time since boot. If a date matters to you, for example to
-  check a certificate, treat a year before 2026 as "no date".
+  keep a deadline, treat a year before 2026 as "no date". For certificates
+  [`sumi-tls`](networking/std-net.md#connect-over-tls) does this for you.
 - In C, `clock_gettime` with `CLOCK_REALTIME` gives the date and
   `CLOCK_MONOTONIC` the time to measure with. They behave the same way.
 - No program can set the clock but the service `clockd`, not even one that runs
@@ -94,8 +96,9 @@ fn main() {
 - A program in this repository that starts with the system can run before the
   date is set. It waits with `sumi_rt::wall_clock_wait`.
 
-This describes the code of 22 December 2026. Host tests cover it, and it has not
-run in a guest yet. [Rule X11](../invariants.md#9-hardware) has the exact terms.
+Host tests cover this. In test boots of 23 December 2026, on x86 and aarch64,
+programs read the right date, also in a view of `/tmp` alone. No boot has a missing
+clock, or a date that changes. [Rule X11](../invariants.md#9-hardware) has the exact terms.
 
 ## File recovery
 
@@ -112,7 +115,7 @@ run in a guest yet. [Rule X11](../invariants.md#9-hardware) has the exact terms.
 ## Networking
 
 1. [Use the network with std::net](networking/std-net.md). Start here: TCP, UDP
-   and names with Rust's standard library.
+   and names with Rust's standard library, and TLS over it.
 2. [Use the internal sumi-net crate](networking/sockets.md) for what `std::net`
    cannot do, in a program in this repository.
 3. [Look up a host name with its TTL](networking/resolving-names.md), with the

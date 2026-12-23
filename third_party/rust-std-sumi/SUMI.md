@@ -405,6 +405,10 @@ program could ask for).
     a listener and a UDP socket. `BUSY` from `bind` is `AddrInUse`, though it can also mean
     that `netd` has no room for another socket: the words name both. From the `listen` that
     follows it in `TcpListener::bind` it is `ResourceBusy`: the port is bound by then.
+  - *Vectored calls.* `TcpStream::write_vectored` sends the buffers in order until one goes out
+    short, with one timeout for the call (phase 12): `rustls` hands over an alert behind another
+    piece in one last call. An error after some bytes is left for the next write.
+    `read_vectored` fills only the first buffer that is not empty.
   - *Not there.* IPv6, `Unsupported` without asking `netd` (so a list of addresses goes on to
     its next one); multicast, `set_broadcast(true)` and `set_linger(Some(_))`,
     `Unsupported` too. Connecting to 0.0.0.0 is `InvalidInput` (Unix takes it as this

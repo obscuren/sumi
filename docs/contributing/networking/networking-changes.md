@@ -36,6 +36,11 @@ sources:
   - user/testprogs/src/bin/httpfake.rs
   - user/testprogs/src/bin/ncpeer.rs
   - user-std/stdnet/src/main.rs
+  - user-std/sumi-tls/
+  - user-std/tlsfake/
+  - third_party/ring/SUMI.md
+  - third_party/mozilla-certs/SUMI.md
+  - crates/sumi-kurafs-serve/src/certs.rs
   - user-std/tools/src/net/
   - user-std/tools/src/specs.rs
   - fude/src/narrow.rs
@@ -43,6 +48,7 @@ sources:
   - xtask/src/net.rs
   - xtask/src/main.rs
   - xtask/src/std_toolchain.rs
+  - xtask/src/user.rs
 ---
 
 # Change Sumi networking without widening who can reach what
@@ -109,6 +115,9 @@ then check the parts that call it.
   errors. `with_listen_grants` in
   [`startup.rs`](../../../third_party/rust-std-sumi/files/std/src/sys/pal/sumi/startup.rs)
   finds a program's grants. See [Change the std backend](#change-the-std-backend).
+- **`sumi-tls`** decides whom a program trusts for `https`, in
+  [`user-std/sumi-tls/src/`](../../../user-std/sumi-tls/src/). See
+  [Change whom programs trust](#change-whom-programs-trust).
 - **Wire formats** define messages, bounds and ordinals:
   [`net.rs`](../../../crates/sumi-proto/src/net.rs),
   [`netdev.rs`](../../../crates/sumi-proto/src/netdev.rs) and
@@ -123,7 +132,8 @@ then check the parts that call it.
   [`user-std/tools/src/`](../../../user-std/tools/src/), as library
   modules with host tests, and the programs in `src/bin/` only connect it.
   Options and help come from [`specs.rs`](../../../user-std/tools/src/specs.rs).
-- **Fude's `only net`** decides which services a narrowed program keeps, in
+- **Fude's `only net`** decides which services and certificate folders a narrowed
+  program keeps, in
   [`narrow.rs`](../../../fude/src/narrow.rs) (invariant N2). It must never add
   `/svc/privilege`.
 - **`sumi-policy`** parses policy lines and keeps remembered approvals.
@@ -182,6 +192,12 @@ for the parts you touch before you change them.
   it. smoltcp must never have a neighbour to ask for:
   [`onehop.rs`](../../../user-std/netd/src/onehop.rs) keeps it so, and
   [`neigh.rs`](../../../user-std/netd/src/neigh.rs) bounds what waits.
+- **NET12.** A program makes no TLS connection before it has read whom an admin
+  blocked, and whom it is to trust.
+- **NET13.** A server is refused if a certificate it sends has a blocked key, or
+  if only blocked authorities vouch for it.
+- **NET14.** A session, and Fude's `only net`, give the certificate folders with
+  the network.
 
 Check the section for later entries. This list may be behind it.
 
@@ -227,6 +243,36 @@ there:
    test `stdnet_steps_match_the_program` compares the two.
 3. Update [Use the network with std::net](../../developers/networking/std-net.md).
 
+## Change whom programs trust
+
+A mistake here lets a program accept a false site, and nobody sees it. Every
+such change has the Full review tier.
+
+- **The rules** for files, blocks and messages are in
+  [`user-std/sumi-tls/src/`](../../../user-std/sumi-tls/src/): `pem.rs` reads a file,
+  `trust.rs` the folders, `verify.rs` checks a server and `error.rs` has the words. A
+  fault must refuse the connection, never be passed over (NET12). Break the rule you
+  touch once, and see its test fail.
+- **The tests** are in `src/tests/files.rs` and `src/tests/tls.rs`. They use their own
+  folders, because a Mac has no `/etc/certs`. The second connects over loopback
+  in TLS 1.3 and 1.2.
+- **The test certificates** are in
+  [`tests/certs/`](../../../user-std/sumi-tls/tests/certs/README), and `make.sh` there
+  says what each is for. To add one, add it to the script and run it. It needs
+  OpenSSL 3.4 or newer and no network, and replaces them all. The one private key
+  is public. Never trust these certificates anywhere else.
+- **Mozilla's list** is written by a program, never by hand. Its
+  [notes](../../../third_party/mozilla-certs/SUMI.md) say how to update it and check it.
+- **`ring`**, the cryptography, is a copy with three changed lines. Its
+  [notes](../../../third_party/ring/SUMI.md) say how to take a new version (invariant
+  [T11](../../invariants.md#14-third-party-code)). Its C code is compiled with the
+  settings of `c_compiler` in [`std_toolchain.rs`](../../../xtask/src/std_toolchain.rs).
+- **The folders** in `/etc/certs` are made by `kurafsd`, in
+  [`certs.rs`](../../../crates/sumi-kurafs-serve/src/certs.rs).
+- **A new message** also goes into
+  [Network commands](../../reference/networking/network-commands.md#fetch) and, if a
+  person can do something about it, into the pages for users and administrators.
+
 ## Add the regression test
 
 Write the failing case first, beside the test that already covers the
@@ -248,6 +294,14 @@ cargo test --locked --offline --manifest-path user-std/Cargo.toml -p privd --lib
 
 # the network tools, their help and their end-to-end tests
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p tools
+
+# whom programs trust, Mozilla's list, and the https server of the guest checks
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p sumi-tls
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p tlsfake
+
+# the certificate folders, and what Fude's `only net` keeps
+cargo test --locked --offline -p sumi-kurafs-serve --lib certs
+cargo test --locked --offline --manifest-path fude/Cargo.toml --test narrow
 
 # client crate, wire formats, driver core, policy, init's grant steps
 cargo test --locked --offline -p sumi-net --lib
@@ -301,15 +355,22 @@ they need the owner's go and the shared QEMU lock.
 - **The network tools** run in the login boot, typed into a session, with
   every change behind the admin box, and in the `fude-net` boot, from Fude.
   Their steps are in [`net_tools.rs`](../../../xtask/src/net_tools.rs).
-  `httpfake` and `ncpeer` are the other ends.
+  `httpfake`, `ncpeer` and `tlsfake` are the other ends.
+- **`tlsfake`** is an `https` server with the test certificates, on 127.0.0.1:8443
+  to 8448. One port has a good certificate, four have a fault each, and one ends
+  without TLS's own end. The login boot fetches from all six, and waits for the
+  alert with which `fetch` tells `tlsfake` why it refused it. The `fude-net`
+  boot fetches 8 MiB, then adds the test authority with `sudo tee`, blocks it, and
+  tries again each time, also under `only net` (NET12 to NET14). `tlsfake` and
+  the test authority are in the login image only.
 
 A regression shows up in one of the following ways:
 
 - a line `netcheck: FAIL <step>: <reason>`, `dnscheck: FAIL <step>: <reason>`
   or `stdnet: FAIL <case>: <reason>`;
 - `init` logging that `netcheck`, `dnscheck`, `dnsfake`, `httpfake`, `ncpeer`,
-  `stdnet`, `stdnet-nonet` or `dnsd` crashed;
-- a line `httpfake: FAIL …` or `ncpeer: FAIL …`;
+  `tlsfake`, `stdnet`, `stdnet-nonet` or `dnsd` crashed;
+- a line `httpfake: FAIL …`, `ncpeer: FAIL …` or `tlsfake: FAIL …`;
 - an expected line that never arrives before the boot's timeout.
 
 xtask then reports `xtask: login boot failed:` with the matched line or
@@ -337,7 +398,8 @@ Pick the tier from the actual diff, as the
 
 - **Full.** Anything in `sumi-proto`, `privd`, `sumi-policy`, listen or
   configure grants, `/admin/net` or who keeps `/dev/net0`. Also `init`'s
-  grant plumbing, `std`'s search for a grant and service start order. Any merge
+  grant plumbing, `std`'s search for a grant and service start order. Also whom
+  programs trust: `sumi-tls`, `ring`, Mozilla's list and the certificate folders. Any merge
   commit or commit to
   `main` is Full as well. Most networking changes land here, because the
   subsystem is a permission boundary.

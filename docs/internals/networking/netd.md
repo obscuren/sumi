@@ -318,6 +318,19 @@ checksums ignored and a 65 535-byte MTU. A turn polls `lo` until its queue is
 empty, at most 16 times (`LO_ROUNDS`). Past that `Stack::poll_at` asks for the
 next turn at once. So a loopback reply never waits for an unrelated wake.
 
+**TCP on `lo` acknowledges at once.** smoltcp normally delays an ACK by up to 10 ms,
+in the hope of sending it with data. On `lo` that goes badly with Nagle's
+algorithm, which holds back a segment that is not full until everything sent
+before is acknowledged. A full segment on `lo` is about 64 KiB, and a socket's
+buffer holds 32 KiB by default, so no segment is ever full. The sender could wait
+for an ACK while the receiver waited for its timer, once for each buffer: 256
+times for 8 MiB. An ACK on `lo` costs only `netd`'s own time, so `Opts::socket`
+turns the delay off there. That covers connections to `net0`'s own address too,
+because they go over `lo`. On `net0` it stays. A segment holds at most 1460
+bytes there, so much data goes out in full segments, and the receiver
+acknowledges at once when more than one is waiting. Nagle's algorithm stays on for both, and a program can turn it
+off for its own socket.
+
 `Stack::route` picks the interface:
 
 - `lo` for 127/8, and for the address `net0` has now (ruling R7, invariant
@@ -695,6 +708,8 @@ Each claim, then the tests that check it:
   `connect_refuses_bad_stream_ends`, `stream_ends_held_twice_are_refused`.
 - A slow client holds only its own socket: `full_rx_stream_closes_the_window`,
   `error_event_waits_for_room`, `loopback_does_not_stall`.
+- TCP on `lo` never waits for a delayed ACK, and `net0` keeps the delay:
+  `loopback_bulk_never_waits_for_a_delayed_ack`, `only_lo_acknowledges_at_once`.
 - Leases are checked; the fallback applies after 10 s: `leases_outside_the_host_rule_are_ignored`,
   `status_shows_no_gateway_that_cannot_be_used`,
   `static_fallback_after_10s`, `lease_dns_is_replaced_by_the_lines`.
@@ -719,6 +734,11 @@ The next hops of this chapter came after those boots. The login boot has run
 its step for them since, on both architectures and on the same day: ten pings
 to 10.0.2.99, which nobody has, were all lost and none was refused, and the
 `fetch` right after them reached 10.0.2.101.
+
+ACKs without a delay on `lo` came later still. The `fude-net` boot passed with them
+on aarch64 on 23 December 2026. The
+[guest network checks](../../engineering/networking/guest-network-checks.md#phase-12-23-december-2026)
+have the times before and after. No boot holds a limit on them.
 
 **Limits of this evidence.** The guest step for next hops sends ten packets to
 one hop, so it reaches none of the bounds of the next-hop table. The `netd`

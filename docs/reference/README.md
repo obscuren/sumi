@@ -35,6 +35,8 @@ check its scope and status before relying on it.
 ## Networking
 
 - [`net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`](networking/network-commands.md)
+- [`/sys/share/certs/trusted.pem`, `/etc/certs/trusted` and `/etc/certs/blocked`](networking/network-commands.md#fetch),
+  the files that decide whom programs trust for `https`
 - [`/etc/net.conf`](networking/net-conf.md)
 - [`/etc/hosts`](networking/hosts-file.md)
 - [The `/svc/net` protocol](networking/net-service-protocol.md)
