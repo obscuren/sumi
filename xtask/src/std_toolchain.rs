@@ -365,14 +365,19 @@ impl Fnv {
 
 /// The cargo command that builds `user-std/` with `toolchain` for `x86_64-unknown-sumi`,
 /// release, without debuginfo, into `target/user-std` (position-independent, linked by
-/// `user-std.ld`); the caller adds what to build.
+/// `user-std.ld`); the caller adds what to build. What a developer set for the `cc` crate does not
+/// reach it, as it does an app that `cargo sumi` builds.
 fn cargo_build(root: &Path, toolchain: &Toolchain) -> Result<Command, String> {
-    build_command(
+    let mut cmd = build_command(
         root,
         toolchain,
         Path::new("user-std/Cargo.toml"),
         &toolchain.guest.cargo_dir("target/user-std"),
-    )
+    )?;
+    for name in other_c_variables(toolchain.guest) {
+        cmd.env_remove(name);
+    }
+    Ok(cmd)
 }
 
 /// What the `cc` crate reads to compile the C and assembly of a crate's build script (`ring`'s:
@@ -401,6 +406,26 @@ pub fn c_compiler(guest: crate::guest::Guest, tools: &LlvmTools) -> Vec<(String,
         (name("CFLAGS"), flags.into()),
         (name("AR"), tools.ar.clone().into()),
     ]
+}
+
+/// The other variables with which the `cc` crate (1.11.3, `target_envs`) could change `ring`'s
+/// build, and which a developer may have set: it adds up the flags of a name's four forms, and
+/// takes a program from the first form there is, the one with hyphens.
+fn other_c_variables(guest: crate::guest::Guest) -> Vec<String> {
+    let arch = guest.name();
+    let mut names = vec![
+        "CRATE_CC_NO_DEFAULTS".into(),
+        // The one name whose form with underscores `c_compiler` does not set.
+        format!("ARFLAGS_{arch}_unknown_sumi"),
+    ];
+    for var in ["CC", "CFLAGS", "AR", "ARFLAGS"] {
+        names.extend([
+            format!("{var}_{arch}-unknown-sumi"),
+            format!("TARGET_{var}"),
+            var.into(),
+        ]);
+    }
+    names
 }
 
 /// The cargo command that builds the workspace or package of `manifest` with `toolchain` into
@@ -839,6 +864,37 @@ mod tests {
             for (key, value) in c_compiler(guest, &LlvmTools::find().unwrap()) {
                 let value = value.into_string().unwrap();
                 assert!(env.contains(&(key.clone(), Some(value))), "{key}: {env:?}");
+            }
+        }
+    }
+
+    /// What a developer set for the `cc` crate reaches no `user-std` build.
+    #[test]
+    fn no_other_c_settings_are_read() {
+        for (guest, arch) in [
+            (crate::guest::Guest::X86, "x86_64"),
+            (crate::guest::Guest::Arm, "aarch64"),
+        ] {
+            let toolchain = Toolchain {
+                guest,
+                ..toolchain()
+            };
+            let cmd = cargo_build(Path::new("/repo"), &toolchain).unwrap();
+            let (_, env) = parts(&cmd);
+            for var in ["CC", "CFLAGS", "AR", "ARFLAGS"] {
+                for name in [
+                    format!("{var}_{arch}-unknown-sumi"),
+                    format!("TARGET_{var}"),
+                    var.into(),
+                ] {
+                    assert!(env.contains(&(name.clone(), None)), "{name}: {env:?}");
+                }
+            }
+            for name in [
+                format!("ARFLAGS_{arch}_unknown_sumi"),
+                "CRATE_CC_NO_DEFAULTS".into(),
+            ] {
+                assert!(env.contains(&(name.clone(), None)), "{name}: {env:?}");
             }
         }
     }

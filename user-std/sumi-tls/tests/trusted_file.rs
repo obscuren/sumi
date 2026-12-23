@@ -9,6 +9,11 @@ use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 
+/// The program that writes the file.
+#[allow(dead_code)] // Its `main`.
+#[path = "../examples/write_trusted.rs"]
+mod write_trusted;
+
 const FILE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../third_party/mozilla-certs/trusted.pem"
@@ -63,6 +68,15 @@ fn limit(name: &str) -> Vec<u8> {
     let mut der = vec![0xa0, len + 4, 0x30, len + 2, 0x82, len];
     der.extend(name.as_bytes());
     der
+}
+
+/// Every byte is as the program writes it: the names and the lines at the top too.
+#[test]
+fn the_file_is_as_it_was_written() {
+    assert!(
+        file() == write_trusted::list(),
+        "the file is not what write_trusted writes: write it again (SUMI.md)"
+    );
 }
 
 /// 121 certificates, each with a name and with the SHA-256 beside it. Every line with dashes is

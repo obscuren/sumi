@@ -19,6 +19,14 @@ const FILE: &str = concat!(
 const LOCK: &str = include_str!("../../Cargo.lock");
 
 fn main() {
+    let list = list();
+    fs::write(FILE, &list).unwrap_or_else(|e| panic!("{FILE}: {e}"));
+    let count = webpki_roots::TLS_SERVER_ROOTS.len();
+    println!("{count} certificates, {} bytes", list.len());
+}
+
+/// What the file is to hold. `tests/trusted_file.rs` compares the file with it.
+pub fn list() -> String {
     let version = LOCK
         .split_once("name = \"webpki-roots\"\nversion = \"")
         .and_then(|(_, rest)| rest.split_once('"'))
@@ -56,8 +64,7 @@ fn main() {
         count += 1;
     }
     assert_eq!(count, webpki_roots::TLS_SERVER_ROOTS.len());
-    fs::write(FILE, &out).unwrap_or_else(|e| panic!("{FILE}: {e}"));
-    println!("{count} certificates, {} bytes", out.len());
+    out
 }
 
 /// The crate's `src/lib.rs`, where Cargo unpacked it to build this program.

@@ -37,8 +37,9 @@ stops it: then `Names:`, and the library that reads it, must first learn to say 
 
     cargo test --offline --manifest-path user-std/Cargo.toml -p sumi-tls --test trusted_file
 
-Each certificate has the SHA-256 beside it, and all of them together, with the limit, are exactly
-the authorities in the crate's code.
+The whole file is as the program that wrote it would write it again. Each certificate has the
+SHA-256 beside it, and all of them together, with the limit, are exactly the authorities in the
+crate's code.
 
 ## Updating
 

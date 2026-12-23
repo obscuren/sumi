@@ -19,9 +19,10 @@
 //! Unlike there, a page that cannot take its place is removed too, and the file's time is not
 //! set to the page's. A `fetch` that is killed leaves its unfinished file.
 //!
-//! For `https` ([`crate::http::secure`]) it reads whom to trust before it asks anybody anything.
-//! There is no way to skip the check of the server's certificate: FreeBSD's `--no-verify-peer`
-//! and `--no-verify-hostname` are left out.
+//! For `https` ([`crate::http::secure`]) it reads whom to trust before it looks up the first
+//! `https` server's name; an `http` server may have sent it there. There is no way to skip the
+//! check of the server's certificate: FreeBSD's `--no-verify-peer` and `--no-verify-hostname` are
+//! left out.
 //!
 //! The sockets themselves, `std::net`'s, and `sumi-tls`'s files are in the binary.
 
@@ -696,7 +697,7 @@ mod tests {
         }
 
         fn trust(&mut self, ca_cert: Option<&Path>) -> Result<(), String> {
-            let file = ca_cert.map(|file| file.file_name().unwrap().display());
+            let file = ca_cert.map(Path::display);
             let whom = file.map_or("the system's".into(), |file| file.to_string());
             self.calls.push(format!("trust {whom}"));
             self.no_trust.map_or(Ok(()), |why| Err(why.into()))
@@ -900,7 +901,7 @@ mod tests {
             (
                 "--ca-cert ca.pem https://web.test/a",
                 vec![to_other, HELLO],
-                [&["trust ca.pem"], &web_test[..], &other].concat(),
+                [&["trust FOLDER/ca.pem"], &web_test[..], &other].concat(),
             ),
             (
                 "http://web.test/a",
@@ -911,7 +912,13 @@ mod tests {
             let folder = Folder::new();
             let mut web = web(&answers);
             assert_eq!(ran(line, &mut web, &folder), done("", "a: 5 bytes\n"));
-            assert_eq!(web.calls, calls, "{line}");
+            let path = folder.0.display().to_string();
+            let asked: Vec<_> = web
+                .calls
+                .iter()
+                .map(|c| c.replace(&path, "FOLDER"))
+                .collect();
+            assert_eq!(asked, calls, "{line}");
             assert_eq!(folder.files(), [file("a", "hello")]);
         }
     }

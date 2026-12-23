@@ -4,6 +4,8 @@
 //! - **`kurafsd` makes the missing ones at each start that can write**, root's and 0755, so
 //!   disks from before phase 12 get them too. *Why:* a program that finds one missing refuses
 //!   every secure connection, because it cannot tell "no such folder" from "not in my view".
+//! - **On a pool too full for them each start tries again.** Each try commits, and can drop the
+//!   oldest automatic history point to make room ([`Fs::with_room`]), also when that is not enough.
 //! - **Nothing that is there is changed**, whatever it is: a folder keeps its owner and mode, and
 //!   a file of that name stays. What is in the folders decides who is trusted, and only an admin
 //!   decides that.

@@ -58,10 +58,12 @@ clock, with a warning in its log only.
 **The C compiler.** Its build script compiles C and assembly with the `cc` crate, which reads
 `CC_<arch>_unknown_sumi`, `CFLAGS_...` and `AR_...`. `c_compiler` in
 `xtask/src/std_toolchain.rs` sets them for every `user-std` build and says why each flag is
-there. The target it names is Linux with musl, as for Sumi's other C. That changes nothing in
-ring: its C, headers and assembly never ask for Linux, and with 0.17.14 each file gives the
-same machine code for a target without a system (`-none-elf`), on both guests. Check this
-again when updating.
+there. The other compilers, archivers and flags the crate would read, such as `CFLAGS`, are
+removed from the build (`other_c_variables`): look for new ones when `cc` is updated. The
+target it names is Linux with musl, as for Sumi's other C. That changes nothing in ring: its
+C, headers and assembly never ask for Linux, and with 0.17.14 each file gives the same
+machine code for a target without a system (`-none-elf`), on both guests. Check this again
+when updating.
 
 **The stack.** No C function of 0.17.14 has a frame over a page (the largest has about
 2.6 KiB), so `-fstack-clash-protection` adds nothing to it today. The assembly is not the

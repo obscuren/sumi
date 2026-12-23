@@ -309,7 +309,8 @@ pub fn secure<S: Read + Write>(
     let failed = |e: io::Error| match e.into() {
         Stop::Ended => "the secure connection failed: the server ended it".into(),
         Stop::TimedOut => "Operation timed out".into(),
-        Stop::Tls(why) | Stop::Broken(why) | Stop::Output(why) => why,
+        Stop::Tls(why) => why,
+        Stop::Broken(why) | Stop::Output(why) => format!("the secure connection failed: {why}"),
     };
     let name = ServerName::try_from(host.to_owned())
         .map_err(|e| format!("the secure connection failed: {e}"))?;
@@ -318,6 +319,23 @@ pub fn secure<S: Read + Write>(
         tls.complete_io(&mut s).map_err(failed)?;
     }
     Ok(StreamOwned::new(tls, s))
+}
+
+/// A connection that is read again, once, where it gives [`ErrorKind::WouldBlock`] though no wait
+/// is over. `rustls` does that after it refused a TLS 1.2 server a new handshake; asked for a
+/// second one, it fails. A wait that is over is `TimedOut` on Sumi, and elsewhere a `WouldBlock`
+/// with the system's own error number.
+struct ReadOn<S>(S);
+
+impl<S: Read> Read for ReadOn<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buf) {
+            Err(e) if e.kind() == ErrorKind::WouldBlock && e.raw_os_error().is_none() => {
+                self.0.read(buf)
+            }
+            read => read,
+        }
+    }
 }
 
 /// Asks for `url` on the new connection `s`, and writes the body of a 2xx answer to `out`.
@@ -352,7 +370,7 @@ pub fn get<S: Read + Write>(
         .and_then(|()| s.flush())
         .map_err(|e| failed(e.into()))?;
 
-    let mut from = BufReader::with_capacity(BUFFER, s);
+    let mut from = BufReader::with_capacity(BUFFER, ReadOn(s));
     let head = read_head(&mut from).map_err(failed)?;
     if head.status == 206 {
         let why = "the server sent only a part of it (206)";
@@ -1285,7 +1303,10 @@ mod tests {
     fn a_handshake_that_fails_says_why() {
         for (fails, why) in [
             (None, "the secure connection failed: the server ended it"),
-            (Some(ErrorKind::ConnectionReset), "Connection reset by peer"),
+            (
+                Some(ErrorKind::ConnectionReset),
+                "the secure connection failed: Connection reset by peer",
+            ),
             (Some(ErrorKind::TimedOut), "Operation timed out"),
             (Some(ErrorKind::WouldBlock), "Operation timed out"),
         ] {
@@ -1327,6 +1348,58 @@ mod tests {
                 assert_eq!(get(&mut server, &web(), &mut Vec::new()), failed(why));
             }
         }
+    }
+
+    /// A connection where each read gives the next of these; one more read fails the test.
+    struct Reads(VecDeque<io::Result<&'static [u8]>>);
+
+    impl Read for Reads {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let piece = self.0.pop_front().expect("one read too many")?;
+            buf[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        }
+    }
+
+    impl Write for Reads {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `rustls` says `WouldBlock` without a wait where it refused a TLS 1.2 server a new
+    /// handshake. The page may come after that.
+    #[test]
+    fn a_refusal_of_rustls_is_no_timeout() {
+        let refusal = || Err(ErrorKind::WouldBlock.into());
+        let mut server = Reads(VecDeque::from([
+            refusal(),
+            Ok(&b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello"[..]),
+            refusal(),
+            Ok(b" you"),
+        ]));
+        let mut out = Vec::new();
+        let result = get(&mut server, &web(), &mut out);
+        assert_eq!(result.map(|response| response.bytes), Ok(9));
+        assert_eq!(out, b"hello you");
+    }
+
+    /// Where the system's sockets say `WouldBlock`, the wait is over, and there is no second one.
+    #[test]
+    fn a_wait_that_is_over_is_not_repeated() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let over = socket.recv(&mut [0]).unwrap_err();
+        assert_eq!(over.kind(), ErrorKind::WouldBlock);
+        let mut server = Reads(VecDeque::from([Err(over)]));
+        assert_eq!(
+            get(&mut server, &web(), &mut Vec::new()),
+            failed("Operation timed out")
+        );
     }
 
     #[test]
