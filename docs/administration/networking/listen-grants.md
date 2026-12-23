@@ -5,7 +5,7 @@ audience: administration
 subsystem: networking
 topic: listen-grants
 status: current
-verified_at: "dcb303850e0ceb26527cdc66b9166746eb3bd8b7"
+verified_at: "30baa8af62e3baa37a6e6c25e621166e481dacf2"
 order: 30
 sources:
   - user-std/netd/src/access.rs

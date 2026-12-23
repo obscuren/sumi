@@ -5,7 +5,7 @@ audience: contributing
 subsystem: networking
 topic: networking-changes
 status: current
-verified_at: "e9b2d05b5cac016723ab5c3bd2ac9a8de44990e6"
+verified_at: "30baa8af62e3baa37a6e6c25e621166e481dacf2"
 order: 10
 sources:
   - user/virtio-net/src/main.rs
