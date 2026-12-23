@@ -77,10 +77,10 @@ Tasks 1 and 2 are reviewed and committed together: that installing never overrid
 #[test]
 fn the_longest_extension_wins_and_case_does_not_matter() {
     let t = sys();
-    assert_eq!(t.of_name("A.TAR.GZ").unwrap(), ("tar.gz".into(), vec!["application/x-tar+gzip".into()]));
-    assert_eq!(t.of_name("x.v2.gz").unwrap().0, "gz");
+    assert_eq!(t.of_name("A.TAR.GZ").unwrap(), (None, vec!["application/x-tar+gzip".into()])); // the system's: no extension
+    assert_eq!(t.of_name("x.v2.gz").unwrap().1, ["application/gzip"]);
     for none in [".gz", "gz", "README", "a.", ".bashrc"] { assert_eq!(t.of_name(none), None, "{none}"); }
-    assert_eq!(t.of_name(".notes.txt").unwrap().0, "txt");
+    assert_eq!(t.of_name(".notes.txt").unwrap().1, ["text/plain"]);
 }
 #[test]
 fn an_app_cannot_take_a_system_type_or_extension() {
@@ -203,7 +203,7 @@ pub fn forget(choices: &mut Choices, found: &Found);
 | `the_last_answer_wins` | after `remember` of any offered app, `pick` gives exactly that app, without asking, and still does after any apps are added or copied back, as long as it and an app that states the definition it relied on are there. Generated, with `remember` and `forget` in the sequences, and both reviewers' traces by name |
 | `a_changed_definition_can_end_a_choice` | the defining app is deleted, or loses its `kind_of`: the choice is skipped, not deleted, and applies again when the definition returns |
 | `an_extension_keeps_its_remembered_meaning` | `sketch` was settled; an app then claims `notes.sketch`: `x.notes.sketch` still opens as settled |
-| `a_named_app_beats_a_remembered_meaning` | `wanted = Rival` for `f.dup` settled as Dup's type: `App(Rival)` with Rival's type; if the named app accepts both, the settled type |
+| `a_named_app_beats_the_remembered_meaning` | `wanted = Rival` for `f.dup` settled as Dup's type: `App(Rival)` with Rival's type; if the named app accepts both, the settled type |
 | `an_unknown_type_opens_nothing` | bytes `00 01` without extension: `Unknown` |
 | `rival_types_are_offered_together_and_both_answers_kept` | `f.dup`: `Ask` with the apps of both types; after `remember`, `extensions["dup"]` and `types[mime]` are set and `pick` returns `App`; after `forget`, `Ask` again |
 | `choices_are_private_to_one_user_and_survive_damage` | save and load round-trips; another uid, one flipped byte, and a cut file each load as empty; `save` refuses a 257th row and leaves the old file |
@@ -316,9 +316,13 @@ pub enum Request<'a> {
     Start { serial: u64, app: App<'a> },                                                            // none
 }
 pub enum Answer {
-    Opened { app: String }, Choose { apps: Vec<Choice>, more: bool }, Ambiguous(Vec<Place>), Nothing { kind: String },
+    Opened { app: String, unsaved: Option<String> }, // why a choice could not be kept or forgotten as asked
+    Choose { apps: Vec<Choice>, more: bool, unsaved: Option<String> }, // the same, for `Keep::Forget`
+    Ambiguous(Vec<Place>), Nothing { kind: String },
     Unknown, Unsupported { kind: String }, Broken { reason: String }, Missing, Refused, Expired, Uncertain,
     Busy, // tool::BUSY, or too many files being opened at once
+    Outdated { app: String }, // it runs and is built with an older SDK
+    Ended { app: String },    // it ended before it took the file: old, or crashed
 }
 pub struct Place { pub origin: Origin, pub directory: String }
 pub struct Choice { pub place: Place, pub name: String, pub mime: String }
@@ -339,11 +343,29 @@ pub struct File<'a> { pub name: &'a str, pub app: Option<App<'a>>, pub mime: Opt
   - A request whose `mime` is not one of the types `find` returned is refused and remembers nothing. A file named `a\x1b[2J.txt` opens, and is delivered as `a\u{fffd}[2J.txt`.
 - [ ] **Step 2: Run** `UT -p sumi-exchange -p appd --lib`. Expected: FAIL.
 - [ ] **Step 3: Implement the worker** after `driver/picker.rs`: a thread with a channel, a cancel flag and `port_queue`. It checks that the handle is a file, reads `HEAD` bytes, confines the connection to `ReadOnly`, and scans both applications folders into a fresh `Catalogue`, all within 5 seconds. A folder full of large manifests takes about 80 ms on a fast Mac, too long for the main loop. At most 4 run at once; more are `Busy`.
-- [ ] **Step 4: Implement the main-loop half.** Take over the worker's catalogue if no newer scan has finished since it started. `Types` is read once from `/sys/share/types.toml`. Refuse if either folder could not be read, and check a named app for missing or broken, then call `find` and `pick`. Before `submit`, check again: not locked, not ending, the caller alive, the picked entry unchanged. `submit` takes a file the worker already checked and limited, and sends it no request of its own: its `stat_full` and `confine` calls go. So no route may hand it a file that was not limited: `app open` and the fixture's issuer go through the worker as well, and Super+O keeps limiting files in its own worker. Make that a type: a document travels in its `Source` as `Limited(OwnedHandle)`, which only the code that limited the file can build. `submit`'s `transfer` stays for the action channel, and a `Documents` request there is refused. `Keep::Forget` runs before `pick`, which then gets `ask: true`, and `Keep::Always` after the app reported success. If `load` failed, answer `Broken` with the reason and never `save`; log a damaged file. If 256 rows are full, say so. `Choose` holds the first 16 of `Ask` and `more: bool`. An outcome that was lost after dispatch is `Uncertain` and is never repeated.
+- [ ] **Step 4: Implement the main-loop half.** Take over the worker's catalogue if no newer scan has finished since it started. `Types` is read once from `/sys/share/types.toml`. Refuse if either folder could not be read, and check a named app for missing or broken, then call `find` and `pick`. Before `submit`, check again: not locked, not ending, the caller alive, the picked entry unchanged. `submit` takes a file the worker already checked and limited, and sends it no request of its own: its `stat_full` and `confine` calls go. So no route may hand it a file that was not limited: `app open` and the fixture's issuer go through the worker as well, and Super+O keeps limiting files in its own worker. Make that a type: a document travels in its `Source` as `Limited(OwnedHandle)`, which only the code that limited the file can build. `submit`'s `transfer` stays for the action channel, and a `Documents` request there is refused. With `Keep::Forget`, `pick` gets the choices without the forgotten ones and `ask: true`, and nothing is stored yet. If the answer is `Choose`, the choices are forgotten and stored at once. If an app is picked, that happens only after it reported success, on choices read again, and so does `Keep::Always`. A refusal, a failure and `Uncertain` leave the stored choices as they are. If the choices cannot be stored, `Choose` or `Opened` says why in `unsaved`. If `load` failed, answer `Broken` with the reason and never `save`; log a damaged file. If 256 rows are full, say so. `Choose` holds the first 16 of `Ask` and `more: bool`. An outcome that was lost after dispatch is `Uncertain` and is never repeated.
 - [ ] **Step 5: Implement `sumi-apps`.** It has no path anywhere in its interface.
 - [ ] **Step 6: Run** Step 2's command plus `UT -p sumi-apps --lib` and Fude's tests. Expected: PASS.
 - [ ] **Step 7:** Remove `app default` and `app open --default` from the guest scripts (`xtask/src/sdk/acceptance.rs` near 400, 484, 803 and 843). Task 8 puts the same coverage back with `open`.
 - [ ] **Step 8: Commit** `appd: open files by type for the desktop's programs`.
+
+**Built in two changes**, each reviewed and committed by itself.
+
+*5a* has what is decided or written on a wire, all tested on the host: `sumi_exchange::open`, `appd::opening` (the worker and every decision), `sumi-apps`, and the KuraFS check for the file `choices`. Nothing calls it yet, so the desktop works as before.
+
+*5b* connects it:
+
+- [ ] `driver/open.rs`: the guest's `File` (stat, limit, read), where every call ends by its deadline and a count above the space asked for is refused. Nothing in a worker may panic on what a user controls, because a panic ends `appd`. A channel end cannot be duplicated, so the worker opens its own view and scans through it. A missing `~/applications` is an empty folder, as in `Driver::catalogue`. `Types` is read once. The worker wakes the main loop with `port_queue`.
+- [ ] No free worker is `Busy`. `allowed` is false if the screen is locked, the session is ending or has ended, or the caller, its process or its shell is gone.
+- [ ] `submit` takes `Chosen.at`, `Chosen.source` and the `Limited` file. `stat_full` and `confine` go, and `Documents` through `transfer` is refused. The app gets the file's real name. An error from `pin_application` reaches `Chosen::refused` as `Unstarted::Code` with its reason, not as `Denied`; an entry that the newest list has no more, or with another manifest, is `Changed`.
+- [ ] `Driver::catalogue` numbers its scans through `Scans`, and `removals` and `persist` run on a list that is taken over.
+- [ ] `Line` holds a request that is with its worker, and drops it with the program, the shell, the lock and the session. The deadlines of the jobs go into `port_wait`. `Session::outdated` is asked before the instance is retired.
+- [ ] `appd::tool::kind` allows `open` the new requests and nothing else. The old `Launch` and `Documents` stay with the shell.
+- [ ] `Session::reserve` for `Documents`, with its two tests from Step 1.
+- [ ] The fixture never scans `/applications`, and `Scans::finish` refuses a list without one of the folders. So the fixture must refresh that folder as empty, as `refresh(Origin::System, [])` does, or no start in it works.
+- [ ] Fude's `app open`, the fixture's issuer and its `ns` line for `/sys`, and `windowtest`, which then expects the real name. `check_file` in `driver/actions.rs` leaves the main loop only if that is simple, since only the test issuer reaches it.
+- [ ] The removals above, Step 7, `docs/desktop.md`, and D7f in `docs/invariants.md`.
+- [ ] Fude's tests, and the build of the Sumi-only code for its target.
 
 ### Task 6: `open`
 

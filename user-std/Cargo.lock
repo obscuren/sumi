@@ -937,6 +937,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-apps"
+version = "0.1.0"
+dependencies = [
+ "sumi-exchange",
+ "sumi-proto",
+ "sumi-rt",
+]
+
+[[package]]
 name = "sumi-args"
 version = "0.1.0"
 

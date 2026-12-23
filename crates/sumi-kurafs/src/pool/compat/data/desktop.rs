@@ -72,11 +72,14 @@ impl<D: Disk> Pool<D> {
                     .then_some(());
             }
             // Bounds, tags and UID fields match appd's policy/store.rs,
-            // associations.rs and checkpoint.rs. Refuse unknown versions,
+            // choices.rs and checkpoint.rs. Refuse unknown versions,
             // unpublished staging files, short or unsealed records.
+            // `handlers` is the table that `choices` replaced. An account
+            // keeps it until appd first saves a choice.
             let (tag, limit): (&[u8], u64) = match e.name.as_slice() {
                 b"policy" => (b"SABPOL\0\x01", 512 * 1024),
                 b"handlers" => (b"SAH1", 40 + 64 * 64),
+                b"choices" => (b"SAC1", 12 + 256 * (3 * 256 + 1) + 32),
                 b"reopen" => (b"SUMIRE\0\x01", 8192),
                 _ => return None,
             };
@@ -93,6 +96,7 @@ impl<D: Disk> Pool<D> {
             match e.name.as_slice() {
                 b"policy" => policy_layout(payload),
                 b"handlers" => handler_layout(payload),
+                b"choices" => choices_layout(payload),
                 b"reopen" => reopen_layout(payload),
                 _ => None,
             }
@@ -127,13 +131,22 @@ impl<D: Disk> Pool<D> {
     }
 }
 
-/// Match sumi-bundle's Location::new and Registry::restore on the two
-/// byte-length strings. Both are stored keys and must be unambiguous.
-fn registry_name<'a>(records: &mut &'a [u8]) -> Option<&'a str> {
+/// A string after its length in one byte, as appd stores it.
+fn byte_string<'a>(records: &mut &'a [u8]) -> Option<&'a str> {
     let len = usize::from(*records.split_off_first()?);
     core::str::from_utf8(records.split_off(..len)?).ok()
 }
 
+/// Match sumi-bundle's Location::new. The name is a stored key and must
+/// be unambiguous.
+fn bundle_directory(name: &str) -> bool {
+    name.strip_suffix(".app")
+        .is_some_and(|stem| !stem.trim().is_empty() && !stem.starts_with('.'))
+        && !name.contains(['/', '\\', '\u{feff}'])
+        && name.chars().all(sumi_proto::window::title_char)
+}
+
+/// Match Registry::restore.
 fn valid_bundle_id(id: &str) -> bool {
     id.len() <= 128
         && id.contains('.')
@@ -165,15 +178,11 @@ fn policy_layout(mut records: &[u8]) -> Option<()> {
     let mut installations = BTreeSet::new();
     for _ in 0..count {
         let origin = *records.split_off_first()?;
-        let directory = registry_name(&mut records)?;
-        let stem = directory.strip_suffix(".app")?;
-        let id = registry_name(&mut records)?;
+        let directory = byte_string(&mut records)?;
+        let id = byte_string(&mut records)?;
         let installation = records.split_off(..32)?;
         if origin > 1
-            || stem.trim().is_empty()
-            || stem.starts_with('.')
-            || directory.contains(['/', '\\', '\u{feff}'])
-            || !directory.chars().all(sumi_proto::window::title_char)
+            || !bundle_directory(directory)
             || !valid_bundle_id(id)
             || installation == [0; 32]
             || !locations.insert((origin, directory))
@@ -217,6 +226,35 @@ fn handler_layout(payload: &[u8]) -> Option<()> {
         }
     }
     Some(())
+}
+
+/// Match appd's choices::decode. The app for each type and the meaning
+/// of each extension are only text here. appd compares them with the
+/// installed apps on every use, so it reads any text and so must this.
+fn choices_layout(mut records: &[u8]) -> Option<()> {
+    // Types and extensions together.
+    const ROWS: usize = 256;
+    let types = u16::from_le_bytes(records.split_off(..2)?.try_into().ok()?);
+    let extensions = u16::from_le_bytes(records.split_off(..2)?.try_into().ok()?);
+    if usize::from(types) + usize::from(extensions) > ROWS {
+        return None;
+    }
+    let mut keys = BTreeSet::new();
+    for _ in 0..types {
+        let (mime, _id) = (byte_string(&mut records)?, byte_string(&mut records)?);
+        let origin = *records.split_off_first()?;
+        if origin > 1 || !bundle_directory(byte_string(&mut records)?) || !keys.insert(mime) {
+            return None;
+        }
+    }
+    keys.clear();
+    for _ in 0..extensions {
+        let (extension, _mime) = (byte_string(&mut records)?, byte_string(&mut records)?);
+        if !keys.insert(extension) {
+            return None;
+        }
+    }
+    records.is_empty().then_some(())
 }
 
 /// Match appd's checkpoint::decode and add. These are row-level schema

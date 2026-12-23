@@ -15,7 +15,10 @@ impl User {
         Self { list, desk }
     }
     fn rescan(&mut self) {
-        self.desk = desk_of(&self.list, self.desk.choices.clone());
+        self.desk = Desk {
+            contents: self.desk.contents,
+            ..desk_of(&self.list, self.desk.choices.clone())
+        };
     }
     fn add(&mut self, app: &New) {
         self.remove(app);
@@ -120,6 +123,22 @@ fn an_answer_does_not_hang_on_who_claims_the_longest_extension() {
     assert_eq!(u.opens("x.n.s"), opens(&sk, "t/sk"));
 }
 #[test]
+fn an_answer_by_the_contents_drops_what_the_extension_meant() {
+    let a = defines("a", &["t/a"], "t/a", "");
+    let b = defines("b", &["t/b"], "t/b", "");
+    let mut u = User::new(&[&edit(), &a, &b]);
+    u.desk.contents = b"text";
+    u.answer("x.s", &a);
+    u.remove(&a);
+    u.remove(&b);
+    // Nobody says what `s` is, so it is plain text.
+    u.answer("x.s", &edit());
+    u.add(&a);
+    u.add(&b);
+    // The answer for `t/a` stands, but not that this file is one.
+    assert_eq!(u.opens("x.s"), asks(&[(&a, "t/a"), (&b, "t/b")]));
+}
+#[test]
 fn a_changed_definition_can_end_a_choice() {
     let kind = defines("s", &[FOO], FOO, PLAIN);
     let none = defines("s", &[FOO], FOO, "");
@@ -148,6 +167,8 @@ struct Answer {
     name: &'static str,
     app: New,
     mime: String,
+    /// The extension that an app had given a type for.
+    extension: Option<String>,
     /// What was said of the type that made the app fit.
     lines: Vec<Vec<String>>,
 }
@@ -158,29 +179,45 @@ impl Answer {
         };
         u.list.contains(&self.app) && u.desk.found(self.name).meanings.iter().any(states)
     }
-    /// Whether an answer for another file left this one the last for its own.
-    fn is_last(&self, choices: &Choices) -> bool {
-        let app = choices.types.get(&self.mime);
-        let ends = |e: &&String| self.name.ends_with(&format!(".{e}"));
-        let meaning = choices.extensions.iter().filter(|(e, _)| ends(e));
-        let meaning = meaning.max_by_key(|(e, _)| e.len());
-        app.is_some_and(|app| app.at == self.app.at && app.id == self.app.id)
-            && meaning.is_none_or(|(_, mime)| *mime == self.mime)
+    /// Whether an answer for `name` takes this one's place. It says so from the
+    /// two answers alone. Reading it from the choices would hide a choice that
+    /// was dropped by mistake.
+    fn yields_to(&self, name: &str, new: &Answer) -> bool {
+        let shared = |e: &String| endings(name).contains(e);
+        let means_another = match (&self.extension, &new.extension) {
+            (None, _) => false,
+            (Some(own), None) => shared(own),
+            (Some(own), Some(e)) => {
+                new.mime != self.mime
+                    && endings(self.name).contains(e)
+                    && (own.len() <= e.len() || shared(own))
+            }
+        };
+        self.name == name
+            || new.mime == self.mime && (&new.app.at, &new.app.id) != (&self.app.at, &self.app.id)
+            || means_another
     }
-}
-/// Drop the answers that a new one, or forgetting, for `name` replaces.
-fn replaced(answers: &mut Vec<Answer>, name: &str, old: &Choices, new: &Choices) {
-    answers.retain(|a| a.name != name && (a.is_last(new) || !a.is_last(old)));
+    /// The same for forgetting `name`, which now is one of `types`.
+    fn goes_with(&self, name: &str, types: &[String]) -> bool {
+        self.name == name
+            || types.contains(&self.mime)
+            || self
+                .extension
+                .as_ref()
+                .is_some_and(|e| endings(name).contains(e))
+    }
 }
 #[test]
 fn the_last_answer_wins() {
-    let (mut held, mut idle) = (0, 0);
+    let (mut held, mut idle, mut by_contents) = (0, 0, 0);
     for seed in 0..1_500 {
         let r = &mut Random(seed);
         let places: Vec<Location> = (0..4)
             .flat_map(|i| [home(&format!("H{i}")), system(&format!("S{i}"))])
             .collect();
         let mut u = User::new(&[]);
+        // With text, the contents decide where no app does.
+        u.desk.contents = r.of(&[BINARY, b"text"]);
         let mut gone: Vec<New> = Vec::new();
         let mut answers: Vec<Answer> = Vec::new();
         let mut forgotten: Vec<&str> = Vec::new();
@@ -188,7 +225,6 @@ fn the_last_answer_wins() {
         for _ in 0..24 {
             // Mostly names with several extensions, where answers can get in each other's way.
             let name = r.of(&[&NAMES[..], &NAMES[1..3], &NAMES[1..3]].concat());
-            let old = u.desk.choices.clone();
             match r.below(8) {
                 // An app that is new, or an update of the one in its place.
                 0..=2 => {
@@ -235,21 +271,30 @@ fn the_last_answer_wins() {
                         .cloned()
                         .collect();
                     u.remember(name, &picked);
-                    replaced(&mut answers, name, &old, &u.desk.choices);
-                    forgotten.clear();
-                    let mime = picked.mime;
-                    answers.push(Answer {
+                    let new = Answer {
                         name,
                         app,
-                        mime,
+                        mime: picked.mime,
+                        extension: found.extension,
                         lines,
-                    });
+                    };
+                    answers.retain(|a| !a.yields_to(name, &new));
+                    forgotten.clear();
+                    if new.extension.is_none() {
+                        by_contents += 1;
+                        forgotten.push(name);
+                    }
+                    answers.push(new);
                 }
                 7 => {
                     story += &format!("forget {name}\n");
                     let found = u.desk.found(name);
+                    // Also what an ending of the name used to mean.
+                    let was = |e| u.desk.choices.extensions.get(e).cloned();
+                    let mut types: Vec<String> = found.endings.iter().filter_map(was).collect();
+                    types.extend(found.meanings.iter().map(|m| m.mime.clone()));
                     forget(&mut u.desk.choices, &found);
-                    replaced(&mut answers, name, &old, &u.desk.choices);
+                    answers.retain(|a| !a.goes_with(name, &types));
                     forgotten.push(name);
                     // Only choices for parents are left.
                     let left = by_choice(&u.desk, name);
@@ -269,7 +314,8 @@ fn the_last_answer_wins() {
                 let error = || format!("seed {seed}: {a:?}\n{:?}\n{story}", u.desk.choices);
                 assert_eq!(pick, Pick::App(Candidate { at, mime }), "{}", error());
             }
-            // What a forgotten file's extension means does not come back by itself.
+            // What the extension means does not come back by itself, after forgetting it or an
+            // answer that did not rest on it.
             for name in &forgotten {
                 let settled = by_choice(&u.desk, name)
                     .iter()
@@ -280,4 +326,5 @@ fn the_last_answer_wins() {
     }
     println!("answers that held, and that had nothing to rely on: {held}, {idle}");
     assert!(held > 5_000 && idle > 500, "{held}, {idle}");
+    assert!(by_contents > 500, "{by_contents}");
 }

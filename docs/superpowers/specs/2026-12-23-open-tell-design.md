@@ -198,7 +198,8 @@ plain text. If they chose Edit for plain text, Edit stays. Installing never over
 after any app is added, it opens in an app the user chose for it, or `open` asks, with the apps the
 user chose first and the earlier one among them. The exception is an older, more exact choice that
 applies again, for example because its app was copied back: it takes over from the earlier one. An app
-that is the first to define an extension does give those files a type of their own. [proposed]
+that is the first to define an extension does give those files a type of their own. It then also
+wins over `--always` on such a file, whose type had come from its contents. [proposed]
 
 An answer for a file with an extension that only apps define also settles what that extension means.
 So after `--always`, that app opens the file without a question, whatever is added or copied back
@@ -210,8 +211,11 @@ If apps give a name different types (`sketch` for two types, or `sketch` in one 
 `old.sketch` in another), the apps for all of them are offered together.
 The answer remembers two things: which type the extension means, and the app for that type. `--always`
 writes both. `--ask` clears both for every ending of the file's name, so asking again about
-`x.notes.sketch` also forgets the answer for `sketch`. What the extension means counts only while the app chosen for
-that type is there and accepts it.
+`x.notes.sketch` also forgets the answer for `sketch`. It also clears the apps for every other type
+that the file can have now. If the user is asked, that happens before the question. If an app is
+used without a question, it happens once the app has taken the file. A request that is refused, fails
+or ends without a clear answer clears nothing. [proposed] What the extension means counts only while
+the app chosen for that type is there and accepts it or one of its parents.
 
 `--ask` always asks when more than one app accepts the type or one of its parents, even if a choice
 for a parent, or a nearer app, would otherwise decide. [proposed]
@@ -237,6 +241,8 @@ another app     ─┘
 - The answer is one of: opened, these apps can open it, nothing opens this type, unknown type,
   refused, or the outcome is unknown. A caller can show each properly. An unknown outcome is not
   retried, as today.
+- A file that cannot be read is an error with the reason, and nothing starts. [proposed]
+- A file whose service cannot limit the access to it (§6) is refused. [proposed]
 - A caller can only pass on access it already has. [proposed]
 - `appd` reads the file away from its main loop and within a deadline, because a caller controls
   what is behind the connection.

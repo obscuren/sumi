@@ -1119,6 +1119,7 @@ fn desktop_storage_checks_the_envelopes_and_does_not_read_app_files() {
         policy[0] = 1; // appd registry namespaces are never all zero.
         for (tag, name, payload) in [
             (b"SAH1".as_slice(), "handlers", Vec::new()),
+            (b"SAC1", "choices", alloc::vec![0;4]),
             (b"SABPOL\0\x01", "policy", policy),
             (b"SUMIRE\0\x01", "reopen", alloc::vec![0;12]),
         ] {
@@ -1291,6 +1292,156 @@ fn desktop_handlers_reject_duplicate_keys() {
     app_record_checked(b"SAH1", b"handlers", &handlers, true);
     handlers[64] = 5;
     app_record_checked(b"SAH1", b"handlers", &handlers, false);
+}
+
+/// appd remembers which app opens a type in `choices` (user-std/appd/src/choices.rs).
+#[test]
+fn desktop_choices_are_checked_as_strictly_as_appd_reads_them() {
+    for (what, good, payload) in examples() {
+        std::println!("{what}: {payload:?}");
+        app_record_checked(b"SAC1", b"choices", &payload, good);
+    }
+    // Another version, and a file appd was still writing.
+    app_record_checked(b"SAC2", b"choices", &[0; 4], false);
+    app_record_checked(b"SAC1", b"choices.new", &[0; 4], false);
+}
+
+/// Records of `choices` after its tag and user ID, and whether they are good.
+/// The same list is in user-std/appd/src/choices/tests.rs.
+/// Change both together: a record that only one side accepts either blocks a trial system
+/// for a healthy account or lets a damaged one pass.
+fn examples() -> Vec<(&'static str, bool, Vec<u8>)> {
+    // One app for a type: its type, ID, origin and folder. Then one extension.
+    let app = |b: &mut Vec<u8>, mime: &[u8], id: &[u8], origin: u8, folder: &[u8]| {
+        for text in [mime, id] {
+            b.push(text.len() as u8);
+            b.extend(text);
+        }
+        b.push(origin);
+        b.push(folder.len() as u8);
+        b.extend(folder);
+    };
+    let one = |mime: &[u8], id: &[u8], origin, folder: &[u8]| {
+        let mut b = [1, 0, 0, 0].to_vec();
+        app(&mut b, mime, id, origin, folder);
+        b
+    };
+    let folder = |name: &[u8]| one(b"text/plain", b"org.edit", 0, name);
+    let many = |apps: u16, extensions: u16| {
+        let mut b = apps.to_le_bytes().to_vec();
+        b.extend(extensions.to_le_bytes());
+        for n in 0..apps {
+            app(&mut b, &n.to_be_bytes(), b"org.two", 0, b"Two.app");
+        }
+        for n in 0..extensions {
+            b.push(2);
+            b.extend([b'a' + (n >> 5) as u8, b'A' + (n & 31) as u8]);
+            b.extend(b"\x0atext/plain");
+        }
+        b
+    };
+    let long = [&[b'x'; 251][..], b".app"].concat();
+    let mut list = [
+        ("empty", true, [0, 0, 0, 0].to_vec()),
+        ("types and extensions", true, many(2, 2)),
+        ("extensions only", true, many(0, 3)),
+        ("as many rows as fit", true, many(100, 156)),
+        ("one type too many", false, many(101, 156)),
+        ("one extension too many", false, many(100, 157)),
+        ("counts that overflow", false, [0xff; 4].to_vec()),
+        (
+            "a system app",
+            true,
+            one(b"text/plain", b"org.edit", 1, b"Edit.app"),
+        ),
+        (
+            "an unknown origin",
+            false,
+            one(b"text/plain", b"org.edit", 2, b"Edit.app"),
+        ),
+        // appd compares these with real apps and types later, so any text is good.
+        ("empty texts", true, one(b"", b"", 0, b"Edit.app")),
+        (
+            "a type with a line end",
+            true,
+            one(b"a\nb", b"no id", 0, b"Edit.app"),
+        ),
+        (
+            "a type that is no text",
+            false,
+            one(b"\xff", b"org.edit", 0, b"Edit.app"),
+        ),
+        (
+            "an ID that is no text",
+            false,
+            one(b"text/plain", b"\xc3", 0, b"Edit.app"),
+        ),
+        ("the longest folder", true, folder(&long)),
+        (
+            "a folder with other letters",
+            true,
+            folder("\u{c9}dit mine.app".as_bytes()),
+        ),
+        ("the same type twice", false, {
+            let mut b = [2, 0, 0, 0].to_vec();
+            app(&mut b, b"text/plain", b"org.edit", 0, b"Edit.app");
+            app(&mut b, b"text/plain", b"org.two", 1, b"Two.app");
+            b
+        }),
+        (
+            "the same extension twice",
+            false,
+            b"\0\0\x02\0\x01a\x01b\x01a\x01c".to_vec(),
+        ),
+        ("the same text as type and extension", true, {
+            let mut b = [1, 0, 1, 0].to_vec();
+            app(&mut b, b"a", b"b", 0, b"Edit.app");
+            b.extend(b"\x01a\x01b");
+            b
+        }),
+        (
+            "an extension that is no text",
+            false,
+            b"\0\0\x01\0\x01\xff\x01b".to_vec(),
+        ),
+        (
+            "a meaning that is no text",
+            false,
+            b"\0\0\x01\0\x01a\x01\xff".to_vec(),
+        ),
+        ("a byte too many", false, [0, 0, 0, 0, 0].to_vec()),
+        ("a row too many", false, {
+            let mut b = many(1, 0);
+            b.extend(b"\x01a\x01b");
+            b
+        }),
+    ]
+    .to_vec();
+    for name in [
+        &b"Edit"[..],
+        b"",
+        b".app",
+        b" .app",
+        b"..app",
+        b".Edit.app",
+        b"a/b.app",
+        b"a\\b.app",
+        b"a\nb.app",
+        b"\xff.app",
+        "a\u{202e}b.app".as_bytes(),
+        "a\u{200e}b.app".as_bytes(),
+        "a\u{2028}b.app".as_bytes(),
+        "a\u{2066}b.app".as_bytes(),
+        "a\u{61c}b.app".as_bytes(),
+        "a\u{feff}b.app".as_bytes(),
+    ] {
+        list.push(("a bad folder", false, folder(name)));
+    }
+    let whole = many(2, 1);
+    for n in 0..whole.len() {
+        list.push(("cut short", false, whole[..n].to_vec()));
+    }
+    list
 }
 
 #[test]

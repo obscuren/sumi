@@ -1,20 +1,20 @@
-//! The apps a user chose for file types, and what the extensions that apps disagree about mean
-//! to them. A choice carries no file access and no right to start: `open` checks on every use
+//! The apps a user chose for file types, and what the extensions that only apps define mean to
+//! them. A choice carries no file access and no right to start: `open` checks on every use
 //! that the app is still there.
 use crate::policy::store::publish;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
 };
 use sumi_bundle::catalogue::{Location, Origin};
 const NAME: &str = "choices";
-/// The table this one replaced. It named one exact version of an app.
+/// The table before this one. It named one exact version of an app.
 const OLD: &str = "handlers";
 const MAGIC: &[u8; 4] = b"SAC1";
 /// Types and extensions together.
-const LIMIT: usize = 256;
+const LIMIT: usize = Choices::LIMIT;
 /// The header, rows of at most three strings and an origin, and the checksum.
 const MAX: usize = 12 + LIMIT * (3 * 256 + 1) + 32;
 
@@ -28,10 +28,15 @@ pub struct App {
 pub struct Choices {
     /// The app for a type.
     pub types: BTreeMap<String, App>,
-    /// The type an extension means, where apps disagree.
+    /// The type an extension means, where only apps define it.
     pub extensions: BTreeMap<String, String>,
 }
 impl Choices {
+    pub const LIMIT: usize = 256;
+    /// Whether there are more than can be saved.
+    pub fn too_many(&self) -> bool {
+        self.types.len() + self.extensions.len() > LIMIT
+    }
     /// Missing, damaged or another user's: empty. Any other failure to read is an error, so
     /// that a later `save` cannot replace choices nobody has seen.
     pub fn load(dir: &Path, uid: u32) -> io::Result<Self> {
@@ -41,7 +46,14 @@ impl Choices {
         };
         let mut b = Vec::new();
         f.take(MAX as u64 + 1).read_to_end(&mut b)?;
-        Ok(decode(&b, uid).unwrap_or_default())
+        Ok(decode(&b, uid).unwrap_or_else(|| {
+            // Unlike `eprintln`, this cannot fail if nobody reads the log.
+            let _ = writeln!(
+                io::stderr(),
+                "appd: the file `choices` is not valid, starting afresh"
+            );
+            Self::default()
+        }))
     }
     pub fn save(&self, dir: &Path, uid: u32) -> io::Result<()> {
         publish(dir, NAME, "choices.new", &self.encode(uid)?)?;
@@ -50,7 +62,7 @@ impl Choices {
         Ok(())
     }
     fn encode(&self, uid: u32) -> io::Result<Vec<u8>> {
-        if self.types.len() + self.extensions.len() > LIMIT {
+        if self.too_many() {
             return Err(io::ErrorKind::StorageFull.into());
         }
         let mut b = MAGIC.to_vec();
@@ -131,81 +143,5 @@ impl<'a> Reader<'a> {
         Some(std::str::from_utf8(self.bytes(n)?).ok()?.into())
     }
 }
-#[test]
-fn choices_are_private_to_one_user_and_survive_damage() {
-    let dir = std::env::temp_dir().join(format!("sumi-choices-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    let file = dir.join(NAME);
-    let app = |origin, name: &str| App {
-        id: "org.edit".into(),
-        at: Location::new(origin, name).unwrap(),
-    };
-    assert_eq!(Choices::load(&dir, 7).unwrap(), Choices::default());
-    std::fs::write(dir.join("handlers"), b"old").unwrap();
-    let mut c = Choices::default();
-    c.types
-        .insert("text/plain".into(), app(Origin::System, "Edit.app"));
-    c.types
-        .insert("text/x-rust".into(), app(Origin::Home, "Édit mine.app"));
-    c.extensions
-        .insert("dup".into(), "application/x-dup".into());
-    c.save(&dir, 7).unwrap();
-    assert!(!dir.join("handlers").exists());
-    assert_eq!(Choices::load(&dir, 7).unwrap(), c);
-    assert_eq!(Choices::load(&dir, 8).unwrap(), Choices::default());
-    let good = std::fs::read(&file).unwrap();
-    for at in 0..good.len() {
-        let mut bad = good.clone();
-        bad[at] ^= 1;
-        std::fs::write(&file, bad).unwrap();
-        assert_eq!(
-            Choices::load(&dir, 7).unwrap(),
-            Choices::default(),
-            "byte {at}"
-        );
-        std::fs::write(&file, &good[..at]).unwrap();
-        assert_eq!(
-            Choices::load(&dir, 7).unwrap(),
-            Choices::default(),
-            "cut at {at}"
-        );
-    }
-    // Both kinds of row count towards the limit.
-    for n in c.types.len() + c.extensions.len()..LIMIT {
-        c.types
-            .insert(format!("text/t{n}"), app(Origin::Home, "Two.app"));
-    }
-    c.save(&dir, 7).unwrap();
-    assert_eq!(Choices::load(&dir, 7).unwrap(), c);
-    let mut more = c.clone();
-    more.extensions.insert("more".into(), "text/plain".into());
-    assert_eq!(
-        more.save(&dir, 7).unwrap_err().kind(),
-        io::ErrorKind::StorageFull
-    );
-    assert_eq!(Choices::load(&dir, 7).unwrap(), c);
-    // The longest names there can be still fit.
-    let long = "x".repeat(251) + ".app";
-    c.types.clear();
-    c.extensions.clear();
-    for n in 0..LIMIT {
-        let mut a = app(Origin::Home, &long);
-        a.id = "i".repeat(255);
-        c.types.insert(format!("{n:0>255}"), a);
-    }
-    c.save(&dir, 7).unwrap();
-    assert_eq!(Choices::load(&dir, 7).unwrap(), c);
-    c.extensions.clear();
-    c.types.pop_first();
-    c.extensions.insert("e".repeat(256), "text/plain".into());
-    assert!(c.save(&dir, 7).is_err());
-    std::fs::remove_dir_all(dir).unwrap();
-}
-#[test]
-fn a_failed_read_is_not_an_empty_table() {
-    let dir = std::env::temp_dir().join(format!("sumi-choices-read-{}", std::process::id()));
-    // Opening or reading a folder as a file fails.
-    std::fs::create_dir_all(dir.join(NAME)).unwrap();
-    assert!(Choices::load(&dir, 7).is_err());
-    std::fs::remove_dir_all(dir).unwrap();
-}
+#[cfg(test)]
+mod tests;

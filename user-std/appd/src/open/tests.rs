@@ -57,7 +57,11 @@ struct Desk {
     types: Types,
     apps: Catalogue,
     choices: Choices,
+    /// What every file holds.
+    contents: &'static [u8],
 }
+/// Of no known type.
+const BINARY: &[u8] = b"\0\x01";
 fn desk(list: &[Bundle]) -> Desk {
     versioned(list, "1", "bin/a")
 }
@@ -80,6 +84,7 @@ fn versioned(list: &[Bundle], version: &str, executable: &str) -> Desk {
         types: Types::system(TABLE.as_bytes()).unwrap(),
         apps,
         choices: Choices::default(),
+        contents: BINARY,
     }
 }
 fn manifest(id: &str, version: &str, executable: &str, files: &str) -> String {
@@ -95,7 +100,7 @@ fn scan(apps: &mut Catalogue, root: Origin, items: &[(String, String)]) {
 }
 impl Desk {
     fn found(&self, name: &str) -> Found {
-        find(&self.types, &self.apps, name, b"\0\x01", true)
+        find(&self.types, &self.apps, name, self.contents, true)
     }
     fn pick(&self, name: &str) -> Pick {
         self.full(name, None, false)

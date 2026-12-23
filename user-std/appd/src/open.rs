@@ -215,15 +215,17 @@ fn named(apps: &Apps, choices: &Choices, found: &Found, at: &Location) -> Option
 }
 /// Keep `app` as the user's choice for this type of the file. If apps decide what the extension
 /// means, keep that too, even if they agree now: one that disagrees may come later. No older
-/// answer about the file may come before this one, so what a longer ending means goes.
+/// answer about the file may come before this one, so what a longer ending means goes. If no
+/// extension decided the type, what any ending means goes.
 pub fn remember(choices: &mut Choices, found: &Found, app: &Entry, mime: &str) {
     if !found.meanings.iter().any(|m| m.mime == mime) {
         return;
     }
+    let decides = |e: &&String| Some(*e) == found.extension.as_ref();
+    for older in found.endings.iter().take_while(|e| !decides(e)) {
+        choices.extensions.remove(older);
+    }
     if let Some(extension) = &found.extension {
-        for longer in found.endings.iter().take_while(|e| *e != extension) {
-            choices.extensions.remove(longer);
-        }
         choices.extensions.insert(extension.clone(), mime.into());
     }
     let app = App {
@@ -273,7 +275,7 @@ fn holds(apps: &Apps, choices: &Choices, rest: &[String]) -> Option<usize> {
 }
 /// The bundles, `/applications` first and then by directory. A folder that could not be read
 /// has none.
-fn readable(apps: &Catalogue) -> impl Iterator<Item = &Entry> {
+pub(crate) fn readable(apps: &Catalogue) -> impl Iterator<Item = &Entry> {
     [Origin::System, Origin::Home]
         .into_iter()
         .filter(|root| apps.online(*root))

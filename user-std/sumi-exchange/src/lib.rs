@@ -5,6 +5,7 @@ pub mod ending;
 pub mod kura;
 pub mod link;
 pub mod notice;
+pub mod open;
 pub mod picker;
 pub mod program;
 pub mod restore;

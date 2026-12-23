@@ -1,0 +1,18 @@
+[package]
+name = "sumi-apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# `open` uses it and must stay a static program. A dynamic one starts through the loader, where
+# `LD_PRELOAD` could put other code into a program that `appd` trusts.
+[dependencies]
+sumi-exchange = { path = "../sumi-exchange" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
