@@ -15,9 +15,13 @@ pub use edit::{Direction, Edit};
 #[cfg(test)]
 mod tests;
 pub type Id = u64;
-pub const MAX_DEPTH: usize = 16;
-pub const MAX_NODES: usize = 256;
+/// How deep elements may be nested, as measuring, placing and painting call themselves for each
+/// level. There is no limit on their number: they are in the app's own memory.
+pub const MAX_DEPTH: usize = 64;
 const MAX_SIZE: u32 = 16384;
+/// What a container's content may measure. It can be far larger than a window, as it may be
+/// scrolled, but any place in it must fit an `i32`.
+const MAX_CONTENT: u32 = 1 << 30;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Identity,
@@ -223,6 +227,9 @@ pub struct Tree {
     viewport: Rect,
     needs_layout: bool,
     snapshot: Option<(u64, u64, u8)>,
+    /// How many elements `visit` returned.
+    #[cfg(test)]
+    visited: std::cell::Cell<usize>,
     _owner: PhantomData<Rc<()>>,
 }
 fn contains(r: Rect, x: i32, y: i32) -> bool {
@@ -247,6 +254,8 @@ impl Tree {
             viewport: EMPTY,
             needs_layout: true,
             snapshot: None,
+            #[cfg(test)]
+            visited: Default::default(),
             _owner: PhantomData,
         })
     }
@@ -254,9 +263,6 @@ impl Tree {
         n.check()?;
         if self.used.contains(&n.id) {
             return Err(Error::Identity);
-        }
-        if self.nodes.len() >= MAX_NODES || self.used.len() >= 65536 {
-            return Err(Error::Limit);
         }
         let p = self.nodes.get(&parent).ok_or(Error::Parent)?;
         if !p.kind.container() || matches!(p.kind, Kind::Split(_)) && p.children.len() >= 2 {
@@ -305,6 +311,12 @@ impl Tree {
     pub fn local_point(&self, id: Id, x: i32, y: i32) -> Option<(i32, i32)> {
         let r = self.nodes.get(&id)?.rect;
         Some((x.checked_sub(r.x)?, y.checked_sub(r.y)?))
+    }
+    /// Every look at an element while finding or drawing goes through here, so tests can count.
+    fn visit(&self, id: Id) -> &Node {
+        #[cfg(test)]
+        self.visited.set(self.visited.get() + 1);
+        &self.nodes[&id]
     }
     fn order(&self, id: Id, v: &mut Vec<Id>) {
         v.push(id);
@@ -405,31 +417,56 @@ impl Tree {
         Ok(())
     }
     pub fn traverse(&mut self, back: bool) -> Option<Id> {
-        let mut ids = Vec::new();
-        self.order(self.modal.unwrap_or(self.root), &mut ids);
-        ids.retain(|i| self.nodes[i].focusable() && self.active(*i));
-        if back {
-            ids.reverse()
+        let top = self.modal.unwrap_or(self.root);
+        let mut next = None;
+        let mut cursor = self.focus;
+        // Look beside the focus, then beside each group around it.
+        while next.is_none()
+            && let Some(id) = cursor.filter(|id| *id != top)
+            && let Some(parent) = self.nodes[&id].parent
+        {
+            let group = &self.nodes[&parent].children;
+            let at = group.iter().position(|i| *i == id)?;
+            next = if back {
+                self.stop(&group[..at], back)
+            } else {
+                self.stop(&group[at + 1..], back)
+            };
+            cursor = Some(parent);
         }
-        let next = ids
-            .iter()
-            .position(|i| Some(*i) == self.focus)
-            .map_or(0, |p| p + 1);
-        let id = *ids.get(next).or_else(|| ids.first())?;
+        let id = next.or_else(|| self.stop(&[top], back))?;
         self.focus(id).ok()?;
         Some(id)
+    }
+    /// The first element in these branches, or the last if `back`, that takes the focus.
+    fn stop(&self, ids: &[Id], back: bool) -> Option<Id> {
+        let find = |&id: &Id| {
+            let n = self.visit(id);
+            if !n.enabled || !n.visible {
+                None
+            } else if n.focusable() {
+                Some(id)
+            } else {
+                self.stop(&n.children, back)
+            }
+        };
+        if back {
+            ids.iter().rev().find_map(find)
+        } else {
+            ids.iter().find_map(find)
+        }
     }
     pub fn hit(&self, x: i32, y: i32) -> Option<Id> {
         if self.needs_layout {
             return None;
         }
-        let mut ids = Vec::new();
-        self.order(self.modal.unwrap_or(self.root), &mut ids);
-        let i = ids
-            .into_iter()
-            .rev()
-            .find(|i| contains(self.nodes[i].clip, x, y))?;
-        self.active(i).then_some(i)
+        let holds = |id: &Id| contains(self.visit(*id).clip, x, y);
+        let mut id = Some(self.modal.unwrap_or(self.root)).filter(holds)?;
+        // A child's clip lies within its parent's, and later children are drawn on top.
+        while let Some(&child) = self.nodes[&id].children.iter().rev().find(|i| holds(i)) {
+            id = child
+        }
+        self.active(id).then_some(id)
     }
     pub fn press(&mut self, x: i32, y: i32) {
         self.reset();
@@ -475,9 +512,10 @@ impl Tree {
             Kind::Button | Kind::MenuItem => return Some(id),
             Kind::Checkbox => self.nodes.get_mut(&id)?.checked = !n.checked,
             Kind::Radio => {
-                let parent = n.parent;
-                for (&key, node) in &mut self.nodes {
-                    if node.kind == Kind::Radio && node.parent == parent {
+                let group = self.nodes[&n.parent?].children.clone();
+                for key in group {
+                    let node = self.nodes.get_mut(&key)?;
+                    if node.kind == Kind::Radio {
                         node.checked = key == id;
                     }
                 }

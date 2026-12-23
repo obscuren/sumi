@@ -27,14 +27,12 @@ impl Tree {
             return Err(Error::Invalid);
         }
         let mut keys = BTreeSet::new();
-        if entries.len() > 256
-            || entries.iter().any(|&(key, label)| {
-                key == 0
-                    || !keys.insert(key)
-                    || label.len() > 256
-                    || label.chars().any(char::is_control)
-            })
-        {
+        if entries.iter().any(|&(key, label)| {
+            key == 0
+                || !keys.insert(key)
+                || label.len() > 256
+                || label.chars().any(char::is_control)
+        }) {
             return Err(Error::Invalid);
         }
         n.chosen = n.chosen.filter(|k| keys.contains(k));
@@ -44,7 +42,7 @@ impl Tree {
     }
     pub fn highlight(&mut self, id: Id, keys: &[Id]) -> Result<(), Error> {
         let n = self.nodes.get_mut(&id).ok_or(Error::Identity)?;
-        if n.kind != Kind::List || keys.len() > 256 {
+        if n.kind != Kind::List {
             return Err(Error::Invalid);
         }
         n.highlighted = Some(keys.iter().copied().collect());
@@ -72,6 +70,17 @@ impl Tree {
         self.mark(self.nodes[&id].clip);
         self.chosen(id)
     }
+    /// List what can be seen, in drawing order. Nothing can be inside an element that cannot.
+    fn shown(&self, id: Id, v: &mut Vec<Id>) {
+        let n = self.visit(id);
+        if n.clip.w == 0 || n.clip.h == 0 {
+            return;
+        }
+        v.push(id);
+        for &child in &n.children {
+            self.shown(child, v)
+        }
+    }
     /// Paint a fresh lease. For retained pixels the caller may restrict
     /// the canvas to the union of damage since that buffer was released.
     pub fn paint(
@@ -88,15 +97,12 @@ impl Tree {
         }
         let theme = &s.theme;
         let rgb = Color::rgb;
-        let mut order = Vec::new();
-        self.order(self.root, &mut order);
+        let mut shown = Vec::new();
+        self.shown(self.root, &mut shown);
         let gap = i32::from(theme.spacing);
         c.fill(self.viewport, rgb(theme.face));
-        for id in order {
+        for id in shown {
             let n = &self.nodes[&id];
-            if n.clip.w == 0 || n.clip.h == 0 {
-                continue;
-            }
             let (face, px) = if matches!(n.kind, Kind::Field | Kind::Secret) {
                 (Face::Mono, theme.mono_size)
             } else {

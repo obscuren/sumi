@@ -171,7 +171,7 @@ fn nesting_and_sizes_have_finite_limits() {
         t.add(i - 1, Node::new(i, Kind::Column)).unwrap()
     }
     assert_eq!(
-        t.add(MAX_DEPTH as u64, Node::new(64, Kind::Row)),
+        t.add(MAX_DEPTH as u64, Node::new(1_000, Kind::Row)),
         Err(Error::Limit)
     );
     assert_eq!(
@@ -356,4 +356,134 @@ fn full_secret_can_scroll_compose_and_place_the_caret_across_mask_runs() {
         t.place_caret(2, end - 1, true, &s).unwrap();
         assert_eq!(t.take_secret(2).unwrap(), "x".repeat(4095) + "z");
     }
+}
+
+/// 70 groups of 70 buttons under `kind`: 4,971 elements. Groups have the ids from 2, buttons
+/// from 1,000.
+fn groups(kind: Kind, group: Kind) -> Tree {
+    let mut t = Tree::new(1, kind).unwrap();
+    for g in 0..70 {
+        t.add(1, Node::new(2 + g, group)).unwrap();
+        for b in 0..70 {
+            let button = Node::new(1_000 + 70 * g + b, Kind::Button).label("x");
+            t.add(2 + g, button).unwrap();
+        }
+    }
+    t
+}
+#[test]
+fn five_thousand_elements_fit() {
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    t.add(1, Node::new(2, Kind::Field)).unwrap();
+    t.add(1, Node::new(3, Kind::Scroll).grow(1)).unwrap();
+    t.add(3, Node::new(4, Kind::Column)).unwrap();
+    for i in 0..5_000 {
+        let kind = if i % 2 == 0 {
+            Kind::Label
+        } else {
+            Kind::Button
+        };
+        t.add(4, Node::new(10 + i, kind).label(&format!("Row {i}")))
+            .unwrap();
+    }
+    let s = Appearance::new(1).snapshot();
+    t.layout(301, 160, 1, &s).unwrap();
+    assert!(t.bounds(10).unwrap().h > 0);
+    let top = paint(&t, &s, 1, true);
+    // The last one is far below the largest size of a window, and still comes into view.
+    t.scroll(3, i32::MAX).unwrap();
+    t.layout(301, 160, 1, &s).unwrap();
+    let last = t.bounds(5_009).unwrap();
+    assert_eq!(last.y + last.h as i32, 160);
+    assert_eq!(t.hit(last.x + 1, last.y + 1), Some(5_009));
+    assert_ne!(paint(&t, &s, 1, true), top);
+    t.focus(2).unwrap();
+    t.edit(Edit::Insert("a")).unwrap();
+    assert_eq!(t.value(2), Some("a"));
+}
+#[test]
+fn rows_and_retired_ids_have_no_count() {
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    t.add(1, Node::new(2, Kind::List)).unwrap();
+    let keys: Vec<Id> = (1..=5_000).collect();
+    let rows: Vec<_> = keys.iter().map(|&k| (k, "item")).collect();
+    t.items(2, &rows).unwrap();
+    t.highlight(2, &keys).unwrap();
+    for id in 3..70_000 {
+        t.add(1, Node::new(id, Kind::Label)).unwrap();
+        t.remove(id).unwrap();
+    }
+}
+#[test]
+fn nesting_stops_at_64() {
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    for i in 2..=63 {
+        t.add(i - 1, Node::new(i, Kind::Column).grow(1)).unwrap()
+    }
+    t.add(63, Node::new(64, Kind::Column).grow(1).min(20, 20))
+        .unwrap();
+    assert_eq!(t.add(64, Node::new(65, Kind::Label)), Err(Error::Limit));
+    let s = Appearance::new(1).snapshot();
+    t.layout(301, 160, 1, &s).unwrap();
+    assert_eq!(t.hit(5, 5), Some(64));
+    paint(&t, &s, 1, true);
+}
+#[test]
+fn a_hit_visits_one_branch() {
+    let mut t = groups(Kind::Column, Kind::Row);
+    assert_eq!(t.nodes.len(), 4_971);
+    t.layout(8_000, 8_000, 1, &Appearance::new(1).snapshot())
+        .unwrap();
+    // The first of all is the last that a search from the front reaches.
+    for id in [1_000, 1_000 + 70 * 35 + 35, 1_000 + 70 * 69 + 69] {
+        let r = t.bounds(id).unwrap();
+        t.visited.set(0);
+        assert_eq!(t.hit(r.x + 1, r.y + 1), Some(id));
+        assert!(t.visited.get() < 200, "{} elements", t.visited.get());
+    }
+}
+#[test]
+fn hidden_branches_are_not_painted() {
+    let mut t = groups(Kind::Scroll, Kind::Column);
+    let s = Appearance::new(1).snapshot();
+    // First the groups below the window are out of sight, then one is hidden as well.
+    for first in [1_000, 1_070] {
+        t.layout(301, 160, 1, &s).unwrap();
+        assert_eq!(t.hit(2, 2), Some(first));
+        t.visited.set(0);
+        paint(&t, &s, 1, true);
+        assert!(t.visited.get() < 200, "{} elements", t.visited.get());
+        t.show(2, false).unwrap();
+    }
+}
+#[test]
+fn tab_looks_no_further_than_the_next_stop() {
+    let mut t = groups(Kind::Column, Kind::Row);
+    t.focus(1_069).unwrap();
+    t.enable(3, false).unwrap();
+    for (back, next) in [(false, 1_140), (true, 1_069), (true, 1_068)] {
+        t.visited.set(0);
+        assert_eq!(t.traverse(back), Some(next));
+        assert!(t.visited.get() < 10, "{} elements", t.visited.get());
+    }
+    // At either end it starts again from the other.
+    t.focus(5_899).unwrap();
+    assert_eq!(t.traverse(false), Some(1_000));
+    assert_eq!(t.traverse(true), Some(5_899));
+}
+#[test]
+fn a_window_too_large_for_a_snapshot_still_works() {
+    use semantics::{Publisher, Surface};
+    let mut t = groups(Kind::Column, Kind::Row);
+    t.layout(8_000, 8_000, 1, &Appearance::new(1).snapshot())
+        .unwrap();
+    let mut publisher = Publisher::new(Surface {
+        session: 1,
+        generation: 2,
+        window: 3,
+    });
+    assert!(publisher.publish(&t).is_err());
+    let r = t.bounds(5_899).unwrap();
+    t.press(r.x + 1, r.y + 1);
+    assert_eq!(t.release(r.x + 1, r.y + 1), Some(5_899));
 }

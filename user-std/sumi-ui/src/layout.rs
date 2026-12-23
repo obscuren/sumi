@@ -74,11 +74,16 @@ impl Tree {
         let gap = s.theme.spacing as u32;
         let n = &self.nodes[&id];
         let mut size = n.min;
+        let most = if n.kind.container() {
+            MAX_CONTENT
+        } else {
+            MAX_SIZE
+        };
         if n.kind.container() {
             let t = self.tracks(id);
             if n.kind != Kind::Scroll {
-                size.w = size.w.max(total(&t.cols, gap)).min(MAX_SIZE);
-                size.h = size.h.max(total(&t.rows, gap)).min(MAX_SIZE);
+                size.w = size.w.max(total(&t.cols, gap)).min(most);
+                size.h = size.h.max(total(&t.rows, gap)).min(most);
             }
         } else if n.kind != Kind::Canvas {
             let (face, px) = if matches!(n.kind, Kind::Field | Kind::Secret) {
@@ -115,8 +120,8 @@ impl Tree {
             self.nodes.get_mut(&id).unwrap().line_height = h;
         }
         let inset = u32::from(self.nodes[&id].padding) * 2;
-        size.w = (size.w + inset).min(MAX_SIZE);
-        size.h = (size.h + inset).min(MAX_SIZE);
+        size.w = (size.w + inset).min(most);
+        size.h = (size.h + inset).min(most);
         self.nodes.get_mut(&id).unwrap().preferred = size;
         Ok(())
     }
