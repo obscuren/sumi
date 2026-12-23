@@ -10315,7 +10315,12 @@ fn test_guest(
 
 fn host_tests(root: &Path) -> Result<bool, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let host = std::process::Command::new(&cargo)
+    host_tests_with(root, &cargo)
+}
+
+/// [`host_tests`] with the program `cargo`, which a test replaces.
+fn host_tests_with(root: &Path, cargo: &str) -> Result<bool, String> {
+    let host = std::process::Command::new(cargo)
         .current_dir(root)
         .arg("test")
         .status()
@@ -10324,11 +10329,19 @@ fn host_tests(root: &Path) -> Result<bool, String> {
         eprintln!("xtask: host tests failed, kernel tests skipped");
         return Ok(false);
     }
-    if !user_std_host_tests(root, &cargo)? {
+    if !user_std_host_tests(root, cargo)? {
         eprintln!("xtask: user-std host tests failed, kernel tests skipped");
         return Ok(false);
     }
-    let fude = fude_host_tests_command(&cargo)
+    let frameworks = frameworks_host_tests_command(cargo)
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("failed to run cargo test for the frameworks: {e}"))?;
+    if !frameworks.success() {
+        eprintln!("xtask: frameworks host tests failed, kernel tests skipped");
+        return Ok(false);
+    }
+    let fude = fude_host_tests_command(cargo)
         .current_dir(root)
         .status()
         .map_err(|e| format!("failed to run cargo test for fude: {e}"))?;
@@ -10578,9 +10591,20 @@ fn user_std_host_tests(root: &Path, cargo: &str) -> Result<bool, String> {
 }
 
 /// The host test steps `test` runs before any build, in order: the root workspace, `user-std`'s
-/// ([`user_std_host_tests`]) and Fude's ([`fude_host_tests_command`]; plan 7e ruling L23).
+/// ([`user_std_host_tests`]), the frameworks' ([`frameworks_host_tests_command`]) and Fude's
+/// ([`fude_host_tests_command`]; plan 7e ruling L23).
 #[cfg(test)]
-const HOST_TEST_STEPS: [&str; 3] = ["root", "user-std", "fude"];
+const HOST_TEST_STEPS: [&str; 4] = ["root", "user-std", "frameworks", "fude"];
+
+/// The frameworks' host tests: every member of their own workspace, offline (the root's lock has
+/// the same crates, and its tests ran first), in the ignored `target/`.
+fn frameworks_host_tests_command(cargo: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(cargo);
+    cmd.args(["test", "--offline"])
+        .args(["--manifest-path", "frameworks/Cargo.toml"])
+        .args(["--target-dir", "target/frameworks-host"]);
+    cmd
+}
 
 /// Fude's host tests: its own workspace, offline, in the ignored `target/`. `cargo` is the one
 /// running xtask, so the root's pinned toolchain (1.98) runs them; brush's suite stays outside
@@ -12292,7 +12316,7 @@ mod tests {
     /// stable toolchain, offline, in the ignored `target/`.
     #[test]
     fn the_host_tests_run_fude_too() {
-        assert_eq!(HOST_TEST_STEPS, ["root", "user-std", "fude"]);
+        assert_eq!(HOST_TEST_STEPS, ["root", "user-std", "frameworks", "fude"]);
         let cmd = fude_host_tests_command("/bin/cargo");
         assert_eq!(cmd.get_program(), "/bin/cargo");
         let args: Vec<String> = cmd
@@ -12308,6 +12332,82 @@ mod tests {
                 "fude/Cargo.toml",
                 "--target-dir",
                 "target/fude-host"
+            ]
+        );
+    }
+
+    /// `host_tests` runs every step of [`HOST_TEST_STEPS`], in that order, and stops at one that
+    /// fails: seen by a `cargo` that only writes down what it was asked.
+    #[test]
+    fn the_host_tests_run_every_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = workspace_root();
+        let dir = root.join("target/xtask-tests/host-tests");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ran = |fails: &str| {
+            let cargo = dir.join(format!("cargo-{fails}"));
+            let log = dir.join(format!("log-{fails}"));
+            let script = format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in *{fails}/Cargo.toml*) exit 1;; esac\n",
+                log.display()
+            );
+            fs::write(&cargo, script).unwrap();
+            fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+            let passed = host_tests_with(&root, cargo.to_str().unwrap()).unwrap();
+            let mut steps: Vec<String> = fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(|args| match args.split_once("--manifest-path ") {
+                    Some((_, rest)) => rest.split('/').next().unwrap().to_owned(),
+                    None => "root".to_owned(),
+                })
+                .collect();
+            // `user-std` takes two commands.
+            steps.dedup();
+            (passed, steps)
+        };
+        let (passed, steps) = ran("none");
+        assert!(passed);
+        assert_eq!(steps, HOST_TEST_STEPS);
+        let (passed, steps) = ran("frameworks");
+        assert!(!passed);
+        assert_eq!(steps, ["root", "user-std", "frameworks"]);
+    }
+
+    /// Every framework names its workspace, or a program that uses a crate of `crates/` too cannot
+    /// load it (`frameworks/Cargo.toml` says why). A build of `frameworks/` alone does not show it.
+    #[test]
+    fn every_framework_names_its_workspace() {
+        let dir = workspace_root().join("frameworks");
+        let read = |path: PathBuf| -> toml::Table {
+            fs::read_to_string(&path).unwrap().parse().unwrap()
+        };
+        let workspace = read(dir.join("Cargo.toml"));
+        let members = workspace["workspace"]["members"].as_array().unwrap();
+        assert!(!members.is_empty());
+        for member in members {
+            let member = member.as_str().unwrap();
+            let manifest = read(dir.join(member).join("Cargo.toml"));
+            let named = manifest["package"].get("workspace");
+            assert_eq!(named.and_then(|w| w.as_str()), Some(".."), "{member}");
+        }
+    }
+
+    /// The frameworks' host tests: their own workspace, offline, in the ignored `target/`.
+    #[test]
+    fn the_frameworks_tests_stay_in_target() {
+        let cmd = frameworks_host_tests_command("/bin/cargo");
+        assert_eq!(cmd.get_program(), "/bin/cargo");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                "test",
+                "--offline",
+                "--manifest-path",
+                "frameworks/Cargo.toml",
+                "--target-dir",
+                "target/frameworks-host"
             ]
         );
     }
@@ -15064,7 +15164,7 @@ mod tests {
         ];
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut found = Vec::new();
-        let mut stack: Vec<PathBuf> = ["kernel", "crates", "user", "user-std"]
+        let mut stack: Vec<PathBuf> = ["kernel", "crates", "user", "user-std", "frameworks"]
             .iter()
             .map(|d| root.join(d))
             .collect();

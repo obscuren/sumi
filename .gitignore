@@ -2,6 +2,7 @@
 /.superpowers/
 /.worktrees/
 /user-std/target
+/frameworks/target
 
 # Doom's GPL source, fetched by `cargo xtask fetch-doom` at a pinned commit: never committed
 # (invariant T6; consoles spec §18.5).

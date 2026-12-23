@@ -1,0 +1,26 @@
+# Sumi's frameworks (docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md): their own
+# workspace and lock. A program in another workspace, such as `user-std`, takes one as a path
+# dependency, and its own lock then decides the versions.
+#
+# `cargo xtask test` runs the host tests of every member, in `target/frameworks-host`.
+[workspace]
+resolver = "3"
+# Each member says `workspace = ".."` in its `[package]`. Without it a program that also uses a
+# crate of `crates/` cannot load the framework: Cargo then knows the root workspace already, takes
+# it for the framework's too, and does not find the shared settings below.
+members = ["ai"]
+
+# Each framework has a version of its own.
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+sumi-abi = { path = "../crates/sumi-abi" }
+sumi-proto = { path = "../crates/sumi-proto" }
+sumi-rt = { path = "../user/sumi-rt", features = ["std"] }
+
+# `target_os = "sumi"` is the custom target's: the host's `rustc` does not know the value.
+[workspace.lints.rust]
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
