@@ -960,6 +960,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-ai"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+ "sumi-rt",
+]
+
+[[package]]
 name = "sumi-app"
 version = "0.1.0"
 dependencies = [
@@ -1384,6 +1393,7 @@ dependencies = [
  "rustls",
  "sumi-abi",
  "sumi-accounts",
+ "sumi-ai",
  "sumi-args",
  "sumi-config",
  "sumi-http",

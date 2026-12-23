@@ -380,16 +380,22 @@ impl Spec {
         }
     }
 
-    /// Prints `<tool>: <what>`, the usage line and a pointer to `--help` on standard error and
-    /// exits 2: for a command line the spec accepts but the tool cannot use (a missing operand,
-    /// a value that is not a number).
-    pub fn usage_error(&self, what: &str) -> ! {
-        eprintln!(
+    /// What is printed for a command line that cannot be used: `<tool>: <what>`, the usage
+    /// line and a pointer to `--help`, without a newline at the end.
+    #[must_use]
+    pub fn usage_text(&self, what: &str) -> String {
+        format!(
             "{}: {what}\n{}\nTry '{} --help' for more.",
             self.name,
             self.usage(),
             self.name
-        );
+        )
+    }
+
+    /// Prints [`Spec::usage_text`] on standard error and exits 2: for a command line the spec
+    /// accepts but the tool cannot use (a missing operand, a value that is not a number).
+    pub fn usage_error(&self, what: &str) -> ! {
+        eprintln!("{}", self.usage_text(what));
         std::process::exit(2);
     }
 }

@@ -251,6 +251,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "ask"
+path = "src/bin/ask.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "kura"
 path = "src/bin/kura.rs"
 bench = false
@@ -287,6 +293,8 @@ sumi-args = { path = "../sumi-args" }
 sumi-net = { path = "../../crates/sumi-net" }
 # `fetch`'s HTTP, and what `ping` and `nc` read and say as it does.
 sumi-http = { path = "../sumi-http" }
+# `ask`: the models, and the stand-in for them that the host tests ask.
+sumi-ai = { path = "../../frameworks/ai" }
 # `fetch` over `https` (phase 12 https design §5.5): `sumi-tls` says whom to trust, and `rustls`
 # makes the connection, with the features `sumi-tls` gives it.
 sumi-tls = { path = "../sumi-tls" }

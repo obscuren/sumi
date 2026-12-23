@@ -769,6 +769,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/fetch", In::All)),
     },
+    // A question to a language model, asked of `modeld` (assistant round 1).
+    Program {
+        package: "tools",
+        bin: "ask",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/ask", In::All)),
+    },
     Program {
         package: "testprogs",
         bin: "fault_null",

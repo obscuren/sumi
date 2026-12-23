@@ -112,7 +112,7 @@ From the [frameworks design](../../docs/superpowers/specs/2026-12-20-sumi-framew
   their own: nobody, until something needs them. Describing what is on the screen, and actions that a
   person approves, come in later rounds of the
   [assistant design](../../docs/superpowers/specs/2026-12-23-assistant-design.md) §4.6.
-- **Who uses it.** The command `ask` first, then Kokoro, the assistant. Both are planned.
+- **Who uses it.** The command `ask` (`user-std/tools`). Kokoro, the assistant, is planned.
 - **Layer.** Application.
 - **Dependencies.** `sumi-abi` and `sumi-proto`, and on Sumi `sumi-rt`. None is a framework or depends on
   one. There are no optional features and no exceptions to the rules.

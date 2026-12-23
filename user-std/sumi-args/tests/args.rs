@@ -239,14 +239,23 @@ fn help_lists_flags() {
     );
 }
 
+#[test]
+fn a_usage_error_has_its_text() {
+    assert_eq!(
+        DEMO.usage_text("no"),
+        format!("demo: no\n{}\nTry 'demo --help' for more.", DEMO.usage())
+    );
+}
+
 /// Review Focus 5: a tool's completion file and what the tool accepts come from one spec, and
 /// agree: every name in the file parses as that flag (with a value if it takes one), and every
 /// flag of the spec is in the file under each of its names.
 #[test]
 fn completion_matches_parser() {
-    assert_eq!(specs::ALL.len(), 43);
+    assert_eq!(specs::ALL.len(), 44);
     for command in [
         "shutdown", "poweroff", "reboot", "kura", "net", "ifconfig", "ping", "host", "nc", "fetch",
+        "ask",
     ] {
         assert_eq!(specs::ALL.iter().filter(|s| s.name == command).count(), 1);
     }

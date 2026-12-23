@@ -2,7 +2,8 @@
 
 use std::collections::VecDeque;
 use std::iter;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::{Answer, Conversation, Error, Model, Models, Piece, Place, Result, check};
 
@@ -25,6 +26,8 @@ pub struct Fake {
     /// Behind a lock because asking takes `&self`. An [`Answer`] owns its script, so nothing
     /// holds the lock while one is read.
     state: Mutex<State>,
+    /// Shared with the answers, which outlive no borrow of this.
+    read: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Default)]
@@ -46,6 +49,7 @@ impl Fake {
             }],
             list_fails: None,
             state: Mutex::default(),
+            read: Arc::default(),
         }
     }
 
@@ -85,6 +89,22 @@ impl Fake {
         state.asked.iter().map(|(model, _)| model.clone()).collect()
     }
 
+    /// How many pieces, errors included, have been read from all its answers so far. It tells
+    /// a program that shows each piece as it comes from one that collects them first.
+    #[must_use]
+    pub fn pieces_read(&self) -> usize {
+        // Relaxed: it is only a count.
+        self.read.load(Ordering::Relaxed)
+    }
+
+    /// An answer that gives `pieces`, and counts the ones that are read.
+    fn answer(&self, pieces: impl Iterator<Item = Result<Piece>> + Send + 'static) -> Answer {
+        let read = Arc::clone(&self.read);
+        Answer::new(pieces.inspect(move |_| {
+            read.fetch_add(1, Ordering::Relaxed);
+        }))
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         // A panic elsewhere in a test must not hide behind one here.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -122,12 +142,12 @@ impl Models for Fake {
         let Some(script) = state.scripts.pop_front() else {
             self.find(model)?;
             let why = "the fake model has no answer to this question";
-            return Ok(Answer::new(iter::once(Err(Error::Failed(why.into())))));
+            return Ok(self.answer(iter::once(Err(Error::Failed(why.into())))));
         };
         match script.first() {
             // These two can also end an answer that has begun.
             Some(Err(Error::Failed(_) | Error::Gone)) | Some(Ok(_)) | None => {
-                Ok(Answer::new(script.into_iter()))
+                Ok(self.answer(script.into_iter()))
             }
             Some(Err(error)) => Err(error.clone()),
         }
@@ -165,6 +185,21 @@ mod tests {
         assert_eq!(first.collect::<Vec<_>>(), [END]);
         assert_eq!(fake.asked(), [question("one"), question("two")]);
         assert_eq!(fake.asked_models(), [None, Some("fake".to_owned())]);
+    }
+
+    #[test]
+    fn it_counts_the_pieces_as_they_are_read() {
+        let fake = Fake::new().answers(vec![text("a"), END, text("never")]);
+        let q = question("one");
+        let mut answer = fake.ask(None, &q).unwrap();
+        assert_eq!(fake.pieces_read(), 0);
+        assert_eq!(answer.next(), Some(text("a")));
+        assert_eq!(fake.pieces_read(), 1);
+        assert_eq!(answer.by_ref().count(), 1);
+        assert_eq!(fake.pieces_read(), 2);
+        // The answer that a question without a script gets counts too.
+        fake.ask(None, &q).unwrap().for_each(drop);
+        assert_eq!(fake.pieces_read(), 3);
     }
 
     #[test]
