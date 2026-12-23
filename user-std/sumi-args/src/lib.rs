@@ -68,7 +68,8 @@ pub struct Spec {
 pub enum Usage {
     /// `--help` was given.
     Help,
-    /// The command line is wrong: what is wrong with it.
+    /// The command line is wrong: what is wrong with it. It holds words as they were given, so
+    /// it is shown by [`Spec::usage_text`].
     Error(String),
 }
 
@@ -380,18 +381,56 @@ impl Spec {
         }
     }
 
-    /// Prints `<tool>: <what>`, the usage line and a pointer to `--help` on standard error and
-    /// exits 2: for a command line the spec accepts but the tool cannot use (a missing operand,
-    /// a value that is not a number).
+    /// Prints [`Spec::usage_text`] on standard error and exits 2: for a command line the spec
+    /// accepts but the tool cannot use (a missing operand, a value that is not a number).
     pub fn usage_error(&self, what: &str) -> ! {
-        eprintln!(
+        eprintln!("{}", self.usage_text(what));
+        std::process::exit(2);
+    }
+
+    /// `<tool>: <what>`, the usage line and a pointer to `--help`. `what` may hold words of the
+    /// command line: it is shown through [`safe`], as one line.
+    #[must_use]
+    pub fn usage_text(&self, what: &str) -> String {
+        self.with_usage(&safe(what))
+    }
+
+    /// [`Spec::usage_error`] for a `what` that has lines of its own, as `grep`'s from its regex
+    /// parser: they stay lines.
+    pub fn usage_error_lines(&self, what: &str) -> ! {
+        let lines: Vec<String> = what.split('\n').map(safe).collect();
+        eprintln!("{}", self.with_usage(&lines.join("\n")));
+        std::process::exit(2);
+    }
+
+    fn with_usage(&self, what: &str) -> String {
+        format!(
             "{}: {what}\n{}\nTry '{} --help' for more.",
             self.name,
             self.usage(),
             self.name
-        );
-        std::process::exit(2);
+        )
     }
+}
+
+/// `s` with every character that could control a terminal, end the line or change the direction
+/// of the text written as its code: for words of the command line, and names and texts from a
+/// file or another program.
+#[must_use]
+pub fn safe(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            // Marks, line ends, embeddings and overrides, isolates.
+            '\u{61c}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => out.extend(c.escape_default()),
+            _ if c.is_control() => out.extend(c.escape_default()),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 impl Parsed {

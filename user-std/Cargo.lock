@@ -1351,6 +1351,7 @@ dependencies = [
  "rustls",
  "sumi-abi",
  "sumi-accounts",
+ "sumi-apps",
  "sumi-args",
  "sumi-config",
  "sumi-net",

@@ -104,6 +104,9 @@ security apps reset Glaze geometry
 - With several files, each is tried. The exit status is 1 if any failed.
 - When there is a choice to make, `open` on a terminal lists the apps by number, asks, and
   remembers the answer. Without a terminal it lists them, opens nothing and fails.
+- `--ask` takes exactly one file, and its word is always a file. With a second file of the same
+  type, the second question would forget the answer to the first. More than one is a usage error
+  (exit status 2), before anything is sent. [proposed]
 - A program is never run. `open build.sh` opens the script as text.
 
 **`tell`** covers today's `send`, `actions`, `quit`, `activate` and `list --running`. Values are

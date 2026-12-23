@@ -109,7 +109,7 @@ fn main() -> ExitCode {
         .build()
     {
         Ok(re) => re,
-        Err(e) => specs::GREP.usage_error(&e.to_string()),
+        Err(e) => specs::GREP.usage_error_lines(&e.to_string()),
     };
     let recursive = args.has("r");
     let mut files = files.to_vec();

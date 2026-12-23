@@ -760,6 +760,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/fetch", In::All)),
     },
+    // The desktop's `open`. `appd` trusts its code, so it must stay static (`pie::TRUSTED`).
+    Program {
+        package: "tools",
+        bin: "open",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/open", In::All)),
+    },
     Program {
         package: "testprogs",
         bin: "fault_null",
@@ -2370,6 +2378,52 @@ mod tests {
                 assert_eq!(p.in_image(ramdisk), Some(path.as_str()), "{tool}");
                 assert_eq!(p.in_ramdisk(ramdisk), None, "{tool}");
             }
+        }
+    }
+
+    /// What is wrong with `programs` for the trusted `path`: more than one program there, or one
+    /// from another toolchain than `Std`, which makes only static programs ([`check_pie`]).
+    /// Nothing is wrong with a program that does not exist yet.
+    fn untrusted(programs: &[Program], path: &str) -> Option<String> {
+        let name = path.strip_prefix("bin/")?;
+        let named: Vec<&Program> = programs
+            .iter()
+            .filter(|p| p.bin == name || p.place.is_some_and(|(_, at, _)| at == path))
+            .collect();
+        match named[..] {
+            [] => None,
+            [p] if p.toolchain != Toolchain::Std => Some(format!("{path} may be dynamic")),
+            [p] if p.in_image(Ramdisk::Graphical) != Some(path) => {
+                Some(format!("{name} is not at {path}"))
+            }
+            [_] => None,
+            _ => Some(format!("{path}: {} programs", named.len())),
+        }
+    }
+
+    #[test]
+    fn programs_that_appd_trusts_come_from_the_static_toolchain() {
+        for path in crate::pie::TRUSTED {
+            assert_eq!(untrusted(PROGRAMS, path), None);
+        }
+        assert!(PROGRAMS.iter().any(|p| p.bin == "open"));
+        // What a new one could do wrong.
+        let path = "bin/tell";
+        let tell = |toolchain, at| Program {
+            package: "tools",
+            bin: "tell",
+            toolchain,
+            embed: None,
+            place: Some((Where::Sys, at, In::All)),
+        };
+        assert_eq!(untrusted(&[tell(Toolchain::Std, path)], path), None);
+        for programs in [
+            &[tell(Toolchain::C(crate::c::Link::Dynamic), path)][..],
+            &[tell(Toolchain::Stable, path)],
+            &[tell(Toolchain::Std, "bin/say")],
+            &[tell(Toolchain::Std, path), tell(Toolchain::Std, path)],
+        ] {
+            assert!(untrusted(programs, path).is_some());
         }
     }
 

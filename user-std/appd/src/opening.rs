@@ -16,8 +16,8 @@ use sumi_exchange::open::{Answer, App, CHOICES, Choice, Keep, Origin, Place, Req
 use sumi_proto::app::{Intent, Reply, control::ResultCode as Code};
 mod worker;
 pub use worker::{
-    File, Job, Limited, List, Look, Numbers, Scans, Seen, TIME, WORKERS, Workers, look, search,
-    unstarted,
+    File, Job, Limited, List, Look, Numbers, Scans, Seen, TIME, WORKERS, Workers, look, no_worker,
+    search,
 };
 #[cfg(test)]
 mod tests;

@@ -2,7 +2,7 @@
 //! main loop never asks the service behind a caller's file for anything. Only
 //! a worker does, with a deadline and with its own view of the system.
 use super::*;
-use appd::opening::{Asked, Desk, File, Next, Opening, Scans, TIME, Workers, search, unstarted};
+use appd::opening::{Asked, Desk, File, Next, Opening, Scans, TIME, Workers, no_worker, search};
 use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 use sumi_abi::{Packet, rights};
 use sumi_bundle::{MAX_SOURCE, types::Types};
@@ -94,7 +94,7 @@ impl Driver {
             .is_none()
             .then(|| numbers.read(|| self.scan(until)));
         let port = handle_duplicate(raw(&self.port), rights::WRITE);
-        let port = own(port.map_err(|_| unstarted())?);
+        let port = own(port.map_err(|_| no_worker())?);
         let held = self.openings.types.clone();
         let file = file.map(Guest);
         let work = move |stop: &AtomicBool| {

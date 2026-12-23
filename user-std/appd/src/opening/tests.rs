@@ -1035,6 +1035,20 @@ fn a_folder_of_apps_that_cannot_be_read_stops_the_request() {
     assert!(matches!(answer(d.over(&FILE, list)), Answer::Broken { .. }));
 }
 #[test]
+fn a_list_that_was_begun_earlier_does_not_take_over() {
+    let mut d = desktop();
+    let numbers = d.scans.numbers();
+    // The second reading begins and ends while the first one is still going on.
+    let mut second = None;
+    let first = numbers.read(|| {
+        second = Some(numbers.read(|| apps(&[EDIT])));
+        apps(&[])
+    });
+    d.scans.finish(second.unwrap()).unwrap();
+    assert!(d.scans.finish(first).unwrap().get(&at(EDIT)).is_ok());
+    assert!(d.scans.newest().unwrap().get(&at(EDIT)).is_ok());
+}
+#[test]
 fn without_the_system_table_no_file_is_opened() {
     let mut d = desktop();
     for (q, stops) in [(FILE, true), (start("Edit.app"), false)] {

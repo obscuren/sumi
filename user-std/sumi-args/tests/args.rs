@@ -1,7 +1,7 @@
 //! `sumi-args`: parsing, help and completion files (plan 7e Task 5), and Review Focus 5 for
 //! every tool's spec.
 
-use sumi_args::{Flag, Spec, Usage};
+use sumi_args::{Flag, Spec, Usage, safe};
 
 /// Every tool's spec, as the tools and xtask see them.
 mod specs {
@@ -244,9 +244,10 @@ fn help_lists_flags() {
 /// flag of the spec is in the file under each of its names.
 #[test]
 fn completion_matches_parser() {
-    assert_eq!(specs::ALL.len(), 43);
+    assert_eq!(specs::ALL.len(), 44);
     for command in [
         "shutdown", "poweroff", "reboot", "kura", "net", "ifconfig", "ping", "host", "nc", "fetch",
+        "open",
     ] {
         assert_eq!(specs::ALL.iter().filter(|s| s.name == command).count(), 1);
     }
@@ -347,4 +348,54 @@ fn number_flag_stands_for_its_flag() {
             .count(),
         2
     );
+}
+
+/// A name from an app or a file cannot control the terminal, or make a text read as another.
+#[test]
+fn safe_shows_what_could_control_the_terminal() {
+    for (raw, shown) in [
+        ("\x1b[2J", r"\u{1b}[2J"),
+        ("a\nb\tc\rd", r"a\nb\tc\rd"),
+        ("\0\x07\x08\x7f", r"\u{0}\u{7}\u{8}\u{7f}"),
+        // The one-character forms of escape sequences.
+        ("\u{9b}2J\u{9d}", r"\u{9b}2J\u{9d}"),
+        // What turns the direction of text around, or ends a line.
+        ("a\u{202e}txt.exe", r"a\u{202e}txt.exe"),
+        ("\u{202a}\u{2066}\u{2069}", r"\u{202a}\u{2066}\u{2069}"),
+        ("\u{200e}\u{200f}\u{61c}", r"\u{200e}\u{200f}\u{61c}"),
+        ("\u{2028}\u{2029}", r"\u{2028}\u{2029}"),
+    ] {
+        assert_eq!(safe(raw), shown);
+        assert_eq!(safe(shown), shown);
+    }
+    let plain = "a b.txt 墨 café 🖋 שלום \\u{1b} \u{200d}\u{2027}\u{202f}\u{2065}\u{206a}";
+    assert_eq!(safe(plain), plain);
+}
+
+/// `open *` in a folder with a file called `--ESC[2J`: whatever word is wrong, its text does
+/// not control the terminal.
+#[test]
+fn a_usage_error_shows_words_safely() {
+    for (words, shown) in [
+        (&["--\x1b[2J"][..], r"unknown option --\u{1b}[2J"),
+        (&["--\x1b]0;x\x07=1"], r"unknown option --\u{1b}]0;x\u{7}"),
+        (&["-\x1b"], r"unknown option -\u{1b}"),
+        (&["--two\nlines"], r"unknown option --two\nlines"),
+        (&["-\u{202e}"], r"unknown option -\u{202e}"),
+    ] {
+        let words = words.iter().map(|w| (*w).to_owned());
+        let Err(Usage::Error(what)) = DEMO.parse(words) else {
+            panic!("{shown}");
+        };
+        assert_eq!(
+            DEMO.usage_text(&what),
+            format!(
+                "demo: {shown}\n{}\nTry 'demo --help' for more.",
+                DEMO.usage()
+            )
+        );
+    }
+    // Anything else reads as before.
+    let text = DEMO.usage_text("invalid number: 5 é");
+    assert!(text.starts_with("demo: invalid number: 5 é\nUsage: demo "));
 }

@@ -24,6 +24,12 @@
 /// kernel's ABI constant, which `std`'s `Command` compares a program's with.
 pub const INTERP_PATH: &str = sumi_abi::INTERP_PATH;
 
+/// The programs that `appd` lets use the desktop because of their code (its `tool::Tool`), by
+/// their paths in the system image, whether they are written yet or not. Each must be static:
+/// the run-time linker loads what `LD_PRELOAD` names, and that code would then run under the
+/// trusted name.
+pub const TRUSTED: &[&str] = &["bin/open", "bin/tell", "bin/security"];
+
 use sumi_elf::layout::{self, ET_DYN, Elf, Kind, PT_DYNAMIC, PT_LOAD, bytes, headers, interpreter};
 
 /// Checks that `elf` is a position-independent program laid out as Sumi's loader and
@@ -191,7 +197,8 @@ fn is_in_bin(path: &str) -> bool {
 ///    run-time linker reads them in memory);
 ///
 /// then the layout of its kind ([`check_layout_dynamic`], else [`check_layout`], pre-flight
-/// A7). The first file to fail is the error, with the check's name and the file's.
+/// A7). A program of [`TRUSTED`] must also be static. The first file to fail is the error,
+/// with the check's name, if it has one, and the file's.
 #[cfg(test)]
 pub fn check_image_bin(files: &[(&str, &[u8])]) -> Result<ImageChecked, String> {
     check_image_bin_for(crate::guest::Guest::X86, files)
@@ -219,6 +226,11 @@ fn check_image_bin_for(
             ));
         }
         let interp = interpreter(elf, &phdrs).map_err(|e| fail(IMAGE_CHECKS[1], e))?;
+        if interp.is_some() && TRUSTED.contains(&path) {
+            return Err(format!(
+                "{path} is not static: LD_PRELOAD could put other code into a program that appd trusts"
+            ));
+        }
         if let Some(name) = &interp {
             if name != guest.interpreter() {
                 return Err(fail(
@@ -865,6 +877,22 @@ mod tests {
         assert!(check_layout_dynamic(&patched).is_err());
         let musl = build_file(3, &dynamic_good(), Some(&path()));
         assert!(check_layout_dynamic_naming(&musl, "/sys/lib/ld-other.so.1").is_err());
+    }
+
+    /// The run-time linker obeys `LD_PRELOAD`, so a dynamic program could run other code under
+    /// the name that `appd` trusts. Being static is all that keeps that out, so the image is
+    /// not made without it.
+    #[test]
+    fn programs_that_appd_trusts_are_static() {
+        assert_eq!(TRUSTED, ["bin/open", "bin/tell", "bin/security"]);
+        let dynamic = build_file(3, &dynamic_good(), Some(&path()));
+        // Any other program may be dynamic.
+        assert!(image_of(&[("bin/other", dynamic.clone())]).is_ok());
+        for program in TRUSTED {
+            assert!(image_of(&[(*program, build(3, &good()))]).is_ok());
+            let err = image_of(&[(*program, dynamic.clone())]).unwrap_err();
+            assert!(err.contains(program) && err.contains("LD_PRELOAD"), "{err}");
+        }
     }
 
     /// Phase 7.7 Task 9: an `ET_EXEC` file in `bin/` fails `every_sys_bin_file_is_pie`, named.

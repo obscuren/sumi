@@ -123,6 +123,13 @@ fn grep_matches_beyond_ascii() {
     let r = run(GREP, &d, &["\\p{L}", "-"], "x\n");
     assert_eq!(r.code, 2, "{r:?}");
     assert!(r.stderr.starts_with("grep: regex parse error:"), "{r:?}");
+    // That error has lines of its own. The pattern in it cannot control the terminal.
+    let r = run(GREP, &d, &["-E", "\x1b[2J(", "-"], "x\n");
+    assert!(
+        r.stderr
+            .starts_with("grep: regex parse error:\n    \\u{1b}[2J(\n"),
+        "{r:?}"
+    );
     // A NUL is searched past.
     let r = common::run(GREP, &d, &["-c", "x"], "a\u{0}x\n");
     assert_eq!(r.stdout, "1\n");

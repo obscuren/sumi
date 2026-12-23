@@ -441,8 +441,8 @@ sudo fude -c 'app install --system /sys/share/applications/Edit.app'
 app refresh
 ```
 
-No command chooses an app for a type of file in this version. Always name
-the app when you open a file.
+`app open` always needs the name of the app. `open notes.txt` chooses the
+app by the type of the file. `open --help` lists what else it can do.
 
 Use `cargo xtask desktop-report LOG` to summarise a desktop serial log.
 Frame timings cover client read and conversion, then submission to the

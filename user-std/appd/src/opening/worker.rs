@@ -115,7 +115,7 @@ pub fn search<F: File>(
 }
 
 /// The answer if a worker could not even be started.
-pub fn unstarted() -> Answer {
+pub fn no_worker() -> Answer {
     Answer::Broken {
         reason: "The desktop could not start this, try again".into(),
     }
@@ -160,7 +160,7 @@ impl Workers {
                 drop(slot);
                 wake();
             })
-            .map_err(|_| unstarted())?;
+            .map_err(|_| no_worker())?;
         Ok(Job {
             result,
             stop,
@@ -200,9 +200,12 @@ pub struct List {
     apps: Catalogue,
 }
 impl Numbers {
-    /// Read the folders with `how`. The number is taken just before that. So if a
-    /// list has a higher number than another, its reading began later, and it can
-    /// take the other's place.
+    /// Read the folders with `how`. The number is taken just before that, so a list
+    /// with a higher number began to be read later, and it takes the other's place.
+    /// If the two readings overlap, the later one can still lack an app that the
+    /// other saw. That app is then gone until the next reading. Keeping the other
+    /// list would be worse, since the later request may be for an app that was
+    /// copied in just before it.
     pub fn read(&self, how: impl FnOnce() -> Catalogue) -> List {
         let number = self.0.fetch_add(1, Ordering::Relaxed);
         List {

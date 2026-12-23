@@ -423,7 +423,7 @@ impl<T> Session<T> {
         if r.owner.is_some() || r.handlers.is_some() || t.startup.is_none() {
             return Err(Refusal::Denied);
         }
-        // The request that started it is always the first.
+        // The one that started it, or the next in line if that one is gone.
         let w = r.pending.front_mut().ok_or(Refusal::Stale)?;
         w.deadline = until;
         r.start_by = until;

@@ -38,10 +38,7 @@ fn main() -> ExitCode {
         }
         // `Spec::usage_error`'s text, with BSD's exit code.
         Err(Usage::Error(what)) => {
-            eprintln!(
-                "ping: {what}\n{}\nTry 'ping --help' for more.",
-                PING.usage()
-            );
+            eprintln!("{}", PING.usage_text(&what));
             ExitCode::from(EXIT_USAGE)
         }
     }

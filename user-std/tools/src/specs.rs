@@ -908,10 +908,45 @@ pub const FETCH: sumi_args::Spec = sumi_args::Spec {
     number_flag: None,
 };
 
+/// `open` (the `open`, `tell` and `security` design §3).
+pub const OPEN: sumi_args::Spec = sumi_args::Spec {
+    name: "open",
+    about: "Open each FILE in the app for its type, or start each APP. A word that names a file or folder here, or has a / in it, is a path; any other word is an app, with or without .app. The path of an app in /applications or ~/applications starts exactly that copy. If several apps open a file and none was chosen for its type yet, open lists them and asks, and remembers the answer. It never runs a file as a program. It works only when you type it in a Suzuri window, not in a script or behind an &.",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('a'),
+            long: "",
+            value: Some("APP"),
+            about: "open the files in APP this time, or start APP if there are none; always an app, by its name or its path",
+        },
+        sumi_args::Flag {
+            short: None,
+            long: "always",
+            value: None,
+            about: "with -a: APP opens files of this type from now on",
+        },
+        sumi_args::Flag {
+            short: None,
+            long: "ask",
+            value: None,
+            about: "for one file, and the word is always a file: forget the app chosen for its type and choose again; the old choice is gone once the question is there, even if you do not answer it",
+        },
+        sumi_args::Flag {
+            short: None,
+            long: "read-only",
+            value: None,
+            about: "the app cannot change the file; in this version it never can",
+        },
+    ],
+    operands: "[FILE | APP]...",
+    commands: &[],
+    number_flag: None,
+};
+
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
     &PASSWD, &SUDO, &KURA, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
-    &NET, &IFCONFIG, &PING, &HOST, &NC, &FETCH,
+    &NET, &IFCONFIG, &PING, &HOST, &NC, &FETCH, &OPEN,
 ];
