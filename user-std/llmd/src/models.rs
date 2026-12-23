@@ -14,7 +14,8 @@
 //! - The name (`mac`) is 1 to [`NAME_MAX`] small letters, digits and hyphens.
 //! - `kind` says how the server is spoken to. `chat-completions` is the only one.
 //! - `address` is where the server's interface starts, without `/chat/completions`.
-//! - `model` is what the server calls the model.
+//! - `model` is what the server calls the model. Without it the server is asked at each question,
+//!   and must have exactly one.
 //! - `place` is the computer it runs on, for the person who asks: at most [`PLACE_MAX`] bytes, and no
 //!   characters that cannot be shown.
 //! - `plain_http` (false unless given) allows an `http` address, and only one that stays on this
@@ -46,8 +47,10 @@ pub struct Entry {
     pub name: String,
     /// Where questions go: the file's address with `/chat/completions` added.
     pub address: Url,
-    /// What the server calls it.
-    pub model: String,
+    /// Where the server lists its models: the file's address with `/models` added.
+    pub list: Url,
+    /// What the server calls it. None if the server has to be asked.
+    pub model: Option<String>,
     /// The computer it runs on, for a person.
     pub place: String,
     /// It runs on this computer.
@@ -235,7 +238,10 @@ fn read_entry(name: &str, value: &DeValue, line: &dyn Fn(usize) -> usize) -> Res
             .ok_or_else(|| format!("{key} is missing"))
     };
     let (kind, address) = (given(kind, "kind")?, given(address, "address")?);
-    let (model, place) = (given(model, "model")?, given(place, "place")?);
+    if model.is_some_and(|model| model.trim().is_empty()) {
+        return Err("model is empty".into());
+    }
+    let place = given(place, "place")?;
 
     if kind != CHAT_COMPLETIONS {
         return Err(format!("kind can only be {CHAT_COMPLETIONS}"));
@@ -250,11 +256,11 @@ fn read_entry(name: &str, value: &DeValue, line: &dyn Fn(usize) -> usize) -> Res
         return Err("address cannot have a ? or a #".into());
     }
     // `Url`'s own words quote the address.
-    let address = Url::parse(&format!(
-        "{}/chat/completions",
-        address.trim_end_matches('/')
-    ))
-    .map_err(|_| "address is not an http:// or https:// address that can be used")?;
+    let below = |path| {
+        Url::parse(&format!("{}/{path}", address.trim_end_matches('/')))
+            .map_err(|_| "address is not an http:// or https:// address that can be used")
+    };
+    let (address, list) = (below("chat/completions")?, below("models")?);
     let here = is_here(address.host());
     if !address.secure() {
         if !here && *address.host() != QEMU_HOST {
@@ -267,7 +273,8 @@ fn read_entry(name: &str, value: &DeValue, line: &dyn Fn(usize) -> usize) -> Res
     Ok(Entry {
         name: name.into(),
         address,
-        model,
+        list,
+        model: model.map(str::to_owned),
         place,
         here,
     })
@@ -347,7 +354,8 @@ plain_http = true
         let mac = Entry {
             name: "mac".into(),
             address: Url::parse("http://10.0.2.2:8081/v1/chat/completions").unwrap(),
-            model: "Qwen3.8-27B-MLX-4bit".into(),
+            list: Url::parse("http://10.0.2.2:8081/v1/models").unwrap(),
+            model: Some("Qwen3.8-27B-MLX-4bit".into()),
             place: "My Mac".into(),
             here: false,
         };
@@ -434,17 +442,19 @@ plain_http = true
 
     #[test]
     fn questions_go_below_the_address() {
-        for (address, path) in [
-            ("https://gpu.test", "/chat/completions"),
-            ("https://gpu.test/", "/chat/completions"),
-            ("https://gpu.test/v1", "/v1/chat/completions"),
-            ("https://gpu.test/v1/", "/v1/chat/completions"),
+        for (address, path, list_path) in [
+            ("https://gpu.test", "/chat/completions", "/models"),
+            ("https://gpu.test/", "/chat/completions", "/models"),
+            ("https://gpu.test/v1", "/v1/chat/completions", "/v1/models"),
+            ("https://gpu.test/v1/", "/v1/chat/completions", "/v1/models"),
         ] {
             let list = list(address, false);
             let Found::Good(entry) = list.find("m") else {
                 panic!("{address}");
             };
             assert_eq!(entry.address.path(), path);
+            assert_eq!(entry.list.path(), list_path);
+            assert_eq!(entry.list.host(), entry.address.host());
         }
         // What is added would be a part of these.
         for address in ["https://gpu.test/v1?a=b", "https://gpu.test/v1#a"] {
@@ -515,15 +525,23 @@ plain_http = true
         };
         assert!(matches!(with("", None).find("m"), Found::Good(_)));
         for (key, _) in ALL {
-            assert_eq!(why(&with(key, None), "m"), format!("m: {key} is missing"));
-            assert_eq!(
-                why(&with(key, Some("\" \"")), "m"),
-                format!("m: {key} is missing")
-            );
+            if key != "model" {
+                assert_eq!(why(&with(key, None), "m"), format!("m: {key} is missing"));
+                assert_eq!(
+                    why(&with(key, Some("\" \"")), "m"),
+                    format!("m: {key} is missing")
+                );
+            }
             assert_eq!(
                 why(&with(key, Some("5")), "m"),
                 format!("m: {key} is not a text")
             );
+        }
+        // The server is asked for its model then. An empty name is no way to say that.
+        let list = with("model", None);
+        assert!(matches!(list.find("m"), Found::Good(entry) if entry.model.is_none()));
+        for empty in ["\"\"", "\" \""] {
+            assert_eq!(why(&with("model", Some(empty)), "m"), "m: model is empty");
         }
         let long = format!("{:?}", "é".repeat(PLACE_MAX / 2 + 1));
         for (key, value, told) in [

@@ -166,7 +166,7 @@ impl Pipe {
         self.state().cancelled
     }
 
-    /// Keeps how to break the connection, of which an answer has one. If the answer was cancelled
+    /// Keeps how to break the connection, of which an answer has one at a time. If the answer was cancelled
     /// already, breaks it at once.
     pub fn connected(&self, breaks: Box<dyn FnOnce() + Send>) {
         let mut state = self.state();

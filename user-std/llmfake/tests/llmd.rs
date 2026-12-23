@@ -33,24 +33,28 @@ mod worker;
 const LONG: Duration = Duration::from_secs(60);
 const LISTED: &str = include_str!("../../../user/testconf/models.toml");
 
-/// Serves one connection. The disk's list of models with this server's port, and the line that it
-/// logs.
-fn server() -> (List, Receiver<String>) {
+/// Serves so many connections, one after the other. The disk's list of models with this server's
+/// port, and the line that it logs of each.
+fn server(connections: usize) -> (List, Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let here = listener.local_addr().unwrap().to_string();
     let listed = LISTED.replace(&format!("127.0.0.1:{}", llmfake::PORT), &here);
     assert!(listed.contains(&here));
     let (log, line) = channel();
-    thread::spawn(move || log.send(llmfake::serve(listener.accept().unwrap().0)));
+    thread::spawn(move || {
+        for client in listener.incoming().take(connections) {
+            log.send(llmfake::serve(client.unwrap())).unwrap();
+        }
+    });
     (List::parse(&listed).unwrap(), line)
 }
 
-/// A question to the default model.
-fn work(list: &List, question: &str) -> Work {
-    let Found::Good(entry) = list.find("") else {
-        panic!("no default");
+/// A question to the model `name`.
+fn work(list: &List, name: &str, question: &str) -> Work {
+    let Found::Good(entry) = list.find(name) else {
+        panic!("no {name}");
     };
-    assert_eq!((entry.name.as_str(), entry.here), ("fake", true));
+    assert!(entry.here);
     Work {
         conn: 1,
         entry: entry.clone(),
@@ -62,8 +66,9 @@ fn work(list: &List, question: &str) -> Work {
 
 /// The pieces of an answer, as `ask` has them from the service.
 fn asked(question: &str) -> (Vec<Piece>, String) {
-    let (list, line) = server();
-    let work = work(&list, question);
+    let (list, line) = server(1);
+    let work = work(&list, "", question);
+    assert_eq!(work.entry.name, "fake");
     let pipe = work.pipe.clone();
     let pieces = RefCell::new(Vec::new());
     let take = || pieces.borrow_mut().extend(iter::from_fn(|| pipe.take()));
@@ -156,6 +161,26 @@ fn the_files_of_the_boot() {
     }
 }
 
+/// An entry that does not name its model: the server is asked for it, and then the question.
+#[test]
+fn a_model_without_a_name_is_asked() {
+    let (list, line) = server(2);
+    let work = work(&list, "unnamed", "hello");
+    assert_eq!(work.entry.model, None);
+    let pipe = work.pipe.clone();
+    let mut end = None;
+    worker::run(work, || {}, |last| end = last);
+    let answer = Piece::Text("Hello from the fake model.".into());
+    assert_eq!(pipe.take(), Some(answer), "{end:?}");
+    assert_eq!(end, Some(Piece::End { cut_short: false }));
+    let logged = || line.recv_timeout(LONG).unwrap();
+    let (first, then) = (logged(), logged());
+    assert_eq!(
+        (first.as_str(), then.as_str()),
+        ("listed its model", "answered hello")
+    );
+}
+
 /// The server refuses while the question is still on its way, and closes with most of it unread.
 /// The refusal is what `ask` tells, and not that the connection broke. Again and again, because it
 /// is a race of the two sides.
@@ -229,7 +254,7 @@ fn a_client_that_goes_frees_its_place() {
             "llmd: fake: 6 bytes, 5 bytes, 0 s, cancelled",
         ),
     ] {
-        let (list, line) = server();
+        let (list, line) = server(1);
         let listed: Listed = Rc::new(Ok(list));
         let now = Instant::now();
         let mut questions = Questions::default();

@@ -1449,7 +1449,7 @@ default = \"mac\"
 kind = \"chat-completions\"
 # The Mac that runs this machine: 10.0.2.2 is its address in QEMU's own network.
 address = \"http://10.0.2.2:8081/v1\"
-model = \"Qwen3.8-27B-MLX-4bit\"
+# llmd asks the server which model it has. If it has several, name one here: model = \"...\"
 place = \"My Mac\"
 # This address never leaves the Mac. That of another computer must be https.
 plain_http = true

@@ -95,6 +95,20 @@ fn each_question_has_its_answer() {
     }
 }
 
+/// What `llmd` asks for an entry that does not name its model.
+#[test]
+fn it_lists_its_one_model() {
+    let (got, line) = exchange("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:8081\r\n\r\n");
+    let (head, body) = got.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    let length = format!("\r\nContent-Length: {}\r\n", body.len());
+    assert!(head.contains(&length), "{head}");
+    let list: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["id"], "fake");
+    assert_eq!(line, "listed its model");
+}
+
 /// The last turn of the user is the question, and `echo` tells of every message in order.
 #[test]
 fn a_conversation_is_echoed() {

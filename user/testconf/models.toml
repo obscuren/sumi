@@ -10,6 +10,13 @@ model = "fake"
 place = "The test server"
 plain_http = true
 
+# The same server, which `llmd` has to ask for the name of its model.
+[model.unnamed]
+kind = "chat-completions"
+address = "http://127.0.0.1:8081/v1"
+place = "The test server"
+plain_http = true
+
 # `tlsfake`'s port with a certificate from an authority that nobody trusts.
 [model.badcert]
 kind = "chat-completions"

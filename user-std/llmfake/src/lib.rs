@@ -13,6 +13,8 @@
 //! - `silent`: the line `wait`, then nothing until the client leaves.
 //! - anything else: that it does not know the question.
 //!
+//! `GET /v1/models` lists its one model, `fake`. It answers a question for any other too.
+//!
 //! A question of more than [`BODY_MAX`] bytes is refused before it has been read, and the
 //! connection closed with the rest of it unread, as servers do that protect themselves.
 //!
@@ -47,6 +49,10 @@ pub fn serve(mut client: TcpStream) -> String {
             let _ = refuse(&mut client, "413 Payload Too Large", "too long");
             return format!("refused {bytes} bytes");
         }
+        Ok(Asked::Models) => match list(&mut client) {
+            Ok(()) => "listed its model".into(),
+            Err(e) => format!("its model: {e}"),
+        },
         Ok(Asked::Bad(status, why)) => {
             let _ = refuse(&mut client, status, why);
             format!("a bad request: {why}")
@@ -61,6 +67,8 @@ pub fn serve(mut client: TcpStream) -> String {
 enum Asked {
     /// The messages, as role and text. The last of the user is not missing.
     Known(Vec<(String, String)>),
+    /// Which models there are.
+    Models,
     /// The length of a question that was not read.
     TooLong(usize),
     /// The status to answer with, and what was wrong.
@@ -87,8 +95,10 @@ fn question(client: &mut TcpStream) -> io::Result<Asked> {
     }
     let head = String::from_utf8_lossy(&head);
     let mut lines = head.split("\r\n");
-    if lines.next() != Some("POST /v1/chat/completions HTTP/1.1") {
-        return Ok(Asked::Bad("404 Not Found", "another page"));
+    match lines.next() {
+        Some("POST /v1/chat/completions HTTP/1.1") => {}
+        Some("GET /v1/models HTTP/1.1") => return Ok(Asked::Models),
+        _ => return Ok(Asked::Bad("404 Not Found", "another page")),
     }
     let length = lines
         .filter_map(|line| line.split_once(':'))
@@ -129,6 +139,18 @@ fn messages(body: &[u8]) -> Option<Vec<(String, String)>> {
 fn asked(messages: &[(String, String)]) -> Option<&str> {
     let mut of_user = messages.iter().filter(|(role, _)| role == "user");
     of_user.next_back().map(|(_, text)| text.as_str())
+}
+
+fn list(client: &mut TcpStream) -> io::Result<()> {
+    let list = json!({"object": "list", "data": [{"id": "fake", "object": "model"}]}).to_string();
+    let length = list.len();
+    client.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\
+             Connection: close\r\n\r\n{list}"
+        )
+        .as_bytes(),
+    )
 }
 
 fn refuse(client: &mut TcpStream, status: &str, why: &str) -> io::Result<()> {

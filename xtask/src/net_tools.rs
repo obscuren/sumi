@@ -404,7 +404,8 @@ const BOX: Step<'static> = Step::Expect {
 ///    piped question, an answer that breaks off, a server with a bad certificate, an address that
 ///    may not be used, and a view without `/svc/llm`. Ctrl+C on an answer without an end, between
 ///    its lines and in a silence, frees the user's place for the next question. A question that the
-///    server refuses before it has read it gets the refusal.
+///    server refuses before it has read it gets the refusal. A model whose name `llmd` first has to
+///    ask for answers like any other.
 pub const FUDE: &[Step] = &[
     // The peers' failures, from before the login on ([`crate::NET_PEERS_FAIL_ON`]).
     Step::Forbid {
@@ -798,6 +799,18 @@ pub const FUDE: &[Step] = &[
     out("n52.out: ask: The test server answered 413 Payload Too Large"),
     LIMIT,
     out("n52.out: 1"),
+    Step::Type("ask -m unnamed hello > n53.out 2>&1; echo $? >> n53.out\n"),
+    LIMIT,
+    out("n53.out: ask: asking unnamed on this computer"),
+    LIMIT,
+    out("n53.out: Hello from the fake model."),
+    LIMIT,
+    out("n53.out: 0"),
+    LIMIT,
+    Step::Await {
+        tag: "llmfake",
+        text: "llmfake: listed its model",
+    },
 ];
 
 /// `privd` lets `tee` run as root, once the password was typed in the box.
@@ -1327,7 +1340,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(made.len(), 52);
+        assert_eq!(made.len(), 53);
     }
 
     /// What `fude-net` waits for of narrowed commands is what the tools and Fude say: `ping`
@@ -1477,6 +1490,7 @@ mod tests {
                 "ask hello > n51.out 2>&1; echo $? >> n51.out\n",
                 "fetch -q -o - http://127.0.0.1/bytes/204800 | ask > n52.out 2>&1; \
                  echo $? >> n52.out\n",
+                "ask -m unnamed hello > n53.out 2>&1; echo $? >> n53.out\n",
             ]
         );
         let tests = include_str!("../../user-std/llmfake/tests/llmd.rs");
@@ -1490,7 +1504,8 @@ mod tests {
                 None
             };
             let Some(answer) = said.strip_prefix(&[asking]) else {
-                // The two that the Mac cannot have, and the one that is asked of nobody.
+                // The two that the Mac cannot have, the one that is asked of nobody, and the one of
+                // another entry, whose answer the Mac's tests have without `ask`.
                 let whole: &[&str] = match line.split(" > ").next().unwrap() {
                     "ask -m badcert hello" => &[
                         "ask: asking badcert on this computer",
@@ -1503,6 +1518,11 @@ mod tests {
                         "1",
                     ],
                     "only net -- ask hello" => &["ask: there is no model service here", "1"],
+                    "ask -m unnamed hello" => &[
+                        "ask: asking unnamed on this computer",
+                        "Hello from the fake model.",
+                        "0",
+                    ],
                     _ => panic!("{line}"),
                 };
                 assert_eq!(said, whole);
@@ -1620,6 +1640,24 @@ mod tests {
         assert!(models.contains("address = \"https://127.0.0.1:8445/v1\""));
     }
 
+    /// The entry `unnamed` names no model, so its answer shows that `llmd` asked for it. The server
+    /// logs that too.
+    #[test]
+    fn a_model_without_a_name_is_asked_for() {
+        let asks = asks();
+        let line = "ask -m unnamed hello > n53.out 2>&1; echo $? >> n53.out\n";
+        let at = |step: Step| asks.iter().position(|s| *s == step).unwrap();
+        let (tag, text) = ("llmfake", "llmfake: listed its model");
+        assert!(at(Step::Type(line)) < at(Step::Await { tag, text }));
+        let asked = "(\"listed its model\", \"answered hello\")";
+        assert!(include_str!("../../user-std/llmfake/tests/llmd.rs").contains(asked));
+        let models = include_str!("../../user/testconf/models.toml");
+        let (_, entry) = models.split_once("[model.unnamed]\n").unwrap();
+        let (entry, _) = entry.split_once("\n\n").unwrap();
+        assert!(!entry.contains("model = "), "{entry}");
+        assert_eq!(models.matches("\nmodel = ").count(), 3);
+    }
+
     /// After Ctrl+C the next question is typed only when the server has seen `llmd` leave and
     /// `llmd` has said that the answer ended, which it does as it frees the user's place. Both
     /// have [`FREED_S`], so a place that is freed late fails there: the time that typing takes
@@ -1708,6 +1746,9 @@ mod tests {
                 said.iter()
                     .map(|text| ("checker", format!("{file}: {text}"))),
             );
+            if file == "n53.out" {
+                log.push(("llmfake", "llmfake: listed its model".into()));
+            }
             let (server, llmd) = match file {
                 "n45.out" => ("", "0 bytes, 0 s, failed"),
                 "n47.out" => ("client left", "50 bytes, 1 s, cancelled"),
@@ -1746,6 +1787,7 @@ mod tests {
                 || text.ends_with("UnknownCA")
                 || text.contains(" left")
                 || text.ends_with(", cancelled")
+                || text.ends_with("listed its model")
                 || i < 2;
             let mut without = log.clone();
             without.remove(i);

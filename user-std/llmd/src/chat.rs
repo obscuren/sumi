@@ -1,5 +1,6 @@
 //! Chat completions: the question as JSON, and the answer as a stream of events (`text/event-stream`),
-//! each with a piece of the answer as JSON.
+//! each with a piece of the answer as JSON. Also the server's list of its models ([`ModelList`]), for
+//! an entry that does not say what the server calls its model.
 //!
 //! **What the server sends is counted.** A line, an event, the answer and all of it together have
 //! limits, so a server that never ends is left at some point. Bytes alone do not bound the memory: a
@@ -15,7 +16,6 @@ use std::mem;
 use serde_json::{Value, json};
 use sumi_proto::llm::{ANSWER_MAX, PIECE_MAX, Piece, Role};
 
-use crate::models::Entry;
 use crate::why_without;
 
 /// The most tokens a model is asked to make, thinking included.
@@ -24,6 +24,14 @@ pub const TOKENS_MAX: u32 = 8192;
 pub const LINE_MAX: usize = 256 * 1024;
 /// The most bytes that are read for one answer, thinking and all else included.
 pub const STREAM_MAX: usize = 32 * 1024 * 1024;
+/// The most bytes that are read of a server's list of its models.
+pub const LIST_MAX: usize = 256 * 1024;
+/// The longest name of a model that is taken from such a list, in bytes: room for the path of a
+/// file. It goes into the question, and `llmd` may have only so much memory.
+const ID_MAX: usize = 4096;
+/// Why a list that is not read to its end names no model, for the person who asks.
+pub const LIST_TOO_LONG: &str = "the server's list of its models is too long, so model in \
+                                 /etc/models.toml has to name one";
 
 /// The most `{`, `[` and `,` outside strings in one event. Every object, array and further value has
 /// one of them, so this bounds how many the parser makes. Without it 256 KiB of objects of one key,
@@ -37,9 +45,10 @@ const DONE: &[u8] = b"[DONE]";
 /// U+FEFF, which may stand once before the stream and means nothing.
 const BYTE_ORDER_MARK: &[u8] = "\u{feff}".as_bytes();
 
-/// The body of the request that asks `entry`'s model to answer `turns`, oldest first.
+/// The body of the request that asks `model`, as the server calls it, to answer `turns`, oldest
+/// first.
 #[must_use]
-pub fn request(entry: &Entry, turns: &[(Role, String)]) -> Vec<u8> {
+pub fn request(model: &str, turns: &[(Role, String)]) -> Vec<u8> {
     let messages: Vec<Value> = turns
         .iter()
         .map(|(role, text)| {
@@ -52,12 +61,58 @@ pub fn request(entry: &Entry, turns: &[(Role, String)]) -> Vec<u8> {
         })
         .collect();
     let body = json!({
-        "model": entry.model,
+        "model": model,
         "messages": messages,
         "stream": true,
         "max_tokens": TOKENS_MAX,
     });
     body.to_string().into_bytes()
+}
+
+/// A server's list of its models: a `Write` for [`sumi_http::get_as`], which keeps what comes. A write
+/// past [`LIST_MAX`] bytes fails, and the reason is [`LIST_TOO_LONG`].
+#[derive(Default)]
+pub struct ModelList(Vec<u8>);
+
+impl ModelList {
+    /// What the server calls its only model, once all of the list has come.
+    ///
+    /// # Errors
+    ///
+    /// Why there is no such name, for the person who asks. It holds no words of the server's.
+    pub fn only(self) -> Result<String, &'static str> {
+        const UNREADABLE: &str = "the server's list of its models cannot be read";
+        // As an event, before it is parsed.
+        if parts(&self.0) > PARTS_MAX {
+            return Err(LIST_TOO_LONG);
+        }
+        let list: Value = serde_json::from_slice(&self.0).map_err(|_| UNREADABLE)?;
+        match list["data"].as_array().map(Vec::as_slice) {
+            Some([]) => Err("the server has no model"),
+            Some([model]) => match words(&model["id"]) {
+                id if id.trim().is_empty() || id.len() > ID_MAX => Err(UNREADABLE),
+                id => Ok(id.into()),
+            },
+            Some(_) => {
+                Err("the server has several models, so model in /etc/models.toml has to name one")
+            }
+            None => Err(UNREADABLE),
+        }
+    }
+}
+
+impl Write for ModelList {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.0.len() + buf.len() > LIST_MAX {
+            return Err(io::Error::other("no more of the list is read"));
+        }
+        self.0.extend(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Reads the server's event stream: a `Write` for [`sumi_http::post`]. It gives `give` the pieces as
@@ -341,14 +396,8 @@ mod tests {
 
     #[test]
     fn request_is_a_streaming_chat() {
-        let entry = Entry {
-            name: "mac".into(),
-            address: Url::parse("http://10.0.2.2:8081/v1/chat/completions").unwrap(),
-            model: "Qwen3.8 \"27B\"".into(),
-            place: "My Mac".into(),
-            here: false,
-        };
-        let body = request(&entry, &[(Role::User, "hi".into())]);
+        let model = "Qwen3.8 \"27B\"";
+        let body = request(model, &[(Role::User, "hi".into())]);
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
             json!({
@@ -364,7 +413,7 @@ mod tests {
             (Role::User, "é\u{1b}".into()),
             (Role::Assistant, String::new()),
         ];
-        let body: Value = serde_json::from_slice(&request(&entry, &turns)).unwrap();
+        let body: Value = serde_json::from_slice(&request(model, &turns)).unwrap();
         assert_eq!(
             body["messages"],
             json!([
@@ -373,6 +422,66 @@ mod tests {
                 {"role": "assistant", "content": ""},
             ])
         );
+    }
+
+    #[test]
+    fn only_a_single_model_has_its_name_taken() {
+        const UNREADABLE: Result<&str, &str> =
+            Err("the server's list of its models cannot be read");
+        const SEVERAL: Result<&str, &str> =
+            Err("the server has several models, so model in /etc/models.toml has to name one");
+        let only = |list: &str| {
+            let mut models = ModelList::default();
+            // In pieces, as from a connection.
+            for piece in list.as_bytes().chunks(100) {
+                models.write_all(piece).unwrap();
+            }
+            models.only()
+        };
+        let longest = "/".repeat(ID_MAX);
+        let long = |id: &str| json!({"data": [{"id": id}]}).to_string();
+        for (list, name) in [
+            // As mlx-vlm 0.7.9 answers, but for the name.
+            (
+                r#"{"object":"list","data":[{"id":"/m/é \"4bit\"","object":"model","loaded":true}]}"#,
+                Ok("/m/é \"4bit\""),
+            ),
+            (r#"{"data":[]}"#, Err("the server has no model")),
+            (r#"{"data":[{"id":"a"},{"id":"b"}]}"#, SEVERAL),
+            // Which one is meant is not guessed.
+            (r#"{"data":[{"id":"a"},{}]}"#, SEVERAL),
+            (r#"{"data":[{"id":""}]}"#, UNREADABLE),
+            (r#"{"data":[{"id":" \n"}]}"#, UNREADABLE),
+            (r#"{"data":[{"id":7}]}"#, UNREADABLE),
+            (r#"{"data":[{"name":"a"}]}"#, UNREADABLE),
+            (r#"{"data":["a"]}"#, UNREADABLE),
+            (r#"{"data":{"id":"a"}}"#, UNREADABLE),
+            (r#"{"error":"no"}"#, UNREADABLE),
+            (r#"[{"id":"a"}]"#, UNREADABLE),
+            (r#"{"data":[{"id":"a"}]"#, UNREADABLE),
+            ("<html>", UNREADABLE),
+            ("", UNREADABLE),
+            (&long(&longest), Ok(&longest)),
+            (&long(&format!("{longest}/")), UNREADABLE),
+        ] {
+            let got = only(list);
+            assert_eq!(got.as_deref().map_err(|why| *why), name, "{list:.80}");
+        }
+        // Small on the wire, and large once it is parsed.
+        let many = "0,".repeat(PARTS_MAX);
+        let many = format!(r#"{{"data":[{{"id":"a","b":[{many}0]}}]}}"#);
+        assert_eq!(only(&many), Err(LIST_TOO_LONG));
+    }
+
+    #[test]
+    fn a_list_of_models_has_a_limit() {
+        let text = r#"{"data":[{"id":"a"}]}"#;
+        let mut list = ModelList::default();
+        list.write_all(text.as_bytes()).unwrap();
+        let rest = " ".repeat(LIST_MAX - text.len());
+        list.write_all(rest.as_bytes()).unwrap();
+        assert!(list.write_all(b" ").is_err());
+        assert_eq!(list.only(), Ok("a".into()));
     }
 
     #[test]
