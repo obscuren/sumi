@@ -102,7 +102,7 @@ fn an_absent_hop_holds_up_nobody_else() {
 fn an_open_connection_outlasts_a_scan() {
     let mut h = wired("net0 = static 10.0.2.15/16 gateway 10.0.2.2\n", above_98);
     let w = h.wire.as_mut().unwrap();
-    let mut server = crate::tcp::Opts::default().socket();
+    let mut server = crate::tcp::Opts::default().socket(Which::Net0);
     server.listen(80).unwrap();
     let server = w.sockets.add(server);
     let scanners: Vec<Handle> = (1..=8)

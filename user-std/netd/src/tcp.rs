@@ -122,13 +122,22 @@ impl Opts {
         s.set_hop_limit(self.ttl);
     }
 
-    /// A fresh smoltcp socket with these options' buffers.
-    pub fn socket(&self) -> tcp::Socket<'static> {
+    /// A fresh smoltcp socket for `which`, with these options' buffers.
+    ///
+    /// On `lo` it acknowledges at once. A full segment there is about 64 KiB, more than a buffer
+    /// holds by default, so none is ever full: Nagle's algorithm keeps what follows one back until
+    /// its ACK, and a delayed ACK then costs 10 ms each time, for bulk data once per buffer. An
+    /// ACK on `lo` costs only `netd`'s own time. On `net0`, where every second segment is
+    /// acknowledged at once anyway, ACKs stay delayed.
+    pub fn socket(&self, which: Which) -> tcp::Socket<'static> {
         let mut s = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; self.recv_buffer]),
             tcp::SocketBuffer::new(vec![0u8; self.send_buffer]),
         );
         self.apply(&mut s);
+        if which == Which::Lo {
+            s.set_ack_delay(None);
+        }
         s
     }
 }

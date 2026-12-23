@@ -816,7 +816,7 @@ impl Table {
             release(self);
             return Err(UNAVAILABLE);
         };
-        let mut sock = s.opts.socket();
+        let mut sock = s.opts.socket(which);
         sock.set_timeout(Some(Duration::from_micros(CONNECT_TIMEOUT_NS / 1000)));
         if sock
             .connect(
@@ -988,7 +988,7 @@ impl Table {
                     break;
                 }
                 self.ledger.charge_buffers(id, opts.buffers())?;
-                let mut sock = opts.socket();
+                let mut sock = opts.socket(w);
                 if sock.listen(l.endpoint()).is_err() {
                     self.ledger.release_buffers(id, opts.buffers());
                     return Err(invalid());
@@ -3653,6 +3653,72 @@ mod tests {
         // Nothing is left queued on `lo`, and nothing asks for a turn now.
         assert!(h.stack.poll_at(h.now).is_none_or(|t| t > h.now));
         assert!(h.table.poll_at(h.now).is_none_or(|t| t > h.now));
+    }
+
+    /// Much data over `lo` never waits for time to pass, whatever pieces it is written in: the
+    /// clock stands still here. Its segments are never full ones, so with a delayed ACK Nagle's
+    /// algorithm held the rest back until that came, 256 times for 8 MiB (phase 12, `https`).
+    /// Without Nagle's algorithm it does not wait either. On `net0` ACKs are delayed as ever.
+    #[test]
+    fn loopback_bulk_never_waits_for_a_delayed_ack() {
+        const TOTAL: usize = 1 << 20;
+        // 16406: a full TLS record. The others left something waiting.
+        for piece in [1000, 16_300, 16_406, 40_000] {
+            for nodelay in [0, 1] {
+                let mut h = H::new();
+                let (_l, [ac, _arx, atx], [_bc, brx, _btx]) = pair(&mut h, 8080, 65_536);
+                let set = |b: &mut [u8]| {
+                    let option = net::Opt::NoDelay;
+                    net::SetOption {
+                        option,
+                        value: nodelay,
+                    }
+                    .encode(b)
+                };
+                let t = h.send(ac, enc(set), &[]);
+                assert_eq!(h.status(ac, t), OK);
+                h.clock = false;
+                let (mut wrote, mut got) = (0, 0);
+                while got < TOTAL {
+                    let room = 65_536 - h.held_in(atx);
+                    let n = piece.min(TOTAL - wrote).min(room);
+                    h.write(atx, &vec![7; n]);
+                    wrote += n;
+                    let came = h.take(brx).len();
+                    got += came;
+                    assert!(
+                        n + came > 0,
+                        "pieces of {piece}, nodelay {nodelay}: waits after {got} bytes"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Only `lo` acknowledges at once: a listener on every address has sockets in both sets.
+    #[test]
+    fn only_lo_acknowledges_at_once() {
+        let mut h = H::with_net0();
+        h.listener([0, 0, 0, 0], 8080, 4, true);
+        let (_, _, _, on_lo) = h.connect(LO, 8080, 4096);
+        // Nobody has this address, so that socket stays.
+        let (_, _, _, on_net0) = h.connect([10, 0, 2, 77], 80, 4096);
+        assert_eq!((on_lo, on_net0), (OK, OK));
+        for which in Which::ALL {
+            let set = h.stack.sockets(which).unwrap();
+            let delays: Vec<bool> = set
+                .iter()
+                .filter_map(|(_, s)| match s {
+                    smoltcp::socket::Socket::Tcp(s) => Some(s.ack_delay().is_some()),
+                    _ => None,
+                })
+                .collect();
+            assert!(delays.len() >= 3, "{which:?}: {delays:?}");
+            assert!(
+                delays.iter().all(|&d| d == (which == Which::Net0)),
+                "{which:?}: {delays:?}"
+            );
+        }
     }
 
     /// A reply read back as a request (a client handed `netd` the client end of another of
