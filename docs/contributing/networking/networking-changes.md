@@ -37,6 +37,7 @@ sources:
   - user/testprogs/src/bin/ncpeer.rs
   - user-std/stdnet/src/main.rs
   - user-std/sumi-tls/
+  - user-std/sumi-http/
   - user-std/tlsfake/
   - third_party/ring/SUMI.md
   - third_party/mozilla-certs/SUMI.md
@@ -131,6 +132,8 @@ then check the parts that call it.
   `std::net`. Their logic is in
   [`user-std/tools/src/`](../../../user-std/tools/src/), as library
   modules with host tests, and the programs in `src/bin/` only connect it.
+  `fetch`'s HTTP is a library of its own, in
+  [`user-std/sumi-http/src/`](../../../user-std/sumi-http/src/).
   Options and help come from [`specs.rs`](../../../user-std/tools/src/specs.rs).
 - **Fude's `only net`** decides which services and certificate folders a narrowed
   program keeps, in
@@ -294,6 +297,7 @@ cargo test --locked --offline --manifest-path user-std/Cargo.toml -p privd --lib
 
 # the network tools, their help and their end-to-end tests
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p tools
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p sumi-http
 
 # whom programs trust, Mozilla's list, and the https server of the guest checks
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p sumi-tls

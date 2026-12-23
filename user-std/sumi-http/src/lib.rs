@@ -1,7 +1,7 @@
-//! HTTP/1.1, the client's side (phase 11 spec §5.6), as much of it as `fetch` needs: a [`Url`],
-//! one request on one connection ([`get`]), and redirects ([`fetch`]). For `https` the
-//! connection is [`secure`]'s. It works over any [`Read`] and [`Write`], so it knows nothing of
-//! sockets.
+//! HTTP/1.1, the client's side (phase 11 spec §5.6), as much of it as Sumi's own programs need: a
+//! [`Url`], one request on one connection ([`get`], [`post`]), and redirects ([`fetch`]). For
+//! `https` the connection is [`secure`]'s. These work over any [`Read`] and [`Write`], so they
+//! know nothing of sockets; [`connect`] leads from a URL to a connection.
 //!
 //! **The server is not trusted.** What it sends is read a line or a buffer at a time, and a
 //! line has a limit, so nothing it claims reserves memory or makes a read longer. Only the body
@@ -23,14 +23,17 @@
 //!   whole. One whose length is known needs no such end.
 
 use std::fmt;
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, IoSlice, Read, Write};
 use std::sync::Arc;
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
+use crate::connect::why;
 use crate::host_port::{Target, parse_port, parse_target, whole};
-use crate::sockets::why;
+
+pub mod connect;
+pub mod host_port;
 
 /// The most bytes of the status line and headers, those of 1xx answers included.
 const HEAD_MAX: usize = 8 * 1024;
@@ -248,7 +251,8 @@ pub struct Response {
     pub bytes: u64,
 }
 
-/// Why nothing, or not all, was fetched, for the person.
+/// Why nothing, or not all, was fetched, for the person. The words can quote the server, a length
+/// that is none for example, so a program that keeps answers private must not log them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// No connection, no answer that can be used, or a broken one.
@@ -305,7 +309,7 @@ pub fn secure<S: Read + Write>(
     mut s: S,
     config: Arc<ClientConfig>,
     host: &str,
-) -> Result<StreamOwned<ClientConnection, S>, String> {
+) -> Result<Secure<S>, String> {
     let failed = |e: io::Error| match e.into() {
         Stop::Ended => "the secure connection failed: the server ended it".into(),
         Stop::TimedOut => "Operation timed out".into(),
@@ -318,7 +322,103 @@ pub fn secure<S: Read + Write>(
     while tls.is_handshaking() {
         tls.complete_io(&mut s).map_err(failed)?;
     }
-    Ok(StreamOwned::new(tls, s))
+    Ok(Secure(StreamOwned::new(tls, HalfOpen::new(s))))
+}
+
+/// A connection over TLS, its handshake done ([`secure`]). After a failed write it can still be
+/// read.
+pub struct Secure<S: Read + Write>(StreamOwned<ClientConnection, HalfOpen<S>>);
+
+impl<S: Read + Write> Read for Secure<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl<S: Read + Write> Write for Secure<S> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(bytes)?;
+        self.0.sock.sent()?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()?;
+        self.0.sock.sent()
+    }
+}
+
+/// What `rustls` has for a socket in [`Secure`]. Before each read `rustls` sends what it still
+/// has, and where that fails it does not read. So the first write that fails is kept here for
+/// [`HalfOpen::sent`], and what `rustls` writes from then on is dropped.
+struct HalfOpen<S> {
+    socket: S,
+    /// Nothing more is sent.
+    closed: bool,
+    /// Why, until it was told.
+    why: Option<io::Error>,
+}
+
+impl<S> HalfOpen<S> {
+    fn new(socket: S) -> HalfOpen<S> {
+        HalfOpen {
+            socket,
+            closed: false,
+            why: None,
+        }
+    }
+
+    /// Whether everything written so far went to the socket. The first time it did not, the error
+    /// is the socket's own.
+    fn sent(&mut self) -> io::Result<()> {
+        match self.why.take() {
+            Some(e) => Err(e),
+            None if self.closed => Err(ErrorKind::BrokenPipe.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Does `write` unless one failed before. For a failed one it gives `dropped`, as if all had
+    /// been taken.
+    fn unless_closed<T>(
+        &mut self,
+        dropped: T,
+        write: impl FnOnce(&mut S) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.closed {
+            return Ok(dropped);
+        }
+        match write(&mut self.socket) {
+            Err(e) if e.kind() != ErrorKind::Interrupted => {
+                self.closed = true;
+                self.why = Some(e);
+                Ok(dropped)
+            }
+            done => done,
+        }
+    }
+}
+
+impl<S: Read> Read for HalfOpen<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.socket.read(buf)
+    }
+}
+
+impl<S: Write> Write for HalfOpen<S> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.unless_closed(bytes.len(), |s| s.write(bytes))
+    }
+
+    /// `rustls` gives several records at once, which the socket is to send together.
+    fn write_vectored(&mut self, pieces: &[IoSlice<'_>]) -> io::Result<usize> {
+        let all = pieces.iter().map(|piece| piece.len()).sum();
+        self.unless_closed(all, |s| s.write_vectored(pieces))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.unless_closed((), S::flush)
+    }
 }
 
 /// A connection that is read again, once, where it gives [`ErrorKind::WouldBlock`] though no wait
@@ -350,14 +450,6 @@ pub fn get<S: Read + Write>(
     url: &Url,
     out: &mut impl Write,
 ) -> Result<Response, Failure> {
-    let failed = |stop| {
-        Failure::Failed(match stop {
-            Stop::Ended => format!("{url}: the server closed the connection within the headers"),
-            Stop::TimedOut => format!("{url}: Operation timed out"),
-            Stop::Tls(why) => format!("{}: {why}", url.host.label()),
-            Stop::Broken(why) | Stop::Output(why) => format!("{url}: {why}"),
-        })
-    };
     let request = format!(
         "GET {} HTTP/1.1\r\n\
          Host: {}\r\n\
@@ -366,12 +458,102 @@ pub fn get<S: Read + Write>(
         url.path,
         url.authority()
     );
-    s.write_all(request.as_bytes())
-        .and_then(|()| s.flush())
-        .map_err(|e| failed(e.into()))?;
+    ask(s, url, request.as_bytes(), out).map_err(|fault| match fault {
+        Fault::Tls(why) => Failure::Failed(format!("{}: {why}", url.host.label())),
+        Fault::Other(Failure::Failed(why)) => Failure::Failed(format!("{url}: {why}")),
+        Fault::Other(Failure::CutShort(why)) => Failure::CutShort(format!("{url}: {why}")),
+        Fault::Other(Failure::Output(why)) => Failure::Output(why),
+    })
+}
+
+/// What [`post`] sends. The texts go into the request as they are, so they are only ever the
+/// program's own.
+pub struct Post<'a> {
+    pub agent: &'static str,
+    pub content_type: &'static str,
+    pub accept: &'static str,
+    pub body: &'a [u8],
+}
+
+/// Sends `post` to `url` on the new connection `s`. The body of a 2xx answer goes to `out` as it
+/// comes, each piece before the next is waited for. A redirect is an answer like any other: it is
+/// never followed.
+///
+/// A server may refuse a long request by its headers and close the connection. So the answer is
+/// read even where the request could not be sent whole, and a refusal, any status but 2xx, is the
+/// result. If the sending timed out, this may take the connection's limit a second time.
+///
+/// `out` must not fail with [`ErrorKind::Interrupted`]: that means "again", and it would get the
+/// same piece again. Where only the connection's end ends the body, a connection that another
+/// thread shuts down can look like a whole answer: who does that must remember it.
+///
+/// # Errors
+///
+/// As [`get`]'s, but the words do not say where the server is, neither its URL nor its address:
+/// the caller may have a name of its own for it, and not every reader may know more.
+pub fn post<S: Read + Write>(
+    s: &mut S,
+    url: &Url,
+    post: &Post<'_>,
+    out: &mut impl Write,
+) -> Result<Response, Failure> {
+    let mut request = format!(
+        "POST {} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         User-Agent: {}\r\n\
+         Content-Type: {}\r\n\
+         Accept: {}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        url.path,
+        url.authority(),
+        post.agent,
+        post.content_type,
+        post.accept,
+        post.body.len()
+    )
+    .into_bytes();
+    request.extend(post.body);
+    ask(s, url, &request, out).map_err(|fault| match fault {
+        Fault::Tls(why) => Failure::Failed(why),
+        Fault::Other(failure) => failure,
+    })
+}
+
+/// Why [`ask`] failed, without a word on whose failure it is.
+enum Fault {
+    /// A failure of TLS, which is the host's and not the URL's.
+    Tls(String),
+    Other(Failure),
+}
+
+/// Sends `request` for `url` on `s`, and reads the answer: the rest of [`get`] and [`post`]. Where
+/// the request did not go out whole, only a refusal is taken for its answer. Without one the fault
+/// is that of the sending.
+fn ask<S: Read + Write>(
+    s: &mut S,
+    url: &Url,
+    request: &[u8],
+    out: &mut impl Write,
+) -> Result<Response, Fault> {
+    let failed = |stop| {
+        Fault::Other(Failure::Failed(match stop {
+            Stop::Ended => "the server closed the connection within the headers".into(),
+            Stop::TimedOut => "Operation timed out".into(),
+            Stop::Tls(why) => return Fault::Tls(why),
+            Stop::Broken(why) | Stop::Output(why) => why,
+        }))
+    };
+    let unsent = s.write_all(request).and_then(|()| s.flush()).err();
 
     let mut from = BufReader::with_capacity(BUFFER, ReadOn(s));
-    let head = read_head(&mut from).map_err(failed)?;
+    let head = read_head(&mut from);
+    if let Some(e) = unsent
+        && !matches!(&head, Ok(head) if !(200..300).contains(&head.status))
+    {
+        return Err(failed(e.into()));
+    }
+    let head = head.map_err(failed)?;
     if head.status == 206 {
         let why = "the server sent only a part of it (206)";
         return Err(failed(Stop::Broken(why.into())));
@@ -383,15 +565,15 @@ pub fn get<S: Read + Write>(
                 Framing::Length(all) => format!("{bytes} of {all} bytes"),
                 _ => format!("{bytes} bytes"),
             };
-            match (stop, head.framing) {
+            Fault::Other(match (stop, head.framing) {
                 (Stop::Ended, Framing::Length(_)) => {
-                    Failure::CutShort(format!("{url}: ended early, after {came}"))
+                    Failure::CutShort(format!("ended early, after {came}"))
                 }
-                (Stop::Ended, _) => Failure::Failed(format!("{url}: ended early, after {came}")),
-                (Stop::TimedOut, _) => Failure::Failed(format!("{url}: timed out, after {came}")),
+                (Stop::Ended, _) => Failure::Failed(format!("ended early, after {came}")),
+                (Stop::TimedOut, _) => Failure::Failed(format!("timed out, after {came}")),
                 (Stop::Output(why), _) => Failure::Output(why),
-                (broken, _) => failed(broken),
-            }
+                (broken, _) => return failed(broken),
+            })
         })?;
     }
     Ok(Response {
@@ -639,8 +821,35 @@ pub fn fetch<S: Read + Write>(
     Err(Failure::Failed("too many redirects".into()))
 }
 
+// Errors.
+
+/// The words a tool prints for `e` (ruling L17): `not found`, `permission denied`, `not a
+/// directory`, `is a directory`, `no space`, `exists`, `not empty`, else the error's own text in
+/// lower case (without the Mac's ` (os error N)`).
+#[must_use]
+pub fn reason(e: &io::Error) -> String {
+    match e.kind() {
+        ErrorKind::NotFound => "not found".into(),
+        ErrorKind::PermissionDenied => "permission denied".into(),
+        ErrorKind::NotADirectory => "not a directory".into(),
+        ErrorKind::IsADirectory => "is a directory".into(),
+        ErrorKind::StorageFull => "no space".into(),
+        ErrorKind::AlreadyExists => "exists".into(),
+        ErrorKind::DirectoryNotEmpty => "not empty".into(),
+        _ => {
+            let text = e.to_string();
+            let text = match text.rfind(" (os error ") {
+                Some(i) if text.ends_with(')') => &text[..i],
+                _ => &text,
+            };
+            text.to_lowercase()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::VecDeque;
 
     use super::*;
@@ -872,6 +1081,296 @@ mod tests {
         ] {
             let sent = sent(text);
             assert!(sent.contains(&format!("\r\nHost: {host}\r\n")), "{sent}");
+        }
+    }
+
+    #[test]
+    fn post_sends_its_body_and_length() {
+        let mut s = server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let mut out = Vec::new();
+        let post = Post {
+            agent: "sumi-modeld/0.1",
+            content_type: "application/json",
+            accept: "text/event-stream",
+            body: b"{}",
+        };
+        super::post(&mut s, &url("http://web.test/v1/chat"), &post, &mut out).unwrap();
+        assert_eq!(out, b"ok");
+        assert_eq!(
+            s.got,
+            b"POST /v1/chat HTTP/1.1\r\n\
+              Host: web.test\r\n\
+              User-Agent: sumi-modeld/0.1\r\n\
+              Content-Type: application/json\r\n\
+              Accept: text/event-stream\r\n\
+              Content-Length: 2\r\n\
+              Connection: close\r\n\r\n{}"
+        );
+    }
+
+    /// A question goes to the server it was meant for, and to no other.
+    #[test]
+    fn post_follows_no_redirect() {
+        let mut s = server(
+            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://other.test/\r\n\
+              Content-Length: 4\r\n\r\nmove",
+        );
+        let mut out = Vec::new();
+        let response = super::post(&mut s, &web(), &QUESTION, &mut out).unwrap();
+        assert_eq!((response.status, response.bytes), (307, 0));
+        assert_eq!(response.location.as_deref(), Some("http://other.test/"));
+        assert!(out.is_empty());
+    }
+
+    /// An answer that is written as it is thought of is shown as it is written: each piece is
+    /// handed on before the connection is asked for, and may wait for, the next.
+    #[test]
+    fn pieces_reach_the_output_as_they_come() {
+        let events = RefCell::new(Vec::new());
+        let mut s = Told {
+            pieces: VecDeque::from([
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+                b"3\r\none\r\n",
+                b"3\r\ntwo\r\n",
+                b"0\r\n\r\n",
+            ]),
+            events: &events,
+        };
+        let mut out = Noted(&events);
+        let response = super::post(&mut s, &web(), &QUESTION, &mut out).unwrap();
+        assert_eq!(response.bytes, 6);
+        assert_eq!(
+            events.into_inner(),
+            ["read", "read", "one", "read", "two", "read"]
+        );
+    }
+
+    /// A server that takes `room` bytes, and then each write fails with `kind`.
+    struct Choked<'a> {
+        server: Server<'a>,
+        room: usize,
+        kind: ErrorKind,
+    }
+
+    impl Read for Choked<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.server.read(buf)
+        }
+    }
+
+    impl Write for Choked<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let n = bytes.len().min(self.room);
+            self.room -= n;
+            match n {
+                0 => Err(self.kind.into()),
+                n => self.server.write(&bytes[..n]),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What [`post`] gives where the server takes only a part of the request and then breaks the
+    /// pipe, and what it wrote.
+    fn choked(answer: &[u8], fails: Option<ErrorKind>) -> (Result<Response, Failure>, Vec<u8>) {
+        let mut out = Vec::new();
+        let mut s = Choked {
+            server: Server {
+                fails,
+                ..server(answer)
+            },
+            room: 100,
+            kind: ErrorKind::BrokenPipe,
+        };
+        let result = super::post(&mut s, &web(), &QUESTION, &mut out);
+        assert_eq!(s.server.got.len(), 100);
+        (result, out)
+    }
+
+    /// A server that refuses a request by its headers need not read the rest.
+    #[test]
+    fn an_early_refusal_is_the_answer() {
+        for (answer, status) in [
+            (
+                "HTTP/1.1 413 Too Long\r\nContent-Length: 4\r\n\r\nlong",
+                413,
+            ),
+            ("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 401 No\r\n\r\n", 401),
+            ("HTTP/1.1 307 Go\r\nLocation: /b\r\n\r\n", 307),
+        ] {
+            let (result, out) = choked(answer.as_bytes(), Some(ErrorKind::ConnectionReset));
+            let response = result.unwrap();
+            assert_eq!((response.status, response.bytes), (status, 0));
+            assert!(out.is_empty());
+        }
+    }
+
+    /// Nothing better is known then than why the request could not be sent. A page for a request
+    /// that did not come whole answers something else.
+    #[test]
+    fn a_failed_write_without_a_refusal_is_the_failure() {
+        for (answer, fails) in [
+            ("", None),
+            ("", Some(ErrorKind::ConnectionReset)),
+            ("", Some(ErrorKind::TimedOut)),
+            ("HTTP/1.1 413 Too", None),
+            ("SSH-2.0-OpenSSH_9.9\r\n", None),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", None),
+            ("HTTP/1.1 204 No Content\r\n\r\n", None),
+            ("HTTP/1.1 206 Part\r\n\r\nhello", None),
+        ] {
+            let (result, out) = choked(answer.as_bytes(), fails);
+            let why = Failure::Failed("broken pipe".into());
+            assert_eq!(result, Err(why), "{answer:?}");
+            assert!(out.is_empty(), "{answer:?}");
+        }
+    }
+
+    /// The first failure is told once, as it was. Nothing reaches the socket after it, also when
+    /// it would take it again, as that would leave a gap; but it is still read.
+    #[test]
+    fn a_half_open_connection_sends_nothing_after_a_failure() {
+        let mut s = HalfOpen::new(Choked {
+            server: server(b"no"),
+            room: 3,
+            kind: ErrorKind::TimedOut,
+        });
+        let pieces = [IoSlice::new(b"d"), IoSlice::new(b"ef")];
+        assert_eq!(s.write(b"abcd").unwrap(), 3);
+        s.sent().unwrap();
+        assert_eq!(s.write_vectored(&pieces).unwrap(), 3);
+        s.socket.room = 100;
+        assert_eq!(s.write(b"g").unwrap(), 1);
+        assert_eq!(s.write_vectored(&pieces).unwrap(), 3);
+        s.flush().unwrap();
+        assert_eq!(s.sent().unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(s.sent().unwrap_err().kind(), ErrorKind::BrokenPipe);
+        assert_eq!(s.socket.server.got, b"abc");
+        assert_eq!(io::read_to_string(s).unwrap(), "no");
+    }
+
+    /// Records that `rustls` gives at once go to the socket at once.
+    #[test]
+    fn a_half_open_connection_sends_pieces_together() {
+        struct Together(Vec<usize>);
+        impl Write for Together {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.write_vectored(&[IoSlice::new(bytes)])
+            }
+
+            fn write_vectored(&mut self, pieces: &[IoSlice<'_>]) -> io::Result<usize> {
+                self.0.push(pieces.len());
+                Ok(pieces.iter().map(|piece| piece.len()).sum())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut s = HalfOpen::new(Together(Vec::new()));
+        let pieces = [IoSlice::new(b"a"), IoSlice::new(b"bc")];
+        assert_eq!(s.write_vectored(&pieces).unwrap(), 3);
+        assert_eq!(s.socket.0, [2]);
+    }
+
+    /// The caller knows the server by a name of its own, and may not tell where it is.
+    #[test]
+    fn a_failed_post_does_not_say_where() {
+        const HEAD: &str = "HTTP/1.1 200 OK\r\n";
+        let nine = format!("{HEAD}Content-Length: 9\r\n\r\nhello");
+        let chunked = format!("{HEAD}Transfer-Encoding: chunked\r\n\r\n5\r\nhel");
+        let silent = Some(ErrorKind::TimedOut);
+        let failed = |why: &str| Failure::Failed(why.into());
+        let to = url("https://10.0.2.2:8080/v1");
+        for (answer, fails, why) in [
+            (
+                "",
+                None,
+                failed("the server closed the connection without an answer"),
+            ),
+            (
+                HEAD,
+                None,
+                failed("the server closed the connection within the headers"),
+            ),
+            (HEAD, silent, failed("Operation timed out")),
+            ("no\r\n", None, failed("not an HTTP/1 answer")),
+            (
+                "HTTP/1.1 206 Part\r\n\r\n",
+                None,
+                failed("the server sent only a part of it (206)"),
+            ),
+            (&nine, silent, failed("timed out, after 5 of 9 bytes")),
+            (
+                &nine,
+                None,
+                Failure::CutShort("ended early, after 5 of 9 bytes".into()),
+            ),
+            (&chunked, None, failed("ended early, after 3 bytes")),
+        ] {
+            let mut s = Server {
+                fails,
+                ..server(answer.as_bytes())
+            };
+            let result = super::post(&mut s, &to, &QUESTION, &mut Vec::new());
+            assert_eq!(result, Err(why), "{answer:?}");
+        }
+        let mut s = Broken(b"", rustls::Error::DecryptError);
+        assert_eq!(
+            super::post(&mut s, &to, &QUESTION, &mut Vec::new()),
+            Err(failed(
+                "the secure connection failed: cannot decrypt peer's message"
+            ))
+        );
+    }
+
+    const QUESTION: Post<'_> = Post {
+        agent: "sumi-modeld/0.1",
+        content_type: "application/json",
+        accept: "text/event-stream",
+        body: b"{}",
+    };
+
+    /// A server that gives one of the `pieces` a read, and tells `events` of each.
+    struct Told<'a> {
+        pieces: VecDeque<&'static [u8]>,
+        events: &'a RefCell<Vec<String>>,
+    }
+
+    impl Read for Told<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.events.borrow_mut().push("read".into());
+            let piece = self.pieces.pop_front().unwrap_or_default();
+            buf[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        }
+    }
+
+    impl Write for Told<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An output that tells of each piece it gets.
+    struct Noted<'a>(&'a RefCell<Vec<String>>);
+
+    impl Write for Noted<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let piece = String::from_utf8(bytes.to_vec()).unwrap();
+            self.0.borrow_mut().push(piece);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 
@@ -1696,5 +2195,33 @@ mod tests {
             fetch(&web(), connect, &mut Vec::new()),
             Err(Failure::Failed("no way".into()))
         );
+    }
+
+    // Errors.
+
+    /// Every kind the tools name gets its word (ruling L17, Task 5 M1); any other error is its
+    /// own text, lower-cased, without the OS's ` (os error N)`.
+    #[test]
+    fn reasons_name_every_kind() {
+        for (kind, word) in [
+            (ErrorKind::NotFound, "not found"),
+            (ErrorKind::PermissionDenied, "permission denied"),
+            (ErrorKind::NotADirectory, "not a directory"),
+            (ErrorKind::IsADirectory, "is a directory"),
+            (ErrorKind::StorageFull, "no space"),
+            (ErrorKind::AlreadyExists, "exists"),
+            (ErrorKind::DirectoryNotEmpty, "not empty"),
+        ] {
+            assert_eq!(reason(&io::Error::from(kind)), word, "{kind:?}");
+        }
+        assert_eq!(
+            reason(&io::Error::other("Device Gone (os error 19)")),
+            "device gone"
+        );
+        assert_eq!(reason(&io::Error::other("Odd (os error")), "odd (os error");
+        // A raw OS error of another kind: its text, without the number.
+        let raw = reason(&io::Error::from_raw_os_error(5));
+        assert!(!raw.contains("os error"), "{raw}");
+        assert_eq!(raw, raw.to_lowercase());
     }
 }

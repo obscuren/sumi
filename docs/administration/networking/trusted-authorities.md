@@ -10,7 +10,7 @@ order: 40
 sources:
   - user-std/sumi-tls/src/
   - user-std/tools/src/fetch.rs
-  - user-std/tools/src/http.rs
+  - user-std/sumi-http/src/
   - user-std/tools/src/bin/fetch.rs
   - user-std/tools/src/bin/tee.rs
   - user-std/tools/src/bin/sudo.rs

@@ -44,7 +44,7 @@ mod sumi {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rustls::{ClientConfig, ClientConnection, StreamOwned};
+    use rustls::ClientConfig;
     use tools::fetch::{Network, Options, Unfinished};
 
     /// Does what `options` says.
@@ -73,7 +73,7 @@ mod sumi {
 
     impl Network for Web {
         type Stream = TcpStream;
-        type Secure = StreamOwned<ClientConnection, TcpStream>;
+        type Secure = tools::http::Secure<TcpStream>;
 
         fn resolve(&mut self, name: &str) -> io::Result<Vec<Ipv4Addr>> {
             tools::sockets::resolve(name)

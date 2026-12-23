@@ -5,9 +5,22 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::thread;
 
 use rustls::{ClientConfig, RootCertStore};
-use tools::http::{self, Failure, Response, Url};
+use sumi_http::{Failure, Post, Response, Url};
 
 use super::*;
+
+/// The configuration of a client that trusts the test authority.
+fn trusting() -> Arc<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    let ca = CertificateDer::from_pem_slice(test_file!("root-a.pem")).unwrap();
+    roots.add(ca).unwrap();
+    let config = ClientConfig::builder_with_provider(sumi_tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(config)
+}
 
 /// What `fetch` gets, or says, of `path` on `port`, and what the server logs. The port is only
 /// this Mac's: any free one is asked for.
@@ -17,20 +30,12 @@ fn fetch(port: u16, path: &str) -> (Result<Vec<u8>, String>, String) {
     let to = listener.local_addr().unwrap();
     let serving = thread::spawn(move || Server::new(site).serve(listener.accept().unwrap().0));
 
-    let mut roots = RootCertStore::empty();
-    let ca = CertificateDer::from_pem_slice(test_file!("root-a.pem")).unwrap();
-    roots.add(ca).unwrap();
-    let config = ClientConfig::builder_with_provider(sumi_tls::provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
     let client = TcpStream::connect(to).unwrap();
     client.set_read_timeout(Some(CLIENT_WAIT)).unwrap();
-    let got = http::secure(client, Arc::new(config), "127.0.0.1").and_then(|mut stream| {
+    let got = sumi_http::secure(client, trusting(), "127.0.0.1").and_then(|mut stream| {
         let url = Url::parse(&format!("https://127.0.0.1:{port}{path}")).unwrap();
         let mut page = Vec::new();
-        match http::get(&mut stream, &url, &mut page) {
+        match sumi_http::get(&mut stream, &url, &mut page) {
             Ok(Response { status: 200, .. }) => Ok(page),
             Ok(other) => Err(format!("{} {}", other.status, other.reason)),
             Err(Failure::Failed(why)) => Err(why),
@@ -102,4 +107,78 @@ fn an_end_without_tlss_own_is_early() {
     let why = "https://127.0.0.1:8448/hello: ended early, after 12 bytes";
     assert_eq!(got, Err(why.into()));
     assert!(log.starts_with("8448 /hello: 12 bytes in "), "{log}");
+}
+
+/// A connection that takes `room` bytes, and then each write breaks the pipe.
+struct Choked {
+    stream: TcpStream,
+    room: usize,
+}
+
+impl Read for Choked {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Choked {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = bytes.len().min(self.room);
+        self.room -= n;
+        match n {
+            0 => Err(ErrorKind::BrokenPipe.into()),
+            n => self.stream.write(&bytes[..n]),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// `rustls` sends what is left before it reads, so it would meet the failed write again. The
+/// server here answers when it has the start of the question, and gets no more than that.
+#[test]
+fn an_early_refusal_comes_through_tls() {
+    let broken = || Err(Failure::Failed("broken pipe".into()));
+    for (answer, expected) in [
+        ("HTTP/1.1 413 Too Long\r\n\r\nlong", Ok(413)),
+        ("HTTP/1.1 200 OK\r\n\r\nhello", broken()),
+        ("", broken()),
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let to = listener.local_addr().unwrap();
+        let serving = thread::spawn(move || {
+            let socket = listener.accept().unwrap().0;
+            socket.set_read_timeout(Some(CLIENT_WAIT)).unwrap();
+            let config = Server::new(&SITES[0]).config;
+            let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), socket);
+            assert!(stream.read(&mut [0; 1024]).unwrap() > 0);
+            stream.write_all(answer.as_bytes()).unwrap();
+            stream.conn.send_close_notify();
+            stream.flush().unwrap();
+            stream.sock.shutdown(Shutdown::Write).unwrap();
+            while matches!(stream.sock.read(&mut [0; 1024]), Ok(1..)) {}
+        });
+
+        let stream = TcpStream::connect(to).unwrap();
+        stream.set_read_timeout(Some(CLIENT_WAIT)).unwrap();
+        // The handshake, and a record or two of the question.
+        let room = 40_000;
+        let mut client =
+            sumi_http::secure(Choked { stream, room }, trusting(), "127.0.0.1").unwrap();
+        let question = Post {
+            agent: "sumi-modeld/0.1",
+            content_type: "application/json",
+            accept: "text/event-stream",
+            body: &[b' '; 256 << 10],
+        };
+        let mut out = Vec::new();
+        let url = Url::parse("https://127.0.0.1/v1").unwrap();
+        let result = sumi_http::post(&mut client, &url, &question, &mut out);
+        assert_eq!(result.map(|response| response.status), expected, "{answer}");
+        assert!(out.is_empty(), "{answer}");
+        drop(client);
+        serving.join().unwrap();
+    }
 }

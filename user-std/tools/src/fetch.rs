@@ -27,16 +27,17 @@
 //! The sockets themselves, `std::net`'s, and `sumi-tls`'s files are in the binary.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+pub use sumi_http::connect::Network;
+use sumi_http::connect::connect;
+
 use crate::host_port::parse_timeout;
 use crate::http::{Failure, Url, file_name};
 use crate::platform;
-use crate::sockets::{addresses, why};
 
 // Reading.
 
@@ -96,45 +97,6 @@ pub fn parse(args: &sumi_args::Parsed) -> Result<Options, String> {
 }
 
 // The run.
-
-/// What makes connections.
-pub trait Network {
-    /// A TCP connection. A read or write that waits for longer than the limit it was made with
-    /// fails with [`io::ErrorKind::TimedOut`] or [`io::ErrorKind::WouldBlock`].
-    type Stream: Read + Write;
-    /// The same over TLS.
-    type Secure: Read + Write;
-
-    /// The addresses of `name`.
-    ///
-    /// # Errors
-    ///
-    /// [`io::ErrorKind::NotFound`] or [`io::ErrorKind::InvalidInput`] if there is no such host;
-    /// anything else means that it could not be found out.
-    fn resolve(&mut self, name: &str) -> io::Result<Vec<Ipv4Addr>>;
-
-    /// Connects to `to` within `limit`, which then holds for each wait on the connection.
-    ///
-    /// # Errors
-    ///
-    /// Why it did not.
-    fn connect(&mut self, to: SocketAddrV4, limit: Duration) -> io::Result<Self::Stream>;
-
-    /// Reads whom to trust: only the authorities in the file `ca_cert`, or those of the system.
-    ///
-    /// # Errors
-    ///
-    /// Why that cannot be known, for the person.
-    fn trust(&mut self, ca_cert: Option<&Path>) -> Result<(), String>;
-
-    /// Makes `stream` a secure connection with `host`, its handshake done. [`Network::trust`]
-    /// came before.
-    ///
-    /// # Errors
-    ///
-    /// Why it is none, for the person, without the host.
-    fn secure(&mut self, stream: Self::Stream, host: &str) -> Result<Self::Secure, String>;
-}
 
 /// Does what `options` says, a file's name being relative to `folder`: the exit code. Only the
 /// page goes to `stdout`; messages go to `said`. What Ctrl+C is to clear up is in `unfinished`.
@@ -219,61 +181,6 @@ fn save(
         .finish()
         .map_err(|e| Failure::Output(crate::reason(&e)))?;
     Ok(response.bytes)
-}
-
-/// A connection to a server.
-enum Connection<N: Network> {
-    Plain(N::Stream),
-    Secure(N::Secure),
-}
-
-impl<N: Network> Read for Connection<N> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Connection::Plain(s) => s.read(buf),
-            Connection::Secure(s) => s.read(buf),
-        }
-    }
-}
-
-impl<N: Network> Write for Connection<N> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self {
-            Connection::Plain(s) => s.write(bytes),
-            Connection::Secure(s) => s.write(bytes),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Connection::Plain(s) => s.flush(),
-            Connection::Secure(s) => s.flush(),
-        }
-    }
-}
-
-/// Connects to the first address of `url`'s host that takes it. For `https` the connection is
-/// then made secure, and if that fails no other address is tried.
-fn connect<N: Network>(
-    network: &mut N,
-    url: &Url,
-    limit: Duration,
-) -> Result<Connection<N>, String> {
-    let mut failed = String::new();
-    for addr in addresses(url.host(), |name| network.resolve(name))? {
-        match network.connect(SocketAddrV4::new(addr, url.port()), limit) {
-            Ok(stream) if url.secure() => {
-                let host = url.host().label();
-                let secured = network.secure(stream, &host);
-                return secured
-                    .map(Connection::Secure)
-                    .map_err(|why| format!("{host}: {why}"));
-            }
-            Ok(stream) => return Ok(Connection::Plain(stream)),
-            Err(e) => failed = format!("{url}: cannot connect to {addr}: {}", why(&e)),
-        }
-    }
-    Err(failed)
 }
 
 // The output.
@@ -473,8 +380,8 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::fs;
-    use std::io::ErrorKind;
-    use std::net::{TcpListener, TcpStream};
+    use std::io::{ErrorKind, Read};
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, mpsc};
@@ -484,7 +391,7 @@ mod tests {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use rustls::version::{TLS12, TLS13};
     use rustls::{
-        ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+        ClientConfig, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
         SupportedProtocolVersion,
     };
 
@@ -1537,7 +1444,7 @@ mod tests {
 
     impl Network for Loopback {
         type Stream = TcpStream;
-        type Secure = StreamOwned<ClientConnection, TcpStream>;
+        type Secure = http::Secure<TcpStream>;
 
         fn resolve(&mut self, _: &str) -> io::Result<Vec<Ipv4Addr>> {
             Ok(vec![Ipv4Addr::LOCALHOST])

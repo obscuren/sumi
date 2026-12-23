@@ -285,6 +285,8 @@ sumi-args = { path = "../sumi-args" }
 # for what `std::net` cannot ask them. Its types and errors on the Mac too, where the host tests
 # read and show them; its system calls only on Sumi.
 sumi-net = { path = "../../crates/sumi-net" }
+# `fetch`'s HTTP, and what `ping` and `nc` read and say as it does.
+sumi-http = { path = "../sumi-http" }
 # `fetch` over `https` (phase 12 https design §5.5): `sumi-tls` says whom to trust, and `rustls`
 # makes the connection, with the features `sumi-tls` gives it.
 sumi-tls = { path = "../sumi-tls" }

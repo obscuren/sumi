@@ -53,6 +53,7 @@ members = [
     "sumi-ui",
     "sumi-exchange",
     "sumi-glyphs",
+    "sumi-http",
     "sumi-posix",
     "sumi-term",
     "sumi-tls",
@@ -89,6 +90,7 @@ default-members = [
     "sumi-ui",
     "sumi-exchange",
     "sumi-glyphs",
+    "sumi-http",
     "sumi-term",
     "sumi-tls",
     "tlsfake",
@@ -168,6 +170,10 @@ strip = "symbols"
 codegen-units = 1
 
 [profile.release.package.sumi-args]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.sumi-http]
 opt-level = "z"
 codegen-units = 1
 

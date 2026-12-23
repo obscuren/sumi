@@ -25,6 +25,7 @@ sources:
   - user-std/tools/src/host.rs
   - user-std/tools/src/bin/host.rs
   - user-std/tools/src/net/
+  - user-std/sumi-http/src/host_port.rs
 ---
 
 # How names are resolved

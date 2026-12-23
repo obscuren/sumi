@@ -1025,6 +1025,15 @@ name = "sumi-graphics"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-http"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "sumi-proto",
+ "sumi-tls",
+]
+
+[[package]]
 name = "sumi-input"
 version = "0.1.0"
 dependencies = [
@@ -1289,8 +1298,8 @@ name = "tlsfake"
 version = "0.1.0"
 dependencies = [
  "rustls",
+ "sumi-http",
  "sumi-tls",
- "tools",
 ]
 
 [[package]]
@@ -1344,6 +1353,7 @@ dependencies = [
  "sumi-accounts",
  "sumi-args",
  "sumi-config",
+ "sumi-http",
  "sumi-net",
  "sumi-proto",
  "sumi-recovery",

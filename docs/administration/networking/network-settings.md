@@ -17,6 +17,7 @@ sources:
   - user-std/netd/src/tests.rs
   - user-std/netd/src/sockets.rs
   - user-std/tools/src/net/
+  - user-std/sumi-http/src/host_port.rs
   - user-std/tools/src/bin/net.rs
   - user-std/tools/src/bin/ifconfig.rs
   - user-std/privd/src/lib.rs

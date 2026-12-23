@@ -14,7 +14,7 @@ sources:
   - user-std/tools/src/host.rs
   - user-std/tools/src/nc.rs
   - user-std/tools/src/fetch.rs
-  - user-std/tools/src/http.rs
+  - user-std/sumi-http/src/
   - user-std/tools/src/bin/net.rs
   - user-std/tools/src/bin/ping.rs
   - user-std/tools/src/bin/host.rs

@@ -31,7 +31,7 @@ sources:
   - user-std/stdnet/src/main.rs
   - user-std/tools/src/bin/nc.rs
   - user-std/tools/src/bin/fetch.rs
-  - user-std/tools/src/http.rs
+  - user-std/sumi-http/src/
   - user-std/sumi-tls/src/
   - user-std/sumi-tls/Cargo.toml
   - crates/sumi-config/src/session_view.rs
@@ -349,7 +349,8 @@ Some things to know.
   certificates and no check for revoked ones. `sumi-tls` is only for connections
   that a program makes, not for a server.
 
-[`fetch`](../../../user-std/tools/src/http.rs) uses the library this way (`secure`).
+`fetch` uses the library this way, in
+[`sumi-http`](../../../user-std/sumi-http/src/lib.rs) (`secure`).
 The messages are in [Network commands](../../reference/networking/network-commands.md#fetch).
 How administrators change the files is in
 [Decide whom programs trust for https](../../administration/networking/trusted-authorities.md).
