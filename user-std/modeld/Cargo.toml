@@ -1,0 +1,23 @@
+[package]
+name = "modeld"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The model service (assistant design §4.1): holds the connection to a language model for programs
+# that may not, and serves `/svc/model`. What it decides (the administrator's list of models, the
+# form of a question and its answer, the limits) is a library with no system calls, host-tested.
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# The messages and limits of `/svc/model`.
+sumi-proto = { path = "../../crates/sumi-proto" }
+# A model's address, and the request that a `chat::Reader` reads the answer of.
+sumi-http = { path = "../sumi-http" }
+# `/etc/models.toml`, as `sumi-bundle` reads its files.
+toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+# Questions and answers, read as `Value`: no derive.
+serde_json = { version = "1", default-features = false, features = ["std"] }

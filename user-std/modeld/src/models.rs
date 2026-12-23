@@ -1,0 +1,713 @@
+//! `/etc/models.toml`: the models an administrator lists.
+//!
+//! ```toml
+//! default = "mac"
+//!
+//! [model.mac]
+//! kind = "chat-completions"
+//! address = "http://10.0.2.2:8081/v1"
+//! model = "Qwen3.8-27B-MLX-4bit"
+//! place = "My Mac"
+//! plain_http = true
+//! ```
+//!
+//! - The name (`mac`) is 1 to [`NAME_MAX`] small letters, digits and hyphens.
+//! - `kind` says how the server is spoken to. `chat-completions` is the only one.
+//! - `address` is where the server's interface starts, without `/chat/completions`.
+//! - `model` is what the server calls the model.
+//! - `place` is the computer it runs on, for the person who asks: at most [`PLACE_MAX`] bytes, and no
+//!   characters that cannot be shown.
+//! - `plain_http` (false unless given) allows an `http` address, and only one that stays on this
+//!   machine: `localhost`, 127.0.0.0/8, or 10.0.2.2, which is QEMU's host.
+//!
+//! A model that is listed wrongly is kept with the reason and leaves the others alone. A key that
+//! is not known is an error, so that nobody believes that a password in this file is used, or safe.
+//!
+//! **The reasons are for whoever asks a model**, not only for the administrator. So they quote
+//! nothing of the file but a good name: they give the line instead.
+
+use sumi_http::Url;
+use sumi_http::host_port::Target;
+use sumi_proto::model::{MODELS_MAX, Model, NAME_MAX, PLACE_MAX};
+use toml::de::{DeTable, DeValue};
+
+use crate::is_unseen;
+
+/// The longest file that is read, in bytes.
+pub const FILE_MAX: usize = 64 * 1024;
+
+/// The one `kind` there is.
+const CHAT_COMPLETIONS: &str = "chat-completions";
+/// The Mac or PC that QEMU runs on, as its guest sees it.
+const QEMU_HOST: Target = Target::Addr([10, 0, 2, 2]);
+
+/// A model that can be asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// What a client calls it.
+    pub name: String,
+    /// Where questions go: the file's address with `/chat/completions` added.
+    pub address: Url,
+    /// What the server calls it.
+    pub model: String,
+    /// The computer it runs on, for a person.
+    pub place: String,
+    /// It runs on this computer.
+    pub here: bool,
+}
+
+/// The administrator's list. An empty one is that of a missing file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct List {
+    /// At most [`MODELS_MAX`], in the file's order, no two with one name.
+    entries: Vec<Entry>,
+    /// The names of the entries that cannot be used, each with the reason.
+    bad: Vec<(String, String)>,
+    /// The name of an entry, or why there is no default although the file names one.
+    default: Option<Result<String, String>>,
+}
+
+/// What [`List::find`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found<'a> {
+    Good(&'a Entry),
+    /// It is listed, or is the default, but cannot be used. Why, for the person who asks.
+    Bad(&'a str),
+    /// There is no such model. For the default: the file names none.
+    None,
+}
+
+impl List {
+    /// Reads the file's `text`.
+    ///
+    /// # Errors
+    ///
+    /// Why nothing in it can be used, for the person who asks a model.
+    pub fn parse(text: &str) -> Result<List, String> {
+        if text.len() > FILE_MAX {
+            return Err("the list of models is longer than 64 KiB".into());
+        }
+        // Of the byte `at`, counted from 1.
+        let line = |at: usize| 1 + text.bytes().take(at).filter(|&b| b == b'\n').count();
+        let file = DeTable::parse(text).map_err(|e| {
+            let at = e.span().map_or(0, |span| span.start);
+            format!("the list of models cannot be read at line {}", line(at))
+        })?;
+
+        let mut list = List::default();
+        let mut default = None;
+        for (key, value) in file.get_ref() {
+            match (key.get_ref().as_ref(), value.get_ref()) {
+                ("default", value) => default = Some(value.as_str()),
+                ("model", DeValue::Table(models)) => {
+                    // The table is in the order of the names.
+                    let mut models: Vec<_> = models.iter().collect();
+                    models.sort_by_key(|(name, _)| name.span().start);
+                    for (name, value) in models {
+                        list.add(
+                            name.get_ref(),
+                            line(name.span().start),
+                            value.get_ref(),
+                            &line,
+                        );
+                    }
+                }
+                ("model", _) => {
+                    return Err("the list of models: model is not a table".into());
+                }
+                _ => {
+                    return Err(format!(
+                        "the list of models has a key that is not known, in line {}",
+                        line(key.span().start)
+                    ));
+                }
+            }
+        }
+        list.default = default.map(|name| {
+            let name = name.ok_or("default is not a text")?;
+            match list.named(name) {
+                Found::Good(entry) => Ok(entry.name.clone()),
+                Found::Bad(why) => Err(why.into()),
+                Found::None if is_name(name) => {
+                    Err(format!("the default model, {name}, is not in the list"))
+                }
+                Found::None => Err("the default model is not in the list".into()),
+            }
+        });
+        Ok(list)
+    }
+
+    /// The models that can be asked, in the file's order. They always fit in a
+    /// [`Models`](sumi_proto::model::Models).
+    #[must_use]
+    pub fn models(&self) -> Vec<Model> {
+        let default = match &self.default {
+            Some(Ok(name)) => Some(name),
+            _ => None,
+        };
+        self.entries
+            .iter()
+            .map(|entry| Model {
+                name: entry.name.clone(),
+                place: entry.place.clone(),
+                here: entry.here,
+                default: default == Some(&entry.name),
+            })
+            .collect()
+    }
+
+    /// The model `name`, or the default if that is empty.
+    #[must_use]
+    pub fn find(&self, name: &str) -> Found<'_> {
+        match &self.default {
+            _ if !name.is_empty() => self.named(name),
+            Some(Ok(default)) => self.named(default),
+            Some(Err(why)) => Found::Bad(why),
+            None => Found::None,
+        }
+    }
+
+    /// The entry with exactly this name, which can be a bad one.
+    fn named(&self, name: &str) -> Found<'_> {
+        if let Some(entry) = self.entries.iter().find(|entry| entry.name == name) {
+            return Found::Good(entry);
+        }
+        match self.bad.iter().find(|(bad, _)| bad == name) {
+            Some((_, why)) => Found::Bad(why),
+            None => Found::None,
+        }
+    }
+
+    /// Adds the entry `name`, which stands in line `at`, to the good or the bad ones. `line` gives
+    /// the line of a byte.
+    fn add(&mut self, name: &str, at: usize, value: &DeValue, line: &dyn Fn(usize) -> usize) {
+        let entry = if !is_name(name) {
+            Err(format!(
+                "line {at}: a model's name is 1 to {NAME_MAX} small letters, digits and hyphens"
+            ))
+        } else if self.entries.len() == MODELS_MAX {
+            Err(format!("{name}: only {MODELS_MAX} models can be listed"))
+        } else {
+            read_entry(name, value, line).map_err(|why| format!("{name}: {why}"))
+        };
+        match entry {
+            Ok(entry) => self.entries.push(entry),
+            Err(why) => self.bad.push((name.into(), why)),
+        }
+    }
+}
+
+fn is_name(name: &str) -> bool {
+    let good = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    (1..=NAME_MAX).contains(&name.len()) && name.bytes().all(good)
+}
+
+/// Reads the keys of the entry `name`. The error does not name it.
+fn read_entry(name: &str, value: &DeValue, line: &dyn Fn(usize) -> usize) -> Result<Entry, String> {
+    let keys = value.as_table().ok_or("it is not a table of keys")?;
+    let (mut kind, mut address, mut model, mut place) = (None, None, None, None);
+    let mut plain_http = false;
+    for (key, value) in keys {
+        let (name, value) = (key.get_ref().as_ref(), value.get_ref());
+        let text = match name {
+            "kind" => &mut kind,
+            "address" => &mut address,
+            "model" => &mut model,
+            "place" => &mut place,
+            "plain_http" => {
+                plain_http = value
+                    .as_bool()
+                    .ok_or("plain_http is neither true nor false")?;
+                continue;
+            }
+            _ => {
+                let line = line(key.span().start);
+                return Err(format!("line {line} has a key that is not known"));
+            }
+        };
+        *text = Some(
+            value
+                .as_str()
+                .ok_or_else(|| format!("{name} is not a text"))?,
+        );
+    }
+    let given = |text: Option<&str>, key: &str| {
+        text.filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{key} is missing"))
+    };
+    let (kind, address) = (given(kind, "kind")?, given(address, "address")?);
+    let (model, place) = (given(model, "model")?, given(place, "place")?);
+
+    if kind != CHAT_COMPLETIONS {
+        return Err(format!("kind can only be {CHAT_COMPLETIONS}"));
+    }
+    if place.len() > PLACE_MAX {
+        return Err(format!("place is longer than {PLACE_MAX} bytes"));
+    }
+    if place.contains(|c: char| c.is_control() || is_unseen(c)) {
+        return Err("place has characters that cannot be shown".into());
+    }
+    if address.contains(['?', '#']) {
+        return Err("address cannot have a ? or a #".into());
+    }
+    // `Url`'s own words quote the address.
+    let address = Url::parse(&format!(
+        "{}/chat/completions",
+        address.trim_end_matches('/')
+    ))
+    .map_err(|_| "address is not an http:// or https:// address that can be used")?;
+    let here = is_here(address.host());
+    if !address.secure() {
+        if !here && *address.host() != QEMU_HOST {
+            return Err("plain http is not allowed for this address".into());
+        }
+        if !plain_http {
+            return Err("an http address needs plain_http = true".into());
+        }
+    }
+    Ok(Entry {
+        name: name.into(),
+        address,
+        model,
+        place,
+        here,
+    })
+}
+
+/// Whether `host` is this computer. `dnsd` gives `localhost` itself, whatever the network says.
+fn is_here(host: &Target) -> bool {
+    match host {
+        Target::Addr(addr) => addr[0] == 127,
+        Target::Name(name) => name.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sumi_proto::model::{Models, WHY_MAX};
+
+    use super::*;
+
+    /// One entry, `m`, with the keys `body`.
+    fn entry(body: &str) -> List {
+        List::parse(&format!("[model.m]\n{body}")).unwrap()
+    }
+
+    /// One good entry, `m`, but for its address.
+    fn list(address: &str, plain_http: bool) -> List {
+        entry(&format!(
+            "kind = \"chat-completions\"\naddress = {address:?}\nmodel = \"q\"\nplace = \"My Mac\"\n\
+             plain_http = {plain_http}\n"
+        ))
+    }
+
+    /// A good entry of the name `name`, which may need quotes.
+    fn good(name: &str) -> String {
+        format!(
+            "[model.{name}]\nkind = \"chat-completions\"\naddress = \"https://gpu.test/v1\"\n\
+             model = \"q\"\nplace = \"The GPU\"\n"
+        )
+    }
+
+    fn why<'a>(list: &'a List, name: &str) -> &'a str {
+        match list.find(name) {
+            Found::Bad(why) => why,
+            other => panic!("{name:?}: {other:?}"),
+        }
+    }
+
+    /// The list's models, after a round trip through the message that carries them.
+    fn models(list: &List) -> Vec<Model> {
+        let models = Models {
+            models: list.models(),
+        };
+        let mut buf = vec![0; sumi_proto::HEADER_LEN + 8 * 1024];
+        let n = models.encode(&mut buf).expect("a list always encodes");
+        assert_eq!(Models::decode(&buf[..n]), Ok(models.clone()));
+        models.models
+    }
+
+    fn names(list: &List) -> Vec<String> {
+        models(list).into_iter().map(|m| m.name).collect()
+    }
+
+    #[test]
+    fn the_file_of_the_design_is_read() {
+        let list = List::parse(
+            r#"default = "mac"
+
+[model.mac]
+kind = "chat-completions"
+address = "http://10.0.2.2:8081/v1"
+model = "Qwen3.8-27B-MLX-4bit"
+place = "My Mac"
+plain_http = true
+"#,
+        )
+        .unwrap();
+        let mac = Entry {
+            name: "mac".into(),
+            address: Url::parse("http://10.0.2.2:8081/v1/chat/completions").unwrap(),
+            model: "Qwen3.8-27B-MLX-4bit".into(),
+            place: "My Mac".into(),
+            here: false,
+        };
+        assert_eq!(list.find("mac"), Found::Good(&mac));
+        assert_eq!(list.find(""), Found::Good(&mac));
+        assert_eq!(list.find("Mac"), Found::None);
+        assert_eq!(
+            models(&list),
+            [Model {
+                name: "mac".into(),
+                place: "My Mac".into(),
+                here: false,
+                default: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn an_empty_file_lists_nothing() {
+        for list in [
+            List::default(),
+            List::parse("# none yet\n[model]\n").unwrap(),
+        ] {
+            assert_eq!(models(&list), []);
+            assert_eq!(list.find("m"), Found::None);
+            assert_eq!(list.find(""), Found::None);
+        }
+    }
+
+    #[test]
+    fn plain_http_is_for_this_machine_and_the_qemu_host() {
+        for good in [
+            "http://127.0.0.1:8081/v1",
+            "http://127.9.9.9/v1",
+            "http://localhost:8081/v1",
+            "HTTP://LocalHost/v1",
+            "http://10.0.2.2:8081/v1",
+        ] {
+            assert!(
+                matches!(list(good, true).find("m"), Found::Good(_)),
+                "{good}"
+            );
+            assert_eq!(
+                why(&list(good, false), "m"),
+                "m: an http address needs plain_http = true",
+                "{good}"
+            );
+        }
+        for bad in [
+            "http://10.0.2.3/v1",
+            "http://10.0.2.2.evil.test/v1",
+            "http://localhost.evil.test/v1",
+            "http://evil.test/v1",
+            "http://evil.test/10.0.2.2",
+        ] {
+            for allowed in [true, false] {
+                assert_eq!(
+                    why(&list(bad, allowed), "m"),
+                    "m: plain http is not allowed for this address",
+                    "{bad}"
+                );
+            }
+        }
+        for unreadable in [
+            "http://127.0.0.1@evil.test/v1",
+            "http://10.0.2.2:80@evil.test/v1",
+            "http://10.0.2.2\\@evil.test/v1",
+            "http://127.1/v1",
+            "http://010.0.2.2/v1",
+            "http://10.0.2.2./v1",
+            "http://[::1]/v1",
+        ] {
+            assert_eq!(
+                why(&list(unreadable, true), "m"),
+                "m: address is not an http:// or https:// address that can be used",
+                "{unreadable}"
+            );
+        }
+        for allowed in [true, false] {
+            let list = list("https://evil.test/v1", allowed);
+            assert!(matches!(list.find("m"), Found::Good(_)));
+        }
+    }
+
+    #[test]
+    fn questions_go_below_the_address() {
+        for (address, path) in [
+            ("https://gpu.test", "/chat/completions"),
+            ("https://gpu.test/", "/chat/completions"),
+            ("https://gpu.test/v1", "/v1/chat/completions"),
+            ("https://gpu.test/v1/", "/v1/chat/completions"),
+        ] {
+            let list = list(address, false);
+            let Found::Good(entry) = list.find("m") else {
+                panic!("{address}");
+            };
+            assert_eq!(entry.address.path(), path);
+        }
+        // What is added would be a part of these.
+        for address in ["https://gpu.test/v1?a=b", "https://gpu.test/v1#a"] {
+            assert_eq!(
+                why(&list(address, false), "m"),
+                "m: address cannot have a ? or a #"
+            );
+        }
+        for address in [
+            "",
+            "gpu.test/v1",
+            "ftp://gpu.test",
+            "https://",
+            "https:///v1",
+        ] {
+            assert!(matches!(list(address, false).find("m"), Found::Bad(_)));
+        }
+    }
+
+    #[test]
+    fn here_is_only_this_computer() {
+        for (address, here) in [
+            ("http://localhost/v1", true),
+            ("https://LOCALHOST/v1", true),
+            ("http://127.0.0.1/v1", true),
+            ("https://127.255.0.1/v1", true),
+            ("http://10.0.2.2/v1", false),
+            ("https://gpu.test/v1", false),
+            ("https://localhost.test/v1", false),
+        ] {
+            assert_eq!(models(&list(address, true))[0].here, here, "{address}");
+        }
+    }
+
+    #[test]
+    fn one_bad_entry_leaves_the_others() {
+        let list = List::parse(&format!(
+            "{}[model.broken]\nkind = \"chat-completions\"\n{}",
+            good("zed"),
+            good("alpha")
+        ))
+        .unwrap();
+        // The file's order, not the alphabet's.
+        assert_eq!(names(&list), ["zed", "alpha"]);
+        assert!(matches!(list.find("alpha"), Found::Good(_)));
+        assert_eq!(why(&list, "broken"), "broken: address is missing");
+        assert_eq!(list.find("other"), Found::None);
+
+        let list = List::parse(&format!("model.m = 5\n{}", good("zed"))).unwrap();
+        assert_eq!(why(&list, "m"), "m: it is not a table of keys");
+        assert_eq!(names(&list), ["zed"]);
+    }
+
+    #[test]
+    fn what_is_wrong_with_an_entry_is_told() {
+        const ALL: [(&str, &str); 4] = [
+            ("kind", "\"chat-completions\""),
+            ("address", "\"https://gpu.test/v1\""),
+            ("model", "\"q\""),
+            ("place", "\"The GPU\""),
+        ];
+        let with = |changed: &str, value: Option<&str>| {
+            let lines = ALL.iter().filter_map(|&(key, own)| {
+                let value = if key == changed { value? } else { own };
+                Some(format!("{key} = {value}\n"))
+            });
+            entry(&lines.collect::<String>())
+        };
+        assert!(matches!(with("", None).find("m"), Found::Good(_)));
+        for (key, _) in ALL {
+            assert_eq!(why(&with(key, None), "m"), format!("m: {key} is missing"));
+            assert_eq!(
+                why(&with(key, Some("\" \"")), "m"),
+                format!("m: {key} is missing")
+            );
+            assert_eq!(
+                why(&with(key, Some("5")), "m"),
+                format!("m: {key} is not a text")
+            );
+        }
+        let long = format!("{:?}", "é".repeat(PLACE_MAX / 2 + 1));
+        for (key, value, told) in [
+            (
+                "kind",
+                "\"messages\"",
+                "m: kind can only be chat-completions",
+            ),
+            ("place", long.as_str(), "m: place is longer than 64 bytes"),
+            (
+                "place",
+                "\"a\\u001b[31m\"",
+                "m: place has characters that cannot be shown",
+            ),
+            (
+                "place",
+                "\"a\"\nplain_http = 1",
+                "m: plain_http is neither true nor false",
+            ),
+        ] {
+            assert_eq!(why(&with(key, Some(value)), "m"), told);
+        }
+        // The limit counts bytes, and is met exactly.
+        for (place, good) in [
+            ("é".repeat(PLACE_MAX / 2), 1),
+            ("a".repeat(PLACE_MAX), 1),
+            ("a".repeat(PLACE_MAX + 1), 0),
+        ] {
+            let list = with("place", Some(&format!("{place:?}")));
+            assert_eq!(models(&list).len(), good, "{} bytes", place.len());
+        }
+        // What `why` takes out of a server's words, an administrator is told of.
+        for hidden in ["\u{200b}", "\u{202e}", "\u{2066}", "\u{feff}", "\u{85}"] {
+            assert_eq!(
+                why(&with("place", Some(&format!("\"My{hidden}Mac\""))), "m"),
+                "m: place has characters that cannot be shown"
+            );
+        }
+    }
+
+    #[test]
+    fn a_default_that_is_not_there_is_said() {
+        let list = List::parse(&format!("default = \"mac\"\n{}", good("m"))).unwrap();
+        assert_eq!(why(&list, ""), "the default model, mac, is not in the list");
+        assert!(!models(&list)[0].default);
+        // Another model can still be asked by its name.
+        assert!(matches!(list.find("m"), Found::Good(_)));
+
+        // One that cannot be used says why.
+        let list = List::parse(&format!("default = \"b\"\n[model.b]\n{}", good("m"))).unwrap();
+        assert_eq!(why(&list, ""), "b: kind is missing");
+        assert_eq!(models(&list).iter().filter(|m| m.default).count(), 0);
+
+        for (default, told) in [
+            ("\"\"", "the default model is not in the list"),
+            // Not a name, so it is not repeated.
+            (
+                "\"http://10.0.0.9\\u0007\"",
+                "the default model is not in the list",
+            ),
+            ("5", "default is not a text"),
+        ] {
+            let list = List::parse(&format!("default = {default}\n{}", good("m"))).unwrap();
+            assert_eq!(why(&list, ""), told);
+        }
+
+        // None is named: there is none.
+        let list = List::parse(&good("m")).unwrap();
+        assert_eq!(list.find(""), Found::None);
+        assert!(!models(&list)[0].default);
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused() {
+        let list = entry("kind = \"chat-completions\"\napi_key = \"sk-secret\"\n");
+        assert_eq!(why(&list, "m"), "m: line 3 has a key that is not known");
+        assert_eq!(names(&list), Vec::<String>::new());
+        for text in [
+            format!("api_key = \"sk-secret\"\n{}", good("m")),
+            format!("[models.m]\n{}", good("m")),
+        ] {
+            assert_eq!(
+                List::parse(&text),
+                Err("the list of models has a key that is not known, in line 1".into())
+            );
+        }
+    }
+
+    #[test]
+    fn names_are_small_letters_digits_and_hyphens() {
+        let longest = "a".repeat(NAME_MAX);
+        for name in ["m", "qwen-3", "7b", &longest] {
+            let list = List::parse(&good(name)).unwrap();
+            assert_eq!(names(&list), [name]);
+        }
+        let too_long = "a".repeat(NAME_MAX + 1);
+        for name in ["", "Mac", "my mac", "a.b", "a_b", "é", "\u{7}", &too_long] {
+            // TOML's own form of the text, which `{:?}` is but for control characters.
+            let quoted = format!("\"{}\"", name.replace('\u{7}', "\\u0007"));
+            let list = List::parse(&format!("{}{}", good("m"), good(&quoted))).unwrap();
+            assert_eq!(names(&list), ["m"], "{name:?}");
+            let told = "line 6: a model's name is 1 to 32 small letters, digits and hyphens";
+            if name.is_empty() {
+                // An empty name asks for the default.
+                assert_eq!(list.find(name), Found::None);
+            } else {
+                assert_eq!(why(&list, name), told, "{name:?}");
+            }
+            let text = format!("default = {quoted}\n{}", good(&quoted));
+            assert_eq!(
+                why(&List::parse(&text).unwrap(), ""),
+                told.replace('6', "2"),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn at_most_so_many_models() {
+        let mut text: String = (0..MODELS_MAX).map(|i| good(&format!("m{i}"))).collect();
+        text.insert_str(0, "[model.bad]\n");
+        assert_eq!(names(&List::parse(&text).unwrap()).len(), MODELS_MAX);
+        text.push_str(&good("more"));
+        let list = List::parse(&text).unwrap();
+        assert_eq!(names(&list).len(), MODELS_MAX);
+        assert_eq!(why(&list, "more"), "more: only 32 models can be listed");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_says_where() {
+        let twice = format!("{}{}", good("m"), good("m"));
+        for (text, told) in [
+            ("a = \"b", "the list of models cannot be read at line 1"),
+            (
+                "\n[model.m]\naddress = http://10.0.0.9/v1\n",
+                "the list of models cannot be read at line 3",
+            ),
+            // One name twice: which of the two is meant cannot be told.
+            (&twice, "the list of models cannot be read at line 6"),
+            ("model = 5", "the list of models: model is not a table"),
+            ("[[model]]", "the list of models: model is not a table"),
+            (
+                &"#".repeat(FILE_MAX + 1),
+                "the list of models is longer than 64 KiB",
+            ),
+        ] {
+            assert_eq!(List::parse(text), Err(told.into()));
+        }
+        assert!(List::parse(&"#".repeat(FILE_MAX)).is_ok());
+    }
+
+    /// Damaged files never panic, and whatever is told fits its message and quotes nothing.
+    #[test]
+    fn damaged_files_are_only_refused() {
+        let text = format!(
+            "default = \"m\"\n{}plain_http = false\n{}",
+            good("m"),
+            good("n")
+        );
+        let check = |text: &str| {
+            let told = |why: &str| {
+                assert!(why.len() <= WHY_MAX && !why.contains(char::is_control));
+                assert!(!why.contains("gpu"), "{why}");
+            };
+            match List::parse(text) {
+                Err(why) => told(&why),
+                Ok(list) => {
+                    models(&list);
+                    for name in ["", "m", "n"] {
+                        if let Found::Bad(why) = list.find(name) {
+                            told(why);
+                        }
+                    }
+                }
+            }
+        };
+        for at in 0..text.len() {
+            check(&text[..at]);
+            check(&text[at..]);
+            for by in ["\"", "[", "]", "=", "\n", ".", "\u{0}", "é", "#", "{"] {
+                check(&format!("{}{by}{}", &text[..at], &text[at + 1..]));
+            }
+        }
+    }
+}
