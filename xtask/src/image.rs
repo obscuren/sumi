@@ -1433,7 +1433,8 @@ pub fn normal_seed(root: &Path) -> Result<crate::kura::Seed, String> {
         accounts,
         console_conf,
         applications: Vec::new(),
-        // The run disk gets no `net.conf` or `hosts`: `netd` takes DHCP's DNS servers.
+        // No `net.conf` or `hosts`: `netd` takes DHCP's DNS servers. Nor a `models.toml`, which
+        // only a run disk has.
         etc_files: Vec::new(),
     })
 }
@@ -3269,7 +3270,7 @@ mod tests {
         }
         let alone = normal_seed(&fixture).unwrap();
         assert_eq!(alone.accounts.hashes, "root:\n");
-        // Phase 11 milestone 3, Task 9: the run disk gets no `net.conf` or `hosts`.
+        // Phase 11 milestone 3, Task 9: no `net.conf` or `hosts`, and no `models.toml`.
         assert!(alone.etc_files.is_empty());
         assert!(!alone.console_conf.is_empty());
         assert!(!String::from_utf8_lossy(&alone.console_conf).contains("timezone = host"));

@@ -4,8 +4,8 @@
 //! # Order
 //!
 //! A client opens [`PATH`] and sends one request at a time, waiting for its reply before the
-//! next. It may close the connection at any moment. [`List`] is answered at any time with
-//! [`Models`] and changes nothing.
+//! next. It may close the connection at any moment. [`List`] is answered with [`Models`] at any
+//! point between requests, and changes nothing.
 //!
 //! A connection carries one question:
 //!
@@ -18,15 +18,23 @@
 //!    [`Piece::Failed`]. The client pulls, so a slow client holds back the model and no queue
 //!    can overflow.
 //!
+//! An [`Ask`] without a name goes to the default model. If the administrator's list names no
+//! default, that is `NOT_FOUND`, as is a name that is not in the list. If it names one that cannot
+//! be used, that is told like any other such model: `OK`, and then [`Piece::Failed`].
+//!
 //! [`Turn`] and [`Ask`] are answered with a bare `OK` header. `OK` to [`Ask`] only says that
-//! the question was taken: a model in the list that cannot be used, or a server that cannot be
-//! reached, comes as [`Piece::Failed`], as the first piece.
+//! the question was taken: a model in the administrator's list that cannot be used, a list that
+//! cannot be read, or a server that cannot be reached, comes as [`Piece::Failed`], as the first
+//! piece.
 //!
 //! # Limits
 //!
 //! - [`TURNS_MAX`] counts turns, not messages, and is checked at a turn's first part.
 //! - [`QUESTION_MAX`] counts the bytes of text of all parts and roles, and is checked at every
 //!   part.
+//! - A question that waits 60 seconds for its next [`Turn`] or its [`Ask`] ends as after a refusal:
+//!   what was sent is dropped, and the next request but [`List`] gets `INVALID`. Each [`Turn`]
+//!   starts the time again, and a connection without one may wait.
 //! - An answer that reaches [`ANSWER_MAX`] ends with `End { cut_short: true }`.
 //! - The service bounds how long a [`Next`] waits, so a client needs no time limit of its own.
 //!   An answer that nobody reads for long is ended, and the next [`Next`] gets
@@ -36,15 +44,16 @@
 //!
 //! Every reply that is not `OK` is a bare status header, and a status is for a program to act
 //! on. What a person should read comes as [`Piece::Failed`] with text instead.
-//! - `NOT_FOUND`: there is no such model.
+//! - `NOT_FOUND`: there is no such model in the administrator's list.
 //! - `BUSY`: clears by waiting. An answer for the same user is under way, or too many answers
-//!   are, or too many bytes of questions are being sent.
-//! - `INVALID` (`from_error(Error::Invalid)`): a request that this order does not allow (a part
-//!   with another role, an [`Ask`] with no turn or an unfinished one), or a [`Turn`] that
+//!   are, or too many bytes of questions are being sent. To an open of [`PATH`]: the user, or all
+//!   users together, have too many connections.
+//! - `INVALID` (`from_error(Error::Invalid)`): a request that this order does not allow (such as a
+//!   part with another role, or an [`Ask`] with no turn or an unfinished one), or a [`Turn`] that
 //!   passes [`TURNS_MAX`] or [`QUESTION_MAX`]. It is refused when it arrives, and trying again
 //!   cannot help.
 //! - `BAD_MESSAGE`: a body that cannot be read.
-//! - `UNSUPPORTED`: an ordinal that is not this protocol's.
+//! - `UNSUPPORTED`: an ordinal that the service does not know. It does not end the question.
 //!
 //! Any status but `OK` to [`Turn`], [`Ask`] or [`Next`] ends the question: what was sent is
 //! dropped, an answer under way is cancelled, and a [`Next`] that was waiting gets `INVALID`
@@ -192,7 +201,7 @@ pub enum Role {
 pub struct Turn {
     /// Who the text is from.
     pub role: Role,
-    /// The next message continues this turn.
+    /// The next [`Turn`] continues this one.
     pub more: bool,
     /// At most [`TURN_TEXT_MAX`] bytes.
     pub text: String,

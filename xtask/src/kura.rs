@@ -100,10 +100,10 @@ pub struct Seed {
     /// Validated bundle files relative to /applications, for new disks only.
     pub applications: Vec<crate::image::SysFile>,
     /// More files for the root of a new disk's `/etc`, `(name, bytes)`, each `0/0/0o644`
-    /// (phase 11 milestone 3, Task 9): only the login ramdisk's images have any
-    /// ([`crate::image::login_etc_files`]: `net.conf` and `hosts` for `dnsd`'s guest check);
-    /// the run disk's seed ([`crate::image::normal_seed`]) and every other has none. A name is
-    /// one path component and none of the files the seed writes there itself
+    /// (phase 11 milestone 3, Task 9). The login ramdisk's images have some
+    /// ([`crate::image::login_etc_files`]: `net.conf` and `hosts` for `dnsd`'s guest check), and
+    /// so has a run disk ([`run_etc_files`]: `models.toml` for `modeld`). Every other seed has
+    /// none. A name is one path component and none of the files the seed writes there itself
     /// ([`SEED_ETC_NAMES`]).
     pub etc_files: Vec<(String, Vec<u8>)>,
 }
@@ -1136,12 +1136,13 @@ enum Provision<'a> {
     FirstBoot {
         console_conf: &'a [u8],
         applications: &'a [crate::image::SysFile],
+        /// As [`Seed::etc_files`].
+        etc_files: &'a [(String, Vec<u8>)],
     },
 }
 
 /// [`make_image_as`] for a development or test pool, seeded with `seed` and marked
-/// provisioned ([`Provision::Seed`]). A seed whose [`Seed::etc_files`] name a file it may not
-/// ([`check_etc_files`]) is refused before the file at `path` is touched.
+/// provisioned ([`Provision::Seed`]).
 pub fn make_image(
     path: &Path,
     bytes: u64,
@@ -1149,7 +1150,6 @@ pub fn make_image(
     now_ns: u64,
     seed: &Seed,
 ) -> Result<Made, String> {
-    check_etc_files(&seed.etc_files)?;
     make_image_as(path, bytes, fresh, now_ns, Provision::Seed(seed))
 }
 
@@ -1210,7 +1210,8 @@ fn keep_image(path: &Path, require_new: bool) -> Result<bool, String> {
 /// is. For a first-boot disk ([`Provision::FirstBoot`]) an existing Kura disk is never kept:
 /// it is refused, and only `fresh` replaces it. A file that is not a Kura disk and not all
 /// zeros is refused, and only `fresh` replaces it; each refusal names the command for the
-/// kind of disk asked for.
+/// kind of disk asked for. So is a [`Seed::etc_files`] that names a file it may not
+/// ([`check_etc_files`]), before the file at `path` is touched.
 ///
 /// A cut between the commit and the default leaves such a disk, unservable: a later
 /// `make_image` without `fresh`, [`sync_sys`] and [`refresh_sys`] all refuse it with that way
@@ -1223,6 +1224,19 @@ fn make_image_as(
     now_ns: u64,
     provision: Provision<'_>,
 ) -> Result<Made, String> {
+    let (console_conf, applications, etc_files) = match provision {
+        Provision::Seed(seed) => (
+            seed.console_conf.as_slice(),
+            seed.applications.as_slice(),
+            seed.etc_files.as_slice(),
+        ),
+        Provision::FirstBoot {
+            console_conf,
+            applications,
+            etc_files,
+        } => (console_conf, applications, etc_files),
+    };
+    check_etc_files(etc_files)?;
     let previous = image_target_info(path)?;
     if !fresh
         && previous.is_some()
@@ -1298,23 +1312,16 @@ fn make_image_as(
             .map_err(|e| fail(&format!("var/{name}"), &e))?;
     }
     make_usr_dirs(&mut pool, now_ns).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (console_conf, applications) = match provision {
-        Provision::Seed(seed) => {
-            // The login and Doom tests supply their private DNS fixtures
-            // here. First boot must never inherit these development files.
-            write_record(&mut pool, &seed.accounts, now_ns)
-                .and_then(|()| write_etc_files(&mut pool, &seed.etc_files, now_ns))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            (seed.console_conf.as_slice(), seed.applications.as_slice())
-        }
-        Provision::FirstBoot {
-            console_conf,
-            applications,
-        } => (console_conf, applications),
-    };
+    if let Provision::Seed(seed) = provision {
+        write_record(&mut pool, &seed.accounts, now_ns)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     // These are installation files. Neither first administrator setup nor
-    // a later system refresh may restore a removed or customized application.
+    // a later system refresh may restore a removed or customized one. Which
+    // files for `/etc` a disk has is its maker's choice: a first boot must
+    // never get the login and Doom tests' private DNS fixtures.
     write_console_conf(&mut pool, console_conf, now_ns)
+        .and_then(|()| write_etc_files(&mut pool, etc_files, now_ns))
         .and_then(|()| write_applications(&mut pool, applications, now_ns))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     pool.commit(now_ns).map_err(|e| fail("commit", &e))?;
@@ -1426,6 +1433,27 @@ fn make_usr_dirs_retrying<D: Disk>(
         }
     }
     Ok(())
+}
+
+/// The files for `/etc` of a run disk, besides `console.conf`: the models that programs may ask.
+/// The one entry is the model server on the Mac that runs the guest (assistant design §4.1). A
+/// disk for tests or development has none, so nothing in a boot check reaches for the network.
+fn run_etc_files() -> Vec<(String, Vec<u8>)> {
+    const MODELS: &str = "\
+# The language models that programs may ask, through modeld (/svc/model). Only an administrator
+# changes this file. modeld reads it again when it changes.
+default = \"mac\"
+
+[model.mac]
+kind = \"chat-completions\"
+# The Mac that runs this machine: 10.0.2.2 is its address in QEMU's own network.
+address = \"http://10.0.2.2:8081/v1\"
+model = \"Qwen3.8-27B-MLX-4bit\"
+place = \"My Mac\"
+# This address never leaves the Mac. That of another computer must be https.
+plain_http = true
+";
+    vec![("models.toml".into(), MODELS.into())]
 }
 
 /// Refuses [`Seed::etc_files`] that name a file that is empty, `.` or `..`, holds a `/` or a
@@ -1649,6 +1677,7 @@ pub(crate) fn first_boot_disk(
         Provision::FirstBoot {
             console_conf,
             applications: &[],
+            etc_files: &[],
         },
     )?;
     if let Some(accounts) = cut {
@@ -1938,7 +1967,8 @@ fn parse_image_args(args: impl Iterator<Item = String>, usage: &str) -> Result<I
 /// Build a staging image, never the active run disk. The 128 MiB development
 /// image retains its traditional seed. A new `--run` image waits for console
 /// setup unless `--seed-accounts` explicitly requests local development users.
-/// Both desktop choices install Edit once. `--console` omits it.
+/// Both desktop choices install Edit once. `--console` omits it. Every `--run`
+/// image names the Mac's model server in `/etc/models.toml`; no other does.
 pub fn image_command(
     root: &Path,
     guest: crate::guest::Guest,
@@ -1989,12 +2019,14 @@ fn create_image(
                 Ok(Vec::new())
             }
         };
+        let etc_files = if run { run_etc_files() } else { Vec::new() };
         if setup {
             let conf = crate::image::normal_console_conf(root)?;
             let desktop = applications()?;
             let provision = Provision::FirstBoot {
                 console_conf: &conf,
                 applications: &desktop,
+                etc_files: &etc_files,
             };
             make_image_as(temp.path(), bytes, true, now_ns(), provision)?;
         } else {
@@ -2006,7 +2038,7 @@ fn create_image(
                     )?,
                     console_conf: crate::image::normal_console_conf(root)?,
                     applications: applications()?,
-                    etc_files: Vec::new(),
+                    etc_files,
                 }
             } else {
                 crate::image::normal_seed(root)?
@@ -2305,6 +2337,7 @@ mod tests {
             1_000_000_000,
             Provision::FirstBoot {
                 applications: &[],
+                etc_files: &[],
                 console_conf: b"timezone = UTC\n",
             },
         );
@@ -2341,6 +2374,7 @@ mod tests {
         let p = temp("first-boot-kept");
         let first_boot = Provision::FirstBoot {
             applications: &[],
+            etc_files: &[],
             console_conf: b"timezone = UTC\n",
         };
         let now = 1_000_000_000;

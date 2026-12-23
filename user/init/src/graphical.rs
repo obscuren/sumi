@@ -157,13 +157,16 @@ impl<H: Hooks> Startup<H> {
                 if store.is_none() {
                     ctx.log(format_args!("desktop state unavailable"))
                 }
-                match sumi_rt::ns::derive(
-                    ctx.view,
+                let until = sumi_rt::deadline_after(2_000_000_000);
+                // A service that is missing or down costs the session that service, not the view.
+                let (keep, missing) = sumi_config::session_view::bound(
                     sumi_config::session_view::DESKTOP_VIEW,
-                    store.as_slice(),
-                    quota[0],
-                    sumi_rt::deadline_after(2_000_000_000),
-                ) {
+                    |dir| sumi_rt::ns::names_in(ctx.view, dir, until),
+                );
+                for path in missing {
+                    ctx.log(format_args!("desktop view lacks {path} (not bound)"));
+                }
+                match sumi_rt::ns::derive(ctx.view, &keep, store.as_slice(), quota[0], until) {
                     Ok(v) => {
                         if sumi_rt::channel_write(h, number, &[v]).is_err() {
                             close(&[v])

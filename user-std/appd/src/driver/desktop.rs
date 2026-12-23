@@ -128,9 +128,14 @@ impl Driver {
             state,
         )?;
         let launch = || -> Result<(), Error> {
+            // What is not bound is left out. `appd` has no log to say so (invariant A4): `init`
+            // did, when it made the view this one comes from.
+            let (keep, _) = sumi_config::session_view::bound(appd::terminal::VIEW, |dir| {
+                ns::names_in(self.view, dir, until)
+            });
             let ns = own(ns::derive(
                 self.view,
-                appd::terminal::VIEW,
+                &keep,
                 &[],
                 quota_create(64)?,
                 until,

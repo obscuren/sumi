@@ -9,9 +9,11 @@ use sumi_exchange::{Error, Result, program::Message};
 
 /// What the view of a terminal started on the desktop keeps of `appd`'s own, for its shell and
 /// everything the shell starts. `/svc/net` and `/svc/dns` are there as in a console session's
-/// view (ruling R8). `appd`'s own view ([`sumi_config::session_view::DESKTOP_VIEW`], which
-/// `init` makes) holds every path here, without which the derive would fail. The shell
-/// components and the other applications `appd` launches start from an empty view instead.
+/// view (ruling R8), and so is `/svc/model`, for `ask` (assistant design §4.1). `appd`'s own view
+/// ([`sumi_config::session_view::DESKTOP_VIEW`], which `init` makes) holds every path here that is
+/// bound; [`sumi_config::session_view::bound`] leaves the others out, without which the derive
+/// would fail. The shell components and the other applications `appd` launches start from an
+/// empty view instead ([`ORDINARY`]).
 pub const VIEW: &[&str] = &[
     "/bin",
     "/usr",
@@ -24,7 +26,11 @@ pub const VIEW: &[&str] = &[
     "/svc/privilege",
     "/svc/net",
     "/svc/dns",
+    "/svc/model",
 ];
+/// What the view of any other application keeps of `appd`'s own: nothing. It has only what is
+/// added to it (its data, scratch and resources).
+pub const ORDINARY: &[&str] = &[];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -204,8 +210,8 @@ impl<T> crate::Session<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Ruling R8: the network services, and nothing else beside the files and the two services
-    /// the terminal always had.
+    /// Ruling R8: the network services, and beside them the model service (assistant design
+    /// §4.1), the files and the two services the terminal always had.
     #[test]
     fn desktop_terminal_view_keeps_the_network() {
         assert_eq!(
@@ -222,8 +228,33 @@ mod tests {
                 "/svc/privilege",
                 "/svc/net",
                 "/svc/dns",
+                "/svc/model",
             ]
         );
+    }
+    /// The model service costs time and money and gets whatever it is asked, so of what the
+    /// desktop starts only a terminal has it, for `ask`. The other applications and the shell's
+    /// components start from an empty view, and an application's additions do not name it.
+    #[test]
+    fn only_a_terminal_gets_the_model() {
+        assert!(VIEW.contains(&"/svc/model"));
+        assert!(ORDINARY.is_empty());
+    }
+    /// Assistant plan, decision 8: what is not bound is left out, so a terminal starts without it.
+    #[test]
+    fn a_terminal_starts_without_the_services_that_are_not_there() {
+        use sumi_config::session_view::{OPTIONAL, bound};
+        let (kept, missing) = bound(VIEW, |_| Vec::new());
+        assert_eq!(
+            missing,
+            ["/svc/privilege", "/svc/net", "/svc/dns", "/svc/model"]
+        );
+        let stay: Vec<_> = VIEW
+            .iter()
+            .filter(|path| !OPTIONAL.iter().any(|(_, optional)| optional == *path))
+            .copied()
+            .collect();
+        assert_eq!(kept, stay);
     }
     /// A terminal gets only what `appd` has, and neither of the two nodes that are `appd`'s
     /// alone.

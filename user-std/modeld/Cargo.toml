@@ -12,7 +12,16 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[[bin]]
+name = "modeld"
+path = "src/main.rs"
+bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
+
 [dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
 # The messages and limits of `/svc/model`.
 sumi-proto = { path = "../../crates/sumi-proto" }
 # A model's address, and the request that a `chat::Reader` reads the answer of.
@@ -21,3 +30,9 @@ sumi-http = { path = "../sumi-http" }
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 # Questions and answers, read as `Value`: no derive.
 serde_json = { version = "1", default-features = false, features = ["std"] }
+# Whom to trust, and the connection that trusts them.
+sumi-tls = { path = "../sumi-tls" }
+rustls = { version = "0.23.43", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

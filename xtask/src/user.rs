@@ -364,6 +364,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "services/dnsd", In::Sessions)),
     },
+    // The model service (assistant design §4.1): /svc/model, an ordinary client of `netd` and
+    // `dnsd`; second stage, after `dnsd`.
+    Program {
+        package: "modeld",
+        bin: "modeld",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "services/modeld", In::Sessions)),
+    },
     // Files in RAM: /tmp and /home (plan 7d Task 3).
     Program {
         package: "ramfsd",
@@ -2470,7 +2479,9 @@ mod tests {
         }
         // The second stage's services are in neither `bin/` (phase 10 stage 4, Task 9): in
         // the image's `services/`.
-        for name in ["accountd", "netd", "dnsd", "ramfsd", "logind", "privd"] {
+        for name in [
+            "accountd", "netd", "dnsd", "modeld", "ramfsd", "logind", "privd",
+        ] {
             assert!(!boot.contains(&name) && !login.contains(&name), "{name}");
         }
         for name in ["fude", "ls", "sessiontest", "chello"] {
@@ -2600,7 +2611,7 @@ mod tests {
         assert_eq!(
             services,
             [
-                "accountd", "dnsd", "logind", "netd", "privd", "ramfsd", "tlsfake"
+                "accountd", "dnsd", "logind", "modeld", "netd", "privd", "ramfsd", "tlsfake"
             ]
         );
         for name in &services {
@@ -2855,7 +2866,9 @@ mod tests {
     /// images hold them there too.
     #[test]
     fn services_live_in_sys() {
-        for name in ["accountd", "netd", "dnsd", "ramfsd", "logind", "privd"] {
+        for name in [
+            "accountd", "netd", "dnsd", "modeld", "ramfsd", "logind", "privd",
+        ] {
             let path = format!("services/{name}");
             let p = PROGRAMS.iter().find(|p| p.bin == name).unwrap();
             for ramdisk in [Ramdisk::Normal, Ramdisk::Login, Ramdisk::Doom] {

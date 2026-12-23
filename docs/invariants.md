@@ -1146,10 +1146,12 @@ the panel, switcher, tray host and launcher to separate jobs with empty
 filesystem views. Each Suzuri.app instance uses verified static boot
 code and the terminal's view, `appd::terminal::VIEW`: `/bin`, `/usr`,
 `/applications`, `/sys`, `/etc`, `/home`, `/tmp`, `/svc/accounts` and
-`/svc/privilege`, and the two network services, `/svc/net` and
-`/svc/dns`, which a console session's view keeps too. What runs in the
+`/svc/privilege`, the two network services, `/svc/net` and
+`/svc/dns`, and the model service, `/svc/model`, which a console session's
+view keeps too. A service among them that is not bound when the view is made
+is left out, and the terminal starts without it. What runs in the
 terminal inherits that view unless `only` narrows it, so it does reach
-the network services: the programs its shell starts, windowed ones
+the network and model services: the programs its shell starts, windowed ones
 included, and Doom, which the panel's shortcut starts in the shell's
 place. The view has no `/boot`, and `only` narrows it without one: a
 program then keeps the folders named, `/bin`, `/sys` and
@@ -1157,10 +1159,10 @@ program then keeps the folders named, `/bin`, `/sys` and
 `only net`, unless a named folder covers them (`only /svc`, `only /etc`,
 `only /`).
 Every other application `appd` launches starts from an empty view
-with only its own folders, so it does not reach the network services by
-path. `appd`'s own view, which `init` makes (`DESKTOP_VIEW`,
+with only its own folders, so it does not reach the network or model
+services by path. `appd`'s own view, which `init` makes (`DESKTOP_VIEW`,
 crates/sumi-config/src/session_view.rs), holds every path the
-terminal's keeps, and two `/admin` nodes that the terminal's does not. The
+terminal's keeps, less what is not bound, and two `/admin` nodes that the terminal's does not. The
 terminal's immediate Fude process receives the launch channels. A direct
 child gets a distinct one-use request endpoint checked against its
 kernel stamp. Console Fude gets
@@ -1177,9 +1179,14 @@ never checkpoint data. Loss of private policy storage prevents restore.
 control, fault cases and the appd, logind, dispd, privd and Kura
 service tests. The terminal's view is pinned path by path by the appd
 test `desktop_terminal_view_keeps_the_network` and held within `appd`'s
-by `the_terminal_view_is_within_appds`; `appd`'s is pinned by the
-sumi-config test `the_desktop_view_is_a_sessions_and_two_nodes_more`,
-which also has both network services in it. In the guest, the
+by `the_terminal_view_is_within_appds`; `only_a_terminal_gets_the_model`
+holds that other applications keep nothing of `appd`'s view; `appd`'s is
+pinned by the sumi-config test
+`the_desktop_view_is_a_sessions_and_two_nodes_more`,
+which also has both network services in it. What is left out when it is not
+bound is held by `a_path_that_is_not_bound_is_left_out` (sumi-config) and
+`a_terminal_starts_without_the_services_that_are_not_there` (appd), on the
+host only. In the guest, the
 `graphical` boot types `ping -c 1 127.0.0.1 && host localhost && only
 /tmp -- ls /tmp && only net -- ping -c 1 127.0.0.1 && touch netcheck
 && uptime` into its first Suzuri window. That reaches `/svc/net` and `/svc/dns`,
@@ -3799,8 +3806,8 @@ without the blocks. In every view the files' modes protect them: everyone
 reads them, root changes them. A service that uses TLS keeps
 `/sys` and all of `/etc` in its `ns` line. `/etc/certs` alone is refused when
 the configuration is read, because it lies inside a path that `kurafsd`
-serves. No shipped service uses TLS today, and nothing checks that one which
-does keeps `/etc`.
+serves. The one shipped service that uses TLS is `modeld`, whose `ns` line
+`modeld_is_configured` (sumi-config) pins; nothing checks this for another.
 
 *Why* — a program that cannot see the folders refuses every secure
 connection (NET12). That is safe, and useless: the network without the
@@ -3818,7 +3825,8 @@ console session and of `appd` hold all that `only net` keeps),
 `a_narrowed_view_keeps_what_the_shells_own_view_has` (fude).
 *Status* — **tested** for `only net`, on the host and in the `fude-net` boot of 23
 December 2026 on x86 and aarch64: a page came with an authority that an admin
-had added, and was refused once it was blocked. **convention** for a service.
+had added, and was refused once it was blocked. For `modeld`'s view, on the host.
+**convention** for any other service.
 
 ## Trust assumptions
 

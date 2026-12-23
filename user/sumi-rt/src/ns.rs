@@ -351,6 +351,18 @@ pub fn bind_scope(conn: Handle, scope: &str, deadline_ns: u64) -> Result<Handle,
     }
 }
 
+/// The names in the directory `dir` of the view `view`, for
+/// `sumi_config::session_view::bound`, which asks what is bound now. None if the directory cannot
+/// be opened or read by `deadline_ns`: a caller then does without what it looked for.
+pub fn names_in(view: Handle, dir: &str, deadline_ns: u64) -> Vec<String> {
+    let Ok((conn, _)) = open(view, dir, 0, deadline_ns) else {
+        return Vec::new();
+    };
+    let entries = read_dir(conn, deadline_ns).unwrap_or_default();
+    close(&[conn]);
+    entries.into_iter().map(|(name, _)| name).collect()
+}
+
 /// Every entry of the directory `dir` connects to: `(name, kind)`, in the server's order.
 /// Each page's answer must come by `deadline_ns` (absolute; `WAIT_FOREVER` for none):
 /// `dir` may be any server's directory, not only `nsd`'s, so a server that never answers
