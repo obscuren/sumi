@@ -5630,6 +5630,7 @@ fn net_ordinals_are_unique() {
         crate::term::OPEN_JOB,
         crate::term::RETICKET,
         crate::dns::RESOLVE,
+        crate::model::LIST,
     ];
     for o in others {
         assert!(!block.contains(&o), "{o:#x}");
@@ -5687,6 +5688,58 @@ fn dns_ordinals_are_unique() {
             }
             if path.extension().is_none_or(|e| e != "rs")
                 || path.ends_with("src/dns.rs")
+                || path.ends_with("src/tests.rs")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for line in text.lines() {
+                let mut rest = line;
+                while let Some(i) = rest.find("0x") {
+                    let hex: String = rest[i + 2..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_hexdigit() || *c == '_')
+                        .filter(|c| *c != '_')
+                        .collect();
+                    if u64::from_str_radix(&hex, 16).is_ok_and(|v| block.contains(&v)) {
+                        found.push(format!("{}: {line}", path.display()));
+                    }
+                    rest = &rest[i + 2..];
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &(u64::from(block.start)..u64::from(block.end)),
+        &mut found,
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// The model service's ordinals live in 0x1a00..0x1a10, and no other file of the crate
+/// names a number in that block.
+#[test]
+fn model_ordinals_are_unique() {
+    let block = 0x1a00..0x1a10;
+    for ordinal in [
+        crate::model::LIST,
+        crate::model::TURN,
+        crate::model::ASK,
+        crate::model::NEXT,
+    ] {
+        assert!(block.contains(&ordinal), "{ordinal:#x}");
+    }
+    fn walk(dir: &std::path::Path, block: &core::ops::Range<u64>, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, block, found);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs")
+                || path.ends_with("src/model.rs")
                 || path.ends_with("src/tests.rs")
             {
                 continue;
