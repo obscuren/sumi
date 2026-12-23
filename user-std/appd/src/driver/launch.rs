@@ -145,6 +145,14 @@ impl Driver {
             .launch_bound(&at, record, set)
             .map_err(|_| Code::Stale)?;
         let profile = Self::profile(entry, record);
+        let transfer = transfer.map(|h| {
+            if open.intent == Intent::Documents {
+                // No caller sends the file's name yet, so the app gets a fixed one.
+                Transfer::document(h, sumi_proto::app::UNNAMED)
+            } else {
+                Transfer::connection(h)
+            }
+        });
         let ticket = self.reserve_open(profile, open, transfer, until)?;
         self.start_verified(ticket, entry, program, open.intent, None);
         Ok(ticket)
@@ -235,7 +243,7 @@ impl Driver {
         &mut self,
         profile: Profile,
         open: Open<'_>,
-        transfer: Option<OwnedHandle>,
+        transfer: Option<Transfer<OwnedHandle>>,
         until: u64,
     ) -> Result<Ticket, Code> {
         let target = (open.target != 0).then_some(Instance {

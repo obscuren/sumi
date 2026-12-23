@@ -30,7 +30,7 @@ enum Request {
     Save { name: String, bytes: Vec<u8> },
 }
 enum Prepared {
-    Open(OwnedHandle),
+    Open(OwnedHandle, String),
     Save(Staged),
 }
 enum Step {
@@ -98,13 +98,12 @@ fn prepare(
     }
     let app = &entry.manifest.application.id;
     let (choice, destination) = match request {
-        Request::Open => (
-            Prepared::Open(
+        Request::Open => {
+            let (file, name) =
                 appd::picker::browse_until(raw(&view), raw(&folder), app, until, cancelled)
-                    .ok()??,
-            ),
-            None,
-        ),
+                    .ok()??;
+            (Prepared::Open(file, name), None)
+        }
         Request::Save { name, bytes } => {
             let before =
                 sumi_rt::file::stat_full(raw(&folder), deadline_after(STARTUP).min(until)).ok()?;
@@ -220,6 +219,10 @@ impl Driver {
         {
             return;
         }
+        // An old app cannot read the reply. Do not let the user choose in vain.
+        if matches!(request, Request::Open) && self.broker.outdated(i) {
+            return;
+        }
         let Some(subject) = self.picker_subject(i) else {
             return;
         };
@@ -313,12 +316,14 @@ impl Driver {
                     self.picker = Some(pending);
                 }
             }
-            Ok(Some(Prepared::Open(file))) => {
+            Ok(Some(Prepared::Open(file, name))) => {
+                let file = Transfer::document(file, &name);
                 if let Some(reply) = pending.reply.take()
-                    && channel_write(raw(&reply), sumi_exchange::picker::PREFIX, &[raw(&file)])
-                        .is_ok()
+                    && let Some(document) = file.details()
+                    && let Ok(answer) = sumi_exchange::picker::reply(document)
+                    && channel_write(raw(&reply), &answer, &[raw(file.handle())]).is_ok()
                 {
-                    let _ = file.into_raw_handle();
+                    let _ = file.into_handle().into_raw_handle();
                 }
             }
             Ok(None) | Err(TryRecvError::Disconnected) => (),

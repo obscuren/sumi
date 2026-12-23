@@ -11,6 +11,7 @@ pub use resume::remember;
 
 const MAX_OPEN: usize = 8 << 20;
 pub struct Selected {
+    name: String,
     identity: Identity,
     snapshot: Option<Version>,
 }
@@ -21,6 +22,7 @@ impl Selected {
     }
 
     pub(super) fn capture(
+        name: &str,
         mut stat: impl FnMut() -> Result<StatReply>,
         fetch: impl FnOnce(usize) -> Result<Vec<u8>>,
     ) -> Result<Self> {
@@ -35,19 +37,22 @@ impl Selected {
             return Err(Error::Conflict);
         }
         Ok(Self {
+            name: name.into(),
             identity,
             snapshot: Some(Version::new(before, bytes)?),
         })
     }
 
-    /// Take the transfer from a validated Intent::Documents delivery.
+    /// Take the transfer and the name from a validated Intent::Documents
+    /// delivery. The name is display-only.
     #[cfg(target_os = "sumi")]
-    pub fn read(connection: std::os::sumi::handle::OwnedHandle) -> Result<Self> {
+    pub fn read(connection: std::os::sumi::handle::OwnedHandle, name: &str) -> Result<Self> {
         use std::os::sumi::handle::AsRawHandle;
         use sumi_rt::{Handle, deadline_after, file};
         let h = Handle(connection.as_raw_handle());
         let until = deadline_after(10_000_000_000);
         Self::capture(
+            name,
             || file::stat_full(h, until).map_err(|_| Error::Denied),
             |len| file::read_all(h, len, until).map_err(|_| Error::Failed),
         )
@@ -55,9 +60,10 @@ impl Selected {
 
     /// Host adapter for a file already opened by the caller.
     #[cfg(unix)]
-    pub fn read(file: std::fs::File) -> Result<Self> {
+    pub fn read(file: std::fs::File, name: &str) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         Self::capture(
+            name,
             || {
                 let m = file.metadata().map_err(|_| Error::Denied)?;
                 if !m.is_file() {
@@ -182,10 +188,10 @@ impl Provider for Files {
     type Handle = File;
     fn read(&mut self, handle: &mut File) -> Result<(String, Version)> {
         match handle {
-            File::Selected(s) => Ok((
-                "Selected document".into(),
-                s.snapshot.take().ok_or(Error::Stale)?,
-            )),
+            File::Selected(s) => {
+                let version = s.snapshot.take().ok_or(Error::Stale)?;
+                Ok((s.name.clone(), version))
+            }
             File::Private(h) => self.0.read(h),
         }
     }

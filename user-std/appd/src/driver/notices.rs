@@ -55,7 +55,7 @@ impl Driver {
                     Intent::Action,
                     now,
                     deadline_after(STARTUP),
-                    Some(own(rx)),
+                    Some(Transfer::connection(own(rx))),
                 ) else {
                     return;
                 };

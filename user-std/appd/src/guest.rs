@@ -1,7 +1,7 @@
 //! An instance owns one killable job and a fresh channel. All partial
 //! spawn paths tear down the job. No program search occurs after review.
 pub(crate) use appd::admission::Lease;
-use appd::{Owner, Session, Ticket};
+use appd::{Owner, Session, Ticket, delivery::Transfer};
 use std::os::sumi::{
     handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
     process::{ChildExt, CommandExt},
@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits, PROCESS_RUNNING};
 use sumi_bundle::{code::Bound, guest::Program};
 pub(crate) mod runtime;
-use sumi_proto::app::{Instance, Packet, SIZE};
+use sumi_proto::app::{DOCUMENT_MAX, Instance, Packet, SIZE};
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, channel_create,
     channel_read, channel_write, clock_get, handle_duplicate, job_create, job_kill, job_list,
@@ -31,7 +31,7 @@ impl Drop for Job {
         let _ = job_kill(raw(&self.0));
     }
 }
-pub type Broker = Session<Option<OwnedHandle>>;
+pub type Broker = Session<Option<Transfer<OwnedHandle>>>;
 use sumi_proto::app::action;
 pub enum Incoming {
     Publish(u64, u64, String, Vec<u8>, OwnedHandle),
@@ -324,19 +324,17 @@ impl ChildJob {
         this.send(context, None)?;
         Ok(this)
     }
-    fn send(&self, p: Packet, transfer: Option<OwnedHandle>) -> Result<(), Error> {
-        let mut bytes = [0; SIZE];
-        p.encode(&mut bytes).map_err(|_| Error::Invalid)?;
-        if p.handles() != usize::from(transfer.is_some()) {
-            return Err(Error::Invalid);
-        }
+    fn send(&self, p: Packet, transfer: Option<Transfer<OwnedHandle>>) -> Result<(), Error> {
+        let mut bytes = [0; DOCUMENT_MAX];
+        let n =
+            appd::delivery::encode(p, transfer.as_ref(), &mut bytes).map_err(|_| Error::Invalid)?;
         let h = raw(&self.channel);
         if let Some(t) = transfer {
-            channel_write(h, &bytes, &[raw(&t)])?;
-            let _ = t.into_raw_handle();
+            channel_write(h, &bytes[..n], &[raw(t.handle())])?;
+            let _ = t.into_handle().into_raw_handle();
             Ok(())
         } else {
-            channel_write(h, &bytes, &[])
+            channel_write(h, &bytes[..n], &[])
         }
     }
     pub fn end_message(&self, q: sumi_proto::app::termination::Message) -> Result<(), Error> {

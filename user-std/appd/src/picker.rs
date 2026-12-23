@@ -167,7 +167,7 @@ fn deliver(parent: Handle, name: &str, f: OwnedHandle, before: StatReply) -> Res
 /// Take one bounded listing. Only names the trusted display can render
 /// unambiguously are eligible. Open both visible objects before painting.
 /// Next cycles through the same list, including a partial last page.
-pub fn browse(view: Handle, parent: Handle, app: &str) -> Result<Option<OwnedHandle>> {
+pub fn browse(view: Handle, parent: Handle, app: &str) -> Result<Option<(OwnedHandle, String)>> {
     browse_until(
         view,
         parent,
@@ -177,13 +177,14 @@ pub fn browse(view: Handle, parent: Handle, app: &str) -> Result<Option<OwnedHan
     )
 }
 /// The absolute deadline covers all pages. Next never renews authority.
+/// Returns the chosen file and its name in `parent`.
 pub fn browse_until(
     view: Handle,
     parent: Handle,
     app: &str,
     deadline: u64,
     cancelled: &AtomicBool,
-) -> Result<Option<OwnedHandle>> {
+) -> Result<Option<(OwnedHandle, String)>> {
     let mut names = Vec::new();
     let mut count = 0usize;
     let mut cursor = 0;
@@ -250,7 +251,8 @@ pub fn browse_until(
                 }
                 Selection::Next => return Err(Failure::Invalid),
             };
-        return deliver(parent, name, f, before).map(Some);
+        let file = deliver(parent, name, f, before)?;
+        return Ok(Some((file, name.to_owned())));
     }
 }
 /// Stage all bytes in the trusted process. The transaction is consumed

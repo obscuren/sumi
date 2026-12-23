@@ -387,6 +387,10 @@ pub fn run() -> Result<(), Error> {
                     let Some(f) = work.transfer.as_ref() else {
                         return Reply::Failed;
                     };
+                    // The test issuer knows no names, so each file has the fixed one.
+                    if work.document != Some((sumi_proto::app::UNNAMED.to_owned(), false)) {
+                        return Reply::Failed;
+                    }
                     let payload: &[u8] = match index {
                         0 => b"only the second file",
                         1 => b"third file",
@@ -402,7 +406,7 @@ pub fn run() -> Result<(), Error> {
                     }
                     return Reply::Failed;
                 }
-                if work.transfer.is_none() {
+                if work.transfer.is_none() && work.document.is_none() {
                     Reply::Handled
                 } else {
                     Reply::Failed

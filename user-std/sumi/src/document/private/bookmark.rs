@@ -131,7 +131,7 @@ mod tests {
         let opened = Document::open(&mut fresh, handle).unwrap();
         assert_eq!(opened.version(), doc.version());
         assert_eq!(opened.bookmark().unwrap(), token);
-        let selected = Selected::read(fs::File::open(&path).unwrap()).unwrap();
+        let selected = Selected::read(fs::File::open(&path).unwrap(), "file").unwrap();
         let external = Document::open(&mut fresh, File::Selected(selected)).unwrap();
         assert_eq!(external.bookmark(), Err(Error::Denied));
         doc.uncertain = true;

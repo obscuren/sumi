@@ -385,6 +385,61 @@ to that file. Save creates a copy in Edit's private storage. The Open
 panel browses private folders. Super+O in the main window requests a
 protected file selection in `~/documents`.
 
+An application built before files arrived with their names cannot open
+them this way. This includes a copy of Edit installed from an older build,
+since rebuilding leaves installed apps alone. If it is running, `app open`
+prints `Unsupported` and it keeps its unsaved text. If it is not running,
+it ends at once and `app open` prints `Lost`. Super+O does nothing.
+
+To open files with it, replace it with a bundle built with the current SDK.
+For Edit, that is the one in `/sys/share/applications`. Installing the same
+old bundle again does not help.
+
+**Export your files before you replace the application.** Files saved
+inside an application are in its private storage, which belongs to one
+account and one installation. The replacement is a new installation with
+empty storage. After that, no command reaches the files of the old one.
+For the copy in `/applications`, this is true for every account. Everybody
+who saved files in it must export them before anybody removes it.
+
+For Edit, do this in the old copy:
+
+1. Run `mkdir ~/documents` in Suzuri if that directory is missing. Export
+   fails without it, and nothing else creates it.
+2. In Edit, open one private file. Press Ctrl+Shift+S in the main window,
+   type a short printable ASCII name without a leading dot, then press
+   Super+S and approve. Use a different name for each file, since an export
+   can replace a file with the same name. Edit reports
+   `Copy saved in ~/documents/NAME` when it worked.
+3. Repeat step 2 for each private file and each tab with unsaved changes.
+   Edit saves and exports up to 96 KiB per file.
+4. Quit Edit. If it asks about a tab with unsaved changes, choose **Discard**
+   only if you have exported that tab. Otherwise choose **Cancel** and export
+   it first. **Save** would write to the old private storage.
+5. Run `ls ~/documents` and check that every file is there.
+
+If a file is missing or cannot be exported, stop here and keep the old
+installation. You can still open its private files in it. For another
+application, use its own way to export files.
+
+Only then replace the copy in `~/applications`:
+
+```sh
+app remove --home Edit
+app install /sys/share/applications/Edit.app
+```
+
+Or, once every account has its files, the copy in `/applications`:
+
+```sh
+sudo fude -c 'app remove --system Edit'
+sudo fude -c 'app install --system /sys/share/applications/Edit.app'
+app refresh
+```
+
+If the old copy was the remembered handler for a file type, choose the new
+one again with `app default`, as below.
+
 Fude can remember a handler by its declared media type. For example,
 
 ```sh

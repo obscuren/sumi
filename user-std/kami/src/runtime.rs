@@ -558,6 +558,7 @@ fn document_launcher_advertises_the_initial_untitled_request() {
     use sumi::Intent;
     assert_ne!(handlers(true) & Intent::New.bit(), 0);
     assert_ne!(handlers(true) & Intent::Documents.bit(), 0);
+    assert_eq!(handlers(true) & Intent::OLD_DOCUMENTS, 0);
     assert_eq!(
         handlers(false) & (Intent::New.bit() | Intent::Documents.bit()),
         0
@@ -1207,8 +1208,8 @@ mod guest {
                     if let Some(p) = self.picker.take()
                         && !app.prepared()
                         && let Some(handle) = self.document.as_ref()
-                        && let Ok(file) = p.finish()
-                        && sumi::document::selected::Selected::read(file)
+                        && let Ok((file, (name, _))) = p.finish()
+                        && sumi::document::selected::Selected::read(file, &name)
                             .and_then(handle)
                             .is_ok()
                     {
@@ -1253,9 +1254,11 @@ mod guest {
                                 sumi::Reply::Handled
                             } else if work.intent == Intent::Documents {
                                 self.cancel();
-                                match (self.document.as_ref(), work.transfer) {
-                                    (Some(handle), Some(file)) if !app.prepared() => {
-                                        if sumi::document::selected::Selected::read(file)
+                                match (self.document.as_ref(), work.transfer, work.document) {
+                                    (Some(handle), Some(file), Some((name, _)))
+                                        if !app.prepared() =>
+                                    {
+                                        if sumi::document::selected::Selected::read(file, &name)
                                             .and_then(handle)
                                             .is_ok()
                                         {

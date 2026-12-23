@@ -629,9 +629,10 @@ pub(super) fn exercise(log: Handle, view: Handle, parent: Handle) -> Check<()> {
                     .map_err(|e| format!("evidence {:?} {e:?}", q.purpose))?;
                 match q.purpose {
                     Purpose::Open => {
-                        if let Some(f) =
+                        if let Some((f, name)) =
                             browse(view, raw(&folder()?), "org.sumi.editor").map_err(err)?
                         {
+                            require(name == "Draft.txt")?;
                             let bytes =
                                 sumi_rt::file::read_all(raw(&f), 4096, until()).map_err(err)?;
                             let text = String::from_utf8(bytes).map_err(err)?;

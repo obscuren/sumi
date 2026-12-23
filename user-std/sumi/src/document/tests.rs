@@ -93,6 +93,7 @@ fn selected_documents_are_consumed_once_and_never_grant_write_access() {
     };
     let selected = || {
         Selected::capture(
+            "todo.md",
             || Ok(stat),
             |limit| {
                 assert_eq!(limit, 2);
@@ -103,7 +104,8 @@ fn selected_documents_are_consumed_once_and_never_grant_write_access() {
     };
     let mut files = Files::default();
     let mut h = File::Selected(selected());
-    assert_eq!(files.read(&mut h).unwrap().1.bytes(), b"ok");
+    let (name, version) = files.read(&mut h).unwrap();
+    assert_eq!((name.as_str(), version.bytes()), ("todo.md", &b"ok"[..]));
     assert_eq!(files.read(&mut h), Err(Error::Stale));
     let mut d = Document::open(&mut files, File::Selected(selected())).unwrap();
     assert!(d.is_selected());
@@ -138,12 +140,13 @@ fn invalid_or_changed_selections_never_reach_the_editor() {
         StatReply { file_id: 0, ..stat },
     ] {
         assert!(matches!(
-            Selected::capture(|| Ok(bad), |_| panic!("invalid source read")),
+            Selected::capture("a", || Ok(bad), |_| panic!("invalid source read")),
             Err(Error::Invalid)
         ));
     }
     assert!(matches!(
         Selected::capture(
+            "todo.md",
             || Ok(StatReply {
                 size: u64::MAX,
                 ..stat
@@ -161,17 +164,35 @@ fn invalid_or_changed_selections_never_reach_the_editor() {
     ]
     .into_iter();
     assert!(matches!(
-        Selected::capture(|| Ok(versions.next().unwrap()), |n| Ok(vec![0; n])),
+        Selected::capture("a", || Ok(versions.next().unwrap()), |n| Ok(vec![0; n])),
         Err(Error::Conflict)
     ));
     assert!(matches!(
-        Selected::capture(|| Ok(stat), |_| Ok(vec![0])),
+        Selected::capture("a", || Ok(stat), |_| Ok(vec![0])),
         Err(Error::Conflict)
     ));
     assert!(matches!(
-        Selected::capture(|| Ok(stat), |_| Err(Error::Failed)),
+        Selected::capture("a", || Ok(stat), |_| Err(Error::Failed)),
         Err(Error::Failed)
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_selected_document_has_the_name_it_was_read_with() {
+    use selected::{File, Files, Selected};
+    use std::fs;
+
+    // The connection's own name says nothing. Only the given one counts.
+    let path = std::env::temp_dir().join(format!("sumi-selected-{}", std::process::id()));
+    fs::write(&path, b"text").unwrap();
+    let selected = Selected::read(fs::File::open(&path).unwrap(), "todo.md").unwrap();
+    fs::remove_file(path).unwrap();
+    let mut files = Files::default();
+    let d = Document::open(&mut files, File::Selected(selected)).unwrap();
+    assert_eq!(d.name(), "todo.md");
+    assert_eq!(d.version().bytes(), b"text");
+    assert!(d.is_selected());
 }
 
 #[cfg(unix)]
@@ -184,7 +205,7 @@ fn console_save_as_uses_edits_provider_and_consumes_each_choice() {
     fs::create_dir(&root).unwrap();
     let original = root.join("original");
     fs::write(&original, b"before").unwrap();
-    let selected = Selected::read(fs::File::open(&original).unwrap()).unwrap();
+    let selected = Selected::read(fs::File::open(&original).unwrap(), "original").unwrap();
     let mut files = Files::for_preview(root.clone());
     let source = Document::open(&mut files, File::Selected(selected)).unwrap();
     let save_as = |files: &mut Files| Document::save_as(files, Some(&source), b"after", |_| false);

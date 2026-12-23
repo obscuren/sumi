@@ -7,6 +7,7 @@ pub mod associations;
 pub mod admission;
 pub mod checkpoint;
 pub mod choices;
+pub mod delivery;
 pub mod direct;
 pub mod exchange;
 pub mod kura_feed;
@@ -348,6 +349,16 @@ impl<T> Session<T> {
             self.results.insert(w.id, Some(outcome));
         }
         None
+    }
+    /// Whether a running app was built when an opened file came without its
+    /// name. It cannot read the message of today, so it never gets a file.
+    pub fn outdated(&self, i: Instance) -> bool {
+        self.live
+            .get(&i)
+            .and_then(|r| r.handlers)
+            .is_some_and(|mask| {
+                mask & Intent::OLD_DOCUMENTS != 0 && mask & Intent::Documents.bit() == 0
+            })
     }
     /// An instance waiting for an action or selected file must not survive if all
     /// requests were withdrawn before the first delivery. Another queued

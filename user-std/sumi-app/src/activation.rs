@@ -5,7 +5,7 @@ use std::os::sumi::handle::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::{marker::PhantomData, rc::Rc};
 use sumi_proto::{
     Stamp,
-    app::{Event, Instance, Intent, Packet, Reply, SIZE},
+    app::{DOCUMENT_MAX, Event, Instance, Intent, Packet, Reply, SIZE},
 };
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, wait_one,
@@ -28,10 +28,13 @@ pub struct Delivery {
     pub request: u64,
     pub intent: Intent,
     pub transfer: Option<OwnedHandle>,
+    /// For an opened document, its name and whether the app may write to it.
+    /// The name is only for showing.
+    pub document: Option<(String, bool)>,
 }
 use sumi_proto::app::termination::{Message, Step, TERMINATION};
 enum Payload {
-    Work(Packet),
+    Work(Packet, Option<(String, bool)>),
     Termination(Message),
 }
 /// Session messages never share the activation completion slot.
@@ -41,7 +44,7 @@ pub enum Incoming {
 }
 fn read(h: Handle, until: u64) -> Result<(Stamp, Payload, Option<OwnedHandle>), Error> {
     wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, until)?;
-    let mut b = [0; SIZE];
+    let mut b = [0; DOCUMENT_MAX];
     let mut a = [Handle(0)];
     let mut info = MsgInfo::default();
     channel_read(h, &mut b, &mut a, &mut info)?;
@@ -57,13 +60,16 @@ fn read(h: Handle, until: u64) -> Result<(Stamp, Payload, Option<OwnedHandle>), 
             Message::decode(bytes, info.handles as usize).map_err(|_| Error::Invalid)?,
         )
     } else {
-        Payload::Work(Packet::decode(bytes, info.handles as usize).map_err(|_| Error::Invalid)?)
+        let (packet, document) =
+            Packet::receive(bytes, info.handles as usize).map_err(|_| Error::Invalid)?;
+        Payload::Work(packet, document.map(|d| (d.name.to_owned(), d.writable)))
     };
     Ok((info.stamp, p, transfer))
 }
 impl Connection {
     pub fn start(endpoint: OwnedHandle, window: u64, until: u64) -> Result<(Self, Launch), Error> {
-        let (broker, Payload::Work(p), _) = read(Handle(endpoint.as_raw_handle()), until)? else {
+        let (broker, Payload::Work(p, _), _) = read(Handle(endpoint.as_raw_handle()), until)?
+        else {
             return Err(Error::Invalid);
         };
         let Event::Context(reason) = p.event else {
@@ -164,8 +170,8 @@ impl Connection {
         if stamp != self.broker {
             return Err(Error::AccessDenied);
         }
-        let p = match p {
-            Payload::Work(p) => p,
+        let (p, document) = match p {
+            Payload::Work(p, document) => (p, document),
             Payload::Termination(m)
                 if m.instance == self.instance
                     && matches!(
@@ -189,6 +195,7 @@ impl Connection {
             request: p.request,
             intent,
             transfer,
+            document,
         }))
     }
     /// Read the versioned placement of this outstanding restore exactly once.
@@ -440,8 +447,10 @@ impl Picker {
     pub fn handle(&self) -> Handle {
         Handle(self.local.as_raw_handle())
     }
-    pub fn finish(self) -> Result<OwnedHandle, Error> {
-        let mut b = [0; 4];
+    /// The chosen file, then its name and whether the app may write to it, as
+    /// in a [`Delivery`].
+    pub fn finish(self) -> Result<(OwnedHandle, (String, bool)), Error> {
+        let mut b = [0; sumi_exchange::picker::REPLY_MAX];
         let mut handles = [Handle(0)];
         let mut info = MsgInfo::default();
         channel_read(self.handle(), &mut b, &mut handles, &mut info)?;
@@ -450,10 +459,12 @@ impl Picker {
         }
         // SAFETY: exactly one new transferred handle is now owned.
         let file = unsafe { OwnedHandle::from_raw_handle(handles[0].0) };
-        if info.stamp != self.broker || info.bytes != 4 || b != sumi_exchange::picker::PREFIX {
+        if info.stamp != self.broker {
             return Err(Error::AccessDenied);
         }
-        Ok(file)
+        let d = sumi_exchange::picker::picked(&b[..info.bytes as usize], 1)
+            .map_err(|_| Error::Invalid)?;
+        Ok((file, (d.name.to_owned(), d.writable)))
     }
 }
 impl Connection {

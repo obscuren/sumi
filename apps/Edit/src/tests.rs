@@ -175,7 +175,9 @@ fn keyboard_tab_switch_and_reorder_keep_separate_selections() {
 
 #[cfg(unix)]
 fn incoming(path: &str) -> sumi::document::selected::Selected {
-    sumi::document::selected::Selected::read(std::fs::File::open(path).unwrap()).unwrap()
+    let file = std::fs::File::open(path).unwrap();
+    let name = path.rsplit('/').next().unwrap();
+    sumi::document::selected::Selected::read(file, name).unwrap()
 }
 
 #[cfg(unix)]
@@ -205,6 +207,82 @@ fn cold_external_open_replaces_only_the_pristine_initial_tab() {
     w.answer(Decision::Save).unwrap();
     assert!(matches!(w.panel, Panel::Save(_, Some(_))));
     assert!(w.buffer().dirty());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_opened_file_shows_its_name_and_is_highlighted_by_it() {
+    use editor::syntax::Language;
+    let mut w = Workspace::start();
+    w.selected(incoming("src/workspace.rs")).unwrap();
+    assert_eq!(w.title(w.active()), "workspace.rs");
+    assert_eq!(w.language(), Language::Rust);
+    assert!(caption(w.title(w.active()), false, VIEW.0).ends_with(" workspace.rs"));
+    w.selected(incoming("app.toml")).unwrap();
+    assert_eq!(w.title(w.active()), "app.toml");
+    assert_eq!(w.language(), Language::Plain);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_longest_names_are_cut_where_they_are_shown() {
+    use kami::semantics::{Publisher, Surface};
+    use sumi_proto::{
+        app::{NAME_MAX, deliverable},
+        window::{MAX_TITLE_BYTES, SetTitle},
+    };
+    let names = [
+        "n".repeat(NAME_MAX),
+        "犬".repeat(66) + "ab",
+        "犬".repeat(85),
+        "🐕".repeat(63) + "abc",
+        // One visible character that is too long for a title by itself.
+        "a".to_owned() + &"\u{301}".repeat(127),
+    ];
+    for name in names {
+        assert!(deliverable(&name));
+        let (ui, mut scene) = launch();
+        let file = std::fs::File::open("app.toml").unwrap();
+        ui.receive(sumi::document::selected::Selected::read(file, &name).unwrap())
+            .unwrap();
+        let mut second = ui.extra(2);
+        for dirty in [false, true] {
+            if dirty {
+                ui.update(|w| {
+                    w.input("changed ");
+                    Ok(())
+                });
+            }
+            for scene in [&mut scene, &mut second] {
+                for scale in [1, 2] {
+                    scene.update(800, 600, scale).unwrap();
+                    let (w, h) = (800 * u32::from(scale), 600 * u32::from(scale));
+                    let mut pixels = vec![0; (w * h) as usize];
+                    let format = sumi_gfx::Format::Opaque;
+                    let mut canvas =
+                        kami::Canvas::new(&mut pixels, w, h, w as usize, scale, format).unwrap();
+                    scene.paint(&mut canvas, true).unwrap();
+                }
+                let title = scene.window_title().unwrap();
+                assert!(title.len() <= MAX_TITLE_BYTES && title.ends_with('…'));
+                let shown = title.trim_end_matches('…').rsplit(' ').next().unwrap();
+                assert!(name.starts_with(shown), "{title}");
+                // The buffer that a window uses to send its title.
+                let title = title.to_owned();
+                SetTitle { title }.encode(&mut [0; 160]).unwrap();
+                let surface = Surface {
+                    session: 1,
+                    generation: 1,
+                    window: 1,
+                };
+                Publisher::new(surface).publish(scene.tree()).unwrap();
+            }
+        }
+        // The document keeps the whole name.
+        let w = ui.model.borrow();
+        assert_eq!(w.title(w.active()), name);
+        assert!(w.buffer().text().starts_with("changed "));
+    }
 }
 
 #[cfg(unix)]

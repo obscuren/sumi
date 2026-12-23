@@ -403,3 +403,109 @@ fn unsupported_cold_document_does_not_leave_an_invisible_job() {
     assert_eq!(s.take(t.id), Some(Outcome::Replied(Reply::Unsupported)));
     assert_eq!(s.abandoned_starts().collect::<Vec<_>>(), [t.instance]);
 }
+
+/// What Kami registered for an app with documents before a file had a name.
+const OLD_APP: u16 = 1 << 2 | 1 | 1 << 1 | 1 << 8 | 1 << 9;
+
+#[test]
+fn a_running_old_app_refuses_a_file_and_goes_on() {
+    use std::rc::Rc;
+    let mut s = Session::new(1, 7).unwrap();
+    let file = Rc::new(());
+    let ask = |s: &mut Session<Option<Rc<()>>>, intent, payload| {
+        s.submit(profile(), None, intent, 1, 100, payload).unwrap()
+    };
+    let accept = |s: &mut Session<Option<Rc<()>>>, i, event, request| {
+        let p = Packet {
+            instance: i,
+            request,
+            event,
+        };
+        s.receive(i, &stamp(), p, 3).unwrap()
+    };
+    let start = ask(&mut s, Intent::Launch, None);
+    let i = start.instance;
+    s.bind(i, Owner::from(&stamp())).unwrap();
+    assert!(!s.outdated(i));
+    accept(&mut s, i, Event::Ready(OLD_APP), 0);
+    assert!(s.outdated(i));
+    let (p, _) = s.next(i, 4).unwrap();
+    assert_eq!(p.event, Event::Deliver(Intent::New));
+    accept(&mut s, i, Event::Complete(Reply::Handled), p.request);
+
+    let alone = ask(&mut s, Intent::Documents, Some(file.clone()));
+    assert_eq!(alone.instance, i);
+    assert!(s.next(i, 4).is_none());
+    assert_eq!(s.take(alone.id), Some(Outcome::Replied(Reply::Unsupported)));
+    assert_eq!(Rc::strong_count(&file), 1);
+
+    // A request behind the file still reaches the app.
+    let behind = ask(&mut s, Intent::Documents, Some(file.clone()));
+    let reopen = ask(&mut s, Intent::Launch, None);
+    let (p, payload) = s.next(i, 4).unwrap();
+    assert_eq!(
+        (p.event, p.request, payload),
+        (Event::Deliver(Intent::Reopen), reopen.id, None)
+    );
+    assert_eq!(
+        s.take(behind.id),
+        Some(Outcome::Replied(Reply::Unsupported))
+    );
+    assert_eq!(Rc::strong_count(&file), 1);
+    accept(&mut s, i, Event::Complete(Reply::Handled), reopen.id);
+    assert_eq!(s.take(reopen.id), Some(Outcome::Replied(Reply::Handled)));
+    assert_eq!(s.running().collect::<Vec<_>>(), [(i, profile(), true)]);
+    assert!(s.abandoned_starts().next().is_none());
+    assert!(s.expire(STARTUP * 2).is_empty());
+}
+
+#[test]
+fn an_old_app_started_for_a_file_gives_a_definite_refusal() {
+    use std::rc::Rc;
+    let file = Rc::new(());
+    for registers in [false, true] {
+        let mut s = Session::new(1, 7).unwrap();
+        let t = s
+            .submit(profile(), None, Intent::Documents, 1, 100, file.clone())
+            .unwrap();
+        let i = t.instance;
+        s.bind(i, Owner::from(&stamp())).unwrap();
+        let refusal = if registers {
+            // It ignores why it was started. It is closed again.
+            let p = Packet {
+                instance: i,
+                request: 0,
+                event: Event::Ready(OLD_APP),
+            };
+            s.receive(i, &stamp(), p, 3).unwrap();
+            assert!(s.next(i, 4).is_none());
+            assert_eq!(s.abandoned_starts().collect::<Vec<_>>(), [i]);
+            Outcome::Replied(Reply::Unsupported)
+        } else {
+            // It cannot read the reason and exits, as an old Kami app does.
+            assert!(s.next(i, 4).is_none());
+            s.retire(i);
+            Outcome::Lost
+        };
+        // The file was never sent, so this is not `Uncertain`.
+        assert_eq!(s.take(t.id), Some(refusal));
+        assert_eq!(Rc::strong_count(&file), 1);
+    }
+}
+
+#[test]
+fn only_the_old_bit_without_the_new_one_makes_an_app_outdated() {
+    for (mask, outdated) in [
+        (OLD_APP, true),
+        (OLD_APP | Intent::Documents.bit(), false),
+        (Intent::Documents.bit(), false),
+        (Intent::Launch.bit(), false),
+        (0, false),
+    ] {
+        let mut s = Session::new(1, 7).unwrap();
+        let t = ask(&mut s, Intent::Launch, 1);
+        s.bind(t.instance, Owner::from(&stamp())).unwrap();
+        accept(&mut s, t.instance, Event::Ready(mask), 0).unwrap();
+        assert_eq!(s.outdated(t.instance), outdated, "{mask:#b}");
+    }
+}

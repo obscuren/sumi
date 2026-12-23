@@ -91,9 +91,10 @@ pub(super) fn exercise(
     tx.write(b"nal").map_err(err)?;
     tx.commit().map_err(|why| format!("publish {why:?}"))?;
     require(fs::read(&target).map_err(err)? == b"final")?;
-    let document = appd::picker::browse(view, raw(&folder()?), "org.sumi.notes")
+    let (document, name) = appd::picker::browse(view, raw(&folder()?), "org.sumi.notes")
         .map_err(err)?
         .ok_or("cancelled browser")?;
+    require(name == "Second.txt")?;
     require(
         sumi_rt::file::read_all(raw(&document), 128, deadline_after(STARTUP)).map_err(err)?
             == b"only the second file",

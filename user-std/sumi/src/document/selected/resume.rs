@@ -184,7 +184,7 @@ mod tests {
                 Err(Error::Invalid)
             ));
         }
-        let external = Selected::read(fs::File::open(root.join("memo")).unwrap()).unwrap();
+        let external = Selected::read(fs::File::open(root.join("memo")).unwrap(), "memo").unwrap();
         let selected = Document::open(&mut files, File::Selected(external)).unwrap();
         assert_eq!(save(&root, Some(&a), Some(&selected)), Err(Error::Denied));
         save(&root, Some(&a), Some(&doc)).unwrap();

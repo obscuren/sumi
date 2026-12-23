@@ -125,7 +125,7 @@ impl Driver {
             intent,
             clock_get(),
             until,
-            state,
+            state.map(Transfer::connection),
         )?;
         let launch = || -> Result<(), Error> {
             let ns = own(ns::derive(

@@ -21,7 +21,7 @@ mod programs;
 mod tray;
 mod watches;
 use super::guest::*;
-use appd::{Outcome, Profile, Refusal, STARTUP, Ticket};
+use appd::{Outcome, Profile, Refusal, STARTUP, Ticket, delivery::Transfer};
 use std::collections::BTreeMap;
 use std::os::sumi::handle::OwnedHandle;
 use sumi_bundle::{
