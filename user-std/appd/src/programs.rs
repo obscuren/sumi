@@ -57,6 +57,34 @@ pub fn bare(
     Ok(home)
 }
 
+/// The running copy that a request of `tell` means, out of all that run with
+/// their numbers. A number other than 0 decides alone, and `name` must then be
+/// the name of that copy. The folders have no say: the bundle of an app that
+/// runs may have been replaced or removed since it started.
+pub fn running<'a, T>(
+    copies: impl Iterator<Item = (u64, &'a Location, T)>,
+    number: u64,
+    name: &str,
+) -> std::result::Result<T, sumi_proto::app::control::ResultCode> {
+    use sumi_proto::app::control::ResultCode as Code;
+    let mut found =
+        copies.filter(|(n, at, _)| (number == 0 || *n == number) && at.directory == name);
+    let (_, _, copy) = found.next().ok_or(Code::Stale)?;
+    if found.next().is_some() {
+        return Err(Code::Ambiguous);
+    }
+    Ok(copy)
+}
+
+/// The app with the lowest number above `last`: the next one of a list that is
+/// read one by one, while apps start and end.
+pub fn next<T>(copies: impl Iterator<Item = (u64, T)>, last: u64) -> Option<T> {
+    copies
+        .filter(|(n, _)| *n > last)
+        .min_by_key(|(n, _)| *n)
+        .map(|(_, copy)| copy)
+}
+
 type Digest = [u8; 32];
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Choice {
@@ -262,6 +290,56 @@ mod tests {
         assert_eq!(resolve(&list, "Terminal.app"), Err(Code::Ambiguous));
         assert_eq!(resolve(&list, "Copy.app").unwrap().origin, Origin::Home);
         assert_eq!(resolve(&list, "../Copy.app"), Err(Code::Denied));
+    }
+    #[test]
+    fn an_instance_number_finds_its_own_copy() {
+        use sumi_proto::app::control::ResultCode as Code;
+        let at = |origin, name| Location::new(origin, name).unwrap();
+        let system = at(Origin::System, "Edit.app");
+        let home = at(Origin::Home, "Edit.app");
+        let meter = at(Origin::Home, "Meter.app");
+        let both = [(3, &system), (5, &meter), (9, &home)];
+        let find = |list: &[(u64, &Location)], number, name| {
+            running(list.iter().map(|&(n, at)| (n, at, n)), number, name)
+        };
+        // The number decides, although both folders have an app of this name.
+        assert_eq!(find(&both, 3, "Edit.app"), Ok(3));
+        assert_eq!(find(&both, 9, "Edit.app"), Ok(9));
+        // A name alone must be enough to know the one that is meant.
+        assert_eq!(find(&both, 0, "Edit.app"), Err(Code::Ambiguous));
+        assert_eq!(find(&both, 0, "Meter.app"), Ok(5));
+        // Only what runs counts, so the other copy does not matter once it has ended.
+        assert_eq!(find(&both[1..], 0, "Edit.app"), Ok(9));
+        // Two of the same bundle, for example the old one after an update.
+        let twice = [(3, &home), (9, &home)];
+        assert_eq!(find(&twice, 0, "Edit.app"), Err(Code::Ambiguous));
+        assert_eq!(find(&twice, 9, "Edit.app"), Ok(9));
+        // The number of another app, of none, and an app that does not run.
+        for (number, name) in [(5, "Edit.app"), (4, "Edit.app"), (0, "Nope.app")] {
+            assert_eq!(find(&both, number, name), Err(Code::Stale), "{number}");
+        }
+    }
+    #[test]
+    fn the_next_running_app_has_the_next_higher_number() {
+        let all = |list: &[u64]| {
+            let (mut found, mut last) = (vec![], 0);
+            while let Some(n) = next(list.iter().map(|&n| (n, n)), last) {
+                assert!(n > last, "it would never end");
+                found.push(n);
+                last = n;
+            }
+            found
+        };
+        assert_eq!(all(&[2, 3, 9]), [2, 3, 9]);
+        assert_eq!(all(&[9, 2, 3]), [2, 3, 9]);
+        assert_eq!(all(&[]), []);
+        // What has ended meanwhile does not move the others: before the last one,
+        // that one itself, and the one after it.
+        for (left, expected) in [(&[3, 9][..], 9), (&[2, 9], 9), (&[2, 3, 12], 12)] {
+            assert_eq!(next(left.iter().map(|&n| (n, n)), 3), Some(expected));
+        }
+        assert_eq!(next([(2, ()), (3, ())].into_iter(), 3), None);
+        assert_eq!(next([(u64::MAX, ())].into_iter(), u64::MAX), None);
     }
     #[test]
     fn identical_copies_and_reinstalls_have_distinct_keys() {

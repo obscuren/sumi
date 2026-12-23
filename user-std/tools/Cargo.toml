@@ -257,6 +257,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "tell"
+path = "src/bin/tell.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "kura"
 path = "src/bin/kura.rs"
 bench = false
@@ -301,7 +307,7 @@ sumi-abi = { path = "../../crates/sumi-abi" }
 # on the Mac too, where the host tests run them.
 sumi-accounts = { path = "../../crates/sumi-accounts" }
 consoled = { path = "../consoled" }
-# `open`: the desktop's client, and its answers on the Mac too, where the host tests read them.
+# `open` and `tell`: the desktop's client, and its answers on the Mac too, where the host tests read them.
 sumi-apps = { path = "../sumi-apps" }
 # The time zone (phase 7.6 Task 3): `date`, `uptime` and `ls -l` show local time, by `TZ` or
 # `console.conf`'s `timezone` (`system::local_zone`).

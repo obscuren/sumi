@@ -17,7 +17,8 @@ pub(super) struct Line {
     last: u64,
     book: appd::programs::Book,
     work: Option<Work>,
-    /// Whether an action may start its app. Only the shell's `app send` does.
+    /// Whether a request may start its app. Only the shell's may. One of `tell`
+    /// goes to the copy that runs, whatever has become of its bundle.
     starts: bool,
 }
 /// What answering takes, apart from the line itself.
@@ -133,11 +134,12 @@ impl Line {
     pub(super) fn ticket(&self) -> Option<Ticket> {
         self.work.as_ref().and_then(Work::ticket)
     }
-    /// The caller is gone: nothing may start for it any more. An older request of
-    /// the shell goes on. The result is the ticket to collect.
+    /// The caller is gone: nothing may start for it any more, and what `tell`
+    /// asked is taken back unless the app has it already. An older request of the
+    /// shell goes on. The result is the ticket to collect.
     pub(super) fn abandon(&self, broker: &mut Broker) -> Option<u64> {
         let t = self.ticket()?;
-        if let Some(Work::App(_, Some(_))) = self.work {
+        if !self.starts || matches!(self.work, Some(Work::App(_, Some(_)))) {
             broker.abandon(t);
         }
         Some(t.id)
@@ -260,7 +262,14 @@ impl Line {
                 if deny {
                     return reply(q.serial, Code::Denied);
                 }
-                match d.submit(q, end, Source::Fude) {
+                let ticket = if self.starts {
+                    d.submit(q, end, Source::Fude)
+                } else {
+                    d.running(q.directory, q.target)
+                        .map(|(i, _)| i)
+                        .and_then(|i| d.submit_running(i, q.intent, None))
+                };
+                match ticket {
                     Ok(ticket) => {
                         self.work = Some(Work::App(ticket, None));
                         Ok(())
@@ -301,36 +310,10 @@ impl Line {
                 if let Body::Describe(index) = m.body {
                     return d.describe(h, m.serial, m.target, index);
                 }
-                let Body::List(index) = m.body else {
+                let Body::List(last) = m.body else {
                     return reply(m.serial, Code::Denied);
                 };
-                let desk = d.desktop.as_ref().ok_or(Error::Invalid)?;
-                let Some((id, p, ready)) = d
-                    .broker
-                    .running()
-                    .filter(|(id, _, _)| d.children.contains_key(id))
-                    .nth(index as usize)
-                else {
-                    return reply(m.serial, Code::Stale);
-                };
-                let entry = if p.installation == desk.record.installation {
-                    &desk.entry
-                } else {
-                    d.access.entries.get(&id).ok_or(Error::Invalid)?
-                };
-                actions::send(
-                    h,
-                    Message {
-                        serial: m.serial,
-                        target: id,
-                        body: Body::Running {
-                            directory: entry.location.directory.clone(),
-                            background: p.background,
-                            ready,
-                        },
-                    },
-                    None,
-                )
+                d.list_running(h, m.serial, last)
             }
             _ => Err(Error::Invalid),
         }

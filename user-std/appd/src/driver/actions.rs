@@ -39,6 +39,28 @@ fn check_file(f: &OwnedHandle) -> Result<(), Error> {
     crate::files::confine(raw(f), sumi_proto::dir::Access::ReadOnly, until)
 }
 impl Driver {
+    /// The running app after the one with the number `last`, or `Stale`.
+    pub(super) fn list_running(&self, h: Handle, serial: u64, last: u64) -> Result<(), Error> {
+        let copies = self.copies().map(|c| (c.0.serial, c));
+        let Some((target, p, ready, entry)) = appd::programs::next(copies, last) else {
+            return Self::answer_to(h, serial, 0, Code::Stale);
+        };
+        let at = &entry.location;
+        send(
+            h,
+            Message {
+                serial,
+                target,
+                body: Body::Running {
+                    directory: at.directory.clone(),
+                    home: at.origin == Origin::Home,
+                    background: p.background,
+                    ready,
+                },
+            },
+            None,
+        )
+    }
     pub(super) fn describe(
         &self,
         h: Handle,
@@ -95,37 +117,8 @@ impl Driver {
             return Err(Error::AccessDenied);
         }
         self.serial = serial;
-        let reply = |target, body| {
-            send(
-                self.issuer,
-                Message {
-                    serial,
-                    target,
-                    body,
-                },
-                None,
-            )
-        };
         match body {
-            Body::List(index) => {
-                let Some((id, p, ready)) = self
-                    .broker
-                    .running()
-                    .filter(|(i, _, _)| self.children.contains_key(i))
-                    .nth(index as usize)
-                else {
-                    return self.answer(serial, 0, Code::Stale);
-                };
-                let entry = self.access.entries.get(&id).ok_or(Error::Invalid)?;
-                reply(
-                    id,
-                    Body::Running {
-                        directory: entry.location.directory.clone(),
-                        background: p.background,
-                        ready,
-                    },
-                )
-            }
+            Body::List(last) => self.list_running(self.issuer, serial, last),
             Body::Describe(index) => self.describe(self.issuer, serial, target, index),
             Body::Cancel(original) => {
                 let id = self
@@ -156,8 +149,8 @@ impl Driver {
     }
     /// Both issuer routes use Caller::User. Keep the reply on the originating
     /// channel, even when two shells have the same local request serial.
-    /// `starts` is whether the app may be started for it. If not, and it does
-    /// not run, the answer is `Stale`.
+    /// `starts` is whether the app may be started for it. If not, the action goes
+    /// to the copy that runs, and the answer is `Stale` if none does.
     pub(super) fn start_action(
         &mut self,
         serial: u64,
@@ -176,23 +169,27 @@ impl Driver {
             return Err(Code::Denied);
         }
         let (tx, rx) = sumi_rt::channel_create().map_err(|_| Code::Failed)?;
-        let tx = own(tx);
-        let open = Open {
-            serial,
-            target: target.serial,
-            directory: &directory,
-            intent: Intent::Action,
-        };
+        let (tx, rx) = (own(tx), own(rx));
         let mut method = None;
-        let ticket = self.submit(
-            open,
-            Some(own(rx)),
-            Source::Action {
+        let ticket = if starts {
+            let open = Open {
+                serial,
+                target: target.serial,
+                directory: &directory,
+                intent: Intent::Action,
+            };
+            let source = Source::Action {
                 call: &call,
                 method: &mut method,
-                starts,
-            },
-        )?;
+            };
+            self.submit(open, Some(rx), source)?
+        } else {
+            let (i, entry) = self.running(&directory, target.serial)?;
+            // What it was started with, not what is on the disk now.
+            let declared = appd::actions::validate(&entry.manifest, Caller::User, &call)?;
+            method = Some(declared);
+            self.submit_running(i, Intent::Action, Some(rx))?
+        };
         let id = ticket.id;
         let msg = Message {
             serial: id,

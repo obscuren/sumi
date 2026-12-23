@@ -66,34 +66,37 @@ fn run(h: Handle) -> Result<(), String> {
             && running.body
                 == Body::Running {
                     directory: NAME.into(),
+                    home: true,
                     background: true,
                     ready: true,
                 },
     )?;
-    let desc = issue(5, id, Body::Describe(0), None)?.ok_or("not discovered")?;
+    // Nothing runs after it.
+    issue(5, AUTO, Body::List(id.serial), Some(Code::Stale))?;
+    let desc = issue(6, id, Body::Describe(0), None)?.ok_or("not discovered")?;
     require(
         desc.target == id
             && matches!(desc.body,Body::Description{method,label} if method.name=="double"&&label=="Double an integer"),
     )?;
-    issue(6, id, Body::Describe(1), Some(Code::Unsupported))?;
-    issue(7, id, send("new-document", vec![]), Some(Code::Denied))?;
-    issue(8, id, send("ignored", vec![]), Some(Code::Unsupported))?;
+    issue(7, id, Body::Describe(1), Some(Code::Unsupported))?;
+    issue(8, id, send("new-document", vec![]), Some(Code::Denied))?;
+    issue(9, id, send("ignored", vec![]), Some(Code::Unsupported))?;
     let stale = Instance {
         session: if id.session == 1 { 2 } else { 1 },
         ..id
     };
     issue(
-        9,
+        10,
         stale,
         send("double", vec![Value::Integer(-7)]),
         Some(Code::Stale),
     )?;
     let second =
-        issue(10, id, send("double", vec![Value::Integer(-7)]), None)?.ok_or("no second result")?;
+        issue(11, id, send("double", vec![Value::Integer(-7)]), None)?.ok_or("no second result")?;
     require(second.target == id && second.body == Body::Result(Value::Integer(-14)))?;
     let mut b = [0; sumi_proto::app::control::SIZE];
     let n = Open {
-        serial: 11,
+        serial: 12,
         target: id.serial,
         directory: NAME,
         intent: Intent::Quit,
@@ -102,12 +105,12 @@ fn run(h: Handle) -> Result<(), String> {
     .map_err(err)?;
     let n = exchange(h, &mut b, n)?;
     let a = Answer::decode(&b[..n]).map_err(err)?;
-    require(a.serial == 11 && a.instance == id.serial && a.result == Code::Handled)?;
+    require(a.serial == 12 && a.instance == id.serial && a.result == Code::Handled)?;
 
     // Quit acknowledgement can precede exit. Keep the issuer alive so that
     // session teardown cannot account for the disappearance of Meter.
     let until = deadline_after(STARTUP);
-    let mut serial = 12;
+    let mut serial = 13;
     while let Some(entry) = issue(serial, AUTO, Body::List(0), None)? {
         require(entry.target == id && entry.body == running.body)?;
         if clock_get() >= until {

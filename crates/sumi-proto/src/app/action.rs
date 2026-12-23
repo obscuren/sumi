@@ -204,9 +204,15 @@ impl Call {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
     Register(Vec<Method>),
-    List(u16),
+    /// Asks for the running app with the lowest number above this one, which is
+    /// that of the last app seen, and 0 at first. The answer is `Running`, or
+    /// `Stale` if there is none. Numbers only rise and are not used again, so an
+    /// app that runs all along is found, whatever else starts or ends.
+    List(u64),
     Running {
         directory: String,
+        /// In `~/applications`, not in `/applications`.
+        home: bool,
         background: bool,
         ready: bool,
     },
@@ -283,15 +289,17 @@ impl Message {
             }
             Body::List(n) => {
                 w.u8(2)?;
-                w.u16(*n)?;
+                w.u64(*n)?;
             }
             Body::Running {
                 directory,
+                home,
                 background,
                 ready,
             } => {
                 w.u8(3)?;
                 w.str8(directory, 255)?;
+                w.bool(*home)?;
                 w.bool(*background)?;
                 w.bool(*ready)?;
             }
@@ -353,9 +361,10 @@ impl Message {
                         .collect::<Result<_, _>>()?,
                 )
             }
-            2 => Body::List(r.u16()?),
+            2 => Body::List(r.u64()?),
             3 => Body::Running {
                 directory: r.str8(255)?.into(),
+                home: r.bool()?,
                 background: r.bool()?,
                 ready: r.bool()?,
             },

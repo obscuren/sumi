@@ -597,7 +597,7 @@ fn an_action_for_a_running_app_never_starts_one() {
     use crate::launch::Destination::*;
     use std::rc::Rc;
     use sumi_proto::app::control::ResultCode as Code;
-    let action = Intent::Action;
+    let intents = [Intent::Action, Intent::Reopen, Intent::Quit];
     for multiple in [false, true] {
         let p = Profile {
             multiple,
@@ -605,35 +605,26 @@ fn an_action_for_a_running_app_never_starts_one() {
         };
         let mut s = Session::<Rc<()>>::new(1, 7).unwrap();
         let reply = Rc::new(());
-        let nothing_left = |s: &Session<Rc<()>>, live: usize| {
+        let refused = |s: &mut Session<Rc<()>>, i, live: usize| {
+            for intent in intents {
+                let result = s.admit(Live(i), intent, 1, 100, reply.clone());
+                assert_eq!(result, Err(Code::Stale));
+            }
             assert_eq!(s.running().count(), live);
-            assert!(s.results.is_empty());
-            assert_eq!(Rc::strong_count(&reply), 1);
+            assert_eq!(Rc::strong_count(&reply), 1 + s.results.len());
         };
-        let stale = Err(Code::Stale);
-        // Never started, by name and by a number that means nothing.
+        // A number that means nothing.
         let nowhere = Instance {
             session: 1,
             serial: 9,
         };
-        for target in [None, Some(nowhere)] {
-            assert_eq!(
-                s.admit(Running(p, target), action, 1, 100, reply.clone()),
-                stale
-            );
-            nothing_left(&s, 0);
-            assert_eq!(s.deadline(), None);
-        }
+        refused(&mut s, nowhere, 0);
+        assert_eq!(s.deadline(), None);
         // Waiting for its start, which may still be refused.
         let a = s
             .admit(Bundle(p, None), Intent::Launch, 1, 100, reply.clone())
             .unwrap();
-        for target in [None, Some(a.instance)] {
-            assert_eq!(
-                s.admit(Running(p, target), action, 1, 100, reply.clone()),
-                stale
-            );
-        }
+        refused(&mut s, a.instance, 1);
         s.bind(a.instance, Owner::from(&stamp())).unwrap();
         let event = |s: &mut Session<Rc<()>>, request, event| {
             let instance = a.instance;
@@ -648,55 +639,154 @@ fn an_action_for_a_running_app_never_starts_one() {
         drop(s.next(a.instance, 3).unwrap());
         event(&mut s, a.id, Event::Complete(Reply::Handled));
         s.take(a.id).unwrap();
-        // Another app does not count as this one.
-        let other = Profile {
-            installation: [2; 32],
-            ..p
-        };
-        for target in [None, Some(a.instance)] {
-            assert_eq!(
-                s.admit(Running(other, target), action, 4, 100, reply.clone()),
-                stale
-            );
-            nothing_left(&s, 1);
-        }
-        // Running: it gets the action, by name and by number.
-        for target in [None, Some(a.instance)] {
+        for intent in intents {
             let t = s
-                .admit(Running(p, target), action, 4, 100, reply.clone())
+                .admit(Live(a.instance), intent, 4, 100, reply.clone())
                 .unwrap();
             assert_eq!((t.instance, t.startup), (a.instance, None));
             let (packet, _) = s.next(a.instance, 5).unwrap();
-            assert_eq!(packet.event, Event::Deliver(action));
+            assert_eq!(packet.event, Event::Deliver(intent));
             event(&mut s, t.id, Event::Complete(Reply::Handled));
             assert_eq!(s.take(t.id), Some(Outcome::Replied(Reply::Handled)));
         }
         // It ends after `tell` listed it, with one action accepted already.
         let t = s
-            .admit(Running(p, None), action, 6, 100, reply.clone())
+            .admit(Live(a.instance), Intent::Action, 6, 100, reply.clone())
             .unwrap();
         s.retire(a.instance);
         assert_eq!(s.take(t.id), Some(Outcome::Lost));
-        for target in [None, Some(a.instance)] {
-            assert_eq!(
-                s.admit(Running(p, target), action, 7, 100, reply.clone()),
-                stale
-            );
-            nothing_left(&s, 0);
-        }
-        // Nothing but an action goes this way, and the shell still starts apps.
+        refused(&mut s, a.instance, 0);
+        // Nothing else goes this way, and the shell still starts apps.
         for intent in [Intent::Launch, Intent::Documents, Intent::New] {
             assert_eq!(
-                s.admit(Running(p, None), intent, 8, 100, reply.clone()),
+                s.admit(Live(a.instance), intent, 8, 100, reply.clone()),
                 Err(Code::Denied)
             );
-            nothing_left(&s, 0);
         }
         let cold = s
-            .admit(Bundle(p, None), action, 9, 100, reply.clone())
+            .admit(Bundle(p, None), Intent::Action, 9, 100, reply.clone())
             .unwrap();
         assert!(cold.startup.is_some());
     }
+}
+
+/// `tell --instance`, with an app that runs twice.
+#[test]
+fn a_request_for_a_running_app_reaches_exactly_that_copy() {
+    use crate::launch::Destination::*;
+    let p = Profile {
+        multiple: true,
+        ..profile()
+    };
+    let mut s = Session::<u64>::new(1, 7).unwrap();
+    // Says what the copy `pid` answers.
+    let says = |s: &mut Session<u64>, t: Ticket, pid, request, event| {
+        let instance = t.instance;
+        let packet = Packet {
+            instance,
+            request,
+            event,
+        };
+        let stamp = Stamp { pid, ..stamp() };
+        s.receive(instance, &stamp, packet, 3).unwrap();
+    };
+    let handled = Event::Complete(Reply::Handled);
+    let mut copies = Vec::new();
+    for pid in [1, 2] {
+        let t = s.admit(Bundle(p, None), Intent::Launch, 1, 100, 0).unwrap();
+        s.bind(t.instance, Owner::from(&Stamp { pid, ..stamp() }))
+            .unwrap();
+        says(&mut s, t, pid, 0, Event::Ready(Intent::ALL));
+        s.next(t.instance, 3).unwrap();
+        says(&mut s, t, pid, t.id, handled);
+        copies.push((t.instance, pid));
+    }
+    for (i, pid) in copies {
+        for intent in [Intent::Action, Intent::Reopen, Intent::Quit] {
+            let t = s.admit(Live(i), intent, 4, 100, 0).unwrap();
+            assert_eq!((t.instance, t.startup), (i, None));
+            let (packet, _) = s.next(i, 5).unwrap();
+            assert_eq!((packet.instance, packet.event), (i, Event::Deliver(intent)));
+            says(&mut s, t, pid, t.id, handled);
+        }
+    }
+}
+
+/// Ctrl+C on `tell`, or its shell ends.
+#[test]
+fn a_request_for_a_running_app_can_be_taken_back_until_it_is_delivered() {
+    use crate::launch::Destination::Live;
+    let mut s = Session::new(1, 7).unwrap();
+    let a = ask(&mut s, Intent::Launch, 1);
+    ready(&mut s, a.instance);
+    s.next(a.instance, 3).unwrap();
+    accept(&mut s, a.instance, Event::Complete(Reply::Handled), a.id).unwrap();
+    let admit =
+        |s: &mut Session<u64>, intent| s.admit(Live(a.instance), intent, 4, 100, 0).unwrap();
+    for intent in [Intent::Action, Intent::Reopen, Intent::Quit] {
+        let first = admit(&mut s, intent);
+        let gone = admit(&mut s, intent);
+        let last = admit(&mut s, intent);
+        assert_eq!(s.next(a.instance, 5).unwrap().0.request, first.id);
+        s.abandon(first);
+        s.abandon(gone);
+        assert_eq!(s.take(gone.id), Some(Outcome::Cancelled));
+        // The app has this one, and finishes it.
+        assert_eq!(s.take(first.id), None);
+        let done = Event::Complete(Reply::Handled);
+        accept(&mut s, a.instance, done, first.id).unwrap();
+        assert_eq!(s.take(first.id), Some(Outcome::Replied(Reply::Handled)));
+        // The next caller is not affected, and neither is the app.
+        assert_eq!(s.next(a.instance, 5).unwrap().0.request, last.id);
+        accept(&mut s, a.instance, done, last.id).unwrap();
+        s.take(last.id).unwrap();
+        assert!(s.abandoned_starts().next().is_none());
+    }
+}
+
+/// A request that fails anyway needs no icon, and fails as it does without `route`.
+#[test]
+fn a_request_without_one_clear_target_needs_no_check() {
+    use crate::launch::Destination::*;
+    use sumi_proto::app::control::ResultCode as Code;
+    let p = Profile {
+        multiple: true,
+        ..profile()
+    };
+    let mut s = Session::<u64>::new(1, 7).unwrap();
+    let mut start = || {
+        let t = s.admit(Bundle(p, None), Intent::Launch, 1, 100, 0);
+        t.unwrap().instance
+    };
+    let (gone, first, second) = (start(), start(), start());
+    s.retire(gone);
+    let mut ask = |target, intent| {
+        let to = s.route(p, target, intent, || Err(Code::Failed))?;
+        assert!(matches!(to, Reuse(..)));
+        let t = s.admit(to, intent, 2, 100, 0)?;
+        assert_eq!(t.startup, None);
+        Ok(t.instance)
+    };
+    for intent in [
+        Intent::Launch,
+        Intent::Documents,
+        Intent::Action,
+        Intent::Reopen,
+        Intent::Quit,
+    ] {
+        // The one that was named has gone. The others do not take its place.
+        assert_eq!(ask(Some(gone), intent), Err(Code::Stale), "{intent:?}");
+        for i in [first, second] {
+            assert_eq!(ask(Some(i), intent), Ok(i), "{intent:?}");
+        }
+        // Without a name a start is a new copy, and the rest is for one of two.
+        let expected = match intent {
+            Intent::Launch | Intent::Documents => Code::Failed,
+            _ => Code::Ambiguous,
+        };
+        assert_eq!(ask(None, intent), Err(expected), "{intent:?}");
+    }
+    assert_eq!(s.running().count(), 2);
 }
 
 #[test]

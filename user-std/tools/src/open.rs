@@ -2,17 +2,17 @@
 //! file. `open` reads its command line, hands over the opened files, says in words what came of
 //! each, and asks the user when several apps can open one.
 //!
-//! Everything it says goes to standard error, through [`safe`]: an app, a file or a bundle can
-//! have any name, and none may control the terminal.
+//! Everything it says goes to standard error.
 
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{self, Path, PathBuf};
 use std::process::ExitCode;
 
-use sumi_apps::{Answer, App, Choice, File, Keep, Origin, Place};
-use sumi_args::{Parsed, safe};
+use sumi_apps::{Answer, App, Choice, File, Keep, Origin};
+use sumi_args::Parsed;
 
+use crate::desktop::{Voice, bundle, folder, path_of};
 use crate::reason;
 
 /// A file that is open for reading only.
@@ -230,14 +230,6 @@ fn full(path: &Path) -> PathBuf {
         .or_else(|_| path::absolute(path))
         .unwrap_or_else(|_| path.to_owned())
 }
-/// The bundle of the app `name`, which may end in `.app` already. None if no app can have that
-/// name.
-fn bundle(name: &str) -> Option<String> {
-    let stem = name.strip_suffix(".app").unwrap_or(name);
-    let bad = |c: char| c.is_control() || matches!(c, '/' | '\\');
-    let valid = (1..=251).contains(&stem.len()) && !stem.starts_with('.') && !stem.contains(bad);
-    valid.then(|| format!("{stem}.app"))
-}
 #[cfg(target_os = "sumi")]
 fn for_reading(path: &Path) -> io::Result<Handed> {
     std::os::sumi::ns::open(path.to_str().ok_or(ErrorKind::InvalidInput)?, 0)
@@ -272,15 +264,6 @@ impl Named {
         };
         format!("{} in {folder}", self.directory)
     }
-}
-fn folder(origin: Origin) -> &'static str {
-    match origin {
-        Origin::System => "/applications",
-        Origin::Home => "~/applications",
-    }
-}
-fn path_of(place: &Place) -> String {
-    format!("{}/{}", folder(place.origin), place.directory)
 }
 
 /// Why a word was not opened, in words for the user.
@@ -318,45 +301,29 @@ pub fn run<'a>(
     let mut run = Run {
         args,
         input,
-        err,
-        failed: false,
+        say: Voice::new("open", err),
         outdated: false,
     };
     match desk {
         Some(desk) => {
             run.all(desk);
             if run.outdated {
-                run.line(REPLACE);
+                run.say.line(REPLACE);
             }
         }
-        None => {
-            run.failed = true;
-            run.line(
-                "open has no connection to the desktop. Run it directly in a Suzuri window, \
-                 not from a script or a background list.",
-            );
-        }
+        None => run.say.no_connection(),
     }
-    ExitCode::from(u8::from(run.failed))
+    run.say.status()
 }
 struct Run<'a> {
     args: &'a Args,
     input: Option<&'a mut (dyn Input + 'a)>,
-    err: &'a mut dyn Write,
-    failed: bool,
+    /// All that `open` says goes through here, but for the question of [`Run::ask`].
+    say: Voice<'a>,
     /// An app was too old for a file.
     outdated: bool,
 }
 impl Run<'_> {
-    /// All that `open` says goes through here and [`Run::ask`].
-    fn line(&mut self, text: &str) {
-        // Nobody is left to tell if this fails.
-        let _ = writeln!(self.err, "{}", safe(text));
-    }
-    fn fail(&mut self, word: &str, why: &str) {
-        self.failed = true;
-        self.line(&format!("open: {word}: {why}"));
-    }
     /// What came of the request about `word`.
     fn told(&mut self, answer: Answer, about: About) -> Result<(), Failure> {
         self.outdated |= matches!(answer, Answer::Outdated { .. });
@@ -371,19 +338,20 @@ impl Run<'_> {
         let args = self.args;
         // `appd` forgets the old choice before the question, so this comes first.
         if args.keep == Keep::Forget && self.input.is_none() {
-            self.failed = true;
-            self.line("open: --ask needs a terminal for the question. Nothing was opened");
+            self.say.failed = true;
+            self.say
+                .line("open: --ask needs a terminal for the question. Nothing was opened");
             return;
         }
         let mut app = None;
         if let Some(word) = &args.app {
             let named = match args.named(word) {
                 Ok(named) => named,
-                Err(why) => return self.fail(word, &why),
+                Err(why) => return self.say.fail(word, &why),
             };
             if args.words.is_empty() {
                 if let Err(why) = self.start(desk, &named, false) {
-                    self.fail(word, &why.text);
+                    self.say.fail(word, &why.text);
                 }
                 return;
             }
@@ -393,12 +361,13 @@ impl Run<'_> {
             let Err(why) = self.one(desk, word, app.as_ref()) else {
                 continue;
             };
-            self.fail(word, &why.text);
+            self.say.fail(word, &why.text);
             let rest = &args.words[n + 1..];
             if why.last {
                 if !rest.is_empty() {
                     let rest = rest.join(", ");
-                    self.line(&format!("open: Not opened because of this: {rest}"));
+                    self.say
+                        .line(&format!("open: Not opened because of this: {rest}"));
                 }
                 return;
             }
@@ -426,7 +395,7 @@ impl Run<'_> {
             answer => return self.told(answer, About::File(app, keep)),
         };
         if let Some(why) = &unsaved {
-            self.fail(
+            self.say.fail(
                 word,
                 &format!("The old choice could not be forgotten: {why}"),
             );
@@ -460,14 +429,15 @@ impl Run<'_> {
     }
 
     fn list(&mut self, word: &str, apps: &[Choice], more: bool) {
-        self.line(&format!("{word} can be opened by:"));
+        self.say.line(&format!("{word} can be opened by:"));
         for (n, app) in apps.iter().enumerate() {
             let (n, place) = (n + 1, path_of(&app.place));
-            self.line(&format!("{n:>3}  {}, {place}, as {}", app.name, app.mime));
+            self.say
+                .line(&format!("{n:>3}  {}, {place}, as {}", app.name, app.mime));
         }
         if more {
             let n = apps.len();
-            self.line(&format!(
+            self.say.line(&format!(
                 "Only the nearest {n} are listed. Name another with open -a APP."
             ));
         }
@@ -478,14 +448,14 @@ impl Run<'_> {
         let input = self.input.as_mut()?;
         input.discard();
         let _ = write!(
-            self.err,
+            self.say.err,
             "Which one opens files of that type from now on? 1 to {n}: "
         );
-        let _ = self.err.flush();
+        let _ = self.say.err.flush();
         let line = input.line();
         if !line.ends_with(b"\n") {
             // The cursor is still behind the question.
-            self.line("");
+            self.say.line("");
             return None;
         }
         let n: usize = str::from_utf8(&line).ok()?.trim().parse().ok()?;

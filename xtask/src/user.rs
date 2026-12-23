@@ -760,13 +760,20 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/fetch", In::All)),
     },
-    // The desktop's `open`. `appd` trusts its code, so it must stay static (`pie::TRUSTED`).
+    // The desktop's `open` and `tell`. `appd` trusts their code, so they must stay static (`pie::TRUSTED`).
     Program {
         package: "tools",
         bin: "open",
         toolchain: Toolchain::Std,
         embed: None,
         place: Some((Where::Sys, "bin/open", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "tell",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/tell", In::All)),
     },
     Program {
         package: "testprogs",
@@ -2409,7 +2416,9 @@ mod tests {
         for path in crate::pie::TRUSTED {
             assert_eq!(untrusted(PROGRAMS, path), None);
         }
-        assert!(PROGRAMS.iter().any(|p| p.bin == "open"));
+        for bin in ["open", "tell"] {
+            assert!(PROGRAMS.iter().any(|p| p.bin == bin), "{bin}");
+        }
         // What a new one could do wrong.
         let path = "bin/tell";
         let tell = |toolchain, at| Program {

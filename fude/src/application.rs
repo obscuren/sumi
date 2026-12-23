@@ -190,8 +190,9 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
         })
     }
     fn each(&mut self, mut visit: impl FnMut(Instance, &str, bool, bool)) -> Result<(), String> {
-        for n in 0..=32 {
-            match self.action(NONE, Body::List(n))? {
+        let mut last = 0;
+        loop {
+            match self.action(NONE, Body::List(last))? {
                 Reply::Answer(a) if a.result == Code::Stale => return Ok(()),
                 Reply::Action(Message {
                     target,
@@ -200,13 +201,20 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
                             directory,
                             background,
                             ready,
+                            ..
                         },
                     ..
-                }) => visit(target, &directory, background, ready),
+                }) => {
+                    // So the list always ends.
+                    if target.serial <= last {
+                        return Err("running list changed".into());
+                    }
+                    last = target.serial;
+                    visit(target, &directory, background, ready);
+                }
                 other => return Err(failure(other)),
             }
         }
-        Err("running list changed".into())
     }
     #[cfg(test)]
     fn execute(&mut self, args: &[String]) -> Result<String, String> {
@@ -1076,6 +1084,81 @@ mod tests {
             assert!(c.execute(&words(args)).is_err());
         }
         assert!(!USAGE.contains("default"));
+    }
+    /// The apps 2 to 4 run. `ends` ends before the answer to this look.
+    fn changing(ends: (u64, u64)) -> impl FnMut(&[u8]) -> Result<Vec<u8>, String> {
+        let mut apps = vec![(2, "Meter.app"), (3, "Edit.app"), (4, "Edit.app")];
+        move |bytes| {
+            let q = Message::decode(bytes, 0).unwrap();
+            let Body::List(after) = q.body else {
+                panic!("{:?} was sent", q.body)
+            };
+            if q.serial == ends.0 {
+                apps.retain(|(n, _)| *n != ends.1);
+            }
+            let Some((n, name)) = apps.iter().find(|(n, _)| *n > after) else {
+                return Ok(answer(q.serial, Code::Stale));
+            };
+            Ok(listed(q.serial, *n, name))
+        }
+    }
+    fn listed(serial: u64, number: u64, name: &str) -> Vec<u8> {
+        let mut b = vec![0; MAX];
+        let target = Instance {
+            session: 1,
+            serial: number,
+        };
+        let body = Body::Running {
+            directory: name.into(),
+            home: false,
+            background: false,
+            ready: true,
+        };
+        let m = Message {
+            serial,
+            target,
+            body,
+        };
+        let n = m.encode(&mut b).unwrap();
+        b.truncate(n);
+        b
+    }
+    #[test]
+    fn the_running_list_misses_nothing_when_an_app_ends() {
+        let row = |(n, name)| format!("{n} {name} foreground ready\n");
+        let all = [(2, "Meter.app"), (3, "Edit.app"), (4, "Edit.app")].map(row);
+        for (ends, expected) in [
+            ((9, 9), all.concat()),
+            ((2, 2), all.concat()),
+            ((3, 2), all.concat()),
+            ((2, 3), [&*all[0], &*all[2]].concat()),
+        ] {
+            let mut c = Client {
+                serial: 0,
+                exchange: changing(ends),
+            };
+            assert_eq!(c.execute(&words(&["list", "--running"])).unwrap(), expected);
+        }
+        // Both copies of Edit are seen, although Meter ends.
+        let mut c = Client {
+            serial: 0,
+            exchange: changing((2, 2)),
+        };
+        let error = c.execute(&words(&["actions", "Edit"])).unwrap_err();
+        assert_eq!(error, "need one ready instance");
+    }
+    #[test]
+    fn a_running_list_always_ends() {
+        let mut c = Client {
+            serial: 0,
+            exchange: |bytes: &[u8]| {
+                let q = Message::decode(bytes, 0).unwrap();
+                assert!(q.serial <= 2);
+                Ok(listed(q.serial, 5, "Edit.app"))
+            },
+        };
+        let error = c.execute(&words(&["list", "--running"])).unwrap_err();
+        assert_eq!(error, "running list changed");
     }
     #[test]
     fn explicit_activation_and_quit_use_the_requested_instance() {

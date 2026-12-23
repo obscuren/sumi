@@ -31,10 +31,12 @@ fn typed_messages_are_exact_and_bind_document_counts() {
     for (target, body) in [
         (LIVE, Body::Register(vec![method()])),
         (NONE, Body::List(0)),
+        (NONE, Body::List(u64::MAX)),
         (
             LIVE,
             Body::Running {
                 directory: "Notes.app".into(),
+                home: true,
                 background: true,
                 ready: false,
             },

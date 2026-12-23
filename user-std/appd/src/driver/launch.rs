@@ -20,8 +20,6 @@ pub(super) enum Source<'a> {
     Action {
         call: &'a Call,
         method: &'a mut Option<Method>,
-        /// Whether the app may be started for it.
-        starts: bool,
     },
 }
 
@@ -34,8 +32,9 @@ pub(super) fn terminal_profile(record: &Record) -> Profile {
     }
 }
 impl Driver {
-    /// Every way to an app but one: a file, or a start by `open`, goes through
-    /// a worker first (`open.rs`) and then to `submit_chosen`.
+    /// Every way to an app but two. A file, or a start by `open`, goes through
+    /// a worker first (`open.rs`) and then to `submit_chosen`. A request of `tell`
+    /// goes to `submit_running`.
     pub(super) fn submit(
         &mut self,
         open: Open<'_>,
@@ -105,14 +104,7 @@ impl Driver {
             );
         }
         let entry = catalogue.get(&at).map_err(|_| Code::Stale)?;
-        let mut starts = true;
-        if let Source::Action {
-            call,
-            method,
-            starts: allowed,
-        } = source
-        {
-            starts = allowed;
+        if let Source::Action { call, method } = source {
             *method = Some(appd::actions::validate(
                 &entry.manifest,
                 action::Caller::User,
@@ -130,8 +122,46 @@ impl Driver {
         }
         let target = self.target(&open);
         let transfer = transfer.map(Transfer::connection);
-        self.admit(entry, set, target, starts, open.intent, until, transfer)
+        self.admit(entry, set, target, open.intent, until, transfer)
             .map_err(refusal)
+    }
+
+    /// A request of `tell` goes to the copy that runs and to nothing else. It
+    /// does not look at the bundle, which may have been replaced or removed since
+    /// that copy started. So it can neither start an app nor register the new
+    /// bundle, which takes the remembered rights of the old one. That is for
+    /// whoever reads the folders next.
+    pub(super) fn submit_running(
+        &mut self,
+        i: Instance,
+        intent: Intent,
+        transfer: Option<OwnedHandle>,
+    ) -> Result<Ticket, Code> {
+        self.broker.admit(
+            Destination::Live(i),
+            intent,
+            clock_get(),
+            deadline_after(STARTUP),
+            transfer.map(Transfer::connection),
+        )
+    }
+    /// The app that `tell` means by `name`, and by `number` unless that is 0.
+    pub(super) fn running(&self, name: &str, number: u64) -> Result<(Instance, &Entry), Code> {
+        let copies = self
+            .copies()
+            .map(|(i, _, _, e)| (i.serial, &e.location, (i, e)));
+        appd::programs::running(copies, number, name)
+    }
+    /// All apps that run or are starting, each with what it was started from.
+    pub(super) fn copies(&self) -> impl Iterator<Item = (Instance, Profile, bool, &Entry)> {
+        self.broker.running().filter_map(|(i, p, ready)| {
+            self.children.get(&i)?;
+            let entry = match &self.desktop {
+                Some(d) if p.installation == d.record.installation => &d.entry,
+                _ => self.access.entries.get(&i)?,
+            };
+            Some((i, p, ready, entry))
+        })
     }
 
     /// Give the app what `appd::opening` decided on. The file is one that a
@@ -159,34 +189,32 @@ impl Driver {
         let entry = app.entry(&list)?;
         let set = self.pin_code(entry, until)?;
         let transfer = file.map(|f| Transfer::document(f.file.into_inner().0, &f.name));
-        self.admit(entry, set, None, true, app.intent(), until, transfer)
+        self.admit(entry, set, None, app.intent(), until, transfer)
     }
 
-    /// `set` comes from `pin_code`. If the app `starts` for this request, its icon
+    /// `set` comes from `pin_code`. If the app starts for this request, its icon
     /// is checked here. Nothing else happens between that and the reservation.
-    #[allow(clippy::too_many_arguments)]
     fn admit(
         &mut self,
         entry: &Entry,
         set: CodeSet<Program>,
         target: Option<Instance>,
-        starts: bool,
         intent: Intent,
         until: u64,
         transfer: Option<Transfer<OwnedHandle>>,
     ) -> Result<Ticket, Unstarted> {
-        // This may end a running copy of older code, so it comes first.
+        // For a bundle that has changed this makes a new installation. The old one
+        // loses its remembered rights and a copy that still runs loses its live
+        // extras, or is ended if they cannot be taken from it. So `route` comes
+        // after it.
         self.register(entry, &set).map_err(Unstarted::Submit)?;
         let at = &entry.location;
         let record = self.registry.get(at);
         let record = record.ok_or(Unstarted::Submit(Code::Stale))?;
         let profile = Self::profile(entry, record);
-        let destination = if starts {
-            self.broker
-                .route(profile, target, intent, || self.icon(entry, until))?
-        } else {
-            Destination::Running(profile, target)
-        };
+        let destination = self
+            .broker
+            .route(profile, target, intent, || self.icon(entry, until))?;
         let program = self
             .registry
             .launch_bound(at, record, set)

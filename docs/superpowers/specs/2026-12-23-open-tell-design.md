@@ -116,6 +116,20 @@ typed as they are for `app send`. `quit` and `activate` work on every app, so a 
 declare actions with those names. `--instance` picks the running app by its number alone, so it also
 works when both applications folders hold an app of that name. [proposed]
 
+- An app's name beside `--instance` must be the name of that app, or nothing is sent. [added while
+  building]
+- A request goes to the app as it runs, also if its bundle was replaced or removed since it started.
+  The request neither reads nor registers the bundle, so it changes no permission. The replacement
+  itself still does (§7), as soon as `appd` reads the folders again. [added while building]
+- The running apps are read by number, so none is missed when another one ends meanwhile. [added
+  while building]
+- Ctrl+C takes back a request that the app does not have yet. An app that has it goes on. [added
+  while building]
+- A result is one line on standard output. A new line or a control character in a text is written
+  out, as `\n` or `\u{1b}`. [added while building]
+- `tell` cannot pass on a document, so it refuses an action that takes or gives one. [added while
+  building]
+
 **`security`** has one rule: it only shows and changes what the user trusts. Passwords and accounts
 stay with `passwd` and `useradd`, and file permissions with `chmod`. This design builds only
 `security apps`, which does what `app permissions` and `app reset` do. [decided]

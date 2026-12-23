@@ -943,10 +943,26 @@ pub const OPEN: sumi_args::Spec = sumi_args::Spec {
     number_flag: None,
 };
 
+/// `tell` (the `open`, `tell` and `security` design §3).
+pub const TELL: sumi_args::Spec = sumi_args::Spec {
+    name: "tell",
+    about: "Ask a running app to do something. Without an APP, list the apps that run. With only an APP, list its ACTIONs with the types of their VALUEs. An app takes only the actions that it offers, and every app takes activate, which shows its window, and quit. tell never starts an app. A VALUE is true or false, a whole number, or text; write str= before text that looks like one of the others, as in str=42. A result is printed as one line. It works only when you type it in a Suzuri window, not in a script or behind an &.",
+    flags: &[sumi_args::Flag {
+        short: None,
+        long: "instance",
+        value: Some("NUMBER"),
+        about: "the running app with this NUMBER, for an app that runs more than once; before the APP, which may then be left out if there is no ACTION",
+    }],
+    operands: "[APP [ACTION [VALUE]...]]",
+    commands: &[],
+    number_flag: None,
+};
+
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
     &PASSWD, &SUDO, &KURA, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
     &NET, &IFCONFIG, &PING, &HOST, &NC, &FETCH, &OPEN,
+    &TELL,
 ];

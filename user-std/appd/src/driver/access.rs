@@ -217,8 +217,12 @@ impl Driver {
                 });
             match response {
                 Response::Allowed(rights) => {
+                    let until = deadline_after(STARTUP);
+                    // The icon was there before the question, but `current` does
+                    // not ask for it again.
                     if let Ok(bits) = mask(&rights)
-                        && self.broker.hold(ticket, deadline_after(STARTUP)).is_ok()
+                        && self.broker.hold(ticket, until).is_ok()
+                        && self.icon(&entry, until).is_ok()
                         && self.launch(ticket, entry, program, bits, None).is_ok()
                     {
                         return;

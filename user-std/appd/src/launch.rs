@@ -9,9 +9,8 @@ pub enum Destination {
     Bundle(Profile, Option<Instance>),
     /// For the copy that runs already, see [`Session::route`]. It never starts one.
     Reuse(Profile, Option<Instance>),
-    /// An action from `tell`, for an app that already runs. It never starts one.
-    Running(Profile, Option<Instance>),
-    /// An authenticated tray item or notification. Never restart its owner.
+    /// One running copy: the owner of an authenticated tray item or notification,
+    /// or the app that `tell` means. It never starts one.
     Live(Instance),
 }
 impl<T> Session<T> {
@@ -76,24 +75,11 @@ impl<T> Session<T> {
                 }
                 (profile, target)
             }
-            Destination::Running(profile, target) => {
-                if intent != Intent::Action {
-                    return Err(Code::Denied);
-                }
-                // An app that is not ready may still be refused its start.
-                if !self.live.iter().any(|(i, r)| {
-                    r.handlers.is_some()
-                        && r.profile.installation == profile.installation
-                        && target.is_none_or(|t| t == *i)
-                }) {
-                    return Err(Code::Stale);
-                }
-                (profile, target)
-            }
             Destination::Live(i) => {
                 if !matches!(intent, Intent::Reopen | Intent::Quit | Intent::Action) {
                     return Err(Code::Denied);
                 }
+                // One that is not ready may still be refused its start.
                 let r = self
                     .live
                     .get(&i)

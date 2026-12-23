@@ -63,4 +63,33 @@ impl Client {
     pub fn start(&mut self, app: App<'_>) -> io::Result<Answer> {
         self.0.start(app)
     }
+
+    /// The apps that run, in the order of their numbers. For this and all that follows, an
+    /// answer that is no success is a [`Refused`] error.
+    pub fn running(&mut self) -> io::Result<Vec<Running>> {
+        self.0.running()
+    }
+    /// What the app can do for the user, beside being shown and quit.
+    pub fn describe(&mut self, app: &Target) -> io::Result<Vec<Method>> {
+        self.0.describe(app)
+    }
+    /// Have the app do `action`, and give its result, if it has one. After
+    /// [`ResultCode::Uncertain`] or [`UNCLEAR`](crate::UNCLEAR) it may or may not have done it,
+    /// so do not send it again.
+    pub fn send(
+        &mut self,
+        app: &Target,
+        action: &str,
+        values: &[Value],
+    ) -> io::Result<Option<Value>> {
+        self.0.send(app, action, values)
+    }
+    /// Show the app's window.
+    pub fn activate(&mut self, app: &Target) -> io::Result<()> {
+        self.0.activate(app)
+    }
+    /// Ask the app to quit. It may still ask the user about unsaved text.
+    pub fn quit(&mut self, app: &Target) -> io::Result<()> {
+        self.0.quit(app)
+    }
 }
