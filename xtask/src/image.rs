@@ -1914,7 +1914,7 @@ fn arm_contents(
 /// ([`crate::kibi::syntax_files`], phase 7.6: `/sys/share/kibi/syntax.d/`), Fude's shell
 /// functions ([`crate::functions::files`]: `/sys/share/fude/functions/`) and the certificate
 /// authorities Mozilla trusts, with their licence, which asks for that (phase 12:
-/// `/sys/share/certs/`).
+/// `/sys/share/certs/`), and the system's table of file types (`/sys/share/types.toml`).
 fn made_sys_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files = crate::completions::files();
     files.extend(crate::kibi::syntax_files(root)?);
@@ -1924,6 +1924,9 @@ fn made_sys_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
         let bytes = fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
         files.push((format!("share/certs/{name}"), bytes));
     }
+    let types = root.join("user-std/appd/data/types.toml");
+    let bytes = fs::read(&types).map_err(|e| format!("cannot read {}: {e}", types.display()))?;
+    files.push(("share/types.toml".into(), bytes));
     Ok(files)
 }
 
@@ -3408,6 +3411,18 @@ mod tests {
         assert_eq!(functions, ["share/fude/functions/ls"]);
         let ours = sys_file(&files, "share/fude/functions/ls");
         let theirs = fs::read(root.join("fude/share/functions/ls")).unwrap();
+        assert_eq!(ours.data, theirs);
+        assert_eq!(ours.mode, 0o644);
+    }
+
+    /// The system's table of file types, byte for byte as in `user-std/appd/data`, is
+    /// `/sys/share/types.toml`, which anyone may read and nobody may change.
+    #[test]
+    fn the_type_table_is_in_the_image() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = sys_files(&[], &made_sys_files(&root).unwrap(), None).unwrap();
+        let ours = sys_file(&files, "share/types.toml");
+        let theirs = fs::read(root.join("user-std/appd/data/types.toml")).unwrap();
         assert_eq!(ours.data, theirs);
         assert_eq!(ours.mode, 0o644);
     }

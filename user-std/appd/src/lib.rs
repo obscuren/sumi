@@ -6,11 +6,13 @@ pub mod associations;
 #[cfg(target_os = "sumi")]
 pub mod admission;
 pub mod checkpoint;
+pub mod choices;
 pub mod direct;
 pub mod exchange;
 pub mod kura_feed;
 pub mod launch;
 pub mod notices;
+pub mod open;
 #[cfg(target_os = "sumi")]
 pub mod picker;
 pub mod policy;

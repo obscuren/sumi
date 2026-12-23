@@ -1,0 +1,197 @@
+# The system's file types, in the format of `[types]` in app.toml. It is /sys/share/types.toml.
+# An app can neither redefine a type here nor claim one of its extensions.
+
+[types."text/plain"]
+name = "Plain text"
+extensions = ["txt", "text", "log"]
+
+[types."text/markdown"]
+name = "Markdown document"
+extensions = ["md", "markdown"]
+kind_of = "text/plain"
+
+[types."text/html"]
+name = "HTML document"
+extensions = ["html", "htm"]
+kind_of = "text/plain"
+
+[types."text/css"]
+name = "CSS style sheet"
+extensions = ["css"]
+kind_of = "text/plain"
+
+[types."text/csv"]
+name = "CSV table"
+extensions = ["csv"]
+kind_of = "text/plain"
+
+[types."text/x-diff"]
+name = "Patch"
+extensions = ["diff", "patch"]
+kind_of = "text/plain"
+
+[types."text/x-rust"]
+name = "Rust source"
+extensions = ["rs"]
+kind_of = "text/plain"
+
+[types."text/x-c"]
+name = "C source"
+extensions = ["c", "h"]
+kind_of = "text/plain"
+
+[types."text/x-c++"]
+name = "C++ source"
+extensions = ["cc", "cpp", "cxx", "hh", "hpp"]
+kind_of = "text/plain"
+
+[types."text/x-asm"]
+name = "Assembly source"
+extensions = ["s", "asm"]
+kind_of = "text/plain"
+
+[types."text/x-go"]
+name = "Go source"
+extensions = ["go"]
+kind_of = "text/plain"
+
+[types."text/x-python"]
+name = "Python script"
+extensions = ["py"]
+kind_of = "text/plain"
+
+[types."text/x-lua"]
+name = "Lua script"
+extensions = ["lua"]
+kind_of = "text/plain"
+
+[types."text/javascript"]
+name = "JavaScript source"
+extensions = ["js", "mjs"]
+kind_of = "text/plain"
+
+[types."text/x-shellscript"]
+name = "Shell script"
+extensions = ["sh", "bash"]
+kind_of = "text/plain"
+
+[types."application/toml"]
+name = "TOML file"
+extensions = ["toml"]
+kind_of = "text/plain"
+
+[types."application/json"]
+name = "JSON file"
+extensions = ["json"]
+kind_of = "text/plain"
+
+[types."application/yaml"]
+name = "YAML file"
+extensions = ["yaml", "yml"]
+kind_of = "text/plain"
+
+[types."application/xml"]
+name = "XML document"
+extensions = ["xml"]
+kind_of = "text/plain"
+
+[types."text/x-ini"]
+name = "Configuration file"
+extensions = ["ini", "cfg", "conf"]
+kind_of = "text/plain"
+
+[types."image/png"]
+name = "PNG image"
+extensions = ["png"]
+
+[types."image/jpeg"]
+name = "JPEG image"
+extensions = ["jpg", "jpeg"]
+
+[types."image/gif"]
+name = "GIF image"
+extensions = ["gif"]
+
+[types."image/webp"]
+name = "WebP image"
+extensions = ["webp"]
+
+[types."image/bmp"]
+name = "Bitmap image"
+extensions = ["bmp"]
+
+[types."image/svg+xml"]
+name = "SVG drawing"
+extensions = ["svg"]
+kind_of = "text/plain"
+
+[types."audio/wav"]
+name = "WAV audio"
+extensions = ["wav"]
+
+[types."audio/mpeg"]
+name = "MP3 audio"
+extensions = ["mp3"]
+
+[types."audio/ogg"]
+name = "Ogg audio"
+extensions = ["ogg", "oga"]
+
+[types."audio/flac"]
+name = "FLAC audio"
+extensions = ["flac"]
+
+[types."application/zip"]
+name = "Zip archive"
+extensions = ["zip"]
+
+[types."application/x-tar"]
+name = "Tar archive"
+extensions = ["tar"]
+
+[types."application/gzip"]
+name = "Gzip archive"
+extensions = ["gz"]
+
+[types."application/x-tar+gzip"]
+name = "Gzip tar archive"
+extensions = ["tar.gz", "tgz"]
+
+[types."application/x-xz"]
+name = "XZ archive"
+extensions = ["xz"]
+
+[types."application/x-tar+xz"]
+name = "XZ tar archive"
+extensions = ["tar.xz", "txz"]
+
+[types."application/x-bzip2"]
+name = "Bzip2 archive"
+extensions = ["bz2"]
+
+[types."application/x-tar+bzip2"]
+name = "Bzip2 tar archive"
+extensions = ["tar.bz2", "tbz2"]
+
+[types."application/zstd"]
+name = "Zstandard archive"
+extensions = ["zst"]
+
+[types."application/x-tar+zstd"]
+name = "Zstandard tar archive"
+extensions = ["tar.zst"]
+
+[types."application/pdf"]
+name = "PDF document"
+extensions = ["pdf"]
+
+[types."application/rtf"]
+name = "Rich text document"
+extensions = ["rtf"]
+
+[types."application/epub+zip"]
+name = "EPUB book"
+extensions = ["epub"]
+
+[types."application/x-elf"]
+name = "Program"

@@ -165,17 +165,21 @@ kind_of = "text/plain"
   bundles in the two applications folders. Copying an app in adds its types; deleting it removes
   them. [decided]
 - **An app cannot redefine a type or claim an extension the system table has**, nor a longer form
-  of one: with `txt` in the table, no app can claim `notes.txt`. The same goes for a longer form of another
-  app's extension. Such an entry is ignored, and the app still works. [decided for the rule, proposed for the handling]
-- If two apps define one new type, their extensions are combined. Its name and parent come from
-  the copy in `/applications` before one in `~/applications`, then by app ID. [proposed]
-- `kind_of` names one parent. A loop or a chain longer than 8 is ignored from that point.
+  of one: with `txt` in the table, no app can claim `notes.txt`. Such an entry is
+  ignored, and the app still works. [decided for the rule, proposed for the handling]
+- **Each app speaks only for itself.** Its definitions are never merged with another app's, so an
+  app can add an answer but cannot change or remove one. `kind_of` names one parent, which is looked
+  up in the system's table and then in the same manifest. Another app's type can be a parent, but the
+  chain ends there. A loop or a chain longer than 8 ends too. [proposed]
+- A type that several apps define is shown under the name given in `/applications`, before one in
+  `~/applications`, then by app ID. The name is only for display. [proposed]
 - Declaring a type gives an app no access to anything. [decided]
 
 **Working out a file's type**, always in `appd`:
 
 1. The extension, ignoring case, longest match first (`tar.gz` before `gz`). A leading dot does
-   not start an extension.
+   not start an extension. For extensions only apps define, each app answers with its own longest
+   match and what it says that type is a kind of. All the answers count. [proposed]
 2. If that finds nothing, the first 4 KiB: known signatures (PNG, JPEG, PDF, ELF, archives), then
    `text/plain` for valid UTF-8 without zero bytes. An empty file is text.
 3. Otherwise the type is unknown, and `open` says so and suggests `-a`.
@@ -190,11 +194,24 @@ kind_of = "text/plain"
 
 So a newly installed Rust editor opens `.rs` files if the user never chose an app for them or for
 plain text. If they chose Edit for plain text, Edit stays. Installing never overrides a choice.
-[decided]
+[decided] In exact terms, for a file whose extension is already defined and that a choice opens:
+after any app is added, it opens in an app the user chose for it, or `open` asks, with the apps the
+user chose first and the earlier one among them. The exception is an older, more exact choice that
+applies again, for example because its app was copied back: it takes over from the earlier one. An app
+that is the first to define an extension does give those files a type of their own. [proposed]
 
-If two apps claim one new extension for different types, the apps for both are offered together.
+An answer for a file with an extension that only apps define also settles what that extension means.
+So after `--always`, that app opens the file without a question, whatever is added or copied back
+later. What the promise does not cover is a change to the app that defines the type. If that app is
+deleted, or an update of it no longer calls the type a kind of what the chosen app opens, the
+choice no longer applies, and the rules above decide as if it had not been made. [proposed]
+
+If apps give a name different types (`sketch` for two types, or `sketch` in one app and
+`old.sketch` in another), the apps for all of them are offered together.
 The answer remembers two things: which type the extension means, and the app for that type. `--always`
-writes both and `--ask` clears both.
+writes both. `--ask` clears both for every ending of the file's name, so asking again about
+`x.notes.sketch` also forgets the answer for `sketch`. What the extension means counts only while the app chosen for
+that type is there and accepts it.
 
 `--ask` always asks when more than one app accepts the type or one of its parents, even if a choice
 for a parent, or a nearer app, would otherwise decide. [proposed]

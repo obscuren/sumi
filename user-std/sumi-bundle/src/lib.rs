@@ -7,6 +7,7 @@ pub mod code;
 #[cfg(target_os = "sumi")]
 pub mod guest;
 pub mod installation;
+pub mod types;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_SOURCE: usize = 64 * 1024;
@@ -34,6 +35,9 @@ pub struct Manifest {
     pub permissions: Permissions,
     #[serde(default)]
     pub actions: BTreeMap<String, Action>,
+    /// File types the app defines. They give it no access to anything.
+    #[serde(default)]
+    pub types: BTreeMap<String, types::TypeDef>,
 }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,6 +185,7 @@ impl Manifest {
         if self.actions.len() > MAX_ITEMS
             || p.essential.len() + p.optional.len() > MAX_ITEMS
             || self.files.accepts.len() > MAX_ITEMS
+            || self.types.len() > MAX_ITEMS
         {
             return Err(Error::Limit);
         }
@@ -199,7 +204,9 @@ impl Manifest {
             }
         }
         for (name, action) in &self.actions {
+            // `quit` and `activate` are what every app already does.
             if !token(name)
+                || matches!(name.as_str(), "quit" | "activate")
                 || !safe(&action.description, 512)
                 || action.arguments.len() > 16
                 || action.arguments.contains(&ValueType::Unit)
@@ -207,7 +214,7 @@ impl Manifest {
                 return Err(Error::Invalid("action"));
             }
         }
-        Ok(())
+        types::validate(&self.types)
     }
     /// Return optional capabilities the broker understands. An essential
     /// capability that the broker lacks prevents even a partial start.

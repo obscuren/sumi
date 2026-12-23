@@ -48,21 +48,28 @@ pub struct TypeDef { pub name: String, #[serde(default)] pub extensions: Vec<Str
 pub struct Types { /* private */ }
 impl Types {
     pub fn system(source: &[u8]) -> Result<Self>;
-    pub fn with_apps<'a>(&self, apps: impl Iterator<Item = &'a Entry>) -> Self;
-    /// The types a file name can mean, and the extension that matched. More than one only
-    /// when apps disagree about an extension.
-    pub fn of_name(&self, name: &str) -> Option<(String, Vec<String>)>;
-    /// The type itself, then its parents from near to far.
-    pub fn lineage(&self, mime: &str) -> Vec<String>;
+    /// What a file name can mean. A system extension means its one type. Otherwise each app
+    /// answers with its own longest match, and all answers are given.
+    pub fn of_name<'a>(&self, apps: impl Iterator<Item = &'a Entry>, name: &str) -> Option<Named>;
+    /// One type as the system's table knows it, for a type found from the contents.
+    pub fn of_type(&self, mime: &str) -> Meaning;
     /// The human name, or the type itself if it has none.
-    pub fn label(&self, mime: &str) -> String;
+    pub fn label<'a>(&self, apps: impl Iterator<Item = &'a Entry>, mime: &str) -> String;
 }
+/// `extension`: the longest that an app gave, none if the system's table decided. `meanings`: each type once.
+pub struct Named { pub extension: Option<String>, pub meanings: Vec<Meaning> }
+/// The endings of a name that an app could claim as an extension, longest first.
+pub fn endings(name: &str) -> Vec<String>;
+/// `lines`: the type and then its parents from near to far, once for each different statement.
+pub struct Meaning { pub mime: String, pub lines: Vec<Vec<String>> }
 /// `whole` is false when `head` is only the start of the file.
 pub fn sniff(head: &[u8], whole: bool) -> Option<&'static str>;
 pub const HEAD: usize = 4096;
 ```
 
 - `Manifest` gains `#[serde(default)] pub types: BTreeMap<String, TypeDef>`.
+
+Tasks 1 and 2 are reviewed and committed together: that installing never overrides a choice depends on both. In the tests below, `with_apps` and `lineage` stand for passing the apps to `of_name`, `of_type` and `label`.
 
 - [ ] **Step 1: Write the failing tests** in `types/tests.rs`. `apps(&[(origin, directory, toml)])` is a helper that builds `Entry` values with `Entry::parse`; `sys()` is a small table with `text/plain` (`txt`), `application/gzip` (`gz`) and `application/x-tar+gzip` (`tar.gz`).
 
@@ -139,10 +146,10 @@ fn the_shipped_table_is_valid() {
 ```
 
 - [ ] **Step 2: Run** `UT -p sumi-bundle --lib types`. Expected: does not compile, `types` is missing.
-- [ ] **Step 3: Implement** the interface. Extensions are 1–32 bytes of `[a-z0-9.+_-]` that neither start nor end with `.`. Limits: `MAX_ITEMS` types per app, 16 extensions per type, each extension once per app; 4,096 types and 4,096 extension claims from all apps together, the rest ignored in merge order; at most 16 types reported for one extension. An app's extension is ignored when the system table or a different app claims it in a shorter form (`notes.sketch` beside another app's `sketch`). Apps are merged in the order `Origin::System` before `Origin::Home`, then by application ID. `sniff` also knows GIF, WebP, xz, zstd and bzip2.
+- [ ] **Step 3: Implement** the interface. Extensions are 1–32 bytes of `[a-z0-9.+_-]` that neither start nor end with `.`. Limits: `MAX_ITEMS` types per app, 16 extensions per type, and one type for each extension of a manifest. An app's extension is ignored when the system table has it or a shorter form of it. Nothing of one app is merged with or limited by another's: a parent is looked up in the system's table, then in the same manifest, and a parent that neither defines ends the line. Answers are ordered `Origin::System` before `Origin::Home`, then by application ID, then by location. The catalogue's own limits (256 bundles and 2 MiB of manifests per folder) bound the work; no table of all apps is built. `sniff` also knows GIF, WebP, xz, zstd and bzip2.
 - [ ] **Step 4: Write** `user-std/appd/data/types.toml`: common text, source, configuration, image, audio, archive and document types. Every source and configuration type has `kind_of = "text/plain"`. Add it to `made_sys_files` as `share/types.toml` and extend that function's test with the new path.
 - [ ] **Step 5: Run** `UT -p sumi-bundle --lib` and `cargo test -p xtask image`. Expected: PASS.
-- [ ] **Step 6: Commit** `sumi-bundle: apps declare file types`.
+- [ ] **Step 6:** Continue with Task 2, which commits both.
 
 ### Task 2: Choosing the app
 
@@ -161,18 +168,21 @@ pub struct App { pub id: String, pub at: Location }
 #[derive(Default)]
 pub struct Choices { pub types: BTreeMap<String, App>, pub extensions: BTreeMap<String, String> }
 impl Choices {
-    pub fn load(dir: &Path, uid: u32) -> Self;              // missing or damaged: empty
+    pub fn load(dir: &Path, uid: u32) -> io::Result<Self>;  // missing, damaged or another user's: empty; a failed read: Err
     pub fn save(&self, dir: &Path, uid: u32) -> io::Result<()>;
 }
 // appd::open
-pub struct Found { pub extension: Option<String>, pub types: Vec<String> } // empty types: unknown
+/// `endings`: all of the name's, since a remembered meaning counts even while no app claims that
+/// ending. `extension`: as in `Named`, none if the contents decided. No `meanings`: unknown.
+pub struct Found { pub endings: Vec<String>, pub extension: Option<String>, pub meanings: Vec<Meaning> }
 pub struct Candidate { pub at: Location, pub mime: String }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pick { App(Candidate), Ask(Vec<Candidate>), Nothing, Unknown, Unsupported }
-pub fn find(types: &Types, name: &str, head: &[u8], whole: bool) -> Found;
+pub fn find(types: &Types, apps: &Catalogue, name: &str, head: &[u8], whole: bool) -> Found;
 /// `ask`: offer every app that accepts a type or a parent, nearest first, if there are several.
-pub fn pick(types: &Types, apps: &Catalogue, choices: &Choices, found: &Found, wanted: Option<&Location>, ask: bool) -> Pick;
-pub fn remember(choices: &mut Choices, found: &Found, picked: &Candidate, id: &str);
+pub fn pick(apps: &Catalogue, choices: &Choices, found: &Found, wanted: Option<&Location>, ask: bool) -> Pick;
+pub fn remember(choices: &mut Choices, found: &Found, app: &Entry, mime: &str);
+/// Drops what every ending of the name means, and the apps for those types and for the types found.
 pub fn forget(choices: &mut Choices, found: &Found);
 ```
 
@@ -189,14 +199,19 @@ pub fn forget(choices: &mut Choices, found: &Found);
 | `a_useless_choice_is_skipped_and_kept` | app missing, other ID at that place, or no longer accepting the type: falls through to the next rule, and `choices` is unchanged |
 | `a_named_app_must_accept_the_type` | `wanted = Sketch` for `a.txt`: `Unsupported`; for an unknown type: `App(Sketch, "")`; an app with no `accepts`: `Unsupported` |
 | `asking_again_really_asks` | `ask` for `a.rs` after `forget`: with choice `text/plain → Edit` and Rusty installed, and again with no choice, `Ask` with Rusty then Edit; with only one app, `App` |
+| `installing_never_overrides_a_choice` | for many generated sets of added bundles (missing, other and looping parents, longer and shorter extensions, copied IDs, 256 bundles, both folders): a file with an extension that was already defined, which a choice for its type or a parent opened, afterwards gives an app the user chose, or `Ask` with the chosen apps first and the earlier one among them, unless an older, more exact choice applies again and takes over. An app the user never chose never opens it unasked and is never listed above a chosen one |
+| `the_last_answer_wins` | after `remember` of any offered app, `pick` gives exactly that app, without asking, and still does after any apps are added or copied back, as long as it and an app that states the definition it relied on are there. Generated, with `remember` and `forget` in the sequences, and both reviewers' traces by name |
+| `a_changed_definition_can_end_a_choice` | the defining app is deleted, or loses its `kind_of`: the choice is skipped, not deleted, and applies again when the definition returns |
+| `an_extension_keeps_its_remembered_meaning` | `sketch` was settled; an app then claims `notes.sketch`: `x.notes.sketch` still opens as settled |
+| `a_named_app_beats_a_remembered_meaning` | `wanted = Rival` for `f.dup` settled as Dup's type: `App(Rival)` with Rival's type; if the named app accepts both, the settled type |
 | `an_unknown_type_opens_nothing` | bytes `00 01` without extension: `Unknown` |
 | `rival_types_are_offered_together_and_both_answers_kept` | `f.dup`: `Ask` with the apps of both types; after `remember`, `extensions["dup"]` and `types[mime]` are set and `pick` returns `App`; after `forget`, `Ask` again |
 | `choices_are_private_to_one_user_and_survive_damage` | save and load round-trips; another uid, one flipped byte, and a cut file each load as empty; `save` refuses a 257th row and leaves the old file |
 
 - [ ] **Step 2: Run** `UT -p appd --lib choices open::`. Expected: does not compile.
-- [ ] **Step 3: Implement.** `Choices` uses the file `choices`, magic `SAC1`, length-prefixed strings, and the checksum, uid check and atomic replacement that `associations.rs` has. `remember` for an unknown type stores nothing. `save` also removes the old `handlers` file.
+- [ ] **Step 3: Implement.** `Choices` uses the file `choices`, magic `SAC1`, length-prefixed strings, and the checksum, uid check and atomic replacement that `associations.rs` has. For each type, a choice for the type itself that is valid on any line is the only answer. Otherwise every line looks for the nearest valid choice for a parent; if any line has one, those apps are the answer for that type, and if not, the nearest apps over all lines are. A choice is valid on a line if its app accepts the chosen type or anything that follows it on that line. The answers for all types are combined, chosen apps first in `Ask`. The remembered meaning is looked up for every ending of the file's name, longest first, also for one that no app claims at the moment, and counts only while the app chosen for that type is there and accepts it; `remember` stores the longest whenever only apps define the extension, also when they agree, and drops a meaning stored for a longer ending of the file's name. So no older answer for that file can win later. `forget` clears the meanings of all those endings with the apps for their types, and the apps for the types found. Index what apps accept once per call, so that 512 bundles with rival types stay quick. `remember` for an unknown type stores nothing. `save` also removes the old `handlers` file.
 - [ ] **Step 4: Run** the same command. Expected: PASS.
-- [ ] **Step 5: Commit** `appd: choose an app by type and remember by app ID`.
+- [ ] **Step 5: Commit** Tasks 1 and 2 as `Apps declare file types, and appd can choose an app by type`.
 
 ### Task 3: An opened file arrives with its name
 
@@ -301,7 +316,7 @@ pub enum Request<'a> {
     Start { serial: u64, app: App<'a> },                                                            // none
 }
 pub enum Answer {
-    Opened { app: String }, Choose(Vec<Choice>), Ambiguous(Vec<Place>), Nothing { kind: String },
+    Opened { app: String }, Choose { apps: Vec<Choice>, more: bool }, Ambiguous(Vec<Place>), Nothing { kind: String },
     Unknown, Unsupported { kind: String }, Broken { reason: String }, Missing, Refused, Expired, Uncertain,
     Busy, // tool::BUSY, or too many files being opened at once
 }
@@ -323,8 +338,8 @@ pub struct File<'a> { pub name: &'a str, pub app: Option<App<'a>>, pub mime: Opt
   - `appd` `open_worker_*`, on the host with a fake file: `never_answers` ends as `Expired` after the deadline while a second open completes first; `answer_after_lock` and `answer_after_the_app_was_removed` start nothing; `a_folder_is_refused`; `stops_answering_after_the_worker` still opens without another request to the file.
   - A request whose `mime` is not one of the types `find` returned is refused and remembers nothing. A file named `a\x1b[2J.txt` opens, and is delivered as `a\u{fffd}[2J.txt`.
 - [ ] **Step 2: Run** `UT -p sumi-exchange -p appd --lib`. Expected: FAIL.
-- [ ] **Step 3: Implement the worker** after `driver/picker.rs`: a thread with a channel, a cancel flag and `port_queue`. It checks that the handle is a file, reads `HEAD` bytes, and confines the connection to `ReadOnly`, all within 5 seconds. At most 4 run at once; more are `Busy`.
-- [ ] **Step 4: Implement the main-loop half.** Rescan the catalogue, build `Types` from `/sys/share/types.toml` and the catalogue, then call `find` and `pick`. Before `submit`, check again: not locked, not ending, the caller alive, the picked entry unchanged. `submit` takes a file the worker already checked and limited, and sends it no request of its own: its `stat_full` and `confine` calls go. So no route may hand it a file that was not limited: `app open` and the fixture's issuer go through the worker as well, and Super+O keeps limiting files in its own worker. Make that a type: a document travels in its `Source` as `Limited(OwnedHandle)`, which only the code that limited the file can build. `submit`'s `transfer` stays for the action channel, and a `Documents` request there is refused. `Keep::Forget` runs before `pick`, which then gets `ask: true`, and `Keep::Always` after the app reported success. An outcome that was lost after dispatch is `Uncertain` and is never repeated.
+- [ ] **Step 3: Implement the worker** after `driver/picker.rs`: a thread with a channel, a cancel flag and `port_queue`. It checks that the handle is a file, reads `HEAD` bytes, confines the connection to `ReadOnly`, and scans both applications folders into a fresh `Catalogue`, all within 5 seconds. A folder full of large manifests takes about 80 ms on a fast Mac, too long for the main loop. At most 4 run at once; more are `Busy`.
+- [ ] **Step 4: Implement the main-loop half.** Take over the worker's catalogue if no newer scan has finished since it started. `Types` is read once from `/sys/share/types.toml`. Refuse if either folder could not be read, and check a named app for missing or broken, then call `find` and `pick`. Before `submit`, check again: not locked, not ending, the caller alive, the picked entry unchanged. `submit` takes a file the worker already checked and limited, and sends it no request of its own: its `stat_full` and `confine` calls go. So no route may hand it a file that was not limited: `app open` and the fixture's issuer go through the worker as well, and Super+O keeps limiting files in its own worker. Make that a type: a document travels in its `Source` as `Limited(OwnedHandle)`, which only the code that limited the file can build. `submit`'s `transfer` stays for the action channel, and a `Documents` request there is refused. `Keep::Forget` runs before `pick`, which then gets `ask: true`, and `Keep::Always` after the app reported success. If `load` failed, answer `Broken` with the reason and never `save`; log a damaged file. If 256 rows are full, say so. `Choose` holds the first 16 of `Ask` and `more: bool`. An outcome that was lost after dispatch is `Uncertain` and is never repeated.
 - [ ] **Step 5: Implement `sumi-apps`.** It has no path anywhere in its interface.
 - [ ] **Step 6: Run** Step 2's command plus `UT -p sumi-apps --lib` and Fude's tests. Expected: PASS.
 - [ ] **Step 7:** Remove `app default` and `app open --default` from the guest scripts (`xtask/src/sdk/acceptance.rs` near 400, 484, 803 and 843). Task 8 puts the same coverage back with `open`.
