@@ -2,13 +2,19 @@
 //! comes from an authenticated channel, never a field in a client packet.
 use super::*;
 use appd::checkpoint::{Entry as Saved, Snapshot};
-use sumi_bundle::{catalogue::Entry, code::Bound, guest::Program, installation::Record};
+use appd::opening::{Named, Unstarted};
+use open::{Chosen, Guest};
+use sumi_bundle::{
+    catalogue::Entry,
+    code::{Bound, CodeSet},
+    guest::Program,
+    installation::Record,
+};
 
 pub(super) enum Source<'a> {
     Issuer,
     Application,
     Fude,
-    Default(&'a sumi_bundle::catalogue::Location, &'a Record, &'a str),
     Launcher(&'a appd::programs::Choice),
     Action {
         call: &'a Call,
@@ -27,6 +33,8 @@ pub(super) fn terminal_profile(record: &Record) -> Profile {
     }
 }
 impl Driver {
+    /// Every way to an app but one: a file, or a start by `open`, goes through
+    /// a worker first (`open.rs`) and then to `submit_chosen`.
     pub(super) fn submit(
         &mut self,
         open: Open<'_>,
@@ -34,13 +42,13 @@ impl Driver {
         source: Source<'_>,
     ) -> Result<Ticket, Code> {
         self.broker.check_launch()?;
+        if open.intent == Intent::Documents {
+            return Err(Code::Unsupported);
+        }
         let selected = match source {
             Source::Launcher(choice) => Some(choice),
             Source::Fude
-                if !matches!(
-                    open.intent,
-                    Intent::Launch | Intent::Reopen | Intent::Quit | Intent::Documents
-                ) =>
+                if !matches!(open.intent, Intent::Launch | Intent::Reopen | Intent::Quit) =>
             {
                 return Err(Code::Unsupported);
             }
@@ -48,12 +56,7 @@ impl Driver {
         };
         let until = deadline_after(STARTUP);
         let catalogue = self.catalogue(until)?;
-        let at = if let Source::Default(at, record, _) = source {
-            if open.intent != Intent::Documents || self.registry.get(at) != Some(record) {
-                return Err(Code::Stale);
-            }
-            at.clone()
-        } else if let Some(choice) = selected {
+        let at = if let Some(choice) = selected {
             if choice.installation.is_some_and(|generation| {
                 self.registry
                     .get(&choice.location)
@@ -101,11 +104,6 @@ impl Driver {
             );
         }
         let entry = catalogue.get(&at).map_err(|_| Code::Stale)?;
-        let preferred = if let Source::Default(_, record, mime) = source {
-            Some((record, mime))
-        } else {
-            None
-        };
         let mut starts = true;
         if let Source::Action {
             call,
@@ -120,62 +118,78 @@ impl Driver {
                 call,
             )?);
         }
-        // A document request can transfer only the selected data file.
-        // Never forward a parent directory or an executable connection.
-        if open.intent == Intent::Documents {
-            let h = raw(transfer.as_ref().ok_or(Code::Denied)?);
-            if entry.manifest.files.accepts.is_empty()
-                || sumi_rt::file::stat_full(h, until)
-                    .map_err(|_| Code::Denied)?
-                    .kind
-                    != sumi_proto::kind::FILE
-            {
-                return Err(Code::Denied);
-            }
-            crate::files::confine(h, sumi_proto::dir::Access::ReadOnly, until)
-                .map_err(|_| Code::Denied)?;
-        }
         // No implicit extras. New rights require the consent service.
         entry
             .manifest
-            .supported(&["geometry", "overlay", "desktop"])
+            .supported(appd::opening::PERMISSIONS)
             .map_err(|_| Code::Denied)?;
         let set = self.pin_application(entry, until)?;
         if selected.is_some_and(|choice| !choice.matches(entry, set.digest())) {
             return Err(Code::Stale);
         }
-        if let Some((record, mime)) = preferred
-            && (record.manifest != entry.source
-                || record.code != set.digest()
-                || !entry.manifest.files.accepts.iter().any(|t| t == mime))
+        let target = self.target(&open);
+        let destination = |profile| {
+            if starts {
+                Destination::Bundle(profile, target)
+            } else {
+                Destination::Running(profile, target)
+            }
+        };
+        let transfer = transfer.map(Transfer::connection);
+        self.admit(entry, set, destination, open.intent, until, transfer)
+    }
+
+    /// Give the app what `appd::opening` decided on. The file is one that a
+    /// worker has limited, and goes with its real name.
+    pub(super) fn submit_chosen(
+        &mut self,
+        app: &Chosen,
+        file: Option<Named<Guest>>,
+    ) -> Result<Ticket, Unstarted> {
+        self.broker.check_launch().map_err(Unstarted::Submit)?;
+        let until = deadline_after(STARTUP);
+        if let Some(d) = &self.desktop
+            && d.entry.location == app.at
         {
-            return Err(Code::Stale);
+            // `appd::opening` never chooses it for a file. If it did, the file
+            // must not be lost without a word.
+            if file.is_some() {
+                return Err(Unstarted::Submit(Code::Unsupported));
+            }
+            return self.open_terminal(None).map_err(Unstarted::Submit);
         }
+        let list = self.openings.scans.newest();
+        let list = list.ok_or(Unstarted::Submit(Code::Stale))?;
+        self.reclaim(&list, until).map_err(Unstarted::Submit)?;
+        let entry = app.entry(&list)?;
+        let set = self.pin(entry, until)?;
+        let transfer = file.map(|f| Transfer::document(f.file.into_inner().0, &f.name));
+        let destination = |profile| Destination::Bundle(profile, None);
+        self.admit(entry, set, destination, app.intent(), until, transfer)
+            .map_err(Unstarted::Submit)
+    }
+
+    fn admit(
+        &mut self,
+        entry: &Entry,
+        set: CodeSet<Program>,
+        destination: impl FnOnce(Profile) -> Destination,
+        intent: Intent,
+        until: u64,
+        transfer: Option<Transfer<OwnedHandle>>,
+    ) -> Result<Ticket, Code> {
         self.register(entry, &set)?;
-        let record = self.registry.get(&at).ok_or(Code::Stale)?;
+        let at = &entry.location;
+        let record = self.registry.get(at).ok_or(Code::Stale)?;
         let program = self
             .registry
-            .launch_bound(&at, record, set)
+            .launch_bound(at, record, set)
             .map_err(|_| Code::Stale)?;
-        let profile = Self::profile(entry, record);
-        let transfer = transfer.map(|h| {
-            if open.intent == Intent::Documents {
-                // No caller sends the file's name yet, so the app gets a fixed one.
-                Transfer::document(h, sumi_proto::app::UNNAMED)
-            } else {
-                Transfer::connection(h)
-            }
-        });
-        let target = self.target(&open);
-        let destination = if starts {
-            Destination::Bundle(profile, target)
-        } else {
-            Destination::Running(profile, target)
-        };
+        let destination = destination(Self::profile(entry, record));
         let ticket = self
             .broker
-            .admit(destination, open.intent, clock_get(), until, transfer)?;
-        self.start_verified(ticket, entry, program, open.intent, None);
+            .admit(destination, intent, clock_get(), until, transfer)?;
+        self.start_verified(ticket, entry, program, intent, None);
         Ok(ticket)
     }
 

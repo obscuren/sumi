@@ -392,12 +392,11 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 text: "retired launch",
             },
             Pause(700),
-            // Keep explicit Open With independent of the remembered route.
             Type("app open Edit /sys/share/test/Edit.app/app.toml && sleep 1 && app quit Edit\n"),
             Expect{tag:"windowd",text:"size=800x600 serial=1"},
             Expect{tag:"windowd",text:"retired launch"},
             Pause(700),
-            Type("app default text/plain --home Edit && app open --default text/plain /sys/share/test/Edit.app/app.toml\n"),
+            Type("app open Edit /sys/share/test/Edit.app/app.toml\n"),
             Expect {
                 tag: "windowd",
                 text: "size=800x600 serial=1",
@@ -481,7 +480,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Expect { tag: "windowd", text: "retired launch" },
             Pause(700),
             // A valid but different manifest must select a fresh generation.
-            Type("grep ^picked$ ../documents/export.txt && echo >> Edit.app/app.toml && ! app open --default text/plain Edit.app/app.toml && app refresh && app default text/plain --clear && app default text/plain --home Edit && app run Edit\n"),
+            Type("grep ^picked$ ../documents/export.txt && echo >> Edit.app/app.toml && app refresh && app run Edit\n"),
             Expect { tag: "windowd", text: "size=800x600 serial=1" },
             Pause(1000),
             Type("new generation\n"),
@@ -800,7 +799,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                         text: "retired launch",
                     },
                     Pause(800),
-                    Type("app open --default text/plain /sys/share/test/Edit.app/app.toml\n"),
+                    Type("app open Edit /sys/share/test/Edit.app/app.toml\n"),
                     Expect {
                         tag: "windowd",
                         text: "size=800x600 serial=1",
@@ -838,9 +837,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     },
                     Pause(700),
                     // This account starts with neither the home installation
-                    // nor the previous user's handler. It can install its own.
+                    // nor anything else of the previous user's. It can install its own.
                     Type(
-                        "! app info --home Edit && app install /sys/share/test/Edit.app && ! app open --default text/plain /sys/share/test/Edit.app/app.toml && app run Edit\n",
+                        "! app info --home Edit && app install /sys/share/test/Edit.app && app run Edit\n",
                     ),
                     Expect {
                         tag: "windowd",

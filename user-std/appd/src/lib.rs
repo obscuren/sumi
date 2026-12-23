@@ -4,7 +4,6 @@
 pub mod actions;
 #[cfg(target_os = "sumi")]
 pub mod admission;
-pub mod associations;
 pub mod checkpoint;
 pub mod choices;
 pub mod delivery;
@@ -75,12 +74,18 @@ pub enum Outcome {
     Expired,
     Lost,
     Uncertain,
+    /// The app is [outdated](Session::outdated), so it was not given the file.
+    Outdated,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticket {
     pub instance: Instance,
     pub id: u64,
     pub startup: Option<Packet>,
+}
+/// By what an app said that it handles.
+fn old(mask: u16) -> bool {
+    mask & Intent::OLD_DOCUMENTS != 0 && mask & Intent::Documents.bit() == 0
 }
 struct Work<T> {
     id: u64,
@@ -189,7 +194,10 @@ impl<T> Session<T> {
             }
             Some(i)
         } else if profile.multiple
-            && matches!(intent, Intent::Launch | Intent::Restore | Intent::Direct)
+            && matches!(
+                intent,
+                Intent::Launch | Intent::Restore | Intent::Direct | Intent::Documents
+            )
         {
             None
         } else {
@@ -335,7 +343,11 @@ impl<T> Session<T> {
             let outcome = if w.deadline <= now {
                 Outcome::Expired
             } else if mask & w.intent.bit() == 0 {
-                Outcome::Replied(Reply::Unsupported)
+                if w.intent == Intent::Documents && old(mask) {
+                    Outcome::Outdated
+                } else {
+                    Outcome::Replied(Reply::Unsupported)
+                }
             } else {
                 r.awaiting_first_delivery = false;
                 r.sent = Some((w.id, w.deadline));
@@ -355,12 +367,7 @@ impl<T> Session<T> {
     /// Whether a running app was built when an opened file came without its
     /// name. It cannot read the message of today, so it never gets a file.
     pub fn outdated(&self, i: Instance) -> bool {
-        self.live
-            .get(&i)
-            .and_then(|r| r.handlers)
-            .is_some_and(|mask| {
-                mask & Intent::OLD_DOCUMENTS != 0 && mask & Intent::Documents.bit() == 0
-            })
+        self.live.get(&i).and_then(|r| r.handlers).is_some_and(old)
     }
     /// An instance waiting for an action or selected file must not survive if all
     /// requests were withdrawn before the first delivery. Another queued
@@ -374,13 +381,31 @@ impl<T> Session<T> {
     pub fn cancel(&mut self, id: u64) -> bool {
         self.withdraw(id, Outcome::Cancelled)
     }
+    /// Whoever asked is gone. Take the request back if no app has it yet, and
+    /// give up an app that was only started for it.
+    pub fn abandon(&mut self, t: Ticket) {
+        if self.cancel(t.id)
+            && t.startup.is_some()
+            && let Some(r) = self.live.get_mut(&t.instance)
+        {
+            r.awaiting_first_delivery = true;
+        }
+    }
     pub fn unsupported(&mut self, id: u64) -> bool {
         self.withdraw(id, Outcome::Replied(Reply::Unsupported))
     }
     fn withdraw(&mut self, id: u64, why: Outcome) -> bool {
         for r in self.live.values_mut() {
             if let Some(pos) = r.pending.iter().position(|w| w.id == id) {
-                r.pending.remove(pos);
+                let gone = r.pending.remove(pos);
+                // The app still starts, or asks the user, for the next in line.
+                // That one now has the time that the first had for it.
+                if pos == 0
+                    && r.handlers.is_none()
+                    && let (Some(gone), Some(next)) = (gone, r.pending.front_mut())
+                {
+                    next.deadline = next.deadline.max(gone.deadline);
+                }
                 self.results.insert(id, Some(why));
                 return true;
             }
@@ -391,17 +416,15 @@ impl<T> Session<T> {
         self.end(i, Outcome::Lost)
     }
     /// Only the launch request may extend its deadline for a protected
-    /// review. Independent callers retain their own expiry times.
+    /// review, or the next in line once that one is gone. Independent callers
+    /// retain their own expiry times.
     pub fn hold(&mut self, t: Ticket, until: u64) -> Result<(), Refusal> {
         let r = self.live.get_mut(&t.instance).ok_or(Refusal::Stale)?;
         if r.owner.is_some() || r.handlers.is_some() || t.startup.is_none() {
             return Err(Refusal::Denied);
         }
-        let w = r
-            .pending
-            .front_mut()
-            .filter(|w| w.id == t.id)
-            .ok_or(Refusal::Stale)?;
+        // The request that started it is always the first.
+        let w = r.pending.front_mut().ok_or(Refusal::Stale)?;
         w.deadline = until;
         r.start_by = until;
         Ok(())

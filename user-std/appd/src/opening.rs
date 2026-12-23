@@ -1,23 +1,24 @@
 //! Opening a file, or starting an app, for `open` and for `app open`. A worker
 //! looks at the file first. Everything is then decided here, in one go, so the
-//! screen, the caller and the apps cannot change in between.
-//!
-//! Nothing calls this yet. Task 5b of the plan connects it to the driver.
+//! screen, the caller and the apps cannot change in between. The guest's half
+//! is in `driver/open.rs`.
 use crate::{
     Outcome,
     choices::Choices,
-    open::{Candidate, Found, Pick, find, forget, pick, readable, remember},
+    open::{Apps, Candidate, Found, Pick, find, forget, pick, readable, remember},
 };
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 use sumi_bundle::{
     Error,
     catalogue::{self, Catalogue, Entry, Location},
-    types::Types,
 };
 use sumi_exchange::open::{Answer, App, CHOICES, Choice, Keep, Origin, Place, Request};
-use sumi_proto::app::{Reply, control::ResultCode as Code};
+use sumi_proto::app::{Intent, Reply, control::ResultCode as Code};
 mod worker;
-pub use worker::{File, Job, Limited, Scans, Seen, TIME, WORKERS, Workers, look};
+pub use worker::{
+    File, Job, Limited, List, Look, Numbers, Scans, Seen, TIME, WORKERS, Workers, look, search,
+    unstarted,
+};
 #[cfg(test)]
 mod tests;
 
@@ -71,18 +72,9 @@ impl From<&Request<'_>> for Asked {
     }
 }
 
-/// What a worker brings back.
-pub struct Look<F> {
-    pub file: Option<Seen<F>>,
-    /// Read afresh. A folder that could not be read is not online.
-    pub apps: Catalogue,
-    /// None if the system's table could not be read.
-    pub types: Option<Arc<Types>>,
-}
 /// A request that is still with its worker.
 pub struct Opening<F> {
     pub asked: Asked,
-    pub scan: u64,
     pub job: Job<Result<Look<F>, Answer>>,
 }
 /// What the main loop knows when a worker is done.
@@ -110,8 +102,7 @@ pub struct Named<F> {
 #[derive(Debug)]
 pub struct Chosen {
     pub at: Location,
-    /// The manifest that the choice was made by.
-    pub source: [u8; 32],
+    /// With the manifest that the choice was made by.
     entry: Entry,
     /// Whether a file goes with it.
     file: bool,
@@ -124,16 +115,15 @@ pub struct Chosen {
 enum Then {
     /// Keep the app for this type.
     Keep(Found, String),
-    /// Drop the answers about this file.
+    /// Drop the answers about this file. That includes one that another request
+    /// stored since this one was asked: the last request wins.
     Forget(Found),
 }
 
 /// Why the app could not be asked.
 #[derive(Debug)]
 pub enum Unstarted {
-    /// Its code could not be made ready. The driver has to pass this on as it is.
-    /// It is `Changed` as well if the newest list has another manifest than
-    /// [`Chosen::source`], or no longer has the app.
+    /// Its code could not be made ready.
     Code(Error),
     Submit(Code),
 }
@@ -156,7 +146,7 @@ impl<F> Opening<F> {
         }
     }
     fn decide(&self, look: Look<F>, desk: Desk) -> Result<(Chosen, Option<Named<F>>), Answer> {
-        let apps = &*desk.scans.finish(self.scan, look.apps)?;
+        let apps = &*desk.scans.finish(look.apps)?;
         let named = |app: &(_, String)| locate(apps, desk.terminal, app.0, &app.1);
         let (Some(asked), Some(seen)) = (&self.asked.file, look.file) else {
             let app = self.asked.app.as_ref().ok_or(Answer::Refused)?;
@@ -180,9 +170,6 @@ impl<F> Opening<F> {
         };
         let kind = || label(meant.meanings.first().map_or("", |m| &m.mime));
         let wanted = self.asked.app.as_ref().map(named).transpose()?;
-        if wanted.is_some() && wanted.map(|e| &e.location) == desk.terminal.map(|t| &t.location) {
-            return Err(Answer::Unsupported { kind: kind() });
-        }
         let mut choices = Choices::load(desk.dir, desk.uid)
             .map_err(|e| broken(&format!("The chosen apps cannot be read: {e}")))?;
         let ask = asked.keep == Keep::Forget;
@@ -190,7 +177,13 @@ impl<F> Opening<F> {
             forget(&mut choices, &found);
         }
         let wanted = wanted.map(|e| &e.location);
-        let app = match pick(apps, &choices, &meant, wanted, ask) {
+        // The terminal opens no files, whatever a bundle in its place says that it
+        // accepts. One with its name in the home folder could be taken for it.
+        let files = desk.terminal.map_or_else(
+            || apps.into(),
+            |t| Apps::without(apps, &t.location.directory),
+        );
+        let app = match pick(files, &choices, &meant, wanted, ask) {
             Pick::App(app) => app,
             Pick::Ask(list) => {
                 // The question replaces the old choice, so that goes now.
@@ -228,21 +221,39 @@ impl Chosen {
     fn new(app: &Entry, kind: String) -> Self {
         Self {
             at: app.location.clone(),
-            source: app.source,
             entry: app.clone(),
             file: false,
             kind,
             then: None,
         }
     }
-    /// The answer once the app has taken the request or has not. `outdated`: it
-    /// is built with an SDK that cannot read the message with the file.
-    pub fn answer(self, outcome: Outcome, outdated: bool, dir: &Path, uid: u32) -> Answer {
+    /// Whether a file goes with it.
+    pub fn intent(&self) -> Intent {
+        if self.file {
+            Intent::Documents
+        } else {
+            Intent::Launch
+        }
+    }
+    /// The app in the newest list, if it is still the one that was chosen.
+    pub fn entry<'a>(&self, newest: &'a Catalogue) -> Result<&'a Entry, Unstarted> {
+        newest
+            .get(&self.at)
+            .ok()
+            .filter(|e| e.source == self.entry.source)
+            .ok_or(Unstarted::Code(Error::Changed))
+    }
+    /// The answer once the app has taken the request or has not. `allowed` as for
+    /// [`Opening::next`]: if not, nothing is remembered.
+    pub fn answer(self, outcome: Outcome, allowed: bool, dir: &Path, uid: u32) -> Answer {
         let app = self.entry.manifest.application.name.clone();
         match outcome {
             Outcome::Replied(Reply::Handled) => {
                 let saved = match &self.then {
                     None => Ok(()),
+                    Some(_) if !allowed => {
+                        Err("The screen was locked or the session was ending".into())
+                    }
                     Some(Then::Keep(_, mime)) if mime.is_empty() => {
                         Err("The type of the file is unknown".into())
                     }
@@ -256,7 +267,7 @@ impl Chosen {
                     unsaved: saved.err(),
                 }
             }
-            Outcome::Replied(Reply::Unsupported) if outdated => Answer::Outdated { app },
+            Outcome::Outdated => Answer::Outdated { app },
             Outcome::Replied(Reply::Unsupported) if self.file => {
                 Answer::Unsupported { kind: self.kind }
             }
@@ -288,7 +299,9 @@ impl Chosen {
             Unstarted::Code(Error::Missing) => {
                 broken(&format!("{app} is missing its executable or a library"))
             }
-            Unstarted::Code(Error::Unavailable) => broken(&format!("{app} could not be read")),
+            Unstarted::Code(Error::Unavailable) => broken(&format!(
+                "{app} or a library that it needs could not be read"
+            )),
             Unstarted::Code(_) => wrong(&self.entry, CODE),
             Unstarted::Submit(Code::Busy) => Answer::Busy,
             Unstarted::Submit(Code::Expired) => Answer::Expired,
@@ -308,7 +321,7 @@ fn change(dir: &Path, uid: u32, how: impl FnOnce(&mut Choices)) -> Result<(), St
     let mut choices = old.clone();
     how(&mut choices);
     if choices == old {
-        return Ok(());
+        return Choices::keep(dir).map_err(|e| e.to_string());
     }
     if choices.too_many() {
         return Err(format!("There is only room for {} choices", Choices::LIMIT));

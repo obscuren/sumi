@@ -6,19 +6,12 @@ use std::{
         startup,
     },
 };
+use sumi_exchange::open::PATIENCE;
 use sumi_proto::app::tool::HANDLE;
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write,
     deadline_after, wait_one,
 };
-
-/// Longer than the longest request that ends well, which takes 150 s in `appd`:
-/// - 5 s to look at the file (`opening::TIME`)
-/// - 8 s to check the app (`STARTUP`, in `submit`)
-/// - 121 s for the user to allow what it needs (`hold` in `authorize`)
-/// - 8 s to check it again after that (`STARTUP`, in `current`)
-/// - 8 s for it to start and answer (`STARTUP`, `hold` in `reviewed`)
-const PATIENCE: u64 = 165_000_000_000;
 
 struct Channel(OwnedHandle);
 impl Wire for Channel {
@@ -57,7 +50,8 @@ impl Client {
         startup::take(HANDLE).map(|h| Self(Talk::new(Channel(h))))
     }
     /// Open `file` in an app. An error means that nothing was asked. Later requests
-    /// can still work, unless it is `NotConnected`: `appd` is gone. Without a clear
+    /// can still work, unless it is `NotConnected`: this connection cannot be used any
+    /// more, because `appd` closed it or an answer was not clear. Without a clear
     /// answer the result is [`Answer::Uncertain`], and later requests fail.
     /// They also fail after an [`Answer::Busy`] that means too many connections.
     /// After one that means too many files at once, they can work again.

@@ -4,7 +4,7 @@
 //! or its shell.
 use super::*;
 use appd::tool::Connection;
-use commands::Line;
+use commands::{Answering, Line, Shell};
 use sumi_proto::app::tool::BUSY;
 
 pub(super) struct Program {
@@ -16,6 +16,23 @@ impl Program {
     fn arm(&self, port: Handle, key: u64) -> Result<(), Error> {
         self.line.arm(port, key + 1)
     }
+    /// The notice that it ended may still be queued.
+    fn running(&self) -> bool {
+        matches!(
+            wait_one(raw(&self.process), SIG_EXITED, 0),
+            Err(Error::TimedOut)
+        )
+    }
+    pub(super) fn deadline(&self, now: u64) -> u64 {
+        self.line.deadline(now)
+    }
+    pub(super) fn abandon(&self, broker: &mut Broker) -> Option<u64> {
+        self.line.abandon(broker)
+    }
+}
+/// Whether the program and the shell that started it are still there.
+fn caller(c: &Connection<Program>, shells: &BTreeMap<Instance, Shell>) -> bool {
+    c.program.running() && shells.get(&c.terminal).is_some_and(|s| !s.closed())
 }
 
 impl Driver {
@@ -62,16 +79,15 @@ impl Driver {
         let key = key & !1;
         let live = !ended
             && self.tool_request(&mut c).is_ok()
-            && (c.program.line.pending.is_some() || c.program.arm(raw(&self.port), key).is_ok());
+            && (c.program.line.busy() || c.program.arm(raw(&self.port), key).is_ok());
         let Some(desktop) = &mut self.desktop else {
             return;
         };
         if live {
             desktop.tools.put(key, c);
-        } else if let Some(t) = c.program.line.pending {
-            // The outcome still has to be collected, or it would count
-            // against the session for ever.
-            desktop.panel_tickets.push(t.id);
+        } else {
+            let ticket = c.program.abandon(&mut self.broker);
+            desktop.panel_tickets.extend(ticket);
         }
     }
 
@@ -79,17 +95,7 @@ impl Driver {
         let mut b = vec![0; action::MAX];
         let (sender, n, end) = read(c.program.line.handle(), &mut b)?;
         let packet = &b[..n];
-        // The notice that the process or the shell ended may still be queued.
-        let shell = self
-            .desktop
-            .as_ref()
-            .and_then(|d| d.shells.get(&c.terminal));
-        if shell.is_none_or(commands::Shell::closed)
-            || !matches!(
-                wait_one(raw(&c.program.process), SIG_EXITED, 0),
-                Err(Error::TimedOut)
-            )
-        {
+        if !self.desktop.as_ref().is_some_and(|d| caller(c, &d.shells)) {
             return Err(Error::PeerClosed);
         }
         let terminal = self.children.get(&c.terminal).ok_or(Error::PeerClosed)?;
@@ -105,33 +111,46 @@ impl Driver {
         c.program.line.request(self, packet, end)
     }
 
-    /// Runs before every wait, so no message of a program is read after its
-    /// shell is gone.
-    pub(super) fn settle_tools(&mut self) {
+    pub(in crate::driver) fn advance_tools(&mut self) {
         let Some(d) = &mut self.desktop else { return };
-        let port = raw(&self.port);
+        let mut waiting = Vec::new();
         d.tools.retain(|key, c| {
-            let line = &mut c.program.line;
-            if d.shells.contains_key(&c.terminal) {
-                return line.settle(&mut self.broker, &mut self.actions, port, key + 1);
-            }
-            if let Some(t) = line.pending {
-                d.panel_tickets.push(t.id);
-            }
-            false
+            waiting.extend(c.program.line.looking().then_some(key));
+            true
         });
+        for key in waiting {
+            let c = self.desktop.as_mut().and_then(|d| d.tools.take(key));
+            let Some(mut c) = c else { continue };
+            let caller = self.desktop.as_ref().is_some_and(|d| caller(&c, &d.shells));
+            if c.program.line.advance(self, caller, key + 1)
+                && let Some(d) = &mut self.desktop
+            {
+                d.tools.put(key, c);
+            }
+        }
     }
 }
 impl Desktop {
+    /// Runs before every wait, so no message of a program is read after its
+    /// shell is gone.
+    pub(super) fn settle_tools(&mut self, a: &mut Answering<'_>) {
+        self.tools.retain(|key, c| {
+            if self.shells.contains_key(&c.terminal) {
+                let caller = c.program.line.busy() && caller(c, &self.shells);
+                return c.program.line.settle(a, caller, key + 1);
+            }
+            self.panel_tickets.extend(c.program.abandon(a.broker));
+            false
+        });
+    }
     /// As for the shells: nothing that was queued behind the lock may run.
     pub(super) fn unlock_tools(&mut self) {
         self.tools.retain(|_, c| {
             if c.survives_unlock(c.program.line.queued()) {
                 return true;
             }
-            if let Some(t) = c.program.line.pending {
-                self.panel_tickets.push(t.id);
-            }
+            let ticket = c.program.line.ticket();
+            self.panel_tickets.extend(ticket.map(|t| t.id));
             false
         });
     }

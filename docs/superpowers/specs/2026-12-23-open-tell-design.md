@@ -192,6 +192,9 @@ kind_of = "text/plain"
 3. The apps that accept the type, then its parents from near to far. One app: use it. Several at
    the same distance: ask.
 
+The terminal opens no files. An app in a bundle with the terminal's name, `Suzuri.app`, is never
+offered or used for one, in either folder and whatever it accepts. [proposed]
+
 So a newly installed Rust editor opens `.rs` files if the user never chose an app for them or for
 plain text. If they chose Edit for plain text, Edit stays. Installing never overrides a choice.
 [decided] In exact terms, for a file whose extension is already defined and that a choice opens:
@@ -214,8 +217,10 @@ writes both. `--ask` clears both for every ending of the file's name, so asking 
 `x.notes.sketch` also forgets the answer for `sketch`. It also clears the apps for every other type
 that the file can have now. If the user is asked, that happens before the question. If an app is
 used without a question, it happens once the app has taken the file. A request that is refused, fails
-or ends without a clear answer clears nothing. [proposed] What the extension means counts only while
-the app chosen for that type is there and accepts it or one of its parents.
+or ends without a clear answer clears nothing. [proposed] If another request stores an answer for one
+of these types while an `--ask` is still under way, the `--ask` clears that answer too once it
+succeeds: the last request wins. [proposed] What the extension means counts only while the app chosen
+for that type is there and accepts it or one of its parents.
 
 `--ask` always asks when more than one app accepts the type or one of its parents, even if a choice
 for a parent, or a nearer app, would otherwise decide. [proposed]

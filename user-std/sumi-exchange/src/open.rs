@@ -7,6 +7,14 @@ use super::{Error, Result};
 pub const CHOICES: usize = 16;
 pub const REQUEST_MAX: usize = 16 + 3 * TEXT;
 pub const ANSWER_MAX: usize = 16 + TEXT + CHOICES * (1 + 3 * TEXT);
+/// How long to wait for an answer, in nanoseconds. It is longer than the longest
+/// request that ends well, which takes 150 s in `appd`:
+/// - 5 s to look at the file (`opening::TIME`)
+/// - 8 s to check the app (`STARTUP`, in `submit_chosen`)
+/// - 121 s for the user to allow what it needs (`hold` in `authorize`)
+/// - 8 s to check it again after that (`STARTUP`, in `current`)
+/// - 8 s for it to start and answer (`STARTUP`, `hold` in `reviewed`)
+pub const PATIENCE: u64 = 165_000_000_000;
 /// A string after its length in one byte.
 const TEXT: usize = 1 + 255;
 const MIME: usize = 128;

@@ -57,7 +57,11 @@ pub(super) fn exercise(
         parent,
         "Notes.app",
         false,
-        Some([document, other, running]),
+        Some([
+            (document, "Second.txt"),
+            (other, "Third.txt"),
+            (running, "Fourth.txt"),
+        ]),
     )?;
     for name in ["Third.txt", "Fourth.txt"] {
         fs::remove_file(format!("{path}/{name}")).map_err(err)?;

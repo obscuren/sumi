@@ -9,14 +9,14 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, TryRecvError, sync_channel},
     },
     thread,
 };
 use sumi_bundle::{
     catalogue::{Catalogue, Origin},
-    types::HEAD,
+    types::{HEAD, Types},
 };
 use sumi_exchange::open::Answer;
 
@@ -77,6 +77,49 @@ pub fn look<F: File>(file: F, until: u64) -> Result<Seen<F>, Answer> {
     })
 }
 
+/// What a worker brings back.
+pub struct Look<F> {
+    pub file: Option<Seen<F>>,
+    /// Read afresh. A folder that could not be read is not online.
+    pub apps: List,
+    /// None if the system's table could not be read.
+    pub types: Option<Arc<Types>>,
+}
+/// All that a worker does. `apps` and `types` end by the deadline as well. What
+/// there was no time for then looks as if it could not be read, so a worker
+/// that is late says only that.
+pub fn search<F: File>(
+    file: Option<F>,
+    stop: &AtomicBool,
+    until: u64,
+    now: impl Fn() -> u64,
+    apps: impl FnOnce() -> List,
+    types: impl FnOnce() -> Option<Arc<Types>>,
+) -> Result<Look<F>, Answer> {
+    let found = (|| {
+        let file = file.map(|f| look(f, until)).transpose()?;
+        if stop.load(Ordering::Acquire) {
+            // Nobody waits for the rest.
+            return Err(Answer::Expired);
+        }
+        Ok(Look {
+            apps: apps(),
+            types: file.as_ref().and_then(|_| types()),
+            file,
+        })
+    })();
+    if now() >= until {
+        return Err(Answer::Expired);
+    }
+    found
+}
+
+/// The answer if a worker could not even be started.
+pub fn unstarted() -> Answer {
+    Answer::Broken {
+        reason: "The desktop could not start this, try again".into(),
+    }
+}
 /// The slots for workers.
 #[derive(Default)]
 pub struct Workers(Arc<()>);
@@ -87,29 +130,38 @@ pub struct Job<T> {
     until: u64,
 }
 impl Workers {
-    /// None if all of them are at work. `wake` runs once the result is there.
+    /// `Busy` if all of them are at work. `wake` runs once the result is there.
     pub fn start<T: Send + 'static>(
         &self,
         until: u64,
         work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
         wake: impl FnOnce() + Send + 'static,
-    ) -> Option<Job<T>> {
+    ) -> Result<Job<T>, Answer> {
+        self.start_with(STACK, until, work, wake)
+    }
+    pub(super) fn start_with<T: Send + 'static>(
+        &self,
+        stack: usize,
+        until: u64,
+        work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Result<Job<T>, Answer> {
         if Arc::strong_count(&self.0) > WORKERS {
-            return None;
+            return Err(Answer::Busy);
         }
         let slot = self.0.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let (send, result) = sync_channel(1);
         thread::Builder::new()
-            .stack_size(STACK)
+            .stack_size(stack)
             .spawn(move || {
                 let _ = send.send(work(&stopped));
                 drop(slot);
                 wake();
             })
-            .ok()?;
-        Some(Job {
+            .map_err(|_| unstarted())?;
+        Ok(Job {
             result,
             stop,
             until,
@@ -139,38 +191,56 @@ impl<T> Drop for Job<T> {
     }
 }
 
+/// Numbers the lists of apps, on the main loop and in the workers.
+#[derive(Clone, Default)]
+pub struct Numbers(Arc<AtomicU64>);
+/// A list of apps, with its number.
+pub struct List {
+    number: u64,
+    apps: Catalogue,
+}
+impl Numbers {
+    /// Read the folders with `how`. The number is taken just before that. So if a
+    /// list has a higher number than another, its reading began later, and it can
+    /// take the other's place.
+    pub fn read(&self, how: impl FnOnce() -> Catalogue) -> List {
+        let number = self.0.fetch_add(1, Ordering::Relaxed);
+        List {
+            number,
+            apps: how(),
+        }
+    }
+}
 /// The newest list of apps. Reading the folders takes a while, so an older list
 /// can be ready after a newer one. It must not bring back an app that is gone.
 #[derive(Default)]
 pub struct Scans {
-    started: u64,
+    numbers: Numbers,
     held: Option<(u64, Rc<Catalogue>)>,
 }
 impl Scans {
-    /// A number for a list that is about to be read.
-    pub fn start(&mut self) -> u64 {
-        self.started += 1;
-        self.started
+    pub fn numbers(&self) -> Numbers {
+        self.numbers.clone()
     }
     /// The newest list, now that this one is there. A list without one of the
     /// folders is refused, or its apps would seem to be gone.
-    pub fn finish(&mut self, scan: u64, list: Catalogue) -> Result<Rc<Catalogue>, Answer> {
+    pub fn finish(&mut self, List { number, apps }: List) -> Result<Rc<Catalogue>, Answer> {
         for (root, name) in [
             (Origin::System, "/applications"),
             (Origin::Home, "~/applications"),
         ] {
-            if !list.online(root) {
+            if !apps.online(root) {
                 return Err(Answer::Broken {
                     reason: format!("{name} cannot be read"),
                 });
             }
         }
         Ok(match &self.held {
-            Some((newer, list)) if *newer > scan => list.clone(),
+            Some((newer, list)) if *newer > number => list.clone(),
             _ => {
-                let list = Rc::new(list);
-                self.held = Some((scan, list.clone()));
-                list
+                let apps = Rc::new(apps);
+                self.held = Some((number, apps.clone()));
+                apps
             }
         })
     }

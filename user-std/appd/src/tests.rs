@@ -136,6 +136,38 @@ fn simultaneous_opens_use_one_startup_and_no_blank_document() {
     }
 }
 #[test]
+fn a_multiple_app_gets_an_instance_per_file() {
+    let mut s = Session::new(1, 7).unwrap();
+    let p = Profile {
+        multiple: true,
+        ..profile()
+    };
+    let mut open = |payload| s.submit(p, None, Intent::Documents, 1, 100, payload);
+    // Also while one of them runs, and while two do.
+    let instances = [1, 2, 3].map(|n| {
+        let t = open(n).unwrap();
+        assert_eq!(t.startup.unwrap().event, Event::Context(Intent::Documents));
+        t.instance
+    });
+    assert_ne!(instances[0], instances[1]);
+    assert!(!instances[..2].contains(&instances[2]));
+    assert_eq!(s.running().count(), 3);
+}
+#[test]
+fn a_single_app_reuses_its_instance() {
+    let mut s = Session::new(1, 7).unwrap();
+    let first = ask(&mut s, Intent::Launch, 1);
+    let i = first.instance;
+    // The fixture tells by this number that no second instance was made.
+    assert_eq!((first.id, i.serial), (1, 1));
+    ready(&mut s, i);
+    for n in [2, 3] {
+        let t = ask(&mut s, Intent::Documents, n);
+        assert_eq!((t.instance, t.startup), (i, None));
+    }
+    assert_eq!(s.running().count(), 1);
+}
+#[test]
 fn defaults_are_only_for_bare_launch() {
     for kind in [
         Intent::Launch,
@@ -228,6 +260,118 @@ fn withdrawn_cold_actions_retire_only_unclaimed_starts() {
     ready(&mut s, c.instance);
     assert_eq!(s.next(c.instance, 4).unwrap().0.request, open.id);
     accept(&mut s, c.instance, Event::Complete(Reply::Handled), open.id).unwrap();
+    assert!(s.abandoned_starts().next().is_none());
+}
+#[test]
+fn what_no_app_has_yet_goes_with_its_caller() {
+    for intent in [Intent::Documents, Intent::Launch] {
+        // The app was only started for it, so it ends.
+        let mut s = Session::new(1, 7).unwrap();
+        let t = ask(&mut s, intent, 1);
+        s.abandon(t);
+        assert_eq!(s.take(t.id), Some(Outcome::Cancelled));
+        assert_eq!(s.abandoned_starts().collect::<Vec<_>>(), [t.instance]);
+
+        // Another request wants the same app.
+        let mut s = Session::new(1, 7).unwrap();
+        let t = ask(&mut s, intent, 1);
+        let other = ask(&mut s, Intent::Launch, 2);
+        s.abandon(t);
+        assert!(s.abandoned_starts().next().is_none());
+        ready(&mut s, t.instance);
+        assert_eq!(s.next(t.instance, 4).unwrap().0.request, other.id);
+        accept(
+            &mut s,
+            t.instance,
+            Event::Complete(Reply::Handled),
+            other.id,
+        )
+        .unwrap();
+        assert!(s.abandoned_starts().next().is_none());
+
+        // The app ran before, or has the request already.
+        for delivered in [false, true] {
+            let t = ask(&mut s, intent, 3);
+            assert!(!delivered || s.next(t.instance, 4).is_some());
+            s.abandon(t);
+            assert!(s.abandoned_starts().next().is_none());
+            let expected = (!delivered).then_some(Outcome::Cancelled);
+            assert_eq!(s.take(t.id), expected);
+        }
+    }
+}
+/// Two callers wait for one app, and it asks the user for a permission. The
+/// driver goes on with the first one's ticket.
+#[test]
+fn allow_still_works_for_the_caller_that_stays() {
+    for intent in [Intent::Documents, Intent::Launch] {
+        for first_goes in [true, false] {
+            let mut s = Session::new(1, 7).unwrap();
+            let a = ask(&mut s, intent, 1);
+            let b = ask(&mut s, intent, 2);
+            s.hold(a, 9 * STARTUP).unwrap();
+            let (gone, stays) = if first_goes { (a, b) } else { (b, a) };
+            s.abandon(gone);
+            assert_eq!(s.take(gone.id), Some(Outcome::Cancelled));
+            assert!(s.abandoned_starts().next().is_none());
+            // The user takes longer than a caller would wait for a start.
+            let now = 3 * STARTUP;
+            assert!(s.expire(now).is_empty());
+            assert_eq!(s.take(stays.id), None);
+            s.hold(a, now + STARTUP).unwrap();
+            assert_eq!(s.deadline(), Some(now + STARTUP));
+            ready(&mut s, a.instance);
+            assert_eq!(s.next(a.instance, now + 1).unwrap().0.request, stays.id);
+            assert!(s.abandoned_starts().next().is_none());
+        }
+    }
+}
+#[test]
+fn a_question_goes_with_its_last_caller() {
+    for (one, two) in [
+        (Intent::Documents, Intent::Documents),
+        (Intent::Launch, Intent::Launch),
+        (Intent::Launch, Intent::Documents),
+    ] {
+        for first_goes_first in [true, false] {
+            let mut s = Session::new(1, 7).unwrap();
+            let a = ask(&mut s, one, 1);
+            let b = ask(&mut s, two, 2);
+            s.hold(a, 9 * STARTUP).unwrap();
+            let (gone, last) = if first_goes_first { (a, b) } else { (b, a) };
+            s.abandon(gone);
+            assert!(s.abandoned_starts().next().is_none());
+            s.abandon(last);
+            assert_eq!(s.abandoned_starts().collect::<Vec<_>>(), [a.instance]);
+            assert_eq!(s.hold(a, 9 * STARTUP), Err(Refusal::Stale));
+        }
+    }
+}
+#[test]
+fn an_app_that_refused_its_first_request_is_not_given_up_for_a_later_one() {
+    let mut s = Session::new(1, 7).unwrap();
+    let a = ask(&mut s, Intent::Launch, 1);
+    s.bind(a.instance, Owner::from(&stamp())).unwrap();
+    accept(&mut s, a.instance, Event::Ready(Intent::Quit.bit()), 0).unwrap();
+    assert!(s.next(a.instance, 4).is_none());
+    let b = ask(&mut s, Intent::Documents, 2);
+    s.abandon(b);
+    assert!(s.abandoned_starts().next().is_none());
+}
+/// The driver abandons what the screen's lock refuses, and only then locks.
+#[test]
+fn a_start_that_the_lock_refused_does_not_go_on() {
+    let mut s = Session::new(1, 7).unwrap();
+    let t = ask(&mut s, Intent::Launch, 1);
+    s.abandon(t);
+    assert!(s.lock(true).is_empty());
+    assert_eq!(s.take(t.id), Some(Outcome::Cancelled));
+    assert_eq!(s.abandoned_starts().collect::<Vec<_>>(), [t.instance]);
+    // One by `app run` or the launcher goes on, and has its window after it.
+    let mut s = Session::new(1, 7).unwrap();
+    let t = ask(&mut s, Intent::Launch, 1);
+    assert!(s.lock(true).is_empty());
+    assert_eq!(s.take(t.id), Some(Outcome::Cancelled));
     assert!(s.abandoned_starts().next().is_none());
 }
 #[test]
@@ -535,9 +679,7 @@ fn a_running_old_app_refuses_a_file_and_goes_on() {
     let start = ask(&mut s, Intent::Launch, None);
     let i = start.instance;
     s.bind(i, Owner::from(&stamp())).unwrap();
-    assert!(!s.outdated(i));
     accept(&mut s, i, Event::Ready(OLD_APP), 0);
-    assert!(s.outdated(i));
     let (p, _) = s.next(i, 4).unwrap();
     assert_eq!(p.event, Event::Deliver(Intent::New));
     accept(&mut s, i, Event::Complete(Reply::Handled), p.request);
@@ -545,7 +687,7 @@ fn a_running_old_app_refuses_a_file_and_goes_on() {
     let alone = ask(&mut s, Intent::Documents, Some(file.clone()));
     assert_eq!(alone.instance, i);
     assert!(s.next(i, 4).is_none());
-    assert_eq!(s.take(alone.id), Some(Outcome::Replied(Reply::Unsupported)));
+    assert_eq!(s.take(alone.id), Some(Outcome::Outdated));
     assert_eq!(Rc::strong_count(&file), 1);
 
     // A request behind the file still reaches the app.
@@ -556,10 +698,7 @@ fn a_running_old_app_refuses_a_file_and_goes_on() {
         (p.event, p.request, payload),
         (Event::Deliver(Intent::Reopen), reopen.id, None)
     );
-    assert_eq!(
-        s.take(behind.id),
-        Some(Outcome::Replied(Reply::Unsupported))
-    );
+    assert_eq!(s.take(behind.id), Some(Outcome::Outdated));
     assert_eq!(Rc::strong_count(&file), 1);
     accept(&mut s, i, Event::Complete(Reply::Handled), reopen.id);
     assert_eq!(s.take(reopen.id), Some(Outcome::Replied(Reply::Handled)));
@@ -589,7 +728,9 @@ fn an_old_app_started_for_a_file_gives_a_definite_refusal() {
             s.receive(i, &stamp(), p, 3).unwrap();
             assert!(s.next(i, 4).is_none());
             assert_eq!(s.abandoned_starts().collect::<Vec<_>>(), [i]);
-            Outcome::Replied(Reply::Unsupported)
+            // Closing it does not change what is known about it.
+            s.retire(i);
+            Outcome::Outdated
         } else {
             // It cannot read the reason and exits, as an old Kami app does.
             assert!(s.next(i, 4).is_none());
@@ -612,9 +753,23 @@ fn only_the_old_bit_without_the_new_one_makes_an_app_outdated() {
         (0, false),
     ] {
         let mut s = Session::new(1, 7).unwrap();
-        let t = ask(&mut s, Intent::Launch, 1);
+        let t = ask(&mut s, Intent::Documents, 1);
         s.bind(t.instance, Owner::from(&stamp())).unwrap();
         accept(&mut s, t.instance, Event::Ready(mask), 0).unwrap();
         assert_eq!(s.outdated(t.instance), outdated, "{mask:#b}");
+        let sent = s.next(t.instance, 4).is_some();
+        assert_eq!(sent, mask & Intent::Documents.bit() != 0);
+        let expected = match (sent, outdated) {
+            (true, _) => None,
+            (_, true) => Some(Outcome::Outdated),
+            (_, false) => Some(Outcome::Replied(Reply::Unsupported)),
+        };
+        assert_eq!(s.take(t.id), expected, "{mask:#b}");
+        // Nothing but a file needs a newer SDK.
+        if !sent {
+            let t = ask(&mut s, Intent::Url, 1);
+            assert!(s.next(t.instance, 4).is_none());
+            assert_eq!(s.take(t.id), Some(Outcome::Replied(Reply::Unsupported)));
+        }
     }
 }

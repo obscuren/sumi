@@ -377,7 +377,13 @@ pub fn run() -> Result<(), Error> {
     } else {
         &[first, Intent::Reopen]
     };
-    for (index, &expected) in deliveries.iter().enumerate() {
+    // What the issuer opens, each once. The first two can come in either order.
+    let mut files = vec![
+        ("Second.txt", &b"only the second file"[..]),
+        ("Third.txt", b"third file"),
+        ("Fourth.txt", b"fourth file"),
+    ];
+    for &expected in deliveries {
         if matches!(start.reason, Intent::Launch | Intent::Documents) {
             c.dispatch(until, |work| {
                 if work.intent != expected {
@@ -387,16 +393,13 @@ pub fn run() -> Result<(), Error> {
                     let Some(f) = work.transfer.as_ref() else {
                         return Reply::Failed;
                     };
-                    // The test issuer knows no names, so each file has the fixed one.
-                    if work.document != Some((sumi_proto::app::UNNAMED.to_owned(), false)) {
+                    let Some((name, false)) = &work.document else {
                         return Reply::Failed;
-                    }
-                    let payload: &[u8] = match index {
-                        0 => b"only the second file",
-                        1 => b"third file",
-                        2 => b"fourth file",
-                        _ => return Reply::Failed,
                     };
+                    let Some(at) = files.iter().position(|(n, _)| n == name) else {
+                        return Reply::Failed;
+                    };
+                    let (_, payload) = files.remove(at);
                     use std::os::sumi::handle::AsRawHandle;
                     let h = sumi_rt::Handle(f.as_raw_handle());
                     if sumi_rt::file::read_all(h, 128, until).is_ok_and(|s| s == payload)

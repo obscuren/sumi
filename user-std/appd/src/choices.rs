@@ -1,7 +1,7 @@
 //! The apps a user chose for file types, and what the extensions that only apps define mean to
 //! them. A choice carries no file access and no right to start: `open` checks on every use
 //! that the app is still there.
-use crate::policy::store::publish;
+use crate::policy::store::{publish, resettle};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -60,6 +60,11 @@ impl Choices {
         // The choices are saved, whether or not this succeeds.
         let _ = fs::remove_file(dir.join(OLD));
         Ok(())
+    }
+    /// Make sure that what `load` finds will last. A `save` that failed at its very end has
+    /// already replaced the file.
+    pub fn keep(dir: &Path) -> io::Result<()> {
+        resettle(dir, NAME)
     }
     fn encode(&self, uid: u32) -> io::Result<Vec<u8>> {
         if self.too_many() {

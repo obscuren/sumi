@@ -59,14 +59,14 @@ pub fn find(types: &Types, apps: &Catalogue, name: &str, head: &[u8], whole: boo
 }
 /// `wanted` is the app the user named, which comes before any choice. `ask`: offer every app
 /// that accepts a type or a parent, nearest first, if there are several.
-pub fn pick(
-    apps: &Catalogue,
+pub fn pick<'a>(
+    apps: impl Into<Apps<'a>>,
     choices: &Choices,
     found: &Found,
     wanted: Option<&Location>,
     ask: bool,
 ) -> Pick {
-    let apps = Apps::new(apps);
+    let apps = apps.into();
     if let Some(at) = wanted {
         return named(&apps, choices, found, at).map_or(Pick::Unsupported, |mime| {
             let at = at.clone();
@@ -282,13 +282,22 @@ pub(crate) fn readable(apps: &Catalogue) -> impl Iterator<Item = &Entry> {
         .flat_map(|root| apps.list(root))
 }
 /// The bundles with an index of what they accept. An app is its place in `list`.
-struct Apps<'a> {
+pub struct Apps<'a> {
     list: Vec<&'a Entry>,
     accepts: Vec<(&'a str, usize)>,
 }
+impl<'a> From<&'a Catalogue> for Apps<'a> {
+    fn from(apps: &'a Catalogue) -> Self {
+        Self::new(readable(apps).collect())
+    }
+}
 impl<'a> Apps<'a> {
-    fn new(apps: &'a Catalogue) -> Self {
-        let list: Vec<&Entry> = readable(apps).collect();
+    /// All but the bundles with this name, in either folder.
+    pub(crate) fn without(apps: &'a Catalogue, directory: &str) -> Self {
+        let others = readable(apps).filter(|e| e.location.directory != directory);
+        Self::new(others.collect())
+    }
+    fn new(list: Vec<&'a Entry>) -> Self {
         let mut accepts: Vec<(&str, usize)> = list
             .iter()
             .enumerate()

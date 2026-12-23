@@ -7,6 +7,7 @@
 //! number that it sends counts.
 use crate::Owner;
 use std::collections::BTreeMap;
+use sumi_exchange::open::Request;
 use sumi_proto::{
     Header,
     app::{
@@ -76,11 +77,13 @@ pub fn accept(shell: Owner, offered: u64, sender: Owner, image_tag: u64) -> Opti
 }
 
 /// What `packet` asks for. None for a broken message, and for everything that
-/// only the shell itself may send.
+/// only the shell itself may send, such as its older ways to open and start.
 pub fn kind(packet: &[u8], handles: usize) -> Option<Kind> {
+    if packet.starts_with(Request::PREFIX) {
+        return Request::decode(packet, handles).ok().map(|_| Kind::Open);
+    }
     match Header::decode(packet).ok()?.ordinal {
         OPEN => match Open::decode(packet, handles).ok()?.intent {
-            Intent::Launch | Intent::Documents => Some(Kind::Open),
             Intent::Reopen => Some(Kind::Activate),
             Intent::Quit => Some(Kind::Quit),
             _ => None,
@@ -189,6 +192,9 @@ impl<P> Connections<P> {
     pub fn put(&mut self, key: u64, c: Connection<P>) {
         self.live.insert(key & !1, c);
     }
+    pub fn programs(&self) -> impl Iterator<Item = &P> {
+        self.live.values().map(|c| &c.program)
+    }
     pub fn retain(&mut self, mut keep: impl FnMut(u64, &mut Connection<P>) -> bool) {
         self.live.retain(|k, c| keep(*k, c));
     }
@@ -198,7 +204,7 @@ impl<P> Connections<P> {
 mod tests {
     use super::*;
     use sumi_exchange::{
-        association::{Operation as Handler, Request as Association},
+        open::{App, Keep, Request},
         program::Message as Program,
     };
     use sumi_proto::app::{
@@ -286,6 +292,21 @@ mod tests {
         let n = q.encode(&mut b).unwrap();
         b[..n].to_vec()
     }
+    /// The two requests of today, each with its number of handles.
+    fn opens() -> [(Vec<u8>, usize); 2] {
+        let app = App {
+            origin: None,
+            directory: "Edit.app",
+        };
+        let file = Request::File {
+            serial: 1,
+            name: "notes.txt",
+            app: Some(app),
+            mime: Some("text/plain"),
+            keep: Keep::Always,
+        };
+        [file, Request::Start { serial: 1, app }].map(|q| (q.encode().unwrap(), q.handles()))
+    }
     fn action(body: Body) -> Vec<u8> {
         // Only these name no instance.
         let target = match body {
@@ -331,9 +352,10 @@ mod tests {
             installation: [1; 32],
             code: [2; 32],
         };
+        let [(file, one), (start, none)] = opens();
         for (packet, handles, expected) in [
-            (open(Intent::Launch), 0, Kind::Open),
-            (open(Intent::Documents), 1, Kind::Open),
+            (file, one, Kind::Open),
+            (start, none, Kind::Open),
             (open(Intent::Reopen), 0, Kind::Activate),
             (open(Intent::Quit), 0, Kind::Quit),
             (action(Body::List(0)), 0, Kind::Running),
@@ -361,24 +383,13 @@ mod tests {
     /// The shell's old requests, an app's messages and an offer of another process.
     #[test]
     fn what_only_the_shell_or_an_app_sends_is_no_request() {
-        let association = |operation| {
-            let mut b = vec![0; MAX];
-            let q = Association {
-                serial: 1,
-                operation,
-                mime: "text/plain",
-            };
-            let n = q.encode(&mut b).unwrap();
-            b[..n].to_vec()
-        };
         for (packet, handles) in [
             (Offer(9).encode().to_vec(), 2),
             (BUSY.to_vec(), 0),
             (Program::Scan(1).encode().unwrap(), 0),
             (Program::Open(1, 5).encode().unwrap(), 0),
-            (association(Handler::Set(5)), 0),
-            (association(Handler::Clear), 0),
-            (association(Handler::Open), 1),
+            (open(Intent::Launch), 0),
+            (open(Intent::Documents), 1),
             (open(Intent::New), 0),
             (open(Intent::Login), 0),
             (action(Body::Cancel(1)), 0),
@@ -464,7 +475,12 @@ mod tests {
             assert!(!c.permits(tell, image, &list, 0));
         }
         // What another of the three may ask, and what nobody may.
-        assert!(!c.permits(tell, tag("tell"), &open(Intent::Launch), 0));
+        for (packet, handles) in opens() {
+            for name in ["tell", "security"] {
+                assert!(!c.permits(tell, tag(name), &packet, handles));
+            }
+            assert!(c.permits(tell, tag("open"), &packet, handles));
+        }
         assert!(!c.permits(tell, tag("tell"), &rights(Operation::List(0)), 0));
         assert!(!c.permits(tell, tag("tell"), &Offer(11).encode(), 2));
         assert!(!c.permits(tell, tag("tell"), b"", 0));

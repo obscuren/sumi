@@ -2,7 +2,7 @@
 //! can reach appd. The endpoint stays in this process. The shell also uses it
 //! to offer a connection for each `open`, `tell` and `security` that it starts.
 mod install;
-use sumi_exchange::association::{Operation as Handler, Request as Association};
+use sumi_exchange::open::{Answer as Opened, App, Keep, Request as File};
 use sumi_exchange::program::{Message as Request, Program};
 use sumi_proto::app::{
     Instance, Intent,
@@ -15,7 +15,7 @@ const NONE: Instance = Instance {
     session: 0,
     serial: 0,
 };
-const USAGE: &str = "app list [--running] | refresh | install [--home|--system] PATH.app | remove [--home|--system] NAME | info [--home|--system] NAME | run [--home|--system] NAME | open NAME PATH | default TYPE [--home|--system] NAME | default TYPE --clear | open --default TYPE PATH | activate NAME [--instance ID] | quit NAME [--instance ID] | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE";
+const USAGE: &str = "app list [--running] | refresh | install [--home|--system] PATH.app | remove [--home|--system] NAME | info [--home|--system] NAME | run [--home|--system] NAME | open NAME PATH | activate NAME [--instance ID] | quit NAME [--instance ID] | actions NAME | send NAME ACTION [VALUE ...] | permissions | reset NAME SCOPE";
 fn directory(s: &str) -> Result<String, String> {
     let s = s.strip_suffix(".app").unwrap_or(s);
     if s.is_empty()
@@ -98,6 +98,7 @@ fn describe(p: &Program) -> String {
 enum Reply {
     Catalogue(Vec<Program>),
     Answer(Answer),
+    Opened(Opened),
     Action(Message),
     Record(Vec<u8>),
 }
@@ -125,6 +126,11 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
         {
             return Ok(Reply::Answer(a));
         }
+        if let Ok((serial, answer)) = Opened::decode(&response)
+            && serial == id
+        {
+            return Ok(Reply::Opened(answer));
+        }
         if let Ok(m) = Message::decode(&response, 0)
             && m.serial == id
         {
@@ -138,8 +144,14 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
         Err("invalid broker reply, outcome unknown".into())
     }
     fn program(&mut self, request: impl FnOnce(u64) -> Request) -> Result<Reply, String> {
+        self.send(|serial| request(serial).encode())
+    }
+    fn send(
+        &mut self,
+        encode: impl FnOnce(u64) -> sumi_exchange::Result<Vec<u8>>,
+    ) -> Result<Reply, String> {
         self.ask(|serial, b| {
-            let bytes = request(serial).encode()?;
+            let bytes = encode(serial)?;
             b.get_mut(..bytes.len())
                 .ok_or(sumi_exchange::Error::TooLarge)?
                 .copy_from_slice(&bytes);
@@ -245,63 +257,27 @@ impl<F: FnMut(&[u8]) -> Result<Vec<u8>, String>> Client<F> {
                     }
                 }
             }
-            ["default", mime, rest @ ..] => {
-                if !sumi_exchange::association::valid(mime) {
-                    return Err("invalid media type".into());
-                }
-                let operation = if *rest == ["--clear"] {
-                    Handler::Clear
-                } else {
-                    let (home, name) = selection(rest)?;
-                    let p = self.lookup(name, home)?;
-                    if !p.available {
-                        return Err(describe(&p));
-                    }
-                    Handler::Set(p.id)
-                };
-                match self.ask(|serial, b| {
-                    Association {
-                        serial,
-                        operation,
-                        mime,
-                    }
-                    .encode(b)
-                })? {
-                    Reply::Answer(a) if a.result == Code::Reset => {
-                        out = format!("updated {mime}\n")
-                    }
-                    other => return Err(failure(other)),
-                }
-            }
-            ["open", "--default", mime, path] if !path.is_empty() => {
-                match self.ask(|serial, b| {
-                    Association {
-                        serial,
-                        operation: Handler::Open,
-                        mime,
-                    }
-                    .encode(b)
-                })? {
-                    Reply::Answer(a) if a.result == Code::Handled => {
-                        out = format!("{}\n", a.instance)
-                    }
-                    other => return Err(failure(other)),
-                }
-            }
             ["open", name, path] if !path.is_empty() && !name.starts_with("--") => {
                 let directory = directory(name)?;
-                match self.ask(|serial, b| {
-                    Open {
+                let file = std::path::Path::new(path).file_name();
+                let file = file.and_then(|f| f.to_str()).ok_or("invalid path")?;
+                let app = App {
+                    origin: None,
+                    directory: &directory,
+                };
+                let answer = self.send(|serial| {
+                    File::File {
                         serial,
-                        target: 0,
-                        directory: &directory,
-                        intent: Intent::Documents,
+                        name: file,
+                        app: Some(app),
+                        mime: None,
+                        keep: Keep::No,
                     }
-                    .encode(b)
-                })? {
-                    Reply::Answer(a) if a.result == Code::Handled => {
-                        out = format!("{}\n", a.instance)
-                    }
+                    .encode()
+                })?;
+                match answer {
+                    Reply::Opened(Opened::Opened { .. }) => (),
+                    Reply::Opened(why) => return Err(unopened(&directory, &why)),
                     other => return Err(failure(other)),
                 }
             }
@@ -486,6 +462,40 @@ fn failure(reply: Reply) -> String {
         _ => "unexpected broker reply".into(),
     }
 }
+/// Why the app did not open the file.
+fn unopened(directory: &str, why: &Opened) -> String {
+    match why {
+        Opened::Missing => {
+            format!("there is no {directory} in /applications or ~/applications")
+        }
+        Opened::Ambiguous(_) => {
+            format!("{directory} is in both /applications and ~/applications")
+        }
+        Opened::Unsupported { kind } | Opened::Nothing { kind } if !kind.is_empty() => {
+            format!(
+                "{directory} does not open this type of file: {}",
+                safe(kind)
+            )
+        }
+        Opened::Unsupported { .. } | Opened::Nothing { .. } | Opened::Unknown => {
+            "the type of the file is unknown".into()
+        }
+        Opened::Broken { reason } => safe(reason),
+        Opened::Refused => "this is not allowed, or not now".into(),
+        Opened::Expired => "the file or the app did not answer in time".into(),
+        Opened::Uncertain => "the app may have opened the file".into(),
+        Opened::Busy => "too many files are being opened, try again".into(),
+        Opened::Outdated { app } => format!(
+            "{} was built with an older SDK and cannot be given a file. Build it again",
+            safe(app)
+        ),
+        Opened::Ended { app } => format!(
+            "{} ended before it took the file. It may have crashed, or be too old to be given one",
+            safe(app)
+        ),
+        Opened::Opened { .. } | Opened::Choose { .. } => "unexpected broker reply".into(),
+    }
+}
 // A console Fude can manage files subject to its own namespace
 // permissions. It never inherits a desktop launch endpoint.
 fn offline(args: &[String], home: Option<&str>, cwd: &std::path::Path) -> Result<String, String> {
@@ -583,11 +593,7 @@ pub(crate) fn execute(
         return offline(args, home, cwd);
     };
     let mut document = match args {
-        [verb, _, path] | [verb, _, _, path]
-            if verb == "open"
-                && !path.is_empty()
-                && (args.len() == 3 || args[1] == "--default") =>
-        {
+        [verb, _, path] if verb == "open" && !path.is_empty() => {
             let input = std::path::Path::new(path);
             let path = if input.has_root() {
                 input.to_owned()
@@ -608,7 +614,7 @@ pub(crate) fn execute(
             failed = true;
             let h = Handle(issuer.channel.as_raw_handle());
             if let Some(file) = document.take() {
-                if Open::decode(bytes, 1).is_err() && Association::decode(bytes, 1).is_err() {
+                if File::decode(bytes, 1).is_err() {
                     return Err("invalid document request".into());
                 }
                 channel_write(h, bytes, &[Handle(file.as_raw_handle())])
@@ -621,10 +627,14 @@ pub(crate) fn execute(
             wait_one(
                 h,
                 SIG_READABLE | SIG_PEER_CLOSED,
-                deadline_after(125_000_000_000),
+                deadline_after(sumi_exchange::open::PATIENCE),
             )
             .map_err(|_| unknown)?;
-            let mut b = vec![0; MAX.max(sumi_exchange::program::MAX)];
+            let mut b = vec![
+                0;
+                MAX.max(sumi_exchange::program::MAX)
+                    .max(sumi_exchange::open::ANSWER_MAX)
+            ];
             let mut info = MsgInfo::default();
             let mut handles = [Handle(0)];
             channel_read(h, &mut b, &mut handles, &mut info).map_err(|_| unknown)?;
@@ -914,40 +924,107 @@ mod tests {
         }
     }
     #[test]
-    fn default_open_never_sends_the_selected_path() {
-        let mut c = Client {
-            serial: 0,
-            exchange: |bytes: &[u8]| {
-                assert!(bytes.starts_with(b"SAO1"));
-                assert!(bytes.ends_with(b"text/plain"));
-                assert!(!bytes.windows(6).any(|s| s == b"secret"));
-                Err("stop".into())
-            },
-        };
-        assert_eq!(
-            c.execute(&words(&["open", "--default", "text/plain", "/secret"])),
-            Err("stop".into())
-        );
+    fn opening_a_file_sends_its_name_and_one_handle_but_no_folder() {
+        for path in ["/secret/notes.txt", "secret/notes.txt", "notes.txt"] {
+            let mut c = Client {
+                serial: 4,
+                exchange: |bytes: &[u8]| {
+                    assert!(File::decode(bytes, 0).is_err());
+                    let expected = File::File {
+                        serial: 5,
+                        name: "notes.txt",
+                        app: Some(App {
+                            origin: None,
+                            directory: "Edit.app",
+                        }),
+                        mime: None,
+                        keep: Keep::No,
+                    };
+                    assert_eq!(File::decode(bytes, 1), Ok(expected));
+                    assert!(!bytes.windows(6).any(|s| s == b"secret"));
+                    let answer = Opened::Opened {
+                        app: "Edit".into(),
+                        unsaved: None,
+                    };
+                    Ok(answer.encode(5).unwrap())
+                },
+            };
+            let done = c.execute(&words(&["open", "Edit", path]));
+            assert_eq!(done, Ok(String::new()));
+        }
     }
     #[test]
-    fn document_request_requires_one_handle_and_sends_no_path() {
+    fn every_reason_why_a_file_was_not_opened_is_told_safely() {
+        use sumi_exchange::open::{Choice, Origin, Place};
+        let bad = || "\x1b[2J".to_owned();
+        let place = || Place {
+            origin: Origin::Home,
+            directory: "Edit.app".into(),
+        };
+        let choice = Choice {
+            place: place(),
+            name: bad(),
+            mime: "text/plain".into(),
+        };
+        for (answer, expected) in [
+            (Opened::Missing, "no Edit.app"),
+            (Opened::Ambiguous(vec![place()]), "both"),
+            (Opened::Unsupported { kind: bad() }, "\\u{1b}[2J"),
+            (
+                Opened::Unsupported {
+                    kind: String::new(),
+                },
+                "unknown",
+            ),
+            (Opened::Nothing { kind: bad() }, "\\u{1b}[2J"),
+            (Opened::Unknown, "unknown"),
+            (Opened::Broken { reason: bad() }, "\\u{1b}[2J"),
+            (Opened::Refused, "not allowed"),
+            (Opened::Expired, "in time"),
+            (Opened::Uncertain, "may have"),
+            (Opened::Busy, "too many"),
+            (Opened::Outdated { app: bad() }, "older SDK"),
+            (Opened::Ended { app: bad() }, "ended before"),
+            (
+                Opened::Choose {
+                    apps: vec![choice],
+                    more: false,
+                    unsaved: None,
+                },
+                "unexpected",
+            ),
+        ] {
+            let mut c = Client {
+                serial: 0,
+                exchange: |_: &[u8]| Ok(answer.encode(1).unwrap()),
+            };
+            let why = c.execute(&words(&["open", "Edit", "a.txt"])).unwrap_err();
+            assert!(why.contains(expected), "{answer:?}: {why}");
+            assert!(!why.contains('\x1b'), "{why:?}");
+        }
+        // The answer to another request says nothing about this one.
         let mut c = Client {
             serial: 0,
-            exchange: |bytes: &[u8]| {
-                assert!(Open::decode(bytes, 0).is_err());
-                let q = Open::decode(bytes, 1).unwrap();
-                assert_eq!(
-                    (q.directory, q.intent, q.target),
-                    ("Edit.app", Intent::Documents, 0)
-                );
-                assert!(!bytes.windows(6).any(|s| s == b"secret"));
-                Err("stop".into())
-            },
+            exchange: |_: &[u8]| Ok(Opened::Busy.encode(2).unwrap()),
         };
-        assert_eq!(
-            c.execute(&words(&["open", "Edit", "/secret"])),
-            Err("stop".into())
-        );
+        let why = c.execute(&words(&["open", "Edit", "a.txt"])).unwrap_err();
+        assert!(why.contains("unknown"), "{why}");
+    }
+    #[test]
+    fn the_default_app_is_no_longer_set_here() {
+        let mut c = Client {
+            serial: 0,
+            exchange: |_: &[u8]| panic!("unexpected message"),
+        };
+        for args in [
+            &["default", "text/plain", "Edit"][..],
+            &["default", "text/plain", "--clear"],
+            &["open", "--default", "text/plain", "/secret"],
+            &["open", "Edit", "/"],
+        ] {
+            assert!(c.execute(&words(args)).is_err());
+        }
+        assert!(!USAGE.contains("default"));
     }
     #[test]
     fn explicit_activation_and_quit_use_the_requested_instance() {

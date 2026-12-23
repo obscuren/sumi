@@ -1,7 +1,9 @@
 //! Mutable roots are opened afresh through the authenticated session view.
 //! Only the reserved terminal ever uses Driver::root on a desktop.
 use super::*;
+use appd::opening::Unstarted;
 use appd::policy::{Check, Subject, store};
+use std::rc::Rc;
 use sumi_bundle::{catalogue::Entry, code::CodeSet, guest::Program, installation::Record};
 use sumi_exchange::program::Message as Request;
 
@@ -15,6 +17,28 @@ fn applications_path(origin: Origin) -> Result<String, Code> {
     })
 }
 
+fn applications(view: Handle, origin: Origin, until: u64) -> Result<OwnedHandle, Code> {
+    let path = applications_path(origin)?;
+    match sumi_rt::ns::open(view, &path, sumi_proto::dir::DIRECTORY, until) {
+        Ok((h, _)) => Ok(own(h)),
+        Err(sumi_proto::NOT_FOUND) => Err(Code::Stale),
+        Err(_) => Err(Code::Failed),
+    }
+}
+/// Both folders of apps. One that is missing has none. One that cannot be read
+/// is not online in the list. Also called by the workers in `open.rs`.
+pub(super) fn folders(view: Handle, until: u64) -> Catalogue {
+    let mut list = Catalogue::default();
+    for origin in [Origin::System, Origin::Home] {
+        let _ = match applications(view, origin, until) {
+            Ok(root) => list.scan(origin, raw(&root), until),
+            Err(Code::Stale) => list.refresh(origin, []),
+            Err(_) => continue,
+        };
+    }
+    list
+}
+
 impl Driver {
     // None represents the inherited fixture connection, never a fallback
     // when the login user's real directory cannot be opened.
@@ -26,31 +50,34 @@ impl Driver {
         if self.desktop.is_none() {
             return Ok(None);
         }
-        let path = applications_path(origin)?;
-        match sumi_rt::ns::open(self.view, &path, sumi_proto::dir::DIRECTORY, until) {
-            Ok((h, _)) => Ok(Some(own(h))),
-            Err(sumi_proto::NOT_FOUND) => Err(Code::Stale),
-            Err(_) => Err(Code::Failed),
-        }
+        applications(self.view, origin, until).map(Some)
     }
 
-    pub(super) fn catalogue(&mut self, until: u64) -> Result<Catalogue, Code> {
-        let mut list = Catalogue::default();
-        for origin in [Origin::System, Origin::Home] {
-            if origin == Origin::System && self.desktop.is_none() {
-                continue;
-            }
-            match self.applications(origin, until) {
-                Ok(root) => list.scan(origin, root.as_ref().map(raw).unwrap_or(self.root), until),
-                Err(Code::Stale) => list.refresh(origin, []),
-                Err(err) => return Err(err),
-            }
-            .map_err(|_| Code::Failed)?;
+    /// Reads the folders here, on the main loop.
+    pub(super) fn scan(&self, until: u64) -> Catalogue {
+        if self.desktop.is_some() {
+            return folders(self.view, until);
         }
-        // Launch and refresh share this successful enumeration. Reclaim
-        // slots before either path can issue a new generation.
+        // The disposable boot has one folder of its own and none of the system.
+        let mut list = Catalogue::default();
+        let _ = list.refresh(Origin::System, []);
+        let _ = list.scan(Origin::Home, self.root, until);
+        list
+    }
+
+    pub(super) fn catalogue(&mut self, until: u64) -> Result<Rc<Catalogue>, Code> {
+        let list = self.openings.scans.numbers().read(|| self.scan(until));
+        let list = self.openings.scans.finish(list);
+        let list = list.map_err(|_| Code::Failed)?;
+        self.reclaim(&list, until)?;
+        Ok(list)
+    }
+
+    /// Forget the installations that are gone from a newly read list. Every way
+    /// to start an app does this first, before it can issue a new generation.
+    pub(super) fn reclaim(&mut self, list: &Catalogue, until: u64) -> Result<(), Code> {
         if let Some(d) = &self.desktop {
-            let removed = appd::programs::removals(&list, &self.registry, &d.entry.location);
+            let removed = appd::programs::removals(list, &self.registry, &d.entry.location);
             for at in removed {
                 if clock_get() >= until {
                     return Err(Code::Expired);
@@ -59,7 +86,7 @@ impl Driver {
                 self.persist(old)?;
             }
         }
-        Ok(list)
+        Ok(())
     }
 
     pub(super) fn pin_application(
@@ -67,7 +94,15 @@ impl Driver {
         entry: &Entry,
         until: u64,
     ) -> Result<CodeSet<Program>, Code> {
-        let root = self.applications(entry.location.origin, until)?;
+        self.pin(entry, until).map_err(|why| match why {
+            Unstarted::Submit(code) => code,
+            Unstarted::Code(_) => Code::Denied,
+        })
+    }
+    /// As above, and says what is wrong with the app.
+    pub(super) fn pin(&self, entry: &Entry, until: u64) -> Result<CodeSet<Program>, Unstarted> {
+        let root = self.applications(entry.location.origin, until);
+        let root = root.map_err(Unstarted::Submit)?;
         sumi_bundle::guest::pin(
             root.as_ref().map(raw).unwrap_or(self.root),
             self.view,
@@ -75,7 +110,7 @@ impl Driver {
             8 << 20,
             until,
         )
-        .map_err(|_| Code::Denied)
+        .map_err(Unstarted::Code)
     }
 
     pub(super) fn current(&self, entry: &Entry, check: &Check) -> bool {
@@ -200,10 +235,7 @@ impl Driver {
                     invalid.push((e.location.clone(), "Private storage unavailable"));
                     continue;
                 }
-                if e.manifest
-                    .supported(&["geometry", "overlay", "desktop"])
-                    .is_err()
-                {
+                if e.manifest.supported(appd::opening::PERMISSIONS).is_err() {
                     self.unavailable(&e.location);
                     invalid.push((e.location.clone(), "Check required permissions"));
                     continue;

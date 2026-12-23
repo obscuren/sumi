@@ -669,12 +669,12 @@ impl Driver {
                 if !shell.queued() {
                     return true;
                 }
-                if let Some(t) = shell.pending() {
-                    desktop.panel_tickets.push(t.id);
-                }
+                desktop.panel_tickets.extend(shell.ticket().map(|t| t.id));
                 false
             });
             desktop.unlock_tools();
+        } else {
+            desktop.abandon_lines(&mut self.broker);
         }
         desktop.locked = !desktop.locked;
         let frames = self.broker.lock(desktop.locked);

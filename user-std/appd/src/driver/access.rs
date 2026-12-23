@@ -223,7 +223,8 @@ impl Driver {
                     {
                         return;
                     }
-                    result = Outcome::Lost;
+                    // It never ran, so it did not end either.
+                    result = Outcome::Replied(Reply::Failed);
                 }
                 Response::Storage => {
                     // A write of uncertain durability disables every live extra.

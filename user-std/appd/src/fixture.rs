@@ -33,8 +33,10 @@ fn issuer_test(
     parent: Handle,
     name: &'static str,
     reset: bool,
-    documents: Option<[std::os::sumi::handle::OwnedHandle; 3]>,
+    documents: Option<[(std::os::sumi::handle::OwnedHandle, &'static str); 3]>,
 ) -> Result<(), String> {
+    use std::{collections::BTreeSet, ops::RangeInclusive};
+    use sumi_exchange::open::{self, App, Keep, Request};
     use sumi_proto::app::control::{Answer, Open, ResultCode, SIZE};
     use sumi_rt::{
         MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_create, channel_read, channel_write,
@@ -43,29 +45,86 @@ fn issuer_test(
     let (local, remote) = channel_create().map_err(err)?;
     let (local, remote) = (own(local), own(remote));
     let worker = std::thread::spawn(move || -> Result<(), String> {
-        let last = if documents.is_some() { 5 } else { 3 };
+        let with_files = documents.is_some();
         let mut files = documents.into_iter().flatten();
         let mut send = |serial| -> Result<(), String> {
-            let mut b = [0; SIZE];
             let document = if serial == 1 { None } else { files.next() };
+            let mut b = vec![0; SIZE];
+            if let Some((f, file)) = document {
+                use std::os::sumi::handle::IntoRawHandle;
+                let app = App {
+                    origin: None,
+                    directory: name,
+                };
+                let q = Request::File {
+                    serial,
+                    name: file,
+                    app: Some(app),
+                    mime: None,
+                    keep: Keep::No,
+                };
+                channel_write(raw(&remote), &q.encode().map_err(err)?, &[raw(&f)]).map_err(err)?;
+                let _ = f.into_raw_handle();
+                return Ok(());
+            }
             let n = Open {
                 serial,
                 target: 0,
                 directory: if serial == 1 { "Missing.app" } else { name },
-                intent: if document.is_some() {
-                    Intent::Documents
-                } else {
-                    Intent::Launch
-                },
+                intent: Intent::Launch,
             }
             .encode(&mut b)
             .map_err(err)?;
-            if let Some(f) = document {
-                use std::os::sumi::handle::IntoRawHandle;
-                channel_write(raw(&remote), &b[..n], &[raw(&f)]).map_err(err)?;
-                let _ = f.into_raw_handle();
-            } else {
-                channel_write(raw(&remote), &b[..n], &[]).map_err(err)?;
+            channel_write(raw(&remote), &b[..n], &[]).map_err(err)
+        };
+        // The serial, and what an `Open` was answered. Any other answer to a file
+        // than that the app has it is an error.
+        let next = || -> Result<(u64, Option<Answer>), String> {
+            let mut b = vec![0; open::ANSWER_MAX];
+            wait_one(
+                raw(&remote),
+                SIG_READABLE | SIG_PEER_CLOSED,
+                deadline_after(if name == "Snow.app" {
+                    125_000_000_000
+                } else {
+                    // The worker's time comes on top.
+                    2 * STARTUP
+                }),
+            )
+            .map_err(err)?;
+            let mut info = MsgInfo::default();
+            channel_read(raw(&remote), &mut b, &mut [], &mut info).map_err(err)?;
+            let b = &b[..info.bytes as usize];
+            match open::Answer::decode(b) {
+                Ok((serial, open::Answer::Opened { unsaved: None, .. })) => Ok((serial, None)),
+                Ok((_, other)) => Err(format!("issuer {name} file {other:?}")),
+                Err(_) => {
+                    let a = Answer::decode(b).map_err(err)?;
+                    Ok((a.serial, Some(a)))
+                }
+            }
+        };
+        let mut first = None;
+        let mut expect = |serials: RangeInclusive<u64>| -> Result<(), String> {
+            let mut owed: BTreeSet<u64> = serials.collect();
+            while let Some(&oldest) = owed.first() {
+                let (serial, answer) = next()?;
+                // Two workers look at two files, so either can be first.
+                require(serial == oldest || with_files)?;
+                require(owed.remove(&serial))?;
+                let Some(a) = answer else { continue };
+                if serial == 1 {
+                    require(a.result == ResultCode::Stale)?;
+                } else if a.result != ResultCode::Handled {
+                    return Err(format!("issuer {name} launch {:?}", a.result));
+                } else {
+                    // An instance has the number of the request that started it.
+                    // Files are answered without one. So with files, this is the
+                    // bare launch, and it must have reached the app that the very
+                    // first file started. A second instance has a higher number.
+                    require(!with_files || a.instance == 1)?;
+                    require(*first.get_or_insert(a.instance) == a.instance)?;
+                }
             }
             Ok(())
         };
@@ -73,39 +132,15 @@ fn issuer_test(
         for serial in 1..=3 {
             send(serial)?;
         }
-        let mut first = None;
-        for id in 1..=last {
-            let mut b = [0; SIZE];
-            wait_one(
-                raw(&remote),
-                SIG_READABLE | SIG_PEER_CLOSED,
-                deadline_after(if name == "Snow.app" {
-                    125_000_000_000
-                } else {
-                    STARTUP
-                }),
-            )
-            .map_err(err)?;
-            let mut info = MsgInfo::default();
-            channel_read(raw(&remote), &mut b, &mut [], &mut info).map_err(err)?;
-            let a = Answer::decode(&b[..info.bytes as usize]).map_err(err)?;
-            require(a.serial == id)?;
-            match id {
-                1 => require(a.result == ResultCode::Stale)?,
-                2 => {
-                    if a.result != ResultCode::Handled {
-                        return Err(format!("issuer {name} launch {:?}", a.result));
-                    }
-                    first = Some(a.instance);
-                }
-                _ => require(a.result == ResultCode::Handled && first == Some(a.instance))?,
-            }
-            if id == 3 && last == 5 {
-                // Both documents have been handled by the same ready client.
-                // Submit a third document while running, then a bare launch.
-                let _ = debug_write(log, "first two documents handled by one instance");
-                send(4)?;
-                send(5)?;
+        expect(1..=3)?;
+        if with_files {
+            // Both documents have been handled by the same ready client, which
+            // fails if one is missing. Submit a third while it runs, then a bare
+            // launch. That needs no worker, so it would overtake the file.
+            let _ = debug_write(log, "first two documents handled by one instance");
+            for serial in [4, 5] {
+                send(serial)?;
+                expect(serial..=serial)?;
             }
         }
         if reset {

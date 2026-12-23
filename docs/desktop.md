@@ -380,16 +380,20 @@ a reset if the list is incomplete or a name matches multiple installations.
 After changing a manifest, run `app refresh` and review permissions again.
 
 To open an existing UTF-8 file from Suzuri, use `app open Edit notes.txt`
-with an unambiguous installation. Edit receives a read-only connection
-to that file. Save creates a copy in Edit's private storage. The Open
-panel browses private folders. Super+O in the main window requests a
-protected file selection in `~/documents`.
+with an unambiguous installation. The app must accept the file's type, or
+plain text for a type that is a kind of text. Edit receives a read-only
+connection to that file and shows it under its own name. The command
+prints nothing if the file opened, and says why if it did not. Save
+creates a copy in Edit's private storage. The Open panel browses private
+folders. Super+O in the main window requests a protected file selection
+in `~/documents`.
 
 An application built before files arrived with their names cannot open
 them this way. This includes a copy of Edit installed from an older build,
 since rebuilding leaves installed apps alone. If it is running, `app open`
-prints `Unsupported` and it keeps its unsaved text. If it is not running,
-it ends at once and `app open` prints `Lost`. Super+O does nothing.
+says that it was built with an older SDK, and it keeps its unsaved text.
+If it is not running, it ends at once and `app open` says that it ended
+before it took the file. Super+O does nothing.
 
 To open files with it, replace it with a bundle built with the current SDK.
 For Edit, that is the one in `/sys/share/applications`. Installing the same
@@ -437,23 +441,8 @@ sudo fude -c 'app install --system /sys/share/applications/Edit.app'
 app refresh
 ```
 
-If the old copy was the remembered handler for a file type, choose the new
-one again with `app default`, as below.
-
-Fude can remember a handler by its declared media type. For example,
-
-```sh
-app default text/plain --home Edit
-app open --default text/plain notes.txt
-app default text/plain --clear
-```
-
-The explicit type comes from the caller. The preference selects one verified
-installation, carries no file permission and is stored separately from
-grants. A replacement needs a new selection. A failed verification blocks
-the open. The original selection can work again once identical code is
-verified under the same installation. Up to 64 types can be remembered
-per user.
+No command chooses an app for a type of file in this version. Always name
+the app when you open a file.
 
 Use `cargo xtask desktop-report LOG` to summarise a desktop serial log.
 Frame timings cover client read and conversion, then submission to the

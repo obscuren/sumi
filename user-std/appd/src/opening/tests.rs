@@ -3,7 +3,7 @@ use crate::{Profile, STARTUP, Session, delivery::Transfer, launch::Destination};
 use std::{
     path::PathBuf,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
@@ -12,8 +12,8 @@ use std::{
 use sumi_bundle::{
     Error,
     catalogue::Origin::{self as Folder, Home, System},
+    types::Types,
 };
-use sumi_proto::app::Intent;
 
 const TABLE: &str = r#"
 [types."text/plain"]
@@ -205,23 +205,36 @@ fn start(directory: &str) -> Request<'_> {
 impl Desktop {
     /// Hand a request to a worker.
     fn begin(&mut self, q: &Request, f: Fake, apps: Catalogue) -> Option<Opening<Fake>> {
+        self.begin_at(q, f, 1, apps).ok()
+    }
+    /// The same, with the time on the clock when the worker has read everything.
+    fn begin_at(
+        &mut self,
+        q: &Request,
+        f: Fake,
+        now: u64,
+        apps: Catalogue,
+    ) -> Result<Opening<Fake>, Answer> {
         let f = (q.handles() == 1).then_some(f);
-        let work = move |_: &_| {
-            Ok(Look {
-                file: f.map(|f| look(f, TIME)).transpose()?,
-                apps,
-                types: Some(Arc::new(Types::system(TABLE.as_bytes()).unwrap())),
-            })
+        let numbers = self.scans.numbers();
+        let work = move |stop: &_| {
+            let apps = || numbers.read(|| apps);
+            let types = || Some(Arc::new(Types::system(TABLE.as_bytes()).unwrap()));
+            search(f, stop, TIME, || now, apps, types)
         };
         let wake = self.wake.clone();
         let wake = move || {
             let _ = wake.send(());
         };
-        Some(Opening {
+        Ok(Opening {
             asked: q.into(),
-            scan: self.scans.start(),
             job: self.workers.start(TIME, work, wake)?,
         })
+    }
+    /// The main loop reads the folders for itself.
+    fn read(&mut self, apps: Catalogue) {
+        let list = self.scans.numbers().read(|| apps);
+        self.scans.finish(list).unwrap();
     }
     /// Wait for one more worker of this desktop to be done. Each wakes once, after
     /// its result is there.
@@ -266,7 +279,7 @@ impl Desktop {
     fn done(&mut self, q: &Request, list: &[Bundle]) -> Answer {
         match self.ask(q, list) {
             Next::Answer(a) => a,
-            Next::Start(c, _) => c.answer(HANDLED, false, &self.dir, 7),
+            Next::Start(c, _) => c.answer(HANDLED, true, &self.dir, 7),
             Next::Wait => unreachable!(),
         }
     }
@@ -347,8 +360,43 @@ fn open_worker_answer_after_lock() {
     let allowed = s.check_launch().is_ok();
     let (app, _) = started(d.next(&o, 1, allowed));
     assert_eq!((&app.at, d.choices()), (&at(EDIT), chosen));
-    assert_eq!(app.answer(HANDLED, false, &d.dir, 7), opened("Edit"));
+    assert_eq!(app.answer(HANDLED, true, &d.dir, 7), opened("Edit"));
     assert_eq!(d.choices(), Choices::default());
+}
+#[test]
+fn an_app_that_took_the_file_after_the_lock_is_not_remembered() {
+    let mut d = desktop();
+    let list = [EDIT, OTHER];
+    d.done(&file("a.txt", Some("Edit.app"), None, Keep::Always), &list);
+    let before = d.stored();
+    for keep in [Keep::Always, Keep::Forget] {
+        let q = file("a.txt", Some("Other.app"), None, keep);
+        let (chosen, _) = started(d.ask(&q, &list));
+        let a = chosen.answer(HANDLED, false, &d.dir, 7);
+        let Answer::Opened {
+            app,
+            unsaved: Some(why),
+        } = a
+        else {
+            panic!("{a:?}")
+        };
+        assert!(app == "Other" && why.contains("locked"), "{why}");
+        assert_eq!(d.stored(), before);
+    }
+}
+#[test]
+fn an_app_is_asked_only_as_the_newest_list_has_it() {
+    let mut d = desktop();
+    let (chosen, _) = started(d.ask(&FILE, &[EDIT, CLOCK]));
+    assert_eq!(chosen.entry(&apps(&[EDIT])).unwrap().location, at(EDIT));
+    // Gone, replaced by another version, or in a folder that cannot be read.
+    let newer: Bundle = (System, "Edit.app", "Edit", "[files]\naccepts=[\"a/b\"]");
+    let mut unread = apps(&[EDIT]);
+    let _ = unread.refresh(System, [Err(Error::Unavailable)]);
+    for list in [apps(&[OTHER]), apps(&[newer]), unread] {
+        let why = chosen.entry(&list).unwrap_err();
+        assert!(matches!(why, Unstarted::Code(Error::Changed)), "{why:?}");
+    }
 }
 #[test]
 fn a_file_that_cannot_be_limited_is_refused_unread() {
@@ -421,9 +469,9 @@ fn a_newer_list_without_a_folder_is_not_taken_over() {
     let newer = |d: &mut Desktop| {
         let mut half = apps(&list);
         let _ = half.refresh(Home, [Err(sumi_bundle::Error::Unavailable)]);
-        let scan = d.scans.start();
+        let half = d.scans.numbers().read(|| half);
         let expected = broken("~/applications cannot be read");
-        assert_eq!(d.scans.finish(scan, half).err(), Some(expected));
+        assert_eq!(d.scans.finish(half).err(), Some(expected));
     };
     let o = d.begin(&FILE, Fake::new(b""), apps(&list)).unwrap();
     newer(&mut d);
@@ -581,7 +629,7 @@ fn a_choice_that_was_kept_meanwhile_for_another_type_survives() {
         // Another request ends while the user decides about this app.
         let png = file("a.png", None, None, Keep::Always);
         assert_eq!(d.done(&png, &list), opened("Paint"));
-        assert_eq!(chosen.answer(HANDLED, false, &d.dir, 7), opened("Other"));
+        assert_eq!(chosen.answer(HANDLED, true, &d.dir, 7), opened("Other"));
         let kept = d.choices().types;
         assert_eq!(kept["image/png"].at, at(paint));
         assert_eq!(kept.contains_key("text/plain"), keep == Keep::Always);
@@ -593,19 +641,59 @@ fn a_choice_that_was_kept_meanwhile_for_another_type_survives() {
 fn open_worker_answer_after_the_app_was_removed() {
     let mut d = desktop();
     let o = d.begin(&FILE, Fake::new(b""), apps(&[EDIT])).unwrap();
-    // The launcher reads the folders meanwhile, and the app is gone.
-    let scan = d.scans.start();
-    d.scans.finish(scan, apps(&[])).unwrap();
+    d.finished();
+    // The launcher reads the folders after the worker, and the app is gone.
+    d.read(apps(&[]));
     let kind = "Plain text".into();
     assert_eq!(answer(d.wait(&o)), Answer::Nothing { kind });
 }
 #[test]
 fn a_newer_list_of_apps_is_taken_over() {
     let mut d = desktop();
-    let scan = d.scans.start();
-    d.scans.finish(scan, apps(&[])).unwrap();
+    d.read(apps(&[]));
     assert_eq!(d.done(&FILE, &[EDIT]), opened("Edit"));
     assert!(d.scans.newest().unwrap().get(&at(EDIT)).is_ok());
+}
+#[test]
+fn a_list_is_as_new_as_its_reading_however_slow_the_file_was() {
+    let mut d = desktop();
+    let (slow, answers) = Fake::silent();
+    let q = file("a.txt", Some("Other.app"), None, Keep::No);
+    // The app is copied in after the launcher has read the folders, and before
+    // the worker does.
+    let o = d.begin(&q, slow, apps(&[EDIT, OTHER])).unwrap();
+    d.read(apps(&[EDIT]));
+    drop(answers);
+    assert_eq!(started(d.wait(&o)).0.at, at(OTHER));
+    assert!(d.scans.newest().unwrap().get(&at(OTHER)).is_ok());
+}
+#[test]
+fn what_there_was_no_time_for_is_not_blamed_on_the_apps() {
+    let mut d = desktop();
+    let half = |root| {
+        let mut list = apps(&[EDIT]);
+        let _ = list.refresh(root, [Err(sumi_bundle::Error::Unavailable)]);
+        list
+    };
+    for (now, late) in [(TIME - 1, false), (TIME, true)] {
+        let unreadable = Fake {
+            is_file: None,
+            ..Fake::new(b"")
+        };
+        for (f, list, reason) in [
+            (Fake::new(b""), half(System), "/applications cannot be read"),
+            (Fake::new(b""), half(Home), "~/applications cannot be read"),
+            (unreadable, apps(&[EDIT]), "The file cannot be read"),
+        ] {
+            let o = d.begin_at(&FILE, f, now, list).unwrap();
+            let expected = if late {
+                Answer::Expired
+            } else {
+                broken(reason)
+            };
+            assert_eq!(answer(d.wait(&o)), expected);
+        }
+    }
 }
 #[test]
 fn open_worker_a_folder_is_refused() {
@@ -646,7 +734,7 @@ fn open_worker_stops_answering_after_the_worker() {
         payload,
     )
     .unwrap();
-    assert_eq!(chosen.answer(HANDLED, false, &d.dir, 7), opened("Edit"));
+    assert_eq!(chosen.answer(HANDLED, true, &d.dir, 7), opened("Edit"));
     assert_eq!(calls.load(Ordering::SeqCst), asked);
 }
 #[test]
@@ -670,6 +758,24 @@ fn only_so_many_workers_run_even_if_nobody_waits_for_them() {
     assert!(free);
 }
 #[test]
+fn only_a_lack_of_workers_is_told_as_too_many_files() {
+    let mut d = desktop();
+    let (silent, _open) = Fake::silent();
+    // No thread can have a stack of this size.
+    let odd = d.workers.start_with(1 << 60, TIME, |_| (), || ());
+    let expected = broken("The desktop could not start this, try again");
+    assert_eq!(odd.err(), Some(expected));
+    for _ in 0..WORKERS {
+        let f = Fake {
+            limited: Default::default(),
+            ..silent.clone()
+        };
+        assert!(d.begin(&FILE, f, apps(&[])).is_some());
+    }
+    let one_more = d.begin_at(&FILE, Fake::new(b""), 1, apps(&[]));
+    assert_eq!(one_more.err(), Some(Answer::Busy));
+}
+#[test]
 fn a_dropped_job_tells_its_worker_to_stop() {
     let (send, stopped) = channel();
     let workers = Workers::default();
@@ -687,6 +793,10 @@ fn a_dropped_job_tells_its_worker_to_stop() {
     drop(job);
     go.send(()).unwrap();
     assert!(stopped.recv().unwrap());
+    // It then reads no folders.
+    let (apps, types) = (|| panic!("read"), || panic!("read"));
+    let found = search(Some(Fake::new(b"")), &true.into(), TIME, || 1, apps, types);
+    assert!(found.is_err());
 }
 #[test]
 fn a_worker_has_room_for_the_deepest_manifest() {
@@ -774,7 +884,7 @@ fn a_choice_is_kept_once_the_app_has_the_file() {
     // Not if the app did not take it.
     for lost in [Outcome::Lost, Outcome::Uncertain, Outcome::Denied] {
         let (chosen, _) = started(d.ask(&q, &list));
-        chosen.answer(lost, false, &d.dir, 7);
+        chosen.answer(lost, true, &d.dir, 7);
         assert_eq!(d.choices(), Choices::default());
     }
     assert_eq!(d.done(&q, &list), opened("Other"));
@@ -826,6 +936,38 @@ fn a_choice_that_cannot_be_kept_is_told_and_does_not_stop_the_file() {
     // Forgetting nothing writes nothing.
     let q = file("a.txt", None, None, Keep::Forget);
     assert_eq!(d.done(&q, &[EDIT]), opened("Edit"));
+}
+#[test]
+fn a_choice_that_may_not_last_is_told_until_it_does() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut d = desktop();
+    let list = [EDIT, OTHER];
+    let set = |d: &Desktop, mode| {
+        std::fs::set_permissions(&d.dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let always = file("a.txt", Some("Other.app"), None, Keep::Always);
+    let forget = file("a.txt", Some("Other.app"), None, Keep::Forget);
+    for q in [always, forget] {
+        // The new file is in place, but the folder cannot be synced.
+        set(&d, 0o300);
+        for _ in 0..2 {
+            let a = d.done(&q, &list);
+            assert!(
+                matches!(
+                    a,
+                    Answer::Opened {
+                        unsaved: Some(_),
+                        ..
+                    }
+                ),
+                "{a:?}"
+            );
+        }
+        set(&d, 0o700);
+        let stored = d.stored();
+        assert_eq!(d.done(&q, &list), opened("Other"));
+        assert_eq!(d.stored(), stored);
+    }
 }
 #[test]
 fn a_choice_that_cannot_be_forgotten_is_told() {
@@ -899,6 +1041,7 @@ fn without_the_system_table_no_file_is_opened() {
         let mut o = d.begin(&q, Fake::new(b""), apps(&[])).unwrap();
         let f = (q.handles() == 1).then(|| look(Fake::new(b""), TIME).unwrap());
         let apps = apps(&[EDIT]);
+        let apps = d.scans.numbers().read(|| apps);
         let work = |_: &_| {
             Ok(Look {
                 file: f,
@@ -979,6 +1122,58 @@ fn the_terminal_can_be_started_and_opens_no_file() {
     assert!(matches!(a, Answer::Ambiguous(_)), "{a:?}");
 }
 #[test]
+fn nothing_with_the_name_of_the_terminal_is_chosen_for_a_file() {
+    // It accepts the type itself, so it would be the nearest.
+    const LOG: &str = "[files]\naccepts=[\"text/plain\",\"text/x-log\"]\n[types.\"text/x-log\"]\nname=\"Log\"\nextensions=[\"log\"]\nkind_of=\"text/plain\"";
+    let in_system: Bundle = (System, "Suzuri.app", "Suzuri", LOG);
+    let in_home: Bundle = (Home, "Suzuri.app", "Suzuri", LOG);
+    for lies in [&[in_system][..], &[in_home], &[in_system, in_home]] {
+        let mut d = desktop();
+        let with = |more: &[Bundle]| [lies, more].concat();
+        for keep in [Keep::No, Keep::Forget] {
+            for name in ["a.txt", "a.log"] {
+                let a = d.done(&file(name, None, None, keep), &with(&[]));
+                assert!(matches!(a, Answer::Nothing { .. }), "{a:?}");
+                let a = d.done(&file(name, None, None, keep), &with(&[EDIT]));
+                assert_eq!(a, opened("Edit"));
+                let a = d.done(&file(name, None, None, keep), &with(&[EDIT, OTHER]));
+                let Answer::Choose { apps, .. } = a else {
+                    panic!("{a:?}")
+                };
+                let names: Vec<_> = apps.iter().map(|c| &*c.name).collect();
+                assert_eq!(names, ["Edit", "Other"]);
+            }
+        }
+        // Not even if the user names it, or chose it at a time when that worked.
+        for origin in [Origin::System, Origin::Home] {
+            let app = Some(App {
+                origin: Some(origin),
+                directory: "Suzuri.app",
+            });
+            let q = Request::File {
+                serial: 1,
+                name: "a.txt",
+                app,
+                mime: None,
+                keep: Keep::Always,
+            };
+            let a = d.done(&q, &with(&[EDIT]));
+            assert!(
+                matches!(a, Answer::Unsupported { .. } | Answer::Missing),
+                "{a:?}"
+            );
+        }
+        let mut old = Choices::default();
+        let app = crate::choices::App {
+            id: "org.suzuri".into(),
+            at: at(lies[0]),
+        };
+        old.types.insert("text/plain".into(), app);
+        old.save(&d.dir, 7).unwrap();
+        assert_eq!(d.done(&FILE, &with(&[EDIT])), opened("Edit"));
+    }
+}
+#[test]
 fn an_app_that_does_not_open_the_type_is_refused_with_the_name_of_the_type() {
     let mut d = desktop();
     let kind = |s: &str| s.to_owned();
@@ -1023,14 +1218,15 @@ fn every_end_of_a_request_has_its_answer() {
     let mut d = desktop();
     let app = || "Edit".to_owned();
     let kind = "Plain text".to_owned();
-    let both: [(Outcome, bool, Answer); 7] = [
-        (HANDLED, false, opened("Edit")),
-        (Outcome::Uncertain, false, Answer::Uncertain),
-        (Outcome::Expired, false, Answer::Expired),
-        (Outcome::Denied, false, Answer::Refused),
-        (Outcome::Cancelled, false, Answer::Refused),
-        (Outcome::Replied(Reply::Cancelled), false, Answer::Refused),
-        (Outcome::Lost, false, Answer::Ended { app: app() }),
+    let both: [(Outcome, Answer); 8] = [
+        (HANDLED, opened("Edit")),
+        (Outcome::Uncertain, Answer::Uncertain),
+        (Outcome::Expired, Answer::Expired),
+        (Outcome::Denied, Answer::Refused),
+        (Outcome::Cancelled, Answer::Refused),
+        (Outcome::Replied(Reply::Cancelled), Answer::Refused),
+        (Outcome::Lost, Answer::Ended { app: app() }),
+        (Outcome::Outdated, Answer::Outdated { app: app() }),
     ];
     let failed = Outcome::Replied(Reply::Failed);
     for (q, why) in [
@@ -1038,29 +1234,27 @@ fn every_end_of_a_request_has_its_answer() {
         (start("Edit.app"), "Edit could not be started or shown"),
     ] {
         let (chosen, _) = started(d.ask(&q, &[EDIT]));
-        assert_eq!(chosen.answer(failed, false, &d.dir, 7), broken(why));
+        assert_eq!(chosen.answer(failed, true, &d.dir, 7), broken(why));
     }
     for q in [FILE, start("Edit.app")] {
-        for (outcome, outdated, expected) in both.clone() {
-            let (chosen, _) = started(d.ask(&q, &[EDIT]));
-            assert_eq!(chosen.answer(outcome, outdated, &d.dir, 7), expected);
+        for (outcome, expected) in both.clone() {
+            // With nothing to remember, a lock changes nothing.
+            for allowed in [true, false] {
+                let (chosen, _) = started(d.ask(&q, &[EDIT]));
+                assert_eq!(chosen.answer(outcome, allowed, &d.dir, 7), expected);
+            }
         }
     }
     let unsupported = Outcome::Replied(Reply::Unsupported);
     let (chosen, _) = started(d.ask(&FILE, &[EDIT]));
     assert_eq!(
-        chosen.answer(unsupported, false, &d.dir, 7),
-        Answer::Unsupported { kind }
-    );
-    let (chosen, _) = started(d.ask(&FILE, &[EDIT]));
-    assert_eq!(
         chosen.answer(unsupported, true, &d.dir, 7),
-        Answer::Outdated { app: app() }
+        Answer::Unsupported { kind }
     );
     // No file is part of a plain start.
     let (chosen, _) = started(d.ask(&start("Edit.app"), &[EDIT]));
     assert_eq!(
-        chosen.answer(unsupported, false, &d.dir, 7),
+        chosen.answer(unsupported, true, &d.dir, 7),
         broken("Edit could not be started or shown")
     );
     let (chosen, _) = started(d.ask(&FILE, &[EDIT]));
@@ -1084,7 +1278,7 @@ fn every_end_of_a_request_has_its_answer() {
         ),
         (
             Unstarted::Code(Error::Unavailable),
-            broken("Edit could not be read"),
+            broken("Edit or a library that it needs could not be read"),
         ),
         (
             Unstarted::Code(Error::Limit),

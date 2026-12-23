@@ -4,7 +4,8 @@
 //! paths are deliberately unreachable from these channels.
 use super::*;
 use actions::Actions;
-use sumi_exchange::association::{Operation as Handler, Request as Association};
+use open::Work;
+use sumi_exchange::open::Answer as Opened;
 use sumi_exchange::program::Message as ProgramRequest;
 use sumi_proto::app::{action::Body, control, permissions, tool};
 /// The shells' keys end where those of the programs they connect begin.
@@ -15,9 +16,20 @@ pub(super) struct Line {
     channel: OwnedHandle,
     last: u64,
     book: appd::programs::Book,
-    pub(super) pending: Option<Ticket>,
+    work: Option<Work>,
     /// Whether an action may start its app. Only the shell's `app send` does.
     starts: bool,
+}
+/// What answering takes, apart from the line itself.
+pub(super) struct Answering<'a> {
+    pub(super) broker: &'a mut Broker,
+    pub(super) actions: &'a mut Actions,
+    pub(super) port: Handle,
+    /// `appd`'s private folder and the user, for the chosen apps.
+    pub(super) dir: &'a std::path::Path,
+    pub(super) uid: u32,
+    /// From `Driver::may_open`.
+    pub(super) may_open: bool,
 }
 pub(super) struct Shell {
     line: Line,
@@ -49,8 +61,8 @@ impl Shell {
     pub(super) fn closed(&self) -> bool {
         self.line.closed()
     }
-    pub(super) fn pending(&self) -> Option<Ticket> {
-        self.line.pending
+    pub(super) fn ticket(&self) -> Option<Ticket> {
+        self.line.ticket()
     }
     fn request(&mut self, d: &mut Driver, i: Instance) -> Result<(), Error> {
         let mut b = vec![0; action::MAX];
@@ -93,7 +105,7 @@ impl Line {
             channel,
             last: 0,
             book: Default::default(),
-            pending: None,
+            work: None,
             starts,
         }
     }
@@ -109,30 +121,64 @@ impl Line {
     pub(super) fn closed(&self) -> bool {
         wait_one(self.handle(), SIG_PEER_CLOSED, 0).is_ok()
     }
-    /// Answers the request once its outcome is known, and then reads on. False
-    /// if the channel cannot be used any more.
-    pub(super) fn settle(
-        &mut self,
-        broker: &mut Broker,
-        actions: &mut Actions,
-        port: Handle,
-        key: u64,
-    ) -> bool {
-        let Some(t) = self.pending else { return true };
-        let Some(result) = broker.take(t.id) else {
+    pub(super) fn busy(&self) -> bool {
+        self.work.is_some()
+    }
+    /// Whether its request is with a worker.
+    pub(super) fn looking(&self) -> bool {
+        matches!(self.work, Some(Work::Look(_)))
+    }
+    /// The broker's part of the request. If the line goes, its outcome still has
+    /// to be collected, or it would count against the session for ever.
+    pub(super) fn ticket(&self) -> Option<Ticket> {
+        self.work.as_ref().and_then(Work::ticket)
+    }
+    /// The caller is gone: nothing may start for it any more. An older request of
+    /// the shell goes on. The result is the ticket to collect.
+    pub(super) fn abandon(&self, broker: &mut Broker) -> Option<u64> {
+        let t = self.ticket()?;
+        if let Some(Work::App(_, Some(_))) = self.work {
+            broker.abandon(t);
+        }
+        Some(t.id)
+    }
+    pub(super) fn deadline(&self, now: u64) -> u64 {
+        self.work.as_ref().map_or(WAIT_FOREVER, |w| w.deadline(now))
+    }
+    fn tell(&self, a: &Opened) -> Result<(), Error> {
+        open::tell(self.handle(), self.last, a)
+    }
+    /// Goes on with a request that is with a worker. `caller` is whether whoever
+    /// asked is still there. False if the channel cannot be used any more.
+    pub(super) fn advance(&mut self, d: &mut Driver, caller: bool, key: u64) -> bool {
+        let Some(work) = self.work.take() else {
             return true;
         };
-        self.pending = None;
-        actions
-            .finish(
-                Some(self.handle()),
-                t.id,
-                self.last,
-                t.instance.serial,
-                code(result),
-            )
-            .is_ok()
-            && self.arm(port, key).is_ok()
+        let allowed = caller && !self.closed() && d.may_open();
+        match d.advance(work, allowed) {
+            Ok(work) => {
+                self.work = Some(work);
+                true
+            }
+            Err(a) => self.tell(&a).is_ok() && self.arm(raw(&d.port), key).is_ok(),
+        }
+    }
+    /// Answers the request once its outcome is known, and then reads on. `caller`
+    /// and the result as for `advance`.
+    pub(super) fn settle(&mut self, a: &mut Answering<'_>, caller: bool, key: u64) -> bool {
+        let Some(t) = self.ticket() else { return true };
+        let Some(result) = a.broker.take(t.id) else {
+            return true;
+        };
+        let told = if let Some(Work::App(_, Some(app))) = self.work.take() {
+            let allowed = a.may_open && caller && !self.closed();
+            self.tell(&app.answer(result, allowed, a.dir, a.uid))
+        } else {
+            let to = Some(self.handle());
+            a.actions
+                .finish(to, t.id, self.last, t.instance.serial, code(result))
+        };
+        told.is_ok() && self.arm(a.port, key).is_ok()
     }
     fn next(&mut self, serial: u64) -> Result<(), Error> {
         if serial <= self.last {
@@ -140,56 +186,6 @@ impl Line {
         }
         self.last = serial;
         Ok(())
-    }
-    fn associate(
-        &self,
-        d: &mut Driver,
-        q: Association<'_>,
-        end: Option<OwnedHandle>,
-    ) -> Result<Option<Ticket>, Code> {
-        use appd::associations;
-        let uid = d.owner.uid;
-        let id = match q.operation {
-            Handler::Clear => None,
-            Handler::Set(key) => {
-                let choice = self.book.select(key).ok_or(Code::Stale)?;
-                let until = deadline_after(STARTUP);
-                let list = d.catalogue(until)?;
-                let record = d.registry.get(&choice.location).ok_or(Code::Stale)?;
-                let entry = list.get(&choice.location).map_err(|_| Code::Stale)?;
-                if Some(record.installation) != choice.installation
-                    || !choice.matches(entry, d.pin_application(entry, until)?.digest())
-                {
-                    return Err(Code::Stale);
-                }
-                if !entry.manifest.files.accepts.iter().any(|t| t == q.mime) {
-                    return Err(Code::Unsupported);
-                }
-                Some(record.installation)
-            }
-            Handler::Open => {
-                let id = associations::get(&d.access.dir, uid, q.mime)
-                    .map_err(|_| Code::Failed)?
-                    .ok_or(Code::Stale)?;
-                let (at, record) = d
-                    .registry
-                    .entries()
-                    .find(|(_, r)| r.installation == id)
-                    .map(|(a, r)| (a.clone(), r.clone()))
-                    .ok_or(Code::Stale)?;
-                let open = Open {
-                    serial: q.serial,
-                    target: 0,
-                    directory: &at.directory,
-                    intent: Intent::Documents,
-                };
-                return d
-                    .submit(open, end, Source::Default(&at, &record, q.mime))
-                    .map(Some);
-            }
-        };
-        associations::update(&d.access.dir, uid, q.mime, id).map_err(|_| Code::Failed)?;
-        Ok(None)
     }
     /// The caller has checked who sent `packet`. The lock, a session that is
     /// ending and the policy are checked here, the same for every caller.
@@ -201,29 +197,26 @@ impl Line {
     ) -> Result<(), Error> {
         let h = raw(&self.channel);
         if end.is_some()
-            && !packet.starts_with(Association::PREFIX)
+            && !packet.starts_with(Request::PREFIX)
             && sumi_proto::Header::decode(packet).map(|h| h.ordinal) != Ok(control::OPEN)
         {
             return Err(Error::AccessDenied);
         }
-        let deny = d.desktop.as_ref().is_none_or(|desk| desk.locked)
-            || d.broker.preparing().is_some()
-            || d.broker.committed();
+        let deny = !d.may_open();
         let reply = |serial, code| Driver::answer_to(h, serial, 0, code);
-        if packet.starts_with(Association::PREFIX) {
-            let q = Association::decode(packet, usize::from(end.is_some()))
-                .map_err(|_| Error::Invalid)?;
-            self.next(q.serial)?;
-            if deny || d.access.policy.list().is_none() {
-                return reply(q.serial, Code::Denied);
+        if packet.starts_with(Request::PREFIX) {
+            let q =
+                Request::decode(packet, usize::from(end.is_some())).map_err(|_| Error::Invalid)?;
+            self.next(q.serial())?;
+            if deny {
+                return self.tell(&Opened::Refused);
             }
-            return match self.associate(d, q, end) {
-                Ok(Some(ticket)) => {
-                    self.pending = Some(ticket);
+            return match d.begin(&q, end) {
+                Ok(work) => {
+                    self.work = Some(work);
                     Ok(())
                 }
-                Ok(None) => reply(q.serial, Code::Reset),
-                Err(code) => reply(q.serial, code),
+                Err(a) => self.tell(&a),
             };
         }
         if packet.starts_with(b"SP02") {
@@ -247,7 +240,7 @@ impl Line {
                     };
                     match d.submit(open, None, Source::Launcher(choice)) {
                         Ok(ticket) => {
-                            self.pending = Some(ticket);
+                            self.work = Some(Work::App(ticket, None));
                             Ok(())
                         }
                         Err(code) => reply(serial, code),
@@ -269,7 +262,7 @@ impl Line {
                 }
                 match d.submit(q, end, Source::Fude) {
                     Ok(ticket) => {
-                        self.pending = Some(ticket);
+                        self.work = Some(Work::App(ticket, None));
                         Ok(())
                     }
                     Err(code) => reply(q.serial, code),
@@ -299,7 +292,7 @@ impl Line {
                         self.starts,
                     ) {
                         Ok(ticket) => {
-                            self.pending = Some(ticket);
+                            self.work = Some(Work::App(ticket, None));
                             Ok(())
                         }
                         Err(code) => reply(m.serial, code),
@@ -364,25 +357,62 @@ impl Driver {
             return;
         };
         if shell.request(self, i).is_ok()
-            && (shell.line.pending.is_some() || shell.line.arm(raw(&self.port), key).is_ok())
+            && (shell.line.busy() || shell.line.arm(raw(&self.port), key).is_ok())
         {
             self.desktop.as_mut().unwrap().shells.insert(i, shell);
         }
     }
+    pub(in crate::driver) fn advance_shells(&mut self) {
+        let shells = self.desktop.iter().flat_map(|d| &d.shells);
+        let waiting = shells.filter(|(_, s)| s.line.looking());
+        for i in waiting.map(|(i, _)| *i).collect::<Vec<_>>() {
+            let shell = self.desktop.as_mut().and_then(|d| d.shells.remove(&i));
+            let Some(mut shell) = shell else { continue };
+            let caller = self.children.contains_key(&i);
+            if shell.line.advance(self, caller, SHELLS | i.serial)
+                && let Some(d) = &mut self.desktop
+            {
+                d.shells.insert(i, shell);
+            }
+        }
+    }
     pub(in crate::driver) fn settle_shells(&mut self) {
+        let may_open = self.may_open();
         let Some(d) = &mut self.desktop else { return };
-        let port = raw(&self.port);
+        let mut a = Answering {
+            broker: &mut self.broker,
+            actions: &mut self.actions,
+            port: raw(&self.port),
+            dir: &self.access.dir,
+            uid: self.owner.uid,
+            may_open,
+        };
         d.shells.retain(|i, shell| {
             if !self.children.contains_key(i) {
-                if let Some(t) = shell.line.pending {
-                    d.panel_tickets.push(t.id);
-                }
+                d.panel_tickets.extend(shell.line.abandon(a.broker));
                 return false;
             }
-            shell
-                .line
-                .settle(&mut self.broker, &mut self.actions, port, SHELLS | i.serial)
+            shell.line.settle(&mut a, true, SHELLS | i.serial)
         });
-        self.settle_tools();
+        d.settle_tools(&mut a);
+    }
+}
+impl Desktop {
+    /// Before the screen locks: whoever asked is told that it was refused, so an
+    /// app must not go on starting for it. What `app run` or the launcher started
+    /// does go on, as before. The lines collect their outcomes themselves.
+    pub(super) fn abandon_lines(&self, broker: &mut Broker) {
+        for shell in self.shells.values() {
+            shell.line.abandon(broker);
+        }
+        for program in self.tools.programs() {
+            program.abandon(broker);
+        }
+    }
+    /// When a request that is with a worker has to be looked at again.
+    pub(in crate::driver) fn work_deadline(&self, now: u64) -> u64 {
+        let shells = self.shells.values().map(|s| s.line.deadline(now));
+        let tools = self.tools.programs().map(|p| p.deadline(now));
+        shells.chain(tools).min().unwrap_or(WAIT_FOREVER)
     }
 }

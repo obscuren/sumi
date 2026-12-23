@@ -15,6 +15,7 @@ use appd::launch::Destination;
 mod catalogue;
 use launch::Source;
 mod notices;
+mod open;
 mod optional;
 mod picker;
 mod programs;
@@ -28,6 +29,7 @@ use sumi_bundle::{
     catalogue::{Catalogue, Location, Origin},
     installation::Registry,
 };
+use sumi_exchange::open::Request;
 use sumi_proto::{
     Stamp,
     app::{
@@ -53,6 +55,7 @@ struct Driver {
     picker: Option<picker::Pending>,
     inbox: appd::notices::Inbox,
     app_opens: BTreeMap<u64, launch::Pending>,
+    openings: open::Openings,
     program_ticket: Option<(u64, u64, u64)>,
     owner: Stamp,
     view: Handle,
@@ -71,7 +74,7 @@ struct Driver {
 fn code(outcome: Outcome) -> Code {
     match outcome {
         Outcome::Replied(Reply::Handled) => Code::Handled,
-        Outcome::Replied(Reply::Unsupported) => Code::Unsupported,
+        Outcome::Replied(Reply::Unsupported) | Outcome::Outdated => Code::Unsupported,
         Outcome::Replied(Reply::Cancelled) | Outcome::Cancelled => Code::Cancelled,
         Outcome::Replied(Reply::Failed) => Code::Failed,
         Outcome::Expired => Code::Expired,
@@ -135,6 +138,7 @@ impl Driver {
             picker: None,
             inbox: appd::notices::Inbox::new(generation),
             app_opens: Default::default(),
+            openings: Default::default(),
             program_ticket: None,
             owner,
             view,
@@ -176,6 +180,16 @@ impl Driver {
         }
         if b.starts_with(b"SL01") {
             self.attach_launcher(b, transfer)?;
+            return self.watch_issuer();
+        }
+        if b.starts_with(Request::PREFIX) {
+            let q =
+                Request::decode(b, usize::from(transfer.is_some())).map_err(|_| Error::Invalid)?;
+            if q.serial() <= self.serial {
+                return Err(Error::Invalid);
+            }
+            self.serial = q.serial();
+            self.begin_issued(&q, transfer);
             return self.watch_issuer();
         }
         if sumi_proto::Header::decode(b)
@@ -239,6 +253,7 @@ impl Driver {
             // the same platform resources as any other departing instance.
             self.retire(expired);
         }
+        self.advance_all();
         self.check_exports();
         let mut failed = Vec::new();
         for (&i, child) in &self.children {
@@ -256,6 +271,11 @@ impl Driver {
         self.settle_restores();
         self.settle_pick();
         self.settle_shells();
+        // An app whose caller went with one of the shells does not start, and
+        // its question to the user does not stay on the screen.
+        for i in self.broker.abandoned_starts().collect::<Vec<_>>() {
+            self.retire(i)
+        }
         self.tray.settle(&mut self.broker);
         if let Some(d) = &mut self.desktop {
             // A disconnected shell may have left a typed result in flight.
@@ -271,6 +291,7 @@ impl Driver {
         }
         self.program_reply();
         self.settle_app_opens();
+        self.settle_issued();
         let mut replies = Vec::new();
         self.pending.retain(|id, &mut (serial, instance)| {
             if let Some(result) = self.broker.take(*id) {
@@ -321,6 +342,7 @@ impl Driver {
                     .deadline()
                     .unwrap_or(WAIT_FOREVER)
                     .min(self.inbox.deadline())
+                    .min(self.opening_deadline())
                     .min(
                         self.picker
                             .as_ref()

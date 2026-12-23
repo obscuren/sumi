@@ -205,13 +205,32 @@ pub(crate) fn publish_with(
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    settle(dir, &f)
+}
+/// The last step of a publication: make the file's new name last too.
+fn settle(dir: &Path, f: &File) -> io::Result<()> {
     // Kura sync commits the whole pool, including the rename. Use the
     // directory on a Unix host to persist the directory entry itself.
     #[cfg(target_os = "sumi")]
+    let _ = dir;
+    #[cfg(target_os = "sumi")]
     f.sync_all()?;
+    #[cfg(not(target_os = "sumi"))]
+    let _ = f;
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     Ok(())
+}
+/// Do that step again for a file that may have missed it. A missing file is fine.
+///
+/// It must be opened for writing, although nothing is written: Sumi's `sync_all`
+/// does nothing for a file opened for reading, and says that all is well. No test
+/// on the Mac can notice that, since a Mac syncs the directory here.
+pub(crate) fn resettle(dir: &Path, name: &str) -> io::Result<()> {
+    match OpenOptions::new().write(true).open(dir.join(name)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        f => settle(dir, &f?),
+    }
 }
 #[cfg(test)]
 mod tests;

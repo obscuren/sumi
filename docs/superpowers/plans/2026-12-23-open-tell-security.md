@@ -351,19 +351,19 @@ pub struct File<'a> { pub name: &'a str, pub app: Option<App<'a>>, pub mime: Opt
 
 **Built in two changes**, each reviewed and committed by itself.
 
-*5a* has what is decided or written on a wire, all tested on the host: `sumi_exchange::open`, `appd::opening` (the worker and every decision), `sumi-apps`, and the KuraFS check for the file `choices`. Nothing calls it yet, so the desktop works as before.
+*5a* has what is decided or written on a wire, all tested on the host: `sumi_exchange::open`, `appd::opening` (the worker and every decision), `sumi-apps`, and the KuraFS check for the file `choices`. Nothing called it yet, so the desktop worked as before.
 
 *5b* connects it:
 
 - [ ] `driver/open.rs`: the guest's `File` (stat, limit, read), where every call ends by its deadline and a count above the space asked for is refused. Nothing in a worker may panic on what a user controls, because a panic ends `appd`. A channel end cannot be duplicated, so the worker opens its own view and scans through it. A missing `~/applications` is an empty folder, as in `Driver::catalogue`. `Types` is read once. The worker wakes the main loop with `port_queue`.
-- [ ] No free worker is `Busy`. `allowed` is false if the screen is locked, the session is ending or has ended, or the caller, its process or its shell is gone.
-- [ ] `submit` takes `Chosen.at`, `Chosen.source` and the `Limited` file. `stat_full` and `confine` go, and `Documents` through `transfer` is refused. The app gets the file's real name. An error from `pin_application` reaches `Chosen::refused` as `Unstarted::Code` with its reason, not as `Denied`; an entry that the newest list has no more, or with another manifest, is `Changed`.
-- [ ] `Driver::catalogue` numbers its scans through `Scans`, and `removals` and `persist` run on a list that is taken over.
-- [ ] `Line` holds a request that is with its worker, and drops it with the program, the shell, the lock and the session. The deadlines of the jobs go into `port_wait`. `Session::outdated` is asked before the instance is retired.
-- [ ] `appd::tool::kind` allows `open` the new requests and nothing else. The old `Launch` and `Documents` stay with the shell.
+- [ ] No free worker is `Busy`; a thread or port that cannot be made is `Broken`, with that reason. `allowed` is false if the screen is locked, the session is ending or has ended, or the caller, its process or its shell is gone.
+- [ ] `submit_chosen` takes a `Chosen` and the `Limited` file, and shares its last steps with `submit`. `stat_full` and `confine` go, and `submit` refuses `Documents`. The app gets the file's real name. An error from `pin_application` reaches `Chosen::refused` as `Unstarted::Code` with its reason, not as `Denied`; an entry that the newest list has no more, or with another manifest, is `Changed`.
+- [ ] Every list of the apps gets its number from `Scans` just before the folders are read, on the main loop and in a worker, and `removals` and `persist` run on a list that is taken over.
+- [ ] `Line` holds a request that is with its worker, and drops it with the program, the shell, the lock and the session. If an app is still being started for the request, `Session::abandon` stops that too, also at the lock. What `app run` or the launcher started goes on after a lock, as before. The deadlines of the jobs go into `port_wait`. `Session` records `Outcome::Outdated` itself when it cannot deliver a file, so the answer is the same once the instance is retired.
+- [ ] `appd::tool::kind` allows `open` the new requests and nothing else. The old `Launch` stays with the shell. Nothing sends the old `Documents` any more.
 - [ ] `Session::reserve` for `Documents`, with its two tests from Step 1.
 - [ ] The fixture never scans `/applications`, and `Scans::finish` refuses a list without one of the folders. So the fixture must refresh that folder as empty, as `refresh(Origin::System, [])` does, or no start in it works.
-- [ ] Fude's `app open`, the fixture's issuer and its `ns` line for `/sys`, and `windowtest`, which then expects the real name. `check_file` in `driver/actions.rs` leaves the main loop only if that is simple, since only the test issuer reaches it.
+- [ ] Fude's `app open`, the fixture's issuer and its `ns` line for `/sys`, and `windowtest`, which then expects the real name. `check_file` in `driver/actions.rs` stays on the main loop: the test issuer reaches it, and an app that returns a file from an action.
 - [ ] The removals above, Step 7, `docs/desktop.md`, and D7f in `docs/invariants.md`.
 - [ ] Fude's tests, and the build of the Sumi-only code for its target.
 
@@ -426,9 +426,33 @@ An older account that has only ever used the text console gets the folder at its
 
 - [ ] **Step 1:** Add these steps to the applications check, all typed in Suzuri: `cp -r` a bundle to `~/applications`, once from `/tmp` and once from a folder in `~`, then find it in the launcher and `open` it without a refresh; the same for an account made before this change, whose `~/applications` was removed; open by extension, by contents (`README`) and by parent type (`x.rs` in Edit); install a second text app, choose once, and see the second `open` not ask; replace the chosen app with a newer build, and the choice holds. This reverses the old step near line 484 on purpose.
 - [ ] **Step 2:** Add the refusals. Each must fail and change nothing: `open` started by another program, through `only`, from a copy at `~/open`, and on the text console. Also check that an app opened with one file cannot open its folder or a neighbour.
-- [ ] **Step 3: Run** `cargo xtask applications-check` and `cargo xtask editor-check`. Expected: PASS on a fresh disk.
-- [ ] **Step 4:** Update the docs. D7f now says "an authorised Fude, or one of the three system programs it started and connected". Run `cargo xtask docs check` and `cargo xtask docs build`. Expected: PASS.
-- [ ] **Step 5: Commit** `Check and document open`. Part 1 is ready for the owner.
+- [ ] **Step 3:** Check what Task 5 could only type-check on the Mac. Put it in the applications check or the disposable desktop boot where a script can do it. Do the rest by hand, and record each result in the report. Unless it says otherwise, use `open`.
+
+| What | Expected |
+| --- | --- |
+| A cold and a running app, a system and a home app | the app has the file, and shows its real name |
+| Super+O, the launcher, `app run`, activate, quit, restoring apps at login | work as before |
+| The disposable desktop boot (11 threads, 3088 frames, needs `/sys/share/types.toml`) | two workers fit; three files and a bare launch reach one instance |
+| A file whose service never answers | the desktop stays usable; "did not answer in time" after 5 s |
+| Five such files at once | the fifth is told at once that too many files are being opened |
+| `~/applications` missing; unreadable | counts as empty; "~/applications cannot be read" |
+| `/sys/share/types.toml` unreadable | no file opens, with that reason; an app without a file still starts; once it can be read again, files open without a new login |
+| An app that needs a permission: allow, deny | the app has the file; "not allowed", and nothing starts |
+| The same, but its start fails after "allow" | the app "could not open the file" |
+| Two files at once for such an app, not running. Ctrl+C on the first, then allow. Again with Ctrl+C on the second | the one that still waits is opened, also if the user takes longer than 8 s |
+| The same, with Ctrl+C on both | the question leaves the screen, and nothing starts |
+| Lock the screen, log out, end the shell, close the window, Ctrl+C: each while a worker runs, and while a question is shown | nothing starts or is remembered, the question goes, and later requests are not held up |
+| Lock while an app is starting without a question, once with a file and once without | "not allowed, or not now", and the app is gone after unlock. An app that `app run` or the launcher was starting goes on |
+| Lock while an app has the file, and unlock with a message waiting on the shell's or the program's channel | the message is not carried out, and that connection is closed; no ticket stays |
+| The app is changed or removed while a worker runs | it says so, and nothing starts |
+| Remove an app and install it again | the launcher's list follows, and the app has none of its old permissions |
+| An app is copied in while `open -a` for it waits for a slow file | it is found, and keeps its permissions |
+| An app built with an older SDK, running and not running | "built with an older SDK"; "ended before it took the file" or the same |
+| A bundle `Suzuri.app` that accepts text, in either folder | never offered or used for a file |
+
+- [ ] **Step 4: Run** `cargo xtask applications-check` and `cargo xtask editor-check`. Expected: PASS on a fresh disk.
+- [ ] **Step 5:** Update the docs. D7f now says "an authorised Fude, or one of the three system programs it started and connected". Run `cargo xtask docs check` and `cargo xtask docs build`. Expected: PASS.
+- [ ] **Step 6: Commit** `Check and document open`. Part 1 is ready for the owner.
 
 ### Task 9: `tell`
 
