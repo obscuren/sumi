@@ -18,6 +18,7 @@ pub mod semantics;
 pub mod table;
 mod texts;
 pub use edit::{Direction, Edit};
+pub use pictures::OnScreen;
 pub use scrollbar::Step;
 pub use texts::one_line;
 #[cfg(test)]

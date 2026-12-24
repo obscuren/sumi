@@ -839,7 +839,7 @@ impl Scene {
             }
             return;
         }
-        let far = |held: &mut seen::Held| held.at.0.abs_diff(x) > 4 || held.at.1.abs_diff(y) > 4;
+        let far = |held: &mut seen::Down| held.at.0.abs_diff(x) > 4 || held.at.1.abs_diff(y) > 4;
         self.held_second.take_if(far);
         if let Some(held) = &mut self.held
             && far(held)

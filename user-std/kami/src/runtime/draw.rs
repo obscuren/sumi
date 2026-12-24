@@ -40,18 +40,19 @@ impl Screen for sumi_window::Window {
     }
 }
 
+/// `waits` is that some input of this window has to wait, see `TextMode::due`.
 pub(super) fn draw(
     w: &mut impl Screen,
     scene: &mut Scene,
     c: &Configure,
-    active: bool,
+    (active, waits): (bool, bool),
     redraw: &mut bool,
     text: &mut TextMode,
 ) -> Result<()> {
     *redraw |= scene.update(c.width, c.height, c.scale)?;
     // windowd accepts text mode changes only on the active surface.
     if active && w.input_supported() {
-        let wanted = TextMode::wanted(scene);
+        let wanted = text.due(scene, waits);
         while let Some(next) = text.next(wanted) {
             if !w.set_text_input(next != TextMode::Off)? {
                 break;
@@ -205,7 +206,7 @@ mod tests {
                 };
                 let mut turn = |w: &mut Desktop, redraw: &mut bool| {
                     w.asked.clear();
-                    draw(w, &mut scene, &SIZE, true, redraw, &mut text).expect(&what);
+                    draw(w, &mut scene, &SIZE, (true, false), redraw, &mut text).expect(&what);
                     // Asking again at once would only keep the desktop busy.
                     assert!(
                         ALL.iter()
@@ -261,7 +262,7 @@ mod tests {
                     &mut w,
                     &mut app(),
                     &SIZE,
-                    true,
+                    (true, false),
                     &mut false,
                     &mut TextMode::Off,
                 );
@@ -279,7 +280,15 @@ mod tests {
     fn the_title_and_the_text_mode_come_before_their_picture() {
         let (mut w, mut redraw) = (Desktop::default(), false);
         let mut text = TextMode::Off;
-        draw(&mut w, &mut app(), &SIZE, true, &mut redraw, &mut text).unwrap();
+        draw(
+            &mut w,
+            &mut app(),
+            &SIZE,
+            (true, false),
+            &mut redraw,
+            &mut text,
+        )
+        .unwrap();
         assert_eq!(w.asked, [Ask::Text, Ask::Buffer, Ask::Title, Ask::Picture]);
     }
 
@@ -294,7 +303,7 @@ mod tests {
         let mut turn = |w: &mut Desktop, scene: &mut Scene, active| {
             w.asked.clear();
             w.frame_done();
-            draw(w, scene, &SIZE, active, &mut true, &mut text).unwrap();
+            draw(w, scene, &SIZE, (active, false), &mut true, &mut text).unwrap();
             let mut pixels = vec![0; 300 * 200];
             let format = sumi_gfx::Format::Opaque;
             let mut canvas = Canvas::new(&mut pixels, 300, 200, 300, 1, format).unwrap();
@@ -330,7 +339,7 @@ mod tests {
         });
         let (mut w, mut redraw, mut text) = (Desktop::default(), false, TextMode::Off);
         let mut turn = |scene: &mut Scene, w: &mut Desktop| {
-            draw(w, scene, &SIZE, true, &mut redraw, &mut text).unwrap();
+            draw(w, scene, &SIZE, (true, false), &mut redraw, &mut text).unwrap();
             // Only a picture that is on its way can come on screen.
             scene.tree.picture_ended(true);
             w.frame_done();
@@ -379,7 +388,7 @@ mod tests {
                 });
                 let (mut w, mut redraw, mut text) = (Desktop::default(), false, TextMode::Off);
                 let mut turn = |scene: &mut Scene, w: &mut Desktop, comes: bool| {
-                    let drawn = draw(w, scene, &SIZE, true, &mut redraw, &mut text);
+                    let drawn = draw(w, scene, &SIZE, (true, false), &mut redraw, &mut text);
                     let this = scene.describe(WINDOW).unwrap().subject;
                     // Not before it is on screen.
                     assert_eq!(this, Subject::Nothing, "{what}");

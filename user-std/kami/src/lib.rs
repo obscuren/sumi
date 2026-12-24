@@ -187,8 +187,8 @@ pub struct Scene {
     popup: Option<menu::Popup>,
     redraw: bool,
     /// What the first mouse button went down on, and the second one.
-    held: Option<seen::Held>,
-    held_second: Option<seen::Held>,
+    held: Option<seen::Down>,
+    held_second: Option<seen::Down>,
     /// The dialogs that are open, and what had the focus before each of them.
     behind: Vec<(Id, Option<Id>)>,
     /// The window that is due only follows text that was typed in a field. The field has that text

@@ -13,6 +13,9 @@ struct Shown {
     lists: BTreeSet<Id>,
 }
 type Picture = Rc<Shown>;
+/// The rows that a person saw at some moment, see [`Tree::on_screen`].
+#[derive(Clone, Default)]
+pub struct OnScreen(Option<Picture>);
 /// Where two pictures show the same row.
 fn same(a: &Rows, b: &Rows) -> Rows {
     let rows = |a: &[Row], b: &[Row]| -> Vec<Row> {
@@ -41,6 +44,8 @@ pub(super) struct Pictures {
     /// The one on screen, or after a drop what is on screen for certain. If nobody told what became
     /// of a picture, the painted one counts.
     shown: Option<Picture>,
+    /// The one that was on screen when the input being handled now came. `None` between inputs.
+    then: Option<Picture>,
 }
 impl Pictures {
     /// What a person has seen for certain. One that is on its way may never come on screen.
@@ -105,6 +110,18 @@ impl Tree {
             }),
         })
     }
+    /// What a person sees now. Input that has to wait is for that, see [`look_at`](Self::look_at).
+    pub fn on_screen(&self) -> OnScreen {
+        let shown = self.pictures.shown.clone();
+        OnScreen(shown.or_else(|| self.pictures.painted.borrow().clone()))
+    }
+    /// From here on clicks are for these rows. Handle what was pressed then, and call this with the
+    /// default after that: clicks are for the picture on screen again.
+    ///
+    /// Which lists a person has seen stays as it is.
+    pub fn look_at(&mut self, seen: OnScreen) {
+        self.pictures.then = seen.0
+    }
     /// The id of the row of a list or table that a person sees at this point. That is the one in the
     /// last picture, also if the rows changed or scrolled since, or if the list is elsewhere now.
     /// Before the first picture it is the row that would be there.
@@ -121,7 +138,8 @@ impl Tree {
         let n = self.nodes.get(&id)?;
         let painted = self.pictures.painted.borrow();
         let at = |rows: &Vec<Row>| rows.iter().find(|row| contains(row.0, x, y)).copied();
-        let row = match self.pictures.shown.as_ref().or(painted.as_ref()) {
+        let Pictures { then, shown, .. } = &self.pictures;
+        let row = match then.as_ref().or(shown.as_ref()).or(painted.as_ref()) {
             Some(picture) => at(picture.rows.get(&id)?),
             None => at(&self.rows_seen(id)?),
         }?;

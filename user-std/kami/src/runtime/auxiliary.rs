@@ -51,7 +51,7 @@ impl Surface {
                     &mut self.window,
                     &mut self.scene,
                     c,
-                    self.active,
+                    (self.active, false),
                     &mut self.redraw,
                     &mut self.text,
                 )?;

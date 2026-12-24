@@ -7,6 +7,9 @@
 //! before the first input of a batch, and the press then works on the same element in the window of
 //! now. If that is not there any more, nothing happens. Keys have no point. They are for what has
 //! the focus now.
+//!
+//! A batch can also have to wait, for a text from the clipboard. Then it is as if it had come in
+//! one batch with the keys that asked for the text: [`Look`] is made when it comes.
 use super::{state::same, *};
 pub(crate) use sumi_ui::table::Spot as InTable;
 
@@ -78,8 +81,18 @@ impl Seen {
         Ok(())
     }
 }
+/// What a person saw when a batch of input came. The window can be another one when it is its turn.
+#[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
+pub(crate) struct Look {
+    /// For each press and release of a mouse button.
+    pub seen: Vec<Option<Seen>>,
+    pub rows: sumi_ui::OnScreen,
+    /// If the batch has to wait: the last element that there was. A dialog with a higher number has
+    /// opened since. Nobody has seen it when they pressed, so nothing here is an answer to it.
+    pub last: Option<Id>,
+}
 /// What a mouse button went down on, until it goes up.
-pub(crate) struct Held {
+pub(crate) struct Down {
     pub on: Element,
     pub at: (i32, i32),
     /// In a list, the row there.
@@ -115,7 +128,7 @@ impl Scene {
         let v = self.controls.views.get(&element.id);
         v.is_some_and(|v| element.is(v)) && self.tree.active(element.id)
     }
-    pub(crate) fn hold(&self, on: &Option<Element>, seen: &Seen) -> Option<Held> {
+    pub(crate) fn hold(&self, on: &Option<Element>, seen: &Seen) -> Option<Down> {
         let (on, (x, y)) = (on.clone()?, seen.at);
         let row = self.tree.row_at(on.id, x, y);
         // What is gone at the press can be there again at the release.
@@ -123,7 +136,7 @@ impl Scene {
             InTable::Column(key) => self.tree.sorts(on.id, key),
             InTable::Row(key) => row == Some(key),
         };
-        Some(Held {
+        Some(Down {
             row,
             spot: seen.spot.filter(still),
             one: false,

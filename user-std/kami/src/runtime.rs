@@ -3,6 +3,8 @@ pub use background::Background;
 #[cfg(test)]
 mod batches;
 #[cfg(any(test, target_os = "sumi"))]
+mod clipboard;
+#[cfg(any(test, target_os = "sumi"))]
 mod drag;
 #[cfg(any(test, target_os = "sumi"))]
 mod draw;
@@ -92,6 +94,16 @@ impl TextMode {
             Self::Responder
         } else {
             Self::Off
+        }
+    }
+
+    /// `waits` is that some input has to wait. What has the focus at its turn is not known yet, so
+    /// every key has to bring its text. It is left out then if nothing takes one.
+    fn due(self, scene: &Scene, waits: bool) -> Self {
+        match self {
+            _ if !waits => Self::wanted(scene),
+            Self::Off => Self::Responder,
+            on => on,
         }
     }
 
@@ -744,8 +756,12 @@ impl Scene {
 #[cfg(any(test, target_os = "sumi"))]
 struct Responder {
     id: Id,
-    // A rebuild can replace handlers while preserving key and focus.
+    // A rebuild can replace handlers while preserving key and focus. A drawing
+    // can show another document then, and nothing says so.
     bindings: Rc<Cell<bool>>,
+    // A field with the same id has the same state too. So a job that ends
+    // meanwhile does not cost it the text.
+    field: bool,
     generation: Work,
     revision: Option<u64>,
     selection: String,
@@ -781,6 +797,7 @@ impl Responder {
             id,
             generation: scene.work(),
             bindings: scene.dirty.clone(),
+            field: view.field.is_some(),
             revision,
             selection,
             rich,
@@ -791,7 +808,7 @@ impl Responder {
         !scene.closed
             && !scene.dirty.get()
             && scene.popup.is_none()
-            && Rc::ptr_eq(&self.bindings, &scene.dirty)
+            && (self.field || Rc::ptr_eq(&self.bindings, &scene.dirty))
             && scene.focused() == Some(self.id)
             && Arc::ptr_eq(&self.generation.0, &scene.generation)
     }
@@ -869,7 +886,10 @@ fn delayed_cut_and_paste_never_target_a_replacement_selection_or_document() {
 
 #[cfg(target_os = "sumi")]
 mod guest {
-    use super::*;
+    use super::{
+        clipboard::{COPY, CUT, Clipboard, Desktop, Left, OPEN, Turn},
+        *,
+    };
     use std::os::sumi::{handle::IntoRawHandle, startup};
     use sumi::{
         Intent,
@@ -878,7 +898,8 @@ mod guest {
             activation::{Connection, Incoming},
         },
     };
-    use sumi_rt::{Handle, SIG_PEER_CLOSED, SIG_READABLE, deadline_after, wait_async};
+    use sumi_proto::window::{Gesture, OrderedInput};
+    use sumi_rt::{Handle, SIG_PEER_CLOSED, SIG_READABLE, clock_get, deadline_after, wait_async};
     use sumi_window::{Event as Wire, Window};
 
     const WINDOW: u64 = 1;
@@ -898,6 +919,58 @@ mod guest {
         }
     }
 
+    impl Desktop for sumi::clipboard::Clipboard {
+        fn request(&mut self, key: u16, g: &Gesture, of: &Responder) -> bool {
+            let sent = if let Some(bytes) = &of.rich {
+                // Only a validated ClipboardSelection can supply these bytes.
+                let Ok(snapshot) = sumi::clipboard::RichSelection::new(&of.selection, bytes, false)
+                else {
+                    return false;
+                };
+                if key == CUT {
+                    self.cut_rich(g, snapshot)
+                } else {
+                    self.copy_rich(g, snapshot)
+                }
+            } else {
+                match key {
+                    COPY => self.copy(g, &of.selection),
+                    CUT => self.cut(g, &of.selection),
+                    _ if of.prefer_rich => self.paste_rich(g),
+                    _ => self.paste(g),
+                }
+            };
+            sent.is_ok()
+        }
+        fn begin_drag(&mut self, g: &Gesture, what: &DragText) -> bool {
+            let moving = what.operation == DragOperation::Move;
+            sumi::clipboard::Clipboard::begin_drag(self, g, &what.text, moving, false).is_ok()
+        }
+        fn drag_motion(&mut self) -> bool {
+            sumi::clipboard::Clipboard::drag_motion(self).is_ok()
+        }
+        fn drag_release(&mut self) -> bool {
+            sumi::clipboard::Clipboard::drag_release(self).is_ok()
+        }
+        fn invalidate(&mut self) {
+            sumi::clipboard::Clipboard::invalidate(self)
+        }
+        fn receive(
+            &mut self,
+            focus: Option<u64>,
+            insert: impl FnOnce(sumi::clipboard::Content<'_>) -> bool,
+            drop_text: impl FnOnce(&str, bool) -> bool,
+        ) -> sumi::clipboard::Result<sumi::clipboard::Event> {
+            self.receive_exchange(focus, deadline_after(TIMEOUT), insert, drop_text)
+        }
+    }
+
+    /// What the loop does next.
+    pub(super) enum Next {
+        Turn(Turn),
+        Event(Wire),
+    }
+
     pub(super) struct Broker {
         document: Option<super::DocumentHandler>,
         exports: Exports,
@@ -907,19 +980,13 @@ mod guest {
         connection: Connection,
         pub(super) events: background::Events,
         window_armed: bool,
-        gesture: Option<sumi_proto::window::Gesture>,
+        gesture: Option<Gesture>,
         picker: Option<sumi::lifecycle::activation::Picker>,
         pub(super) export: Option<ExportHandler>,
         publishing: Option<PendingCopy>,
         extra_key: u64,
         roots: BTreeMap<u64, Root>,
-        clipboard: Option<sumi::clipboard::Clipboard>,
-        focus: Option<u64>,
-        key: Option<u16>,
-        responder: Option<Responder>,
-        drag: Option<drag::Source>,
-        held: bool,
-        preview: Option<drag::Target>,
+        clipboard: Clipboard<sumi::clipboard::Clipboard>,
         move_support: bool,
     }
 
@@ -999,14 +1066,14 @@ mod guest {
 
         pub(super) fn advertise_drops(&mut self, scene: &Scene) {
             if !self.move_support
-                && let Some(clip) = &self.clipboard
+                && let Some(clip) = &self.clipboard.desktop
                 && drag::Target::preview(scene).is_some()
             {
                 self.move_support = clip.enable_move_drops().is_ok();
             }
         }
         fn arm_clipboard(&mut self) {
-            if let Some(clip) = &self.clipboard
+            if let Some(clip) = &self.clipboard.desktop
                 && wait_async(
                     clip.handle(),
                     SIG_READABLE | SIG_PEER_CLOSED,
@@ -1015,249 +1082,114 @@ mod guest {
                 )
                 .is_err()
             {
-                self.clipboard = None;
+                self.clipboard.lost()
             }
         }
-        fn cancel(&mut self) {
-            if let Some(clip) = &mut self.clipboard {
-                clip.invalidate()
+        /// What came from the window. Input and its proofs can have to wait, and so can the wish
+        /// to close it.
+        fn arrived(&mut self, event: Wire, scene: &Scene) -> Option<Next> {
+            match event {
+                Wire::Input(b) => {
+                    let batch = OrderedInput {
+                        epoch: b.epoch,
+                        events: b.events,
+                        edits: Vec::new(),
+                    };
+                    self.clipboard.batch(batch, scene)
+                }
+                Wire::Ordered(b) => self.clipboard.batch(b, scene),
+                Wire::Gesture(g) => self.clipboard.push(Turn::Proof(g)),
+                Wire::Close => self.clipboard.push(Turn::Close),
+                event => return Some(Next::Event(event)),
             }
-            self.key = None;
-            self.drag = None;
-            self.held = false;
-            self.preview = None;
-            self.responder = None;
+            self.clipboard.next(clock_get()).map(Next::Turn)
         }
-        pub(super) fn input(&mut self, wire: &Wire, scene: &mut Scene, prepared: bool) {
-            let batch = match wire {
-                Wire::Input(b) => Some((b.epoch, b.events.as_slice())),
-                Wire::Ordered(b) => Some((b.epoch, b.events.as_slice())),
-                _ => None,
-            };
-            let press =
-                batch.and_then(|(epoch, events)| exchange_press(events).map(|p| (epoch, p)));
-            match wire {
-                Wire::Gesture(g) if !prepared => self.gesture = Some(g.clone()),
-                Wire::Focus(_) | Wire::Close => self.gesture = None,
-                _ if press.is_some() => self.gesture = None,
-                _ => (),
-            }
-            if self.clipboard.is_none() && self.document.is_none() && self.export.is_none() {
-                return;
-            }
-            if prepared {
-                self.cancel();
-                return;
-            }
+        /// Let what waits go on before something that it must not come after.
+        fn leave(&mut self, scene: &mut Scene, app: &mut Dispatcher<()>) -> Result<()> {
+            self.clipboard.leave(scene, app, clock_get())
+        }
+        /// Some input has to wait for the clipboard.
+        pub(super) fn holds(&self) -> bool {
+            self.clipboard.holds()
+        }
+        /// Call this with an event before the loop acts on it.
+        pub(super) fn event(
+            &mut self,
+            wire: &Wire,
+            scene: &mut Scene,
+            app: &mut Dispatcher<()>,
+        ) -> Result<()> {
             match wire {
                 Wire::Focus(f) => {
-                    self.cancel();
-                    self.focus = f.focused.then_some(f.epoch);
-                }
-                Wire::Input(_) | Wire::Ordered(_) => {
-                    use sumi_proto::window::{BUTTON, MOTION};
-                    let Some((epoch, events)) = batch else { return };
-                    if let Some((_, key)) = press {
-                        self.cancel();
-                        if self.focus == Some(epoch) && scene.popup.is_none() {
-                            self.key = key;
-                            self.drag = drag::Source::pressed(scene, events);
-                        }
-                    } else if let Some(source) = &self.drag {
-                        let released = events
-                            .iter()
-                            .any(|e| (e.kind, e.code, e.value) == (BUTTON, 1, 0));
-                        if self.focus != Some(epoch) || !source.active(scene) {
-                            self.cancel();
-                        } else if self.held
-                            && let Some(clip) = &mut self.clipboard
-                        {
-                            let sent = if released {
-                                self.held = false;
-                                clip.drag_release()
-                            } else if events.iter().any(|e| e.kind == MOTION) {
-                                clip.drag_motion()
-                            } else {
-                                return;
-                            };
-                            if sent.is_err() {
-                                self.cancel();
-                            }
-                        } else if released {
-                            self.cancel()
-                        }
-                    }
+                    self.gesture = None;
+                    self.leave(scene, app)?;
+                    self.clipboard.focus(f.focused.then_some(f.epoch))
                 }
                 Wire::Activity(a) if a.main_visibility != sumi_proto::window::VISIBLE => {
-                    self.cancel()
+                    self.leave(scene, app)?
                 }
-                Wire::Text(_) | Wire::Close => self.cancel(),
-                Wire::Gesture(g) if Some(g.epoch) == self.focus => {
-                    if let Some(source) = &self.drag {
-                        self.gesture = None;
-                        let snapshot = &source.snapshot;
-                        if source.unchanged(scene)
-                            && let Some(clip) = &mut self.clipboard
-                            && clip
-                                .begin_drag(
-                                    g,
-                                    &snapshot.text,
-                                    snapshot.operation == DragOperation::Move,
-                                    false,
-                                )
-                                .is_ok()
-                        {
-                            self.held = true;
-                        } else {
-                            self.cancel();
-                        }
-                        return;
+                Wire::Text(_) => self.clipboard.cancel(),
+                _ => (),
+            }
+            Ok(())
+        }
+        pub(super) fn turn(
+            &mut self,
+            turn: Turn,
+            scene: &mut Scene,
+            app: &mut Dispatcher<()>,
+        ) -> Result<()> {
+            let prepared = app.prepared();
+            match &turn {
+                Turn::Proof(g) if !prepared => self.gesture = Some(g.clone()),
+                Turn::Batch(b, ..) if exchange_press(&b.events).is_none() => (),
+                _ => self.gesture = None,
+            }
+            match self.clipboard.turn(turn, scene, prepared, clock_get())? {
+                Left::Nothing => (),
+                Left::Dragged => self.gesture = None,
+                Left::Close => app.close(),
+                Left::Key(OPEN, g) => {
+                    if self.document.is_some()
+                        && self.picker.is_none()
+                        && scene.takes_document()
+                        && let Ok(p) = self.connection.pick_document(&g)
+                        && wait_async(
+                            p.handle(),
+                            SIG_READABLE | SIG_PEER_CLOSED,
+                            self.port(),
+                            PICKER,
+                        )
+                        .is_ok()
+                    {
+                        self.picker = Some(p);
                     }
-                    let Some(key) = self.key.take() else { return };
-                    if key == 22 {
-                        if self.publishing.is_none()
-                            && self.picker.is_none()
-                            && let Some(request) = self.export.as_ref().and_then(|f| f())
-                        {
-                            let pending =
-                                self.connection
-                                    .publish_copy(g, &request.name, &request.bytes);
-                            if let Ok(p) = pending
-                                && wait_async(
-                                    p.handle(),
-                                    SIG_READABLE | SIG_PEER_CLOSED,
-                                    self.port(),
-                                    PUBLISH,
-                                )
-                                .is_ok()
-                            {
-                                self.publishing = Some((p, request.completed));
-                            } else {
-                                (request.completed)(false);
-                            }
-                        }
-                        return;
-                    }
-                    if key == 18 {
-                        if self.document.is_some()
-                            && self.picker.is_none()
-                            && scene.takes_document()
-                            && let Ok(p) = self.connection.pick_document(g)
+                }
+                Left::Key(_, g) => {
+                    if self.publishing.is_none()
+                        && self.picker.is_none()
+                        && let Some(request) = self.export.as_ref().and_then(|f| f())
+                    {
+                        let pending =
+                            self.connection
+                                .publish_copy(&g, &request.name, &request.bytes);
+                        if let Ok(p) = pending
                             && wait_async(
                                 p.handle(),
                                 SIG_READABLE | SIG_PEER_CLOSED,
                                 self.port(),
-                                PICKER,
+                                PUBLISH,
                             )
                             .is_ok()
                         {
-                            self.picker = Some(p);
-                        }
-                        return;
-                    }
-                    if self.clipboard.is_none() {
-                        return;
-                    }
-                    let Some(target) = Responder::new(scene, key == 25, key == 27) else {
-                        return;
-                    };
-                    let clip = self.clipboard.as_mut().unwrap();
-                    let sent = if let Some(bytes) = &target.rich {
-                        // Only a validated ClipboardSelection can supply these bytes.
-                        let Ok(snapshot) =
-                            sumi::clipboard::RichSelection::new(&target.selection, bytes, false)
-                        else {
-                            return;
-                        };
-                        if key == 27 {
-                            clip.cut_rich(g, snapshot)
+                            self.publishing = Some((p, request.completed));
                         } else {
-                            clip.copy_rich(g, snapshot)
+                            (request.completed)(false);
                         }
-                    } else {
-                        match key {
-                            6 => clip.copy(g, &target.selection),
-                            27 => clip.cut(g, &target.selection),
-                            _ if target.prefer_rich => clip.paste_rich(g),
-                            _ => clip.paste(g),
-                        }
-                    };
-                    if sent.is_ok() {
-                        self.responder = Some(target)
                     }
                 }
-                _ => (),
             }
-        }
-        fn receive_clipboard(&mut self, scene: &mut Scene, prepared: bool) {
-            use sumi::clipboard::Event;
-            // Fetch is lazy. Selection or secrecy can change after release
-            // without a pointer event or a rebuild of the scene.
-            if prepared
-                || self
-                    .drag
-                    .as_ref()
-                    .is_some_and(|source| !source.unchanged(scene))
-            {
-                self.cancel()
-            }
-            let Some(clip) = &mut self.clipboard else {
-                return;
-            };
-            let target = self.responder.as_ref();
-            let preview = &mut self.preview;
-            let result = {
-                // One incoming message selects exactly one synchronous handler.
-                let ui = std::cell::RefCell::new(&mut *scene);
-                clip.receive_exchange(
-                    self.focus,
-                    deadline_after(TIMEOUT),
-                    |content| target.is_some_and(|t| t.insert(&mut ui.borrow_mut(), content)),
-                    |text, moving| {
-                        !prepared
-                            && preview
-                                .take()
-                                .is_some_and(|p| p.publish(&mut ui.borrow_mut(), text, moving))
-                    },
-                )
-            };
-            match result {
-                Ok(Event::Idle) => (),
-                Ok(Event::Preview(on)) => {
-                    self.preview = if on && !prepared {
-                        drag::Target::preview(scene)
-                    } else {
-                        None
-                    };
-                }
-                Ok(Event::Dropped(_)) => self.preview = None,
-                Ok(Event::DragEnded) => {
-                    // A copy or refusal ends only its matching drag. It
-                    // never authorizes deleting the source selection.
-                    self.held = false;
-                    self.drag = None;
-                }
-                Ok(Event::Moved) => {
-                    if let Some(source) = self.drag.take()
-                        && !self.held
-                        && !prepared
-                    {
-                        source.moved(scene);
-                    }
-                }
-                Ok(event) => {
-                    if let Some(t) = self.responder.take()
-                        && event == Event::Cut
-                    {
-                        t.cut(scene)
-                    }
-                }
-                Err(_) => {
-                    self.clipboard = None;
-                    self.cancel();
-                }
-            }
-            self.arm_clipboard();
+            Ok(())
         }
         pub(super) fn register(&mut self, app: &Dispatcher<()>) -> Result<()> {
             let handlers = handlers(self.document.is_some());
@@ -1293,7 +1225,7 @@ mod guest {
                 }
             });
             if self.session_ending {
-                self.cancel();
+                self.clipboard.cancel();
             }
             self.session_ending
         }
@@ -1303,18 +1235,22 @@ mod guest {
             w: &mut Window,
             app: &mut Dispatcher<()>,
             scene: &mut Scene,
-        ) -> Result<Option<Wire>> {
+        ) -> Result<Option<Next>> {
             self.connection.flush_votes(app)?;
+            // One at a time, so that each finds the window as the one before it left it.
+            if let Some(turn) = self.clipboard.next(clock_get()) {
+                return Ok(Some(Next::Turn(turn)));
+            }
             // Synchronous frame operations may have queued surface events.
             if let Some(event) = w.poll()? {
-                return Ok(Some(event));
+                return Ok(self.arrived(event, scene));
             }
             if !self.window_armed {
                 w.arm(self.port(), WINDOW)?;
                 self.window_armed = true;
             }
             let roots = self.roots.values().map(|r| r.surface.wake_at());
-            let until = roots.fold(w.wake_at(), u64::min);
+            let until = roots.fold(w.wake_at().min(self.clipboard.deadline()), u64::min);
             let Some(key) = self.events.wait(until)? else {
                 return Ok(None);
             };
@@ -1323,16 +1259,19 @@ mod guest {
                 PICKER => {
                     if let Some(p) = self.picker.take()
                         && !app.prepared()
-                        // The app can have asked something since.
-                        && scene.takes_document()
-                        && let Some(handle) = self.document.as_ref()
                         && let Ok(file) = p.finish()
-                        && sumi::document::selected::Selected::read(file)
-                            .and_then(handle)
-                            .is_ok()
                     {
-                        self.cancel();
-                        scene.change_document();
+                        // What was typed before is for the document that is there now.
+                        self.leave(scene, app)?;
+                        // The app can have asked something since.
+                        if scene.takes_document()
+                            && let Some(handle) = self.document.as_ref()
+                            && sumi::document::selected::Selected::read(file)
+                                .and_then(handle)
+                                .is_ok()
+                        {
+                            scene.change_document();
+                        }
                     }
                 }
                 PUBLISH => {
@@ -1345,7 +1284,10 @@ mod guest {
                         r.armed = false;
                     }
                 }
-                CLIPBOARD => self.receive_clipboard(scene, app.prepared()),
+                CLIPBOARD => {
+                    self.clipboard.receive(scene, app.prepared(), clock_get());
+                    self.arm_clipboard()
+                }
                 APPLICATION => {
                     match self.connection.incoming(deadline_after(TIMEOUT))? {
                         Incoming::Work(work)
@@ -1371,7 +1313,7 @@ mod guest {
                             {
                                 sumi::Reply::Handled
                             } else if work.intent == Intent::Documents {
-                                self.cancel();
+                                self.leave(scene, app)?;
                                 match (self.document.as_ref(), work.transfer) {
                                     (Some(handle), Some(file)) if !app.prepared() => {
                                         if scene.takes_document()
@@ -1391,13 +1333,15 @@ mod guest {
                                     _ => sumi::Reply::Unsupported,
                                 }
                             } else {
+                                if work.intent == Intent::Quit {
+                                    self.leave(scene, app)?
+                                }
                                 activate(app, work.intent)
                             };
                             self.connection.complete(work.request, answer)?;
                         }
                         Incoming::Termination(message) => {
-                            self.cancel();
-                            if !app.session_message(message) {
+                            if !self.clipboard.session(message, scene, app, clock_get())? {
                                 return Err(Error::Platform(sumi_proto::BAD_MESSAGE));
                             }
                             use sumi_proto::app::termination::Step;
@@ -1454,19 +1398,12 @@ mod guest {
                         publishing: None,
                         extra_key: PUBLISH,
                         roots: Default::default(),
-                        focus: None,
-                        key: None,
-                        responder: None,
-                        drag: None,
-                        held: false,
-                        preview: None,
                         move_support: false,
-                        clipboard: sumi::clipboard::Clipboard::take(
-                            session,
-                            deadline_after(TIMEOUT),
-                        )
-                        .ok()
-                        .flatten(),
+                        clipboard: Clipboard::new(
+                            sumi::clipboard::Clipboard::take(session, deadline_after(TIMEOUT))
+                                .ok()
+                                .flatten(),
+                        ),
                     };
                     broker.arm_clipboard();
                     (Some(broker), Some(window), launch)
@@ -1592,7 +1529,10 @@ fn run(
         if let Some(c) = &config
             && !broker.as_ref().is_some_and(|b| b.waiting_document)
         {
-            if let Err(error) = draw::draw(w, &mut scene, c, active, &mut redraw, &mut text) {
+            let holds = broker.as_ref().is_some_and(|b| b.holds());
+            if let Err(error) =
+                draw::draw(w, &mut scene, c, (active, holds), &mut redraw, &mut text)
+            {
                 // A failed channel write can report PeerClosed before
                 // the next receive marks the window disconnected.
                 let peer_closed = matches!(error, Error::Platform(PEER_CLOSED));
@@ -1614,7 +1554,11 @@ fn run(
         let event = if let Some(broker) = &mut broker {
             match broker.wait(w, &mut app, &mut scene) {
                 Ok(None) => continue,
-                Ok(Some(event)) => Ok(event),
+                Ok(Some(guest::Next::Turn(turn))) => {
+                    broker.turn(turn, &mut scene, &mut app)?;
+                    continue;
+                }
+                Ok(Some(guest::Next::Event(event))) => Ok(event),
                 Err(_) if !w.connected() && broker.terminal_after_loss(&mut app) => {
                     continue;
                 }
@@ -1642,7 +1586,7 @@ fn run(
             Ok(event)
         };
         if let (Some(broker), Ok(wire)) = (&mut broker, &event) {
-            broker.input(wire, &mut scene, app.prepared());
+            broker.event(wire, &mut scene, &mut app)?;
         }
         if let Ok(wire) = &event {
             auxiliary::picture(&mut scene, wire)
@@ -1822,25 +1766,70 @@ fn deferred_replies_are_bound_to_one_request_and_session_allow_waits_for_commit(
 
 #[cfg(any(test, target_os = "sumi"))]
 impl Scene {
-    // A single batch can hold printable characters, pointer changes and Enter.
-    // The wire decoder checks that edit indices are unique and increasing.
     fn dispatch_input(
         &mut self,
         events: Vec<sumi_proto::window::LocalInput>,
         edits: Vec<sumi_proto::window::Edit>,
     ) -> Result<()> {
+        let look = self.look_at(&events);
+        self.dispatch_seen(events, edits, look)
+    }
+    /// A person presses what the last picture shows, whatever the input before that changes.
+    fn look_at(&self, events: &[sumi_proto::window::LocalInput]) -> seen::Look {
+        let look = |e: &sumi_proto::window::LocalInput| {
+            let (x, y) = e
+                .position
+                .filter(|_| e.kind == sumi_proto::window::BUTTON)?;
+            Some(self.look(x, y))
+        };
+        seen::Look {
+            seen: events.iter().map(look).collect(),
+            rows: self.tree.on_screen(),
+            last: None,
+        }
+    }
+    /// The same for input that had to wait, with what the person saw when it came.
+    fn dispatch_seen(
+        &mut self,
+        events: Vec<sumi_proto::window::LocalInput>,
+        edits: Vec<sumi_proto::window::Edit>,
+        look: seen::Look,
+    ) -> Result<()> {
+        self.tree.look_at(look.rows);
+        let done = self.dispatch(events, edits, &look.seen, look.last);
+        self.tree.look_at(Default::default());
+        done
+    }
+    /// Whether a dialog is open that is newer than this element.
+    fn asks_since(&mut self, last: Id) -> bool {
+        self.renew().is_ok() && self.controls.dialog.is_some_and(|dialog| dialog > last)
+    }
+    fn takes_text(&mut self) -> bool {
+        self.renew_to_type(|v| v.text_handler.is_some()).is_ok()
+            && TextMode::wanted(self) != TextMode::Off
+    }
+    // A single batch can hold printable characters, pointer changes and Enter.
+    // The wire decoder checks that edit indices are unique and increasing.
+    fn dispatch(
+        &mut self,
+        events: Vec<sumi_proto::window::LocalInput>,
+        edits: Vec<sumi_proto::window::Edit>,
+        seen: &[Option<seen::Seen>],
+        last: Option<Id>,
+    ) -> Result<()> {
         use sumi_proto::window::{BUTTON, COMMIT_TEXT, KEY, MOTION, PREEDIT, SCROLL};
         // As in the terminal.
         const WHEEL_LINES: i32 = 3;
-        // A person presses what the last picture shows, whatever the input before that changes.
-        let look = |e: &sumi_proto::window::LocalInput| {
-            let (x, y) = e.position.filter(|_| e.kind == BUTTON)?;
-            Some(self.look(x, y))
-        };
-        let seen: Vec<_> = events.iter().map(look).collect();
         let mut edits = edits.into_iter().peekable();
         for (i, e) in events.into_iter().enumerate() {
-            if let Some(edit) = edits.next_if(|edit| usize::from(edit.index) == i) {
+            let edit = edits.next_if(|edit| usize::from(edit.index) == i);
+            // A release only ends what was pressed before.
+            let press = matches!(e.kind, KEY | BUTTON) && e.value > 0;
+            if press && last.is_some_and(|last| self.asks_since(last)) {
+                continue;
+            }
+            // Without somebody to take the text it is a key as any other.
+            if let Some(edit) = edit.filter(|_| self.takes_text()) {
                 // A paired edit owns the physical key, including Escape
                 // cancelling composition. Only committed text searches rows.
                 if self.popup.is_some() {

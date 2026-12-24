@@ -7,13 +7,29 @@
 //! Nothing is dropped here: when a bound is reached the input goes on without
 //! an answer. It was typed to this window.
 use alloc::collections::VecDeque;
-use sumi_proto::window::{BUTTON, Gesture, KEY, OrderedInput};
+use sumi_proto::window::{BUTTON, Gesture, KEY, LocalInput, OrderedInput};
 
 /// The same as for keys that wait for another window (windowd's kept.rs).
 pub const MAX_KEYS: usize = 64;
 pub const LIMIT_NS: u64 = 2_000_000_000;
 /// Motion and releases count here, so that a wait has a bound in memory too.
 const MAX_EVENTS: usize = 1024;
+
+/// What can wait. A program that has to remember more with its input, such as
+/// what a person saw at a click, has a type of its own for it.
+pub trait Held {
+    /// How much this counts, see [`count`].
+    fn size(&self) -> (usize, usize);
+    /// Something can be asked of the desktop with it.
+    fn is_proof(&self) -> bool;
+}
+/// Presses with repeats, and all events.
+pub fn count(events: &[LocalInput]) -> (usize, usize) {
+    let presses = events.iter().filter(|e| {
+        (e.kind == KEY && matches!(e.value, 1 | 2)) || (e.kind == BUTTON && e.value == 1)
+    });
+    (presses.count(), events.len())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
@@ -22,42 +38,46 @@ pub enum Input {
     /// The proof of the last press of the batch before it.
     Gesture(Gesture),
 }
-impl Input {
-    /// Presses with repeats, and all events.
+impl Held for Input {
     fn size(&self) -> (usize, usize) {
         match self {
-            Self::Batch(b) => {
-                let presses = b.events.iter().filter(|e| {
-                    (e.kind == KEY && matches!(e.value, 1 | 2))
-                        || (e.kind == BUTTON && e.value == 1)
-                });
-                (presses.count(), b.events.len())
-            }
+            Self::Batch(b) => count(&b.events),
             Self::Gesture(_) => (0, 1),
         }
     }
+    fn is_proof(&self) -> bool {
+        matches!(self, Self::Gesture(_))
+    }
 }
 
-#[derive(Default)]
-pub struct Hold {
+pub struct Hold<T = Input> {
     until: Option<u64>,
-    queue: VecDeque<Input>,
+    queue: VecDeque<T>,
     /// Of what is in the queue.
     size: (usize, usize),
 }
-impl Hold {
-    pub fn push(&mut self, input: Input) {
+impl<T> Default for Hold<T> {
+    fn default() -> Self {
+        Self {
+            until: None,
+            queue: VecDeque::new(),
+            size: (0, 0),
+        }
+    }
+}
+impl<T: Held> Hold<T> {
+    pub fn push(&mut self, input: T) {
         let (presses, events) = input.size();
         self.size = (self.size.0 + presses, self.size.1 + events);
         self.queue.push_back(input);
     }
     /// The next input, unless it waits. A bound that is reached ends the wait
     /// here: then `waits` is false although no answer came.
-    pub fn take(&mut self, now: u64) -> Option<Input> {
+    pub fn take(&mut self, now: u64) -> Option<T> {
         self.take_if(now, |_| true)
     }
     /// The same, but the next input stays where it is if `wanted` says no.
-    pub fn take_if(&mut self, now: u64, wanted: impl FnOnce(&Input) -> bool) -> Option<Input> {
+    pub fn take_if(&mut self, now: u64, wanted: impl FnOnce(&T) -> bool) -> Option<T> {
         let over = self.until.is_some_and(|until| now >= until)
             || self.size.0 > MAX_KEYS
             || self.size.1 > MAX_EVENTS;
@@ -83,13 +103,17 @@ impl Hold {
     pub fn waits(&self) -> bool {
         self.until.is_some()
     }
+    /// Nothing is left to take, now or later.
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
     /// Leaves out the proofs, so that nothing more can be asked with them.
     pub fn drop_proofs(&mut self) {
-        self.queue.retain(|i| matches!(i, Input::Batch(_)));
+        self.queue.retain(|i| !i.is_proof());
         self.size = self
             .queue
             .iter()
-            .map(Input::size)
+            .map(Held::size)
             .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     }
     /// Call `take` then, also if nothing else happens.

@@ -74,6 +74,57 @@ fn a_click_in_a_list_is_for_the_row_on_screen() {
         }
     }
 }
+/// Input that waits for something keeps what the person saw when it came.
+#[test]
+fn a_click_that_waits_is_for_the_rows_of_its_moment() {
+    let s = english();
+    for shown in [true, false] {
+        let mut t = window(1..=30).build();
+        lay_out(&mut t, &s);
+        // A window that is told nothing of its pictures goes by the one painted last.
+        let picture = |t: &mut Tree| {
+            if shown {
+                show(t, &s)
+            } else {
+                paint(t, &s, 1, true);
+            }
+        };
+        picture(&mut t);
+        let y = place(&t, 2);
+        let then = t.on_screen();
+        let turned: Vec<Id> = (1..=30).rev().collect();
+        change(&mut t, true, &turned, &s);
+        picture(&mut t);
+        assert_eq!(t.row_at(2, 9, y), Some(28));
+        t.look_at(then);
+        assert_eq!(click(&mut t, y), Some(3));
+        t.look_at(OnScreen::default());
+        lay_out(&mut t, &s);
+        assert_eq!(t.row_at(2, 9, y), Some(28));
+    }
+}
+/// "This" is what the person sees now, also for a command that had to wait.
+#[test]
+fn a_list_that_came_on_screen_meanwhile_was_shown() {
+    let s = english();
+    let mut t = part(
+        1,
+        Kind::Column,
+        "",
+        vec![part(3, Kind::Label, "Notes", vec![])],
+    )
+    .build();
+    lay_out(&mut t, &s);
+    show(&mut t, &s);
+    let then = t.on_screen();
+    t = window(1..=30).rebuild(&mut t);
+    lay_out(&mut t, &s);
+    show(&mut t, &s);
+    t.look_at(then);
+    assert!(t.was_shown(2));
+    paint(&t, &s, 1, true);
+    assert!(t.was_shown(2));
+}
 #[test]
 fn a_picture_counts_from_when_it_is_on_screen() {
     let s = english();
