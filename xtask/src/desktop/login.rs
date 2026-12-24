@@ -218,6 +218,12 @@ pub(crate) fn check_machine(
         alternate: None,
         size: (1, 1),
     };
+    // The same place as it was before the drag.
+    let no_indicator = qemu::PixelMatch {
+        reference: qemu::PixelSource::Screenshot(&before),
+        from: (5, 60),
+        ..indicator
+    };
     let cancel = dir.join("cancel.ppm");
     let dropped = dir.join("dropped.ppm");
     let drag = shot("drag");
@@ -546,8 +552,11 @@ pub(crate) fn check_machine(
         Monitor("sendkey esc"),
         Pause(230),
         Monitor("mouse_button 0"),
-        Pause(330),
-        snapshot(&cancel),
+        Within(4),
+        Screendump {
+            capture: &cancel,
+            wait_for: Some(no_indicator),
+        },
         Monitor("mouse_move 114 78"),
         Monitor("mouse_button 1"),
         Pause(240),
