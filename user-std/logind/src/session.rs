@@ -151,10 +151,10 @@ impl Logind {
                     "a session's view: cannot look up what is bound: {}",
                     StatusName(s)
                 ));
-                return view::keeps(|_| Vec::new()).0;
+                return view::keeps(&[]).0;
             }
         };
-        let (kept, missing) = view::keeps(|_| bound.clone());
+        let (kept, missing) = view::keeps(&bound);
         for &path in &missing {
             if self.missing.insert(path) {
                 self.say(format_args!("sessions' views lack {path} (not bound)"));

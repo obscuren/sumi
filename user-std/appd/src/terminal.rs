@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn a_terminal_starts_without_the_services_that_are_not_there() {
         use sumi_config::session_view::{OPTIONAL, bound};
-        let (kept, missing) = bound(VIEW, |_| Vec::new());
+        let (kept, missing) = bound(VIEW, &[]);
         assert_eq!(
             missing,
             ["/svc/privilege", "/svc/net", "/svc/dns", "/svc/llm"]

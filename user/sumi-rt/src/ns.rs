@@ -351,9 +351,9 @@ pub fn bind_scope(conn: Handle, scope: &str, deadline_ns: u64) -> Result<Handle,
     }
 }
 
-/// The names in the directory `dir` of the view `view`, for
-/// `sumi_config::session_view::bound_or_all`, which asks what is bound now. The directory must be
-/// opened and read by `deadline_ns`.
+/// The names in the directory `dir` of the view `view`: what is bound there now, for a program
+/// that makes a view (`sumi_config::session_view`). The directory must be opened and read by
+/// `deadline_ns`.
 pub fn names_in(view: Handle, dir: &str, deadline_ns: u64) -> Result<Vec<String>, Status> {
     let (conn, _) = open(view, dir, 0, deadline_ns)?;
     let entries = read_dir(conn, deadline_ns);

@@ -92,14 +92,10 @@ pub const OPTIONAL: &[(&str, &str)] = &[
 pub const VIEW_QUOTA_PAGES: u64 = 16;
 
 /// Which of `paths` a view can keep now, and which of [`OPTIONAL`] it cannot: those whose name
-/// `names_in` does not list in `/svc`. A view keeps only what is bound when it is made, and
+/// is not in `bound`, the names in `/svc`. A view keeps only what is bound when it is made, and
 /// `nsd` refuses the whole view for one path that is not. So a service that is missing or down
 /// costs a session that service and no more. A path that is not optional is always kept.
-pub fn bound<'a>(
-    paths: &[&'a str],
-    names_in: impl Fn(&str) -> Vec<String>,
-) -> (Vec<&'a str>, Vec<&'static str>) {
-    let bound = names_in("/svc");
+pub fn bound<'a>(paths: &[&'a str], bound: &[String]) -> (Vec<&'a str>, Vec<&'static str>) {
     let missing: Vec<&'static str> = OPTIONAL
         .iter()
         .filter(|&&(name, path)| paths.contains(&path) && !bound.iter().any(|n| n == name))
@@ -114,8 +110,8 @@ pub fn bound<'a>(
 }
 
 /// [`bound`] for a session's view, [`KEEP`].
-pub fn keeps(names_in: impl Fn(&str) -> Vec<String>) -> (Vec<&'static str>, Vec<&'static str>) {
-    bound(KEEP, names_in)
+pub fn keeps(names: &[String]) -> (Vec<&'static str>, Vec<&'static str>) {
+    bound(KEEP, names)
 }
 
 /// [`bound`] where looking can fail. Then all of `paths` are kept and none is missing, and the
@@ -127,7 +123,7 @@ pub fn bound_or_all<'a, E>(
 ) -> (Vec<&'a str>, Vec<&'static str>, Option<E>) {
     match names_in("/svc") {
         Ok(names) => {
-            let (kept, missing) = bound(paths, |_| names.clone());
+            let (kept, missing) = bound(paths, &names);
             (kept, missing, None)
         }
         Err(e) => (paths.to_vec(), Vec::new(), Some(e)),

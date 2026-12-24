@@ -3663,7 +3663,7 @@ fn session_keeps_sys_and_bin() {
     use session_view::{KEEP, OPTIONAL, keeps};
     assert!(KEEP.contains(&"/sys") && KEEP.contains(&"/bin"), "{KEEP:?}");
     // Neither is optional: with nothing bound in `/svc`, and with everything.
-    let (bare, missing) = keeps(|_| Vec::new());
+    let (bare, missing) = keeps(&[]);
     assert_eq!(
         bare,
         [
@@ -3690,19 +3690,16 @@ fn session_keeps_sys_and_bin() {
             "/svc/llm"
         ]
     );
-    let (all, missing) = keeps(|dir| {
-        assert_eq!(dir, "/svc", "the one directory looked up");
-        let names = [
-            "accounts",
-            "privilege",
-            "devices",
-            "log",
-            "net",
-            "dns",
-            "llm",
-        ];
-        names.iter().map(|n| n.to_string()).collect()
-    });
+    let names = [
+        "accounts",
+        "privilege",
+        "devices",
+        "log",
+        "net",
+        "dns",
+        "llm",
+    ];
+    let (all, missing) = keeps(&names.map(String::from));
     assert_eq!(all, KEEP);
     assert!(missing.is_empty());
     for (i, a) in KEEP.iter().enumerate() {
@@ -3779,7 +3776,7 @@ fn the_desktop_view_is_a_sessions_and_two_nodes_more() {
 fn a_path_that_is_not_bound_is_left_out() {
     use session_view::{DESKTOP_VIEW, OPTIONAL, bound};
     let optional = |path: &&str| OPTIONAL.iter().any(|(_, optional)| optional == path);
-    let (kept, missing) = bound(DESKTOP_VIEW, |_| Vec::new());
+    let (kept, missing) = bound(DESKTOP_VIEW, &[]);
     let (left_out, stay): (Vec<_>, Vec<_>) = DESKTOP_VIEW.iter().copied().partition(optional);
     assert_eq!(kept, stay);
     // In the order of `OPTIONAL`, and only what this view would keep.
@@ -3789,14 +3786,12 @@ fn a_path_that_is_not_bound_is_left_out() {
         ["/svc/privilege", "/svc/net", "/svc/dns", "/svc/llm"]
     );
     // One service down: that one alone.
-    let (kept, missing) = bound(DESKTOP_VIEW, |dir| {
-        assert_eq!(dir, "/svc");
-        ["net", "dns", "privilege"].map(String::from).into()
-    });
+    let names = ["net", "dns", "privilege"].map(String::from);
+    let (kept, missing) = bound(DESKTOP_VIEW, &names);
     assert_eq!(missing, ["/svc/llm"]);
     assert_eq!(kept.len(), DESKTOP_VIEW.len() - 1);
     // Nothing optional, nothing left out.
-    assert_eq!(bound(&["/home"], |_| Vec::new()), (vec!["/home"], vec![]));
+    assert_eq!(bound(&["/home"], &[]), (vec!["/home"], vec![]));
 }
 
 /// Phase 10 stage 3 (Task 13, decision C8): a session keeps `/etc` and `/var` (`kurafsd`'s)
@@ -3809,7 +3804,7 @@ fn session_keeps_etc_and_var() {
     for path in ["/etc", "/var"] {
         assert!(KEEP.contains(&path), "{path}");
         assert!(!OPTIONAL.iter().any(|&(_, p)| p == path), "{path}");
-        assert!(keeps(|_| Vec::new()).0.contains(&path), "{path}");
+        assert!(keeps(&[]).0.contains(&path), "{path}");
     }
     for text in [
         include_str!("../../../user/conf/services.conf"),

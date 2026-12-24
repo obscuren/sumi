@@ -428,7 +428,7 @@ impl Shared {
                 );
                 Vec::new()
             });
-            let (mut keep, _) = session_view::keeps(|_| bound.clone());
+            let (mut keep, _) = session_view::keeps(&bound);
             keep.extend_from_slice(session_view::ROOT_EXTRA);
             let quota = quota_create(VIEW_QUOTA_PAGES).map_err(|e| format!("quota: {e:?}"))?;
             let token = handle_duplicate(quota, rights::READ).map_err(|e| {
