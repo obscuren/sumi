@@ -4,6 +4,8 @@ pub use background::Background;
 mod batches;
 #[cfg(any(test, target_os = "sumi"))]
 mod drag;
+#[cfg(any(test, target_os = "sumi"))]
+mod draw;
 #[cfg(test)]
 mod menu_input;
 #[cfg(test)]
@@ -837,9 +839,7 @@ mod guest {
             activation::{Connection, Incoming},
         },
     };
-    use sumi_rt::{
-        Handle, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, deadline_after, wait_async,
-    };
+    use sumi_rt::{Handle, SIG_PEER_CLOSED, SIG_READABLE, deadline_after, wait_async};
     use sumi_window::{Event as Wire, Window};
 
     const WINDOW: u64 = 1;
@@ -1273,12 +1273,10 @@ mod guest {
                 w.arm(self.port(), WINDOW)?;
                 self.window_armed = true;
             }
-            let retry = self.roots.values().any(|r| r.surface.needs_pump());
-            let key = match self.events.wait(if retry { 0 } else { WAIT_FOREVER }) {
-                Ok(Some(key)) => key,
-                Ok(None) => return Ok(None),
-                Err(sumi_rt::Error::TimedOut) if retry => return Ok(None),
-                Err(error) => return Err(error.into()),
+            let roots = self.roots.values().map(|r| r.surface.wake_at());
+            let until = roots.fold(w.wake_at(), u64::min);
+            let Some(key) = self.events.wait(until)? else {
+                return Ok(None);
             };
             match key {
                 WINDOW => self.window_armed = false,
@@ -1551,7 +1549,7 @@ fn run(
         if let Some(c) = &config
             && !broker.as_ref().is_some_and(|b| b.waiting_document)
         {
-            if let Err(error) = auxiliary::draw(w, &mut scene, c, active, &mut redraw, &mut text) {
+            if let Err(error) = draw::draw(w, &mut scene, c, active, &mut redraw, &mut text) {
                 // A failed channel write can report PeerClosed before
                 // the next receive marks the window disconnected.
                 let peer_closed = matches!(error, Error::Platform(PEER_CLOSED));
@@ -1591,7 +1589,7 @@ fn run(
                     w.arm(events.port(), 1)?;
                     direct_armed = true;
                 }
-                if events.wait(sumi_rt::WAIT_FOREVER)?.is_some() {
+                if events.wait(w.wake_at())?.is_some() {
                     direct_armed = false;
                 }
                 Ok(None)

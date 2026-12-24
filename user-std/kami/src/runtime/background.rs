@@ -100,13 +100,17 @@ impl Events {
         })
     }
 
+    /// The key of what is ready. `None` sends the loop round again: a result came in, or it is
+    /// `until`, when a window asks again for what was refused.
     pub(super) fn wait(&mut self, until: u64) -> Result<Option<u64>, sumi_rt::Error> {
-        match self.inbox.wait(until)? {
-            Wake::Ready(key) => Ok(Some(key)),
-            Wake::Message(result) => {
+        match self.inbox.wait(until) {
+            Ok(Wake::Ready(key)) => Ok(Some(key)),
+            Ok(Wake::Message(result)) => {
                 self.slot.ready = Some(result);
                 Ok(None)
             }
+            Err(sumi_rt::Error::TimedOut) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 }
