@@ -716,8 +716,8 @@ impl DesktopBudget {
                 10_056
             } else {
                 // Bound both scripted images by the larger concurrent
-                // client set. The tray exercise adds one panel job.
-                6_984 + 1_024
+                // client set: windowtest and appd of the desktop image.
+                4_920 + 3_584
             },
         }
     }
@@ -1767,6 +1767,14 @@ fn validate_desktop(
     guest: crate::guest::Guest,
     local: bool,
 ) -> Result<(), String> {
+    if which == Ramdisk::Desktop {
+        let (_, second) = made_sys
+            .iter()
+            .find(|(path, _)| path == "etc/services.conf")
+            .ok_or("missing system service configuration")?;
+        let second = std::str::from_utf8(second).map_err(|e| e.to_string())?;
+        desktop::check_tray_start(initrd, second, guest)?;
+    }
     if which == Ramdisk::Graphical {
         let first = sumi_initrd::Archive::new(initrd)
             .find("etc/services.conf")
@@ -2298,7 +2306,7 @@ mod tests {
                     };
                     if which == Ramdisk::Terminal {
                         assert_eq!(clients, 6_984);
-                        assert_eq!(clients + 1_024, budget.clients);
+                        assert!(clients <= budget.clients);
                     } else {
                         assert_eq!(clients, budget.clients);
                     }
@@ -2333,8 +2341,6 @@ mod tests {
                                 }
                             } else if guest == crate::guest::Guest::Arm {
                                 96_000
-                            } else if gpu {
-                                93_000
                             } else {
                                 94_000
                             }

@@ -2214,8 +2214,9 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
             } else if node.name == "appd" {
                 assert!(live);
                 assert_eq!(node.ns, ["/boot", "/bin", "/tmp", "/admin/window/admission", "/admin/display/consent"]);
-                // The tray exercise adds a panel job to the isolated launcher (K2).
-                assert_eq!(exact(node.limits.frames), 3088);
+                // Room for the tray's start beside Meter and the panel (K2). The rule is in
+                // desktop-clients.conf, and xtask checks it with the sizes in the image.
+                assert_eq!(exact(node.limits.frames), 3584);
                 assert_eq!(exact(node.limits.kernel_bytes), 11 << 20);
             } else {
                 for keep in &node.ns {
@@ -3567,9 +3568,9 @@ fn consoles_fit_the_memory() {
     const OTHERS_MIN: u64 = 16384;
     // xtask's DesktopBudget::floor for the 512 MiB scripted profiles without
     // VirtIO GPU: 32,768 console frames, 4,096 devd, 16,384 dispd, 13,570
-    // windowd, 8,008 for the larger client set (desktop), and 16,384 spare.
+    // windowd, 8,504 for the larger client set (desktop), and 16,384 spare.
     // The runner checks the generated profiles and the actual boot's floor.
-    const SCRIPTED_DESKTOP_FRAMES: u64 = 91_210;
+    const SCRIPTED_DESKTOP_FRAMES: u64 = 91_706;
     for (name, text) in [
         ("desktop.conf", DESKTOP_CONFIG),
         ("terminal.conf", TERMINAL_CONFIG),
