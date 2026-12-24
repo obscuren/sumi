@@ -140,6 +140,8 @@
 //! - `create_volume`, `create`, `set_mode`, `set_owner`, `set_mtime`, `rename` to a free name:
 //!   `Normal`, meta R.
 //! - `write`, `set_size` to a larger size: `Normal`, meta R + ceil(max(P, B) / 15), data B.
+//! - `replace_contents`: `Normal`, meta R + ceil(N / 15) + ceil(E / 100), data N, with N the
+//!   pages of the new contents (all of them: data.rs "Replacing") and E = the file's extents.
 //! - `unlink`: `Freeing`, meta R + ceil(E / 100), E = the file's extents (0 for a directory).
 //! - `rename` over a name: `Freeing`, meta R + ceil(E / 100), E = the replaced file's extents (0
 //!   for a directory).

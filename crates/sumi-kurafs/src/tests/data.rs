@@ -1,19 +1,21 @@
 //! File data (Task 7): reads, writes and `set_size` against a model; inline files, big and small
-//! extents, holes, the zeros after a cut, all-or-nothing writes; and how file data is let go: a
-//! service volume's wiped, a removed volume's freed in the background. Pools of 64 MiB unless a
-//! test says otherwise.
+//! extents, holes, the zeros after a cut, all-or-nothing writes and replacements; and how file
+//! data is let go: a service volume's wiped, a removed volume's freed in the background. Pools of
+//! 64 MiB unless a test says otherwise.
 
 use super::check::clean;
 use super::pool::{MIB, S, allocated, allocation_matches, copies, opts, tkey, verify_kept_roots};
+use super::space;
 use super::volume::ROOT;
 use crate::chunks::ChunkKind;
 use crate::format::BlockPtr;
 use crate::pool::Pool;
+use crate::quota::Limits;
 use crate::sim::{Rng, SimDisk};
 use crate::volume::VOLUME_FREE_PER_COMMIT;
 use crate::{
     BIG, BLOCK, Damage, DamageKind, Disk, Error, Event, INLINE_MAX, MAX_FILE, Mode, ObjId, ObjKind,
-    ROOT_OBJ, VolId, VolumeKind,
+    Owner, ROOT_OBJ, SnapshotKind, SnapshotRequest, Stat, VolId, VolumeKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::format;
@@ -59,6 +61,8 @@ fn generation_never_wraps_into_an_existing_identity() {
     p.commit(S).unwrap();
     assert_eq!(p.set_size(v, f, 1, S), Err(Error::TooBig));
     assert_eq!(p.write(v, f, 0, b"x", S), Err(Error::TooBig));
+    assert_eq!(p.replace_contents(v, f, b"x", S), Err(Error::TooBig));
+    assert_eq!(p.replace_contents(v, f, b"", S), Err(Error::TooBig));
     assert_eq!(p.write(v, f, 0, b"", S), Ok(0));
     assert_eq!(p.stat(v, f).unwrap().data_gen, u64::MAX);
     assert!(!p.dirty());
@@ -432,6 +436,396 @@ fn writes_are_all_or_nothing() {
     assert_eq!(contents(&mut p, v, f), Vec::<u8>::new());
 }
 
+/// The sizes a replacement is tried with: around every edge of how a file is kept, and the most
+/// one save carries.
+const REPLACED_BY: [u64; 7] = [
+    0,
+    1,
+    INLINE_MAX as u64,
+    INLINE_MAX as u64 + 1,
+    PAGE,
+    PAGE + 1,
+    96 * KIB,
+];
+
+#[test]
+fn replacing_changes_everything_but_who_and_what_the_file_is() {
+    // Every old file (empty, inline, small extents, one BIG extent, 24 of them) by every new
+    // size, with and without changes of the same file since the last commit.
+    let owner = Owner {
+        uid: 501,
+        gid: 20,
+        mode: 0o640,
+    };
+    for old in [0, 100, 5000, WINDOW, 3 * MIB] {
+        for new in REPLACED_BY {
+            for dirty in [false, true] {
+                let what = format!("{old} bytes by {new}, dirty {dirty}");
+                let (mut p, v) = pool(32 * MIB, VolumeKind::File);
+                let f = p
+                    .create(v, ROOT_OBJ, b"f", ObjKind::File, owner, S)
+                    .unwrap();
+                let other = file(&mut p, v, "other", S);
+                p.write(v, f, 0, &body(1, old), S).unwrap();
+                p.write(v, other, 0, &body(2, 9000), S).unwrap();
+                p.commit(2 * S).unwrap();
+                if dirty {
+                    // In the middle (of a BIG extent's window, where there is one) and past the
+                    // end.
+                    p.write(v, f, old / 2, b"changed", 3 * S).unwrap();
+                    p.write(v, f, old + 6000, b"longer", 3 * S).unwrap();
+                }
+                let before = p.stat(v, f).unwrap();
+                let bytes = body(3, new);
+                let writes = p.disk_mut().writes();
+                p.replace_contents(v, f, &bytes, 4 * S).unwrap();
+                assert_eq!(
+                    p.disk_mut().writes(),
+                    writes,
+                    "{what}: only a commit writes"
+                );
+                let want = Stat {
+                    size: new,
+                    mtime_ns: 4 * S,
+                    ctime_ns: 4 * S,
+                    data_gen: before.data_gen + 1,
+                    ..before
+                };
+                assert_eq!((want.uid, want.gid, want.mode), (501, 20, 0o640), "{what}");
+                assert_eq!(p.stat(v, f), Ok(want), "{what}");
+                assert!(contents(&mut p, v, f) == bytes, "{what}: before the commit");
+                p.commit(5 * S).unwrap();
+                assert_eq!(p.overruns(), 0, "{what}");
+                assert_eq!(p.stat(v, f), Ok(want), "{what}: committed");
+                assert!(contents(&mut p, v, f) == bytes, "{what}: committed");
+                // It is kept as any file of its size: inline, or a block for each page.
+                let inline = new <= INLINE_MAX as u64;
+                let blocks = if inline { 0 } else { new.div_ceil(PAGE) };
+                assert_eq!(shape(&mut p, v, f).len() as u64, blocks, "{what}");
+                let item = p.inline_bytes(v, f).unwrap();
+                assert_eq!(item, (inline && new > 0).then(|| bytes.clone()), "{what}");
+                let mut p = reopen(p);
+                assert_eq!(p.lookup(v, ROOT_OBJ, b"f"), Ok(Some(f)), "{what}");
+                assert_eq!(p.stat(v, f), Ok(want), "{what}: reopened");
+                assert!(contents(&mut p, v, f) == bytes, "{what}: reopened");
+                assert!(contents(&mut p, v, other) == body(2, 9000), "{what}");
+                clean(&mut p, &what);
+            }
+        }
+    }
+}
+
+#[test]
+fn replacing_by_the_same_bytes_or_by_nothing_is_a_change() {
+    // Unlike a write of nothing or a cut to the same size: who replaces a file has saved it.
+    let (mut p, v) = pool(32 * MIB, VolumeKind::File);
+    let f = file(&mut p, v, "f", S);
+    let bytes = body(1, 5000);
+    let mut t = 2 * S;
+    let mut generation = p.stat(v, f).unwrap().data_gen;
+    for data in [&bytes[..], &bytes, &[], &[]] {
+        p.replace_contents(v, f, data, t).unwrap();
+        generation += 1;
+        p.commit(t).unwrap();
+        let st = p.stat(v, f).unwrap();
+        assert_eq!((st.data_gen, st.mtime_ns, st.ctime_ns), (generation, t, t));
+        assert_eq!(contents(&mut p, v, f), data);
+        t += S;
+    }
+    // Several between two commits: each counts, the last one stands.
+    for seed in 0..5 {
+        p.replace_contents(v, f, &body(seed, 9000 - u64::from(seed)), t)
+            .unwrap();
+    }
+    assert_eq!(p.stat(v, f).unwrap().data_gen, generation + 5);
+    p.commit(t).unwrap();
+    assert_eq!(p.overruns(), 0);
+    let mut p = checked(p, "several between two commits");
+    assert_eq!(contents(&mut p, v, f), body(4, 8996));
+}
+
+#[test]
+fn nothing_of_the_old_contents_comes_back() {
+    // Growing a replaced file reads zeros after the new bytes, whatever the old one held there:
+    // in the same page, in the same window, in later ones; before a commit and after it.
+    for old in [900, 3 * PAGE, 2 * WINDOW] {
+        for new in [0, 10, 5000] {
+            for committed in [false, true] {
+                let what = format!("{old} by {new}, committed {committed}");
+                let (mut p, v) = pool(32 * MIB, VolumeKind::File);
+                let f = file(&mut p, v, "f", S);
+                p.write(v, f, 0, &body(1, old), S).unwrap();
+                p.commit(2 * S).unwrap();
+                p.replace_contents(v, f, &body(2, new), 3 * S).unwrap();
+                if committed {
+                    p.commit(3 * S).unwrap();
+                }
+                p.set_size(v, f, 3 * WINDOW, 4 * S).unwrap();
+                let mut want = body(2, new);
+                want.resize(3 * WINDOW as usize, 0);
+                assert!(contents(&mut p, v, f) == want, "{what}");
+                p.commit(5 * S).unwrap();
+                assert_eq!(p.overruns(), 0, "{what}");
+                let mut p = checked(p, &what);
+                assert!(contents(&mut p, v, f) == want, "{what}: reopened");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_damaged_file_can_be_replaced() {
+    // Nothing of the old contents is read, so a file whose data is lost can be saved over.
+    let (mut p, v) = pool(32 * MIB, VolumeKind::File);
+    let f = file(&mut p, v, "f", S);
+    p.write(v, f, 0, &body(1, WINDOW + 5000), S).unwrap();
+    p.commit(2 * S).unwrap();
+    for (_, e) in p.file_extents(v, f).unwrap() {
+        for at in copies(&p, &e) {
+            p.disk_mut().corrupt(at * BLOCK as u64 + 9, &[0xFF]);
+        }
+    }
+    assert!(p.read(v, f, 0, &mut [0; 8]).is_err());
+    let bytes = body(2, 70 * KIB);
+    p.replace_contents(v, f, &bytes, 3 * S).unwrap();
+    assert!(contents(&mut p, v, f) == bytes);
+    p.commit(4 * S).unwrap();
+    let mut p = reopen(p);
+    assert!(contents(&mut p, v, f) == bytes);
+}
+
+#[test]
+fn a_folder_is_refused() {
+    let (mut p, v) = pool(32 * MIB, VolumeKind::File);
+    let f = file(&mut p, v, "f", S);
+    p.commit(S).unwrap();
+    let root = p.stat(v, ROOT_OBJ).unwrap();
+    for data in [&b"x"[..], b""] {
+        assert_eq!(
+            p.replace_contents(v, ROOT_OBJ, data, 2 * S),
+            Err(Error::IsDir)
+        );
+        assert_eq!(
+            p.replace_contents(v, ObjId(999), data, 2 * S),
+            Err(Error::NotFound)
+        );
+    }
+    assert_eq!(p.stat(v, ROOT_OBJ), Ok(root));
+    assert!(!p.dirty());
+    let mut p = Pool::open(p.into_disk(), Mode::ReadOnly).unwrap();
+    assert_eq!(p.replace_contents(v, f, b"x", 3 * S), Err(Error::ReadOnly));
+}
+
+#[test]
+fn replacing_leaves_snapshots_and_clones_alone() {
+    // Old files the replacement lets go of extent by extent (BIG and small ones, 32 at most) and
+    // as a range split off the tree (more), each shared with a clone and held by a snapshot.
+    for (name, pages, gap) in [
+        ("whole", 40, 1),
+        ("32", 32, 2),
+        ("33", 33, 2),
+        ("300", 300, 2),
+    ] {
+        for new in [0, 100, 96 * KIB] {
+            let what = format!("{name} by {new}");
+            let (mut p, v) = pool(POOL, VolumeKind::File);
+            let f = file(&mut p, v, "f", S);
+            for i in 0..pages {
+                p.write(v, f, i * gap * PAGE, &body(i as u8, PAGE), S)
+                    .unwrap();
+                if i % 64 == 63 {
+                    p.commit(S).unwrap();
+                }
+            }
+            p.commit(2 * S).unwrap();
+            let old = contents(&mut p, v, f);
+            let g = p.clone_file(v, f, ROOT_OBJ, b"g", ROOT, 3 * S).unwrap();
+            let point = p
+                .create_snapshot_set(
+                    SnapshotRequest {
+                        members: &[v],
+                        principal: 501,
+                        set: [4; 16],
+                        kind: SnapshotKind::Manual,
+                        utc_ns: Some(4 * S),
+                        bucket: 0,
+                        label: b"",
+                    },
+                    4 * S,
+                    || Ok([5; 16]),
+                )
+                .unwrap()
+                .members[0];
+            let saved = |p: &mut Pool<SimDisk>, o: ObjId| {
+                let reader = p.open_snapshot(point).unwrap();
+                let mut buf = vec![0; old.len() + 1];
+                assert_eq!(p.snapshot_read(&reader, o, 0, &mut buf), Ok(old.len()));
+                buf.truncate(old.len());
+                assert!(buf == old, "{what}: the snapshot of {o:?}");
+            };
+            let bytes = body(0xA5, new);
+            p.replace_contents(v, f, &bytes, 5 * S).unwrap();
+            // Before the commit, after it, and while later commits let go of a split range.
+            for round in 0..60 {
+                assert!(contents(&mut p, v, f) == bytes, "{what}: {round}");
+                assert!(contents(&mut p, v, g) == old, "{what}: the clone, {round}");
+                saved(&mut p, f);
+                p.commit((6 + round) * S).unwrap();
+                assert_eq!(p.overruns(), 0, "{what}: {round}");
+                if !p.has_background_work() && round > 1 {
+                    break;
+                }
+            }
+            assert!(!p.has_background_work(), "{what}");
+            // The clone replaced too: the snapshot alone still has the old bytes.
+            p.replace_contents(v, g, &bytes, 70 * S).unwrap();
+            for round in 0..60 {
+                p.commit((71 + round) * S).unwrap();
+                assert_eq!(p.overruns(), 0, "{what}: {round}");
+            }
+            let mut p = reopen(p);
+            assert!(
+                contents(&mut p, v, g) == bytes,
+                "{what}: the clone replaced"
+            );
+            saved(&mut p, f);
+            saved(&mut p, g);
+            clean(&mut p, &what);
+        }
+    }
+}
+
+/// [`Pool::replace_contents`] refused for room: the error, and nothing changed.
+fn replacement_refused(p: &mut Pool<SimDisk>, v: VolId, o: ObjId, len: u64, what: &str) {
+    let (st, old) = (p.stat(v, o).unwrap(), contents(p, v, o));
+    let (held, dirty) = (p.store.space().reserved(), p.dirty_blocks());
+    let now = st.mtime_ns + S;
+    assert_eq!(
+        p.replace_contents(v, o, &body(0x77, len), now),
+        Err(Error::NoSpace),
+        "{what}: {len} bytes"
+    );
+    assert!(!p.is_failed(), "{what}");
+    assert_eq!(p.stat(v, o), Ok(st), "{what}: {len} bytes");
+    assert!(contents(p, v, o) == old, "{what}: {len} bytes");
+    assert_eq!(p.store.space().reserved(), held, "{what}: {len} bytes");
+    assert_eq!(p.dirty_blocks(), dirty, "{what}: {len} bytes");
+}
+
+#[test]
+fn a_replacement_that_does_not_fit_changes_nothing() {
+    // The volume at its quota.
+    let (mut p, v) = pool(32 * MIB, VolumeKind::File);
+    let f = file(&mut p, v, "f", S);
+    p.write(v, f, 0, &body(1, 20 * PAGE), S).unwrap();
+    p.commit(2 * S).unwrap();
+    let set = |p: &mut Pool<SimDisk>, limit| {
+        let limits = Limits {
+            limit,
+            ..Default::default()
+        };
+        p.set_limits(v, limits, 3 * S).unwrap()
+    };
+    let charged = set(&mut p, 0).charged();
+    set(&mut p, charged);
+    replacement_refused(&mut p, v, f, 24 * PAGE, "quota");
+    assert!(p.take_quota_refusal());
+    // With changes of the file not committed yet, which stay.
+    p.write(v, f, 100, b"typed", 4 * S).unwrap();
+    replacement_refused(&mut p, v, f, 24 * PAGE, "quota, dirty");
+    p.commit(5 * S).unwrap();
+    let mut want = body(1, 20 * PAGE);
+    want[100..105].copy_from_slice(b"typed");
+    let mut p = reopen(p);
+    assert!(contents(&mut p, v, f) == want);
+    // The old contents make room for as many new ones: they are not charged twice.
+    want = body(2, 20 * PAGE);
+    p.replace_contents(v, f, &want, 6 * S).unwrap();
+    p.commit(6 * S).unwrap();
+    // Over a lowered limit, one that takes less still goes through.
+    assert!(set(&mut p, charged / 2).over_limit());
+    want.truncate(15 * BLOCK);
+    p.replace_contents(v, f, &want, 7 * S).unwrap();
+    p.commit(7 * S).unwrap();
+    // A snapshot goes on holding the old contents, so now they are.
+    set(&mut p, 0);
+    let request = SnapshotRequest {
+        members: &[v],
+        principal: 501,
+        set: [4; 16],
+        kind: SnapshotKind::Manual,
+        utc_ns: Some(8 * S),
+        bucket: 0,
+        label: b"",
+    };
+    p.create_snapshot_set(request, 8 * S, || Ok([5; 16]))
+        .unwrap();
+    let charged = set(&mut p, 0).charged();
+    set(&mut p, charged + 10 * PAGE);
+    replacement_refused(&mut p, v, f, 15 * PAGE, "quota, snapshot");
+    let mut p = reopen(p);
+    assert!(contents(&mut p, v, f) == want);
+    clean(&mut p, "quota");
+
+    // The pool full, to the last block a normal call may take.
+    let mut t = S;
+    let (mut p, v) = space::pool(&mut t);
+    let files = space::fill(&mut p, v, "big", WINDOW, 8, &mut t);
+    space::fill(&mut p, v, "page", PAGE, 8, &mut t);
+    let small = space::fill(&mut p, v, "none", 0, 8, &mut t);
+    for len in [0, 1, PAGE, 96 * KIB] {
+        replacement_refused(&mut p, v, files[3].1, len, "full");
+        replacement_refused(&mut p, v, small[0].1, len, "full, an empty file");
+    }
+    space::commit(&mut p, &mut t);
+    let mut p = reopen(p);
+    assert!(contents(&mut p, v, files[3].1) == files[3].2);
+    clean(&mut p, "full");
+    // Files deleted and their blocks free again, it goes through.
+    for (name, _, _) in &files[4..40] {
+        p.unlink(v, ROOT_OBJ, name, t).unwrap();
+        space::commit(&mut p, &mut t);
+    }
+    for _ in 0..70 {
+        space::commit(&mut p, &mut t);
+    }
+    let bytes = body(9, 96 * KIB);
+    p.replace_contents(v, files[3].1, &bytes, t).unwrap();
+    space::commit(&mut p, &mut t);
+    let mut p = checked_newest(p, "room again");
+    assert!(contents(&mut p, v, files[3].1) == bytes);
+}
+
+#[test]
+fn replacing_the_same_file_forever_uses_no_more_space() {
+    // What the file and its volume take is the same after every commit. The pool's free blocks
+    // are not: what a replacement lets go of waits 64 commits (K4), so they fall until the first
+    // of it comes back and stand still from then on, but for a few of the pool's own metadata.
+    // Losing one block a replacement would show as 400.
+    let (mut p, v) = pool(POOL, VolumeKind::File);
+    let f = file(&mut p, v, "f", S);
+    let mut live = BTreeMap::new();
+    let mut free = BTreeMap::new();
+    for i in 1..=500u64 {
+        let now = 10 * i * S;
+        p.replace_contents(v, f, &body(i as u8, 96 * KIB), now)
+            .unwrap();
+        let n = p.commit(now).unwrap();
+        assert_eq!(p.overruns(), 0, "{i}");
+        live.insert(i, p.volume_usage(v, n).unwrap().charged());
+        free.insert(i, (p.usage().free_blocks, unheld(&p)));
+    }
+    assert!(live.range(10..).all(|(_, &x)| x == live[&10]), "{live:?}");
+    let settled = free[&100];
+    for (i, now) in free.range(100..) {
+        assert!(now.0.abs_diff(settled.0) <= 32, "{i}: {now:?} {settled:?}");
+        assert!(now.1.abs_diff(settled.1) <= 4, "{i}: {now:?} {settled:?}");
+    }
+    let mut p = checked_newest(p, "500 replacements");
+    assert!(contents(&mut p, v, f) == body(500u64 as u8, 96 * KIB));
+    clean(&mut p, "500 replacements");
+}
+
 /// A model of the files: (volume, object) -> bytes.
 type Files = BTreeMap<(VolId, ObjId), Vec<u8>>;
 
@@ -446,8 +840,8 @@ fn check_files(p: &mut Pool<SimDisk>, m: &Files, what: &str) {
     }
 }
 
-/// `ops` random writes, cuts, growths, reads and unlinks on 20 files in two volumes (one a
-/// service volume), with offsets up to `max_off`; commits 10 s apart every 25 operations,
+/// `ops` random writes, cuts, growths, replacements, reads and unlinks on 20 files in two volumes
+/// (one a service volume), with offsets up to `max_off`; commits 10 s apart every 25 operations,
 /// a reopen every 10 commits and a full check every 40.
 pub(super) fn model_run(ops: u64, seed: u64, max_off: u64) {
     let mut rng = Rng::new(seed);
@@ -469,7 +863,7 @@ pub(super) fn model_run(ops: u64, seed: u64, max_off: u64) {
     }
     let mut t = 10 * S;
     let mut commits = 0u64;
-    let mut done = [0u64; 5];
+    let mut done = [0u64; 6];
     for op in 0..ops {
         let keys: Vec<(VolId, ObjId)> = m.keys().copied().collect();
         let (v, o) = keys[rng.below(keys.len() as u64) as usize];
@@ -529,6 +923,19 @@ pub(super) fn model_run(ops: u64, seed: u64, max_off: u64) {
                 names.insert((v, n), name);
                 done[3] += 1;
             }
+            97..=98 => {
+                let len = match rng.below(4) {
+                    0 => rng.below(INLINE_MAX as u64 + 1),
+                    1 => rng.below(2 * PAGE + 1),
+                    2 => rng.below(96 * KIB + 1),
+                    _ => rng.below(300 * KIB + 1),
+                };
+                let mut data = vec![0u8; len as usize];
+                rng.fill(&mut data);
+                assert_eq!(p.replace_contents(v, o, &data, t), Ok(()), "{what}");
+                m.insert((v, o), data);
+                done[5] += 1;
+            }
             _ => {
                 assert_eq!(p.stat(v, o).unwrap().size, size, "{what}");
                 done[4] += 1;
@@ -558,7 +965,7 @@ pub(super) fn model_run(ops: u64, seed: u64, max_off: u64) {
     check_files(&mut p, &m, "the end");
     // Each kind of operation ran often enough to matter.
     assert!(
-        done[0] > ops / 3 && done[1] > ops / 20 && done[2] > ops / 5 && done[3] > 0,
+        done[0] > ops / 3 && done[1] > ops / 20 && done[2] > ops / 5 && done[3] > 0 && done[5] > 0,
         "{done:?}"
     );
 }
@@ -623,7 +1030,8 @@ fn check_freed(p: &Pool<SimDisk>, released: &mut Vec<(BlockPtr, Vec<u64>)>, kind
     *released = left;
 }
 
-/// Data a volume of `kind` lets go of in each way (overwritten, cut by `set_size`, unlinked),
+/// Data a volume of `kind` lets go of in each way (overwritten, cut by `set_size`, unlinked,
+/// replaced),
 /// followed until every released extent is free; returns how many it checked.
 fn data_wipe(kind: VolumeKind) -> usize {
     let (mut p, v) = pool(POOL, kind);
@@ -631,6 +1039,7 @@ fn data_wipe(kind: VolumeKind) -> usize {
         file(&mut p, v, "rewritten", S),
         file(&mut p, v, "cut", S),
         file(&mut p, v, "unlinked", S),
+        file(&mut p, v, "replaced", S),
     ];
     for (i, &o) in files.iter().enumerate() {
         p.write(v, o, 0, &body(i as u8, 300 * KIB), S).unwrap();
@@ -642,11 +1051,13 @@ fn data_wipe(kind: VolumeKind) -> usize {
         .map(|e| e.1)
         .collect();
     // 300 KiB: two big extents and 11 small ones each.
-    assert_eq!(old.len(), 3 * 13);
+    assert_eq!(old.len(), 4 * 13);
     p.write(v, files[0], 0, &body(7, 300 * KIB), 11 * S)
         .unwrap();
     p.set_size(v, files[1], 5000, 11 * S).unwrap();
     p.unlink(v, ROOT_OBJ, b"unlinked", 11 * S).unwrap();
+    p.replace_contents(v, files[3], &body(8, 5000), 11 * S)
+        .unwrap();
     let c = p.commit(20 * S).unwrap();
     let pending = p.store.space().pending().clone();
     for b in &old {
@@ -679,8 +1090,8 @@ fn data_wipe(kind: VolumeKind) -> usize {
 
 #[test]
 fn service_blocks_are_zeroed_on_release() {
-    assert_eq!(data_wipe(VolumeKind::Service), 39);
-    assert_eq!(data_wipe(VolumeKind::File), 39);
+    assert_eq!(data_wipe(VolumeKind::Service), 52);
+    assert_eq!(data_wipe(VolumeKind::File), 52);
 }
 
 /// Extents with the pool blocks of their copies.

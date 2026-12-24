@@ -3,8 +3,8 @@
 //! - `random_ops_with_power_cuts` (K1, K3, K4, K7): per seed, random calls of every kind on a
 //!   64 MiB pool against a model: volumes of both kinds made and removed; files and directories
 //!   made, unlinked and renamed (over taken names too, and refused by the rules); writes inline,
-//!   in small and in big extents; cuts and growths of every kind; modes, owners and times; reads,
-//!   listings, lookups and stats. Commits come 5–10 s apart (R11: released blocks wait ≥ 64
+//!   in small and in big extents; cuts and growths of every kind; whole contents replaced; modes,
+//!   owners and times; reads, listings, lookups and stats. Commits come 5–10 s apart (R11: released blocks wait ≥ 64
 //!   commits and ≥ 300 s), with reopens, read-only reopens and rewinds now and then. Two power
 //!   cuts per seed, one before the ring wraps (at a random write of a commit) and one after (one
 //!   to three writes after the commit's first or second flush: `CutDisk`), each followed by a
@@ -1010,6 +1010,39 @@ impl Soak<'_> {
         }
     }
 
+    fn replace(&mut self) {
+        let Some((v, o)) = self.file() else { return };
+        let len = match self.rng.below(6) {
+            0 => 0,
+            1 => self.rng.below(INLINE_MAX as u64 + 1),
+            2 => self.rng.below(3 * PAGE),
+            3..=4 => self.rng.below(96 * KIB + 1),
+            _ => self.rng.below(300 * KIB),
+        };
+        let from = self.rng.below((JUNK as u64 - len) / 8) as usize * 8;
+        let data = self.junk[from..from + len as usize].to_vec();
+        let now = self.t;
+        let got = self.call("replace", false, &mut |p| {
+            p.replace_contents(VolId(v), ObjId(o), &data, now)
+        });
+        match self.settle("replace", got, Ok(())) {
+            Outcome::Done(()) => {
+                let m = self.m.get_mut(&v).unwrap().objs.get_mut(&o).unwrap();
+                m.data = Rc::new(data);
+                m.data_gen += 1;
+                m.mtime = now;
+                m.ctime = now;
+            }
+            Outcome::NoRoom => {
+                let what = self.what();
+                let want = self.m[&v].stat(o);
+                let st = self.p().stat(VolId(v), ObjId(o)).unwrap();
+                assert_eq!(st, want, "{what}: a replacement refused for room");
+            }
+            Outcome::Refused | Outcome::Cut => {}
+        }
+    }
+
     fn attr(&mut self) {
         let Some(v) = self.vol() else { return };
         let all: Vec<u64> = self.m[&v].objs.keys().copied().collect();
@@ -1129,6 +1162,7 @@ impl Soak<'_> {
             55..=64 => self.set_size(),
             65..=69 => self.attr(),
             70..=84 => self.read(),
+            85..=88 => self.replace(),
             _ => self.look(),
         }
     }
@@ -1249,6 +1283,7 @@ fn random_ops_with_power_cuts() {
         "rename",
         "write",
         "set_size",
+        "replace",
         "set_mode",
         "set_owner",
         "set_mtime",

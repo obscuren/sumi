@@ -2,15 +2,20 @@
 //! last commit that returned `Ok`, or the one in progress, never a mix; every kept root still
 //! reads whole, every copy, with nothing repaired (Task 9's check, R23); the allocator rebuilt at
 //! open holds exactly what the kept roots need (the check, clean); and the pool goes on committing without harming any of them. 32 MiB pools.
+//! A file's contents replaced are the old or the new ones after such a cut, never a mix.
 
 use super::check::clean;
 use super::pool::{
     MIB, Model, S, allocation_matches, commits, items, opts, rewrite_all, tkey, verify_kept_roots,
 };
+use super::volume::ROOT;
 use crate::pool::Pool;
 use crate::ring::{COPIES, recent_pos, slot_block};
 use crate::sim::{Rng, SimDisk};
-use crate::{BLOCK, Disk, DiskError, Error, Event, Mode};
+use crate::{
+    BLOCK, Disk, DiskError, Error, Event, Mode, ObjId, ObjKind, ROOT_OBJ, SnapshotKind,
+    SnapshotRequest, VolId, VolumeKind,
+};
 use std::collections::BTreeSet;
 use std::format;
 use std::vec;
@@ -426,4 +431,135 @@ fn cut_while_the_keep_is_shortened() {
 fn cut_while_the_keep_is_shortened_long() {
     let step = env_u64("KURAFS_ITERS", 1).max(1);
     cut_while_shortening(&|total, _| (0..=total).step_by(step as usize).collect(), 5);
+}
+
+/// Non-zero bytes that differ from one `seed` to the next.
+fn body(seed: u8, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31) ^ seed | 1)
+        .collect()
+}
+
+fn contents<D: Disk>(p: &mut Pool<D>, v: VolId, f: ObjId) -> Vec<u8> {
+    let size = p.stat(v, f).unwrap().size as usize;
+    let mut buf = vec![0; size];
+    assert_eq!(p.read(v, f, 0, &mut buf), Ok(size));
+    buf
+}
+
+/// Replaces a file whose committed pages are `pages` (the holes between them zeros), its last
+/// one `tail` bytes long, by `new` bytes, commits, and cuts the disk after every write, 4 power
+/// cuts each. A snapshot, if `saved`, holds the old contents.
+fn cut_while_replacing(pages: &[u64], tail: usize, new: usize, saved: bool) {
+    let mut p = fresh();
+    let v = p
+        .create_volume("v", [7; 16], VolumeKind::File, ROOT, S)
+        .unwrap();
+    let f = p.create(v, ROOT_OBJ, b"f", ObjKind::File, ROOT, S).unwrap();
+    for &i in pages {
+        let len = if Some(&i) == pages.last() {
+            tail
+        } else {
+            BLOCK
+        };
+        p.write(v, f, i * BLOCK as u64, &body(1, len), S).unwrap();
+    }
+    p.commit(2 * S).unwrap();
+    let mut point = None;
+    if saved {
+        let request = SnapshotRequest {
+            members: &[v],
+            principal: 501,
+            set: [4; 16],
+            kind: SnapshotKind::Manual,
+            utc_ns: Some(3 * S),
+            bucket: 0,
+            label: b"",
+        };
+        let made = p.create_snapshot_set(request, 3 * S, || Ok([5; 16]));
+        point = Some(made.unwrap().members[0]);
+    }
+    let base = p.last_commit();
+    let old = contents(&mut p, v, f);
+    let before = p.stat(v, f).unwrap();
+    let bytes = body(2, new);
+    let image = p.into_disk().image().to_vec();
+    // The replacement and its commit, with the disk gone after `k` writes: the commit's result
+    // and the writes.
+    let run = |disk: &mut SimDisk, k: Option<u64>| {
+        let mut q = Pool::open(&mut *disk, Mode::ReadWrite).unwrap();
+        if let Some(k) = k {
+            q.disk_mut().arm_cut_after(k);
+        }
+        let w0 = q.disk_mut().writes();
+        q.replace_contents(v, f, &bytes, 4 * S).unwrap();
+        let r = q.commit(4 * S);
+        (r, q.disk_mut().writes() - w0)
+    };
+    let (r, total) = run(&mut SimDisk::from_image(image.clone()), None);
+    assert_eq!(r, Ok(base + 1));
+    let mut seen = BTreeSet::new();
+    for k in 0..=total {
+        let mut disk = SimDisk::from_image(image.clone());
+        let (r, _) = run(&mut disk, Some(k));
+        for seed in 0..4 {
+            let what = format!(
+                "{} by {new} bytes, cut after {k} of {total} writes, seed {seed}",
+                old.len()
+            );
+            let mut cut = disk.power_cut(&mut Rng::new(k * 1000 + seed + 1));
+            let mut q =
+                Pool::open(&mut cut, Mode::ReadWrite).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let (got, st) = (contents(&mut q, v, f), q.stat(v, f).unwrap());
+            let replaced = q.last_commit() != base;
+            assert!(
+                !r.is_ok() || replaced,
+                "{what}: a commit that returned is gone"
+            );
+            if replaced {
+                assert_eq!(q.last_commit(), base + 1, "{what}");
+                assert!(got == bytes, "{what}: not the new contents");
+                assert_eq!(
+                    (st.data_gen, st.mtime_ns),
+                    (before.data_gen + 1, 4 * S),
+                    "{what}"
+                );
+            } else {
+                assert!(got == old, "{what}: not the old contents");
+                assert_eq!(st, before, "{what}");
+            }
+            seen.insert(replaced);
+            if let Some(point) = point {
+                let reader = q.open_snapshot(point).unwrap();
+                let mut buf = vec![0; old.len()];
+                assert_eq!(q.snapshot_read(&reader, f, 0, &mut buf), Ok(old.len()));
+                assert!(buf == old, "{what}: the snapshot");
+            }
+            whole(&mut q, &what);
+            // It can be saved again after the cut.
+            if seed == 0 {
+                q.replace_contents(v, f, &body(3, 5000), 5 * S).unwrap();
+                q.commit(5 * S).unwrap();
+                assert!(contents(&mut q, v, f) == body(3, 5000), "{what}: again");
+                whole(&mut q, &format!("{what}, saved again"));
+            }
+        }
+    }
+    assert_eq!(seen.len(), 2, "both outcomes were met");
+}
+
+#[test]
+fn a_cut_during_a_replacement_leaves_old_or_new() {
+    const KIB: usize = 1024;
+    let ten: Vec<u64> = (0..10).collect();
+    // 40 KiB by 70 KiB, and the same with a snapshot that holds the old contents.
+    cut_while_replacing(&ten, BLOCK, 70 * KIB, false);
+    cut_while_replacing(&ten, BLOCK, 70 * KIB, true);
+    // 70 KiB (its last page half full) by 100 bytes, and by nothing.
+    let eighteen: Vec<u64> = (0..18).collect();
+    cut_while_replacing(&eighteen, 2 * KIB, 100, false);
+    cut_while_replacing(&eighteen, 2 * KIB, 0, false);
+    // 40 extents, so they leave the tree as one range that later commits let go of.
+    let forty: Vec<u64> = (0..40).map(|i| 2 * i).collect();
+    cut_while_replacing(&forty, BLOCK, 70 * KIB, false);
 }

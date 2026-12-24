@@ -14,7 +14,10 @@ use crate::format::BlockPtr;
 use crate::pool::Pool;
 use crate::sim::{Rng, SimDisk};
 use crate::space::pages;
-use crate::{BIG, BLOCK, Error, Event, Mode, ObjId, ObjKind, ROOT_OBJ, VolId, VolumeKind};
+use crate::{
+    BIG, BLOCK, Error, Event, MAX_FILE, Mode, ObjId, ObjKind, ROOT_OBJ, SnapshotKind,
+    SnapshotRequest, VolId, VolumeKind,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::format;
 use std::string::String;
@@ -277,6 +280,7 @@ type Files = BTreeMap<Vec<u8>, (ObjId, Vec<u8>)>;
 enum Op {
     Write(Vec<u8>, u64, Vec<u8>),
     SetSize(Vec<u8>, u64),
+    Replace(Vec<u8>, Vec<u8>),
     Create(Vec<u8>),
     Unlink(Vec<u8>),
     Rename(Vec<u8>, Vec<u8>),
@@ -325,6 +329,18 @@ fn apply(
                 assert_eq!(p.stat(v, o).unwrap().size, bytes.len() as u64, "{what}");
             }
             ("set_size", r)
+        }
+        Op::Replace(n, data) => {
+            let o = m[n].0;
+            let before = p.stat(v, o).unwrap();
+            let r = p.replace_contents(v, o, data, t);
+            if r.is_ok() {
+                m.get_mut(n).unwrap().1.clone_from(data);
+            } else {
+                assert_eq!(p.stat(v, o).unwrap(), before, "{what}");
+                assert!(contents(p, v, o) == m[n].1, "{what}");
+            }
+            ("replace", r)
         }
         Op::Create(n) => {
             let r = p.create(v, ROOT_OBJ, n, ObjKind::File, ROOT, t);
@@ -383,8 +399,9 @@ fn apply(
 /// (none meets `NoSpace` or draws more than was reserved), a call refused for room leaves its
 /// file as it was, and the files read back as the model has them. The pool is filled until a
 /// write is refused, then a third of the files go and their blocks come free again. With
-/// `retry`, a refused call is made once more after a commit (kurafsd's rule, pool.rs "Space").
-fn churn(ops: u64, seed: u64, retry: bool) -> Tally {
+/// `retry`, a refused call is made once more after a commit (kurafsd's rule, pool.rs "Space");
+/// with `replace`, most of the calls that would read a file replace its contents.
+fn churn(ops: u64, seed: u64, retry: bool, replace: bool) -> Tally {
     let mut rng = Rng::new(seed);
     let mut t = S;
     let (mut p, v) = pool(&mut t);
@@ -446,6 +463,14 @@ fn churn(ops: u64, seed: u64, retry: bool) -> Tally {
             }
             (75..=82, Some(n)) => Op::SetMode(n, rng.below(0o10000) as u32),
             (83..=85, _) => Op::Scratch,
+            (86..=97, Some(n)) if replace => {
+                let len = match rng.below(4) {
+                    0 => rng.below(2 * PAGE),
+                    1 => rng.below(40 * PAGE),
+                    _ => rng.below(24 * PAGE + 1),
+                };
+                Op::Replace(n, body(rng.next_u64(), len))
+            }
             (_, Some(n)) => Op::Read(n),
             _ => continue,
         };
@@ -498,7 +523,7 @@ fn churn(ops: u64, seed: u64, retry: bool) -> Tally {
 #[test]
 fn commit_never_runs_out() {
     let seed = env_u64("KURAFS_SEED", 1);
-    churn(env_u64("KURAFS_ITERS", 2_000), seed, false);
+    churn(env_u64("KURAFS_ITERS", 2_000), seed, false, false);
 }
 
 #[test]
@@ -507,7 +532,7 @@ fn refused_calls_go_through_after_a_commit() {
     // refused for room that pending blocks hold makes that commit shorten the keep (R18), so
     // the retry finds them free. Seed 1: 207 of 216 retries go through (without R18: 163 of
     // 521); the rest are refused again for room the pool does not have.
-    let tally = churn(2_000, 1, true);
+    let tally = churn(2_000, 1, true, false);
     let refused: u64 = tally.values().map(|c| c[1]).sum();
     let again: u64 = tally.values().map(|c| c[2]).sum();
     assert!(refused > 100, "{tally:?}");
@@ -518,11 +543,25 @@ fn refused_calls_go_through_after_a_commit() {
 }
 
 #[test]
+fn replacements_never_run_a_commit_out() {
+    // The same with a file's contents replaced in one call of eight, on files of every shape the
+    // other calls leave: replacements go through and are refused, before and after a commit.
+    for retry in [false, true] {
+        let tally = churn(env_u64("KURAFS_ITERS", 2_000), 1, retry, true);
+        let replaced = tally["replace"];
+        assert!(replaced[0] > 20 && replaced[1] > 20, "{tally:?}");
+        assert!(!retry || replaced[2] > 0, "{tally:?}");
+    }
+}
+
+#[test]
 #[ignore = "5 seeds of 10 000 calls, without and with retries; run in release"]
 fn commit_never_runs_out_long() {
     for seed in 2..7 {
-        churn(10_000, seed, false);
-        churn(10_000, seed, true);
+        for replace in [false, true] {
+            churn(10_000, seed, false, replace);
+            churn(10_000, seed, true, replace);
+        }
     }
 }
 
@@ -751,6 +790,219 @@ fn freeing_calls_reserve_bounded_range_work() {
     commit(&mut p, &mut t);
     assert_eq!(p.history.records.ranges.len(), 4);
     assert_eq!(reserved(&p), need(COMMIT_RESERVE + p.freed_pages(), 0));
+}
+
+#[test]
+fn a_replacement_reserves_all_its_pages() {
+    let mut t = S;
+    let (mut p, v) = pool_with_size(&mut t, 128 * MIB);
+    let new = |p: &mut Pool<SimDisk>, name: &str, t| {
+        p.create(v, ROOT_OBJ, name.as_bytes(), ObjKind::File, ROOT, t)
+            .unwrap()
+    };
+    let empty = new(&mut p, "empty", t);
+    let tiny = new(&mut p, "tiny", t);
+    p.write(v, tiny, 0, &body(1, 100), t).unwrap();
+    let scattered = |p: &mut Pool<SimDisk>, name: &str, extents: u64, t: &mut u64| {
+        let o = new(p, name, *t);
+        for i in 0..extents {
+            p.write(v, o, i * WINDOW + PAGE, &body(i, PAGE), *t)
+                .unwrap();
+            if i % 64 == 63 {
+                commit(p, t);
+            }
+        }
+        commit(p, t);
+        o
+    };
+    // The most extents let go of one by one, one more, and many leaves of them.
+    let s32 = scattered(&mut p, "32", 32, &mut t);
+    let s33 = scattered(&mut p, "33", 33, &mut t);
+    let s900 = scattered(&mut p, "900", 900, &mut t);
+    // 32 MiB in 256 BIG extents, and a file as long as one can be.
+    let large = new(&mut p, "large", t);
+    for i in 0..8 {
+        p.write(v, large, i * 32 * WINDOW, &body(i, 32 * WINDOW), t)
+            .unwrap();
+        commit(&mut p, &mut t);
+    }
+    let longest = new(&mut p, "longest", t);
+    for off in [0, MAX_FILE - PAGE] {
+        p.write(v, longest, off, &body(3, PAGE), t).unwrap();
+    }
+    commit(&mut p, &mut t);
+
+    let reserved = |p: &Pool<SimDisk>| p.store.space().reserved();
+    let files = [
+        (empty, 0),
+        (tiny, 0),
+        (s32, 32),
+        (s33, 33),
+        (s900, 900),
+        (large, 256),
+        (longest, 2),
+    ];
+    let mut want = BTreeMap::new();
+    for (i, (o, extents)) in files.into_iter().enumerate() {
+        assert_eq!(shape(&mut p, v, o).len(), extents);
+        // 96 KiB: a data block and a fifteenth of a metadata block a page, whatever the old file
+        // was, and one metadata block for the extents it lets go of (33 are counted at most, a
+        // split range's others are later commits' work).
+        let held = reserved(&p);
+        let data = body(i as u64, 24 * PAGE);
+        p.replace_contents(v, o, &data, t).unwrap();
+        let gone = u64::from(extents > 0);
+        assert_eq!(
+            reserved(&p),
+            need(held.meta + RESERVE_PER_OP + 2 + gone, held.data + 24),
+            "{extents} extents"
+        );
+        want.insert(o, data);
+    }
+    // All in one commit, which draws no more than they reserved.
+    commit(&mut p, &mut t);
+
+    // Pages dirty already are counted again (their blocks stay reserved, unused), and short
+    // contents count their one page, though it goes inline: a later write past INLINE_MAX finds
+    // it dirty and reserves only its own.
+    let held = reserved(&p);
+    p.replace_contents(v, tiny, &body(7, 3 * PAGE), t).unwrap();
+    p.replace_contents(v, tiny, &body(8, 10), t).unwrap();
+    assert_eq!(reserved(&p).data, held.data + 4);
+    commit(&mut p, &mut t);
+    let held = reserved(&p);
+    p.replace_contents(v, tiny, &body(8, 10), t).unwrap();
+    assert_eq!(reserved(&p).data, held.data + 1);
+    p.write(v, tiny, PAGE + 1, b"x", t).unwrap();
+    assert_eq!(reserved(&p).data, held.data + 2);
+    let mut long = body(8, 10);
+    long.resize(BLOCK + 1, 0);
+    long.push(b'x');
+    want.insert(tiny, long);
+    // Nothing needs no data block, only the metadata block for the 24 extents that go.
+    let held = reserved(&p);
+    p.replace_contents(v, empty, b"", t).unwrap();
+    assert_eq!(
+        reserved(&p),
+        need(held.meta + RESERVE_PER_OP + 1, held.data)
+    );
+    want.insert(empty, Vec::new());
+    commit(&mut p, &mut t);
+
+    // The split ranges are let go of by later commits, none of which runs short.
+    while p.has_background_work() {
+        commit(&mut p, &mut t);
+    }
+    let mut p = checked_newest(p, "after the replacements");
+    for (o, data) in &want {
+        assert!(contents(&mut p, v, *o) == *data, "{o:?}");
+    }
+    clean(&mut p, "after the replacements");
+}
+
+#[test]
+fn a_replacement_counts_the_extents_it_shares() {
+    // Letting go of an extent a clone shares changes its count in the volume's tree too: a path
+    // and a sibling per level for each. More than 32 leave as a range, and later commits, which
+    // reserve for themselves, change the counts.
+    let mut t = S;
+    let (mut p, v) = pool_with_size(&mut t, 64 * MIB);
+    for (extents, counted) in [(32, 32), (33, 0)] {
+        let mut made = Vec::new();
+        for shared in [false, true] {
+            let name = format!("{extents}{shared}").into_bytes();
+            let o = p
+                .create(v, ROOT_OBJ, &name, ObjKind::File, ROOT, t)
+                .unwrap();
+            for e in 0..extents {
+                p.write(v, o, 2 * e * PAGE, &body(e, PAGE), t).unwrap();
+            }
+            commit(&mut p, &mut t);
+            if shared {
+                let clone = format!("{extents}clone").into_bytes();
+                p.clone_file(v, o, ROOT_OBJ, &clone, ROOT, t).unwrap();
+            }
+            made.push(o);
+        }
+        let height = u64::from(p.vol(v).unwrap().disk_root.unwrap().level) + 1;
+        let mut meta = Vec::new();
+        for o in made {
+            let held = p.store.space().reserved().meta;
+            p.replace_contents(v, o, &body(1, 24 * PAGE), t).unwrap();
+            meta.push(p.store.space().reserved().meta - held);
+        }
+        assert_eq!(meta[1] - meta[0], 2 * height * counted, "{extents}");
+        commit(&mut p, &mut t);
+        while p.has_background_work() {
+            commit(&mut p, &mut t);
+        }
+    }
+    clean(&mut p, "shared extents");
+}
+
+#[test]
+fn many_replacements_fit_one_commit() {
+    // What a commit always holds for itself (`COMMIT_RESERVE`) could hide a call that reserves
+    // too little; spread over 48 calls it cannot. Files of 40 small extents each, others between
+    // them in the tree, all replaced before one commit: alone, with a snapshot that holds every
+    // old block, and with every extent of a file of 32 shared with a clone.
+    for (extents, saved, cloned) in [(40, false, false), (40, true, false), (32, true, true)] {
+        let what = format!("{extents} extents, saved {saved}, cloned {cloned}");
+        let mut t = S;
+        let (mut p, v) = pool_with_size(&mut t, 256 * MIB);
+        let mut files = Vec::new();
+        for i in 0..48u64 {
+            for kept in [false, true] {
+                let name = format!("{i:03}{kept}").into_bytes();
+                let o = p
+                    .create(v, ROOT_OBJ, &name, ObjKind::File, ROOT, t)
+                    .unwrap();
+                for e in 0..extents {
+                    p.write(v, o, 2 * e * PAGE, &body(i, PAGE), t).unwrap();
+                }
+                commit(&mut p, &mut t);
+                files.push((o, kept));
+            }
+        }
+        let old = contents(&mut p, v, files[0].0);
+        if cloned {
+            for (i, (o, _)) in files.iter().enumerate().filter(|(_, f)| !f.1) {
+                let name = format!("clone{i}").into_bytes();
+                p.clone_file(v, *o, ROOT_OBJ, &name, ROOT, t).unwrap();
+            }
+        }
+        if saved {
+            let request = SnapshotRequest {
+                members: &[v],
+                principal: 501,
+                set: [4; 16],
+                kind: SnapshotKind::Manual,
+                utc_ns: Some(t),
+                bucket: 0,
+                label: b"",
+            };
+            p.create_snapshot_set(request, t, || Ok([6; 16])).unwrap();
+        }
+        for (o, kept) in &files {
+            if !kept {
+                p.replace_contents(v, *o, &body(9, 24 * PAGE), t).unwrap();
+            }
+        }
+        commit(&mut p, &mut t);
+        let mut rounds = 0;
+        while p.has_background_work() {
+            commit(&mut p, &mut t);
+            rounds += 1;
+            assert!(rounds < 2_000, "{what}: the ranges never go");
+        }
+        for (o, kept) in &files {
+            if !kept {
+                assert!(contents(&mut p, v, *o) == body(9, 24 * PAGE), "{what}");
+            }
+        }
+        assert_eq!(contents(&mut p, v, files[1].0).len(), old.len(), "{what}");
+        clean(&mut p, &what);
+    }
 }
 
 #[test]

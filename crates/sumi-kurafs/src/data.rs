@@ -1,5 +1,6 @@
-//! File data (spec §5.2 item 12, §5.4): [`Pool::read`], [`Pool::write`] and [`Pool::set_size`]
-//! on a file object, its bytes inline in its volume's tree or in extents of data blocks.
+//! File data (spec §5.2 item 12, §5.4): [`Pool::read`], [`Pool::write`], [`Pool::set_size`] and
+//! [`Pool::replace_contents`] on a file object, its bytes inline in its volume's tree or in
+//! extents of data blocks.
 //!
 //! # Items
 //!
@@ -21,9 +22,9 @@
 //!
 //! # Dirty data
 //!
-//! A write or `set_size` changes the file's inode (size, mtime, ctime, and 1 more `data_gen`,
-//! R87) in the volume tree at once, and its bytes in memory: the 4 KiB pages it touches become
-//! *dirty* (a [`Dirt`] per file, kept on its volume), and reads see them. When a page first
+//! A write, a replacement or `set_size` changes the file's inode (size, mtime, ctime, and 1 more
+//! `data_gen`, R87) in the volume tree at once, and its bytes in memory: the 4 KiB pages it touches
+//! become *dirty* (a [`Dirt`] per file, kept on its volume), and reads see them. When a page first
 //! becomes dirty, what it holds is read (from its extent, the inline item, or zeros for a hole)
 //! and the extent or inline item leaves the tree, its blocks released by the next commit
 //! (below). A page inside a BIG extent makes the whole window dirty: the extent is read once and
@@ -57,9 +58,26 @@
 //! stays BIG); dirty pages wholly past the end are dropped and are never written. So the bytes
 //! between a cut and a later end read as zeros (Review Focus 1).
 //!
+//! # Replacing
+//!
+//! `replace_contents` is a cut to nothing and a write from 0 as one change: one reservation, one
+//! new inode, nothing changed when it is refused, and no commit between the two. So a crash or a
+//! refusal leaves the old contents or the new ones, never an empty file or a mix. It reads none
+//! of the old data (a file whose data is damaged can be replaced), and it is a change even when
+//! the bytes are the same or none.
+//!
+//! What it reserves: every old dirty page goes before the new ones come, so all
+//! `ceil(length / 4 KiB)` new pages are counted as newly dirty and staying dirty, also those that
+//! take the place of a page dirty already (its older reservation stays until the commit), and one
+//! for contents short enough to go inline, since a later call may grow the file past
+//! `INLINE_MAX` without dirtying page 0 again. The old extents need no data block: none is kept
+//! in part, not even a BIG one's window. They count as a cut to 0 counts them. It reserves as
+//! `Normal`: until the commit is durable, and as long as K4 keeps older roots, both the old and
+//! the new contents take room.
+//!
 //! # Freed data
 //!
-//! Extents leave the tree when overwritten, cut off by `set_size`, or with their file
+//! Extents leave the tree when overwritten or replaced, cut off by `set_size`, or with their file
 //! (`remove_object`, including rename over a target). A tail of more than
 //! 32 extents becomes a separate tree in the same commit, with its own
 //! bounded retirement cursor. Smaller releases stay on the volume until the commit,
@@ -287,7 +305,7 @@ struct Window {
     small: BTreeMap<u64, BlockPtr>,
 }
 
-/// What a write or `set_size` found before it changes anything.
+/// What a write, a replacement or `set_size` found before it changes anything.
 struct Stage {
     vol: VolId,
     obj: ObjId,
@@ -597,6 +615,41 @@ impl<D: Disk> Pool<D> {
         self.settled(r.map(|()| data.len()))
     }
 
+    /// Makes `data` the whole contents of file `obj` in one step (module header "Replacing"):
+    /// after a refusal, or a crash before the next commit is durable, it has its old contents,
+    /// never a part of either. The file stays the same object, with its names, owner and mode.
+    /// Sets its `mtime` and `ctime` to `now_ns` and adds 1 to its `data_gen` (R87), also when
+    /// `data` is empty or what the file holds already. `TooBig` for more than `MAX_FILE` bytes,
+    /// `IsDir` for a directory.
+    pub fn replace_contents(
+        &mut self,
+        vol: VolId,
+        obj: ObjId,
+        data: &[u8],
+        now_ns: u64,
+    ) -> Result<(), Error> {
+        self.writable()?;
+        let mut inode = self.file_inode(vol, obj)?;
+        let size = u64::try_from(data.len())
+            .ok()
+            .filter(|&n| n <= MAX_FILE)
+            .ok_or(Error::TooBig)?;
+        self.admit(vol, |p| p.replace_contents(vol, obj, data, now_ns))?;
+        inode.data_gen = inode.data_gen.checked_add(1).ok_or(Error::TooBig)?;
+        let mut st = Self::stage(vol, obj, inode.size);
+        self.stage_inline(&mut st)?;
+        let releases = self.cut_releases(&st, 0)?;
+        // Not `need`, which counts the staged (old) pages: the cut drops them all.
+        let pages = size.div_ceil(PAGE);
+        let need = self.pages_need(vol, pages, pages, releases.total)?;
+        self.reserve_volume(vol, need, releases, Purpose::Normal)?;
+        inode.size = size;
+        inode.mtime = now_ns;
+        inode.ctime = now_ns;
+        let r = self.apply(st, &inode, Some(0), Some((0, data)));
+        self.settled(r)
+    }
+
     /// Makes file `obj` `size` bytes long: what was past a smaller size is gone, a larger one
     /// reads zeros up to it (`TooBig` past `MAX_FILE`). Sets its `mtime` and `ctime` to
     /// `now_ns` and adds 1 to its `data_gen` (R87) when the size changes.
@@ -624,10 +677,7 @@ impl<D: Disk> Pool<D> {
             self.stage_inline(&mut st)?;
             self.stage_end(&mut st, size)?;
             // What it lets go of: the extents from the new end on, and the one holding the end.
-            let mut releases = self.retirement_need(vol, obj, size)?;
-            let held = self.staged_releases(&st)?;
-            releases.total += held.total;
-            releases.shared += held.shared;
+            let releases = self.cut_releases(&st, size)?;
             let need = self.need(&st, Some(size), releases.total)?;
             self.reserve_volume(vol, need, releases, Purpose::Freeing)?;
             Some(size)
@@ -657,6 +707,15 @@ impl<D: Disk> Pool<D> {
             releases.total += 1;
             releases.shared += u64::from(self.shared_pointer(st.vol, p)?);
         }
+        Ok(releases)
+    }
+
+    /// What a change that leaves `st` staged and cuts the file at `size` lets go of.
+    fn cut_releases(&mut self, st: &Stage, size: u64) -> Result<Releases, Error> {
+        let mut releases = self.retirement_need(st.vol, st.obj, size)?;
+        let held = self.staged_releases(st)?;
+        releases.total += held.total;
+        releases.shared += held.shared;
         Ok(releases)
     }
 
@@ -738,11 +797,17 @@ impl<D: Disk> Pool<D> {
                     .count() as u64
             }
         };
-        let dup = self.data_kind(st.vol)? == ChunkKind::DataDup;
+        self.pages_need(st.vol, staged, stay, extents)
+    }
+
+    /// What a call reserves that newly dirties `pages` pages, of which `stay` stay dirty after
+    /// it, and lets go of `extents` extents: the data blocks of the kind `vol` writes now.
+    fn pages_need(&self, vol: VolId, pages: u64, stay: u64, extents: u64) -> Result<Need, Error> {
+        let dup = self.data_kind(vol)? == ChunkKind::DataDup;
         Ok(Need {
             data: if dup { 0 } else { stay },
             dup: if dup { stay } else { 0 },
-            ..Need::call(staged, extents)
+            ..Need::call(pages, extents)
         })
     }
 
