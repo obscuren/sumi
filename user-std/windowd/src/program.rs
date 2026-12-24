@@ -322,6 +322,7 @@ fn run(
         let until = until
             .min(hub.deadline())
             .min(desk.chooser_deadline())
+            .min(desk.kept_deadline())
             .min(desk.pointer_deadline())
             // A held frame keeps its wakeup, even one already due, through
             // packets that end an iteration before the frame decision.
@@ -623,6 +624,12 @@ fn run(
             hub.route(vec![route]);
         }
         hub.step(&mut desk, layout, &seat);
+        // The step above told a new window that it has the focus, so the
+        // keys that waited for it can follow. Send them in this turn.
+        if let Some(route) = desk.take_kept(sumi_rt::clock_get()) {
+            hub.route(vec![route]);
+            hub.step(&mut desk, layout, &seat);
+        }
         #[cfg(feature = "desktop-tests")]
         diagnostics.stream.next(log, &mut desk, layout)?;
         #[cfg(feature = "desktop-tests")]

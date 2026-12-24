@@ -102,6 +102,8 @@ fn snap_maximise_and_fullscreen_preserve_normal_bounds_and_consume_releases() {
 #[test]
 fn switching_in_a_batch_never_delivers_a_key_to_the_old_desktop() {
     let (mut d, l) = mapped();
+    // On screen already, so its keys do not have to wait for a frame.
+    present_menu_target(&mut d, &l);
     let mut b = batch(
         1,
         &[

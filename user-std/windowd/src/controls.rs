@@ -13,6 +13,10 @@ pub(super) struct Controls {
     pick: Option<(u64, u8)>,
     pub answers: std::collections::BTreeMap<u64, (u8, Option<u64>)>,
     chords: std::collections::BTreeMap<(u16, u16), (u64, u64)>,
+    /// Keys that wait for the window the keyboard chose.
+    pub kept: Option<crate::kept::Kept>,
+    /// What the switcher has still to answer, oldest first.
+    pub choices: Vec<crate::kept::Choice>,
 }
 impl Desk {
     pub fn start_pick(&mut self, owner: u64, fields: u8) -> Result<(), Status> {

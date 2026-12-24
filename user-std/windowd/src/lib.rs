@@ -12,6 +12,7 @@ mod damage;
 mod drag;
 #[cfg(any(test, target_os = "sumi"))]
 mod edit_timing;
+mod kept;
 pub mod keyboard;
 mod layers;
 mod menu;
@@ -357,6 +358,7 @@ impl Desk {
     /// but never deliver a key or click to an as-yet invisible recipient.
     /// Drop the matching grab or held keys too so a later repeat or break
     /// cannot disclose a press suppressed at the presentation boundary.
+    /// Only a switch by keyboard keeps its keys until then (kept.rs).
     pub fn seat_input(
         &mut self,
         layout: &AttachedDesktop,
@@ -399,6 +401,9 @@ impl Desk {
         }
         let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
         for e in &batch.input.events {
+            if e.kind == BUTTON && e.value == 1 {
+                self.controls.overrule();
+            }
             if let Some(drag) = &mut self.drag {
                 match (e.kind, e.code, e.value) {
                     (BUTTON, 1, 0) if matches!(self.grab, Grab::Client(1)) => {
@@ -432,7 +437,11 @@ impl Desk {
                         .relative
                         .is_some_and(|r| r.role == sumi_proto::window::POPUP)
                 });
-            if self.controls.chooser(scene, e, can_start, &mut routes) {
+            let any_window = self.spaces.any_window();
+            if self
+                .controls
+                .chooser(scene, e, can_start, any_window, &mut routes)
+            {
                 if e.kind == sumi_proto::input::KEY && e.code < 256 && e.value == 1 {
                     self.spaces.consume(e.code);
                 }
@@ -473,7 +482,11 @@ impl Desk {
             let finish_input = |scene: &Scene,
                                 lost_capture: bool,
                                 held: &mut [u64; 4],
+                                controls: &mut controls::Controls,
                                 routes: &mut Vec<(u64, Routing)>| {
+                if scene.menu.is_some() {
+                    controls.release_kept(e);
+                }
                 if old != key(scene) || lost_capture {
                     *held = [0; 4];
                 } else if scene.menu.is_some() && *held != [0; 4] {
@@ -489,6 +502,8 @@ impl Desk {
                     }
                 }
             };
+            // A click may have set this. It has overruled already.
+            self.spaces.picked = false;
             if self
                 .spaces
                 .shortcut(scene, layout, e, &mut self.grab, &mut routes)
@@ -497,13 +512,34 @@ impl Desk {
                     scene,
                     captured && matches!(self.grab, Grab::None),
                     &mut self.held,
+                    &mut self.controls,
                     &mut routes,
                 );
+                // The keyboard gave the focus to another window. Until a frame
+                // shows that window, the keys for it wait.
+                let new = key(scene);
+                if std::mem::take(&mut self.spaces.picked) {
+                    self.controls.overrule_choices();
+                }
+                if e.kind == sumi_proto::input::KEY && new != old {
+                    let hidden = new.filter(|id| {
+                        !self
+                            .presented
+                            .as_ref()
+                            .is_some_and(|shown| shown.layers.visible(*id))
+                    });
+                    self.controls.keep_for(hidden, e.time_ns);
+                }
                 continue;
             }
             if let Some(action) = self.controls.shortcut(e) {
                 self.spaces.consume(e.code);
                 routes.push(action);
+                continue;
+            }
+            // The keyboard chose another window: the keys wait for it, and the
+            // window in front only gets the releases of its own presses.
+            if e.kind == sumi_proto::input::KEY && self.controls.keep(e, key(scene), &self.held) {
                 continue;
             }
             // A repeat or release is private to the focus interval that saw
@@ -643,7 +679,13 @@ impl Desk {
                 self.spaces
                     .apply(scene, layout, command, None, &mut self.grab, &mut routes);
             }
-            finish_input(scene, false, &mut self.held, &mut routes);
+            finish_input(
+                scene,
+                false,
+                &mut self.held,
+                &mut self.controls,
+                &mut routes,
+            );
         }
         routes
     }

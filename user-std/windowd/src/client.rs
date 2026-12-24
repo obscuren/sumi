@@ -829,7 +829,7 @@ impl Client {
                 return wait_async(end, SIG_READABLE | SIG_PEER_CLOSED, self.port, p.key);
             }
             let result = if matches!(h.ordinal, desktop::Manage::OP | desktop::Role::OP) {
-                if !given.is_empty() {
+                let ready = if !given.is_empty() {
                     Err(BAD_MESSAGE)
                 } else if self.features & desktop::FEATURE_DESKTOP == 0 || self.basic.is_none() {
                     Err(UNSUPPORTED)
@@ -837,12 +837,21 @@ impl Client {
                     Err(BUSY)
                 } else if !seat.enabled {
                     Err(sumi_proto::UNAVAILABLE)
-                } else if h.ordinal == desktop::Manage::OP {
+                } else {
+                    Ok(())
+                };
+                if h.ordinal == desktop::Manage::OP {
+                    // The desk counts the switcher's answers, refused or not.
                     desktop::Manage::decode(msg)
+                        .map_err(|e| ready.err().unwrap_or(e))
                         .and_then(|q| {
-                            desk.manage(l, self.observer.grants, self.binding.generation, &q)
+                            let (rights, generation) =
+                                (self.observer.grants, self.binding.generation);
+                            desk.manage_by(self.id, l, rights, generation, &q, ready)
                         })
                         .map(|()| (reply(h, OK), None))
+                } else if let Err(e) = ready {
+                    Err(e)
                 } else if s.state.pending.is_some()
                     || s.restore.is_some()
                     || s.mapped && s.state.geometry.role == 0

@@ -9,6 +9,8 @@ pub(super) struct Active {
     key: u16,
     until: u64,
     pending: bool,
+    /// Whether there was a window to choose from at the start.
+    any_window: bool,
 }
 fn notify(owner: u64, code: u64) -> (u64, Routing) {
     (
@@ -47,7 +49,9 @@ impl Desk {
             key: SPACE,
             until: now.saturating_add(120_000_000_000),
             pending: true,
+            any_window: false,
         });
+        self.controls.overrule();
         Ok(())
     }
     pub fn take_launcher_begin(&mut self) -> Option<(u64, Routing)> {
@@ -71,19 +75,24 @@ impl Desk {
     }
 }
 impl Controls {
+    /// A new seat epoch. Keys of the old one die with it. The switcher still
+    /// answers what it was told before, so those choices stay counted.
     pub(crate) fn cancel_chooser(&mut self) {
         self.active = None;
+        self.kept = None;
     }
     pub(super) fn drop_owner(&mut self, id: u64) {
         if self.active.is_some_and(|a| a.owner == id) {
             self.active = None;
         }
+        self.abandon_choices(id);
     }
     pub(crate) fn chooser(
         &mut self,
         s: &Scene,
         e: &ScreenInput,
         can_start: bool,
+        any_window: bool,
         out: &mut Vec<(u64, Routing)>,
     ) -> bool {
         if let Some(a) = self.active {
@@ -136,6 +145,10 @@ impl Controls {
             if action != ADVANCE {
                 self.active = None;
             }
+            // Without a window at the start the switcher has no answer.
+            if action == ACCEPT && a.key == TAB && a.any_window {
+                self.keep_for_switcher(a.owner, e.time_ns);
+            }
             out.push(notify(a.owner, action));
             return eat;
         }
@@ -152,6 +165,9 @@ impl Controls {
         let Some(&(owner, BEGIN)) = self.chords.get(&(key, mods::SUPER)) else {
             return false;
         };
+        if key == SPACE {
+            self.overrule();
+        }
         if e.code == 0x28 {
             out.push(notify(owner, TERMINAL));
             return true;
@@ -165,6 +181,7 @@ impl Controls {
             owner,
             key,
             pending: false,
+            any_window,
             until: e.time_ns.saturating_add(ttl),
         });
         out.push(notify(owner, BEGIN));

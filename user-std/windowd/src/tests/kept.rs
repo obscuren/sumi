@@ -1,0 +1,986 @@
+use super::*;
+use crate::{
+    budget,
+    interaction::{Action, Routing},
+    observe::Grants,
+    state::{Geometry, Image},
+};
+use sumi_proto::{
+    input::{BUTTON, KEY},
+    screen::{Rect, mods::SUPER},
+    window::{
+        admission::Component,
+        desktop::{ACTIVATE, Hotkey, Manage, chooser::*},
+    },
+};
+
+/// The window that Super+Tab leaves, the covered one it goes to, and the
+/// shell's switcher.
+const OLD: u64 = 20;
+const NEW: u64 = 9;
+const SWITCHER: u64 = 10;
+const SUPER_KEY: u16 = 0xe3;
+const LIMIT: u64 = 2_000_000_000;
+/// The time of the events that `batch` makes.
+const T: u64 = 7;
+
+/// One key event as a window got it.
+type Got = (u64, u16, i32);
+
+fn publish(d: &mut Desk, l: &AttachedDesktop, id: u64, content: Rect) {
+    let mut geometry = Geometry::new((l.width, l.height), content.w, content.h).unwrap();
+    geometry.policy = true;
+    geometry.content = content;
+    d.publish(
+        l,
+        Image {
+            surface: id,
+            commit: 1,
+            geometry,
+        },
+        "Window",
+        vec![0; (content.w * content.h) as usize],
+    )
+    .unwrap();
+}
+/// OLD covers NEW, and both are on screen. `Super+Tab` is the switcher's.
+fn desk() -> (Desk, AttachedDesktop) {
+    let (mut d, l) = super::interaction::map_with_policy(true);
+    let big = Rect {
+        x: 40,
+        y: 40,
+        w: 800,
+        h: 600,
+    };
+    publish(&mut d, &l, OLD, big);
+    let tab = Hotkey {
+        generation: 1,
+        key: TAB,
+        mods: SUPER,
+        action: BEGIN,
+    };
+    d.bind_key(SWITCHER, budget::grants(Component::Switcher), &tab)
+        .unwrap();
+    present(&mut d, &l);
+    assert!(d.focused(OLD) && !d.visible(NEW));
+    (d, l)
+}
+fn present(d: &mut Desk, l: &AttachedDesktop) {
+    let mut pixels = vec![0; (l.stride * l.height) as usize];
+    if let Some(f) = d.paint(l, &mut pixels).unwrap() {
+        ack(d, f, true);
+    }
+}
+fn keys_of(routes: impl IntoIterator<Item = (u64, Routing)>) -> Vec<Got> {
+    let mut got = Vec::new();
+    for (id, r) in routes {
+        for a in r.actions {
+            if let Action::Input(events) = a {
+                assert!(events.len() <= sumi_proto::screen::MAX_INPUTS);
+                got.extend(
+                    events
+                        .iter()
+                        .filter(|e| e.kind == KEY)
+                        .map(|e| (id, e.code, e.value)),
+                );
+            }
+        }
+    }
+    got
+}
+fn at(epoch: u64, time_ns: u64, keys: &[(u16, i32, u16)]) -> SeatInput {
+    let events = keys
+        .iter()
+        .map(|&(k, v, _)| (KEY, k, v))
+        .collect::<Vec<_>>();
+    let mut b = batch(epoch, &events);
+    for (e, (_, _, m)) in b.input.events.iter_mut().zip(keys) {
+        e.mods = *m;
+        e.time_ns = time_ns;
+    }
+    b
+}
+/// What windows get at once. As in the server's loop, keys that waited
+/// follow after the clients have heard of their focus.
+fn feed(d: &mut Desk, l: &AttachedDesktop, keys: &[(u16, i32, u16)]) -> Vec<Got> {
+    let epoch = d.current.as_ref().unwrap().epoch;
+    let mut got = keys_of(d.seat_input(l, &at(epoch, T, keys)));
+    got.extend(keys_of(d.take_kept(T)));
+    got
+}
+fn tap(key: u16) -> [(u16, i32, u16); 2] {
+    [(key, 1, 0), (key, 0, 0)]
+}
+/// Super+Tab, and Super up: the switcher is told to activate its choice.
+fn choose(d: &mut Desk, l: &AttachedDesktop) {
+    let got = feed(
+        d,
+        l,
+        &[
+            (SUPER_KEY, 1, SUPER),
+            (TAB, 1, SUPER),
+            (TAB, 0, SUPER),
+            (SUPER_KEY, 0, 0),
+        ],
+    );
+    assert!(got.iter().all(|&(_, k, _)| k == SUPER_KEY), "{got:?}");
+}
+fn activate(target: u64) -> Manage {
+    Manage {
+        generation: 1,
+        operation: ACTIVATE,
+        target,
+        value: 0,
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    }
+}
+fn answer(d: &mut Desk, l: &AttachedDesktop, target: u64) -> Result<(), Status> {
+    let rights = budget::grants(Component::Switcher);
+    d.manage_by(SWITCHER, l, rights, 1, &activate(target), Ok(()))
+}
+
+#[test]
+fn keys_after_super_tab_reach_the_new_window_once_and_in_order() {
+    let (mut d, l) = desk();
+    // `e` comes in the batch that ends the choice, `x` before the switcher
+    // has answered.
+    let got = feed(
+        &mut d,
+        &l,
+        &[
+            (SUPER_KEY, 1, SUPER),
+            (TAB, 1, SUPER),
+            (TAB, 0, SUPER),
+            (SUPER_KEY, 0, 0),
+            (8, 1, 0),
+            (8, 0, 0),
+        ],
+    );
+    assert_eq!(got, [(OLD, SUPER_KEY, 1), (OLD, SUPER_KEY, 0)]);
+    assert_eq!(feed(&mut d, &l, &tap(27)), []);
+    answer(&mut d, &l, NEW).unwrap();
+    assert!(d.focused(NEW));
+    // Active, but no frame has shown it yet.
+    assert_eq!(feed(&mut d, &l, &tap(12)), []);
+    let mut pixels = vec![0; (l.stride * l.height) as usize];
+    let frame = d.paint(&l, &mut pixels).unwrap().unwrap();
+    assert_eq!(feed(&mut d, &l, &[(23, 1, 0)]), []);
+    ack(&mut d, frame, true);
+    // The next key arrives before the loop has handed over the kept ones.
+    assert_eq!(
+        feed(&mut d, &l, &[(23, 0, 0), (40, 1, 0)]),
+        [
+            (NEW, 8, 1),
+            (NEW, 8, 0),
+            (NEW, 27, 1),
+            (NEW, 27, 0),
+            (NEW, 12, 1),
+            (NEW, 12, 0),
+            (NEW, 23, 1),
+            (NEW, 23, 0),
+            (NEW, 40, 1)
+        ]
+    );
+    assert!(d.take_kept(T).is_none());
+    assert_eq!(d.kept_deadline(), u64::MAX);
+    assert_eq!(feed(&mut d, &l, &[(40, 0, 0)]), [(NEW, 40, 0)]);
+}
+
+#[test]
+fn a_new_window_that_is_already_in_view_takes_the_keys_with_the_answer() {
+    let (mut d, l) = desk();
+    let aside = Rect {
+        x: 860,
+        y: 40,
+        w: 160,
+        h: 100,
+    };
+    publish(&mut d, &l, 30, aside);
+    present(&mut d, &l);
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    answer(&mut d, &l, OLD).unwrap();
+    assert_eq!(keys_of(d.take_kept(T)), [(OLD, 8, 1), (OLD, 8, 0)]);
+}
+
+#[test]
+fn at_most_sixty_four_keys_wait() {
+    for extra in [false, true] {
+        let (mut d, l) = desk();
+        choose(&mut d, &l);
+        let mut want = Vec::new();
+        for i in 0..64 {
+            assert_eq!(feed(&mut d, &l, &tap(4 + i % 26)), []);
+            want.extend([(NEW, 4 + i % 26, 1), (NEW, 4 + i % 26, 0)]);
+        }
+        if extra {
+            assert_eq!(feed(&mut d, &l, &[(40, 1, 0)]), []);
+            want.clear();
+        }
+        answer(&mut d, &l, NEW).unwrap();
+        // Text with a hole in it is worse than none: they are all dropped,
+        // and so is what follows until the window takes input.
+        if extra {
+            assert_eq!(feed(&mut d, &l, &tap(5)), []);
+        }
+        present(&mut d, &l);
+        assert_eq!(keys_of(d.take_kept(T)), want);
+        if extra {
+            assert_eq!(feed(&mut d, &l, &[(40, 0, 0)]), []);
+        }
+        assert_eq!(feed(&mut d, &l, &[(6, 1, 0)]), [(NEW, 6, 1)]);
+    }
+}
+
+#[test]
+fn keys_wait_at_most_two_seconds() {
+    for answered in [false, true] {
+        let (mut d, l) = desk();
+        choose(&mut d, &l);
+        assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), []);
+        assert_eq!(d.kept_deadline(), T + LIMIT);
+        if answered {
+            answer(&mut d, &l, NEW).unwrap();
+            // The time runs from the choice.
+            assert_eq!(d.kept_deadline(), T + LIMIT);
+        }
+        assert!(d.take_kept(T + LIMIT - 1).is_none());
+        assert_eq!(d.kept_deadline(), T + LIMIT);
+        assert!(d.take_kept(T + LIMIT).is_none());
+        assert_eq!(d.kept_deadline(), u64::MAX);
+        if !answered {
+            // A switcher that does not answer cannot hold the keyboard.
+            assert_eq!(feed(&mut d, &l, &[(8, 0, 0)]), []);
+            assert_eq!(feed(&mut d, &l, &[(27, 1, 0)]), [(OLD, 27, 1)]);
+            answer(&mut d, &l, NEW).unwrap();
+        }
+        present(&mut d, &l);
+        assert_eq!(feed(&mut d, &l, &[(12, 1, 0)]), [(NEW, 12, 1)]);
+    }
+    // An event that is itself too late ends the wait, without the timer.
+    let (mut d, l) = desk();
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    assert_eq!(
+        keys_of(d.seat_input(&l, &at(1, T + LIMIT, &[(27, 1, 0)]))),
+        [(OLD, 27, 1)]
+    );
+    answer(&mut d, &l, NEW).unwrap();
+    present(&mut d, &l);
+    assert!(d.take_kept(T + 1).is_none());
+}
+
+#[test]
+fn a_failed_switch_drops_the_keys() {
+    // The server refuses the activation.
+    let (mut d, l) = desk();
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), []);
+    assert!(answer(&mut d, &l, 77).is_err());
+    assert_eq!(d.kept_deadline(), u64::MAX);
+    assert_eq!(feed(&mut d, &l, &[(8, 2, 0), (8, 0, 0)]), []);
+    assert_eq!(feed(&mut d, &l, &[(27, 1, 0)]), [(OLD, 27, 1)]);
+
+    // The switcher dies, or gives its shortcut back.
+    let (mut d, l) = desk();
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), []);
+    d.remove_surface(SWITCHER);
+    assert_eq!(d.kept_deadline(), u64::MAX);
+    assert_eq!(feed(&mut d, &l, &[(8, 0, 0), (27, 1, 0)]), [(OLD, 27, 1)]);
+
+    // The new window goes away before it is shown.
+    let (mut d, l) = desk();
+    choose(&mut d, &l);
+    answer(&mut d, &l, NEW).unwrap();
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), []);
+    d.remove_surface(NEW);
+    assert!(d.focused(OLD));
+    assert!(d.take_kept(T).is_none());
+    assert_eq!(d.kept_deadline(), u64::MAX);
+    assert_eq!(feed(&mut d, &l, &[(8, 0, 0), (27, 1, 0)]), [(OLD, 27, 1)]);
+
+    // Another window takes the focus first.
+    let (mut d, l) = desk();
+    choose(&mut d, &l);
+    answer(&mut d, &l, NEW).unwrap();
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), []);
+    let small = Rect {
+        x: 860,
+        y: 40,
+        w: 160,
+        h: 100,
+    };
+    publish(&mut d, &l, 30, small);
+    present(&mut d, &l);
+    assert!(d.focused(30));
+    assert_eq!(feed(&mut d, &l, &[(8, 0, 0)]), []);
+    assert_eq!(d.kept_deadline(), u64::MAX);
+    d.raise(NEW);
+    present(&mut d, &l);
+    assert!(d.take_kept(T).is_none());
+}
+
+/// D7, D7a and D7e: dispd starts a new epoch for the lock screen, an admin
+/// box, a console and another session. Nothing typed before it is given out
+/// after it, and nothing typed for the protected screen is kept at all.
+#[test]
+fn no_key_crosses_a_lock_an_admin_box_or_a_session() {
+    for answered in [false, true] {
+        for blocked in [false, true] {
+            let (mut d, l) = desk();
+            choose(&mut d, &l);
+            assert_eq!(feed(&mut d, &l, &tap(8)), []);
+            if answered {
+                answer(&mut d, &l, NEW).unwrap();
+                assert_eq!(feed(&mut d, &l, &tap(27)), []);
+            }
+            let mut epoch = 1;
+            if blocked {
+                epoch += 1;
+                d.state(state(epoch, false)).unwrap();
+                assert_eq!(d.kept_deadline(), u64::MAX);
+                // Typed under the box, whichever epoch it claims.
+                for e in [1, epoch] {
+                    assert!(d.seat_input(&l, &at(e, T, &tap(30))).is_empty());
+                }
+                assert!(d.take_kept(T).is_none());
+                // The switcher's late answer is refused as well.
+                assert!(answer(&mut d, &l, NEW).is_err());
+            }
+            epoch += 1;
+            d.state(state(epoch, true)).unwrap();
+            assert_eq!(d.kept_deadline(), u64::MAX);
+            assert!(d.seat_input(&l, &at(1, T, &tap(31))).is_empty());
+            answer(&mut d, &l, NEW).unwrap();
+            present(&mut d, &l);
+            assert!(d.focused(NEW) && d.visible(NEW));
+            assert!(d.take_kept(T).is_none());
+            // The desk works as before in the new epoch.
+            assert_eq!(feed(&mut d, &l, &[(12, 1, 0)]), [(NEW, 12, 1)]);
+            assert_eq!(feed(&mut d, &l, &[(8, 0, 0), (30, 0, 0)]), []);
+        }
+    }
+}
+
+#[test]
+fn releases_and_repeats_stay_with_the_window_that_saw_the_press() {
+    // `a` is down in the old window when the switch starts.
+    let (mut d, l) = desk();
+    assert_eq!(feed(&mut d, &l, &[(4, 1, 0)]), [(OLD, 4, 1)]);
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &[(4, 2, 0)]), []);
+    assert_eq!(feed(&mut d, &l, &[(4, 0, 0)]), [(OLD, 4, 0)]);
+    // `e` stays down until after the switch, `x` repeats while it waits.
+    assert_eq!(
+        feed(&mut d, &l, &[(8, 1, 0), (27, 1, 0), (27, 2, 0), (27, 0, 0)]),
+        []
+    );
+    answer(&mut d, &l, NEW).unwrap();
+    present(&mut d, &l);
+    assert_eq!(
+        keys_of(d.take_kept(T)),
+        [(NEW, 8, 1), (NEW, 27, 1), (NEW, 27, 2), (NEW, 27, 0)]
+    );
+    assert_eq!(
+        feed(&mut d, &l, &[(8, 2, 0), (8, 0, 0), (8, 0, 0)]),
+        [(NEW, 8, 2), (NEW, 8, 0)]
+    );
+
+    // A key held in the old window over the whole switch: the focus reset
+    // releases it there, and the new window never hears of it.
+    let (mut d, l) = desk();
+    assert_eq!(feed(&mut d, &l, &[(4, 1, 0)]), [(OLD, 4, 1)]);
+    choose(&mut d, &l);
+    answer(&mut d, &l, NEW).unwrap();
+    assert_eq!(feed(&mut d, &l, &[(4, 2, 0)]), []);
+    present(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &[(4, 2, 0), (4, 0, 0)]), []);
+}
+
+#[test]
+fn a_window_menu_does_not_leave_a_waiting_key_down() {
+    let (mut d, l) = desk();
+    choose(&mut d, &l);
+    answer(&mut d, &l, NEW).unwrap();
+    // The menu takes the release of `e`, and closes before the frame.
+    let got = feed(
+        &mut d,
+        &l,
+        &[
+            (8, 1, 0),
+            (0x29, 1, SUPER),
+            (0x29, 0, 0),
+            (8, 0, 0),
+            (0x29, 1, 0),
+            (0x29, 0, 0),
+        ],
+    );
+    assert_eq!(got, []);
+    assert!(!d.menu_open());
+    present(&mut d, &l);
+    assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+}
+
+#[test]
+fn shortcuts_work_while_keys_wait() {
+    let (mut d, l) = desk();
+    let extension = Hotkey {
+        generation: 1,
+        key: 23,
+        mods: SUPER | sumi_proto::screen::mods::SHIFT,
+        action: 5,
+    };
+    let rights = Grants {
+        hotkey: Some((extension.key, extension.mods)),
+        ..Default::default()
+    };
+    d.bind_key(40, rights, &extension).unwrap();
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    let shortcuts = |d: &mut Desk, keys: &[(u16, i32, u16)]| {
+        d.seat_input(&l, &at(1, T, keys))
+            .into_iter()
+            .flat_map(|(id, r)| r.actions.into_iter().map(move |a| (id, a)))
+            .filter_map(|(id, a)| match a {
+                Action::Shortcut(code) => Some((id, code)),
+                Action::Input(_) => panic!("a shortcut reached {id}"),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        shortcuts(&mut d, &[(23, 1, extension.mods), (23, 0, 0)]),
+        [(40, 5)]
+    );
+    answer(&mut d, &l, NEW).unwrap();
+    // Maximise the new window. The keys still wait for it.
+    assert!(shortcuts(&mut d, &[(0x52, 1, SUPER), (0x52, 0, 0)]).is_empty());
+    let top = d.scene.unwrap().layers.top().unwrap().image;
+    assert_eq!(
+        (top.surface, top.geometry.mode),
+        (NEW, sumi_proto::window::MAXIMIZED)
+    );
+    // The switcher can start again.
+    assert_eq!(
+        shortcuts(&mut d, &[(TAB, 1, SUPER), (TAB, 0, SUPER)]),
+        [(SWITCHER, BEGIN)]
+    );
+    present(&mut d, &l);
+    assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+}
+
+#[test]
+fn a_second_switch_never_passes_the_keys_of_the_first() {
+    // Answered, not shown: the keys were for the first choice.
+    let (mut d, l) = desk();
+    choose(&mut d, &l);
+    answer(&mut d, &l, NEW).unwrap();
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &tap(27)), []);
+    answer(&mut d, &l, OLD).unwrap();
+    assert_eq!(keys_of(d.take_kept(T)), [(OLD, 27, 1), (OLD, 27, 0)]);
+
+    // Two choices before the first answer: the last answer names the window.
+    let (mut d, l) = desk();
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &tap(27)), []);
+    answer(&mut d, &l, NEW).unwrap();
+    present(&mut d, &l);
+    assert!(d.take_kept(T).is_none());
+    assert_eq!(feed(&mut d, &l, &tap(12)), []);
+    answer(&mut d, &l, OLD).unwrap();
+    present(&mut d, &l);
+    assert_eq!(
+        keys_of(d.take_kept(T)),
+        [(OLD, 27, 1), (OLD, 27, 0), (OLD, 12, 1), (OLD, 12, 0)]
+    );
+}
+
+#[test]
+fn other_keyboard_switches_keep_the_keys_as_well() {
+    // Super+M minimises the front window, Super+Shift+2 sends it away. Both
+    // give the focus to the covered window.
+    for (key, m) in [
+        (0x10, SUPER),
+        (0x1f, SUPER | sumi_proto::screen::mods::SHIFT),
+    ] {
+        let (mut d, l) = desk();
+        assert_eq!(
+            feed(
+                &mut d,
+                &l,
+                &[(key, 1, m), (key, 0, 0), (8, 1, 0), (8, 0, 0)]
+            ),
+            []
+        );
+        assert!(d.focused(NEW));
+        assert_eq!(d.kept_deadline(), T + LIMIT);
+        present(&mut d, &l);
+        assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+    }
+    // Super+2 and back, each shown before the next. Keys typed on the empty
+    // desktop belong to no window.
+    let (mut d, l) = desk();
+    assert_eq!(
+        feed(&mut d, &l, &[(0x1f, 1, SUPER), (0x1f, 0, 0), (8, 1, 0)]),
+        []
+    );
+    present(&mut d, &l);
+    assert_eq!(
+        feed(&mut d, &l, &[(0x1e, 1, SUPER), (0x1e, 0, 0), (27, 1, 0)]),
+        []
+    );
+    present(&mut d, &l);
+    assert_eq!(keys_of(d.take_kept(T)), [(OLD, 27, 1)]);
+}
+
+#[test]
+fn a_switch_without_the_keyboard_keeps_nothing() {
+    // The bar activates a window for a click.
+    let (mut d, l) = desk();
+    let rights = budget::grants(Component::Panel);
+    d.manage_by(11, &l, rights, 1, &activate(NEW), Ok(()))
+        .unwrap();
+    assert!(d.focused(NEW));
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    assert_eq!(d.kept_deadline(), u64::MAX);
+    present(&mut d, &l);
+    assert!(d.take_kept(T).is_none());
+
+    // A click while keys wait is dropped as before, never delivered late.
+    let (mut d, l) = desk();
+    choose(&mut d, &l);
+    answer(&mut d, &l, NEW).unwrap();
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), []);
+    let clicks = d.seat_input(&l, &batch(1, &[(BUTTON, 1, 1), (BUTTON, 1, 0)]));
+    assert!(
+        clicks
+            .iter()
+            .all(|(_, r)| r.actions.iter().all(|a| !matches!(a, Action::Input(_))))
+    );
+}
+
+#[test]
+fn super_tab_without_a_window_does_not_hold_the_keyboard() {
+    let (mut d, l) = desk();
+    d.remove_surface(OLD);
+    d.remove_surface(NEW);
+    choose(&mut d, &l);
+    assert_eq!(d.kept_deadline(), u64::MAX);
+    let first = Rect {
+        x: 40,
+        y: 40,
+        w: 200,
+        h: 100,
+    };
+    publish(&mut d, &l, 30, first);
+    present(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), [(30, 8, 1)]);
+}
+
+/// The person's last choice wins. OLD covers NEW, and 30 is in front beside
+/// them, so a click can reach both.
+const SIDE: u64 = 30;
+const LAUNCHER: u64 = 12;
+fn three() -> (Desk, AttachedDesktop) {
+    let (mut d, l) = desk();
+    let side = Rect {
+        x: 860,
+        y: 40,
+        w: 160,
+        h: 100,
+    };
+    publish(&mut d, &l, SIDE, side);
+    present(&mut d, &l);
+    assert!(d.focused(SIDE) && d.visible(OLD) && !d.visible(NEW));
+    (d, l)
+}
+fn point(d: &mut Desk, x: u32, y: u32) {
+    let s = d.scene.as_mut().unwrap();
+    (s.x, s.y) = (x, y);
+}
+/// A click, and a key after it in the same batch.
+fn click_and_type(d: &mut Desk, l: &AttachedDesktop, key: u16) -> Vec<Got> {
+    let events = [(BUTTON, 1, 1), (BUTTON, 1, 0), (KEY, key, 1)];
+    let mut got = keys_of(d.seat_input(l, &batch(1, &events)));
+    got.extend(keys_of(d.take_kept(T)));
+    got
+}
+fn bind_launcher(d: &mut Desk) {
+    let space = Hotkey {
+        generation: 1,
+        key: SPACE,
+        mods: SUPER,
+        action: BEGIN,
+    };
+    d.bind_key(LAUNCHER, budget::grants(Component::Launcher), &space)
+        .unwrap();
+}
+
+#[test]
+fn a_click_after_the_choice_takes_the_keys() {
+    let (mut d, l) = three();
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &tap(27)), []);
+    point(&mut d, 940, 80);
+    assert_eq!(click_and_type(&mut d, &l, 8), [(SIDE, 8, 1)]);
+    // The late answer to the older choice changes nothing.
+    assert!(answer(&mut d, &l, NEW).is_err());
+    assert!(d.focused(SIDE));
+    assert!(d.take_kept(T).is_none());
+    assert_eq!(feed(&mut d, &l, &[(8, 0, 0)]), [(SIDE, 8, 0)]);
+    // The next choice waits for its own answer, and is answered.
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &tap(12)), []);
+    answer(&mut d, &l, NEW).unwrap();
+    present(&mut d, &l);
+    assert_eq!(keys_of(d.take_kept(T)), [(NEW, 12, 1), (NEW, 12, 0)]);
+}
+
+#[test]
+fn a_click_on_the_bar_after_the_choice_takes_the_keys() {
+    let (mut d, l) = three();
+    let bar = Rect {
+        x: 0,
+        y: l.height - 30,
+        w: l.width,
+        h: 30,
+    };
+    let mut geometry = Geometry::new((l.width, l.height), 160, 100).unwrap();
+    geometry.policy = true;
+    geometry.bare = true;
+    geometry.role = sumi_proto::window::desktop::PANEL;
+    geometry.content = bar;
+    let image = Image {
+        surface: 11,
+        commit: 1,
+        geometry,
+    };
+    d.publish(&l, image, "Bar", vec![0; (bar.w * bar.h) as usize])
+        .unwrap();
+    present(&mut d, &l);
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &tap(27)), []);
+    point(&mut d, 500, l.height - 10);
+    // As without a switch: the window in front has the keys until the bar
+    // asks for another one.
+    assert_eq!(click_and_type(&mut d, &l, 8), [(SIDE, 8, 1)]);
+    let rights = budget::grants(Component::Panel);
+    d.manage_by(11, &l, rights, 1, &activate(OLD), Ok(()))
+        .unwrap();
+    assert_eq!(feed(&mut d, &l, &[(12, 1, 0)]), [(OLD, 12, 1)]);
+    assert!(answer(&mut d, &l, NEW).is_err());
+    assert!(d.focused(OLD));
+}
+
+#[test]
+fn text_for_the_launcher_never_reaches_a_window() {
+    for by_bar in [false, true] {
+        let (mut d, l) = three();
+        bind_launcher(&mut d);
+        choose(&mut d, &l);
+        assert_eq!(feed(&mut d, &l, &tap(27)), []);
+        if by_bar {
+            d.request_launcher(T).unwrap();
+        } else {
+            let start = [(SPACE, 1, SUPER), (SPACE, 0, SUPER)];
+            assert_eq!(feed(&mut d, &l, &start), []);
+        }
+        assert_eq!(d.kept_deadline(), u64::MAX);
+        let geometry =
+            budget::initial(Component::Launcher, (l.width, l.height), (448, 304)).unwrap();
+        let image = Image {
+            surface: LAUNCHER,
+            commit: 1,
+            geometry,
+        };
+        d.publish(&l, image, "Launcher", vec![0; 448 * 304])
+            .unwrap();
+        present(&mut d, &l);
+        assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), [(LAUNCHER, 8, 1)]);
+        assert!(answer(&mut d, &l, NEW).is_err());
+        assert!(d.focused(LAUNCHER));
+        assert_eq!(
+            feed(&mut d, &l, &[(8, 0, 0), (12, 1, 0)]),
+            [(LAUNCHER, 8, 0), (LAUNCHER, 12, 1)]
+        );
+    }
+    // Super+Enter asks the launcher for a terminal. That is a later choice.
+    let (mut d, l) = three();
+    bind_launcher(&mut d);
+    choose(&mut d, &l);
+    feed(&mut d, &l, &[(0x28, 1, SUPER), (0x28, 0, 0)]);
+    assert_eq!(d.kept_deadline(), u64::MAX);
+    assert!(answer(&mut d, &l, NEW).is_err());
+}
+
+#[test]
+fn a_shortcut_after_the_choice_does_not_lose_the_count_of_answers() {
+    use sumi_proto::screen::mods::SHIFT;
+    let ways: [&[(u16, u16)]; 4] = [
+        &[(0x10, SUPER)],
+        &[(0x1f, SUPER), (0x1e, SUPER)],
+        // The desktop that is in front already is a choice too.
+        &[(0x1e, SUPER)],
+        &[(0x1f, SUPER | SHIFT)],
+    ];
+    for way in ways {
+        let (mut d, l) = three();
+        choose(&mut d, &l);
+        assert_eq!(feed(&mut d, &l, &tap(27)), []);
+        for &(key, m) in way {
+            assert_eq!(feed(&mut d, &l, &[(key, 1, m), (key, 0, 0)]), []);
+        }
+        choose(&mut d, &l);
+        assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), []);
+        let _ = answer(&mut d, &l, OLD);
+        present(&mut d, &l);
+        assert!(d.take_kept(T).is_none(), "{way:?}");
+        assert_eq!(feed(&mut d, &l, &[(8, 0, 0)]), [], "{way:?}");
+        answer(&mut d, &l, NEW).unwrap();
+        present(&mut d, &l);
+        assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+    }
+}
+
+#[test]
+fn an_answer_from_before_a_new_epoch_is_not_for_a_later_choice() {
+    for blocked in [false, true] {
+        let (mut d, l) = desk();
+        choose(&mut d, &l);
+        let mut epoch = 1;
+        if blocked {
+            epoch += 1;
+            d.state(state(epoch, false)).unwrap();
+        }
+        epoch += 1;
+        d.state(state(epoch, true)).unwrap();
+        present(&mut d, &l);
+        choose(&mut d, &l);
+        assert_eq!(feed(&mut d, &l, &tap(8)), []);
+        answer(&mut d, &l, OLD).unwrap();
+        assert!(d.take_kept(T).is_none());
+        answer(&mut d, &l, NEW).unwrap();
+        present(&mut d, &l);
+        assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+    }
+}
+
+#[test]
+fn a_refused_request_is_an_answer() {
+    for status in [sumi_proto::BUSY, sumi_proto::UNAVAILABLE] {
+        let (mut d, l) = desk();
+        let rights = budget::grants(Component::Switcher);
+        choose(&mut d, &l);
+        assert_eq!(feed(&mut d, &l, &tap(8)), []);
+        assert_eq!(
+            d.manage_by(SWITCHER, &l, rights, 1, &activate(NEW), Err(status)),
+            Err(status)
+        );
+        assert!(d.focused(OLD));
+        assert_eq!(d.kept_deadline(), u64::MAX);
+        assert_eq!(feed(&mut d, &l, &[(27, 1, 0)]), [(OLD, 27, 1)]);
+        // The next choice needs one answer, not two.
+        choose(&mut d, &l);
+        assert_eq!(feed(&mut d, &l, &tap(12)), []);
+        answer(&mut d, &l, NEW).unwrap();
+        present(&mut d, &l);
+        assert_eq!(keys_of(d.take_kept(T)), [(NEW, 12, 1), (NEW, 12, 0)]);
+    }
+}
+
+#[test]
+fn a_window_that_maps_during_the_choice_gets_its_keys() {
+    let (mut d, l) = desk();
+    d.remove_surface(OLD);
+    d.remove_surface(NEW);
+    feed(&mut d, &l, &[(SUPER_KEY, 1, SUPER), (TAB, 1, SUPER)]);
+    let first = Rect {
+        x: 40,
+        y: 40,
+        w: 200,
+        h: 100,
+    };
+    publish(&mut d, &l, SIDE, first);
+    present(&mut d, &l);
+    // The switcher's list was empty at the start, so it will not answer.
+    feed(&mut d, &l, &[(TAB, 0, SUPER), (SUPER_KEY, 0, 0)]);
+    assert_eq!(d.kept_deadline(), u64::MAX);
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), [(SIDE, 8, 1)]);
+}
+
+#[test]
+fn only_the_switchers_activation_is_an_answer() {
+    use sumi_proto::window::desktop::SWITCH;
+    let (mut d, l) = three();
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), []);
+    // Another client, without a click of the person.
+    let rights = budget::grants(Component::Panel);
+    d.manage_by(11, &l, rights, 1, &activate(OLD), Ok(()))
+        .unwrap();
+    assert!(d.take_kept(T).is_none());
+    // Another request of the switcher.
+    let request = Manage {
+        operation: SWITCH,
+        value: 1,
+        ..activate(0)
+    };
+    let rights = Grants {
+        operations: u16::MAX,
+        ..budget::grants(Component::Switcher)
+    };
+    d.manage_by(SWITCHER, &l, rights, 1, &request, Ok(()))
+        .unwrap();
+    assert!(d.take_kept(T).is_none());
+    assert_eq!(feed(&mut d, &l, &[(8, 0, 0)]), []);
+    answer(&mut d, &l, NEW).unwrap();
+    present(&mut d, &l);
+    assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+}
+
+#[test]
+fn choosing_the_window_in_front_keeps_order_and_releases() {
+    let (mut d, l) = desk();
+    // `a` is down in the window before the choice, and after it.
+    assert_eq!(feed(&mut d, &l, &[(4, 1, 0)]), [(OLD, 4, 1)]);
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0), (27, 1, 0), (27, 0, 0)]), []);
+    answer(&mut d, &l, OLD).unwrap();
+    assert_eq!(
+        feed(&mut d, &l, &[]),
+        [(OLD, 8, 1), (OLD, 27, 1), (OLD, 27, 0)]
+    );
+    // The focus never moved, so no reset tells the window of these.
+    assert_eq!(
+        feed(&mut d, &l, &[(8, 0, 0), (4, 0, 0)]),
+        [(OLD, 8, 0), (OLD, 4, 0)]
+    );
+    // Escape: there is no switch, and nothing waits.
+    let (mut d, l) = desk();
+    let cancel = [
+        (SUPER_KEY, 1, SUPER),
+        (TAB, 1, SUPER),
+        (TAB, 0, SUPER),
+        (0x29, 1, SUPER),
+        (0x29, 0, SUPER),
+        (SUPER_KEY, 0, 0),
+        (8, 1, 0),
+    ];
+    assert_eq!(
+        feed(&mut d, &l, &cancel),
+        [(OLD, SUPER_KEY, 1), (OLD, SUPER_KEY, 0), (OLD, 8, 1)]
+    );
+    assert_eq!(d.kept_deadline(), u64::MAX);
+}
+
+#[test]
+fn a_choice_without_an_answer_is_forgotten_after_two_seconds() {
+    for (late, forgotten) in [(LIMIT - 1, false), (LIMIT, true)] {
+        let (mut d, l) = desk();
+        choose(&mut d, &l);
+        let again = [
+            (TAB, 1, SUPER),
+            (TAB, 0, SUPER),
+            (SUPER_KEY, 0, 0),
+            (8, 1, 0),
+        ];
+        assert_eq!(
+            keys_of(d.seat_input(&l, &at(1, T + late, &again))),
+            [],
+            "{late}"
+        );
+        answer(&mut d, &l, NEW).unwrap();
+        present(&mut d, &l);
+        let got = keys_of(d.take_kept(T + late));
+        assert_eq!(!got.is_empty(), forgotten);
+        if !forgotten {
+            answer(&mut d, &l, OLD).unwrap();
+            present(&mut d, &l);
+            assert_eq!(keys_of(d.take_kept(T + late)), [(OLD, 8, 1)]);
+        }
+    }
+}
+
+#[test]
+fn a_key_right_after_the_focus_moved_goes_to_the_window_in_front() {
+    // A click raises 30 while the keys wait for NEW.
+    let (mut d, l) = three();
+    choose(&mut d, &l);
+    answer(&mut d, &l, NEW).unwrap();
+    assert_eq!(feed(&mut d, &l, &[(27, 1, 0)]), []);
+    point(&mut d, 940, 80);
+    assert_eq!(click_and_type(&mut d, &l, 8), [(SIDE, 8, 1)]);
+    // The focus moves without a click, and the key comes before the loop
+    // has looked at the waiting keys.
+    let (mut d, l) = three();
+    choose(&mut d, &l);
+    answer(&mut d, &l, NEW).unwrap();
+    assert_eq!(feed(&mut d, &l, &[(27, 1, 0)]), []);
+    assert!(d.raise(SIDE));
+    assert_eq!(
+        keys_of(d.seat_input(&l, &at(1, T, &[(8, 1, 0)]))),
+        [(SIDE, 8, 1)]
+    );
+}
+
+#[test]
+fn a_window_that_closes_by_itself_leaves_its_neighbour_no_keys() {
+    let (mut d, l) = three();
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    d.remove_surface(SIDE);
+    assert!(d.focused(OLD));
+    // That was no choice of the person: the keys still wait for the answer.
+    assert_eq!(feed(&mut d, &l, &tap(27)), []);
+    answer(&mut d, &l, NEW).unwrap();
+    present(&mut d, &l);
+    assert_eq!(
+        keys_of(d.take_kept(T)),
+        [(NEW, 8, 1), (NEW, 8, 0), (NEW, 27, 1), (NEW, 27, 0)]
+    );
+}
+
+#[test]
+fn a_shortcut_to_a_desktop_without_a_window_ends_the_wait() {
+    let (mut d, l) = desk();
+    choose(&mut d, &l);
+    answer(&mut d, &l, NEW).unwrap();
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    assert!(d.kept_deadline() != u64::MAX);
+    d.seat_input(&l, &at(1, T, &[(0x1f, 1, SUPER), (0x1f, 0, 0)]));
+    assert_eq!(d.kept_deadline(), u64::MAX);
+}
+
+#[test]
+fn a_shortcut_that_picks_no_window_does_not_end_the_wait() {
+    let (mut d, l) = three();
+    // A window minimised with the mouse, before the choice, must not count.
+    // Tab goes up last here, after Super.
+    point(&mut d, 973, 27);
+    d.seat_input(&l, &batch(1, &[(BUTTON, 1, 1), (BUTTON, 1, 0)]));
+    assert!(d.focused(OLD));
+    present(&mut d, &l);
+    let late_tab = [
+        (SUPER_KEY, 1, SUPER),
+        (TAB, 1, SUPER),
+        (SUPER_KEY, 0, 0),
+        (8, 1, 0),
+        (TAB, 0, 0),
+        (8, 0, 0),
+    ];
+    let got = feed(&mut d, &l, &late_tab);
+    assert_eq!(got, [(OLD, SUPER_KEY, 1), (OLD, SUPER_KEY, 0)]);
+    // Maximise acts on the window in front. The choice still stands.
+    assert_eq!(feed(&mut d, &l, &[(0x52, 1, SUPER), (0x52, 0, 0)]), []);
+    answer(&mut d, &l, NEW).unwrap();
+    present(&mut d, &l);
+    assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+}
