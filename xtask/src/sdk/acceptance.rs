@@ -19,6 +19,7 @@ fn fixtures(root: &Path, guest: Guest, dir: &Path, sketch_only: bool) -> Result<
     for (name, main) in [
         ("Sketch", include_str!("fixtures/sketch.rs")),
         ("Paper", include_str!("fixtures/paper.rs")),
+        ("Full", include_str!("fixtures/full.rs")),
     ] {
         if sketch_only && name != "Sketch" {
             continue;
@@ -39,6 +40,20 @@ result="integer"
 caller="user"
 "#,
             );
+            fs::write(spec, manifest).map_err(|e| e.to_string())?;
+        }
+        if name == "Full" {
+            // It takes memory from the kernel directly. `std` has no call for that.
+            let spec = project.join("Cargo.toml");
+            let rt = root.join("user/sumi-rt");
+            let manifest = fs::read_to_string(&spec)
+                .map_err(|e| e.to_string())?
+                .replace(
+                    "[dependencies]\n",
+                    &format!(
+                        "[dependencies]\nsumi-rt = {{ path = {rt:?}, features = [\"std\"] }}\n"
+                    ),
+                );
             fs::write(spec, manifest).map_err(|e| e.to_string())?;
         }
         let out = root.join(crate::boot_parent(guest)).join("sketch-target");
@@ -132,6 +147,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let peak = shot("peak");
     let action = shot("action");
     let system = shot("system");
+    let filled = shot("filled");
     let captures = ["rust-fude", "c-fude", "rust-launcher", "c-launcher"].map(shot);
     let mut steps = boot_checks(memory, crate::gpu::enabled());
     steps.extend([
@@ -622,6 +638,40 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 Pause(650),
             ]);
         }
+        // A window gets no memory for a bigger picture, and the app hears nothing when there is
+        // some again. The picture has to come all the same.
+        steps.extend([
+            Type("app install /sys/share/test/Full.app && app run Full\n"),
+            Expect {
+                tag: "windowd",
+                text: "size=400x200 serial=1",
+            },
+            Pause(700),
+            Monitor("sendkey meta_l-up"),
+            Expect {
+                tag: "windowd",
+                text: "got no memory for a picture of 1272x738",
+            },
+            // The app gives the memory back 8 s after its first picture (`HELD` in
+            // fixtures/full.rs). No key and no click until then. The guest's clock can run at
+            // half speed on a busy host, so the limit is wide. An app that does not ask by
+            // itself waits for ever.
+            Within(30),
+            Expect {
+                tag: "windowd",
+                text: "size=1272x738 serial=2",
+            },
+            Pause(300),
+            Monitor(&filled),
+            Monitor("sendkey meta_l-esc"),
+            Pause(300),
+            Monitor("sendkey c"),
+            Expect {
+                tag: "windowd",
+                text: "retired launch",
+            },
+            Pause(650),
+        ]);
         // The test broker checks every exit status. A final launch proves
         // the last client passed its lifecycle assertions and released its slot.
         steps.extend([
@@ -722,7 +772,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             ("init", "appd crashed"),
         ]),
         false,
-        Duration::from_secs(if editor { 160 } else { 125 }),
+        Duration::from_secs(if editor { 160 } else { 165 }),
         Some(&monitor),
         &qemu::Console::live(),
     )?;

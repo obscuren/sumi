@@ -1454,9 +1454,12 @@ and `an_error_that_does_not_pass_still_ends_the_app` (`kami`). In the
 `terminal-hd` boot a terminal gets no memory for a picture of the whole
 screen, still takes keys, and shows the picture once there is memory. In
 the `terminal` and `terminal-hd` boots a C program opens its window while
-another console is in front. **tested**, with gaps: no boot refuses memory
-to a Kami app yet, and the wait in its run loop has no test. No test
-refuses memory to a C program or to a part of the shell.
+another console is in front. In the applications check the main window of an
+installed Kami app gets no memory for a bigger picture. It gets the memory
+back without an event, and the picture comes. **tested**, with gaps: no boot
+shows this for a Kami window beside the main one, or for a Kami program
+without a broker that uses `on_background`. No test refuses memory to a C
+program or to a part of the shell.
 
 **D7o. A title cannot break the frame.**
 A program chooses the title of its window, and `windowd` draws it in the

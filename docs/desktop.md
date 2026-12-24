@@ -257,7 +257,8 @@ keeps the place of a divider in your app. See
 [Scroll, and show thousands of elements](developers/kami/long-windows.md).
 
 Check a text before your app puts it in the state of a field. A control
-character, even a tab, or more than 4096 bytes ends the app. See
+character, even a tab, or more than 4096 bytes ends the app, or closes the
+window if it is one beside the main one. See
 [Limits that remain](developers/kami/long-windows.md#limits-that-remain).
 
 Several clicks and keys can come before the next picture. Give a `.key(...)`
@@ -608,7 +609,7 @@ They use separate disks and never load `conf/accounts.local`.
 
 | Command | Scope |
 |---|---|
-| `cargo xtask applications-check --arch aarch64` | Eight boots at 8 GiB covering installation, exchange, consent, two accounts, catalogue overflow, replacement, policy write failure and logout under a desktop volume quota. Repeat with `x86_64` |
+| `cargo xtask applications-check --arch aarch64` | Eight boots at 8 GiB covering installation, exchange, consent, two accounts, catalogue overflow, replacement, policy write failure, a window that gets no memory for a bigger picture, and logout under a desktop volume quota. Repeat with `x86_64` |
 | `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |
 | `cargo xtask desktop --terminal --headless` | Terminal internals, shell jobs, borrowing, C and Rust lifecycle traces |
 | `cargo xtask desktop --headless` | Window server, isolated apps, widgets, optional permissions and shell replacement |
