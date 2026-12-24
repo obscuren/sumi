@@ -473,7 +473,7 @@ fn tab_looks_no_further_than_the_next_stop() {
     assert_eq!(t.traverse(true), Some(5_899));
 }
 #[test]
-fn a_window_too_large_for_a_snapshot_still_works() {
+fn a_window_too_large_for_a_snapshot_is_cut_and_still_works() {
     use semantics::{Publisher, Surface};
     let mut t = groups(Kind::Column, Kind::Row);
     t.layout(8_000, 8_000, 1, &Appearance::new(1).snapshot())
@@ -483,7 +483,9 @@ fn a_window_too_large_for_a_snapshot_still_works() {
         generation: 2,
         window: 3,
     });
-    assert!(publisher.publish(&t).is_err());
+    let snapshot = publisher.publish(&t).unwrap();
+    assert!(snapshot.cut_short);
+    assert_eq!(snapshot.nodes.len(), semantics::NODES);
     let r = t.bounds(5_899).unwrap();
     t.press(r.x + 1, r.y + 1);
     assert_eq!(t.release(r.x + 1, r.y + 1), Some(5_899));

@@ -686,7 +686,7 @@ fn control_characters_never_reach_the_terminal() {
 fn what_cannot_be_seen_is_taken_out_too() {
     let gone = "\u{7f}\u{ad}\u{61c}\u{200b}\u{200e}\u{200f}\u{202a}\u{202e}\u{2060}\u{2069}\u{206f}\u{feff}\u{e0000}\u{e007f}";
     // Joiners stay: joined emoji and some scripts need them.
-    let kept = "\u{200c}\u{200d}\u{2010}\u{e0080}é";
+    let kept = "\u{200c}\u{200d}\u{2010}\u{e1000}é";
     let fake = Fake::new().answers(vec![text(gone), text(kept), END]);
     assert_eq!(answer(&fake), format!("{kept}\n"));
 }

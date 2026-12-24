@@ -2,7 +2,9 @@
 //! against both the last publication and the tree as it exists on delivery.
 use super::{Id, Kind, Tree};
 pub use sumi_exchange::semantics::{
-    Bounds, FOCUS, Node, PRESS, Request, Role, Snapshot, Surface, Synthetic,
+    ArgumentKind, Assembler, Bounds, COMMANDS, CommandNote, Effect, FOCUS, Item, NODES, Node, PART,
+    PARTS, PRESS, Position, Request, Role, SELECT, SUBJECT, Snapshot, Subject, Surface, Synthetic,
+    TOTAL, Thing, quoted, state,
 };
 use sumi_exchange::{Error, Result};
 
@@ -21,7 +23,7 @@ impl Publisher {
         let mut next = collect(tree, self.surface)?;
         if let Some(old) = &self.last {
             next.revision = old.revision;
-            if next.nodes != old.nodes {
+            if next != *old {
                 next.revision = old.revision.checked_add(1).ok_or(Error::Stale)?
             }
         }
@@ -73,6 +75,7 @@ fn collect(t: &Tree, surface: Surface) -> Result<Snapshot> {
             Kind::List => Role::List,
             Kind::Menu => Role::Menu,
             Kind::Canvas => Role::Canvas,
+            Kind::Scroll => Role::Scroll,
             _ => Role::Group,
         };
         let enabled = t.active(id);
@@ -85,32 +88,37 @@ fn collect(t: &Tree, surface: Surface) -> Result<Snapshot> {
                 .map(|p| p.1.to_string()),
             _ => None,
         };
+        let position = (role == Role::Scroll).then(|| Position {
+            at: u64::from(n.scroll.min(n.overflow)) + 1,
+            of: u64::from(n.overflow) + 1,
+        });
         nodes.push(Node {
-            id,
-            parent: n.parent,
-            role,
             label: n.label.to_string(),
             value,
-            bounds: Bounds {
+            position,
+            bounds: Some(Bounds {
                 x: r.x as u32,
                 y: r.y as u32,
                 w: r.w,
                 h: r.h,
-            },
+            }),
             enabled,
             focused: t.focus == Some(id),
-            actions: if enabled && (role != Role::Canvas || !n.label.is_empty()) {
-                role.actions()
-            } else {
-                0
+            actions: match role {
+                _ if !enabled => 0,
+                Role::Canvas if n.label.is_empty() => 0,
+                // Without anything to scroll it does not take the focus.
+                Role::Scroll if !n.has_bar() => 0,
+                _ => role.actions(),
             },
+            ..Node::new(id, n.parent, role)
         })
     }
-    let snapshot = Snapshot {
-        surface,
-        revision: 1,
+    let mut snapshot = Snapshot {
         nodes,
+        ..Snapshot::new(surface, 1)
     };
+    snapshot.fit();
     snapshot.check()?;
     Ok(snapshot)
 }
@@ -159,11 +167,11 @@ mod tests {
     fn protected_edits_do_not_even_change_revision() {
         let (mut t, mut p) = setup();
         t.focus(2).unwrap();
-        let first = p.publish(&t).unwrap().encode().unwrap();
+        let first = p.publish(&t).unwrap().parts().unwrap();
         t.edit(crate::Edit::Insert("never publish")).unwrap();
         let after = p.publish(&t).unwrap();
         assert_eq!(after.nodes.len(), 3);
-        assert_eq!(after.encode().unwrap(), first);
+        assert_eq!(after.parts().unwrap(), first);
         assert_eq!(after.nodes[1].value, None);
         assert_eq!(after.nodes[1].role, Role::Secret);
     }
@@ -198,13 +206,101 @@ mod tests {
         assert_eq!(field.label, "كلمة المرور");
         assert_eq!(field.role, Role::Secret);
         assert_eq!(field.value, None);
-        let before = focused.encode().unwrap();
+        let before = focused.parts().unwrap();
         for edit in [Edit::Preedit("س"), Edit::Insert("سر خاص"), Edit::SelectAll] {
             tree.edit(edit).unwrap();
-            assert_eq!(publisher.publish(&tree).unwrap().encode().unwrap(), before);
+            assert_eq!(publisher.publish(&tree).unwrap().parts().unwrap(), before);
         }
         assert_eq!(tree.selection(2), None);
         assert_eq!(tree.take_secret(2).unwrap(), "سر خاص");
+    }
+    #[test]
+    fn five_thousand_elements_are_described_and_cut() {
+        let (_, mut publisher) = setup();
+        let mut tree = Tree::new(1, Kind::Column).unwrap();
+        for id in 2..5_002 {
+            let label = format!("Order {id}");
+            tree.add(1, Widget::new(id, Kind::Button).label(&label))
+                .unwrap();
+        }
+        let env = Appearance::new(1).snapshot();
+        tree.layout(300, 16_000, 1, &env).unwrap();
+        // Only what is on screen is described, and all of that fits.
+        let some = publisher.publish(&tree).unwrap();
+        assert!(!some.cut_short);
+        assert!(some.nodes.len() > 256 && some.nodes.len() < NODES);
+        // In a wide window with 70 columns all of them are on screen.
+        let mut tree = Tree::new(1, Kind::Grid(70)).unwrap();
+        for id in 2..5_002 {
+            let label = format!("Order {id}");
+            tree.add(1, Widget::new(id, Kind::Button).label(&label))
+                .unwrap();
+        }
+        tree.layout(16_000, 16_000, 1, &env).unwrap();
+        let all = publisher.publish(&tree).unwrap();
+        assert!(all.cut_short);
+        assert_eq!(all.nodes.len(), NODES);
+        let mut assembler = Assembler::new(all.surface);
+        let parts = all.parts().unwrap();
+        let mut read = None;
+        for part in &parts {
+            read = assembler.push(part).unwrap();
+        }
+        assert!(parts.len() > 1);
+        assert_eq!(read.as_ref(), Some(all));
+        // What was given can still be used.
+        assert!(all.request(4_000, PRESS).is_ok());
+    }
+    #[test]
+    fn the_deepest_window_is_described_whole() {
+        let (_, mut publisher) = setup();
+        let mut tree = Tree::new(1, Kind::Column).unwrap();
+        for id in 2..=64 {
+            tree.add(id - 1, Widget::new(id, Kind::Column).grow(1).min(20, 20))
+                .unwrap()
+        }
+        // The tree itself refuses the next level, so nothing deeper can come from a window.
+        assert!(tree.add(64, Widget::new(65, Kind::Label)).is_err());
+        tree.layout(300, 160, 1, &Appearance::new(1).snapshot())
+            .unwrap();
+        let snapshot = publisher.publish(&tree).unwrap();
+        assert_eq!(snapshot.nodes.len(), 64);
+        assert!(!snapshot.cut_short);
+    }
+    #[test]
+    fn a_scroll_area_says_how_far_down_it_is() {
+        let (_, mut publisher) = setup();
+        let env = Appearance::new(1).snapshot();
+        let mut tree = Tree::new(1, Kind::Column).unwrap();
+        tree.add(1, Widget::new(2, Kind::Scroll).label("Orders").grow(1))
+            .unwrap();
+        tree.add(2, Widget::new(3, Kind::Label).label("short"))
+            .unwrap();
+        tree.layout(300, 160, 1, &env).unwrap();
+        let area = &publisher.publish(&tree).unwrap().nodes[1];
+        assert_eq!(area.role, Role::Scroll);
+        assert_eq!(area.position, Some(Position { at: 1, of: 1 }));
+        assert_eq!(area.actions, 0);
+        tree.add(2, Widget::new(4, Kind::Canvas).min(20, 1_000))
+            .unwrap();
+        tree.layout(300, 160, 1, &env).unwrap();
+        tree.focus(2).unwrap();
+        let mut at = |tree: &Tree| {
+            let area = &publisher.publish(tree).unwrap().nodes[1];
+            assert!(area.focused);
+            assert_eq!(area.actions, FOCUS);
+            area.position.unwrap()
+        };
+        let top = at(&tree);
+        assert!(top.at == 1 && top.of > 800);
+        assert!(tree.step(crate::Step::Lines(1)));
+        tree.layout(300, 160, 1, &env).unwrap();
+        let next = at(&tree);
+        assert!(next.at > 1 && next.at < next.of);
+        assert!(tree.step(crate::Step::End));
+        tree.layout(300, 160, 1, &env).unwrap();
+        let end = at(&tree);
+        assert_eq!((end.at, end.of), (top.of, top.of));
     }
     #[test]
     fn stale_synthetic_input_is_not_dispatched() {

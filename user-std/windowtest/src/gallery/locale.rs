@@ -94,7 +94,7 @@ impl Pages {
                     .publisher
                     .publish(tree)
                     .map_err(|_| ())?
-                    .encode()
+                    .parts()
                     .map_err(|_| ())?;
                 tree.edit(Edit::Insert("f")).map_err(|_| ())?;
                 tree.edit(Edit::SelectAll).map_err(|_| ())?;
@@ -104,7 +104,7 @@ impl Pages {
                     || field.role != Role::Secret
                     || field.value.is_some()
                     || field.label != "كلمة المرور"
-                    || after.encode().map_err(|_| ())? != before
+                    || after.parts().map_err(|_| ())? != before
                     || tree.selection(3).is_some()
                     || tree.take_secret(3).map_err(|_| ())? != "f"
                 {
@@ -158,7 +158,7 @@ impl Pages {
             for (id, label, rect) in [(save, "حفظ التغييرات", a), (cancel, "إلغاء", b)]
             {
                 let node = snapshot.nodes.iter().find(|n| n.id == id).ok_or(())?;
-                let bounds = node.bounds;
+                let bounds = node.bounds.ok_or(())?;
                 if (bounds.x as i32, bounds.y as i32, bounds.w, bounds.h)
                     != (rect.x, rect.y, rect.w, rect.h)
                     || node.role != Role::Button

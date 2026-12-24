@@ -2,12 +2,13 @@
 //! directions. Never accept a caller identity from a request body.
 use super::{
     Error, Peer, Result,
-    semantics::{MAX, Request, Snapshot, Surface, Synthetic},
+    semantics::{PART, Request, Snapshot, Surface, Synthetic},
 };
 use sumi_proto::window::admission::{Binding, Evidence, Purpose};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Message {
     Start(u64),
+    /// Only for a snapshot that fits one part. Larger ones fail with `TooLarge`.
     Publish(Snapshot),
     Inspect,
     Invoke(Request),
@@ -57,6 +58,8 @@ pub enum Message {
     /// Negative response to one broker transfer ticket.
     Refused(u64),
 }
+/// The longest text, rich bytes or part of a snapshot in one message.
+const MAX: usize = PART;
 const MAX_WIRE: usize = MAX + 32;
 fn get<const N: usize>(b: &mut &[u8]) -> Result<[u8; N]> {
     b.split_off(..N)
@@ -190,7 +193,10 @@ impl Message {
                 b.extend(id.to_le_bytes());
                 b.extend(v.to_le_bytes());
             }
-            Publish(s) => b.extend(s.encode()?),
+            Publish(s) => match s.parts()?.as_slice() {
+                [part] => b.extend(part),
+                _ => return Err(Error::TooLarge),
+            },
             Invoke(q) => write_request(&mut b, *q),
             Perform(s) => {
                 b.extend(s.caller.uid.to_le_bytes());
@@ -231,7 +237,7 @@ impl Message {
         let tag = get::<1>(&mut b)?[0];
         let msg = match tag {
             1 => Start(number(&mut b)?),
-            2 => return Snapshot::decode(b).map(Publish),
+            2 => return Snapshot::from_part(b).map(Publish),
             3 => Inspect,
             4 => Invoke(request(&mut b)?),
             5 => {
@@ -352,6 +358,39 @@ pub mod channel {
 mod tests {
     use super::*;
     use Message::*;
+    #[test]
+    fn a_snapshot_goes_in_one_message_or_not_at_all() {
+        use crate::semantics::{Node, Role, state};
+        let surface = Surface {
+            session: 1,
+            generation: 2,
+            window: 3,
+        };
+        let mut s = Snapshot::new(surface, 1);
+        s.nodes = vec![Node::new(1, None, Role::Group)];
+        let row = |id| Node {
+            label: "x".repeat(1_000),
+            ..Node::new(id, Some(1), Role::Row)
+        };
+        // As long as one part can be.
+        s.nodes.extend((2..49).map(row));
+        let b = Publish(s.clone()).encode().unwrap();
+        assert!(b.len() > MAX - 2_000 && b.len() < MAX_WIRE);
+        assert_eq!(Message::decode(&b), Ok(Publish(s.clone())));
+        for i in (0..b.len()).step_by(7) {
+            assert!(Message::decode(&b[..i]).is_err());
+        }
+        // One of two parts is not a snapshot.
+        s.nodes.extend((49..60).map(row));
+        assert_eq!(Publish(s.clone()).encode(), Err(Error::TooLarge));
+        let mut half = b"SX01\x02".to_vec();
+        half.extend(&s.parts().unwrap()[0]);
+        assert_eq!(Message::decode(&half), Err(Error::Invalid));
+        // Nor can a wrong one be sent.
+        s.nodes.truncate(2);
+        s.nodes[1].states = state::PRIVATE;
+        assert_eq!(Publish(s).encode(), Err(Error::Invalid));
+    }
     #[test]
     fn strict_frames() {
         let q = Request {

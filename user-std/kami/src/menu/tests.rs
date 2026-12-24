@@ -237,7 +237,7 @@ fn translated_buttons_keep_focus_shortcuts_and_accessible_targets() -> Result<()
         assert_eq!(node.label, label);
         assert_eq!(node.focused, id == save);
         assert!(snapshot.request(id, PRESS).is_ok());
-        let b = node.bounds;
+        let b = node.bounds.unwrap();
         assert_eq!(
             (b.x as i32, b.y as i32, b.w, b.h),
             (rect.x, rect.y, rect.w, rect.h)

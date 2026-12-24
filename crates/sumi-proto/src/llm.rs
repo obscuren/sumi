@@ -141,19 +141,34 @@ const _: () = assert!(REPLY_MAX <= MSG_MAX_BYTES);
 /// Whether `c` cannot be seen, or only sets the direction of the text around it. Neither may be in
 /// what a person reads to know whom they ask, or why that failed: the service sends none in a
 /// [`Model::place`] or a [`Piece::Failed`], and a client shows none, of an answer either. Control
-/// characters are not among them. Nor are the joiners U+200C and U+200D, which joined emoji and
-/// some scripts need.
+/// characters are not among them.
+///
+/// These are the characters with the property `Default_Ignorable_Code_Point` of Unicode 17, and
+/// the marks around notes between lines, U+FFF9 to U+FFFB. Some with that property are not here,
+/// because the visible text around them looks wrong without them: the joiners U+200C and U+200D,
+/// which joined emoji and some scripts need, U+FE0E and U+FE0F, which choose between a sign as text
+/// and as emoji, and U+180B to U+180D and U+180F, which choose the form of a Mongolian letter.
 pub fn is_unseen(c: char) -> bool {
     matches!(
         c,
         '\u{ad}'
+            | '\u{34f}'
             | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180e}'
             | '\u{200b}'
             | '\u{200e}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0d}'
             | '\u{feff}'
-            | '\u{e0000}'..='\u{e007f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
     )
 }
 
@@ -567,12 +582,35 @@ mod tests {
 
     #[test]
     fn what_cannot_be_seen_is_known() {
-        let unseen = "\u{ad}\u{61c}\u{200b}\u{200e}\u{200f}\u{202a}\u{202e}\u{2060}\u{206f}\u{feff}\u{e0000}\u{e007f}";
-        assert!(unseen.chars().all(is_unseen));
-        // Joiners, control characters, and the neighbours of those above.
-        let others =
-            "\u{200c}\u{200d}\n\u{1b} \u{ae}\u{61b}\u{2010}\u{2029}\u{202f}\u{2070}\u{e0080}é";
-        assert!(!others.chars().any(is_unseen));
+        // The edges of each range, and what stands beside them.
+        for (first, last) in [
+            ('\u{ad}', '\u{ad}'),
+            ('\u{34f}', '\u{34f}'),
+            ('\u{61c}', '\u{61c}'),
+            ('\u{115f}', '\u{1160}'),
+            ('\u{17b4}', '\u{17b5}'),
+            ('\u{180e}', '\u{180e}'),
+            ('\u{200b}', '\u{200b}'),
+            ('\u{200e}', '\u{200f}'),
+            ('\u{202a}', '\u{202e}'),
+            ('\u{2060}', '\u{206f}'),
+            ('\u{3164}', '\u{3164}'),
+            ('\u{fe00}', '\u{fe0d}'),
+            ('\u{feff}', '\u{feff}'),
+            ('\u{ffa0}', '\u{ffa0}'),
+            ('\u{fff0}', '\u{fffb}'),
+            ('\u{1bca0}', '\u{1bca3}'),
+            ('\u{1d173}', '\u{1d17a}'),
+            ('\u{e0000}', '\u{e0fff}'),
+        ] {
+            assert!((first..=last).all(is_unseen), "{first:?}");
+            let beside = [first as u32 - 1, last as u32 + 1].map(|c| char::from_u32(c).unwrap());
+            assert!(!beside.into_iter().any(is_unseen), "{first:?}");
+        }
+        // What makes the text around it look right, and control characters.
+        let kept = "\u{200c}\u{200d}\u{fe0e}\u{fe0f}\u{180b}\u{180c}\u{180d}\u{180f}";
+        assert!(!kept.chars().any(is_unseen));
+        assert!(!"\n\u{1b}\u{85}\u{2028}\u{2029} é".chars().any(is_unseen));
     }
 
     /// Only models that can be asked.
