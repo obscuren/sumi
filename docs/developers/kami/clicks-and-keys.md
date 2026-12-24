@@ -113,7 +113,8 @@ Without `.key(number)` this test fails: only order 1044 is left.
 - An element with a key may change its label. A click on it still counts. If "Delete" becomes
   "Really delete?" under the same key, a fast double click confirms at once. So give the button
   that confirms another key.
-- The rows of a `FileTree` have ids for this. See [Keep the place](long-windows.md#keep-the-place).
+- The rows of a `FileTree` have ids for this, see [Keep the place](long-windows.md#keep-the-place),
+  and those of a `Table` have [keys](table.md#a-table-that-works).
 
 ## Ask before something is lost
 
@@ -243,7 +244,7 @@ fn a_double_click_and_return_delete_nothing() {
   not move it while the dialog is open.
 - Mind where it opens. It can come up under the pointer, and then a second click that comes after
   its picture is for what is there. So the third rule above holds here too. Here "Delete it" is at
-  the right, where no row has a button.
+  the right, where no row has a button in a window of ordinary width.
 
 `.label("Delete")` is the name of the dialog for a reader. It is not shown.
 
@@ -301,11 +302,12 @@ the window. A click that comes later is for the button that is at that point by 
 - also if the picture that shows it there is still on the way. If there is no memory for the
   picture, this can last longer.
 
-Only the rows of a `FileTree` go by the picture on the screen. So ask before you destroy something
-that cannot be brought back, or offer an undo.
+Only the rows of a `FileTree` or a `Table` go by the picture on the screen. So ask before you
+destroy something that cannot be brought back, or offer an undo.
 
 ## Related pages
 
+- [Show rows in a table](table.md)
 - [Scroll, and show thousands of elements](long-windows.md)
 - [Which row a click is for](../../internals/kami/rows-and-clicks.md), for how this works
 - [Build a Kami form](../../desktop.md#build-a-kami-form)

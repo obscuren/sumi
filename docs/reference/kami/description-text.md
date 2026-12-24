@@ -42,8 +42,9 @@ and the commands. `contents` has the elements. Printing the `Text` gives both.
 
 ## Example
 
-A test (`the_text_of_a_window`) holds this output. Kami has no table yet, so no window of
-today gives its three lines. The format is ready for one.
+A test (`the_text_of_a_window`) holds this output. The three lines of
+its table have the form that [Kami's `Table`](../../developers/kami/table.md#what-a-reader-is-told)
+gives.
 
 ```text
 window "Orders" of app "Print Shop"
@@ -155,7 +156,7 @@ A line has these parts, in this order. Each is there only if there is something 
 | Cells | <code>, cells "1042" &#124; "Ink"</code> | The cells of a row |
 | Description | `. "Printed on the invoice."` | The app's sentence about it |
 
-The words do not change for the number 1. It says `1 rows` and `1 bytes more`.
+It says `1 byte more` for the number 1, but `1 rows`.
 
 Two lines are not made of these parts. `(private part)` stands for a part that the app keeps
 to itself. A `Column` or `Row` that has nothing to say itself has no line, and what is in it

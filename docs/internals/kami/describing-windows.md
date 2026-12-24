@@ -49,8 +49,8 @@ window](../../developers/kami/describing-your-window.md) shows what an app adds.
 
 **What is there, and what is not.** The app's side is built: `Scene::describe` returns a
 checked description, the format can cut it into messages and put them together, and `text`
-prints it. Kami has no view for a table yet, so what this page says of tables holds for
-`Kind::Table` in `sumi-ui`. The way between is missing. Nothing on the desktop asks an app
+prints it. What this page says of tables holds for Kami's `Table`, which is `Kind::Table` in
+`sumi-ui`. The way between is missing. Nothing on the desktop asks an app
 for a description so far. Only tests do. `appd` has an older path between two programs
 (`Route` in `exchange.rs`), and only its boot tests use it.
 

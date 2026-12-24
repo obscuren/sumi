@@ -1417,8 +1417,8 @@ The cursor plane is the VirtIO default since graphics Stage 1.5.5: the build add
 *Checked by:* host tests `cursor_is_explicit_and_never_uses_frame_or_handle_credit`, `invalid_or_old_updates_never_acquire_the_plane`, `upload_failure_waits_for_hide_before_software_fallback`, `loss_invalidates_queued_issued_and_blocked_credits_exactly_once`, `one_post_requires_a_current_selection_and_retires_as_one_operation`, `only_a_matching_upload_refusal_proves_a_hidden_pointer`, `loss_before_a_queued_console_switch_blocks_both_key_and_click`, `failed_pointer_publish_suppresses_input_until_output_withdrawal`, `legacy_watch_and_inactive_seats_never_offer_a_pointer`, `only_the_known_stale_reply_returns_pointer_credit_across_a_switch`, `a_copied_v4_image_requires_software_before_the_first_pointer`, `each_credit_can_progress_while_the_other_is_busy`, `failed_combined_offer_never_retries_an_irrevocable_frame_as_a_move`, `cursor_plane_follows_virtio_unless_software`, `machine_profiles`; the `SUMI_GRAPHICS_STRESS=cursor` and `cursor-fallback` boots on x86 TCG, ARM TCG and ARM HVF (host VNC observer for shape and colour, QEMU device trace for position, hide and zero transfers between two moves). **tested**
 
 **D7l. A click on a row is for the row that was on screen at the press, or for nothing.**
-This holds for the rows of a list. A weaker rule holds for buttons and
-other elements, see below.
+This holds for the rows of a list and of a table. A weaker rule holds for
+buttons, the names of columns and other elements, see below.
 The rows of a window can change before the new picture is on screen, and a
 picture can come between the press and the release. A click in a list, and
 the menu of the right button, are for the row that the person saw at that
@@ -1427,9 +1427,15 @@ no menu opens. The same goes for a click if the pointer is released neither
 where the row was at the press nor on the row, and for the menu if the
 pointer moved more than 4 pixels or left the list. If the desktop dropped a
 picture that may have been on screen, a click is for a row only where that
-picture and the one before show the same one. In a table this holds only if
-whoever shows it asks `table_at` before `press` and selects that row at
-once: **convention**, and Kami has no view for a table yet.
+picture and the one before show the same one. In a table a
+plain press selects the row at once, and on one of several selected rows it
+does so at the release. Kami notes the row or the column that is at
+the point of each press before it handles any input of the batch, and finds
+it by its key. If it is not in the table at the press, or for the release
+at the release, nothing happens. A row goes by the picture on the screen,
+but the name of a column goes by the last layout. So like a button it is
+safe only within one batch. Whoever shows a table without Kami has to ask
+`table_at` before `press`: **convention**.
 A button or another element is safe only within one batch. That is the
 input that Kami takes in before it draws again. A press is for the element
 that was at the point before the first input of the batch, wherever it is
@@ -1445,8 +1451,9 @@ what they do next, such as deleting, is for the selected one.
 user-std/sumi-ui/src/pictures.rs; `Tree::table_at` table.rs beside it; in
 Kami `draw` user-std/kami/src/runtime/draw.rs and `picture` auxiliary.rs
 beside it, the run loop user-std/kami/src/runtime.rs that calls `picture`,
-`Scene::look`, `there` and `hold` user-std/kami/src/seen.rs, and
-`Scene::button` and `renew` menu.rs beside it. See
+`Scene::look`, `there` and `hold` user-std/kami/src/seen.rs,
+`Scene::button` and `renew` menu.rs beside it, and `Scene::press_row`
+tables.rs beside it. See
 [rows and clicks](internals/kami/rows-and-clicks.md).
 *Checked by:* `a_click_in_a_list_is_for_the_row_on_screen` (`sumi-ui` and
 `kami`), `a_click_counts_if_a_picture_comes_between_press_and_release`,
@@ -1457,7 +1464,12 @@ beside it, the run loop user-std/kami/src/runtime.rs that calls `picture`,
 `a_click_is_for_the_element_that_was_seen`,
 `a_press_on_what_has_gone_does_nothing`,
 `what_is_not_there_at_the_press_is_not_held` and
-`fast_input_does_the_same_as_slow_input`. **tested**; no test runs
+`fast_input_does_the_same_as_slow_input`, and for tables, in
+runtime/batches/tables.rs beside it, `a_press_on_a_row_is_for_the_one_that_was_seen`,
+`a_range_goes_to_the_row_that_was_seen`,
+`a_press_on_a_name_is_for_the_column_that_was_seen`,
+`a_row_or_a_name_that_is_not_there_at_the_press_is_not_held` and
+`a_release_leaves_only_the_row_that_was_seen`. **tested**; no test runs
 the lines of the run loop that pass on what became of a picture.
 
 **D7n. A window outlives a shortage of memory.**
@@ -1552,7 +1564,8 @@ click or another file changed that meanwhile, the answer would be for
 something else.
 *Where:* `Tree::modal`, `active`, `under` and `traverse`
 user-std/sumi-ui/src/lib.rs; `Scene::open_dialog` user-std/kami/src/lib.rs;
-`Scene::there` seen.rs and `Scene::button` and `invoke` menu.rs beside it;
+`Scene::there` seen.rs and `Scene::button`, `invoke` and `possible` menu.rs
+beside it;
 `Scene::takes_document` runtime.rs and `Target::current` runtime/drag.rs
 beside it.
 *Checked by:* the tests in user-std/kami/src/runtime/batches/dialogs.rs,
@@ -1582,6 +1595,52 @@ it, which `Responder::new` runtime.rs beside it asks too.
 `the_rest_of_a_cut_text_is_selected_as_one_letter` (`sumi-ui`);
 `a_field_keeps_what_it_cannot_show` and
 `what_a_field_cannot_take_back_is_not_cut` (`kami`). **tested**
+
+**D7r. What is selected in a table is in the table.**
+After every update of a Kami window the app's `picked` of each `Table` in it
+has only keys of rows that are in that table, also as the row that the keys
+go on from and as the start of a range. This includes rows that go because
+of what is selected in another table, and an app that selects a row that is
+gone each time it builds its window: after 9 builds Kami takes the key out
+and does not build again. Rows that come back are not selected again. Kami
+updates a window before each key, click and command in it, so these find no
+row in `picked` that is gone.
+*Limits.* `picked` can still have rows that are gone:
+- while its table is not in the window, as on another tab or with "Loading…"
+  in its place. Kami leaves it alone, as a table on a tab has to keep what
+  is selected. An app that shows something else in the place of a table
+  empties `picked` itself: **convention**;
+- in the function that builds the window, the first time after rows went;
+- in the handler that takes rows away, after it has done so;
+- in a second window that uses the same `picked`, until the window with the
+  table is made again;
+- in what Kami calls without an update before it: `App::on_background`, both
+  the function that prepares a job and the one that takes its result,
+  `on_export`, `on_event`, `on_close`, `can_close` and exported actions. For
+  a table in an additional window also `on_document`, as only the main
+  window is updated before that.
+
+So an app takes the keys in the handler of the click or command and gives
+them to the job, and two tables do not share a `picked`, as each would take
+out the other's keys: **convention**.
+*Why:* a command such as "Delete" is for all that is selected, and nothing
+may be done with rows that a filter hides or that are gone. Rows that are
+only scrolled out of view stay selected.
+*Where:* `Scene::update` user-std/kami/src/lib.rs; `Scene::drop_gone_rows`
+tables.rs beside it; `Scene::has_item` and `present` menu.rs and `Scene::key`
+runtime.rs beside it; `Tree::picked_gone`, `picked` and `is_picked`
+user-std/sumi-ui/src/table.rs. See
+[rows and clicks](internals/kami/rows-and-clicks.md#rows-that-go).
+*Checked by:* `rows_that_go_are_not_selected_any_more`,
+`rows_that_go_with_a_selected_one_are_not_selected_any_more` and
+`an_app_that_selects_a_row_that_is_gone_again_and_again_does_not_hang`
+user-std/kami/tests/tables.rs; the tests in rows.rs beside it, such as
+`a_menu_opens_only_for_a_row_that_is_still_there_and_selected`,
+`a_key_is_for_the_rows_that_on_key_has_left` and
+`a_lead_or_an_anchor_that_is_gone_is_taken_out_too`;
+`linked_tables_give_the_app_no_row_that_is_gone`
+user-std/kami/src/runtime/batches/linked.rs. **tested** on the host. The
+limits have no test, and no table was tried on a desktop.
 
 **D8. Only `logind` sets a screen's mark or user, through its ticket on the marks connection, and `dispd` shows `■ admin` itself while its admin box is up; a console never can.**
 `dispd` decides what a connection may do by how it was opened (N10, as D6): an open of `""` on its `outgoing` (`/svc/display`) is a screen connection, which may attach one screen and send its damage; `SetMark` and `SetUser` there are `AccessDenied` (`from_error(Error::AccessDenied)`, ruling H4). The marks node is a `NODE` open of `marks` on `outgoing`, which only its supervisor can send (N8); `init` binds it at `/admin/display/marks`, and only an open of `""` on it is a marks connection. Any other open is `NOT_FOUND`. On the marks connection `SetMark { ticket, mark }` and `SetUser { ticket, name }` name a screen by its ticket: 16 bytes from `random_get`, new each time a screen attaches and given only to its program in `Attached`; a ticket no attached screen has is `NOT_FOUND`, and a screen's ticket, mark and user end with its connection. The status row shows the mark (`■ login`, `■ admin`) and user of the screen in front, and nothing else sets them. On the desktop screen (F6), while the login gate holds it, `dispd`'s login-screen bar takes the status row's place and shows `■ login` by the same `State::mark` (phase 9.11 K1, V03-1). No view in any shipped or test configuration keeps `/admin/display/marks` but `logind`'s (plan 7d Task 4) and the consoles boot's `termtest`, its stand-in; `privd` does not keep it (plan 7d Task 5, a departure from the brief's view, for least authority): while `dispd`'s admin box (A7) is shown on a screen, `dispd` itself shows `■ admin` there (`screen N mark admin`) and puts the screen's own mark back when the last box closes; a console hands its ticket only to `/admin/login`, with its session (`AttachConsole`). `logind` sets `login` while a console's login dialogue runs, `none` when a session starts, the screen's user to the user logged in (`dispd` logs `screen N user NAME`), and clears the user when the session ends; it sends them on a marks connection it opens without waiting (a pipelined open), so a slow or restarting `dispd` never stalls a dialogue. Departure from the spec (ruling H24): spec §6.2 point 7 asks for a handle that names the screen and that the console can only pass on; the kernel gives no way to tell which object a handle passed back names, so the ticket is bytes. The property holds: a console has no marks connection, so it cannot use its own ticket, and nobody can name another screen without its 128 random bits. A ticket is new at every attach, so after a `dispd` restart the holder's ticket names no screen and the screen's mark is lost until the holder learns the new ticket: since plan 7d Task 4 (ruling K20) a console that attaches again sends `Reticket { console, old, new }` to `/admin/login` (`consoled` logs `new ticket handed to /admin/login`), and `logind` takes the new ticket on any `/admin/login` connection (a reticket comes on a fresh one) only with the console's old ticket, 128 secret bits only that console and `logind` know, then sets the mark and user again (task 4 review M1). Each login dialogue sets the screen's user to none when it starts, so after a `logind` restart the row no longer names the user of a session that is gone (final review M1).

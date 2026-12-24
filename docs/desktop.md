@@ -255,6 +255,8 @@ the field. Keep the returned value out of logs and clipboard data.
 Put what may not fit in a `Scroll`, or rows of text in a `FileTree`. `Split::at`
 keeps the place of a divider in your app. See
 [Scroll, and show thousands of elements](developers/kami/long-windows.md).
+For rows with columns, sorting or several selected rows use a `Table`, with a
+`StatusBar` below it. See [Show rows in a table](developers/kami/table.md).
 
 A field takes every text that your app gives it. It shows `�` for control
 characters. Of more than 4096 bytes it shows the beginning and is

@@ -60,6 +60,7 @@ Only build projects you trust. Build scripts execute on your host.
 | Add controls, commands or clipboard support | [Building a desktop application](../desktop.md#build-a-rust-application-from-the-host) |
 | Say what is in a window, for an assistant or a screen reader | [Describe your window](kami/describing-your-window.md) |
 | Handle clicks and keys, or ask before something is lost | [What a click or a key is for](kami/clicks-and-keys.md) |
+| Show rows with columns, sort them and select several | [Show rows in a table](kami/table.md) |
 | Show thousands of elements, or let something scroll | [Scroll, and show thousands of elements](kami/long-windows.md) |
 | Follow a real editor from its views to document commands | [Sumi Edit](../../apps/Edit/README.md) |
 | Understand which paths a program can see | [Sumi's file hierarchy](../hierarchy.md) |

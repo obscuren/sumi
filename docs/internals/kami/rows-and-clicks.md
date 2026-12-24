@@ -22,14 +22,20 @@ sources:
   - user-std/kami/src/menu.rs
   - user-std/kami/src/seen.rs
   - user-std/kami/src/state.rs
+  - user-std/kami/src/tables.rs
   - user-std/kami/src/view.rs
   - user-std/kami/src/runtime.rs
   - user-std/kami/src/runtime/auxiliary.rs
   - user-std/kami/src/runtime/batches.rs
   - user-std/kami/src/runtime/batches/dialogs.rs
+  - user-std/kami/src/runtime/batches/linked.rs
+  - user-std/kami/src/runtime/batches/tables.rs
   - user-std/kami/src/runtime/drag.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/pointer_input.rs
+  - user-std/kami/tests/rows.rs
+  - user-std/kami/tests/tables.rs
+  - user-std/kami/examples/keypress.rs
 ---
 
 # Rows: which are read, which stay, and which one a click is for
@@ -53,7 +59,8 @@ app gives a whole new tree after each change, and a layout gives each element it
 - say what a quick second click or key is for, and what a handler knows by then;
 - say where a list and a table are after their rows changed;
 - say which rows a table reads, and when;
-- find the code and the tests that hold invariant D7l.
+- say what is still selected after rows went;
+- find the code and the tests that hold invariants D7l and D7r.
 
 ## The problem: the tree is ahead of the screen
 
@@ -84,7 +91,7 @@ A row can be gone by then. Then the click is for nothing. That is better than a 
 ## Sumi's design
 
 A list is `Kind::List`, or `Kind::Menu`, and Kami's `FileTree` is one. A table is `Kind::Table`
-of `sumi-ui`. **Kami has no view for a table yet**, so no app has one.
+of `sumi-ui`, and Kami's `Table` is one. What a press or a key does in it is in `tables.rs` of Kami.
 
 ### The pictures
 
@@ -141,13 +148,25 @@ and keys go on from the one before.
 
 **With the right button** Kami remembers the row at the press. At the release the menu opens for
 it, if the row still exists, the pointer is still on the list, and it moved no more than 4
-pixels.
+pixels. The app can change the rows, or what is selected, in answer to that click. So the menu opens
+only if the row is there and selected after that too (`Scene::has_item`). Otherwise a command for all
+that is selected would be for another row than the menu.
 
-**In a table** nothing is remembered. A table selects at the press: whoever shows it asks
-`table_at` which row is there, *before* `press`, and then calls `pick` with its key. The
-release does nothing. `table_at` uses `row_at`, so it names the row on screen. But the order
-of the calls is up to whoever makes them: nothing in `sumi-ui` holds it. A press on a scroll
-bar can move the rows, and after that `table_at` gives nothing until the next layout.
+**In a table with the left button** the press selects the row at once (`Scene::press_row`). So a
+new picture before the release changes nothing. There is one exception: without **Shift** or
+**Ctrl** a press on one of several selected rows leaves them all, as a person may want to drag
+them. The release then makes it the only one, if that row still exists and the pointer never was
+more than 4 pixels away.
+
+**The name of a column** counts at the release, if the pointer is on the same name as at the press
+and the rows can be sorted by it both times. A column goes by its key, like a row. So hiding the
+column beside it, or moving it, does not make the press one for another column.
+
+Which row or column it is, `Tree::table_at` says. It uses `row_at`, so it names the row on screen.
+For a name it goes by the layout. Kami asks it before it does anything with the press
+(`Scene::look`). Nothing in `sumi-ui` holds that order, so whoever shows a table without Kami has
+to keep it. A press on a scroll bar can move the rows, and after that `table_at` gives nothing
+until the next layout.
 
 ### Several inputs before the next picture
 
@@ -157,11 +176,21 @@ between. The rule for this is: **fast input does the same as slow input.** Two s
 
 1. **Look.** Before the first input of a batch, `Scene::look` notes what is at the point of each
    press and release of a button: the element, the place in it, whether a scroll bar or a divider
-   is there, and the row of an open menu. This is a small note and not a copy of the window.
+   is there, the row or the column of a table, and the row of an open menu. This is a small note
+   and not a copy of the window.
 2. **Renew.** Before each input, `Scene::renew` makes the window that is due. The input works on
    that one. So a handler, a command and a menu are always those of the newest window, and have
    what the input before left. A press goes to the element of the note, wherever it is by now.
    If that is gone, or behind a dialog that has opened since, nothing happens (`Scene::there`).
+
+Some handlers of the app run in the middle of an input, and Kami still has something to do after
+them. If one changed a state, the window is made again there too:
+
+- after `on_key`, if it leaves the key to Kami. The key is for the rows that are left then. If the
+  element is gone, behind a dialog or without the focus, the key does nothing more, except as a
+  shortcut with **Ctrl**;
+- after `on_point` at a press on a row of a table, before that row is selected;
+- after `on_context_point`, before the menu opens.
 
 The wheel moves what is under the pointer by then. Keys have no point. They are for what has the
 focus when it is their turn, also if that has only just come.
@@ -173,7 +202,7 @@ focus when it is their turn, also if that has only just come.
 | Any | It has the same id: the same parent, the same kind, and the same key or, without one, the same place among the children |
 | One without a key | Its label is the same too |
 | A button for a command (`Button::command`) | It stands for the same command, also if it has a key |
-| A list or a split | It is bound to the same state |
+| A list, a table or a split | It is bound to the same state |
 
 So without a key, a button that took the place of another one with the same label passes for it.
 An app that shows a "Delete" for each order [gives each row a
@@ -234,9 +263,61 @@ A list that is left alone in this way stays so, also when the menu is closed. If
 gets lower or rows come above, the chosen row can go out of view. It is the same after the
 wheel. The next arrow key, or a click on a row with the left button, ends it.
 
-An arrow key goes on from the row that was chosen last, if it is still selected. If the app has
-selected others since, it goes on from the first of these in the list. If none is selected, it goes
-on from the one chosen last after all (`Tree::choose`).
+In a list an arrow key goes on from the row that was chosen last, if it is still selected. If the
+app has selected others since, it goes on from the first of these in the list. If none is
+selected, it goes on from the one chosen last after all (`Tree::choose`).
+
+**A table** keeps this row in `Picked::lead`, and the app can read and set it. Whatever sets the
+lead brings its row into view. A right click on a row that is already selected does not set it, so
+nothing moves and the keys go on from the old row. If the app sets another lead, the table shows
+that one (`show_picked`). If the app only selects other rows beside it, the person stays where
+they are.
+
+### Rows that go
+
+A person selects five orders and then types in a filter. Two of the five are left on the screen. The
+person presses "Delete". The app deletes what is in its `picked`. Is that five or two?
+
+It is two. When a table gets its new rows, Kami takes the keys of those that are gone out of the
+app's `picked` (`Scene::drop_gone_rows`). It would not be enough to do this before a command. The
+handler of a plain button, a handler for keys and a text such as "5 selected" read `picked` too, and
+Kami does not see that.
+
+When the filter is taken off, the three rows are there again, but not selected. Otherwise a person
+who goes on after the filter could delete rows that they no longer think of.
+
+The app may show how many are selected. So `Scene::update` makes the window again after this. That
+can take away more rows: if a folder goes, the table beside it shows no files any more, and a file
+that was selected there is gone too. So it looks again after each new window, until nothing is
+gone. An app that selects a row that is gone each time it builds its window would go on for ever.
+So after 9 windows Kami takes the keys out once more and does not make another. The window then
+counts as made, so keys, commands and menus still work. But the app's own texts, such as "1
+selected", can still show what it set. It is a mistake in the app.
+
+This is done for the tables that are in the window, and before each input for that window. So
+`picked` can still have rows that are gone:
+
+- **While the table is not in the window.** It may be on another tab, and has to keep what is
+  selected there. Kami cannot tell that from a "Loading…" in its place. The app can, and empties
+  `picked` itself.
+- **In the function that builds the window,** the first time after rows went. The rows are known
+  only when it is done.
+- **In the handler that takes the rows away,** after it has done so.
+- **In a second window** that uses the same `picked`, until the window with the table is made again.
+- **In what is not input:** `App::on_background`, both the function that prepares a job and the
+  one that takes its result, `on_export`, `on_event`, `on_close`, `can_close` and exported actions.
+  Nothing renews the window before them. Before `on_document` only the main window is renewed
+  (`Scene::takes_document`). The loop draws before it waits, so mostly nothing is old. But the
+  handler that ran just before can have changed the rows, and a window beside the main one draws
+  before each event, but after the 16th in a turn only at the next turn.
+
+This has a price. A table that is empty while the app reads its rows again loses what was selected.
+Kami cannot tell that from a folder that is really empty.
+
+**Where the keys go on.** If the row of the lead goes, `Table::gap_after` notes the place between
+its neighbours. **Down** goes to the row after it and **Up** to the one before. If other rows are
+still selected, the keys go on from the first of those. If none of the old rows is left, as in
+another folder, **Down** starts at the first row and **Up** at the last.
 
 ### Where the rows go
 
@@ -249,7 +330,7 @@ or a table stays at the top, so that a new first row shows. For the rest the two
 | No row in view is left, but others are | It stays as many rows from the top as before | It stays at one right beside them, or at the first or the last of all. If those are gone too, it starts at the top |
 | None of the old rows is left | It starts at the top | It starts at the top |
 | The rows were sorted | It goes with the first row that was in view | It stays as far down as it was, and only follows the row that keys go on from, if that was in view |
-| The chosen row | Is brought into view, unless the list was left alone, see above | Is not looked at, except after sorting |
+| The chosen row | Is brought into view, unless the list was left alone, see above | Is not looked at, except after sorting, or when the app chooses another one |
 
 A list cannot see that it was sorted, as it only gets rows. A table is told by which column.
 
@@ -267,6 +348,10 @@ a layout in between changes nothing.
   same `Rc` of rows.
 
 At most 2²⁰ rows can be reached, and a table has at most 16 columns.
+
+**Columns go by a key too.** Each cell names its column by that key, and so do the sorting and the
+focus on a name. So an app can hide a column or change the order, and the texts, the mark and the
+focus stay with the right one.
 
 ## A worked example
 
@@ -331,15 +416,18 @@ nothing. `a_click_counts_if_a_picture_comes_between_press_and_release` and
 
 ## What it guarantees
 
-The first five are [invariant D7l](../../invariants.md).
+The first five are [invariant D7l](../../invariants.md). The others name theirs, if they have one.
 
 | Rule | Held by | Checked by |
 | --- | --- | --- |
 | A click in a list chooses the row that the person saw at the press, or nothing | `Tree::row_at`, `press_row`, `release_row` | `a_click_in_a_list_is_for_the_row_on_screen`, `a_click_counts_if_a_picture_comes_between_press_and_release`, `a_click_is_for_nothing_where_the_list_was_not_on_screen` |
-| A menu of the right button is for that row too | `Scene::hold`, `Scene::button` | `a_click_in_a_list_is_for_the_row_on_screen` in Kami |
+| A menu of the right button is for that row too, and opens only if it is there and selected | `Scene::hold`, `Scene::button`, `Scene::has_item` | `a_click_in_a_list_is_for_the_row_on_screen` in Kami, `a_menu_opens_only_for_a_row_that_is_still_there_and_selected`, `what_the_app_does_at_a_right_click_can_take_the_row_away` |
 | After a dropped picture only a row that did not move counts | `Tree::picture_ended`, `same` | `after_a_drop_only_a_row_that_did_not_move_is_sure` |
-| `table_at` names the row on screen. That a click selects this one is a convention | `Tree::table_at` | `a_click_in_a_table_is_for_the_row_on_screen_too`, `a_click_in_a_table_is_for_the_row_at_the_press` |
-| In one batch a press is for the element that was there before the first input, or for nothing | `Scene::look`, `Scene::there` | `a_click_is_for_the_element_that_was_seen`, `a_press_on_what_has_gone_does_nothing`, `a_new_state_is_not_the_one_that_was_seen` |
+| A press in a table is for the row that the person saw, or for nothing. Without Kami this is a convention | `Tree::table_at`, `Scene::look`, `Scene::press_row` | `a_click_in_a_table_is_for_the_row_on_screen_too`, `a_press_on_a_row_is_for_the_one_that_was_seen`, `a_range_goes_to_the_row_that_was_seen`, `a_release_leaves_only_the_row_that_was_seen` |
+| In one batch a press on the name of a column is for the one that was there before the first input, or for nothing | `Scene::look`, `Scene::hold` | `a_press_on_a_name_is_for_the_column_that_was_seen`, `a_row_or_a_name_that_is_not_there_at_the_press_is_not_held` |
+| What is selected in a table is in the table ([D7r](../../invariants.md)) | `Scene::drop_gone_rows` | `rows_that_go_are_not_selected_any_more`, `rows_that_go_with_a_selected_one_are_not_selected_any_more`, `an_app_that_selects_a_row_that_is_gone_again_and_again_does_not_hang`, `linked_tables_give_the_app_no_row_that_is_gone` |
+| The keys go on at the place of a row that went | `Table::gap_after` | `the_keys_go_on_where_the_last_row_was`, `the_view_stays_when_the_row_of_the_lead_goes` |
+| In one batch a press is for the element that was there before the first input, or for nothing ([D7l](../../invariants.md)) | `Scene::look`, `Scene::there` | `a_click_is_for_the_element_that_was_seen`, `a_press_on_what_has_gone_does_nothing`, `a_new_state_is_not_the_one_that_was_seen` |
 | Fast input does the same as slow input | `Scene::renew`, `Scene::button` | `fast_input_does_the_same_as_slow_input` |
 | Input does not reach what is behind a dialog, also in the batch that opens it ([D7p](../../invariants.md)) | `Tree::active`, `Scene::there` | `no_click_gets_behind_a_dialog`, `the_wheel_and_the_keys_stay_in_the_dialog`, `a_dropped_text_does_not_get_behind_a_dialog`, `the_clipboard_of_the_desktop_stays_in_the_dialog` |
 | A press on what is not there counts for nothing, also if it is there again at the release | `Scene::button` | `what_is_not_there_at_the_press_is_not_held` |
@@ -347,6 +435,7 @@ The first five are [invariant D7l](../../invariants.md).
 | No file comes while a dialog is open | `Scene::takes_document` | `no_other_document_comes_while_a_dialog_is_open`. That the run loop asks has no test |
 | The arrow keys go on from what the app has selected | `Tree::choose` | `the_arrows_go_on_from_what_the_app_has_selected` |
 | A handler has what the input before it left | `Scene::renew` | `a_handler_has_what_was_typed_just_before`, `a_click_after_many_changes_has_what_they_left` |
+| A key or a press is for the rows that `on_key` or `on_point` has left | `Scene::key`, `Scene::button` | `a_key_is_for_the_rows_that_on_key_has_left`, `a_key_is_for_nothing_if_on_key_takes_the_element_away`, `a_press_is_for_the_rows_that_on_point_has_left` |
 | A picture that the desktop refused does not count | `draw` | `a_refused_picture_is_not_what_the_person_saw` |
 | A table reads only the rows on screen for a picture | `Node::read_rows` | `a_table_asks_only_for_rows_on_screen` |
 | The rows in view stay where they are when others come or go above | `Node::follow_rows`, `Table::follow` | `rows_added_or_removed_above_leave_a_list_where_it_is`, `rows_that_come_or_go_beside_the_view_do_not_move_it` |
@@ -354,13 +443,16 @@ The first five are [invariant D7l](../../invariants.md).
 `fast_input_does_the_same_as_slow_input` gives the same random input to two windows, once in one
 batch and once with a picture after each event. Then what ran, the state of the app and all pixels
 have to be equal. It compares up to the first press where something else would be at the point
-after a picture. Some of its windows have one or two dialogs. It leaves out the field that opens
-another one during typing.
+after a picture. Some of its windows have one or two dialogs, or a table. It leaves out the field
+that opens another one during typing. A click there seldom meets a table that has just changed. So
+`fast_keys_in_a_table_do_the_same_as_slow_ones` and the other tests in `batches/tables.rs` do
+that.
 
 No host test runs the lines of the run loop that pass on `FrameDone` and `Discarded`. In a guest,
 `cargo xtask test --boots`, `editor-check` and `applications-check` pass on both architectures.
 They type and click in Kami windows. But no step there clicks while rows move or after a dropped
-picture, checks what several inputs in one batch do, or opens a `Dialog`. No app has one yet.
+picture, checks what several inputs in one batch do, opens a `Dialog` or shows a `Table`. No app
+has one of the two yet.
 
 ## Costs
 
@@ -386,6 +478,32 @@ program of the host in a release build. Each number is the median of 41.
 The program that measured this is not in the repository. Since then the table reads one key
 more for each row on screen, and that was not measured again.
 
+The example `keypress` measures a whole step in a Kami window with a table and a status bar: the
+input, the update and the picture, in a window of 640 × 480.
+
+| | 5,000 rows | 50,000 rows |
+| --- | --- | --- |
+| An arrow key | 0.17 ms | 0.16 ms |
+| A click | 0.15 ms | 0.14 ms |
+| A turn of the wheel | 0.18 ms | 0.18 ms |
+| The other order | 0.35 ms | 1.1 ms |
+| Select all, or one after that | 0.27 ms | 1.2 ms |
+| A turn of the wheel, all selected | 0.19 ms | 0.18 ms |
+| Another text in the status bar, all selected | 0.24 ms | 1.0 ms |
+| A click with Ctrl, all selected | 0.36 ms | 2.4 ms |
+| The other order, all selected | 0.42 ms | 2.0 ms |
+
+Each number is the middle one of three runs, and each run gives the median of 200 steps. It ran in
+a release build on the same Mac while other programs were busy (a load of 13 to 18). A key, a
+click and a turn of the wheel do not depend on the number of rows. What does is another order, as
+all keys are read again, and the set of selected rows: a click with **Ctrl** copies it, and each
+new window looks each of its keys up once. The rows of this program are not kept in a list, so
+nothing here is copied or sorted. An app pays that on top.
+
+```sh
+cargo run --release --manifest-path user-std/Cargo.toml -p kami --example keypress
+```
+
 ## Alternatives considered
 
 - **Look the row up in the layout.** This is the simplest, and it is wrong for as long as a
@@ -410,20 +528,22 @@ know what was on screen, a click is for nothing. Other elements have no such mem
 Kami notes what is at each point before a batch changes anything, and runs each input on the
 newest window.
 
+For a table the same goes for what is selected: a row that is gone is not selected.
+
 **Implementation.** Start with `Tree::row_at` in `pictures.rs`. Then `Node::follow_rows` in
 `paint.rs`, `Table::follow` and `Rows` in `table.rs`, all in `user-std/sumi-ui/src/`, and
-`Scene::look` in `seen.rs` and `Scene::button` and `Scene::renew` in `menu.rs`, both in
-`user-std/kami/src/`.
+`Scene::look` in `seen.rs`, `Scene::button` and `Scene::renew` in `menu.rs`, and `tables.rs`, all
+in `user-std/kami/src/`.
 
 **Evidence.** The host tests in `pictures.rs`, `table.rs` and `scrolling.rs` of
-`user-std/sumi-ui/src/tests/`, and in `pointer_input.rs`, `batches.rs` and `draw.rs` of
-`user-std/kami/src/runtime/`.
+`user-std/sumi-ui/src/tests/`, in `pointer_input.rs`, `batches.rs`, `batches/tables.rs` and
+`draw.rs` of `user-std/kami/src/runtime/`, and in `user-std/kami/tests/tables.rs`.
 
 **Further reading.**
 
 - [Layout and measuring](layout-and-measuring.md), for how the places are worked out.
-- [What a click or a key is for](../../developers/kami/clicks-and-keys.md), for the author of an
-  app.
+- [What a click or a key is for](../../developers/kami/clicks-and-keys.md) and [Show rows in a
+  table](../../developers/kami/table.md), for the author of an app.
 - [Scroll, and show thousands of elements](../../developers/kami/long-windows.md#keep-the-place),
   for the author of an app.
 - [How a window describes itself](describing-windows.md), which gives the rows of a table to a

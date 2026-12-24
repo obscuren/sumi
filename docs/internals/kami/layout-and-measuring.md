@@ -142,7 +142,8 @@ at a random point would hit.
 flowchart TD
     A["build all views from the state"] --> B["make a new tree, with the old ids"]
     B --> C["retain_controls: focus, scroll positions,<br/>carets, a held handle, a pressed row"]
-    C --> D["the dragged places of splits"]
+    C --> T["a row that the app has newly selected<br/>in a table: into view"]
+    T --> D["the dragged places of splits"]
     D --> E["adopt: sizes and places"]
     E --> F["retain_secret: typed passwords"]
     F --> M["open_dialog: which dialog has the input,<br/>the focus back from one that is gone"]
@@ -153,6 +154,9 @@ flowchart TD
 
 **Figure 2. An update after a change.** Scroll positions come before `adopt`, because `same`
 compares them. The other way round, an element would keep a place from before the scrolling.
+
+If a table lost rows that were selected, all of this happens again, at most 8 times, as the app may
+show what is selected. [Rows that go](rows-and-clicks.md#rows-that-go) says why.
 
 If no state changed, there is only the layout, as something may have scrolled. It returns at
 once if nothing did.
@@ -271,7 +275,8 @@ It does not guarantee a time. An app can build its views as slowly as it likes.
 measured text, and one place for each level around it. A scroll costs one place for each
 child of the area, and no text.
 
-**Measured.** The example `keypress` draws a window of 640 × 480 into memory. It takes 200
+**Measured.** The example `keypress` draws a window of 640 × 480 into memory. It also measures
+tables, see [rows and clicks](rows-and-clicks.md#costs). It takes 200
 steps, and gives the median, the largest amount of memory in use, and the work of the last
 step. A step is one letter or one line of scrolling, with the update and the picture.
 

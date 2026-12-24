@@ -59,7 +59,8 @@ with a control character is refused too.
 
 Kami shows the beginning and `…` of a label or a row over 1024 bytes, and `�` for control
 characters and marks for the direction of text. The description has the same text. So for these
-nothing counts as cut.
+nothing counts as cut. A cell of a table over 1024 bytes just loses its end, and `more` of its
+row counts what is missing.
 
 A field holds a text of any length, and the description has it as it is, without `�`. Of one over
 4096 bytes it gives the beginning, and `more` says how many bytes are missing. A field that cannot
@@ -89,7 +90,7 @@ selected things or from a command is not counted. For all of them `cut_short` is
 What is on screen comes first in the list of elements. So what is out of sight is left out
 before anything that a person can see.
 
-Of a list only the rows in view are given, with the number of all rows. That is no cut.
+Of a list or a table only the rows in view are given, with the number of all rows. That is no cut.
 
 ## Room for what is selected and for the commands
 
@@ -135,8 +136,8 @@ cannot be sent yet, and is `TooLarge`.
 - a thing had a wrong kind or media type;
 - a text is out of sight, so only its length is given.
 
-So most windows that scroll are cut short. It is **not** set for rows of a list that are out
-of view, or for anything private. That something private is kept back is never told that
+So most windows that scroll are cut short. It is **not** set for rows of a list or a table that are
+out of view, or for anything private. That something private is kept back is never told that
 way.
 
 ## What is hidden
@@ -164,9 +165,9 @@ that is can be worked out.
 
 ## Elements out of sight
 
-An element that is scrolled out of view, or has no size, has no `bounds`. Only these are
-counted and not given, in `more`: the content of a `Text`, the value of a field, and the
-values in a drawing. Rows of a list that are out of view are not given, only the number of all
+An element that is scrolled out of view, or has no size, has no `bounds`. Only these are counted
+and not given, in `more`: the content of a `Text`, the value of a field, and the values in a
+drawing. Rows of a list or a table that are out of view are not given, only the number of all
 rows, in `rows`.
 
 All else is given, within the limits: labels, descriptions, things, states, the value of a
@@ -184,14 +185,18 @@ in view gives all of its text, within the limits.
 | `Field` | `TextEditor` | focus |
 | `Secret` | `Password` | focus |
 | `List` | `FileTree` | focus |
+| `Table` | `Table` | focus |
+| `Row` | A row of a table | nothing |
+| `Header` | The name of a column of a table | focus, press. Kami offers it only if the table can sort by it |
 | `Canvas` | `Drawing` | press, if it has a label |
 | `Item` | A row of a list, a part of a drawing | select, but Kami never offers it |
 | `Checkbox`, `Choice` | `Checkbox`, `Radio` | focus, press |
 | `Progress` | `Progress` | nothing |
 | `Scroll`, `Split` | `Scroll`, `Split` | focus, if there is something to scroll or divide |
 | `Tab` | `Tab` | focus, press |
+| `Status` | `StatusBar` | nothing |
 | `Menu` | Not from a Kami window today, as popup menus are not described | focus |
-| `Table`, `Row`, `Header`, `Tree`, `TreeRow`, `Image`, `Status`, `Code` | No Kami element yet | |
+| `Tree`, `TreeRow`, `Image`, `Code` | No Kami element yet | |
 
 The last column is what the format allows for an element that is enabled. `actions` in the
 element says what Kami offers. On the desktop no reader can ask for any of it yet.

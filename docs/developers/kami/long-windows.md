@@ -38,10 +38,11 @@ been checked with tests on the host. It has not been checked in a guest yet.
 | You have | Use | Cost |
 | --- | --- | --- |
 | Many rows of one line of text, to select from | `FileTree` | One element for all rows. Only the rows in view are drawn |
+| Rows with columns, to sort or to select several | [`Table`](table.md) | One element for all rows. Your app is asked for the rows in view only |
 | Buttons, fields and texts together | `Scroll` | One element for each. All of them are built again at each change |
 
 Start with `FileTree` if a row is one text. 5,000 rows are one element there, and at least
-5,000 in a `Scroll`.
+5,000 in a `Scroll`. This page is about these two. A `Table` has [a page of its own](table.md).
 
 Beside something else, a `FileTree` gets its share of the room that is left, however long its
 rows are. What does not fit of a row is cut off. With `.grow(0)` it is as wide as its longest row.
@@ -140,8 +141,8 @@ You need no code for any of this.
 | Click on a row of a list | Selects the row that was on the screen there when the button went down, also if the rows change before it comes up. If that row is gone, or you let go somewhere else than on it or where it was, no row is selected |
 | Drag the handle of the bar | Moves the content with it |
 | Press beside the handle | Moves one page |
-| **Page Up**, **Page Down** | Move the area around the focus by a page, from any element |
-| **Up**, **Down**, **Home**, **End** | Scroll too, unless the focus is in a field or a list |
+| **Page Up**, **Page Down** | Move the area around the focus by a page, from any element but a table |
+| **Up**, **Down**, **Home**, **End** | Scroll too, unless the focus is in a field, a list or a table |
 | **Tab** | Goes to the area itself, if it has a bar, and then to what is in it |
 | **Left**, **Right**, **Home**, **End** with the focus on the line of a split | Move the line |
 
@@ -159,7 +160,9 @@ selected any more, they go on from the first selected row, and if none is select
 one after all. The row they reach is scrolled into view.
 
 A view with `.on_key(...)` gets the keys first. Return `false` for those you do not use, so
-that scrolling still works. Several clicks and keys can come before the next picture. [What a
+that scrolling still works. If your handler changes the window and returns `false`, the key is for the
+rows that are left. If the element is gone or has lost the focus, the key does nothing more, except as
+a shortcut with **Ctrl**. Several clicks and keys can come before the next picture. [What a
 click or a key is for](clicks-and-keys.md) says what your handlers get then.
 
 ## Limits that remain
@@ -230,13 +233,14 @@ cargo run --release --manifest-path user-std/Cargo.toml -p kami --example keypre
 **Watch the memory.** The window of 5,000 elements took up to 18.7 MiB during a key press,
 without its pixels, because the old and the new views are there at the same time. The
 desktop gives an app 22 MiB in all. So a window of 5,000 such views is close to the limit.
-Show fewer at a time, or use a `FileTree`.
+Show fewer at a time, or use a `FileTree` or a `Table`.
 
 A [description](describing-your-window.md) gives at most 4,096 elements, those on the screen
 first. The others work as ever.
 
 ## Related pages
 
+- [Show rows in a table](table.md)
 - [What a click or a key is for](clicks-and-keys.md)
 - [Describe your window](describing-your-window.md)
 - [Layout and measuring](../../internals/kami/layout-and-measuring.md)

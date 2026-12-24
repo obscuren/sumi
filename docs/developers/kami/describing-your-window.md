@@ -66,14 +66,15 @@ three numbers in `Surface` say which window is meant. In a test any numbers but 
 - What each element is, and its label.
 - The text of a field, whether a checkbox or radio button is set, which tab is open, how far
   a progress is, and the colour of a `Text::status` as a word.
-- The rows of a list that are in view, their place, how many there are, and which are
-  selected.
+- The rows of a list or a [table](table.md#what-a-reader-is-told) that are in view, their place,
+  how many there are, and which are selected. Of a table also the names of the columns, and by
+  which one it is sorted.
 - How far an area is scrolled, and what has the focus.
 - What is scrolled out of sight too. Only the content of a `Text`, the text of a field and the
-  values in a drawing are then replaced by their length, and the rows of a list are left out.
-  Labels, descriptions, things, states, progress, the word of a status and what the
-  [subject](#say-what-this-is) names are given, within the limits. A field of which any part is
-  in view gives all of its text, up to 4096 bytes.
+  values in a drawing are then replaced by their length, and the rows of a list or a table are
+  left out. Labels, descriptions, things, states, progress, the word of a status and what the
+  [subject](#say-what-this-is) names are given, within the limits. A field of which any part is in
+  view gives all of its text, up to 4096 bytes.
 - The numbers that you gave to rows and items: the ids of the rows in view, and the `key` of
   each drawn part and of each selected item. The printed text does not show them, but the
   reader gets them. **Do not use a number there that is itself private.** The `.key(...)` of a
@@ -81,7 +82,7 @@ three numbers in `Surface` say which window is meant. In a test any numbers but 
 - What cannot be used now, because a [`Dialog`](clicks-and-keys.md#ask-in-a-dialog) is open: all
   behind it is `disabled`.
 
-So give each field, list, drawing and progress a `.label(...)`. For a reader the text beside
+So give each field, list, table, drawing and progress a `.label(...)`. For a reader the text beside
 a field is just another text.
 
 Popup menus are not described, also while they are open.
@@ -94,8 +95,8 @@ Popup menus are not described, also while they are open.
   around it moves back to it, and a reader can see that.
 - **What is in a part you marked [private](#keep-a-part-to-the-app)**, not even its label. But
   some signs of it remain.
-- Rows of a list that are out of view. Only the number of all rows is told, and those that are
-  [selected](#say-what-this-is).
+- Rows of a list or a table that are out of view. Only the number of all rows is told, and those
+  that are [selected](#say-what-this-is).
 
 ## Say more about an element
 
@@ -107,7 +108,7 @@ Popup menus are not described, also while they are open.
 | `.thing(Thing { … })` | What it stands for in your app | `text "North Paper", "order" "1042"` |
 
 - `describe` takes 256 bytes. The end of a longer text is cut.
-- `required` counts for fields, passwords, checkboxes, radio buttons, lists and drawings.
+- `required` counts for fields, passwords, checkboxes, radio buttons, lists, tables and drawings.
   Others leave it out.
 - The `kind` of a `Thing` is a word of your own, at most 32 bytes of `a-z`, `0-9`, `.`, `_`
   and `-`. `media` is a type such as `text/plain`, or empty.
@@ -151,14 +152,16 @@ highest, the lowest, the sum of each month.
 ## Say what "this" is
 
 "What is selected here?" needs one answer. Without your help it is the selected rows of the
-list or the selected text of the field that last had the focus. If nothing is selected in
+list or table, or the selected text of the field that last had the focus. If nothing is selected in
 the later one of the two, it is the other. A press on a button changes nothing.
 
 Two reasons to say it yourself with `subject`, on the root view:
 
-- **A row has more to it than its label.** You can give the order behind the row, with cells
-  such as the customer and the total.
-- **Your app selects rows itself.** They do not count until the list has had the focus once.
+- **A row of a list has more to it than its label.** You can give the order behind the row, with
+  cells such as the customer and the total. A table gives its cells without your help, and what a
+  row stands for with [`RowData::thing`](table.md#what-a-reader-is-told).
+- **Your app selects rows itself.** They do not count until the list or table has had the focus
+  once.
 
 `open_thing`, also on the root view, says which document or folder is open. It is given
 beside what is selected.
@@ -406,6 +409,7 @@ a window description](../../reference/kami/description-limits.md) has all number
 
 ## Related pages
 
+- [Show rows in a table](table.md)
 - [Scroll, and show thousands of elements](long-windows.md)
 - [How a window describes itself](../../internals/kami/describing-windows.md)
 - [Register commands and actions](../../desktop.md#register-commands-and-actions)
