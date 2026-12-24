@@ -87,6 +87,8 @@ pub struct View {
     pub(crate) progress: u8,
     pub(crate) kind: Kind,
     pub(crate) label: String,
+    /// What a paragraph shows.
+    pub(crate) text: Option<Rc<str>>,
     pub(crate) key: Option<Id>,
     pub(crate) padding: u16,
     pub(crate) grow: u8,
@@ -143,6 +145,7 @@ impl View {
             progress: 0,
             window_title: None,
             label: String::new(),
+            text: None,
             key: None,
             padding: 0,
             grow: 0,
@@ -732,6 +735,7 @@ container!(
     Kind::Dialog
 );
 pub struct Text;
+pub struct Paragraph;
 pub struct TextEditor;
 pub struct Button;
 pub struct Drawing;
@@ -739,11 +743,61 @@ pub struct FileTree;
 pub struct Tab;
 #[allow(clippy::new_ret_no_self)]
 impl Text {
+    /// A text on one line with the colour of a status.
     pub fn status(label: impl Into<String>, status: Status) -> View {
         View::new(Kind::Status(status)).label(label)
     }
+    /// A text on one line. What has no room is cut off, so use a [`Paragraph`] for one that may be
+    /// longer.
     pub fn new(text: impl Into<String>) -> View {
         View::new(Kind::Label).label(text)
+    }
+}
+#[allow(clippy::new_ret_no_self)]
+impl Paragraph {
+    /// A text of any length, in lines that are as wide as its place. It is as high as its lines need,
+    /// so put a longer one in a [`Scroll`]. In a [`Row`] it gets the width that the others leave, also
+    /// if it stands in a [`Column`] there. For a few words on one line there is [`Text`].
+    ///
+    /// The lines end at spaces, and in the middle of a word only if it is wider than a whole line. A
+    /// line break in the text ends a line too. The text may come from outside, such as an answer or
+    /// a file: control characters and marks for the direction of text show as `�`, and of more than
+    /// 256 KiB the end is left out, with a line `…` in its place. The [`label`](View::label) is its
+    /// name for a reader, and is not shown.
+    ///
+    /// If the text gets longer at its end, only its last lines are worked out again. An `Rc<str>`
+    /// that the app keeps is not copied for each window.
+    ///
+    /// Whoever reads the window gets the lines that are in view, and how much more there is. Of lines
+    /// that are cut off at a side, as in a row that is too narrow, it is only the letters in view,
+    /// with a sign, `…`, where the others are missing. One also stands in front for the lines above.
+    ///
+    /// ```
+    /// use kami::prelude::*;
+    /// # use kami::semantics::{Surface, text};
+    /// # let window = Surface { session: 1, generation: 1, window: 1 };
+    ///
+    /// let answer = State::new(String::from("Two orders are not paid:\n"));
+    /// let shown = answer.clone();
+    /// let mut scene = Scene::new(move |_| {
+    ///     Scroll::new(Paragraph::new(shown.get()).label("Answer").key(1))
+    /// });
+    /// scene.update(200, 100, 1)?;
+    /// let high = |scene: &Scene| scene.tree().bounds(scene.id(1).unwrap()).unwrap().h;
+    /// let one_line = high(&scene);
+    /// // The rest comes later, and is wider than the window.
+    /// answer.update(|text| text.push_str("1042 from North Paper and 1043 from Studio Ink."));
+    /// scene.update(200, 100, 1)?;
+    /// assert_eq!(high(&scene), 3 * one_line);
+    /// assert!(text("Shop", "Orders", &scene.describe(window)?).contents.contains(
+    ///     r#"text "Answer": "Two orders are not paid:\u{a}1042 from North"#
+    /// ));
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn new(text: impl Into<Rc<str>>) -> View {
+        let mut v = View::new(Kind::Paragraph);
+        v.text = Some(text.into());
+        v
     }
 }
 #[allow(clippy::new_ret_no_self)]

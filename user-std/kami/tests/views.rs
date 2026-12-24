@@ -273,6 +273,47 @@ fn five_thousand_elements_open_scroll_and_take_typing() -> kami::Result<()> {
     }
     Ok(())
 }
+/// As in a window of the assistant: a question that is typed, and an answer that comes in pieces.
+#[test]
+fn an_answer_that_grows_costs_only_its_end() -> kami::Result<()> {
+    for between in ["", "\n"] {
+        let line = |n| format!("Sentence {n} of this answer is longer than the window. {between}");
+        let answer = State::new((0..2_000).map(line).collect::<String>());
+        let (shown, question) = (answer.clone(), State::new(String::new()));
+        let mut scene = Scene::new(move |_| {
+            Column::new((
+                Scroll::new(Paragraph::new(shown.get()).key(1)).key(2),
+                TextEditor::new(question.binding()).autofocus(true),
+            ))
+        });
+        let (first, work) = show(&mut scene, 1)?;
+        assert!(work.measured > 2_000, "{work:?}");
+        scene.edit(Edit::Insert("a"))?;
+        let (drawn, work) = show(&mut scene, 1)?;
+        assert_eq!(drawn[..5], first[..5]);
+        assert!(work.measured <= 2, "{work:?}");
+        // The person stays where they read.
+        scene.wheel(100, 50, 21)?;
+        let (drawn, work) = show(&mut scene, 1)?;
+        assert_ne!(drawn[..5], first[..5]);
+        assert_eq!(work.measured, 0);
+        let high = |scene: &Scene| {
+            let end = scene.id(1).unwrap();
+            scene.tree().local_point(end, 0, 0).unwrap().1
+        };
+        let place = high(&scene);
+        for piece in ["And", " more", " of", " it.", "\n", "The end"] {
+            answer.update(|text| text.push_str(piece));
+            let (now, work) = show(&mut scene, 1)?;
+            assert_eq!((&now[..5], high(&scene)), (&drawn[..5], place));
+            assert!((1..=4).contains(&work.measured), "{work:?}");
+        }
+        scene.wheel(100, 50, i32::MAX)?;
+        let (drawn, _) = show(&mut scene, 1)?;
+        assert!(drawn.contains(&"The end".to_owned()), "{drawn:?}");
+    }
+    Ok(())
+}
 /// The person sets the line of a split, not the name of a file.
 #[test]
 fn a_long_row_takes_no_room_from_what_is_beside_its_list() {
@@ -2673,14 +2714,56 @@ mod describing {
             let s = describe(&mut scene);
             let field = node(&s, "Note");
             let said = field.value.as_deref().unwrap();
-            assert!(!said.is_empty());
-            assert_eq!((text.starts_with(said), text.ends_with(said)), (start, end));
-            assert_eq!(said.len() as u64 + field.more, text.len() as u64);
+            // A sign says that something is missing before it.
+            let given = said.strip_prefix('…');
+            assert_eq!(given.is_none(), start);
+            let given = given.unwrap_or(said);
+            assert!(!given.is_empty());
+            assert_eq!(
+                (text.starts_with(given), text.ends_with(given)),
+                (start, end)
+            );
+            assert_eq!(given.len() as u64 + field.more, text.len() as u64);
             assert_eq!(s.revision, 1);
             let line = format!(
                 "field \"Note\": \"{said}\", focused, {} bytes more",
                 field.more
             );
+            assert!(contents(&mut scene).contains(&line), "{line}");
+        }
+    }
+    /// The same for a text that wraps. No reader is told where the lines end on the screen.
+    #[test]
+    fn a_paragraph_tells_the_lines_that_the_person_scrolled_to() {
+        let text: String = (1040..1080)
+            .map(|n| format!("Order {n} is paid.\n"))
+            .collect();
+        let whole = text.clone();
+        let mut scene = window((200, 100), move || {
+            Scroll::new(Paragraph::new(&*whole).label("Answer")).autofocus(true)
+        });
+        for (key, start, end) in [
+            (kami::keys::HOME, true, false),
+            (kami::keys::DOWN, false, false),
+            (kami::keys::END, false, true),
+        ] {
+            scene.key(key, 0, false);
+            let s = describe(&mut scene);
+            let n = node(&s, "Answer");
+            let said = n.value.as_deref().unwrap();
+            assert!((3..9).contains(&said.lines().count()), "{said}");
+            // A sign stands for the lines above.
+            let given = said.strip_prefix('…');
+            assert_eq!(given.is_none(), start);
+            let given = given.unwrap_or(said);
+            assert_eq!(
+                (text.starts_with(given), text.ends_with(given)),
+                (start, end)
+            );
+            assert_eq!(given.len() as u64 + n.more, text.len() as u64);
+            assert_eq!(s.revision, 1);
+            let said = kami::semantics::quoted(said);
+            let line = format!("text \"Answer\": {said}, {} bytes more", n.more);
             assert!(contents(&mut scene).contains(&line), "{line}");
         }
     }

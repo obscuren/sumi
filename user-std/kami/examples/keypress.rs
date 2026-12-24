@@ -1,7 +1,7 @@
 //! What one key press and one step of a scroll cost in a window of 200 labels and buttons with
 //! a field, and in one of 5,000 where a label repeats what is typed. After that, what it costs to
-//! move, to select and to scroll in a table of 5,000 rows and in one of 50,000. It draws into memory,
-//! so it needs no desktop:
+//! move, to select and to scroll in a table of 5,000 rows and in one of 50,000, and the same for a
+//! text of 4 KiB and one of 256 KiB that wrap. It draws into memory, so it needs no desktop:
 //! `cargo run --release --manifest-path user-std/Cargo.toml -p kami --example keypress`
 use kami::{Canvas, prelude::*, table::*};
 use std::{
@@ -253,6 +253,47 @@ fn table(pixels: &mut [u32], rows: u64) {
     }
 }
 
+type Act = fn(&mut Scene, &State<Rc<str>>, usize);
+/// A text that scrolls, above a field.
+fn reading(pixels: &mut [u32], what: &str, text: &str) {
+    println!("A text of {} KiB, {what}", text.len() / 1024);
+    let used = USED.load(Relaxed);
+    let steps: [(&str, Act); 4] = [
+        ("a scroll", |scene, _, _| scene.wheel(20, 20, 1).unwrap()),
+        ("a key press beside it", |scene, _, i| {
+            if i % 40 == 0 {
+                scene.edit(Edit::SelectAll).unwrap();
+            }
+            scene.edit(Edit::Insert("a")).unwrap()
+        }),
+        ("a word more", |_, text, _| {
+            text.set((text.get().to_string() + " more").into())
+        }),
+        ("all of it anew", |_, text, i| {
+            // Another start, so nothing of the lines can stay.
+            let old = text.get();
+            text.set((["a", "b"][i % 2].to_owned() + &old[1..]).into())
+        }),
+    ];
+    for (step, act) in steps {
+        PEAK.store(used, Relaxed);
+        // So that also the last word is within the limit.
+        let text = State::new(Rc::from(&text[..text.len() - 5 * STEPS]));
+        let (shown, question) = (text.clone(), State::new(String::new()));
+        let mut scene = Scene::new(move |_| {
+            Column::new((
+                Scroll::new(Paragraph::new(shown.get())),
+                TextEditor::new(question.binding()).autofocus(true),
+            ))
+        });
+        show(&mut scene, pixels);
+        measure(step, used, |i| {
+            act(&mut scene, &text, i);
+            show(&mut scene, pixels)
+        })
+    }
+}
+
 fn main() {
     let mut pixels = vec![0; (WIDTH * HEIGHT) as usize];
     for (pairs, repeat) in [(100, false), (2_500, true)] {
@@ -263,5 +304,17 @@ fn main() {
     for rows in [5_000, 50_000] {
         println!("A table of {rows} rows");
         table(&mut pixels, rows)
+    }
+    let words = "The assistant answers with a text, and nobody knows how long it gets. ";
+    for kib in [4, 256] {
+        for (what, part) in [
+            ("in lines", format!("{words}\n")),
+            ("in one line", words.to_owned()),
+            ("without a space", "x".to_owned()),
+            ("of characters that show as \u{fffd}", "\u{1}".to_owned()),
+        ] {
+            let text = part.repeat(kib * 1024 / part.len());
+            reading(&mut pixels, what, &text)
+        }
     }
 }

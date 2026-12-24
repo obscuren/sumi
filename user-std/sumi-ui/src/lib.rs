@@ -10,6 +10,7 @@ use std::{
 use sumi_gfx::{Rect, appearance::Snapshot};
 pub mod command;
 mod edit;
+mod flow;
 mod layout;
 mod paint;
 mod pictures;
@@ -72,6 +73,8 @@ pub enum Kind {
     Scroll,
     Dialog,
     Label,
+    /// A text of any length, in lines as wide as its place.
+    Paragraph,
     Button,
     Field,
     Secret,
@@ -119,7 +122,8 @@ struct Size {
 /// How much measuring and laying out was done.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Work {
-    /// Texts whose size was not known yet. Drawing the glyphs of a known text is not counted.
+    /// Texts whose size was not known yet, and lines of a paragraph that were not known yet. Drawing
+    /// the glyphs of a known text is not counted.
     pub measured: u32,
     /// Elements that were placed, and not left where they were.
     pub arranged: u32,
@@ -141,6 +145,8 @@ pub struct Node {
     id: Id,
     kind: Kind,
     label: Rc<str>,
+    /// What a paragraph shows, unchanged.
+    text: Option<Rc<str>>,
     min: Size,
     padding: u16,
     checked: bool,
@@ -177,6 +183,9 @@ pub struct Node {
     /// also if the chosen one is out of view.
     loose: bool,
     table: Option<Box<table::Table>>,
+    /// Its height depends on its width, as there is a paragraph in it. So `preferred` has only the
+    /// least height, and `arrange` asks for the right one.
+    wraps: bool,
 }
 const EMPTY: Rect = Rect::new(0, 0, 0, 0);
 impl Node {
@@ -185,6 +194,7 @@ impl Node {
             id,
             kind,
             label: Rc::default(),
+            text: None,
             min: Size::default(),
             padding: 0,
             checked: false,
@@ -215,6 +225,7 @@ impl Node {
             overflow: 0,
             loose: false,
             table: None,
+            wraps: false,
         }
     }
     /// Opt a custom-painted input control into keyboard focus and traversal.
@@ -238,6 +249,13 @@ impl Node {
     /// The text of an element on one line, see [`one_line`].
     pub fn label(mut self, text: &str) -> Self {
         self.label = one_line(text).into();
+        self
+    }
+    /// What a [`Paragraph`](Kind::Paragraph) shows. It can come from anywhere: what cannot be drawn
+    /// shows as in [`one_line`], and of more than 256 KiB the end is left out, with a line `…` in its
+    /// place.
+    pub fn text(mut self, text: Rc<str>) -> Self {
+        self.text = Some(text);
         self
     }
     pub fn min(mut self, w: u32, h: u32) -> Self {
@@ -292,6 +310,7 @@ impl Node {
             && self.chosen == old.chosen
             && self.children == old.children
             && self.label == old.label
+            && self.text == old.text
             && self.rows == old.rows
             && match (&self.table, &old.table) {
                 (Some(new), Some(old)) => new.same(old),

@@ -14,14 +14,19 @@ fn window(text: &str) -> Tree {
     t.set_value(3, text).unwrap();
     t
 }
-/// What is told of the text, and that the rest is counted.
+/// What is told of the text, and that the rest is counted. A sign says if something is missing before
+/// it, and is not among what this returns.
 fn told(t: &Tree) -> Option<String> {
     let s = described(t);
     s.check().unwrap();
     let field = node(&s, 3);
-    let given = field.value.as_deref().unwrap_or_default().len();
-    assert_eq!(given as u64 + field.more, t.value(3).unwrap().len() as u64);
-    field.value.clone()
+    let text = t.value(3).unwrap();
+    let value = field.value.as_deref();
+    let given = value.map(|value| value.strip_prefix('…').unwrap_or(value));
+    let len = given.unwrap_or_default().len();
+    assert_eq!(len as u64 + field.more, text.len() as u64);
+    assert!(given.is_none_or(|given| (given == value.unwrap()) == text.starts_with(given)));
+    given.map(str::to_owned)
 }
 /// Put the caret before the letter with this number.
 fn go(t: &mut Tree, letter: usize) {
@@ -94,7 +99,15 @@ fn a_field_tells_the_letters_that_are_in_view() {
 }
 #[test]
 fn a_short_text_is_told_whole() {
-    for text in ["", "North", "a\nb", "e\u{301}é漢", "\r\n\u{202e}x"] {
+    let without_width = "\u{feff}\u{200b}iii\u{ad}\u{200b}";
+    for text in [
+        "",
+        "North",
+        "a\nb",
+        "e\u{301}é漢",
+        "\r\n\u{202e}x",
+        without_width,
+    ] {
         assert_eq!(told(&window(text)).as_deref(), Some(text));
     }
 }
@@ -180,9 +193,10 @@ fn a_change_out_of_view_makes_another_revision() {
     let end = "x".repeat(100);
     let mut t = window(&format!("41{end}"));
     let (first, told) = ask(&t);
-    assert!(told.as_ref().is_some_and(|told| end.contains(told)));
+    let told = told.unwrap();
+    assert!(end.contains(told.strip_prefix('…').unwrap()));
     t.set_value(3, &format!("42{end}")).unwrap();
-    assert_eq!(ask(&t), (first + 1, told));
+    assert_eq!(ask(&t), (first + 1, Some(told)));
     // Where in the text the person is does not count.
     go(&mut t, 0);
     let (now, told) = ask(&t);

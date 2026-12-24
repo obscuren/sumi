@@ -39,8 +39,8 @@ use table::{Picked, Rows, Sort};
 pub mod prelude {
     pub use crate::{
         App, Binding, Button, Checkbox, Column, Command, Dialog, Direction, DocumentApp, Drawing,
-        Edit, FileTree, Menu, MenuBar, MenuKey, Password, Progress, Radio, Row, Scene, Scroll,
-        Split, State, Status, StatusBar, Tab, Table, TableColumn, Text, TextEditor, View,
+        Edit, FileTree, Menu, MenuBar, MenuKey, Paragraph, Password, Progress, Radio, Row, Scene,
+        Scroll, Split, State, Status, StatusBar, Tab, Table, TableColumn, Text, TextEditor, View,
     };
 }
 #[derive(Debug)]
@@ -113,10 +113,13 @@ impl Controls {
             Some(share) => Kind::Split(share.get().min(1000)),
             None => v.kind,
         };
+        let mut node = Node::new(id, kind);
+        if let Some(text) = &v.text {
+            node = node.text(text.clone())
+        }
         tree.add(
             parent,
-            Node::new(id, kind)
-                .interactive_canvas(v.interactive_canvas())
+            node.interactive_canvas(v.interactive_canvas())
                 .private(v.private)
                 .checked(v.checked)
                 .group(v.group)

@@ -1,5 +1,6 @@
 use super::{layout::clip, *};
 use sumi_gfx::appearance::Appearance;
+mod flow;
 mod pictures;
 mod scrolling;
 mod table;
@@ -708,6 +709,11 @@ impl Part {
             .min(self.min.0, self.min.1)
             .padding(self.padding)
             .grow(self.grow);
+        let node = match self.kind {
+            // Of some lines.
+            Kind::Paragraph => node.text([&*self.label; 9].join(" ").into()),
+            _ => node,
+        };
         t.add(parent, node).unwrap();
         if matches!(self.kind, Kind::Field | Kind::Secret) {
             t.set_value(self.id, &self.label).unwrap();
@@ -1118,8 +1124,10 @@ const GROUPS: [Kind; 9] = [
     Kind::Scroll,
     Kind::Split(400),
 ];
-const LEAVES: [Kind; 13] = [
+const LEAVES: [Kind; 15] = [
     Kind::Table,
+    Kind::Paragraph,
+    Kind::Paragraph,
     Kind::Label,
     Kind::Button,
     Kind::Field,
@@ -1214,6 +1222,7 @@ fn forgetful(t: &Tree) -> Tree {
     for (&id, n) in &t.nodes {
         let node = Node {
             label: (&*n.label).into(),
+            text: n.text.as_deref().map(Rc::from),
             min: n.min,
             padding: n.padding,
             checked: n.checked,

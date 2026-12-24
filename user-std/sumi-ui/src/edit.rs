@@ -90,7 +90,8 @@ pub(super) fn middle(r: Rect, high: u32) -> i32 {
 fn drawn(text: &str) -> usize {
     texts::clean(text, usize::MAX).0.len()
 }
-fn boundary(text: &str, at: usize) -> usize {
+/// Where the first letter starts that is not before `at`, or the end.
+pub(super) fn boundary(text: &str, at: usize) -> usize {
     text.grapheme_indices(true)
         .find(|(i, _)| *i >= at)
         .map_or(text.len(), |(i, _)| i)
@@ -256,11 +257,11 @@ impl Tree {
     /// text is there and nothing of it can be seen. The places are those of the painter. What counts
     /// is the box of a letter and of the line, not its ink. So a letter is told too if only its
     /// empty edge is in view, or the caret lies over its first pixel.
-    pub(crate) fn value_in_view(&self, id: Id) -> Option<&str> {
+    pub(crate) fn value_in_view(&self, id: Id) -> Option<Range<usize>> {
         use sumi_gfx::text::Face;
         let text = self.value(id)?;
         if text.is_empty() {
-            return Some(text);
+            return Some(0..0);
         }
         let n = &self.nodes[&id];
         // There can be thousands out of sight, with long texts.
@@ -282,13 +283,8 @@ impl Tree {
         if view.w == 0 {
             return None;
         }
-        // In pixels from the start of the line. The letter where the view starts is behind all that
-        // end before it, and the one where it ends is the first that does not end in it.
-        let from = (view.x - x).max(0) as u32 * scale;
-        let to = (view.x + view.w as i32 - x).max(0) as u32 * scale;
-        let last = line.prefix(to.saturating_sub(1));
-        let seen = line.prefix(from)..boundary(&d.text, last + 1);
-        Some(&text[n.field.letters(seen)?])
+        let seen = flow::letters_in_view(&line, &d.text, x, view, scale);
+        n.field.letters(seen)
     }
     /// Whether a field shows only the start of its text, as that is too long. It cannot be changed
     /// then, but selected and copied, all of it.

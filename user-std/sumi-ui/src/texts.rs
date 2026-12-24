@@ -8,7 +8,7 @@ use unicode_segmentation::UnicodeSegmentation;
 const LINE: usize = 1024;
 /// Not `char::is_control` alone: a mark for the direction would turn the text around it, so that a
 /// name reads as another one, and a separator ends the line.
-fn is_odd(c: char) -> bool {
+pub(super) fn is_odd(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
         || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
@@ -46,9 +46,9 @@ pub fn one_line(text: &str) -> Cow<'_, str> {
 /// The sizes of text in the theme, and the scale of the screen.
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(super) struct Style {
-    ui: u8,
+    pub(super) ui: u8,
     mono: u8,
-    scale: u8,
+    pub(super) scale: u8,
 }
 impl Style {
     pub fn new(s: &Snapshot, scale: u8) -> Self {
@@ -80,6 +80,9 @@ pub(super) struct Texts {
     style: Style,
     ui: Known,
     mono: Known,
+    /// The lines of each paragraph, the width that was asked for last at the end. A text beside a
+    /// scroll bar is wrapped in two widths, see `arrange`.
+    flows: BTreeMap<Id, Vec<Rc<flow::Flow>>>,
     pub(super) drawn: Vec<Rc<str>>,
     measured: u32,
 }
@@ -100,6 +103,11 @@ impl Texts {
         } else {
             (&mut self.ui, self.style.ui)
         }
+    }
+    /// Of how many widths the lines are kept, for each paragraph.
+    #[cfg(test)]
+    pub fn wrapped(&self) -> Vec<usize> {
+        self.flows.values().map(Vec::len).collect()
     }
     /// The texts with a size and those with a line, for each face.
     #[cfg(test)]
@@ -135,6 +143,30 @@ impl Texts {
             known.sizes.retain(|text, _| Rc::strong_count(text) > 1)
         }
     }
+    /// The lines of this paragraph in this width, in points. If its text only got longer, just the
+    /// end of it is wrapped.
+    pub fn flow(&mut self, id: Id, text: &Rc<str>, width: u32) -> Rc<flow::Flow> {
+        let width = width * u32::from(self.style.scale);
+        let kept = self.flows.entry(id).or_default();
+        let known = kept.iter().position(|flow| flow.width == width);
+        let before = known.map(|at| kept.remove(at));
+        if let Some(flow) = before.as_ref().filter(|flow| flow.is_of(text)) {
+            kept.push(flow.clone());
+            return flow.clone();
+        }
+        let (flow, new) = flow::Flow::new(text.clone(), width, self.style, before);
+        self.measured = self.measured.saturating_add(new as u32);
+        let flow = Rc::new(flow);
+        if kept.len() > 1 {
+            kept.remove(0);
+        }
+        kept.push(flow.clone());
+        flow
+    }
+    /// Forget the lines of the paragraphs that are not in the window any more.
+    pub fn prune_flows(&mut self, stays: impl Fn(Id) -> bool) {
+        self.flows.retain(|id, _| stays(*id))
+    }
     pub fn start_paint(&mut self, style: Style) {
         self.style(style);
         self.drawn.clear();
@@ -150,10 +182,16 @@ impl Texts {
     }
     /// A text as this paint needs it.
     pub fn line(&mut self, face: Face, text: &str) -> Result<Rc<Line>, Error> {
+        let (line, new) = self.laid_out(face, text)?;
+        self.measured = self.measured.saturating_add(new.into());
+        Ok(line)
+    }
+    /// Returns also whether nothing was known of the text.
+    fn laid_out(&mut self, face: Face, text: &str) -> Result<(Rc<Line>, bool), Error> {
         let scale = self.style.scale;
         let (known, px) = self.known(face);
         if let Some(line) = known.lines.get(text) {
-            return Ok(line.clone());
+            return Ok((line.clone(), false));
         }
         let mut new = false;
         let (key, line) = if let Some(kept) = known.before.remove_entry(text) {
@@ -165,8 +203,7 @@ impl Texts {
             (key.unwrap_or_else(|| text.into()), Rc::new(line))
         };
         known.lines.insert(key, line.clone());
-        self.measured = self.measured.saturating_add(new.into());
-        Ok(line)
+        Ok((line, new))
     }
     /// As `line`, for a text that is not painted now. A new one is not kept, as between two paints
     /// nothing would bound how many there are.
@@ -204,12 +241,21 @@ impl Texts {
     /// As `line`, for a text that is drawn and not only measured.
     pub fn draw(&mut self, face: Face, text: &str) -> Result<Rc<Line>, Error> {
         let line = self.line(face, text)?;
+        self.note(face, text);
+        Ok(line)
+    }
+    /// As `draw`, for a line of a paragraph, which was measured when it was wrapped.
+    pub fn draw_wrapped(&mut self, text: &str) -> Result<Rc<Line>, Error> {
+        let (line, _) = self.laid_out(Face::Ui, text)?;
+        self.note(Face::Ui, text);
+        Ok(line)
+    }
+    fn note(&mut self, face: Face, text: &str) {
         let (known, _) = self.known(face);
         if let Some((key, _)) = known.lines.get_key_value(text) {
             let key = key.clone();
             self.drawn.push(key)
         }
-        Ok(line)
     }
 }
 impl Tree {
@@ -230,6 +276,7 @@ impl Tree {
                     n.state = prev.state;
                     n.preferred = prev.preferred;
                     n.line_height = prev.line_height;
+                    n.wraps = prev.wraps;
                     n.rect = prev.rect;
                     n.clip = prev.clip;
                     n.in_view = prev.in_view.clone();
@@ -240,6 +287,7 @@ impl Tree {
                     }
                     // The texts are equal, and the old ones are the copies that are kept.
                     mem::swap(&mut n.label, &mut prev.label);
+                    mem::swap(&mut n.text, &mut prev.text);
                     mem::swap(&mut n.rows, &mut prev.rows);
                 }
                 _ => changed.push(id),

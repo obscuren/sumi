@@ -170,3 +170,232 @@ fn arabic_fallback_stays_in_its_mono_cell() {
         }
     }
 }
+
+/// The lines of a text in a width that is measured in the letter `m`.
+fn lines(text: &str, letters: u32) -> Vec<&str> {
+    let width = layout("m", Face::Mono, 13, 1).unwrap().width() * letters;
+    let lines = wrap(text, Face::Mono, 13, 1, width).unwrap();
+    lines.into_iter().map(|line| &text[line]).collect()
+}
+#[test]
+fn lines_break_at_spaces() {
+    assert_eq!(lines("to be or not", 5), ["to be ", "or ", "not"]);
+    assert_eq!(lines("to be or not", 12), ["to be or not"]);
+    // Spaces take no room at the end of a line, however many there are. At its start they stay.
+    assert_eq!(lines("to be      or", 5), ["to be      ", "or"]);
+    assert_eq!(lines("  to be", 4), ["  to ", "be"]);
+    assert_eq!(lines("   ", 1), ["   "]);
+    // This space is there to keep two words together.
+    assert_eq!(lines("a 10\u{a0}km", 6), ["a ", "10\u{a0}km"]);
+}
+#[test]
+fn a_line_break_ends_a_line() {
+    assert_eq!(lines("", 5), [""]);
+    assert_eq!(lines("\n", 5), [""]);
+    assert_eq!(lines("a\n\nb c d\n", 3), ["a", "", "b c ", "d"]);
+    assert_eq!(lines("a\r\n\r\nb", 3), ["a", "", "b"]);
+    for odd in ["a\rb", "a\tb", "a\n\0"] {
+        assert_eq!(wrap(odd, Face::Ui, 13, 1, 50), Err(Error::Control))
+    }
+}
+/// It gets a line of its own first.
+#[test]
+fn a_long_word_breaks_inside() {
+    assert_eq!(lines("a abcdefgh b", 5), ["a ", "abcde", "fgh b"]);
+    assert_eq!(lines("abcdefgh", 1).len(), 8);
+    // There is no line without a letter, also where not even one fits.
+    assert_eq!(lines("ab c", 0), ["a", "b ", "c"]);
+}
+#[test]
+fn a_letter_is_never_cut() {
+    let science = "👩\u{200d}🔬";
+    for letter in [
+        "e\u{301}",
+        "a\u{300}\u{323}",
+        science,
+        "🇳🇱",
+        "\u{fffd}\u{301}",
+    ] {
+        let text = letter.repeat(20);
+        for wide in 0..9 {
+            let lines = lines(&text, wide);
+            assert!(lines.len() > 1);
+            for line in lines {
+                assert_eq!(line.len() % letter.len(), 0, "{line}")
+            }
+        }
+    }
+}
+#[test]
+fn text_without_spaces_wraps() {
+    let text = "墨は紙の上に広がる。".repeat(3);
+    let width = 13 * 7;
+    let lines = wrap(&text, Face::Ui, 13, 1, width).unwrap();
+    assert_eq!(lines.len(), 30usize.div_ceil(7));
+    assert!(
+        lines
+            .iter()
+            .all(|line| text[line.clone()].chars().count() <= 7)
+    );
+}
+/// Texts of anything, in every width.
+fn texts() -> Vec<String> {
+    let parts = [
+        "a",
+        "AV",
+        " ",
+        "  ",
+        "wonder",
+        "e\u{301}",
+        "漢字",
+        "\n",
+        "\r\n",
+        "👩\u{200d}🔬",
+        "سلام",
+        "\u{301}",
+        "\u{a0}",
+        "\u{3000}",
+        "-",
+        "🇳",
+        "\u{200d}",
+        "WW",
+        "\u{1ab0}",
+    ];
+    let mut dice = 7u64;
+    let mut below = |n: usize| {
+        dice = dice
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (dice >> 33) as usize % n
+    };
+    let mut text = || {
+        let count = below(40);
+        (0..count).map(|_| parts[below(parts.len())]).collect()
+    };
+    (0..300).map(|_| text()).collect()
+}
+/// The painter lays out each line for itself. Then it is as wide as `wrap` took it for.
+#[test]
+fn each_line_fits_and_nothing_is_left_out() {
+    let mut full = 0;
+    for (i, text) in texts().into_iter().enumerate() {
+        let (face, scale) = ([Face::Ui, Face::Mono][i % 2], 1 + (i / 2 % 2) as u8);
+        for width in [0, 9, 40, 90, 200] {
+            let lines = wrap(&text, face, 13, scale, width).unwrap();
+            let mut end = 0;
+            for (at, line) in lines.iter().enumerate() {
+                let between = &text[end..line.start];
+                assert!(["", "\n", "\r\n"].contains(&between), "{text:?}");
+                assert!(!between.is_empty() || at == 0 || !line.is_empty());
+                end = line.end;
+                let seen = text[line.clone()].trim_end_matches(is_space);
+                let wide = layout(seen, face, 13, scale).unwrap().width();
+                let letters = seen.graphemes(true).count();
+                assert!(wide <= width || letters == 1, "{seen:?} in {width}");
+                full += u32::from(wide > width / 2);
+            }
+            assert!(["", "\n", "\r\n"].contains(&&text[end..]), "{text:?}");
+        }
+    }
+    assert!(full > 1_000)
+}
+/// `wrap` remembers what it looked up. That must not make a text any wider.
+#[test]
+fn wrap_and_layout_take_a_text_for_equally_wide() {
+    let all: String = (' '..='~')
+        .flat_map(|a| ['A', a, 'v', a, 'é', 'ل', a, 'ا'])
+        .collect();
+    // More than it has places for, also those that are in no font.
+    let many: String = ('\u{a0}'..='\u{fff}')
+        .flat_map(|c| {
+            ['o', c]
+                .into_iter()
+                .chain((c as u32).is_multiple_of(512).then_some('\n'))
+        })
+        .collect();
+    let many = many.replace(|c: char| c.is_control() && c != '\n', "");
+    for text in texts()
+        .iter()
+        .chain([&all, &many])
+        .flat_map(|text| text.lines())
+    {
+        for face in [Face::Ui, Face::Title, Face::Mono] {
+            let mut pen = Pen::new(face, 17, 1, Some(&FALLBACK)).unwrap();
+            for _ in 0..2 {
+                assert_eq!(pen.first_line(text, u32::MAX), Ok(text.len()));
+                assert_eq!(pen.width(), layout(text, face, 17, 1).unwrap().width());
+            }
+        }
+    }
+}
+/// So whoever wraps a text that grows can go on from there.
+#[test]
+fn more_text_changes_only_the_open_lines() {
+    // The mark is in no font. So a very wide letter becomes a `�`, which has room beside the word
+    // before it, and with it beside the one before that.
+    let narrower = "x bcde\u{fdfd}\u{1ab0}".to_owned();
+    for text in texts().into_iter().take(30).chain([narrower]) {
+        for width in [0, 30, 55, 90] {
+            let wrap = |text| wrap(text, Face::Ui, 13, 1, width).unwrap();
+            let all = wrap(&text);
+            for (cut, _) in text.char_indices() {
+                // That is no line break yet.
+                if text[..cut].ends_with('\r') {
+                    continue;
+                }
+                let mut lines = wrap(&text[..cut]);
+                let keep = lines.len().saturating_sub(OPEN_LINES);
+                let last = lines.drain(keep..).next().unwrap().start;
+                let rest = wrap(&text[last..]).into_iter();
+                lines.extend(rest.map(|line| line.start + last..line.end + last));
+                assert_eq!(lines, all, "{text:?} at {cut}")
+            }
+        }
+    }
+}
+/// `layout` refuses more than that.
+#[test]
+fn a_line_is_never_too_long_to_be_laid_out() {
+    let marks = "a".to_owned() + &"\u{301}".repeat(10_000);
+    for text in [
+        &"a".repeat(20_000),
+        &" ".repeat(20_000),
+        &"漢 ".repeat(9_000),
+        &marks,
+    ] {
+        let lines = wrap(text, Face::Ui, 13, 1, u32::MAX).unwrap();
+        assert_eq!(lines.len(), text.len().div_ceil(MAX_LINE));
+        assert_eq!(lines.last().unwrap().end, text.len());
+        for line in lines {
+            assert!(layout(&text[line], Face::Ui, 13, 1).is_ok())
+        }
+    }
+}
+/// Also if a line could be wider, and is only too long.
+#[test]
+fn no_word_and_no_letter_is_cut_where_a_line_is_too_long() {
+    for part in ["words ", "e\u{301}", "漢", "👩\u{200d}🔬"] {
+        assert_ne!(MAX_LINE % part.len(), 0);
+        let text = part.repeat(5_000);
+        for line in wrap(&text, Face::Ui, 13, 1, u32::MAX).unwrap() {
+            assert_eq!(line.start % part.len(), 0, "{part:?}");
+            let least = (MAX_LINE - part.len()).min(text.len() - line.start);
+            assert!(line.len() >= least, "{part:?}")
+        }
+    }
+}
+/// Otherwise each of its lines reads it to the end again.
+#[test]
+fn a_letter_longer_than_a_line_is_not_read_to_its_end() {
+    let marks = "a".to_owned() + &"\u{301}".repeat(100_000);
+    let people = "👩\u{200d}".repeat(30_000);
+    for text in [&marks, &people] {
+        assert_eq!(text.graphemes(true).count(), 1);
+        let mut pen = Pen::new(Face::Ui, 13, 1, Some(&FALLBACK)).unwrap();
+        let mut at = 0;
+        while at < text.len() {
+            at += pen.first_line(&text[at..], 100).unwrap()
+        }
+        assert!(pen.read < 2 * text.len(), "{} of {}", pen.read, text.len());
+    }
+}

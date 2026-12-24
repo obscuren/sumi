@@ -173,7 +173,11 @@ fn what_is_drawn_is_described() {
         assert!(drawn.len() > PAGES.len(), "{page}: {drawn:?}");
         for text in drawn {
             let private = page == "Customer" && text == "margin 41 percent";
-            assert_eq!(said.contains(&quoted(&text)), !private, "{page}: {text}");
+            let whole = quoted(&text);
+            // There one text has many lines.
+            let part = &whole[1..whole.len() - 1];
+            let text = if page == "Description" { part } else { &whole };
+            assert_eq!(said.contains(text), !private, "{page}: {text}");
         }
     }
 }
@@ -215,16 +219,14 @@ fn the_description_is_that_of_the_page_before() {
         let mut shop = Shop::on(page);
         shop.go("Description");
         let area = shop.named(Role::Scroll, "Description").id;
-        let lines = shop.snapshot().nodes.into_iter();
-        let lines = lines.filter(|n| n.parent == Some(area) && n.bounds.is_some());
-        let shown: Vec<_> = lines.map(|n| n.label).collect();
+        let shown = shop.node(|n| n.parent == Some(area)).value.unwrap();
         // It is what the page says when one goes back to it.
         shop.go(page);
         let text = shop.text();
         // Only the tab that was pressed to go back has the focus.
         let text = text.replace(", selected, focused\n", ", selected\n");
-        let text: Vec<_> = text.lines().take(shown.len()).collect();
-        assert!(shown.len() > 10 && shown == text, "{page}: {shown:#?}");
+        let long = shown.lines().count() > 10;
+        assert!(long && text.starts_with(&shown), "{page}: {shown}");
     }
 }
 #[test]
