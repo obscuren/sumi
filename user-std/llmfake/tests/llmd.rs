@@ -199,22 +199,25 @@ fn an_early_refusal_is_told() {
     }
 }
 
-/// Sends `question` on the new connection `conn` of the one user here. The status of the `Ask`, and
+/// Sends `question` on the new connection `conn` of the user `uid`. The status of the `Ask`, and
 /// what there is for a worker.
 fn send(
     questions: &mut Questions,
     listed: &Listed,
-    conn: u64,
+    (conn, uid): (u64, u32),
     question: &str,
     now: Instant,
 ) -> (Status, Option<Work>) {
-    questions.open(conn, 1000).unwrap();
+    questions.open(conn, uid).unwrap();
     let turn = Turn {
         role: Role::User,
         more: false,
         text: question.into(),
     };
-    let ask = Ask { model: "".into() };
+    let ask = Ask {
+        model: "".into(),
+        place: None,
+    };
     let mut last = None;
     let mut work = None;
     let mut bytes = [0; 256];
@@ -239,9 +242,9 @@ fn send(
 }
 
 /// A client that goes while the answer has no end, between its lines and in a silence: the worker
-/// ends soon, and the server sees it leave. The user's place is free once `llmd` logs that the
-/// answer ended, and that line does not come sooner. The boot waits for it before the next
-/// question.
+/// ends soon, and the server sees it leave. The user can ask again at once. The worker's place is
+/// free for others once `llmd` logs that the answer ended, and that line does not come sooner. The
+/// boot waits for it before the next question.
 #[test]
 fn a_client_that_goes_frees_its_place() {
     for (question, text, log, told) in [
@@ -257,7 +260,7 @@ fn a_client_that_goes_frees_its_place() {
         let listed: Listed = Rc::new(Ok(list));
         let now = Instant::now();
         let mut questions = Questions::default();
-        let (status, work) = send(&mut questions, &listed, 1, question, now);
+        let (status, work) = send(&mut questions, &listed, (1, 1000), question, now);
         assert_eq!(status, OK);
         let work = work.unwrap();
         let pipe = work.pipe.clone();
@@ -283,7 +286,11 @@ fn a_client_that_goes_frees_its_place() {
             broken += 1;
         }
         assert_eq!(broken, 1);
-        assert_eq!(send(&mut questions, &listed, 2, "hello", now).0, BUSY);
+        // Three more are all there is room for beside the worker that still runs.
+        for (conn, uid, status) in [(2, 1000, OK), (3, 1000, OK), (4, 1001, OK), (5, 1001, BUSY)] {
+            let asked = send(&mut questions, &listed, (conn, uid), "hello", now);
+            assert_eq!(asked.0, status, "{conn}");
+        }
         let last = end.recv_timeout(LONG).unwrap();
         assert_eq!(line.recv_timeout(LONG).unwrap(), log);
         let acts = questions.ended(1, last, now);
@@ -294,7 +301,8 @@ fn a_client_that_goes_frees_its_place() {
             said.starts_with("llmd: fake: ") && said.ends_with(told),
             "{said}"
         );
-        assert_eq!(send(&mut questions, &listed, 3, "hello", now).0, OK);
+        let asked = send(&mut questions, &listed, (6, 1001), "hello", now);
+        assert_eq!(asked.0, OK);
     }
 }
 

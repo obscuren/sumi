@@ -7,13 +7,17 @@
 //! An answer has a client's connection, a [`Pipe`] and a worker, a thread that reads it from the
 //! model's server. The connection and the worker can each go first.
 //!
-//! - The user's slot ([`Slots`]) is the worker's. It is free when the worker has ended
-//!   ([`Questions::ended`]), however the answer ended, so there are never more threads and
-//!   connections to servers than slots.
+//! - The slot ([`Slots`]) is the worker's. It is free when the worker has ended
+//!   ([`Questions::ended`]), however the answer ended, so there are never more answers and
+//!   connections to servers than slots. A thread that has just told its end can still have its
+//!   stack for a moment while the next one starts.
 //! - The worker hands its last piece over with its end, not through the pipe. So a client that has
-//!   seen an answer end can ask the next question at once. An answer that is given up here, for a
-//!   silent server or because nobody read it, is the exception: its worker still has to end, and
-//!   until then the next question can be `BUSY`.
+//!   seen an answer end can ask the next question at once.
+//! - An answer that was cancelled, or is given up here for a silent server or because nobody read
+//!   it, no longer counts among the answers its user may have. So the next question is taken at
+//!   once if a slot is free. Its worker still has to end, and until then keeps its own. A user has
+//!   a limit of workers too, below the total, so that nobody takes every slot by asking and
+//!   stopping.
 //! - The bytes of a question count as being sent ([`Waiting`]) until it is asked, refused or
 //!   dropped, or [`UNASKED`] is over.
 //!
@@ -29,10 +33,10 @@ use std::time::{Duration, Instant};
 use sumi_abi::Error;
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::llm::{
-    ASK, Ask, LIST, List as ListModels, Models, NEXT, Next, Piece, QUESTION_MAX, REPLY_MAX, Role,
-    TURN, TURNS_MAX, Turn,
+    ASK, Announced, Ask, LIST, List as ListModels, Models, NEXT, Next, Piece, QUESTION_MAX,
+    REPLY_MAX, Role, TURN, TURNS_MAX, Turn,
 };
-use sumi_proto::{BUSY, NOT_FOUND, OK, Status, UNSUPPORTED, from_error};
+use sumi_proto::{BUSY, CHANGED, NOT_FOUND, OK, Status, UNSUPPORTED, from_error};
 
 use crate::models::{Entry, Found, List};
 use crate::pipe::{Pipe, Put};
@@ -317,6 +321,10 @@ impl Questions {
         connection.state = match found {
             Found::None => return Err(NOT_FOUND),
             Found::Bad(why) => State::Failed(why.into()),
+            // Somebody read another place than the one that the question would go to now.
+            Found::Good(entry) if ask.place.is_some_and(|told| !is_at(entry, &told)) => {
+                return Err(CHANGED);
+            }
             Found::Good(entry) => {
                 let slot = self.slots.start(connection.uid)?;
                 let pipe = Arc::new(Pipe::default());
@@ -451,12 +459,13 @@ impl Questions {
             }
             answer.pipe.cancel();
             acts.push(Act::Break(answer.pipe.clone()));
+            if let Some(running) = self.running.get_mut(&conn) {
+                self.slots.cancel(running.slot);
+                running.silent = answer.next.is_some();
+            }
             connection.state = if let Some(txid) = answer.next {
                 let why = format!("{} sent nothing for {}", answer.place, minutes(SILENCE));
                 acts.push(piece(conn, txid, &failed(&why)));
-                if let Some(running) = self.running.get_mut(&conn) {
-                    running.silent = true;
-                }
                 State::Over
             } else {
                 State::Failed(format!("the answer was not read for {}", minutes(UNREAD)))
@@ -496,6 +505,9 @@ impl Questions {
             State::Answering(answer) => {
                 answer.pipe.cancel();
                 acts.push(Act::Break(answer.pipe));
+                if let Some(running) = self.running.get(&conn) {
+                    self.slots.cancel(running.slot);
+                }
                 answer.next
             }
             State::Failed(_) | State::Over => None,
@@ -503,10 +515,27 @@ impl Questions {
     }
 }
 
+/// What a client is told of the administrator's list. The reasons pass through [`why`], which cuts
+/// them to what a message takes.
 fn models(listed: &Result<List, String>) -> Models {
-    // A file that cannot be read lists none. Whoever asks a model is told why.
-    let models = listed.as_ref().map_or_else(|_| Vec::new(), List::models);
-    Models { models }
+    let (models, mut unusable, trouble) = match listed {
+        Ok(list) => (list.models(), list.unusable(), list.trouble()),
+        // A file that cannot be read lists none.
+        Err(why) => (Vec::new(), Vec::new(), Some(why.clone())),
+    };
+    for bad in &mut unusable {
+        bad.why = why(&bad.why);
+    }
+    Models {
+        models,
+        unusable,
+        trouble: trouble.map(|trouble| why(&trouble)),
+    }
+}
+
+/// Whether the model of `entry` is where a person was `told` that it is.
+fn is_at(entry: &Entry, told: &Announced) -> bool {
+    (&told.place, told.here) == (&entry.place, entry.here)
 }
 
 /// `text`, in which a server's words may be, as a last piece ([`why`]).
@@ -548,11 +577,11 @@ fn bare(conn: u64, header: &Header, status: Status) -> Act {
 mod tests {
     use sumi_proto::BAD_MESSAGE;
     use sumi_proto::llm::{
-        ANSWER_MAX, MODELS_MAX, Model, NAME_MAX, PLACE_MAX, TURN_TEXT_MAX, WHY_MAX,
+        ANSWER_MAX, MODELS_MAX, Model, NAME_MAX, PLACE_MAX, TURN_TEXT_MAX, Unusable, WHY_MAX,
     };
 
     use super::*;
-    use crate::slots::{ANSWERS_TOTAL, WAITING_PER_USER};
+    use crate::slots::{ANSWERS_PER_USER, ANSWERS_TOTAL, WAITING_PER_USER, WORKERS_PER_USER};
 
     const LISTED: &str = r#"
 default = "mac"
@@ -659,15 +688,30 @@ place = "Afar"
         }
 
         fn send_ask(&mut self, conn: u64, model: &str) {
-            let mut bytes = vec![0; HEADER_LEN + 64];
-            let model = model.into();
-            let n = Ask { model }.encode(&mut bytes).unwrap();
-            self.send(conn, bytes[..n].to_vec());
+            self.send(conn, asking(model, None));
+        }
+
+        /// An `Ask` of somebody who was told that the model runs at `place`.
+        fn ask_at(&mut self, conn: u64, model: &str, place: &str, here: bool) -> Option<Status> {
+            let place = place.into();
+            self.send(conn, asking(model, Some(Announced { place, here })));
+            self.status()
+        }
+
+        /// User `uid` asks the default model on the new connection `conn`.
+        fn asks(&mut self, conn: u64, uid: u32) -> Option<Status> {
+            self.questions.open(conn, uid).unwrap();
+            assert_eq!(self.turn(conn, Role::User, false, "a"), Some(OK));
+            self.ask(conn, "")
         }
 
         fn list(&mut self, conn: u64) -> Vec<Model> {
+            self.whole_list(conn).models
+        }
+
+        fn whole_list(&mut self, conn: u64) -> Models {
             self.send(conn, bare(LIST));
-            Models::decode(&self.reply().unwrap()).unwrap().models
+            Models::decode(&self.reply().unwrap()).unwrap()
         }
 
         fn send_next(&mut self, conn: u64) {
@@ -734,6 +778,14 @@ place = "Afar"
                 assert!(self.questions.slots.start(uid).is_ok());
             }
         }
+    }
+
+    fn asking(model: &str, place: Option<Announced>) -> Vec<u8> {
+        let mut bytes = vec![0; HEADER_LEN + 128];
+        let model = model.into();
+        let n = Ask { model, place }.encode(&mut bytes).unwrap();
+        bytes.truncate(n);
+        bytes
     }
 
     fn bare(ordinal: u32) -> Vec<u8> {
@@ -818,6 +870,224 @@ place = "Afar"
         assert_eq!(s.list(1), []);
     }
 
+    /// The service with this file, and one connection.
+    fn with_file(text: &str) -> Service {
+        let mut s = Service::with_turns(&[1]);
+        s.listed = Rc::new(List::parse(text));
+        s
+    }
+
+    /// The names of the entries that cannot be used, and what else is wrong.
+    fn told(s: &mut Service) -> (Vec<String>, Option<String>) {
+        let list = s.whole_list(1);
+        let names = list.unusable.into_iter().map(|bad| bad.name);
+        (names.collect(), list.trouble)
+    }
+
+    #[test]
+    fn the_list_tells_why_an_entry_is_unusable() {
+        let mut s = with_file(LISTED);
+        let list = s.whole_list(1);
+        assert_eq!(list.models.len(), 1);
+        let [bad] = &list.unusable[..] else {
+            panic!("{list:?}");
+        };
+        assert_eq!(bad.name, "bad");
+        assert_eq!(bad.why, "bad: plain http is not allowed for this address");
+        assert_eq!(list.trouble, None);
+        // It is what an `Ask` is told.
+        let why = bad.why.clone();
+        assert_eq!(s.ask(1, "bad"), Some(OK));
+        assert_eq!(s.next(1), Some(Ok(Piece::Failed(why))));
+        // Without a file nothing is wrong.
+        s.listed = Rc::new(Ok(List::default()));
+        assert_eq!(told(&mut s), (vec![], None));
+    }
+
+    #[test]
+    fn an_unreadable_file_is_told_in_the_list() {
+        let mut s = with_file("[model\n");
+        let list = s.whole_list(1);
+        assert_eq!((list.models, list.unusable), (vec![], vec![]));
+        let why = "the list of models cannot be read at line 1";
+        assert_eq!(list.trouble.as_deref(), Some(why));
+    }
+
+    #[test]
+    fn a_default_that_does_not_exist_is_told() {
+        let mut s = with_file(&LISTED.replace("default = \"mac\"", "default = \"pc\""));
+        let list = s.whole_list(1);
+        assert!(list.models.len() == 1 && !list.models[0].default);
+        let why = "the default model, pc, is not in the list";
+        assert_eq!(list.trouble.as_deref(), Some(why));
+        // One that is there and cannot be used has its reason with its name, and whoever asks for
+        // the default is told that.
+        let mut s = with_file(&LISTED.replace("default = \"mac\"", "default = \"bad\""));
+        let why = "the default model, bad, cannot be used";
+        assert_eq!(told(&mut s), (vec!["bad".into()], Some(why.into())));
+        let list = s.whole_list(1);
+        let reason = "bad: plain http is not allowed for this address";
+        assert_eq!(list.unusable[0].why, reason);
+        assert_eq!(s.ask(1, ""), Some(OK));
+        assert_eq!(s.next(1), Some(Ok(failed(reason))));
+        // And one that is nothing a model could be called.
+        let mut s = with_file("default = 5");
+        let why = "the list of models: default is not a text";
+        assert_eq!(told(&mut s), (vec![], Some(why.into())));
+    }
+
+    /// `n` entries, `m0` and so on, that cannot be used.
+    fn broken(n: usize) -> String {
+        (0..n).map(|i| format!("[model.m{i}]\n")).collect()
+    }
+
+    /// One reason at a time, and the weightiest: the file, its default, a name that is none, and too
+    /// many entries. Each step takes away what the one before told of.
+    #[test]
+    fn the_weightiest_trouble_is_told() {
+        let entries = format!(
+            "[model.\"Mac\"]\n[model.\"my pc\"]\n{}",
+            broken(MODELS_MAX + 1)
+        );
+        let no_name = "a model's name is 1 to 32 small letters, digits and hyphens";
+        let trouble = |text: &str| told(&mut with_file(text)).1.unwrap_or_default();
+        assert_eq!(
+            trouble(&format!("default = \"pc\"\n{entries}[")),
+            "the list of models cannot be read at line 37"
+        );
+        assert_eq!(
+            trouble(&format!("default = \"pc\"\n{entries}")),
+            "the default model, pc, is not in the list"
+        );
+        // Of two such names the default's, or else the first one's.
+        assert_eq!(
+            trouble(&format!("default = \"my pc\"\n{entries}")),
+            format!("the list of models, line 3: {no_name}")
+        );
+        assert_eq!(
+            trouble(&entries),
+            format!("the list of models, line 1: {no_name}")
+        );
+        assert_eq!(
+            trouble(&broken(MODELS_MAX + 1)),
+            "the list of models has more entries than can be shown"
+        );
+        assert_eq!(trouble(&broken(MODELS_MAX)), "");
+    }
+
+    #[test]
+    fn models_come_first_where_there_is_no_room_for_all() {
+        let good = |i| {
+            format!(
+                "[model.g{i}]\nkind = \"chat-completions\"\naddress = \"https://a.test\"\n\
+                 place = \"p\"\n"
+            )
+        };
+        let goods: String = (0..MODELS_MAX - 2).map(good).collect();
+        let mut s = with_file(&format!("{}{goods}", broken(4)));
+        assert_eq!(s.list(1).len(), MODELS_MAX - 2);
+        let more = "the list of models has more entries than can be shown";
+        let first = vec!["m0".to_owned(), "m1".to_owned()];
+        assert_eq!(told(&mut s), (first, Some(more.into())));
+        // A model past the limit is one that cannot be used, and has no room.
+        let goods: String = (0..=MODELS_MAX).map(good).collect();
+        let mut s = with_file(&goods);
+        assert_eq!(s.list(1).len(), MODELS_MAX);
+        assert_eq!(told(&mut s), (vec![], Some(more.into())));
+    }
+
+    /// Whatever stands there as a name, a client does not get it.
+    #[test]
+    fn a_name_that_is_none_is_not_repeated() {
+        for name in ["SECRET", "SECRET key", "SECRET\\u001b[31m", ""] {
+            for default in ["", &format!("default = \"{name}\"\n")] {
+                let text = format!("{default}[model.\"{name}\"]\n[model.\"{name}SECRET\"]\n");
+                let mut s = with_file(&text);
+                s.send(1, bare(LIST));
+                let reply = s.reply().unwrap();
+                assert!(!reply.windows(6).any(|part| part == b"SECRET"), "{text}");
+                let (unusable, trouble) = told(&mut s);
+                assert_eq!(unusable, [""; 0]);
+                let where_it_is = "the list of models, line ";
+                assert!(trouble.unwrap().starts_with(where_it_is), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_longest_reasons_reach_the_client() {
+        let long = "é".repeat(WHY_MAX / 2);
+        let name = |i: usize| format!("{i:a>NAME_MAX$}");
+        let unusable = |name: String, why: String| Unusable { name, why };
+        let bad = (0..MODELS_MAX).map(|i| unusable(name(i), long.clone()));
+        let mut s = Service::with_turns(&[1]);
+        s.listed = Rc::new(Ok(List::of_bad(bad.collect())));
+        let list = s.whole_list(1);
+        assert_eq!(list.unusable.len(), MODELS_MAX);
+        for (i, bad) in list.unusable.iter().enumerate() {
+            assert_eq!((&bad.name, &bad.why), (&name(i), &long));
+        }
+        // One that is longer is cut, as the reason of a `Failed` is.
+        let bad = vec![unusable("m".into(), "x".repeat(WHY_MAX + 1))];
+        s.listed = Rc::new(Ok(List::of_bad(bad)));
+        assert_eq!(s.whole_list(1).unusable[0].why.len(), WHY_MAX);
+        s.listed = Rc::new(Err("x".repeat(WHY_MAX + 1)));
+        assert_eq!(s.whole_list(1).trouble.unwrap().len(), WHY_MAX);
+    }
+
+    #[test]
+    fn a_changed_place_is_refused_before_anything_is_sent() {
+        for (place, here) in [("Office", false), ("My Mac", true), ("my mac", false)] {
+            for model in ["mac", ""] {
+                let mut s = Service::with_turns(&[1]);
+                assert_eq!(s.ask_at(1, model, place, here), Some(CHANGED));
+                assert!(s.work.is_empty() && s.log.is_empty());
+                over(&mut s, 1);
+                s.holds_nothing(&[1]);
+            }
+        }
+        // Read as it is at the `Ask`, and not as it was when the models were listed.
+        let mut s = Service::with_turns(&[1, 2]);
+        assert_eq!(s.list(1)[0].place, "My Mac");
+        s.listed = Rc::new(List::parse(&LISTED.replace("My Mac", "Office")));
+        assert_eq!(s.ask_at(1, "mac", "My Mac", false), Some(CHANGED));
+        assert_eq!(s.ask_at(2, "mac", "Office", false), Some(OK));
+        assert_eq!(s.work.len(), 1);
+    }
+
+    #[test]
+    fn a_model_on_this_computer_is_announced_by_its_name() {
+        let listed = LISTED
+            .replace("10.0.2.2", "127.0.0.1")
+            .replace("My Mac", "The test server");
+        let mut s = Service::with_turns(&[1, 2, 3]);
+        s.listed = Rc::new(List::parse(&listed));
+        assert_eq!(s.ask_at(1, "", "The test server", true), Some(OK));
+        assert!(s.work[0].entry.here);
+        assert_eq!(s.ask_at(2, "", "Another server", true), Some(CHANGED));
+        assert_eq!(s.ask_at(3, "", "The test server", false), Some(CHANGED));
+        assert_eq!(s.work.len(), 1);
+    }
+
+    /// Whoever announced a place still learns that the model is gone, or why it cannot be asked.
+    #[test]
+    fn a_place_does_not_hide_a_reason() {
+        let mut s = Service::with_turns(&[1, 2]);
+        assert_eq!(s.ask_at(1, "none", "My Mac", false), Some(NOT_FOUND));
+        assert_eq!(s.ask_at(2, "bad", "Before", false), Some(OK));
+        assert!(matches!(s.next(2), Some(Ok(Piece::Failed(_)))));
+        assert!(s.work.is_empty());
+    }
+
+    #[test]
+    fn without_a_place_a_question_goes_as_before() {
+        for listed in [LISTED.into(), LISTED.replace("My Mac", "Office")] {
+            let mut s = with_file(&listed);
+            assert_eq!(s.ask(1, "mac"), Some(OK));
+            assert_eq!(s.work.len(), 1);
+        }
+    }
+
     #[test]
     fn what_the_order_does_not_allow_ends_the_question() {
         type Step = fn(&mut Service) -> Option<Status>;
@@ -863,12 +1133,7 @@ place = "Afar"
 
     #[test]
     fn a_request_while_a_next_waits_cancels() {
-        let ask = || {
-            let mut bytes = vec![0; HEADER_LEN + 1];
-            Ask { model: "".into() }.encode(&mut bytes).unwrap();
-            bytes
-        };
-        for (ordinal, bytes) in [(ASK, ask()), (NEXT, bare(NEXT))] {
+        for (ordinal, bytes) in [(ASK, asking("", None)), (NEXT, bare(NEXT))] {
             let mut s = Service::with_turns(&[1]);
             s.ask(1, "");
             s.send_next(1);
@@ -892,16 +1157,85 @@ place = "Afar"
     fn cancelled_and_over(mut s: Service) {
         assert!(s.work[0].pipe.cancelled());
         assert_eq!(s.broken.len(), 1);
-        // What the worker still brings goes nowhere, and its slot is taken until it ends.
+        // What the worker still brings goes nowhere.
         s.put(0, text("a"));
-        s.questions.open(2, 1).unwrap();
-        s.turn(2, Role::User, false, "a");
-        assert_eq!(s.ask(2, ""), Some(BUSY));
         s.end(0, Some(END));
         assert_eq!(s.replies, []);
         assert_eq!(s.log, ["llmd: mac: 2 bytes, 1 bytes, 0 s, cancelled"]);
         over(&mut s, 1);
-        s.holds_nothing(&[1, 2]);
+        s.holds_nothing(&[1]);
+    }
+
+    /// However an answer was given up, its user may have as many as before while its worker still runs.
+    #[test]
+    fn after_a_stop_the_next_question_is_taken() {
+        let stops: [fn(&mut Service); 4] = [
+            |s| s.close(1),
+            |s| assert_eq!(s.turn(1, Role::User, false, "a"), Some(INVALID)),
+            |s| {
+                assert_eq!(s.next(1), None);
+                s.wait(SILENCE);
+                assert!(matches!(s.piece(), Some(Ok(Piece::Failed(_)))));
+            },
+            |s| s.wait(UNREAD),
+        ];
+        for (at, stop) in stops.into_iter().enumerate() {
+            let mut s = Service::with_turns(&[1]);
+            assert_eq!(s.ask(1, ""), Some(OK));
+            stop(&mut s);
+            assert!(s.work[0].pipe.cancelled(), "{at}");
+            for conn in 2..2 + ANSWERS_PER_USER as u64 {
+                assert_eq!(s.asks(conn, 1), Some(OK), "{at}");
+            }
+            assert_eq!(s.asks(9, 1), Some(BUSY), "{at}");
+        }
+    }
+
+    /// Whoever asks and stops in a loop while no worker ends is stopped at the fourth, and has not
+    /// taken the last place from the others.
+    #[test]
+    fn stopping_again_and_again_leaves_a_place_for_others() {
+        let mut s = Service::new();
+        for conn in 1..=3 {
+            assert_eq!(s.asks(conn, 1), Some(OK), "{conn}");
+            s.close(conn);
+            assert!(s.work[conn as usize - 1].pipe.cancelled());
+        }
+        assert_eq!(s.asks(4, 1), Some(BUSY));
+        assert_eq!(s.asks(5, 2), Some(OK));
+        // All four are taken now. The first worker that ends makes room for the first user again.
+        assert_eq!(s.asks(6, 1), Some(BUSY));
+        s.end(0, None);
+        assert_eq!(s.asks(7, 1), Some(OK));
+        assert_eq!(s.asks(8, 1), Some(BUSY));
+        for at in 1..5 {
+            s.end(at, None);
+        }
+        s.holds_nothing(&[4, 5, 6, 7, 8]);
+    }
+
+    /// There are never more workers than the memory is for, whoever stops how often.
+    #[test]
+    fn asking_and_stopping_in_a_loop_has_a_limit() {
+        for (users, most) in [(1, WORKERS_PER_USER), (3, ANSWERS_TOTAL)] {
+            let mut s = Service::new();
+            let (mut ended, mut seen) = (0, 0);
+            for conn in 1..100 {
+                let _ = s.asks(conn, conn as u32 % users);
+                s.close(conn);
+                seen = seen.max(s.work.len() - ended);
+                // Now and then a worker comes to its end.
+                if conn % 3 == 0 {
+                    s.end(ended, None);
+                    ended += 1;
+                }
+            }
+            assert_eq!(seen, most, "{users}");
+            for at in ended..s.work.len() {
+                s.end(at, None);
+            }
+            s.holds_nothing(&[]);
+        }
     }
 
     #[test]
@@ -954,34 +1288,31 @@ place = "Afar"
         fill(&mut s, 7, 1, whole);
         assert_eq!(s.ask(7, "bad"), Some(OK));
         fill(&mut s, 8, 1, whole);
-        assert_eq!(s.ask(8, ""), Some(BUSY));
+        assert_eq!(s.ask(8, ""), Some(OK));
         fill(&mut s, 9, 1, whole);
+        assert_eq!(s.ask(9, ""), Some(BUSY));
+        fill(&mut s, 10, 1, whole);
         s.end(0, Some(END));
-        s.holds_nothing(&[1, 3, 4, 5, 6, 7, 8, 9]);
+        s.end(1, Some(END));
+        s.holds_nothing(&[1, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     #[test]
     fn answers_have_slots() {
-        let mut s = Service::with_turns(&[1, 2, 3, 4, 5]);
-        s.questions.open(6, 1).unwrap();
-        s.turn(6, Role::User, false, "a");
-        assert_eq!(s.ask(1, ""), Some(OK));
-        assert_eq!(s.ask(6, ""), Some(BUSY));
-        over(&mut s, 6);
-        for conn in 2..=4 {
-            assert_eq!(s.ask(conn, ""), Some(OK));
-        }
-        assert_eq!(s.ask(5, ""), Some(BUSY));
-        // A client that left does not free the slot. The end of its worker does, and before a
-        // client can know of the end: it may ask again at once.
+        let mut s = Service::new();
+        assert_eq!(s.asks(1, 1), Some(OK));
+        assert_eq!(s.asks(2, 1), Some(OK));
+        assert_eq!(s.asks(3, 1), Some(BUSY));
+        over(&mut s, 3);
+        assert_eq!(s.asks(4, 2), Some(OK));
+        assert_eq!(s.asks(5, 3), Some(OK));
+        assert_eq!(s.asks(6, 4), Some(BUSY));
+        // A client that left does not free the slot for others. The end of its worker does, and
+        // before a client can know of the end: it may ask again at once.
         s.close(1);
-        s.questions.open(7, 5).unwrap();
-        s.turn(7, Role::User, false, "a");
-        assert_eq!(s.ask(7, ""), Some(BUSY));
+        assert_eq!(s.asks(7, 4), Some(BUSY));
         s.end(0, None);
-        s.questions.open(8, 5).unwrap();
-        s.turn(8, Role::User, false, "a");
-        assert_eq!(s.ask(8, ""), Some(OK));
+        assert_eq!(s.asks(8, 4), Some(OK));
         for at in 1..5 {
             s.end(at, Some(END));
         }

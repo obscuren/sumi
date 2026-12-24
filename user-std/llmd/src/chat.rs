@@ -137,6 +137,8 @@ pub struct Reader<F: FnMut(Piece) -> bool> {
     told: usize,
     /// No line has ended yet.
     first: bool,
+    /// The body is a JSON object and no stream. All of it is in `data`.
+    plain: bool,
     /// The start of a line whose end has not come.
     line: Vec<u8>,
     /// The data of an event whose end has not come, each line of it with a line end.
@@ -151,19 +153,26 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
             came: 0,
             told: 0,
             first: true,
+            plain: false,
             line: Vec::new(),
             data: Vec::new(),
         }
     }
 
     /// For when all of the body has come: gives what the last event holds, and the last piece if
-    /// none was given. That is `Failed` unless the last event ends the answer.
+    /// none was given. That is `Failed` unless the last event ends the answer. For a body that is a
+    /// JSON object and no stream it has the error in there, if there is one.
     pub fn finish(mut self) {
         // The last event may lack its line end, or the blank line after it. One that is not whole
         // cannot be read, and then the answer has ended early.
         let line = mem::take(&mut self.line);
         if !line.is_empty() {
             self.end_line(&line);
+        }
+        if self.plain {
+            let body = mem::take(&mut self.data);
+            let told = object(&body, EARLY).ok().and_then(|body| error(&body));
+            return self.fail(told.as_deref().unwrap_or(EARLY));
         }
         self.end_event(EARLY);
         self.fail(EARLY);
@@ -187,6 +196,12 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
         let mut line = line.strip_suffix(b"\r").unwrap_or(line);
         if mem::take(&mut self.first) {
             line = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line);
+            // No line of a stream begins so. Some servers tell an error in this way, with a status
+            // that says that all is well.
+            self.plain = line.starts_with(b"{");
+        }
+        if self.plain {
+            return self.add_data(line);
         }
         if line.is_empty() {
             return self.end_event("the server's answer cannot be read");
@@ -201,7 +216,11 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
             return;
         }
         let value = parts.next().unwrap_or_default();
-        let value = value.strip_prefix(b" ").unwrap_or(value);
+        self.add_data(value.strip_prefix(b" ").unwrap_or(value));
+    }
+
+    /// Keeps a line of an event's data.
+    fn add_data(&mut self, value: &[u8]) {
         if self.data.len() + value.len() >= LINE_MAX {
             return self.fail("the server sent an event that is too long");
         }
@@ -219,24 +238,14 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
         if data == DONE {
             return self.end(false);
         }
-        if parts(data) > PARTS_MAX {
-            return self.fail("the server sent an event with too many parts");
-        }
-        let Ok(event @ Value::Object(_)) = serde_json::from_slice(data) else {
-            return self.fail(unreadable);
+        let event = match object(data, unreadable) {
+            Ok(event) => event,
+            Err(told) => return self.fail(told),
         };
-        // What is missing, or of another type, reads as null here and as no text below. Some servers
-        // send `false` or null with every event that has no error.
-        let error = &event["error"];
-        if !error.is_null() && *error != false {
-            let told = error.as_str().unwrap_or(words(&error["message"]));
-            let told = why(told);
-            return self.fail(if told.is_empty() {
-                "the server reported an error"
-            } else {
-                &told
-            });
+        if let Some(told) = error(&event) {
+            return self.fail(&told);
         }
+        // What is missing, or of another type, reads as null here and as no text below.
         let choice = &event["choices"][0];
         let delta = &choice["delta"];
         let thinks = |key| !words(&delta[key]).is_empty();
@@ -288,6 +297,32 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
             self.over = !(self.give)(piece);
         }
     }
+}
+
+/// The JSON object in `data`. The error is what to tell the person, `unreadable` if it is none.
+fn object<'a>(data: &[u8], unreadable: &'a str) -> Result<Value, &'a str> {
+    if parts(data) > PARTS_MAX {
+        return Err("the server sent an event with too many parts");
+    }
+    match serde_json::from_slice(data) {
+        Ok(object @ Value::Object(_)) => Ok(object),
+        _ => Err(unreadable),
+    }
+}
+
+/// The error that a server tells in `event`, if there is one: its words, fit to read.
+fn error(event: &Value) -> Option<String> {
+    // Some servers send `false` or null with every event that has no error.
+    let error = &event["error"];
+    if error.is_null() || *error == false {
+        return None;
+    }
+    let told = why(error.as_str().unwrap_or(words(&error["message"])));
+    Some(if told.is_empty() {
+        "the server reported an error".into()
+    } else {
+        told
+    })
 }
 
 /// How many `{`, `[` and `,` there are outside the strings of `json`, which may be broken: up to where
@@ -669,6 +704,53 @@ mod tests {
         assert_eq!(pieces(&format!("{plain}\n\n")), [early()]);
     }
 
+    /// Some servers tell an error with the status 200, as one JSON object in place of a stream.
+    #[test]
+    fn an_error_without_a_stream_is_told() {
+        for (body, told) in [
+            (r#"{"error":"no memory"}"#, "no memory"),
+            (
+                "{\r\n  \"error\": {\r\n\r\n    \"message\": \"no\\nmemory\"\r\n  }\r\n}\r\n",
+                "no memory",
+            ),
+            (
+                "\u{feff}{\"error\":{\"message\":\"no memory\"}}",
+                "no memory",
+            ),
+            (r#"{"error":{"code":5}}"#, "the server reported an error"),
+            // No error is told, or it cannot be read: as any body that is no stream.
+            (r#"{"error":null}"#, EARLY),
+            (
+                r#"{"choices":[{"message":{"content":"a"},"finish_reason":"stop"}]}"#,
+                EARLY,
+            ),
+            (r#"{"error":"no mem"#, EARLY),
+            (r#"{"error":"a"} {"error":"b"}"#, EARLY),
+            ("error: no memory", EARLY),
+            (r#"["error"]"#, EARLY),
+        ] {
+            for at in [0, 1, body.len() / 2] {
+                let at = body.floor_char_boundary(at);
+                let (one, two) = body.as_bytes().split_at(at);
+                assert_eq!(read([one, two]), (vec![failed(told)], true), "{body}");
+            }
+        }
+        // It has the limits of an event.
+        let parts = format!("{{\"error\":\"a\",\"b\":[{}0]}}", "0,".repeat(PARTS_MAX));
+        assert_eq!(pieces(&parts), [failed(EARLY)]);
+        let long = format!("{{\n{}", "\"a\":0,\n".repeat(LINE_MAX / 7));
+        assert_eq!(
+            read(long.as_bytes().chunks(1000)),
+            (
+                vec![failed("the server sent an event that is too long")],
+                false
+            )
+        );
+        // Only where the stream would begin: within one such a line means nothing, as before.
+        let stream = format!("{}{{\"error\":\"no\"}}\ndata: [DONE]\n\n", said("a"));
+        assert_eq!(pieces(&stream), [text("a"), END]);
+    }
+
     /// The last event may lack the blank line, or its line end too.
     #[test]
     fn a_last_event_counts_where_the_body_ends() {
@@ -729,6 +811,9 @@ mod tests {
         let endless = vec![b'a'; LINE_MAX + 1];
         assert_eq!(read([&endless[..]]), refused);
         assert_eq!(read(endless.chunks(1000)), refused);
+        // A comment without an end, too: it is no sign of life before its end.
+        let comment = [b":", &endless[1..]].concat();
+        assert_eq!(read(comment.chunks(1000)), refused);
 
         // An event of many lines has the same limit, also one of empty ones.
         for (line, kept) in [

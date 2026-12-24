@@ -767,6 +767,7 @@ fn cross_device_is_its_own_status() {
     assert_eq!(crate::HAS_HISTORY, -113);
     assert_eq!(crate::DAMAGED, -114);
     assert_eq!(crate::INCOMPATIBLE, -115);
+    assert_eq!(crate::CHANGED, -116);
     let others = [
         crate::OK,
         crate::NOT_FOUND,
@@ -787,6 +788,7 @@ fn cross_device_is_its_own_status() {
         crate::HAS_HISTORY,
         crate::DAMAGED,
         crate::INCOMPATIBLE,
+        crate::CHANGED,
     ];
     assert!(others.iter().all(|s| !own.contains(s)));
     assert!(own.iter().enumerate().all(|(i, s)| !own[..i].contains(s)));

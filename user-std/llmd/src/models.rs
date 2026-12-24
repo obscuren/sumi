@@ -29,7 +29,7 @@
 
 use sumi_http::Url;
 use sumi_http::host_port::Target;
-use sumi_proto::llm::{MODELS_MAX, Model, NAME_MAX, PLACE_MAX, is_unseen};
+use sumi_proto::llm::{MODELS_MAX, Model, NAME_MAX, PLACE_MAX, Unusable, is_unseen};
 use toml::de::{DeTable, DeValue};
 
 /// The longest file that is read, in bytes.
@@ -62,9 +62,11 @@ pub struct Entry {
 pub struct List {
     /// At most [`MODELS_MAX`], in the file's order, no two with one name.
     entries: Vec<Entry>,
-    /// The names of the entries that cannot be used, each with the reason.
-    bad: Vec<(String, String)>,
-    /// The name of an entry, or why there is no default although the file names one.
+    /// The entries that cannot be used.
+    bad: Vec<Unusable>,
+    /// Those whose name is none, which must not be repeated: only the reason may be told.
+    nameless: Vec<Unusable>,
+    /// The name of an entry, good or not, or why the default that the file names is none.
     default: Option<Result<String, String>>,
 }
 
@@ -125,10 +127,9 @@ impl List {
             }
         }
         list.default = default.map(|name| {
-            let name = name.ok_or("default is not a text")?;
+            let name = name.ok_or("the list of models: default is not a text")?;
             match list.named(name) {
-                Found::Good(entry) => Ok(entry.name.clone()),
-                Found::Bad(why) => Err(why.into()),
+                Found::Good(_) | Found::Bad(_) => Ok(name.into()),
                 Found::None if is_name(name) => {
                     Err(format!("the default model, {name}, is not in the list"))
                 }
@@ -157,6 +158,47 @@ impl List {
             .collect()
     }
 
+    /// The entries that cannot be asked, in the file's order: as many as fit in a
+    /// [`Models`](sumi_proto::llm::Models) beside the models. One whose name is none is not among
+    /// them: [`trouble`](List::trouble) tells of it.
+    #[must_use]
+    pub fn unusable(&self) -> Vec<Unusable> {
+        let room = MODELS_MAX - self.entries.len();
+        self.bad.iter().take(room).cloned().collect()
+    }
+
+    /// What is wrong with the file or its default, and not only with an entry that
+    /// [`unusable`](List::unusable) shows. One reason, the weightiest: the default that the file
+    /// names cannot be used, an entry has a name that is none (the first such), or there are too
+    /// many entries to show.
+    #[must_use]
+    pub fn trouble(&self) -> Option<String> {
+        if let Found::Bad(why) = self.find("") {
+            return Some(match &self.default {
+                // Its reason stands with its name, and does not say that it is the default.
+                Some(Ok(name)) if is_name(name) => {
+                    format!("the default model, {name}, cannot be used")
+                }
+                _ => why.into(),
+            });
+        }
+        if let Some(first) = self.nameless.first() {
+            return Some(first.why.clone());
+        }
+        (self.entries.len() + self.bad.len() > MODELS_MAX)
+            .then(|| "the list of models has more entries than can be shown".into())
+    }
+
+    /// A list in which nothing can be used, for tests: no reason of a file's is as long as one may
+    /// be.
+    #[cfg(test)]
+    pub fn of_bad(bad: Vec<Unusable>) -> List {
+        List {
+            bad,
+            ..List::default()
+        }
+    }
+
     /// The model `name`, or the default if that is empty.
     #[must_use]
     pub fn find(&self, name: &str) -> Found<'_> {
@@ -173,27 +215,33 @@ impl List {
         if let Some(entry) = self.entries.iter().find(|entry| entry.name == name) {
             return Found::Good(entry);
         }
-        match self.bad.iter().find(|(bad, _)| bad == name) {
-            Some((_, why)) => Found::Bad(why),
-            None => Found::None,
-        }
+        let mut bad = self.bad.iter().chain(&self.nameless);
+        bad.find(|bad| bad.name == name)
+            .map_or(Found::None, |bad| Found::Bad(&bad.why))
     }
 
     /// Adds the entry `name`, which stands in line `at`, to the good or the bad ones. `line` gives
     /// the line of a byte.
     fn add(&mut self, name: &str, at: usize, value: &DeValue, line: &dyn Fn(usize) -> usize) {
-        let entry = if !is_name(name) {
-            Err(format!(
-                "line {at}: a model's name is 1 to {NAME_MAX} small letters, digits and hyphens"
-            ))
-        } else if self.entries.len() == MODELS_MAX {
+        if !is_name(name) {
+            let why = format!(
+                "the list of models, line {at}: a model's name is 1 to {NAME_MAX} small letters, \
+                 digits and hyphens"
+            );
+            let name = name.into();
+            return self.nameless.push(Unusable { name, why });
+        }
+        let entry = if self.entries.len() == MODELS_MAX {
             Err(format!("{name}: only {MODELS_MAX} models can be listed"))
         } else {
             read_entry(name, value, line).map_err(|why| format!("{name}: {why}"))
         };
         match entry {
             Ok(entry) => self.entries.push(entry),
-            Err(why) => self.bad.push((name.into(), why)),
+            Err(why) => {
+                let name = name.into();
+                self.bad.push(Unusable { name, why });
+            }
         }
     }
 }
@@ -290,7 +338,7 @@ fn is_here(host: &Target) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use sumi_proto::llm::{Models, WHY_MAX};
+    use sumi_proto::llm::{LIST_MAX, Models, WHY_MAX};
 
     use super::*;
 
@@ -322,15 +370,22 @@ mod tests {
         }
     }
 
-    /// The list's models, after a round trip through the message that carries them.
-    fn models(list: &List) -> Vec<Model> {
+    /// All that a client is told of the list, after a round trip through the message that carries
+    /// it.
+    fn shown(list: &List) -> Models {
         let models = Models {
             models: list.models(),
+            unusable: list.unusable(),
+            trouble: list.trouble(),
         };
-        let mut buf = vec![0; sumi_proto::HEADER_LEN + 8 * 1024];
+        let mut buf = vec![0; LIST_MAX];
         let n = models.encode(&mut buf).expect("a list always encodes");
         assert_eq!(Models::decode(&buf[..n]), Ok(models.clone()));
-        models.models
+        models
+    }
+
+    fn models(list: &List) -> Vec<Model> {
+        shown(list).models
     }
 
     fn names(list: &List) -> Vec<String> {
@@ -602,7 +657,7 @@ plain_http = true
                 "\"http://10.0.0.9\\u0007\"",
                 "the default model is not in the list",
             ),
-            ("5", "default is not a text"),
+            ("5", "the list of models: default is not a text"),
         ] {
             let list = List::parse(&format!("default = {default}\n{}", good("m"))).unwrap();
             assert_eq!(why(&list, ""), told);
@@ -643,7 +698,8 @@ plain_http = true
             let quoted = format!("\"{}\"", name.replace('\u{7}', "\\u0007"));
             let list = List::parse(&format!("{}{}", good("m"), good(&quoted))).unwrap();
             assert_eq!(names(&list), ["m"], "{name:?}");
-            let told = "line 6: a model's name is 1 to 32 small letters, digits and hyphens";
+            let told = "the list of models, line 6: a model's name is 1 to 32 small letters, \
+                        digits and hyphens";
             if name.is_empty() {
                 // An empty name asks for the default.
                 assert_eq!(list.find(name), Found::None);
@@ -709,7 +765,9 @@ plain_http = true
             match List::parse(text) {
                 Err(why) => told(&why),
                 Ok(list) => {
-                    models(&list);
+                    let shown = shown(&list);
+                    shown.unusable.iter().for_each(|bad| told(&bad.why));
+                    shown.trouble.iter().for_each(|why| told(why));
                     for name in ["", "m", "n"] {
                         if let Found::Bad(why) = list.find(name) {
                             told(why);

@@ -88,6 +88,7 @@ fn ask(
     }
     let named = Ask {
         model: model.unwrap_or_default().into(),
+        place: None,
     };
     let n = named.encode(&mut request).map_err(unwritten)?;
     let reply = call(&mut link, &mut request[..n], Some(LIMIT))?;
@@ -342,7 +343,12 @@ mod tests {
 
     fn models(models: Vec<wire::Model>) -> Vec<u8> {
         let mut reply = vec![0; 4096];
-        let n = wire::Models { models }.encode(&mut reply).unwrap();
+        let list = wire::Models {
+            models,
+            unusable: vec![],
+            trouble: None,
+        };
+        let n = list.encode(&mut reply).unwrap();
         reply.truncate(n);
         reply
     }
@@ -449,6 +455,7 @@ mod tests {
         assert_eq!(Turn::decode(&sent[1].0), Ok(turn(Role::User, "why")));
         let named = Ask {
             model: "mac".into(),
+            place: None,
         };
         assert_eq!(Ask::decode(&sent[2].0), Ok(named));
         assert!(sent.iter().all(|(_, limit)| limit.is_some()));
@@ -473,7 +480,11 @@ mod tests {
         let (link, seen) = script([bare(TURN, OK), bare(ASK, OK)]);
         let _answer = ask(link, None, &question("why")).unwrap();
         let sent = seen.sent();
-        assert_eq!(Ask::decode(&sent[1].0), Ok(Ask { model: "".into() }));
+        let named = Ask {
+            model: "".into(),
+            place: None,
+        };
+        assert_eq!(Ask::decode(&sent[1].0), Ok(named));
     }
 
     #[test]

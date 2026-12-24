@@ -13,7 +13,8 @@
 //!    message goes in parts, each with `more` set but the last, all with the same role. Each
 //!    part is UTF-8 on its own, so the text is cut between characters. A turn may be empty, and
 //!    counts as one.
-//! 2. [`Ask`], which names a model. There must be a turn before it, and no turn unfinished.
+//! 2. [`Ask`], which names a model, and may say which computer the person was told it runs on.
+//!    There must be a turn before it, and no turn unfinished.
 //! 3. [`Next`], once for every [`Piece`] of the answer, until [`Piece::End`] or
 //!    [`Piece::Failed`]. The client pulls, so a slow client holds back the model and no queue
 //!    can overflow.
@@ -21,6 +22,10 @@
 //! An [`Ask`] without a name goes to the default model. If the administrator's list names no
 //! default, that is `NOT_FOUND`, as is a name that is not in the list. If it names one that cannot
 //! be used, that is told like any other such model: `OK`, and then [`Piece::Failed`].
+//!
+//! The administrator's list can change between the moment a person reads where a question goes and
+//! the [`Ask`]. So a client that has shown a place sends it along ([`Ask::place`]). If the model is
+//! at another one now, the answer is `CHANGED`, and nothing of the question has left the service.
 //!
 //! [`Turn`] and [`Ask`] are answered with a bare `OK` header. `OK` to [`Ask`] only says that
 //! the question was taken: a model in the administrator's list that cannot be used, a list that
@@ -45,9 +50,13 @@
 //! Every reply that is not `OK` is a bare status header, and a status is for a program to act
 //! on. What a person should read comes as [`Piece::Failed`] with text instead.
 //! - `NOT_FOUND`: there is no such model in the administrator's list.
-//! - `BUSY`: clears by waiting. An answer for the same user is under way, or too many answers
-//!   are, or too many bytes of questions are being sent. To an open of [`PATH`]: the user, or all
-//!   users together, have too many connections.
+//! - `CHANGED`: the model is not at the place that the [`Ask`] announced. A client asks for the
+//!   models again, and the person has to see the new place before the question is sent once more.
+//! - `BUSY`: clears by waiting. Too many answers are under way, for the same user or for all
+//!   together, or too many bytes of questions are being sent. After an answer was cancelled the
+//!   next question is taken at once, unless all four places are taken. After several it can be
+//!   refused, until the service is done with them. To an open of [`PATH`]: the user, or all users
+//!   together, have too many connections.
 //! - `INVALID` (`from_error(Error::Invalid)`): a request that this order does not allow (such as a
 //!   part with another role, or an [`Ask`] with no turn or an unfinished one), or a [`Turn`] that
 //!   passes [`TURNS_MAX`] or [`QUESTION_MAX`]. It is refused when it arrives, and trying again
@@ -64,9 +73,9 @@
 //!
 //! # Form and growth
 //!
-//! The codec checks the form of one message: lengths, counts, and in [`Models`] the names and
-//! the default. The order and the limits over a whole question and answer are `llmd`'s to
-//! hold. No message carries handles.
+//! The codec checks the form of one message: lengths, counts, in [`Models`] the names and the
+//! default, and that no reason and no place is empty. The order and the limits over a whole
+//! question and answer are `llmd`'s to hold. No message carries handles.
 //!
 //! The ordinals `0x1a00` to `0x1a0f` are this protocol's. An older client refuses a kind of
 //! [`Piece`] it does not know, so a new kind is only sent to a client that asked for it with a
@@ -74,6 +83,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+
+use sumi_abi::MSG_MAX_BYTES;
 
 use crate::header::{Body, HEADER_LEN, Header, Reader, Writer, codec, empty_message};
 use crate::{BAD_MESSAGE, Status};
@@ -94,7 +105,7 @@ pub const NEXT: u32 = 0x1a03;
 pub const NAME_MAX: usize = 32;
 /// The longest [`Model::place`], in bytes.
 pub const PLACE_MAX: usize = 64;
-/// The most models in a [`Models`].
+/// The most entries in a [`Models`]: models, and those that cannot be used.
 pub const MODELS_MAX: usize = 32;
 /// The most text in one [`Turn`] message, in bytes.
 pub const TURN_TEXT_MAX: usize = 32 * 1024;
@@ -106,15 +117,26 @@ pub const QUESTION_MAX: usize = 256 * 1024;
 pub const ANSWER_MAX: usize = 256 * 1024;
 /// The most text in a [`Piece::Text`], in bytes.
 pub const PIECE_MAX: usize = 16 * 1024;
-/// The most text in a [`Piece::Failed`], in bytes.
+/// The most text in a [`Piece::Failed`], and in each reason in a [`Models`], in bytes.
 pub const WHY_MAX: usize = 1024;
-/// The longest reply, in bytes: a [`Piece::Text`] that is full, after its kind and the length of
-/// its text.
-pub const REPLY_MAX: usize = HEADER_LEN + 3 + PIECE_MAX;
-// The other replies are shorter. A model in a `Models` has two texts, a length for each, and two
-// flags.
-const _: () = assert!(1 + MODELS_MAX * (4 + NAME_MAX + PLACE_MAX) < PIECE_MAX);
+/// The most bytes of an [`Unusable`]: its two texts, after a length of one byte and one of two.
+const UNUSABLE_MAX: usize = 1 + NAME_MAX + 2 + WHY_MAX;
+// A `Model` is shorter: two texts, a length for each, and two flags.
+const _: () = assert!(4 + NAME_MAX + PLACE_MAX < UNUSABLE_MAX);
+/// The longest reply to [`List`], in bytes: two counts, as many entries as there may be, none of
+/// which can be used, and the trouble after its flag and its length.
+pub const LIST_MAX: usize = HEADER_LEN + 2 + MODELS_MAX * UNUSABLE_MAX + 1 + 2 + WHY_MAX;
+/// The longest reply to [`Next`], in bytes: a [`Piece::Text`] that is full, after its kind and the
+/// length of its text.
+const PIECE_REPLY_MAX: usize = HEADER_LEN + 3 + PIECE_MAX;
 const _: () = assert!(WHY_MAX < PIECE_MAX);
+/// The longest reply, in bytes.
+pub const REPLY_MAX: usize = if LIST_MAX > PIECE_REPLY_MAX {
+    LIST_MAX
+} else {
+    PIECE_REPLY_MAX
+};
+const _: () = assert!(REPLY_MAX <= MSG_MAX_BYTES);
 
 /// Whether `c` cannot be seen, or only sets the direction of the text around it. Neither may be in
 /// what a person reads to know whom they ask, or why that failed: the service sends none in a
@@ -145,7 +167,7 @@ empty_message!(
 pub struct Model {
     /// What [`Ask`] calls it: 1 to [`NAME_MAX`] bytes, unlike any other in its list.
     pub name: String,
-    /// The computer it runs on, as a person reads it, at most [`PLACE_MAX`] bytes.
+    /// The computer it runs on, as a person reads it: 1 to [`PLACE_MAX`] bytes.
     pub place: String,
     /// It runs on this computer, so what is asked does not leave it.
     pub here: bool,
@@ -153,46 +175,79 @@ pub struct Model {
     pub default: bool,
 }
 
-/// The reply to [`List`] on `OK`: 0 to [`MODELS_MAX`] models, each with a name of its own. At
-/// most one is the default. None is when the administrator's list names no usable default.
+/// An entry of the administrator's list that cannot be asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Models {
-    /// The models.
-    pub models: Vec<Model>,
+pub struct Unusable {
+    /// Its name in the list: 1 to [`NAME_MAX`] bytes, unlike any other in the same [`Models`].
+    pub name: String,
+    /// Why, for a person to read: 1 to [`WHY_MAX`] bytes.
+    pub why: String,
 }
 
-/// Whether an [`Ask`] can pick each of `models` apart: every one has a name, no two the same
-/// one, and at most one is the default. Called on 32 models at most.
-fn can_be_told_apart(models: &[Model]) -> bool {
-    models.iter().filter(|m| m.default).count() <= 1
-        && models.iter().enumerate().all(|(i, m)| {
-            !m.name.is_empty() && models[..i].iter().all(|other| other.name != m.name)
-        })
+/// The reply to [`List`] on `OK`. Its two lists hold 0 to [`MODELS_MAX`] entries together, each
+/// with a name of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Models {
+    /// The models. At most one is the default. None is when the administrator's list names no
+    /// usable default.
+    pub models: Vec<Model>,
+    /// The entries that cannot be asked.
+    pub unusable: Vec<Unusable>,
+    /// What is wrong with the administrator's list as a whole, with its default, or with something
+    /// in it that no name in the two lists stands for. For a person to read: 1 to [`WHY_MAX`]
+    /// bytes. Only the weightiest is told. If the default is in `unusable`, its own reason is only
+    /// there.
+    pub trouble: Option<String>,
+}
+
+impl Models {
+    /// Whether this can be sent, and an [`Ask`] can tell the entries apart: there are not too many,
+    /// every one has a name, no two the same one, at most one is the default, and no place and no
+    /// reason is empty. The names are only compared once there are [`MODELS_MAX`] at most.
+    fn is_sound(&self) -> bool {
+        let names = || {
+            let models = self.models.iter().map(|m| &m.name);
+            models.chain(self.unusable.iter().map(|u| &u.name))
+        };
+        self.models.len() + self.unusable.len() <= MODELS_MAX
+            && self.models.iter().filter(|m| m.default).count() <= 1
+            && self.models.iter().all(|m| !m.place.is_empty())
+            && self.unusable.iter().all(|u| !u.why.is_empty())
+            && self.trouble.as_ref().is_none_or(|why| !why.is_empty())
+            && names()
+                .enumerate()
+                .all(|(i, name)| !name.is_empty() && names().take(i).all(|other| other != name))
+    }
 }
 
 impl<'a> Body<'a> for Models {
     const ORDINAL: u32 = LIST;
 
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
-        if self.models.len() > MODELS_MAX || !can_be_told_apart(&self.models) {
+        if !self.is_sound() {
             return Err(BAD_MESSAGE);
         }
-        // At most 32: fits.
+        // At most 32 in both: each count fits.
         w.u8(self.models.len() as u8)?;
-        self.models.iter().try_for_each(|m| {
+        for m in &self.models {
             w.str8(&m.name, NAME_MAX)?;
             w.str8(&m.place, PLACE_MAX)?;
             w.bool(m.here)?;
-            w.bool(m.default)
-        })
+            w.bool(m.default)?;
+        }
+        w.u8(self.unusable.len() as u8)?;
+        for u in &self.unusable {
+            w.str8(&u.name, NAME_MAX)?;
+            w.str16(&u.why, WHY_MAX)?;
+        }
+        w.bool(self.trouble.is_some())?;
+        self.trouble
+            .as_ref()
+            .map_or(Ok(()), |why| w.str16(why, WHY_MAX))
     }
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
-        let n = usize::from(r.u8()?);
-        if n > MODELS_MAX {
-            return Err(BAD_MESSAGE);
-        }
-        let models = (0..n)
+        let models = (0..r.u8()?)
             .map(|_| {
                 Ok(Model {
                     name: r.str8(NAME_MAX)?.into(),
@@ -202,10 +257,27 @@ impl<'a> Body<'a> for Models {
                 })
             })
             .collect::<Result<Vec<_>, Status>>()?;
-        if !can_be_told_apart(&models) {
+        let unusable = (0..r.u8()?)
+            .map(|_| {
+                Ok(Unusable {
+                    name: r.str8(NAME_MAX)?.into(),
+                    why: r.str16(WHY_MAX)?.into(),
+                })
+            })
+            .collect::<Result<Vec<_>, Status>>()?;
+        let trouble = match r.bool()? {
+            true => Some(r.str16(WHY_MAX)?.into()),
+            false => None,
+        };
+        let list = Models {
+            models,
+            unusable,
+            trouble,
+        };
+        if !list.is_sound() {
             return Err(BAD_MESSAGE);
         }
-        Ok(Models { models })
+        Ok(list)
     }
 }
 
@@ -259,24 +331,54 @@ impl<'a> Body<'a> for Turn {
 
 codec!(Turn);
 
+/// Where a person was told that a question goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Announced {
+    /// The [`Model::place`], also of a model on this computer: 1 to [`PLACE_MAX`] bytes.
+    pub place: String,
+    /// The [`Model::here`].
+    pub here: bool,
+}
+
 /// Asks a model to answer the turns sent so far.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ask {
     /// A [`Model::name`], or empty for the default. At most [`NAME_MAX`] bytes.
     pub model: String,
+    /// Where the person was told that the model runs. If either part is another one now, the
+    /// answer is `CHANGED`. With none, the question goes wherever the model is.
+    pub place: Option<Announced>,
 }
 
 impl<'a> Body<'a> for Ask {
     const ORDINAL: u32 = ASK;
 
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
-        w.str8(&self.model, NAME_MAX)
+        w.str8(&self.model, NAME_MAX)?;
+        w.bool(self.place.is_some())?;
+        let Some(Announced { place, here }) = &self.place else {
+            return Ok(());
+        };
+        if place.is_empty() {
+            return Err(BAD_MESSAGE);
+        }
+        w.str8(place, PLACE_MAX)?;
+        w.bool(*here)
     }
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
-        Ok(Ask {
-            model: r.str8(NAME_MAX)?.into(),
-        })
+        let model = r.str8(NAME_MAX)?.into();
+        let place = match r.bool()? {
+            true => Some(Announced {
+                place: match r.str8(PLACE_MAX)? {
+                    "" => return Err(BAD_MESSAGE),
+                    place => place.into(),
+                },
+                here: r.bool()?,
+            }),
+            false => None,
+        };
+        Ok(Ask { model, place })
     }
 }
 
@@ -355,8 +457,6 @@ mod tests {
     use std::string::String;
     use std::vec;
     use std::vec::Vec;
-
-    use sumi_abi::MSG_MAX_BYTES;
 
     use super::*;
     use crate::header::Header;
@@ -475,18 +575,200 @@ mod tests {
         assert!(!others.chars().any(is_unseen));
     }
 
+    /// Only models that can be asked.
+    fn listed(models: Vec<Model>) -> Models {
+        Models {
+            models,
+            unusable: vec![],
+            trouble: None,
+        }
+    }
+
+    fn unusable(name: &str, why: &str) -> Unusable {
+        Unusable {
+            name: name.into(),
+            why: why.into(),
+        }
+    }
+
+    /// An [`Ask`] that announced nothing.
+    fn ask(model: &str) -> Ask {
+        Ask {
+            model: model.into(),
+            place: None,
+        }
+    }
+
+    fn announced(model: &str, place: &str, here: bool) -> Ask {
+        Ask {
+            model: model.into(),
+            place: Some(Announced {
+                place: place.into(),
+                here,
+            }),
+        }
+    }
+
     /// A list of [`MODELS_MAX`] models with the longest names and places.
     fn most_models() -> Models {
+        let model = |i| Model {
+            name: std::format!("{i:n>NAME_MAX$}"),
+            place: "p".repeat(PLACE_MAX),
+            here: true,
+            default: i == 0,
+        };
+        listed((0..MODELS_MAX).map(model).collect())
+    }
+
+    /// The longest list: as many entries, none of which can be used, with the longest texts.
+    fn longest_list() -> Models {
+        let entry = |i| unusable(&std::format!("{i:n>NAME_MAX$}"), &"w".repeat(WHY_MAX));
         Models {
-            models: (0..MODELS_MAX)
-                .map(|i| Model {
-                    name: std::format!("{i:n>NAME_MAX$}"),
-                    place: "p".repeat(PLACE_MAX),
-                    here: true,
-                    default: i == 0,
-                })
-                .collect(),
+            models: vec![],
+            unusable: (0..MODELS_MAX).map(entry).collect(),
+            trouble: Some("t".repeat(WHY_MAX)),
         }
+    }
+
+    #[test]
+    fn a_list_with_reasons_decodes_back() {
+        let lists = [
+            Models {
+                unusable: vec![unusable("bad", "bad: address is missing")],
+                ..listed(vec![model("mac", true)])
+            },
+            Models {
+                models: vec![],
+                unusable: vec![unusable("a", "x"), unusable("b", "\u{e9}")],
+                trouble: Some("the default model, pc, is not in the list".into()),
+            },
+            Models {
+                trouble: Some("the list of models cannot be read at line 1".into()),
+                ..listed(vec![])
+            },
+        ];
+        for (seed, msg) in (8050..).zip(lists) {
+            check(
+                seed,
+                |b| msg.encode(b),
+                |b| Models::decode(b).map(|d| d == msg),
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_is_in_one_list_only() {
+        let mut buf = vec![0u8; MSG_MAX_BYTES];
+        let (a, b) = (unusable("a", "x"), unusable("b", "x"));
+        for (models, unusable) in [
+            (vec![model("a", false)], vec![b.clone(), a.clone()]),
+            (vec![], vec![a.clone(), b, a]),
+        ] {
+            let msg = Models {
+                unusable,
+                ..listed(models)
+            };
+            assert_eq!(msg.encode(&mut buf), Err(BAD_MESSAGE), "{msg:?}");
+        }
+
+        // Made by hand: a model, or none, and then the entries that cannot be used.
+        let list = |body: &[&[u8]]| Models::decode(&raw(LIST, &body.concat()));
+        let (one, none) = (&[1, 1, b'm', 1, b'p', 0, 0][..], &[0][..]);
+        let (m, n) = (&[1, b'm', 1, 0, b'x'][..], &[1, b'n', 1, 0, b'x'][..]);
+        assert!(list(&[one, &[1], n, &[0]]).is_ok());
+        assert_eq!(list(&[one, &[1], m, &[0]]), Err(BAD_MESSAGE));
+        assert!(list(&[none, &[2], m, n, &[0]]).is_ok());
+        assert_eq!(list(&[none, &[2], m, m, &[0]]), Err(BAD_MESSAGE));
+    }
+
+    #[test]
+    fn what_a_list_tells_is_never_empty() {
+        let mut buf = vec![0u8; 256];
+        for (unusable, trouble) in [
+            (vec![unusable("", "x")], None),
+            (vec![unusable("a", "")], None),
+            (vec![], Some(String::new())),
+        ] {
+            let msg = Models {
+                models: vec![],
+                unusable,
+                trouble,
+            };
+            assert_eq!(msg.encode(&mut buf), Err(BAD_MESSAGE), "{msg:?}");
+        }
+        for body in [
+            &[0, 1, 0, 1, 0, b'x', 0][..],
+            &[0, 1, 1, b'a', 0, 0, 0],
+            &[0, 0, 1, 0, 0],
+            // Trouble that is neither there nor not.
+            &[0, 0, 2, 1, 0, b'x'],
+        ] {
+            assert_eq!(Models::decode(&raw(LIST, body)), Err(BAD_MESSAGE));
+        }
+        assert!(Models::decode(&raw(LIST, &[0, 0, 1, 1, 0, b'x'])).is_ok());
+    }
+
+    #[test]
+    fn a_list_at_every_limit_fits_a_message() {
+        // The buffer that both sides have for a reply. A piece fits too.
+        let mut buf = vec![0u8; REPLY_MAX];
+        assert!(Piece::Text("a".repeat(PIECE_MAX)).encode(&mut buf).is_ok());
+        let msg = longest_list();
+        assert_eq!(msg.encode(&mut buf), Ok(LIST_MAX));
+        assert_eq!(Models::decode(&buf[..LIST_MAX]), Ok(msg));
+
+        // The limit is over both lists together.
+        let mut full = most_models();
+        full.models.truncate(MODELS_MAX - 1);
+        full.unusable.push(unusable("bad", "x"));
+        assert!(full.encode(&mut buf).is_ok());
+        full.unusable.push(unusable("worse", "x"));
+        assert_eq!(full.encode(&mut buf), Err(BAD_MESSAGE));
+        let mut body = list_of(MODELS_MAX, 1, 1, 0, 0);
+        body.truncate(body.len() - 2);
+        body.extend([1, 1, b'!', 1, 0, b'x', 0]);
+        assert_eq!(Models::decode(&raw(LIST, &body)), Err(BAD_MESSAGE));
+
+        for (name, why, trouble) in [
+            (NAME_MAX + 1, 1, 1),
+            (1, WHY_MAX + 1, 1),
+            (1, 1, WHY_MAX + 1),
+        ] {
+            let msg = Models {
+                models: vec![],
+                unusable: vec![unusable(&"n".repeat(name), &"w".repeat(why))],
+                trouble: Some("t".repeat(trouble)),
+            };
+            assert_eq!(msg.encode(&mut buf), Err(BAD_MESSAGE));
+        }
+    }
+
+    #[test]
+    fn an_announced_place_decodes_back() {
+        let longest = announced(&"n".repeat(NAME_MAX), &"p".repeat(PLACE_MAX), false);
+        for (seed, msg) in (8060..).zip([
+            ask("mac"),
+            announced("mac", "My Mac", false),
+            announced("", "The test server", true),
+            longest,
+        ]) {
+            check(
+                seed,
+                |b| msg.encode(b),
+                |b| Ask::decode(b).map(|d| d == msg),
+            );
+        }
+        let mut buf = vec![0u8; 256];
+        for place in ["", &"p".repeat(PLACE_MAX + 1)] {
+            let msg = announced("mac", place, false);
+            assert_eq!(msg.encode(&mut buf), Err(BAD_MESSAGE));
+        }
+        let decode = |body: &[u8]| Ask::decode(&raw(ASK, body));
+        assert!(decode(&[1, b'm', 1, 1, b'p', 1]).is_ok());
+        // No name of the place, a place that is neither there nor not, a `here` that is no boolean.
+        assert_eq!(decode(&[1, b'm', 1, 0, 1]), Err(BAD_MESSAGE));
+        assert_eq!(decode(&[1, b'm', 2, 1, b'p', 1]), Err(BAD_MESSAGE));
+        assert_eq!(decode(&[1, b'm', 1, 1, b'p', 2]), Err(BAD_MESSAGE));
     }
 
     #[test]
@@ -510,21 +792,17 @@ mod tests {
         );
 
         let lists = [
-            Models { models: vec![] },
-            Models {
-                models: vec![model("mac", false)],
-            },
-            Models {
-                models: vec![
-                    model("mac", false),
-                    Model {
-                        name: "local".into(),
-                        place: "this computer".into(),
-                        here: true,
-                        default: true,
-                    },
-                ],
-            },
+            listed(vec![]),
+            listed(vec![model("mac", false)]),
+            listed(vec![
+                model("mac", false),
+                Model {
+                    name: "local".into(),
+                    place: "this computer".into(),
+                    here: true,
+                    default: true,
+                },
+            ]),
         ];
         for (seed, msg) in (8010..).zip(lists) {
             check(
@@ -550,7 +828,7 @@ mod tests {
             );
         }
         for (seed, name) in [(8030, ""), (8031, "mac")] {
-            let msg = Ask { model: name.into() };
+            let msg = ask(name);
             check(
                 seed,
                 |b| msg.encode(b),
@@ -577,11 +855,7 @@ mod tests {
         let mut buf = vec![0u8; 512];
         let sent = [
             (LIST, List.encode(&mut buf), buf.clone()),
-            (
-                LIST,
-                Models { models: vec![] }.encode(&mut buf),
-                buf.clone(),
-            ),
+            (LIST, listed(vec![]).encode(&mut buf), buf.clone()),
             (
                 TURN,
                 Turn {
@@ -592,7 +866,7 @@ mod tests {
                 .encode(&mut buf),
                 buf.clone(),
             ),
-            (ASK, Ask { model: "".into() }.encode(&mut buf), buf.clone()),
+            (ASK, ask("").encode(&mut buf), buf.clone()),
             (NEXT, Next.encode(&mut buf), buf.clone()),
             (NEXT, Piece::Thinking.encode(&mut buf), buf.clone()),
         ];
@@ -643,7 +917,7 @@ mod tests {
         body
     }
 
-    /// The body of a `Models` of `n` copies of one entry.
+    /// The body of a `Models` of `n` copies of one entry, and nothing that cannot be used.
     fn list_of(n: usize, name: usize, place: usize, here: u8, default: u8) -> Vec<u8> {
         let mut body = vec![n as u8];
         for i in 0..n {
@@ -654,6 +928,7 @@ mod tests {
             body.extend(core::iter::repeat_n(b'p', place));
             body.extend([here, default]);
         }
+        body.extend([0, 0]);
         body
     }
 
@@ -667,10 +942,8 @@ mod tests {
             text: "a".repeat(TURN_TEXT_MAX + 1),
         };
         assert_eq!(turn.encode(&mut buf), Err(BAD_MESSAGE));
-        let ask = Ask {
-            model: "a".repeat(NAME_MAX + 1),
-        };
-        assert_eq!(ask.encode(&mut buf), Err(BAD_MESSAGE));
+        let long_ask = ask(&"a".repeat(NAME_MAX + 1));
+        assert_eq!(long_ask.encode(&mut buf), Err(BAD_MESSAGE));
         for piece in [
             Piece::Text("a".repeat(PIECE_MAX + 1)),
             Piece::Failed("a".repeat(WHY_MAX + 1)),
@@ -680,27 +953,24 @@ mod tests {
         let mut many = most_models();
         many.models.push(model("one-more", false));
         assert_eq!(many.encode(&mut buf), Err(BAD_MESSAGE));
-        let long_name = Models {
-            models: vec![model(&"a".repeat(NAME_MAX + 1), false)],
-        };
+        let long_name = listed(vec![model(&"a".repeat(NAME_MAX + 1), false)]);
         assert_eq!(long_name.encode(&mut buf), Err(BAD_MESSAGE));
         let mut long_place = model("mac", false);
         long_place.place = "a".repeat(PLACE_MAX + 1);
-        let long_place = Models {
-            models: vec![long_place],
-        };
+        let long_place = listed(vec![long_place]);
         assert_eq!(long_place.encode(&mut buf), Err(BAD_MESSAGE));
-        let two_defaults = Models {
-            models: vec![model("a", true), model("b", true)],
-        };
+        let mut placeless = model("mac", false);
+        placeless.place = String::new();
+        assert_eq!(listed(vec![placeless]).encode(&mut buf), Err(BAD_MESSAGE));
+        let two_defaults = listed(vec![model("a", true), model("b", true)]);
         assert_eq!(two_defaults.encode(&mut buf), Err(BAD_MESSAGE));
-        let nameless = Models {
-            models: vec![model("", false)],
-        };
+        let nameless = listed(vec![model("", false)]);
         assert_eq!(nameless.encode(&mut buf), Err(BAD_MESSAGE));
-        let namesakes = Models {
-            models: vec![model("a", false), model("b", false), model("a", false)],
-        };
+        let namesakes = listed(vec![
+            model("a", false),
+            model("b", false),
+            model("a", false),
+        ]);
         assert_eq!(namesakes.encode(&mut buf), Err(BAD_MESSAGE));
 
         // Made by hand, the decoders refuse them too.
@@ -717,8 +987,9 @@ mod tests {
 
         let mut body = vec![(NAME_MAX + 1) as u8];
         body.extend(core::iter::repeat_n(b'a', NAME_MAX + 1));
+        body.push(0);
         assert_eq!(Ask::decode(&raw(ASK, &body)), Err(BAD_MESSAGE));
-        assert_eq!(Ask::decode(&raw(ASK, &[1, 0xFF])), Err(BAD_MESSAGE));
+        assert_eq!(Ask::decode(&raw(ASK, &[1, 0xFF, 0])), Err(BAD_MESSAGE));
 
         let piece = |body: &[u8]| Piece::decode(&raw(NEXT, body));
         assert_eq!(piece(&with_str16(&[0], PIECE_MAX + 1)), Err(BAD_MESSAGE));
@@ -737,18 +1008,23 @@ mod tests {
         assert_eq!(list(&list_of(1, 1, 1, 2, 0)), Err(BAD_MESSAGE));
         assert_eq!(list(&list_of(1, 1, 1, 0, 2)), Err(BAD_MESSAGE));
         assert_eq!(list(&list_of(2, 1, 1, 0, 1)), Err(BAD_MESSAGE));
-        assert_eq!(list(&[1, 1, 0xFF, 0, 0, 0]), Err(BAD_MESSAGE));
-        // No name, and one name twice.
+        assert_eq!(list(&[1, 1, 0xFF, 0, 0, 0, 0, 0]), Err(BAD_MESSAGE));
+        // No name, no place, and one name twice.
         assert_eq!(list(&list_of(1, 0, 1, 0, 0)), Err(BAD_MESSAGE));
+        assert_eq!(list(&list_of(1, 1, 0, 0, 0)), Err(BAD_MESSAGE));
+        let one = [1, b'm', 1, b'p', 0, 0];
+        assert!(list(&[&[1], &one[..], &[0, 0]].concat()).is_ok());
         assert_eq!(
-            list(&[2, 1, b'm', 0, 0, 0, 1, b'm', 0, 0, 0]),
+            list(&[&[2], &one[..], &one, &[0, 0]].concat()),
             Err(BAD_MESSAGE)
         );
     }
 
     /// The layouts, pinned: a role (u8), `more` (u8), then the text after its two-byte
     /// length; a piece's kind (u8) and what it carries; a list's count (u8), then each
-    /// model's name and place after one-byte lengths, `here` and `default`.
+    /// model's name and place after one-byte lengths, `here` and `default`, then a count (u8)
+    /// and the name and reason of each entry that cannot be used, then whether there is trouble
+    /// (u8) and what. An `Ask`'s name, then whether a place was announced (u8), it, and `here`.
     #[test]
     fn model_fixed_bytes() {
         let mut buf = vec![0u8; 64];
@@ -789,19 +1065,29 @@ mod tests {
         for (role, byte) in [(Role::System, 0), (Role::User, 1), (Role::Assistant, 2)] {
             assert_eq!(role as u8, byte);
         }
-        let n = Models {
-            models: vec![Model {
-                name: "m".into(),
-                place: "pl".into(),
-                here: false,
-                default: true,
-            }],
-        }
-        .encode(&mut buf)
-        .unwrap();
-        assert_eq!(&buf[HEADER_LEN..n], &[1, 1, b'm', 2, b'p', b'l', 0, 1][..]);
-        let n = Ask { model: "m".into() }.encode(&mut buf).unwrap();
-        assert_eq!(&buf[HEADER_LEN..n], &[1, b'm'][..]);
+        let mut list = listed(vec![Model {
+            name: "m".into(),
+            place: "pl".into(),
+            here: false,
+            default: true,
+        }]);
+        let n = list.encode(&mut buf).unwrap();
+        assert_eq!(
+            &buf[HEADER_LEN..n],
+            &[1, 1, b'm', 2, b'p', b'l', 0, 1, 0, 0][..]
+        );
+        list.models.clear();
+        list.unusable.push(unusable("b", "wh"));
+        list.trouble = Some("t".into());
+        let n = list.encode(&mut buf).unwrap();
+        assert_eq!(
+            &buf[HEADER_LEN..n],
+            &[0, 1, 1, b'b', 2, 0, b'w', b'h', 1, 1, 0, b't'][..]
+        );
+        let n = ask("m").encode(&mut buf).unwrap();
+        assert_eq!(&buf[HEADER_LEN..n], &[1, b'm', 0][..]);
+        let n = announced("m", "p", true).encode(&mut buf).unwrap();
+        assert_eq!(&buf[HEADER_LEN..n], &[1, b'm', 1, 1, b'p', 1][..]);
     }
 
     /// Whether `input` decodes; if it does, the message encodes to the same ordinal and body.
@@ -841,12 +1127,18 @@ mod tests {
                 *count += usize::from(took);
             }
         };
-        let models: &[u8] = &[2, 1, b'm', 1, b'p', 0, 1, 1, b'n', 0, 1, 0];
-        let seeds: [(u32, &[u8]); 6] = [
+        let models: &[u8] = &[2, 1, b'm', 1, b'p', 0, 1, 1, b'n', 0, 1, 0, 0, 0];
+        let reasons: &[u8] = &[0, 1, 1, b'm', 1, 0, b'x', 1, 1, 0, b't'];
+        let seeds: [(u32, &[u8]); 10] = [
             (LIST, &[]),
             (LIST, models),
+            (LIST, reasons),
+            // An empty place, which is refused, and so is most of what comes of it.
+            (LIST, &[1, 1, b'm', 0, 0, 0, 0, 0]),
+            (ASK, &[1, b'm', 1, 0, 1]),
             (TURN, &[1, 1, 2, 0, b'a', b'b']),
-            (ASK, &[1, b'm']),
+            (ASK, &[1, b'm', 0]),
+            (ASK, &[1, b'm', 1, 1, b'p', 0]),
             (NEXT, &[]),
             (NEXT, &[3, 1, 0, b'a']),
         ];

@@ -8,9 +8,15 @@ use std::collections::HashMap;
 
 use sumi_proto::{BUSY, Status};
 
-/// The most answers under way for one user.
-pub const ANSWERS_PER_USER: usize = 1;
-/// The most answers under way in all.
+/// The most answers under way for one user: `ask` in a terminal beside an assistant's window.
+pub const ANSWERS_PER_USER: usize = 2;
+/// The most threads for one user, those included whose answer was cancelled and that have not
+/// ended: two or all three can be ending. So whoever stops an answer can ask again at once, unless
+/// others have the rest, and whoever does that again and again still leaves a place for others.
+pub const WORKERS_PER_USER: usize = 3;
+const _: () = assert!(ANSWERS_PER_USER < WORKERS_PER_USER && WORKERS_PER_USER < ANSWERS_TOTAL);
+/// The most answers under way in all, those included that were cancelled and whose thread has not
+/// ended. The memory that `services-system.conf` gives `llmd` is for so many, whoever's they are.
 pub const ANSWERS_TOTAL: usize = 4;
 /// The most bytes of questions one user may have waiting: two of the longest.
 pub const WAITING_PER_USER: usize = 512 * 1024;
@@ -25,8 +31,16 @@ pub struct SlotId(u64);
 #[derive(Debug, Default)]
 pub struct Slots {
     next: u64,
-    /// Each with its user; at most [`ANSWERS_TOTAL`].
-    taken: Vec<(SlotId, u32)>,
+    /// At most [`ANSWERS_TOTAL`].
+    taken: Vec<Taken>,
+}
+
+#[derive(Debug)]
+struct Taken {
+    id: SlotId,
+    uid: u32,
+    /// Nobody waits for the answer any more, but its thread has not ended.
+    cancelled: bool,
 }
 
 impl Slots {
@@ -35,21 +49,37 @@ impl Slots {
     ///
     /// # Errors
     ///
-    /// `BUSY` past the user's share or the total.
+    /// `BUSY` past one of the user's two shares or the total.
     pub fn start(&mut self, uid: u32) -> Result<SlotId, Status> {
-        let mine = self.taken.iter().filter(|(_, user)| *user == uid).count();
-        if mine >= ANSWERS_PER_USER || self.taken.len() >= ANSWERS_TOTAL {
+        let mine = || self.taken.iter().filter(|slot| slot.uid == uid);
+        if mine().filter(|slot| !slot.cancelled).count() >= ANSWERS_PER_USER
+            || mine().count() >= WORKERS_PER_USER
+            || self.taken.len() >= ANSWERS_TOTAL
+        {
             return Err(BUSY);
         }
         self.next += 1;
         let id = SlotId(self.next);
-        self.taken.push((id, uid));
+        self.taken.push(Taken {
+            id,
+            uid,
+            cancelled: false,
+        });
         Ok(id)
+    }
+
+    /// The answer is for nobody any more. Its slot stays taken, and counts only as one of its user's
+    /// threads: one that looks up a name or connects can take long to end, and whoever stopped an
+    /// answer may ask the next question at once.
+    pub fn cancel(&mut self, id: SlotId) {
+        if let Some(slot) = self.taken.iter_mut().find(|slot| slot.id == id) {
+            slot.cancelled = true;
+        }
     }
 
     /// Frees a slot. One that is free already is ignored.
     pub fn end(&mut self, id: SlotId) {
-        self.taken.retain(|(taken, _)| *taken != id);
+        self.taken.retain(|slot| slot.id != id);
     }
 }
 
@@ -99,25 +129,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_answer_a_user_and_four_in_all() {
+    fn two_answers_a_user_and_four_in_all() {
         let mut slots = Slots::default();
-        let first = slots.start(1).unwrap();
-        assert_eq!(slots.start(1), Err(BUSY));
-        let others: Vec<_> = (2..=4).map(|uid| slots.start(uid).unwrap()).collect();
-        assert_eq!(slots.start(5), Err(BUSY));
+        // The system's user has the same share as any other.
+        let first = slots.start(0).unwrap();
+        slots.start(0).unwrap();
+        assert_eq!(slots.start(0), Err(BUSY));
+        let others = [slots.start(1).unwrap(), slots.start(2).unwrap()];
+        assert_eq!(slots.start(3), Err(BUSY));
 
         slots.end(first);
-        let fifth = slots.start(5).unwrap();
-        assert!(fifth != first && !others.contains(&fifth));
+        let next = slots.start(3).unwrap();
+        assert!(next != first && !others.contains(&next));
         // Ended already: the slot is another's now.
         slots.end(first);
-        assert_eq!(slots.start(1), Err(BUSY));
-        slots.end(fifth);
-        assert!(slots.start(1).is_ok());
-        // The system's user has the same share as any other.
-        slots.end(others[0]);
-        assert!(slots.start(0).is_ok());
         assert_eq!(slots.start(0), Err(BUSY));
+        slots.end(next);
+        assert!(slots.start(0).is_ok());
+    }
+
+    #[test]
+    fn a_cancelled_answer_leaves_room_for_one_more() {
+        let mut slots = Slots::default();
+        let first = slots.start(1).unwrap();
+        slots.start(1).unwrap();
+        slots.cancel(first);
+        // Once is all.
+        slots.cancel(first);
+        slots.start(1).unwrap();
+        // Two that somebody waits for, and with the cancelled one all that a user may have.
+        assert_eq!(slots.start(1), Err(BUSY));
+        assert!(slots.start(2).is_ok());
+        assert_eq!(slots.start(2), Err(BUSY));
+        // One that has ended is nobody's.
+        slots.end(first);
+        slots.cancel(first);
+        assert_eq!(slots.start(1), Err(BUSY));
+        assert!(slots.start(2).is_ok());
+    }
+
+    #[test]
+    fn one_place_stays_for_others() {
+        let mut slots = Slots::default();
+        let stopped = [1; WORKERS_PER_USER].map(|uid| {
+            let id = slots.start(uid).unwrap();
+            slots.cancel(id);
+            id
+        });
+        assert_eq!(slots.start(1), Err(BUSY));
+        let other = slots.start(2).unwrap();
+        assert_eq!(slots.start(2), Err(BUSY));
+        slots.end(other);
+        assert_eq!(slots.start(1), Err(BUSY));
+        slots.end(stopped[0]);
+        assert!(slots.start(1).is_ok());
     }
 
     #[test]

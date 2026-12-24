@@ -42,7 +42,7 @@ pub fn run(work: Work, wake: impl Fn(), ended: impl FnOnce(Option<Piece>)) {
 }
 
 /// Asks, and puts the answer in the pipe up to its last piece, which it returns. After a cancel that
-/// is none, or how the broken connection failed.
+/// is none, or how it failed.
 fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
     let Work {
         entry,
@@ -61,7 +61,7 @@ fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
         Some(model) => model.clone(),
         None => match only_model(&mut network) {
             Ok(model) => model,
-            Err(last) => return last,
+            Err(last) => return Some(last),
         },
     };
     let mut body = chat::request(&model, &turns);
@@ -70,7 +70,7 @@ fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
     body.shrink_to_fit();
     let mut server = match reach(&mut network, &entry.address) {
         Ok(server) => server,
-        Err(last) => return last,
+        Err(last) => return Some(last),
     };
 
     let mut last = None;
@@ -113,23 +113,15 @@ fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
 }
 
 /// A connection to `url`, one of the entry's two, ready for a request. The error is the answer's last
-/// piece, and none after a cancel.
-fn reach<'a>(
-    network: &mut Sockets<'a>,
-    url: &Url,
-) -> Result<Connection<Sockets<'a>>, Option<Piece>> {
+/// piece, which nobody reads after a cancel.
+fn reach<'a>(network: &mut Sockets<'a>, url: &Url) -> Result<Connection<Sockets<'a>>, Piece> {
     let Ok(server) = connect::connect(network, url, CONNECT) else {
-        return Err(Some(failed(&network.why)));
+        return Err(failed(&network.why));
     };
-    if let Err(e) = network.connected() {
-        return Err(Some(went_wrong(network.entry, &connect::why(&e))));
+    match network.connected() {
+        Ok(()) => Ok(server),
+        Err(e) => Err(went_wrong(network.entry, &connect::why(&e))),
     }
-    // A cancel comes a moment before the helper breaks the connection. A question that is sent in
-    // between would still reach the server.
-    if network.pipe.cancelled() {
-        return Err(None);
-    }
-    Ok(server)
 }
 
 /// Asks the server what it calls its only model, on a connection of its own. That is closed again
@@ -137,7 +129,7 @@ fn reach<'a>(
 ///
 /// A cancel that breaks the connection can look like the end of the list. [`reach`] sees it before
 /// the question is sent.
-fn only_model(network: &mut Sockets) -> Result<String, Option<Piece>> {
+fn only_model(network: &mut Sockets) -> Result<String, Piece> {
     let entry = network.entry;
     let mut server = reach(network, &entry.list)?;
     let mut list = ModelList::default();
@@ -160,7 +152,7 @@ fn only_model(network: &mut Sockets) -> Result<String, Option<Piece>> {
             format!("asked for its models: {why}")
         }
     };
-    Err(Some(went_wrong(entry, &why)))
+    Err(went_wrong(entry, &why))
 }
 
 /// The last piece when the server gives no answer but another status.
@@ -222,15 +214,18 @@ impl<'a> Sockets<'a> {
         Ok(stream)
     }
 
-    /// The connection is ready for its request. A model may now think for long. The loop counts the
-    /// server's silence by its pieces, and this is only for a server of which no byte comes.
+    /// The connection is ready for its request, unless the answer was cancelled. A model may now
+    /// think for long. The loop counts the server's silence by its pieces, and this is only for a
+    /// server of which no byte comes.
     fn connected(&mut self) -> io::Result<()> {
         // Dropped here, so that the connection can close.
         if let Some(socket) = self.socket.take() {
             socket.set_read_timeout(Some(SILENCE))?;
             socket.set_write_timeout(Some(SILENCE))?;
         }
-        Ok(())
+        // A cancel comes a moment before the helper breaks the connection. A question that is sent
+        // in between would still reach the server.
+        self.go_on()
     }
 }
 
@@ -477,6 +472,11 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ndata: 1",
                 "My Mac: the answer ended early",
             ),
+            // An error with the status 200, and no stream.
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n{\"error\":\"no m on localhost\"}\n",
+                "My Mac: no m on localhost",
+            ),
         ] {
             assert_eq!(told(answer), why);
         }
@@ -617,6 +617,50 @@ mod tests {
         last(work);
         assert!(listener.accept().is_err());
         assert!(pipe.take_break().is_none());
+    }
+
+    /// Nobody broke the connection, so the worker reads on until the first text. That is for nobody,
+    /// and there is no last piece. Its place depends on being told of the end all the same.
+    #[test]
+    fn a_worker_without_a_last_piece_tells_its_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (asked, question) = channel();
+        let (cancelled, go_on) = channel();
+        thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut sent = Vec::new();
+            while !sent.ends_with(b"}") {
+                let mut buf = [0; 4096];
+                let n = client.read(&mut buf).unwrap();
+                assert!(n > 0);
+                sent.extend(&buf[..n]);
+            }
+            asked.send(()).unwrap();
+            go_on.recv_timeout(LONG).unwrap();
+            let event = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+            client.write_all(format!("{OK}{event}").as_bytes()).unwrap();
+            // Until the worker has closed.
+            while client.read(&mut [0; 64]).is_ok_and(|n| n > 0) {}
+        });
+        let work = work(&format!("http://127.0.0.1:{port}/v1"));
+        let pipe = work.pipe.clone();
+        let end = started(work);
+        // The worker is past its last look for a cancel then.
+        question.recv_timeout(LONG).unwrap();
+        pipe.cancel();
+        cancelled.send(()).unwrap();
+        assert_eq!(end.recv_timeout(LONG), Ok(None));
+    }
+
+    /// The question is sent next, so this is the last look for a cancel.
+    #[test]
+    fn a_cancelled_connection_is_not_ready() {
+        let work = work("http://127.0.0.1:1/v1");
+        let mut network = Sockets::new(&work.entry, &work.pipe);
+        assert!(network.connected().is_ok());
+        work.pipe.cancel();
+        assert!(network.connected().is_err());
     }
 
     /// A cancel while the server is silent: breaking the connection ends the worker.
