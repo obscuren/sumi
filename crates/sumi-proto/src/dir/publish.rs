@@ -3,7 +3,8 @@
 //! stat followed by an unconditional rename.
 use super::*;
 pub const PUBLISH: u32 = 12;
-/// Larger requests use sequential Part messages on a dedicated directory connection.
+/// Larger requests use sequential Part messages on a dedicated connection: a Publish on its
+/// directory's, a file::Replace on its file's.
 pub const LIMIT: usize = 96 * 1024;
 pub const MAX_REQUEST: usize = 2 * LIMIT + 512;
 pub const STAGE: u32 = 13;
@@ -56,7 +57,7 @@ impl<'a> Body<'a> for Part<'a> {
 }
 codec!(Part<'a>);
 /// Hold at most one stream for a connection. A broken stream is discarded.
-/// The directory service owns the connection and limits aggregate storage.
+/// The file service owns the connection and limits aggregate storage.
 #[derive(Default)]
 pub struct Assembly {
     token: u64,
@@ -99,6 +100,32 @@ pub struct Prior<'a> {
     pub mtime_ns: u64,
     pub bytes: &'a [u8],
 }
+// Publish and file::Replace send a version in the same form.
+impl<'a> Prior<'a> {
+    fn check(&self) -> Result<(), Status> {
+        if self.file == 0 || self.service == 0 || self.bytes.len() > LIMIT {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(())
+    }
+    pub(crate) fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.check()?;
+        w.u64(self.service)?;
+        w.u64(self.file)?;
+        w.u64(self.mtime_ns)?;
+        w.blob(self.bytes, LIMIT)
+    }
+    pub(crate) fn read(r: &mut Reader<'a>) -> Result<Self, Status> {
+        let p = Self {
+            service: r.u64()?,
+            file: r.u64()?,
+            mtime_ns: r.u64()?,
+            bytes: r.blob(LIMIT)?,
+        };
+        p.check()?;
+        Ok(p)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Publish<'a> {
     pub name: &'a str,
@@ -113,9 +140,7 @@ impl Publish<'_> {
             || self.name.is_empty()
             || self.name.len() > NAME_MAX
             || self.bytes.len() > LIMIT
-            || self
-                .prior
-                .is_some_and(|p| p.file == 0 || p.service == 0 || p.bytes.len() > LIMIT)
+            || self.prior.is_some_and(|p| p.check().is_err())
         {
             return Err(BAD_MESSAGE);
         }
@@ -130,22 +155,14 @@ impl<'a> Body<'a> for Publish<'a> {
         w.str8(self.name, NAME_MAX)?;
         w.bool(self.prior.is_some())?;
         if let Some(p) = self.prior {
-            w.u64(p.service)?;
-            w.u64(p.file)?;
-            w.u64(p.mtime_ns)?;
-            w.blob(p.bytes, LIMIT)?;
+            p.write(w)?;
         }
         w.blob(self.bytes, LIMIT)
     }
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
         let name = r.str8(NAME_MAX)?;
         let prior = if r.bool()? {
-            Some(Prior {
-                service: r.u64()?,
-                file: r.u64()?,
-                mtime_ns: r.u64()?,
-                bytes: r.blob(LIMIT)?,
-            })
+            Some(Prior::read(r)?)
         } else {
             None
         };

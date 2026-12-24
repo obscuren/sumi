@@ -52,6 +52,9 @@ Kura through `38d6bdbe` and the remaining Stage 4 tasks. See the
    path introduced in R89. Check the fallback to `GetSnapshot` too.
    Descendant data handles must not acquire code authority. A read-only
    handle must stay read-only after another confinement request.
+   A handle limited to `Replace` must only ever read its one file or
+   replace its contents. It must not list, open or publish, also not with
+   a request sent in parts.
 2. Keep the private `OpenDesktop` request on the storage channel when
    merging [supervision](../user/sumi-rt/src/supervise.rs) and
    [init](../user/init/src/graphical.rs). Verify the UID leaf survives

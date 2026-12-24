@@ -6,7 +6,11 @@
 //! is answered only by a server whose files are frozen memory objects it can share (`kurafsd`,
 //! on `sys`; phase 10 stage 4);
 //! [`GetSnapshot`] (phase 7.8) only by a server that holds the code authority and checks the
-//! file's execute bit (`ramfsd`).
+//! file's execute bit (`ramfsd`). [`Replace`] swaps the whole contents in one step, if the file
+//! still has the version that the caller read.
+
+pub mod replace;
+pub use replace::{REPLACE, Replace, ReplaceReply};
 
 use crate::header::{Body, Header, Reader, Writer, codec, empty_message};
 use crate::{BAD_MESSAGE, MODE_BITS, Status, kind};
