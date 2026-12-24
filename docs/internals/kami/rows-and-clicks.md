@@ -191,6 +191,8 @@ release acts if all of this is so (`Scene::holds`, `Scene::ends`):
 - **The pointer is on it**, wherever it is now. Or the pointer is still where the element was at the
   press, some of the element is in view, and nothing else that can be pressed has come there. A
   disabled button and a scroll bar count as something else, a text does not (`Tree::ends_click`).
+  For the name of a column, some of that name has to be in view. A row of the table is not enough
+  (`Tree::name_place`).
 
 A column goes by its key, like a row, and the rows have to be sortable by it both times. So hiding
 the column beside it, or moving it, does not make the press one for another column.
@@ -587,7 +589,7 @@ The first five are [invariant D7l](../../invariants.md). The others name theirs,
 | In one batch a press on the name of a column is for the one that was there before the first input, or for nothing | `Scene::look`, `Scene::hold` | `a_press_on_a_name_is_for_the_column_that_was_seen`, `a_row_or_a_name_that_is_not_there_at_the_press_is_not_held` |
 | What is selected in a table is in the table ([D7r](../../invariants.md)) | `Scene::drop_gone_rows` | `rows_that_go_are_not_selected_any_more`, `rows_that_go_with_a_selected_one_are_not_selected_any_more`, `an_app_that_selects_a_row_that_is_gone_again_and_again_does_not_hang`, `linked_tables_give_the_app_no_row_that_is_gone` |
 | A click on a button, a choice, a tab or the name of a column acts once, whatever changes beside it ([D7l](../../invariants.md)) | `Tree::ends_click`, `Scene::ends`, `Scene::holds` | `a_click_counts_whatever_changes_beside_it`, `a_click_counts_where_it_was_and_where_it_is`, `a_click_counts_after_a_layout_and_in_the_next_tree`, `a_button_with_a_menu_opens_it_where_the_button_is_now` |
-| It does nothing if that is gone, disabled or behind a dialog, or if something else to press is there now | `Scene::there`, `Tree::ends_click` | `a_click_on_what_is_gone_or_behind_a_dialog_is_for_nothing`, `a_click_is_for_nothing_where_something_else_to_press_is_now`, `a_box_or_a_choice_of_another_order_is_not_the_one_that_was_pressed`, `a_button_with_another_name_is_the_same_one_only_with_a_key` |
+| It does nothing if that is gone, disabled, behind a dialog or out of view, or if something else to press is there now | `Scene::there`, `Tree::ends_click`, `Tree::name_place` | `a_click_on_what_is_gone_or_behind_a_dialog_is_for_nothing`, `a_click_on_what_is_out_of_view_is_for_nothing`, `a_click_on_a_name_that_is_out_of_view_is_for_nothing`, `a_click_is_for_nothing_where_something_else_to_press_is_now`, `a_box_or_a_choice_of_another_order_is_not_the_one_that_was_pressed`, `a_button_with_another_name_is_the_same_one_only_with_a_key` |
 | It never turns back what the app or a key has turned over | `Scene::holds`, `Tree::holds` | `a_click_never_turns_off_what_the_person_saw_off`, `a_command_button_never_turns_back_what_was_turned_meanwhile`, `a_click_on_a_name_is_for_the_order_that_was_seen`, `a_click_does_not_turn_back_what_was_turned_meanwhile` |
 | A command or a menu is for what had the focus at the press | `Scene::holds` | `a_command_button_does_nothing_if_the_focus_moves` |
 | What looks pressed can still act | `Tree::holds`, `Scene::end_lost_click` | `what_is_pressed_looks_so_until_it_can_not_act`, `a_press_without_a_release_ends_at_the_next_one` |

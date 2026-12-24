@@ -162,14 +162,16 @@ impl Scene {
         let Some(place) = held.place else {
             return seen.is_on(&held.on);
         };
-        // The name of another column is another thing to press.
-        let named = matches!(held.spot, Some(InTable::Column(_)));
-        let on = seen
-            .on
-            .as_ref()
-            .filter(|_| !named || seen.spot == held.spot);
-        let (on, (x, y)) = (on.map(|on| on.id), seen.at);
-        self.tree.ends_click(held.on.id, on, place, x, y)
+        let (id, (x, y)) = (held.on.id, seen.at);
+        let on = seen.on.as_ref().map(|on| on.id);
+        if let Some(InTable::Column(column)) = held.spot {
+            // The name of another column is another thing to press. And this one can be out of view
+            // while a row of its table is not.
+            let on_name = on == Some(id) && seen.spot == held.spot;
+            let in_view = self.tree.name_place(id, column).is_some();
+            return on_name || in_view && self.tree.ends_click(id, None, place, x, y);
+        }
+        self.tree.ends_click(id, on, place, x, y)
     }
     /// What a click on this turns over, if it does that: whether a box or a button is on, or whether
     /// the rows go down by this column. A button with a menu only opens that.

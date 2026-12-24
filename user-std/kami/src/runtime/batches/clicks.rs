@@ -713,6 +713,88 @@ fn a_click_on_what_is_out_of_view_is_for_nothing() {
         }
     }
 }
+/// Lines come below a table, in an area that follows its end, so the table goes up and out of view,
+/// first the names of its columns and then the row. The pointer stays where it was.
+#[test]
+fn a_click_on_a_name_that_is_out_of_view_is_for_nothing() {
+    // Beside the table while the name is in view, while only the row is, and while nothing is.
+    let mut met = [0; 3];
+    for (lines, when) in (1..20).flat_map(|lines| [(lines, When::Late), (lines, When::Picture)]) {
+        let (below, by) = (State::new(0), State::new(None));
+        let (more, sorted) = (below.clone(), by.clone());
+        let picked = State::new(Picked::default());
+        let mut scene = Scene::new(move |_| {
+            let name = TableColumn {
+                sorts: true,
+                ..TableColumn::new(TOTAL, "Total")
+            };
+            let table = Table::new(vec![name], Rc::new(Order), picked.binding());
+            let table = table.sorted(sorted.binding()).grow(0).key(TABLE);
+            let text = |i| Text::new(format!("Line {i}"));
+            let mut inside = Vec::from_iter((0..8).map(text));
+            inside.push(table);
+            inside.extend((0..more.get()).map(text));
+            Scroll::new(inside).follow_end(true)
+        });
+        show(&mut scene);
+        let table = scene.id(TABLE).unwrap();
+        let r = scene.tree.bounds(table).unwrap();
+        let names = Some(seen::InTable::Column(TOTAL));
+        let on_name = |y: &i32| scene.tree.table_at(table, 9, *y) == names;
+        let name = (r.y..).take_while(on_name).count() as i32;
+        let at = (9, r.y + 8);
+        receive(&mut scene, vec![event(BUTTON, 1, 1, at)]);
+        below.set(lines);
+        let mut counts = true;
+        if let When::Picture = when {
+            show(&mut scene);
+            // The top of the table can be above the area.
+            let y = scene.tree.local_point(table, at.0, at.1).unwrap().1;
+            let top = at.1 - y;
+            counts = y < name;
+            if y >= r.h as i32 {
+                counts = top + name > 0;
+                let row = top + r.h as i32 > 0;
+                met[if counts { 0 } else { 2 - usize::from(row) }] += 1
+            }
+        }
+        receive(&mut scene, vec![event(BUTTON, 1, 0, at)]);
+        let expected = counts.then_some((TOTAL, false));
+        let by = by.get().map(|by: Sort| (by.column, by.down));
+        assert_eq!(by, expected, "{lines} {when:?}")
+    }
+    assert!(met.iter().all(|times| *times > 0), "{met:?}")
+}
+/// Two tables have a column with the same key.
+#[test]
+fn a_click_on_a_name_is_not_for_that_of_another_table() {
+    let by = [(); 2].map(|_| State::new(None));
+    let (sorted, picked) = (by.clone(), State::new(Picked::default()));
+    let mut scene = Scene::new(move |_| {
+        let table = |at: usize| {
+            let name = TableColumn {
+                sorts: true,
+                ..TableColumn::new(TOTAL, "Total")
+            };
+            let table = Table::new(vec![name], Rc::new(Order), picked.binding());
+            let table = table.sorted(sorted[at].binding());
+            table.key(TABLE + at as Id)
+        };
+        Column::new((table(0), table(1)))
+    });
+    show(&mut scene);
+    let at = |key| {
+        let r = scene.tree.bounds(scene.id(key).unwrap()).unwrap();
+        (r.x + 8, r.y + 8)
+    };
+    let [one, other] = [at(TABLE), at(TABLE + 1)];
+    for (to, sorts) in [(other, false), (one, true)] {
+        receive(&mut scene, vec![event(BUTTON, 1, 1, one)]);
+        receive(&mut scene, vec![event(BUTTON, 1, 0, to)]);
+        let done = [0, 1].map(|at: usize| by[at].get().is_some());
+        assert_eq!(done, [sorts, false])
+    }
+}
 #[test]
 fn a_click_on_what_is_gone_or_behind_a_dialog_is_for_nothing() {
     for keys in [false, true] {

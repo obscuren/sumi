@@ -1531,9 +1531,9 @@ else does, that calls the click off. The same means what it means for a press: w
 the label may change. So an app must give a button with another meaning
 another key: **convention**. The pointer has to be on the element, or where
 that was at the press while nothing else that can be pressed is there and
-some of the element is in view. A checkbox, or a button that shows whether
-something is on, does nothing if the app or a key has turned it over
-since the press, and the name of a column does nothing if the order by that
+some of the element is in view, which for a column means its name. A
+checkbox, or a button that shows whether something is on, does nothing if
+the app or a key has turned it over since the press, and the name of a column does nothing if the order by that
 column in `sorted` is another one. A button for a command or with a menu does
 nothing if the focus has moved, by the person or the app, as the command is for
 what has the focus. What looks pressed is what a release can still act on. A press
@@ -1543,9 +1543,9 @@ what they do next, such as deleting, is for the selected one. And "Stop"
 must work while the app writes, but never do what the person did not press.
 *Where:* `Tree::row_at`, `picture_ended`, `press_of`, `holds` and
 `release_row` user-std/sumi-ui/src/pictures.rs; `Tree::ends_click` and
-`release_on` lib.rs beside it; `Tree::table_at` table.rs beside it; in
-Kami `draw` user-std/kami/src/runtime/draw.rs and `picture` auxiliary.rs
-beside it, the run loop user-std/kami/src/runtime.rs that calls `picture`,
+`release_on` lib.rs beside it; `Tree::table_at` and `name_place` table.rs
+beside it; in Kami `draw` user-std/kami/src/runtime/draw.rs and `picture`
+auxiliary.rs beside it, the run loop user-std/kami/src/runtime.rs that calls `picture`,
 `Scene::look`, `there`, `hold`, `holds`, `ends` and `end_lost_click`
 user-std/kami/src/seen.rs,
 `Scene::button` and `renew` menu.rs beside it, `Scene::press_row`
@@ -1573,6 +1573,8 @@ and release `a_click_acts_by_the_rule_whatever_changes`,
 `a_click_counts_whatever_changes_beside_it`,
 `a_click_is_for_nothing_where_something_else_to_press_is_now`,
 `a_click_on_what_is_gone_or_behind_a_dialog_is_for_nothing`,
+`a_click_on_what_is_out_of_view_is_for_nothing`,
+`a_click_on_a_name_that_is_out_of_view_is_for_nothing`,
 `a_click_never_turns_off_what_the_person_saw_off`,
 `a_command_button_never_turns_back_what_was_turned_meanwhile`,
 `a_click_on_a_name_is_for_the_order_that_was_seen`,

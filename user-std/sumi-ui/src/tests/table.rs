@@ -298,7 +298,11 @@ fn the_place_of_a_name_is_what_can_be_seen_of_it() {
         assert_eq!(t.table_at(2, r.x, 3), Some(Spot::Column(TOTAL)));
         assert_eq!(t.table_at(2, r.x - 1, 3), Some(Spot::Column(NAME)))
     }
-    assert_eq!(t.name_place(2, 9), None)
+    assert_eq!(t.name_place(2, 9), None);
+    // A row can still be in view then.
+    let line = t.nodes[&2].line_height;
+    t.nodes.get_mut(&2).unwrap().clip = Rect::new(0, line as i32, 301, 9);
+    assert_eq!(t.name_place(2, TOTAL), None)
 }
 #[test]
 fn a_range_follows_the_order_on_screen() {
