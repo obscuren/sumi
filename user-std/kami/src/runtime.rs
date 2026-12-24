@@ -358,18 +358,18 @@ impl Scene {
         }
     }
     pub fn key(&mut self, code: u16, modifiers: u16, repeat: bool) {
-        use sumi_proto::screen::mods;
+        use keys::*;
         if self.closed {
             return;
         }
-        let (shift, ctrl) = (modifiers & mods::SHIFT != 0, modifiers & mods::CTRL != 0);
+        let (shift, ctrl) = (modifiers & SHIFT != 0, modifiers & CTRL != 0);
         let edit = match code {
-            0x2a => Some(Edit::Backspace),
-            0x4c => Some(Edit::Delete),
-            0x50 => Some(Edit::Move(Direction::Left, shift)),
-            0x4f => Some(Edit::Move(Direction::Right, shift)),
-            0x4a => Some(Edit::Move(Direction::Home, shift)),
-            0x4d => Some(Edit::Move(Direction::End, shift)),
+            BACKSPACE => Some(Edit::Backspace),
+            DELETE => Some(Edit::Delete),
+            LEFT => Some(Edit::Move(Direction::Left, shift)),
+            RIGHT => Some(Edit::Move(Direction::Right, shift)),
+            HOME => Some(Edit::Move(Direction::Home, shift)),
+            END => Some(Edit::Move(Direction::End, shift)),
             _ => None,
         };
         let ready = if edit.is_some() {
@@ -381,30 +381,29 @@ impl Scene {
             return;
         }
         if self.popup.is_some() {
-            use MenuKey::*;
             let key = match code {
-                0x52 => Up,
-                0x51 => Down,
-                0x50 => Left,
-                0x4f => Right,
-                0x4a => Home,
-                0x4d => End,
-                0x28 if !repeat => Enter,
-                0x29 if !repeat => Escape,
-                4..=29 if modifiers & !mods::SHIFT == 0 => Type((b'a' + code as u8 - 4) as char),
+                UP => MenuKey::Up,
+                DOWN => MenuKey::Down,
+                LEFT => MenuKey::Left,
+                RIGHT => MenuKey::Right,
+                HOME => MenuKey::Home,
+                END => MenuKey::End,
+                RETURN if !repeat => MenuKey::Enter,
+                ESCAPE if !repeat => MenuKey::Escape,
+                4..=29 if modifiers & !SHIFT == 0 => MenuKey::Type((b'a' + code as u8 - 4) as char),
                 _ => return,
             };
             let _ = self.menu_key(key);
             return;
         }
-        if code == 0x65 || code == 0x43 && shift {
+        if code == MENU || code == F10 && shift {
             if !repeat {
                 self.keyboard_menu();
             }
             return;
         }
         // The handler of a table is for its rows. On a name these keys sort, whatever they do there.
-        if matches!(code, 0x28 | 0x2c)
+        if matches!(code, RETURN | SPACE)
             && self.tree.focused_column().is_some()
             && self.table_key(code, modifiers, repeat)
         {
@@ -451,41 +450,41 @@ impl Scene {
         }
         let focus = self.focused().map(|id| (id, self.controls.views[&id].kind));
         match (code, focus) {
-            (0x2b, _) => {
+            (TAB, _) => {
                 self.tree.traverse(shift);
             }
-            (0x50 | 0x4f | 0x4a | 0x4d, Some((id, Kind::Split(_)))) => {
+            (LEFT | RIGHT | HOME | END, Some((id, Kind::Split(_)))) => {
                 self.tree.step_split(match code {
-                    0x50 => Direction::Left,
-                    0x4f => Direction::Right,
-                    0x4a => Direction::Home,
+                    LEFT => Direction::Left,
+                    RIGHT => Direction::Right,
+                    HOME => Direction::Home,
                     _ => Direction::End,
                 });
                 self.store_share(id)
             }
-            (0x4b, _) => drop(self.tree.step(Step::Pages(-1))),
-            (0x4e, _) => drop(self.tree.step(Step::Pages(1))),
+            (PAGE_UP, _) => drop(self.tree.step(Step::Pages(-1))),
+            (PAGE_DOWN, _) => drop(self.tree.step(Step::Pages(1))),
             // Fields, lists and menus have a use of their own for the others.
-            (0x4a | 0x4d | 0x51 | 0x52, Some((_, kind)))
+            (HOME | END | DOWN | UP, Some((_, kind)))
                 if !matches!(kind, Kind::Field | Kind::Secret | Kind::List | Kind::Menu) =>
             {
                 self.tree.step(match code {
-                    0x4a => Step::Home,
-                    0x4d => Step::End,
-                    0x51 => Step::Lines(1),
+                    HOME => Step::Home,
+                    END => Step::End,
+                    DOWN => Step::Lines(1),
                     _ => Step::Lines(-1),
                 });
             }
-            (0x28 | 0x2c, Some((id, kind))) if !repeat => {
+            (RETURN | SPACE, Some((id, kind))) if !repeat => {
                 if kind == Kind::MenuItem {
                     self.keyboard_menu();
                 } else if let Some(action) = &self.controls.views[&id].click {
                     action()
                 }
             }
-            (0x52 | 0x51, _) => {
+            (UP | DOWN, _) => {
                 if let Some(id) = self.focused()
-                    && let Some(row) = self.tree.choose(code == 0x52)
+                    && let Some(row) = self.tree.choose(code == UP)
                     && let Some(selection) = &self.controls.views[&id].selected
                 {
                     selection.set(vec![row])

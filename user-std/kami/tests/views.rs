@@ -761,6 +761,74 @@ fn a_press_beside_a_divider_is_not_for_what_is_there() -> kami::Result<()> {
     assert_eq!(clicks.get(), 1);
     Ok(())
 }
+/// Which page is open is seen by itself, in dark colours too, and also while the tab has the focus.
+#[test]
+fn the_open_tab_looks_open() -> kami::Result<()> {
+    use sumi_gfx::appearance::{Appearance, Rgb};
+    let light = Appearance::new(1).snapshot();
+    let mut dark = (*light).clone();
+    (dark.theme.paper, dark.theme.face) = (Rgb(24, 24, 22), Rgb(52, 52, 48));
+    (dark.theme.ink, dark.theme.outline) = (Rgb(230, 230, 224), Rgb(210, 210, 204));
+    for env in [light, std::rc::Rc::new(dark)] {
+        let theme = env.theme;
+        let page = State::new(1);
+        let mut scene = Scene::new(move |_| {
+            let tab = |id| Tab::new(id, "Orders", page.binding());
+            Column::new((Row::new((tab(1), tab(2))).grow(0), Text::new("x").grow(1)))
+        });
+        scene.environment(env);
+        scene.update(300, 200, 1)?;
+        let mut look = |id: u64, focused: bool| {
+            // The focus is on this tab, or else on the other one.
+            let has_it = if focused { id } else { 3 - id };
+            scene.focus(scene.id(has_it).unwrap())?;
+            scene.update(300, 200, 1)?;
+            let mut pixels = vec![0; 300 * 200];
+            let format = sumi_gfx::Format::Opaque;
+            let mut c = kami::Canvas::new(&mut pixels, 300, 200, 300, 1, format).unwrap();
+            scene.paint(&mut c, true)?;
+            let r = scene.tree().bounds(scene.id(id).unwrap()).unwrap();
+            let row = |y: i32| {
+                let start = ((r.y + y) * 300 + r.x) as usize;
+                pixels[start..start + r.w as usize].to_vec()
+            };
+            kami::Result::Ok((0..r.h as i32).map(row).collect::<Vec<_>>())
+        };
+        let is = |px: &u32, color: Rgb| {
+            px & 0xffffff == sumi_gfx::Color::rgb(color).premultiplied() & 0xffffff
+        };
+        let count = |look: &[Vec<u32>], color| {
+            let all = look.iter().flatten();
+            all.filter(|px| is(px, color)).count()
+        };
+        // The line at the top of the open one, within the frame of the focus.
+        let lined = |look: &[Vec<u32>]| {
+            let mut inside = look[1..3].iter().flat_map(|row| &row[1..row.len() - 1]);
+            inside.all(|px| is(px, theme.ink))
+        };
+        let ringed = |look: &[Vec<u32>]| {
+            let sides = look.iter().flat_map(|row| [&row[0], &row[row.len() - 1]]);
+            let mut edge = sides.chain(&look[0]).chain(&look[look.len() - 1]);
+            edge.all(|px| is(px, theme.outline))
+        };
+        let (open, open_focused) = (look(1, false)?, look(1, true)?);
+        let (shut, shut_focused) = (look(2, false)?, look(2, true)?);
+        // Both have the same size, so no tab moves when another page opens.
+        let (high, wide) = (open.len(), open[0].len());
+        assert_eq!((high, wide), (shut.len(), shut[0].len()));
+        for open in [&open, &open_focused] {
+            assert!(count(open, theme.paper) > high * wide / 2);
+            assert!(lined(open));
+        }
+        for shut in [&shut, &shut_focused] {
+            assert!(count(shut, theme.face) > high * wide / 2);
+            assert!(!lined(shut));
+        }
+        assert!(!ringed(&open) && !ringed(&shut));
+        assert!(ringed(&open_focused) && ringed(&shut_focused));
+    }
+    Ok(())
+}
 #[test]
 fn a_tool_bar_leaves_an_unfinished_composition() -> kami::Result<()> {
     let text = State::new(String::new());
@@ -875,10 +943,10 @@ mod describing {
             .find(|n| n.states & state::PRIVATE != 0)
             .unwrap()
     }
-    /// A window that was laid out, of what `build` makes.
+    /// A window with a first picture of what `build` makes.
     fn window(size: (u32, u32), build: impl Fn() -> View + 'static) -> Scene {
         let mut scene = Scene::new(move |_| build());
-        scene.update(size.0, size.1, 1).unwrap();
+        show_at(&mut scene, size, 1).unwrap();
         scene
     }
     fn thing(name: &str) -> Thing {
@@ -1781,7 +1849,9 @@ mod describing {
             let mut scene = window((360, 400), move || {
                 let list = |key: u64, name: &str| {
                     let rows = vec![(1, name.to_owned())];
-                    let list = FileTree::new(rows, State::new(vec![1]).binding());
+                    // The private one is the only one where something is selected, or is not.
+                    let on = if open || key == 2 { vec![1] } else { vec![] };
+                    let list = FileTree::new(rows, State::new(on).binding());
                     list.key(key).label("Lines")
                 };
                 let margin = State::new("41 percent".to_owned());
@@ -2062,10 +2132,10 @@ mod describing {
                 scene.focus(scene.id(key).unwrap()).unwrap();
                 let s = describe(scene);
                 assert_eq!(s.commands[0].enabled, selected, "{key}");
-                // The subject may come with the first focus. A command follows no focus.
                 last = s.revision;
             }
-            assert!(last <= first + 1);
+            // Neither the subject nor a command follows the focus here.
+            assert_eq!(last, first);
         }
         // One that no view takes is the app's own, and can always be asked for.
         let mut app = with_paid(|| Text::new("x"));
@@ -2095,9 +2165,9 @@ mod describing {
                 Column::new((other, list.key(1)))
             });
             let scene = app.scene().unwrap();
-            scene.update(300, 200, 1).unwrap();
-            // Before the list has had the focus, what is selected in it is not meant.
-            assert!(describe(scene).commands[0].enabled);
+            show_at(scene, (300, 200), 1).unwrap();
+            // It is the only list, so this holds before it has had the focus too.
+            assert_eq!(describe(scene).commands[0].enabled, possible);
             scene.focus(scene.id(1).unwrap()).unwrap();
             assert_eq!(describe(scene).commands[0].enabled, possible);
         }
@@ -2249,6 +2319,288 @@ mod describing {
         scene.focus(scene.id(3).unwrap()).unwrap();
         scene.edit(Edit::Insert("p")).unwrap();
         assert!(!is_text(&mut scene));
+    }
+    struct Papers;
+    impl kami::table::Rows for Papers {
+        fn len(&self) -> usize {
+            3
+        }
+        fn version(&self) -> kami::table::Version {
+            thread_local!(static ONE: kami::table::Version = kami::table::Version::new());
+            ONE.with(|version| *version)
+        }
+        fn key(&self, at: usize) -> u64 {
+            1 + at as u64
+        }
+        fn row(&self, _: usize) -> kami::table::RowData {
+            Default::default()
+        }
+    }
+    /// Who comes back to a page sees the rows selected there, whatever has the focus.
+    #[test]
+    fn a_selection_is_this_without_the_focus_if_it_is_the_only_one() {
+        // The row that is selected in each of two lists and a private one, 0 for none, which list
+        // has the focus, and the row that is "this".
+        for (picked, focus, expected) in [
+            ([1, 0, 0], None, Some(1)),
+            ([0, 2, 0], None, Some(2)),
+            ([1, 2, 0], None, None),
+            ([1, 2, 0], Some(2), Some(2)),
+            ([1, 2, 0], Some(1), Some(1)),
+            // The focus is on one where nothing is selected.
+            ([1, 0, 0], Some(2), Some(1)),
+            ([0, 0, 0], Some(1), None),
+            // Nobody may hear of the private one, so it does not count as another either.
+            ([0, 0, 3], None, None),
+            ([1, 0, 3], None, Some(1)),
+            ([1, 0, 3], Some(3), Some(1)),
+        ] {
+            for table in [false, true] {
+                let mut scene = window((300, 600), move || {
+                    let list = |at: usize| {
+                        let on = Some(picked[at]).filter(|row| *row != 0).into_iter();
+                        let list = if table && at == 0 {
+                            let picked = State::new(kami::table::Picked {
+                                keys: on.collect(),
+                                ..Default::default()
+                            });
+                            let columns = vec![TableColumn::new(1, "Paper")];
+                            Table::new(columns, std::rc::Rc::new(Papers), picked.binding())
+                        } else {
+                            let rows = (1..=3).map(|row| (row, format!("Paper {row}")));
+                            FileTree::new(rows.collect(), State::new(on.collect()).binding())
+                        };
+                        list.key(1 + at as u64)
+                    };
+                    let go = Button::new("Go", || {}).key(9).autofocus(true);
+                    Column::new((go, list(0), list(1), Column::new(list(2)).private()))
+                });
+                if let Some(key) = focus {
+                    scene.focus(scene.id(key).unwrap()).unwrap();
+                }
+                // Afterwards it is the one that last had the focus.
+                for _ in 0..2 {
+                    let this = match describe(&mut scene).subject {
+                        Subject::Items { items, .. } => Some(items[0].key),
+                        _ => None,
+                    };
+                    assert_eq!(this, expected, "{picked:?} {focus:?} {table}");
+                    scene.focus(scene.id(9).unwrap()).unwrap()
+                }
+            }
+        }
+    }
+    /// Nobody may be told "this" of rows that the person never had on the screen.
+    #[test]
+    fn a_list_that_was_never_seen_is_not_this() {
+        // Where the list is: below 60 texts, or squeezed to nothing.
+        for squeezed in [false, true] {
+            // Whether another list with a selected row is in view.
+            for other in [false, true] {
+                let mut app = with_paid(move || {
+                    let list = |name: &str, key| {
+                        let rows = vec![(key, name.to_owned())];
+                        let list = FileTree::new(rows, State::new(vec![key]).binding());
+                        // What is selected in either cannot be paid, but the button could do it.
+                        list.key(key).on_command(paid(), |_| false, |_| {})
+                    };
+                    let mut all = vec![Text::new("x").on_command(paid(), |_| true, |_| {})];
+                    if other {
+                        all.push(list("Ink", 2))
+                    }
+                    let texts = (0..60).map(|_| Text::new("x"));
+                    if squeezed {
+                        all.extend(texts);
+                        all.push(list("Paper", 1))
+                    } else {
+                        let texts: Vec<_> = texts.collect();
+                        let inside = (Column::new(texts), list("Paper", 1));
+                        all.push(Scroll::new(inside).key(3).grow(1));
+                    }
+                    Column::new(all)
+                });
+                let scene = app.scene().unwrap();
+                show_at(scene, (300, 300), 1).unwrap();
+                let this = |scene: &mut Scene| {
+                    let s = describe(scene);
+                    let key = match s.subject {
+                        Subject::Items { items, .. } => Some(items[0].key),
+                        _ => None,
+                    };
+                    assert_eq!(s.commands[0].enabled, key.is_none());
+                    key
+                };
+                let r = scene.tree().bounds(scene.id(1).unwrap()).unwrap();
+                assert!(r.w == 0 || r.h == 0, "{squeezed}: {r:?}");
+                // It does not make two of the one in view either.
+                let before = other.then_some(2);
+                assert_eq!(this(scene), before, "{squeezed} {other}");
+                if squeezed {
+                    continue;
+                }
+                // Asking does not show it. It counts once it was in a picture, and then there can be
+                // two, wherever they are scrolled to.
+                let area = scene.id(3).unwrap();
+                scene.focus(area).unwrap();
+                scene.key(kami::keys::END, 0, false);
+                assert_eq!(this(scene), before, "{other}");
+                show_at(scene, (300, 300), 1).unwrap();
+                let seen = (!other).then_some(1);
+                assert_eq!(this(scene), seen, "{other}");
+                scene.key(kami::keys::HOME, 0, false);
+                show_at(scene, (300, 300), 1).unwrap();
+                assert_eq!(this(scene), seen, "{other}");
+                // The focus tells which one is meant.
+                scene.focus(scene.id(1).unwrap()).unwrap();
+                assert_eq!(this(scene), Some(1), "{other}");
+            }
+        }
+    }
+    /// The answer to a request names the revision, so that must not go up while nothing changes.
+    #[test]
+    fn scrolling_sizes_and_private_parts_do_not_change_this() {
+        let list = |name: &str| {
+            FileTree::new(vec![(1, name.to_owned())], State::new(vec![1]).binding()).label(name)
+        };
+        // Notes that nobody hears of push the list out of the window and let it come back.
+        let notes = State::new(1);
+        let many = notes.clone();
+        let mut scene = window((300, 200), move || {
+            let notes = (0..many.get()).map(|_| Text::new("margin"));
+            Column::new((
+                Column::new(notes.collect::<Vec<_>>()).private(),
+                list("Ink").key(1),
+            ))
+        });
+        let before = describe(&mut scene);
+        assert!(matches!(before.subject, Subject::Items { .. }));
+        for many in [40, 1, 40] {
+            notes.set(many);
+            show_at(&mut scene, (300, 200), 1).unwrap();
+            let r = scene.tree().bounds(scene.id(1).unwrap()).unwrap();
+            assert_eq!(r.h == 0, many == 40);
+            let now = describe(&mut scene);
+            assert_eq!((now.revision, &now.subject), (1, &before.subject), "{many}");
+        }
+        // Two lists that are never in view together.
+        let mut scene = window((300, 200), move || {
+            let texts = (0..60).map(|_| Text::new("x"));
+            Scroll::new((
+                list("Ink"),
+                Column::new(texts.collect::<Vec<_>>()),
+                list("Paper"),
+            ))
+            .key(1)
+        });
+        let first = describe(&mut scene);
+        assert!(matches!(first.subject, Subject::Items { .. }));
+        scene.focus(scene.id(1).unwrap()).unwrap();
+        // The second one comes into view for the first time. After that nothing changes it.
+        for (key, height) in [
+            (kami::keys::END, 200),
+            (kami::keys::HOME, 200),
+            (kami::keys::HOME, 9_000),
+            (kami::keys::END, 60),
+        ] {
+            scene.key(key, 0, false);
+            show_at(&mut scene, (300, height), 1).unwrap();
+            let now = describe(&mut scene);
+            assert_eq!(
+                (now.revision, now.subject),
+                (2, Subject::Nothing),
+                "{height}"
+            );
+        }
+    }
+    /// Who leaves a page and comes back sees another list, though it has the same rows.
+    #[test]
+    fn a_page_that_comes_back_was_not_seen_yet() {
+        let page = State::new(1);
+        let open = page.clone();
+        let mut scene = window((300, 200), move || {
+            let rows = FileTree::new(vec![(1, "Ink".into())], State::new(vec![1]).binding());
+            if open.get() == 1 {
+                rows.key(1)
+            } else {
+                Text::new("Notes").key(2)
+            }
+        });
+        let this = |scene: &mut Scene| matches!(describe(scene).subject, Subject::Items { .. });
+        assert!(this(&mut scene));
+        for (number, shown) in [(2, false), (1, true)] {
+            page.set(number);
+            assert!(!this(&mut scene), "{number}");
+            show_at(&mut scene, (300, 200), 1).unwrap();
+            assert_eq!(this(&mut scene), shown, "{number}");
+        }
+    }
+    /// The person selected a text and then went to a list where nothing is selected.
+    #[test]
+    fn a_text_goes_before_the_rows_of_a_list_that_had_no_focus() {
+        let mut scene = window((300, 400), || {
+            let list = |on| FileTree::new(vec![(1, "Ink".into())], State::new(on).binding());
+            let name = State::new("North".to_owned());
+            Column::new((
+                TextEditor::new(name.binding()).key(1),
+                list(vec![1]),
+                list(vec![]).key(2),
+            ))
+        });
+        scene.focus(scene.id(1).unwrap()).unwrap();
+        scene.edit(Edit::SelectAll).unwrap();
+        for key in [1, 2] {
+            scene.focus(scene.id(key).unwrap()).unwrap();
+            let this = describe(&mut scene).subject;
+            assert!(matches!(this, Subject::Text { .. }), "{key}")
+        }
+    }
+    /// The name of a row around choices is the question that they answer.
+    #[test]
+    fn choices_stand_under_their_question() {
+        let by = State::new(1);
+        let mut scene = window((300, 200), move || {
+            let choice = |name, id| Radio::new(name, id, by.binding());
+            let choices = Row::new((choice("Paper", 1), choice("Card", 2)));
+            Column::new((Text::new("Print on"), choices.label("Print on")))
+        });
+        assert_eq!(
+            contents(&mut scene),
+            "contents:\n  text \"Print on\"\n  group \"Print on\"\n    \
+             choice \"Paper\", on\n    choice \"Card\", off\n"
+        );
+        // The name is for readers, and is not shown.
+        let drawn = show(&mut scene, 1).unwrap().0;
+        assert_eq!(drawn.iter().filter(|text| *text == "Print on").count(), 1);
+    }
+    #[test]
+    fn what_the_description_shows_can_be_clicked() {
+        use kami::keys::CTRL;
+        let picked = State::new(kami::table::Picked::default());
+        let rows = picked.clone();
+        let mut scene = window((300, 300), move || {
+            let columns = vec![TableColumn::new(1, "Paper")];
+            let below: Vec<_> = (0..20).map(|_| Text::new("x")).collect();
+            Column::new((
+                Table::new(columns, std::rc::Rc::new(Papers), rows.binding()),
+                Scroll::new((Column::new(below), Button::new("Go", || {}))).grow(1),
+            ))
+        });
+        for scale in [1, 2] {
+            scene.update(300, 300, scale).unwrap();
+            let row = |s: &Snapshot, key| {
+                let mut rows = s.nodes.iter().filter(|n| n.role == Role::Row);
+                rows.find(|n| n.key == Some(key)).unwrap().clone()
+            };
+            let s = describe(&mut scene);
+            scene.click(&row(&s, 2), 0).unwrap();
+            assert_eq!(picked.get().keys, [2].into(), "{scale}");
+            let s = describe(&mut scene);
+            scene.click(&row(&s, 1), CTRL).unwrap();
+            assert_eq!(picked.get().keys, [1, 2].into(), "{scale}");
+        }
+        // It is below what can be seen, and a click does not scroll.
+        let s = describe(&mut scene);
+        assert!(scene.click(node(&s, "Go"), 0).is_err());
     }
     #[test]
     fn the_subject_is_asked_for_only_on_request() {

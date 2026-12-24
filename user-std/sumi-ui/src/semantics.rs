@@ -41,8 +41,6 @@ pub struct About {
     pub required: bool,
     pub busy: bool,
     pub read_only: bool,
-    /// This button is a tab, and whether its page is the one that is shown.
-    pub tab: Option<bool>,
     /// What a drawing shows.
     pub parts: Vec<Drawn>,
 }
@@ -449,7 +447,7 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
             Kind::Progress => node.value = Some(format!("{}%", n.progress)),
             Kind::Checkbox | Kind::Radio => node.states |= when(n.checked, state::CHECKED),
             Kind::Button | Kind::MenuItem => {
-                if let Some(selected) = about.tab {
+                if let Some(selected) = n.tab {
                     node.role = Role::Tab;
                     node.states |= when(selected, state::SELECTED)
                 } else {
@@ -608,7 +606,9 @@ impl Tree {
     /// counts where in the field that is. It stays for places on the screen, sizes, scrolling and
     /// the order of rows, also of the selected ones, and for all that is in a private part. That
     /// such a part comes, goes or moves among the others counts. A focus move counts only if it
-    /// changes the subject.
+    /// changes the subject. There is one exception: the first time that a list or table with a
+    /// selection is shown in a picture, it can become the subject, or be one too many for that, see
+    /// [`selected_in`](Self::selected_in).
     ///
     /// What is out of sight comes after what is on screen, and its texts are only counted.
     pub fn describe(
@@ -679,17 +679,32 @@ impl Tree {
     /// The element whose selection "this" is, if the app does not say so itself. Of the list or
     /// table and the field that last had the focus it is the later one, or if nothing is selected
     /// in that, the other one.
+    ///
+    /// If that is no list or table, the only one with something selected takes its place, of those
+    /// that were shown in a picture since they are in the window. If there are several, only the
+    /// focus can tell which one a person means. One that was never shown is not what they mean. Whether it is in view now does not count, or "this" would change by scrolling.
     pub fn selected_in(&self, names: &Names) -> Option<Id> {
-        let list = self.last_list.filter(|id| self.tells(names, *id));
-        let list = list.filter(|id| {
-            let n = &self.nodes[id];
-            let table = n.table.as_ref();
-            table.is_some_and(|t| t.picked_keys().next().is_some())
-                || n.rows.iter().any(|(key, _)| n.is_selected(*key))
+        let selects = |(id, n): &(&Id, &super::Node)| {
+            // Of a private table nothing may be asked, so this comes first.
+            matches!(n.kind, Kind::List | Kind::Table)
+                && self.tells(names, **id)
+                && match &n.table {
+                    Some(table) => table.picked_keys().next().is_some(),
+                    None => n.rows.iter().any(|(key, _)| n.is_selected(*key)),
+                }
+        };
+        let last = self.last_list.and_then(|id| self.nodes.get_key_value(&id));
+        let last = last.filter(selects).map(|(id, _)| *id);
+        let list = last.or_else(|| {
+            let shown = |(id, _): &(&Id, &super::Node)| self.was_shown(**id);
+            let mut lists = self.nodes.iter().filter(shown).filter(selects);
+            let (only, _) = lists.next()?;
+            lists.next().is_none().then_some(*only)
         });
         let field = self.last_field.filter(|id| self.tells(names, *id));
         let field = field.filter(|id| self.selection(*id).is_some());
-        if self.field_later {
+        // The person was in the field, and in the only list perhaps never.
+        if self.field_later || last.is_none() {
             field.or(list)
         } else {
             list.or(field)
@@ -965,6 +980,69 @@ mod tests {
         tree.layout(w, h, 1, &Appearance::new(1).snapshot())
             .unwrap()
     }
+    fn picture(t: &Tree, s: &sumi_gfx::appearance::Snapshot, scale: u8) -> Vec<u32> {
+        use sumi_gfx::{Canvas, Format, text::Text};
+        let points = t.viewport;
+        let (w, h) = (points.w * u32::from(scale), points.h * u32::from(scale));
+        let mut px = vec![0; (w * h) as usize];
+        let mut c = Canvas::new(&mut px, w, h, w as usize, scale, Format::Opaque).unwrap();
+        t.paint(&mut c, &mut Text::default(), s, true, |_, _, _| {})
+            .unwrap();
+        px
+    }
+    /// As when the app draws something that cannot be drawn, after the list.
+    #[test]
+    fn a_list_in_a_picture_that_was_not_finished_is_not_this() {
+        let s = Appearance::new(1).snapshot();
+        let mut t = two_of_each();
+        t.highlight(10, &[7]).unwrap();
+        let name = std::mem::replace(&mut t.nodes.get_mut(&12).unwrap().label, "\n".into());
+        let mut px = vec![0; 300 * 400];
+        let mut c =
+            sumi_gfx::Canvas::new(&mut px, 300, 400, 300, 1, sumi_gfx::Format::Opaque).unwrap();
+        let mut text = sumi_gfx::text::Text::default();
+        let painted = t.paint(&mut c, &mut text, &s, true, |_, _, _| {});
+        assert_eq!(painted, Err(crate::Error::Text));
+        assert_eq!(described(&t).subject, Subject::Nothing);
+        t.nodes.get_mut(&12).unwrap().label = name;
+        picture(&t, &s, 1);
+        assert!(matches!(described(&t).subject, Subject::Items { .. }));
+    }
+    /// Once a list was on screen, no other picture takes that back.
+    #[test]
+    fn what_becomes_of_a_picture_decides_whether_its_lists_were_seen() {
+        let s = Appearance::new(1).snapshot();
+        for (sent, ended, known) in [
+            (false, None, false),
+            (true, None, false),
+            (true, Some(false), false),
+            (true, Some(true), true),
+        ] {
+            let mut t = two_of_each();
+            t.highlight(10, &[7]).unwrap();
+            t.show(10, false).unwrap();
+            let paint = |t: &mut Tree, sent, ended: Option<bool>| {
+                lay_out(t, (300, 400));
+                picture(t, &s, 1);
+                if sent {
+                    t.picture_sent()
+                } else {
+                    t.picture_refused()
+                }
+                if let Some(shown) = ended {
+                    t.picture_ended(shown)
+                }
+                described(t).subject != Subject::Nothing
+            };
+            assert!(!paint(&mut t, true, Some(true)));
+            t.show(10, true).unwrap();
+            assert_eq!(paint(&mut t, sent, ended), known);
+            t.picture_ended(true);
+            for (sent, ended) in [(true, Some(true)), (true, Some(false)), (false, None)] {
+                assert!(paint(&mut t, sent, ended))
+            }
+        }
+    }
     /// An app that says nothing of the window as a whole.
     fn nothing(_: &Names) -> Whole {
         Whole::default()
@@ -1022,7 +1100,6 @@ mod tests {
                 required: id == 2,
                 busy: true,
                 read_only: true,
-                tab: Some(true),
                 parts: vec![Drawn::default()],
             }
         };
@@ -1506,11 +1583,19 @@ mod tests {
             assert_eq!(s.check(), Ok(()));
             s.subject
         };
-        // What is selected in a list counts from when the person was there.
+        // In the order of the rows, without the one that is gone.
+        let items = Subject::Items {
+            node: 2,
+            total: 2,
+            items: vec![item(7, "Ink"), item(9, "Glue")],
+        };
+        // The only list counts before the person was there, but not before they could see it.
         t.highlight(10, &[9, 7, 44]).unwrap();
         assert_eq!(subject(&t), Subject::Nothing);
+        picture(&t, &Appearance::new(1).snapshot(), 1);
+        assert_eq!(subject(&t), items);
         t.focus(11).unwrap();
-        assert_eq!(subject(&t), Subject::Nothing);
+        assert_eq!(subject(&t), items);
         t.edit(crate::Edit::SelectAll).unwrap();
         let text = Subject::Text {
             node: 3,
@@ -1519,12 +1604,6 @@ mod tests {
         };
         assert_eq!(subject(&t), text);
         t.focus(10).unwrap();
-        // In the order of the rows, without the one that is gone.
-        let items = Subject::Items {
-            node: 2,
-            total: 2,
-            items: vec![item(7, "Ink"), item(9, "Glue")],
-        };
         assert_eq!(subject(&t), items);
         // The later one counts. If nothing is selected there, as in a field for searching, the
         // other one does.

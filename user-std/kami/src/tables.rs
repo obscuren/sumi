@@ -1,11 +1,7 @@
 //! What a press and a key do in a table. As everywhere, a press is for what the person saw, see
 //! [`seen`]: a row or a column goes by its key, wherever that is by now.
-use super::*;
-use sumi_proto::screen::mods;
+use super::{keys::*, *};
 use sumi_ui::table::Pick;
-
-const RETURN: u16 = 0x28;
-const SPACE: u16 = 0x2c;
 
 /// Show the row that the keys go on from, if the app has selected another one than the table had.
 pub(crate) fn show_picked(tree: &mut Tree, old: &Tree, id: Id) {
@@ -105,10 +101,10 @@ impl Scene {
         let Some(id) = self.focused().filter(is_table) else {
             return false;
         };
-        if held & !(mods::SHIFT | mods::CTRL) != 0 {
+        if held & !(SHIFT | CTRL) != 0 {
             return false;
         }
-        let ctrl = held & mods::CTRL != 0;
+        let ctrl = held & CTRL != 0;
         let column = self.tree.focused_column();
         // A row of the page before stays.
         let page = self.tree.rows_in_view(id).map_or(1, |n| (n - 1).max(1)) as isize;
@@ -143,12 +139,12 @@ impl Scene {
                 }
                 return true;
             }
-            (0x52, _) => -1,
-            (0x51, _) => 1,
-            (0x4b, _) => -page,
-            (0x4e, _) => page,
-            (0x4a, _) => isize::MIN,
-            (0x4d, _) => isize::MAX,
+            (UP, _) => -1,
+            (DOWN, _) => 1,
+            (PAGE_UP, _) => -page,
+            (PAGE_DOWN, _) => page,
+            (HOME, _) => isize::MIN,
+            (END, _) => isize::MAX,
             _ => return false,
         };
         if column.is_some() {
@@ -161,9 +157,9 @@ impl Scene {
 }
 /// What the modifier keys mean for the selection. Shift counts for more than Ctrl.
 fn how(held: u16) -> Pick {
-    if held & mods::SHIFT != 0 {
+    if held & SHIFT != 0 {
         Pick::Extend
-    } else if held & mods::CTRL != 0 {
+    } else if held & CTRL != 0 {
         Pick::Toggle
     } else {
         Pick::Only

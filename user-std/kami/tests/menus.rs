@@ -40,11 +40,9 @@ fn m1_tree_and_inactive_tab_address_the_clicked_item() -> kami::Result<()> {
         let a = target.clone();
         let b = target.clone();
         Column::new((
-            Tab::new(2, "Second", tab.binding()).on_command(
-                Command::Close,
-                |_| true,
-                move |v| a.set(v),
-            ),
+            Tab::new(2, "Second", tab.binding())
+                .context_menu(Menu::standard_document)
+                .on_command(Command::Close, |_| true, move |v| a.set(v)),
             FileTree::new(
                 vec![(10, "A".into()), (20, "B".into()), (30, "C".into())],
                 sel.binding(),
@@ -71,10 +69,30 @@ fn m1_tree_and_inactive_tab_address_the_clicked_item() -> kami::Result<()> {
     }
     let tab = s.tree().bounds(s.id(2).unwrap()).unwrap();
     right(&mut s, tab.x + 3, tab.y + 3);
+    // Those that this tab does not take are there and grey.
+    let rows = s
+        .menu_rows()
+        .into_iter()
+        .map(|row| (row.label, row.enabled));
+    let shown = [("Save", false), ("Close", true), ("Close Others", false)];
+    assert!(rows.eq(shown.map(|(label, on)| (label.to_owned(), on))));
     s.menu_key(MenuKey::Enter).unwrap();
     assert_eq!(item.get(), Some(2));
     assert_eq!(active.get(), 1);
     assert_eq!(s.focused(), Some(id));
+    Ok(())
+}
+/// Most tabs are pages of a window, which can be neither saved nor closed.
+#[test]
+fn a_tab_has_no_menu_of_its_own() -> kami::Result<()> {
+    let mut s = Scene::new(|_| Tab::new(2, "Orders", State::new(2).binding()));
+    s.update(400, 300, 1)?;
+    let id = s.id(2).unwrap();
+    let r = s.tree().bounds(id).unwrap();
+    right(&mut s, r.x + 3, r.y + 3);
+    assert!(s.menu_rows().is_empty());
+    s.focus(id)?;
+    assert!(!s.keyboard_menu());
     Ok(())
 }
 #[test]

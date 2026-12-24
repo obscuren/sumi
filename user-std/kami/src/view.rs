@@ -215,7 +215,8 @@ impl View {
         self.readonly = yes;
         self
     }
-    /// Handle a focused key press (HID code, modifiers, repeat).
+    /// Handle a focused key press: the key and the modifiers, see [`keys`](crate::keys), and whether
+    /// it is held down and repeats.
     /// Return true to suppress Kami's default key action.
     pub fn on_key(mut self, handler: impl Fn(u16, u16, bool) -> bool + 'static) -> Self {
         self.key_handler = Some(Box::new(handler));
@@ -632,6 +633,29 @@ impl Checkbox {
 pub struct Radio;
 #[allow(clippy::new_ret_no_self)]
 impl Radio {
+    /// One answer to a question. The app keeps in `group` which one is chosen. Put the choices of a
+    /// question in a [`Row`] or [`Column`] of their own, and give that the question as its
+    /// [`label`](View::label). It is not shown, so a person needs a [`Text`] too, but whoever hears
+    /// the window then knows what the choices are for.
+    ///
+    /// ```
+    /// use kami::prelude::*;
+    /// # use kami::semantics::{Surface, text};
+    /// # let window = Surface { session: 1, generation: 1, window: 1 };
+    /// let print_on = State::new(1);
+    /// let mut scene = Scene::new(move |_| {
+    ///     let choice = |name, id| Radio::new(name, id, print_on.binding());
+    ///     let choices = Row::new((choice("Paper", 1), choice("Card", 2))).grow(0);
+    ///     Column::new((Text::new("Print on"), choices.label("Print on")))
+    /// });
+    /// scene.update(400, 300, 1)?;
+    /// assert_eq!(
+    ///     text("Shop", "Order", &scene.describe(window)?).contents,
+    ///     "contents:\n  text \"Print on\"\n  group \"Print on\"\n    \
+    ///      choice \"Paper\", on\n    choice \"Card\", off\n",
+    /// );
+    /// # Ok::<(), kami::Error>(())
+    /// ```
     pub fn new(label: impl Into<String>, choice: Id, group: Binding<Id>) -> View {
         let mut v = View::new(Kind::Radio).label(label);
         v.checked = group.get() == choice;
@@ -681,7 +705,7 @@ container!(
     /// [`label`](View::label) is its name for a reader, and is not shown.
     ///
     /// ```
-    /// use kami::prelude::*;
+    /// use kami::{keys, prelude::*};
     ///
     /// let asks = State::new(false);
     /// let open = asks.clone();
@@ -696,10 +720,10 @@ container!(
     /// });
     /// scene.update(300, 200, 1)?;
     /// scene.focus(scene.id(1).unwrap())?;
-    /// scene.key(0x28, 0, false); // Return
+    /// scene.key(keys::RETURN, 0, false);
     /// scene.update(300, 200, 1)?;
     /// assert_eq!(scene.focused(), scene.id(2));
-    /// scene.key(0x28, 0, false);
+    /// scene.key(keys::RETURN, 0, false);
     /// scene.update(300, 200, 1)?;
     /// assert_eq!(scene.focused(), scene.id(1));
     /// # Ok::<(), kami::Error>(())
@@ -776,15 +800,36 @@ impl FileTree {
 }
 #[allow(clippy::new_ret_no_self)]
 impl Tab {
+    /// The name of a page, which opens the page. `active` has the number of the open one, and that
+    /// tab looks open and is described as `selected`. The app puts the page below the tabs itself.
+    ///
+    /// It has no menu. For a document that can be saved and closed, give it one with
+    /// `.context_menu(Menu::standard_document)`, and take the commands with
+    /// [`on_command`](View::on_command).
+    ///
+    /// ```
+    /// use kami::prelude::*;
+    ///
+    /// let page = State::new(1);
+    /// let open = page.clone();
+    /// let mut scene = Scene::new(move |_| {
+    ///     let tab = |id, name| Tab::new(id, name, open.binding());
+    ///     let text = if open.get() == 1 { "5 orders" } else { "2 customers" };
+    ///     let tabs = Row::new((tab(1, "Orders"), tab(2, "Customers"))).grow(0);
+    ///     Column::new((tabs, Text::new(text).grow(1)))
+    /// });
+    /// scene.update(300, 200, 1)?;
+    /// let tab = scene.id(2).unwrap();
+    /// scene.focus(tab)?;
+    /// scene.key(kami::keys::SPACE, 0, false);
+    /// assert_eq!(page.get(), 2);
+    /// # Ok::<(), kami::Error>(())
+    /// ```
     pub fn new(id: Id, title: impl Into<String>, active: Binding<Id>) -> View {
         let open = active.get() == id;
         let mut v = Button::new(title, move || active.set(id));
         v.tab = Some(id);
         v.checked = open;
-        v.key(id).context_menu(|m| {
-            m.command(Command::Save)
-                .command(Command::Close)
-                .command(Command::Custom("kami.close-others".into()))
-        })
+        v.key(id)
     }
 }

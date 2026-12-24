@@ -257,6 +257,16 @@ impl Tree {
                         )?
                     }
                     Kind::Status(status) => draw(c, &n.label, r.x, y, rgb(status.color()))?,
+                    Kind::Button if n.tab == Some(true) => {
+                        let w = width(&n.label)? as u32;
+                        c.fill(r, rgb(theme.paper));
+                        c.bevel(r, light, dark);
+                        // Within the edge, so that the frame of the focus leaves it in sight.
+                        let inner = r.w.saturating_sub(2);
+                        c.fill(Rect::new(r.x + 1, r.y + 1, inner, 2), ink);
+                        let x = r.x + r.w.saturating_sub(w) as i32 / 2;
+                        draw(c, &n.label, x, y, ink)?
+                    }
                     Kind::Button | Kind::MenuItem | Kind::Label => {
                         let w = width(&n.label)? as u32;
                         let mut x = r.x + s.locale.leading(r.w, w, 0) as i32;

@@ -143,10 +143,7 @@ impl Page {
         let table = Table::new(columns, self.orders.get(), self.picked.binding())
             .label("Orders")
             .sorted(self.by.binding())
-            .on_sort(move |by| orders.update(|all| Rc::make_mut(all).sort(by)))
-            // Without the focus the selected orders would not count as what "this" is, when one
-            // comes back from another page.
-            .autofocus(true);
+            .on_sort(move |by| orders.update(|all| Rc::make_mut(all).sort(by)));
         Column::new((
             Split::at((table, self.details()), self.share.binding()),
             self.status(),
@@ -219,7 +216,7 @@ mod tests {
         let scene = app.scene().unwrap();
         scene.update(w, h, 1).unwrap();
         let mut pixels = vec![0; (w * h) as usize];
-        let format = sumi_gfx::Format::Opaque;
+        let format = kami::Format::Opaque;
         let mut canvas = kami::Canvas::new(&mut pixels, w, h, w as usize, 1, format).unwrap();
         scene.paint(&mut canvas, true).unwrap();
         println!("{} rows read, {:?}", READ.get(), start.elapsed());

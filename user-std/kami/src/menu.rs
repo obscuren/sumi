@@ -43,6 +43,13 @@ enum Entry {
     Group(String, Menu),
 }
 impl Menu {
+    /// Save, Close and Close Others, for the [`Tab`] of a document. Each stays grey until the tab
+    /// takes the command with [`on_command`](View::on_command).
+    pub fn standard_document(self) -> Self {
+        self.command(Command::Save)
+            .command(Command::Close)
+            .command(Command::Custom("kami.close-others".into()))
+    }
     pub fn standard_editing(self) -> Self {
         use Command::*;
         self.command(Undo)
@@ -875,6 +882,40 @@ impl Scene {
         self.place()?;
         let seen = self.look(x, y);
         self.button(&seen, secondary, down, mods)
+    }
+    /// Click an element, a row or the name of a column that [`describe`](Self::describe) gave, as the
+    /// first mouse button does it: in the middle of what is in view of it. So it is for what is there
+    /// now, and if the window has changed since, describe it again first. `mods` are the modifier
+    /// keys held, see [`keys`]. Something out of sight cannot be clicked, which is an error.
+    ///
+    /// As with a real click, `Ok` does not mean that the element got it. A dialog in front or an open
+    /// menu takes it, and in a closed window nothing does.
+    ///
+    /// ```
+    /// use kami::{prelude::*, semantics::{Role, Surface}};
+    ///
+    /// let sent = State::new(false);
+    /// let on = sent.clone();
+    /// let mut scene = Scene::new(move |_| {
+    ///     let on = on.clone();
+    ///     Column::new((Text::new("Order 1042"), Button::new("Send", move || on.set(true))))
+    /// });
+    /// scene.update(300, 200, 1)?;
+    /// let window = scene.describe(Surface { session: 1, generation: 1, window: 1 })?;
+    /// let mut nodes = window.nodes.iter();
+    /// let send = nodes.find(|n| n.role == Role::Button && n.label == "Send").unwrap();
+    /// scene.click(send, 0)?;
+    /// assert!(sent.get());
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn click(&mut self, node: &semantics::Node, mods: u16) -> Result<()> {
+        let r = node.bounds.ok_or(sumi_ui::Error::Inactive)?;
+        let middle = |start: u32, size: u32| i32::try_from(start.saturating_add(size / 2));
+        let (Ok(x), Ok(y)) = (middle(r.x, r.w), middle(r.y, r.h)) else {
+            return Err(sumi_ui::Error::Invalid.into());
+        };
+        self.pointer_with(x, y, false, true, mods)?;
+        self.pointer_with(x, y, false, false, mods)
     }
     /// A button went down or up at a point of the window that the person saw.
     pub(crate) fn button(

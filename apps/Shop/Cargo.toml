@@ -21,8 +21,5 @@ sumi = { path = "../../user-std/sumi" }
 kami = { path = "../../user-std/kami" }
 sumi-gfx = { path = "../../user-std/sumi-gfx" }
 
-[dev-dependencies]
-sumi-proto = { path = "../../crates/sumi-proto" }
-
 [profile.release]
 panic = "abort"

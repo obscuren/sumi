@@ -147,6 +147,7 @@ pub struct Node {
     progress: u8,
     default_button: bool,
     latched: bool,
+    tab: Option<bool>,
     grow: u8,
     enabled: bool,
     interactive_canvas: bool,
@@ -190,6 +191,7 @@ impl Node {
             progress: 0,
             default_button: false,
             latched: false,
+            tab: None,
             grow: 0,
             enabled: true,
             interactive_canvas: false,
@@ -267,6 +269,12 @@ impl Node {
         self.latched = value;
         self
     }
+    /// This button is the tab of a page, and whether that page is the open one. An open tab looks
+    /// like the page and not like a button.
+    pub fn tab(mut self, open: Option<bool>) -> Self {
+        self.tab = open;
+        self
+    }
     pub fn grow(mut self, weight: u8) -> Self {
         self.grow = weight;
         self
@@ -315,7 +323,8 @@ pub struct Tree {
     /// [`focused_column`](Self::focused_column), as the columns can be other ones by now.
     column: Option<Id>,
     /// The list or table and the field that last had the focus and were not private then. What is
-    /// selected there stays "this" while the person goes to a button.
+    /// selected there stays "this" while the person goes to a button. If something is selected in
+    /// several lists they decide, see [`selected_in`](Self::selected_in).
     last_list: Option<Id>,
     last_field: Option<Id>,
     /// Which of the two had it later.

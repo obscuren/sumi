@@ -907,6 +907,40 @@ fn rows_that_go_with_a_selected_one_are_not_selected_any_more() {
     assert_eq!(desk.picks(), []);
     assert!(!desk.scene.update(300, 400, 1).unwrap())
 }
+/// The last build that there may be is the one that takes the last row away, and it changes
+/// something else too.
+#[test]
+fn what_the_last_build_changes_is_shown() {
+    let first = State::new(Desk::rows([1, 2]));
+    let picked: Vec<_> = (0..8).map(|_| State::new(one(1))).collect();
+    let note = State::new("some".to_owned());
+    let (rows, all, says) = (first.clone(), picked.clone(), note.clone());
+    let (some, none) = (Desk::rows([1]), Desk::rows([]));
+    let mut scene = Scene::new(move |_| {
+        let mut views = vec![Text::new(says.get())];
+        let mut shown = rows.get();
+        // Each table has rows only while row 1 of the one above is selected.
+        for picked in &all {
+            let column = TableColumn::new(CUSTOMER, "Customer");
+            views.push(Table::new(vec![column], shown, picked.binding()));
+            let there = picked.get().keys.contains(&1);
+            shown = if there { &some } else { &none }.clone();
+        }
+        if shown.list.is_empty() {
+            says.set("none".into())
+        }
+        Column::new(views)
+    });
+    scene.update(300, 900, 1).unwrap();
+    first.update(|all| *all = Desk::rows([2]));
+    scene.update(300, 900, 1).unwrap();
+    assert!(picked.iter().all(|p| p.get() == Picked::default()));
+    assert_eq!(note.get(), "none");
+    // The text was read before it changed, so it needs one more.
+    scene.update(300, 900, 1).unwrap();
+    let said = printed("Shop", "Orders", &describe(&mut scene)).contents;
+    assert!(said.contains("text \"none\""), "{said}")
+}
 /// This is a mistake of the app, but its window still works.
 #[test]
 fn an_app_that_selects_a_row_that_is_gone_again_and_again_does_not_hang() {

@@ -6,7 +6,13 @@ use super::*;
 type Row = (Rect, Id);
 /// The rows of each list and table that could be seen.
 type Rows = BTreeMap<Id, Vec<Row>>;
-type Picture = Rc<Rows>;
+struct Shown {
+    rows: Rows,
+    /// The lists and tables that a person has seen when this picture is on screen: those in it, and
+    /// those in the ones before that are still in the window.
+    lists: BTreeSet<Id>,
+}
+type Picture = Rc<Shown>;
 /// Where two pictures show the same row.
 fn same(a: &Rows, b: &Rows) -> Rows {
     let rows = |a: &[Row], b: &[Row]| -> Vec<Row> {
@@ -36,6 +42,14 @@ pub(super) struct Pictures {
     /// of a picture, the painted one counts.
     shown: Option<Picture>,
 }
+impl Pictures {
+    /// What a person has seen for certain. One that is on its way may never come on screen.
+    fn seen(&self) -> Option<Picture> {
+        let painted = self.painted.borrow().clone();
+        let untold = painted.filter(|_| self.sent.is_none());
+        self.shown.clone().or(untold)
+    }
+}
 impl Tree {
     /// The rows of a list or table that can be seen, as they were last laid out.
     fn rows_seen(&self, id: Id) -> Option<Vec<Row>> {
@@ -51,14 +65,26 @@ impl Tree {
     /// Keep what these elements show of their rows.
     pub(super) fn picture_painted(&self, seen: &[Id]) {
         let rows = |id: &Id| Some((*id, self.rows_seen(*id)?));
-        let picture = seen.iter().filter_map(rows).collect();
-        *self.pictures.painted.borrow_mut() = Some(Rc::new(picture))
+        let rows: Rows = seen.iter().filter_map(rows).collect();
+        let before = self.pictures.seen();
+        let before = before.iter().flat_map(|picture| &picture.lists);
+        let still = before.filter(|id| self.nodes.contains_key(id));
+        let lists = still.chain(rows.keys()).copied().collect();
+        *self.pictures.painted.borrow_mut() = Some(Rc::new(Shown { rows, lists }))
+    }
+    /// Whether some part of this list or table was on screen since it is in the window.
+    pub(super) fn was_shown(&self, id: Id) -> bool {
+        self.pictures.seen().is_some_and(|p| p.lists.contains(&id))
     }
     /// The picture that was painted last goes to the screen now. From the first one that comes there,
     /// clicks are for the one on screen, until [`picture_ended`](Self::picture_ended) tells of the
     /// next. Without these two calls they are for the one that was painted last.
     pub fn picture_sent(&mut self) {
         self.pictures.sent = self.pictures.painted.borrow().clone()
+    }
+    /// The picture that was painted last does not go to the screen, so nobody will see it.
+    pub fn picture_refused(&mut self) {
+        *self.pictures.painted.borrow_mut() = self.pictures.sent.clone()
     }
     /// The picture that was sent is on screen, or it was dropped. A dropped one can still have come
     /// there: the desktop also drops one that it took over just before, as when the window gets
@@ -68,8 +94,15 @@ impl Tree {
             return;
         };
         self.pictures.shown = Some(match &self.pictures.shown {
-            Some(before) if !shown => Rc::new(same(before, &sent)),
-            _ => sent,
+            _ if shown => sent,
+            Some(before) => Rc::new(Shown {
+                rows: same(&before.rows, &sent.rows),
+                lists: before.lists.clone(),
+            }),
+            None => Rc::new(Shown {
+                rows: sent.rows.clone(),
+                lists: BTreeSet::new(),
+            }),
         })
     }
     /// The id of the row of a list or table that a person sees at this point. That is the one in the
@@ -89,7 +122,7 @@ impl Tree {
         let painted = self.pictures.painted.borrow();
         let at = |rows: &Vec<Row>| rows.iter().find(|row| contains(row.0, x, y)).copied();
         let row = match self.pictures.shown.as_ref().or(painted.as_ref()) {
-            Some(picture) => at(picture.get(&id)?),
+            Some(picture) => at(picture.rows.get(&id)?),
             None => at(&self.rows_seen(id)?),
         }?;
         let there = match &n.table {

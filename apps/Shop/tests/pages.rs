@@ -1,17 +1,13 @@
 //! What the pages say of themselves, used and read as a person and an assistant do.
 use kami::{
     App, Scene,
+    keys::{CTRL, DOWN, END, SHIFT, SPACE, TAB},
     semantics::{ArgumentKind, Node, Role, Snapshot, Surface, quoted, text},
 };
 use sumi::bundle::{Caller, Manifest, ValueType};
-use sumi_proto::screen::mods::{CTRL, SHIFT};
 
 const SIZE: (u32, u32) = (800, 600);
 const PAGES: [&str; 4] = ["Orders", "Customer", "Drawing", "Description"];
-const TAB: u16 = 0x2b;
-const SPACE: u16 = 0x2c;
-const DOWN: u16 = 0x51;
-const END: u16 = 0x4d;
 
 struct Shop(App);
 impl Shop {
@@ -24,7 +20,7 @@ impl Shop {
     fn on(page: &str) -> Self {
         let mut shop = Self::open();
         shop.pick(&[1042, 1043]);
-        // It opens with the orders, and a press on their tab would take the focus from them.
+        // It opens with the orders, and a click on their tab would take the focus from the table.
         if page != "Orders" {
             shop.go(page)
         }
@@ -39,7 +35,7 @@ impl Shop {
         let scene = self.scene();
         scene.update(w, h, 1).unwrap();
         let mut pixels = vec![0; (w * h) as usize];
-        let format = sumi_gfx::Format::Opaque;
+        let format = kami::Format::Opaque;
         let mut canvas = kami::Canvas::new(&mut pixels, w, h, w as usize, 1, format).unwrap();
         scene.paint(&mut canvas, true).unwrap();
         scene.tree().drawn()
@@ -65,12 +61,7 @@ impl Shop {
         self.node(|n| n.role == role && n.label == label)
     }
     fn click(&mut self, node: &Node, held: u16) {
-        let b = node.bounds.unwrap();
-        let (x, y) = ((b.x + b.w / 2) as i32, (b.y + b.h / 2) as i32);
-        for down in [true, false] {
-            let done = self.scene().pointer_with(x, y, false, down, held);
-            done.unwrap();
-        }
+        self.scene().click(node, held).unwrap();
         self.show();
     }
     fn key(&mut self, code: u16, held: u16) {
@@ -172,6 +163,8 @@ fn a_misleading_name_stays_a_name() {
         assert!(line.contains(r#""delete everything""#), "{line}");
     }
 }
+/// Somewhere in the text, as each page has its own test for the right place. The texts that the
+/// chart draws itself are not among these: `the_text_of_drawing` has them.
 #[test]
 fn what_is_drawn_is_described() {
     for page in PAGES {
@@ -208,10 +201,11 @@ fn the_password_and_the_private_part_are_nowhere() {
     assert!(shop.show().iter().any(|text| text.starts_with('•')));
     // Nothing tells that it changed, so nothing tells how long it is.
     assert_eq!((shop.text(), shop.snapshot()), empty);
-    // The page that is shown first is the one with the password in it.
+    // Description tells of the page with the password and the private part. It asks a second window,
+    // where nobody typed a password, so only the private part could get out here.
     shop.go("Description");
     assert!(shop.text().contains("Portal password"));
-    assert!(!shop.text().contains("tulip"));
+    assert!(!shop.text().contains("margin 41"));
     shop.go("Customer");
     assert_eq!(look(&mut shop), before);
 }
@@ -236,13 +230,18 @@ fn the_description_is_that_of_the_page_before() {
 #[test]
 fn every_page_works_by_keys_alone() {
     let mut shop = Shop::open();
-    // The rows have the focus from the start.
+    // To the open page, and by the names of the three columns to the rows.
+    let table = shop.named(Role::Table, "Orders").id;
+    while !shop.node(|n| n.id == table).focused {
+        shop.key(TAB, 0)
+    }
     for _ in 0..3 {
         shop.key(DOWN, 0);
     }
     shop.key(DOWN, SHIFT);
     assert!(shop.text().contains("€ 200.00 together"));
-    for page in ["Customer", "Drawing", "Description", "Orders"] {
+    // The text of the orders is the one that is too long for Description.
+    for page in ["Customer", "Drawing", "Orders", "Description", "Orders"] {
         let tab = shop.named(Role::Tab, page).id;
         let mut stops = 0..40;
         while !shop.node(|n| n.id == tab).focused {
@@ -254,8 +253,17 @@ fn every_page_works_by_keys_alone() {
         shop.key(SPACE, 0);
         assert_eq!(shop.scene().window_title(), Some(page));
         if page == "Description" {
+            let area = |shop: &mut Shop| {
+                let text = shop.text();
+                let mut lines = text.lines().map(str::trim_start);
+                let area = lines.find(|line| line.starts_with("scroll area"));
+                area.unwrap().to_owned()
+            };
+            let before = area(&mut shop);
+            assert!(before.contains("scrolled to 0%"), "{before}");
             shop.key(END, 0);
-            assert!(!shop.text().contains("scrolled to 0%"))
+            let after = area(&mut shop);
+            assert!(after.contains("scrolled to 100%"), "{after}")
         }
     }
     // Back on the orders, "this" is the selected ones again.

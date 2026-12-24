@@ -203,12 +203,21 @@ impl View {
     /// Say what the person means by "this", such as the orders behind the selected rows. It goes on
     /// the root view, and is ignored on any other. `now` is called when somebody asks.
     ///
-    /// Without this, or if it gives `None`, it is the selected rows of the list or the selected text
-    /// of the field that last had the focus: of the later one of the two, or if nothing is selected
-    /// in that, of the other one. So who types in a field for searching keeps the selected rows.
-    /// Pressing a button changes nothing of that. What is selected in a [`private`](Self::private)
-    /// part or a [`Password`] is never told: if `now` names an element there, or one that is not in
-    /// the window, nothing counts as selected.
+    /// Without this, or if it gives `None`, it is the selected rows of a list or a table, or the
+    /// selected text of the field that last had the focus: of the two the one that had the focus
+    /// later, or if nothing is selected in that, the other one. So who types in a field for searching
+    /// keeps the selected rows, and pressing a button changes nothing of that.
+    ///
+    /// If nothing is selected in the list or table that last had the focus, or none had it, the
+    /// only one that has something selected takes its place, as on a page that a person comes back
+    /// to. If several have, there is none. This is only about lists that were shown in a picture
+    /// since they are in the window, wherever they are scrolled to now, as nobody means what they
+    /// never saw. One that moves into another container has to be shown again. So a test
+    /// [`paint`](Scene::paint)s first. A text that is selected where the person was goes before such
+    /// a list.
+    ///
+    /// What is selected in a [`private`](Self::private) part or a [`Password`] is never told: if
+    /// `now` names an element there, or one that is not in the window, nothing counts as selected.
     ///
     /// ```
     /// use kami::{Item, Selected, Thing, prelude::*};
@@ -273,7 +282,6 @@ impl View {
     fn about(&self) -> About {
         let mut about = About {
             read_only: self.readonly,
-            tab: self.tab.map(|_| self.checked),
             ..About::default()
         };
         if let Some(said) = &self.said {
@@ -311,6 +319,10 @@ impl Scene {
     /// password field raises it. Nothing in a private part raises it, only that such a part comes,
     /// goes or moves among the others, and one exception: if a private part gains or loses an
     /// element with the key that `subject` names, that key names nothing any more, or does again.
+    ///
+    /// For all of these there is one more exception: the first time that a list with a selection
+    /// is shown in a picture. It can become what is selected then, or be one too many, see
+    /// [`View::subject`]. After that it stays so.
     ///
     /// A [`Thing`] with a kind or a media type that cannot be is left out, and so is a subject
     /// whose key is not that of one element. The app's error output then says which.

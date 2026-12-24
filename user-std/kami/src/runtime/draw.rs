@@ -79,12 +79,15 @@ pub(super) fn draw(
             )
             .map_err(|_| Error::NoWindow)?;
             scene.paint(&mut canvas, active)
-        })?;
+        });
         // One that was refused is still due, and nobody saw it.
-        if shown {
+        if matches!(shown, Ok(true)) {
             scene.tree.picture_sent();
             *redraw = false
+        } else {
+            scene.tree.picture_refused()
         }
+        shown?;
     }
     Ok(())
 }
@@ -344,5 +347,69 @@ mod tests {
         assert_eq!(turn(&mut scene, &mut w), Some(1));
         w.refused.clear();
         assert_eq!(turn(&mut scene, &mut w), Some(9));
+    }
+
+    /// "This" can only be what the person has seen, and none of these pictures came on screen.
+    #[test]
+    fn a_list_in_a_picture_that_nobody_saw_is_not_this() {
+        use crate::semantics::{Subject, Surface};
+        const WINDOW: Surface = Surface {
+            session: 1,
+            generation: 1,
+            window: 1,
+        };
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Refused,
+            Failed,
+            Dropped,
+        }
+        for end in [End::Refused, End::Failed, End::Dropped] {
+            // Whether a picture without the list was on screen before.
+            for before in [false, true] {
+                let what = format!("{end:?} {before}");
+                let page = State::new(u64::from(!before));
+                let open = page.clone();
+                let mut scene = Scene::new(move |_| {
+                    let rows = vec![(1, "Ink".into())];
+                    match open.get() {
+                        0 => Text::new("Notes"),
+                        _ => FileTree::new(rows, State::new(vec![1]).binding()).key(1),
+                    }
+                });
+                let (mut w, mut redraw, mut text) = (Desktop::default(), false, TextMode::Off);
+                let mut turn = |scene: &mut Scene, w: &mut Desktop, comes: bool| {
+                    let drawn = draw(w, scene, &SIZE, true, &mut redraw, &mut text);
+                    let this = scene.describe(WINDOW).unwrap().subject;
+                    // Not before it is on screen.
+                    assert_eq!(this, Subject::Nothing, "{what}");
+                    if w.pending {
+                        scene.tree.picture_ended(comes);
+                        w.frame_done();
+                        // As the loop does it for a `Discarded`.
+                        redraw = !comes
+                    }
+                    let this = scene.describe(WINDOW).unwrap().subject;
+                    (drawn.is_ok(), this != Subject::Nothing)
+                };
+                if before {
+                    assert_eq!(turn(&mut scene, &mut w, true), (true, false), "{what}");
+                    page.set(1)
+                }
+                if end != End::Dropped {
+                    w.refused = vec![Ask::Picture]
+                }
+                w.status = match end {
+                    End::Failed => PEER_CLOSED,
+                    _ => NO_MEMORY,
+                };
+                for _ in 0..2 {
+                    let ended = turn(&mut scene, &mut w, false);
+                    assert_eq!(ended, (end != End::Failed, false), "{what}")
+                }
+                w.refused.clear();
+                assert_eq!(turn(&mut scene, &mut w, true), (true, true), "{what}");
+            }
+        }
     }
 }

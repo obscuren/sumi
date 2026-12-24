@@ -8,7 +8,7 @@ mod description;
 mod drawing;
 mod orders;
 
-use kami::{Effect, Environment, Reject, Schema, Spec, prelude::*};
+use kami::{Canvas, Effect, Environment, Format, Reject, Schema, Spec, prelude::*};
 use std::{cell::Cell, rc::Rc};
 use sumi::action::{Caller, Method, Type};
 
@@ -84,13 +84,7 @@ impl Shop {
             DESCRIPTION => description::view(&self.text_of(self.before.get())),
             _ => self.orders.view(),
         };
-        let tab = |(id, name)| {
-            Tab::new(id, name, self.page.binding())
-                // Without this the open one looks like the others.
-                .pressed(id == page)
-                // A tab offers to save and to close, and these pages can do neither.
-                .context_menu(|menu| menu)
-        };
+        let tab = |(id, name)| Tab::new(id, name, self.page.binding());
         // The commands stand here and not at the table, because one that no view takes counts as
         // possible, and the other pages have no table.
         let on_orders = page == ORDERS;
@@ -129,6 +123,11 @@ impl Shop {
             let mut app = shop.app().ok()?;
             let scene = app.scene()?;
             scene.update(SIZE.0, SIZE.1, 1).ok()?;
+            // The selected orders count only once they were in a picture.
+            let mut pixels = vec![0; (SIZE.0 * SIZE.1) as usize];
+            let line = SIZE.0 as usize;
+            let canvas = Canvas::new(&mut pixels, SIZE.0, SIZE.1, line, 1, Format::Opaque);
+            scene.paint(&mut canvas.ok()?, false).ok()?;
             let said = scene.describe(window).ok()?;
             Some(text(NAME, title(page), &said).to_string())
         };

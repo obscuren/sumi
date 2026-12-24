@@ -4,6 +4,7 @@ pub mod document;
 pub use document::DocumentApp;
 mod describe;
 pub use describe::Selected;
+pub mod keys;
 mod menu;
 mod runtime;
 mod seen;
@@ -19,7 +20,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
-pub use sumi_gfx::{Canvas, Color, Rect, appearance::Snapshot as Environment};
+pub use sumi_gfx::{Canvas, Color, Format, Rect, appearance::Snapshot as Environment};
 use sumi_gfx::{appearance::Appearance, text::Text as Fonts};
 pub use sumi_ui::table::Column as TableColumn;
 pub use sumi_ui::{
@@ -121,6 +122,7 @@ impl Controls {
                 .group(v.group)
                 .default_button(v.default_button)
                 .pressed(v.latched)
+                .tab(v.tab.map(|_| v.checked))
                 .progress(v.progress)
                 .label(&v.label)
                 .grow(v.grow)
@@ -281,10 +283,12 @@ impl Scene {
             }
             self.make(w, h, scale)?;
         }
-        // No handler may get what is gone. The tables do not show it anyway, so this window counts as
-        // made: else it would be due for ever, and no command or menu goes in one that is due.
-        self.drop_gone_rows();
-        self.dirty.set(false);
+        // No handler may get what is gone. The tables do not show it anyway, so a window that still
+        // had some counts as made: else it would be due for ever, and no command or menu goes in
+        // one that is due.
+        if self.drop_gone_rows() {
+            self.dirty.set(false)
+        }
         Ok(true)
     }
     fn make(&mut self, w: u32, h: u32, scale: u8) -> Result<bool> {
