@@ -136,7 +136,9 @@ fn question(text: &str) -> Conversation {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::sync::mpsc::{TryRecvError, channel};
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::sync::mpsc::{RecvTimeoutError, channel};
 
     use sumi_ai::fake::Fake;
     use sumi_ai::{Answer, Listing, Place};
@@ -164,7 +166,9 @@ mod tests {
             ended.send((done, models.asked())).unwrap();
         });
         assert_eq!(prints.recv_timeout(LONG).unwrap(), "wait");
-        assert_eq!(prints.try_recv(), Err(TryRecvError::Empty));
+        // A moment, in which a stop that does not wait for the person would show.
+        let moment = Duration::from_millis(100);
+        assert_eq!(prints.recv_timeout(moment), Err(RecvTimeoutError::Timeout));
         press.send(()).unwrap();
         let told = prints.recv_timeout(LONG).unwrap();
         assert_eq!(told, "asktest: the question was stopped");
@@ -175,6 +179,31 @@ mod tests {
         let mut asked = Conversation::default();
         asked.user("silent until stopped");
         assert_eq!(end.recv_timeout(LONG).unwrap(), (Ok(()), vec![asked]));
+    }
+
+    /// The boot forbids the line that `llmfake` logs for a question it does not know. That shows
+    /// the question for the old place only if it is such a one.
+    #[test]
+    fn llmfake_does_not_know_the_question_for_the_old_place() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(LONG)).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let served = thread::spawn(move || llmfake::serve(server));
+        let asked = serde_json::json!({
+            "stream": true,
+            "messages": [{"role": "user", "content": NOWHERE}],
+        })
+        .to_string();
+        let length = asked.len();
+        write!(
+            client,
+            "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {length}\r\n\r\n{asked}"
+        )
+        .unwrap();
+        client.read_to_end(&mut Vec::new()).unwrap();
+        drop(client);
+        assert_eq!(served.join().unwrap(), "answered another question");
     }
 
     #[test]

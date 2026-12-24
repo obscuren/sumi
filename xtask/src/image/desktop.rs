@@ -160,11 +160,17 @@ fn loaded_pages(elf: &[u8], guest: crate::guest::Guest) -> Result<u64, String> {
 /// aarch64 (1920x1200, 24 December 2026), and 32, two steps of a heap, to spare.
 const TRAY_START_REST: u64 = 320;
 
+/// The frame limit of the jobs of the panel and the tray, each a gallery
+/// (`user-std/appd/src/fixture/editor.rs`), and what such a job holds besides gallery's pages:
+/// the panel had 790 frames with 678 pages of it (x86_64, 1920x1200), and 2 to spare.
+const COMPONENT_FRAMES: u64 = 1024;
+const COMPONENT_REST: u64 = 114;
+
 /// Refuses a boot module `initrd` with which the tray of the desktop test boots may not start,
-/// because the frame limit of `appd` in `system`, the second stage's services, is too small for
-/// the programs. The rule is in `user/testconf/desktop-clients.conf`. The sizes come from the
-/// image, since every addition to a library they share makes them grow. Without this the boot
-/// would only say "not enough memory".
+/// because the frame limit of `appd` in `system`, the second stage's services, or that of the
+/// tray's own job is too small for the programs. The rule is in
+/// `user/testconf/desktop-clients.conf`. The sizes come from the image, since every addition to a
+/// library they share makes them grow. Without this the boot would only say "not enough memory".
 pub(super) fn check_tray_start(
     initrd: &[u8],
     system: &str,
@@ -201,6 +207,15 @@ pub(super) fn check_tray_start(
              + {appd} (bin/appd) + 3 x {probe} (bin/windowprobe, which runs as Meter) \
              + {TRAY_START_REST} = {need} frames, and appd has {limit}. Make the programs smaller \
              or raise the limit in user/testconf/desktop-clients.conf"
+        ));
+    }
+    // A higher limit of `appd` does not give these jobs more.
+    let need = gallery + COMPONENT_REST;
+    if need > COMPONENT_FRAMES {
+        return Err(format!(
+            "the panel and the tray of the desktop test boots may not start: each needs {gallery} \
+             (bin/gallery) + {COMPONENT_REST} = {need} frames, and its job has {COMPONENT_FRAMES}. \
+             Make gallery smaller or raise the limit in user-std/appd/src/fixture/editor.rs"
         ));
     }
     Ok(())
@@ -360,6 +375,36 @@ mod tests {
             }
             // Room for 40 more pages in each. One program alone may grow more, up to a point.
             tray(&sizes(741, 527, 151), 3584, guest).unwrap();
+            // A program counts as its file and as it is in memory, whichever is more: copies of
+            // the file and loaded programs are both held.
+            for (file, loaded) in [(100, 815), (815, 100)] {
+                let mut bss = now;
+                bss[0] = ("gallery", file, loaded);
+                assert!(tray(&bss, 3584, guest).is_err(), "gallery {file} {loaded}");
+                bss[0] = ("gallery", file.min(814), loaded.min(814));
+                tray(&bss, 3584, guest).unwrap();
+            }
+            for (file, loaded) in [(100, 225), (225, 100)] {
+                let mut bss = now;
+                bss[2] = ("windowprobe", file, loaded);
+                assert!(
+                    tray(&bss, 3584, guest).is_err(),
+                    "windowprobe {file} {loaded}"
+                );
+                bss[2] = ("windowprobe", file.min(224), loaded.min(224));
+                tray(&bss, 3584, guest).unwrap();
+            }
+            // With a higher limit of appd, gallery still has to fit in the job of the tray.
+            tray(&sizes(910, 487, 111), 4000, guest).unwrap();
+            let e = tray(&sizes(911, 487, 111), 4000, guest).unwrap_err();
+            for part in [
+                "911 (bin/gallery)",
+                "= 1025",
+                "has 1024",
+                "appd/src/fixture/editor.rs",
+            ] {
+                assert!(e.contains(part), "{part}: {e}");
+            }
             for (fits, too_big) in [
                 (sizes(814, 487, 111), sizes(815, 487, 111)),
                 (sizes(701, 828, 111), sizes(701, 829, 111)),
@@ -376,6 +421,52 @@ mod tests {
                 let e = tray(&left, 3584, guest).unwrap_err();
                 assert!(e.contains(&format!("bin/{name}")), "{name}: {e}");
             }
+        }
+    }
+    #[test]
+    fn the_components_limit_is_that_of_the_launcher_that_starts_them() {
+        let editor = include_str!("../../../user-std/appd/src/fixture/editor.rs");
+        let limit = format!("frames: if component {{\n                {COMPONENT_FRAMES}\n");
+        assert!(editor.contains(&limit));
+    }
+    #[test]
+    fn the_tray_check_needs_a_fixed_frame_limit_of_appd() {
+        let late = system(Ramdisk::Desktop);
+        for limit in ["", "frames:50% "] {
+            let changed = late.replace("frames:3584 ", limit);
+            assert_ne!(changed, late);
+            let e = check_tray_start(&[], &changed, crate::guest::Guest::X86).unwrap_err();
+            assert!(e.contains("needs a fixed frame limit for appd"), "{e}");
+        }
+    }
+    /// The program is made here, so that nothing else that counts pages is taken for granted.
+    #[test]
+    fn a_program_takes_every_page_that_its_load_segments_touch() {
+        use crate::guest::Guest;
+        for guest in [Guest::X86, Guest::Arm] {
+            let mut elf = vec![0u8; 64];
+            elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            elf[18..20].copy_from_slice(&guest.machine().to_le_bytes());
+            elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+            elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+            elf[56..58].copy_from_slice(&3u16.to_le_bytes());
+            // (kind, address, bytes in the file, bytes in memory)
+            for (kind, at, filesz, memsz) in [
+                // 32 bytes over the border of pages 0 and 1: 2 pages.
+                (1u32, 0x0ff0u64, 0x20u64, 0x20u64),
+                // From the middle of page 5 into page 7, the end of it zeros: 3 pages.
+                (1, 0x5800, 0x100, 0x1900),
+                // No segment to load.
+                (2, 0x9000, 0x3000, 0x3000),
+            ] {
+                let mut header = [0u8; 56];
+                header[..4].copy_from_slice(&kind.to_le_bytes());
+                header[16..24].copy_from_slice(&at.to_le_bytes());
+                header[32..40].copy_from_slice(&filesz.to_le_bytes());
+                header[40..48].copy_from_slice(&memsz.to_le_bytes());
+                elf.extend(header);
+            }
+            assert_eq!(loaded_pages(&elf, guest), Ok(5));
         }
     }
     #[test]

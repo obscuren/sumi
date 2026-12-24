@@ -1924,7 +1924,8 @@ mod tests {
             };
             log.extend(services);
             log.extend(said);
-            let Some((_, file)) = line.split_once(" > ") else {
+            // The last file of a line: the one that changes the list makes another on the way.
+            let Some((_, file)) = line.rsplit_once(" > ") else {
                 continue;
             };
             let file = file.split([' ', '\n']).next().unwrap();
@@ -1968,6 +1969,8 @@ mod tests {
             qemu::replay(&steps, crate::NET_PEERS_FAIL_ON, &lines) == Ok(true)
         };
         assert!(passes(&log));
+        // The last line ends the script, so a line put before it is one that a boot still reads.
+        assert!(!passes(&log[..log.len() - 1]));
         // Any line of a file missing, or of the servers that is awaited.
         for (i, (tag, text)) in log.iter().enumerate() {
             let needed = *tag == "checker"
