@@ -13,6 +13,7 @@ sources:
   - user-std/kami/src/lib.rs
   - user-std/kami/src/menu.rs
   - user-std/kami/src/seen.rs
+  - user-std/kami/src/keys.rs
   - user-std/kami/src/state.rs
   - user-std/kami/src/runtime.rs
   - user-std/kami/src/runtime/batches/tables.rs
@@ -118,7 +119,7 @@ fn main() -> kami::Result<()> {
 ```
 
 That is a table that takes the room in the window and scrolls in it. A person can select rows with
-the mouse and the keys. Three things need care:
+the mouse and the keys. Four things need care:
 
 - **The key of a row** is a number that stays with the thing, such as the number of an order. Kami
   goes by it to know what is selected and which row a click is for. Two rows never have the same
@@ -130,6 +131,11 @@ the mouse and the keys. Three things need care:
   of the window's description stays the same.
 - **`picked`** says which rows are selected. Make it once, outside the function that builds the
   window, like every state. See [What is selected](#what-is-selected).
+- **The label.** If it can change while the table is in the window, such as "Orders, 2 selected",
+  give the table a `.key(...)`. Without one, a second click is lost if it comes before Kami has
+  updated the window. And if `.on_point(...)`, your own handler for a press, changes the label, a
+  click on a name does not sort, and a click on one of several selected rows leaves them all
+  selected.
 
 **Never change rows that a table has.** Keep them in an `Rc` and change them with `State::update`
 and `Rc::make_mut`, as the next example does. That makes a copy if the table still has the old
@@ -141,7 +147,7 @@ This window sorts, does something with all selected rows, opens one, and shows b
 many are selected. It uses `Orders` from above:
 
 ```rust
-use kami::{Reject, Schema, Shortcut, Spec};
+use kami::{Reject, Schema, Shortcut, Spec, keys};
 use std::collections::BTreeSet;
 
 impl Orders {
@@ -178,8 +184,8 @@ fn pay() -> Command {
 
 fn window(shop: Shop) -> Result<App, Reject> {
     let ctrl_p = Shortcut {
-        key: 0x13,
-        modifiers: 2,
+        key: keys::P,
+        modifiers: keys::CTRL,
     };
     let app = App::new("Shop").window("Orders", move |_| {
         let customer = TableColumn {
@@ -206,7 +212,6 @@ fn window(shop: Shop) -> Result<App, Reject> {
             shop.picked.binding(),
         )
         .label("Orders")
-        .key(1)
         .autofocus(true)
         .sorted(shop.by.binding())
         .on_sort(move |by| sorted.update(|all| Rc::make_mut(all).sort(by)))
@@ -234,14 +239,13 @@ fn window(shop: Shop) -> Result<App, Reject> {
 }
 ```
 
-- In a `Shortcut`, `key` is the code of the key on a USB keyboard, here P. `modifiers` is 1 for
-  **Shift** and 2 for **Ctrl**.
-- `.key(1)` is a number for the table itself. The test finds the table by it.
-
 To run it, make a `Shop` in `main` and end with `window(shop).unwrap().run()`. This test does what
-a person would do, without a desktop:
+a person would do, without a desktop. [`keys`](clicks-and-keys.md#names-for-the-keys) has names for
+the keys:
 
 ```rust
+use kami::semantics::{Role, Surface, text};
+
 #[test]
 fn a_person_marks_the_two_largest_orders_as_paid() {
     let shop = Shop {
@@ -254,23 +258,23 @@ fn a_person_marks_the_two_largest_orders_as_paid() {
     let scene = app.scene().unwrap();
     scene.update(400, 240, 1).unwrap();
     // Two clicks on "Total" bring the largest to the top.
-    let table = scene.tree().bounds(scene.id(1).unwrap()).unwrap();
-    let total = table.x + table.w as i32 - 60;
-    for down in [true, false, true, false] {
-        scene.pointer(total, table.y + 5, false, down).unwrap();
+    let window = Surface { session: 1, generation: 1, window: 1 };
+    for _ in 0..2 {
+        let said = scene.describe(window).unwrap();
+        let mut names = said.nodes.iter().filter(|node| node.role == Role::Header);
+        scene.click(names.find(|name| name.label == "Total").unwrap(), 0).unwrap();
     }
     assert_eq!(shop.orders.get().key(0), 1044);
-    scene.key(0x51, 0, false); // Down, to the first row
-    scene.key(0x51, 1, false); // Shift+Down
+    scene.key(keys::DOWN, 0, false); // to the first row
+    scene.key(keys::DOWN, keys::SHIFT, false);
     assert_eq!(shop.picked.get().keys, BTreeSet::from([1042, 1044]));
-    scene.key(0x13, 2, false); // Ctrl+P
+    scene.key(keys::P, keys::CTRL, false);
     let paid = |order: &&Order| order.paid;
     assert_eq!(shop.orders.get().list.iter().filter(paid).count(), 2);
-    scene.key(0x28, 0, false); // Return
+    scene.key(keys::RETURN, 0, false);
     assert_eq!(shop.open.get(), Some(1042));
 
-    let window = kami::semantics::Surface { session: 1, generation: 1, window: 1 };
-    let said = kami::semantics::text("Shop", "Orders", &scene.describe(window).unwrap());
+    let said = text("Shop", "Orders", &scene.describe(window).unwrap());
     assert!(said.contents.contains("\"2 of 3 selected\""));
 }
 ```
@@ -390,7 +394,7 @@ Both functions of `on_command` get **one** row:
 **If your command is for all selected rows, take them from `picked`.** That is right for the menu of
 the table too, as the row that it is for is always selected.
 
-- A shortcut needs **Ctrl**. For another key, such as Delete (`0x4c`), use
+- A shortcut needs **Ctrl**. For another key, such as `keys::DELETE`, use
   `.on_key(|code, modifiers, repeat| …)`. It comes before the table's own keys, except **Space** and
   **Return** on a name. Return `false` for all that you do not use. `repeat` is true while a key is
   held. Delete nothing then.

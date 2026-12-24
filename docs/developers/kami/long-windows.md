@@ -9,6 +9,7 @@ verified_at: "1155e2e629d3a85751d919477a2797e676c55926"
 order: 30
 sources:
   - user-std/kami/src/view.rs
+  - user-std/kami/src/keys.rs
   - user-std/kami/src/lib.rs
   - user-std/kami/src/menu.rs
   - user-std/kami/src/runtime.rs
@@ -91,7 +92,7 @@ fn another_folder_opens_at_the_top() {
     };
     let area = scene.id(101).unwrap();
     scene.focus(area).unwrap();
-    scene.key(0x4d, 0, false); // the End key
+    scene.key(kami::keys::END, 0, false);
     assert!(shown(&mut scene).contains("\"Orders\", scrolled to 100%"));
     folder.set(vec![2]);
     scene.update(480, 320, 1).unwrap();
@@ -130,6 +131,10 @@ menu of a row with the right button. It starts again with the next click on a ro
 - Do not show an empty list while you read the rows again. It loses its place. Keep the old
   rows until the new ones are there.
 - A row that your app selects is highlighted, but not scrolled into view.
+
+If the label of the list can change while it is in the window, give the list a `.key(...)`. Without
+one, a second click is lost if it comes before Kami has updated the window. And if `.on_point(...)`,
+your own handler for a press, changes the label, a click selects nothing.
 
 ## What people can do
 

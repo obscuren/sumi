@@ -12,9 +12,11 @@ sources:
   - user-std/kami/src/describe/tests.rs
   - user-std/kami/src/menu.rs
   - user-std/kami/src/runtime.rs
+  - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/view.rs
   - user-std/kami/tests/views.rs
   - user-std/sumi-ui/src/command.rs
+  - user-std/sumi-ui/src/pictures.rs
   - user-std/sumi-ui/src/semantics.rs
   - user-std/appd/src/guest.rs
 ---
@@ -89,10 +91,11 @@ Popup menus are not described, also while they are open.
 
 ### Never told
 
-- **What is in a `Password`**: not the text, not its length, not that it changed, and not
-  whether it is empty. Its label is told, its place, whether it has the focus, and whether it
-  is required or disabled. If it is scrolled out of view and somebody types in it, the `Scroll`
-  around it moves back to it, and a reader can see that.
+- **What is in a `Password`**: not the text, not its length, not that it changed, and not whether it
+  is empty. Its label is told, its place, whether it has the focus, and whether it is required or
+  disabled. If it is scrolled out of view and somebody types in it, the `Scroll` around it moves
+  back to it, and a reader can see that. That can also [bring a list into
+  view](#keep-a-part-to-the-app).
 - **What is in a part you marked [private](#keep-a-part-to-the-app)**, not even its label. But
   some signs of it remain.
 - Rows of a list or a table that are out of view. Only the number of all rows is told, and those
@@ -155,13 +158,26 @@ highest, the lowest, the sum of each month.
 list or table, or the selected text of the field that last had the focus. If nothing is selected in
 the later one of the two, it is the other. A press on a button changes nothing.
 
+If nothing is selected in the list or table that last had the focus, or none had it, the only one
+with selected rows takes its place, as on a page that a person comes back to. A selected text in the
+field goes before it. If several have selected rows, there is no answer. Kami remembers only the
+last list or table that had the focus. An earlier one counts like all others. For this a list or
+table counts **once it has been on the screen**, wherever it is scrolled to now, until it leaves the
+window. So:
+
+- **Give the list of each page a `.key(...)` of its own.** Without one, Kami takes a list at the
+  same place on the next page for the same list, and it counts as seen.
+- A list that moves into another container counts again from the next picture on.
+- **In a test, paint the window before you describe it.** See [Test what your window
+  says](#test-what-your-window-says).
+
 Two reasons to say it yourself with `subject`, on the root view:
 
 - **A row of a list has more to it than its label.** You can give the order behind the row, with
   cells such as the customer and the total. A table gives its cells without your help, and what a
   row stands for with [`RowData::thing`](table.md#what-a-reader-is-told).
-- **Your app selects rows itself.** They do not count until the list or table has had the focus
-  once.
+- **Rows are selected in several lists.** None of them counts, unless it is the last one that had
+  the focus.
 
 `open_thing`, also on the root view, says which document or folder is open. It is given
 beside what is selected.
@@ -346,10 +362,13 @@ Some signs of it remain. Watch these yourself:
   or `subject`. Kami cannot see that it is private.
 - **Do not let `enabled` tell it.** If a command outside is possible only while the private
   margin is negative, a reader learns that.
-- **The size can tell something.** What is around a private part moves when it grows, as it
-  does on the screen. The length of a `Scroll` around it is told too and includes the part, so
-  a reader can work out about how many lines it has. If that must not be seen, make the
-  outermost `Scroll` around it private.
+- **The size can tell something.** What is around a private part moves when it grows, as it does on
+  the screen. The length of a `Scroll` around it is told too and includes the part, so a reader can
+  work out about how many lines it has. If that must not be seen, make the outermost `Scroll` around
+  it private.
+- **It can bring a list into view,** by its size or by scrolling. The first picture of a list with
+  selected rows can change [what "this" is](#say-what-this-is). A reader learns only that the list
+  was shown. A `Password` can do this too.
 - Everything else in the window can be read, also [what is scrolled out of
   sight](#told-without-your-help).
 
@@ -381,6 +400,39 @@ window description](../../reference/kami/description-text.md) explains each word
 
 `App::scene` gives the main window. For another window test the `Scene` that you build for
 it.
+
+**If Kami decides what "this" is, paint first.** Until some part of a list was in a picture, its
+rows do not count for the line `selected:`, unless it is the last list that had the focus. One
+picture is enough, also if the selected row itself is scrolled out of view in it. Under `contents` a
+row in view says `selected` in any case:
+
+```rust
+use kami::{Canvas, Format};
+
+#[test]
+fn a_list_is_this_once_it_was_seen() {
+    let picked = State::new(vec![1042]);
+    let mut scene = Scene::new(move |_| {
+        let rows = vec![(1042, "North Paper".into()), (1043, "Studio Ink".into())];
+        FileTree::new(rows, picked.binding()).label("Orders").key(1)
+    });
+    scene.update(400, 300, 1).unwrap();
+    let window = Surface { session: 1, generation: 1, window: 1 };
+    let said = |scene: &mut Scene| text("Shop", "Orders", &scene.describe(window).unwrap()).head;
+    assert!(said(&mut scene).contains("selected: nothing"));
+
+    let mut pixels = vec![0; 400 * 300];
+    let mut canvas = Canvas::new(&mut pixels, 400, 300, 400, 1, Format::Opaque).unwrap();
+    scene.paint(&mut canvas, true).unwrap();
+    assert!(said(&mut scene).contains("selected: 1 of 2"));
+}
+```
+
+**Click what you find.** `scene.click(node, 0)` clicks an element, a row or the name of a column
+from the `nodes`, in the middle of what is in view of it. With `keys::CTRL` in the place of 0 that
+key is held. For something out of sight it returns an error. `Ok` does not mean that the element got
+the click: a dialog in front or an open menu takes it, as with a real one. [Show rows in a
+table](table.md#a-whole-window) has an example.
 
 ## Mistakes
 

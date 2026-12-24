@@ -240,12 +240,23 @@ the application ID, move the old output aside first.
 
 ### Build a Kami form
 
-Use `MenuBar::item` for the menus in a `MenuBar`. Bind each `Checkbox`
-to a Boolean and give related `Radio` buttons distinct choices with the
-same selection binding. `Progress::new` takes a percentage. Use
-`Text::status` with `Status::Ok`, `Status::Warn` or `Status::Error`.
-A button can show its default ring with `.default_button(true)` or stay
-visibly pressed with `.pressed(true)`.
+Use `MenuBar::item` for the menus in a `MenuBar`. Bind each `Checkbox` to a
+Boolean and give related `Radio` buttons distinct choices with the same
+selection binding. Put the choices of one question in a `Row` or `Column` of
+their own, with the question as its `.label(...)`. Only a reader gets the
+label, so show the question in a `Text` too. `Progress::new` takes a
+percentage. Use `Text::status` with `Status::Ok`, `Status::Warn` or
+`Status::Error`. A button can show its default ring with
+`.default_button(true)` or stay visibly pressed with `.pressed(true)`.
+
+`Tab::new(id, name, page.binding())` is the name of a page. A click on it
+puts its `id` in `page`. The open tab has the colour of paper, and along its
+top edge a line in the colour of its text. It needs no `.pressed(true)`.
+Your app shows the page below the tabs itself. A tab has no menu of its own.
+For documents add `.context_menu(Menu::standard_document)`, with Save, Close
+and Close Others. Each is grey until the tab or a view around it takes the
+command with `.on_command(...)`: `Command::Save`, `Command::Close` and
+`Command::Custom("kami.close-others".into())`.
 
 Use `Password::new(key, label)` with a stable key. The field draws one
 bullet per grapheme. Resolve the key with `Scene::id` and pass the

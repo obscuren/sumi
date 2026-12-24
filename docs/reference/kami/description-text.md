@@ -103,7 +103,7 @@ The lines come in this order.
 | `window TITLE of app APP` | always | The names that the reader gave |
 | `(the app gave no valid description)` | `check` refuses the snapshot | Nothing else follows, and `contents` is empty |
 | `open: KIND NAME` | the app says so | The open document or folder. `, type MEDIA` follows if it has a type |
-| `selected: nothing` | nothing is selected, or it may not be told | |
+| `selected: nothing` | nothing is selected, or it may not be told, or Kami cannot tell what is meant | The last is so if [several lists have selected rows, or the list was not shown yet](../../developers/kami/describing-your-window.md#say-what-this-is) |
 | `selected: N of ROWS` | items are selected | `N` counts all of them. `of ROWS` is there if their list or table is given |
 | `selected text: TEXT` | text is selected | |
 | `commands: none` | the app exports none with a description | |

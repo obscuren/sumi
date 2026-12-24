@@ -13,6 +13,7 @@ sources:
   - user-std/kami/src/runtime.rs
   - user-std/kami/src/lib.rs
   - user-std/kami/src/view.rs
+  - user-std/kami/src/keys.rs
   - user-std/kami/src/runtime/batches.rs
   - user-std/kami/src/runtime/batches/dialogs.rs
   - user-std/kami/src/runtime/drag.rs
@@ -130,7 +131,7 @@ focus there. A second click can come just as fast, or a little later. So do thre
    new prompt is there.
 
 ```rust
-use kami::prelude::*;
+use kami::{keys, prelude::*};
 
 fn closing(unsaved: State<Vec<(u64, String)>>) -> Scene {
     Scene::new(move |_| {
@@ -158,7 +159,7 @@ fn a_quick_second_return_discards_one_file() {
     scene.update(400, 300, 1).unwrap();
     scene.focus(scene.id(1).unwrap()).unwrap();
     for _ in 0..2 {
-        scene.key(0x28, 0, false); // Return
+        scene.key(keys::RETURN, 0, false);
     }
     assert_eq!(unsaved.get().len(), 1);
 }
@@ -175,7 +176,7 @@ If the rest of the window stays in view, put the question in a `Dialog`. As long
 window, nothing behind it can be used:
 
 ```rust
-use kami::prelude::*;
+use kami::{keys, prelude::*};
 
 fn orders_that_ask(open: State<Vec<u64>>, asks: State<Option<u64>>) -> Scene {
     Scene::new(move |_| {
@@ -226,7 +227,7 @@ fn a_double_click_and_return_delete_nothing() {
                 }
             }
             assert_eq!(asks.get(), Some(number));
-            scene.key(0x28, 0, false); // Return, for "Keep"
+            scene.key(keys::RETURN, 0, false); // for "Keep"
             assert_eq!((open.get().len(), asks.get()), (20, None));
         }
     }
@@ -272,6 +273,27 @@ was started to open does come: Kami gives it to `on_document` before it makes th
   Return `None` there if it should not.
 - Closing the window and logging out. They ask `App::can_close` or `App::on_close`.
 - A call of an exported action. It runs in your app, whatever the window shows.
+
+## Names for the keys
+
+`kami::keys` has names for the letters, the digits, F1 to F12, the arrows and the other keys that
+Kami uses, and for the modifiers `SHIFT`, `CTRL`, `ALT` and `SUPER`. They are for `Scene::key`,
+`.on_key(...)` and `Shortcut`:
+
+```rust
+use kami::{Shortcut, keys};
+
+const SAVE_AS: Shortcut = Shortcut { key: keys::S, modifiers: keys::CTRL | keys::SHIFT };
+```
+
+A menu shows the shortcut of a command only if it is Ctrl with a letter, so not this one.
+
+A shortcut needs **Ctrl**, alone or with other modifiers. For another key use `.on_key(...)`.
+
+**A key is a place on the keyboard.** A letter or a digit is named after what its key gives with the
+US layout. With another one, such as US Dvorak, that place may give another letter. There a shortcut
+with `keys::S` is at the letter O, and the menu still says Ctrl+S. What a person writes comes by
+`.on_text(...)`.
 
 ## What Kami drops
 

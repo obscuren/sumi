@@ -95,12 +95,13 @@ of `sumi-ui`, and Kami's `Table` is one. What a press or a key does in it is in 
 
 ### The pictures
 
-`Pictures` (`pictures.rs`) holds up to three of them. Each is a map from a list or table to its
-visible rows, with the part of each row that could be seen.
+`Pictures` (`pictures.rs`) holds up to three of them. Each has a map from a list or table to its
+visible rows, with the part of each row that could be seen. It also holds which lists and tables a
+person has seen by then, for [what "this" is](describing-windows.md#the-subject).
 
 | Field | Which picture | Set by |
 | --- | --- | --- |
-| `painted` | The one painted last | `Tree::paint` |
+| `painted` | The one painted last. After a refusal it is the one in `sent`, or none | `Tree::paint`, `picture_refused` |
 | `sent` | The one on its way | `picture_sent` |
 | `shown` | The one on screen | `picture_ended` |
 
@@ -119,7 +120,8 @@ to mean the same.
 Kami tells the tree of its pictures in two places:
 
 - `draw` in `runtime/draw.rs` calls `picture_sent` when the desktop took a picture. One that it
-  refused, as for lack of memory, was not seen by anybody and does not count.
+  refused, as for lack of memory, was not seen by anybody and does not count. For that it calls
+  `picture_refused`.
 - `picture` in `runtime/auxiliary.rs` turns the desktop's `FrameDone` and `Discarded` into
   `picture_ended`. The run loop in `runtime.rs` calls it for the main window, and `Surface`
   for the others. These events come in order with the input. So a press that came before
@@ -135,7 +137,8 @@ The message does not say which it was. So `shown` becomes what the dropped pictu
 before have in common: the places where both show the same row. Everywhere else a click is for
 nothing, until the next picture is shown.
 
-If the very first picture is dropped, there is none before it, and it counts itself.
+If the very first picture is dropped, there is none before it, and it counts itself for clicks. For
+"this" it adds nothing.
 
 ### A press and its release
 
@@ -456,11 +459,11 @@ has one of the two yet.
 
 ## Costs
 
-**Derived.** A picture is remembered as one rectangle and one id for each visible row, and
-there are at most three. It does not depend on how many rows there are. A dropped picture
-compares each visible row of a list with each one of the picture before. A list looks a row up
-by going through all of them. A table makes an index of all its keys instead, once for the same
-rows.
+**Derived.** A picture is remembered as one rectangle and one id for each visible row, and one id
+for each list or table that was seen. At most three pictures are kept. It does not depend on how
+many rows there are. A dropped picture compares each visible row of a list with each one of the
+picture before. A list looks a row up by going through all of them. A table makes an index of all
+its keys instead, once for the same rows.
 
 Each input in a batch that follows a change costs one update of the window: the app's function
 that builds the views, and a layout of what is different. Typing in a field does not, unless the

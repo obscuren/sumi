@@ -1099,7 +1099,8 @@ without a session or toolkit.
 An accepted clipboard offer must precede deletion on Cut. A delayed
 acknowledgement cannot delete a new selection. The seat consumes an
 operation-specific gesture once for the focused, mapped owner. Secret
-edits never publish values, lengths or revisions in the semantic tree.
+edits never publish values, lengths or revisions in the semantic tree (one
+exception for the revision: a first picture, below).
 Inspection and invocation are independent rights. The protected picker
 controls publication even for an authorised Save invocation.
 
@@ -1190,26 +1191,37 @@ rest is given, within the limits.
 The elements say what they are and hold. The app adds what things stand
 for, what is open, what is selected and what its exported commands do. If
 it does not say what is selected, Kami takes the list or table, or the
-field, that last had the focus: the later one, or if nothing is selected
-in it, the other one. A focus on a button or on something hidden does not
-count. A selection in a private part or a password field is never the
-subject, also if the app names it. A subject whose element is not given is
-allowed only in a description that is cut short.
+field, that last had the focus: the later one, or if nothing is selected in
+it, the other one. If nothing is selected in the list or table that last
+had the focus, or none had it, the only one with a selection takes its
+place, after the field. With several there is none. Private ones never
+count. A list or table counts for this only once a picture with it was on
+the screen, and until it leaves the window. One that moves into another
+container is another one. A picture that the desktop refused or dropped
+does not count. A focus on a button or on something hidden does not count.
+A selection in a private part or a password field is never the subject,
+also if the app names it. A subject whose element is not given is allowed
+only in a description that is cut short.
 
 The revision counts content, the order of elements, of the parts of a
-drawing and of the items that the app names as selected, the selection
-with its place in a field, and the commands. It does not count places on
-the screen, sizes, scrolling or the order of rows. A focus move raises it
-only if it changes what "this" is. Nothing in a private part raises it by
-itself, only that such a part comes, goes, gets another role or moves
+drawing and of the items that the app names as selected, the selection with
+its place in a field, and the commands. It does not count places on the
+screen, sizes, scrolling or the order of rows. A focus move raises it only
+if it changes what "this" is. A picture raises it in one case: when a list
+or table with a selection is on the screen for the first time since it came
+into the window, and so becomes the subject, or is one too many for that.
+This holds also if a private part or a password field brought it there, by
+its size or by scrolling. It tells only that the list was shown. Asking for
+a description never does this. Otherwise nothing in a private part raises
+it by itself, only that such a part comes, goes, gets another role or moves
 among the elements around it, and one exception: a private part that gains
 or loses an element with the key by which the app names its selection. The
 revision comes from a sum with random keys of that window, so whoever
 chooses a text cannot hold it still. With an equal revision the content is
 the same, but what of it is given, its places, the order of rows and the
 focus can differ. The newer description replaces the older one whole. A
-request names the revision it was made for. Whoever takes one describes
-the window anew first, and refuses it if the revision is another one, as
+request names the revision it was made for. Whoever takes one describes the
+window anew first, and refuses it if the revision is another one, as
 `Publisher::receive` does. Kami's `Scene` takes no request yet.
 
 Of the rows of a table the revision counts a version that the app gives
@@ -1230,7 +1242,9 @@ live desktop reads one yet. See
 editor and reader jobs in both desktop boots. The temporary issuer
 tests text within one editor and a cross-job semantic action. Persistent
 assistive grants, cross-application offers, primary selection and drag
-and drop still require live session integration.
+and drop still require live session integration. Two cases have no test yet:
+a list that moves into another container, and a private part or a password
+field that brings a list into its first picture.
 
 **D7i. A shell component has one role and cannot silence trusted stop.**
 The unprotected F6 seat uses all output rows. Only the admission

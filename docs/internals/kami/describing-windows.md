@@ -12,12 +12,14 @@ sources:
   - user-std/kami/src/describe/tests.rs
   - user-std/kami/src/menu.rs
   - user-std/kami/src/runtime.rs
+  - user-std/kami/src/runtime/draw.rs
   - user-std/kami/tests/views.rs
   - user-std/sumi-ui/src/semantics.rs
   - user-std/sumi-ui/src/semantics/tests/table.rs
   - user-std/sumi-ui/src/table.rs
   - user-std/sumi-ui/src/command.rs
   - user-std/sumi-ui/src/lib.rs
+  - user-std/sumi-ui/src/pictures.rs
   - user-std/sumi-exchange/src/semantics.rs
   - user-std/sumi-exchange/src/semantics/parts.rs
   - user-std/sumi-exchange/src/semantics/text.rs
@@ -152,6 +154,8 @@ Other signs do not come from the stand-in, but from what is around it. These are
   the element is private or a password field. The position is published. With many private
   buttons in a `Scroll` it tells which one has the focus, and with a private list about
   which row is chosen. No committed test covers this.
+- **A first picture.** Its size or its scrolling can bring a list into view, and [that can raise the
+  revision](#the-revision).
 - **The focus that is gone.** If it was on an element that is told and is now on none, it is
   probably in a private part.
 - **Shared state.** An element outside that shares its state with a private one, such as a
@@ -186,6 +190,25 @@ which list or table and which field last had the focus, and which of the two lat
 itself would be a bad answer: a person selects a row and then goes to a button, or into the
 assistant's own window.
 
+If nothing is selected in the list or table that last had the focus, or none had it, the only one
+with something selected takes its place. A selected text in the field goes before it. If there are
+several, only the focus could say which one is meant, so there is none. Private ones are not
+counted.
+
+**Such a list or table has to have been on the screen.** Nobody means what they never saw. So each
+picture that the tree remembers also holds the lists and tables that a person has seen once it is on
+the screen: its own, and those of the pictures before that are still in the window (`Shown::lists`
+in `pictures.rs`). The one on the screen decides:
+
+- A picture on its way does not count yet. One that the desktop refused or dropped adds nothing.
+- Where the list is scrolled to now does not count. Otherwise "this" would change by scrolling, by
+  the size of the window, and by a private part that moves what is around it.
+- It is over when the list leaves the window. One in another container has another id, and so is
+  another list. One without a key at the same place on another page has the same id, and is taken
+  for the old one.
+- If nobody tells what becomes of the pictures, as in a test, the one painted last counts.
+- A description lays the window out but paints nothing. So asking does not change the answer.
+
 A focus in a private part is not remembered, so it cannot push out what counted before. A
 subject that names an element in a private part, a password field, or nothing that is told,
 becomes `Nothing`. That happens *before* the revision, or the revision would tell of it.
@@ -214,16 +237,22 @@ before.
 What an element can be asked for (`actions`) does not count either. It follows from what
 does count, and from whether there is something to scroll, which is a size.
 
-A focus move raises the revision only if it changes what "this" is.
+A focus move raises the revision only if it changes what "this" is. A picture can do that too, once
+each time a list or table with something selected comes into the window: the first picture that
+shows it. Then the list becomes "this", or is one too many for that.
 
 Two private parts with the same role can change places, and the revision stays. Nobody can
 tell from outside which is which, so the description is the same too.
 
-Nothing in a private part raises it by itself, only that such a part comes, goes, moves
-among the others or gets another role, with one exception: a private part that gains or
-loses an element with the key that the app's `subject` names. Then that key names nothing
-any more, or does again. An app avoids this by using a key once. Nothing that is typed in a
-password field raises it.
+Nothing in a private part raises it by itself, only that such a part comes, goes, moves among the
+others or gets another role. What is typed in a password field does not raise it either. There are
+two exceptions:
+
+- A private part gains or loses an element with the key that the app's `subject` names. Then that
+  key names nothing any more, or does again. An app avoids this by using a key once.
+- A private part or a password field brings a list or table with something selected into its first
+  picture, by its size or by scrolling. That counts as any first picture does. It tells only that
+  the list was shown. No committed test covers this.
 
 With an equal revision the content is the same. But what of it is given, its places, the
 order of rows and the focus can differ. So the newer description replaces the older one
@@ -319,8 +348,8 @@ The window from the start has these elements. The ids are only an example.
    becomes a node with the role `Group` and the number 2 · 2³² + 1 = 8589934593. Its two
    texts are not looked at. The field gets the number 4, and not 7. Nobody can see that
    there are three elements between it and the text.
-3. **The whole.** The app says nothing. No list or field has had the focus yet, so the
-   subject is `Nothing`. There are no commands.
+3. **The whole.** The app says nothing. No list or field has had the focus, and there is no list
+   with something selected, so the subject is `Nothing`. There are no commands.
 4. **The revision.** This is the first description, so it is 1.
 5. **`fit` and `check`** find nothing to do.
 
@@ -362,10 +391,11 @@ in the description would change as they do on the screen, and the revision would
 | --- | --- | --- |
 | Of a private part itself only the role and the element it is in are given | `Collector::children`, `Node::bare` | `a_private_part_gives_its_role_only`, `hidden_content_is_not_even_collected`, `a_private_or_secret_node_with_anything_else_is_refused` |
 | The numbers of the elements do not tell how much is in a private part | `Names`, `within` | `no_id_tells_how_much_is_private`, `a_private_part_does_not_tell_that_it_is_another` |
-| What is typed or changed in a private part or a password field is not given and does not raise the revision | `Content` never gets it | `changing_a_private_part_changes_nothing`, `a_password_or_private_part_does_not_raise_it`, `protected_edits_do_not_even_change_revision` |
+| What is typed or changed in a private part or a password field is not given and does not raise the revision, except by the first picture of a list | `Content` never gets it | `changing_a_private_part_changes_nothing`, `a_password_or_private_part_does_not_raise_it`, `protected_edits_do_not_even_change_revision` |
 | What a private part tells raises the revision: that it is there, its role and its place | `Content::private`, `Content::order` | `a_private_part_that_comes_or_goes_counts_and_so_does_its_role`, `the_order_of_elements_counts_and_so_does_where_a_private_part_is` |
 | Of a table the version and the selection count, and the order does not | `Content::table` | `a_new_version_or_selection_of_a_table_counts_and_its_order_does_not`, `no_version_is_given_twice` |
 | For the description of a private table the app is asked for no row | `Collector::children`, `Tree::tells` | `a_table_takes_part_in_this_like_a_list` |
+| A list that nobody saw is not the subject, unless it had the focus | `Tree::was_shown`, `selected_in`, `draw` | `a_list_that_was_never_seen_is_not_this`, `a_list_in_a_picture_that_nobody_saw_is_not_this`, `what_becomes_of_a_picture_decides_whether_its_lists_were_seen`, `scrolling_sizes_and_private_parts_do_not_change_this`, `a_page_that_comes_back_was_not_seen_yet` |
 | A hidden selection is never the subject | `Tree::tells`, `Scene::told` | `a_selection_in_a_private_part_is_no_subject`, `a_subject_that_names_a_hidden_node_is_dropped` |
 | A window works the same with a private part | The mark is read only for descriptions | `a_window_works_the_same_with_a_private_part` |
 | Any window with any mistake is described and keeps its secrets | All of the above | `any_window_with_any_mistake_is_described_and_keeps_its_secrets` |
