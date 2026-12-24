@@ -765,6 +765,14 @@ pub enum Step<'a> {
     /// [`TYPE_HOLD_MS`] and [`TYPE_GAP`] apart (plan 7d Task 4, ruling L26).
     Type(&'a str),
     Secret(Protected<'a>),
+    /// Press these keys (QEMU's names, `meta_l-v`) once the steps before it are met. All go to QEMU
+    /// in one write, so none waits for the answer to the one before, and each is held
+    /// [`BATCH_HOLD_MS`]. The last has to differ from the others, or the run fails. For a press
+    /// that has to come before the guest has done what the one before it asks for.
+    Batch(&'a [&'a str]),
+    /// The steps from here on, up to the next `Part`, check this. An error names it first. Met as
+    /// soon as it is reached.
+    Part(&'a str),
     /// Wait this many milliseconds before the next monitor command or typed key; met as soon
     /// as it is reached (phase 7.6: a program started by a typed line, kibi, has its job in
     /// front before the keys meant for it are typed).
@@ -1001,6 +1009,10 @@ pub const TYPE_HOLD_MS: u64 = 20;
 /// hold, so that two keys never overlap.
 pub const TYPE_GAP: Duration = Duration::from_millis(50);
 
+/// How long a `Step::Batch` key is held, in milliseconds. QEMU itself queues the keys that come
+/// meanwhile, so they do not overlap.
+pub const BATCH_HOLD_MS: u64 = 1;
+
 /// The monitor's prompt, after its greeting and after each command's answer.
 const MONITOR_PROMPT: &str = "(qemu) ";
 
@@ -1021,17 +1033,30 @@ impl Monitor {
             }
         };
         let mut monitor = Monitor { stream };
-        monitor.until_prompt(deadline)?;
+        monitor.until_prompt("", deadline)?;
         Ok(monitor)
     }
 
     /// Sends `command` (one line) and returns the monitor's answer, up to its next prompt
     /// (ANSI stripped; the echoed command included).
     fn command_until(&mut self, command: &str, deadline: Instant) -> Result<String, String> {
-        use std::io::Write;
         if command.contains(['\n', '\r']) {
             return Err(format!("a monitor command is one line: {command:?}"));
         }
+        self.send(command, deadline)?;
+        self.until_prompt("", deadline)
+    }
+
+    /// Sends commands, one on each line, in one write: QEMU gets the next without having to answer
+    /// the one before. Returns the answers up to the prompt after the last, which has to differ from
+    /// the others.
+    fn lines_until(&mut self, lines: &str, deadline: Instant) -> Result<String, String> {
+        self.send(lines, deadline)?;
+        self.until_prompt(last_line(lines), deadline)
+    }
+
+    fn send(&mut self, lines: &str, deadline: Instant) -> Result<(), String> {
+        use std::io::Write;
         let left = deadline
             .checked_duration_since(Instant::now())
             .ok_or("monitor timed out")?;
@@ -1039,19 +1064,20 @@ impl Monitor {
             .set_write_timeout(Some(left))
             .map_err(|e| format!("monitor: {e}"))?;
         self.stream
-            .write_all(format!("{command}\n").as_bytes())
-            .map_err(|e| format!("monitor: cannot send {command:?}: {e}"))?;
-        self.until_prompt(deadline)
+            .write_all(format!("{lines}\n").as_bytes())
+            .map_err(|e| format!("monitor: cannot send {lines:?}: {e}"))
     }
 
-    /// Reads until the prompt or the command's deadline.
-    fn until_prompt(&mut self, deadline: Instant) -> Result<String, String> {
+    /// Reads until the prompt, after the echo of `command` if it is not empty, or the deadline.
+    fn until_prompt(&mut self, command: &str, deadline: Instant) -> Result<String, String> {
         use std::io::Read;
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
             let text = strip_ansi(&String::from_utf8_lossy(&got));
-            if let Some(answer) = text.strip_suffix(MONITOR_PROMPT) {
+            if let Some(answer) = text.strip_suffix(MONITOR_PROMPT)
+                && answer.contains(command)
+            {
                 return Ok(answer.to_owned());
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1074,6 +1100,11 @@ impl Monitor {
             }
         }
     }
+}
+
+/// The last of the commands that go in one write.
+fn last_line(commands: &str) -> &str {
+    commands.rsplit('\n').next().unwrap_or(commands)
 }
 
 /// How many serial lines a failed boot check quotes.
@@ -1187,13 +1218,13 @@ pub fn replay_tolerating(
     lines: &[&str],
 ) -> Result<bool, String> {
     let mut script = Script::new(steps, fail_on, false).tolerating(tolerated);
-    // A `Pause` holds up only the next command, never a line: met as soon as it is reached,
-    // as `run_until` meets it.
+    // A `Pause` holds up only the next command, never a line, and a `Part` nothing: met as soon as
+    // it is reached, as `run_until` meets it.
     let send = |script: &mut Script| {
         loop {
             if script.monitor_commands().is_some() {
                 script.sent();
-            } else if script.take_pause().is_none() {
+            } else if script.take_pause().is_none() && script.take_part().is_none() {
                 break;
             }
         }
@@ -1424,6 +1455,23 @@ impl<'a> Script<'a> {
             Some(Step::Screendump { capture, .. }) => {
                 Some(Ok(vec![format!("screendump {}", capture.display())]))
             }
+            Some(Step::Batch(keys)) => {
+                // The end of the answers is known by the echo of the last key.
+                let alone = keys
+                    .split_last()
+                    .is_some_and(|(last, rest)| !rest.contains(last));
+                if !alone {
+                    return Some(Err(format!(
+                        "step {}: the last key of {keys:?} has to be there once",
+                        self.next + 1
+                    )));
+                }
+                let keys: Vec<_> = keys
+                    .iter()
+                    .map(|key| format!("sendkey {key} {BATCH_HOLD_MS}"))
+                    .collect();
+                Some(Ok(vec![keys.join("\n")]))
+            }
             Some(Step::Secret(Protected(text))) => Some(type_keys(text).map_err(|_| "invalid protected input".to_string())),
             Some(Step::Type(text)) => Some(
                 type_keys(text).map_err(|c| format!("step {}: no key types {c:?}", self.next + 1)),
@@ -1433,10 +1481,11 @@ impl<'a> Script<'a> {
     }
 
     /// How long after each command of the step [`Script::monitor_commands`] gave the next may
-    /// go: [`TYPE_GAP`] after a key of a `Type` step, else [`MONITOR_GAP`].
+    /// go: [`TYPE_GAP`] after a key of a `Type` step or the keys of a `Batch` step, else
+    /// [`MONITOR_GAP`].
     fn monitor_gap(&self) -> Duration {
         match self.steps.get(self.next) {
-            Some(Step::Type(_) | Step::Secret(_)) => TYPE_GAP,
+            Some(Step::Type(_) | Step::Secret(_) | Step::Batch(_)) => TYPE_GAP,
             _ => MONITOR_GAP,
         }
     }
@@ -1459,6 +1508,17 @@ impl<'a> Script<'a> {
         self.next += 1;
         self.skip_met();
         Some(Duration::from_millis(ms))
+    }
+
+    /// If the script has reached a `Part` step: meets it and returns what it names.
+    fn take_part(&mut self) -> Option<&'a str> {
+        let Some(&Step::Part(name)) = self.steps.get(self.next) else {
+            return None;
+        };
+        self.met[self.next] = true;
+        self.next += 1;
+        self.skip_met();
+        Some(name)
     }
 
     /// If the script has reached a `Within` step: meets it and returns its seconds and the
@@ -1742,7 +1802,12 @@ fn run_script(
     let mut within: Option<(Instant, u64, usize)> = None;
     // A `NotWithin` step's bound: (not before, its seconds, the step it bounds).
     let mut not_within: Option<(Instant, u64, usize)> = None;
+    let mut part = None;
     let result = 'watch: loop {
+        if let Some(name) = script.take_part() {
+            part = Some(name);
+            continue;
+        }
         if let Some(pause) = script.take_pause() {
             next_send = next_send.max(Instant::now() + pause);
             continue;
@@ -1774,6 +1839,7 @@ fn run_script(
                 Err(e) => break Err(e),
             };
             let gap = script.monitor_gap();
+            let batch = matches!(script.steps.get(script.next), Some(Step::Batch(_)));
             let secret = matches!(script.steps.get(script.next), Some(Step::Secret(_)));
             let dump = match script.steps[script.next] {
                 Step::Screendump { capture, wait_for } => Some((capture, wait_for)),
@@ -1804,9 +1870,14 @@ fn run_script(
                     MONITOR_WAIT
                 };
                 let sent = match (&mut connected, monitor) {
+                    (Some(m), _) if batch => m.lines_until(command, now + wait),
                     (Some(m), _) => m.command_until(command, now + wait),
                     (None, Some(path)) => Monitor::connect_within(path, wait).and_then(|mut m| {
-                        let answer = m.command_until(command, now + wait);
+                        let answer = if batch {
+                            m.lines_until(command, now + wait)
+                        } else {
+                            m.command_until(command, now + wait)
+                        };
                         connected = Some(m);
                         answer
                     }),
@@ -1820,7 +1891,7 @@ fn run_script(
                 // The monitor echoes the command as it is typed (redrawn per
                 // keystroke): its answer is what follows the last echo.
                 let answer = answer
-                    .rsplit_once(command)
+                    .rsplit_once(last_line(command))
                     .map_or(answer.as_str(), |(_, a)| a);
                 if !secret {
                     console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
@@ -1927,8 +1998,9 @@ fn run_script(
     }
     result.map_err(|why| {
         let quoted: Vec<&str> = last.iter().map(String::as_str).collect();
+        let part = part.map(|p| format!("{p}: ")).unwrap_or_default();
         format!(
-            "{why}, waiting for {}; the last {} lines:\n{}",
+            "{part}{why}, waiting for {}; the last {} lines:\n{}",
             script.waiting_for(),
             quoted.len(),
             quoted.join("\n")
@@ -2980,6 +3052,39 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_goes_in_one_write_and_a_part_only_has_a_name() {
+        let steps: &[Step] = &[
+            Step::Part("a paste"),
+            Step::Batch(&["meta_l-v", "ret"]),
+            Step::Type("a"),
+        ];
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(s.monitor_commands(), None, "the part comes first");
+        assert_eq!(s.take_part(), Some("a paste"));
+        assert_eq!(s.take_part(), None);
+        assert_eq!(
+            s.monitor_commands(),
+            Some(Ok(vec!["sendkey meta_l-v 1\nsendkey ret 1".to_string()])),
+            "in one write"
+        );
+        s.sent();
+        s.sent();
+        assert_eq!(s.progress(), Progress::Done);
+    }
+
+    #[test]
+    fn a_batch_ends_with_a_key_that_is_there_once() {
+        let first = |keys| {
+            Script::new(&[Step::Batch(keys)], &[], false)
+                .monitor_commands()
+                .unwrap()
+                .is_ok()
+        };
+        assert!(first(&["a"]) && first(&["a", "a", "b"]));
+        assert!(!first(&[]) && !first(&["a", "a"]) && !first(&["a", "b", "a"]));
+    }
+
+    #[test]
     fn seen_after_steps_count_only_later_lines() {
         let steps: &[Step] = &[
             Step::Expect {
@@ -3193,8 +3298,13 @@ mod tests {
         assert!(answer.contains("VM status: running"), "{answer:?}");
         assert!(command("info status").unwrap().contains("running"));
         assert!(command("two\nlines").is_err());
+        let both = m.lines_until("one\nother", Instant::now() + MONITOR_WAIT);
+        assert_eq!(both.unwrap().matches("running").count(), 2, "both answers");
         drop(m);
-        assert_eq!(qemu.join().unwrap(), ["info status", "info status"]);
+        assert_eq!(
+            qemu.join().unwrap(),
+            ["info status", "info status", "one", "other"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
         // No socket: refused within the bounded wait.
         let missing = std::env::temp_dir().join("sumi-xtask-no-such-monitor.sock");

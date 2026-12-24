@@ -3,6 +3,7 @@ use crate::{MONITOR_SOCKET, boot_files, guest::Guest, image, kura, qemu, std_too
 use std::{fs, path::Path, time::Duration};
 
 mod fault;
+mod paste;
 mod policy;
 mod profile;
 use profile::boot_checks;
@@ -214,6 +215,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     }
     let disk = root.join(&files.disk);
     kura::sync_sys(&disk, &sys, kura::now_ns())?;
+    if editor {
+        paste::check(root, &files)?;
+    }
     let shot = |label: &str| {
         format!(
             "screendump {} -f png",
@@ -1270,6 +1274,21 @@ fn verify_saved(disk: &Path, name: &[u8], expected: &[u8]) -> Result<Vec<u8>, St
 }
 
 fn saved_for(disk: &Path, user: u32, name: &[u8], expected: &[u8]) -> Result<Vec<u8>, String> {
+    let file = String::from_utf8_lossy(name);
+    let (dir, saved) = find_saved(disk, user, name)?
+        .ok_or_else(|| format!("missing {file} after editor close"))?;
+    if saved != expected {
+        return Err(format!(
+            "{file} has {:?} and not {:?}",
+            String::from_utf8_lossy(&saved),
+            String::from_utf8_lossy(expected)
+        ));
+    }
+    Ok(dir)
+}
+
+/// The installation of `user` that has the file `name`, and the first 64 KiB of the file.
+fn find_saved(disk: &Path, user: u32, name: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
     use sumi_kurafs::{Mode, ObjKind, ROOT_OBJ};
     let mut pool = kura::open_pool(disk, Mode::ReadOnly)?;
     let v = pool
@@ -1291,18 +1310,13 @@ fn saved_for(disk: &Path, user: u32, name: &[u8], expected: &[u8]) -> Result<Vec
             continue;
         }
         if let Some(obj) = pool.lookup(v, e.obj, name).map_err(|e| format!("{e:?}"))? {
-            let mut buf = vec![0; expected.len() + 1];
+            let mut buf = vec![0; 64 << 10];
             let n = pool
                 .read(v, obj, 0, &mut buf)
                 .map_err(|e| format!("{e:?}"))?;
-            if &buf[..n] == expected {
-                return Ok(e.name.to_vec());
-            }
-            return Err(format!("unexpected saved editor contents ({n} bytes)"));
+            buf.truncate(n);
+            return Ok(Some((e.name.to_vec(), buf)));
         }
     }
-    Err(format!(
-        "missing {} after editor close",
-        String::from_utf8_lossy(name)
-    ))
+    Ok(None)
 }

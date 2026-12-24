@@ -11473,6 +11473,8 @@ mod tests {
                 | Step::Screendump { .. }
                 | Step::Type(_)
                 | Step::Secret(_)
+                | Step::Batch(_)
+                | Step::Part(_)
                 | Step::Pause(_)
                 | Step::Within(_)
                 | Step::NotWithin(_) => {}

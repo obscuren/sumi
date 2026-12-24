@@ -537,9 +537,14 @@ new one.
 No host test runs the lines of the run loop that pass on `FrameDone` and `Discarded`, or those that
 call `Clipboard`. In a guest,
 `cargo xtask test --boots`, `editor-check` and `applications-check` pass on both architectures.
-They type and click in Kami windows. But no step there clicks while rows move or after a dropped
-picture, checks what several inputs in one batch do, types right after a paste, opens a `Dialog` or
-shows a `Table`. No app has one of the two yet.
+They type and click in Kami windows. `editor-check` also types right after a paste in Edit, before
+the desktop has answered, and compares the saved text. On x86_64 this failed in a Kami that does not
+wait; on ARM nobody has tried that. Its third part, a paste and then Ctrl+W, passed there too. It
+shows only that the question about unsaved changes comes and stays open. `elements-check` shows a
+`Table` in the test app Print Shop.
+
+No step in these boots clicks while rows move or after a dropped picture, checks what several inputs
+in one batch do, or opens a `Dialog`. No app has a `Dialog` yet.
 
 ## Costs
 
