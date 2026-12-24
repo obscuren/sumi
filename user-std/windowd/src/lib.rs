@@ -13,6 +13,7 @@ mod drag;
 #[cfg(any(test, target_os = "sumi"))]
 mod edit_timing;
 mod kept;
+pub use kept::Gone;
 pub mod keyboard;
 mod layers;
 mod menu;
@@ -373,7 +374,7 @@ impl Desk {
     /// will not get the release either, so a reset lifts its keys and
     /// buttons and frees its pointer. That also ends a drag from it, and
     /// nothing is dropped.
-    /// Only a switch by keyboard keeps its keys until then (kept.rs).
+    /// Only a switch or a close by keyboard keeps its keys until then (kept.rs).
     pub fn seat_input(
         &mut self,
         layout: &AttachedDesktop,
@@ -423,8 +424,10 @@ impl Desk {
         }
         let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
         for e in &batch.input.events {
-            if e.kind == BUTTON && e.value == 1 {
-                self.controls.overrule();
+            match (e.kind, e.value) {
+                (BUTTON, 1) => self.controls.overrule(),
+                (sumi_proto::input::KEY, 1) => self.controls.closing = None,
+                _ => {}
             }
             if let Some(drag) = &mut self.drag {
                 match (e.kind, e.code, e.value) {
@@ -528,6 +531,7 @@ impl Desk {
             };
             // A click may have set this. It has overruled already.
             self.spaces.picked = false;
+            self.spaces.closed = None;
             if self
                 .spaces
                 .shortcut(scene, layout, e, &mut self.grab, &mut routes)
@@ -539,6 +543,22 @@ impl Desk {
                     &mut self.controls,
                     &mut routes,
                 );
+                let shown = |id: u64| {
+                    self.presented
+                        .as_ref()
+                        .is_some_and(|shown| shown.layers.visible(id))
+                };
+                if e.kind == sumi_proto::input::KEY
+                    && let Some(id) = self.spaces.closed
+                {
+                    if shown(id) {
+                        self.controls.closing = Some(kept::Closing { id, at: e.time_ns });
+                    } else {
+                        // It does not hear of its close. But the keys that wait
+                        // are not for a window that the person sent away.
+                        self.controls.kept = None;
+                    }
+                }
                 // The keyboard gave the focus to another window. Until a frame
                 // shows that window, the keys for it wait.
                 let new = key(scene);
@@ -546,12 +566,7 @@ impl Desk {
                     self.controls.overrule_choices();
                 }
                 if e.kind == sumi_proto::input::KEY && new != old {
-                    let hidden = new.filter(|id| {
-                        !self
-                            .presented
-                            .as_ref()
-                            .is_some_and(|shown| shown.layers.visible(*id))
-                    });
+                    let hidden = new.filter(|&id| !shown(id));
                     self.controls.keep_for(hidden, e.time_ns);
                 }
                 continue;

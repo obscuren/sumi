@@ -490,12 +490,12 @@ fn each_refusal_reaches_the_broker_with_its_status() {
 
 /// The text from `from` to the first `to` after it, each space or line break
 /// as one space.
-fn part(text: &str, from: &str, to: &str) -> String {
+pub(super) fn part(text: &str, from: &str, to: &str) -> String {
     let (_, rest) = text.split_once(from).expect(from);
     let (part, _) = rest.split_once(to).expect(to);
     part.split_whitespace().collect::<Vec<_>>().join(" ")
 }
-fn holds(text: &str, statements: &[&str]) {
+pub(super) fn holds(text: &str, statements: &[&str]) {
     let mut rest = text;
     for s in statements {
         // In this order.

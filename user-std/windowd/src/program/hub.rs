@@ -78,7 +78,7 @@ pub(super) struct Hub {
     #[cfg(feature = "desktop-tests")]
     requested: Option<u32>,
     slots: Vec<Slot>,
-    erase: Vec<u64>,
+    erase: Vec<(u64, windowd::Gone)>,
     cache: windowd::restore::Cache,
     remembered: Vec<(u64, windowd::restore::Key)>,
 }
@@ -136,14 +136,14 @@ impl Hub {
         }
         if let Some(client) = s.client.take() {
             if let Some(aux) = client.child.as_ref() {
-                self.erase.push(aux.id);
+                self.erase.push((aux.id, aux.gone()));
             }
             if client.mapped()
                 && let Some(k) = client.identity
             {
                 self.remembered.push((client.id, k));
             }
-            self.erase.push(s.binding.launch);
+            self.erase.push((s.binding.launch, client.gone()));
             let _ = debug_format(
                 self.log,
                 format_args!("retired launch {} ({why})", s.binding.launch),
@@ -489,7 +489,7 @@ impl Hub {
                 && let Some(child) = &mut c.child
                 && f(child).is_err()
             {
-                self.erase.push(child.id);
+                self.erase.push((child.id, child.gone()));
                 c.child = None;
             }
         }
@@ -717,8 +717,8 @@ impl Hub {
                     self.cache.remember(key, value)
                 }
             }
-            for id in self.erase.drain(..) {
-                desk.remove_surface(id);
+            for (id, why) in self.erase.drain(..) {
+                desk.retire_surface(id, why, sumi_rt::clock_get());
             }
             let panel = self
                 .slots

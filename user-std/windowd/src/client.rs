@@ -1,10 +1,10 @@
 //! One application connection, one dedicated surface channel. No blocking
 //! waits. The port loop services at most one candidate strip per turn.
-use crate::Desk;
 use crate::buffers::Candidate;
 use crate::interaction::{Action, Routing};
 use crate::outbox::Outbox;
 use crate::state::{Geometry, Image, Phase, Surface};
+use crate::{Desk, Gone};
 use sumi_abi::MSG_MAX_HANDLES;
 use sumi_proto::window::admission::{Binding, Component};
 use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, UNSUPPORTED, from_error, header::set_txid};
@@ -79,6 +79,7 @@ struct Live {
     focused: bool,
     resize_at: Option<u64>,
     closing: bool,
+    dismissed: bool,
     output: Outbox<Owned>,
     input_epoch: u64,
     keyboard: crate::keyboard::Keyboard,
@@ -537,6 +538,12 @@ impl Client {
         let closing = self.live.as_ref().is_some_and(|s| s.closing);
         crate::leaving::reason(e, closing, !self.expired())
     }
+    /// For the window behind it.
+    pub fn gone(&self) -> Gone {
+        self.live
+            .as_ref()
+            .map_or(Gone::Lost, |s| Gone::of(s.closing, s.dismissed))
+    }
     pub fn awaiting_hello(&self) -> bool {
         !self.hello && !self.expired()
     }
@@ -591,6 +598,7 @@ impl Client {
             focused: g.takes_keys() && !g.launcher,
             resize_at: None,
             closing: false,
+            dismissed: false,
             output: Outbox::new(),
             input_epoch: 0,
             keyboard: Default::default(),
@@ -1165,6 +1173,7 @@ impl Client {
                 }
                 Action::Dismiss => {
                     let _ = sumi_rt::debug_write(self.log, "surface dismissed");
+                    s.dismissed = true;
                     return Err(Error::PeerClosed);
                 }
                 Action::Shortcut(action) => s.event(|b| {

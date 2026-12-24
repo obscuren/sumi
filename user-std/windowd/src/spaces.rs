@@ -38,6 +38,8 @@ pub(super) struct Spaces {
     bottom: u32,
     /// A command picked a window or a desktop.
     pub picked: bool,
+    /// A menu, or Escape in a popup, sent this surface away.
+    pub closed: Option<u64>,
 }
 impl Default for Spaces {
     fn default() -> Self {
@@ -48,6 +50,7 @@ impl Default for Spaces {
             history: Vec::new(),
             consumed: [0; 4],
             picked: false,
+            closed: None,
         }
     }
 }
@@ -345,6 +348,7 @@ impl Spaces {
                 .is_some_and(|r| r.role == sumi_proto::window::POPUP)
         {
             *word |= bit;
+            self.closed = Some(layer.image.surface);
             out.push((
                 layer.image.surface,
                 Routing {
@@ -413,6 +417,7 @@ impl Spaces {
         }
         let command = match choice {
             6 | 0x1b => {
+                self.closed = Some(id);
                 out.push((
                     id,
                     Routing {

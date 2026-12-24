@@ -127,8 +127,8 @@ the log. Switch back to F6 to continue.
 | Minimise | Super+M or the line button in the title bar |
 | Window menu | Right-click the title bar or press Super+Esc. Use the arrows and Enter or click a row. Escape cancels. |
 | Move to the next workspace | Window menu, then W. The last workspace wraps to the first. |
-| Close a window | Super+Esc then C |
-| Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. |
+| Close a window | Super+Esc then C. What you type once it is gone waits for the window behind it. If that window takes longer than 2 seconds after C or you type more than 64 keys, all of it is lost. What you type before that goes to the window that is closing, and what follows can be lost. If the program asks a question first, or you close the window with the mouse, wait until you see the window behind it before you type. |
+| Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. What you type right after waits for the window behind it, as after a close. |
 | Copy or paste a terminal selection | Super+C or Super+V. What you type right after a copy or a paste waits until the desktop has answered, Ctrl+C too. It waits at most until 2 seconds after the copy or paste, and not for more than 64 keys. If the text of a paste is not there by then, it is left out together with everything you typed after it, Ctrl+C too, so that Enter does not run a line without its text. What you press after that works as always. |
 | Interrupt a command | Ctrl+C |
 | Reclaim the terminal from a pixel borrower | Super+Backspace |

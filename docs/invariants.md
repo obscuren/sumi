@@ -1033,6 +1033,27 @@ later keys wait for its own answer. The 65th key drops all of them. So do a
 refused switch, the end of the switcher before it answered, the loss of the
 window or of its focus, and a new seat epoch.
 
+The same rules hold after the person closed the window in front with the
+keyboard: with Close or Detach in the window menu, or Escape in a popup. Only keys
+pressed after that window is gone wait, for the window that then has the focus.
+While it is there, it gets its keys as before. The close counts for 2 seconds from
+its key, and those are also the 2 seconds of the wait. While the window is still
+there, the next press of a key or a button ends the close, as do the loss of the
+focus, the start of the launcher and a new seat epoch. So a program that asks first,
+or that refuses and goes later, leaves the next window nothing. The window must go
+because its program gives it back, or because windowd detaches it. If the program
+crashes, only exits, breaks a rule or is ended, the next window gets no keys, also
+right after the close key. The same holds for a window that goes by itself, or that
+was closed with the pointer or by another program.
+
+A window that no frame has shown does not hear of Close or Detach. But they end the
+wait: after two closes in a row, or a switch and a close, no waiting key goes to a
+window that the person sent away.
+
+A key that was pressed before the window went, and is read while keys wait, is
+dropped with them. If nothing waits, because the next window is partly in view or
+because the wait is over, such a key can still go to the next window.
+
 The switcher's answers carry no number and are counted. A choice without an
 answer after 2 seconds is forgotten at the next choice. An answer that comes
 even later is taken for the answer to that next choice, whose own answer is then
@@ -1052,8 +1073,9 @@ choice, as described above, is a known exception: the keys that wait then can re
 the wait, keys go to the window in front again, so that a switcher that does not
 answer cannot hold the keyboard.
 
-*Where (waiting keys):* `Kept`, `Choice` and `Desk::manage_by` in
-`user-std/windowd/src/kept.rs`. *Where (covered windows):* `Desk::seat_input` and
+*Where (waiting keys):* `Kept`, `Choice`, `Closing`, `Gone`, `Desk::manage_by` and
+`Desk::retire_surface` in `user-std/windowd/src/kept.rs`; `Client::gone` in
+`user-std/windowd/src/client.rs`. *Where (covered windows):* `Desk::seat_input` and
 `Desk::detach_role` in `user-std/windowd/src/lib.rs`.
 
 *Checked by:* `no_key_crosses_a_lock_an_admin_box_or_a_session`,
@@ -1061,6 +1083,17 @@ answer cannot hold the keyboard.
 `a_click_after_the_choice_takes_the_keys`,
 `text_for_the_launcher_never_reaches_a_window`,
 `an_answer_from_before_a_new_epoch_is_not_for_a_later_choice`,
+`keys_right_after_a_close_by_keyboard_reach_the_window_behind_in_order`,
+`keys_for_the_closing_window_never_reach_the_next_one`,
+`a_crash_right_after_the_close_key_is_no_close`,
+`a_dialog_and_its_window_each_go_for_their_own_reason`,
+`the_hub_tells_why_a_surface_goes` (it reads the text of files that are built only
+for Sumi), `a_window_closed_before_it_is_seen_gets_no_waiting_keys`,
+`a_window_that_goes_by_itself_leaves_no_keys_for_the_next_one`,
+`a_new_epoch_ends_a_close_and_its_keys`,
+`a_close_counts_for_two_seconds_until_the_next_press`,
+`a_close_that_the_window_never_heard_of_does_not_count`,
+`a_close_with_the_pointer_keeps_nothing`,
 `a_late_frame_leaves_no_key_down_in_the_window_it_covers`,
 `a_late_frame_over_its_source_ends_a_drag_without_a_drop`,
 `a_late_frame_frees_the_pointer_of_the_window_it_covers`,
