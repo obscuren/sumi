@@ -2,27 +2,45 @@
 //! new picture comes on screen later. A click until then is meant for the old one.
 use super::*;
 
-/// A row in a picture: from where to where it goes, and its id.
-type Row = (Range<i32>, Id);
+/// A row in a picture: where it could be seen, and its id.
+type Row = (Rect, Id);
 /// The rows of each list and table that could be seen.
-type Picture = Rc<BTreeMap<Id, Vec<Row>>>;
+type Rows = BTreeMap<Id, Vec<Row>>;
+type Picture = Rc<Rows>;
+/// Where two pictures show the same row.
+fn same(a: &Rows, b: &Rows) -> Rows {
+    let rows = |a: &[Row], b: &[Row]| -> Vec<Row> {
+        let all = a.iter().flat_map(|a| b.iter().map(move |b| (a, b)));
+        let same = all.filter(|(a, b)| a.1 == b.1);
+        same.map(|(a, b)| (layout::clip(a.0, b.0), a.1)).collect()
+    };
+    let both = a
+        .iter()
+        .filter_map(|(id, a)| Some((*id, rows(a, b.get(id)?))));
+    both.collect()
+}
+/// A press on a row, from then to the release. Rows, places and pictures can change meanwhile.
+#[derive(Clone, Copy)]
+pub(super) struct Press {
+    pub list: Id,
+    /// The row that a person saw there, and where.
+    row: Row,
+}
 #[derive(Clone, Default)]
 pub(super) struct Pictures {
     /// The one that was painted last. In a cell, as painting changes nothing else.
     painted: RefCell<Option<Picture>>,
     /// One that is on its way to the screen.
     sent: Option<Picture>,
-    /// The one on screen. If nobody told what became of a picture, the painted one counts.
+    /// The one on screen, or after a drop what is on screen for certain. If nobody told what became
+    /// of a picture, the painted one counts.
     shown: Option<Picture>,
 }
 impl Tree {
     /// The rows of a list or table that can be seen, as they were last laid out.
     fn rows_seen(&self, id: Id) -> Option<Vec<Row>> {
         let n = self.nodes.get(&id)?;
-        let row = |key, place| {
-            let r = layout::clip(n.clip, place);
-            (r.y..r.y.saturating_add(r.h as i32), key)
-        };
+        let row = |key, place| (layout::clip(n.clip, place), key);
         let rows = n.rows_in_place().map(|(_, row, place)| (row.0, place));
         Some(match n.kind {
             Kind::List | Kind::Menu => rows.map(|(key, place)| row(key, place)).collect(),
@@ -42,31 +60,70 @@ impl Tree {
     pub fn picture_sent(&mut self) {
         self.pictures.sent = self.pictures.painted.borrow().clone()
     }
-    /// The picture that was sent is on screen, or never comes there, as when the window was hidden.
+    /// The picture that was sent is on screen, or it was dropped. A dropped one can still have come
+    /// there: the desktop also drops one that it took over just before, as when the window gets
+    /// another size. So until the next one is shown, only a row that both have at a place counts.
     pub fn picture_ended(&mut self, shown: bool) {
-        if let Some(sent) = self.pictures.sent.take().filter(|_| shown) {
-            self.pictures.shown = Some(sent)
-        }
+        let Some(sent) = self.pictures.sent.take() else {
+            return;
+        };
+        self.pictures.shown = Some(match &self.pictures.shown {
+            Some(before) if !shown => Rc::new(same(before, &sent)),
+            _ => sent,
+        })
     }
-    /// The id of the row that a person sees at this height in a list or table. That is the one in
-    /// the last picture, also if the rows changed or scrolled since. `None` if there is none, if it
-    /// is gone by now, or while a layout is due. Before the first picture it is the row that would
-    /// be there.
-    pub fn row_at(&self, id: Id, y: i32) -> Option<Id> {
+    /// The id of the row of a list or table that a person sees at this point. That is the one in the
+    /// last picture, also if the rows changed or scrolled since, or if the list is elsewhere now.
+    /// Before the first picture it is the row that would be there.
+    ///
+    /// `None` if there was no row of it at that point, if the row is gone by now, while a layout is
+    /// due, or where a dropped picture and the one before differ.
+    pub fn row_at(&self, id: Id, x: i32, y: i32) -> Option<Id> {
+        self.row_under(id, x, y).map(|row| row.1)
+    }
+    fn row_under(&self, id: Id, x: i32, y: i32) -> Option<Row> {
         if self.needs_layout {
             return None;
         }
         let n = self.nodes.get(&id)?;
         let painted = self.pictures.painted.borrow();
-        let at = |rows: &Vec<Row>| Some(rows.iter().find(|row| row.0.contains(&y))?.1);
-        let key = match self.pictures.shown.as_ref().or(painted.as_ref()) {
+        let at = |rows: &Vec<Row>| rows.iter().find(|row| contains(row.0, x, y)).copied();
+        let row = match self.pictures.shown.as_ref().or(painted.as_ref()) {
             Some(picture) => at(picture.get(&id)?),
             None => at(&self.rows_seen(id)?),
         }?;
         let there = match &n.table {
-            Some(t) => t.find(key).is_some(),
-            None => n.rows.iter().any(|row| row.0 == key),
+            Some(t) => t.find(row.1).is_some(),
+            None => n.has_row(row.1),
         };
-        there.then_some(key)
+        there.then_some(row)
+    }
+    /// Remember the row of a list that is pressed. It is not chosen before the release.
+    pub(super) fn press_row(&mut self, list: Id, x: i32, y: i32) {
+        let row = self.row_under(list, x, y);
+        self.pressed_row = row.map(|row| Press { list, row })
+    }
+    /// Choose the pressed row, if the pointer is still where that was or is on it now.
+    pub(super) fn release_row(&mut self, press: Press, x: i32, y: i32) -> Option<Id> {
+        let Press { list, row } = press;
+        let on_it = contains(row.0, x, y) || self.row_at(list, x, y) == Some(row.1);
+        if !on_it || !self.choose_row(list, row.1) {
+            return None;
+        }
+        // The next layout brings it into view if it is cut off.
+        self.nodes.get_mut(&list)?.loose = false;
+        Some(list)
+    }
+    /// Make this the chosen row of a list or menu, which keys go on from. The rows stay where they
+    /// are, so that a menu can open beside this one. Returns whether there is such a row.
+    pub fn choose_row(&mut self, id: Id, row: Id) -> bool {
+        let Some(n) = self.nodes.get_mut(&id).filter(|n| n.has_row(row)) else {
+            return false;
+        };
+        n.chosen = Some(row);
+        n.loose = true;
+        self.mark(self.nodes[&id].clip);
+        self.stale(id);
+        true
     }
 }

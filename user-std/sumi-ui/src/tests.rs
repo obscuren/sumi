@@ -849,6 +849,14 @@ fn a_chosen_row_that_was_cut_off_comes_into_view() {
     let mut new = window.rebuild(&mut t);
     new.layout(301, nine + 5, 1, &s).unwrap();
     assert_eq!((new.chosen(2), new.nodes[&2].first_row()), (Some(9), 1));
+    // Also if the wheel turned before.
+    assert!(new.wheel(2, 2, 1));
+    new.layout(301, nine + 5, 1, &s).unwrap();
+    new.press(2, nine as i32 + 2);
+    assert_eq!(new.release(2, nine as i32 + 2), Some(2));
+    let mut new = window.rebuild(&mut new);
+    new.layout(301, nine + 5, 1, &s).unwrap();
+    assert_eq!((new.chosen(2), new.nodes[&2].first_row()), (Some(11), 3));
 }
 #[test]
 fn rebuilding_without_painting_forgets_as_well() {

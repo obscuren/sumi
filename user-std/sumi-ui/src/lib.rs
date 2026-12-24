@@ -166,7 +166,8 @@ pub struct Node {
     bar: Rect,
     /// How much of the content of an area or a table does not fit, which is how far it can scroll.
     overflow: u32,
-    /// The wheel moved the rows of this list, so they do not follow the chosen one.
+    /// The wheel moved the rows of this list, or a menu opened on one. So they stay where they are,
+    /// also if the chosen one is out of view.
     loose: bool,
     table: Option<Box<table::Table>>,
 }
@@ -308,7 +309,8 @@ pub struct Tree {
     /// Which of the two had it later.
     field_later: bool,
     pressed: Option<Id>,
-    /// Not in `pressed`, which a layout clears.
+    /// These two are not in `pressed`, which a layout clears.
+    pressed_row: Option<pictures::Press>,
     drag: Option<scrollbar::Drag>,
     modal: Option<Id>,
     dirty: Option<Rect>,
@@ -346,6 +348,7 @@ impl Tree {
             last_field: None,
             field_later: false,
             pressed: None,
+            pressed_row: None,
             drag: None,
             modal: None,
             dirty: None,
@@ -634,18 +637,14 @@ impl Tree {
         if self.focus(id).is_ok() {
             self.pressed = Some(id);
             if matches!(self.nodes[&id].kind, Kind::Menu | Kind::List) {
-                let row = self.row_at(id, y);
-                let n = self.nodes.get_mut(&id).unwrap();
-                n.chosen = row;
-                n.loose = false;
-                // The next layout moves the row into view if it was cut off.
-                self.stale(id)
+                self.press_row(id, x, y)
             }
         }
     }
     pub fn release(&mut self, x: i32, y: i32) -> Option<Id> {
         self.let_go();
-        let old = self.pressed?;
+        let row = self.pressed_row.take();
+        let old = self.pressed.or(row.as_ref().map(|press| press.list))?;
         self.reset();
         if self.hit(x, y) != Some(old) {
             return None;
@@ -653,9 +652,7 @@ impl Tree {
         let n = &self.nodes[&old];
         match n.kind {
             Kind::Button | Kind::MenuItem | Kind::Checkbox | Kind::Radio => self.activate(old),
-            Kind::List | Kind::Menu => {
-                (n.chosen.is_some() && n.chosen == self.row_at(old, y)).then_some(old)
-            }
+            Kind::List | Kind::Menu => self.release_row(row?, x, y),
             _ => None,
         }
     }
@@ -689,6 +686,7 @@ impl Tree {
     }
     pub fn reset(&mut self) {
         self.cancel_preedit();
+        self.pressed_row = None;
         if let Some(old) = self.pressed.take() {
             self.mark(self.nodes[&old].clip)
         }

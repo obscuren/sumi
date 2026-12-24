@@ -772,7 +772,7 @@ fn private_tree_preserves_range_targets_clicked_row_and_rejects_stale_choices() 
     let right = |scene: &mut Scene, row| {
         let r = scene.tree().bounds(tree).unwrap();
         let y = (r.y..r.y + r.h as i32)
-            .find(|&y| scene.tree().row_at(tree, y) == Some(row))
+            .find(|&y| scene.tree().row_at(tree, r.x + 1, y) == Some(row))
             .unwrap();
         for down in [true, false] {
             scene.pointer(r.x + 1, y, true, down).unwrap();

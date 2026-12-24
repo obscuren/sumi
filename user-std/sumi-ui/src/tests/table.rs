@@ -224,7 +224,10 @@ fn a_point_is_a_column_a_row_or_nothing() {
         assert_eq!(at(&t, last, line - 1), Some(Spot::Column(1)));
         assert_eq!(at(&t, first, line), Some(Spot::Row(1)));
         assert_eq!(at(&t, last, 3 * line), Some(Spot::Row(3)));
-        assert_eq!((t.row_at(2, 0), t.row_at(2, 3 * line)), (None, Some(3)));
+        assert_eq!(
+            (t.row_at(2, 20, 0), t.row_at(2, 20, 3 * line)),
+            (None, Some(3))
+        );
         // The bar, and beside the window.
         assert_eq!(at(&t, bar.x + 3, 3 * line), None);
         assert_eq!(at(&t, bar.x + 3, 1), None);
@@ -257,7 +260,10 @@ fn a_point_is_a_column_a_row_or_nothing() {
     t.nodes.get_mut(&2).unwrap().scroll = 7;
     t.invalidate(2);
     t.layout(301, 100, 1, &s).unwrap();
-    assert_eq!((t.row_at(2, line - 1), t.row_at(2, line)), (None, Some(1)));
+    assert_eq!(
+        (t.row_at(2, 20, line - 1), t.row_at(2, 20, line)),
+        (None, Some(1))
+    );
     // Nor is the part of the header that another element covers.
     let mut t = Tree::new(1, Kind::Column).unwrap();
     t.add(1, Node::new(4, Kind::Canvas).min(9, 30)).unwrap();
@@ -704,7 +710,7 @@ fn scrolled(s: &Snapshot) -> Tree {
 fn top(t: &Tree, s: &Snapshot) -> (Id, u32) {
     names(t, s);
     let n = &t.nodes[&2];
-    let row = t.row_at(2, n.rect.y + n.line_height as i32).unwrap();
+    let row = t.row_at(2, 20, n.rect.y + n.line_height as i32).unwrap();
     (row, n.scroll % n.line_height)
 }
 #[test]
@@ -1220,7 +1226,7 @@ fn a_click_is_for_the_row_that_is_shown() {
             let line = t.nodes[&2].line_height as i32;
             let spot = t.table_at(2, 20, line * 4 + 2);
             assert_eq!(spot, there.then_some(Spot::Row(13)), "{what} {rebuild}");
-            assert_eq!(t.row_at(2, line * 4 + 2), there.then_some(13));
+            assert_eq!(t.row_at(2, 20, line * 4 + 2), there.then_some(13));
         }
     }
 }

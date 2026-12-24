@@ -203,7 +203,8 @@ impl Tree {
         self.mark(viewport);
         self.snapshot = tag;
         self.needs_layout = false;
-        // Geometry changes invalidate a press, not an active composition.
+        // Geometry changes invalidate the press of an element, but not that of a row, which knows
+        // where the row was, and not an active composition.
         self.pressed = None;
         // An area that shows all it has takes no focus.
         self.focus = self.focus.filter(|id| self.nodes[id].focusable());

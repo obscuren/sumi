@@ -43,6 +43,9 @@ pub struct RowData {
 /// Keep it with the rows, and take a new one for each change of what they say, and when one comes
 /// or goes. Rows with the same version are the same ones with the same content, in whatever order.
 /// So a copy keeps it, also a sorted one.
+///
+/// If you forget to take a new one, the table shows the new texts all the same. But a request of an
+/// assistant that was made for the old ones is still accepted then.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Version(u64);
 impl Version {
@@ -69,8 +72,9 @@ impl Version {
 ///   ones that are out of sight. It should be quick, so what takes long to find out, such as the
 ///   size of a folder, comes later as a change.
 /// - `key` is called for the rows on screen too, and once for every row when the table first has to
-///   find one: if something is selected or the rows on screen moved. So it should only look the key
-///   up, and not make any texts.
+///   find one: if something is selected or clicked, or the rows on screen moved. It is also called
+///   for each row between the two ends when a person selects with Shift, and for rows beside the
+///   view when other `Rows` come. So it should only look the key up, and not make any texts.
 /// - If two rows have the same key, a click on either is for the first of them.
 /// - The rows in view stay where they are when others come or go above them. If none of the old rows
 ///   is left, as in another folder, the table starts at the top.
@@ -668,7 +672,7 @@ impl Tree {
             return None;
         }
         if contains(n.body(), x, y) {
-            return self.row_at(id, y).map(Spot::Row);
+            return self.row_at(id, x, y).map(Spot::Row);
         }
         let on_name = |c: &(i32, u32)| contains(n.head_place(*c), x, y);
         t.places.iter().position(on_name).map(Spot::Column)

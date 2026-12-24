@@ -1183,7 +1183,10 @@ mod tests {
             shown.last().unwrap().bounds.unwrap(),
         );
         assert_eq!((first.y, last.y + last.h), (list.y, list.y + list.h));
-        assert_eq!(t.row_at(2, last.y as i32), shown.last().unwrap().key);
+        assert_eq!(
+            t.row_at(2, last.x as i32, last.y as i32),
+            shown.last().unwrap().key
+        );
         assert_eq!(s.request(shown[0].id, SELECT), Err(Error::Denied));
     }
     #[test]

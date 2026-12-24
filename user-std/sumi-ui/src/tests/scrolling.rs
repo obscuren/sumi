@@ -143,13 +143,14 @@ fn a_list_without_a_chosen_row_stays_where_it_is() {
         t.layout(301, 215, 1, &s).unwrap();
         let first = t.nodes[&2].first_row();
         assert!(first > 0);
-        // Below the last whole row there is no row.
+        // Below the last whole row there is no row, and a click there changes nothing.
         let below = r.y + (30 - first as i32) * line + 1;
         assert!(contains(r, r.x + 5, below));
         t.press(r.x + 5, below);
         assert_eq!(t.release(r.x + 5, below), None);
         t.layout(301, 215, 1, &s).unwrap();
-        assert_eq!((t.nodes[&2].first_row(), t.chosen(2)), (first, None));
+        assert_eq!(t.nodes[&2].first_row(), first);
+        assert_eq!(t.chosen(2), chosen.then_some(1));
         let mut t = window.rebuild(&mut t);
         t.layout(301, 210, 1, &s).unwrap();
         assert_eq!(t.nodes[&2].first_row(), first);

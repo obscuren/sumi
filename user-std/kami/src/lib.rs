@@ -159,7 +159,8 @@ pub struct Scene {
     popup: Option<menu::Popup>,
     redraw: bool,
     command_press: Option<menu::Press>,
-    secondary: Option<(Id, i32, i32)>,
+    /// The element and the point where the second button went down, and in a list the row there.
+    secondary: Option<(Id, i32, i32, Option<u64>)>,
 }
 impl Scene {
     pub fn new(build: impl Fn(&Environment) -> View + 'static) -> Self {
@@ -308,7 +309,8 @@ impl Scene {
             self.dirty = dirty;
             self.popup = None;
             self.command_press = None;
-            self.secondary = None;
+            // Rows can change under the button. It is for the same one, if that is still there.
+            self.secondary = self.secondary.take().filter(|press| press.3.is_some());
         } else {
             // Something may have scrolled.
             self.tree.layout(w, h, scale, &self.env)?;

@@ -159,7 +159,8 @@ pub(super) fn draw(
     Ok(())
 }
 
-/// A picture came on screen, or never will. The input before this event was for the picture before.
+/// A picture came on screen, or the desktop dropped it, and then nobody knows whether it did. The
+/// input before this event was for the picture before.
 pub(super) fn picture(scene: &mut Scene, event: &Wire) {
     match event {
         Wire::FrameDone(_) => scene.tree.picture_ended(true),

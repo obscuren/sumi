@@ -241,7 +241,7 @@ impl Tree {
                 if old.dragging() == Some(id) {
                     drag = old.drag
                 }
-                n.chosen = prev.chosen.filter(|k| n.rows.iter().any(|r| r.0 == *k));
+                n.chosen = prev.chosen.filter(|k| n.has_row(*k));
                 if n.field.text == prev.field.text {
                     n.field = prev.field.clone();
                 }
@@ -254,6 +254,10 @@ impl Tree {
             .focus
             .filter(|id| self.active(*id) && self.nodes[id].focusable());
         self.pictures = old.pictures.clone();
+        self.pressed_row = old.pressed_row.filter(|press| {
+            self.active(press.list)
+                && matches!(self.nodes[&press.list].kind, Kind::List | Kind::Menu)
+        });
         (self.last_list, self.last_field) = (old.last_list, old.last_field);
         self.field_later = old.field_later;
         self.remember_focus();

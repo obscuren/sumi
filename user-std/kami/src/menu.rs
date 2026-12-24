@@ -770,7 +770,7 @@ impl Scene {
             }
             return;
         }
-        if let Some((_, a, b)) = self.secondary
+        if let Some((_, a, b, _)) = self.secondary
             && (a.abs_diff(x) > 4 || b.abs_diff(y) > 4)
         {
             self.secondary = None
@@ -871,12 +871,19 @@ impl Scene {
             if down {
                 self.command_press = None;
                 self.tree.reset();
-                self.secondary = self.tree.hit(x, y).map(|id| (id, x, y));
+                let hit = self.tree.hit(x, y);
+                self.secondary = hit.map(|id| (id, x, y, self.tree.row_at(id, x, y)));
                 return Ok(());
             }
-            let Some((id, _, _)) = self.secondary.take() else {
+            let Some((id, _, _, row)) = self.secondary.take() else {
                 return Ok(());
             };
+            if self.dirty.get() {
+                // A click just before, in the same batch, changed something. The next window would
+                // close the menu, so it opens in that one.
+                self.update(self.size.0, self.size.1, self.size.2)?;
+                self.redraw = true
+            }
             if self.tree.hit(x, y) != Some(id) {
                 return Ok(());
             }
@@ -888,7 +895,8 @@ impl Scene {
                 self.tree.place_caret(id, x, true, &self.env)?;
             }
             if let Some(b) = &v.selected {
-                let Some(row) = self.tree.row_at(id, y) else {
+                // Keys go on from this row too.
+                let Some(row) = row.filter(|row| self.tree.choose_row(id, *row)) else {
                     return Ok(());
                 };
                 item = Some(row);

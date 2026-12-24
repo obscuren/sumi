@@ -209,57 +209,252 @@ fn a_pointer_anywhere_never_ends_the_app() {
     assert!(met.iter().all(|&times| times > 20), "{met:?}");
 }
 
+/// Paint a picture and let it come on screen.
+fn show_at(scene: &mut Scene, high: u32) {
+    assert!(scene.update(300, high, 1).is_ok());
+    let mut pixels = vec![0; 300 * high as usize];
+    let format = sumi_gfx::Format::Opaque;
+    let mut canvas = Canvas::new(&mut pixels, 300, high, 300, 1, format).unwrap();
+    scene.paint(&mut canvas, true).unwrap();
+    scene.tree.picture_sent();
+    scene.tree.picture_ended(true)
+}
+fn show(scene: &mut Scene) {
+    show_at(scene, 200)
+}
 /// The app reads its files again while the last picture is still on screen.
 #[test]
 fn a_click_in_a_list_is_for_the_row_on_screen() {
-    let rows = State::new((1..=30).collect::<Vec<u64>>());
-    let picked = State::new(vec![1]);
-    let (files, selection) = (rows.clone(), picked.clone());
+    let turn = |scene: &mut Scene| assert!(scene.update(300, 200, 1).is_ok());
+    // When the rows change, and when their picture comes: at the press or before the release.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum At {
+        Before,
+        Between,
+        After,
+    }
+    use At::*;
+    for (change, picture) in [
+        (Before, After),
+        (Before, Between),
+        (Between, After),
+        (Between, Between),
+    ] {
+        for button in [1, 2] {
+            for (files, there) in [
+                ((1..=30).rev().collect::<Vec<u64>>(), true),
+                ((100..=103).chain(1..=30).collect(), true),
+                ((1..=30).filter(|id| *id != 4).collect(), false),
+            ] {
+                let rows = State::new((1..=30).collect::<Vec<u64>>());
+                let picked = State::new(vec![]);
+                let (list, selection) = (rows.clone(), picked.clone());
+                let mut scene = Scene::new(move |_| {
+                    let files = list.get();
+                    let files = files.iter().map(|i| (*i, format!("File {i}"))).collect();
+                    FileTree::new(files, selection.binding())
+                        .context_menu(|m| m.command(Command::SelectAll))
+                        .key(7)
+                });
+                show(&mut scene);
+                let list = scene.id(7).unwrap();
+                let r = scene.tree.bounds(list).unwrap();
+                let place = |scene: &Scene, id| {
+                    let mut all = r.y..r.y + r.h as i32;
+                    let top = all.find(|y| scene.tree.row_at(list, 9, *y) == Some(id));
+                    top.unwrap() + 1
+                };
+                let press = |scene: &mut Scene, button, down, y| {
+                    receive(scene, vec![event(BUTTON, button, down, (9, y))]);
+                };
+                let first = place(&scene, 1);
+                press(&mut scene, 1, 1, first);
+                press(&mut scene, 1, 0, first);
+                assert_eq!(picked.get(), [1]);
+                show(&mut scene);
+                let y = place(&scene, 4);
+                for at in [Before, Between] {
+                    if change == at {
+                        rows.set(files.clone());
+                        turn(&mut scene)
+                    }
+                    if picture == at {
+                        show(&mut scene)
+                    }
+                    if at == Before {
+                        press(&mut scene, button, 1, y)
+                    }
+                }
+                press(&mut scene, button, 0, y);
+                let what = format!("{change:?} {picture:?} {button} {files:?}");
+                let right = if there { 4 } else { 1 };
+                assert_eq!(picked.get(), [right], "{what}");
+                // A menu for a file that is gone would be for another one.
+                assert_eq!(scene.popup.is_some(), button == 2 && there, "{what}");
+                scene.dismiss();
+                turn(&mut scene);
+                // A key goes on from what is selected, wherever that is now.
+                let at = files.iter().position(|id| *id == right).unwrap();
+                scene.focus(list).unwrap();
+                scene.key(0x51, 0, false);
+                assert_eq!(picked.get(), [files[(at + 1) % files.len()]], "{what}");
+            }
+        }
+    }
+}
+#[test]
+fn a_menu_of_a_button_is_called_off_by_another_window() {
+    let label = State::new("Go".to_owned());
+    let text = label.clone();
     let mut scene = Scene::new(move |_| {
-        let files = files.get();
-        let files = files.iter().map(|i| (*i, format!("File {i}"))).collect();
-        FileTree::new(files, selection.binding())
+        Button::new(text.get(), || {})
             .context_menu(|m| m.command(Command::SelectAll))
             .key(7)
     });
-    let turn = |scene: &mut Scene| assert!(scene.update(300, 200, 1).is_ok());
-    let click = |scene: &mut Scene, button, y| {
-        // As a rule both come in one batch, or the app draws in between.
-        for down in [1, 0] {
-            receive(scene, vec![event(BUTTON, button, down, (9, y))]);
+    scene.update(300, 200, 1).unwrap();
+    let r = scene.tree.bounds(scene.id(7).unwrap()).unwrap();
+    for changes in [false, true] {
+        let press = |down| vec![event(BUTTON, 2, down, (r.x + 5, r.y + 5))];
+        receive(&mut scene, press(1));
+        if changes {
+            label.set("Stop".into());
+            scene.update(300, 200, 1).unwrap();
         }
-    };
-    turn(&mut scene);
-    let mut pixels = vec![0; 300 * 200];
-    let mut canvas = Canvas::new(&mut pixels, 300, 200, 300, 1, sumi_gfx::Format::Opaque).unwrap();
-    scene.paint(&mut canvas, true).unwrap();
-    scene.tree.picture_sent();
-    scene.tree.picture_ended(true);
-    let list = scene.id(7).unwrap();
-    let r = scene.tree.bounds(list).unwrap();
-    let mut places = r.y..r.y + r.h as i32;
-    let y = places.find(|y| scene.tree.row_at(list, *y) == Some(4));
-    let y = y.unwrap() + 1;
+        receive(&mut scene, press(0));
+        assert_eq!(scene.popup.is_some(), !changes);
+        scene.dismiss();
+    }
+}
+#[test]
+fn a_click_is_for_nothing_where_the_list_was_not_on_screen() {
     for button in [1, 2] {
-        for (files, right) in [
-            ((1..=30).rev().collect(), vec![4]),
-            ((100..=103).chain(1..=30).collect(), vec![4]),
-            ((5..=30).collect::<Vec<u64>>(), vec![1]),
-        ] {
-            rows.set(files);
-            picked.set(vec![1]);
-            turn(&mut scene);
-            click(&mut scene, button, y);
-            assert_eq!(picked.get(), right, "{button}");
-            // A menu for a file that is gone would be for another one.
-            assert_eq!(scene.popup.is_some(), button == 2 && right == [4]);
-            scene.dismiss();
+        let left = State::new(true);
+        let picked = State::new(vec![]);
+        let (shown, selection) = (left.clone(), picked.clone());
+        let mut scene = Scene::new(move |_| {
+            let files = |first: u64| {
+                let files = first..first + 30;
+                let files = files.map(|i| (i, format!("File {i}"))).collect();
+                FileTree::new(files, selection.binding())
+                    .context_menu(|m| m.command(Command::SelectAll))
+                    .key(first)
+            };
+            let mut both = vec![files(101)];
+            if shown.get() {
+                both.insert(0, files(1))
+            }
+            Row::new(both)
+        });
+        show(&mut scene);
+        let r = scene.tree.bounds(scene.id(1).unwrap()).unwrap();
+        let at = (r.x + 5, r.y + 30);
+        left.set(false);
+        scene.update(300, 200, 1).unwrap();
+        // The other list is there now, but nobody has seen it there.
+        assert_eq!(scene.tree.hit(at.0, at.1), scene.id(101));
+        for seen in [false, true] {
+            if seen {
+                show(&mut scene)
+            }
+            let click = [1, 0].map(|down| event(BUTTON, button, down, at));
+            receive(&mut scene, click.into());
+            assert_eq!(picked.get().len(), usize::from(seen), "{button}");
+            assert_eq!(scene.popup.is_some(), seen && button == 2);
         }
     }
-    // A key goes on from what is selected, wherever that is now.
-    rows.set((1..=30).rev().collect());
-    turn(&mut scene);
-    click(&mut scene, 1, y);
-    scene.key(0x51, 0, false);
-    assert_eq!(picked.get(), [3]);
+}
+#[test]
+fn a_row_stays_under_the_pointer_while_its_menu_is_open() {
+    // At one of these heights at least the last row is cut off.
+    for high in 196..224 {
+        for turns in [0, 1, 2] {
+            let picked = State::new(vec![]);
+            let selection = picked.clone();
+            let mut scene = Scene::new(move |_| {
+                let files = (1..=60).map(|i| (i, format!("File {i}"))).collect();
+                FileTree::new(files, selection.binding())
+                    .context_menu(|m| m.command(Command::SelectAll))
+                    .key(7)
+            });
+            show_at(&mut scene, high);
+            let list = scene.id(7).unwrap();
+            scene.focus(list).unwrap();
+            scene.wheel(9, 9, turns).unwrap();
+            show_at(&mut scene, high);
+            let r = scene.tree.bounds(list).unwrap();
+            let at = (9, r.y + r.h as i32 - 1);
+            let row = |scene: &Scene| scene.tree.row_at(list, at.0, at.1);
+            let before = row(&scene).unwrap();
+            let click = [1, 0].map(|down| event(BUTTON, 2, down, at));
+            receive(&mut scene, click.into());
+            show_at(&mut scene, high);
+            assert!(scene.popup.is_some());
+            assert_eq!(picked.get(), [before]);
+            assert_eq!(row(&scene), Some(before), "{high} {turns}");
+            // The next key brings the row it chooses into view.
+            scene.dismiss();
+            scene.key(0x51, 0, false);
+            show_at(&mut scene, high);
+            assert_eq!(picked.get(), [before + 1]);
+            let y = r.y + r.h as i32 - 1;
+            let last = scene.tree.row_at(list, 9, y).unwrap();
+            assert!(last > before, "{high} {turns}");
+        }
+    }
+}
+/// The desktop sends together what comes between two pictures.
+#[test]
+fn a_menu_opens_right_after_a_click_with_the_other_button() {
+    let picked = State::new(vec![]);
+    let files = State::new((1..=30).collect::<Vec<u64>>());
+    let clicks = State::new(0);
+    let (selection, list, count) = (picked.clone(), files.clone(), clicks.clone());
+    let mut scene = Scene::new(move |_| {
+        let files = list.get();
+        let files = files.iter().map(|i| (*i, format!("File {i}"))).collect();
+        let (clicked, list) = (count.clone(), list.clone());
+        Column::new((
+            Button::new(format!("Clicked {}", count.get()), move || {
+                clicked.set(clicked.get() + 1);
+                list.set((4..=30).collect())
+            })
+            .context_menu(|m| m.command(Command::SelectAll))
+            .key(8),
+            FileTree::new(files, selection.binding())
+                .context_menu(|m| m.command(Command::SelectAll))
+                .key(7),
+        ))
+    });
+    show(&mut scene);
+    let [button, list] = [8, 7].map(|key| scene.tree.bounds(scene.id(key).unwrap()).unwrap());
+    let line = 20;
+    let on = |r: sumi_gfx::Rect, down| (r.x + 5, r.y + 5 + down);
+    let batch = |left, right| {
+        let click = |button, at| [1, 0].map(|down| event(BUTTON, button, down, at));
+        [click(1, left), click(2, right)].concat()
+    };
+    // Twice the same row, then two rows.
+    for down in [0, line] {
+        receive(&mut scene, batch(on(list, 0), on(list, down)));
+        assert!(scene.popup.is_some(), "{down}");
+        let row = scene.tree.chosen(scene.id(7).unwrap());
+        assert_eq!(picked.get(), Vec::from_iter(row));
+        // It is still open in the next picture.
+        show(&mut scene);
+        assert!(scene.popup.is_some(), "{down}");
+        scene.dismiss();
+    }
+    // A button that changes at the click.
+    receive(&mut scene, batch(on(button, 0), on(button, 0)));
+    assert_eq!(clicks.get(), 1);
+    assert!(scene.popup.is_some());
+    scene.dismiss();
+    // The left one took this file away, so there is no menu for it.
+    files.set((1..=30).collect());
+    show(&mut scene);
+    receive(&mut scene, batch(on(button, 0), on(list, 0)));
+    assert_eq!(files.get()[0], 4);
+    assert!(scene.popup.is_none());
+    // But what the click changed is still to be drawn.
+    assert!(scene.update(300, 200, 1).unwrap());
 }

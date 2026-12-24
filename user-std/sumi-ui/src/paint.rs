@@ -20,6 +20,9 @@ impl Node {
         rows.zip((0..r.h).step_by(line as usize))
             .map(move |((at, row), down)| (at, row, Rect::new(r.x, r.y + down as i32, r.w, line)))
     }
+    pub(super) fn has_row(&self, id: Id) -> bool {
+        self.rows.iter().any(|row| row.0 == id)
+    }
     pub(super) fn is_selected(&self, row: Id) -> bool {
         let set = self.highlighted.as_ref();
         set.map_or(self.chosen == Some(row), |set| set.contains(&row))

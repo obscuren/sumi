@@ -59,7 +59,7 @@ fn m1_tree_and_inactive_tab_address_the_clicked_item() -> kami::Result<()> {
     let r = s.tree().bounds(id).unwrap();
     for row in [20, 30] {
         let y = (r.y..r.y + r.h as i32)
-            .find(|y| s.tree().row_at(id, *y) == Some(row))
+            .find(|y| s.tree().row_at(id, r.x + 5, *y) == Some(row))
             .unwrap();
         right(&mut s, r.x + 5, y);
         s.menu_key(MenuKey::Enter).unwrap();
