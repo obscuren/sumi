@@ -185,7 +185,17 @@ fn a_client_may_leave_before_done() {
 fn an_answer_without_an_end_ends_with_its_client() {
     for (question, before, log) in [
         ("endless", "more\\n", "client left"),
-        ("silent", "wait\\n", "left during the silence"),
+        (
+            "silent",
+            "wait\\n",
+            "left during the silence, asked 6 bytes",
+        ),
+        // As `echo`, with more after it, by which the log tells one from another.
+        (
+            "silent one",
+            "wait\\n",
+            "left during the silence, asked 10 bytes",
+        ),
     ] {
         // Closed, broken off, and only its own side closed, which is how `netd` shows the first
         // two for as long as it takes what the server still sends.

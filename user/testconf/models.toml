@@ -1,5 +1,6 @@
 # The login test disk's /etc/models.toml: the models of the guest checks of `llmd` and `ask`
-# (xtask/src/net_tools.rs). Each place is what `ask` says a failure is of.
+# (xtask/src/net_tools.rs). Each place is what `ask` says a failure is of. The last step of
+# `fude-net` takes every capital T out of this file, to move `fake`: only a place or a comment has one.
 default = "fake"
 
 # `llmfake` (user-std/llmfake).

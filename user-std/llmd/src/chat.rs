@@ -171,8 +171,10 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
         }
         if self.plain {
             let body = mem::take(&mut self.data);
-            let told = object(&body, EARLY).ok().and_then(|body| error(&body));
-            return self.fail(told.as_deref().unwrap_or(EARLY));
+            return match object(&body, EARLY) {
+                Ok(body) => self.fail(error(&body).as_deref().unwrap_or(EARLY)),
+                Err(told) => self.fail(told),
+            };
         }
         self.end_event(EARLY);
         self.fail(EARLY);
@@ -737,7 +739,8 @@ mod tests {
         }
         // It has the limits of an event.
         let parts = format!("{{\"error\":\"a\",\"b\":[{}0]}}", "0,".repeat(PARTS_MAX));
-        assert_eq!(pieces(&parts), [failed(EARLY)]);
+        let told = "the server sent an event with too many parts";
+        assert_eq!(pieces(&parts), [failed(told)]);
         let long = format!("{{\n{}", "\"a\":0,\n".repeat(LINE_MAX / 7));
         assert_eq!(
             read(long.as_bytes().chunks(1000)),

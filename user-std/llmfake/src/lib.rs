@@ -10,7 +10,8 @@
 //! - `echo`, alone or with more after it: the messages it was sent, one a line, as `role: text`.
 //! - `broken`: half a JSON object, then the end.
 //! - `endless`: the line `more` ten times a second, until the client leaves.
-//! - `silent`: the line `wait`, then nothing until the client leaves.
+//! - `silent`, alone or with more after it: the line `wait`, then nothing until the client leaves.
+//!   The log tells how long the question was, and so which of several clients left.
 //! - anything else: that it does not know the question.
 //!
 //! `GET /v1/models` lists its one model, `fake`. It answers a question for any other too.
@@ -164,6 +165,7 @@ fn refuse(client: &mut TcpStream, status: &str, why: &str) -> io::Result<()> {
 /// Answers `messages`. What to log.
 fn answer(client: &mut TcpStream, messages: &[(String, String)]) -> String {
     let question = asked(messages).unwrap_or_default();
+    let first = question.split_whitespace().next();
     let (name, done) = match question {
         "hello" => (
             question,
@@ -177,13 +179,13 @@ fn answer(client: &mut TcpStream, messages: &[(String, String)]) -> String {
                 Err(e) => format!("endless: {e}"),
             };
         }
-        "silent" => {
+        _ if first == Some("silent") => {
             return match until_left(client, "wait\n", Duration::MAX) {
-                Ok(()) => "left during the silence".into(),
+                Ok(()) => format!("left during the silence, asked {} bytes", question.len()),
                 Err(e) => format!("silent: {e}"),
             };
         }
-        _ if question.split_whitespace().next() == Some("echo") => {
+        _ if first == Some("echo") => {
             let lines: Vec<_> = messages
                 .iter()
                 .map(|(role, text)| format!("{role}: {text}"))

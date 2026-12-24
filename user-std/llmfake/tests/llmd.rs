@@ -19,8 +19,8 @@ use llmd::questions::{Act, Listed, Questions, Work};
 use llmd::worker;
 use sumi_ai::fake::Fake;
 use sumi_proto::header::{Header, set_txid};
-use sumi_proto::llm::{Ask, Piece, Role, Turn};
-use sumi_proto::{BUSY, OK, Status};
+use sumi_proto::llm::{Announced, Ask, List as ListModels, Models, Piece, Role, Turn};
+use sumi_proto::{BUSY, CHANGED, OK, Status};
 use tools::ask::Options;
 
 /// Long enough for any machine: only a failure takes it.
@@ -252,7 +252,7 @@ fn a_client_that_goes_frees_its_place() {
         (
             "silent",
             "wait\n",
-            "left during the silence",
+            "left during the silence, asked 6 bytes",
             "llmd: fake: 6 bytes, 5 bytes, 0 s, cancelled",
         ),
     ] {
@@ -304,6 +304,104 @@ fn a_client_that_goes_frees_its_place() {
         let asked = send(&mut questions, &listed, (6, 1001), "hello", now);
         assert_eq!(asked.0, OK);
     }
+}
+
+/// What `ask -l` prints of the disk's list: `n54.out`.
+const LIST: &str = "\
+fake  this computer  default
+unnamed  this computer
+badcert  this computer
+plain: plain http is not allowed for this address
+";
+
+/// `msg` from a client that has just connected. The status of the reply, and the reply.
+fn told(listed: &Listed, msgs: &mut [Vec<u8>]) -> (Status, Vec<u8>) {
+    let mut questions = Questions::default();
+    questions.open(1, 1000).unwrap();
+    let mut last = Vec::new();
+    for msg in msgs {
+        set_txid(msg, 1).unwrap();
+        for act in questions.request(1, msg, &mut || listed.clone(), Instant::now()) {
+            match act {
+                Act::Reply { bytes, .. } => last = bytes,
+                _ => panic!("nothing is asked"),
+            }
+        }
+    }
+    (Header::decode(&last).unwrap().status, last)
+}
+
+fn message(encode: impl Fn(&mut [u8]) -> Result<usize, Status>) -> Vec<u8> {
+    let mut msg = vec![0; 256];
+    let n = encode(&mut msg).unwrap();
+    msg.truncate(n);
+    msg
+}
+
+/// The list as `llmd` sends it, with the reason beside the entry that it is about.
+#[test]
+fn the_list_is_shown_with_its_reasons() {
+    let listed: Listed = Rc::new(List::parse(LISTED));
+    let (status, reply) = told(&listed, &mut [message(|buf| ListModels.encode(buf))]);
+    assert_eq!(status, OK);
+    let list = Models::decode(&reply).unwrap();
+    assert_eq!(list.trouble, None);
+    let models = list.models.into_iter().map(|m| {
+        assert!(m.here, "{}", m.name);
+        sumi_ai::Model {
+            name: m.name,
+            place: sumi_ai::Place::ThisComputer(m.place),
+            default: m.default,
+        }
+    });
+    let mut fake = Fake::new().with_models(models.collect());
+    for bad in list.unusable {
+        fake = fake.with_unusable(bad.name, bad.why);
+    }
+    let options = Options {
+        model: None,
+        list: true,
+        words: String::new(),
+    };
+    let (mut out, mut said) = (Vec::new(), Vec::new());
+    let code = tools::ask::run(&options, &fake, None, &mut out, &mut said);
+    assert_eq!((code, said), (0, vec![]));
+    assert_eq!(String::from_utf8(out).unwrap(), LIST);
+}
+
+/// The boot takes every `T` out of the list. `fake` is at another place then, and nothing else of it
+/// has changed. Whoever read the old place is refused, and no worker starts.
+#[test]
+fn the_changed_list_of_the_boot_moves_the_model() {
+    let (old, new) = (
+        List::parse(LISTED).unwrap(),
+        List::parse(&LISTED.replace('T', "")).unwrap(),
+    );
+    let (Found::Good(was), Found::Good(now)) = (old.find(""), new.find("")) else {
+        panic!("no default");
+    };
+    let mut moved = was.clone();
+    moved.place = "he test server".into();
+    assert_eq!(*now, moved);
+
+    let listed: Listed = Rc::new(Ok(new.clone()));
+    let turn = Turn {
+        role: Role::User,
+        more: false,
+        text: "where are you?".into(),
+    };
+    let ask = Ask {
+        model: was.name.clone(),
+        place: Some(Announced {
+            place: was.place.clone(),
+            here: was.here,
+        }),
+    };
+    let mut msgs = [
+        message(|buf| turn.encode(buf)),
+        message(|buf| ask.encode(buf)),
+    ];
+    assert_eq!(told(&listed, &mut msgs).0, CHANGED);
 }
 
 /// The other two models of the list: one is there, for `https`, and one cannot be used.

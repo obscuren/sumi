@@ -1,7 +1,6 @@
 //! Ending a question from another thread.
 
 use std::fmt;
-use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::{Error, Result};
@@ -79,17 +78,17 @@ impl Stop {
 
     /// Stops the question and closes its connection, whether a thread waits for the answer or not.
     /// One that waits gets [`Error::Stopped`] at once, and otherwise the next read does. This does
-    /// not wait for that.
+    /// not wait for that. Once it returns, nothing more of the question is sent, also if another
+    /// thread stopped it at the same moment.
     ///
     /// An answer that is over stays as it was, and stopping again does nothing. What was already
     /// sent cannot be taken back.
     pub fn stop(&self) {
-        let open = {
-            let mut state = self.state();
-            state.stopped = true;
-            mem::take(&mut state.open)
-        };
-        for (_, close) in open {
+        let mut state = self.state();
+        state.stopped = true;
+        // Under the lock, so that no other stop returns before this is done. No close waits for
+        // anything, or looks at a `Stop`.
+        for (_, close) in state.open.drain(..) {
             close();
         }
     }
@@ -150,7 +149,9 @@ impl fmt::Debug for Stop {
 mod tests {
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{RecvTimeoutError, channel};
     use std::thread;
+    use std::time::Duration;
 
     use super::*;
 
@@ -199,6 +200,33 @@ mod tests {
         assert_eq!(stop.state().open.len(), 2);
         stop.stop();
         assert_eq!((over.get(), open.get()), (1, 2));
+    }
+
+    /// A program that stops from two threads may count on it in both.
+    #[test]
+    fn a_stop_returns_only_when_all_is_closed() {
+        let stop = Stop::new();
+        let (closing, closes) = channel();
+        let (go_on, waits) = channel();
+        let _held = stop.hold(move || {
+            closing.send(()).unwrap();
+            waits.recv().unwrap();
+        });
+        let first = stop.clone();
+        let first = thread::spawn(move || first.stop());
+        closes.recv().unwrap();
+        let (returned, returns) = channel();
+        let second = thread::spawn(move || {
+            stop.stop();
+            returned.send(()).unwrap();
+        });
+        // Only a stop that does not wait for the other returns here.
+        let early = returns.recv_timeout(Duration::from_millis(200));
+        go_on.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+        assert_eq!(early, Err(RecvTimeoutError::Timeout));
+        assert_eq!(returns.recv(), Ok(()));
     }
 
     /// Whichever comes first, nothing stays open.

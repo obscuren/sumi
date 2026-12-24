@@ -994,6 +994,10 @@ place = "Afar"
         let mut s = with_file(&goods);
         assert_eq!(s.list(1).len(), MODELS_MAX);
         assert_eq!(told(&mut s), (vec![], Some(more.into())));
+        // If that one is the default, its reason stands with no entry, so it is told here.
+        let mut s = with_file(&format!("default = \"g{MODELS_MAX}\"\n{goods}"));
+        let why = "g32: only 32 models can be listed";
+        assert_eq!(told(&mut s), (vec![], Some(why.into())));
     }
 
     /// Whatever stands there as a name, a client does not get it.

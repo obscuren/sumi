@@ -89,6 +89,7 @@ struct Connection<S: System> {
     system: S,
     /// Used without a look at the [`Stop`]: if that closed it, the call fails.
     channel: S::Channel,
+    /// Always there: [`Connection::open`] fills the cell that it comes from.
     _held: Option<Held>,
 }
 
@@ -172,12 +173,16 @@ fn ask(
     };
     let n = named.encode(&mut request).map_err(unwritten)?;
     let reply = send(&mut request[..n])?;
-    if status(&reply)? == NOT_FOUND {
-        return Err(to
-            .name()
-            .map_or(Error::NoModel, |name| Error::UnknownModel(name.into())));
+    // What these two say is only so here: no model got anything of the question.
+    match status(&reply)? {
+        NOT_FOUND => {
+            return Err(to
+                .name()
+                .map_or(Error::NoModel, |name| Error::UnknownModel(name.into())));
+        }
+        CHANGED => return Err(Error::PlaceChanged),
+        _ => accepted(&reply)?,
     }
-    accepted(&reply)?;
     Ok(Answer::new(
         iter::repeat_with(move || next(&mut link)),
         stop,
@@ -260,7 +265,6 @@ fn unopened(status: Status) -> Error {
 fn refused(status: Status) -> Error {
     let why = match status {
         BUSY => return Error::Busy,
-        CHANGED => return Error::PlaceChanged,
         PEER_CLOSED => return Error::Gone,
         TIMED_OUT => "the model service does not answer",
         NO_MEMORY => "there is no room for another request to the model service",
@@ -804,6 +808,23 @@ mod tests {
         assert!(seen.closed());
     }
 
+    /// Only as the reply to an [`Ask`] does it say that nothing was sent. Anywhere else it is a
+    /// status like any other.
+    #[test]
+    fn a_changed_place_is_the_reply_to_an_ask() {
+        let words = format!("the model service did not accept the request (status {CHANGED})");
+        let other = Error::Failed(words);
+        let (link, _) = script([bare(TURN, CHANGED)]);
+        let refused = ask(link, To::Default, &question("why"), &Stop::new());
+        assert_eq!(refused.unwrap_err(), other);
+        let (link, _) = script([bare(TURN, OK), bare(ASK, OK), bare(NEXT, CHANGED)]);
+        let mut answer = ask(link, To::Default, &question("why"), &Stop::new()).unwrap();
+        assert_eq!(answer.next(), Some(Err(other.clone())));
+        let (mut link, _) = script([bare(LIST, CHANGED)]);
+        assert_eq!(list(&mut link), Err(other.clone()));
+        assert_eq!(unopened(CHANGED), other);
+    }
+
     /// The replies of a whole question: two turns, the ask, and two pieces.
     fn whole() -> [Vec<u8>; 5] {
         [
@@ -847,6 +868,8 @@ mod tests {
         /// How many channels were opened. The last one's value, too.
         opened: u64,
         open: HashSet<u64>,
+        /// How often a channel was closed.
+        closes: usize,
         sent: Vec<Vec<u8>>,
         steps: usize,
         stop: Option<(usize, Stop)>,
@@ -993,7 +1016,10 @@ mod tests {
 
         fn close(&self, channel: u64) {
             self.step();
-            self.table().open.remove(&channel);
+            let mut table = self.table();
+            table.closes += 1;
+            table.open.remove(&channel);
+            drop(table);
             self.0.1.notify_all();
         }
     }
@@ -1114,7 +1140,9 @@ mod tests {
             both.wait();
             stop.stop();
             dropped.join().unwrap();
-            assert!(played.table().open.is_empty());
+            let table = played.table();
+            assert!(table.open.is_empty());
+            assert_eq!(table.closes, 1);
         }
     }
 

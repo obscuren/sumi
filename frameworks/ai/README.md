@@ -110,8 +110,9 @@ a slow program holds back the model and nothing piles up. The messages and their
 `crates/sumi-proto/src/llm.rs`.
 
 A `Stop` has a flag and a list of what its questions have open, under one lock. Stopping takes the
-channel out of the list and closes it. A question that ends does the same, so one of the two closes
-it and never both. The kernel does the rest ([H3 and H6](../../docs/invariants.md)): closing a handle
+channel out of the list and closes it, both under the lock, so `stop` returns only when nothing more
+is sent, also if two threads stop at once. A question that ends takes its channel out too, so one of
+the two closes it and never both. The kernel does the rest ([H3 and H6](../../docs/invariants.md)): closing a handle
 ends every wait through it, and its value never names anything again. So a thread that still uses it
 gets an error, which becomes `Error::Stopped`, and cannot reach the channel of another question.
 
@@ -124,7 +125,7 @@ cargo test --manifest-path frameworks/Cargo.toml -p sumi-ai
 ```
 
 Not covered by them: the system calls in `platform`, and so a `Stop` that ends a real wait. Only a guest
-can try those.
+can try those. `asktest` (`user-std/llmfake/src/bin/asktest.rs`) does it in the `fude-net` boot.
 
 ## Admission checklist
 

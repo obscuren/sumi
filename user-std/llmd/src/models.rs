@@ -175,8 +175,9 @@ impl List {
     pub fn trouble(&self) -> Option<String> {
         if let Found::Bad(why) = self.find("") {
             return Some(match &self.default {
-                // Its reason stands with its name, and does not say that it is the default.
-                Some(Ok(name)) if is_name(name) => {
+                // Its reason stands with its name, and does not say that it is the default. If there
+                // is no room for it there, it is told here.
+                Some(Ok(name)) if self.unusable().iter().any(|bad| bad.name == *name) => {
                     format!("the default model, {name}, cannot be used")
                 }
                 _ => why.into(),

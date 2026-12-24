@@ -1442,6 +1442,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "services/llmfake", In::Login)),
     },
+    // Asks `llmfake` through `llmd` what `ask` cannot (`fude-net`'s last steps).
+    Program {
+        package: "llmfake",
+        bin: "asktest",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/asktest", In::Login)),
+    },
     // `std`'s file cases as `test`, and the per-user limit as `guest`, both run in the login
     // boot's sessions (plan 7d Task 3, ruling K14; Task 4).
     Program {
@@ -2917,16 +2925,17 @@ mod tests {
 
     /// The assistant's round 1: `llmfake`, the language model of the guest checks, is in the
     /// login image and the Doom boot's alone, in their `sys` as `tlsfake` is: nothing that a person
-    /// asks on another image can reach a model that is none.
+    /// asks on another image can reach a model that is none. So is `asktest`, which a person types.
     #[test]
     fn llmfake_is_in_the_login_image_only() {
-        let p = PROGRAMS.iter().find(|p| p.bin == "llmfake").unwrap();
-        assert!(p.embed.is_none());
-        for ramdisk in RAMDISKS {
-            let login = matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom);
-            let path = login.then_some("services/llmfake");
-            assert_eq!(p.in_image(ramdisk), path, "{ramdisk:?}");
-            assert_eq!(p.in_ramdisk(ramdisk), None, "{ramdisk:?}");
+        for (name, place) in [("llmfake", "services/llmfake"), ("asktest", "bin/asktest")] {
+            let p = PROGRAMS.iter().find(|p| p.bin == name).expect(name);
+            assert!(p.embed.is_none());
+            for ramdisk in RAMDISKS {
+                let login = matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom);
+                assert_eq!(p.in_image(ramdisk), login.then_some(place), "{ramdisk:?}");
+                assert_eq!(p.in_ramdisk(ramdisk), None, "{ramdisk:?}");
+            }
         }
     }
 
