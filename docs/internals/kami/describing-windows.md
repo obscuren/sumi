@@ -5,7 +5,7 @@ audience: internals
 subsystem: kami
 topic: describing-windows
 status: current
-verified_at: "c0140ef693179624005a161b16f3418c61967342"
+verified_at: "1155e2e629d3a85751d919477a2797e676c55926"
 order: 20
 sources:
   - user-std/kami/src/describe.rs
