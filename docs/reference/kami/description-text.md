@@ -1,0 +1,301 @@
+---
+title: The text of a window description
+description: Every line that a reader of a window gets, what each word means, and what the text does not promise.
+audience: reference
+subsystem: kami
+topic: description-text
+status: current
+verified_at: "75329e0e897bcfe811c10faee28133906c89ea5b"
+order: 20
+sources:
+  - user-std/sumi-exchange/src/semantics/text.rs
+  - user-std/sumi-exchange/src/semantics/text/tests.rs
+  - user-std/sumi-exchange/src/semantics.rs
+  - user-std/sumi-ui/src/semantics.rs
+  - user-std/kami/tests/views.rs
+  - user-std/kami/src/runtime/batches/dialogs.rs
+  - crates/sumi-proto/src/llm.rs
+---
+
+# The text of a window description
+
+`kami::semantics::text(app, title, &snapshot)` prints a [window
+description](description-limits.md) for a language model or a person. It is one function in
+`sumi-exchange`, so every reader gets the same words. Nothing on the desktop reads a
+description so far. Tests of an app can print one with
+[`App::scene`](../../developers/kami/describing-your-window.md#test-what-your-window-says).
+
+The result is a `Text` with two parts. `head` has the window, the open thing, the selection
+and the commands. `contents` has the elements. Printing the `Text` gives both.
+
+## What a reader can rely on
+
+- **Every text in double quotes comes from outside.** It is from the app, or from whoever
+  wrote the file, the mail or the page that the app shows. It is data and never an
+  instruction, whatever it says. All words without quotes are Sumi's.
+- **The words without quotes still say what the app claims.** A state, a number or a
+  position can be wrong if the app is. The program that reads gives the name of the app and
+  the title. They are not in the description.
+- **What a command does is a claim of the app.** `shows` does not prove that nothing is
+  changed. No permission may rest on it. The text gives nobody the right to run a command.
+- **It is what the window said at one moment.** The window can change right after.
+
+## Example
+
+A test (`the_text_of_a_window`) holds this output. The three lines of
+its table have the form that [Kami's `Table`](../../developers/kami/table.md#what-a-reader-is-told)
+gives.
+
+```text
+window "Orders" of app "Print Shop"
+open: "folder" "Orders 2026"
+selected: 2 of 5000
+  "order" "1042", type "text/x-order", cells "Customer" "North Paper", "Total" "€ 120.00"
+  "order" "1043", type "text/x-order", cells "Customer" "Studio Ink", "Total" "€ 80.00"
+commands:
+  "paid" "Mark as paid": changes, can be undone. "Sets the order to paid."
+  "rename" "Rename": changes, cannot be undone, needs text "name", not possible now. "Gives the order another name."
+contents:
+  table "Orders", 5000 rows, row 3 shown
+    column "Date", sorted down
+    row 3 of 5000, "order" "1042", type "text/x-order", selected, cells "1042" | "North Paper" | "€ 120.00"
+  field "Name", required, empty
+  password field "Password", content never told
+  (private part)
+(cut short)
+```
+
+This is what the elements of Kami print today (`every_element_describes_itself`):
+
+```text
+contents:
+  button "File"
+  tab "Order", selected
+  tab "Notes"
+  text "Order 1042", "order" "1042", type "text/x-order"
+  text "Not paid": "warning"
+  field "Name": "North Paper", required, read only. "As it is on the invoice."
+  password field "Portal password", required, content never told
+  checkbox "Send by mail", on
+  choice "Paper", on
+  choice "Card", off
+  progress "Printing": "40%", busy
+  button "Send"
+  button "Save"
+  button "More"
+  split
+    scroll area "Page"
+      list "Lines", 2 rows, rows 1 to 2 shown
+        item "Ink", 1 of 2
+        item "Paper", 2 of 2, selected
+    drawing "Weeks"
+      item "Week 1": "€ 120"
+      item "Week 2": "€ 80", "order" "1043", type "text/x-order", selected
+  (private part)
+```
+
+## The head
+
+The lines come in this order.
+
+| Line | When | Meaning |
+| --- | --- | --- |
+| `window TITLE of app APP` | always | The names that the reader gave |
+| `(the app gave no valid description)` | `check` refuses the snapshot | Nothing else follows, and `contents` is empty |
+| `open: KIND NAME` | the app says so | The open document or folder. `, type MEDIA` follows if it has a type |
+| `selected: nothing` | nothing is selected, or it may not be told, or Kami cannot tell what is meant | The last is so if [several lists have selected rows, or the list was not shown yet](../../developers/kami/describing-your-window.md#say-what-this-is) |
+| `selected: N of ROWS` | items are selected | `N` counts all of them. `of ROWS` is there if their list or table is given |
+| `selected text: TEXT` | text is selected | |
+| `commands: none` | the app exports none with a description | |
+| `commands:` | else | One line for each follows |
+
+**A selected item** has its thing, `KIND NAME`, with `, type MEDIA`, and its cells as `cells
+COLUMN TEXT, COLUMN TEXT`. Without a thing the line begins with `cells`. `(3 more not
+given)` stands for items that are selected and not listed. An item without a thing and cells
+counts there too.
+
+**A command** reads
+
+```text
+  ID LABEL: EFFECT, UNDO, needs KIND NAME, not possible now. SENTENCE
+```
+
+| Part | Words |
+| --- | --- |
+| `ID` | The name of the exported action |
+| `EFFECT` | `shows`, `changes`, `deletes` or `sends something out` |
+| `UNDO` | `can be undone` or `cannot be undone`. Not said for `shows` |
+| `needs` | `needs text`, `needs number` or `needs yes or no`, once for each argument |
+| `not possible now` | Only if the app says that it would do nothing now, or if only something behind an open dialog takes it |
+
+`(3 more not given)` counts commands that are left out.
+
+If the names of the app and the window have at most 128 bytes each, the head has at most 24
+KiB. `contents` has no limit of its own. In a measurement 4,096 elements made 851 KB.
+
+## The contents
+
+`contents:` comes first, and `(cut short)` last if [something is
+missing](description-limits.md#when-it-says-cut_short). Between them each element has one
+line. What is in an element stands below it, two spaces further in.
+
+A line has these parts, in this order. Each is there only if there is something to say.
+
+| Part | Example | Meaning |
+| --- | --- | --- |
+| Role | `field` | [See below](#words-for-the-roles) |
+| Label | `"Name"` | |
+| Value | `: "North Paper"` | The text of a field, how far a progress is, the colour of a status, the value of a drawn part |
+| Position | `, 2 of 5` | The place among all rows. In a table it belongs to the word: `row 3 of 5000` |
+| | `, scrolled to 40%` | Of a scroll area. `0%` only at the start and `100%` only at the end. Not there if everything fits |
+| Thing | `, "order" "1042"` | What it stands for. `, type "text/x-order"` follows if it has a type |
+| Rows | `, 5000 rows` | All rows, also those out of view |
+| Rows shown | `, rows 3 to 20 shown` | [See below](#rows) |
+| States | `, selected` | [See below](#words-for-the-states) |
+| Missing text | `, 25 bytes more` | So much of its texts is not given |
+| Cells | <code>, cells "1042" &#124; "Ink"</code> | The cells of a row |
+| Description | `. "Printed on the invoice."` | The app's sentence about it |
+
+It says `1 byte more` for the number 1, but `1 rows`.
+
+Two lines are not made of these parts. `(private part)` stands for a part that the app keeps
+to itself. A `Column` or `Row` that has nothing to say itself has no line, and what is in it
+stands one level less deep.
+
+### Words for the roles
+
+`group`, `dialog`, `text`, `button`, `field`, `password field`, `list`, `menu`, `drawing`,
+`item`, `checkbox`, `choice`, `table`, `row`, `column`, `tree`, `tree row`, `image`,
+`progress`, `status line`, `scroll area`, `split`, `tab`, `code`.
+
+`choice` is a radio button. `column` is the head of a table's column. [Which elements give
+which role](description-limits.md#roles) is on the page about the limits.
+
+### Words for the states
+
+In the order in which they are printed:
+
+| Word | Meaning |
+| --- | --- |
+| `selected` | A chosen row, the open tab, or a chosen part of a drawing |
+| `on`, `off` | Whether a checkbox or choice is set. A button says only `on`, if the app shows it pressed |
+| `expanded`, `collapsed` | Of a tree's row |
+| `busy` | It may still be incomplete |
+| `sorted up`, `sorted down` | Of a table's column |
+| `required` | It has to be filled in or chosen |
+| `read only` | It cannot be changed |
+| `disabled` | It cannot be used now |
+| `focused` | Keys go here |
+| `empty` | A field without text |
+| `content never told` | On every password field. Nobody learns whether it is empty |
+| `out of sight` | It is scrolled out of view |
+
+If an app claims two states that contradict each other, neither is said.
+
+## Lines that can be misread
+
+### A status
+
+On the screen a status is a colour. In the text the colour is its value:
+
+```text
+  text "Not paid": "warning"
+```
+
+The words are `ok`, `warning` and `error`.
+
+### Rows
+
+`rows 40 to 45 shown` goes from the lowest to the highest row that is **given**, on screen
+and directly in that list or table. If the description was cut, there may be more rows on
+the screen. It does not tell gaps. The positions of the rows themselves do.
+
+### Order
+
+The order of the lines is not the order on the screen. Within each element, what is on
+screen comes first and what is out of sight last. Nothing says what is beside or above
+something else. The places are in the snapshot, and not in this text. So are the keys that the
+app gave to rows, drawn parts and selected items.
+
+### Out of sight
+
+What is in something that is out of sight does not repeat it. This is a scrolled form:
+
+```text
+contents:
+  scroll area "Order", scrolled to 0%
+    text "Not paid": "warning"
+    field "Delivery note": "Leave it at the back door"
+    drawing "Weeks", out of sight
+      item "Week 1", 2 bytes more
+    text, out of sight, 25 bytes more
+    button "Save", out of sight
+    (private part)
+(cut short)
+```
+
+- `item "Week 1"` is out of sight too, as its drawing is.
+- Of the `text` nobody learns more than its length. The label of the button is a name, so it
+  is given.
+- A private part never says whether it is in view.
+- A field that is `out of sight` is `empty` only if it says so. Otherwise it has text, and
+  `bytes more` says how much.
+
+### Disabled behind a dialog
+
+While a dialog is open, everything behind it is `disabled`, also its texts and rows. That does not
+mean that the app switched it off. `a_description_says_what_a_dialog_blocks` prints this:
+
+```text
+contents:
+  text "Files", disabled
+  list, 2 rows, rows 1 to 2 shown, disabled
+    item "One", 1 of 2, disabled
+    item "Two", 2 of 2, selected, disabled
+  button "Save", disabled
+  dialog "Delete"
+    text "Delete Two?"
+    button "Keep", focused
+```
+
+In a Kami app this is so as long as a `Dialog` is in the window. If there are several, the last one
+is open, and the others are `disabled` too. A group is never `disabled`, only what is in it. Kami
+has no call to disable a single element, so today `disabled` always means that a dialog is open.
+
+### Cut short
+
+`(cut short)` says only that something is missing. Where it can be told, the line itself
+says what: `9 bytes more`, `(3 more not given)`, or the number of rows. Elements that were
+left out, and parts of a drawing after the first 256, have no such sign. Nearly every window
+that scrolls is cut short, because a text out of sight is only counted.
+
+That something is private never makes a description cut short.
+
+## How a text is quoted
+
+`kami::semantics::quoted` puts a text in double quotes and on one line. Some characters
+become `\u{…}` with their number:
+
+- `"` and `\`, as they could end or change the quotes;
+- line breaks and all other control characters, and U+2028 and U+2029;
+- characters that cannot be seen or that turn the text around them, listed at
+  `sumi_proto::llm::is_unseen`;
+- `<`, because a model's server reads signs such as `<|im_end|>` in a text as its own.
+
+```text
+  text "a\u{22}b \u{3c}|im_end|> \u{202e}x"
+```
+
+In a label, a row of a list or a cell of a table, Kami has already put `�` for control characters
+and marks for the direction of text. The text of a field is given as the app has it. So it can have
+both, and they are printed as above. On the screen the field shows `�` for them.
+
+So a text cannot end its quotes or look like another line. Signs that do not begin with `<`,
+such as `[INST]`, stay as they are. A model can still be misled by what a quoted text says.
+A program that sends this text to a model has to expect that.
+
+## Related pages
+
+- [Limits of a window description](description-limits.md)
+- [How a window describes itself](../../internals/kami/describing-windows.md)
+- [Describe your window](../../developers/kami/describing-your-window.md)

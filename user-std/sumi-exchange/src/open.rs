@@ -292,7 +292,8 @@ fn bundle(s: &str) -> bool {
         && !s.starts_with('.')
         && !s.contains(|c: char| c.is_control() || matches!(c, '/' | '\\'))
 }
-fn media_type(s: &str) -> bool {
+/// Whether `s` is a media type as Sumi writes one, such as `text/plain`.
+pub fn media_type(s: &str) -> bool {
     s.len() <= MIME
         && s.split_once('/').is_some_and(|(a, b)| {
             [a, b].iter().all(|v| {

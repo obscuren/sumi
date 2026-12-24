@@ -8,6 +8,20 @@ mod policy;
 mod profile;
 use profile::boot_checks;
 
+/// Opens the launcher and waits until it is on screen. Letters that are typed before that go to the
+/// window below, and on a busy host it can take longer than any fixed pause.
+/// The launcher shows its window before it has its list, and keeps letters that come before the
+/// list. Return does nothing until the list is there, so a check waits again before it.
+const LAUNCHER: [qemu::Step<'static>; 4] = [
+    qemu::Step::Monitor("sendkey meta_l-spc"),
+    qemu::Step::Within(20),
+    qemu::Step::Expect {
+        tag: "windowd",
+        text: "size=500x320 serial=1",
+    },
+    qemu::Step::Pause(700),
+];
+
 static ENABLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub(crate) fn enabled() -> bool {
     ENABLED.get().is_some()
@@ -84,6 +98,7 @@ fn fixtures(root: &Path, guest: Guest, dir: &Path, sketch_only: bool) -> Result<
     for (name, main) in [
         ("Sketch", include_str!("fixtures/sketch.rs")),
         ("Paper", include_str!("fixtures/paper.rs")),
+        ("Full", include_str!("fixtures/full.rs")),
     ] {
         if sketch_only && name != "Sketch" {
             continue;
@@ -100,11 +115,19 @@ caller="user"
             }
             _ => "",
         };
+        // Full takes memory from the kernel directly. `std` has no call for that.
+        let dependencies = match name {
+            "Full" => {
+                let rt = root.join("user/sumi-rt");
+                format!("sumi-rt = {{ path = {rt:?}, features = [\"std\"] }}\n")
+            }
+            _ => String::new(),
+        };
         let app = Fixture {
             name,
             main,
+            dependencies: &dependencies,
             manifest,
-            ..Fixture::default()
         };
         files.extend(bundle(root, guest, &source, "share/test", app)?);
     }
@@ -177,6 +200,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let peak = shot("peak");
     let action = shot("action");
     let system = shot("system");
+    let filled = shot("filled");
     let captures = ["rust-fude", "c-fude", "rust-launcher", "c-launcher"].map(shot);
     let mut steps = boot_checks(memory, crate::gpu::enabled());
     steps.extend([
@@ -275,8 +299,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(500),
             Type("sleep 4 && mv incoming Edit.app &\n"),
             Pause(450),
-            Monitor("sendkey meta_l-spc"),
-            Pause(650),
+        ]);
+        steps.extend(LAUNCHER);
+        steps.extend([
             Type("edit"),
             Pause(450),
             Monitor(&before),
@@ -324,9 +349,10 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
         steps.extend([
             Monitor("mouse_move -88 26"),
             Pause(300),
-            // Start at (198,154), as far into Edit as (166,122) is into Suzuri. Select the temporary
-            // marker through the editor's context menu. A failed command
-            // or lost range leaves the marker in the remounted file.
+            // Start at (198,154), as far into Edit as (166,122) is into
+            // Suzuri. Select the temporary marker through the editor's
+            // context menu. A failed command or lost range leaves the
+            // marker in the remounted file.
             Type("remove me"),
             Pause(500),
             Monitor("mouse_move 110 110"),
@@ -637,9 +663,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     "open -a Glaze\n"
                 }));
             } else {
+                steps.extend(LAUNCHER);
                 steps.extend([
-                    Monitor("sendkey meta_l-spc"),
-                    Pause(650),
                     Type(if rust { "sketch" } else { "glaze" }),
                     Pause(900),
                     Monitor("sendkey ret"),
@@ -666,6 +691,40 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 Pause(650),
             ]);
         }
+        // A window gets no memory for a bigger picture, and the app hears nothing when there is
+        // some again. The picture has to come all the same.
+        steps.extend([
+            Type("cp -r /sys/share/test/Full.app applications/ && open -a Full\n"),
+            Expect {
+                tag: "windowd",
+                text: "size=400x200 serial=1",
+            },
+            Pause(700),
+            Monitor("sendkey meta_l-up"),
+            Expect {
+                tag: "windowd",
+                text: "got no memory for a picture of 1272x738",
+            },
+            // The app gives the memory back 8 s after its first picture (`HELD` in
+            // fixtures/full.rs). No key and no click until then. The guest's clock can run at
+            // half speed on a busy host, so the limit is wide. An app that does not ask by
+            // itself waits for ever.
+            Within(30),
+            Expect {
+                tag: "windowd",
+                text: "size=1272x738 serial=2",
+            },
+            Pause(300),
+            Monitor(&filled),
+            Monitor("sendkey meta_l-esc"),
+            Pause(300),
+            Monitor("sendkey c"),
+            Expect {
+                tag: "windowd",
+                text: "retired launch",
+            },
+            Pause(650),
+        ]);
         // The test broker checks every exit status. A final launch proves
         // the last client passed its lifecycle assertions and released its slot.
         steps.extend([
@@ -769,7 +828,11 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             ("init", "appd crashed"),
         ]),
         false,
-        Duration::from_secs(if editor { 160 } else { 125 }),
+        // The editor's walk needs 152 to 154 s on a quiet host, nearly all of it fixed pauses. At
+        // load 25 it needed 158 s and was not at its end. The walk of the applications needs about
+        // 110 s. A step without a limit of its own that never comes costs all of this: a terminal
+        // with the focus writes about two lines a second, so the boot is never silent.
+        Duration::from_secs(if editor { 200 } else { 165 }),
         Some(&monitor),
         &qemu::Console::live(),
     )?;
@@ -1068,15 +1131,11 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(900),
             Monitor("sendkey meta_l-c"),
             Pause(600),
-            Monitor("sendkey meta_l-spc"),
-            // Its first frame takes text. Its list may come much later, as this
-            // opening is the first to read all of a bundle that `cp` filled.
-            Expect {
-                tag: "windowd",
-                text: "size=500x320 serial=1",
-            },
-            Pause(700),
+        ];
+        relay.extend(LAUNCHER);
+        relay.extend([
             Type("paper"),
+            // This list comes late, as it is the first to read all of a bundle that `cp` filled.
             Pause(2000),
             Monitor(&copied),
             Monitor("sendkey shift-f10"),
@@ -1110,7 +1169,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Monitor(&verified),
             Monitor("sendkey meta_l-tab"),
             Pause(800),
-        ];
+        ]);
         // Sketch is in front. Press in its left (copy) or right (move)
         // half. First try a move over the exposed strip of Suzuri,
         // which only understands copies. Its shell must survive to run
@@ -1240,8 +1299,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 &qemu::Console::live(),
             )
         };
-        // Most of the time goes into the keys, about 50 ms each.
-        for (steps, timeout) in [(relay, 100), (review, 120), (guest_policy, 180), (restore, 180)] {
+        // These need about 70, 75, 120 and 115 s. Most of it goes into the keys, about 50 ms each.
+        for (steps, timeout) in [(relay, 110), (review, 120), (guest_policy, 180), (restore, 180)] {
             run(&steps, timeout)?;
         }
         fault::check(&disk, |steps| run(steps, 100))?;

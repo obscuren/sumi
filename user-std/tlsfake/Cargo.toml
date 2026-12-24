@@ -23,4 +23,4 @@ rustls = { version = "0.23.43", default-features = false, features = ["std"] }
 
 # `fetch`'s side of a connection, for the messages it gives.
 [dev-dependencies]
-tools = { path = "../tools" }
+sumi-http = { path = "../sumi-http" }

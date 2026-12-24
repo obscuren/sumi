@@ -1,6 +1,6 @@
 //! An additional root owns its input, configuration and frame state.
 //! Registration and application lifecycle remain with the primary root.
-use super::*;
+use super::{draw::draw, *};
 use sumi_proto::window::{Configure, VISIBLE};
 use sumi_window::{Event as Wire, Window};
 
@@ -34,10 +34,10 @@ impl Surface {
         Ok(())
     }
 
-    /// Synchronous surface requests can queue events inside Window.
-    /// After exhausting a batch the broker must poll again before sleeping.
-    pub(super) fn needs_pump(&self) -> bool {
-        self.more
+    /// When to pump again even if nothing arrives. Synchronous surface requests can queue
+    /// events inside Window, so after exhausting a batch that is at once.
+    pub(super) fn wake_at(&self) -> u64 {
+        if self.more { 0 } else { self.window.wake_at() }
     }
 
     pub(super) fn pump(&mut self, prepared: bool) -> Result<bool> {
@@ -60,6 +60,7 @@ impl Surface {
                 self.more = false;
                 return Ok(true);
             };
+            picture(&mut self.scene, &event);
             match event {
                 Wire::Configure(c) => {
                     self.config = Some(c);
@@ -94,65 +95,14 @@ impl Surface {
     }
 }
 
-pub(super) fn draw(
-    w: &mut Window,
-    scene: &mut Scene,
-    c: &Configure,
-    active: bool,
-    redraw: &mut bool,
-    text: &mut TextMode,
-) -> Result<()> {
-    *redraw |= scene.update(c.width, c.height, c.scale)?;
-    // windowd accepts text mode changes only on the active surface.
-    if active && w.input_supported() {
-        let wanted = TextMode::wanted(scene);
-        while let Some(next) = text.next(wanted) {
-            match w.set_text_input(next != TextMode::Off) {
-                Ok(()) => *text = next,
-                Err(sumi_proto::UNAVAILABLE) if w.connected() => break,
-                Err(e) => return Err(e.into()),
-            }
-        }
+/// A picture came on screen, or the desktop dropped it, and then nobody knows whether it did. The
+/// input before this event was for the picture before.
+pub(super) fn picture(scene: &mut Scene, event: &Wire) {
+    match event {
+        Wire::FrameDone(_) => scene.tree.picture_ended(true),
+        Wire::Discarded(_) => scene.tree.picture_ended(false),
+        _ => (),
     }
-    if *redraw
-        && match w.prepare_single(c.serial) {
-            Err(sumi_proto::UNAVAILABLE) if w.connected() => false,
-            result => result?,
-        }
-    {
-        // Wait for the previous frame to retire before changing its caption.
-        if scene.title_changed
-            && let Some(title) = scene.window_title()
-        {
-            match w.set_title(title) {
-                Ok(()) => scene.title_changed = false,
-                Err(sumi_proto::BUSY) if w.connected() => return Ok(()),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let Some(mut frame) = w.frame() else {
-            return Ok(());
-        };
-        let width = c.width * u32::from(c.scale);
-        let mut canvas = Canvas::new(
-            frame.pixels(),
-            width,
-            c.height * u32::from(c.scale),
-            width as usize,
-            c.scale,
-            sumi_gfx::Format::Opaque,
-        )
-        .map_err(|_| Error::NoWindow)?;
-        scene.paint(&mut canvas, active)?;
-        // Focus and visibility are delivered separately. Retain the
-        // invalidation if another window covered the frame meanwhile.
-        match frame.commit() {
-            Ok(_) => *redraw = false,
-            Err(sumi_proto::UNAVAILABLE) if w.connected() => (),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn input(scene: &mut Scene, event: Wire) -> Result<()> {

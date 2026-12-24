@@ -8,7 +8,7 @@ status: current
 order: 40
 sources:
   - docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md
-verified_at: "bc7537295d4d7a372d1db204a069a9d853379133"
+verified_at: "4acf9e84d20859b56054ff013da41f804954e4c7"
 ---
 
 # Review a framework change for compatibility

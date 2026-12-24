@@ -1,0 +1,14 @@
+[application]
+id = "org.sumi.shop"
+name = "Print Shop"
+version = "0.1.0"
+executable = "bin/Shop"
+category = "Development"
+
+# Both do nothing yet, and nobody outside of the app can call them.
+[actions.rename]
+description = "Gives the selected order another name."
+arguments = ["string"]
+
+[actions.paid]
+description = "Marks the selected orders as paid."

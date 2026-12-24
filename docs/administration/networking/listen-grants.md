@@ -5,7 +5,7 @@ audience: administration
 subsystem: networking
 topic: listen-grants
 status: current
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "4acf9e84d20859b56054ff013da41f804954e4c7"
 order: 30
 sources:
   - user-std/netd/src/access.rs
@@ -232,7 +232,8 @@ The first number is the app. The list does not name the program. `net sockets`
 and `net grants` without `-a` show what your own login session holds. A
 grant that `nc` has already given back is not in `net grants`.
 
-For a service that did not start, read the log.
+For a service that did not start, read the log. Do this on a console, because a terminal
+window of the desktop cannot read it.
 
 ```sh
 bootlog | grep <service>

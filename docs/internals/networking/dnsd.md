@@ -5,7 +5,7 @@ audience: internals
 subsystem: networking
 topic: dnsd
 status: current
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "4acf9e84d20859b56054ff013da41f804954e4c7"
 order: 30
 sources:
   - user-std/dnsd/src/

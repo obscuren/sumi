@@ -13,6 +13,49 @@ use sumi_proto::window::admission::Purpose;
 use sumi_rt::channel_create;
 
 type Check<T> = Result<T, String>;
+/// Holds memory until Enter. It runs twice at once, since Fude gives a pipeline
+/// no more than half of the shell's 4096 pages: `./hold 2 &` and `./hold`. The
+/// marker says which step failed.
+const HOLD: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+static int say(const char *file, const char *text) {
+    FILE *f = fopen(file, "w");
+    if (!f || fputs(text, f) < 0 || fclose(f)) {
+        perror(file);
+        return 1;
+    }
+    return 0;
+}
+static int hear(const char *file, char *text, int size, int seconds) {
+    struct timespec step = { 0, 50 * 1000 * 1000 };
+    for (int i = 0; i < seconds * 20; i++) {
+        FILE *f = fopen(file, "r");
+        char *line = f ? fgets(text, size, f) : 0;
+        if (f) fclose(f);
+        if (line) return 1;
+        nanosleep(&step, 0);
+    }
+    return 0;
+}
+int main(int argc, char **argv) {
+    char text[80] = "";
+    const char *mine = argc > 1 ? "/tmp/half" : "/tmp/held";
+    size_t n = 5 << 20;
+    char *p = malloc(n);
+    if (!p) {
+        say(mine, "malloc failed");
+        return 1;
+    }
+    memset(p, 1, n);
+    if (argc > 1) return say(mine, "ok") || !hear("/tmp/enough", text, sizeof text, 60);
+    if (!hear("/tmp/half", text, sizeof text, 15)) strcpy(text, "nothing from the other one");
+    if (say(mine, text) || strcmp(text, "ok")) return 1;
+    getchar();
+    return say("/tmp/enough", "ok") || p[n - 1] != 1;
+}
+"#;
 fn until() -> u64 {
     deadline_after(30_000_000_000)
 }
@@ -113,6 +156,7 @@ impl Login {
                     "check.c",
                     include_bytes!("../../../../user/c/window/check.c").as_slice(),
                 ),
+                ("hold.c", HOLD.as_bytes()),
             ] {
                 fs::write(format!("{home}/{file}"), bytes).map_err(err)?;
             }
@@ -189,7 +233,11 @@ fn written(home: &str, name: &str, expected: &str) -> Check<()> {
             && !bytes.is_empty()
         {
             if bytes != expected.as_bytes() {
-                return Err(format!("wrong {name} marker length {}", bytes.len()));
+                let start = String::from_utf8_lossy(&bytes[..bytes.len().min(60)]);
+                return Err(format!(
+                    "wrong {name} marker length {}: {start:?}",
+                    bytes.len()
+                ));
             }
             return Ok(());
         }
@@ -459,6 +507,10 @@ fn desktop(log: Handle, path: &str, login: &mut Login) -> Check<()> {
             let _ = debug_write(log, "direct child retired");
             written(&home, "built", "ok\n")?;
             let _ = debug_write(log, "TCC built window clients");
+            written(&home, "held", "ok")?;
+            let _ = debug_write(log, "program holds memory");
+            written(&home, "released", "ok\n")?;
+            let _ = debug_write(log, "terminal ran on without a picture");
             for sample in ["hello", "cd", "cl", "rd", "rl", "kami", "static"] {
                 let event = next()?;
                 let Event::Attached(o) = event else {

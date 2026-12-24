@@ -36,6 +36,8 @@ pub(super) struct Spaces {
     history: Vec<Entry>,
     consumed: [u64; 4],
     bottom: u32,
+    /// A command picked a window or a desktop.
+    pub picked: bool,
 }
 impl Default for Spaces {
     fn default() -> Self {
@@ -45,6 +47,7 @@ impl Default for Spaces {
             count: 4,
             history: Vec::new(),
             consumed: [0; 4],
+            picked: false,
         }
     }
 }
@@ -65,6 +68,12 @@ impl Spaces {
     }
     pub fn reset(&mut self) {
         self.consumed = [0; 4];
+    }
+    /// Whether the switcher has anything to choose from.
+    pub fn any_window(&self) -> bool {
+        self.history
+            .iter()
+            .any(|e| e.normal.relative.is_none() && e.normal.role == 0)
     }
     pub fn child(&self, id: u64) -> Option<u64> {
         self.history
@@ -447,6 +456,7 @@ impl Spaces {
         let target = menu_target.or(old);
         let captured = matches!(grab, Grab::Client(_));
         *grab = Grab::None;
+        self.picked |= matches!(command, Command::MoveNext | Command::Select(..));
         match command {
             Command::MoveNext => {
                 self.move_family(

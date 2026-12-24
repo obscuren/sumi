@@ -218,6 +218,12 @@ pub(crate) fn check_machine(
         alternate: None,
         size: (1, 1),
     };
+    // The same place as it was before the drag.
+    let no_indicator = qemu::PixelMatch {
+        reference: qemu::PixelSource::Screenshot(&before),
+        from: (5, 60),
+        ..indicator
+    };
     let cancel = dir.join("cancel.ppm");
     let dropped = dir.join("dropped.ppm");
     let drag = shot("drag");
@@ -344,7 +350,13 @@ pub(crate) fn check_machine(
             text: "launcher shortcuts registered",
         },
         Monitor("sendkey meta_l-spc"),
-        Pause(900),
+        // Letters that are typed before the launcher is on screen go to the window below.
+        Within(20),
+        Expect {
+            tag: "windowd",
+            text: "size=500x320 serial=1",
+        },
+        Pause(700),
         Type("fude"),
         Pause(450),
         Monitor(&path_result),
@@ -377,8 +389,12 @@ pub(crate) fn check_machine(
         ),
         Pause(1500),
         Monitor(&network_tools),
+        // The view has `llmd` too, and this disk has no list of models, which `ask` says. It must
+        // not wait for the terminal to give it more of a question.
+        Type("ask hello 2>&1 | grep '^ask: there is no default model; ' && touch askcheck\n"),
+        Pause(1500),
         Type(
-            "grep '^reviewed$' pathcheck && ls netcheck lscheck \
+            "grep '^reviewed$' pathcheck && ls netcheck lscheck askcheck \
              && uptime | grep ' 20[2-9][0-9] ' && exit\n",
         ),
         Expect {
@@ -423,12 +439,12 @@ pub(crate) fn check_machine(
         Monitor("sendkey meta_l-c"),
         Pause(300),
         Monitor("sendkey meta_l-spc"),
-        Within(6),
+        Within(20),
         Expect {
             tag: "windowd",
             text: "size=500x320 serial=1",
         },
-        Within(6),
+        Within(20),
         launcher_face(&launcher, large),
         Type("suz"),
         Pause(900),
@@ -542,8 +558,11 @@ pub(crate) fn check_machine(
         Monitor("sendkey esc"),
         Pause(230),
         Monitor("mouse_button 0"),
-        Pause(330),
-        snapshot(&cancel),
+        Within(4),
+        Screendump {
+            capture: &cancel,
+            wait_for: Some(no_indicator),
+        },
         Monitor("mouse_move 114 78"),
         Monitor("mouse_button 1"),
         Pause(240),

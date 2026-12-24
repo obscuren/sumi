@@ -7,6 +7,8 @@ topic: testing
 status: current
 order: 50
 sources:
+  - frameworks/Cargo.toml
+  - frameworks/ai/Cargo.toml
   - docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md
   - docs/invariants.md
   - user-std/Cargo.toml
@@ -15,15 +17,15 @@ sources:
   - user-std/sumi-ui/Cargo.toml
   - user-std/sumi/Cargo.toml
   - user-std/sumi/src/lib.rs
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "75329e0e897bcfe811c10faee28133906c89ea5b"
 ---
 
 # Plan framework tests with Asobi
 
 How would you catch an optional UI dependency leaking into a standalone
 game? Check the resolved dependencies of a real consumer, then run that
-consumer in a Sumi guest. The [Asobi pilot](asobi.md) has no workspace or
-crate at this revision. Only the inventory below is runnable today.
+consumer in a Sumi guest. The [Asobi pilot](asobi.md) has no crate yet.
+The inventory below and the tests of the first framework, `sumi-ai`, are runnable today.
 
 ## Inspect available providers
 
@@ -40,8 +42,19 @@ print(sorted(p["name"] for p in json.load(sys.stdin)["packages"] if p["name"] in
 
 Expect `['sumi', 'sumi-gfx', 'sumi-ui', 'sumi-window']`. The current
 `sumi` is the [internal system client](../../../user-std/sumi/src/lib.rs).
-The command lists selected members of `user-std` only. A future separate
-framework workspace would need its own query.
+The command lists selected members of `user-std` only. The framework workspace has
+a lockfile of its own and needs its own query. Its only member is `sumi-ai`:
+
+```sh
+cargo metadata --manifest-path frameworks/Cargo.toml --offline --locked --format-version 1 --no-deps |
+  python3 -c 'import json,sys
+print([p["name"] for p in json.load(sys.stdin)["packages"]])'
+cargo test --locked --offline --manifest-path frameworks/Cargo.toml -p sumi-ai
+```
+
+Expect `['sumi-ai']` and passing tests. `sumi-ai` shows one way to test without the system: a
+[stand-in](../assistant/using-sumi-ai.md#test-your-program) that programs use in their own tests.
+
 If Cargo fails, inspect its diagnostic and check the toolchain and manifest
 path before interpreting any Python error.
 

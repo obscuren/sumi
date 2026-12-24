@@ -1,0 +1,39 @@
+[package]
+name = "llmd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The model service (assistant design §4.1): holds the connection to a language model for programs
+# that may not, and serves `/svc/llm`. All but the program around it (`program.rs`) is
+# a library, tested on the host.
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "llmd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+# The messages and limits of `/svc/llm`.
+sumi-proto = { path = "../../crates/sumi-proto" }
+# A model's address, and the request that a `chat::Reader` reads the answer of.
+sumi-http = { path = "../sumi-http" }
+# `/etc/models.toml`, as `sumi-bundle` reads its files.
+toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+# Questions and answers, read as `Value`: no derive.
+serde_json = { version = "1", default-features = false, features = ["std"] }
+# Whom to trust, and the connection that trusts them.
+sumi-tls = { path = "../sumi-tls" }
+rustls = { version = "0.23.43", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

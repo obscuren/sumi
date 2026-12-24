@@ -1,10 +1,17 @@
 mod background;
 pub use background::Background;
+#[cfg(test)]
+mod batches;
 #[cfg(any(test, target_os = "sumi"))]
 mod drag;
+#[cfg(any(test, target_os = "sumi"))]
+mod draw;
 #[cfg(test)]
 mod menu_input;
+#[cfg(test)]
+mod pointer_input;
 use super::*;
+use sumi_ui::{Step, semantics::ArgumentKind};
 
 type Observer = Box<dyn FnMut(&sumi::lifecycle::Event<()>)>;
 
@@ -165,7 +172,8 @@ impl App {
         self
     }
     /// Handle one broker-selected file on the UI thread, before the first
-    /// paint on a cold open. Return an error to reject the request.
+    /// paint on a cold open. Return an error to reject the request. While a [`Dialog`] is open no
+    /// file comes: Super+O does nothing, and a file from the desktop is refused.
     pub fn on_document(
         mut self,
         handler: impl Fn(sumi::document::selected::Selected) -> sumi::document::Result<()> + 'static,
@@ -220,7 +228,7 @@ impl App {
             Self {
                 extra: Some(Extra {
                     request,
-                    title: title.into(),
+                    title: view::caption(title.into()),
                     build: Box::new(build),
                 }),
                 ..self
@@ -237,21 +245,73 @@ impl App {
         title: impl Into<String>,
         build: impl Fn(&Environment) -> View + 'static,
     ) -> Self {
-        self.window = Some((title.into(), Scene::new(build)));
+        self.window = Some((view::caption(title.into()), Scene::new(build)));
         self
     }
-    /// Register an application command before the first view evaluation.
+    /// Register an application command before the first view evaluation. One that is
+    /// [`exported`](Spec::exported) needs its method before: [`export`](Self::export) that first.
+    /// It is [`Reject::Invalid`] if there is no such method, if the command names another number
+    /// of arguments, or if another command already stands for that method.
+    ///
+    /// ```
+    /// use kami::{Effect, Schema, Spec, prelude::*};
+    /// # use kami::semantics::{Surface, text};
+    /// use sumi::action::{Caller, Method, Type};
+    /// # let window = Surface { session: 1, generation: 1, window: 1 };
+    /// let paid = Command::Custom("shop.paid".into());
+    /// let method = Method {
+    ///     name: "paid".into(),
+    ///     arguments: vec![],
+    ///     result: Type::Unit,
+    ///     policy: Caller::Private,
+    /// };
+    /// let spec = Spec::new(paid, "Mark as paid", Schema::None)?
+    ///     .explain("Marks the open order as paid.", Effect::Changes, true)?
+    ///     .exported("paid")?;
+    /// let mut app = App::new("Shop")
+    ///     .export(method, |_| None)?
+    ///     .window("Order", |_| Text::new("Order 1042"))
+    ///     .command(spec)?;
+    /// let scene = app.scene().unwrap();
+    /// scene.update(400, 300, 1).unwrap();
+    /// assert_eq!(
+    ///     text("Shop", "Order", &scene.describe(window).unwrap()).head,
+    ///     "window \"Order\" of app \"Shop\"\nselected: nothing\ncommands:\n  \
+    ///      \"paid\" \"Mark as paid\": changes, can be undone. \"Marks the open order as paid.\"\n",
+    /// );
+    /// # Ok::<(), kami::Reject>(())
+    /// ```
     pub fn command(mut self, spec: Spec) -> std::result::Result<Self, Reject> {
-        self.window
-            .as_mut()
-            .ok_or(Reject::Invalid)?
-            .1
-            .register(spec)?;
+        let (_, scene) = self.window.as_mut().ok_or(Reject::Invalid)?;
+        let Some(action) = spec.action() else {
+            scene.register(spec)?;
+            return Ok(self);
+        };
+        let mut methods = self.exports.0.iter().map(|(method, _)| method);
+        let method = methods.find(|m| m.name == action).ok_or(Reject::Invalid)?;
+        let kinds = method.arguments.iter().map(|kind| match kind {
+            Type::String => Ok(ArgumentKind::Text),
+            Type::Integer => Ok(ArgumentKind::Number),
+            Type::Boolean => Ok(ArgumentKind::Flag),
+            _ => Err(Reject::Invalid),
+        });
+        scene.register_exported(spec, kinds.collect::<std::result::Result<_, _>>()?)?;
         Ok(self)
     }
+    /// The main window with its commands, for the app's own tests. They run without a desktop.
+    pub fn scene(&mut self) -> Option<&mut Scene> {
+        self.window.as_mut().map(|(_, scene)| scene)
+    }
+    /// The title that the main window opens with. The name of the app stands for an empty one.
+    fn title(&self) -> String {
+        let title = self.window.as_ref().map(|(title, _)| title.clone());
+        title
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| view::caption(self.name.clone()))
+    }
     pub fn run(self) -> Result<()> {
-        let (title, scene) = self.window.ok_or(Error::NoWindow)?;
-        let title = if title.is_empty() { self.name } else { title };
+        let title = self.title();
+        let (_, scene) = self.window.ok_or(Error::NoWindow)?;
         #[cfg(target_os = "sumi")]
         {
             run(
@@ -281,6 +341,9 @@ impl Scene {
         if self.closed || self.popup.is_some() {
             return false;
         }
+        if self.renew_to_type(|v| v.text_handler.is_some()).is_err() {
+            return false;
+        }
         let Some(view) = self.focused().and_then(|id| self.controls.views.get(&id)) else {
             return false;
         };
@@ -295,43 +358,85 @@ impl Scene {
         }
     }
     pub fn key(&mut self, code: u16, modifiers: u16, repeat: bool) {
-        use sumi_proto::screen::mods;
+        use keys::*;
         if self.closed {
             return;
         }
-        let shift = modifiers & mods::SHIFT != 0;
+        let (shift, ctrl) = (modifiers & SHIFT != 0, modifiers & CTRL != 0);
+        let edit = match code {
+            BACKSPACE => Some(Edit::Backspace),
+            DELETE => Some(Edit::Delete),
+            LEFT => Some(Edit::Move(Direction::Left, shift)),
+            RIGHT => Some(Edit::Move(Direction::Right, shift)),
+            HOME => Some(Edit::Move(Direction::Home, shift)),
+            END => Some(Edit::Move(Direction::End, shift)),
+            _ => None,
+        };
+        let ready = if edit.is_some() {
+            self.renew_to_type(|v| v.key_handler.is_some())
+        } else {
+            self.renew()
+        };
+        if ready.is_err() {
+            return;
+        }
         if self.popup.is_some() {
-            use MenuKey::*;
             let key = match code {
-                0x52 => Up,
-                0x51 => Down,
-                0x50 => Left,
-                0x4f => Right,
-                0x4a => Home,
-                0x4d => End,
-                0x28 if !repeat => Enter,
-                0x29 if !repeat => Escape,
-                4..=29 if modifiers & !mods::SHIFT == 0 => Type((b'a' + code as u8 - 4) as char),
+                UP => MenuKey::Up,
+                DOWN => MenuKey::Down,
+                LEFT => MenuKey::Left,
+                RIGHT => MenuKey::Right,
+                HOME => MenuKey::Home,
+                END => MenuKey::End,
+                RETURN if !repeat => MenuKey::Enter,
+                ESCAPE if !repeat => MenuKey::Escape,
+                4..=29 if modifiers & !SHIFT == 0 => MenuKey::Type((b'a' + code as u8 - 4) as char),
                 _ => return,
             };
             let _ = self.menu_key(key);
             return;
         }
-        if code == 0x65 || code == 0x43 && shift {
+        if code == MENU || code == F10 && shift {
             if !repeat {
                 self.keyboard_menu();
             }
             return;
         }
-        if let Some(handler) = self
-            .focused()
-            .and_then(|id| self.controls.views.get(&id)?.key_handler.as_ref())
-            && handler(code, modifiers, repeat)
+        // The handler of a table is for its rows. On a name these keys sort, whatever they do there.
+        if matches!(code, RETURN | SPACE)
+            && self.tree.focused_column().is_some()
+            && self.table_key(code, modifiers, repeat)
         {
-            self.redraw = true;
             return;
         }
-        if modifiers & mods::CTRL != 0 {
+        let mut here = true;
+        if let Some(id) = self.focused()
+            && let Some(handler) = &self.controls.views[&id].key_handler
+        {
+            let on = self.element(id);
+            if handler(code, modifiers, repeat) {
+                self.redraw = true;
+                return;
+            }
+            // It can have changed the window all the same. The key is for the rows that are left then,
+            // but not for another element.
+            if self.dirty.get() {
+                if self.renew().is_err() {
+                    return;
+                }
+                here = self.focused() == Some(id)
+                    && on.is_some_and(|on| {
+                        // Return must not press the next button, which has moved up.
+                        let pressed = self.controls.views[&id].click.is_some();
+                        self.there(&if pressed { on } else { on.unnamed() })
+                    })
+            }
+        }
+        // Ctrl with an arrow is no shortcut there.
+        if here && self.table_key(code, modifiers, repeat) {
+            return;
+        }
+        if ctrl {
             if !repeat {
                 let _ = self.shortcut(Shortcut {
                     key: code,
@@ -340,42 +445,55 @@ impl Scene {
             }
             return;
         }
-        match code {
-            0x2b => {
+        if !here {
+            return;
+        }
+        let focus = self.focused().map(|id| (id, self.controls.views[&id].kind));
+        match (code, focus) {
+            (TAB, _) => {
                 self.tree.traverse(shift);
             }
-            0x28 | 0x2c if !repeat => {
-                if self
-                    .focused()
-                    .is_some_and(|id| self.controls.views[&id].kind == Kind::MenuItem)
-                {
+            (LEFT | RIGHT | HOME | END, Some((id, Kind::Split(_)))) => {
+                self.tree.step_split(match code {
+                    LEFT => Direction::Left,
+                    RIGHT => Direction::Right,
+                    HOME => Direction::Home,
+                    _ => Direction::End,
+                });
+                self.store_share(id)
+            }
+            (PAGE_UP, _) => drop(self.tree.step(Step::Pages(-1))),
+            (PAGE_DOWN, _) => drop(self.tree.step(Step::Pages(1))),
+            // Fields, lists and menus have a use of their own for the others.
+            (HOME | END | DOWN | UP, Some((_, kind)))
+                if !matches!(kind, Kind::Field | Kind::Secret | Kind::List | Kind::Menu) =>
+            {
+                self.tree.step(match code {
+                    HOME => Step::Home,
+                    END => Step::End,
+                    DOWN => Step::Lines(1),
+                    _ => Step::Lines(-1),
+                });
+            }
+            (RETURN | SPACE, Some((id, kind))) if !repeat => {
+                if kind == Kind::MenuItem {
                     self.keyboard_menu();
-                } else if let Some(action) = self
-                    .focused()
-                    .and_then(|id| self.controls.views.get(&id)?.click.as_ref())
-                {
+                } else if let Some(action) = &self.controls.views[&id].click {
                     action()
                 }
             }
-            0x52 | 0x51 => {
+            (UP | DOWN, _) => {
                 if let Some(id) = self.focused()
-                    && let Some(row) = self.tree.choose(code == 0x52)
+                    && let Some(row) = self.tree.choose(code == UP)
                     && let Some(selection) = &self.controls.views[&id].selected
                 {
                     selection.set(vec![row])
                 }
             }
             _ => {
-                let edit = match code {
-                    0x2a => Edit::Backspace,
-                    0x4c => Edit::Delete,
-                    0x50 => Edit::Move(Direction::Left, shift),
-                    0x4f => Edit::Move(Direction::Right, shift),
-                    0x4a => Edit::Move(Direction::Home, shift),
-                    0x4d => Edit::Move(Direction::End, shift),
-                    _ => return,
-                };
-                let _ = self.edit(edit);
+                if let Some(edit) = edit {
+                    let _ = self.edit(edit);
+                }
             }
         }
     }
@@ -616,6 +734,20 @@ fn activation_keeps_one_window_until_quit() {
 }
 
 #[cfg(any(test, target_os = "sumi"))]
+impl Scene {
+    /// Whether the app may get another document now. Not while a dialog is open, as what it asks is
+    /// about the one that is there. The input before this can have opened or closed one, so this
+    /// makes the window that is due.
+    fn takes_document(&mut self) -> bool {
+        self.renew().is_ok() && self.controls.dialog.is_none()
+    }
+    /// `read` reads a file and hands it to the app. It is not called while the app takes none.
+    /// Returns whether the app has the file.
+    fn hand_over(&mut self, read: impl FnOnce() -> Option<()>) -> bool {
+        self.takes_document() && read().is_some()
+    }
+}
+#[cfg(any(test, target_os = "sumi"))]
 struct Responder {
     id: Id,
     // A rebuild can replace handlers while preserving key and focus.
@@ -636,6 +768,7 @@ impl Responder {
             || scene.popup.is_some()
             || scene.dirty.get()
             || ((paste || cut) && view.readonly)
+            || (cut && view.field.is_some() && !scene.may_cut(id))
         {
             return None;
         }
@@ -751,9 +884,7 @@ mod guest {
             activation::{Connection, Incoming},
         },
     };
-    use sumi_rt::{
-        Handle, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, deadline_after, wait_async,
-    };
+    use sumi_rt::{Handle, SIG_PEER_CLOSED, SIG_READABLE, deadline_after, wait_async};
     use sumi_window::{Event as Wire, Window};
 
     const WINDOW: u64 = 1;
@@ -903,7 +1034,7 @@ mod guest {
             self.preview = None;
             self.responder = None;
         }
-        pub(super) fn input(&mut self, wire: &Wire, scene: &Scene, prepared: bool) {
+        pub(super) fn input(&mut self, wire: &Wire, scene: &mut Scene, prepared: bool) {
             let batch = match wire {
                 Wire::Input(b) => Some((b.epoch, b.events.as_slice())),
                 Wire::Ordered(b) => Some((b.epoch, b.events.as_slice())),
@@ -930,21 +1061,13 @@ mod guest {
                     self.focus = f.focused.then_some(f.epoch);
                 }
                 Wire::Input(_) | Wire::Ordered(_) => {
-                    use sumi_proto::window::{BUTTON, KEY, MOTION};
+                    use sumi_proto::window::{BUTTON, MOTION};
                     let Some((epoch, events)) = batch else { return };
                     if let Some((_, key)) = press {
                         self.cancel();
                         if self.focus == Some(epoch) && scene.popup.is_none() {
                             self.key = key;
-                            // Match only the last gesture-producing press. A
-                            // release already batched with it cannot start a drag.
-                            if let Some(e) = events.iter().rev().find(|e| {
-                                e.kind == BUTTON || e.kind == KEY && e.value == 1 && e.code < 0xe0
-                            }) && (e.kind, e.code, e.value, e.mods) == (BUTTON, 1, 1, 0)
-                                && let Some((x, y)) = e.position
-                            {
-                                self.drag = drag::Source::press(scene, x, y);
-                            }
+                            self.drag = drag::Source::pressed(scene, events);
                         }
                     } else if let Some(source) = &self.drag {
                         let released = events
@@ -1024,6 +1147,7 @@ mod guest {
                     if key == 18 {
                         if self.document.is_some()
                             && self.picker.is_none()
+                            && scene.takes_document()
                             && let Ok(p) = self.connection.pick_document(g)
                             && wait_async(
                                 p.handle(),
@@ -1195,12 +1319,10 @@ mod guest {
                 w.arm(self.port(), WINDOW)?;
                 self.window_armed = true;
             }
-            let retry = self.roots.values().any(|r| r.surface.needs_pump());
-            let key = match self.events.wait(if retry { 0 } else { WAIT_FOREVER }) {
-                Ok(Some(key)) => key,
-                Ok(None) => return Ok(None),
-                Err(sumi_rt::Error::TimedOut) if retry => return Ok(None),
-                Err(error) => return Err(error.into()),
+            let roots = self.roots.values().map(|r| r.surface.wake_at());
+            let until = roots.fold(w.wake_at(), u64::min);
+            let Some(key) = self.events.wait(until)? else {
+                return Ok(None);
             };
             match key {
                 WINDOW => self.window_armed = false,
@@ -1208,10 +1330,12 @@ mod guest {
                     if let Some(p) = self.picker.take()
                         && !app.prepared()
                         && let Some(handle) = self.document.as_ref()
-                        && let Ok((file, (name, _))) = p.finish()
-                        && sumi::document::selected::Selected::read(file, &name)
-                            .and_then(handle)
-                            .is_ok()
+                        // The app can have asked something since.
+                        && scene.hand_over(|| {
+                            let (file, (name, _)) = p.finish().ok()?;
+                            use sumi::document::selected::Selected;
+                            Selected::read(file, &name).and_then(handle).ok()
+                        })
                     {
                         self.cancel();
                         scene.change_document();
@@ -1258,10 +1382,11 @@ mod guest {
                                     (Some(handle), Some(file), Some((name, _)))
                                         if !app.prepared() =>
                                     {
-                                        if sumi::document::selected::Selected::read(file, &name)
-                                            .and_then(handle)
-                                            .is_ok()
-                                        {
+                                        let read = || {
+                                            use sumi::document::selected::Selected;
+                                            Selected::read(file, &name).and_then(handle).ok()
+                                        };
+                                        if scene.hand_over(read) {
                                             scene.change_document();
                                             sumi::Reply::Handled
                                         } else {
@@ -1475,7 +1600,7 @@ fn run(
         if let Some(c) = &config
             && !broker.as_ref().is_some_and(|b| b.waiting_document)
         {
-            if let Err(error) = auxiliary::draw(w, &mut scene, c, active, &mut redraw, &mut text) {
+            if let Err(error) = draw::draw(w, &mut scene, c, active, &mut redraw, &mut text) {
                 // A failed channel write can report PeerClosed before
                 // the next receive marks the window disconnected.
                 let peer_closed = matches!(error, Error::Platform(PEER_CLOSED));
@@ -1515,7 +1640,7 @@ fn run(
                     w.arm(events.port(), 1)?;
                     direct_armed = true;
                 }
-                if events.wait(sumi_rt::WAIT_FOREVER)?.is_some() {
+                if events.wait(w.wake_at())?.is_some() {
                     direct_armed = false;
                 }
                 Ok(None)
@@ -1525,7 +1650,10 @@ fn run(
             Ok(event)
         };
         if let (Some(broker), Ok(wire)) = (&mut broker, &event) {
-            broker.input(wire, &scene, app.prepared());
+            broker.input(wire, &mut scene, app.prepared());
+        }
+        if let Ok(wire) = &event {
+            auxiliary::picture(&mut scene, wire)
         }
         match event {
             Ok(Wire::Configure(c)) => {
@@ -1709,7 +1837,15 @@ impl Scene {
         events: Vec<sumi_proto::window::LocalInput>,
         edits: Vec<sumi_proto::window::Edit>,
     ) -> Result<()> {
-        use sumi_proto::window::{BUTTON, COMMIT_TEXT, KEY, MOTION, PREEDIT};
+        use sumi_proto::window::{BUTTON, COMMIT_TEXT, KEY, MOTION, PREEDIT, SCROLL};
+        // As in the terminal.
+        const WHEEL_LINES: i32 = 3;
+        // A person presses what the last picture shows, whatever the input before that changes.
+        let look = |e: &sumi_proto::window::LocalInput| {
+            let (x, y) = e.position.filter(|_| e.kind == BUTTON)?;
+            Some(self.look(x, y))
+        };
+        let seen: Vec<_> = events.iter().map(look).collect();
         let mut edits = edits.into_iter().peekable();
         for (i, e) in events.into_iter().enumerate() {
             if let Some(edit) = edits.next_if(|edit| usize::from(edit.index) == i) {
@@ -1739,8 +1875,13 @@ impl Scene {
             }
             match (e.kind, e.position) {
                 (KEY, _) if e.value > 0 => self.key(e.code, e.mods, e.value != 1),
-                (BUTTON, Some((x, y))) if matches!(e.code, 1 | 2) => {
-                    self.pointer(x, y, e.code == 2, e.value != 0)?
+                (BUTTON, _) if matches!(e.code, 1 | 2) => {
+                    if let Some(seen) = &seen[i] {
+                        self.button(seen, e.code == 2, e.value != 0, e.mods)?
+                    }
+                }
+                (MOTION, Some((x, y))) if e.code == SCROLL => {
+                    self.wheel(x, y, e.value.saturating_mul(WHEEL_LINES))?
                 }
                 (MOTION, Some((x, y))) => self.motion(x, y),
                 _ => (),
@@ -1782,6 +1923,57 @@ fn batched_text_precedes_the_next_control_key() {
     });
     scene.dispatch_input(events.into(), edits.into()).unwrap();
     assert_eq!(&*text.borrow(), "y|z");
+}
+
+#[test]
+fn the_wheel_reaches_the_scene() {
+    use sumi_proto::window::{BUTTON, LocalInput, MOTION, SCROLL};
+    let clicked = Rc::new(Cell::new(None));
+    let last = clicked.clone();
+    let mut scene = Scene::new(move |_| {
+        let row = |i: u64| {
+            let last = last.clone();
+            Button::new(format!("Row {i}"), move || last.set(Some(i))).key(i)
+        };
+        Scroll::new((1..=50).map(row).collect::<Vec<_>>()).key(100)
+    });
+    scene.update(300, 200, 1).unwrap();
+    let event = |kind, code, value| LocalInput {
+        time_ns: 1,
+        kind,
+        code,
+        value,
+        mods: 0,
+        position: Some((20, 100)),
+    };
+    let wheel = |value| event(MOTION, SCROLL, value);
+    let y = |scene: &Scene| {
+        let first = scene.id(1).unwrap();
+        -scene.tree.local_point(first, 0, 0).unwrap().1
+    };
+    // One turn is three lines, and a line is a text with the space after it.
+    scene.dispatch_input(vec![wheel(1)], vec![]).unwrap();
+    assert!(scene.update(300, 200, 1).unwrap());
+    let turn = y(&scene);
+    assert!((-75..-45).contains(&turn), "{turn}");
+    // Turns and a click may come at once, and the click means the row that was in the picture.
+    let mut rows = (1..=50).map(|i| (i, scene.tree.bounds(scene.id(i).unwrap()).unwrap()));
+    let seen = rows.find(|(_, r)| (r.y..r.y + r.h as i32).contains(&100));
+    let press = [event(BUTTON, 1, 1), event(BUTTON, 1, 0)];
+    let events = [wheel(1), wheel(2)].into_iter().chain(press);
+    scene.dispatch_input(events.collect(), vec![]).unwrap();
+    scene.update(300, 200, 1).unwrap();
+    assert_eq!(y(&scene), 4 * turn);
+    assert_eq!(clicked.get(), Some(seen.unwrap().0));
+    // Up, and at the top there is nothing to draw again.
+    scene.dispatch_input(vec![wheel(-9)], vec![]).unwrap();
+    assert!(scene.update(300, 200, 1).unwrap());
+    assert_eq!(y(&scene), 0);
+    scene.dispatch_input(vec![wheel(-1)], vec![]).unwrap();
+    assert!(!scene.update(300, 200, 1).unwrap());
+    scene.dispatch_input(vec![wheel(i32::MAX)], vec![]).unwrap();
+    scene.update(300, 200, 1).unwrap();
+    assert!(scene.tree.bounds(scene.id(50).unwrap()).unwrap().h > 0);
 }
 
 // Match windowd's last gesture-producing press. A repeat alone invalidates
@@ -1973,4 +2165,29 @@ fn revoked_window_does_not_depend_on_a_destroy_reply() {
         retire_window(sink.clone(), false, destroy),
         Err(Error::Platform(sumi_proto::UNAVAILABLE))
     ));
+}
+
+/// The title goes to windowd as it is, and it takes no more than this.
+#[test]
+fn a_title_from_outside_does_not_stop_the_app() {
+    use sumi_proto::window::{CreateSurface, NORMAL, title_char};
+    for (name, shown) in [
+        ("two\nlines\u{202e}", "twolines".to_owned()),
+        (&"é".repeat(100), "é".repeat(64)),
+        ("Orders", "Orders".into()),
+        // The name of the app stands for this one, and that can be as odd.
+        ("\n", format!("Shop{}", "é".repeat(62))),
+    ] {
+        let app = App::new(format!("Sh\nop{}", "é".repeat(100))).window(name, |_| Text::new("x"));
+        let title = app.title();
+        assert_eq!(title, shown);
+        assert!(title.chars().all(title_char));
+        let ask = CreateSurface {
+            role: NORMAL,
+            width: 400,
+            height: 200,
+            title,
+        };
+        assert!(ask.encode(&mut [0; 512]).is_ok());
+    }
 }

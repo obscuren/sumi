@@ -126,6 +126,8 @@ Shown at true 1:1 pixels: pixel fonts (Terminus, Cozette) vs smooth fonts (JetBr
 - **Structure you can see.** Raised edges (light top-left, dark bottom-right, 1 px each) for things you can press or
   move; sunken edges for things that hold content (text fields, terminal areas, lists, the clock box). Solid title bars.
   A 1-pixel dark outline around every window.
+- **Exceptions of 23 December 2026:** Kokoro's marks use the seal colour, and the desktop slides when Kokoro opens. See the
+  [assistant design](2026-12-23-assistant-design.md), §4.5. [decided]
 - **One accent.** The vermilion **seal** marks only: the active window's title bar, the Sumi button, and the logo. It is
   never used for decoration, and never for errors (errors have their own red).
 - **No motion.** No animations, fades or slides. The only things that move are the boot progress bar and the terminal cursor.
@@ -374,6 +376,10 @@ Opens upward from the Sumi button (mockup 07). A narrow dark strip (`term_bg`) r
 - **Settings** (§8.10) and **Devices** (§8.11) open their windows. [decided]
 
 ### 8.5 Launching programs [decided: Super+Space launcher like macOS; details proposal]
+> **Changed on 2026-12-23:** the runner of the assistant, Kokoro, will replace this launcher, with one field for app names and
+> questions ([assistant design](2026-12-23-assistant-design.md) §4.5). It comes with that design's round 3. Until then the launcher and
+> Super+Space stay as described here.
+
 - **Super+Space** opens the **launcher** (mockup 10), the menu entry is *Launch…*. **Super+Enter** opens a new terminal.
 - Look: a small box near the top middle of the screen, no title bar, raised `face` with a 1-px `outline`; a sunken search field
   (16 px `font_ui`), a sunken result list below it (up to 8 rows, 30 px each, small icon + name + where it comes from), and a dim
@@ -416,7 +422,7 @@ Ctrl stays free for terminal programs (Ctrl+C still interrupts). **All bindings 
 | Super+← / → | snap active window to left / right half | proposal |
 | Super+↑ / ↓ | maximise / restore | proposal |
 | Super+Tab (hold Super, Tab again to move) | switch windows: a plain list, most recently used first, windows from all desktops with the desktop number at the right; picking one on another desktop goes there | proposal |
-| Super+Space | launcher (§8.5) | decided |
+| Super+Space | launcher (§8.5); later Kokoro's runner ([assistant design](2026-12-23-assistant-design.md) §4.5) | decided |
 | Super+Enter | new terminal | proposal |
 | Super+F1–F6, Ctrl+Alt+F1–F6 | consoles / desktop | decided |
 | Super+C / V / X / Z / A | copy, paste, cut, undo, select all (in every program, terminal included) | decided (program shortcuts on Super) |
@@ -841,7 +847,7 @@ user right-clicks the icon → button event on the tray surface → program: cre
 | Phase 8 scope | includes observe/manage and minimal widgets so the bar etc. meet R7 from the start | designer |
 | Settings before phase 10 | built into the image by xtask; boot-screen choice on the kernel command line; changes last until reboot | designer (superseded 2026-12-11: Kura comes first, owner) |
 | Sumi menu | variant C: dark SUMI strip; favourites, Launch…, Settings, Devices, Lock / Log out / Shut down; no Programs or Recent files | owner |
-| Starting programs | Super+Space launcher like macOS, programs only; all programs browsable in Files under `/applications` | owner |
+| Starting programs | Super+Space launcher like macOS, programs only; all programs browsable in Files under `/applications`. Kokoro's runner will replace the launcher (2026-12-23, [assistant design](2026-12-23-assistant-design.md) §4.5) | owner |
 | Settings | one window, categories left, OK / Cancel / Apply; ten pages of §8.10 | owner (layout, pages), designer (details) |
 | Devices | drivers with state and restarts; restart crashed ones; tray warning on failure | owner (purpose), designer (layout) |
 | Administrators | root, groups, an `admin` group, queryable; system-drawn admin prompt granting one action | owner (A1, A2), designer (A3, A4) |

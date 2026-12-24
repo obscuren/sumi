@@ -1,0 +1,17 @@
+window "Drawing" of app "Print Shop"
+selected: nothing
+commands:
+  "paid" "Mark as paid": changes, can be undone, not possible now. "Marks the selected orders as paid."
+  "rename" "Rename": changes, cannot be undone, needs text "name", not possible now. "Gives the selected order another name."
+contents:
+  tab "Orders"
+  tab "Customer"
+  tab "Drawing", selected, focused
+  tab "Description"
+  text "Sold in each week"
+  drawing "Sold in each week"
+    item "Week 1": "€ 420"
+    item "Week 2": "€ 380"
+    item "Week 3": "€ 510"
+    item "Week 4": "€ 290"
+    item "Week 5": "€ 640"

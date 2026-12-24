@@ -2,28 +2,45 @@
 //! Declarative, UI-thread owned windows for Sumi.
 pub mod document;
 pub use document::DocumentApp;
+mod describe;
+pub use describe::Selected;
+pub mod keys;
 mod menu;
 mod runtime;
+mod seen;
 mod state;
+mod tables;
 mod view;
 pub use menu::{Menu, MenuKey, MenuRow};
 pub use runtime::{App, Background, CloseReply, Export, WindowRequest};
 pub use state::{Binding, State};
-use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::Arc};
-pub use sumi_gfx::{Canvas, Color, Rect, appearance::Snapshot as Environment};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    sync::Arc,
+};
+pub use sumi_gfx::{Canvas, Color, Format, Rect, appearance::Snapshot as Environment};
 use sumi_gfx::{appearance::Appearance, text::Text as Fonts};
+pub use sumi_ui::table::Column as TableColumn;
 pub use sumi_ui::{
     Direction, Edit, Id, Status,
     command::{Command, Reject, Schema, Shortcut, Spec},
     semantics,
+    semantics::{Drawn, Effect, Item, Thing},
 };
 use sumi_ui::{Kind, Node, Tree};
 pub use view::*;
+/// What an app gives a [`Table`], and what it gets back.
+pub mod table {
+    pub use sumi_ui::table::{COLUMNS, Picked, RowData, Rows, Sort, Version};
+}
+use table::{Picked, Rows, Sort};
 pub mod prelude {
     pub use crate::{
         App, Binding, Button, Checkbox, Column, Command, Dialog, Direction, DocumentApp, Drawing,
         Edit, FileTree, Menu, MenuBar, MenuKey, Password, Progress, Radio, Row, Scene, Scroll,
-        Split, State, Status, Tab, Text, TextEditor, View,
+        Split, State, Status, StatusBar, Tab, Table, TableColumn, Text, TextEditor, View,
     };
 }
 #[derive(Debug)]
@@ -54,6 +71,8 @@ struct History {
 struct Controls {
     views: BTreeMap<Id, View>,
     paths: BTreeMap<(Id, bool, u64), Id>,
+    /// The last dialog in the window. All input is for that one.
+    dialog: Option<Id>,
 }
 impl Controls {
     fn add(
@@ -87,13 +106,23 @@ impl Controls {
                 .label()
                 .to_owned();
         }
+        if v.kind == Kind::Dialog {
+            self.dialog = Some(id)
+        }
+        let kind = match &v.share {
+            Some(share) => Kind::Split(share.get().min(1000)),
+            None => v.kind,
+        };
         tree.add(
             parent,
-            Node::new(id, v.kind)
+            Node::new(id, kind)
                 .interactive_canvas(v.interactive_canvas())
+                .private(v.private)
                 .checked(v.checked)
+                .group(v.group)
                 .default_button(v.default_button)
                 .pressed(v.latched)
+                .tab(v.tab.map(|_| v.checked))
                 .progress(v.progress)
                 .label(&v.label)
                 .grow(v.grow)
@@ -101,6 +130,8 @@ impl Controls {
         )?;
         if let Some(b) = &v.field {
             tree.set_value(id, &b.get())?;
+            // Else the app would get back only what is shown of it.
+            v.readonly |= tree.is_cut(id)
         }
         if let Some(selection) = &v.selected {
             tree.items(
@@ -111,6 +142,14 @@ impl Controls {
                     .collect::<Vec<_>>(),
             )?;
             tree.highlight(id, &selection.get())?;
+        }
+        if let Some(t) = &v.table {
+            let (mut columns, rows) = (t.columns.clone(), t.rows.clone());
+            for column in &mut columns {
+                // Else the name could be pressed, and nobody would hear of it.
+                column.sorts &= t.by.is_some() || t.on_sort.is_some()
+            }
+            tree.table(id, columns, rows, t.picked.get(), t.sort)?;
         }
         for (i, child) in std::mem::take(&mut v.children).into_iter().enumerate() {
             self.add(commands, old, tree, next, (id, i), child)?;
@@ -130,6 +169,7 @@ pub struct Scene {
     controls: Controls,
     tree: Tree,
     next: Id,
+    names: semantics::Names,
     size: (u32, u32, u8),
     fonts: Fonts,
     generation: Arc<()>,
@@ -137,10 +177,23 @@ pub struct Scene {
     history: BTreeMap<Id, History>,
     clipboard: String,
     commands: sumi_ui::command::Commands,
+    /// The commands that are described, in the order of the app, with the kinds of the arguments
+    /// of their actions.
+    exported: Vec<(Command, Vec<semantics::ArgumentKind>)>,
+    /// What was logged and is still wrong, so that it is not logged each time.
+    mistakes: BTreeSet<String>,
+    #[cfg(test)]
+    logged: Vec<String>,
     popup: Option<menu::Popup>,
     redraw: bool,
-    command_press: Option<menu::Press>,
-    secondary: Option<(Id, i32, i32)>,
+    /// What the first mouse button went down on, and the second one.
+    held: Option<seen::Held>,
+    held_second: Option<seen::Held>,
+    /// The dialogs that are open, and what had the focus before each of them.
+    behind: Vec<(Id, Option<Id>)>,
+    /// The window that is due only follows text that was typed in a field. The field has that text
+    /// already, see [`renew_to_type`](Self::renew_to_type).
+    typed: bool,
 }
 impl Scene {
     pub fn new(build: impl Fn(&Environment) -> View + 'static) -> Self {
@@ -153,6 +206,7 @@ impl Scene {
             controls: Controls::default(),
             tree: Tree::new(1, Kind::Column).unwrap(),
             next: 1,
+            names: semantics::Names::default(),
             size: (0, 0, 1),
             fonts: Fonts::default(),
             generation: Arc::new(()),
@@ -160,10 +214,16 @@ impl Scene {
             history: BTreeMap::new(),
             clipboard: String::new(),
             commands: menu::defaults(),
+            exported: Vec::new(),
+            mistakes: BTreeSet::new(),
+            #[cfg(test)]
+            logged: Vec::new(),
             popup: None,
             redraw: false,
-            command_press: None,
-            secondary: None,
+            held: None,
+            held_second: None,
+            behind: Vec::new(),
+            typed: false,
         }
     }
     /// Last caption requested by the root view, if any.
@@ -209,6 +269,29 @@ impl Scene {
         self.dirty.set(true)
     }
     pub fn update(&mut self, w: u32, h: u32, scale: u8) -> Result<bool> {
+        // Without a new window the tables have the rows that they had.
+        let rebuild = self.dirty.get();
+        let changed = self.make(w, h, scale)?;
+        if !(changed && rebuild) {
+            return Ok(changed);
+        }
+        // The app may show what is selected, so it makes its window again. That can take away more
+        // rows, as those of a folder that is not selected any more. An app could go on like that.
+        for _ in 0..8 {
+            if !self.drop_gone_rows() {
+                return Ok(true);
+            }
+            self.make(w, h, scale)?;
+        }
+        // No handler may get what is gone. The tables do not show it anyway, so a window that still
+        // had some counts as made: else it would be due for ever, and no command or menu goes in
+        // one that is due.
+        if self.drop_gone_rows() {
+            self.dirty.set(false)
+        }
+        Ok(true)
+    }
+    fn make(&mut self, w: u32, h: u32, scale: u8) -> Result<bool> {
         if self.closed {
             return Ok(false);
         }
@@ -231,24 +314,56 @@ impl Scene {
                 )
             })?;
             tree.retain_controls(&self.tree);
+            for (&id, _) in controls.views.iter().filter(|(_, v)| v.table.is_some()) {
+                tables::show_picked(&mut tree, &self.tree, id)
+            }
+            for (&id, v) in &controls.views {
+                if v.share.is_none()
+                    && let Some(share) = self.tree.share(id)
+                {
+                    tree.split(id, share)?
+                }
+            }
+            tree.adopt(&mut self.tree);
             for (&id, v) in &controls.views {
                 if v.kind == Kind::Secret && v.key.is_some() {
                     tree.retain_secret(&self.tree, id);
                 }
             }
+            let behind = self.open_dialog(&mut tree, &controls)?;
+            tree.layout(w, h, scale, &self.env)?;
             let request = controls.views.iter().find(|(id, v)| {
                 v.autofocus
+                    && tree.active(**id)
                     && (tree.focused().is_none()
                         || self.controls.views.get(id).is_none_or(|old| !old.autofocus))
             });
-            if let Some((&id, _)) = request {
-                tree.focus(id)?;
+            if let Some((&id, v)) = request {
+                match tree.focus(id) {
+                    // It has nothing to scroll or to divide yet. It asks again at each rebuild,
+                    // so the view must not follow.
+                    Err(_) if matches!(v.kind, Kind::Scroll | Kind::Split(_)) => (),
+                    focused => {
+                        focused?;
+                        tree.reveal(id);
+                        tree.layout(w, h, scale, &self.env)?
+                    }
+                }
             } else if self.controls.views.is_empty()
-                && let Some((&id, _)) = controls.views.iter().find(|(_, v)| v.interactive_canvas())
+                && let Some((&id, _)) = controls
+                    .views
+                    .iter()
+                    .find(|(id, v)| v.interactive_canvas() && tree.active(**id))
             {
                 tree.focus(id)?;
             }
-            tree.layout(w, h, scale, &self.env)?;
+            // The keys are for the dialog from the start.
+            if controls.dialog.is_some()
+                && tree.focused().is_none()
+                && tree.traverse(false).is_some()
+            {
+                tree.layout(w, h, scale, &self.env)?
+            }
             // A rebind may retire an editor even when the caller reused a key.
             if self
                 .controls
@@ -261,22 +376,49 @@ impl Scene {
             self.history
                 .retain(|&id, _| tree.value(id).is_some() && tree.value(id) == self.tree.value(id));
             self.tree = tree;
+            self.behind = behind;
             if title.is_some() && self.title != title {
                 self.title = title;
                 self.title_changed = true;
             }
             self.controls = controls;
             self.dirty = dirty;
+            self.typed = false;
             self.popup = None;
-            self.command_press = None;
-            self.secondary = None;
-        } else if self.size != (w, h, scale) {
+        } else {
+            // Something may have scrolled.
             self.tree.layout(w, h, scale, &self.env)?;
-            self.cancel();
+            if self.size != (w, h, scale) {
+                self.interrupt();
+            }
         }
         self.size = (w, h, scale);
         let damage = self.tree.take_damage().is_some();
         Ok(std::mem::take(&mut self.redraw) || rebuild || damage)
+    }
+    /// Open the dialog of a new window, if there is one, and give the focus back to what had it
+    /// before a dialog that is gone. Returns what `behind` is then.
+    fn open_dialog(&self, tree: &mut Tree, controls: &Controls) -> Result<Vec<(Id, Option<Id>)>> {
+        let mut behind = self.behind.clone();
+        let open = behind
+            .iter()
+            .position(|(id, _)| Some(*id) == controls.dialog);
+        let still = |(id, _): &&(Id, Option<Id>)| controls.views.contains_key(id);
+        let stay = open.map_or_else(|| behind.iter().take_while(still).count(), |at| at + 1);
+        // What had the focus before the first of those that are gone.
+        let gone = behind.get(stay).map(|(_, focus)| *focus);
+        behind.truncate(stay);
+        if let Some(id) = controls.dialog
+            && open.is_none()
+        {
+            behind.push((id, gone.unwrap_or(self.tree.focused())))
+        }
+        tree.modal(controls.dialog)?;
+        if let Some(Some(id)) = gone {
+            // It may be gone, behind this dialog, or something now that does not take the focus.
+            let _ = tree.focus(id);
+        }
+        Ok(behind)
     }
     pub fn paint(&mut self, c: &mut Canvas<'_>, active: bool) -> Result<()> {
         self.tree
@@ -290,6 +432,10 @@ impl Scene {
         }
         Ok(())
     }
+    /// What measuring and laying out took since the last call.
+    pub fn take_work(&mut self) -> sumi_ui::Work {
+        self.tree.take_work()
+    }
     pub fn tree(&self) -> &Tree {
         &self.tree
     }
@@ -300,9 +446,32 @@ impl Scene {
             .find(|(_, v)| v.key == Some(key))
             .map(|(&id, _)| id)
     }
+    /// Give an element the focus, and scroll it into view.
     pub fn focus(&mut self, id: Id) -> Result<()> {
+        self.renew()?;
         self.dismiss();
-        Ok(self.tree.focus(id)?)
+        self.tree.focus(id)?;
+        self.tree.reveal(id);
+        Ok(())
+    }
+    /// Lay out again after something scrolled. Input that comes before the next picture needs to
+    /// know where the elements are now.
+    fn place(&mut self) -> Result<()> {
+        let (w, h, scale) = self.size;
+        // Before the first update there is no size, and nothing to place.
+        if !self.closed && w != 0 {
+            self.tree.layout(w, h, scale, &self.env)?
+        }
+        Ok(())
+    }
+    /// As [`renew`](Self::renew), but a window for each letter is much work. The field has what was
+    /// typed, so more typing in it goes without, unless a handler of the app gets that.
+    fn renew_to_type(&mut self, handler: impl Fn(&View) -> bool) -> Result<()> {
+        let handled = |id| handler(&self.controls.views[&id]);
+        if self.typed && !self.focused().is_some_and(handled) {
+            return Ok(());
+        }
+        self.renew()
     }
     pub fn focused(&self) -> Option<Id> {
         self.tree.focused()
@@ -314,6 +483,7 @@ impl Scene {
         if self.closed {
             return Err(Error::NoWindow);
         }
+        self.renew_to_type(|_| false)?;
         self.dismiss();
         let id = self.focused().ok_or(sumi_ui::Error::Inactive)?;
         let v = &self.controls.views[&id];
@@ -338,14 +508,23 @@ impl Scene {
             }
             h.undo.push(before);
             h.redo.clear();
+            self.typed = true;
             binding.set(after.to_owned());
         }
         Ok(())
     }
     pub fn cancel(&mut self) {
+        // The release may go to another window.
+        self.tree.let_go();
+        self.interrupt()
+    }
+    /// A held scroll bar or divider goes on.
+    fn interrupt(&mut self) {
         self.dismiss();
-        self.command_press = None;
-        self.secondary = None;
+        if self.tree.dragging().is_none() {
+            self.held = None
+        }
+        self.held_second = None;
         self.tree.reset()
     }
 }

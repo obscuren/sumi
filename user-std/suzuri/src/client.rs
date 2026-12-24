@@ -15,7 +15,6 @@ use sumi_app::{
 };
 use sumi_exchange::wire::{Message, channel};
 use sumi_proto::{
-    UNAVAILABLE,
     app::{Intent, Reply},
     window::{
         admission::{Evidence, Purpose},
@@ -24,10 +23,14 @@ use sumi_proto::{
 };
 use sumi_rt::{
     Error, Handle, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, clock_get, deadline_after,
-    handle_duplicate, job_kill, port_create, port_wait, wait_async,
+    handle_duplicate, job_kill, port_create, wait_async,
 };
-use sumi_window::{Event, Window};
-use suzuri::{Pane, Shortcut};
+use sumi_window::{Event, Window, hold::Input};
+use suzuri::{
+    Pane, Shortcut,
+    drag::{Drag, Tell},
+    requests::{Request, Requests},
+};
 mod loan;
 const WINDOW: u64 = 1;
 const APP: u64 = 3;
@@ -122,9 +125,9 @@ struct Clipboard {
     version: u64,
     selection: Option<String>,
     proposed: Option<String>,
-    paste: Option<u64>,
+    requests: Requests,
     drag: Option<String>,
-    held: bool,
+    button: Drag,
 }
 impl Clipboard {
     fn new(session: u64) -> Result<Self, Error> {
@@ -142,76 +145,70 @@ impl Clipboard {
             version: 0,
             selection: None,
             proposed: None,
-            paste: None,
+            requests: Requests::default(),
             drag: None,
-            held: false,
+            button: Drag::default(),
         })
     }
     fn send(&self, m: Message) -> Result<(), Error> {
         channel::send(raw(&self.channel), &m).map_err(bad)
     }
     fn gesture(&mut self, g: Gesture, p: &Pane, tty: &Tty) -> Result<(), Error> {
-        let purpose = match self.action.take() {
+        match self.action.take() {
             Some(Shortcut::Drag) => {
-                if let Some(text) = p.selected(&tty.term).filter(|s| !s.is_empty()) {
-                    self.drag = Some(text);
-                    self.held = true;
-                    Purpose::Drag
-                } else {
-                    return Ok(());
-                }
-            }
-            Some(Shortcut::Copy) if self.proposed.is_none() => {
-                let Some(text) = p.selected(&tty.term) else {
+                let Some(text) = p.selected(&tty.term).filter(|s| !s.is_empty()) else {
                     return Ok(());
                 };
-                self.proposed = Some(text);
-                Purpose::Copy
+                self.drag = Some(text);
+                self.button.start();
+                // Only a refusal is answered, so nothing waits for it.
+                self.send(Message::Input(Evidence {
+                    purpose: Purpose::Drag,
+                    epoch: g.epoch,
+                    serial: g.serial,
+                }))
             }
-            Some(Shortcut::Middle) if self.primary && self.paste.is_none() => {
-                self.paste = Some(g.epoch);
-                Purpose::Primary
-            }
-            Some(Shortcut::Paste) if self.paste.is_none() => {
-                self.paste = Some(g.epoch);
-                Purpose::Paste
-            }
-            _ => return Ok(()),
-        };
-        self.send(Message::Input(Evidence {
-            purpose,
-            epoch: g.epoch,
-            serial: g.serial,
-        }))
+            Some(Shortcut::Copy) => match p.selected(&tty.term) {
+                Some(text) => self.ask(Purpose::Copy, g, Some(text)),
+                None => Ok(()),
+            },
+            Some(Shortcut::Middle) if self.primary => self.ask(Purpose::Primary, g, None),
+            Some(Shortcut::Paste) => self.ask(Purpose::Paste, g, None),
+            _ => Ok(()),
+        }
+    }
+    fn ask(&mut self, purpose: Purpose, g: Gesture, text: Option<String>) -> Result<(), Error> {
+        let request = self.requests.ask(purpose, g, text, clock_get());
+        self.request(request)
+    }
+    fn request(&mut self, r: Option<Request>) -> Result<(), Error> {
+        let Some(r) = r else { return Ok(()) };
+        if r.text.is_some() {
+            self.proposed = r.text
+        }
+        self.send(Message::Input(r.evidence))
     }
     fn cancel_drag(&mut self) -> Result<(), Error> {
-        self.held = false;
+        self.button.end();
         if self.drag.take().is_some() {
             self.send(Message::DragCancel)?
         }
         Ok(())
     }
-    fn motion(&mut self, events: &[LocalInput]) -> Result<(), Error> {
-        if !self.held {
-            return Ok(());
+    fn tell(&mut self, what: impl IntoIterator<Item = Tell>) -> Result<(), Error> {
+        for t in what {
+            match t {
+                // It only says that there was motion, and there will be more, or
+                // the release. So one is left out if the channel is full. If
+                // that is closed, `receive` learns it.
+                Tell::Motion => {
+                    let _ = self.send(Message::DragMotion);
+                }
+                Tell::Release => self.send(Message::DragRelease)?,
+                Tell::Cancel => self.cancel_drag()?,
+            }
         }
-        if events
-            .iter()
-            .any(|e| matches!((e.kind, e.value), (KEY | BUTTON, 1)))
-        {
-            return self.cancel_drag();
-        }
-        if events
-            .iter()
-            .any(|e| (e.kind, e.code, e.value) == (BUTTON, 1, 0))
-        {
-            self.held = false;
-            self.send(Message::DragRelease)
-        } else if events.iter().any(|e| e.kind == MOTION) {
-            self.send(Message::DragMotion)
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
     fn receive(
         &mut self,
@@ -227,7 +224,7 @@ impl Clipboard {
             Preview(on) => p.preview(on && enabled),
             FetchDrag(id) => {
                 if enabled
-                    && !self.held
+                    && !self.button.held()
                     && let Some(data) = self.drag.take()
                 {
                     self.send(Data(id, data))?
@@ -266,10 +263,14 @@ impl Clipboard {
                     self.send(Denied)?
                 }
             }
-            Offered(_) => self.offer = self.proposed.take(),
+            Offered(_) => {
+                self.requests.answered();
+                self.offer = self.proposed.take()
+            }
             Insert(id, s) => {
+                let wanted = self.requests.answered();
                 if enabled
-                    && self.paste.take().is_some_and(|epoch| Some(epoch) == focus)
+                    && wanted.is_some_and(|epoch| Some(epoch) == focus)
                     && let Some(out) = p.paste(&mut tty.term, &mut tty.jobs, &s)
                 {
                     tty.apply(out);
@@ -279,11 +280,79 @@ impl Clipboard {
                 }
             }
             Cancelled | Denied => {
-                self.paste = None;
+                self.requests.answered();
                 self.proposed = None
             }
             _ => return Err(Error::Invalid),
         }
+        let next = self.requests.again(clock_get());
+        self.request(next)
+    }
+    /// All input from the window that need not wait.
+    fn drain(
+        &mut self,
+        scale: i32,
+        loans: &mut loan::Host,
+        pane: &mut Pane,
+        tty: &mut Tty,
+    ) -> Result<(), Error> {
+        loop {
+            let now = clock_get();
+            let Some(input) = (if loans.active() {
+                self.requests.next_lent(now)
+            } else {
+                self.requests.next(now)
+            }) else {
+                break;
+            };
+            self.input(input, scale, loans, pane, tty)?
+        }
+        let rest = self.button.settle();
+        self.tell(rest)
+    }
+    fn input(
+        &mut self,
+        input: Input,
+        scale: i32,
+        loans: &mut loan::Host,
+        pane: &mut Pane,
+        tty: &mut Tty,
+    ) -> Result<(), Error> {
+        let (mut events, edits) = match input {
+            Input::Gesture(g) => return self.gesture(g, pane, tty),
+            Input::Batch(b) => (b.events, b.edits),
+        };
+        if loans.active() {
+            loans.input(&events, tty, pane);
+            self.action = None;
+            return Ok(());
+        }
+        for k in &mut events {
+            if let Some((x, y)) = &mut k.position {
+                *x = x.saturating_mul(scale);
+                *y = y.saturating_mul(scale)
+            }
+        }
+        let cancelling = self.button.held()
+            && events
+                .iter()
+                .any(|e| (e.kind, e.code, e.value) == (KEY, 0x29, 1));
+        let news = self.button.input(&events);
+        self.tell(news)?;
+        if cancelling && edits.is_empty() {
+            return Ok(());
+        }
+        let (out, action) = pane.input(&mut tty.term, &mut tty.jobs, &events, &edits);
+        tty.apply(out);
+        if action == Some(Shortcut::Select)
+            && self.primary
+            && let Some(s) = pane.selected(&tty.term)
+        {
+            self.version = self.version.checked_add(1).ok_or(Error::Invalid)?;
+            self.selection = Some(s);
+            self.send(Message::Selected(self.version))?;
+        }
+        self.action = action;
         Ok(())
     }
 }
@@ -301,6 +370,7 @@ pub fn run() -> Result<(), Error> {
         Some(_) => return Err(Error::Invalid),
     };
     let mut caption = title.to_owned();
+    let mut renamed = None;
     let mut win =
         Window::connect_ordered(Handle(take("window")?.into_raw_handle()), title, 720, 440)
             .map_err(bad)?;
@@ -334,6 +404,7 @@ pub fn run() -> Result<(), Error> {
     arm(raw(&clip.channel), port, CLIP)?;
     loop {
         while let Some(e) = win.poll().map_err(bad)? {
+            let typing = ready && !app.prepared();
             match e {
                 Event::Configure(c) => {
                     app.configured(&c);
@@ -360,9 +431,10 @@ pub fn run() -> Result<(), Error> {
                     if !win.tracks_activity() {
                         app.focus(f.focused)
                     }
+                    clip.requests.leave();
+                    clip.drain(scale, &mut loans, &mut pane, &mut tty)?;
                     focus = f.focused.then_some(f.epoch);
                     clip.action = None;
-                    clip.paste = None;
                     clip.cancel_drag()?;
                     pane.preview(false);
                     pane.clear();
@@ -371,48 +443,19 @@ pub fn run() -> Result<(), Error> {
                     pane.cursor(f.focused);
                     loans.focus(f.focused, &mut tty, &mut pane);
                 }
-                event @ (Event::Input(_) | Event::Ordered(_)) if ready && !app.prepared() => {
-                    let (epoch, mut events, edits) = match event {
-                        Event::Input(v) => (v.epoch, v.events, Vec::new()),
-                        Event::Ordered(v) => (v.epoch, v.events, v.edits),
-                        _ => unreachable!(),
-                    };
-                    if focus != Some(epoch) {
-                        continue;
-                    }
-                    if loans.active() {
-                        loans.input(&events, &mut tty, &mut pane);
-                        clip.action = None;
-                        continue;
-                    }
-                    for k in &mut events {
-                        if let Some((x, y)) = &mut k.position {
-                            *x = x.saturating_mul(scale);
-                            *y = y.saturating_mul(scale)
-                        }
-                    }
-                    let cancelling = clip.held
-                        && events
-                            .iter()
-                            .any(|e| (e.kind, e.code, e.value) == (KEY, 0x29, 1));
-                    clip.motion(&events)?;
-                    if cancelling && edits.is_empty() {
-                        continue;
-                    }
-                    let (out, action) = pane.input(&mut tty.term, &mut tty.jobs, &events, &edits);
-                    tty.apply(out);
-                    if action == Some(Shortcut::Select)
-                        && clip.primary
-                        && let Some(s) = pane.selected(&tty.term)
-                    {
-                        clip.version = clip.version.checked_add(1).ok_or(Error::Invalid)?;
-                        clip.selection = Some(s);
-                        clip.send(Message::Selected(clip.version))?;
-                    }
-                    clip.action = action;
+                Event::Input(WindowInput { epoch, events }) if typing && focus == Some(epoch) => {
+                    let edits = Vec::new();
+                    clip.requests.push(Input::Batch(OrderedInput {
+                        epoch,
+                        events,
+                        edits,
+                    }))
                 }
-                Event::Gesture(g) if Some(g.epoch) == focus && !app.prepared() => {
-                    clip.gesture(g, &pane, &tty)?
+                Event::Ordered(v) if typing && focus == Some(v.epoch) => {
+                    clip.requests.push(Input::Batch(v))
+                }
+                Event::Gesture(g) if !app.prepared() && focus == Some(g.epoch) => {
+                    clip.requests.push(Input::Gesture(g))
                 }
                 Event::FrameDone(d) => {
                     loans.shown(d.commit, &mut tty, &mut pane);
@@ -425,6 +468,7 @@ pub fn run() -> Result<(), Error> {
                 Event::Close => app.close(),
                 _ => (),
             }
+            clip.drain(scale, &mut loans, &mut pane, &mut tty)?;
         }
         if visible && !ready {
             connection.register(
@@ -444,7 +488,7 @@ pub fn run() -> Result<(), Error> {
         if ready && focus.is_some() && !text_input {
             match win.set_text_input(true) {
                 Ok(()) => text_input = true,
-                Err(UNAVAILABLE) if win.connected() => (),
+                Err(e) if win.not_yet(e) => (),
                 Err(e) => return Err(bad(e)),
             }
         }
@@ -458,6 +502,8 @@ pub fn run() -> Result<(), Error> {
             )?;
             arm(raw(&clip.channel), port, CLIP)?;
         }
+        // Also when the answer did not come in time.
+        clip.drain(scale, &mut loans, &mut pane, &mut tty)?;
         while let Some(e) = app.poll() {
             match e {
                 sumi_app::Event::WillClose => {
@@ -477,9 +523,16 @@ pub fn run() -> Result<(), Error> {
             && program.is_none()
         {
             let next = suzuri::caption(&label);
-            if next != caption {
-                win.set_title(&next).map_err(bad)?;
+            renamed = (next != caption).then_some(next);
+        }
+        // A caption that cannot be set now is no reason to end the shell. The
+        // next turn tries again, and the blink brings one soon.
+        if let Some(next) = renamed.take() {
+            let r = win.set_title(&next);
+            if win.tried(r).map_err(bad)? {
                 caption = next;
+            } else {
+                renamed = Some(next);
             }
         }
         let replies = tty.term.take_replies();
@@ -503,14 +556,11 @@ pub fn run() -> Result<(), Error> {
             if !loans.draw(frame.pixels(), &pane)? {
                 pane.paint(&tty.term, frame.pixels()).map_err(bad)?;
             }
-            match frame.commit() {
-                Ok(id) => {
-                    loans.submitted(id);
-                    pane.committed()
-                }
-                Err(UNAVAILABLE) if win.connected() => pane.committed(),
-                Err(e) => return Err(bad(e)),
+            if let Some(id) = frame.offer().map_err(bad)? {
+                loans.submitted(id);
             }
+            // If the picture was refused, `Redraw` comes when it can go.
+            pane.committed();
             continue;
         }
         if arm_window {
@@ -528,10 +578,10 @@ pub fn run() -> Result<(), Error> {
                 )
             })
             .unwrap_or(next)
-            .min(next);
-        let packet = match port_wait(port, until) {
-            Err(Error::TimedOut) => continue,
-            r => r?,
+            .min(next)
+            .min(clip.requests.deadline());
+        let Some(packet) = win.wait_port(port, until)? else {
+            continue;
         };
         match packet.key {
             WINDOW => arm_window = true,

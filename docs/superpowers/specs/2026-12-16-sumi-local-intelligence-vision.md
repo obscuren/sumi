@@ -9,6 +9,10 @@ service boundaries and public APIs remain open.
 
 ## Preferred design — push-down runner with optional pop-out
 
+**Update, 23 December 2026:** the layout is now that of
+[mockup 23](2026-12-06-desktop-mockups/23-kokoro-points.html). See the
+[assistant design](2026-12-23-assistant-design.md), §4.5. Where they differ, the newer one applies.
+
 [Open mockup 21](2026-12-06-desktop-mockups/21-kokoro-desktop.html)
 or [jump to the conversation](2026-12-06-desktop-mockups/21-kokoro-desktop.html#chat).
 This is the interaction reference for the local intelligence milestone.

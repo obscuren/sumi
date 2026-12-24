@@ -1,0 +1,335 @@
+---
+title: What a click or a key is for
+description: What your handlers get when several clicks and keys come before the next picture, what a key on a row or a prompt guards against, and when you have to ask first.
+audience: developers
+subsystem: kami
+topic: clicks-and-keys
+status: current
+verified_at: "75329e0e897bcfe811c10faee28133906c89ea5b"
+order: 25
+sources:
+  - user-std/kami/src/seen.rs
+  - user-std/kami/src/menu.rs
+  - user-std/kami/src/runtime.rs
+  - user-std/kami/src/lib.rs
+  - user-std/kami/src/view.rs
+  - user-std/kami/src/keys.rs
+  - user-std/kami/src/runtime/batches.rs
+  - user-std/kami/src/runtime/batches/dialogs.rs
+  - user-std/kami/src/runtime/drag.rs
+  - user-std/sumi/src/clipboard.rs
+  - user-std/sumi/src/clipboard/drag.rs
+  - user-std/sumi-ui/src/lib.rs
+---
+
+# What a click or a key is for
+
+Somebody clicks "Delete" beside an order, and the hand slips to a second click. The first one
+took the order away, and the next order moved up to its place. Is that one deleted too? This page
+says what your handlers get when clicks and keys come faster than pictures. It also says which
+second click a key guards against, and which one only a question or an undo does.
+
+You need a [Kami app](../README.md#open-your-first-project) and nothing else.
+
+## What you can rely on
+
+**Fast input does the same as slow input.** Several clicks and keys can come before the next
+picture. Kami makes the window anew before each of them, if a state changed. So:
+
+- **A handler has what the input before it left.** If somebody types a letter and clicks "Save"
+  at once, the handler of "Save" has the letter, also if it got the text as a value when your
+  function built the window.
+- **A click is for the element that was at that point** before the first of these clicks and keys
+  changed anything. If the element moved, it is pressed where it is now. If it is gone, nothing
+  happens.
+- **A key is for what has the focus** when it is its turn, also if that has only just come.
+
+Two things work otherwise:
+
+- **Letters while a field opens.** If your app opens another field while somebody types, such as
+  the second box of a code, letters that come before the next picture can still go to the first
+  field. So use one field for the whole code. The same goes for a `Dialog` that opens because of
+  what somebody types.
+- **A paste.** What is typed after Super+V does not wait for the text. If a key or a click comes
+  before it, the paste is lost. See [What Kami drops](#what-kami-drops).
+
+## Give each row a key
+
+Kami has to know which element is the same one as before. With a `.key(...)` it goes by that.
+Without one it goes by the place, the kind and the label. All the "Delete" buttons of a list look
+the same then, and the second click is for the next order.
+
+So give a key to each row or group that stands for something. A key is a number (`u64`), such as
+the id of an order. If your things have only names, give each name a number when you first see
+it, and keep the two together. Do not take the place in the list: it changes.
+
+**A key does not guard against every double click.** It helps if the second click comes before
+Kami has updated the window. An ordinary double click is often slower. Then the next order is
+already there, and the second click deletes that one, with or without a key. If a wrong click does
+harm, [ask first](#ask-before-something-is-lost) or offer an undo.
+
+```rust
+use kami::prelude::*;
+
+fn orders(open: State<Vec<u64>>) -> Scene {
+    Scene::new(move |_| {
+        let row = |number: u64| {
+            let all = open.clone();
+            let delete = Button::new("Delete", move || {
+                let others = all.get().into_iter().filter(|n| *n != number);
+                all.set(others.collect())
+            });
+            // The number of the order is the key of its row.
+            Row::new((Text::new(format!("Order {number}")), delete.key(1)))
+                .grow(0)
+                .key(number)
+        };
+        Scroll::new(open.get().into_iter().map(row).collect::<Vec<_>>())
+    })
+}
+```
+
+A test can click twice without a new picture. Leave out the `update` in between:
+
+```rust
+#[test]
+fn a_quick_second_click_does_not_delete_the_next_order() {
+    let open = State::new(vec![1042, 1043, 1044]);
+    let mut scene = orders(open.clone());
+    scene.update(400, 300, 1).unwrap();
+    let first = scene.tree().bounds(scene.id(1).unwrap()).unwrap();
+    for down in [true, false, true, false] {
+        scene.pointer(first.x + 5, first.y + 5, false, down).unwrap();
+    }
+    assert_eq!(open.get(), [1043, 1044]);
+}
+```
+
+Without `.key(number)` this test fails: only order 1044 is left.
+
+- A key has to be unique among the children of one parent. In another row the same key is fine,
+  as for the button here.
+- **Never give the key of one thing to another.** For Kami it is the same one then, and a click on
+  the old one presses the new one.
+- An element with a key may change its label. A click on it still counts. If "Delete" becomes
+  "Really delete?" under the same key, a fast double click confirms at once. So give the button
+  that confirms another key.
+- The rows of a `FileTree` have ids for this, see [Keep the place](long-windows.md#keep-the-place),
+  and those of a `Table` have [keys](table.md#a-table-that-works).
+
+## Ask before something is lost
+
+A second **Return** can come before the person has seen your next prompt. It presses what has the
+focus there. A second click can come just as fast, or a little later. So do three things:
+
+1. **Give the focus to the button that does no harm.** In a `Dialog` put it first, or give it
+   `.autofocus(true)`.
+2. **Give each prompt a key of its own.** Otherwise the next prompt is the same one for Kami, and
+   the focus stays where it was, maybe on "Discard".
+3. **Do not put the button that destroys at the same place in the next prompt**, or where the one
+   that asked was. The focus and the key do not help against a second click that comes after the
+   new prompt is there.
+
+```rust
+use kami::{keys, prelude::*};
+
+fn closing(unsaved: State<Vec<(u64, String)>>) -> Scene {
+    Scene::new(move |_| {
+        let all = unsaved.get();
+        let Some((id, name)) = all.first() else {
+            return Text::new("Nothing left to save");
+        };
+        let (left, rest) = (unsaved.clone(), all[1..].to_vec());
+        Column::new(
+            Row::new((
+                Text::new(format!("Save \"{name}\" before closing?")),
+                Button::new("Discard", move || left.set(rest.clone())).key(1),
+                Button::new("Cancel", || { /* close nothing */ }).key(2).autofocus(true),
+            ))
+            // Each file has a prompt of its own.
+            .key(*id),
+        )
+    })
+}
+
+#[test]
+fn a_quick_second_return_discards_one_file() {
+    let unsaved = State::new(vec![(7, "one".into()), (8, "two".into())]);
+    let mut scene = closing(unsaved.clone());
+    scene.update(400, 300, 1).unwrap();
+    scene.focus(scene.id(1).unwrap()).unwrap();
+    for _ in 0..2 {
+        scene.key(keys::RETURN, 0, false);
+    }
+    assert_eq!(unsaved.get().len(), 1);
+}
+```
+
+Without `.key(*id)` both files are gone. This example shows the first two points only: "Discard"
+is at the same place each time, so an ordinary double click on it discards both files. For several
+files, ask once for all of them, such as "Discard 2 files?", or show the next prompt at another
+place.
+
+### Ask in a `Dialog`
+
+If the rest of the window stays in view, put the question in a `Dialog`. As long as it is in the
+window, nothing behind it can be used:
+
+```rust
+use kami::{keys, prelude::*};
+
+fn orders_that_ask(open: State<Vec<u64>>, asks: State<Option<u64>>) -> Scene {
+    Scene::new(move |_| {
+        let row = |number: u64| {
+            let asks = asks.clone();
+            let delete = Button::new("Delete", move || asks.set(Some(number)));
+            Row::new((Text::new(format!("Order {number}")), delete.key(1)))
+                .grow(0)
+                .key(number)
+        };
+        let rows = Scroll::new(open.get().into_iter().map(row).collect::<Vec<_>>());
+        let mut all = vec![rows];
+        if let Some(number) = asks.get() {
+            let (left, done, keep) = (open.clone(), asks.clone(), asks.clone());
+            let delete = move || {
+                let others = left.get().into_iter().filter(|n| *n != number);
+                left.set(others.collect());
+                done.set(None)
+            };
+            let answers = Row::new((
+                Button::new("Keep", move || keep.set(None)),
+                Text::new("").grow(1),
+                // Not where a row has its button.
+                Button::new("Delete it", delete),
+            ));
+            let ask = Dialog::new((Text::new(format!("Delete order {number}?")), answers));
+            all.push(ask.label("Delete").key(number).grow(0))
+        }
+        Column::new(all)
+    })
+}
+
+#[test]
+fn a_double_click_and_return_delete_nothing() {
+    // Ten orders fit in the window. The dialog opens over the lower ones.
+    for number in 1041..=1050 {
+        // All before the next picture, and with a picture after each.
+        for slow in [false, true] {
+            let (open, asks) = (State::new((1041..=1060).collect()), State::new(None));
+            let mut scene = orders_that_ask(open.clone(), asks.clone());
+            scene.update(400, 300, 1).unwrap();
+            let place = |key| scene.tree().bounds(scene.id(key).unwrap()).unwrap();
+            let (x, y) = (place(1).x + 5, place(number).y + 5);
+            for down in [true, false, true, false] {
+                scene.pointer(x, y, false, down).unwrap();
+                if slow {
+                    scene.update(400, 300, 1).unwrap();
+                }
+            }
+            assert_eq!(asks.get(), Some(number));
+            scene.key(keys::RETURN, 0, false); // for "Keep"
+            assert_eq!((open.get().len(), asks.get()), (20, None));
+        }
+    }
+}
+```
+
+**What you do yourself:**
+
+- Close it. No key does that, not even Escape. Leave the `Dialog` out of the window.
+- Keep in the state what the question is about, here the number, and not "what is selected". An
+  exported action or your own background work can change that while the dialog is open.
+- Give it room. It stands in the layout like a `Column` and does not float. Below the edge of a
+  small window it still has all the input, but nobody sees it. So put it below a `Scroll` with the
+  rest, as here, and give it `.grow(0)`. Not inside that `Scroll`: the wheel and **Page Down** do
+  not move it while the dialog is open.
+- Mind where it opens. It can come up under the pointer, and then a second click that comes after
+  its picture is for what is there. So the third rule above holds here too. Here "Delete it" is at
+  the right, where no row has a button in a window of ordinary width.
+
+`.label("Delete")` is the name of the dialog for a reader. It is not shown.
+
+**What it holds back.** No click, wheel, key, shortcut or command reaches what is behind, and no
+text that is dropped on the window. This is so at once, also for clicks and keys that come before
+the first picture of the dialog, except for letters that somebody is typing in a field, [see
+above](#what-you-can-rely-on). A dialog that wants a shortcut, such as Ctrl+S, takes the command
+itself with `.on_command(...)`.
+
+**The focus** goes to the element in it with `.autofocus(true)`, or else to the first one that takes
+it. When the dialog is gone, the focus goes back to where it was, if that is still there.
+`Scene::focus` on something behind it returns an error.
+
+**Several dialogs.** The last one in the window has the input. Each window is on its own: a dialog
+does not hold back the other windows of your app.
+
+**Files do not come either** while a dialog is open in the main window. Super+O does nothing, and a
+file that the desktop brings is refused. If the person was already picking a file when the dialog
+opened, that file is dropped, and neither the person nor your app is told. The file that your app
+was started to open does come: Kami gives it to `on_document` before it makes the first window.
+
+**What still works:**
+
+- Super+S. It calls `App::on_export`, so that your app can save as an answer to its own question.
+  Return `None` there if it should not.
+- Closing the window and logging out. They ask `App::can_close` or `App::on_close`.
+- A call of an exported action. It runs in your app, whatever the window shows.
+
+## Names for the keys
+
+`kami::keys` has names for the letters, the digits, F1 to F12, the arrows and the other keys that
+Kami uses, and for the modifiers `SHIFT`, `CTRL`, `ALT` and `SUPER`. They are for `Scene::key`,
+`.on_key(...)` and `Shortcut`:
+
+```rust
+use kami::{Shortcut, keys};
+
+const SAVE_AS: Shortcut = Shortcut { key: keys::S, modifiers: keys::CTRL | keys::SHIFT };
+```
+
+A menu shows the shortcut of a command only if it is Ctrl with a letter, so not this one.
+
+A shortcut needs **Ctrl**, alone or with other modifiers. For another key use `.on_key(...)`.
+
+**A key is a place on the keyboard.** A letter or a digit is named after what its key gives with the
+US layout. With another one, such as US Dvorak, that place may give another letter. There a shortcut
+with `keys::S` is at the letter O, and the menu still says Ctrl+S. What a person writes comes by
+`.on_text(...)`.
+
+## What Kami drops
+
+The clipboard belongs to the desktop, and its answer takes a moment. Until then:
+
+| What | Is lost if |
+| --- | --- |
+| A paste (Super+V) | Another key press, a repeat of a held key or a click comes, a state changes and the window is built anew, the focus goes elsewhere, or a menu opens |
+| The removal after a cut (Super+X) | The same. The text then stays in the window. It is on the clipboard too, unless the whole cut was lost (next row) |
+| A copy or a cut as a whole | The focus goes to another window before the desktop has checked the copy or cut. A key press or a click right after it does no harm: a copy succeeds, and of a cut only the removal is lost (row above) |
+| Text that is dropped on the window | A state changes and the window is built anew, a menu opens, a key press or a click comes to this window, or the window gets or loses the focus. Which of its elements has the focus does not matter |
+
+A copy, cut or paste is also lost if the desktop has not yet answered the one before it. So of two
+fast pastes both can be lost.
+
+Two kinds of click do nothing either:
+
+- A click in a menu that opened or changed after the first of these clicks and keys.
+- A click on a button of a tool bar or a menu bar, if the focus moved between the press and the
+  release. Its commands are for what has the focus.
+
+## Limits
+
+What this page promises about fast clicks holds for those that come together, before Kami updates
+the window. A click that comes later is for the button that is at that point by then:
+
+- also if the button came there a moment before, as with an ordinary double click;
+- also if the picture that shows it there is still on the way. If there is no memory for the
+  picture, this can last longer.
+
+Only the rows of a `FileTree` or a `Table` go by the picture on the screen. So ask before you
+destroy something that cannot be brought back, or offer an undo.
+
+## Related pages
+
+- [Show rows in a table](table.md)
+- [Scroll, and show thousands of elements](long-windows.md)
+- [Which row a click is for](../../internals/kami/rows-and-clicks.md), for how this works
+- [Build a Kami form](../../desktop.md#build-a-kami-form)

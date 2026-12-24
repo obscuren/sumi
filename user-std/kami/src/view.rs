@@ -1,4 +1,4 @@
-use super::*;
+use super::{state::same, *};
 /// An immutable snapshot of one selection. Rich data is opaque and must
 /// represent the same selection as the plain fallback.
 #[derive(PartialEq, Eq)]
@@ -80,6 +80,8 @@ pub(crate) struct Action {
 pub struct View {
     pub(crate) window_title: Option<String>,
     pub(crate) checked: bool,
+    /// For a choice, where the app keeps the answer.
+    pub(crate) group: u64,
     pub(crate) default_button: bool,
     pub(crate) latched: bool,
     pub(crate) progress: u8,
@@ -108,18 +110,26 @@ pub struct View {
     pub(crate) actions: Vec<Action>,
     pub(crate) rows: Vec<(Id, String)>,
     pub(crate) selected: Option<Binding<Vec<Id>>>,
+    pub(crate) table: Option<Box<TableParts>>,
     pub(crate) tab: Option<Id>,
+    pub(crate) share: Option<Binding<u16>>,
+    pub(crate) private: bool,
+    pub(crate) said: Option<Box<describe::Said>>,
+}
+/// A title as windowd takes it. A longer one, or one with other characters, is an error there, and
+/// then there is no window.
+pub(crate) fn caption(mut title: String) -> String {
+    use sumi_proto::window::{MAX_TITLE_BYTES, title_char};
+    title.retain(title_char);
+    title.truncate(title.floor_char_boundary(MAX_TITLE_BYTES));
+    title
 }
 impl View {
     /// On the root view, update the window caption. Omitting this modifier
     /// leaves the previous caption in place. Titles may be visible to desktop
     /// observers. Keep private paths and document contents out of them.
     pub fn window_title(mut self, title: impl Into<String>) -> Self {
-        use sumi_proto::window::{MAX_TITLE_BYTES, title_char};
-        let mut title = title.into();
-        title.retain(title_char);
-        title.truncate(title.floor_char_boundary(MAX_TITLE_BYTES));
-        self.window_title = Some(title);
+        self.window_title = Some(caption(title.into()));
         self
     }
 
@@ -127,6 +137,7 @@ impl View {
         Self {
             kind,
             checked: false,
+            group: 0,
             default_button: false,
             latched: false,
             progress: 0,
@@ -155,7 +166,11 @@ impl View {
             actions: vec![],
             rows: vec![],
             selected: None,
+            table: None,
             tab: None,
+            share: None,
+            private: false,
+            said: None,
         }
     }
     pub fn default_button(mut self, value: bool) -> Self {
@@ -166,10 +181,18 @@ impl View {
         self.latched = value;
         self
     }
+    /// Tell this element from the others in the same parent. Kami then knows it also at another place
+    /// or with another name. Give a key to each row that stands for something, such as the id of an
+    /// order: without one, a click that comes just after the row went is for the next row, which is
+    /// at its place by then.
     pub fn key(mut self, id: Id) -> Self {
         self.key = Some(id);
         self
     }
+    /// The text on this element, or its name if it shows something else. It may come from outside,
+    /// such as the name of a file, and is shown on one line: control characters and marks for the
+    /// direction of text become `�`, and more than 1,024 bytes end in `…`. The same goes for the
+    /// texts that elements are made with, for the rows of a list and for the names in a menu.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = label.into();
         self
@@ -192,7 +215,8 @@ impl View {
         self.readonly = yes;
         self
     }
-    /// Handle a focused key press (HID code, modifiers, repeat).
+    /// Handle a focused key press: the key and the modifiers, see [`keys`](crate::keys), and whether
+    /// it is held down and repeats.
     /// Return true to suppress Kami's default key action.
     pub fn on_key(mut self, handler: impl Fn(u16, u16, bool) -> bool + 'static) -> Self {
         self.key_handler = Some(Box::new(handler));
@@ -301,6 +325,19 @@ impl View {
         self.menu = Some(build(Menu::default()));
         self
     }
+    /// Take a command that a shortcut, a menu or a button of a tool bar gives while the focus is in
+    /// this view. `enabled` says whether it can do something now.
+    ///
+    /// Both get the item that the command is for:
+    ///
+    /// - from the menu of a list or a table, the row where the menu was opened;
+    /// - otherwise in a list the selected row, and in a [`Table`] the selected row that the keys go
+    ///   on from, or else the first selected one, as they stand on screen;
+    /// - for a [`Tab`] its id, and for anything else `None`.
+    ///
+    /// More rows can be selected in a table. A command that is for all of them takes them from the
+    /// table's own `picked`, which has only rows that are there. When a menu opens on a row that is
+    /// selected, the others stay selected.
     pub fn on_command(
         mut self,
         command: Command,
@@ -314,14 +351,65 @@ impl View {
         });
         self
     }
+    /// Where the app keeps what is selected in a table.
+    pub(crate) fn picked(&self) -> Option<&Binding<Picked>> {
+        Some(&self.table.as_ref()?.picked)
+    }
+    /// Where a table keeps the column by which its rows are sorted, so that it can mark it. A click on
+    /// the name of a column that [`sorts`](TableColumn::sorts) sets it, and so does Space or Return
+    /// when Tab has brought the focus to that name. The same column again turns the order.
+    ///
+    /// The table never sorts. Do that in [`on_sort`](Self::on_sort). Without either of them no name
+    /// can be pressed.
+    ///
+    /// # Panics
+    ///
+    /// If this is not a [`Table`].
+    #[track_caller]
+    pub fn sorted(mut self, by: Binding<Option<Sort>>) -> Self {
+        let t = self.parts("sorted");
+        t.sort = by.get();
+        t.by = Some(by);
+        self
+    }
+    /// Sort the rows of a table, see [`sorted`](Self::sorted), which also says what is set before
+    /// this is called. The example of [`Table::new`] has one.
+    ///
+    /// # Panics
+    ///
+    /// If this is not a [`Table`].
+    #[track_caller]
+    pub fn on_sort(mut self, sort: impl Fn(Sort) + 'static) -> Self {
+        self.parts("on_sort").on_sort = Some(Box::new(sort));
+        self
+    }
+    /// What Return does on a row of a table, such as opening the file. It gets the row that the keys
+    /// go on from, which is always one that is there. That row need not be selected.
+    ///
+    /// On the name of a column Return sorts, so this is not called then. If the table has an
+    /// [`on_key`](Self::on_key) that returns true for Return on a row, that comes first. If each time
+    /// your window is made it changes a [`State`] that it shows, this is never called, as the rows
+    /// are out of date again at once.
+    ///
+    /// # Panics
+    ///
+    /// If this is not a [`Table`].
+    #[track_caller]
+    pub fn on_open(mut self, open: impl Fn(Id) + 'static) -> Self {
+        self.parts("on_open").on_open = Some(Box::new(open));
+        self
+    }
+    /// The parts of a table. In another view a call that is for a table would do nothing, and nobody
+    /// would know why.
+    #[track_caller]
+    fn parts(&mut self, call: &str) -> &mut TableParts {
+        match &mut self.table {
+            Some(table) => table,
+            None => panic!("{call} is only for a Table"),
+        }
+    }
     pub(crate) fn compatible(&self, old: &Self) -> bool {
-        self.kind == old.kind
-            && self.tab == old.tab
-            && match (&self.field, &old.field) {
-                (Some(a), Some(b)) => a.same(b),
-                (None, None) => true,
-                _ => false,
-            }
+        self.kind == old.kind && self.tab == old.tab && same(&self.field, &old.field)
     }
 }
 pub trait Children {
@@ -348,7 +436,8 @@ tuple!(0, 1, 2, 3);
 tuple!(0, 1, 2, 3, 4);
 tuple!(0, 1, 2, 3, 4, 5);
 macro_rules! container {
-    ($name:ident,$kind:expr) => {
+    ($(#[$doc:meta])* $name:ident,$kind:expr) => {
+        $(#[$doc])*
         pub struct $name;
         impl $name {
             #[allow(clippy::new_ret_no_self)]
@@ -361,6 +450,161 @@ macro_rules! container {
     };
 }
 container!(MenuBar, Kind::MenuBar);
+/// What a table shows and where the app keeps what is selected and how it is sorted.
+pub(crate) struct TableParts {
+    pub columns: Vec<TableColumn>,
+    pub rows: Rc<dyn Rows>,
+    pub picked: Binding<Picked>,
+    pub by: Option<Binding<Option<Sort>>>,
+    /// How it was sorted when this window was made.
+    pub sort: Option<Sort>,
+    pub on_sort: Option<Box<dyn Fn(Sort)>>,
+    pub on_open: Option<Box<dyn Fn(Id)>>,
+}
+pub struct Table;
+#[allow(clippy::new_ret_no_self)]
+impl Table {
+    /// Rows of texts below a header, of which only those on screen are read. See [`Rows`] for what
+    /// an app has to give. It takes the room there is, and scrolls in it.
+    ///
+    /// A click selects a row. With Ctrl it adds the row or takes it out, and with Shift it selects
+    /// all from the last one to this. The keys do the same: Up, Down, Page Up, Page Down, Home and
+    /// End move, with Shift they select on the way, and with Ctrl they move without selecting.
+    /// Ctrl+Space then adds the row or takes it out. [`Command::SelectAll`] selects all rows, unless
+    /// the table has an [`on_command`](View::on_command) of its own for it.
+    ///
+    /// What is selected is in `picked`, by the keys of the rows. The app can set it too, and the
+    /// table then shows the row that the keys go on from. Each table needs a `picked` of its own: two
+    /// tables with different rows would clear each other's selection.
+    ///
+    /// A row that goes, as with a file that is deleted or a filter, is taken out of `picked` as soon
+    /// as the table gets its new rows, and it is not selected if it comes back. So what `picked` has
+    /// is what a person sees selected. Select a new row together with the change that brings it, and
+    /// keep the old rows until you have the new ones, as a table that is empty for a moment loses
+    /// what was selected.
+    ///
+    /// If several rows are selected, a click on one of them leaves only that one when the button goes
+    /// up. [`on_open`](View::on_open) is for Return on a row.
+    ///
+    /// Which columns there are, and in which order, can change at any time. With more than
+    /// [`COLUMNS`](crate::table::COLUMNS) of them, or two with the same key, [`Scene::update`]
+    /// fails.
+    ///
+    /// ```
+    /// use kami::{prelude::*, table::*};
+    /// use std::rc::Rc;
+    ///
+    /// const CUSTOMER: u64 = 1;
+    /// const TOTAL: u64 = 2;
+    ///
+    /// #[derive(Clone)]
+    /// struct Orders {
+    ///     version: Version,
+    ///     list: Vec<(u64, String, u32)>,
+    /// }
+    /// impl Rows for Orders {
+    ///     fn len(&self) -> usize {
+    ///         self.list.len()
+    ///     }
+    ///     fn version(&self) -> Version {
+    ///         self.version
+    ///     }
+    ///     fn key(&self, at: usize) -> u64 {
+    ///         self.list[at].0
+    ///     }
+    ///     fn row(&self, at: usize) -> RowData {
+    ///         let (_, customer, total) = &self.list[at];
+    ///         RowData::default().cell(CUSTOMER, customer).cell(TOTAL, format!("€ {total}"))
+    ///     }
+    /// }
+    /// impl Orders {
+    ///     /// The same orders, so the version stays.
+    ///     fn sort(&mut self, by: Sort) {
+    ///         match by.column {
+    ///             CUSTOMER => self.list.sort_by(|a, b| a.1.cmp(&b.1)),
+    ///             _ => self.list.sort_by_key(|order| order.2),
+    ///         }
+    ///         if by.down {
+    ///             self.list.reverse()
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// let orders = State::new(Rc::new(Orders {
+    ///     version: Version::new(),
+    ///     list: vec![(1042, "North Paper".into(), 120), (1043, "Ink & Co".into(), 80)],
+    /// }));
+    /// let (picked, by) = (State::new(Picked::default()), State::new(None));
+    /// let (shown, selection) = (orders.clone(), picked.clone());
+    /// let mut scene = Scene::new(move |_| {
+    ///     let customer = TableColumn {
+    ///         width: 80,
+    ///         sorts: true,
+    ///         ..TableColumn::new(CUSTOMER, "Customer")
+    ///     };
+    ///     let total = TableColumn {
+    ///         width: 80,
+    ///         grow: 0,
+    ///         end: true,
+    ///         sorts: true,
+    ///         ..TableColumn::new(TOTAL, "Total")
+    ///     };
+    ///     let orders = shown.clone();
+    ///     Table::new(vec![customer, total], shown.get(), selection.binding())
+    ///         .label("Orders")
+    ///         .sorted(by.binding())
+    ///         .on_sort(move |by| orders.update(|all| Rc::make_mut(all).sort(by)))
+    ///         .autofocus(true)
+    /// });
+    /// scene.update(300, 200, 1)?;
+    /// scene.invoke(Command::SelectAll).unwrap();
+    /// assert_eq!(picked.get().keys.len(), 2);
+    /// // A click on "Customer".
+    /// scene.pointer(20, 5, false, true)?;
+    /// scene.pointer(20, 5, false, false)?;
+    /// assert_eq!(orders.get().key(0), 1043);
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn new(columns: Vec<TableColumn>, rows: Rc<dyn Rows>, picked: Binding<Picked>) -> View {
+        let mut v = View::new(Kind::Table);
+        v.table = Some(Box::new(TableParts {
+            columns,
+            rows,
+            picked,
+            by: None,
+            sort: None,
+            on_sort: None,
+            on_open: None,
+        }));
+        v.grow(1)
+    }
+}
+pub struct StatusBar;
+#[allow(clippy::new_ret_no_self)]
+impl StatusBar {
+    /// One line at the bottom of a window that says how things are. Put it last in the `Column` that
+    /// has the content. It is as high as a line, and a text in it that grows takes the room there
+    /// is.
+    ///
+    /// ```
+    /// use kami::prelude::*;
+    ///
+    /// let mut scene = Scene::new(|_| {
+    ///     let notes = TextEditor::new(State::new(String::new()).binding()).grow(1);
+    ///     let status = StatusBar::new((Text::new("3 of 5,000 selected").grow(1), Text::new("Saved")));
+    ///     Column::new((notes, status.key(1)))
+    /// });
+    /// scene.update(300, 200, 1)?;
+    /// let bar = scene.tree().bounds(scene.id(1).unwrap()).unwrap();
+    /// assert_eq!(bar.y + bar.h as i32, 200);
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn new(children: impl Children) -> View {
+        let mut v = View::new(Kind::StatusBar);
+        v.children = children.children();
+        v
+    }
+}
 impl MenuBar {
     pub fn item(label: impl Into<String>, build: impl FnOnce(Menu) -> Menu) -> View {
         let mut v = Button::menu(label, build);
@@ -389,9 +633,33 @@ impl Checkbox {
 pub struct Radio;
 #[allow(clippy::new_ret_no_self)]
 impl Radio {
+    /// One answer to a question. The app keeps in `group` which one is chosen. Put the choices of a
+    /// question in a [`Row`] or [`Column`] of their own, and give that the question as its
+    /// [`label`](View::label). It is not shown, so a person needs a [`Text`] too, but whoever hears
+    /// the window then knows what the choices are for.
+    ///
+    /// ```
+    /// use kami::prelude::*;
+    /// # use kami::semantics::{Surface, text};
+    /// # let window = Surface { session: 1, generation: 1, window: 1 };
+    /// let print_on = State::new(1);
+    /// let mut scene = Scene::new(move |_| {
+    ///     let choice = |name, id| Radio::new(name, id, print_on.binding());
+    ///     let choices = Row::new((choice("Paper", 1), choice("Card", 2))).grow(0);
+    ///     Column::new((Text::new("Print on"), choices.label("Print on")))
+    /// });
+    /// scene.update(400, 300, 1)?;
+    /// assert_eq!(
+    ///     text("Shop", "Order", &scene.describe(window)?).contents,
+    ///     "contents:\n  text \"Print on\"\n  group \"Print on\"\n    \
+    ///      choice \"Paper\", on\n    choice \"Card\", off\n",
+    /// );
+    /// # Ok::<(), kami::Error>(())
+    /// ```
     pub fn new(label: impl Into<String>, choice: Id, group: Binding<Id>) -> View {
         let mut v = View::new(Kind::Radio).label(label);
         v.checked = group.get() == choice;
+        v.group = group.address();
         v.click = Some(Box::new(move || group.set(choice)));
         v
     }
@@ -409,7 +677,60 @@ container!(Column, Kind::Column);
 container!(Row, Kind::Row);
 container!(Scroll, Kind::Scroll);
 container!(Split, Kind::Split(500));
-container!(Dialog, Kind::Dialog);
+impl Split {
+    /// As `new`, but the app keeps how the room is divided, in thousandths for the first part.
+    /// It changes while the divider is dragged, and setting it moves the divider.
+    /// `new` starts with halves, and remembers where the divider was dragged to.
+    pub fn at(children: impl Children, share: Binding<u16>) -> View {
+        // The kind stays the same for each share, as the elements are matched by it.
+        let mut v = Self::new(children);
+        v.share = Some(share);
+        v
+    }
+}
+container!(
+    /// A question, or a task of its own, that has to be finished before the rest of the window can
+    /// be used. As long as it is in the window, all input is for what is in it: no click, key,
+    /// shortcut, wheel or dropped text gets behind it, and commands are not looked for there. Of
+    /// several dialogs that is so for the last one in the window. The focus goes to the first
+    /// element in it that takes it, or to one with [`autofocus`](View::autofocus), and afterwards
+    /// back to where it was.
+    ///
+    /// While it is open the app gets no other document either, see
+    /// [`on_document`](crate::App::on_document). Super+S still calls
+    /// [`on_export`](crate::App::on_export), so that an app can save as an answer to its own
+    /// question. If yours should not, return `None` there.
+    ///
+    /// It has no key of its own that closes it. Leave it out of the window to do that. The
+    /// [`label`](View::label) is its name for a reader, and is not shown.
+    ///
+    /// ```
+    /// use kami::{keys, prelude::*};
+    ///
+    /// let asks = State::new(false);
+    /// let open = asks.clone();
+    /// let mut scene = Scene::new(move |_| {
+    ///     let (yes, no) = (open.clone(), open.clone());
+    ///     let mut all = vec![Button::new("Delete", move || yes.set(true)).key(1)];
+    ///     if open.get() {
+    ///         let keep = Button::new("Keep", move || no.set(false)).key(2);
+    ///         all.push(Dialog::new((Text::new("Delete order 1042?"), keep)).label("Delete"))
+    ///     }
+    ///     Column::new(all)
+    /// });
+    /// scene.update(300, 200, 1)?;
+    /// scene.focus(scene.id(1).unwrap())?;
+    /// scene.key(keys::RETURN, 0, false);
+    /// scene.update(300, 200, 1)?;
+    /// assert_eq!(scene.focused(), scene.id(2));
+    /// scene.key(keys::RETURN, 0, false);
+    /// scene.update(300, 200, 1)?;
+    /// assert_eq!(scene.focused(), scene.id(1));
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    Dialog,
+    Kind::Dialog
+);
 pub struct Text;
 pub struct TextEditor;
 pub struct Button;
@@ -463,6 +784,10 @@ impl Drawing {
 }
 #[allow(clippy::new_ret_no_self)]
 impl FileTree {
+    /// A row keeps its id as long as it stands for the same content, also when the rows are read
+    /// again. So the list follows a row that is on screen when others come or go above it, or when
+    /// the app sorts them. A list whose rows all get new ids starts at the top, as another folder
+    /// should.
     pub fn new(rows: Vec<(Id, String)>, selected: Binding<Vec<Id>>) -> View {
         let mut v = View::new(Kind::List);
         v.rows = rows;
@@ -475,13 +800,36 @@ impl FileTree {
 }
 #[allow(clippy::new_ret_no_self)]
 impl Tab {
+    /// The name of a page, which opens the page. `active` has the number of the open one, and that
+    /// tab looks open and is described as `selected`. The app puts the page below the tabs itself.
+    ///
+    /// It has no menu. For a document that can be saved and closed, give it one with
+    /// `.context_menu(Menu::standard_document)`, and take the commands with
+    /// [`on_command`](View::on_command).
+    ///
+    /// ```
+    /// use kami::prelude::*;
+    ///
+    /// let page = State::new(1);
+    /// let open = page.clone();
+    /// let mut scene = Scene::new(move |_| {
+    ///     let tab = |id, name| Tab::new(id, name, open.binding());
+    ///     let text = if open.get() == 1 { "5 orders" } else { "2 customers" };
+    ///     let tabs = Row::new((tab(1, "Orders"), tab(2, "Customers"))).grow(0);
+    ///     Column::new((tabs, Text::new(text).grow(1)))
+    /// });
+    /// scene.update(300, 200, 1)?;
+    /// let tab = scene.id(2).unwrap();
+    /// scene.focus(tab)?;
+    /// scene.key(kami::keys::SPACE, 0, false);
+    /// assert_eq!(page.get(), 2);
+    /// # Ok::<(), kami::Error>(())
+    /// ```
     pub fn new(id: Id, title: impl Into<String>, active: Binding<Id>) -> View {
+        let open = active.get() == id;
         let mut v = Button::new(title, move || active.set(id));
         v.tab = Some(id);
-        v.key(id).context_menu(|m| {
-            m.command(Command::Save)
-                .command(Command::Close)
-                .command(Command::Custom("kami.close-others".into()))
-        })
+        v.checked = open;
+        v.key(id)
     }
 }

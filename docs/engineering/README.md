@@ -32,4 +32,8 @@ held constant.
 
 [Run the guest network checks and read their verdict](networking/guest-network-checks.md).
 
+## Language models
+
+[Check asking with the fake model and a real one](assistant/model-checks.md).
+
 [All Sumi documentation](../README.md)

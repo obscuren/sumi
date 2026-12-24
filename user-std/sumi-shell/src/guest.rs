@@ -20,7 +20,7 @@ use sumi_proto::{
     from_error,
     window::{BUTTON, Configure},
 };
-use sumi_rt::{Error, Handle, clock_get, deadline_after, port_create, port_wait};
+use sumi_rt::{Error, Handle, clock_get, deadline_after, port_create};
 use sumi_window::{Event, Window};
 type Result<T> = std::result::Result<T, Status>;
 const SECOND: u64 = 1_000_000_000;
@@ -112,7 +112,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
     let mut key = 1u64;
     let mut have_workspace = false;
     let port = port_create().map_err(from_error)?;
-    w.observe(SUBSCRIBE, GEOMETRY | TITLES, 0, 0)?;
+    let mut subscribe = true;
     // Tray width updates also reach panels without session actions.
     watch(port)?;
     loop {
@@ -146,7 +146,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                     bar.windows(v)?;
                     if resync {
                         have_workspace = false;
-                        w.observe(SUBSCRIBE, GEOMETRY | TITLES, 0, 0)?;
+                        subscribe = true;
                     }
                     dirty = true;
                 }
@@ -178,11 +178,8 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                                     m.paginate(style.theme.ui_size).map_err(|_| BAD_MESSAGE)?;
                                     match Popup::open(&mut w, m, p.rect.x as u32, key) {
                                         Ok(win) => popup = Some(win),
-                                        Err(
-                                            sumi_proto::UNAVAILABLE
-                                            | sumi_proto::BUSY
-                                            | sumi_proto::NO_SPACE,
-                                        ) => (),
+                                        // No menu now. The person can click again.
+                                        Err(e) if w.not_yet(e) => (),
                                         Err(e) => return Err(e),
                                     }
                                 }
@@ -215,6 +212,10 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                 _ => (),
             }
         }
+        if subscribe {
+            let r = w.observe(SUBSCRIBE, GEOMETRY | TITLES, 0, 0);
+            subscribe = !w.tried(r)?;
+        }
         while let Some(e) = app.poll() {
             if matches!(e, sumi_app::Event::WillClose) {
                 w.destroy()?;
@@ -229,7 +230,8 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
         if let Some(p) = &mut popup {
             let action = match p.pump(&bar, &mut text, &style.theme, port) {
                 Ok(result) => result,
-                Err(s) if s == from_error(Error::PeerClosed) || s == sumi_proto::UNAVAILABLE => {
+                // Without its menu the panel goes on.
+                Err(s) if s == from_error(Error::PeerClosed) || w.not_yet(s) => {
                     Some(Action::Redraw)
                 }
                 Err(s) => return Err(s),
@@ -314,11 +316,7 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                 active: bar.workspace.active != 0,
                 minimized: bar.current().any(|i| i.state == MINIMIZED),
             };
-            match f.commit() {
-                Ok(id) => pending = Some((id, drawn, data)),
-                Err(sumi_proto::UNAVAILABLE) if w.connected() => (),
-                Err(s) => return Err(s),
-            }
+            pending = f.offer()?.map(|id| (id, drawn, data));
             dirty = false;
             continue;
         }
@@ -331,8 +329,15 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
         } else {
             (60 - now.rem_euclid(60)) as u64 * SECOND
         });
-        match port_wait(port, deadline) {
-            Ok(p) if p.key == NOTICE_KEY => {
+        // The menu has a window of its own, which can owe a picture too.
+        let deadline = popup
+            .as_ref()
+            .map_or(deadline, |p| deadline.min(p.wake_at()));
+        let Some(p) = w.wait_port(port, deadline).map_err(from_error)? else {
+            continue;
+        };
+        match p {
+            p if p.key == NOTICE_KEY => {
                 let mut bytes = vec![0; sumi_exchange::program::MAX];
                 let mut info = sumi_rt::MsgInfo::default();
                 sumi_rt::channel_read(startup, &mut bytes, &mut [], &mut info)
@@ -363,16 +368,14 @@ pub fn bar(startup: Handle, mut report: impl FnMut(Presented) -> Result<()>) -> 
                 dirty = true;
                 watch(port)?;
             }
-            Ok(p) if p.key == 1 => armed = false,
-            Ok(p) if (2..=key).contains(&p.key) => {
+            p if p.key == 1 => armed = false,
+            p if (2..=key).contains(&p.key) => {
                 if let Some(active) = &mut popup
                     && active.key == p.key
                 {
                     active.armed = false;
                 }
             }
-            Err(Error::TimedOut) => (),
-            Err(e) => return Err(from_error(e)),
             _ => return Err(BAD_MESSAGE),
         }
     }

@@ -1,0 +1,25 @@
+[package]
+name = "Shop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
+
+[lib]
+name = "shop"
+
+[[bin]]
+name = "Shop"
+path = "src/main.rs"
+
+[dependencies]
+sumi = { path = "../../user-std/sumi" }
+kami = { path = "../../user-std/kami" }
+sumi-gfx = { path = "../../user-std/sumi-gfx" }
+
+[profile.release]
+panic = "abort"

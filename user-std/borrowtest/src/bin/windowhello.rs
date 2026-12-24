@@ -94,8 +94,10 @@ fn run(explicit: bool) -> Result<(), i32> {
             && let Some(mut f) = w.frame()
         {
             f.pixels().fill(0x375364);
-            f.commit()?;
-            dirty = None;
+            // A refused picture stays owed until the next event.
+            if f.offer()?.is_some() {
+                dirty = None;
+            }
         }
         match w.wait() {
             Ok(Wire::Configure(c)) => {

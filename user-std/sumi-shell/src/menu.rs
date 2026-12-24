@@ -193,6 +193,10 @@ impl Menu {
             self.offset += 1;
         }
     }
+    /// The wheel turned by `value`: positive is toward the user, and goes down.
+    pub fn wheel(&mut self, value: i32) {
+        self.step(value.signum());
+    }
     pub fn choose(&self, bar: &Bar) -> Option<Action> {
         let action = &self.rows.get(self.selected)?.1;
         if *action == Action::Separator

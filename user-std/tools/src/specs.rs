@@ -908,6 +908,29 @@ pub const FETCH: sumi_args::Spec = sumi_args::Spec {
     number_flag: None,
 };
 
+/// `ask` (assistant design §4.7).
+pub const ASK: sumi_args::Spec = sumi_args::Spec {
+    name: "ask",
+    about: "Ask a language model and write its answer to standard output. The question is the WORDS, then an empty line, then what is piped in; either part alone will do, 256 KiB at most. Flags come before the first word. Before it asks, it says on standard error which model it asks and on which computer. An administrator sets up the models in /etc/models.toml.",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('m'),
+            long: "",
+            value: Some("NAME"),
+            about: "ask the model NAME instead of the default",
+        },
+        sumi_args::Flag {
+            short: Some('l'),
+            long: "",
+            value: None,
+            about: "list the models and where each runs; ask nothing",
+        },
+    ],
+    operands: "[WORDS]...",
+    commands: &[],
+    number_flag: None,
+};
+
 /// `open` (the `open`, `tell` and `security` design §3).
 pub const OPEN: sumi_args::Spec = sumi_args::Spec {
     name: "open",
@@ -982,6 +1005,5 @@ pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
     &TOUCH, &CHMOD, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &DATE, &CLEAR, &RESET, &BOOTLOG, &DEVCTL,
     &PASSWD, &SUDO, &KURA, &SHUTDOWN, &POWEROFF, &REBOOT, &USERADD, &USERDEL, &USERMOD, &PS,
-    &NET, &IFCONFIG, &PING, &HOST, &NC, &FETCH, &OPEN,
-    &TELL, &SECURITY,
+    &NET, &IFCONFIG, &PING, &HOST, &NC, &FETCH, &ASK, &OPEN, &TELL, &SECURITY,
 ];

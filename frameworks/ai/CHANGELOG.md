@@ -1,0 +1,15 @@
+# Changelog of `sumi-ai`
+
+## 0.1.0 (not released)
+
+The first version, for asking a model:
+
+- `Models`, with `Service` for the models of `/svc/llm` and `fake::Fake` for tests.
+  `Fake::pieces_read` tells a test how far its answers have been read.
+- `Listing`: the models, and why other entries of the administrator's list cannot be asked.
+- `To`: a question goes to the default, to a name, or to a model at the place that the person was
+  told. If that has changed it goes nowhere.
+- `Conversation`, which can drop its oldest turns when it gets too long.
+- `Answer`, the pieces of an answer as they come. Dropping it cancels the question.
+- `Stop`, which ends a question from another thread, also while a read waits.
+- `Error`, in words for a person.

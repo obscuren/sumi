@@ -36,6 +36,10 @@ impl Popup {
             pressed_button: None,
         })
     }
+    /// When to call [`Self::pump`] again, even if nothing arrives.
+    pub fn wake_at(&self) -> u64 {
+        self.window.wake_at()
+    }
     pub fn dismiss(self) {
         let _ = self.window.destroy();
     }
@@ -125,9 +129,7 @@ impl Popup {
                                 .step(self.menu.rows.len() as i32 - 1 - self.menu.selected as i32),
                             (KEY, 0x51, 1 | 2, _) => self.menu.step(1),
                             (KEY, 0x52, 1 | 2, _) => self.menu.step(-1),
-                            (MOTION, sumi_proto::window::SCROLL, v, _) => {
-                                self.menu.step(-v.signum())
-                            }
+                            (MOTION, sumi_proto::window::SCROLL, v, _) => self.menu.wheel(v),
                             (MOTION, _, _, Some((x, y))) => self.menu.hover(x, y),
                             (BUTTON, 1 | 2, _, _) => (),
                             _ => continue,
@@ -146,7 +148,8 @@ impl Popup {
             self.menu
                 .paint(f.pixels(), text, theme)
                 .map_err(|_| BAD_MESSAGE)?;
-            f.commit()?;
+            // If the picture was refused, `Redraw` comes when it can go.
+            f.offer()?;
             self.dirty = false;
         }
         if !self.armed {

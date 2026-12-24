@@ -1,8 +1,10 @@
 //! Retained client-side controls. The application owns the tree and all
 //! command state. Only clipped pixels cross the window connection.
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     marker::PhantomData,
+    ops::Range,
     rc::Rc,
 };
 use sumi_gfx::{Rect, appearance::Snapshot};
@@ -10,14 +12,25 @@ pub mod command;
 mod edit;
 mod layout;
 mod paint;
+mod pictures;
+mod scrollbar;
 pub mod semantics;
+pub mod table;
+mod texts;
 pub use edit::{Direction, Edit};
+pub use scrollbar::Step;
+pub use texts::one_line;
 #[cfg(test)]
 mod tests;
 pub type Id = u64;
-pub const MAX_DEPTH: usize = 16;
-pub const MAX_NODES: usize = 256;
+/// How deep elements may be nested, as measuring, placing and painting call themselves for each
+/// level. There is no limit on their number: they are in the app's own memory.
+pub const MAX_DEPTH: usize = 64;
 const MAX_SIZE: u32 = 16384;
+/// What a container's content may measure. It can be far larger than a window, as it may be
+/// scrolled. A place that does not fit an `i32`, as after two contents of this size, is cut to
+/// the nearest that does. It is out of sight either way.
+const MAX_CONTENT: u32 = 1 << 30;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Identity,
@@ -64,6 +77,9 @@ pub enum Kind {
     List,
     Menu,
     Canvas,
+    Table,
+    /// One line at the bottom of a window, for what is going on.
+    StatusBar,
 }
 impl Kind {
     fn container(self) -> bool {
@@ -76,6 +92,7 @@ impl Kind {
                 | Self::Split(_)
                 | Self::Scroll
                 | Self::Dialog
+                | Self::StatusBar
         )
     }
     fn focusable(self) -> bool {
@@ -89,39 +106,76 @@ impl Kind {
                 | Self::Secret
                 | Self::List
                 | Self::Menu
+                | Self::Table
         )
     }
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct Size {
     w: u32,
     h: u32,
 }
+/// How much measuring and laying out was done.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Work {
+    /// Texts whose size was not known yet. Drawing the glyphs of a known text is not counted.
+    pub measured: u32,
+    /// Elements that were placed, and not left where they were.
+    pub arranged: u32,
+}
+/// How much of an element's last layout still holds.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum State {
+    /// Something in this branch changed. Then all elements around it are stale too.
+    Stale,
+    /// The size is right, the place is not.
+    Measured,
+    /// The size and all places in this branch are right.
+    Placed,
+    /// The size is right, and nothing in this branch has a place.
+    Hidden,
+}
+// A field that `measure` or `arrange` reads belongs in `same`.
 pub struct Node {
     id: Id,
     kind: Kind,
-    label: String,
+    label: Rc<str>,
     min: Size,
     padding: u16,
     checked: bool,
+    group: u64,
     progress: u8,
     default_button: bool,
     latched: bool,
+    tab: Option<bool>,
     grow: u8,
     enabled: bool,
     interactive_canvas: bool,
+    private: bool,
     visible: bool,
     parent: Option<Id>,
     children: Vec<Id>,
     rect: Rect,
     clip: Rect,
+    /// The first to the last child that can be seen. Only those are hit or painted.
+    in_view: Range<usize>,
+    state: State,
     preferred: Size,
+    /// How far the view is down: in rows for a list or menu, and in pixels for the others.
     scroll: u32,
     field: edit::Field,
-    rows: Vec<(Id, String)>,
+    rows: Vec<(Id, Rc<str>)>,
     chosen: Option<Id>,
     highlighted: Option<BTreeSet<Id>>,
     line_height: u32,
+    /// The scroll bar of an area or a table or the divider of a split, if there is one.
+    bar: Rect,
+    /// How much of the content of an area or a table does not fit, which is how far it can scroll.
+    overflow: u32,
+    /// The wheel moved the rows of this list, or a menu opened on one. So they stay where they are,
+    /// also if the chosen one is out of view.
+    loose: bool,
+    table: Option<Box<table::Table>>,
 }
 const EMPTY: Rect = Rect::new(0, 0, 0, 0);
 impl Node {
@@ -129,21 +183,26 @@ impl Node {
         Self {
             id,
             kind,
-            label: String::new(),
+            label: Rc::default(),
             min: Size::default(),
             padding: 0,
             checked: false,
+            group: 0,
             progress: 0,
             default_button: false,
             latched: false,
+            tab: None,
             grow: 0,
             enabled: true,
             interactive_canvas: false,
+            private: false,
             visible: true,
             parent: None,
             children: Vec::new(),
             rect: EMPTY,
             clip: EMPTY,
+            in_view: 0..0,
+            state: State::Stale,
             preferred: Size::default(),
             scroll: 0,
             field: edit::Field::default(),
@@ -151,6 +210,10 @@ impl Node {
             chosen: None,
             highlighted: None,
             line_height: 1,
+            bar: EMPTY,
+            overflow: 0,
+            loose: false,
+            table: None,
         }
     }
     /// Opt a custom-painted input control into keyboard focus and traversal.
@@ -158,11 +221,22 @@ impl Node {
         self.interactive_canvas = enabled && self.kind == Kind::Canvas;
         self
     }
-    fn focusable(&self) -> bool {
-        self.interactive_canvas || self.kind.focusable()
+    /// Nobody outside of the app may know what is in this. A description says only that there is
+    /// something, and of which kind. It looks and works as ever.
+    pub fn private(mut self, yes: bool) -> Self {
+        self.private = yes;
+        self
     }
+    fn focusable(&self) -> bool {
+        self.interactive_canvas || self.kind.focusable() || self.has_bar()
+    }
+    /// Only an area or a table with more than fits and a split with two parts have one.
+    fn has_bar(&self) -> bool {
+        self.bar.w > 0 && self.bar.h > 0
+    }
+    /// The text of an element on one line, see [`one_line`].
     pub fn label(mut self, text: &str) -> Self {
-        self.label = text.to_owned();
+        self.label = one_line(text).into();
         self
     }
     pub fn min(mut self, w: u32, h: u32) -> Self {
@@ -177,6 +251,12 @@ impl Node {
         self.checked = value;
         self
     }
+    /// Which question a choice is an answer to. Only those in the same parent and with the same number
+    /// here are unticked by it. Without a call it is 0.
+    pub fn group(mut self, group: u64) -> Self {
+        self.group = group;
+        self
+    }
     pub fn progress(mut self, percent: u8) -> Self {
         self.progress = percent.min(100);
         self
@@ -189,19 +269,39 @@ impl Node {
         self.latched = value;
         self
     }
+    /// This button is the tab of a page, and whether that page is the open one. An open tab looks
+    /// like the page and not like a button.
+    pub fn tab(mut self, open: Option<bool>) -> Self {
+        self.tab = open;
+        self
+    }
     pub fn grow(mut self, weight: u8) -> Self {
         self.grow = weight;
         self
+    }
+    /// Whether this element measures and places the same as `old`, if its children do.
+    fn same(&self, old: &Self) -> bool {
+        self.kind == old.kind
+            && self.visible == old.visible
+            && self.min == old.min
+            && self.padding == old.padding
+            && self.grow == old.grow
+            && self.scroll == old.scroll
+            && self.loose == old.loose
+            && self.chosen == old.chosen
+            && self.children == old.children
+            && self.label == old.label
+            && self.rows == old.rows
+            && match (&self.table, &old.table) {
+                (Some(new), Some(old)) => new.same(old),
+                (new, old) => new.is_none() && old.is_none(),
+            }
     }
     fn check(&self) -> Result<(), Error> {
         if self.id == 0 {
             return Err(Error::Identity);
         }
-        if self.label.len() > 1024
-            || self.label.chars().any(char::is_control)
-            || self.min.w > MAX_SIZE
-            || self.min.h > MAX_SIZE
-        {
+        if self.min.w > MAX_SIZE || self.min.h > MAX_SIZE {
             return Err(Error::Limit);
         }
         match self.kind {
@@ -216,13 +316,36 @@ pub struct Tree {
     root: Id,
     nodes: BTreeMap<Id, Node>,
     used: BTreeSet<Id>,
+    /// Those of the kind `Table`. Each layout reads their rows on screen.
+    tables: BTreeSet<Id>,
     focus: Option<Id>,
+    /// If a table has the focus, the column whose name has it. Without one the rows have it. Ask
+    /// [`focused_column`](Self::focused_column), as the columns can be other ones by now.
+    column: Option<Id>,
+    /// The list or table and the field that last had the focus and were not private then. What is
+    /// selected there stays "this" while the person goes to a button. If something is selected in
+    /// several lists they decide, see [`selected_in`](Self::selected_in).
+    last_list: Option<Id>,
+    last_field: Option<Id>,
+    /// Which of the two had it later.
+    field_later: bool,
     pressed: Option<Id>,
+    /// These two are not in `pressed`, which a layout clears.
+    pressed_row: Option<pictures::Press>,
+    drag: Option<scrollbar::Drag>,
     modal: Option<Id>,
     dirty: Option<Rect>,
+    pictures: pictures::Pictures,
     viewport: Rect,
     needs_layout: bool,
     snapshot: Option<(u64, u64, u8)>,
+    basis: Option<layout::Basis>,
+    /// In a cell, as painting keeps texts too.
+    texts: RefCell<texts::Texts>,
+    arranged: u32,
+    /// How many elements `visit` returned.
+    #[cfg(test)]
+    visited: std::cell::Cell<usize>,
     _owner: PhantomData<Rc<()>>,
 }
 fn contains(r: Rect, x: i32, y: i32) -> bool {
@@ -240,13 +363,26 @@ impl Tree {
             root,
             nodes: BTreeMap::from([(root, node)]),
             used: BTreeSet::from([root]),
+            tables: BTreeSet::new(),
             focus: None,
+            column: None,
+            last_list: None,
+            last_field: None,
+            field_later: false,
             pressed: None,
+            pressed_row: None,
+            drag: None,
             modal: None,
             dirty: None,
+            pictures: Default::default(),
             viewport: EMPTY,
             needs_layout: true,
             snapshot: None,
+            basis: None,
+            texts: RefCell::default(),
+            arranged: 0,
+            #[cfg(test)]
+            visited: Default::default(),
             _owner: PhantomData,
         })
     }
@@ -254,9 +390,6 @@ impl Tree {
         n.check()?;
         if self.used.contains(&n.id) {
             return Err(Error::Identity);
-        }
-        if self.nodes.len() >= MAX_NODES || self.used.len() >= 65536 {
-            return Err(Error::Limit);
         }
         let p = self.nodes.get(&parent).ok_or(Error::Parent)?;
         if !p.kind.container() || matches!(p.kind, Kind::Split(_)) && p.children.len() >= 2 {
@@ -274,11 +407,27 @@ impl Tree {
         n.parent = Some(parent);
         self.nodes.get_mut(&parent).unwrap().children.push(n.id);
         self.used.insert(n.id);
+        if n.kind == Kind::Table {
+            self.tables.insert(n.id);
+        }
         self.nodes.insert(n.id, n);
-        self.invalidate();
+        self.invalidate(parent);
         Ok(())
     }
-    fn invalidate(&mut self) {
+    /// Something changed that this element is measured or placed by.
+    fn stale(&mut self, id: Id) {
+        let mut cursor = Some(id);
+        while let Some(i) = cursor {
+            let n = self.nodes.get_mut(&i).unwrap();
+            if n.state == State::Stale {
+                break;
+            }
+            n.state = State::Stale;
+            cursor = n.parent
+        }
+    }
+    fn invalidate(&mut self, id: Id) {
+        self.stale(id);
         self.needs_layout = true;
         self.pressed = None;
         self.mark(self.viewport);
@@ -306,6 +455,12 @@ impl Tree {
         let r = self.nodes.get(&id)?.rect;
         Some((x.checked_sub(r.x)?, y.checked_sub(r.y)?))
     }
+    /// Every element that a search or the list for painting looks at, so that tests can count.
+    fn visit(&self, id: Id) -> &Node {
+        #[cfg(test)]
+        self.visited.set(self.visited.get() + 1);
+        &self.nodes[&id]
+    }
     fn order(&self, id: Id, v: &mut Vec<Id>) {
         v.push(id);
         for &child in &self.nodes[&id].children {
@@ -328,17 +483,22 @@ impl Tree {
         self.order(id, &mut dead);
         for i in dead {
             self.nodes.remove(&i);
+            self.tables.remove(&i);
             if self.modal == Some(i) {
                 self.modal = None
             }
             if self.focus == Some(i) {
                 self.focus = None
             }
+            if self.dragging() == Some(i) {
+                self.drag = None
+            }
         }
-        self.invalidate();
+        self.invalidate(p);
         Ok(())
     }
-    fn active(&self, id: Id) -> bool {
+    /// Whether input can reach an element: it is there and on, and not behind an open dialog.
+    pub fn active(&self, id: Id) -> bool {
         let mut cursor = Some(id);
         let mut allowed = self.modal.is_none();
         while let Some(i) = cursor {
@@ -363,24 +523,34 @@ impl Tree {
         if self.focus.is_some_and(|id| !self.active(id)) {
             self.focus = None
         }
+        if self.dragging().is_some_and(|id| !self.active(id)) {
+            self.drag = None
+        }
         self.pressed = None;
     }
     pub fn show(&mut self, id: Id, visible: bool) -> Result<(), Error> {
         self.nodes.get_mut(&id).ok_or(Error::Identity)?.visible = visible;
         self.reconcile();
-        self.invalidate();
+        self.invalidate(id);
         Ok(())
     }
     pub fn enable(&mut self, id: Id, enabled: bool) -> Result<(), Error> {
         self.nodes.get_mut(&id).ok_or(Error::Identity)?.enabled = enabled;
         self.reconcile();
-        self.mark(self.nodes[&id].clip);
+        self.mark(self.frame(id));
         Ok(())
     }
+    /// Open a dialog, so that no input reaches anything outside of it, or close the open one.
     pub fn modal(&mut self, dialog: Option<Id>) -> Result<(), Error> {
+        if self.modal == dialog {
+            return Ok(());
+        }
+        // It can stand beside the open one, so behind that.
+        let open = self.modal.take();
         if let Some(id) = dialog
             && (!self.active(id) || self.nodes[&id].kind != Kind::Dialog)
         {
+            self.modal = open;
             return Err(Error::Inactive);
         }
         self.modal = dialog;
@@ -399,64 +569,147 @@ impl Tree {
             self.reset();
         }
         if let Some(old) = self.focus.replace(id) {
-            self.mark(self.nodes[&old].clip)
+            self.mark(self.frame(old))
         }
-        self.mark(self.nodes[&id].clip);
+        self.column = None;
+        self.remember_focus();
+        self.mark(self.frame(id));
         Ok(())
     }
-    pub fn traverse(&mut self, back: bool) -> Option<Id> {
-        let mut ids = Vec::new();
-        self.order(self.modal.unwrap_or(self.root), &mut ids);
-        ids.retain(|i| self.nodes[i].focusable() && self.active(*i));
-        if back {
-            ids.reverse()
+    /// That the focus went to a private part is nobody's business, so the last one stays.
+    fn remember_focus(&mut self) {
+        let Some(id) = self.focus else { return };
+        let mut around = std::iter::successors(Some(id), |id| self.nodes[id].parent);
+        if around.any(|id| self.nodes[&id].private) {
+            return;
         }
-        let next = ids
-            .iter()
-            .position(|i| Some(*i) == self.focus)
-            .map_or(0, |p| p + 1);
-        let id = *ids.get(next).or_else(|| ids.first())?;
+        match self.nodes[&id].kind {
+            Kind::List | Kind::Table => (self.last_list, self.field_later) = (Some(id), false),
+            Kind::Field => (self.last_field, self.field_later) = (Some(id), true),
+            _ => {}
+        }
+    }
+    /// Move the focus to the next element that takes it, and scroll that into view. In a table each
+    /// column that sorts is a stop of its own, before the rows.
+    pub fn traverse(&mut self, back: bool) -> Option<Id> {
+        if let Some(id) = self.focus
+            && let Some(column) = self.column_beside(back)
+        {
+            self.column = column;
+            self.mark(self.frame(id));
+            self.reveal(id);
+            return Some(id);
+        }
+        let top = self.modal.unwrap_or(self.root);
+        let mut next = None;
+        let mut cursor = self.focus;
+        // A scroll area or split comes before what is in it.
+        if !back && let Some(id) = cursor {
+            next = self.stop(&self.nodes[&id].children, back)
+        }
+        // Look beside the focus, then beside each group around it.
+        while next.is_none()
+            && let Some(id) = cursor.filter(|id| *id != top)
+            && let Some(parent) = self.nodes[&id].parent
+        {
+            let group = &self.nodes[&parent].children;
+            let at = group.iter().position(|i| *i == id)?;
+            next = if back {
+                self.stop(&group[..at], back)
+                    .or(self.nodes[&parent].focusable().then_some(parent))
+            } else {
+                self.stop(&group[at + 1..], back)
+            };
+            cursor = Some(parent);
+        }
+        let id = next.or_else(|| self.stop(&[top], back))?;
         self.focus(id).ok()?;
+        if !back {
+            let table = self.nodes[&id].table.as_ref();
+            self.column = table.and_then(|t| t.sorting().next())
+        }
+        self.reveal(id);
         Some(id)
     }
+    /// The first element in these branches, or the last if `back`, that takes the focus.
+    fn stop(&self, ids: &[Id], back: bool) -> Option<Id> {
+        let find = |&id: &Id| {
+            let n = self.visit(id);
+            let own = n.focusable().then_some(id);
+            if !n.enabled || !n.visible {
+                None
+            } else if back {
+                self.stop(&n.children, back).or(own)
+            } else {
+                own.or_else(|| self.stop(&n.children, back))
+            }
+        };
+        if back {
+            ids.iter().rev().find_map(find)
+        } else {
+            ids.iter().find_map(find)
+        }
+    }
     pub fn hit(&self, x: i32, y: i32) -> Option<Id> {
+        self.under(x, y).filter(|id| self.active(*id))
+    }
+    /// The innermost element at a point, also if it is disabled.
+    fn under(&self, x: i32, y: i32) -> Option<Id> {
         if self.needs_layout {
             return None;
         }
-        let mut ids = Vec::new();
-        self.order(self.modal.unwrap_or(self.root), &mut ids);
-        let i = ids
-            .into_iter()
-            .rev()
-            .find(|i| contains(self.nodes[i].clip, x, y))?;
-        self.active(i).then_some(i)
+        let holds = |id: &Id| contains(self.visit(*id).clip, x, y);
+        let mut id = Some(self.modal.unwrap_or(self.root)).filter(holds)?;
+        // A child's clip lies within its parent's, and later children are drawn on top.
+        while let Some(&child) = self.nodes[&id].shown().iter().rev().find(|i| holds(i)) {
+            id = child
+        }
+        Some(id)
     }
     pub fn press(&mut self, x: i32, y: i32) {
+        if self.press_bar(x, y) {
+            return;
+        }
+        match self.hit(x, y) {
+            Some(id) => self.press_on(id, x, y),
+            None => self.reset(),
+        }
+    }
+    /// Press the element that a person saw at a point. It can be at another place by now.
+    pub fn press_on(&mut self, mut id: Id, x: i32, y: i32) {
         self.reset();
-        if let Some(id) = self.hit(x, y)
-            && self.focus(id).is_ok()
-        {
+        if !self.active(id) {
+            return;
+        }
+        if !self.nodes[&id].focusable() {
+            // A click on a text in a scroll area is for the area.
+            let mut around = std::iter::successors(Some(id), |id| self.nodes[id].parent);
+            let area = |i: &Id| self.nodes[i].kind == Kind::Scroll && self.nodes[i].has_bar();
+            id = around.find(area).unwrap_or(id)
+        }
+        if self.focus(id).is_ok() {
             self.pressed = Some(id);
-            let n = self.nodes.get_mut(&id).unwrap();
-            if matches!(n.kind, Kind::Menu | Kind::List) {
-                let row = (y - n.rect.y) as usize / n.line_height as usize + n.first_row();
-                n.chosen = n.rows.get(row).map(|p| p.0);
+            if matches!(self.nodes[&id].kind, Kind::Menu | Kind::List) {
+                self.press_row(id, x, y)
             }
         }
     }
     pub fn release(&mut self, x: i32, y: i32) -> Option<Id> {
-        let old = self.pressed?;
+        self.release_on(self.hit(x, y), x, y)
+    }
+    /// The button goes up over the element that a person saw at a point.
+    pub fn release_on(&mut self, on: Option<Id>, x: i32, y: i32) -> Option<Id> {
+        self.let_go();
+        let row = self.pressed_row.take();
+        let old = self.pressed.or(row.as_ref().map(|press| press.list))?;
         self.reset();
-        if self.hit(x, y) != Some(old) {
+        if on != Some(old) {
             return None;
         }
         let n = &self.nodes[&old];
         match n.kind {
             Kind::Button | Kind::MenuItem | Kind::Checkbox | Kind::Radio => self.activate(old),
-            Kind::List | Kind::Menu => {
-                let row = (y - n.rect.y) as usize / n.line_height as usize + n.first_row();
-                (n.chosen.is_some() && n.chosen == n.rows.get(row).map(|p| p.0)).then_some(old)
-            }
+            Kind::List | Kind::Menu => self.release_row(row?, x, y),
             _ => None,
         }
     }
@@ -465,7 +718,7 @@ impl Tree {
         matches!(n.kind, Kind::Checkbox | Kind::Radio).then_some(n.checked)
     }
     /// Activate a button or choice from the keyboard or a completed press.
-    /// Radio groups consist of siblings sharing an immediate parent.
+    /// Radio groups consist of siblings with the same [`group`](Node::group).
     pub fn activate(&mut self, id: Id) -> Option<Id> {
         if !self.active(id) {
             return None;
@@ -475,9 +728,10 @@ impl Tree {
             Kind::Button | Kind::MenuItem => return Some(id),
             Kind::Checkbox => self.nodes.get_mut(&id)?.checked = !n.checked,
             Kind::Radio => {
-                let parent = n.parent;
-                for (&key, node) in &mut self.nodes {
-                    if node.kind == Kind::Radio && node.parent == parent {
+                let (group, beside) = (n.group, self.nodes[&n.parent?].children.clone());
+                for key in beside {
+                    let node = self.nodes.get_mut(&key)?;
+                    if node.kind == Kind::Radio && node.group == group {
                         node.checked = key == id;
                     }
                 }
@@ -489,6 +743,7 @@ impl Tree {
     }
     pub fn reset(&mut self) {
         self.cancel_preedit();
+        self.pressed_row = None;
         if let Some(old) = self.pressed.take() {
             self.mark(self.nodes[&old].clip)
         }

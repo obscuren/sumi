@@ -1,0 +1,289 @@
+//! `llmfake`: a server with the interface of a language model, for the guest checks of `llmd`
+//! and `ask` (assistant design §4.1), on loopback, which needs no listen grant (invariant NET4).
+//! It is in the test images only.
+//!
+//! It takes `POST /v1/chat/completions` as `llmd` sends it, and answers by the last thing that
+//! the user said:
+//!
+//! - `hello`: `Hello from the fake model.`
+//! - `pieces`: `één, twee, drie`, in writes that cut letters in two ([`cut`]).
+//! - `echo`, alone or with more after it: the messages it was sent, one a line, as `role: text`.
+//! - `broken`: half a JSON object, then the end.
+//! - `endless`: the line `more` ten times a second, until the client leaves.
+//! - `silent`, alone or with more after it: the line `wait`, then nothing until the client leaves.
+//!   The log tells how long the question was, and so which of several clients left.
+//! - anything else: that it does not know the question.
+//!
+//! `GET /v1/models` lists its one model, `fake`. It answers a question for any other too.
+//!
+//! A question of more than [`BODY_MAX`] bytes is refused before it has been read, and the
+//! connection closed with the rest of it unread, as servers do that protect themselves.
+//!
+//! It logs no text of a question: its lines are awaited, and none may come from what was asked.
+
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+/// Where it listens, on loopback.
+pub const PORT: u16 = 8081;
+/// The most bytes of a question.
+pub const BODY_MAX: usize = 100 << 10;
+/// The most bytes of a request's first line and headers.
+const HEAD_MAX: usize = 4096;
+/// How long a client may keep the server waiting, also for its leaving.
+const CLIENT_WAIT: Duration = Duration::from_secs(30);
+/// Between two lines of `endless`.
+const BEAT: Duration = Duration::from_millis(100);
+/// Between two parts of a letter, so that the client reads them one by one.
+const CUT: Duration = Duration::from_millis(50);
+
+/// Serves one connection, and closes it. What to log.
+pub fn serve(mut client: TcpStream) -> String {
+    let line = match question(&mut client) {
+        Ok(Asked::Known(messages)) => return answer(&mut client, &messages),
+        // Nothing more is read, not even to see the client leave.
+        Ok(Asked::TooLong(bytes)) => {
+            let _ = refuse(&mut client, "413 Payload Too Large", "too long");
+            return format!("refused {bytes} bytes");
+        }
+        Ok(Asked::Models) => match list(&mut client) {
+            Ok(()) => "listed its model".into(),
+            Err(e) => format!("its model: {e}"),
+        },
+        Ok(Asked::Bad(status, why)) => {
+            let _ = refuse(&mut client, status, why);
+            format!("a bad request: {why}")
+        }
+        Err(_) => return "nothing was asked".into(),
+    };
+    see_off(&mut client);
+    line
+}
+
+/// What a client sent.
+enum Asked {
+    /// The messages, as role and text. The last of the user is not missing.
+    Known(Vec<(String, String)>),
+    /// Which models there are.
+    Models,
+    /// The length of a question that was not read.
+    TooLong(usize),
+    /// The status to answer with, and what was wrong.
+    Bad(&'static str, &'static str),
+}
+
+/// Reads a request. An error is the connection's, or its end before all of it has come.
+fn question(client: &mut TcpStream) -> io::Result<Asked> {
+    const BAD: &str = "400 Bad Request";
+    client.set_read_timeout(Some(CLIENT_WAIT))?;
+    client.set_write_timeout(Some(CLIENT_WAIT))?;
+    // Each write is to leave at once: `pieces` is about where they end.
+    client.set_nodelay(true)?;
+
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() == HEAD_MAX {
+            return Ok(Asked::Bad(BAD, "the headers are too long"));
+        }
+        // One at a time, to read nothing of the body: a question that is refused stays unread.
+        client.read_exact(&mut byte)?;
+        head.extend(byte);
+    }
+    let head = String::from_utf8_lossy(&head);
+    let mut lines = head.split("\r\n");
+    match lines.next() {
+        Some("POST /v1/chat/completions HTTP/1.1") => {}
+        Some("GET /v1/models HTTP/1.1") => return Ok(Asked::Models),
+        _ => return Ok(Asked::Bad("404 Not Found", "another page")),
+    }
+    let length = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim())
+        // `parse` takes a sign too.
+        .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|value| value.parse().ok());
+    let Some(length) = length else {
+        return Ok(Asked::Bad(BAD, "no length"));
+    };
+    if length > BODY_MAX {
+        return Ok(Asked::TooLong(length));
+    }
+    let mut body = vec![0; length];
+    client.read_exact(&mut body)?;
+    Ok(messages(&body).map_or(Asked::Bad(BAD, "no question"), Asked::Known))
+}
+
+/// The messages of the request `body`, if the user said something and a stream is asked for.
+fn messages(body: &[u8]) -> Option<Vec<(String, String)>> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    if body.get("stream")? != true {
+        return None;
+    }
+    let text = |message: &Value, key| Some(message.get(key)?.as_str()?.to_owned());
+    let messages: Vec<_> = body
+        .get("messages")?
+        .as_array()?
+        .iter()
+        .map(|message| Some((text(message, "role")?, text(message, "content")?)))
+        .collect::<Option<_>>()?;
+    asked(&messages)?;
+    Some(messages)
+}
+
+/// The last thing that the user said.
+fn asked(messages: &[(String, String)]) -> Option<&str> {
+    let mut of_user = messages.iter().filter(|(role, _)| role == "user");
+    of_user.next_back().map(|(_, text)| text.as_str())
+}
+
+fn list(client: &mut TcpStream) -> io::Result<()> {
+    let list = json!({"object": "list", "data": [{"id": "fake", "object": "model"}]}).to_string();
+    let length = list.len();
+    client.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\
+             Connection: close\r\n\r\n{list}"
+        )
+        .as_bytes(),
+    )
+}
+
+fn refuse(client: &mut TcpStream, status: &str, why: &str) -> io::Result<()> {
+    let length = why.len();
+    client.write_all(
+        format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{why}")
+            .as_bytes(),
+    )
+}
+
+/// Answers `messages`. What to log.
+fn answer(client: &mut TcpStream, messages: &[(String, String)]) -> String {
+    let question = asked(messages).unwrap_or_default();
+    let first = question.split_whitespace().next();
+    let (name, done) = match question {
+        "hello" => (
+            question,
+            whole(client, &["Hello from the fake model."], Duration::ZERO),
+        ),
+        "pieces" => (question, whole(client, &["één", ", twee", ", drie"], CUT)),
+        "broken" => (question, broken(client)),
+        "endless" => {
+            return match until_left(client, "more\n", BEAT) {
+                Ok(()) => "client left".into(),
+                Err(e) => format!("endless: {e}"),
+            };
+        }
+        _ if first == Some("silent") => {
+            return match until_left(client, "wait\n", Duration::MAX) {
+                Ok(()) => format!("left during the silence, asked {} bytes", question.len()),
+                Err(e) => format!("silent: {e}"),
+            };
+        }
+        _ if first == Some("echo") => {
+            let lines: Vec<_> = messages
+                .iter()
+                .map(|(role, text)| format!("{role}: {text}"))
+                .collect();
+            ("echo", whole(client, &[&lines.join("\n")], Duration::ZERO))
+        }
+        _ => {
+            let text = "This model does not know that question.";
+            ("another question", whole(client, &[text], Duration::ZERO))
+        }
+    };
+    if let Err(e) = done {
+        return format!("{name}: {e}");
+    }
+    see_off(client);
+    format!("answered {name}")
+}
+
+/// Starts an answer that is as long as the connection.
+fn start(client: &mut TcpStream) -> io::Result<()> {
+    client.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+    )
+}
+
+/// An answer in one event for each of `parts`, up to its end. With a `pause`, the writes are those
+/// of [`cut`].
+fn whole(client: &mut TcpStream, parts: &[&str], pause: Duration) -> io::Result<()> {
+    start(client)?;
+    for part in parts {
+        let event = event(part);
+        if pause.is_zero() {
+            client.write_all(event.as_bytes())?;
+            continue;
+        }
+        for bytes in cut(&event) {
+            client.write_all(bytes)?;
+            thread::sleep(pause);
+        }
+    }
+    let end = json!({"choices": [{"delta": {}, "finish_reason": "stop"}]});
+    client.write_all(format!("data: {end}\n\n").as_bytes())?;
+    // `llmd` has its answer now, and may be gone.
+    let _ = client.write_all(b"data: [DONE]\n\n");
+    Ok(())
+}
+
+fn event(text: &str) -> String {
+    let event = json!({"choices": [{"delta": {"content": text}}]});
+    format!("data: {event}\n\n")
+}
+
+/// `text` in parts, each but the last with the first byte of a letter of more bytes as its end.
+fn cut(text: &str) -> Vec<&[u8]> {
+    text.as_bytes()
+        .split_inclusive(|byte| *byte >= 0xc0)
+        .collect()
+}
+
+/// Half an event, and no more.
+fn broken(client: &mut TcpStream) -> io::Result<()> {
+    start(client)?;
+    client.write_all(b"data: {\"choices\":[{\"delta\":{\"con")
+}
+
+/// `line` again and again, a `pause` between them, until the client has left. An error is one
+/// before the first line was sent.
+///
+/// The client is seen to leave by reading, which is also the pause. A write would tell too, but
+/// late: `netd` goes on taking what comes for a client that has closed, for 30 s.
+fn until_left(client: &mut TcpStream, line: &str, pause: Duration) -> io::Result<()> {
+    start(client)?;
+    let event = event(line);
+    client.write_all(event.as_bytes())?;
+    client.set_read_timeout((pause != Duration::MAX).then_some(pause))?;
+    let mut buf = [0; 64];
+    loop {
+        match client.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            // `llmd` sends nothing after its question.
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if client.write_all(event.as_bytes()).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+/// Ends the server's side and waits until the client has left, so that nothing it was sent is lost
+/// to a connection that closed with something unread.
+fn see_off(client: &mut TcpStream) {
+    let _ = client.shutdown(Shutdown::Write);
+    let mut buf = [0; 1024];
+    while client.read(&mut buf).is_ok_and(|n| n > 0) {}
+}
+
+#[cfg(test)]
+mod tests;

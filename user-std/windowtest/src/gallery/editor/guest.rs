@@ -3,11 +3,13 @@ use sumi_exchange::{semantics::Surface, wire::channel};
 use sumi_gfx::{Canvas, Format, appearance::Appearance, text::Text};
 use sumi_proto::{BAD_MESSAGE, Status, from_error, screen::mods, window::*};
 use sumi_rt::{
-    SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, bootstrap, deadline_after, port_create, port_wait,
-    wait_async,
+    SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, bootstrap, deadline_after, port_create, wait_async,
 };
 use sumi_ui::Edit;
-use sumi_ui::{Direction, semantics::Publisher};
+use sumi_ui::{
+    Direction,
+    semantics::{Pressed, Publisher},
+};
 use sumi_window::{Event, Window as Client};
 fn button(id: u64) -> Option<Purpose> {
     match id {
@@ -103,7 +105,7 @@ pub fn run() -> Result<(), Status> {
     let mut dirty = true;
     let mut action = None;
     let mut click = None;
-    let mut revision = 0;
+    let mut published = None;
 
     let mut ready = false;
     let mut applied = false;
@@ -157,8 +159,8 @@ pub fn run() -> Result<(), Status> {
                 }
                 Message::Perform(s) => {
                     if focus.is_some()
-                        && let Ok(Some(call)) = publisher.receive(&mut editor.tree, s)
-                        && call.request.node == SAVE
+                        && let Ok(Some(Pressed::Element(SAVE))) =
+                            publisher.receive(&mut editor.tree, s)
                         && editor.command(0x16) == Some(Command::Save)
                     {
                         applied = true;
@@ -254,19 +256,18 @@ pub fn run() -> Result<(), Status> {
                             // Initial focus precedes mapping. The server requires
                             // the first frame to be visible before accepting text.
                             if !ready {
-                                match win.set_text_input(true) {
-                                    Ok(()) => {}
-                                    Err(sumi_proto::UNAVAILABLE) if win.connected() => {
-                                        dirty = false;
-                                        continue;
-                                    }
-                                    Err(e) => return Err(e),
+                                // The picture after a refusal brings another try.
+                                let r = win.set_text_input(true);
+                                if !win.tried(r)? {
+                                    continue;
                                 }
                             }
                             let snap = publisher.publish(&editor.tree).map_err(|_| BAD_MESSAGE)?;
-                            if snap.revision != revision {
+                            // The focus does not raise the revision, but readers follow it.
+                            let now = Some((snap.revision, editor.tree.focused()));
+                            if published != now {
                                 send(Message::Publish(snap.clone()))?;
-                                revision = snap.revision
+                                published = now
                             }
                             if !ready {
                                 send(Message::Ready)?;
@@ -329,13 +330,9 @@ pub fn run() -> Result<(), Status> {
                 .tree
                 .paint(&mut canvas, &mut text, &style, active, |_, _, _| {})
                 .map_err(|_| BAD_MESSAGE)?;
-            frame = match f.commit() {
-                Ok(id) => Some(id),
-                // A protected chooser can suspend presentation between input and commit.
-                // Wait for redraw, focus or configure instead of spinning on a hidden seat.
-                Err(sumi_proto::UNAVAILABLE) if win.connected() => None,
-                Err(status) => return Err(status),
-            };
+            // A protected chooser can suspend presentation between input and commit.
+            // Wait for redraw, focus or configure instead of spinning on a hidden seat.
+            frame = f.offer()?;
             dirty = false;
             continue;
         }
@@ -347,7 +344,10 @@ pub fn run() -> Result<(), Status> {
             wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, 2).map_err(from_error)?;
             watch = false
         }
-        match port_wait(port, WAIT_FOREVER).map_err(from_error)?.key {
+        let Some(packet) = win.wait_port(port, WAIT_FOREVER).map_err(from_error)? else {
+            continue;
+        };
+        match packet.key {
             1 => arm = true,
             2 => {
                 receive = true;

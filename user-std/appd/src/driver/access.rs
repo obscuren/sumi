@@ -167,6 +167,8 @@ impl Driver {
                 };
                 let prompt = Prompt::begin(self.view, q)?;
                 prompt.watch(raw(&self.port), KEY | id.number)?;
+                // The launcher waits longer than this and `STARTUP` together:
+                // `ANSWER` in sumi-shell/src/guest/launcher.rs.
                 self.broker
                     .hold(ticket, deadline_after(121_000_000_000))
                     .map_err(|_| Error::Invalid)?;

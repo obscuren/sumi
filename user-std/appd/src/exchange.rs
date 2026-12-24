@@ -68,7 +68,7 @@ impl Route {
         authenticate(self.surface.session, self.owner, stamp)?;
         self.mirror.replace(s)
     }
-    pub fn inspect(&self, stamp: &Stamp) -> Result<Vec<u8>> {
+    pub fn inspect(&self, stamp: &Stamp) -> Result<&Snapshot> {
         let p = authenticate(self.surface.session, self.reader, stamp)?;
         self.scope
             .inspect(p, self.mirror.current().ok_or(Error::Unavailable)?)
@@ -103,24 +103,19 @@ mod tests {
         };
         let mut r = Route::new(surface, Owner::from(&app), Owner::from(&reader)).unwrap();
         let s = Snapshot {
-            surface,
-            revision: 1,
             nodes: vec![Node {
-                id: 3,
-                parent: None,
-                role: Role::Button,
                 label: "Save".into(),
-                value: None,
-                bounds: Bounds {
+                bounds: Some(Bounds {
                     x: 1,
                     y: 3,
                     w: 120,
                     h: 24,
-                },
-                enabled: true,
+                }),
                 focused: true,
                 actions: PRESS,
+                ..Node::new(3, None, Role::Button)
             }],
+            ..Snapshot::new(surface, 1)
         };
         let q = s.request(3, PRESS).unwrap();
         assert!(r.publish(&app, s.clone()).is_err());

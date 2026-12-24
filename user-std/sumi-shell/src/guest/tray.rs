@@ -26,7 +26,9 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
     while let Some(e) = app.poll() {
         app.default_action(&e);
     }
-    w.role(TRAY, CLOCK + 8, TRAY_WIDTH)?;
+    // If it is refused for now, the loop asks before the first picture.
+    let r = w.role(TRAY, CLOCK + 8, TRAY_WIDTH);
+    w.tried(r)?;
     let mut reserved = None;
     let style = session_appearance(generation);
     let mut text = Text::default();
@@ -54,6 +56,7 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
                     }
                     app.configured(&c);
                     config = Some(c.serial);
+                    dirty = true;
                 }
                 Event::Activity(a) => {
                     app.activity(&a);
@@ -135,38 +138,40 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
             && let Some(serial) = config
         {
             let width = state.width();
-            if reserved != Some(width) {
-                w.role(TRAY, CLOCK + 8, TRAY_WIDTH - width)?;
+            let r = if reserved == Some(width) {
+                Ok(())
+            } else {
+                w.role(TRAY, CLOCK + 8, TRAY_WIDTH - width)
+            };
+            let placed = w.tried(r)?;
+            if placed && reserved != Some(width) {
                 let msg = sumi_exchange::program::Menu::Tray(width)
                     .encode()
                     .map_err(|_| BAD_MESSAGE)?;
                 channel_write(h, &msg, &[]).map_err(from_error)?;
                 reserved = Some(width);
             }
-            if w.prepare_single(serial)?
+            if placed
+                && w.prepare_single(serial)?
                 && let Some(mut f) = w.frame()
             {
                 state
                     .paint(f.pixels(), &mut text, &style.theme)
                     .map_err(|_| BAD_MESSAGE)?;
-                match f.commit() {
-                    Ok(id) => {
-                        pending = Some((
-                            id,
-                            state.revision(),
-                            TrayFrame {
-                                count: state.rows.len(),
-                                width,
-                                progress: state.notice.as_ref().and_then(|p| p.notice.progress),
-                                hover: state.hover.is_some(),
-                                confirm: state.confirm.is_some(),
-                                token: state.rows.first().map_or(0, |p| p.0),
-                            },
-                        ))
-                    }
-                    Err(sumi_proto::UNAVAILABLE) if w.connected() => (),
-                    Err(e) => return Err(e),
-                }
+                pending = f.offer()?.map(|id| {
+                    (
+                        id,
+                        state.revision(),
+                        TrayFrame {
+                            count: state.rows.len(),
+                            width,
+                            progress: state.notice.as_ref().and_then(|p| p.notice.progress),
+                            hover: state.hover.is_some(),
+                            confirm: state.confirm.is_some(),
+                            token: state.rows.first().map_or(0, |p| p.0),
+                        },
+                    )
+                });
                 dirty = false;
                 continue;
             }
@@ -179,10 +184,13 @@ pub fn tray_host(h: Handle, mut report: impl FnMut(TrayFrame) -> Result<()>) -> 
             wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, 2).map_err(from_error)?;
             registry = true;
         }
-        match port_wait(port, sumi_rt::WAIT_FOREVER)
+        let Some(packet) = w
+            .wait_port(port, sumi_rt::WAIT_FOREVER)
             .map_err(from_error)?
-            .key
-        {
+        else {
+            continue;
+        };
+        match packet.key {
             1 => armed = false,
             2 => {
                 registry = false;

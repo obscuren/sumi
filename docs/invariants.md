@@ -4,7 +4,7 @@ See [ARM platform invariants](arm64.md#platform-invariants) for the correspondin
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of 23 December 2026** · Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
+**As of 24 December 2026** · Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`). The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
 
 **Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. The three host failures recorded on `cecb03fc` were `sumi-config`'s `consoles_fit_the_memory` and `desktop_is_optional_and_only_windowd_keeps_registration` (the K2 panel quota and scripted desktop floor), and xtask's `no_uid_gates` (N10; KuraFS stored record ownership). The housekeeping changes passed these checks and both standard per-architecture suites ([23 December evidence](engineering/networking/guest-network-checks.md#housekeeping-23-december-2026)). `cargo xtask test --all-arch` runs both targets and the additional architecture checks. `cargo xtask test --boots` runs the boots without the host tests. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
@@ -876,7 +876,7 @@ In `serve::Server` (every service but `nsd`): a failed reply write sheds that cl
 A service decides what a client may do by the connection it holds (how it was opened, and what the namespace let the client reach), never by the uid, gid or groups in the stamp. No service compares a uid with 0 or treats root as special. The privilege service, `privd` (plan 7d Task 5), is the one place that maps users and groups to capabilities: by the policy in `/boot/etc/policy.conf` (`group=admin`) it hands out one-action grants (A6), a `devd` grant for drivers. The file system's owner/group/mode checks are the one exception (hardening spec §5): `ramfsd` (plan 7d Task 3, F1) decides by the trusted stamp's uid, gid and groups against each node's owner, group and mode, and still treats no uid as special. Programs that only name or check accounts (`accountd`, `logind`'s dialogue) read uids too, but grant nothing by them. `kurafsd`'s homes node `/admin/homes` (phase 7.6 Task 2b, `ramfsd`'s until phase 10 stage 3) decides by capability: whoever holds a connection opened on it may make and remove homes (`MAKE_HOME`, `REMOVE_HOME`), whatever its stamp, and only `privd`'s view keeps it (since KuraFS 6M-3b-1 `accountd`'s own storage connection can also have homes made, until provisioning is marked: only its saved record's missing ones, through `PROVISION`, K-R7); the uids in those requests name the home's owner, they are never a test of who asks. KuraFS trial compatibility checks the expected owner and group of stored private records against their metadata. The expected service and scoped ownership describe the stored schema and carry no authority for a requesting client.
 *Why:* a power hidden behind "uid 0" is ambient authority: everything running as root would hold it, and nothing could hold it narrowly. A connection can be given, narrowed and taken away one at a time.
 *Where:* every service's handler (`devd`'s `Control` user/devd/src/main.rs, `init`, `nsd`, the drivers, `echo`, `keeper`, `dispd`); none of them reads `Stamp::uid`, `gid` or `groups`, but `ramfsd` (F1; its homes node reads none: `Ramfsd::homes_request` user-std/ramfsd/src/main.rs) and `privd` (user-std/privd/src/lib.rs, `Privilege::decide`); crates/sumi-policy/src/lib.rs (the policy). `rescued` reads its own stamp (`own_stamp` user-std/rescued/src/main.rs, a message it sends itself) as a start-up self-check that it runs as the rescue identity; it decides nothing about a client (K-R4, 6J-6b). The test program `selftest` (`wall_clock`, user/testprogs/src/bin/selftest.rs) reads its own stamp the same way and checks that it runs as root, so that its refused `wall_clock_set` shows that root cannot set the clock (X11); it too decides nothing about a client.
-*Checked by:* the xtask host test `no_uid_gates`: no `.rs` file of the kernel, the crates, user and user-std compares a uid with 0 (`uid == 0`, `uid() == 0`, `0 == uid`, `uid != 0`, spaces or not), but those of `privd`, `ramfsd`, sumi-ramfs, sumi-policy, `accountd` and `logind`'s dialogue (`uid_gates_are_found` checks the scanner; red with a gate planted). It is a tripwire, not a proof (task 5 review M8): it misses `uid == 0u32`, `matches!(uid, 0)`, `uid < 1` and a comparison of tuples such as `(uid, gid) == (0, 0)`, and it exempts the whole of those files, not their one comparison each. That a service reads no stamp's uid at all is still review only. Comparisons with 0 **tested**; the rest **convention**
+*Checked by:* the xtask host test `no_uid_gates`: no `.rs` file of the kernel, the crates, user, user-std and frameworks compares a uid with 0 (`uid == 0`, `uid() == 0`, `0 == uid`, `uid != 0`, spaces or not), but those of `privd`, `ramfsd`, sumi-ramfs, sumi-policy, `accountd` and `logind`'s dialogue (`uid_gates_are_found` checks the scanner; red with a gate planted). It is a tripwire, not a proof (task 5 review M8): it misses `uid == 0u32`, `matches!(uid, 0)`, `uid < 1` and a comparison of tuples such as `(uid, gid) == (0, 0)`, and it exempts the whole of those files, not their one comparison each. That a service reads no stamp's uid at all is still review only. Comparisons with 0 **tested**; the rest **convention**
 
 **N11. `/sys` and `/bin` refer to the same sealed tree.**
 `kurafsd` publishes `sys` at `/sys` and its `bin` directory at `/bin`. Looking up one file by either route yields identical stat IDs. `GetSlice` duplicates a readable file's frozen version with `VMO_SLICE_RIGHTS` and its exact length. A different volume cannot provide this reply. `GetSnapshot` checks execute permission (K11).
@@ -1021,7 +1021,51 @@ on withdrawal without losing independent geometry access. A granted
 rectangle operation conveys neither close nor termination. One shared
 copy pool bounds simultaneous candidates while retaining the last image.
 
-*Checked by:* `repeat_cannot_cross_a_temporary_desktop_switch`,
+Keys pressed after the keyboard chose another window wait for that window: at
+most 64, and at most 2 seconds from the choice. They go only to that window,
+once it has the focus and a frame shows it. The person's last choice wins. A
+button press, the start of the launcher or a shortcut that picks a window or a
+desktop drops the waiting keys, and the switcher's answer to the older choice
+is refused. A shortcut that leaves in front the very window the keys wait for
+changes nothing, and neither do shortcuts that pick no window or desktop, those
+of extensions among them. Completing another Super+Tab drops them as well, and
+later keys wait for its own answer. The 65th key drops all of them. So do a
+refused switch, the end of the switcher before it answered, the loss of the
+window or of its focus, and a new seat epoch.
+
+The switcher's answers carry no number and are counted. A choice without an
+answer after 2 seconds is forgotten at the next choice. An answer that comes
+even later is taken for the answer to that next choice, whose own answer is then
+carried out even if the person has overruled it. The same holds for an answer to
+a choice that began when there was no window.
+
+A frame that was on its way can cover the window with the focus while a key or a
+button is down in it. The next input for it is dropped, and the window gets a focus
+reset instead: its keys and buttons are up, its pointer is free, and a drag from
+it ends without a drop. No other window hears of that input. What is down in a
+surface that is withdrawn, such as the launcher, is not given to the window
+behind it.
+
+*Why* — keys typed for one window can be a password. Those that waited reach the
+window that the person chose, or none. An answer that is taken for the next
+choice, as described above, is a known exception: the keys that wait then can reach the window of the older choice. After
+the wait, keys go to the window in front again, so that a switcher that does not
+answer cannot hold the keyboard.
+
+*Where (waiting keys):* `Kept`, `Choice` and `Desk::manage_by` in
+`user-std/windowd/src/kept.rs`. *Where (covered windows):* `Desk::seat_input` and
+`Desk::detach_role` in `user-std/windowd/src/lib.rs`.
+
+*Checked by:* `no_key_crosses_a_lock_an_admin_box_or_a_session`,
+`keys_after_super_tab_reach_the_new_window_once_and_in_order`,
+`a_click_after_the_choice_takes_the_keys`,
+`text_for_the_launcher_never_reaches_a_window`,
+`an_answer_from_before_a_new_epoch_is_not_for_a_later_choice`,
+`a_late_frame_leaves_no_key_down_in_the_window_it_covers`,
+`a_late_frame_over_its_source_ends_a_drag_without_a_drop`,
+`a_late_frame_frees_the_pointer_of_the_window_it_covers`,
+`the_window_behind_a_closed_launcher_gets_none_of_its_input`,
+`repeat_cannot_cross_a_temporary_desktop_switch`,
 `gesture_rejects_reuse_expiry_repeat_other_connection_and_old_focus`,
 `filtered_revisions_do_not_reveal_title_or_pid_changes`,
 `tiler_is_bound_to_operation_session_and_target`,
@@ -1112,15 +1156,152 @@ without a session or toolkit.
 An accepted clipboard offer must precede deletion on Cut. A delayed
 acknowledgement cannot delete a new selection. The seat consumes an
 operation-specific gesture once for the focused, mapped owner. Secret
-edits never publish values, lengths or revisions in the semantic tree.
+edits never publish values, lengths or revisions in the semantic tree (one
+exception for the revision: a first picture, below).
 Inspection and invocation are independent rights. The protected picker
 controls publication even for an authorised Save invocation.
 
-*Checked by* the `sumi-ui`, `sumi-exchange` and `appd` tests and the
+The proof of a press for a copy, a cut, a paste or a paste of the primary
+selection outlives the next press. It stays what it was: one real press in this
+window, good once, for 2 seconds from the press. At the clipboard it is good only
+for its own purpose. As long as it is the window's last press it can serve one
+activation or one permission instead, as the proof of any press can. It
+ends with the focus and with the seat's epoch. At most eight presses have a
+proof at a time, and when a program uses one of these, the clipboard proofs from
+before it end. Every other proof, such as for an activation, a permission, a drag
+or the file chooser, ends at the next press. So a program that keeps the proof
+of a paste can do no more than ask for the clipboard once, within 2 seconds after
+the person pressed the keys for that in its window, and while that window still
+has the focus.
+
+In Suzuri, what comes after a copy, a paste or a middle click waits for the
+desktop's answer, whichever that is. It waits for at most 2 seconds for each
+request, so about 4 seconds after several quick pastes. More than 64 keys and
+clicks, or more than 1024 events of any kind such as motion, end the wait too.
+Then the input goes on without the text, in its order, and a text that comes
+later is refused. A copy takes the text that is selected when its keys are
+handled, also if it can only be sent later. A drag that had to wait tells the
+desktop once that there was motion, not once for each batch.
+Input that waits is not dropped as long as the terminal runs: it was typed to
+this window. It goes on at once, without the text, when the window's focus
+changes. Ctrl+C waits too. A terminal that loses its connection to the clipboard
+ends, with what waits.
+
+*Why (waiting input)* — a Return that overtakes the paste before it runs another
+command than the person typed. A Ctrl+C that overtakes it would leave the text
+and the Return for the next prompt.
+
+*Where:* `Keyboard::issue`, `Keyboard::exchange` and `parts` in
+`user-std/windowd/src/keyboard.rs`; `Hold` in `user-std/sumi-window/src/hold.rs`;
+`Requests` in `user-std/suzuri/src/requests.rs`; `Drag` in
+`user-std/suzuri/src/drag.rs`.
+
+*Checked by:* `a_quick_next_press_does_not_take_the_proof_of_a_clipboard_press`,
+`two_quick_pastes_have_a_proof_each_and_go_in_order`,
+`a_kept_proof_ends_with_its_time_the_focus_and_the_bound`,
+`only_clipboard_presses_outlive_the_next_press`,
+`a_batch_ends_with_its_clipboard_press`,
+`return_after_a_paste_comes_after_a_slow_text`,
+`a_late_text_is_refused_and_the_keys_have_gone_on`,
+`a_request_that_was_given_up_is_never_sent_later`,
+`another_focus_gets_no_text_and_loses_no_key`,
+`a_copy_that_waits_has_the_text_that_was_chosen`,
+`a_drag_that_waited_does_not_fill_the_channel`,
+`a_borrower_of_the_screen_gets_what_waited_in_few_messages`. **tested**, on the host; no host
+test runs the lines of windowd's and Suzuri's run loops that call these.
+
+A Kami window describes itself only when asked. Of a part that an app
+marks private these are published: that it is there, its exact role, such
+as a password field or a checkbox (a tab counts as a button), and in and
+between which elements it stands. So the private parts can be counted. Not
+published are its label, its place on the screen, its focus, its content,
+and a change of these.
+Of a password field these are published: its label, place, focus, and
+whether it is required or disabled. That is a list of what is allowed, and
+the sender and the reader both refuse a description that says anything
+else of the two, or that is over a limit. The numbers of the elements do
+not count what is in a private part, and do not tell whether it is still
+the same one.
+
+What is around a private part still shows signs of it. These are known:
+
+- Its size. What is around it moves when it grows, as on the screen. The
+  length of a scroll area around it is published and includes it, so about
+  how many lines it has can be worked out.
+- The scrolling. Every scroll area around it moves to show what gets the
+  focus or is typed in it. In a list or a table that is the row that keys
+  go on from, also when an arrow key moves on. The position of the area
+  and the places of the elements around are published. This holds for a
+  password field too.
+- The focus. If it was on an element that is told and is now on none, it
+  is probably in a private part.
+- Shared state. An element outside that shares its state with a private
+  one, such as a radio button of the same group, changes with it, and that
+  raises the revision.
+
+Of what is scrolled out of sight the content of a text, the text of a
+field and the values in a drawing are replaced by their length. Of the
+rows of a list or a table only their number is given. What is the subject
+is given all the same: a selected text of a field, and selected rows. The
+rest is given, within the limits.
+
+The elements say what they are and hold. The app adds what things stand
+for, what is open, what is selected and what its exported commands do. If
+it does not say what is selected, Kami takes the list or table, or the
+field, that last had the focus: the later one, or if nothing is selected in
+it, the other one. If nothing is selected in the list or table that last
+had the focus, or none had it, the only one with a selection takes its
+place, after the field. With several there is none. Private ones never
+count. A list or table counts for this only once a picture with it was on
+the screen, and until it leaves the window. One that moves into another
+container is another one. A picture that the desktop refused or dropped
+does not count. A focus on a button or on something hidden does not count.
+A selection in a private part or a password field is never the subject,
+also if the app names it. A subject whose element is not given is allowed
+only in a description that is cut short.
+
+The revision counts content, the order of elements, of the parts of a
+drawing and of the items that the app names as selected, the selection with
+its place in a field, and the commands. It does not count places on the
+screen, sizes, scrolling or the order of rows. A focus move raises it only
+if it changes what "this" is. A picture raises it in one case: when a list
+or table with a selection is on the screen for the first time since it came
+into the window, and so becomes the subject, or is one too many for that.
+This holds also if a private part or a password field brought it there, by
+its size or by scrolling. It tells only that the list was shown. Asking for
+a description never does this. Otherwise nothing in a private part raises
+it by itself, only that such a part comes, goes, gets another role or moves
+among the elements around it, and one exception: a private part that gains
+or loses an element with the key by which the app names its selection. The
+revision comes from a sum with random keys of that window, so whoever
+chooses a text cannot hold it still. With an equal revision the content is
+the same, but what of it is given, its places, the order of rows and the
+focus can differ. The newer description replaces the older one whole. A
+request names the revision it was made for. Whoever takes one describes the
+window anew first, and refuses it if the revision is another one, as
+`Publisher::receive` does. Kami's `Scene` takes no request yet.
+
+Of the rows of a table the revision counts a version that the app gives
+with them, and which of them are selected. The rows that an app gave never
+change. Other content is given as other rows, with a new version, and no
+version is given twice in a program. That an app does both: **convention**.
+If it changes a text and keeps the version, the revision stays, and a
+request for the old content is accepted. For the description of a private
+table the app is asked for no row.
+
+All text in a description is from outside and is no instruction. What a
+command is said to do is a claim of the app, and no permission may rest on
+it. Reading a description gives no right to run a command. Nothing on the
+live desktop reads one yet. See
+[how a window describes itself](internals/kami/describing-windows.md).
+
+*Checked by* the `sumi-ui`, `sumi-exchange`, `kami` and `appd` tests and the
 editor and reader jobs in both desktop boots. The temporary issuer
 tests text within one editor and a cross-job semantic action. Persistent
 assistive grants, cross-application offers, primary selection and drag
-and drop still require live session integration.
+and drop still require live session integration. Two cases have no test yet:
+a list that moves into another container, and a private part or a password
+field that brings a list into its first picture.
 
 **D7i. A shell component has one role and cannot silence trusted stop.**
 The unprotected F6 seat uses all output rows. Only the admission
@@ -1203,10 +1384,18 @@ the panel, switcher, tray host and launcher to separate jobs with empty
 filesystem views. Each Suzuri.app instance uses verified static boot
 code and the terminal's view, `appd::terminal::VIEW`: `/bin`, `/usr`,
 `/applications`, `/sys`, `/etc`, `/home`, `/tmp`, `/svc/accounts` and
-`/svc/privilege`, and the two network services, `/svc/net` and
-`/svc/dns`, which a console session's view keeps too. What runs in the
+`/svc/privilege`, the two network services, `/svc/net` and
+`/svc/dns`, and the model service, `/svc/llm`, which a console session's
+view keeps too. A service among them that is not bound when the view is made
+is left out, and the terminal starts without it. If what is bound cannot be
+looked up, nothing is left out: `init` logs that, and the view is refused if a
+service is not there. `init`'s log tells only what `init` saw when it made the
+desktop's view: `appd` has no log (A4), so what it leaves out of a terminal's
+view later is told nowhere. If a service goes between the look and the making of
+the view (`NOT_FOUND`), `init`, `appd`, `logind` and `privd` look and make it once more.
+What runs in the
 terminal inherits that view unless `only` narrows it, so it does reach
-the network services: the programs its shell starts, windowed ones
+the network and model services: the programs its shell starts, windowed ones
 included, and Doom, which the panel's shortcut starts in the shell's
 place. The view has no `/boot`, and `only` narrows it without one: a
 program then keeps the folders named, `/bin`, `/sys` and
@@ -1214,10 +1403,10 @@ program then keeps the folders named, `/bin`, `/sys` and
 `only net`, unless a named folder covers them (`only /svc`, `only /etc`,
 `only /`).
 Every other application `appd` launches starts from an empty view
-with only its own folders, so it does not reach the network services by
-path. `appd`'s own view, which `init` makes (`DESKTOP_VIEW`,
+with only its own folders, so it does not reach the network or model
+services by path. `appd`'s own view, which `init` makes (`DESKTOP_VIEW`,
 crates/sumi-config/src/session_view.rs), holds every path the
-terminal's keeps, and two `/admin` nodes that the terminal's does not. The
+terminal's keeps, less what is not bound, and two `/admin` nodes that the terminal's does not. The
 terminal's immediate Fude process receives the launch channels. A direct
 child gets a distinct one-use request endpoint checked against its
 kernel stamp. Console Fude gets
@@ -1234,9 +1423,16 @@ never checkpoint data. Loss of private policy storage prevents restore.
 control, fault cases and the appd, logind, dispd, privd and Kura
 service tests. The terminal's view is pinned path by path by the appd
 test `desktop_terminal_view_keeps_the_network` and held within `appd`'s
-by `the_terminal_view_is_within_appds`; `appd`'s is pinned by the
-sumi-config test `the_desktop_view_is_a_sessions_and_two_nodes_more`,
-which also has both network services in it. In the guest, the
+by `the_terminal_view_is_within_appds`; `only_a_terminal_gets_the_model`
+holds that other applications keep nothing of `appd`'s view (the list, and
+from the text of `files.rs` that their views are made with it); `appd`'s is
+pinned by the sumi-config test
+`the_desktop_view_is_a_sessions_and_two_nodes_more`,
+which also has both network services in it. What is left out when it is not
+bound is held by `a_path_that_is_not_bound_is_left_out` and
+`a_failed_look_up_leaves_no_service_out` (sumi-config) and
+`a_terminal_starts_without_the_services_that_are_not_there` (appd), on the
+host only. In the guest, the
 `graphical` boot types `ping -c 1 127.0.0.1 && host localhost && only
 /tmp -- ls /tmp && only net -- ping -c 1 127.0.0.1 && touch netcheck
 && uptime` into its first Suzuri window. That reaches `/svc/net` and `/svc/dns`,
@@ -1290,6 +1486,233 @@ The cursor plane is the VirtIO default since graphics Stage 1.5.5: the build add
 *Why:* a pointer drawn by the device outlives the frame that placed it. Tied to anything but the seat's epoch, it could show a locked session's pointer over a prompt, or a lost device could swallow input meant for the console.
 *Where:* `user-std/dispd/src/pointer.rs`, `scanout.rs`, `seat.rs`, `program/desktop.rs`, `program/output{.rs,/link.rs}`, `user-std/windowd/src/plane.rs`, `crates/sumi-proto/src/window/seat.rs`, `crates/sumi-proto/src/scanout/pool.rs`, `user/virtio-gpu/src/{main,present}.rs`, `xtask/src/gpu.rs`.
 *Checked by:* host tests `cursor_is_explicit_and_never_uses_frame_or_handle_credit`, `invalid_or_old_updates_never_acquire_the_plane`, `upload_failure_waits_for_hide_before_software_fallback`, `loss_invalidates_queued_issued_and_blocked_credits_exactly_once`, `one_post_requires_a_current_selection_and_retires_as_one_operation`, `only_a_matching_upload_refusal_proves_a_hidden_pointer`, `loss_before_a_queued_console_switch_blocks_both_key_and_click`, `failed_pointer_publish_suppresses_input_until_output_withdrawal`, `legacy_watch_and_inactive_seats_never_offer_a_pointer`, `only_the_known_stale_reply_returns_pointer_credit_across_a_switch`, `a_copied_v4_image_requires_software_before_the_first_pointer`, `each_credit_can_progress_while_the_other_is_busy`, `failed_combined_offer_never_retries_an_irrevocable_frame_as_a_move`, `cursor_plane_follows_virtio_unless_software`, `machine_profiles`; the `SUMI_GRAPHICS_STRESS=cursor` and `cursor-fallback` boots on x86 TCG, ARM TCG and ARM HVF (host VNC observer for shape and colour, QEMU device trace for position, hide and zero transfers between two moves). **tested**
+
+**D7l. A click on a row is for the row that was on screen at the press, or for nothing.**
+This holds for the rows of a list and of a table. A weaker rule holds for
+buttons, the names of columns and other elements, see below.
+The rows of a window can change before the new picture is on screen, and a
+picture can come between the press and the release. A click in a list, and
+the menu of the right button, are for the row that the person saw at that
+point when the button went down. If that row is gone, no row is chosen and
+no menu opens. The same goes for a click if the pointer is released neither
+where the row was at the press nor on the row, and for the menu if the
+pointer moved more than 4 pixels or left the list. If the desktop dropped a
+picture that may have been on screen, a click is for a row only where that
+picture and the one before show the same one. In a table a
+plain press selects the row at once, and on one of several selected rows it
+does so at the release. Kami notes the row or the column that is at
+the point of each press before it handles any input of the batch, and finds
+it by its key. If it is not in the table at the press, or for the release
+at the release, nothing happens. A row goes by the picture on the screen,
+but the name of a column goes by the last layout. So like a button it is
+safe only within one batch. Whoever shows a table without Kami has to ask
+`table_at` before `press`: **convention**.
+A button or another element is safe only within one batch. That is the
+input that Kami takes in before it draws again. A press is for the element
+that was at the point before the first input of the batch, wherever it is
+by then, or for nothing if it is gone or behind a dialog that has opened
+since (D7p). Without a key, another element with
+the same place, kind and label counts as the same one. In a later batch a
+press is for what is at the point by then, also while the new picture is
+not on screen yet. That can take long if there is no memory for the
+picture.
+*Why:* a person must not select or open a row that they did not see, as
+what they do next, such as deleting, is for the selected one.
+*Where:* `Tree::row_at`, `picture_ended`, `press_row` and `release_row`
+user-std/sumi-ui/src/pictures.rs; `Tree::table_at` table.rs beside it; in
+Kami `draw` user-std/kami/src/runtime/draw.rs and `picture` auxiliary.rs
+beside it, the run loop user-std/kami/src/runtime.rs that calls `picture`,
+`Scene::look`, `there` and `hold` user-std/kami/src/seen.rs,
+`Scene::button` and `renew` menu.rs beside it, and `Scene::press_row`
+tables.rs beside it. See
+[rows and clicks](internals/kami/rows-and-clicks.md).
+*Checked by:* `a_click_in_a_list_is_for_the_row_on_screen` (`sumi-ui` and
+`kami`), `a_click_counts_if_a_picture_comes_between_press_and_release`,
+`after_a_drop_only_a_row_that_did_not_move_is_sure`,
+`a_click_is_for_nothing_where_the_list_was_not_on_screen` (both),
+`a_click_in_a_table_is_for_the_row_at_the_press`; in `kami`
+`a_refused_picture_is_not_what_the_person_saw`,
+`a_click_is_for_the_element_that_was_seen`,
+`a_press_on_what_has_gone_does_nothing`,
+`what_is_not_there_at_the_press_is_not_held` and
+`fast_input_does_the_same_as_slow_input`, and for tables, in
+runtime/batches/tables.rs beside it, `a_press_on_a_row_is_for_the_one_that_was_seen`,
+`a_range_goes_to_the_row_that_was_seen`,
+`a_press_on_a_name_is_for_the_column_that_was_seen`,
+`a_row_or_a_name_that_is_not_there_at_the_press_is_not_held` and
+`a_release_leaves_only_the_row_that_was_seen`. **tested**; no test runs
+the lines of the run loop that pass on what became of a picture.
+
+**D7n. A window outlives a shortage of memory.**
+If a window grows and there is no memory for a picture of the new size, it
+stays and its program goes on. The last picture stays, with padding beside
+it, until one of the new size comes. The client gives its old buffer back
+first, as there may be room for one only. After a refusal it asks again a
+quarter of a second later, or at once if the size changes again. No key or
+click is needed for that. A picture, a title or a change of the text input
+that is refused for a reason that passes does not end the program either.
+All this holds for Suzuri, C programs, the parts of the shell and Kami
+apps, also for a Kami window beside the main one.
+`windowd` sends `Redraw` when its own reason for refusing a picture is
+gone: the seat is back, the window is no longer covered, there is room for
+its copy, or the client has its role again. A window that was never on
+screen gets it too, as it would not appear otherwise. Each of the two kinds
+of refusal, no memory and no seat, is logged at most once for a launch, so
+that no program can fill the log with it.
+In Kami a refused title does not hold the picture back: that one goes with
+the old title. A picture counts as seen only if `windowd` took it (D7l).
+A program still ends if its connection is broken or if it gets no memory
+for its own data. A Kami app also ends if there is no memory at the start,
+before it has a window, or if the kernel has none to watch the main window
+or the connection to `appd`, or for a message to `appd`. If there is none
+to watch a window beside the main one, only that window closes.
+*Why:* memory can be short for a moment only, and a program that ends takes
+unsaved work with it.
+*Where:* `refused` and `Retry` user-std/sumi-window/src/lib.rs;
+`Window::prepare_count`, `Window::tried` and `Frame::offer` transport.rs
+beside it; user-std/windowd/src/client.rs, render.rs, owed.rs and
+leaving.rs; in Kami `draw` user-std/kami/src/runtime/draw.rs,
+`Surface::pump` auxiliary.rs beside it, and `Broker::wait`, `Broker::pump`
+and `run` user-std/kami/src/runtime.rs.
+*Checked by:* `a_window_outlives_a_shortage_of_memory`,
+`a_broken_connection_still_ends_the_window`,
+`a_retry_wakes_the_program_once_and_never_spins` and
+`a_refused_request_never_holds_a_picture_back` (`sumi-window`);
+`a_refused_buffer_leaves_the_window_as_it_was`,
+`a_shortage_is_said_once_for_each_launch`,
+`a_window_hears_of_the_seat_whether_it_was_on_screen_or_not`,
+`a_redraw_waits_until_a_picture_would_be_taken` and
+`a_refused_copy_waits_for_its_pages` (`windowd`);
+`what_is_refused_for_a_while_neither_ends_the_app_nor_holds_up_the_rest`
+and `an_error_that_does_not_pass_still_ends_the_app` (`kami`). In the
+`terminal-hd` boot a terminal gets no memory for a picture of the whole
+screen, still takes keys, and shows the picture once there is memory. In
+the `terminal` and `terminal-hd` boots a C program opens its window while
+another console is in front. In the applications check the main window of an
+installed Kami app gets no memory for a bigger picture. It gets the memory
+back without an event, and the picture comes. **tested**, with gaps: no boot
+shows this for a Kami window beside the main one, or for a Kami program
+without a broker. No test refuses memory to a C program or to a part of
+the shell.
+
+**D7o. A title cannot break the frame.**
+A program chooses the title of its window, and `windowd` draws it in the
+frame, which belongs to `windowd`. A title there has at most 128 bytes, no
+control characters and no marks for the direction of text (`title_char`).
+`SetTitle` refuses any other. When a window is created, a longer title is
+refused. Such a character becomes U+FFFD there, and the end is cut if that
+makes the title too long: a refusal would keep the program from starting.
+Kami leaves such characters out and cuts the end before it sends a title.
+*Why:* a title that turns the direction of text or breaks the line could
+make a window look like another one.
+*Where:* `title_char`, `MAX_TITLE_BYTES` and `SetTitle`
+crates/sumi-proto/src/window.rs; `clean` user-std/windowd/src/caption.rs,
+called where client.rs beside it makes a window; `caption`
+user-std/kami/src/view.rs.
+*Checked by:* `a_character_that_breaks_the_caption_is_replaced` and
+`a_title_that_grows_keeps_its_limit` (`windowd`), and
+`a_title_from_outside_does_not_stop_the_app` (`kami`);
+`title_updates_are_negotiated_and_bounded` (`sumi-proto`) refuses such a
+`SetTitle`.
+**tested**.
+
+**D7p. An open `Dialog` has all input of its Kami window.**
+As long as a `Dialog` is in a window, no click, wheel, key, shortcut,
+command or dropped text reaches what is outside it, also not from the batch
+of input that opens it. Of several dialogs the last one in the window has
+the input. One exception: if typing in a field opens the dialog, letters of
+the same batch still go to that field. While one is open in the main
+window, the app gets no file: not from Super+O, not one picked before the
+dialog opened, and not one that the desktop brings. The file that the app
+was started to open does come, as that is before the first window.
+It does not hold back what is not input for an element: Super+S, a request
+to close, and a call of an exported action reach the app. The description
+of the window says `disabled` of what is behind, and `not possible now` of
+an exported command that only something behind takes. The other windows of
+the app work as before.
+*Why:* a person answers a question about what the window shows. If a quick
+click or another file changed that meanwhile, the answer would be for
+something else.
+*Where:* `Tree::modal`, `active`, `under` and `traverse`
+user-std/sumi-ui/src/lib.rs; `Scene::open_dialog` user-std/kami/src/lib.rs;
+`Scene::there` seen.rs and `Scene::button`, `invoke` and `possible` menu.rs
+beside it;
+`Scene::takes_document` and `Scene::hand_over` runtime.rs and
+`Target::current` runtime/drag.rs beside it.
+*Checked by:* the tests in user-std/kami/src/runtime/batches/dialogs.rs,
+such as `no_click_gets_behind_a_dialog`,
+`the_wheel_and_the_keys_stay_in_the_dialog`,
+`a_dropped_text_does_not_get_behind_a_dialog`,
+`no_other_document_comes_while_a_dialog_is_open`,
+`a_file_is_not_read_while_a_dialog_is_open` and
+`what_a_dialog_takes_is_possible_whatever_is_selected_behind_it`; and
+`fast_input_does_the_same_as_slow_input`. **tested** on the host. No test
+runs the run loop, which asks `takes_document` at Super+O and hands over
+every file with `hand_over`, and no boot shows a `Dialog` yet.
+
+**D7q. A field does not change a text that it cannot show whole.**
+A Kami field takes every text from its app and keeps it as it is. Only what
+it draws differs: U+FFFD for control characters and marks for the direction
+of text, and the beginning with `…` if that would be more than 4096 bytes.
+A field that shows `…` is read-only, for keys, paste, undo and `on_text`.
+Copy gives the text itself. A selected text with a control character is not
+cut, as the field would refuse it in a paste.
+*Why:* a name or a note can come from anywhere. It must not end the app,
+and the app must not get back less than it gave without anybody seeing it.
+*Where:* `Field` and `Tree::is_cut` user-std/sumi-ui/src/edit.rs;
+`Controls::add` user-std/kami/src/lib.rs; `Scene::may_cut` menu.rs beside
+it, which `Responder::new` runtime.rs beside it asks too.
+*Checked by:* `a_field_takes_every_text_and_changes_none`,
+`a_field_with_odd_characters_is_edited_like_any_other` and
+`the_rest_of_a_cut_text_is_selected_as_one_letter` (`sumi-ui`);
+`a_field_keeps_what_it_cannot_show` and
+`what_a_field_cannot_take_back_is_not_cut` (`kami`). **tested**
+
+**D7r. What is selected in a table is in the table.**
+After every update of a Kami window the app's `picked` of each `Table` in it
+has only keys of rows that are in that table, also as the row that the keys
+go on from and as the start of a range. This includes rows that go because
+of what is selected in another table, and an app that selects a row that is
+gone each time it builds its window: after 9 builds Kami takes the key out
+and does not build again. Rows that come back are not selected again. Kami
+updates a window before each key, click and command in it, so these find no
+row in `picked` that is gone.
+*Limits.* `picked` can still have rows that are gone:
+- while its table is not in the window, as on another tab or with "Loading…"
+  in its place. Kami leaves it alone, as a table on a tab has to keep what
+  is selected. An app that shows something else in the place of a table
+  empties `picked` itself: **convention**;
+- in the function that builds the window, the first time after rows went;
+- in the handler that takes rows away, after it has done so;
+- in a second window that uses the same `picked`, until the window with the
+  table is made again;
+- in what Kami calls without an update before it: `App::on_background`, both
+  the function that prepares a job and the one that takes its result,
+  `on_export`, `on_event`, `on_close`, `can_close` and exported actions. For
+  a table in an additional window also `on_document`, as only the main
+  window is updated before that.
+
+So an app takes the keys in the handler of the click or command and gives
+them to the job, and two tables do not share a `picked`, as each would take
+out the other's keys: **convention**.
+*Why:* a command such as "Delete" is for all that is selected, and nothing
+may be done with rows that a filter hides or that are gone. Rows that are
+only scrolled out of view stay selected.
+*Where:* `Scene::update` user-std/kami/src/lib.rs; `Scene::drop_gone_rows`
+tables.rs beside it; `Scene::has_item` and `present` menu.rs and `Scene::key`
+runtime.rs beside it; `Tree::picked_gone`, `picked` and `is_picked`
+user-std/sumi-ui/src/table.rs. See
+[rows and clicks](internals/kami/rows-and-clicks.md#rows-that-go).
+*Checked by:* `rows_that_go_are_not_selected_any_more`,
+`rows_that_go_with_a_selected_one_are_not_selected_any_more` and
+`an_app_that_selects_a_row_that_is_gone_again_and_again_does_not_hang`
+user-std/kami/tests/tables.rs; the tests in rows.rs beside it, such as
+`a_menu_opens_only_for_a_row_that_is_still_there_and_selected`,
+`a_key_is_for_the_rows_that_on_key_has_left` and
+`a_lead_or_an_anchor_that_is_gone_is_taken_out_too`;
+`linked_tables_give_the_app_no_row_that_is_gone`
+user-std/kami/src/runtime/batches/linked.rs. **tested** on the host. The
+limits have no test, and no table was tried on a desktop.
 
 **D8. Only `logind` sets a screen's mark or user, through its ticket on the marks connection, and `dispd` shows `■ admin` itself while its admin box is up; a console never can.**
 `dispd` decides what a connection may do by how it was opened (N10, as D6): an open of `""` on its `outgoing` (`/svc/display`) is a screen connection, which may attach one screen and send its damage; `SetMark` and `SetUser` there are `AccessDenied` (`from_error(Error::AccessDenied)`, ruling H4). The marks node is a `NODE` open of `marks` on `outgoing`, which only its supervisor can send (N8); `init` binds it at `/admin/display/marks`, and only an open of `""` on it is a marks connection. Any other open is `NOT_FOUND`. On the marks connection `SetMark { ticket, mark }` and `SetUser { ticket, name }` name a screen by its ticket: 16 bytes from `random_get`, new each time a screen attaches and given only to its program in `Attached`; a ticket no attached screen has is `NOT_FOUND`, and a screen's ticket, mark and user end with its connection. The status row shows the mark (`■ login`, `■ admin`) and user of the screen in front, and nothing else sets them. On the desktop screen (F6), while the login gate holds it, `dispd`'s login-screen bar takes the status row's place and shows `■ login` by the same `State::mark` (phase 9.11 K1, V03-1). No view in any shipped or test configuration keeps `/admin/display/marks` but `logind`'s (plan 7d Task 4) and the consoles boot's `termtest`, its stand-in; `privd` does not keep it (plan 7d Task 5, a departure from the brief's view, for least authority): while `dispd`'s admin box (A7) is shown on a screen, `dispd` itself shows `■ admin` there (`screen N mark admin`) and puts the screen's own mark back when the last box closes; a console hands its ticket only to `/admin/login`, with its session (`AttachConsole`). `logind` sets `login` while a console's login dialogue runs, `none` when a session starts, the screen's user to the user logged in (`dispd` logs `screen N user NAME`), and clears the user when the session ends; it sends them on a marks connection it opens without waiting (a pipelined open), so a slow or restarting `dispd` never stalls a dialogue. Departure from the spec (ruling H24): spec §6.2 point 7 asks for a handle that names the screen and that the console can only pass on; the kernel gives no way to tell which object a handle passed back names, so the ticket is bytes. The property holds: a console has no marks connection, so it cannot use its own ticket, and nobody can name another screen without its 128 random bits. A ticket is new at every attach, so after a `dispd` restart the holder's ticket names no screen and the screen's mark is lost until the holder learns the new ticket: since plan 7d Task 4 (ruling K20) a console that attaches again sends `Reticket { console, old, new }` to `/admin/login` (`consoled` logs `new ticket handed to /admin/login`), and `logind` takes the new ticket on any `/admin/login` connection (a reticket comes on a fresh one) only with the console's old ticket, 128 secret bits only that console and `logind` know, then sets the mark and user again (task 4 review M1). Each login dialogue sets the screen's user to none when it starts, so after a `logind` restart the row no longer names the user of a session that is gone (final review M1).
@@ -1550,7 +1973,7 @@ Phase 7.7 Task 8, rewritten by phase 7.6 Task 1 (owner's ruling R4, closed). `pr
 *What it does not cover: what Linux leaves, by design* (owner's decision 1; ruling 76-C8 I2). The asker's **arguments** choose what runs: `sudo fude -c /tmp/evil` runs a file of `/tmp` as root one step down (`sudo /tmp/evil` itself is still refused: `RUN_AS_ROOT`'s program must be below `/bin/`, `/sys/bin/` or `/boot/`, A6), and with `remember=5m` on `run-as-root` in the shipped policy a second call within five minutes shows no box. The box shows the command line, not only the program (`run fude -c /tmp/evil as root`, `box_command`): the program and its arguments with every run of whitespace, in or between them, made one space (so padding cannot push the rest out of sight; fix round 1, review I2), at most `BOX_COMMAND_MAX` = 128 characters over the box's three rows (final fix wave, review I-B, ruling 76-T2b-cmd: what three rows of 56 hold besides `Unknown executable wants to run ` and ` as root`), fewer when the rows' breaks leave less room, so `as root` always shows: a longer line is cut and ends with `…`, and what was cut is not shown, so a cut box does not show everything that will run. A control character or a Unicode format character (category Cf: zero-width characters, bidi embeddings, overrides and isolates, the byte-order mark, tags; `box_hides`) in an argument is shown as `�` (`BOX_MARK`, U+FFFD), so a right-to-left override or a zero-width space cannot make the box show another command than the one that runs (ruling 76-final-B; before, a control character was `BAD_MESSAGE` and a format character passed); in the program, which the log names, it is `BAD_MESSAGE` before any box. The asker's **streams** (`fd:0`–`fd:2` and the `tty`) are the program's: `… | sudo fude` runs, as root, whatever the asker's stream feeds the shell, and the box says only `run fude as root`. The asker's **working directory** reaches the program as a path, resolved in the system's view and not checked (`sudo ls` from a home root cannot enter fails as on Linux: `ls: .: permission denied`, status 1). A **`TZ`** that names no file reaches it. That is all, as on Linux: the arguments and the streams choose what the root program does; the directory and the `TZ` reach it; no view, no other variable, and no file of the asker's choosing besides what the arguments, the streams and the directory name.
 *For whoever writes the next broker.* A service that starts a program with more authority (another identity, more handles) than the party that chose its arguments must give it a view of its own making (never the asker's), an environment of its own making, mark the start (`CommandExt::secure`), and give the program its own `/sys` as `sys`; and it must build the start-up message itself, never pass the asker's bytes on. One alone is not enough: the mark without `sys` loads nothing, `sys` without the mark is not used, the mark without the view leaves the children to the asker, and the view without a fresh environment leaves `PATH` and `HOME` to point into `/tmp`.
 *Why:* the admin box asks the user about one command line (`run fude -c id as root`). If the asker's view or environment could put other code into that program or the programs it starts, a password typed for the image's `id` would run code chosen by neither the box's line nor the arguments; any program of the session can call `sudo`. What runs is what the arguments and the asker's streams choose, as on Linux; the box shows the start of the command line, not a promise about all of it.
-*Where:* `root_environment`, `tz_is_a_rule`, `RootAccount`, `KEPT_VARIABLES`, `box_command`, `BOX_COMMAND_MAX`, `box_hides`, `BOX_MARK`, `Wanted::run_as_root`, `strip_ld`, `startup_parts`, `StartupParts` (it has no flags) user-std/privd/src/lib.rs; `Shared::run_as_root`, `Shared::root_view`, `Shared::root_account`, `Shared::names_in` user-std/privd/src/program.rs; `KEEP`, `OPTIONAL`, `VIEW_QUOTA_PAGES`, `keeps` crates/sumi-config/src/session_view.rs; `privd`'s `ns` in user/conf/services.conf and user/testconf/login.conf; `FLAG_SECURE`, `FLAGS`, `Startup::flags` crates/sumi-proto/src/startup.rs; `CommandExt::secure` in `third_party/rust-std-sumi/files/std/src/os/sumi/process.rs` and `Command::set_secure`, `spawn` in `…/sys/pal/sumi/process.rs`; `Posix::mark`, `Posix::road`, `image_path`, `Road`, `Posix::open` (`through_sys`), `Posix::map_file` user-std/sumi-posix/src/calls.rs; `File::through_sys` user-std/sumi-posix/src/fd.rs; `Sumi::open_on`, `Sumi::dir_request` user-std/sumi-posix/src/sys.rs; `begin`, `Vector::build` user-std/sumi-posix/src/start.rs.
+*Where:* `root_environment`, `tz_is_a_rule`, `RootAccount`, `KEPT_VARIABLES`, `box_command`, `BOX_COMMAND_MAX`, `box_hides`, `BOX_MARK`, `Wanted::run_as_root`, `strip_ld`, `startup_parts`, `StartupParts` (it has no flags) user-std/privd/src/lib.rs; `Shared::run_as_root`, `Shared::root_view`, `Shared::root_account` user-std/privd/src/program.rs; `names_in` user/sumi-rt/src/ns.rs; `KEEP`, `OPTIONAL`, `VIEW_QUOTA_PAGES`, `keeps` crates/sumi-config/src/session_view.rs; `privd`'s `ns` in user/conf/services.conf and user/testconf/login.conf; `FLAG_SECURE`, `FLAGS`, `Startup::flags` crates/sumi-proto/src/startup.rs; `CommandExt::secure` in `third_party/rust-std-sumi/files/std/src/os/sumi/process.rs` and `Command::set_secure`, `spawn` in `…/sys/pal/sumi/process.rs`; `Posix::mark`, `Posix::road`, `image_path`, `Road`, `Posix::open` (`through_sys`), `Posix::map_file` user-std/sumi-posix/src/calls.rs; `File::through_sys` user-std/sumi-posix/src/fd.rs; `Sumi::open_on`, `Sumi::dir_request` user-std/sumi-posix/src/sys.rs; `begin`, `Vector::build` user-std/sumi-posix/src/start.rs.
 *Checked by:* host tests. The view: sumi-config's `session_keeps_sys_and_bin` (moved from `logind`: `logind`'s `ns` covers `KEEP` in both configurations) and `privd_view_covers_the_session_keep_list` (every `KEEP` path is at or below a path of `privd`'s `ns` in both, and `/svc` is kept whole; with `privd`'s old `ns` it failed, `/svc/privilege is not in privd's view`), `privd_is_configured`. The environment: privd's `root_environment_is_reset` (an asker's `PATH=/tmp/x:/bin HOME=/tmp/h TERM LANG LC_ALL TZ=CET-1 COLORTERM EDITOR LD_PRELOAD FOO` gives exactly `TERM`, `LANG`, `LC_ALL`, `TZ`, `PATH=/bin:/usr/local/bin:/usr/bin`, `HOME=/home/root`, `USER`, `LOGNAME`, `SHELL`, `SUDO_USER`, `SUDO_UID`, `SUDO_GID`; a `TZ` that is no rule is dropped, `/etc/localtime`, `/x`, `:/x`, `.z`, `:.z`, `./z`, `z.z`, `junk`, `Europe/Amsterdam` and `:UTC` among them (kept, the first check failed it in fix round 1 and the rule check failed `junk` in Task 3); `CET-1`, `UTC`, `<+03>-3`, `EST5EDT` and the rules with dates and times (`CET-1CEST,M3.5.0,M10.5.0/3`, `<-03>3<-02>,M3.5.0/-2,M10.5.0/-1`) stay; no home gives `HOME=/`), `strips_every_ld_variable` (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `LD_DEBUG`, `LD_`, an empty value and a name given twice all go; `ld_preload`, `XLD_PRELOAD` and the like stay, in order), `root_environment_has_no_ld_variables`, `askers_flags_are_not_passed_on` (the asker's message with the mark and without it read the same). The box: `box_shows_the_command_line` (a 120-character `fude -c 'cd /tmp && tar …'` shown whole, which the 24-character cut failed; a long argument cut with `…`; every shape of words and lengths up to 200 shown whole in the three rows with the longest program, `as root` last; since fix round 1 a padded `id<20 spaces>; /tmp/evil` shows `fude -c id ; /tmp/evil`, which the version that kept the spaces failed, and other whitespace and empty arguments go too), `box_marks_controls_and_format_characters` (each Cf range and C0, DEL and C1 shown as `�`: `cat /tmp/\u{202e}txt.exe` shows `cat /tmp/�txt.exe`; it failed with only controls marked), `wanted_from_requests` (`\x1b` in an argument is marked, in the program `BAD_MESSAGE`). The mark: sumi-proto's `startup_v3_round_trips_flags`, `startup_v2_still_decodes`, `unknown_flag_bits_refused`; sumi-posix's `secure_sets_at_secure`, `secure_static_start_sets_at_secure`. The image through `sys`: `secure_opens_the_image_through_sys` (28 cases of road and path), `secure_without_sys_fails_closed`, `unmarked_start_ignores_a_sys_handle`. Code from `sys` only: `secure_maps_code_only_from_sys`. Taking a lock out by hand turns these red: `mark` doing nothing fails the three `secure_…` tests of the road and `secure_sets_at_secure`; a road that is always the view fails the same three; an identity `strip_ld` fails the two strip tests. `selftest`'s `startup_message` (services boot) shows a message's flags byte reaching a child as sent.
 The fude-sudo boot (`fude-libs`' second half since phase 7.6 Task 8) shows the results. Phase 7.7's steps: `LD_PRELOAD=/sys/lib/libshout.so sudo cgreet` and `LD_LIBRARY_PATH=/sys/lib/second sudo cgreet` answer `s1.out`, `s2.out: cgreet: first 5 uid 0`; `stacktest secure` (`s3`, `s4`, `s6` to `s9`) and `stacktest secure-nosys` (`s5`: `Error loading shared library libgreet.so: Permission denied (needed by /bin/cgreet)`, `exit 127`) tell the mark and `sys` apart in a view of its own making; `stacktest secure-sudo` hands `sudo` that made view and gets `s10.out: cgreet: first 5 uid 0`. With the three locks taken out they answered `preloaded` or `second` (phase 7.7 Task 8's report), and xtask's `fude_libs_tells_the_locks_from_the_window` walks the script over those lines: it never completes. Phase 7.6 Task 1's steps, after a `Forbid` of any `checker` line holding `fake` or `s12.out: made`: `stacktest sudo-view-id` runs `sudo fude -c id` in a view whose `/bin` is a folder holding `cfake` (it prints `fake: <its name>`) as `id`: `s11.out: uid=0(root)`; `stacktest sudo-view-file` runs `sudo cat /tmp/x` in a view whose `/tmp` holds an `x` saying `made`: `s12.out: real`; `PATH=/tmp/p:/bin sudo fude -c id`: `s13.out: uid=0(root)`; `HOME=/tmp/h sudo fude`, interactive, whose `/tmp/h/.config/fude/init` would write `s14f.out: fake`: `s14.out: /home/root`, `s14s.out: 0`; `cd ~; sudo ls`: `s15.out: ls: .: permission denied`, `s15.out: 1`. With Task 1's view and environment taken out of `run_as_root` by hand, the same boot answered `s11.out: fake: /bin/id`, `s12.out: made`, `s13.out: fake: /tmp/p/id`, `s14f.out: fake` and `s14.out: /tmp/h`, and `s15.out` the same two lines (Task 1's report); `fude_libs_tells_the_locks_from_the_window` walks the script over each of those lines: the first four fail it at once (forbidden), the last never completes. Not run by any test: `privd` refusing a run because `/sys` cannot be opened or the view cannot be derived (its view always has both); a program or library with a run path (`DT_RUNPATH`, `$ORIGIN`: none is built; by reading musl's `fixup_rpath` and by `secure_maps_code_only_from_sys`); `privd`'s strip in a boot (the mark gives the same answer); a root account that cannot be read (`HOME=/`, by `root_environment_is_reset` and reading `Shared::root_account`). **tested**; those four **convention**
 
@@ -2564,7 +2987,8 @@ covers rescan and O2 covers power.
 *7F image creation (D13, D16).* [xtask](../xtask/src/kura.rs)
 writes a new persistent `kura-image --run` image with
 `Pool::format_fresh_install` by default. No local account file is
-read. The fresh image holds `etc/console.conf`, no account files,
+read. The fresh image holds `etc/console.conf` and `etc/models.toml` (the
+language models `llmd` may ask, AI1; no secret; only `--run` puts it there), no account files,
 no `service/accountd` and no provisioning boundary. `--first-boot`
 also explicitly requests this state. On a new development run image
 `--seed-accounts` instead requires a nonempty local account source.
@@ -3236,7 +3660,8 @@ configure grant: `net0 taken down`, `net0 taken up` and a new lease),
 lease`, and a lease again). `net sockets` on a plain connection says `no
 open sockets` while other programs have some, and `net sockets -a`
 (`net.sockets`, granted) lists those of `dnsfake`, `httpfake` and
-`ncpeer`, and since phase 12 part B those of `tlsfake`. The x86 login boot showed all of it, and so did the aarch64 one
+`ncpeer`, and since phase 12 part B those of `tlsfake`. Since assistant round 1
+the boot has `llmfake`'s too, and both architectures listed it on 24 December 2026. The x86 login boot showed all of it, and so did the aarch64 one
 once its machine had the card. Later that day, with the final code (`9c132226`), the
 login boot of both also ran `net static net0 10.0.2.15/24` and `net dhcp net0`,
 each behind its admin box: `net0 reconfigured`, `No route to host` for a ping to
@@ -3856,8 +4281,8 @@ without the blocks. In every view the files' modes protect them: everyone
 reads them, root changes them. A service that uses TLS keeps
 `/sys` and all of `/etc` in its `ns` line. `/etc/certs` alone is refused when
 the configuration is read, because it lies inside a path that `kurafsd`
-serves. No shipped service uses TLS today, and nothing checks that one which
-does keeps `/etc`.
+serves. The one shipped service that uses TLS is `llmd`, whose `ns` line
+`llmd_is_configured` (sumi-config) pins; nothing checks this for another.
 
 *Why* — a program that cannot see the folders refuses every secure
 connection (NET12). That is safe, and useless: the network without the
@@ -3875,7 +4300,179 @@ console session and of `appd` hold all that `only net` keeps),
 `a_narrowed_view_keeps_what_the_shells_own_view_has` (fude).
 *Status* — **tested** for `only net`, on the host and in the `fude-net` boot of 23
 December 2026 on x86 and aarch64: a page came with an authority that an admin
-had added, and was refused once it was blocked. **convention** for a service.
+had added, and was refused once it was blocked. For `llmd`'s view, on the host, and in the
+`fude-net` boot of 24 December 2026 on both: `llmd` read the authorities and refused a server
+that none of them vouches for.
+**convention** for any other service.
+
+## 19. Models (assistant round 1)
+
+`llmd` serves `/svc/llm`. It puts a question to a language model on a server and
+gives the answer back in pieces. `ask`, the command line tool of the assistant Kokoro, uses
+it through the framework `sumi-ai`. "The guest boots" below are those of 24 December 2026, on x86
+and aarch64, with the code of `e751a628`: part 10 of `FUDE` in `xtask/src/net_tools.rs`, and the
+`ask` line in `xtask/src/desktop/login.rs`. The place in `Ask`, the reasons in the list and the
+second answer for a user came later that day. The steps `n54.out` to `n63.out` of `FUDE` showed
+them on both, with the code of `f0c657ee`.
+
+**AI1. `llmd` connects only to servers in `/etc/models.toml`.** A client names a model,
+and never an address. `llmd` looks at the file at each question and reads it again if its
+size or the time of its last change is another one, so a server that an administrator took
+out gets no further question. If the file cannot be read as a whole, no model can be asked,
+and what it listed before is not used. An entry with a mistake cannot be asked and leaves the
+others alone. Whoever asks for the list is told why, in words that quote nothing of the file but
+a name that is allowed. A redirect is not followed: it is a failure, since it could name a server that
+is not in the file. A name in an address is looked up, and any address that `dnsd` gives for
+it is used. For `https` the server must then prove the name (NET12). This is a rule of
+`llmd`'s own, and not of `netd`'s: a program with `/svc/net` can still connect anywhere,
+to a model too.
+
+A client that has told a person where a model runs sends that place along, as `ask` does. If the
+entry has another place by then, or is no longer on this computer, or now is, `llmd` refuses the
+question with `CHANGED`, before a worker exists that could send it. `llmd` compares the words in
+`place`, and not the address: an administrator who changes only the address is not noticed.
+
+An entry can leave out what the server calls its model. Then `llmd` first asks the same
+server for its list, under the same rules and with no word of the question. The question is
+sent only if the list names exactly one model.
+
+`ask` tells the person the model and its place before it sends a question, and sends both along.
+If the line cannot be written, or the list does not have the model, no word of the person's
+leaves `ask`.
+
+*Why* — people send their questions, logs and files to a model. Only an administrator
+decides whom they can reach through the service. And a person who read "this computer" must not
+have asked another one.
+*Where* — `List::parse` and `List::find` in `user-std/llmd/src/models.rs`;
+`ModelsFile::now` in `user-std/llmd/src/file.rs`; `Questions::ask` in
+`user-std/llmd/src/questions.rs`, which gives a worker its `Entry`, and `is_at` there; `answer`, `only_model`
+and `refused` in `user-std/llmd/src/worker.rs`, which connect to that entry's addresses and
+take each status but 2xx as a failure.
+*Checked by* — host tests (llmd) `questions_go_below_the_address`,
+`one_bad_entry_leaves_the_others`, `the_file_is_read_when_it_has_changed`,
+`a_file_that_cannot_be_read_has_a_reason`, `a_model_that_cannot_be_asked`,
+`a_name_that_is_none_is_not_repeated`, `the_weightiest_trouble_is_told`,
+`the_question_is_sent`, `a_failure_names_the_place` and
+`without_one_model_nothing_is_asked` (one of the answers in each is a redirect), and
+`a_model_without_a_name_is_the_servers_only_one`. For the place:
+`a_changed_place_is_refused_before_anything_is_sent`,
+`a_model_on_this_computer_is_announced_by_its_name`; (sumi-ai)
+`an_announced_model_carries_its_place`; (tools, `ask`) `ask_passes_the_place_it_announced`,
+`a_changed_place_sends_nothing_and_says_so`, `a_question_whose_line_cannot_be_said_stays_here`,
+`a_question_for_a_model_not_listed_stays_here`; and, for the guest, `asktest place` in `FUDE`.
+*Status* — **tested** on the host. The guest boots asked the servers in the file by their names,
+also one whose model `llmd` had to look up. After an administrator had changed the place, a
+program that knew the old one was refused, and its question did not reach the server.
+No boot has a redirect. That `llmd` has no other way to connect holds by
+the code: only `worker.rs` makes a connection. **convention**.
+
+**AI2. Without HTTPS no question and no answer leaves the computer, except to 10.0.2.2
+where an administrator allowed it.** `llmd` uses `http` only if two things are true. The
+host is `localhost`, in 127.0.0.0/8, or exactly 10.0.2.2. And the entry says
+`plain_http = true`. Every other `http` address is refused, whatever the entry says, before
+any connection. 10.0.2.2 is how a guest of QEMU sees the computer that QEMU runs on. `llmd`
+cannot tell whether it is in QEMU. On a real network the address can be a stranger's, so the
+entry is never there by default: only `kura-image --run`, which makes disks for QEMU, writes
+it. A model at 10.0.2.2 is shown as on another computer. `localhost` is always 127.0.0.1: `dnsd` answers it itself,
+before `/etc/hosts` and any server. For `https`, whom to trust is read again for each question
+(NET12), and nothing is sent before the certificate was accepted.
+
+What still leaves without encryption is the server's name: in the question to a DNS server,
+and at the start of the TLS connection. A server on this computer can pass a question on, and
+`llmd` cannot know that.
+
+*Why* — on the way, a question without encryption can be read by anyone, and an answer
+changed.
+*Where* — `read_entry`, `is_here` and `QEMU_HOST` in `user-std/llmd/src/models.rs`;
+`answer` and `Sockets::trust` in `user-std/llmd/src/worker.rs`; `run_etc_files` in
+`xtask/src/kura.rs`; `Resolver::local` in `user-std/dnsd/src/resolver.rs`.
+*Checked by* — host tests `plain_http_is_for_this_machine_and_the_qemu_host`,
+`here_is_only_this_computer`, `nobody_to_trust_means_no_connection` (llmd),
+`only_the_run_disk_names_the_mac` (xtask), `localhost_and_dotted_quads_answer_at_once`
+(dnsd). For the guest: `ask -m plain` and `ask -m badcert` in `FUDE`. By `a_wrong_answer_never_passes`
+(xtask) the boot fails without either refusal, without the server's alert, or if a question reached
+the server with the bad certificate.
+*Status* — **tested** on the host for which addresses are refused. That nothing is sent to a
+server with a bad certificate is **tested** on the host for `sumi-tls` (NET12), and for `llmd` in
+the guest boots: `badcert` was refused, the server got the alert `UnknownCA` and no question, and
+`plain` was refused.
+
+**AI3. Of what runs for a user, only console sessions, desktop terminals and what `privd`
+starts as root have `/svc/llm`.** What a shell starts there has it too, unless `only`
+narrows it: `only net` does not give it. No other application that the desktop starts has
+it. Its view starts empty, and it cannot ask for the path. `appd` has the path in its own
+view, only to pass it on to a terminal. Of the services that `init` starts, only `logind` and
+`privd` have it, because they keep `/svc` whole for the views that they make. Whoever has the
+path may ask every model in the file. The user's id decides nothing but the share: two answers
+at a time, three workers with those of cancelled answers, 16 connections, 512 KiB of questions
+that are being sent. In all there are four workers, so one uid always leaves
+one for others. What `sudo` starts counts for root, so an administrator can take all four.
+
+*Why* — a model costs time and sometimes money, and gets whatever it is asked. An
+application that can read a person's documents should not be able to send them away because it
+was opened.
+*Where* — `KEEP` and `DESKTOP_VIEW` in `crates/sumi-config/src/session_view.rs`; `VIEW` and
+`ORDINARY` in `user-std/appd/src/terminal.rs`; the views of other applications in
+`user-std/appd/src/files.rs`; `NETWORK` in `fude/src/narrow.rs`; `Llmd::open` in
+`user-std/llmd/src/program.rs`; `Slots` and `Waiting` in `user-std/llmd/src/slots.rs`.
+*Checked by* — host tests `llmd_is_configured` and
+`the_desktop_view_is_a_sessions_and_two_nodes_more` (sumi-config), `only_a_terminal_gets_the_model`
+and `desktop_terminal_view_keeps_the_network` (appd), `two_answers_a_user_and_four_in_all`,
+`one_place_stays_for_others`, `stopping_again_and_again_leaves_a_place_for_others` and
+`questions_being_sent_are_counted` (llmd). For the guest: `only net -- ask hello` in `FUDE`, and two
+answers of one user with a third refused (`n55.out` to `n59.out`).
+*Status* — **tested** on the host for the lists of paths and the shares. That `appd` makes a
+terminal's view and those of other applications from these lists is **untested** on the host:
+`files.rs` and `desktop.rs` build only for Sumi. In the guest boots `ask` reached `llmd` from a
+console session and from a desktop terminal, and not under `only net`. A user's third answer was
+`BUSY`, and after one of the two had ended the next question was answered. Two
+users at once are **untested** in a guest. That another application
+does not reach it is **untested** in a guest.
+
+**AI4. No question, no answer and no words of a model's server are logged.** For each answer
+`llmd` logs one line: the model's name, the bytes of the question and of the answer, the
+seconds, and `whole`, `cut short`, `cancelled` or `failed`. It also logs why the file of models
+cannot be read, which quotes nothing of the file, and troubles of its own.
+What a server says about a failure goes to the client that asked, and to nobody else. `sumi-ai`
+logs nothing, and `ask` only prints. No error that `sumi-ai` makes itself quotes a word of the
+conversation. `Failed` can have a server's words. `llmd` stores no conversation: it drops a
+question when it is answered or ended.
+
+*Why* — the log is kept, and is read by others than the person who asked.
+*Where* — `Running::line` in `user-std/llmd/src/questions.rs`; every `debug_write` and
+`debug_format` in `user-std/llmd/src/program.rs`. Whatever `llmd` prints, and the message of a
+panic, goes to the log too, from any of its files. So nothing there may print, or panic with, a
+text from outside.
+*Checked by* — host test (llmd) `the_log_tells_how_an_answer_ended` (the whole line, also
+for a failure with words of a server's). For the guest: four forbidden texts of `llmd`'s log in
+`FUDE`, pinned by `llmd_logs_no_words` (xtask).
+*Status* — **tested** on the host for the line of an answer, and in the guest boots, whose log had
+none of the four texts. That no other line of `program.rs` has such words, and that
+nothing prints one or panics with one: **convention**. That no error of `sumi-ai` quotes the
+conversation: **convention**.
+
+**AI5. Login and the desktop never wait for `llmd`.** A session's view, and the desktop's,
+keep `/svc/llm` only if it is bound when the view is made. If it is not, the session starts
+without it, and `logind` or `init` logs that. A session does not get it later: the person logs
+in again, or opens a new terminal if `appd` has it. If `logind` or `privd` cannot look up what
+is bound, it logs that and goes on without `/svc/net`, `/svc/dns` and `/svc/llm`. (`init` and
+`appd` then leave nothing out: D7j.) No service depends on `llmd`, and `init` starts it again if
+it ends. Nothing connects to a model before somebody asks.
+
+*Why* — a model is an extra. A mistake in its service, or a server that does not answer, must
+not keep anybody from the computer.
+*Where* — `OPTIONAL`, `bound` and `bound_or_all` in `crates/sumi-config/src/session_view.rs`;
+`Logind::keeps` in `user-std/logind/src/session.rs`; `Shared::root_view` in
+`user-std/privd/src/program.rs`; `desktop_view` in
+`user/init/src/graphical.rs`; `Driver::terminal` in `user-std/appd/src/driver/desktop.rs`;
+`[service llmd]` in `user/conf/services-system.conf` (`restart = always`).
+*Checked by* — host tests `a_path_that_is_not_bound_is_left_out`,
+`a_failed_look_up_leaves_no_service_out`, `llmd_is_configured` (sumi-config) and
+`a_terminal_starts_without_the_services_that_are_not_there` (appd).
+*Status* — **tested** on the host for the views. A failed look-up in `logind` or `privd` is
+**untested**. On 24 December 2026 a build without `llmd` was tried once: `fude-net` on x86 and
+aarch64 and the desktop login on x86 passed, and `ask` said that there is no model service. No
+boot repeats this. An `llmd` that crashes or hangs is **untested** in a guest.
 
 ## Trust assumptions
 

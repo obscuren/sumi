@@ -140,22 +140,21 @@ fn elf_of(view: Handle, path: &str) -> Result<Handle, String> {
 }
 
 impl Logind {
-    /// The names in the directory `dir` of `logind`'s view (none if it cannot be read).
-    fn names_in(&self, dir: &str) -> Vec<String> {
-        let Ok((conn, _)) = ns::open(self.view, dir, 0, deadline_after(NS_NS)) else {
-            return Vec::new();
-        };
-        let names = ns::read_dir(conn, deadline_after(NS_NS))
-            .map(|entries| entries.into_iter().map(|(name, _)| name).collect())
-            .unwrap_or_default();
-        close(&[conn]);
-        names
-    }
-
     /// The paths a session's view can keep now: [`view::KEEP`] without the optional ones not
-    /// bound (each logged the first time).
+    /// bound (each logged the first time). If that cannot be looked up, a session starts without
+    /// any of these.
     fn keeps(&mut self) -> Vec<&'static str> {
-        let (kept, missing) = view::keeps(|dir| self.names_in(dir));
+        let bound = match ns::names_in(self.view, "/svc", deadline_after(NS_NS)) {
+            Ok(bound) => bound,
+            Err(s) => {
+                self.say(format_args!(
+                    "a session's view: cannot look up what is bound: {}",
+                    StatusName(s)
+                ));
+                return view::keeps(&[]).0;
+            }
+        };
+        let (kept, missing) = view::keeps(&bound);
         for &path in &missing {
             if self.missing.insert(path) {
                 self.say(format_args!("sessions' views lack {path} (not bound)"));

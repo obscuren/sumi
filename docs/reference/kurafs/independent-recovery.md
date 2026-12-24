@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "75329e0e897bcfe811c10faee28133906c89ea5b"
 sources:
   - user-std/logind/src/setup/tests.rs
   - user-std/dispd/src/state/tests/login.rs
@@ -402,6 +402,11 @@ AArch64. It refuses linked outputs and never copies into `run/`.
 | --- | --- | --- |
 | `kura.img`, 128 MiB | Development seed by default. `--first-boot` selects local setup. | Omitted |
 | `--run`, `run-disk.img`, 512 MiB | Local setup by default. `--seed-accounts` requires nonempty `conf/accounts.local`. | Included unless `--console` |
+
+A new `--run` image also has `/etc/models.toml`. It names one language model server, on port
+8081 of the computer that runs QEMU
+([where the file comes from](../assistant/models-file.md#where-a-file-comes-from)). No other
+new output of this command has the file.
 
 `--seed-accounts` conflicts with `--first-boot`. Both `--seed-accounts`
 and `--console` require `--run`. With no `--fresh` a usable existing

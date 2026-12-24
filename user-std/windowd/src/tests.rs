@@ -2,6 +2,7 @@ use super::*;
 mod chooser;
 mod family;
 mod interaction;
+mod kept;
 mod layers;
 mod manage;
 mod observe;
@@ -427,6 +428,37 @@ mod application {
         assert_eq!(s.register(&big, alloc).unwrap().buffer, 4);
         drop(s);
         assert_eq!(count.get(), 0);
+    }
+    #[test]
+    fn a_refused_buffer_leaves_the_window_as_it_was() {
+        let no_memory = sumi_proto::from_error(sumi_abi::Error::NoMemory);
+        let mut s = Surface::new(1, geometry());
+        let old = s.register(&buffer(), Ok).unwrap().buffer;
+        assert!(s.drawable());
+        s.geometry = Geometry::new((1280, 770), 800, 600).unwrap();
+        s.serial = 2;
+        // The old one is still held, but it has not the size of the window.
+        assert!(!s.drawable());
+        // One side alone does not make it fit.
+        for (w, h) in [(480, 600), (800, 300)] {
+            s.geometry = Geometry::new((1280, 770), w, h).unwrap();
+            assert!(!s.drawable());
+        }
+        s.geometry = Geometry::new((1280, 770), 800, 600).unwrap();
+        s.unregister(old).unwrap();
+        let big = RegisterBuffer {
+            width: 800,
+            height: 600,
+            ..buffer()
+        };
+        for _ in 0..3 {
+            assert_eq!(s.register(&big, |_| Err(no_memory)), Err(no_memory));
+            assert!(!s.drawable());
+            assert_eq!(s.buffer_usage(), (0, 0));
+        }
+        // The same window goes on once there is memory.
+        s.register(&big, Ok).unwrap();
+        assert!(s.drawable());
     }
     #[test]
     fn neighbour_presents_during_resize_pressure_and_all_copy_credits_return() {

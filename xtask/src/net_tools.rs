@@ -9,8 +9,10 @@
 //!   two scripts (`user/testprogs/scripts`) compare what `fetch` and `nc` did in the guest,
 //!   where the files are, and say what went wrong before they fail the boot.
 //!
-//! The other sides are `httpfake`, `ncpeer` and, for `https`, `tlsfake` in the guest, and the
-//! host's web server ([`crate::net::HostServer::http`]), which only the login boot reaches.
+//! The other sides are `httpfake`, `ncpeer`, for `https` `tlsfake`, and for `ask`, which `fude-net`
+//! has too, `llmfake` in the guest, and the host's web server ([`crate::net::HostServer::http`]),
+//! which only the login boot reaches. `asktest` asks `llmfake` too, through `llmd`, for what `ask`
+//! cannot show.
 
 use crate::qemu::{Protected, Step};
 
@@ -364,6 +366,10 @@ const fn out(text: &'static str) -> Step<'static> {
 
 const LIMIT: Step<'static> = Step::Within(ANSWER_S);
 
+/// Seconds that an answer that is broken off may take to give its place back. It takes
+/// milliseconds; what frees a place late takes `netd`'s 30 s for a closed connection, or minutes.
+const FREED_S: u64 = 10;
+
 const TLSFAKE_READY: Step<'static> = Step::Await {
     tag: "tlsfake",
     text: "tlsfake: ready",
@@ -395,6 +401,19 @@ const BOX: Step<'static> = Step::Expect {
 /// 9. An admin adds an authority with `sudo tee`, as the manual says, and then blocks it. `fetch`
 ///    follows both, also under `only net`, and `--ca-cert` does not get around the block. Here and
 ///    not in the login boot: `sessiontest` has neither pipes nor `only`.
+/// 10. `ask`, through `llmd`, of `llmfake`: whole answers, one whose letters are cut in two, a
+///    piped question, an answer that breaks off, a server with a bad certificate, an address that
+///    may not be used, and a view without `/svc/llm`. Ctrl+C on an answer without an end, between
+///    its lines and in a silence, frees its place. The awaited line of `llmd`'s shows that, and not
+///    the answer to the next question: a user has two places. A question that the
+///    server refuses before it has read it gets the refusal. A model whose name `llmd` first has to
+///    ask for answers like any other.
+///
+///    `ask -l` has the reason of the entry that cannot be used. Two answers of one user come at once,
+///    and a third is refused. When one of the two has ended, the next question is answered. `asktest`
+///    (`user-std/llmfake/src/bin/asktest.rs`) stops an answer in its silence, from another thread.
+///    Then an administrator moves the model: `asktest`, which read the list before that and asks
+///    after it, is told so, and the question goes nowhere.
 pub const FUDE: &[Step] = &[
     // The peers' failures, from before the login on ([`crate::NET_PEERS_FAIL_ON`]).
     Step::Forbid {
@@ -410,6 +429,10 @@ pub const FUDE: &[Step] = &[
         text: "tlsfake: FAIL ",
     },
     Step::Forbid {
+        tag: "llmfake",
+        text: "llmfake: FAIL ",
+    },
+    Step::Forbid {
         tag: "init",
         text: "httpfake crashed",
     },
@@ -420,6 +443,10 @@ pub const FUDE: &[Step] = &[
     Step::Forbid {
         tag: "init",
         text: "tlsfake crashed",
+    },
+    Step::Forbid {
+        tag: "init",
+        text: "llmfake crashed",
     },
     Step::Type("cd /tmp; pwd > n01.out\n"),
     LIMIT,
@@ -635,7 +662,288 @@ pub const FUDE: &[Step] = &[
     Step::Type("only net -- fetch -o - https://127.0.0.1:8443/hello > n40.out 2>&1\n"),
     LIMIT,
     out("n40.out: fetch: 127.0.0.1: the certificate's authority is blocked in /etc/certs/blocked"),
+    // 10. Nothing that is asked or answered is in `llmd`'s log.
+    Step::Forbid {
+        tag: "llmd",
+        text: "fake model",
+    },
+    Step::Forbid {
+        tag: "llmd",
+        text: "log line",
+    },
+    Step::Forbid {
+        tag: "llmd",
+        text: "twee",
+    },
+    // What the server says of 52's question.
+    Step::Forbid {
+        tag: "llmd",
+        text: "Payload Too Large",
+    },
+    Step::Await {
+        tag: "llmd",
+        text: "llmd: serving /svc/llm",
+    },
+    Step::Await {
+        tag: "llmfake",
+        text: "llmfake: ready",
+    },
+    Step::Type("ask hello > n41.out 2>&1; echo $? >> n41.out\n"),
+    LIMIT,
+    out("n41.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n41.out: Hello from the fake model."),
+    LIMIT,
+    out("n41.out: 0"),
+    Step::Type("ask pieces > n42.out 2>&1; echo $? >> n42.out\n"),
+    LIMIT,
+    out("n42.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n42.out: één, twee, drie"),
+    LIMIT,
+    out("n42.out: 0"),
+    Step::Type("echo log line | ask echo > n43.out 2>&1; echo $? >> n43.out\n"),
+    LIMIT,
+    out("n43.out: ask: asking fake on this computer, with 9 bytes of piped text"),
+    LIMIT,
+    out("n43.out: user: echo"),
+    LIMIT,
+    // The empty line. If there is none, this takes the next one, and that one is then missing.
+    out("n43.out:"),
+    LIMIT,
+    out("n43.out: log line"),
+    LIMIT,
+    out("n43.out: 0"),
+    Step::Type("ask broken > n44.out 2>&1; echo $? >> n44.out\n"),
+    LIMIT,
+    out("n44.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n44.out: ask: The test server: the answer ended early"),
+    LIMIT,
+    out("n44.out: 1"),
+    // It knows none of the authorities of 9, and is asked for nothing.
+    Step::Forbid {
+        tag: "tlsfake",
+        text: "tlsfake: 8445 /",
+    },
+    Step::Type("ask -m badcert hello > n45.out 2>&1; echo $? >> n45.out\n"),
+    LIMIT,
+    out("n45.out: ask: asking badcert on this computer"),
+    LIMIT,
+    out(
+        "n45.out: ask: The untrusted server: the certificate is from an authority this system does \
+         not trust",
+    ),
+    LIMIT,
+    out("n45.out: 1"),
+    LIMIT,
+    Step::Await {
+        tag: "tlsfake",
+        text: "tlsfake: 8445: no request: received fatal alert: UnknownCA",
+    },
+    Step::Type("ask -m plain hello > n46.out 2>&1; echo $? >> n46.out\n"),
+    LIMIT,
+    out("n46.out: ask: plain: plain http is not allowed for this address"),
+    LIMIT,
+    out("n46.out: 1"),
+    Step::Type("ask endless > n47.out 2>&1\n"),
+    LIMIT,
+    out("n47.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n47.out: more"),
+    Step::Monitor("sendkey ctrl-c"),
+    Step::Within(FREED_S),
+    Step::Expect {
+        tag: "llmfake",
+        text: "llmfake: client left",
+    },
+    // It may have come before the server's line.
+    Step::Within(FREED_S),
+    Step::Await {
+        tag: "llmd",
+        text: ", cancelled",
+    },
+    Step::Type("ask hello > n48.out 2>&1; echo $? >> n48.out\n"),
+    LIMIT,
+    out("n48.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n48.out: Hello from the fake model."),
+    LIMIT,
+    out("n48.out: 0"),
+    Step::Type("only net -- ask hello > n49.out 2>&1; echo $? >> n49.out\n"),
+    LIMIT,
+    out("n49.out: ask: there is no model service here"),
+    LIMIT,
+    out("n49.out: 1"),
+    // `endless` ends at its next line even if `llmd` does not break the connection: here it has
+    // to, for there is none.
+    Step::Type("ask silent > n50.out 2>&1\n"),
+    LIMIT,
+    out("n50.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n50.out: wait"),
+    Step::Monitor("sendkey ctrl-c"),
+    Step::Within(FREED_S),
+    Step::Expect {
+        tag: "llmfake",
+        text: "llmfake: left during the silence, asked 6 bytes",
+    },
+    // By its sizes: the end of `endless` is in the log already.
+    Step::Within(FREED_S),
+    Step::Await {
+        tag: "llmd",
+        text: "llmd: fake: 6 bytes, 5 bytes, ",
+    },
+    Step::Type("ask hello > n51.out 2>&1; echo $? >> n51.out\n"),
+    LIMIT,
+    out("n51.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n51.out: Hello from the fake model."),
+    LIMIT,
+    out("n51.out: 0"),
+    // The server answers and closes while the question is still on its way. `netd` takes the rest
+    // for it and sends no reset, so a server elsewhere that does send one is not checked here.
+    Step::Type(
+        "fetch -q -o - http://127.0.0.1/bytes/204800 | ask > n52.out 2>&1; echo $? >> n52.out\n",
+    ),
+    LIMIT,
+    out("n52.out: ask: asking fake on this computer, with 204800 bytes of piped text"),
+    LIMIT,
+    out("n52.out: ask: The test server answered 413 Payload Too Large"),
+    LIMIT,
+    out("n52.out: 1"),
+    Step::Type("ask -m unnamed hello > n53.out 2>&1; echo $? >> n53.out\n"),
+    LIMIT,
+    out("n53.out: ask: asking unnamed on this computer"),
+    LIMIT,
+    out("n53.out: Hello from the fake model."),
+    LIMIT,
+    out("n53.out: 0"),
+    LIMIT,
+    Step::Await {
+        tag: "llmfake",
+        text: "llmfake: listed its model",
+    },
+    // In the file's order.
+    Step::Type("ask -l > n54.out 2>&1; echo $? >> n54.out\n"),
+    LIMIT,
+    out("n54.out: fake  this computer  default"),
+    LIMIT,
+    out("n54.out: unnamed  this computer"),
+    LIMIT,
+    out("n54.out: badcert  this computer"),
+    LIMIT,
+    out("n54.out: plain: plain http is not allowed for this address"),
+    LIMIT,
+    out("n54.out: 0"),
+    // Each question of these has a length of its own, by which `llmfake`'s lines are told apart.
+    Step::Type("ask silent one > n55.out 2>&1 & p=$!\n"),
+    LIMIT,
+    out("n55.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n55.out: wait"),
+    Step::Type("ask silent other > n56.out 2>&1 & q=$!\n"),
+    LIMIT,
+    out("n56.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n56.out: wait"),
+    Step::Type("ask hello > n57.out 2>&1; echo $? >> n57.out\n"),
+    LIMIT,
+    out("n57.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n57.out: ask: the model service is busy; try again in a moment"),
+    LIMIT,
+    out("n57.out: 1"),
+    // `llmd`'s line is awaited first and as a new one: only one answer can end here. The other two
+    // may have come before it.
+    Step::Type("kill $p > n58.out 2>&1; echo $? >> n58.out\n"),
+    Step::Within(FREED_S),
+    CANCELLED,
+    Step::Within(FREED_S),
+    Step::Await {
+        tag: "llmfake",
+        text: "llmfake: left during the silence, asked 10 bytes",
+    },
+    LIMIT,
+    Step::Await {
+        tag: "checker",
+        text: "n58.out: 0",
+    },
+    // Beside the other, which still waits.
+    Step::Type("ask hello > n59.out 2>&1; echo $? >> n59.out\n"),
+    LIMIT,
+    out("n59.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n59.out: Hello from the fake model."),
+    LIMIT,
+    out("n59.out: 0"),
+    Step::Type("kill $q > n60.out 2>&1; echo $? >> n60.out\n"),
+    Step::Within(FREED_S),
+    CANCELLED,
+    Step::Within(FREED_S),
+    Step::Await {
+        tag: "llmfake",
+        text: "llmfake: left during the silence, asked 12 bytes",
+    },
+    LIMIT,
+    Step::Await {
+        tag: "checker",
+        text: "n60.out: 0",
+    },
+    // The first Return stops the answer. `asktest` ends at the second, so what is awaited in between
+    // is not the end of its process.
+    Step::Type("asktest stop > n61.out 2>&1; echo $? >> n61.out\n"),
+    LIMIT,
+    out("n61.out: wait"),
+    Step::Type("\n"),
+    Step::Within(FREED_S),
+    CANCELLED,
+    Step::Within(FREED_S),
+    Step::Await {
+        tag: "llmfake",
+        text: "llmfake: left during the silence, asked 20 bytes",
+    },
+    LIMIT,
+    Step::Await {
+        tag: "checker",
+        text: "n61.out: asktest: the question was stopped",
+    },
+    Step::Type("\n"),
+    LIMIT,
+    out("n61.out: 0"),
+    // Last, since it changes the list. `asktest` asks once the list has another place than the one
+    // that it was told before, so no time is guessed. Its question must not reach the server.
+    Step::Forbid {
+        tag: "llmfake",
+        text: "llmfake: answered another question",
+    },
+    Step::Type("asktest place > n62.out 2>&1 &\n"),
+    LIMIT,
+    out("n62.out: asktest: fake is at The test server"),
+    // Without its `T` the place is another, and the file still good.
+    Step::Type(
+        "tr -d T < /etc/models.toml > m.toml; cat m.toml | sudo tee /etc/models.toml; \
+         echo $? > n63.out\n",
+    ),
+    LIMIT,
+    BOX,
+    Step::Type(PASSWORD),
+    LIMIT,
+    TEE_GRANTED,
+    LIMIT,
+    out("n63.out: 0"),
+    LIMIT,
+    Step::Await {
+        tag: "checker",
+        text: "n62.out: asktest: the place of the model has changed; nothing was sent",
+    },
 ];
+
+/// `llmd` ended an answer that nobody waits for any more. It frees the place as it logs this.
+const CANCELLED: Step<'static> = Step::Expect {
+    tag: "llmd",
+    text: ", cancelled",
+};
 
 /// `privd` lets `tee` run as root, once the password was typed in the box.
 const TEE_GRANTED: Step<'static> = Step::Expect {
@@ -646,6 +954,7 @@ const TEE_GRANTED: Step<'static> = Step::Expect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qemu;
 
     /// The texts of the steps that await a tool's line.
     fn awaited<'a>(steps: &[Step<'a>]) -> Vec<&'a str> {
@@ -1066,8 +1375,10 @@ mod tests {
             .iter()
             .position(|s| matches!(s, Step::Type(line) if line.starts_with(FETCH)))
             .unwrap();
+        // The steps of `ask` come after.
+        let asks = FUDE.iter().position(|s| *s == Step::Type(ASK_HELLO));
         let mut did = Vec::new();
-        for (i, step) in FUDE.iter().enumerate().skip(start) {
+        for (i, step) in FUDE.iter().enumerate().take(asks.unwrap()).skip(start) {
             let Step::Type(line) = *step else { continue };
             if line == PASSWORD {
                 continue;
@@ -1131,14 +1442,20 @@ mod tests {
     }
 
     /// Each file `checker` logs is one the line before it made, and no line is matched by what
-    /// an earlier file said.
+    /// an earlier file said. A line may add to the file that it made (`>>`).
     #[test]
     fn fude_net_names_its_files_once() {
         let mut made = Vec::new();
         for step in FUDE {
             match *step {
                 Step::Type(line) => {
+                    let earlier = made.len();
                     for word in line.split([' ', ';', '\n']) {
+                        if line.ends_with(&format!(">> {word}\n"))
+                            && made[earlier..].contains(&word)
+                        {
+                            continue;
+                        }
                         if word.ends_with(".out") && !line.contains(&format!("statistics {word}")) {
                             assert!(!made.contains(&word), "{word} is made twice");
                             made.push(word);
@@ -1148,14 +1465,18 @@ mod tests {
                 Step::Expect {
                     tag: "checker",
                     text,
+                }
+                | Step::Await {
+                    tag: "checker",
+                    text,
                 } => {
-                    let file = text.split(": ").next().unwrap();
+                    let file = text.split(':').next().unwrap();
                     assert!(made.contains(&file), "{text}");
                 }
                 _ => {}
             }
         }
-        assert_eq!(made.len(), 40);
+        assert_eq!(made.len(), 63);
     }
 
     /// What `fude-net` waits for of narrowed commands is what the tools and Fude say: `ping`
@@ -1248,5 +1569,499 @@ mod tests {
         let allowed = at(Step::Allow { tag, text });
         assert!(forbidden < typed && typed < ended && ended < allowed);
         assert!(!FUDE[forbidden..allowed].contains(&BOX));
+    }
+
+    /// The first question to the model.
+    const ASK_HELLO: &str = "ask hello > n41.out 2>&1; echo $? >> n41.out\n";
+
+    /// The steps of `ask`: from what they forbid of `llmd`'s log to the end.
+    fn asks() -> &'static [Step<'static>] {
+        let from = FUDE
+            .iter()
+            .position(|s| matches!(s, Step::Forbid { tag: "llmd", .. }));
+        &FUDE[from.unwrap()..]
+    }
+
+    /// What is typed to ask, but for the password, each line with all that is awaited of files until
+    /// the next. A file is one that this line made, or an earlier one.
+    fn files() -> Vec<(&'static str, Vec<&'static str>)> {
+        let mut files: Vec<(&str, Vec<&str>)> = Vec::new();
+        for step in asks() {
+            match *step {
+                Step::Type(PASSWORD) => {}
+                Step::Type(line) => files.push((line, Vec::new())),
+                Step::Expect {
+                    tag: "checker",
+                    text,
+                }
+                | Step::Await {
+                    tag: "checker",
+                    text,
+                } => {
+                    let made = format!(" > {}", text.split(':').next().unwrap());
+                    assert!(files.iter().any(|(line, _)| line.contains(&made)), "{text}");
+                    files.last_mut().unwrap().1.push(text);
+                }
+                _ => {}
+            }
+        }
+        files
+    }
+
+    /// The steps from the one that types `line` to the next that types.
+    fn after(line: &str) -> &'static [Step<'static>] {
+        let typed = |s: &Step| matches!(s, Step::Type(_));
+        let at = FUDE
+            .iter()
+            .position(|s| *s == Step::Type(line))
+            .expect(line);
+        let end = FUDE[at + 1..].iter().position(typed);
+        &FUDE[at + 1..end.map_or(FUDE.len(), |n| at + 1 + n)]
+    }
+
+    /// An answer that is ended without Ctrl+C: `llmd` logs `cancelled` and `llmfake` sees it leave,
+    /// both soon, in either order. The question of `asked` bytes is no other's, so neither is the
+    /// line of `llmfake`; and no other answer can end while `llmd`'s is awaited.
+    fn ends(steps: &[Step], left: &'static str, asked: &str) {
+        let freed = Step::Within(FREED_S);
+        let tag = "llmfake";
+        let left = Step::Await { tag, text: left };
+        assert_eq!(steps[..4], [freed, CANCELLED, freed, left]);
+        assert_eq!(FUDE.iter().filter(|s| **s == left).count(), 1);
+        let Step::Await { text, .. } = left else {
+            unreachable!()
+        };
+        let bytes = asked.len();
+        assert_eq!(
+            text,
+            format!("llmfake: left during the silence, asked {bytes} bytes")
+        );
+    }
+
+    /// Two answers of one user wait at the same time when the third is asked for. It is refused, and
+    /// once one of the two has ended, the same question gets its answer beside the other.
+    #[test]
+    fn two_answers_at_once_and_no_third() {
+        let lines = typed(asks());
+        let from = lines.iter().position(|l| l.starts_with("ask silent one "));
+        let lines = &lines[from.unwrap()..][..6];
+        assert_eq!(
+            lines,
+            [
+                "ask silent one > n55.out 2>&1 & p=$!\n",
+                "ask silent other > n56.out 2>&1 & q=$!\n",
+                "ask hello > n57.out 2>&1; echo $? >> n57.out\n",
+                "kill $p > n58.out 2>&1; echo $? >> n58.out\n",
+                "ask hello > n59.out 2>&1; echo $? >> n59.out\n",
+                "kill $q > n60.out 2>&1; echo $? >> n60.out\n",
+            ]
+        );
+        let asking = "ask: asking fake on this computer";
+        let said = |line, file: &str| {
+            let said = awaited(after(line)).into_iter();
+            said.map(|text| text.strip_prefix(file).unwrap())
+                .collect::<Vec<_>>()
+        };
+        // Both have begun, and neither ends by itself.
+        assert_eq!(said(lines[0], "n55.out: "), [asking, "wait"]);
+        assert_eq!(said(lines[1], "n56.out: "), [asking, "wait"]);
+        let busy = "ask: the model service is busy; try again in a moment";
+        assert_eq!(said(lines[2], "n57.out: "), [asking, busy, "1"]);
+        let hello = "Hello from the fake model.";
+        assert_eq!(said(lines[4], "n59.out: "), [asking, hello, "0"]);
+        ends(
+            after(lines[3]),
+            "llmfake: left during the silence, asked 10 bytes",
+            "silent one",
+        );
+        ends(
+            after(lines[5]),
+            "llmfake: left during the silence, asked 12 bytes",
+            "silent other",
+        );
+        let slots = include_str!("../../user-std/llmd/src/slots.rs");
+        assert!(slots.contains("pub const ANSWERS_PER_USER: usize = 2;"));
+        assert!(slots.contains("pub const WORKERS_PER_USER: usize = 3;"));
+    }
+
+    /// `asktest` stops its answer at the first Return, and stays until the second. That is typed when
+    /// everything of the stop was seen, so none of it comes from a program that ended.
+    #[test]
+    fn a_stop_is_seen_while_its_program_runs() {
+        let at = FUDE
+            .iter()
+            .position(|s| *s == Step::Type("asktest stop > n61.out 2>&1; echo $? >> n61.out\n"));
+        let steps = &FUDE[at.unwrap() + 1..];
+        let pressed = Step::Type("\n");
+        assert_eq!(steps[..3], [LIMIT, out("n61.out: wait"), pressed]);
+        let program = include_str!("../../user-std/llmfake/src/bin/asktest.rs");
+        let (_, asked) = program.split_once("const SILENT: &str = \"").unwrap();
+        let asked = asked.split('"').next().unwrap();
+        ends(
+            &steps[3..],
+            "llmfake: left during the silence, asked 20 bytes",
+            asked,
+        );
+        let (tag, text) = ("checker", "n61.out: asktest: the question was stopped");
+        assert_eq!(
+            steps[7..12],
+            [
+                LIMIT,
+                Step::Await { tag, text },
+                pressed,
+                LIMIT,
+                out("n61.out: 0")
+            ]
+        );
+        assert_eq!(FUDE.iter().filter(|s| **s == pressed).count(), 2);
+    }
+
+    /// The list changes only when `asktest` has said where the model was, and nothing but a look at
+    /// the list tells `asktest` to go on. So the question comes after the change, whatever the time
+    /// each takes. It is the last change: no step after it reads the list.
+    #[test]
+    fn the_place_changes_between_the_list_and_the_question() {
+        let at = |step: Step| FUDE.iter().position(|s| *s == step).unwrap();
+        let (tag, text) = ("llmfake", "llmfake: answered another question");
+        let forbidden = at(Step::Forbid { tag, text });
+        let typed = at(Step::Type("asktest place > n62.out 2>&1 &\n"));
+        let told = at(out("n62.out: asktest: fake is at The test server"));
+        let changed = at(Step::Type(
+            "tr -d T < /etc/models.toml > m.toml; cat m.toml | sudo tee /etc/models.toml; \
+             echo $? > n63.out\n",
+        ));
+        let (tag, text) = (
+            "checker",
+            "n62.out: asktest: the place of the model has changed; nothing was sent",
+        );
+        let refused = at(Step::Await { tag, text });
+        assert!(forbidden < typed && typed < told && told < changed && changed < refused);
+        assert_eq!(refused, FUDE.len() - 1);
+        assert_eq!(
+            FUDE[changed + 1..refused],
+            [
+                LIMIT,
+                BOX,
+                Step::Type(PASSWORD),
+                LIMIT,
+                TEE_GRANTED,
+                LIMIT,
+                out("n63.out: 0"),
+                LIMIT
+            ]
+        );
+        // Only the places and the comments have a `T`.
+        let listed = include_str!("../../user/testconf/models.toml");
+        for line in listed.lines().filter(|line| line.contains('T')) {
+            assert!(
+                line.starts_with("# ") || line.starts_with("place = \"The "),
+                "{line}"
+            );
+        }
+        assert!(listed.contains("place = \"The test server\"\n"));
+    }
+
+    /// The lines that `ask` and `asktest` print in the steps after `n53.out`, in the source of
+    /// whoever writes them. Those of `ask -l` are of a host test that runs it over the disk's list.
+    #[test]
+    fn ask_steps_say_what_the_programs_say() {
+        let said = |file: &str| -> Vec<&str> {
+            let texts = files().into_iter().flat_map(|(_, said)| said);
+            texts.filter_map(|text| text.strip_prefix(file)).collect()
+        };
+        let tests = include_str!("../../user-std/llmfake/tests/llmd.rs");
+        let (_, listed) = tests.split_once("const LIST: &str = \"\\\n").unwrap();
+        let (listed, _) = listed.split_once("\n\";").unwrap();
+        let mut lines: Vec<&str> = listed.lines().collect();
+        lines.push("0");
+        assert_eq!(said("n54.out: "), lines);
+        assert!(lines.contains(&"plain: plain http is not allowed for this address"));
+
+        let errors = include_str!("../../frameworks/ai/src/error.rs");
+        let ask = include_str!("../../user-std/tools/src/ask.rs");
+        let program = include_str!("../../user-std/llmfake/src/bin/asktest.rs");
+        assert!(ask.contains("format!(\"ask: {}\", reason(e))"));
+        assert!(program.contains("format!(\"asktest: {why}\")"));
+        for (kind, line, name) in [
+            ("Busy", said("n57.out: ")[1], "ask: "),
+            ("Stopped", said("n61.out: ")[1], "asktest: "),
+            ("PlaceChanged", said("n62.out: ")[1], "asktest: "),
+        ] {
+            let (_, of_kind) = errors.split_once(&format!("Error::{kind} => ")).unwrap();
+            let words = of_kind.split('"').nth(1);
+            assert_eq!(line.strip_prefix(name), words, "{kind}");
+        }
+        assert!(program.contains("\"asktest: {} is at {}\""));
+
+        let server = include_str!("../../user-std/llmfake/src/lib.rs");
+        assert!(server.contains("\"left during the silence, asked {} bytes\""));
+        assert!(server.contains("(\"another question\", "));
+        assert!(server.contains("format!(\"answered {name}\")"));
+    }
+
+    /// `llmd` and the server are up before the first question, and `llmd`'s log tells nothing
+    /// of a question or an answer from then on. The steps after it await lines of the same tag, so
+    /// a log without any would not pass.
+    #[test]
+    fn llmd_logs_no_words() {
+        let asks = asks();
+        let (forbidden, rest) = asks.split_at(4);
+        let words = ["fake model", "log line", "twee", "Payload Too Large"];
+        for (step, text) in forbidden.iter().zip(words) {
+            let tag = "llmd";
+            assert_eq!(*step, Step::Forbid { tag, text });
+            assert!(!asks.contains(&Step::Allow { tag, text }));
+        }
+        let first = rest
+            .iter()
+            .position(|s| matches!(s, Step::Type(_)))
+            .unwrap();
+        assert_eq!(rest[first], Step::Type(ASK_HELLO));
+        for (tag, text) in [
+            ("llmd", "llmd: serving /svc/llm"),
+            ("llmfake", "llmfake: ready"),
+        ] {
+            assert!(rest[..first].contains(&Step::Await { tag, text }), "{text}");
+        }
+        let awaited = rest
+            .iter()
+            .filter(|s| matches!(s, Step::Await { tag: "llmd", .. }));
+        assert_eq!(awaited.count(), 3);
+    }
+
+    /// After Ctrl+C the next question is typed only when the server has seen `llmd` leave and
+    /// `llmd` has said that the answer ended, which it does as it frees the place. Both
+    /// have [`FREED_S`], so a place that is freed late fails there: the time that typing takes
+    /// cannot hide it. The answer to the next question does not show it: a user may have two
+    /// answers, so it would come beside one that has not ended.
+    #[test]
+    fn a_broken_off_answer_frees_its_place() {
+        for (line, said, left, ended, next) in [
+            (
+                "ask endless > n47.out 2>&1\n",
+                "n47.out: more",
+                "llmfake: client left",
+                ", cancelled",
+                "ask hello > n48.out 2>&1; echo $? >> n48.out\n",
+            ),
+            (
+                "ask silent > n50.out 2>&1\n",
+                "n50.out: wait",
+                "llmfake: left during the silence, asked 6 bytes",
+                "llmd: fake: 6 bytes, 5 bytes, ",
+                "ask hello > n51.out 2>&1; echo $? >> n51.out\n",
+            ),
+        ] {
+            let typed = FUDE.iter().position(|s| *s == Step::Type(line)).unwrap();
+            let ctrl_c = typed
+                + FUDE[typed..]
+                    .iter()
+                    .position(|s| *s == Step::Monitor("sendkey ctrl-c"))
+                    .unwrap();
+            assert_eq!(FUDE[ctrl_c - 1], out(said));
+            let left = Step::Expect {
+                tag: "llmfake",
+                text: left,
+            };
+            let ended = Step::Await {
+                tag: "llmd",
+                text: ended,
+            };
+            let freed = Step::Within(FREED_S);
+            assert_eq!(FUDE[ctrl_c + 1..ctrl_c + 5], [freed, left, freed, ended]);
+            // An `Await` is met by an earlier line too, and no answer before this one ended so.
+            assert_eq!(FUDE.iter().filter(|s| **s == ended).count(), 1);
+            let after = FUDE[ctrl_c..].iter().find(|s| matches!(s, Step::Type(_)));
+            assert_eq!(after, Some(&Step::Type(next)));
+        }
+        // Less than what would end a broken connection without anybody's help.
+        assert!(FREED_S < 30);
+    }
+
+    /// The steps of `ask` over a log as it should be, and over logs with one fault each, which must
+    /// not pass.
+    #[test]
+    fn a_wrong_answer_never_passes() {
+        let steps: Vec<Step> = asks()
+            .iter()
+            .filter(|s| !matches!(s, Step::Within(_)))
+            .copied()
+            .collect();
+        let mut log = vec![
+            ("llmd", "llmd: serving /svc/llm".to_owned()),
+            ("llmfake", "llmfake: ready".to_owned()),
+        ];
+        let mut returns = 0;
+        for (line, said) in files() {
+            let said = said.iter().map(|text| ("checker", text.to_string()));
+            // The later steps: what the services log comes first, since the next step waits for it.
+            let left = |asked: usize| {
+                let left = format!("llmfake: left during the silence, asked {asked} bytes");
+                let ended = format!("llmd: fake: {asked} bytes, 5 bytes, 3 s, cancelled");
+                vec![("llmfake", left), ("llmd", ended)]
+            };
+            let services = if line.starts_with("kill $p ") {
+                left("silent one".len())
+            } else if line.starts_with("kill $q ") {
+                left("silent other".len())
+            } else if line == "\n" {
+                returns += 1;
+                if returns == 1 {
+                    left("silent until stopped".len())
+                } else {
+                    vec![]
+                }
+            } else if line.starts_with("tr ") {
+                vec![
+                    ("dispd", "prompt on 2".into()),
+                    (
+                        "privd",
+                        "run-as-root tee for shelltest: granted (password)".into(),
+                    ),
+                ]
+            } else {
+                vec![]
+            };
+            log.extend(services);
+            log.extend(said);
+            // The last file of a line: the one that changes the list makes another on the way.
+            let Some((_, file)) = line.rsplit_once(" > ") else {
+                continue;
+            };
+            let file = file.split([' ', '\n']).next().unwrap();
+            if file == "n53.out" {
+                log.push(("llmfake", "llmfake: listed its model".into()));
+            }
+            let (server, llmd) = match file {
+                "n45.out" => ("", "0 bytes, 0 s, failed"),
+                "n47.out" => ("client left", "50 bytes, 1 s, cancelled"),
+                "n50.out" => (
+                    "left during the silence, asked 6 bytes",
+                    "5 bytes, 0 s, cancelled",
+                ),
+                "n46.out" | "n49.out" => continue,
+                // These ask nothing, are refused, or have not ended.
+                _ if file > "n53.out" && file != "n59.out" => continue,
+                _ => ("answered hello", "26 bytes, 0 s, whole"),
+            };
+            if server.is_empty() {
+                let alert = "tlsfake: 8445: no request: received fatal alert: UnknownCA";
+                log.push(("tlsfake", alert.into()));
+            } else {
+                log.push(("llmfake", format!("llmfake: {server}")));
+            }
+            let words = line
+                .split(" > ")
+                .next()
+                .unwrap()
+                .split(' ')
+                .next_back()
+                .unwrap();
+            let asked = words.len();
+            log.push(("llmd", format!("llmd: fake: {asked} bytes, {llmd}")));
+        }
+        let passes = |log: &[(&str, String)]| {
+            let lines: Vec<String> = log
+                .iter()
+                .map(|(tag, text)| format!(" 1.000  {tag}  {text}"))
+                .collect();
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            qemu::replay(&steps, crate::NET_PEERS_FAIL_ON, &lines) == Ok(true)
+        };
+        assert!(passes(&log));
+        // The last line ends the script, so a line put before it is one that a boot still reads.
+        assert!(!passes(&log[..log.len() - 1]));
+        // Any line of a file missing, or of the servers that is awaited.
+        for (i, (tag, text)) in log.iter().enumerate() {
+            let needed = *tag == "checker"
+                || text.ends_with("UnknownCA")
+                || text.contains(" left")
+                || text.ends_with(", cancelled")
+                || text.ends_with("listed its model")
+                || ["dispd", "privd"].contains(tag)
+                || i < 2;
+            let mut without = log.clone();
+            without.remove(i);
+            assert_eq!(passes(&without), !needed, "without {text}");
+        }
+        // An answer that is another, or a line more.
+        for (from, to) in [
+            (
+                "n42.out: één, twee, drie",
+                "n42.out: \u{fffd}\u{fffd}n, twee, drie",
+            ),
+            (
+                "n48.out: Hello from the fake model.",
+                "n48.out: ask: the model service is busy; try again in a moment",
+            ),
+            ("n48.out: 0", "n48.out: 1"),
+            (
+                "n54.out: plain: plain http is not allowed for this address",
+                "n54.out: plain: address is missing",
+            ),
+            // The third answer came, and the first did not make room for the next.
+            (
+                "n57.out: ask: the model service is busy; try again in a moment",
+                "n57.out: Hello from the fake model.",
+            ),
+            (
+                "n59.out: Hello from the fake model.",
+                "n59.out: ask: the model service is busy; try again in a moment",
+            ),
+            // The stop ended the program's wait, and not the answer.
+            (
+                "llmd: fake: 20 bytes, 5 bytes, 3 s, cancelled",
+                "llmd: fake: 20 bytes, 5 bytes, 3 s, failed",
+            ),
+            (
+                "n61.out: asktest: the question was stopped",
+                "n61.out: asktest: the model service stopped in the middle",
+            ),
+            (
+                "n62.out: asktest: the place of the model has changed; nothing was sent",
+                "n62.out: asktest: the question was taken",
+            ),
+            (
+                "n52.out: ask: The test server answered 413 Payload Too Large",
+                "n52.out: ask: The test server: Connection reset by peer",
+            ),
+        ] {
+            let mut wrong = log.clone();
+            wrong
+                .iter_mut()
+                .find(|(_, text)| text == from)
+                .expect(from)
+                .1 = to.into();
+            assert!(!passes(&wrong), "{to}");
+        }
+        for (tag, text) in [
+            ("llmd", "llmd: hello: Hello from the fake model."),
+            ("llmd", "llmd: echo log line"),
+            (
+                "llmd",
+                "llmd: The test server answered 413 Payload Too Large",
+            ),
+            (
+                "tlsfake",
+                "tlsfake: 8445 /v1/chat/completions: 0 bytes in 1 ms, handshake 1 ms",
+            ),
+            // The question for the old place came to a server.
+            ("llmfake", "llmfake: answered another question"),
+            ("llmfake", "llmfake: FAIL accept: no"),
+            ("init", "llmfake crashed (exit code: 1)"),
+        ] {
+            let mut more = log.clone();
+            more.insert(log.len() - 1, (tag, text.into()));
+            assert!(!passes(&more), "{text}");
+            // Those of `tlsfake` count from the question on that must not reach it.
+            if tag == "tlsfake" {
+                let first = log
+                    .iter()
+                    .position(|(_, text)| text.starts_with("n45.out: "));
+                let mut more = log.clone();
+                more.insert(first.unwrap(), (tag, text.into()));
+                assert!(!passes(&more), "{text}");
+            }
+        }
     }
 }

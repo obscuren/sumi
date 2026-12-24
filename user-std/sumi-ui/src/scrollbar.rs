@@ -1,0 +1,336 @@
+//! What moves a view: the wheel, the bar of a scroll area or a table, the divider of a split, and
+//! keys.
+use super::*;
+
+/// The width of a scroll bar.
+pub(super) const BAR: u32 = 14;
+/// A shorter handle would be hard to hit.
+const MIN_HANDLE: u32 = 16;
+/// A divider is as narrow as the space between two elements, which is hard to hit. So a press this
+/// near to it, on either side, takes it as well.
+const DIVIDER_REACH: u32 = 4;
+/// Between the frame of the focus and the texts in a scroll area.
+const SPACE: u32 = 2;
+
+/// How far a key moves a view. Down is positive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Step {
+    Lines(i32),
+    Pages(i32),
+    Home,
+    End,
+}
+/// The handle of a scroll bar or a divider while the button is down on it.
+#[derive(Clone, Copy)]
+pub(super) struct Drag {
+    pub id: Id,
+    /// Where the pointer holds it, from its start. Beside a divider this can be negative.
+    grab: i32,
+}
+impl Node {
+    /// The part of the bar that stands for what is in view.
+    pub(super) fn handle(&self) -> Rect {
+        let (room, all) = (u64::from(self.bar.h), u64::from(self.overflow));
+        let size = room * room / (room + all).max(1);
+        let size = size.max(MIN_HANDLE.into()).min(room);
+        let down = ((room - size) * u64::from(self.scroll).min(all) + all / 2) / all.max(1);
+        let y = self.bar.y.saturating_add(down as i32);
+        Rect::new(self.bar.x, y, self.bar.w, size as u32)
+    }
+    pub(super) fn list_rows_in_view(&self) -> u32 {
+        (self.rect.h / self.line_height).max(1)
+    }
+    /// The first row in view when the last one is in view as well.
+    pub(super) fn last_first_row(&self) -> u32 {
+        (self.rows.len() as u32).saturating_sub(self.list_rows_in_view())
+    }
+    /// The top and the end of what should be seen: the chosen row of a list, or of a table the row
+    /// that is wanted or else the lead. Without one it is all of the element.
+    fn focal(&self) -> (i64, i64) {
+        let (top, end) = span(self.rect);
+        if let Some(t) = &self.table
+            && let Some(at) = t.wanted.or(t.picked.lead).and_then(|key| t.find(key))
+        {
+            let (body, row) = (span(self.body()), span(self.row_place(at)));
+            let (start, stop) = (row.0.max(body.0), row.1.min(body.1));
+            if start < stop {
+                return (start, stop);
+            }
+        }
+        let row = self.rows.iter().position(|row| Some(row.0) == self.chosen);
+        if let Some(down) = row.and_then(|row| row.checked_sub(self.first_row())) {
+            let start = top + down as i64 * i64::from(self.line_height);
+            if start < end {
+                return (start, end.min(start + i64::from(self.line_height)));
+            }
+        }
+        (top, end)
+    }
+}
+fn span(r: Rect) -> (i64, i64) {
+    (r.y.into(), i64::from(r.y) + i64::from(r.h))
+}
+impl Tree {
+    /// Turn the wheel at a point. The innermost element there that can still move takes it all.
+    /// Returns whether one did.
+    pub fn wheel(&mut self, x: i32, y: i32, lines: i32) -> bool {
+        self.drag.is_none()
+            && self
+                .under(x, y)
+                .is_some_and(|id| self.move_around(id, Step::Lines(lines)))
+    }
+    /// Move the scroll area that has the focus, or else the innermost around the focus that can
+    /// still move. Returns whether one did.
+    pub fn step(&mut self, by: Step) -> bool {
+        let Some(id) = self.focus else { return false };
+        // The keys of a list or a table move its chosen row, and never only its view.
+        let n = &self.nodes[&id];
+        let from = match n.kind {
+            Kind::List | Kind::Menu | Kind::Table => n.parent,
+            _ => Some(id),
+        };
+        from.is_some_and(|id| self.move_around(id, by))
+    }
+    fn move_around(&mut self, id: Id, by: Step) -> bool {
+        let mut cursor = Some(id);
+        while let Some(i) = cursor {
+            if self.move_view(i, by) {
+                return true;
+            }
+            cursor = self.nodes[&i].parent
+        }
+        false
+    }
+    fn move_view(&mut self, id: Id, by: Step) -> bool {
+        if !self.active(id) {
+            return false;
+        }
+        let n = &self.nodes[&id];
+        // A list counts in rows, and an area or a table in pixels.
+        let (last, view, line) = match n.kind {
+            Kind::Scroll => (n.overflow, n.rect.h, self.line()),
+            Kind::Table => (n.overflow, n.body().h, n.line_height),
+            Kind::List | Kind::Menu => (n.last_first_row(), n.list_rows_in_view(), 1),
+            _ => return false,
+        };
+        if last == 0 {
+            return false;
+        }
+        // A line of the page before stays, to read on from.
+        let page = view.saturating_sub(line).max(line);
+        let far = |count: i32, size: u32| i64::from(count) * i64::from(size);
+        let to = match by {
+            Step::Lines(count) => i64::from(n.scroll) + far(count, line),
+            Step::Pages(count) => i64::from(n.scroll) + far(count, page),
+            Step::Home => 0,
+            Step::End => last.into(),
+        };
+        self.scroll_to(id, to.clamp(0, last.into()) as u32)
+    }
+    fn scroll_to(&mut self, id: Id, to: u32) -> bool {
+        let n = self.nodes.get_mut(&id).unwrap();
+        if n.scroll == to {
+            return false;
+        }
+        n.scroll = to;
+        if let Some(t) = &mut n.table {
+            t.wanted = None
+        }
+        if matches!(n.kind, Kind::Scroll | Kind::Table) {
+            self.invalidate(id)
+        } else {
+            n.loose = true;
+            let clip = n.clip;
+            self.mark(clip)
+        }
+        true
+    }
+    /// Where the focus is drawn, and what is drawn again when it comes or goes. Texts begin right
+    /// at the side of a scroll area, so its frame is a little outside, if the window goes on there.
+    pub(super) fn frame(&self, id: Id) -> Rect {
+        let n = &self.nodes[&id];
+        let mut frame = n.clip;
+        if n.kind != Kind::Scroll || !n.has_bar() || frame == EMPTY {
+            return frame;
+        }
+        if !self.rtl() {
+            frame.x -= SPACE as i32
+        }
+        frame.w += SPACE;
+        let mut around = n.parent;
+        while let Some(i) = around {
+            let n = &self.nodes[&i];
+            if n.kind == Kind::Scroll {
+                frame = layout::clip(n.clip, frame)
+            }
+            around = n.parent
+        }
+        layout::clip(self.viewport, frame)
+    }
+    /// Press what a point holds of a scroll bar or a divider. Returns whether there is one, and
+    /// then the press is not for the element there. The focus stays where it is.
+    pub fn press_bar(&mut self, x: i32, y: i32) -> bool {
+        self.let_go();
+        let Some(id) = self.bar_at(x, y) else {
+            return false;
+        };
+        // Without a bar, whoever takes the press decides whether it ends a composition.
+        self.reset();
+        let n = &self.nodes[&id];
+        let grab = if let Kind::Split(_) = n.kind {
+            x - n.bar.x
+        } else {
+            let handle = n.handle();
+            if !contains(handle, x, y) {
+                self.move_view(id, Step::Pages(if y < handle.y { -1 } else { 1 }));
+                return true;
+            }
+            y - handle.y
+        };
+        self.drag = Some(Drag { id, grab });
+        self.mark(self.nodes[&id].clip);
+        true
+    }
+    /// The scroll area, table or split whose bar or divider takes a press at a point. Such a press
+    /// is not for the element there.
+    pub fn bar_at(&self, x: i32, y: i32) -> Option<Id> {
+        let id = self.under(x, y)?;
+        // On its own pixels each comes first. Beside a divider is mostly another element.
+        if contains(self.nodes[&id].bar, x, y) {
+            return self.active(id).then_some(id);
+        }
+        let near = |id: &Id| {
+            let n = &self.nodes[id];
+            let left = n.bar.x.saturating_sub(DIVIDER_REACH as i32);
+            let wide = Rect::new(left, n.bar.y, n.bar.w + 2 * DIVIDER_REACH, n.bar.h);
+            matches!(n.kind, Kind::Split(_)) && n.has_bar() && contains(wide, x, y)
+        };
+        std::iter::successors(Some(id), |id| self.nodes[id].parent)
+            .find(near)
+            .filter(|id| self.active(*id))
+    }
+    /// The scroll area, table or split whose handle or divider is held, from the press to the
+    /// release.
+    pub fn dragging(&self) -> Option<Id> {
+        self.drag.map(|drag| drag.id)
+    }
+    /// The pointer moved, maybe outside the window. Without a held handle nothing happens.
+    pub fn drag(&mut self, x: i32, y: i32) {
+        let Some(Drag { id, grab }) = self.drag else {
+            return;
+        };
+        let n = &self.nodes[&id];
+        if !n.has_bar() {
+            return;
+        }
+        if let Kind::Split(_) = n.kind {
+            self.move_divider(id, i64::from(x) - i64::from(grab));
+            return;
+        }
+        let handle = n.handle();
+        let travel = i64::from(n.bar.h - handle.h);
+        let down = i64::from(y) - i64::from(grab) - i64::from(n.bar.y);
+        let down = down.clamp(0, travel);
+        // One pixel of the bar can stand for many of the content. So where the handle stays, the
+        // content stays too.
+        if down != i64::from(handle.y) - i64::from(n.bar.y) {
+            let to = (down * i64::from(n.overflow) + travel / 2) / travel;
+            self.scroll_to(id, to as u32);
+        }
+    }
+    /// End a drag without a release, as when the window loses the pointer.
+    pub fn let_go(&mut self) {
+        if let Some(drag) = self.drag.take() {
+            self.mark(self.nodes[&drag.id].clip)
+        }
+    }
+    /// How a split is divided now, in thousandths for the first part.
+    pub fn share(&self, id: Id) -> Option<u16> {
+        match self.nodes.get(&id)?.kind {
+            Kind::Split(share) => Some(share),
+            _ => None,
+        }
+    }
+    /// Move the divider that has the focus by a key: a step to a side of the screen, or as far as
+    /// the first part gets small or large. Returns whether it moved.
+    pub fn step_split(&mut self, to: Direction) -> bool {
+        let Some(id) = self.focus.filter(|&id| self.share(id).is_some()) else {
+            return false;
+        };
+        let n = &self.nodes[&id];
+        let line = i64::from(self.line());
+        let at = i64::from(n.bar.x);
+        let (left, right) = (n.rect.x.into(), i64::from(n.rect.x) + i64::from(n.rect.w));
+        let left = match to {
+            Direction::Left => at - line,
+            Direction::Right => at + line,
+            Direction::Home if self.rtl() => right,
+            Direction::End if !self.rtl() => right,
+            Direction::Home | Direction::End => left,
+        };
+        self.move_divider(id, left)
+    }
+    /// Bring the left side of a divider as near to `left` as both parts allow.
+    fn move_divider(&mut self, id: Id, left: i64) -> bool {
+        let n = &self.nodes[&id];
+        let mins = self.tracks(id).cols;
+        let room = n.rect.w.saturating_sub(n.bar.w);
+        if mins.len() != 2 || u64::from(mins[0]) + u64::from(mins[1]) > room.into() {
+            return false;
+        }
+        // The first part is on the right in a locale that runs to the left.
+        let first = |left: i64| {
+            let from_left = left - i64::from(n.rect.x);
+            if self.rtl() {
+                i64::from(room) - from_left
+            } else {
+                from_left
+            }
+        };
+        let to = first(left).clamp(mins[0].into(), (room - mins[1]).into());
+        if to == first(n.bar.x.into()) {
+            return false;
+        }
+        // Rounded up, as the layout rounds down.
+        let share = (to as u64 * 1000).div_ceil(room.into());
+        self.nodes.get_mut(&id).unwrap().kind = Kind::Split(share as u16);
+        self.invalidate(id);
+        true
+    }
+    /// Scroll the areas around an element so that it can be seen, or of a list its chosen row, or
+    /// of a table its lead or the name that has the focus. Before a layout nothing has a place yet,
+    /// and nothing happens.
+    pub fn reveal(&mut self, id: Id) {
+        if self.needs_layout || !self.active(id) {
+            return;
+        }
+        let n = &self.nodes[&id];
+        let (mut top, mut end) = if self.focus == Some(id) && self.focused_column().is_some() {
+            span(n.head_place((n.rect.x, n.rect.w)))
+        } else {
+            n.focal()
+        };
+        let mut cursor = n.parent;
+        while let Some(i) = cursor {
+            let n = &self.nodes[&i];
+            cursor = n.parent;
+            if n.overflow == 0 {
+                continue;
+            }
+            let (first, last) = span(n.rect);
+            let (above, below) = (top - first, end - last);
+            // The shortest way. What is larger than the view may stay if it fills it.
+            let by = match (above < 0, below > 0) {
+                (true, false) => above.max(below),
+                (false, true) => above.min(below),
+                _ => 0,
+            };
+            let from = i64::from(n.scroll);
+            let to = (from + by).clamp(0, n.overflow.into());
+            self.scroll_to(i, to as u32);
+            // The areas further out can only show what this one shows.
+            top = (top + from - to).clamp(first, last);
+            end = (end + from - to).clamp(first, last);
+        }
+    }
+}

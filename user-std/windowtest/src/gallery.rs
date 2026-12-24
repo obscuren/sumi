@@ -267,8 +267,7 @@ fn run() -> Result<(), sumi_proto::Status> {
                 paint::draw(f.pixels(), w, h, scale, &style.snapshot(), &mut text)
                     .map_err(|_| BAD_MESSAGE)?;
             }
-            let id = f.commit()?;
-            presented = Some((id, scale, revision));
+            presented = f.offer()?.map(|id| (id, scale, revision));
             dirty = false;
         }
     }

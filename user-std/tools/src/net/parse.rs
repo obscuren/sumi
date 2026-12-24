@@ -4,54 +4,16 @@
 //! asked anything. The rules are `netd`'s own (its `conf` module, for `/etc/net.conf`): four
 //! decimal numbers with no leading zero (some C libraries read `010` as octal), a prefix of 0 to
 //! 32, a machine's address outside 0/8, 127/8 and 224/3, a gateway on the address's own network,
-//! a DNS server's also on loopback.
+//! a DNS server's also on loopback. The numbers and an address alone are `sumi-http`'s to read,
+//! as a URL can hold them too.
 
+pub use sumi_http::host_port::parse_addr;
+use sumi_http::host_port::{number, parse_quad};
 use sumi_net::{Ipv4, Setting};
 use sumi_proto::net::{IFACE_NAME_MAX, MAX_DNS, MAX_PREFIX, gateway_on_network};
 
 use super::LO;
 use super::show::addr_text;
-
-/// `text` as a decimal number of at most `max`, with no sign and no leading zero.
-fn number(text: &str, max: u8) -> Result<u8, String> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("{text:?} is not a number"));
-    }
-    if text.len() > 1 && text.starts_with('0') {
-        return Err(format!("{text} has a leading zero"));
-    }
-    text.parse()
-        .ok()
-        .filter(|&n| n <= max)
-        .ok_or_else(|| format!("{text} is more than {max}"))
-}
-
-/// Four numbers of 0 to 255 with dots between, whatever they mean.
-fn parse_quad(text: &str) -> Result<Ipv4, String> {
-    let parts: Vec<&str> = text.split('.').collect();
-    if parts.len() != 4 {
-        return Err(format!("{text}: expected four numbers, as in 10.0.2.15"));
-    }
-    let mut quad = [0; 4];
-    for (byte, part) in quad.iter_mut().zip(parts) {
-        *byte = number(part, u8::MAX).map_err(|why| format!("{text}: {why}"))?;
-    }
-    Ok(quad)
-}
-
-/// The address of a machine on a network (an interface's, a gateway's).
-///
-/// # Errors
-///
-/// What is wrong with `text`, for the person: not an address, or one no machine can have (0/8,
-/// loopback, multicast, reserved, broadcast).
-pub fn parse_addr(text: &str) -> Result<Ipv4, String> {
-    let addr = parse_quad(text)?;
-    if addr[0] == 0 || addr[0] == 127 || addr[0] >= 224 {
-        return Err(format!("{text}: not an address a machine can have"));
-    }
-    Ok(addr)
-}
 
 /// A DNS server's address: a machine's, or a resolver on loopback.
 fn parse_dns_server(text: &str) -> Result<Ipv4, String> {

@@ -5,13 +5,14 @@ audience: administration
 subsystem: networking
 topic: trusted-authorities
 status: current
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "4acf9e84d20859b56054ff013da41f804954e4c7"
 order: 40
 sources:
   - user-std/sumi-tls/src/
   - user-std/tools/src/fetch.rs
-  - user-std/tools/src/http.rs
+  - user-std/sumi-http/src/
   - user-std/tools/src/bin/fetch.rs
+  - user-std/llmd/src/worker.rs
   - user-std/tools/src/bin/tee.rs
   - user-std/tools/src/bin/sudo.rs
   - crates/sumi-kurafs-serve/src/certs.rs
@@ -45,8 +46,11 @@ the line `-----BEGIN CERTIFICATE-----`. If you have another form, convert it on
 another machine. With OpenSSL: `openssl x509 -inform der -in ca.cer -out ca.pem`.
 
 **Who is affected.** Every user, and every program that uses Sumi's TLS library.
-A program reads these files once. `fetch` reads them each time it runs. A program
-that is already running does not notice a change until it is started again.
+`fetch` reads these files each time it runs. `llmd`, the service that asks
+[language models](../assistant/setting-up-models.md), reads them again at each
+question to an `https` server. Another program reads them when it sets up its TLS
+configuration. If it keeps that configuration, it does not notice a change until it is
+started again.
 
 > **Warning: a file in `trusted` can vouch for any site.** This holds for *any*
 > certificate you put there, also for one that belongs to a single server.
@@ -252,7 +256,7 @@ fetch: cannot use /etc/certs/blocked/bad-authority.pem: it holds no certificate
 | Another reason, with a folder's name | The folder is missing or cannot be read | See below |
 
 **A missing folder.** Sumi makes missing folders at each start, if the disk can be
-written. Look for the reason with `bootlog | grep 'certificate folders'`. A disk
+written. Look for the reason on a console, with `bootlog | grep 'certificate folders'`. A disk
 that is too full has no room for them. Each start then tries again, and each try
 can delete the oldest [automatic version](../../kura.md) of a home. Make room and
 restart. A disk that an older Sumi made has no folders until Sumi has started

@@ -65,7 +65,14 @@ A new `kura-image --run` waits for you to
 in Sumi. Press **Ctrl+Alt+F1** for setup, then **Ctrl+Alt+F6** to return
 to graphical login. Use `--run --seed-accounts` only for development
 when you want the local accounts instead. Use `--run --console` for a
-disk without Edit. `--first-boot` explicitly requires a fresh setup
+disk without Edit. Every disk that `kura-image --run` makes lists one language
+model in `/etc/models.toml`: a server on port 8081 of the Mac that runs Sumi. If no
+server is there, nothing else changes. If another program listens on that port and
+answers as a model server does, it gets the questions. Remove the entry if you have no
+model server. The disposable disks of `cargo xtask
+desktop` and of the tests do not have it. For a run disk that you have already,
+[add it by hand](administration/assistant/setting-up-models.md#add-the-model-server-of-the-computer-that-runs-qemu).
+`--first-boot` explicitly requires a fresh setup
 image and cannot be combined with `--seed-accounts`. These options
 apply when making a disk. They do not reconfigure a retained disk.
 If `kura-image --run` finds an older, smaller staging image, it leaves it
@@ -110,7 +117,8 @@ the log. Switch back to F6 to continue.
 | Open a new Suzuri terminal | Super+Enter or Sumi → Terminal |
 | Search installed entries | Super+Space or Sumi → Launch…, type a name, Enter |
 | Review a shell command | Super+Space, Tab, type a draft, Enter. Fude waits for a separate Enter to run it. |
-| Switch windows | Hold Super, press Tab and release Super |
+| Switch windows | Hold Super, press Tab and release Super. What you type right after waits for the new window. If it takes longer than 2 seconds or is more than 64 keys, it is lost. Wait until you see the window before you type on: until then, keys can go to the window in front or be lost. |
+| Scroll | Turn the mouse wheel over a terminal, a list or a part of a window that has a scroll bar. In a menu of the panel it moves the choice. The launcher's list does not take the wheel yet: use the arrow keys. |
 | Go to a workspace | Super+1 through Super+4 |
 | Send a window to a workspace | Super+Shift+1 through Super+Shift+4 |
 | Snap, maximise or restore | Super with an arrow key. The square title bar button toggles maximise and restore on resizable windows. |
@@ -121,12 +129,18 @@ the log. Switch back to F6 to continue.
 | Move to the next workspace | Window menu, then W. The last workspace wraps to the first. |
 | Close a window | Super+Esc then C |
 | Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. |
-| Copy or paste a terminal selection | Super+C or Super+V |
+| Copy or paste a terminal selection | Super+C or Super+V. What you type right after a copy or a paste waits until the desktop has answered, Ctrl+C too. It waits at most 2 seconds for each copy or paste, so about 4 seconds after several quick pastes, and not for more than 64 keys. If the text of a paste is not there by then, it is left out and what you typed goes on without it. |
 | Interrupt a command | Ctrl+C |
 | Reclaim the terminal from a pixel borrower | Super+Backspace |
 | Link a text console to this desktop | Ctrl+Alt+G, then 1 through 5. Choose 0 to revoke or Escape to cancel. |
 | Lock the desktop | Sumi → Lock or Ctrl+Alt+L |
 | End the desktop session | Sumi → Log out or Ctrl+Alt+Q, then Enter. Escape cancels. |
+
+If a window grows and there is not enough memory for the bigger picture,
+it keeps the old picture, with an empty area beside it. The program goes
+on, and so does what runs in a terminal, but you do not see anything new.
+The picture follows by itself when memory is free again, for example when
+you end a large program in that terminal.
 
 One linked console can launch windows on this desktop. Both logins
 must be yours. Lock and logout revoke the link. Ordinary commands do
@@ -226,17 +240,56 @@ the application ID, move the old output aside first.
 
 ### Build a Kami form
 
-Use `MenuBar::item` for the menus in a `MenuBar`. Bind each `Checkbox`
-to a Boolean and give related `Radio` buttons distinct choices with the
-same selection binding. `Progress::new` takes a percentage. Use
-`Text::status` with `Status::Ok`, `Status::Warn` or `Status::Error`.
-A button can show its default ring with `.default_button(true)` or stay
-visibly pressed with `.pressed(true)`.
+Use `MenuBar::item` for the menus in a `MenuBar`. Bind each `Checkbox` to a
+Boolean and give related `Radio` buttons distinct choices with the same
+selection binding. Put the choices of one question in a `Row` or `Column` of
+their own, with the question as its `.label(...)`. Only a reader gets the
+label, so show the question in a `Text` too. `Progress::new` takes a
+percentage. Use `Text::status` with `Status::Ok`, `Status::Warn` or
+`Status::Error`. A button can show its default ring with
+`.default_button(true)` or stay visibly pressed with `.pressed(true)`.
+
+`Tab::new(id, name, page.binding())` is the name of a page. A click on it
+puts its `id` in `page`. The open tab has the colour of paper, and along its
+top edge a line in the colour of its text. It needs no `.pressed(true)`.
+Your app shows the page below the tabs itself. A tab has no menu of its own.
+For documents add `.context_menu(Menu::standard_document)`, with Save, Close
+and Close Others. Each is grey until the tab or a view around it takes the
+command with `.on_command(...)`: `Command::Save`, `Command::Close` and
+`Command::Custom("kami.close-others".into())`.
 
 Use `Password::new(key, label)` with a stable key. The field draws one
 bullet per grapheme. Resolve the key with `Scene::id` and pass the
 resulting control ID to `Scene::take_secret` to take the value and clear
 the field. Keep the returned value out of logs and clipboard data.
+
+Put what may not fit in a `Scroll`, or rows of text in a `FileTree`. `Split::at`
+keeps the place of a divider in your app. See
+[Scroll, and show thousands of elements](developers/kami/long-windows.md).
+For rows with columns, sorting or several selected rows use a `Table`, with a
+`StatusBar` below it. See [Show rows in a table](developers/kami/table.md).
+
+A field takes every text that your app gives it. It shows `�` for control
+characters. Of more than 4096 bytes it shows the beginning and is
+read-only. See
+[Limits that remain](developers/kami/long-windows.md#limits-that-remain).
+
+Put a question in a `Dialog`. As long as it is in the window, nothing
+behind it can be used. See
+[Ask in a `Dialog`](developers/kami/clicks-and-keys.md#ask-in-a-dialog).
+
+Several clicks and keys can come before the next picture. Give a `.key(...)`
+to each row that stands for something and to each prompt, and ask before
+something is lost that cannot be brought back. See
+[What a click or a key is for](developers/kami/clicks-and-keys.md).
+
+The elements say what they are and hold when a reader asks for a
+description of the window. Add what they cannot know with `.describe(...)`,
+`.required(true)`, `.busy(true)`, `.thing(...)` and, for a `Drawing`,
+`.shows(...)`. On the root view, `.subject(...)` says what is selected and
+`.open_thing(...)` what is open. Keep a part to the app with `.private()`.
+Nothing on the desktop reads a description yet. See
+[Describe your window](developers/kami/describing-your-window.md).
 
 Field values use JetBrains Mono. Labels use IBM Plex Sans. The simple
 text renderer falls back to IBM Plex Sans Arabic and a bitmap subset
@@ -267,12 +320,20 @@ result can contain up to 4096 UTF-8 bytes. If delivery is uncertain,
 check what happened before repeating the command. Use the lower-level
 activation API for actions carrying document handles.
 
+To describe a command to an assistant or a screen reader, explain it with
+`Spec::explain`, name its arguments with `Spec::argument` and give it the
+name of the action with `Spec::exported`. Export the method first. This
+gives nobody the right to call it. See
+[Describe a command](developers/kami/describing-your-window.md#describe-a-command).
+
 For a file open, declare accepted types under `[files]` and register
 `App::on_document`. [Open files in your app](developers/applications/file-types.md)
 shows both and explains how to define a type of your own.
 The [Edit implementation](../apps/Edit/src/main.rs)
 validates the supplied selection and updates the same model the window
 renders. The handler may reject the request before the first paint.
+While a `Dialog` is open in the main window, no file comes, except the
+one that the app was started to open.
 
 ### Exchange text between primary windows
 
@@ -657,6 +718,15 @@ in guest microseconds. The two resize lines in each pass measure the
 resized frame after painting. These figures exclude input and paint time.
 The terminal walkthrough separately rejects any client frame timing line.
 
+Three other lines of `windowd` say what became of a window. Each comes at
+most once for a launch. In them, `launch 7` is the number of the launch.
+
+| Line | Meaning |
+|---|---|
+| `launch 7 got no memory for a picture of 1912x1138 (2125 pages)` | The window keeps its old picture and asks again. |
+| `launch 7 waits for the seat with its first picture` | The program is ready while another console is in front. |
+| `retired launch 7 (closed its window)` | The program is gone from the desktop. The reason is in brackets, such as `connection closed`, `read no messages` or `no memory for its messages`. |
+
 ## Repeat the checks
 
 The scripted `--login --headless` and `cargo xtask test` graphical boots
@@ -665,7 +735,7 @@ They use separate disks and never load `conf/accounts.local`.
 
 | Command | Scope |
 |---|---|
-| `cargo xtask applications-check --arch aarch64` | Eight boots at 8 GiB covering installation, exchange, consent, two accounts, catalogue overflow, replacement, policy write failure and logout under a desktop volume quota. Repeat with `x86_64` |
+| `cargo xtask applications-check --arch aarch64` | Eight boots at 8 GiB covering installation, exchange, consent, two accounts, catalogue overflow, replacement, policy write failure, a window that gets no memory for a bigger picture, and logout under a desktop volume quota. Repeat with `x86_64` |
 | `cargo xtask open-check --arch aarch64` | Two boots of one disposable disk. They type the commands of [the install guide](users/applications/install-apps.md) that install and replace an app, for everybody and for the user alone, and the one that removes it for everybody. They also cover `open` with a choice between two apps, an older home, what `open`, `tell` and `security` refuse, and a lock during a permission question. Repeat with `x86_64` |
 | `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |
 | `cargo xtask desktop --terminal --headless` | Terminal internals, shell jobs, borrowing, C and Rust lifecycle traces |

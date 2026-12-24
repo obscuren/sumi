@@ -1,0 +1,253 @@
+---
+title: Scroll, and show thousands of elements
+description: Choose between a list and a scroll area, keep the place while the content changes, and know what a large window costs.
+audience: developers
+subsystem: kami
+topic: long-windows
+status: current
+verified_at: "75329e0e897bcfe811c10faee28133906c89ea5b"
+order: 30
+sources:
+  - user-std/kami/src/view.rs
+  - user-std/kami/src/keys.rs
+  - user-std/kami/src/lib.rs
+  - user-std/kami/src/menu.rs
+  - user-std/kami/src/runtime.rs
+  - user-std/kami/tests/views.rs
+  - user-std/kami/examples/keypress.rs
+  - user-std/sumi-ui/src/lib.rs
+  - user-std/sumi-ui/src/scrollbar.rs
+  - user-std/sumi-ui/src/paint.rs
+  - user-std/sumi-ui/src/pictures.rs
+  - user-std/sumi-ui/src/layout.rs
+  - user-std/sumi-ui/src/edit.rs
+  - user-std/appd/src/guest.rs
+---
+
+# Scroll, and show thousands of elements
+
+A window can hold as many elements as fit in your app's memory. There is no count to stay
+below any more. What does not fit on the screen goes in something that scrolls. This page
+helps you choose what, and shows how the place on the screen stays right when the content
+changes.
+
+You need a [Kami app](../README.md#open-your-first-project) and nothing else. Scrolling has
+been checked with tests on the host. It has not been checked in a guest yet.
+
+## Choose what scrolls
+
+| You have | Use | Cost |
+| --- | --- | --- |
+| Many rows of one line of text, to select from | `FileTree` | One element for all rows. Only the rows in view are drawn |
+| Rows with columns, to sort or to select several | [`Table`](table.md) | One element for all rows. Your app is asked for the rows in view only |
+| Buttons, fields and texts together | `Scroll` | One element for each. All of them are built again at each change |
+
+Start with `FileTree` if a row is one text. 5,000 rows are one element there, and at least
+5,000 in a `Scroll`. This page is about these two. A `Table` has [a page of its own](table.md).
+
+Beside something else, a `FileTree` gets its share of the room that is left, however long its
+rows are. What does not fit of a row is cut off. With `.grow(0)` it is as wide as its longest row.
+
+`Scroll::new` stacks its children like a `Column`. It scrolls only up and down. A bar
+appears when the content is higher than the area, and takes 14 pixels of its width. An area
+needs a height that does not come from its content, so put it where it gets the rest of the
+window. A `Scroll` grows by itself.
+
+## Example
+
+Folders on the left, and what is in the chosen one on the right. A person can drag the line
+between them:
+
+```rust
+use kami::prelude::*;
+
+fn browser(folder: State<Vec<u64>>, share: State<u16>) -> Scene {
+    Scene::new(move |_| {
+        let folders = vec![(1, "Orders 2025".into()), (2, "Orders 2026".into())];
+        let open = folder.get().first().copied().unwrap_or(0);
+        let lines = (1..=500).map(|n| Text::new(format!("Order {open}-{n}")));
+        Split::at(
+            (
+                FileTree::new(folders, folder.binding()).label("Folders").key(1),
+                // Another folder is another content, so it gets another key and opens at the top.
+                Scroll::new(lines.collect::<Vec<_>>()).label("Orders").key(100 + open),
+            ),
+            share.binding(),
+        )
+    })
+}
+```
+
+This test scrolls to the end, chooses the other folder, and finds it at its top:
+
+```rust
+#[test]
+fn another_folder_opens_at_the_top() {
+    let folder = State::new(vec![1]);
+    let mut scene = browser(folder.clone(), State::new(300));
+    scene.update(480, 320, 1).unwrap();
+    let shown = |scene: &mut Scene| {
+        let window = kami::semantics::Surface { session: 1, generation: 1, window: 1 };
+        kami::semantics::text("Shop", "Orders", &scene.describe(window).unwrap()).contents
+    };
+    let area = scene.id(101).unwrap();
+    scene.focus(area).unwrap();
+    scene.key(kami::keys::END, 0, false);
+    assert!(shown(&mut scene).contains("\"Orders\", scrolled to 100%"));
+    folder.set(vec![2]);
+    scene.update(480, 320, 1).unwrap();
+    assert!(shown(&mut scene).contains("\"Orders\", scrolled to 0%"));
+}
+```
+
+`Split::new` starts with two halves and remembers where the line was dragged to. `Split::at`
+gives the place to your app, in thousandths for the first part. So you can store it, or
+start with 300. A split has at most two children.
+
+## Keep the place
+
+Kami matches the new views with the old ones by their place, or by `.key(...)` if they have
+one. An area keeps its position as long as it is the same one.
+
+**In a `Scroll`** the position is a number of pixels, not a row.
+
+- Rows added at the end do not move what is in view. Rows added at the start push it down.
+- It stays even if all children are other ones. So give an area with other content another
+  key, as above.
+
+**In a `FileTree`** the ids of the rows decide.
+
+One rule goes before the others: if the row that a person chose last was in view and would not
+be any more, the list moves until it is. This ends when the person turns the wheel or opens the
+menu of a row with the right button. It starts again with the next click on a row or arrow key.
+
+- Give a row the same id as long as it stands for the same thing, also when you read the
+  rows again. Then the first row in view that is still there stays in its place, also if
+  others come or go above it.
+- At the very top the list stays at the top, so that a new first row shows.
+- If you sort the rows, the list goes with the first row that was in view to its new place.
+- If all ids are new, the list starts at the top. So give another folder ids that the old one
+  does not have. Otherwise the list can go to where a common row is now.
+- Do not show an empty list while you read the rows again. It loses its place. Keep the old
+  rows until the new ones are there.
+- A row that your app selects is highlighted, but not scrolled into view.
+
+If the label of the list can change while it is in the window, give the list a `.key(...)`. Without
+one, a second click is lost if it comes before Kami has updated the window. And if `.on_point(...)`,
+your own handler for a press, changes the label, a click selects nothing.
+
+## What people can do
+
+You need no code for any of this.
+
+| Input | What happens |
+| --- | --- |
+| Wheel | Moves what is under the pointer: three lines for one turn, or three rows of a list. If that is at its end, the area around it moves |
+| Click on a row of a list | Selects the row that was on the screen there when the button went down, also if the rows change before it comes up. If that row is gone, or you let go somewhere else than on it or where it was, no row is selected |
+| Drag the handle of the bar | Moves the content with it |
+| Press beside the handle | Moves one page |
+| **Page Up**, **Page Down** | Move the area around the focus by a page, from any element but a table |
+| **Up**, **Down**, **Home**, **End** | Scroll too, unless the focus is in a field, a list or a table |
+| **Tab** | Goes to the area itself, if it has a bar, and then to what is in it |
+| **Left**, **Right**, **Home**, **End** with the focus on the line of a split | Move the line |
+
+Two more cases in which a click on a row selects nothing:
+
+- Only the size of the window changed between the press and the release. That cancels the click.
+- The desktop dropped a picture, as it can when the window gets another size. Until the next one
+  is on the screen, Kami does not know which of the two the person sees. So a click counts only
+  where both have the same row.
+
+What gets the focus by **Tab**, by `autofocus` or by `Scene::focus` is scrolled into view.
+So is a field when somebody types in it. In a list the arrow keys select the row above or
+below, and only that one. They go on from the row that the person chose last. If that is not
+selected any more, they go on from the first selected row, and if none is selected, from the chosen
+one after all. The row they reach is scrolled into view.
+
+A view with `.on_key(...)` gets the keys first. Return `false` for those you do not use, so
+that scrolling still works. If your handler changes the window and returns `false`, the key is for the
+rows that are left. If the element is gone or has lost the focus, the key does nothing more, except as
+a shortcut with **Ctrl**. Several clicks and keys can come before the next picture. [What a
+click or a key is for](clicks-and-keys.md) says what your handlers get then.
+
+## Limits that remain
+
+| What | Limit |
+| --- | --- |
+| Views in each other | 63 |
+| The id of a row of a `FileTree` | Not 0, and no other row has it |
+| A `.key(...)` | No other child of the same parent has it |
+| The text of a field | 4096 bytes are shown |
+| A label, or a row of a `FileTree` | 1024 bytes are shown |
+| The title of the window | 128 bytes |
+
+Beyond one of the first three `Scene::update` returns an error. On the desktop `App::run`
+then returns it too, so your app ends. A window beside the main one is only closed.
+
+**A label or a row can have any text**, such as the name of a file. Of a longer one Kami shows
+the beginning with `…`. Control characters and marks for the direction of text show as `�`.
+
+**A field can have any text too.** It keeps the text that your app gave it, and only shows it in
+another way:
+
+- It shows `�` for control characters, such as a line break or a tab, and for marks for the
+  direction of text. The person can edit such a text. The odd characters stay in it unless they are
+  deleted.
+- Of a text that is too long it shows the beginning with `…`. What counts is what is shown: a line
+  break is one byte, but its `�` is three.
+- **A field that shows `…` is read-only**, as nobody can see what they would change. When your app
+  gives it a shorter text, it works again.
+
+What people type or paste does not make a text too long, as the field refuses that. It refuses
+control characters too. But if the field has `.on_text(...)`, your handler gets what is typed or
+pasted, also with a line break in it, and decides itself. If it makes the text too long, the field
+becomes read-only, and only your app can make the text shorter again.
+
+**Copy gives the text itself**, not what is shown. The `…` counts as one letter and stands for all
+the rest. So "select all" and Copy give the whole text, with its line breaks. With Super+C the
+desktop takes at most 48 KiB. Of a longer text nothing is copied. **A selection with a control
+character in it can be copied, but not cut**, also in a field with `.on_text(...)`. A plain field
+would not take it back.
+
+**A title** loses the end if it is longer, and all control characters and marks for the direction
+of text. This goes for `App::window`, `App::additional_window` and `.window_title(...)`. If
+nothing is left of the first one, the name of the app stands there. Other programs of the
+desktop may see a title, so keep private paths and texts out of it.
+
+## What a large window costs
+
+When a state changes, Kami builds all views of the window again. It then measures and places
+only what is different. So most of the time of a key press is spent on building the views.
+
+One key press or one step of scrolling, with the drawing of the window, took this long:
+
+| Labels and buttons in a `Scroll` | A key press | A scroll |
+| --- | --- | --- |
+| 200 | 0.15 ms | 0.06 ms |
+| 5,000 | 3.3 ms | 0.43 ms |
+
+These are times on the host, an Apple M5 Max, in a release build with a window of 640 × 480
+pixels. A guest is slower. [How they were
+measured](../../internals/kami/layout-and-measuring.md#costs) is on the internals page. To
+repeat them:
+
+```sh
+cargo run --release --manifest-path user-std/Cargo.toml -p kami --example keypress
+```
+
+**Watch the memory.** The window of 5,000 elements took up to 18.7 MiB during a key press,
+without its pixels, because the old and the new views are there at the same time. The
+desktop gives an app 22 MiB in all. So a window of 5,000 such views is close to the limit.
+Show fewer at a time, or use a `FileTree` or a `Table`.
+
+A [description](describing-your-window.md) gives at most 4,096 elements, those on the screen
+first. The others work as ever.
+
+## Related pages
+
+- [Show rows in a table](table.md)
+- [What a click or a key is for](clicks-and-keys.md)
+- [Describe your window](describing-your-window.md)
+- [Layout and measuring](../../internals/kami/layout-and-measuring.md)
+- [Which row a click is for](../../internals/kami/rows-and-clicks.md)
+- [Build a Kami form](../../desktop.md#build-a-kami-form)

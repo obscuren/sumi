@@ -389,7 +389,7 @@ impl Spec {
     }
 
     /// `<tool>: <what>`, the usage line and a pointer to `--help`. `what` may hold words of the
-    /// command line: it is shown through [`safe`], as one line.
+    /// command line: it is shown through [`safe`], as one line. There is no newline at the end.
     #[must_use]
     pub fn usage_text(&self, what: &str) -> String {
         self.with_usage(&safe(what))

@@ -1,0 +1,40 @@
+[package]
+name = "llmfake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The language model of the login image's boots (assistant design §4.1): a server that `llmd`
+# asks, with set answers. The server is a library with host tests; the program binds its port.
+# `asktest` is on the other side: it asks as any program does, to stop an answer and to ask at a
+# place that is not the model's any more.
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "llmfake"
+path = "src/main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "asktest"
+path = "src/bin/asktest.rs"
+bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
+
+[dependencies]
+# The question, read as `Value`: no derive.
+serde_json = { version = "1", default-features = false, features = ["std"] }
+# `asktest` alone.
+sumi-ai = { path = "../../frameworks/ai" }
+
+# `tests/llmd.rs` runs `llmd`'s worker against this server, and `ask` on what came of it.
+[dev-dependencies]
+llmd = { path = "../llmd" }
+tools = { path = "../tools" }
+sumi-proto = { path = "../../crates/sumi-proto" }

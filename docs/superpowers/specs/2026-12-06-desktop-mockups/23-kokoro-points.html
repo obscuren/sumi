@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sumi: Kokoro points at your work</title>
+<meta name="claude:search" content="A clickable mockup of a desktop with an assistant called Kokoro. The desktop slides down to show a question field and an answer, and numbered red marks connect the answer to rows in an orders table. Buttons below switch between states. Grey, bevelled desktop look.">
+<link rel="stylesheet" href="sumi.css">
+<style>
+/* Proposal, 23 December 2026. Scripted replies. The strip below the screen belongs to the mockup, not to Sumi. */
+body{overflow:hidden}
+.screen{width:100%;min-width:1000px;height:calc(100vh - 34px);min-height:560px;--open:0px;--sheet:#E4E3DE;font-size:14px}
+button,input{font:inherit;color:inherit;background:none;border:0}
+button{cursor:pointer}
+button:focus-visible,#edge:focus-visible{outline:2px solid var(--ink);outline-offset:1px}
+
+/* the sheet that lies under the desktop */
+#sheet{position:absolute;inset:0 0 auto;height:var(--open);background:var(--sheet);overflow:hidden;transition:height .3s ease;display:flex;flex-direction:column;justify-content:flex-end}
+#talk{flex:1;min-height:0;display:grid;grid-template-columns:270px minmax(0,1fr) 316px;gap:28px;padding:18px 24px 4px}
+#asked{display:flex;flex-direction:column;justify-content:flex-end;gap:1px;overflow:hidden}
+#asked button{text-align:left;padding:6px 10px;line-height:1.35;color:#55554F}
+#asked button:hover{color:var(--ink);background:var(--paper)}
+#asked button.on{color:var(--ink);font-weight:600;background:var(--face)}
+#answer{font-size:18px;line-height:1.55;max-width:60ch;overflow:auto;align-self:end;max-height:100%;padding-bottom:4px}
+#answer p+p{margin-top:8px}
+#answer .w{opacity:0}
+#answer .w.in{opacity:1}
+.ref{white-space:nowrap;text-decoration:underline;text-decoration-color:var(--seal);text-decoration-thickness:2px;text-underline-offset:4px;cursor:pointer}
+.tag{display:inline-block;min-width:17px;height:17px;background:var(--seal);color:#fff;font:600 12px/17px "Sumi UI";text-align:center;text-decoration:none;vertical-align:2px;margin-right:5px}
+#slip{align-self:end;background:var(--face);padding:13px 14px;border:1px solid var(--outline);box-shadow:3px 3px 0 var(--shadow)}
+#slip h2{font-size:15px;font-weight:600;margin-bottom:5px}
+#slip p{line-height:1.4;color:#45453f}
+#slip .do{display:flex;gap:7px;margin-top:12px}
+.push-btn{height:28px;padding:0 13px}
+.push-btn.main{background:var(--selection);color:var(--selection-text);box-shadow:none;font-weight:600}
+.push-btn:active{background:var(--face-pressed)}
+
+#line{flex:none;display:flex;align-items:center;gap:10px;padding:10px 24px 17px;position:relative}
+#who{display:flex;align-items:center;gap:8px;font-weight:600;height:38px;padding:0 9px 0 2px}
+#who svg{width:18px;height:18px;fill:var(--seal)}
+#who i{border:4px solid transparent;border-top-color:currentColor;margin-top:4px}
+#box{flex:1;min-width:0;height:38px;display:flex;align-items:center;gap:7px;padding:0 5px 0 6px;background:#F3F2EE}
+.chip{flex:none;height:26px;display:flex;align-items:center;gap:7px;padding:0 4px 0 9px;background:var(--face)}
+.chip button{width:18px;height:18px;line-height:16px;color:#55554F}
+.chip button:hover{background:var(--selection);color:#fff}
+#q{flex:1;min-width:60px;font-size:16px;outline:0;padding:0 5px}
+#q::placeholder{color:#6B6A65}
+#to{flex:none;color:#55554F;padding:0 6px}
+#go{flex:none;height:28px;padding:0 13px;font-weight:600}
+#matches{padding:12px 24px 0 118px;display:flex;flex-direction:column}
+#matches button{display:flex;align-items:center;height:32px;padding:0 11px;text-align:left}
+#matches button.on{background:var(--selection);color:var(--selection-text)}
+#matches span{margin-left:auto;opacity:.8}
+#more{position:absolute;left:24px;bottom:58px;z-index:40}
+#more button{display:block;width:100%;text-align:left}
+#more button:hover{background:var(--selection);color:#fff}
+[hidden]{display:none!important}
+
+/* the desktop: it gets smaller, nothing is scaled */
+#desk{position:absolute;inset:var(--open) 0 30px;background:var(--desk);transition:top .3s ease;box-shadow:0 -1px var(--outline),0 -4px 7px #0003,0 -10px 18px #0002}
+#edge{position:absolute;inset:0 0 auto;height:14px;cursor:ns-resize;z-index:30;display:grid;place-items:center;touch-action:none}
+#edge i{width:54px;height:4px;border-block:1px solid var(--outline)}
+.closed #edge i{visibility:hidden}
+.drag #desk,.drag #sheet,.drag .win{transition:none}
+#orders{left:3%;top:6%;width:55%;height:86%}
+#notes{left:61%;top:6%;width:36%;height:42%}
+#term{left:61%;top:52%;width:36%;height:40%}
+#notes .content{font-size:15px;line-height:1.5;padding:9px 12px}
+.title .btns i{line-height:14px}
+#orders .content{padding:0;overflow:auto}
+#orders table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+#orders th{position:sticky;top:0;z-index:3;text-align:left;height:26px;background:var(--face);font-weight:600;box-shadow:inset 0 -1px var(--bevel-shadow)}
+#orders td{height:29px}
+#orders th,#orders td{padding:0 10px;white-space:nowrap}
+#orders :is(th,td):first-child{width:34px;padding:0 0 0 9px}
+#orders :is(th,td).n{text-align:right}
+#orders tr.sel td{background:var(--selection);color:var(--selection-text)}
+#orders tr.mark td{box-shadow:inset 0 2px var(--seal),inset 0 -2px var(--seal)}
+#orders tr.mark td:first-child{box-shadow:inset 2px 2px var(--seal),inset 0 -2px var(--seal)}
+#orders tr.mark td:last-child{box-shadow:inset 0 2px var(--seal),inset -2px -2px var(--seal)}
+#orders tr.look td{background:#6A3027;color:#fff}
+#orders .tag{margin:0}
+s{opacity:.65;margin-right:7px}
+.new{background:var(--sheet);color:#8C2F1E;font-weight:600;padding:2px 7px}
+
+/* the same conversation as an ordinary window */
+.out #sheet{inset:auto 4% 62px auto;width:470px;height:450px;background:var(--sheet);border:1px solid var(--outline);box-shadow:3px 3px 0 var(--shadow);z-index:20;transition:none}
+.out #cap{display:flex}
+#cap{display:none;background:var(--title-active);color:var(--title-active-text)}
+.out #talk{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr) auto;gap:12px;padding:12px 14px 2px}
+.out #answer{font-size:16px;align-self:start}
+.out #line{padding:9px 14px 12px;gap:4px;flex-direction:column;align-items:stretch}
+.out #who{height:24px;align-self:flex-start}
+.out #box{flex:none;height:74px;flex-wrap:wrap;gap:0 7px}
+.out #to{margin-left:auto}
+.out #q{order:4;flex-basis:300px}
+.out #go{order:5}
+.out #more{left:14px;bottom:118px}
+.out #orders>.title{background:var(--title-inactive);color:var(--title-inactive-text)}
+.out #orders>.title .sq{visibility:hidden}
+.out #edge i{visibility:hidden}
+
+#mock{height:34px;display:flex;align-items:center;gap:4px;padding:0 10px;color:#cfcec9;font:13px "Sumi UI",sans-serif}
+#mock button{padding:4px 10px}
+#mock button.on{background:#cfcec9;color:#1b1b1b}
+#mock span{margin-left:auto}
+#note{display:none}
+/* small screens: the whole Sumi screen, scaled, with the controls under it */
+body.small{overflow:hidden auto;background:#1b1b1b}
+.small #stage{width:100%;height:calc(var(--h)*var(--k));overflow:hidden}
+.small .screen{width:var(--w);min-width:0;height:var(--h);transform:scale(var(--k));transform-origin:0 0}
+.small #mock{height:auto;display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:14px;font-size:16px}
+.small #mock button{min-height:46px;border:1px solid #77766f}
+.small #mock #zoom{grid-column:1/-1}
+.small #mock span{display:none}
+.small #note{display:block;color:#e4e3de;font:17px/1.5 "Sumi UI",sans-serif;padding:14px 14px 0;min-height:6em}
+.tight .screen{font-size:16px}
+.tight #talk{grid-template-columns:185px minmax(0,1fr);gap:14px 18px;padding:14px 16px 2px}
+.tight #answer{font-size:20px;line-height:1.5}
+.tight #slip{grid-column:1/-1;padding:10px 14px}
+.tight #slip h2{font-size:18px}
+.tight #line{padding:9px 16px 17px;gap:6px}
+.tight #box{height:82px;flex-wrap:wrap;gap:0 7px}
+.tight #to{margin-left:auto}
+.tight #q{order:4;flex-basis:260px}
+.tight #go{order:5}
+.tight #matches{padding:12px 16px 0}
+.tight #orders{left:2%;width:95%;height:62%;top:4%;z-index:2}
+.tight #notes{left:20%;width:77%;top:52%;height:30%}
+.tight #term{left:6%;width:80%;top:70%;height:27%}
+.tight #orders th,.tight #orders td{padding:0 8px}
+.tight #orders :is(th,td):first-child{padding:0 0 0 8px;width:32px}
+.tight.small .bbtn:not(.start,.on),.tight .clock{display:none}
+.tight.small .screen.out #sheet{left:12%;right:auto;width:84%;height:440px}
+.tight.small .out #talk{grid-template-columns:1fr}
+body:not(.small) #zoom{display:none}
+@media(prefers-reduced-motion:reduce){#sheet,#desk{transition:none}}
+</style>
+</head>
+<body>
+<div id="stage"><main class="screen closed" id="screen">
+  <section id="sheet" aria-label="Kokoro">
+    <div class="title" id="cap"><i class="sq"></i>Kokoro</div>
+    <div id="talk">
+      <nav id="asked" aria-label="What you asked"></nav>
+      <div id="answer" role="log" aria-live="polite"></div>
+      <aside id="slip" hidden></aside>
+    </div>
+    <div id="matches" hidden></div>
+    <div id="more" class="menu" hidden>
+      <button class="it" data-do="new">New conversation</button>
+      <button class="it" data-do="out">Move to a window</button>
+      <button class="it" data-do="none">Settings</button>
+    </div>
+    <form id="line">
+      <button type="button" id="who" aria-haspopup="menu"><svg viewBox="0 0 9 9" shape-rendering="crispEdges" aria-hidden="true"><path d="M1 1h3v1h1V1h3v1h1v3H8v1H7v1H6v1H5v1H4V8H3V7H2V6H1V5H0V2h1z"/></svg>Kokoro<i></i></button>
+      <div id="box" class="sunken">
+        <span class="chip" id="c1">Orders, 2 selected <button type="button" aria-label="Do not send this">×</button></span>
+        <span class="chip" id="c2">2 window names <button type="button" aria-label="Do not send these">×</button></span>
+        <input id="q" aria-label="Open an app or ask" placeholder="Open an app or ask" autocomplete="off">
+        <span id="to">to My Mac</span>
+        <button id="go" class="raised">Ask</button>
+      </div>
+    </form>
+  </section>
+
+  <section id="desk">
+    <div id="edge" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="Edge of the desktop"><i></i></div>
+    <section class="win active" id="orders">
+      <div class="title"><i class="sq"></i>Print shop: Orders<span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+      <div class="menubar"><span>File</span><span>Edit</span><span>Order</span><span>View</span></div>
+      <div class="content sunken"><table><thead><tr><th></th><th>Supplier</th><th>Order</th><th>Due</th><th class="n">Total</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div>
+      <div class="statusbar sunken">9 orders, 2 selected</div>
+    </section>
+    <section class="win" id="notes">
+      <div class="title">Edit: Studio notes.txt<span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+      <div class="content sunken">December print run<br><br>Pay paper and ink before the holidays.<br>Ask Mori about the A3 stock.</div>
+    </section>
+    <section class="win" id="term">
+      <div class="title">Terminal: ~/Studio<span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+      <div class="termarea sunken mono">jeff@sumi ~/Studio $ ls<br>December&nbsp; Proofs&nbsp; Studio notes.txt<br>jeff@sumi ~/Studio $ <span class="cur">&nbsp;</span></div>
+    </section>
+  </section>
+
+  <div class="bar">
+    <span class="bbtn raised start">Sumi</span>
+    <span class="desks sunken"><span class="on">1</span><span>2</span><span>3</span><span>4</span></span>
+    <span class="bbtn on">Print shop: Orders</span><span class="bbtn raised">Edit: Studio notes.txt</span><span class="bbtn raised">Terminal: ~/Studio</span>
+    <span class="tray"></span><span class="clock sunken">Wed 23 Dec 14:02</span>
+  </div>
+</main></div>
+<p id="note"></p>
+<div id="mock"><button id="zoom">Show the full-width screen</button><button data-s="closed">Closed</button><button data-s="runner">Runner</button><button data-s="open">Open an app</button><button data-s="total">Answer</button><button data-s="late">Points elsewhere</button><button data-s="pay">Action</button><button data-s="paid">Done</button><button data-s="window">Window</button><span>Mockup controls. Replies are scripted.</span></div>
+
+<script>
+const $=i=>document.getElementById(i), screen_=$('screen')
+const orders=[
+ ['Mori Paper','MP-311','12 Dec','148.20','Paid'],['North Paper','NP-1042','23 Dec','84.70','Open',1],
+ ['Hana Binding','HB-077','18 Dec','212.00','Open'],['Studio Ink','SI-281','30 Dec','36.30','Open',1],
+ ['Lantern Press','LP-509','4 Jan','460.00','Open'],['Mori Paper','MP-318','9 Jan','96.80','Open'],
+ ['Kawa Couriers','KC-120','11 Jan','24.50','Open'],['Hana Binding','HB-081','15 Jan','188.00','Open'],['North Paper','NP-1057','20 Jan','112.40','Open']]
+$('rows').innerHTML=orders.map((o,i)=>`<tr data-i="${i}" class="${o[5]?'sel':''}"><td></td><td>${o[0]}</td><td>${o[1]}</td><td>${o[2]}</td><td class="n">€${o[3]}</td><td class="st">${o[4]}</td></tr>`).join('')
+const ref=(n,t)=>`<span class="ref" data-n="${n}"><b class="tag">${n}</b>${t}</span>`
+const talk={
+ total:{q:'What do these two cost together?',marks:[1,3],
+  a:`<p>€121.00 with VAT. ${ref(1,'North Paper')} is €84.70 and ${ref(2,'Studio Ink')} is €36.30.</p><p>North Paper is due today.</p>`},
+ late:{q:'Is anything overdue?',marks:[2],
+  a:`<p>One order. ${ref(1,'Hana Binding')} was due on 18 December and is still open, for €212.00.</p>`},
+ pay:{q:'Mark these two as paid',marks:[1,3],a:`<p>I can do that for ${ref(1,'North Paper')} and ${ref(2,'Studio Ink')}. The new status is shown in the table. Nothing has changed yet.</p>`,
+  slip:`<h2>Mark 2 orders as paid</h2><p>Changes 2 orders in Print shop. You can undo it.</p><div class="do"><button class="push-btn main" data-s="paid">Mark as paid</button><button class="push-btn raised" data-s="late">Don’t</button></div>`},
+ paid:{q:'Mark these two as paid',marks:[1,3],a:`<p>Done. ${ref(1,'North Paper')} and ${ref(2,'Studio Ink')} are marked as paid.</p>`,
+  slip:`<h2>2 orders marked as paid</h2><p>Print shop confirmed both.</p><div class="do"><button class="push-btn raised" data-s="pay">Undo</button></div>`}}
+const notes={closed:'Kokoro is closed. The desktop has its full height.',runner:'One field for apps and questions. The labels show what would be sent, and to where.',
+ open:'Typing an app name offers the app first. Asking Kokoro is a separate line.',total:'The red numbers in the answer also appear on the real orders in the window.',
+ late:'Kokoro can point at an order that you had not selected.',pay:'The change is shown in the table first. Nothing has changed yet.',
+ paid:'Done, with the result from the app and Undo.',window:'The same conversation as an ordinary window.'}
+const small=()=>document.body.classList.contains('small')
+let k=1,whole=false
+function fit(){
+ const w=document.documentElement.clientWidth,b=document.body
+ b.classList.toggle('small',w<900);b.classList.toggle('tight',w<900&&!whole)
+ const [sw,sh]=whole?[1280,800]:[620,820]
+ k=w<900?w/sw:1;b.style.setProperty('--k',k);b.style.setProperty('--w',sw+'px');b.style.setProperty('--h',sh+'px')}
+const tall=t=>document.body.classList.contains('tight')?(t.slip?376:258):height
+$('zoom').onclick=()=>{whole=!whole;$('zoom').textContent=whole?'Show the phone-sized screen':'Show the full-width screen';fit();show(out?'window':state)}
+addEventListener('resize',fit);fit()
+let state='closed', out=false, timer, height=222
+function lift(v){screen_.style.setProperty('--open',v+'px');screen_.classList.toggle('closed',!v)}
+function marks(list,upto=9){
+ document.querySelectorAll('#rows tr').forEach(r=>{const n=list.indexOf(+r.dataset.i)+1,on=n>0&&n<=upto
+  r.classList.toggle('mark',on);r.cells[0].innerHTML=on?`<b class="tag">${n}</b>`:''})}
+function show(s,write){
+ clearInterval(timer);state=s
+ if(s==='window'){out=true;s=state='total'} else if(['closed','runner','open'].includes(s))out=false
+ screen_.classList.toggle('out',out);$('more').hidden=true
+ const t=talk[s], paid=s==='paid'
+ $('talk').hidden=!t;$('matches').hidden=s!=='open'
+ for(const i of [1,3]){const c=document.querySelector(`tr[data-i="${i}"] .st`);c.innerHTML=s==='pay'?'<s>Open</s><b class="new">Paid</b>':paid?'Paid':'Open'}
+ lift(out||s==='closed'?0:t?tall(t):s==='open'?$('line').offsetHeight+112:$('line').offsetHeight)
+ $('q').value=s==='open'?'te':'';$('q').placeholder=t?'Ask more, or open an app':'Open an app or ask';$('go').textContent=s==='open'?'Open':'Ask'
+ for(const i of ['c1','c2','to'])$(i).style.display=s==='open'?'none':''
+ $('matches').innerHTML=s==='open'?'<button data-s="total">Ask Kokoro “te”<span>to My Mac</span></button><button>Text viewer<span>App</span></button><button class="on" data-s="closed">Terminal<span>App, press Enter</span></button>':''
+ if(t){
+  const keys=['total','late',...(s==='pay'||s==='paid'?[s]:[])]
+  $('asked').innerHTML=keys.map(k=>`<button data-s="${k}" class="${k===s?'on':''}">${talk[k].q}</button>`).join('')
+  $('answer').innerHTML=t.a;$('slip').hidden=!t.slip;$('slip').innerHTML=t.slip||''
+  if(write&&!matchMedia('(prefers-reduced-motion:reduce)').matches)type(t);else marks(t.marks)
+ }else marks([])
+ document.querySelectorAll('#mock [data-s]').forEach(b=>b.classList.toggle('on',b.dataset.s===(out?'window':s)))
+ $('note').textContent=notes[out?'window':s]
+ if(s!=='closed'&&!small())$('q').focus({preventScroll:true})
+}
+function type(t){ // words arrive one by one; a mark lands on the desktop with the word that names it
+ marks([]);$('go').textContent='Stop';$('slip').hidden=true
+ $('answer').querySelectorAll('p').forEach(p=>[...p.childNodes].forEach(n=>{
+  if(n.nodeType===3){const f=document.createElement('span');f.innerHTML=n.textContent.replace(/\S+/g,'<span class="w">$&</span>');n.replaceWith(...f.childNodes)}else n.classList.add('w')}))
+ const w=[...$('answer').querySelectorAll('.w')];let i=0,m=0
+ timer=setInterval(()=>{const x=w[i++];if(!x){clearInterval(timer);$('go').textContent='Ask';$('slip').hidden=!t.slip;return}
+  x.classList.add('in');if(x.dataset.n)marks(t.marks,m=Math.max(m,+x.dataset.n))},55)}
+document.addEventListener('click',e=>{
+ const s=e.target.closest('[data-s]'),r=e.target.closest('.ref'),d=e.target.closest('[data-do]')
+ if(s)show(s.dataset.s)
+ else if(r)point(r.dataset.n,1)
+ else if(d){if(d.dataset.do==='new'){show('runner')}else if(d.dataset.do==='out')show('window');$('more').hidden=true}
+ else if(!e.target.closest('#who'))$('more').hidden=true})
+function point(n,on){document.querySelectorAll('#rows tr').forEach(r=>r.classList.toggle('look',!!on&&r.cells[0].textContent===String(n)))}
+$('answer').onmouseover=e=>{const r=e.target.closest('.ref');point(r?.dataset.n,!!r)}
+$('answer').onmouseleave=()=>point(0,0)
+$('who').onclick=()=>{$('more').hidden=!$('more').hidden}
+document.querySelectorAll('.chip button').forEach(b=>b.onclick=()=>b.parentNode.hidden=true)
+$('line').onsubmit=e=>{e.preventDefault();const v=$('q').value.trim();if(!v)return
+ if(state==='open'&&/^te/i.test(v)&&v.length<9)return show('closed')
+ show(/paid|mark/i.test(v)?'pay':/due|late/i.test(v)?'late':'total',true)}
+$('q').oninput=()=>{const v=$('q').value,app=/^te(r\w*)?$/i.test(v);if(state==='runner'&&app){show('open');$('q').value=v}else if(state==='open'&&!app){show('runner');$('q').value=v}}
+addEventListener('keydown',e=>{if(e.key==='Escape')show('closed');if((e.metaKey||e.ctrlKey)&&e.code==='Space'){e.preventDefault();show(state==='closed'?'runner':'closed')}})
+const at=e=>(e.clientY-screen_.getBoundingClientRect().top)/k
+$('edge').onpointerdown=e=>{if(out)return;$('edge').setPointerCapture(e.pointerId);screen_.classList.add('drag')
+ $('edge').onpointermove=m=>{const v=Math.max(0,Math.min(at(m),screen_.clientHeight-235));lift(v);$('talk').hidden=v<170;if(v>=170&&!talk[state]){const k=v;show('total');lift(k)}}
+ $('edge').onpointerup=u=>{$('edge').onpointermove=$('edge').onpointerup=null;screen_.classList.remove('drag');const v=at(u);if(v<34)show('closed');else if(v<170)show('runner');else{height=Math.min(v,screen_.clientHeight-235);lift(height)}}}
+$('edge').onkeydown=e=>{if(e.key==='ArrowDown')show(state==='closed'?'runner':'total');if(e.key==='ArrowUp')show(talk[state]?'runner':'closed')}
+show(new URLSearchParams(location.search).get('s')||'total')
+</script>
+</body>
+</html>

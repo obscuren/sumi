@@ -533,17 +533,24 @@ pub fn login_hosts() -> String {
     format!("{ECHO_ADDR} echo.test\n{HTTP_ADDR} web.test\n")
 }
 
+/// The login test disk's `/etc/models.toml`: `llmfake` as the default, a server whose certificate
+/// nobody trusts, an address that is refused, and `llmfake` again as `unnamed`, which names no
+/// model. `llmfake`'s tests read the same file.
+const LOGIN_MODELS: &[u8] = include_bytes!("../../user/testconf/models.toml");
+
 /// The `/etc` files a new disk of a `which` image gets besides the accounts and
-/// `console.conf` ([`crate::kura::Seed::etc_files`]): `net.conf` ([`LOGIN_NET_CONF`]) and
-/// `hosts` ([`login_hosts`]) for the images that hold `dnsd`'s guest check (the login
-/// ramdisk's, and the Doom boot's, which is the login ramdisk with Doom added and runs the same
-/// second stage); none for any other, the shipped image included, so the owner's run disk
-/// (`cargo xtask kura-image`, [`normal_seed`]) keeps slirp's DNS forwarder, 10.0.2.3.
+/// `console.conf` ([`crate::kura::Seed::etc_files`]): `net.conf` ([`LOGIN_NET_CONF`]), `hosts`
+/// ([`login_hosts`]) and `models.toml` ([`LOGIN_MODELS`]) for the images that hold the guest checks
+/// of `dnsd` and `llmd` (the login ramdisk's, and the Doom boot's, which is the login ramdisk
+/// with Doom added and runs the same second stage); none for any other, the shipped image included,
+/// so the owner's run disk (`cargo xtask kura-image`, [`normal_seed`]) keeps slirp's DNS forwarder,
+/// 10.0.2.3.
 pub fn login_etc_files(which: Ramdisk) -> Vec<(String, Vec<u8>)> {
     match which {
         Ramdisk::Login | Ramdisk::Doom => vec![
             ("net.conf".to_string(), LOGIN_NET_CONF.as_bytes().to_vec()),
             ("hosts".to_string(), login_hosts().into_bytes()),
+            ("models.toml".to_string(), LOGIN_MODELS.to_vec()),
         ],
         _ => Vec::new(),
     }
@@ -709,8 +716,8 @@ impl DesktopBudget {
                 10_056
             } else {
                 // Bound both scripted images by the larger concurrent
-                // client set. The tray exercise adds one panel job.
-                6_984 + 1_024
+                // client set: windowtest and appd of the desktop image.
+                4_920 + 3_584
             },
         }
     }
@@ -1462,7 +1469,8 @@ pub fn normal_seed(root: &Path) -> Result<crate::kura::Seed, String> {
         accounts,
         console_conf,
         applications: Vec::new(),
-        // The run disk gets no `net.conf` or `hosts`: `netd` takes DHCP's DNS servers.
+        // No `net.conf` or `hosts`: `netd` takes DHCP's DNS servers. Nor a `models.toml`, which
+        // only a run disk has.
         etc_files: Vec::new(),
     })
 }
@@ -1788,6 +1796,14 @@ fn validate_desktop(
     guest: crate::guest::Guest,
     local: bool,
 ) -> Result<(), String> {
+    if which == Ramdisk::Desktop {
+        let (_, second) = made_sys
+            .iter()
+            .find(|(path, _)| path == "etc/services.conf")
+            .ok_or("missing system service configuration")?;
+        let second = std::str::from_utf8(second).map_err(|e| e.to_string())?;
+        desktop::check_tray_start(initrd, second, guest)?;
+    }
     if which == Ramdisk::Graphical {
         let first = sumi_initrd::Archive::new(initrd)
             .find("etc/services.conf")
@@ -2320,11 +2336,12 @@ mod tests {
                                 0
                             }
                     };
+                    assert_eq!(clients, budget.clients);
                     if which == Ramdisk::Terminal {
-                        assert_eq!(clients, 6_984);
-                        assert_eq!(clients + 1_024, budget.clients);
-                    } else {
-                        assert_eq!(clients, budget.clients);
+                        // Measured with one terminal over half of an HD screen. There must
+                        // be room for the whole screen.
+                        let (measured, half, whole) = (7_000, 1_086, 2_250);
+                        assert!(clients >= measured - half + whole);
                     }
                     let total = clients
                         + frames("devd")
@@ -2357,8 +2374,6 @@ mod tests {
                                 }
                             } else if guest == crate::guest::Guest::Arm {
                                 96_000
-                            } else if gpu {
-                                93_000
                             } else {
                                 94_000
                             }
@@ -3215,9 +3230,10 @@ mod tests {
         assert!(e.contains("no etc/console.conf"), "{e}");
     }
 
-    /// Phase 11 milestone 3, Task 9 (plan decision 1): only the images that hold `dnsd`'s guest
-    /// check (the login ramdisk's and the Doom boot's: those that hold `In::Login` programs)
-    /// seed `/etc/net.conf` (DHCP with the DNS server set by hand to `dnsfake`, 127.0.0.1) and
+    /// Phase 11 milestone 3, Task 9 (plan decision 1), and the assistant's round 1 for
+    /// `models.toml` (`llmfake`'s tests read it): only the images that hold `dnsd`'s guest check
+    /// (the login ramdisk's and the Doom boot's: those that hold `In::Login` programs) seed
+    /// `/etc/net.conf` (DHCP with the DNS server set by hand to `dnsfake`, 127.0.0.1) and
     /// `/etc/hosts` ([`only_the_login_images_list_web_test`]); every other image, the shipped
     /// one included, seeds none, and the run disk's seed has none
     /// ([`normal_seed_reads_the_owner_file_of_its_root`]). The lines are those `dnscheck` and
@@ -3228,7 +3244,7 @@ mod tests {
             let files = login_etc_files(which);
             if matches!(which, Ramdisk::Login | Ramdisk::Doom) {
                 let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
-                assert_eq!(names, ["net.conf", "hosts"], "{which:?}");
+                assert_eq!(names, ["net.conf", "hosts", "models.toml"], "{which:?}");
                 assert_eq!(files[0].1, b"net0 = dhcp dns 127.0.0.1\n", "{which:?}");
             } else {
                 assert!(files.is_empty(), "{which:?}");
@@ -3301,7 +3317,7 @@ mod tests {
         }
         let alone = normal_seed(&fixture).unwrap();
         assert_eq!(alone.accounts.hashes, "root:\n");
-        // Phase 11 milestone 3, Task 9: the run disk gets no `net.conf` or `hosts`.
+        // Phase 11 milestone 3, Task 9: no `net.conf` or `hosts`, and no `models.toml`.
         assert!(alone.etc_files.is_empty());
         assert!(!alone.console_conf.is_empty());
         assert!(!String::from_utf8_lossy(&alone.console_conf).contains("timezone = host"));

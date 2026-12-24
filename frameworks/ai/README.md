@@ -1,0 +1,153 @@
+# AI (`sumi-ai`)
+
+Asking a language model, for Sumi's own programs. A program sends a conversation and gets the
+answer in pieces. The administrator decides which models there are. The program names one, or takes
+the default, and never sees an address.
+
+Private, Experimental, application layer. The interface can change in any version. See the
+[changelog](CHANGELOG.md).
+
+## Getting started
+
+Run the example. It uses a scripted model, so it works on any system:
+
+```sh
+cargo run --manifest-path frameworks/Cargo.toml -p sumi-ai --example one_question
+```
+
+For a program in `user-std`, add the dependency:
+
+```toml
+sumi-ai = { path = "../../frameworks/ai" }
+```
+
+(The line `workspace = ".."` in this crate's `Cargo.toml` is what makes that work. Every framework needs
+it. `frameworks/Cargo.toml` says why.)
+
+Then ask:
+
+```rust
+use sumi_ai::{Conversation, Error, Models, Piece, Stop, To};
+
+fn ask(models: &impl Models, question: &str, stop: &Stop) -> sumi_ai::Result<()> {
+    // Say where the question goes, and then send it there or nowhere.
+    let list = models.list()?;
+    let model = list.models.iter().find(|model| model.default);
+    let model = model.ok_or(Error::NoModel)?;
+    println!("Asking {} on {}.", model.name, model.place);
+
+    let mut conversation = Conversation::default();
+    conversation.user(question);
+    for piece in models.ask(To::Announced(model), &conversation, stop)? {
+        match piece? {
+            Piece::Text(text) => print!("{text}"),
+            Piece::End { cut_short } => println!("{}", if cut_short { " [cut short]" } else { "" }),
+            // `Thinking`, and kinds that a later version adds.
+            _ => {}
+        }
+    }
+    Ok(())
+}
+```
+
+In the program, `models` is `&sumi_ai::Service`. In its tests it is a `sumi_ai::fake::Fake`:
+
+```rust
+use sumi_ai::fake::Fake;
+use sumi_ai::{Conversation, Error, Models, Piece, Stop, To};
+
+let models = Fake::new()
+    .answers(vec![Ok(Piece::Text("Hello.".into())), Ok(Piece::End { cut_short: false })])
+    .answers(vec![Err(Error::Busy)]);
+let mut conversation = Conversation::default();
+conversation.user("Say hello.");
+assert_eq!(models.ask(To::Default, &conversation, &Stop::new()).unwrap().count(), 2);
+assert_eq!(models.ask(To::Default, &conversation, &Stop::new()).unwrap_err(), Error::Busy);
+assert_eq!(models.asked().len(), 2);
+```
+
+Things to know:
+
+- **A question can leave this computer.** `Models::list` says where each model runs. Tell the
+  person before you ask, and ask with `To::Announced`. The administrator's list can change in between.
+  If the model is at another place by then, that is `Error::PlaceChanged`, and no model got the
+  question. `To::Default` and `To::Named` go wherever the model is.
+- **`list` also says what does not work.** `Listing::unusable` has the entries that cannot be asked, and
+  `Listing::trouble` what is wrong with the list or its default. Show the reasons as they are. They
+  say what they are about.
+- **The text comes from a model.** Treat it as input from outside. A terminal program must take out
+  the control characters.
+- **Reading waits**, for minutes if the model thinks that long. A program with a window asks and reads
+  on another thread. An `Answer` can also be sent to one.
+- **`Stop` ends a question from any thread.** Make a new one for each question and keep a clone for
+  the button. The connection closes at once, whether a thread waits or not, and that cancels the
+  question. The thread that asks or reads gets `Error::Stopped`. A stop after the end does nothing.
+  One wait it cannot end: `ask` first opens the program's view, and if `nsd` hangs that takes as long
+  as it does.
+- **Dropping the `Answer` cancels too.** A command needs nothing else: Ctrl+C ends the program, and
+  that closes the connection. It gives `&Stop::new()`.
+- **Two answers at a time** for each user, over all programs, and four on the whole computer. More
+  is `Error::Busy`. After a stop or a drop the next question can be asked at once, if one of the four
+  places is free. After several, one soon after the other, `Busy` can come until the service is done
+  with them. `Fake` has no such limit: script an `Error::Busy`.
+- **Nothing is remembered.** The whole conversation goes with every question. `shorten` drops the
+  oldest turns when it gets too long and says how many went, so that you can tell the person.
+
+## How it works
+
+| Module | Has |
+| --- | --- |
+| `lib.rs` | `Models`, `Listing`, `Model`, `Place`, `To`, `Answer`, `Piece`, and the checks before a question is sent |
+| `stop.rs` | `Stop`, and what it closes |
+| `conversation.rs` | The turns, their limits, `shorten` |
+| `service.rs` | `Service`: the client of `/svc/llm` |
+| `fake.rs` | `Fake`: answers from a script |
+| `error.rs` | `Error`, in words for a person |
+
+`Service` makes a new connection for each call. A question is sent as turns, a long one in parts, and
+then the name of the model. After that every step of the `Answer` asks the service for one piece, so
+a slow program holds back the model and nothing piles up. The messages and their order are in
+`crates/sumi-proto/src/llm.rs`.
+
+A `Stop` has a flag and a list of what its questions have open, under one lock. Stopping takes the
+channel out of the list and closes it, both under the lock, so `stop` returns only when nothing more
+is sent, also if two threads stop at once. A question that ends takes its channel out too, so one of
+the two closes it and never both. The kernel does the rest ([H3 and H6](../../docs/invariants.md)): closing a handle
+ends every wait through it, and its value never names anything again. So a thread that still uses it
+gets an error, which becomes `Error::Stopped`, and cannot reach the channel of another question.
+
+Only opening a channel, one call on it and closing it need Sumi. They are in the `platform` module of
+`service.rs`. The rest is the same on every system, and the host tests cover it, with a stop between
+any two system calls:
+
+```sh
+cargo test --manifest-path frameworks/Cargo.toml -p sumi-ai
+```
+
+Not covered by them: the system calls in `platform`, and so a `Stop` that ends a real wait. Only a guest
+can try those. `asktest` (`user-std/llmfake/src/bin/asktest.rs`) does it in the `fude-net` boot.
+
+## Admission checklist
+
+From the [frameworks design](../../docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md) §1.
+
+- **Why a framework.** More than one program asks a model, and each needs the same connection,
+  limits, errors and stand-in for tests. There is no older framework that could own it: this is the
+  first. No other crate has these types. `Role` and the limits are `sumi-proto`'s own.
+- **Outside its scope.** The connection to a model's server, the list of models, and who may ask:
+  `llmd`. How a conversation looks: Kami. Memory, searching in documents, and agents that work on
+  their own: nobody, until something needs them. Describing what is on the screen, and actions that a
+  person approves, come in later rounds of the
+  [assistant design](../../docs/superpowers/specs/2026-12-23-assistant-design.md) §4.6.
+- **Who uses it.** The command `ask` (`user-std/tools`). Kokoro, the assistant, is planned.
+- **Layer.** Application.
+- **Dependencies.** `sumi-abi` and `sumi-proto`, and on Sumi `sumi-rt`. None is a framework or depends on
+  one. There are no optional features and no exceptions to the rules.
+- **Visibility and stability.** Private, Experimental. It becomes public when an app outside Sumi's own
+  needs it, after a new review.
+- **Capabilities.** `Service` needs `/svc/llm` in the program's view. Without it every call is
+  `Error::NoService`, and the program can go on. `Conversation` and `Fake` need nothing.
+- **Authority.** Linking this crate gives no access to a model, and neither does its metadata. What
+  starts the program decides, by what it puts in the view. The crate asks for nothing more.
+- **Targets.** aarch64 and x86_64 Sumi. On another system it builds, and `Service` has no models.
+- **Architectural review.** The owner's approval of the assistant design (§4.6) on 23 December 2026.

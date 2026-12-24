@@ -1,0 +1,17 @@
+[package]
+name = "sumi-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# HTTP/1.1, the client's side (phase 11 spec §5.6, phase 12 https design §5.5), for `fetch` and
+# for the assistant's `llmd`. A library with host tests: the sockets, and whom to trust, are the
+# program's. Private to the system: it is no interface for apps.
+
+[dependencies]
+# The type of an address.
+sumi-proto = { path = "../../crates/sumi-proto" }
+# What a failure of TLS is called, and the features of `rustls`, which makes the connection.
+sumi-tls = { path = "../sumi-tls" }
+rustls = { version = "0.23.43", default-features = false, features = ["std"] }

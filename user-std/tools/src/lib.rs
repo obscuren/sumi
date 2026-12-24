@@ -5,6 +5,7 @@
 //!   `bootlog`, `devctl`, `kura`, `shutdown`, `poweroff`, `reboot`;
 //! - accounts: `passwd`, `sudo`, `useradd`, `userdel`, `usermod`;
 //! - the network (phase 11 spec §5.6): `net`, `ifconfig`, `ping`, `host`, `nc`, `fetch`;
+//! - a language model (assistant design §4.7): `ask`;
 //! - the desktop: `open`, `tell`, `security`.
 //!
 //! Each is a `std` program that builds for the Mac too, where the host tests run them against
@@ -18,7 +19,7 @@
 //! [`remove_tree_reporting`]) and the platform parts ([`platform`]: modes, owners and times
 //! through `std::os::sumi` on Sumi, and `std::os::unix` on the Mac; Sumi's services), and the
 //! logic of the system tools ([`system`], [`bootlog`]) and of the network's ([`net`], [`ping`],
-//! [`host`], [`nc`], [`fetch`]), and of [`open`], [`tell`] and [`security`].
+//! [`host`], [`nc`], [`fetch`]), and of [`ask`], [`open`], [`tell`] and [`security`].
 //!
 //! Exit statuses: 0 done, 1 a failure the tool reported, 2 a usage error (`grep` keeps its own:
 //! 0 a line matched, 1 none did, 2 trouble; and [`ping`] BSD's).
@@ -63,19 +64,25 @@ pub mod host;
 pub mod nc;
 
 /// What `ping`, `nc` and `fetch` read alike: a host, a port, a time limit.
-pub mod host_port;
+pub use sumi_http::host_port;
 
 /// What `nc` and `fetch` share: the words for network errors, and the addresses of a name; and
 /// on Sumi the connection to `netd` of `ping`, `net` and `ifconfig`.
 pub mod sockets;
 
-/// HTTP/1.1, the client's side (phase 11 milestone 4): URLs, one request and its answer, and
-/// redirects, host-tested over any `Read` and `Write`.
-pub mod http;
+/// HTTP/1.1, the client's side (phase 11 milestone 4): a library of its own, as `fetch` is not
+/// the only one to need it.
+pub use sumi_http as http;
+
+/// The words a tool prints for an error (ruling L17).
+pub use sumi_http::reason;
 
 /// `fetch`: its command line, its output and its run over [`http`]; the sockets are the
 /// binary's.
 pub mod fetch;
+
+/// `ask`: its command line and its run over `sumi_ai`'s models; the service is the binary's.
+pub mod ask;
 
 /// `open`: its command line, its question and its texts, host-tested over a seam; the desktop
 /// on Sumi.
@@ -99,30 +106,6 @@ pub mod secret;
 /// request sent on it.
 #[cfg(target_os = "sumi")]
 pub mod account;
-
-/// The words a tool prints for `e` (ruling L17): `not found`, `permission denied`, `not a
-/// directory`, `is a directory`, `no space`, `exists`, `not empty`, else the error's own text in
-/// lower case (without the Mac's ` (os error N)`).
-#[must_use]
-pub fn reason(e: &io::Error) -> String {
-    match e.kind() {
-        ErrorKind::NotFound => "not found".into(),
-        ErrorKind::PermissionDenied => "permission denied".into(),
-        ErrorKind::NotADirectory => "not a directory".into(),
-        ErrorKind::IsADirectory => "is a directory".into(),
-        ErrorKind::StorageFull => "no space".into(),
-        ErrorKind::AlreadyExists => "exists".into(),
-        ErrorKind::DirectoryNotEmpty => "not empty".into(),
-        _ => {
-            let text = e.to_string();
-            let text = match text.rfind(" (os error ") {
-                Some(i) if text.ends_with(')') => &text[..i],
-                _ => &text,
-            };
-            text.to_lowercase()
-        }
-    }
-}
 
 /// Why `rm` never removes `operand`, if it doesn't: `/` (the whole tree; any number of `/`s),
 /// or a path whose last name, the `/`s that end it aside, is `.` or `..` (`a/./` too, which
@@ -530,31 +513,9 @@ pub fn target(source: &Path, dest: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// Every kind the tools name gets its word (ruling L17, Task 5 M1); any other error is its
-    /// own text, lower-cased, without the OS's ` (os error N)`.
     #[test]
-    fn reasons_name_every_kind() {
-        for (kind, word) in [
-            (ErrorKind::NotFound, "not found"),
-            (ErrorKind::PermissionDenied, "permission denied"),
-            (ErrorKind::NotADirectory, "not a directory"),
-            (ErrorKind::IsADirectory, "is a directory"),
-            (ErrorKind::StorageFull, "no space"),
-            (ErrorKind::AlreadyExists, "exists"),
-            (ErrorKind::DirectoryNotEmpty, "not empty"),
-        ] {
-            assert_eq!(reason(&io::Error::from(kind)), word, "{kind:?}");
-        }
+    fn a_folder_for_a_file_has_its_word() {
         assert_eq!(reason(&is_a_directory()), "is a directory");
-        assert_eq!(
-            reason(&io::Error::other("Device Gone (os error 19)")),
-            "device gone"
-        );
-        assert_eq!(reason(&io::Error::other("Odd (os error")), "odd (os error");
-        // A raw OS error of another kind: its text, without the number.
-        let raw = reason(&io::Error::from_raw_os_error(5));
-        assert!(!raw.contains("os error"), "{raw}");
-        assert_eq!(raw, raw.to_lowercase());
     }
 
     /// Task 5 M5: `rm` refuses `/` and a last `.` or `..`, however the path ends; other paths

@@ -186,7 +186,7 @@ fn run_desktop_installs_edit_once_with_or_without_accounts() {
             assert!(pool.volume(ACCOUNTD_STORAGE).unwrap().is_none());
             assert_eq!(
                 tree(&disk, "etc").keys().collect::<Vec<_>>(),
-                ["console.conf"]
+                ["console.conf", "models.toml"]
             );
         };
         fs::write(&local, b"# no users yet").unwrap();
@@ -263,6 +263,62 @@ fn run_desktop_installs_edit_once_with_or_without_accounts() {
         assert!(create_image(root, guest, console, || panic!("built Edit for a console")).unwrap());
         setup();
         assert!(tree(&disk, "applications").is_empty());
+    }
+}
+
+/// The assistant's design, §4.1: a new run disk names the model server on the Mac that runs the
+/// guest, in both account choices. A disk for tests or development names none: `--first-boot`
+/// without `--run`, and the image without options.
+#[test]
+fn only_the_run_disk_names_the_mac() {
+    use super::tests::tree;
+    let dir = isolated_build();
+    let root = dir.path();
+    fs::create_dir(root.join("conf")).unwrap();
+    fs::write(
+        root.join(crate::accounts::LOCAL),
+        b"carol:1000:1000:Carol:/bin/fude:admin:fixture-pw\n",
+    )
+    .unwrap();
+    let guest = Guest::Arm;
+    let etc = |list: &[&str], image: &str| {
+        assert!(create_image(root, guest, args(list).unwrap(), || Ok(Vec::new())).unwrap());
+        tree(&root.join(image), "etc")
+    };
+    for list in [
+        &["--run", "--fresh"][..],
+        &["--run", "--first-boot", "--fresh"],
+        &["--run", "--seed-accounts", "--fresh"],
+        &["--run", "--console", "--fresh"],
+    ] {
+        let etc = etc(list, run_image(guest));
+        let file = &etc["models.toml"];
+        assert_eq!(
+            str::from_utf8(&file.data).unwrap(),
+            "\
+# The language models that programs may ask, through llmd (/svc/llm). Only an administrator
+# changes this file. llmd reads it again when it changes.
+default = \"mac\"
+
+[model.mac]
+kind = \"chat-completions\"
+# The Mac that runs this machine: 10.0.2.2 is its address in QEMU's own network.
+address = \"http://10.0.2.2:8081/v1\"
+# llmd asks the server which model it has. If it has several, name one here: model = \"...\"
+place = \"My Mac\"
+# This address never leaves the Mac. That of another computer must be https.
+plain_http = true
+",
+            "{list:?}"
+        );
+        let st = &file.st;
+        assert_eq!((st.uid, st.gid, st.mode), (0, 0, 0o644), "{list:?}");
+    }
+    let (kura, _) = image_target(guest, false);
+    for list in [&["--fresh"][..], &["--first-boot", "--fresh"]] {
+        let etc = etc(list, kura);
+        assert!(etc.contains_key("console.conf"), "{list:?}");
+        assert!(!etc.contains_key("models.toml"), "{list:?}");
     }
 }
 

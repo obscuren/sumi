@@ -15,7 +15,7 @@ use std::{
 };
 use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits};
 use sumi_exchange::{
-    semantics::{Role, Snapshot, Surface},
+    semantics::{Role, Surface},
     transfer::{Format, Gesture, Operation, Payload, Session as Transfers, Slot},
     wire::{
         Message::{self, *},
@@ -512,9 +512,7 @@ fn invoke(reader: &mut Task, route: &mut Route, app: &Task, lease: &Lease) -> Ch
     let (s, m) = reader.recv()?;
     require(m == Inspect)?;
     active()?;
-    reader.send(Publish(
-        Snapshot::decode(&route.inspect(&s).map_err(err)?).map_err(err)?,
-    ))?;
+    reader.send(Publish(route.inspect(&s).map_err(err)?.clone()))?;
     let (s, Invoke(q)) = reader.recv()? else {
         return Err("missing invoke".into());
     };
@@ -576,7 +574,8 @@ pub(super) fn exercise(log: Handle, view: Handle, parent: Handle) -> Check<()> {
         let sender = authenticate(session, editor.owner, &stamp).map_err(err)?;
         match m {
             Publish(s) => {
-                require(s.surface == surface && s.revision > revision)?;
+                // It stays the same if only the focus moved.
+                require(s.surface == surface && s.revision >= revision)?;
                 revision = s.revision;
                 let field = s
                     .nodes

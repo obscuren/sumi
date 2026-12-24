@@ -46,6 +46,7 @@ mod tests {
         }
         for path in [
             "/bin/ls",
+            "/bin/ask",
             "/bin/sudo",
             "/bin/fude",
             "/bin/../bin/open",

@@ -2,8 +2,11 @@
 
 **20 December 2026 · Architecture and adoption rules · First pilot: Asobi**
 
+> **State on 23 December 2026:** the workspace `frameworks/` exists. Its first framework is the private `sumi-ai`, built with round 1
+> of the [assistant design](2026-12-23-assistant-design.md) §4.6. Asobi is the second, and still the pilot for these rules (§6).
+
 Start with one new framework. Use Asobi to test the rules below before converting existing
-libraries. The workspace, commands, package examples and SDK layouts describe planned work.
+libraries. The commands, package examples and SDK layouts describe planned work.
 This specification changes no running system, application protocol or permission. Preserve the
 [system invariants](../../invariants.md), [application lifecycle](2026-12-14-sumi-phase9_1a-application-lifecycle-design.md)
 and [shared library design](2026-12-10-sumi-phase7_7-shared-libraries-design.md).
@@ -163,6 +166,9 @@ Assess old binaries separately. Aim to keep them running across OS upgrades. Sys
 and runtime compatibility require their own policies and tests.
 
 ## 6. Implementation handoff
+
+> **Changed by the owner on 2026-12-23:** the private AI framework (`sumi-ai`) comes first and sets up the `frameworks/` workspace
+> ([assistant design](2026-12-23-assistant-design.md) §4.6). Asobi is the second. Moving existing libraries still waits for the Asobi pilot.
 
 ### First milestone — Asobi
 

@@ -1,6 +1,7 @@
 use super::*;
-use std::ops::Range;
+use std::{mem::discriminant, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
+/// How many bytes of a field are drawn. A longer text is cut there.
 const LIMIT: usize = 4096;
 pub enum Direction {
     Home,
@@ -46,16 +47,33 @@ impl Display {
         let (first, last) = self.text.split_at(split);
         [first, last].into_iter().filter(|s| !s.is_empty())
     }
-    pub(super) fn width(&self, end: usize, s: &Snapshot, scale: u8) -> Result<i32, Error> {
-        use sumi_gfx::text::{Face, layout};
+    /// How far `end` is from the start of the text. `width` measures in pixels of the screen.
+    pub(super) fn across(
+        &self,
+        end: usize,
+        scale: u8,
+        width: impl FnOnce(&str) -> Result<u32, Error>,
+    ) -> Result<i32, Error> {
         let (text, count) = if self.masked {
             ("•", end / "•".len())
         } else {
             (&self.text[..end], 1)
         };
-        let line = layout(text, Face::Mono, s.theme.mono_size, scale).map_err(|_| Error::Text)?;
-        Ok((line.width() * count as u32).div_ceil(scale as u32) as i32)
+        Ok((width(text)? * count as u32).div_ceil(scale as u32) as i32)
     }
+    /// The same between two paints. A click tries many ends, so none of them is kept.
+    fn width(&self, end: usize, s: &Snapshot, scale: u8) -> Result<i32, Error> {
+        use sumi_gfx::text::{Face, layout};
+        self.across(end, scale, |text| {
+            let line =
+                layout(text, Face::Mono, s.theme.mono_size, scale).map_err(|_| Error::Text)?;
+            Ok(line.width())
+        })
+    }
+}
+/// How many bytes are drawn for a text.
+fn drawn(text: &str) -> usize {
+    texts::clean(text, usize::MAX).0.len()
 }
 fn boundary(text: &str, at: usize) -> usize {
     text.grapheme_indices(true)
@@ -66,23 +84,36 @@ impl Field {
     fn range(&self) -> Range<usize> {
         self.anchor.min(self.caret)..self.anchor.max(self.caret)
     }
+    /// Where the text is cut, if it is too long to be drawn.
+    fn cut(&self) -> Option<usize> {
+        let left_out = |limit| texts::clean(&*self.text, limit).1 as usize;
+        (left_out(LIMIT) > 0).then(|| self.text.len() - left_out(LIMIT - '…'.len_utf8()))
+    }
+    /// Where the caret can be. The `…` of a cut text is one letter, and stands for all the rest.
+    fn stops(&self) -> impl DoubleEndedIterator<Item = usize> {
+        let end = self.text.len();
+        let cut = self.cut();
+        let shown = &self.text[..cut.unwrap_or(end)];
+        let letters = shown.grapheme_indices(true).map(|(i, _)| i);
+        letters.chain(cut).chain([end])
+    }
     fn left(&self) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .map(|(i, _)| i)
-            .take_while(|i| *i < self.caret)
-            .last()
-            .unwrap_or(0)
+        self.stops().rfind(|i| *i < self.caret).unwrap_or(0)
     }
     fn right(&self) -> usize {
-        boundary(&self.text, self.caret + 1)
+        let next = self.stops().find(|i| *i > self.caret);
+        next.unwrap_or(self.text.len())
     }
     fn apply(&mut self, e: Edit<'_>) -> Result<(), Error> {
+        // Who changed a cut text would do so without seeing the rest.
+        if !matches!(e, Edit::Move(..) | Edit::SelectAll) && self.cut().is_some() {
+            return Err(Error::Text);
+        }
         let mut r = self.range();
         let insertion = match e {
             Edit::Insert(s) | Edit::Preedit(s) => {
-                if s.len() > LIMIT - (self.text.len() - r.len()) || s.chars().any(char::is_control)
-                {
+                let kept = drawn(&self.text) - drawn(&self.text[r.clone()]);
+                if drawn(s) > LIMIT - kept || s.chars().any(char::is_control) {
                     return Err(Error::Text);
                 }
                 if matches!(e, Edit::Preedit(_)) {
@@ -134,9 +165,15 @@ impl Field {
         Ok(())
     }
     pub(super) fn display(&self, secret: bool) -> Display {
-        let mut text = self.text.clone();
+        let end = self.cut().unwrap_or(self.text.len());
+        let mut text = self.text[..end].to_owned();
+        if end < self.text.len() {
+            text.push('…')
+        }
+        let at = |i| if i > end { text.len() } else { i };
+        let mut caret = at(self.caret);
         let mut range = self.range();
-        let mut caret = self.caret;
+        range = at(range.start)..at(range.end);
         let composing = !self.composition.is_empty();
         if composing {
             text.replace_range(range.clone(), &self.composition);
@@ -151,6 +188,10 @@ impl Field {
             // Display offsets index UTF-8 bytes, while one bullet covers one grapheme.
             range = range.start * "•".len()..range.end * "•".len();
             caret *= "•".len();
+        } else {
+            let at = |i: usize| drawn(&text[..i]);
+            (range, caret) = (at(range.start)..at(range.end), at(caret));
+            text = texts::clean(text, usize::MAX).0.into_owned();
         }
         Display {
             text,
@@ -166,10 +207,20 @@ impl Tree {
         let n = self.nodes.get(&id)?;
         (n.kind == Kind::Field).then_some(&n.field.text)
     }
+    /// Whether a field shows only the start of its text, as that is too long. It cannot be changed
+    /// then, but selected and copied, all of it.
+    pub fn is_cut(&self, id: Id) -> bool {
+        let n = self.nodes.get(&id);
+        n.is_some_and(|n| n.kind == Kind::Field && n.field.cut().is_some())
+    }
     pub fn selection(&self, id: Id) -> Option<&str> {
-        let value = self.value(id)?;
+        Some(&self.value(id)?[self.selected_range(id)?])
+    }
+    /// Where in a field the selection is, in bytes. None if nothing is selected.
+    pub(crate) fn selected_range(&self, id: Id) -> Option<Range<usize>> {
+        self.value(id)?;
         let r = self.nodes[&id].field.range();
-        (!r.is_empty()).then(|| &value[r])
+        (!r.is_empty()).then_some(r)
     }
     /// Consuming access reserved for the owning application.
     pub fn take_secret(&mut self, id: Id) -> Result<String, Error> {
@@ -199,6 +250,7 @@ impl Tree {
         }
         n.field.apply(e)?;
         self.mark(self.nodes[&id].clip);
+        self.reveal(id);
         Ok(())
     }
 }
@@ -207,10 +259,23 @@ impl Tree {
     /// Transfer only compatible state to a fresh validated tree. The owner
     /// allocates monotonically increasing IDs across all revisions.
     pub fn retain_controls(&mut self, old: &Self) {
+        let mut drag = None;
         for (&id, n) in &mut self.nodes {
-            if let Some(prev) = old.nodes.get(&id).filter(|p| p.kind == n.kind) {
+            // A split with another share is still the same one.
+            let alike = |p: &&Node| discriminant(&p.kind) == discriminant(&n.kind);
+            if let Some(prev) = old.nodes.get(&id).filter(alike) {
                 n.scroll = prev.scroll;
-                n.chosen = prev.chosen.filter(|k| n.rows.iter().any(|r| r.0 == *k));
+                n.loose = prev.loose;
+                n.follow_rows(&prev.rows, prev.list_rows_in_view());
+                if let (Some(t), Some(old)) = (&mut n.table, &prev.table) {
+                    n.scroll = t.follow(old, n.scroll)
+                }
+                // The next layout sets it. Until then it tells whether this takes the focus.
+                n.bar = prev.bar;
+                if old.dragging() == Some(id) {
+                    drag = old.drag
+                }
+                n.chosen = prev.chosen.filter(|k| n.has_row(*k));
                 if n.field.text == prev.field.text {
                     n.field = prev.field.clone();
                 }
@@ -222,6 +287,16 @@ impl Tree {
         self.focus = old
             .focus
             .filter(|id| self.active(*id) && self.nodes[id].focusable());
+        self.column = old.column;
+        self.pictures = old.pictures.clone();
+        self.pressed_row = old.pressed_row.filter(|press| {
+            self.active(press.list)
+                && matches!(self.nodes[&press.list].kind, Kind::List | Kind::Menu)
+        });
+        (self.last_list, self.last_field) = (old.last_list, old.last_field);
+        self.field_later = old.field_later;
+        self.remember_focus();
+        self.drag = drag.filter(|drag| self.active(drag.id));
     }
     /// Reconcile a keyed password control within the same document. No
     /// value is exposed to the general binding, history or clipboard APIs.
@@ -232,25 +307,24 @@ impl Tree {
             n.field = prev.field.clone();
         }
     }
+    /// A field takes every text and keeps it as it is, as it can come from anywhere. What cannot be
+    /// drawn shows as [`one_line`] does it, and more than 4,096 bytes are cut, see
+    /// [`is_cut`](Self::is_cut).
     pub fn set_value(&mut self, id: Id, text: &str) -> Result<(), Error> {
         let node = self.nodes.get_mut(&id).ok_or(Error::Identity)?;
         if !matches!(node.kind, Kind::Field | Kind::Secret) {
             return Err(Error::Invalid);
         }
         if node.field.text != text {
-            let mut field = Field::default();
-            field.apply(Edit::Insert(text))?;
-            node.field = field;
+            node.field = Field {
+                text: text.to_owned(),
+                anchor: text.len(),
+                caret: text.len(),
+                composition: String::new(),
+            };
             self.mark(self.nodes[&id].clip);
         }
         Ok(())
-    }
-    pub fn row_at(&self, id: Id, y: i32) -> Option<Id> {
-        let n = self.nodes.get(&id)?;
-        let offset = u32::try_from(y.checked_sub(n.rect.y)?).ok()?;
-        n.rows
-            .get(n.first_row() + (offset / n.line_height) as usize)
-            .map(|p| p.0)
     }
     /// Return the logical x coordinate of the insertion point, using
     /// the same scroll and glyph metrics as the field painter.
@@ -260,7 +334,8 @@ impl Tree {
         let gap = s.theme.spacing as i32;
         let scale = self.snapshot?.2;
         let w = d.width(d.caret, s, scale).ok()? as u32;
-        Some(n.rect.x + gap + w.min(n.rect.w.saturating_sub(2 * gap as u32 + 1)) as i32)
+        let inside = w.min(n.rect.w.saturating_sub(2 * gap as u32 + 1)) as i32;
+        Some(n.rect.x.saturating_add(gap + inside))
     }
     /// Secondary clicks inside a selection leave the range intact.
     pub fn place_caret(
@@ -288,9 +363,16 @@ impl Tree {
         if keep_selection && x >= width(d.range.start)? && x < width(d.range.end)? {
             return Ok(());
         }
-        let mut stops: Vec<_> = f.text.grapheme_indices(true).map(|(i, _)| i).collect();
-        stops.push(f.text.len());
-        let at = |i: usize| width(if secret { i * "•".len() } else { stops[i] });
+        let stops: Vec<_> = f.stops().collect();
+        let at = |i: usize| {
+            width(if secret {
+                i * "•".len()
+            } else if i + 1 == stops.len() {
+                d.text.len()
+            } else {
+                drawn(&f.text[..stops[i]])
+            })
+        };
         let (mut lo, mut hi) = (0, stops.len() - 1);
         while lo < hi {
             let mid = (lo + hi) / 2;

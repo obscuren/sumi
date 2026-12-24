@@ -1,0 +1,24 @@
+window "Customer" of app "Print Shop"
+selected: nothing
+commands:
+  "paid" "Mark as paid": changes, can be undone, not possible now. "Marks the selected orders as paid."
+  "rename" "Rename": changes, cannot be undone, needs text "name", not possible now. "Gives the selected order another name."
+contents:
+  tab "Orders"
+  tab "Customer", selected, focused
+  tab "Drawing"
+  tab "Description"
+  text "Name (required)"
+  field "Name", required, empty
+  text "Email (required)"
+  field "Email": "ink@studio.test", required. "Invoices go to this address."
+  text "Phone"
+  field "Phone", empty
+  checkbox "Send the invoice by mail", on
+  group "Print on"
+    text "Print on"
+    choice "Paper", on
+    choice "Card", off
+  text "Portal password"
+  password field "Portal password", content never told
+  (private part)

@@ -1465,6 +1465,7 @@ fn shipped_configs_load() {
             "accountd",
             "netd",
             "dnsd",
+            "llmd",
             "ramfsd",
             "logind",
             "privd",
@@ -1842,6 +1843,7 @@ fn accountd_is_configured() {
             "accountd",
             "netd",
             "dnsd",
+            "llmd",
             "ramfsd",
             "logind",
             "privd",
@@ -1860,7 +1862,8 @@ fn accountd_is_configured() {
             "ncpeer",
             "stdnet",
             "stdnet-nonet",
-            "tlsfake"
+            "tlsfake",
+            "llmfake"
         ]
     );
     // `netd`'s guest check (phase 11 milestone 2, Task 10): `/svc/net` and its one listen
@@ -1880,6 +1883,9 @@ fn accountd_is_configured() {
         ("ncpeer", &["/boot", "/svc/net"][..]),
         // The `https` server (phase 12 part B, Task 6), which has its certificates in itself.
         ("tlsfake", &["/boot", "/svc/net"][..]),
+        // The language model that `llmd` asks (assistant design §4.1). Not `/svc/llm`: it is
+        // the other end.
+        ("llmfake", &["/boot", "/svc/net"][..]),
     ] {
         let n = login.nodes.iter().find(|n| n.name == name).unwrap();
         assert!(n.grants.is_empty(), "{name}");
@@ -1909,7 +1915,7 @@ fn accountd_is_configured() {
         assert_eq!(n.parent.as_deref(), Some(ROOT), "{name}");
     }
     // None of them reads its `STOP`, so each is killed at every stop: after 1 s, not the usual 2.
-    for name in ["httpfake", "ncpeer", "tlsfake"] {
+    for name in ["httpfake", "ncpeer", "tlsfake", "llmfake"] {
         let n = login.nodes.iter().find(|n| n.name == name).unwrap();
         assert_eq!(n.stop_wait_s, 1, "{name}");
     }
@@ -2203,13 +2209,18 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                     "/boot", "/bin", "/sys", "/tmp", "/admin/window/admission",
                     "/admin/display/consent",
                 ]);
-                assert_eq!(exact(node.limits.frames), 4920 + 2064);
+                assert_eq!(exact(node.limits.frames), 4920 + 3584);
                 assert_eq!(exact(node.limits.kernel_bytes), 28 << 20);
             } else if node.name == "appd" {
                 assert!(live);
-                assert_eq!(node.ns, ["/boot", "/bin", "/tmp", "/admin/window/admission", "/admin/display/consent"]);
-                // The tray exercise adds a panel job to the isolated launcher (K2).
-                assert_eq!(exact(node.limits.frames), 3088);
+                // `/sys` has the system's table of file types.
+                assert_eq!(node.ns, [
+                    "/boot", "/bin", "/sys", "/tmp", "/admin/window/admission",
+                    "/admin/display/consent",
+                ]);
+                // Room for the tray's start beside Meter and the panel (K2). The rule is in
+                // desktop-clients.conf, and xtask checks it with the sizes in the image.
+                assert_eq!(exact(node.limits.frames), 3584);
                 assert_eq!(exact(node.limits.kernel_bytes), 11 << 20);
             } else {
                 for keep in &node.ns {
@@ -3561,9 +3572,9 @@ fn consoles_fit_the_memory() {
     const OTHERS_MIN: u64 = 16384;
     // xtask's DesktopBudget::floor for the 512 MiB scripted profiles without
     // VirtIO GPU: 32,768 console frames, 4,096 devd, 16,384 dispd, 13,570
-    // windowd, 8,008 for the larger client set (desktop), and 16,384 spare.
+    // windowd, 8,504 for the larger client set (desktop), and 16,384 spare.
     // The runner checks the generated profiles and the actual boot's floor.
-    const SCRIPTED_DESKTOP_FRAMES: u64 = 91_210;
+    const SCRIPTED_DESKTOP_FRAMES: u64 = 91_706;
     for (name, text) in [
         ("desktop.conf", DESKTOP_CONFIG),
         ("terminal.conf", TERMINAL_CONFIG),
@@ -3657,7 +3668,7 @@ fn session_keeps_sys_and_bin() {
     use session_view::{KEEP, OPTIONAL, keeps};
     assert!(KEEP.contains(&"/sys") && KEEP.contains(&"/bin"), "{KEEP:?}");
     // Neither is optional: with nothing bound in `/svc`, and with everything.
-    let (bare, missing) = keeps(|_| Vec::new());
+    let (bare, missing) = keeps(&[]);
     assert_eq!(
         bare,
         [
@@ -3680,14 +3691,20 @@ fn session_keeps_sys_and_bin() {
             "/svc/devices",
             "/svc/log",
             "/svc/net",
-            "/svc/dns"
+            "/svc/dns",
+            "/svc/llm"
         ]
     );
-    let (all, missing) = keeps(|dir| {
-        assert_eq!(dir, "/svc", "the one directory looked up");
-        let names = ["accounts", "privilege", "devices", "log", "net", "dns"];
-        names.iter().map(|n| n.to_string()).collect()
-    });
+    let names = [
+        "accounts",
+        "privilege",
+        "devices",
+        "log",
+        "net",
+        "dns",
+        "llm",
+    ];
+    let (all, missing) = keeps(&names.map(String::from));
     assert_eq!(all, KEEP);
     assert!(missing.is_empty());
     for (i, a) in KEEP.iter().enumerate() {
@@ -3716,7 +3733,7 @@ fn session_keeps_sys_and_bin() {
 
 /// `appd`'s view, path by path: what a console session keeps, but for the drivers' list, the log
 /// and `/var`, and with two `/admin` nodes of its own. Both kinds of session keep the network
-/// services (phase 11), and no two kept paths overlap (`nsd` would refuse the derive).
+/// services (phase 11) and the model service (assistant design §4.1), and no two kept paths overlap (`nsd` would refuse the derive).
 #[test]
 fn the_desktop_view_is_a_sessions_and_two_nodes_more() {
     use session_view::{DESKTOP_VIEW, KEEP};
@@ -3736,6 +3753,7 @@ fn the_desktop_view_is_a_sessions_and_two_nodes_more() {
             "/svc/privilege",
             "/svc/net",
             "/svc/dns",
+            "/svc/llm",
             own[0],
             own[1],
         ]
@@ -3745,7 +3763,7 @@ fn the_desktop_view_is_a_sessions_and_two_nodes_more() {
     }
     let left: Vec<_> = KEEP.iter().filter(|p| !DESKTOP_VIEW.contains(p)).collect();
     assert_eq!(left, [&"/svc/devices", &"/svc/log", &"/var"]);
-    for service in ["/svc/net", "/svc/dns"] {
+    for service in ["/svc/net", "/svc/dns", "/svc/llm"] {
         assert!(DESKTOP_VIEW.contains(&service), "graphical: {service}");
         assert!(KEEP.contains(&service), "console: {service}");
     }
@@ -3754,6 +3772,31 @@ fn the_desktop_view_is_a_sessions_and_two_nodes_more() {
             assert!(!inside(a, b) && !inside(b, a), "{a} and {b} overlap");
         }
     }
+}
+
+/// Assistant plan, decision 8: a path of `/svc` that is not bound is left out of the desktop's
+/// view, as it is of a console session's, so a service that is missing or down costs a session
+/// that service and no more. A path that is not optional stays: without it the derive fails.
+#[test]
+fn a_path_that_is_not_bound_is_left_out() {
+    use session_view::{DESKTOP_VIEW, OPTIONAL, bound};
+    let optional = |path: &&str| OPTIONAL.iter().any(|(_, optional)| optional == path);
+    let (kept, missing) = bound(DESKTOP_VIEW, &[]);
+    let (left_out, stay): (Vec<_>, Vec<_>) = DESKTOP_VIEW.iter().copied().partition(optional);
+    assert_eq!(kept, stay);
+    // In the order of `OPTIONAL`, and only what this view would keep.
+    assert_eq!(missing, left_out);
+    assert_eq!(
+        missing,
+        ["/svc/privilege", "/svc/net", "/svc/dns", "/svc/llm"]
+    );
+    // One service down: that one alone.
+    let names = ["net", "dns", "privilege"].map(String::from);
+    let (kept, missing) = bound(DESKTOP_VIEW, &names);
+    assert_eq!(missing, ["/svc/llm"]);
+    assert_eq!(kept.len(), DESKTOP_VIEW.len() - 1);
+    // Nothing optional, nothing left out.
+    assert_eq!(bound(&["/home"], &[]), (vec!["/home"], vec![]));
 }
 
 /// Phase 10 stage 3 (Task 13, decision C8): a session keeps `/etc` and `/var` (`kurafsd`'s)
@@ -3766,7 +3809,7 @@ fn session_keeps_etc_and_var() {
     for path in ["/etc", "/var"] {
         assert!(KEEP.contains(&path), "{path}");
         assert!(!OPTIONAL.iter().any(|&(_, p)| p == path), "{path}");
-        assert!(keeps(|_| Vec::new()).0.contains(&path), "{path}");
+        assert!(keeps(&[]).0.contains(&path), "{path}");
     }
     for text in [
         include_str!("../../../user/conf/services.conf"),
@@ -4333,6 +4376,38 @@ fn dnsd_is_configured() {
     }
 }
 
+/// Assistant design §4.1: `llmd` in the shipped and test second stages, as the plan gives it:
+/// from `/sys/services`, restarted always, with no grant, its view the certificates and its list
+/// of models (`/sys`, `/etc`) and the two network services, publishing `/svc/llm`, after `dnsd`
+/// and before `logind`. No service that the system starts may ask a model: only `logind` and
+/// `privd`, which keep `/svc` whole for the sessions and programs they start, have it at all.
+#[test]
+fn llmd_is_configured() {
+    for config in [shipped_normal(), shipped_login(), whole(DESKTOP_CONFIG)] {
+        let n = config.nodes.iter().find(|n| n.name == "llmd").unwrap();
+        assert_eq!(n.parent.as_deref(), Some(ROOT));
+        assert_eq!(n.program.as_deref(), Some("/sys/services/llmd"));
+        assert_eq!(n.restart, Restart::Always);
+        assert!(n.grants.is_empty());
+        assert!(n.net_listen.is_empty());
+        assert_eq!(n.ns, ["/boot", "/sys", "/etc", "/svc/net", "/svc/dns"]);
+        assert!(n.ns_optional.is_empty());
+        assert_eq!(n.publish, [(String::new(), "/svc/llm".to_string())]);
+        assert_eq!(n.limits.frames, Some(Amount::Exact(16384)));
+        assert_eq!(n.limits.max_priority, Some(16));
+        assert_eq!(n.limits.reserve_frames, None);
+        let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
+        assert!(at("dnsd") < at("llmd") && at("llmd") < at("logind"));
+        let holders: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.view_keeps().iter().any(|k| inside("/svc/llm", k)))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(holders, ["logind", "privd"]);
+    }
+}
+
 /// R81 (R85), P11: every shipped and test configuration checks, and the `/dev` keeps are the
 /// stage 4 table: `clockd` the clock (phase 12 part A), `dispd` the keyboard and the mouse,
 /// `kurafsd` the disk, `netd` the network device (phase 11, NET1); only the services boot's
@@ -4656,6 +4731,7 @@ fn shipped_two_stages_check() {
                 "stdnet",
                 "stdnet-nonet",
                 "tlsfake",
+                "llmfake",
             ][..],
         ),
     ] {
@@ -4666,7 +4742,7 @@ fn shipped_two_stages_check() {
             ["devd", "clockd", "dispd", "logscreen", "kurafsd"]
         );
         let mut want_roots = vec![
-            "accountd", "netd", "dnsd", "ramfsd", "logind", "privd", "consoles",
+            "accountd", "netd", "dnsd", "llmd", "ramfsd", "logind", "privd", "consoles",
         ];
         want_roots.extend(extra);
         assert_eq!(roots(&second), want_roots);
@@ -4680,8 +4756,10 @@ fn shipped_two_stages_check() {
         for node in &second.nodes {
             let program = node.program.as_deref();
             match node.name.as_str() {
-                // `tlsfake` too, a test's: its size stays out of the memory a boot holds for good.
-                "accountd" | "netd" | "dnsd" | "ramfsd" | "logind" | "privd" | "tlsfake" => {
+                // `tlsfake` and `llmfake` too, a test's: their size stays out of the memory a boot
+                // holds for good.
+                "accountd" | "netd" | "dnsd" | "llmd" | "ramfsd" | "logind" | "privd"
+                | "tlsfake" | "llmfake" => {
                     assert_eq!(
                         program,
                         Some(format!("/sys/services/{}", node.name).as_str())

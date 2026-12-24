@@ -54,6 +54,7 @@ The original product names were approved on 2026-12-06 and revised on 2026-12-07
 | System image file service (`/sys`, `/bin`) | `sysfsd` | phase 7.7 |
 | Network service (smoltcp stack, sockets, DHCP; `/svc/net`) | `netd` | phase 11 |
 | Name resolver (`/svc/dns`) | `dnsd` | phase 11 |
+| Model service (language models; `/svc/llm`) | `llmd` | assistant round 1 |
 | Network card driver (`/dev/net0`; a driver keeps its hardware name) | `virtio-net` | phase 11 |
 | Keyring | `keyringd` | later |
 | Kept boot log and panic report | `bootlog` (command) | phase 7 |
@@ -61,6 +62,7 @@ The original product names were approved on 2026-12-06 and revised on 2026-12-07
 | Open a file in the app for its type, or start an app | `open` (command) | [open and tell](superpowers/specs/2026-12-23-open-tell-design.md) |
 | Control a running app | `tell` (command) | [open and tell](superpowers/specs/2026-12-23-open-tell-design.md) |
 | What apps may do, and taking it back | `security` (command) | [open and tell](superpowers/specs/2026-12-23-open-tell-design.md) |
+| Kokoro's command line tool: a question to a language model | `ask` (command) | assistant round 1 |
 | Day-one tools (`ls`, `cat`, `grep`, `id`, `env`, `uptime`, …; 27 in all) | plain words, as on Unix | phase 7 (7e) |
 | Text editor (ported, keeps its name) | `kibi`; a menu or listing says "Text editor" | phase 7.6 |
 | Rescue model library: normal start or rescue, access, menu, typed confirmation | crate `sumi-rescue` (approved: owner ruling Q2, 2026-12-19) | phase 10 stage 6 (6J-2) |
@@ -68,6 +70,12 @@ The original product names were approved on 2026-12-06 and revised on 2026-12-07
 | Recovery console login piece: physical console access without `logind` | `rescued` (approved: owner ruling Q2, 2026-12-19) | phase 10 stage 6 (6J-6) |
 
 The phase 6 renames were made early in phase 7 (consoles spec §4); older plans and specs keep the old names, because they record what was built then.
+
+## Kokoro
+
+**Kokoro** is the assistant. The owner chose the name. `ask` is its command line tool, and `llmd` the
+service that reaches a language model. The [assistant's page](subsystems/assistant/README.md) says
+what there is of it today.
 
 ## Iro
 

@@ -7,6 +7,8 @@ topic: creating-frameworks
 status: draft
 order: 20
 sources:
+  - frameworks/Cargo.toml
+  - frameworks/ai/Cargo.toml
   - docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md
   - user-std/Cargo.toml
   - user-std/sumi-gfx/Cargo.toml
@@ -23,8 +25,10 @@ That question gives Asobi, Sumi's proposed 2D game framework, its first
 dependency test. Find a similarly concrete test for your framework before
 you create a package.
 
-**Pilot status.** You can inspect the existing crates today. The framework
-workspace, Asobi package and SDK distribution described here are planned.
+**Status.** The framework workspace exists, with one private framework,
+[`sumi-ai`](../../../frameworks/ai/README.md). Its README has a filled-in admission
+checklist that you can use as an example. The Asobi package and SDK distribution
+described here are planned.
 This guide assumes a Sumi checkout, its Rust toolchain and Python 3.
 
 ## 1. Describe the boundary
@@ -71,14 +75,15 @@ Resolve that naming collision during the graphics audit.
 
 ## 3. Plan the package
 
-The proposed workspace at `frameworks/Cargo.toml` shares an edition, lints,
-dependencies and lockfile. Each framework versions its own public package.
-Here is the planned excerpt for `frameworks/asobi/Cargo.toml`. It relies on
-the workspace for its edition.
+The workspace at [`frameworks/Cargo.toml`](../../../frameworks/Cargo.toml) shares an
+edition, lints, dependencies and lockfile. Add your framework to its `members`. Each
+framework versions its own package. Here is the planned excerpt for
+`frameworks/asobi/Cargo.toml`. It relies on the workspace for its edition.
 
 ```toml
 [package]
 name = "sumi-asobi"
+workspace = ".."
 version = "0.1.0"
 edition.workspace = true
 
@@ -88,6 +93,11 @@ visibility = "public"
 stability = "experimental"
 layer = "specialized"
 ```
+
+`workspace = ".."` is needed in every framework. Without it, a program of `user-std` that also
+uses a crate of `crates/` cannot load the framework: Cargo takes the root workspace for the
+framework's own and does not find the shared settings. `cargo xtask test` runs the host tests of
+every member.
 
 Start with one entry crate and `src/lib.rs`. Choose descriptive names for
 foundational packages. Specialized frameworks can carry names like Asobi.

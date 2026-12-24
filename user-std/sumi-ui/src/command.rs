@@ -1,6 +1,7 @@
 //! Local command routing. Installing a shortcut never registers an I2 action.
 //! Window and document identities must be unique for the application lifetime.
 use super::*;
+use semantics::{ArgumentKind, CommandNote, Effect, Snapshot, Surface};
 #[cfg(test)]
 mod tests;
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -59,6 +60,9 @@ pub struct Spec {
     schema: Schema,
     shortcut: Option<Shortcut>,
     main: bool,
+    explained: Option<(String, Effect, bool)>,
+    arguments: Vec<String>,
+    action: Option<String>,
 }
 impl Spec {
     pub fn new(command: Command, label: &str, schema: Schema) -> Result<Self, Reject> {
@@ -83,6 +87,9 @@ impl Spec {
             schema,
             shortcut: None,
             main: false,
+            explained: None,
+            arguments: Vec::new(),
+            action: None,
         })
     }
     pub fn with_main(mut self) -> Self {
@@ -92,6 +99,72 @@ impl Spec {
     pub fn shortcut(mut self, k: Shortcut) -> Self {
         self.shortcut = Some(k);
         self
+    }
+    /// Say in one sentence of at most 256 bytes what the command does, what it does to the
+    /// person's things, and whether that can be undone. Readers of the window show this as what
+    /// the app claims.
+    pub fn explain(mut self, what: &str, effect: Effect, undo: bool) -> Result<Self, Reject> {
+        if what.is_empty() || what.chars().any(char::is_control) {
+            return Err(Reject::Invalid);
+        }
+        self.explained = Some((what.into(), effect, undo));
+        self.describable()
+    }
+    /// Name the next argument of the exported action, in the order of its method. There are at
+    /// most 8, each with another name of at most 32 bytes. The method says of which kind it is.
+    pub fn argument(mut self, name: &str) -> Result<Self, Reject> {
+        let known = self.arguments.iter().any(|n| n == name);
+        if known || name.is_empty() || name.chars().any(char::is_control) {
+            return Err(Reject::Invalid);
+        }
+        self.arguments.push(name.into());
+        self.describable()
+    }
+    /// Describe this command to readers of the window, under the name of the action that does the
+    /// same for other programs. [`explain`](Self::explain) it first. This gives nobody the right
+    /// to call the action.
+    pub fn exported(mut self, action: &str) -> Result<Self, Reject> {
+        if self.explained.is_none() {
+            return Err(Reject::Invalid);
+        }
+        self.action = Some(action.into());
+        self.describable()
+    }
+    /// The action that this command is described as.
+    pub fn action(&self) -> Option<&str> {
+        self.action.as_deref()
+    }
+    /// What a description says of it, with the kinds of the action's arguments. None if it is not
+    /// exported, or if it names another number of arguments.
+    pub fn note(&self, kinds: &[ArgumentKind], enabled: bool) -> Option<CommandNote> {
+        let (what, effect, undo) = self.explained.clone()?;
+        let names = self.arguments.iter().cloned();
+        (kinds.len() == self.arguments.len()).then_some(CommandNote {
+            id: self.action.clone()?,
+            label: self.label.clone(),
+            what,
+            arguments: names.zip(kinds.iter().copied()).collect(),
+            effect,
+            undo,
+            enabled,
+        })
+    }
+    /// Ask the format itself, so that it has the only word on its limits.
+    fn describable(self) -> Result<Self, Reject> {
+        let mut whole = self.clone();
+        let nothing = (String::new(), Effect::Shows, false);
+        whole.explained.get_or_insert(nothing);
+        whole.action.get_or_insert("none".into());
+        let kinds = vec![ArgumentKind::Text; self.arguments.len()];
+        let surface = Surface {
+            session: 1,
+            generation: 1,
+            window: 1,
+        };
+        let mut window = Snapshot::new(surface, 1);
+        window.commands.extend(whole.note(&kinds, true));
+        window.check().map_err(|_| Reject::Invalid)?;
+        Ok(self)
     }
     pub fn label(&self) -> &str {
         &self.label
@@ -246,6 +319,16 @@ impl Context<'_> {
             return Ok(vec![target]);
         }
         Ok(out)
+    }
+    /// Whether a command could be run now with a right argument. It is unsupported if nothing on
+    /// the way from `origin` takes it.
+    pub fn state(&self, s: &Spec, origin: Origin, h: &impl Handler) -> State {
+        let chain = self.chain(s, origin);
+        match chain.and_then(|chain| select(&chain, s, &Argument::None, h)) {
+            Ok(_) => State::Enabled,
+            Err(Reject::Unsupported) => State::Unsupported,
+            Err(_) => State::Disabled,
+        }
     }
     pub fn resolve(
         &self,

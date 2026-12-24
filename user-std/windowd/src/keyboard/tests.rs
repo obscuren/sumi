@@ -72,6 +72,206 @@ fn key(code: u16, value: i32, mods: u16) -> LocalInput {
         position: None,
     }
 }
+const MS: u64 = 1_000_000;
+fn at(ms: u64, code: u16, mods: u16) -> LocalInput {
+    LocalInput {
+        time_ns: ms * MS,
+        ..key(code, 1, mods)
+    }
+}
+fn middle(ms: u64) -> LocalInput {
+    LocalInput {
+        kind: BUTTON,
+        position: Some((4, 4)),
+        ..at(ms, 3, 0)
+    }
+}
+/// One press on its own, in the window's first focus. What comes back is its proof.
+fn press(k: &mut Keyboard, e: LocalInput) -> admission::Evidence {
+    let g = k.issue(1, e.time_ns, &[e]).unwrap().unwrap();
+    admission::Evidence {
+        purpose: admission::Purpose::Paste,
+        epoch: g.epoch,
+        serial: g.serial,
+    }
+}
+#[test]
+fn a_quick_next_press_does_not_take_the_proof_of_a_clipboard_press() {
+    use admission::{Evidence, Purpose::*};
+    for (e, purpose) in [
+        (at(10, 6, mods::SUPER), Copy),
+        (at(10, 0x1b, mods::SUPER), Cut),
+        (at(10, 0x19, mods::SUPER), Paste),
+        (middle(10), Primary),
+    ] {
+        for next in [at(340, 0x28, 0), middle(340)] {
+            let mut k = Keyboard::default();
+            let q = Evidence {
+                purpose,
+                ..press(&mut k, e.clone())
+            };
+            press(&mut k, next);
+            // Only for what the person pressed, and once.
+            for other in [Copy, Cut, Paste, Primary, Drag, Open, SaveAs] {
+                if other != purpose {
+                    let q = Evidence {
+                        purpose: other,
+                        ..q
+                    };
+                    assert!(k.exchange(q, 350 * MS).is_err(), "{purpose:?} as {other:?}");
+                }
+            }
+            assert_eq!(k.exchange(q, 350 * MS), Ok(()), "{purpose:?}");
+            assert!(k.exchange(q, 351 * MS).is_err());
+        }
+    }
+}
+#[test]
+fn a_batch_ends_with_its_clipboard_press() {
+    let (v, enter) = (at(10, 0x19, mods::SUPER), at(12, 0x28, 0));
+    let up = LocalInput {
+        value: 0,
+        ..v.clone()
+    };
+    let held = LocalInput {
+        value: 2,
+        ..v.clone()
+    };
+    let codes = |events: &[LocalInput]| {
+        parts(events.to_vec())
+            .iter()
+            .map(|p| p.iter().map(|e| (e.code, e.value)).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    // Nothing to cut: most batches have no such press, or end with it.
+    for whole in [
+        vec![at(1, 4, 0), enter.clone()],
+        vec![at(1, 4, 0), v.clone()],
+        vec![held.clone(), up.clone(), at(1, 0x19, 0), enter.clone()],
+        vec![middle(1)],
+    ] {
+        assert_eq!(parts(whole.clone()), [whole]);
+    }
+    assert_eq!(
+        codes(&[at(1, 4, 0), v.clone(), up, middle(11), enter.clone()]),
+        [
+            vec![(4, 1), (0x19, 1)],
+            vec![(0x19, 0), (3, 1)],
+            vec![(0x28, 1)]
+        ]
+    );
+    // Each part gets the proof of its press.
+    let mut k = Keyboard::default();
+    let proofs: Vec<_> = parts(vec![v.clone(), v.clone(), enter])
+        .iter()
+        .map(|p| k.issue(1, 20 * MS, p).unwrap().unwrap().serial)
+        .collect();
+    let q = admission::Evidence {
+        purpose: admission::Purpose::Paste,
+        epoch: 1,
+        serial: proofs[0],
+    };
+    k.exchange(q, 30 * MS).unwrap();
+    let q = admission::Evidence {
+        serial: proofs[1],
+        ..q
+    };
+    k.exchange(q, 31 * MS).unwrap();
+    // A full batch does not become a message for each event.
+    let many = vec![v; sumi_proto::screen::MAX_INPUTS];
+    assert_eq!(parts(many.clone()).len(), 9);
+    assert_eq!(parts(many.clone()).concat(), many);
+}
+#[test]
+fn two_quick_pastes_have_a_proof_each_and_go_in_order() {
+    let paste = |ms| at(ms, 0x19, mods::SUPER);
+    let mut k = Keyboard::default();
+    let first = press(&mut k, paste(10));
+    let second = press(&mut k, paste(100));
+    press(&mut k, at(200, 0x28, 0));
+    k.exchange(first, 300 * MS).unwrap();
+    k.exchange(second, 400 * MS).unwrap();
+    // A program cannot take the later one and save up the earlier one.
+    for later_is_last in [false, true] {
+        let mut k = Keyboard::default();
+        let first = press(&mut k, paste(10));
+        let second = press(&mut k, paste(100));
+        if !later_is_last {
+            press(&mut k, at(200, 0x28, 0));
+        }
+        k.exchange(second, 300 * MS).unwrap();
+        assert!(k.exchange(first, 301 * MS).is_err());
+    }
+}
+#[test]
+fn a_kept_proof_ends_with_its_time_the_focus_and_the_bound() {
+    use admission::Evidence;
+    let paste = |ms| at(ms, 0x19, mods::SUPER);
+    let start = || {
+        let mut k = Keyboard::default();
+        let q = press(&mut k, paste(10));
+        press(&mut k, at(20, 4, 0));
+        (k, q)
+    };
+    // Two seconds from its own press, whatever is pressed later.
+    let (mut k, q) = start();
+    press(&mut k, at(1900, 4, 0));
+    assert!(k.exchange(q, 2010 * MS).is_err());
+    let (mut k, q) = start();
+    assert_eq!(k.exchange(q, 2010 * MS - 1), Ok(()));
+    // The focus, and the seat's epoch, which resets the focus.
+    let (mut k, q) = start();
+    k.reset();
+    assert!(k.exchange(q, 30 * MS).is_err());
+    let (mut k, q) = start();
+    assert!(k.exchange(Evidence { epoch: 2, ..q }, 30 * MS).is_err());
+    assert!(k.exchange(Evidence { serial: 2, ..q }, 30 * MS).is_err());
+    // Not more than eight at a time, the last press among them.
+    let mut k = Keyboard::default();
+    let all: Vec<_> = (0..20).map(|i| press(&mut k, paste(10 + i))).collect();
+    let good = all.iter().filter(|q| k.exchange(**q, 50 * MS).is_ok());
+    assert_eq!(good.count(), 8);
+}
+#[test]
+fn only_clipboard_presses_outlive_the_next_press() {
+    use admission::{Evidence, Purpose::*};
+    let left = LocalInput {
+        code: 1,
+        ..middle(10)
+    };
+    for (e, purpose) in [
+        (at(10, 0x12, mods::SUPER), Open),
+        (at(10, 0x16, mods::SUPER), SaveAs),
+        (at(10, 0x28, 0), Open),
+        (left.clone(), Drag),
+        (left, Open),
+    ] {
+        let mut k = Keyboard::default();
+        let q = Evidence {
+            purpose,
+            ..press(&mut k, e)
+        };
+        press(&mut k, at(20, 4, 0));
+        assert!(k.exchange(q, 30 * MS).is_err(), "{purpose:?}");
+    }
+    // An earlier paste activates nothing and allows no permission.
+    let mut k = Keyboard::default();
+    let q = press(&mut k, at(10, 0x19, mods::SUPER));
+    press(&mut k, at(20, 4, 0));
+    let activate = Activate {
+        epoch: q.epoch,
+        serial: q.serial,
+        target: 3,
+    };
+    assert!(k.consume(&activate, 30 * MS).is_err());
+    assert_eq!(k.exchange(q, 30 * MS), Ok(()));
+    // A paste that activated something is used up.
+    let mut k = Keyboard::default();
+    let q = press(&mut k, at(10, 0x19, mods::SUPER));
+    k.consume(&activate, 15 * MS).unwrap();
+    press(&mut k, at(20, 4, 0));
+    assert!(k.exchange(q, 30 * MS).is_err());
+}
 #[test]
 fn text_is_opt_in_and_never_derived_from_releases_or_shortcuts() {
     let mut k = Keyboard::default();

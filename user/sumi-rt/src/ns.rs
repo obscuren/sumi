@@ -160,9 +160,11 @@ pub(crate) fn wait_readable(h: Handle, deadline_ns: u64) -> Result<(), Error> {
     wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns).map(drop)
 }
 
-/// [`open_mode`], each wait for the answer `wait(client, deadline_ns)`'s: a supervisor that
-/// serves something itself while it waits (`supervise::Ctx::wait`) passes its own.
-pub(crate) fn open_with(
+/// [`open_mode`], each wait for the answer `wait(client, deadline_ns)`'s: for a supervisor that
+/// serves something itself while it waits (`supervise::Ctx::wait`), and for a program that ends
+/// the wait by closing `client` from another thread. If that happens as the answer comes, this
+/// can still return `client`, closed.
+pub fn open_with(
     dir: Handle,
     path: &str,
     flags: u32,
@@ -349,6 +351,16 @@ pub fn bind_scope(conn: Handle, scope: &str, deadline_ns: u64) -> Result<Handle,
             Err(status)
         }
     }
+}
+
+/// The names in the directory `dir` of the view `view`: what is bound there now, for a program
+/// that makes a view (`sumi_config::session_view`). The directory must be opened and read by
+/// `deadline_ns`.
+pub fn names_in(view: Handle, dir: &str, deadline_ns: u64) -> Result<Vec<String>, Status> {
+    let (conn, _) = open(view, dir, 0, deadline_ns)?;
+    let entries = read_dir(conn, deadline_ns);
+    close(&[conn]);
+    Ok(entries?.into_iter().map(|(name, _)| name).collect())
 }
 
 /// Every entry of the directory `dir` connects to: `(name, kind)`, in the server's order.

@@ -5,7 +5,7 @@ audience: administration
 subsystem: networking
 topic: network-settings
 status: current
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "4acf9e84d20859b56054ff013da41f804954e4c7"
 order: 10
 sources:
   - user-std/netd/src/main.rs
@@ -17,6 +17,7 @@ sources:
   - user-std/netd/src/tests.rs
   - user-std/netd/src/sockets.rs
   - user-std/tools/src/net/
+  - user-std/sumi-http/src/host_port.rs
   - user-std/tools/src/bin/net.rs
   - user-std/tools/src/bin/ifconfig.rs
   - user-std/privd/src/lib.rs
@@ -89,7 +90,7 @@ values are in
 with the rest of the output.
 
 An address that came from the file's `fallback` shows as `static`. The
-system log tells it from a fixed one: `bootlog | grep netd` has a line
+system log tells it from a fixed one: `bootlog | grep netd`, on a console, has a line
 `netd: net0 fallback …`.
 
 ## Before you change anything
@@ -273,7 +274,8 @@ Check the file before you update a machine that you reach over the network.
 
 ## Read the log
 
-`bootlog | grep netd` shows what `netd` did.
+`bootlog | grep netd` shows what `netd` did. It works on a console, and not in a terminal
+window of the desktop.
 
 | Line | Meaning |
 | --- | --- |
@@ -402,7 +404,7 @@ file at a start.
    net static net0 192.168.1.9/24 gateway 192.168.1.1 dns 192.168.1.1
    ```
 
-3. Find out what is wrong.
+3. Find out what is wrong. Do this on a console.
 
    ```sh
    bootlog | grep net.conf

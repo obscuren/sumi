@@ -451,6 +451,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "kami"
 version = "0.1.0"
 dependencies = [
@@ -509,6 +515,31 @@ name = "linked_list_allocator"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b23ac50abb8261cb38c6e2a7192d3302e0836dac1628f6a93b82b4fad185897"
+
+[[package]]
+name = "llmd"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "serde_json",
+ "sumi-abi",
+ "sumi-http",
+ "sumi-proto",
+ "sumi-rt",
+ "sumi-tls",
+ "toml",
+]
+
+[[package]]
+name = "llmfake"
+version = "0.1.0"
+dependencies = [
+ "llmd",
+ "serde_json",
+ "sumi-ai",
+ "sumi-proto",
+ "tools",
+]
 
 [[package]]
 name = "lock_api"
@@ -808,6 +839,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
+]
+
+[[package]]
 name = "serde_spanned"
 version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -928,6 +972,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-ai"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+ "sumi-rt",
+]
+
+[[package]]
 name = "sumi-app"
 version = "0.1.0"
 dependencies = [
@@ -1033,6 +1086,15 @@ dependencies = [
 [[package]]
 name = "sumi-graphics"
 version = "0.1.0"
+
+[[package]]
+name = "sumi-http"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "sumi-proto",
+ "sumi-tls",
+]
 
 [[package]]
 name = "sumi-input"
@@ -1299,8 +1361,8 @@ name = "tlsfake"
 version = "0.1.0"
 dependencies = [
  "rustls",
+ "sumi-http",
  "sumi-tls",
- "tools",
 ]
 
 [[package]]
@@ -1352,9 +1414,11 @@ dependencies = [
  "rustls",
  "sumi-abi",
  "sumi-accounts",
+ "sumi-ai",
  "sumi-apps",
  "sumi-args",
  "sumi-config",
+ "sumi-http",
  "sumi-net",
  "sumi-proto",
  "sumi-recovery",
@@ -1576,3 +1640,9 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

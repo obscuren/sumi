@@ -364,6 +364,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "services/dnsd", In::Sessions)),
     },
+    // The model service (assistant design §4.1): /svc/llm, an ordinary client of `netd` and
+    // `dnsd`; second stage, after `dnsd`.
+    Program {
+        package: "llmd",
+        bin: "llmd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "services/llmd", In::Sessions)),
+    },
     // Files in RAM: /tmp and /home (plan 7d Task 3).
     Program {
         package: "ramfsd",
@@ -759,6 +768,14 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         place: Some((Where::Sys, "bin/fetch", In::All)),
+    },
+    // A question to a language model, asked of `llmd` (assistant round 1).
+    Program {
+        package: "tools",
+        bin: "ask",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/ask", In::All)),
     },
     // The desktop's `open`, `tell` and `security`. `appd` trusts their code, so they must stay
     // static (`pie::TRUSTED`).
@@ -1438,6 +1455,23 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         place: Some((Where::Sys, "services/tlsfake", In::Login)),
+    },
+    // The language model of the guest checks of `llmd` and `ask` (assistant design §4.1), on
+    // loopback. In `/sys` as `tlsfake`, for the same reason.
+    Program {
+        package: "llmfake",
+        bin: "llmfake",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "services/llmfake", In::Login)),
+    },
+    // Asks `llmfake` through `llmd` what `ask` cannot (`fude-net`'s last steps).
+    Program {
+        package: "llmfake",
+        bin: "asktest",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Sys, "bin/asktest", In::Login)),
     },
     // `std`'s file cases as `test`, and the per-user limit as `guest`, both run in the login
     // boot's sessions (plan 7d Task 3, ruling K14; Task 4).
@@ -2547,7 +2581,9 @@ mod tests {
         }
         // The second stage's services are in neither `bin/` (phase 10 stage 4, Task 9): in
         // the image's `services/`.
-        for name in ["accountd", "netd", "dnsd", "ramfsd", "logind", "privd"] {
+        for name in [
+            "accountd", "netd", "dnsd", "llmd", "ramfsd", "logind", "privd",
+        ] {
             assert!(!boot.contains(&name) && !login.contains(&name), "{name}");
         }
         for name in ["fude", "ls", "sessiontest", "chello"] {
@@ -2677,7 +2713,8 @@ mod tests {
         assert_eq!(
             services,
             [
-                "accountd", "dnsd", "logind", "netd", "privd", "ramfsd", "tlsfake"
+                "accountd", "dnsd", "llmd", "llmfake", "logind", "netd", "privd", "ramfsd",
+                "tlsfake"
             ]
         );
         for name in &services {
@@ -2932,7 +2969,9 @@ mod tests {
     /// images hold them there too.
     #[test]
     fn services_live_in_sys() {
-        for name in ["accountd", "netd", "dnsd", "ramfsd", "logind", "privd"] {
+        for name in [
+            "accountd", "netd", "dnsd", "llmd", "ramfsd", "logind", "privd",
+        ] {
             let path = format!("services/{name}");
             let p = PROGRAMS.iter().find(|p| p.bin == name).unwrap();
             for ramdisk in [Ramdisk::Normal, Ramdisk::Login, Ramdisk::Doom] {
@@ -2958,6 +2997,22 @@ mod tests {
             let path = login.then_some("services/tlsfake");
             assert_eq!(p.in_image(ramdisk), path, "{ramdisk:?}");
             assert_eq!(p.in_ramdisk(ramdisk), None, "{ramdisk:?}");
+        }
+    }
+
+    /// The assistant's round 1: `llmfake`, the language model of the guest checks, is in the
+    /// login image and the Doom boot's alone, in their `sys` as `tlsfake` is: nothing that a person
+    /// asks on another image can reach a model that is none. So is `asktest`, which a person types.
+    #[test]
+    fn llmfake_is_in_the_login_image_only() {
+        for (name, place) in [("llmfake", "services/llmfake"), ("asktest", "bin/asktest")] {
+            let p = PROGRAMS.iter().find(|p| p.bin == name).expect(name);
+            assert!(p.embed.is_none());
+            for ramdisk in RAMDISKS {
+                let login = matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom);
+                assert_eq!(p.in_image(ramdisk), login.then_some(place), "{ramdisk:?}");
+                assert_eq!(p.in_ramdisk(ramdisk), None, "{ramdisk:?}");
+            }
         }
     }
 

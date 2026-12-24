@@ -34,8 +34,20 @@ pub fn switcher(startup: Handle, mut report: impl FnMut(SwitchEvent) -> Result<(
     let mut dirty = false;
     let mut pending = None;
     let mut accepted = None;
-    w.observe(SUBSCRIBE, GEOMETRY | TITLES, 0, 0)?;
+    let mut subscribe = true;
+    let mut listed = false;
     loop {
+        if subscribe {
+            let r = w.observe(SUBSCRIBE, GEOMETRY | TITLES, 0, 0);
+            subscribe = !w.tried(r)?;
+        }
+        if listed && !watching {
+            let r = w.hotkey(TAB, mods::SUPER, BEGIN);
+            watching = w.tried(r)?;
+            if watching {
+                report(SwitchEvent::Ready)?;
+            }
+        }
         let e = w.wait()?;
         let mut next = Some(e);
         while let Some(e) = next.take() {
@@ -46,6 +58,7 @@ pub fn switcher(startup: Handle, mut report: impl FnMut(SwitchEvent) -> Result<(
                     }
                     app.configured(&c);
                     config = Some(c.serial);
+                    dirty = true;
                 }
                 Event::Activity(a) => {
                     app.activity(&a);
@@ -66,20 +79,14 @@ pub fn switcher(startup: Handle, mut report: impl FnMut(SwitchEvent) -> Result<(
                     bar.workspace(v)?;
                     model.observe(&bar);
                     dirty = true;
-                    if !watching {
-                        w.hotkey(TAB, mods::SUPER, BEGIN)?;
-                        watching = true;
-                        report(SwitchEvent::Ready)?;
-                    }
+                    listed = true;
                 }
                 Event::Windows(v) => {
                     let resync = v.reason == RESYNC;
                     bar.windows(v)?;
                     model.observe(&bar);
                     dirty = true;
-                    if resync {
-                        w.observe(SUBSCRIBE, GEOMETRY | TITLES, 0, 0)?;
-                    }
+                    subscribe |= resync;
                 }
                 Event::Shortcut(q) => match q.action {
                     BEGIN => {
@@ -146,12 +153,15 @@ pub fn switcher(startup: Handle, mut report: impl FnMut(SwitchEvent) -> Result<(
             w.unregister_idle()?;
             extent = None;
         } else if dirty && pending.is_none() && config.is_some() && extent != Some(model.height()) {
-            w.role(OVERLAY, FIT_HEIGHT, model.height())?;
-            extent = Some(model.height());
+            let r = w.role(OVERLAY, FIT_HEIGHT, model.height());
+            if w.tried(r)? {
+                extent = Some(model.height());
+            }
         }
         if showing
             && dirty
             && pending.is_none()
+            && extent == Some(model.height())
             && let Some(serial) = config
             && w.prepare_single(serial)?
             && let Some(mut f) = w.frame()
@@ -159,11 +169,7 @@ pub fn switcher(startup: Handle, mut report: impl FnMut(SwitchEvent) -> Result<(
             model
                 .paint(&bar, f.pixels(), &mut text, &theme.theme)
                 .map_err(|_| BAD_MESSAGE)?;
-            match f.commit() {
-                Ok(id) => pending = Some((id, model.selected())),
-                Err(sumi_proto::UNAVAILABLE) if w.connected() => (),
-                Err(e) => return Err(e),
-            }
+            pending = f.offer()?.map(|id| (id, model.selected()));
             dirty = false;
         }
     }

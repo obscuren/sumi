@@ -241,18 +241,6 @@ mod program {
             let _ = log_write(self.log, level, &args.to_string());
         }
 
-        /// The names in the directory `dir` of `rescued`'s view (none if it cannot be read).
-        fn names_in(&self, dir: &str) -> Vec<String> {
-            let Ok((conn, _)) = ns::open(self.view, dir, 0, deadline_after(NS_NS)) else {
-                return Vec::new();
-            };
-            let names = ns::read_dir(conn, deadline_after(NS_NS))
-                .map(|entries| entries.into_iter().map(|(name, _)| name).collect())
-                .unwrap_or_default();
-            close(&[conn]);
-            names
-        }
-
         /// The hand-off channel said something, or closed.
         fn told_packet(&mut self) {
             let Some(h) = self.told else {
@@ -553,7 +541,18 @@ mod program {
         fn view_for(&self, program: Program) -> Result<(Handle, Vec<String>), String> {
             let kept = view::keeps(
                 self.rescued.view_access(program),
-                |dir| self.names_in(dir),
+                |dir| {
+                    let names = ns::names_in(self.view, dir, deadline_after(NS_NS));
+                    // The program then starts without `/tmp`.
+                    names.unwrap_or_else(|s| {
+                        let why = StatusName(s);
+                        self.say(
+                            LOG_WARN,
+                            format_args!("a program's view: cannot look up what is bound: {why}"),
+                        );
+                        Vec::new()
+                    })
+                },
                 pool_opener(self.view),
             );
             let keep: Vec<&str> = kept.iter().map(String::as_str).collect();

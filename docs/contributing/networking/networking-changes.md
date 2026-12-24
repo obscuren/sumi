@@ -5,7 +5,7 @@ audience: contributing
 subsystem: networking
 topic: networking-changes
 status: current
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "4acf9e84d20859b56054ff013da41f804954e4c7"
 order: 10
 sources:
   - user/virtio-net/src/main.rs
@@ -37,7 +37,9 @@ sources:
   - user/testprogs/src/bin/ncpeer.rs
   - user-std/stdnet/src/main.rs
   - user-std/sumi-tls/
+  - user-std/sumi-http/
   - user-std/tlsfake/
+  - user-std/llmfake/
   - third_party/ring/SUMI.md
   - third_party/mozilla-certs/SUMI.md
   - crates/sumi-kurafs-serve/src/certs.rs
@@ -131,6 +133,8 @@ then check the parts that call it.
   `std::net`. Their logic is in
   [`user-std/tools/src/`](../../../user-std/tools/src/), as library
   modules with host tests, and the programs in `src/bin/` only connect it.
+  `fetch`'s HTTP is a library of its own, in
+  [`user-std/sumi-http/src/`](../../../user-std/sumi-http/src/).
   Options and help come from [`specs.rs`](../../../user-std/tools/src/specs.rs).
 - **Fude's `only net`** decides which services and certificate folders a narrowed
   program keeps, in
@@ -294,10 +298,15 @@ cargo test --locked --offline --manifest-path user-std/Cargo.toml -p privd --lib
 
 # the network tools, their help and their end-to-end tests
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p tools
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p sumi-http
 
 # whom programs trust, Mozilla's list, and the https server of the guest checks
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p sumi-tls
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p tlsfake
+
+# the model service, and its worker against the language model of the guest checks
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p llmd
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p llmfake
 
 # the certificate folders, and what Fude's `only net` keeps
 cargo test --locked --offline -p sumi-kurafs-serve --lib certs
@@ -364,14 +373,21 @@ they need the owner's go and the shared QEMU lock.
   tries again each time, also under `only net` (NET12 to NET14). `tlsfake` and
   the test authority are in the login image and in the Doom boot's, which is made
   from it. No image for users has them.
+- **`llmfake`** is a language model with set answers, on 127.0.0.1:8081, in the same images. The
+  `fude-net` boot asks it through `llmd` with `ask`: whole and broken answers, a refused
+  certificate, **Ctrl+C**, and a question that is refused before it is read. Then it checks the
+  list with a reason, two answers at once and a refused third. The program `asktest` stops an
+  answer and asks at a place that has changed. The [recorded
+  runs](../../engineering/networking/guest-network-checks.md#assistant-round-1-24-december-2026) say
+  where they passed.
 
 A regression shows up in one of the following ways:
 
 - a line `netcheck: FAIL <step>: <reason>`, `dnscheck: FAIL <step>: <reason>`
   or `stdnet: FAIL <case>: <reason>`;
 - `init` logging that `netcheck`, `dnscheck`, `dnsfake`, `httpfake`, `ncpeer`,
-  `tlsfake`, `stdnet`, `stdnet-nonet` or `dnsd` crashed;
-- a line `httpfake: FAIL …`, `ncpeer: FAIL …` or `tlsfake: FAIL …`;
+  `tlsfake`, `llmfake`, `stdnet`, `stdnet-nonet` or `dnsd` crashed;
+- a line `httpfake: FAIL …`, `ncpeer: FAIL …`, `tlsfake: FAIL …` or `llmfake: FAIL …`;
 - an expected line that never arrives before the boot's timeout.
 
 xtask then reports `xtask: login boot failed:` with the matched line or

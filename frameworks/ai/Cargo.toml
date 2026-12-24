@@ -1,0 +1,28 @@
+[package]
+name = "sumi-ai"
+# Programs of other workspaces need it (`../Cargo.toml` says why).
+workspace = ".."
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Asking a language model through Sumi's model service"
+
+[package.metadata.sumi.framework]
+name = "AI"
+visibility = "private"
+stability = "experimental"
+layer = "application"
+
+[dependencies]
+# The kernel's errors, as the statuses that opening and calling fail with.
+sumi-abi = { workspace = true }
+# The messages of `/svc/llm`, their limits, and `Role`.
+sumi-proto = { workspace = true }
+
+# The system calls under `Service`. Everything else works, and is tested, without them.
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { workspace = true }
+
+[lints]
+workspace = true

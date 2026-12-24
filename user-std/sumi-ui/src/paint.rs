@@ -1,50 +1,91 @@
-use super::*;
+use super::{table::into_view, texts::Style, *};
 use sumi_gfx::{
     Canvas, Color,
-    text::{self, Face, Line, Text},
+    appearance::Theme,
+    text::{Face, Text},
 };
 impl Node {
+    /// The children that can be seen, and maybe some between them that cannot.
+    pub(super) fn shown(&self) -> &[Id] {
+        &self.children[self.in_view.clone()]
+    }
     pub(super) fn first_row(&self) -> usize {
         self.scroll as usize
     }
+    /// The rows from the first in view to the end of the element, with their number and place. The
+    /// last one may be cut off.
+    pub(super) fn rows_in_place(&self) -> impl Iterator<Item = (usize, &(Id, Rc<str>), Rect)> {
+        let (r, line) = (self.rect, self.line_height);
+        let rows = self.rows.iter().enumerate().skip(self.first_row());
+        rows.zip((0..r.h).step_by(line as usize))
+            .map(move |((at, row), down)| (at, row, Rect::new(r.x, r.y + down as i32, r.w, line)))
+    }
+    pub(super) fn has_row(&self, id: Id) -> bool {
+        self.rows.iter().any(|row| row.0 == id)
+    }
+    pub(super) fn is_selected(&self, row: Id) -> bool {
+        let set = self.highlighted.as_ref();
+        set.map_or(self.chosen == Some(row), |set| set.contains(&row))
+    }
+    /// Keep the first row in view that was there before in its place, also if rows came or went
+    /// above it. A list whose rows are all other ones than `old` starts at the top. It is another
+    /// folder, say. `view` is how many rows could be seen.
+    pub(super) fn follow_rows(&mut self, old: &[(Id, Rc<str>)], view: u32) {
+        let first = self.first_row();
+        // At the very top nothing is above it, and there a new first row shows.
+        if old.is_empty() || first == 0 {
+            return;
+        }
+        let now = self.rows.iter().enumerate();
+        let now: BTreeMap<Id, usize> = now.map(|(at, row)| (row.0, at)).collect();
+        // The last one may be cut off.
+        let mut seen = old.iter().enumerate().skip(first).take(view as usize + 1);
+        if let Some((was, now)) = seen.find_map(|(was, row)| Some((was, *now.get(&row.0)?))) {
+            self.scroll = (first + now).saturating_sub(was) as u32
+        } else if !old.iter().any(|row| now.contains_key(&row.0)) {
+            self.scroll = 0
+        }
+    }
+    /// Bring the chosen row into view. Without one the rows stay, as long as the last one allows.
     pub(super) fn reveal_row(&mut self) {
-        let selected = self
-            .rows
-            .iter()
-            .position(|p| Some(p.0) == self.chosen)
-            .unwrap_or(0);
-        let visible = (self.rect.h / self.line_height).max(1) as usize;
-        self.scroll = self
-            .first_row()
-            .min(self.rows.len().saturating_sub(visible))
-            .clamp((selected + 1).saturating_sub(visible), selected) as u32;
+        let Some(selected) = self.rows.iter().position(|p| Some(p.0) == self.chosen) else {
+            self.scroll = self.scroll.min(self.last_first_row());
+            return;
+        };
+        let scroll = self.scroll.min(self.last_first_row());
+        self.scroll = into_view(scroll, selected as u32, 1, self.list_rows_in_view())
     }
 }
 impl Tree {
+    /// Set the rows of a list or menu. A row keeps its id as long as it stands for the same
+    /// content: a list whose rows all get new ids starts at the top. Otherwise it stays with the
+    /// first row in view that is still there, and moves to where that is now, also if you sort them
+    /// or give other content in which some ids of the old one come back. A row shows its text as
+    /// [`one_line`] gives it.
     pub fn items(&mut self, id: Id, entries: &[(Id, &str)]) -> Result<(), Error> {
         let n = self.nodes.get_mut(&id).ok_or(Error::Identity)?;
         if !matches!(n.kind, Kind::Menu | Kind::List) {
             return Err(Error::Invalid);
         }
         let mut keys = BTreeSet::new();
-        if entries.len() > 256
-            || entries.iter().any(|&(key, label)| {
-                key == 0
-                    || !keys.insert(key)
-                    || label.len() > 256
-                    || label.chars().any(char::is_control)
-            })
+        if entries
+            .iter()
+            .any(|&(key, _)| key == 0 || !keys.insert(key))
         {
             return Err(Error::Invalid);
         }
         n.chosen = n.chosen.filter(|k| keys.contains(k));
-        n.rows = entries.iter().map(|&(k, l)| (k, l.to_owned())).collect();
-        self.invalidate();
+        let rows = entries.iter().map(|&(k, l)| (k, one_line(l).into()));
+        let rows = rows.collect();
+        let view = n.list_rows_in_view();
+        let old = std::mem::replace(&mut n.rows, rows);
+        n.follow_rows(&old, view);
+        self.invalidate(id);
         Ok(())
     }
     pub fn highlight(&mut self, id: Id, keys: &[Id]) -> Result<(), Error> {
         let n = self.nodes.get_mut(&id).ok_or(Error::Identity)?;
-        if n.kind != Kind::List || keys.len() > 256 {
+        if n.kind != Kind::List {
             return Err(Error::Invalid);
         }
         n.highlighted = Some(keys.iter().copied().collect());
@@ -54,6 +95,7 @@ impl Tree {
     pub fn chosen(&self, id: Id) -> Option<Id> {
         self.nodes.get(&id)?.chosen
     }
+    /// Go to the next row of the list or menu with the focus, or to the one before.
     pub fn choose(&mut self, back: bool) -> Option<Id> {
         let id = self.focus?;
         let n = self.nodes.get_mut(&id)?;
@@ -61,16 +103,44 @@ impl Tree {
         if len == 0 {
             return None;
         }
-        let at = n.rows.iter().position(|(key, _)| Some(*key) == n.chosen);
+        let chosen = n.rows.iter().position(|(key, _)| Some(*key) == n.chosen);
+        // The app may have selected another row since. A person goes on from what is marked.
+        let at = chosen
+            .filter(|at| n.is_selected(n.rows[*at].0))
+            .or_else(|| n.rows.iter().position(|(key, _)| n.is_selected(*key)))
+            .or(chosen);
         let next = if back {
             (at.unwrap_or(0) + len - 1) % len
         } else {
             at.map_or(0, |i| (i + 1) % len)
         };
         n.chosen = Some(n.rows[next].0);
+        n.loose = false;
         n.reveal_row();
         self.mark(self.nodes[&id].clip);
+        self.reveal(id);
         self.chosen(id)
+    }
+    /// List what can be seen, in drawing order. Nothing can be inside an element that cannot.
+    pub(super) fn shown(&self, id: Id, v: &mut Vec<Id>) {
+        let n = self.visit(id);
+        if n.clip.w == 0 || n.clip.h == 0 {
+            return;
+        }
+        v.push(id);
+        for &child in n.shown() {
+            self.shown(child, v)
+        }
+    }
+    pub(super) fn paint_bar(&self, c: &mut Canvas<'_>, n: &Node, theme: &Theme) {
+        let rgb = Color::rgb;
+        let (light, dark) = (rgb(theme.light), rgb(theme.shadow));
+        c.fill(n.bar, rgb(theme.pressed));
+        c.bevel(n.bar, dark, light);
+        let handle = n.handle();
+        let held = self.dragging() == Some(n.id);
+        c.fill(handle, rgb(if held { theme.pressed } else { theme.face }));
+        c.bevel(handle, light, dark)
     }
     /// Paint a fresh lease. For retained pixels the caller may restrict
     /// the canvas to the union of damage since that buffer was released.
@@ -87,24 +157,21 @@ impl Tree {
             return Err(Error::Invalid);
         }
         let theme = &s.theme;
+        self.texts.borrow_mut().start_paint(Style::new(s, scale));
         let rgb = Color::rgb;
-        let mut order = Vec::new();
-        self.order(self.root, &mut order);
+        let mut shown = Vec::new();
+        self.shown(self.root, &mut shown);
         let gap = i32::from(theme.spacing);
         c.fill(self.viewport, rgb(theme.face));
-        for id in order {
+        for &id in &shown {
             let n = &self.nodes[&id];
-            if n.clip.w == 0 || n.clip.h == 0 {
-                continue;
-            }
-            let (face, px) = if matches!(n.kind, Kind::Field | Kind::Secret) {
-                (Face::Mono, theme.mono_size)
+            let face = if matches!(n.kind, Kind::Field | Kind::Secret) {
+                Face::Mono
             } else {
-                (Face::Ui, theme.ui_size)
+                Face::Ui
             };
-            let line = |str: &str| -> Result<Line, Error> {
-                text::layout(str, face, px, scale).map_err(|_| Error::Text)
-            };
+            // Borrow for each text, as `custom` runs in between.
+            let line = |str: &str| self.texts.borrow_mut().line(face, str);
             let width = |str: &str| -> Result<i32, Error> {
                 Ok(line(str)?.width().div_ceil(scale as u32) as i32)
             };
@@ -122,11 +189,12 @@ impl Tree {
             let y = r.y + r.h.saturating_sub(height) as i32 / 2;
             c.with_clip(n.clip, |c| -> Result<(), Error> {
                 let mut draw = |c: &mut Canvas<'_>, label: &str, x, y, color| {
-                    text.draw(c, (x, y), &line(label)?, color)
-                        .map_err(|_| Error::Text)
+                    let line = self.texts.borrow_mut().draw(face, label)?;
+                    text.draw(c, (x, y), &line, color).map_err(|_| Error::Text)
                 };
                 match n.kind {
                     Kind::MenuBar => c.fill(Rect::new(r.x, r.y + r.h as i32 - 1, r.w, 1), dark),
+                    Kind::StatusBar => c.fill(Rect::new(r.x, r.y, r.w, 1), dark),
                     Kind::Progress => {
                         let y = r.y + r.h as i32 / 2 - 5;
                         c.bevel(Rect::new(r.x, y, r.w, 10), dark, light);
@@ -134,7 +202,8 @@ impl Tree {
                             Rect::new(
                                 r.x + 1,
                                 y + 1,
-                                r.w.saturating_sub(2) * u32::from(n.progress) / 100,
+                                (u64::from(r.w.saturating_sub(2)) * u64::from(n.progress) / 100)
+                                    as u32,
                                 8,
                             ),
                             ink,
@@ -188,6 +257,16 @@ impl Tree {
                         )?
                     }
                     Kind::Status(status) => draw(c, &n.label, r.x, y, rgb(status.color()))?,
+                    Kind::Button if n.tab == Some(true) => {
+                        let w = width(&n.label)? as u32;
+                        c.fill(r, rgb(theme.paper));
+                        c.bevel(r, light, dark);
+                        // Within the edge, so that the frame of the focus leaves it in sight.
+                        let inner = r.w.saturating_sub(2);
+                        c.fill(Rect::new(r.x + 1, r.y + 1, inner, 2), ink);
+                        let x = r.x + r.w.saturating_sub(w) as i32 / 2;
+                        draw(c, &n.label, x, y, ink)?
+                    }
                     Kind::Button | Kind::MenuItem | Kind::Label => {
                         let w = width(&n.label)? as u32;
                         let mut x = r.x + s.locale.leading(r.w, w, 0) as i32;
@@ -220,7 +299,8 @@ impl Tree {
                         c.fill(r, rgb(if enabled { theme.paper } else { theme.face }));
                         c.bevel(r, dark, light);
                         let d = n.field.display(n.kind == Kind::Secret);
-                        let cursor = d.width(d.caret, s, scale)?;
+                        let across = |end| d.across(end, scale, |str| Ok(line(str)?.width()));
+                        let cursor = across(d.caret)?;
                         let inner = Rect::new(
                             r.x + gap,
                             r.y + 1,
@@ -229,8 +309,8 @@ impl Tree {
                         );
                         let x = inner.x - (cursor + 1 - inner.w as i32).max(0);
                         c.with_clip(inner, |c| -> Result<(), Error> {
-                            let a = d.width(d.range.start, s, scale)?;
-                            let b = d.width(d.range.end, s, scale)?;
+                            let a = across(d.range.start)?;
+                            let b = across(d.range.end)?;
                             if b > a {
                                 if d.composing {
                                     c.fill(
@@ -250,7 +330,7 @@ impl Tree {
                             }
                             let mut offset = 0;
                             for run in d.runs() {
-                                draw(c, run, x + d.width(offset, s, scale)?, y, ink)?;
+                                draw(c, run, x + across(offset)?, y, ink)?;
                                 offset += run.len();
                             }
                             if focused {
@@ -261,27 +341,19 @@ impl Tree {
                     }
                     Kind::List | Kind::Menu => {
                         c.fill(r, rgb(theme.paper));
-                        for (row, (key, label)) in n.rows.iter().skip(n.first_row()).enumerate() {
-                            let offset = row as u32 * n.line_height;
-                            if offset >= r.h {
-                                break;
-                            }
-                            let y = r.y + offset as i32;
-                            let selected = n
-                                .highlighted
-                                .as_ref()
-                                .map_or(n.chosen == Some(*key), |set| set.contains(key));
+                        for (_, (key, label), place) in n.rows_in_place() {
+                            let selected = n.is_selected(*key);
                             if selected {
                                 c.fill(
-                                    Rect::new(r.x, y, r.w, n.line_height),
+                                    place,
                                     rgb(if focused { theme.title } else { theme.inactive }),
                                 )
                             }
                             draw(
                                 c,
                                 label,
-                                r.x + gap,
-                                y + gap,
+                                place.x + gap,
+                                place.y + gap,
                                 if selected && focused {
                                     rgb(theme.title_text)
                                 } else {
@@ -291,16 +363,41 @@ impl Tree {
                         }
                         c.outline(r, dark)
                     }
+                    Kind::Table => self.paint_table(c, text, n, s, ink, focused)?,
                     Kind::Canvas => custom(id, r, c),
+                    Kind::Scroll if n.has_bar() => self.paint_bar(c, n, theme),
+                    Kind::Split(_) if n.has_bar() => {
+                        let held = self.dragging() == Some(id);
+                        c.fill(n.bar, rgb(if held { theme.pressed } else { theme.face }));
+                        c.bevel(n.bar, light, dark);
+                        // It is too narrow for a frame.
+                        if focused {
+                            c.fill(n.bar, rgb(theme.outline))
+                        }
+                    }
                     Kind::Dialog => c.bevel(r, light, dark),
                     _ => {}
                 }
-                if focused {
+                let whole = match n.kind {
+                    Kind::Table => self.focused_column().is_none(),
+                    _ => !n.has_bar(),
+                };
+                if focused && whole {
                     c.outline(r, rgb(theme.outline))
                 }
                 Ok(())
             })?;
         }
+        // The frame of an area goes on top of what is in it.
+        if active
+            && let Some(id) = self.focus
+            && let n = &self.nodes[&id]
+            && n.kind == Kind::Scroll
+        {
+            c.outline(self.frame(id), rgb(theme.outline))
+        }
+        self.texts.borrow_mut().end_paint();
+        self.picture_painted(&shown);
         Ok(())
     }
 }

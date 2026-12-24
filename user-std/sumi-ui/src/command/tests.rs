@@ -156,3 +156,85 @@ fn shortcuts_and_argument_schema_are_local() {
         Some(Reject::Invalid)
     );
 }
+#[test]
+fn an_exported_command_needs_an_explanation() {
+    let paid = || Spec::new(Custom("shop.paid".into()), "Mark as paid", Schema::None).unwrap();
+    assert_eq!(paid().exported("paid").err(), Some(Reject::Invalid));
+    // Nor is it described without being exported.
+    let told = paid()
+        .explain("Marks them.", Effect::Changes, true)
+        .unwrap();
+    assert_eq!(told.action(), None);
+    assert_eq!(told.note(&[], true), None);
+    let told = told.exported("paid").unwrap();
+    assert_eq!(told.action(), Some("paid"));
+    let note = CommandNote {
+        id: "paid".into(),
+        label: "Mark as paid".into(),
+        what: "Marks them.".into(),
+        arguments: vec![],
+        effect: Effect::Changes,
+        undo: true,
+        enabled: false,
+    };
+    assert_eq!(told.note(&[], false), Some(note));
+}
+#[test]
+fn an_exported_command_keeps_the_limits_of_a_description() {
+    let explained = || {
+        let spec = Spec::new(Custom("shop.a".into()), "A", Schema::None).unwrap();
+        spec.explain("Does it.", Effect::Shows, false).unwrap()
+    };
+    for action in ["", "shop paid", "Paid", "paid\n", "\"", &"a".repeat(64)] {
+        assert!(explained().exported(action).is_err(), "{action}");
+    }
+    assert!(explained().exported(&"a".repeat(63)).is_ok());
+    for what in ["", "a\nb", &"a".repeat(257)] {
+        let spec = explained().explain(what, Effect::Shows, false);
+        assert!(spec.is_err(), "{what}");
+    }
+    let longest = explained().explain(&"<".repeat(256), Effect::Shows, false);
+    for name in ["", "a\tb", &"a".repeat(33)] {
+        assert!(explained().argument(name).is_err(), "{name}");
+    }
+    // Two of one name could not be told apart, and a description has room for 8.
+    let mut spec = longest.unwrap().exported("a").unwrap();
+    for i in 0..8 {
+        spec = spec.argument(&format!("{i}{}", "<".repeat(31))).unwrap();
+    }
+    assert!(spec.clone().argument("9").is_err());
+    let one = explained().argument("name").unwrap();
+    assert!(one.argument("name").is_err());
+    // The kinds are those of the method, and there have to be as many.
+    let note = spec.note(&[ArgumentKind::Flag; 8], true).unwrap();
+    assert!(note.arguments.iter().all(|a| a.1 == ArgumentKind::Flag));
+    let mut s = semantics::Snapshot::new(
+        Surface {
+            session: 1,
+            generation: 1,
+            window: 1,
+        },
+        1,
+    );
+    s.commands.push(note);
+    assert!(s.check().is_ok());
+    for many in [0, 7, 9] {
+        assert_eq!(spec.note(&vec![ArgumentKind::Text; many], true), None);
+    }
+}
+#[test]
+fn whether_a_command_can_be_used_does_not_depend_on_its_argument() {
+    let t = tree();
+    let mut h = Editor::default();
+    let custom = Custom("shop.rename".into());
+    let s = Spec::new(custom, "Rename", Schema::Text).unwrap();
+    let state = |h: &Editor, origin| ctx(&t).state(&s, origin, h);
+    assert_eq!(state(&h, Origin::Focus), State::Unsupported);
+    h.state.insert(Widget(7, 1), State::Enabled);
+    assert_eq!(state(&h, Origin::Context(4)), State::Enabled);
+    h.state.insert(Widget(7, 3), State::Disabled);
+    assert_eq!(state(&h, Origin::Context(4)), State::Disabled);
+    assert_eq!(state(&h, Origin::Context(2)), State::Enabled);
+    // One that is not there any more.
+    assert_eq!(state(&h, Origin::Context(99)), State::Disabled);
+}

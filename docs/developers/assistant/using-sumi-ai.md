@@ -1,0 +1,289 @@
+---
+title: Ask a model from a program with sumi-ai
+description: Send a conversation, read the answer in pieces, handle each error, and test without a model.
+audience: developers
+subsystem: assistant
+topic: using-sumi-ai
+status: current
+verified_at: "f0c657ee54bec05c2a8ba7282ccd625e5d21b836"
+order: 10
+sources:
+  - frameworks/Cargo.toml
+  - frameworks/ai/
+  - user-std/tools/Cargo.toml
+  - user-std/tools/src/ask.rs
+  - user-std/tools/src/bin/ask.rs
+  - crates/sumi-proto/src/llm.rs
+  - crates/sumi-config/src/session_view.rs
+  - user-std/appd/src/terminal.rs
+---
+
+# Ask a model from a program with sumi-ai
+
+You have a Rust program in this repository that needs an answer from a language model.
+The framework `sumi-ai` sends a conversation to one of the models that the administrator
+listed, and gives the answer in pieces as they come.
+
+`sumi-ai` is **private and Experimental**: it is for programs in this repository, and
+its interface can change in any version. An app made with `cargo sumi new` cannot use it
+as an SDK.
+
+## Requirements
+
+- A program built from this repository. The model service is there on Sumi only. On
+  another system the crate builds, and every call to the service is `Error::NoService`.
+  Its examples and tests run everywhere.
+- `/svc/llm` in the program's view. Console sessions, desktop terminals and what
+  `sudo` starts have it. **An app opened from the desktop does not**, and cannot ask for
+  it. A service that `init` starts lists it in its `ns` line. Linking the crate gives no
+  access.
+- An administrator who [set up a
+  model](../../administration/assistant/setting-up-models.md). A program cannot add one.
+
+For a program in `user-std`, add this to its `Cargo.toml`:
+
+```toml
+[dependencies]
+sumi-ai = { path = "../../frameworks/ai" }
+```
+
+## Run the example
+
+It uses answers from a script, so it needs neither Sumi nor a model:
+
+```sh
+cargo run --manifest-path frameworks/Cargo.toml -p sumi-ai --example one_question
+```
+
+It prints:
+
+```text
+Asking fake on this computer.
+The air scatters blue light more than red light.
+```
+
+## Ask a question
+
+This is the main part of the [example](../../../frameworks/ai/examples/one_question.rs):
+
+```rust
+use std::io::{self, Write};
+
+use sumi_ai::{Conversation, Error, Models, Piece, Stop, To};
+
+fn ask(models: &impl Models, question: &str) -> Result<(), Box<dyn std::error::Error>> {
+    // A question can leave this computer, so say where it goes.
+    let list = models.list()?;
+    let default = list.models.iter().find(|model| model.default);
+    let model = default.ok_or(Error::NoModel)?;
+    println!("Asking {} on {}.", model.name, model.place);
+
+    let mut conversation = Conversation::default();
+    conversation.system("Answer in one sentence.");
+    conversation.user(question);
+
+    let mut stdout = io::stdout();
+    // `Announced`: if the model has just moved, the question goes nowhere. A program with a window
+    // keeps a clone of the `Stop` for its button.
+    for piece in models.ask(To::Announced(model), &conversation, &Stop::new())? {
+        match piece? {
+            Piece::Text(text) => {
+                write!(stdout, "{text}")?;
+                stdout.flush()?;
+            }
+            Piece::End { cut_short } => {
+                writeln!(stdout, "{}", if cut_short { " [cut short]" } else { "" })?;
+            }
+            // `Thinking`, and kinds that a later version adds.
+            _ => {}
+        }
+    }
+    Ok(())
+}
+```
+
+This prints the text as it comes. A real program filters it first
+([rule 2](#what-your-program-must-do)).
+
+- **`models`** is `&sumi_ai::Service` in the program, and a `Fake` in its tests. Take
+  `&impl Models`, so that both fit.
+- **`list`** gives a `Listing`. Its `models` have a name, a place and whether each is the
+  default. You never get an address. `unusable` has the entries that cannot be asked, each
+  with its name and the reason. `trouble` says what is wrong with the list or its default.
+  You can show both to the person as they are.
+- **`To`** says which model. `To::Announced(model)` is for a person who was told the place:
+  if the model is at another place by now, `ask` gives `PlaceChanged` and no server gets the
+  question. `To::Default` and `To::Named("mac")` go wherever the model is.
+- **`Stop`** ends the question from any thread. Make a new one for each question.
+- **`Conversation`** has the program's instructions (`system`), what the person said
+  (`user`) and what the model answered (`assistant`).
+- **`Answer`** gives pieces until `End` or an error. Then it is over and its connection
+  is closed.
+
+## What your program must do
+
+1. **Say where the question goes, before it goes,** and ask with `To::Announced`. `Place`
+   prints as `this computer` or `another computer (My Mac)`.
+2. **Treat the answer as text from a stranger.** A terminal program takes out the
+   control characters, as `visible` in [`ask.rs`](../../../user-std/tools/src/ask.rs)
+   does. Never run an answer as a command. A text that you put in a question can steer the
+   answer: some models read signs in it, such as `<|im_end|>`, as the end of the turn. `sumi-ai`
+   does not change them.
+3. **Ask and read on another thread if you have a window.** Reading a piece waits, for
+   minutes if the model thinks. `ask` can wait too, up to 10 seconds for each message if the
+   service hangs. An `Answer` can also be sent to another thread.
+4. **Let the person stop it.** A command needs nothing for it: **Ctrl+C** ends the
+   program, and that closes the connection. Dropping the `Answer` cancels too. A window
+   needs a `Stop`.
+
+## Stop an answer
+
+Make a new `Stop` for each question, and keep a clone for the button:
+
+```rust
+use std::thread;
+
+use sumi_ai::fake::Fake;
+use sumi_ai::{Conversation, Error, Models, Piece, Stop, To};
+
+#[test]
+fn the_button_ends_a_read_that_waits() {
+    // A model that says one word and then nothing more.
+    let models = Fake::new().answers_then_waits(vec![Ok(Piece::Text("Well,".into()))]);
+    let mut conversation = Conversation::default();
+    conversation.user("Why is the sky blue?");
+
+    let stop = Stop::new();
+    let button = stop.clone();
+    let reader = thread::spawn(move || {
+        let answer = models.ask(To::Default, &conversation, &stop)?;
+        answer.map(|piece| piece.map(drop)).collect::<sumi_ai::Result<()>>()
+    });
+    button.stop();
+    assert_eq!(reader.join().unwrap(), Err(Error::Stopped));
+}
+```
+
+- The connection closes at once, whether a thread waits or not, and that cancels the
+  question. The thread that asks or reads gets `Error::Stopped`.
+- When `stop` returns, nothing more of the question is sent. What was already sent cannot be
+  taken back.
+- `stop` does not wait for the other thread. A piece that came at the same moment can still
+  be given.
+- One wait it cannot end: `ask` first opens the program's view, and that takes as long as
+  `nsd` needs.
+- After the end of an answer `stop` does nothing. A `Stop` stays stopped, so do not use it
+  for the next question: that one would not be sent.
+
+## Keep a conversation
+
+Nobody remembers it for you. The service keeps nothing, so each question carries all
+that was said. Add the answer yourself, and then the next question:
+
+```rust
+use sumi_ai::{Conversation, Model, Models, Piece, Stop, To};
+
+fn answer(
+    models: &impl Models,
+    model: &Model,
+    conversation: &mut Conversation,
+) -> sumi_ai::Result<String> {
+    // The oldest turns go if it is too long. Tell the person if any went.
+    let gone = conversation.shorten()?;
+    if gone > 0 {
+        println!("The {gone} oldest messages are not sent any more.");
+    }
+    let mut text = String::new();
+    // The place that the person was told. All of the conversation goes there.
+    for piece in models.ask(To::Announced(model), conversation, &Stop::new())? {
+        match piece? {
+            Piece::Text(more) => text.push_str(&more),
+            Piece::End { cut_short: true } => println!("The answer was cut short."),
+            // The end of a whole answer, `Thinking`, and kinds that a later version adds.
+            _ => {}
+        }
+    }
+    conversation.assistant(text.as_str());
+    Ok(text)
+}
+```
+
+This returns the text as the model sent it, so filter it before you show it. If an error
+ends the answer, the text that came is dropped, and the conversation still has the
+question.
+
+A conversation can have 256 turns and 256 KiB of text (`Conversation::MAX_BYTES`), the
+instructions included. `shorten` keeps the instructions and the last turn.
+
+## Handle the errors
+
+`Error` prints words that you can show to a person. `Failed` also has the reason if the
+call to the service itself went wrong.
+
+| Error | When | What to do |
+| --- | --- | --- |
+| `NoService` | `/svc/llm` is not in the view, or `llmd` is not running | Go on without a model. It is a normal state: login does not wait for `llmd`. |
+| `NoModel` | You named none and there is no default | Let the person choose from `list`, or name the administrator |
+| `UnknownModel` | No model has this name | The same |
+| `PlaceChanged` | You asked with `To::Announced`, and the model is at another place now. No server got the question. | Get the list again and show the new place before you ask again |
+| `Busy` | The user has two answers under way over all programs, or four are under way on the computer | Try again in a moment. An `Answer` that you hold counts. After a stop or a drop the next question is taken at once, unless all four places are taken. After several, `Busy` can come until the service is done with them. |
+| `Stopped` | Your program called `stop()` | Keep the text that came |
+| `Empty` | The conversation has no turn. Nothing was sent. | Add a turn with `user` first |
+| `TooLong` | The conversation passes a limit. Nothing was sent. | `shorten` |
+| `Failed(why)` | The server or the way to it failed. It can come after some text. | Show `why`, and keep the text that came |
+| `Gone` | `llmd` ended in the middle | Ask again if the person wants to. The question may have been sent already. |
+
+An error can come from `ask` and from every piece. A model that cannot be reached is an
+error of the first piece, not of `ask`. `Error` and `Piece` can get new kinds, so each
+`match` needs a last arm for the rest.
+
+## Test your program
+
+`Fake` answers from a script and records what it was asked:
+
+```rust
+use sumi_ai::fake::Fake;
+use sumi_ai::{Conversation, Error, Models, Piece, Stop, To};
+
+#[test]
+fn it_asks_twice() {
+    let models = Fake::new()
+        .answers(vec![Ok(Piece::Text("Hello.".into())), Ok(Piece::End { cut_short: false })])
+        .answers(vec![Err(Error::Busy)]);
+    let mut conversation = Conversation::default();
+    conversation.user("Say hello.");
+    assert_eq!(models.ask(To::Default, &conversation, &Stop::new()).unwrap().count(), 2);
+    assert_eq!(models.ask(To::Default, &conversation, &Stop::new()).unwrap_err(), Error::Busy);
+    assert_eq!(models.asked().len(), 2);
+}
+```
+
+| Function | What it does |
+| --- | --- |
+| `Fake::new()` | One model, `fake`, on this computer, which is the default |
+| `with_models(…)` | Other models, for example one on another computer |
+| `with_unusable(…)`, `with_trouble(…)` | An entry that cannot be asked, and something that is wrong with the list |
+| `answers(…)` | The pieces of the next answer. If the first one is an error other than `Failed` and `Gone`, `ask` itself returns it. |
+| `answers_then_waits(…)` | The same, and then nothing until the question is stopped. For a Stop button. |
+| `list_fails(…)` | `list` gives this error |
+| `asked()`, `asked_models()`, `asked_places()` | The conversations, the names and the announced places that were asked |
+| `pieces_read()` | How many pieces were read, to see that your program shows each one as it comes |
+
+Two things that the service does come only from your script. `Fake` has no limit on answers
+under way, and it does not compare the place of `To::Announced` with its models. Use
+`answers(vec![Err(Error::Busy)])` or `Err(Error::PlaceChanged)`. A script also answers for a
+model that is not in its list. `UnknownModel` and `NoModel` come only when no script is left.
+
+## Related
+
+- [The README of `sumi-ai`](../../../frameworks/ai/README.md): its modules, its scope
+  and why it is a framework
+- [`ask`](../../../user-std/tools/src/ask.rs), a whole program that uses it
+- [Creating a Sumi framework](../frameworks/creating-frameworks.md)
+- [The /svc/llm protocol](../../reference/assistant/model-service-protocol.md)
+
+The example and the tests run on a Mac. On 24 December 2026 programs used `Service` in Sumi, on
+x86 and aarch64, with the code of `f0c657ee`: whole and broken answers, the
+reasons in `unusable`, `PlaceChanged`, `Busy` for a third answer, and a `Stop` that ended a
+real wait from another thread. The program for `Stop` and `PlaceChanged` is
+[`asktest`](../../../user-std/llmfake/src/bin/asktest.rs).

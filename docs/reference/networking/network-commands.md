@@ -5,7 +5,7 @@ audience: reference
 subsystem: networking
 topic: network-commands
 status: current
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "4acf9e84d20859b56054ff013da41f804954e4c7"
 order: 5
 sources:
   - user-std/tools/src/specs.rs
@@ -14,8 +14,7 @@ sources:
   - user-std/tools/src/host.rs
   - user-std/tools/src/nc.rs
   - user-std/tools/src/fetch.rs
-  - user-std/tools/src/http.rs
-  - user-std/tools/src/host_port.rs
+  - user-std/sumi-http/src/
   - user-std/tools/src/sockets.rs
   - user-std/tools/src/bin/net.rs
   - user-std/tools/src/bin/ifconfig.rs
@@ -547,7 +546,7 @@ tested on the host only: no test boot has such a lease. `fetch` and `net save`
 on a full disk, and `ifconfig`'s changes, have not been tried in a guest.
 
 `fetch` with `https` came after all of these. It is tested on the host, against
-servers on the same machine with test certificates, in `user-std/tools/src/http.rs`,
+servers on the same machine with test certificates, in `user-std/sumi-http/src/lib.rs`,
 `user-std/tools/src/fetch.rs` and `user-std/sumi-tls/src/tests/`. In test boots of 23
 December 2026, on both architectures, it fetched good pages and gave the messages
 for another name, an unknown and a blocked authority, both dates and an early end.

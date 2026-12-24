@@ -89,7 +89,8 @@ pub(super) fn view(
     if let Some(h) = assets {
         adds.push(("/resources", Handle(h.into_raw_handle())))
     }
-    let view = ns::derive(root, &[], &adds, quota, until).map_err(|_| Error::AccessDenied)?;
+    let view = ns::derive(root, appd::terminal::ORDINARY, &adds, quota, until)
+        .map_err(|_| Error::AccessDenied)?;
     Ok((own(view), guard))
 }
 impl Drop for Scratch {

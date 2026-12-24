@@ -2,7 +2,7 @@
 //! letter, the choice between two apps, and what these programs refuse.
 //!
 //! The appd of this check is the real one, without the probes of applications-check.
-use super::{Fixture, boot_checks, bundle, policy};
+use super::{Fixture, LAUNCHER, boot_checks, bundle, policy};
 use crate::{
     MONITOR_SOCKET, boot_files,
     guest::Guest,
@@ -266,8 +266,9 @@ fn refuse() -> Vec<Step<'static>> {
         // `text_typed_before_the_list_picks_from_the_list_that_comes` covers that.
         Type("mv applications/Sketch.app . && mv Sketch.app applications\n"),
         Pause(700),
-        Monitor("sendkey meta_l-spc"),
-        window("size=500x320 serial=1"),
+    ]);
+    steps.extend(&LAUNCHER[..3]);
+    steps.extend([
         Type("sketch"),
         Pause(3000),
         Monitor("sendkey ret"),

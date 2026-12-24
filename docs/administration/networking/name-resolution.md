@@ -5,7 +5,7 @@ audience: administration
 subsystem: networking
 topic: name-resolution
 status: current
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "4acf9e84d20859b56054ff013da41f804954e4c7"
 order: 20
 sources:
   - user-std/dnsd/src/main.rs
@@ -25,6 +25,7 @@ sources:
   - user-std/tools/src/host.rs
   - user-std/tools/src/bin/host.rs
   - user-std/tools/src/net/
+  - user-std/sumi-http/src/host_port.rs
 ---
 
 # How names are resolved
@@ -184,7 +185,7 @@ Anything else is explained under [Read the failures](#read-the-failures).
 `host` prints an answer from `/etc/hosts` and one from a server alike. To see
 which servers `dnsd` can ask, run `net dns`.
 
-For more, read the system log with `bootlog`. After a restart, look for these
+For more, read the system log on a console, with `bootlog`. After a restart, look for these
 lines.
 
 ```sh

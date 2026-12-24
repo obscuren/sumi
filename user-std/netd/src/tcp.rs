@@ -75,7 +75,8 @@ pub const CONNECT_TIMEOUT_NS: u64 = 75_000_000_000;
 /// Listening sockets kept per interface (fewer if the backlog is smaller).
 pub const LISTEN_SPARES: usize = 2;
 /// How long a connection whose client closed its control channel goes on sending what the
-/// client wrote before it is aborted.
+/// client wrote before it is aborted. It must stay longer than `FREED_S` in
+/// `xtask/src/net_tools.rs`: those checks show that `llmd` breaks a connection itself.
 pub const LINGER_NS: u64 = 30_000_000_000;
 
 /// A stream end `netd` holds, and its stream's id (for [`crate::ends::Held`]).
