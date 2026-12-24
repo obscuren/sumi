@@ -268,7 +268,9 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         }
 
         // Update display offset when not pinned to active area.
-        if self.display_offset != 0 {
+        //
+        // Sumi (SUMI.md, patch 15): only if lines go into the history.
+        if self.display_offset != 0 && region.start == 0 {
             self.display_offset = min(self.display_offset + positions, self.max_scroll_limit);
         }
 

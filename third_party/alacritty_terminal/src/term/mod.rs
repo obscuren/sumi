@@ -3184,6 +3184,46 @@ mod tests {
         assert_eq!(term.selection, None);
     }
 
+    // Sumi (SUMI.md, patch 15): what a view shows, a character for each row of 5 cells.
+    fn sumi_view(term: &Term<VoidListener>) -> String {
+        term.renderable_content().display_iter.step_by(5).map(|cell| cell.c).collect()
+    }
+
+    // Sumi (SUMI.md, patch 15): the history does not grow, so the view stays where it is.
+    #[test]
+    fn sumi_view_stays_in_the_history() {
+        let mut term = sumi_selected_history();
+        term.scroll_display(Scroll::Top);
+        assert_eq!((term.history_size(), sumi_view(&term).as_str()), (1, "oab"));
+        for _ in 0..3 {
+            term.goto(1, 0);
+            term.delete_lines(1);
+            assert!(sumi_view(&term).starts_with('o'));
+            assert_eq!(term.grid().display_offset(), 1);
+        }
+        assert_eq!(sumi_view(&term), "oa ");
+        term.set_scrolling_region(2, Some(3));
+        term.scroll_up(1);
+        term.goto(2, 0);
+        term.linefeed();
+        assert_eq!((term.grid().display_offset(), sumi_view(&term).as_str()), (1, "oa "));
+    }
+
+    // Sumi (SUMI.md, patch 15): lines go into the history, so the view goes with them.
+    #[test]
+    fn sumi_view_follows_its_lines() {
+        let mut term = sumi_selected_history();
+        term.scroll_display(Scroll::Top);
+        term.set_scrolling_region(1, Some(2));
+        term.scroll_up(1);
+        assert_eq!((term.history_size(), term.grid().display_offset()), (2, 2));
+        assert_eq!(sumi_view(&term), "oab");
+        term.goto(0, 0);
+        term.delete_lines(1);
+        assert_eq!((term.history_size(), term.grid().display_offset()), (3, 3));
+        assert_eq!(sumi_view(&term), "oab");
+    }
+
     #[test]
     fn parse_cargo_version() {
         assert!(version_number(env!("CARGO_PKG_VERSION")) >= 10_01);

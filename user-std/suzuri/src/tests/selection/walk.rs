@@ -169,9 +169,6 @@ impl Walk {
         let from = self.any(ROWS - 1);
         let to = from + 2 + self.any(ROWS - from - 1);
         let top = self.m.top();
-        // A view of older lines moves too far if rows go up below the first one, and
-        // can leave the history. That is a fault of `alacritty_terminal`.
-        let latest = self.s.t.display_offset() == 0;
         let what = match self.any(20) {
             0..=4 => {
                 // Few letters, so the same text often comes again.
@@ -214,7 +211,7 @@ impl Walk {
                 self.m.erase(row, col..col + n);
                 format!("\x1b[{n}@")
             }
-            12 if latest || row == 0 => {
+            12 => {
                 self.m.up(row, ROWS, n.min(ROWS - row));
                 format!("\x1b[{n}M")
             }
@@ -222,7 +219,7 @@ impl Walk {
                 self.m.down(row, ROWS, n.min(ROWS - row));
                 format!("\x1b[{n}L")
             }
-            14 if latest || from == 0 => {
+            14 => {
                 self.m.up(from, to, n.min(to - from));
                 format!("\x1b[{};{to}r\x1b[{n}S\x1b[r", from + 1)
             }

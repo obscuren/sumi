@@ -3,6 +3,7 @@ use consoled::jobs::{Jobs, Out};
 use sumi_proto::{screen::mods, window::*};
 use sumi_term::{discipline::SessionEvent, modes::Modes};
 
+mod scrolled;
 mod selection;
 fn key(code: u16, mods: u16) -> LocalInput {
     LocalInput {
