@@ -1,7 +1,54 @@
 //! Per-surface keyboard context. The seat establishes physical origin.
 //! No application endpoint can write an input event into this path.
+use std::collections::VecDeque;
 use sumi_input::layout::{Layout, Mods};
 use sumi_proto::{BAD_MESSAGE, NO_SPACE, Status, UNAVAILABLE, window::*};
+
+/// How many earlier clipboard presses keep their proof.
+const EARLIER: usize = 7;
+
+/// What only this press can prove, if anything.
+fn purpose(e: &LocalInput) -> Option<admission::Purpose> {
+    use admission::Purpose;
+    use sumi_proto::screen::mods::SUPER;
+    if e.value != 1 {
+        return None;
+    }
+    match (e.kind, e.code, e.mods) {
+        (KEY, 6, SUPER) => Some(Purpose::Copy),
+        (KEY, 0x1b, SUPER) => Some(Purpose::Cut),
+        (KEY, 0x19, SUPER) => Some(Purpose::Paste),
+        (KEY, 0x12, SUPER) => Some(Purpose::Open),
+        (KEY, 0x16, SUPER) => Some(Purpose::SaveAs),
+        (BUTTON, 1, 0) => Some(Purpose::Drag),
+        (BUTTON, 3, 0) => Some(Purpose::Primary),
+        _ => None,
+    }
+}
+/// The broker asks about these a moment after the press, when the person may
+/// have pressed something else already.
+fn clipboard(p: admission::Purpose) -> bool {
+    use admission::Purpose::*;
+    matches!(p, Copy | Cut | Paste | Primary)
+}
+/// Cut a batch after each clipboard press. The proof follows its batch, so
+/// each of these presses gets its own, and the program hears of what came
+/// after the press only after the proof.
+pub fn parts(mut events: Vec<LocalInput>) -> Vec<Vec<LocalInput>> {
+    let mut parts = Vec::new();
+    // More than have a proof at a time need no part of their own.
+    while parts.len() <= EARLIER
+        && let Some(i) = events
+            .iter()
+            .position(|e| purpose(e).is_some_and(clipboard))
+        && i + 1 < events.len()
+    {
+        let rest = events.split_off(i + 1);
+        parts.push(std::mem::replace(&mut events, rest));
+    }
+    parts.push(events);
+    parts
+}
 #[derive(Default)]
 pub struct Keyboard {
     pub text: bool,
@@ -10,11 +57,15 @@ pub struct Keyboard {
     ticket: Option<Gesture>,
     usage: Option<admission::Purpose>,
     chooser: bool,
+    /// Clipboard presses before the last press, oldest first. Each is still
+    /// good for its own purpose, once, until its time is up.
+    earlier: VecDeque<(admission::Purpose, Gesture)>,
 }
 impl Keyboard {
     pub fn reset(&mut self) {
         self.accent = None;
         self.ticket = None;
+        self.earlier.clear();
     }
     pub fn set_text(&mut self, enabled: bool) -> bool {
         self.text = enabled;
@@ -103,23 +154,29 @@ impl Keyboard {
             serial: self.next,
             expires,
         };
-        use admission::Purpose;
-        use sumi_proto::screen::mods::SUPER;
+        if let Some(last) = self.ticket.take()
+            && let Some(purpose) = self.usage.filter(|p| clipboard(*p))
+        {
+            if self.earlier.len() == EARLIER {
+                self.earlier.pop_front();
+            }
+            self.earlier.push_back((purpose, last));
+        }
         self.chooser = matches!((e.kind, e.code, e.mods), (KEY, 0x28, 0) | (BUTTON, 1, 0));
-        self.usage = match (e.kind, e.code, e.mods) {
-            (KEY, 6, SUPER) => Some(Purpose::Copy),
-            (KEY, 0x1b, SUPER) => Some(Purpose::Cut),
-            (KEY, 0x19, SUPER) => Some(Purpose::Paste),
-            (KEY, 0x12, SUPER) => Some(Purpose::Open),
-            (KEY, 0x16, SUPER) => Some(Purpose::SaveAs),
-            (BUTTON, 1, 0) => Some(Purpose::Drag),
-            (BUTTON, 3, 0) => Some(Purpose::Primary),
-            _ => None,
-        };
+        self.usage = purpose(e);
         self.ticket = Some(ticket.clone());
         Ok(Some(ticket))
     }
+    /// A clipboard press outlives the next press here, and only here. The
+    /// broker asks in the order of the presses, so the ones before it end.
     pub fn exchange(&mut self, q: admission::Evidence, now: u64) -> Result<(), Status> {
+        let asked = |(purpose, t): &(admission::Purpose, Gesture)| {
+            (*purpose, t.epoch, t.serial) == (q.purpose, q.epoch, q.serial) && now < t.expires
+        };
+        if let Some(i) = self.earlier.iter().position(asked) {
+            self.earlier.drain(..=i);
+            return Ok(());
+        }
         if self.usage != Some(q.purpose)
             && !(self.chooser
                 && matches!(
@@ -136,7 +193,11 @@ impl Keyboard {
                 target: 0,
             },
             now,
-        )
+        )?;
+        if clipboard(q.purpose) {
+            self.earlier.clear();
+        }
+        Ok(())
     }
     pub fn consume(&mut self, q: &Activate, now: u64) -> Result<(), Status> {
         let t = self.ticket.as_ref().ok_or(UNAVAILABLE)?;

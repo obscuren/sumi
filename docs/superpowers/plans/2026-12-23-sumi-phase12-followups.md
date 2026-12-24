@@ -87,9 +87,17 @@ Open items from part A (the kernel's wall clock) and part B (TLS) and their revi
   keys, but `windowd` still counts them as held and sends their releases, and sometimes repeats.
   `detach_role` does not free a pointer that the withdrawn surface had locked; no shell surface is known
   to lock one.
-- **A paste typed very fast is refused.** With Super-V and another key in one batch of input, only the
-  last press gets a proof (`Keyboard::issue`), so the paste is refused. It fails closed. Keys that waited
-  for a new window come in one batch, so they meet this more often.
+- **Closed: a paste typed very fast is refused.** Only the last press had a proof, so the next key could
+  take it from a paste. Clipboard presses now keep theirs, and Suzuri holds back what is typed after a
+  paste until the text is there (D7h). Kami does not hold it back yet.
+- **A click into selected text and Super+V right after it can still lose the paste in Suzuri.** The click
+  asks for a drag, whose proof ends at the next press. The refusal of a drag looks like that of a paste,
+  so Suzuri takes the paste for refused: no text comes, and the keys go on. `DragCopy`, whose refusal has
+  a number (`DragCancelled`), would end this. It changes Suzuri's drag.
+- **A selection that ends in the same batch as a middle click or Super+V is not offered.** `Pane::input`
+  (`user-std/suzuri/src/input.rs`) reports only the last shortcut of a batch, so the desktop does not
+  learn of the new primary selection, and a middle click pastes the older one. Read in the code, not
+  seen.
 - **An app that was just closed still counts for a moment.** `Driver::retire`
   (`user-std/appd/src/driver.rs`) frees the app's place at once. Its job is killed, and nobody waits
   until the memory is back. An app that starts in the next moments counts together with the one that is

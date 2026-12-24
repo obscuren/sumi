@@ -16,6 +16,7 @@ use sumi_rt::{
 use suzuri::{
     Pane,
     pixels::{Geometry, Image, stuck},
+    requests::takes_back,
 };
 pub const HOST: u64 = 6;
 pub const BASE: u64 = 100;
@@ -225,9 +226,7 @@ impl Host {
     }
     pub fn input(&mut self, events: &[LocalInput], tty: &mut Tty, pane: &mut Pane) {
         let Some(l) = &self.loan else { return };
-        if events.iter().any(|e| {
-            e.kind == input::KEY && e.code == 0x2a && e.mods == mods::SUPER && e.value == 1
-        }) {
+        if takes_back(events) {
             self.release(tty, pane, true);
             return;
         }

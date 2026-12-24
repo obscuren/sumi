@@ -16,6 +16,9 @@ sumi-window = { path = "../sumi-window" }
 sumi-app = { path = "../sumi-app" }
 sumi-exchange = { path = "../sumi-exchange" }
 
+[dev-dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+
 [target.'cfg(target_os = "sumi")'.dependencies]
 sumi-config = { path = "../../crates/sumi-config" }
 sumi-abi = { path = "../../crates/sumi-abi" }

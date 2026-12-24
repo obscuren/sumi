@@ -1137,7 +1137,14 @@ impl Client {
         if let Some(g) = routing.geometry {
             s.configure(g)?;
         }
-        for action in routing.actions {
+        let gestures = self.features & FEATURE_INPUT != 0;
+        for action in routing.actions.into_iter().flat_map(|action| match action {
+            Action::Input(events) if gestures => crate::keyboard::parts(events)
+                .into_iter()
+                .map(Action::Input)
+                .collect(),
+            action => vec![action],
+        }) {
             match action {
                 Action::Focus(on) => {
                     s.focused = on;
@@ -1157,6 +1164,11 @@ impl Client {
                 Action::Pointer(mode) => s.event(|b| PointerMode { mode }.encode(b))?,
                 Action::Close => s.event(|b| CloseRequested {}.encode(b))?,
                 Action::Input(events) => {
+                    // Several parts of one batch are no sign of a client that
+                    // does not read.
+                    if !s.output.can_input() {
+                        s.flush()?;
+                    }
                     if s.lost || !s.output.can_input() {
                         s.reset_edits();
                         s.lost = true;

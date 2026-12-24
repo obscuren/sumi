@@ -1,6 +1,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 //! One shared surface transport for Rust and the C runtime.
 extern crate alloc;
+pub mod hold;
 #[cfg(target_os = "sumi")]
 mod transport;
 #[cfg(target_os = "sumi")]

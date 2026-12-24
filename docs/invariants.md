@@ -1103,6 +1103,55 @@ edits never publish values, lengths or revisions in the semantic tree.
 Inspection and invocation are independent rights. The protected picker
 controls publication even for an authorised Save invocation.
 
+The proof of a press for a copy, a cut, a paste or a paste of the primary
+selection outlives the next press. It stays what it was: one real press in this
+window, good once, for 2 seconds from the press. At the clipboard it is good only
+for its own purpose. As long as it is the window's last press it can serve one
+activation or one permission instead, as the proof of any press can. It
+ends with the focus and with the seat's epoch. At most eight presses have a
+proof at a time, and when a program uses one of these, the clipboard proofs from
+before it end. Every other proof, such as for an activation, a permission, a drag
+or the file chooser, ends at the next press. So a program that keeps the proof
+of a paste can do no more than ask for the clipboard once, within 2 seconds after
+the person pressed the keys for that in its window, and while that window still
+has the focus.
+
+In Suzuri, what comes after a copy, a paste or a middle click waits for the
+desktop's answer, whichever that is. It waits for at most 2 seconds for each
+request, so about 4 seconds after several quick pastes. More than 64 keys and
+clicks, or more than 1024 events of any kind such as motion, end the wait too.
+Then the input goes on without the text, in its order, and a text that comes
+later is refused. A copy takes the text that is selected when its keys are
+handled, also if it can only be sent later. A drag that had to wait tells the
+desktop once that there was motion, not once for each batch.
+Input that waits is not dropped as long as the terminal runs: it was typed to
+this window. It goes on at once, without the text, when the window's focus
+changes. Ctrl+C waits too. A terminal that loses its connection to the clipboard
+ends, with what waits.
+
+*Why (waiting input)* — a Return that overtakes the paste before it runs another
+command than the person typed. A Ctrl+C that overtakes it would leave the text
+and the Return for the next prompt.
+
+*Where:* `Keyboard::issue`, `Keyboard::exchange` and `parts` in
+`user-std/windowd/src/keyboard.rs`; `Hold` in `user-std/sumi-window/src/hold.rs`;
+`Requests` in `user-std/suzuri/src/requests.rs`; `Drag` in
+`user-std/suzuri/src/drag.rs`.
+
+*Checked by:* `a_quick_next_press_does_not_take_the_proof_of_a_clipboard_press`,
+`two_quick_pastes_have_a_proof_each_and_go_in_order`,
+`a_kept_proof_ends_with_its_time_the_focus_and_the_bound`,
+`only_clipboard_presses_outlive_the_next_press`,
+`a_batch_ends_with_its_clipboard_press`,
+`return_after_a_paste_comes_after_a_slow_text`,
+`a_late_text_is_refused_and_the_keys_have_gone_on`,
+`a_request_that_was_given_up_is_never_sent_later`,
+`another_focus_gets_no_text_and_loses_no_key`,
+`a_copy_that_waits_has_the_text_that_was_chosen`,
+`a_drag_that_waited_does_not_fill_the_channel`,
+`a_borrower_of_the_screen_gets_what_waited_in_few_messages`. **tested**, on the host; no host
+test runs the lines of windowd's and Suzuri's run loops that call these.
+
 A Kami window describes itself only when asked. Of a part that an app
 marks private these are published: that it is there, its exact role, such
 as a password field or a checkbox (a tab counts as a button), and in and

@@ -280,7 +280,7 @@ The clipboard belongs to the desktop, and its answer takes a moment. Until then:
 | --- | --- |
 | A paste (Super+V) | Another key press, a repeat of a held key or a click comes, a state changes and the window is built anew, the focus goes elsewhere, or a menu opens |
 | The removal after a cut (Super+X) | The same. The text then stays in the window. It is on the clipboard too, unless the whole cut was lost (next row) |
-| A copy or a cut as a whole | Another key press or click comes in the same batch, that is, before Kami draws again, or so soon after it that the desktop has not checked the copy or cut yet |
+| A copy or a cut as a whole | The focus goes to another window before the desktop has checked the copy or cut. A key press or a click right after it does no harm: a copy succeeds, and of a cut only the removal is lost (row above) |
 | Text that is dropped on the window | A state changes and the window is built anew, a menu opens, a key press or a click comes to this window, or the window gets or loses the focus. Which of its elements has the focus does not matter |
 
 A copy, cut or paste is also lost if the desktop has not yet answered the one before it. So of two
