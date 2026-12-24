@@ -29,11 +29,19 @@ enum Update {
     Listed,
     Answer(Answer),
 }
+/// The longest that `appd` takes for a valid answer to `Open`, with room. The
+/// person has 121 s for the permission sheet (`hold` in appd/src/driver/access.rs).
+/// Before the sheet `appd` reads the bundle, after it checks the bundle again and
+/// starts the program, each within `STARTUP` (appd/src/lib.rs). Change these
+/// together: a launcher that gives up earlier ends while the person still reads.
+const ANSWER: u64 = (121 + 3 * 8 + 5) * SECOND;
 struct Link {
     h: Handle,
     sender: Option<Stamp>,
     serial: u64,
     outstanding: Option<bool>,
+    /// When the answer must be here, however often the loop turns until then.
+    deadline: u64,
 }
 impl Link {
     fn arm(&self, port: Handle) -> Result<()> {
@@ -50,6 +58,7 @@ impl Link {
         let bytes = q.encode().map_err(|_| BAD_MESSAGE)?;
         channel_write(self.h, &bytes, &[]).map_err(from_error)?;
         self.outstanding = Some(!matches!(q, Message::Scan(_)));
+        self.deadline = deadline_after(ANSWER);
         Ok(())
     }
     fn receive(&mut self, model: &mut Launcher) -> Result<Update> {
@@ -110,6 +119,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
         sender: None,
         serial: 0,
         outstanding: None,
+        deadline: 0,
     };
     let mut model = Launcher::default();
     model.terminal = std::env::var("SUMI_TERMINAL").as_deref() == Ok("1");
@@ -118,6 +128,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
     let mut config = None;
     let mut armed = false;
     let mut bound = false;
+    let mut answered = false;
     let mut extent = None;
     let mut showing = false;
     let mut dirty = false;
@@ -139,6 +150,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                     }
                     app.configured(&c);
                     config = Some(c.serial);
+                    dirty = true;
                 }
                 Event::Focus(f) => {
                     focus = f.focused.then_some(f.epoch);
@@ -247,10 +259,11 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                     app.opened();
                     if showing && focus.is_some() && !dirty && !scan && link.outstanding.is_none() {
                         if !ready {
-                            match w.set_text_input(true) {
-                                Ok(()) => ready = true,
-                                Err(sumi_proto::UNAVAILABLE) => continue,
-                                Err(s) => return Err(s),
+                            // The picture after a refusal brings another try.
+                            let r = w.set_text_input(true);
+                            ready = w.tried(r)?;
+                            if !ready {
+                                continue;
                             }
                         }
                         report(if filtered {
@@ -307,14 +320,17 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
             && !scan
             && link.outstanding.is_none()
         {
-            w.role(OVERLAY, FIT_HEIGHT, model.height())?;
-            extent = Some(model.height());
+            let r = w.role(OVERLAY, FIT_HEIGHT, model.height());
+            if w.tried(r)? {
+                extent = Some(model.height());
+            }
         }
         if showing
             && dirty
             && !scan
             && link.outstanding.is_none()
             && pending.is_none()
+            && extent == Some(model.height())
             && let Some(serial) = config
             && w.prepare_single(serial)?
             && let Some(mut f) = w.frame()
@@ -322,31 +338,35 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
             model
                 .paint(f.pixels(), &mut text, &style.theme)
                 .map_err(|_| BAD_MESSAGE)?;
-            match f.commit() {
-                Ok(id) => {
-                    pending = Some((id, !model.query.is_empty() && model.visible().count() == 1))
-                }
-                Err(sumi_proto::UNAVAILABLE) if w.connected() => (),
-                Err(e) => return Err(e),
-            }
+            pending = f
+                .offer()?
+                .map(|id| (id, !model.query.is_empty() && model.visible().count() == 1));
             dirty = false;
             continue;
+        }
+        if answered && !bound {
+            let r = w.hotkey(SPACE, mods::SUPER, BEGIN);
+            bound = w.tried(r)?;
+            if bound {
+                report(LaunchEvent::Ready)?;
+            }
         }
         if !armed {
             w.arm(port.0, 1)?;
             armed = true;
         }
-        match port_wait(
-            port.0,
-            if link.outstanding.is_some() {
-                deadline_after(125 * SECOND)
-            } else {
-                sumi_rt::WAIT_FOREVER
-            },
-        )
-        .map_err(from_error)?
-        .key
-        {
+        let deadline = if link.outstanding.is_some() {
+            link.deadline
+        } else {
+            sumi_rt::WAIT_FOREVER
+        };
+        let Some(packet) = w.wait_port(port.0, deadline).map_err(from_error)? else {
+            if clock_get() >= deadline {
+                return Err(from_error(Error::TimedOut));
+            }
+            continue;
+        };
+        match packet.key {
             1 => armed = false,
             2 => {
                 let update = link.receive(&mut model)?;
@@ -378,11 +398,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                     Update::Answer(a) => report(LaunchEvent::Result(a))?,
                     Update::Listed => (),
                 }
-                if !bound {
-                    w.hotkey(SPACE, mods::SUPER, BEGIN)?;
-                    bound = true;
-                    report(LaunchEvent::Ready)?;
-                }
+                answered = true;
             }
             _ => return Err(BAD_MESSAGE),
         }

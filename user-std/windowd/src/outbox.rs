@@ -37,7 +37,7 @@ impl<H> Outbox<H> {
     }
     pub fn push(&mut self, bytes: Vec<u8>, handle: Option<H>) -> Result<(), Error> {
         if self.pending.len() >= MAX {
-            return Err(Error::NoMemory);
+            return Err(Error::ShouldWait);
         }
         self.pending.push_back((bytes, handle));
         Ok(())
@@ -59,10 +59,16 @@ impl<H> Outbox<H> {
                     }
                     self.blocked = None;
                 }
-                Err(Error::ShouldWait | Error::NoMemory) => {
+                Err(e @ (Error::ShouldWait | Error::NoMemory)) => {
                     let since = self.blocked.map_or(now, |v| v.0);
                     if now.saturating_sub(since) >= LIMIT_NS {
-                        return Err(Error::TimedOut);
+                        // The log tells a client that does not read from a
+                        // system without memory.
+                        return Err(if e == Error::NoMemory {
+                            e
+                        } else {
+                            Error::TimedOut
+                        });
                     }
                     self.blocked = Some((since, now.saturating_add(RETRY_NS)));
                     return Ok(());
@@ -108,7 +114,8 @@ mod tests {
         for i in 0..MAX {
             q.push(vec![i as u8], Some(i)).unwrap();
         }
-        assert_eq!(q.push(vec![99], None), Err(Error::NoMemory));
+        // The client does not read. That is no lack of memory.
+        assert_eq!(q.push(vec![99], None), Err(Error::ShouldWait));
         let mut sent = vec![];
         for (now, remaining) in [(0, MAX), (RETRY_NS, 6), (2 * RETRY_NS, 3)] {
             q.flush(now, |bytes, handle| {
@@ -139,7 +146,7 @@ mod tests {
     }
     #[test]
     fn blocked_or_disconnected_peer_drops_all_unsent_handles() {
-        for e in [Error::PeerClosed, Error::NoMemory] {
+        for e in [Error::PeerClosed, Error::NoMemory, Error::ShouldWait] {
             let closed = Cell::new(0);
             let mut q = Outbox::new();
             for i in 0..MAX {
@@ -147,11 +154,17 @@ mod tests {
                 assert_eq!(q.can_admit(), i < 7);
                 q.push(vec![], Some(Token(&closed))).unwrap();
             }
-            assert_eq!(q.push(vec![], Some(Token(&closed))), Err(Error::NoMemory));
+            assert_eq!(q.push(vec![], Some(Token(&closed))), Err(Error::ShouldWait));
             assert_eq!(closed.get(), 1);
-            if e == Error::NoMemory {
+            if e != Error::PeerClosed {
                 q.flush(0, |_, _| Err(e)).unwrap();
-                assert_eq!(q.flush(LIMIT_NS, |_, _| Err(e)), Err(Error::TimedOut));
+                // Which of the two it was goes to the log.
+                let end = if e == Error::NoMemory {
+                    e
+                } else {
+                    Error::TimedOut
+                };
+                assert_eq!(q.flush(LIMIT_NS, |_, _| Err(e)), Err(end));
             } else {
                 assert_eq!(q.flush(0, |_, _| Err(e)), Err(e));
             }

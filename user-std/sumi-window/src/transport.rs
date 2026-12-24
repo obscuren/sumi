@@ -1,6 +1,6 @@
 //! One reader per surface. Reply matching and queued events are shared
 //! by polling, blocking waits and the exclusive drawing lease.
-use super::LeaseState;
+use super::{LeaseState, NO_MEMORY, Refused, Retry, passes, refused};
 use alloc::{collections::VecDeque, vec, vec::Vec};
 use sumi_proto::{
     BAD_MESSAGE, Header, OK, Stamp, Status, from_error,
@@ -9,12 +9,15 @@ use sumi_proto::{
     window::*,
 };
 use sumi_rt::{
-    Error, Handle, MAP_WRITE, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, call,
-    channel_read, channel_write, deadline_after, handle_close, quota_create, vm, wait_one,
+    Error, Handle, MAP_WRITE, MsgInfo, Packet, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, call,
+    channel_read, channel_write, clock_get, deadline_after, handle_close, port_wait, quota_create,
+    vm, wait_one,
 };
 
 type Result<T> = core::result::Result<T, Status>;
 const TIMEOUT: u64 = 5_000_000_000;
+const TIMED_OUT: Status = from_error(Error::TimedOut);
+const _: () = assert!(NO_MEMORY == from_error(Error::NoMemory));
 
 struct Owned(Handle);
 impl Drop for Owned {
@@ -79,6 +82,8 @@ pub struct Window {
     format: u8,
     live: bool,
     pending: Option<u64>,
+    /// Set while a picture is owed that could not be made or handed over.
+    retry: Retry,
 }
 
 impl Window {
@@ -265,6 +270,7 @@ impl Window {
             format: if alpha { ARGB8888 } else { XRGB8888 },
             live: true,
             pending: None,
+            retry: Retry::default(),
         })
     }
 
@@ -342,6 +348,7 @@ impl Window {
             format: self.format,
             live: true,
             pending: None,
+            retry: Retry::default(),
         })
     }
 
@@ -388,6 +395,7 @@ impl Window {
                         return Err(BAD_MESSAGE);
                     }
                     self.config = Some(c.clone());
+                    self.retry.resized();
                     Event::Configure(c)
                 }
                 Activity::OP if self.tracks_activity() => {
@@ -467,6 +475,8 @@ impl Window {
                 }
                 Redraw::OP => {
                     Redraw::decode(msg)?;
+                    // windowd can go on, so there is nothing to wait for.
+                    self.retry.clear();
                     Event::Redraw
                 }
                 _ => return Err(BAD_MESSAGE),
@@ -595,14 +605,18 @@ impl Window {
         let n = Unregister { buffer }.encode(&mut b)?;
         self.request(&mut b[..n], None).map(drop)
     }
-    /// Release idle mappings before replacing a buffer pair.
+    /// Release idle mappings before replacing a buffer pair. What windowd does
+    /// not take back now stays until the next call.
     pub fn unregister_idle(&mut self) -> Result<()> {
         while let Some(i) = self
             .buffers
             .iter()
             .position(|b| b.state == LeaseState::Free)
         {
-            self.forget_buffer(self.buffers[i].id)?;
+            match self.forget_buffer(self.buffers[i].id) {
+                Err(e) if self.not_yet(e) => break,
+                r => r?,
+            }
             self.buffers.swap_remove(i);
         }
         Ok(())
@@ -610,6 +624,9 @@ impl Window {
     /// Prepare a pair for the last observed configuration. A newer
     /// Configure can arrive during any round trip. Leave it to the caller
     /// to dispatch before attempting a frame for the new size.
+    ///
+    /// Without memory for the picture the answer is `false` too: the window
+    /// stays, and [`Self::wake_at`] says when to try again.
     pub fn prepare(&mut self, serial: u64) -> Result<bool> {
         self.prepare_count(serial, 2)
     }
@@ -619,49 +636,102 @@ impl Window {
         self.prepare_count(serial, 1)
     }
     fn prepare_count(&mut self, serial: u64, count: usize) -> Result<bool> {
-        if self.pending.is_some() || self.config.as_ref().map(|c| c.serial) != Some(serial) {
+        if self.pending.is_some() || !self.current(serial) || !self.retry.start(clock_get()) {
             return Ok(false);
         }
         let c = self.config.as_ref().ok_or(BAD_MESSAGE)?;
         let size = c.buffer_size(&self.welcome)?;
+        // Give the old size back first. The app's job pays for both, and there
+        // may be room for one only. windowd takes no picture of the old size
+        // any more, and shows its own copy of the last one until a new one comes.
         while let Some(i) = self
             .buffers
             .iter()
             .position(|b| b.size != size && b.state == LeaseState::Free)
         {
-            self.forget_buffer(self.buffers[i].id)?;
+            if let Err(e) = self.forget_buffer(self.buffers[i].id) {
+                return self.not_now(e, serial, false);
+            }
             self.buffers.swap_remove(i);
         }
         while self.buffers.len() < count {
-            if self.config.as_ref().map(|c| c.serial) != Some(serial) {
+            if !self.current(serial) {
                 return Ok(false);
             }
-            match self.register() {
-                // The server can finish a resize between checking the
-                // serial and sending RegisterBuffer (which has no serial).
-                Err(BAD_MESSAGE)
-                    if self.live && self.config.as_ref().map(|c| c.serial) != Some(serial) =>
-                {
+            if let Err(e) = self.register() {
+                // Never borrow a busy lease.
+                let spare = self
+                    .buffers
+                    .iter()
+                    .any(|b| b.size == size && b.state == LeaseState::Free);
+                if !self.not_now(e, serial, spare)? {
                     return Ok(false);
                 }
-                // A second lease is optional when the shared launch job
-                // cannot allocate another large VMO. Never borrow a busy lease.
-                Err(e)
-                    if self.live
-                        && (e == sumi_proto::NO_SPACE
-                            || e == from_error(sumi_rt::Error::NoMemory))
-                        && self
-                            .buffers
-                            .iter()
-                            .any(|b| b.size == size && b.state == LeaseState::Free) =>
-                {
-                    break;
-                }
-                Err(sumi_proto::UNAVAILABLE) if self.live => return Ok(false),
-                result => result?,
+                break;
             }
         }
-        Ok(self.config.as_ref().map(|c| c.serial) == Some(serial))
+        Ok(self.current(serial))
+    }
+    fn current(&self, serial: u64) -> bool {
+        self.config.as_ref().map(|c| c.serial) == Some(serial)
+    }
+    /// Whether to draw with what there is after a refusal. Only a broken
+    /// connection is an error, since it ends the program.
+    fn not_now(&mut self, status: Status, serial: u64, spare: bool) -> Result<bool> {
+        match refused(status, self.live, self.current(serial), spare) {
+            Refused::Spare => Ok(true),
+            Refused::Resized => Ok(false),
+            Refused::Later => {
+                self.retry.later(clock_get());
+                Ok(false)
+            }
+            Refused::Broken => Err(status),
+        }
+    }
+    /// A program with a port of its own must call [`Self::poll`] by this time,
+    /// even if nothing arrives there: at once for events that came in during a
+    /// request, or when a picture is owed. `WAIT_FOREVER` otherwise.
+    /// [`Self::wait`] and [`Self::wait_port`] see to it themselves.
+    pub fn wake_at(&self) -> u64 {
+        if self.queue.is_empty() {
+            self.retry.bound(WAIT_FOREVER)
+        } else {
+            0
+        }
+    }
+    /// Waits on the program's own port, but not past [`Self::wake_at`]. `None`:
+    /// the time is up. Poll the window and go on.
+    pub fn wait_port(
+        &self,
+        port: Handle,
+        deadline: u64,
+    ) -> core::result::Result<Option<Packet>, Error> {
+        match port_wait(port, deadline.min(self.wake_at())) {
+            Ok(packet) => Ok(Some(packet)),
+            Err(Error::TimedOut) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    /// Whether a request went through. If it was refused for a reason that
+    /// passes by itself, or because the seat is away, a `Redraw` follows, and
+    /// the program makes it again then. If the program has not the right for
+    /// it, or not yet, nothing follows: the next try comes with the next event.
+    pub fn tried(&mut self, result: Result<()>) -> Result<bool> {
+        match result {
+            Ok(()) => Ok(true),
+            Err(e) if self.not_yet(e) => {
+                if passes(e) {
+                    self.retry.request_later(clock_get());
+                }
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    /// Whether a refused request can be made again later. Such a refusal is no
+    /// reason to end a program and lose what a person has in it.
+    pub fn not_yet(&self, status: Status) -> bool {
+        self.live && (status == sumi_proto::UNAVAILABLE || passes(status))
     }
     pub fn tracks_activity(&self) -> bool {
         self._session.is_some() && self.welcome.features & FEATURE_ACTIVITY != 0
@@ -686,6 +756,24 @@ impl Window {
             window: self,
             index,
         })
+    }
+    /// Ask for a buffer without the memory for it, as often as a program likes.
+    #[cfg(feature = "transfer-tests")]
+    pub fn exercise_shortage(&mut self) -> Result<()> {
+        let c = self.config.as_ref().ok_or(BAD_MESSAGE)?;
+        let (width, height) = c.buffer_size(&self.welcome)?;
+        let mut b = [0; 64];
+        let n = RegisterBuffer {
+            width,
+            height,
+            format: self.format,
+        }
+        .encode(&mut b)?;
+        let q = Owned(quota_create(0).map_err(from_error)?);
+        match self.request(&mut b[..n], Some(q)) {
+            Err(NO_MEMORY) => Ok(()),
+            _ => Err(BAD_MESSAGE),
+        }
     }
     /// Exercise refusals on the same connection used for a later real
     /// presentation. No accepted lease may be lost on the failure paths.
@@ -899,11 +987,20 @@ impl Window {
         if !self.live {
             return Err(sumi_proto::UNAVAILABLE);
         }
-        if self.queue.is_empty()
-            && let Err(e) = self.receive(None, deadline)
-        {
-            self.live = false;
-            return Err(e);
+        if self.queue.is_empty() {
+            let until = self.retry.bound(deadline);
+            match self.receive(None, until) {
+                Ok(_) => (),
+                Err(TIMED_OUT) if until < deadline => (),
+                Err(e) => {
+                    self.live = false;
+                    return Err(e);
+                }
+            }
+            // The picture is still owed, and windowd does not know it.
+            if self.queue.is_empty() && self.retry.due(clock_get()) {
+                return Ok(Some(Event::Redraw));
+            }
         }
         Ok(self.queue.pop_front())
     }
@@ -920,7 +1017,11 @@ impl Window {
         self.event(0)
     }
     pub fn wait(&mut self) -> Result<Event> {
-        self.event(WAIT_FOREVER)?.ok_or(BAD_MESSAGE)
+        loop {
+            if let Some(event) = self.event(WAIT_FOREVER)? {
+                return Ok(event);
+            }
+        }
     }
 }
 
@@ -936,17 +1037,33 @@ impl Frame<'_> {
         // SAFETY: checked packed length and alignment, unique lease and mapping.
         unsafe { core::slice::from_raw_parts_mut(b.addr as *mut u32, b.len as usize / 4) }
     }
+    /// Hands the picture over. `None`: not now, and `Redraw` or `Configure`
+    /// says when to draw again. The program goes on until then.
+    pub fn offer(self) -> Result<Option<u64>> {
+        let Frame { window, index } = self;
+        let frame = Frame {
+            window: &mut *window,
+            index,
+        };
+        match frame.commit() {
+            Ok(commit) => Ok(Some(commit)),
+            Err(e) if window.not_yet(e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    /// As [`Self::offer`], with every refusal as an error.
     pub fn commit(self) -> Result<u64> {
         let w = self.window;
         let c = w.config.as_ref().ok_or(BAD_MESSAGE)?;
         let (width, height) = c.buffer_size(&w.welcome)?;
+        let serial = c.serial;
         let commit = w.next.checked_add(1).ok_or(BAD_MESSAGE)?;
         let buffer = w.buffers[self.index].id;
         let mut buf = [0; 80];
         let n = Commit {
             commit,
             buffer,
-            serial: c.serial,
+            serial,
             damage: Damage {
                 rects: vec![Rect {
                     x: 0,
@@ -968,6 +1085,10 @@ impl Frame<'_> {
                 if w.live {
                     w.buffers[self.index].state = LeaseState::Free;
                     w.pending = None;
+                }
+                // A new size that came in meanwhile is drawn at once.
+                if w.live && passes(e) && w.current(serial) {
+                    w.retry.later(clock_get());
                 }
                 Err(e)
             }

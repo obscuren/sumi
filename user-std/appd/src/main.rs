@@ -18,6 +18,9 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     };
     let log = b.take("debug_log");
+    if let Some(log) = log {
+        guest::log_to(log);
+    }
     if let Some(login) = b.take("desktop-login") {
         let Some(control) = b.take("session-control").map(guest::own) else {
             return std::process::ExitCode::FAILURE;

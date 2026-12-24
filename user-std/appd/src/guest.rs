@@ -25,6 +25,48 @@ pub fn own(h: Handle) -> OwnedHandle {
 pub fn raw(h: &OwnedHandle) -> Handle {
     Handle(h.as_raw_handle())
 }
+/// Only the test images give `appd` a log. In a login session no program has
+/// one (invariant A4), and nothing is said there.
+static LOG: std::sync::OnceLock<Handle> = std::sync::OnceLock::new();
+pub fn log_to(log: Handle) {
+    let _ = LOG.set(log);
+}
+/// Says once how an application ended. Its standard error leads nowhere, so
+/// otherwise nobody would learn that it did not end by itself.
+struct Ending {
+    process: Handle,
+    pid: u64,
+    said: bool,
+}
+impl Ending {
+    /// While the process handle is open.
+    fn say(&mut self) {
+        let Some(&log) = LOG.get().filter(|_| !self.said) else {
+            return;
+        };
+        self.said = true;
+        // Its channel closes a moment before the process is gone.
+        let ended = wait_one(
+            self.process,
+            SIG_EXITED,
+            sumi_rt::deadline_after(100_000_000),
+        )
+        .and_then(|_| sumi_rt::process_status(self.process));
+        let pid = self.pid;
+        let _ = match ended {
+            Ok(s) => sumi_rt::debug_format(
+                log,
+                format_args!("app pid {pid} ended ({})", sumi_rt::supervise::How(s)),
+            ),
+            Err(_) => sumi_rt::debug_format(log, format_args!("app pid {pid} ended (stopped)")),
+        };
+    }
+}
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.say();
+    }
+}
 struct Job(OwnedHandle);
 impl Drop for Job {
     fn drop(&mut self) {
@@ -46,6 +88,8 @@ pub enum Incoming {
     Action(sumi_proto::Stamp, action::Message, Option<OwnedHandle>),
 }
 pub struct ChildJob {
+    // Dropped first, while the job and the process handle are still there.
+    _ending: Ending,
     pub bookmark: Option<[u8; 32]>,
     _lease: Option<Lease>,
     roots: Vec<(Lease, Option<OwnedHandle>)>,
@@ -306,6 +350,11 @@ impl ChildJob {
             }
         }
         let this = Self {
+            _ending: Ending {
+                process: proc,
+                pid: p.pid,
+                said: false,
+            },
             bookmark: extras.bookmark,
             _lease: lease,
             roots: Vec::new(),
@@ -557,6 +606,7 @@ impl ChildJob {
     pub fn finish(mut self, broker: &mut Broker, until: u64) -> Result<(), Error> {
         broker.retire(self.instance);
         wait_one(Handle(self.child.process()), SIG_EXITED, until)?;
+        self._ending.say();
         if !self.child.wait().map_err(|_| Error::Invalid)?.success() {
             return Err(Error::Invalid);
         }

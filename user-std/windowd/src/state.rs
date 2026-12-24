@@ -184,6 +184,13 @@ impl<H> Surface<H> {
                 .sum(),
         )
     }
+    /// Whether the client holds a buffer for the size its window has now.
+    pub fn drawable(&self) -> bool {
+        let r = self.geometry.content;
+        self.buffers
+            .iter()
+            .any(|(_, _, w, h, _)| (*w, *h) == (r.w, r.h))
+    }
     pub fn register(
         &mut self,
         req: &RegisterBuffer,

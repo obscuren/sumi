@@ -295,7 +295,15 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
                     window.arm(inbox.port(), 1)?;
                     armed = true;
                 }
-                match inbox.wait(WAIT_FOREVER).map_err(from_error)? {
+                let until = child
+                    .as_ref()
+                    .map_or(WAIT_FOREVER, |i| i.window.wake_at())
+                    .min(window.wake_at());
+                let wake = match inbox.wait(until) {
+                    Err(sumi_rt::Error::TimedOut) => continue,
+                    r => r.map_err(from_error)?,
+                };
+                match wake {
                     Wake::Ready(1) => {
                         armed = false;
                         continue;
@@ -599,6 +607,7 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
                 Err(sumi_proto::UNAVAILABLE) if window.connected() => {
                     report(h, "obsolete frame refused")?;
                 }
+                Err(e) if window.not_yet(e) => (),
                 Err(e) => return Err(e),
             }
         }

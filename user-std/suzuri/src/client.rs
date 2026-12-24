@@ -15,7 +15,6 @@ use sumi_app::{
 };
 use sumi_exchange::wire::{Message, channel};
 use sumi_proto::{
-    UNAVAILABLE,
     app::{Intent, Reply},
     window::{
         admission::{Evidence, Purpose},
@@ -24,7 +23,7 @@ use sumi_proto::{
 };
 use sumi_rt::{
     Error, Handle, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, clock_get, deadline_after,
-    handle_duplicate, job_kill, port_create, port_wait, wait_async,
+    handle_duplicate, job_kill, port_create, wait_async,
 };
 use sumi_window::{Event, Window};
 use suzuri::{Pane, Shortcut};
@@ -301,6 +300,7 @@ pub fn run() -> Result<(), Error> {
         Some(_) => return Err(Error::Invalid),
     };
     let mut caption = title.to_owned();
+    let mut renamed = None;
     let mut win =
         Window::connect_ordered(Handle(take("window")?.into_raw_handle()), title, 720, 440)
             .map_err(bad)?;
@@ -444,7 +444,7 @@ pub fn run() -> Result<(), Error> {
         if ready && focus.is_some() && !text_input {
             match win.set_text_input(true) {
                 Ok(()) => text_input = true,
-                Err(UNAVAILABLE) if win.connected() => (),
+                Err(e) if win.not_yet(e) => (),
                 Err(e) => return Err(bad(e)),
             }
         }
@@ -477,9 +477,16 @@ pub fn run() -> Result<(), Error> {
             && program.is_none()
         {
             let next = suzuri::caption(&label);
-            if next != caption {
-                win.set_title(&next).map_err(bad)?;
+            renamed = (next != caption).then_some(next);
+        }
+        // A caption that cannot be set now is no reason to end the shell. The
+        // next turn tries again, and the blink brings one soon.
+        if let Some(next) = renamed.take() {
+            let r = win.set_title(&next);
+            if win.tried(r).map_err(bad)? {
                 caption = next;
+            } else {
+                renamed = Some(next);
             }
         }
         let replies = tty.term.take_replies();
@@ -503,14 +510,11 @@ pub fn run() -> Result<(), Error> {
             if !loans.draw(frame.pixels(), &pane)? {
                 pane.paint(&tty.term, frame.pixels()).map_err(bad)?;
             }
-            match frame.commit() {
-                Ok(id) => {
-                    loans.submitted(id);
-                    pane.committed()
-                }
-                Err(UNAVAILABLE) if win.connected() => pane.committed(),
-                Err(e) => return Err(bad(e)),
+            if let Some(id) = frame.offer().map_err(bad)? {
+                loans.submitted(id);
             }
+            // If the picture was refused, `Redraw` comes when it can go.
+            pane.committed();
             continue;
         }
         if arm_window {
@@ -529,9 +533,8 @@ pub fn run() -> Result<(), Error> {
             })
             .unwrap_or(next)
             .min(next);
-        let packet = match port_wait(port, until) {
-            Err(Error::TimedOut) => continue,
-            r => r?,
+        let Some(packet) = win.wait_port(port, until)? else {
+            continue;
         };
         match packet.key {
             WINDOW => arm_window = true,

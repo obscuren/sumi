@@ -317,8 +317,10 @@ fn direct(name: &str) -> Result<(), sumi_proto::Status> {
             } else {
                 0x00304b61
             });
-            f.commit()?;
-            serial = None;
+            // A refused picture stays owed until the next event.
+            if f.offer()?.is_some() {
+                serial = None;
+            }
         }
     }
 }

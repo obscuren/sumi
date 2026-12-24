@@ -47,6 +47,11 @@ impl Inspector {
                 WindowEvent::Close => return Ok(false),
                 WindowEvent::Configure(c) => {
                     self.size = (c.width, c.height);
+                    if self.serial == 0 {
+                        // Each inspector is refused once. The log says it once
+                        // for the launch.
+                        self.window.exercise_shortage()?;
+                    }
                     self.serial = c.serial;
                     self.dirty = true;
                 }
@@ -82,7 +87,7 @@ impl Inspector {
             crate::paint(f.pixels(), self.size, self.alt);
             match f.commit() {
                 Ok(_) => self.dirty = false,
-                Err(sumi_proto::UNAVAILABLE) => {}
+                Err(e) if self.window.not_yet(e) => {}
                 Err(e) => return Err(e),
             }
         }

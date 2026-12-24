@@ -112,7 +112,17 @@ pub(super) fn steps<'a>(
         Pause(250),
         Monitor("sendkey d"),
         done("client frame 1 pid"),
+        // Each inspector asks for a buffer without the memory for it. The log
+        // has it once for the launch, not once for every child.
         Monitor("sendkey i"),
+        Expect {
+            tag: "windowd",
+            text: "got no memory for a picture",
+        },
+        Forbid {
+            tag: "windowd",
+            text: "got no memory for a picture",
+        },
         Expect {
             tag: "windowtest",
             text: "inspector frame 1 surface",
@@ -157,6 +167,10 @@ pub(super) fn steps<'a>(
         Expect {
             tag: "windowtest",
             text: "inspector closed",
+        },
+        Allow {
+            tag: "windowd",
+            text: "got no memory for a picture",
         },
         Monitor("sendkey g"),
         Expect {

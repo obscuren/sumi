@@ -90,7 +90,7 @@ impl Dispatch<'_> {
                 if q != issued || sumi_rt::clock_get() >= until {
                     return Err(sumi_proto::UNAVAILABLE);
                 }
-                c.observer.grants = grant(old | q.rights);
+                c.widen(grant(old | q.rights));
                 slot.scope = Some(old | q.rights);
             }
             return Ok(());
@@ -99,8 +99,8 @@ impl Dispatch<'_> {
         match slot.scope {
             None if c.awaiting_hello() => c.observer.grants = grant(mask),
             Some(old) if old & mask == mask => {
-                if c.restrict(self.desk, grant(mask)).is_err() {
-                    self.hub.retire(i);
+                if let Err(e) = c.restrict(self.desk, grant(mask)) {
+                    self.hub.fail(i, e);
                     return Err(sumi_proto::UNAVAILABLE);
                 }
             }

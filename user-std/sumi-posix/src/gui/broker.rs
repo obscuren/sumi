@@ -11,8 +11,8 @@ use sumi_proto::{
     from_error,
 };
 use sumi_rt::{
-    Error, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, channel_read, channel_write,
-    deadline_after, handle_close, port_create, port_wait, wait_async, wait_one,
+    MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, channel_read, channel_write,
+    deadline_after, handle_close, port_create, wait_async, wait_one,
 };
 
 pub(super) struct Owned(pub Handle);
@@ -116,14 +116,17 @@ impl Broker {
                 window.arm(self.port.0, WINDOW)?;
                 self.window_armed = true;
             }
-            match port_wait(self.port.0, if wait { WAIT_FOREVER } else { 0 }) {
-                Ok(q) if q.key == WINDOW => self.window_armed = false,
-                Ok(q) if q.key == APPLICATION => {
+            let deadline = if wait { WAIT_FOREVER } else { 0 };
+            match window.wait_port(self.port.0, deadline) {
+                Ok(Some(q)) if q.key == WINDOW => self.window_armed = false,
+                Ok(Some(q)) if q.key == APPLICATION => {
                     self.receive(app)?;
                     return Ok(ControlFlow::Continue(()));
                 }
-                Ok(_) => return Err(BAD_MESSAGE),
-                Err(Error::TimedOut) if !wait => return Ok(ControlFlow::Break(None)),
+                Ok(Some(_)) => return Err(BAD_MESSAGE),
+                // The window owes a picture: poll it again.
+                Ok(None) if wait => (),
+                Ok(None) => return Ok(ControlFlow::Break(None)),
                 Err(e) => return Err(from_error(e)),
             }
         }

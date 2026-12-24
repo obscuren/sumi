@@ -65,7 +65,7 @@ struct FrameTiming {
 
 struct Live {
     pool: crate::budget::Copies,
-    retry_pages: Option<u64>,
+    owed: crate::owed::Owed,
     end: Owned,
     state: Surface<Owned>,
     title: String,
@@ -78,8 +78,6 @@ struct Live {
     covered: bool,
     focused: bool,
     resize_at: Option<u64>,
-    redraw: bool,
-    offered: bool,
     closing: bool,
     output: Outbox<Owned>,
     input_epoch: u64,
@@ -167,6 +165,20 @@ impl Live {
         }
         Ok(())
     }
+    /// Tells the client to draw if it is owed that and the picture would be taken.
+    fn redraw(&mut self, seat: &SeatState) -> Result<(), Error> {
+        let view = crate::owed::View {
+            seat: seat.enabled,
+            mapped: self.mapped,
+            covered: self.covered,
+            pending: self.state.pending.is_some(),
+            room: self.output.can_input(),
+        };
+        if self.owed.take(view, |pages| self.pool.available(pages)) {
+            self.event(|b| Redraw {}.encode(b))?;
+        }
+        Ok(())
+    }
     fn discard(&mut self, reason: u8) -> Result<(), Error> {
         self.reset_edits();
         self.work = None;
@@ -242,13 +254,11 @@ impl Live {
                     let credit = self
                         .pool
                         .reserve(pages)
-                        .inspect_err(|_| self.retry_pages = Some(pages))?;
+                        .inspect_err(|_| self.owed.short(pages))?;
                     Ok((Candidate::with_alpha(r, alpha)?, credit))
                 })?;
-                self.retry_pages = None;
                 let source = source.0;
-                self.offered = false;
-                self.redraw = false;
+                self.owed.clear();
                 if let Some(t) = &mut self.timing {
                     t.started = clock_get();
                     t.edits.accepted(c.commit);
@@ -266,7 +276,7 @@ impl Live {
             }
             RequestFrame::OP => {
                 RequestFrame::decode(msg)?;
-                self.redraw = !self.offered;
+                self.owed.requested();
             }
             _ => return Err(UNSUPPORTED),
         }
@@ -279,6 +289,7 @@ pub struct Client {
     watching: bool,
     component: Option<Component>,
     supplied: Option<(Owned, Owned)>,
+    said: crate::leaving::Said,
     panel_click_until: u64,
     panel_child: bool,
     _transient: Option<crate::family::Reservation>,
@@ -376,6 +387,7 @@ impl Client {
             permit: 0,
             watching: false,
             supplied: None,
+            said: Default::default(),
             panel_click_until: 0,
             panel_child: false,
             _transient: None,
@@ -485,10 +497,18 @@ impl Client {
                 if s.mapped {
                     desk.detach_role(self.id);
                     s.mapped = false;
+                    s.covered = false;
                 }
             }
         }
         Ok(())
+    }
+    /// More rights. A picture for a role it did not have was refused.
+    pub fn widen(&mut self, grants: crate::observe::Grants) {
+        self.observer.grants = grants;
+        if let Some(s) = self.live.as_mut() {
+            s.owed.again();
+        }
     }
     pub fn restore_before_hello(&mut self, saved: crate::restore::Saved) -> Result<(), Status> {
         if self.hello || self.live.is_some() || self.saved.is_some() {
@@ -499,6 +519,11 @@ impl Client {
     }
     pub fn mapped(&self) -> bool {
         self.live.as_ref().is_some_and(|s| s.mapped)
+    }
+    /// In words for the log, after `e` ended this client.
+    pub fn leaving(&self, e: Error) -> &'static str {
+        let closing = self.live.as_ref().is_some_and(|s| s.closing);
+        crate::leaving::reason(e, closing, !self.expired())
     }
     pub fn awaiting_hello(&self) -> bool {
         !self.hello && !self.expired()
@@ -539,7 +564,7 @@ impl Client {
         let mut s = Live {
             end,
             pool: self.pool.clone(),
-            retry_pages: None,
+            owed: Default::default(),
             state: Surface::negotiated(self.id, g, self.features),
             title,
             shape: false,
@@ -551,8 +576,6 @@ impl Client {
             covered: false,
             focused: g.takes_keys() && !g.launcher,
             resize_at: None,
-            redraw: false,
-            offered: false,
             closing: false,
             output: Outbox::new(),
             input_epoch: 0,
@@ -632,6 +655,7 @@ impl Client {
                     permit: 0,
                     watching: false,
                     supplied: None,
+                    said: self.said.child(),
                     panel_click_until: 0,
                     panel_child: false,
                     _transient: credit,
@@ -1030,6 +1054,37 @@ impl Client {
             } else {
                 s.request(h, msg, given.pop(), seat, l, self.features)
             };
+            let refused = h.ordinal == RegisterBuffer::OP
+                && result
+                    .as_ref()
+                    .is_err_and(|e| *e == from_error(Error::NoMemory));
+            if self.said.shortage(refused, s.state.drawable()) {
+                let r = s.state.geometry.content;
+                let _ = debug_format(
+                    self.log,
+                    format_args!(
+                        "launch {} got no memory for a picture of {}x{} ({} pages)",
+                        self.binding.launch,
+                        r.w,
+                        r.h,
+                        (u64::from(r.w) * u64::from(r.h) * 4).div_ceil(4096)
+                    ),
+                );
+            }
+            let away = h.ordinal == Commit::OP
+                && !seat.enabled
+                && result
+                    .as_ref()
+                    .is_err_and(|e| *e == sumi_proto::UNAVAILABLE);
+            if self.said.away(away, s.mapped) {
+                let _ = debug_format(
+                    self.log,
+                    format_args!(
+                        "launch {} waits for the seat with its first picture",
+                        self.binding.launch
+                    ),
+                );
+            }
             let (bytes, handle) = result.unwrap_or_else(|e| (reply(h, e), None));
             if s.closing {
                 s.discard(HIDDEN)?;
@@ -1186,8 +1241,7 @@ impl Client {
                 })?;
             }
             if state.enabled {
-                s.redraw = true;
-                s.offered = false;
+                s.owed.again();
             }
         }
         Ok(())
@@ -1237,15 +1291,9 @@ impl Client {
             {
                 s.event(|b| v.encode(b))?;
             }
-            if seat.enabled
-                && s.retry_pages.is_some_and(|p| s.pool.available(p))
-                && s.output.can_input()
-                && s.state.pending.is_none()
-            {
-                s.retry_pages = None;
-                s.event(|b| Redraw {}.encode(b))?;
-            }
             if !s.mapped {
+                // Its first picture may have been refused.
+                s.redraw(seat)?;
                 return s.flush();
             }
         }
@@ -1309,8 +1357,11 @@ impl Client {
         if hidden != s.covered {
             s.reset_edits();
             s.covered = hidden;
-            s.redraw = !hidden;
-            s.offered = false;
+            if hidden {
+                s.owed.clear();
+            } else {
+                s.owed.again();
+            }
             if hidden && !matches!(s.state.pending.map(|p| p.phase), Some(Phase::Submitted(_))) {
                 s.discard(HIDDEN)?;
             }
@@ -1320,16 +1371,7 @@ impl Client {
                 format_args!("layer {} covered={hidden}", s.state.id),
             );
         }
-        if s.redraw
-            && !s.covered
-            && seat.enabled
-            && s.state.pending.is_none()
-            && s.output.can_input()
-        {
-            s.event(|b| Redraw {}.encode(b))?;
-            s.redraw = false;
-            s.offered = true;
-        }
+        s.redraw(seat)?;
         s.flush()
     }
     pub fn step(

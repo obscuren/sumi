@@ -2304,11 +2304,12 @@ mod tests {
                                 0
                             }
                     };
+                    assert_eq!(clients, budget.clients);
                     if which == Ramdisk::Terminal {
-                        assert_eq!(clients, 6_984);
-                        assert!(clients <= budget.clients);
-                    } else {
-                        assert_eq!(clients, budget.clients);
+                        // Measured with one terminal over half of an HD screen. There must
+                        // be room for the whole screen.
+                        let (measured, half, whole) = (7_000, 1_086, 2_250);
+                        assert!(clients >= measured - half + whole);
                     }
                     let total = clients
                         + frames("devd")

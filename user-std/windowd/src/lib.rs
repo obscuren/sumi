@@ -33,7 +33,11 @@ pub mod policy;
 pub mod restore;
 use interaction::{Action, Grab, Routing};
 #[cfg(any(test, target_os = "sumi"))]
+pub mod leaving;
+#[cfg(any(test, target_os = "sumi"))]
 mod outbox;
+#[cfg(any(test, target_os = "sumi"))]
+mod owed;
 mod render;
 pub mod state;
 use render::Scene;

@@ -36,6 +36,10 @@ impl Popup {
             pressed_button: None,
         })
     }
+    /// When to call [`Self::pump`] again, even if nothing arrives.
+    pub fn wake_at(&self) -> u64 {
+        self.window.wake_at()
+    }
     pub fn dismiss(self) {
         let _ = self.window.destroy();
     }
@@ -144,7 +148,8 @@ impl Popup {
             self.menu
                 .paint(f.pixels(), text, theme)
                 .map_err(|_| BAD_MESSAGE)?;
-            f.commit()?;
+            // If the picture was refused, `Redraw` comes when it can go.
+            f.offer()?;
             self.dirty = false;
         }
         if !self.armed {

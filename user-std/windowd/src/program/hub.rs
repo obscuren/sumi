@@ -120,7 +120,15 @@ impl Hub {
             ..Default::default()
         }
     }
-    fn retire(&mut self, i: usize) {
+    /// A client that failed. What it did last says why.
+    fn fail(&mut self, i: usize, e: Error) {
+        let why = self.slots[i]
+            .client
+            .as_ref()
+            .map_or("bad message", |c| c.leaving(e));
+        self.retire(i, why);
+    }
+    fn retire(&mut self, i: usize, why: &str) {
         let s = &mut self.slots[i];
         #[cfg(feature = "desktop-tests")]
         {
@@ -138,12 +146,12 @@ impl Hub {
             self.erase.push(s.binding.launch);
             let _ = debug_format(
                 self.log,
-                format_args!("retired launch {}", s.binding.launch),
+                format_args!("retired launch {} ({why})", s.binding.launch),
             );
         }
     }
-    fn forget(&mut self, i: usize) {
-        self.retire(i);
+    fn forget(&mut self, i: usize, why: &str) {
+        self.retire(i, why);
         self.slots.swap_remove(i);
     }
     fn normal(&self) -> usize {
@@ -429,7 +437,7 @@ impl Hub {
                     .iter()
                     .position(|s| s.owner == conn && s.binding == b)
                     .ok_or(NOT_FOUND)?;
-                self.forget(i);
+                self.forget(i, "ended by its broker");
                 b
             }
             _ => return Err(NOT_FOUND),
@@ -474,7 +482,7 @@ impl Hub {
                 if e == Error::TimedOut {
                     let _ = debug_write(self.log, "client reader timed out");
                 }
-                self.retire(i);
+                self.fail(i, e);
                 continue;
             }
             if let Some(c) = &mut self.slots[i].client
@@ -521,8 +529,8 @@ impl Hub {
                         fields: sumi_proto::window::desktop::GEOMETRY,
                         ..Default::default()
                     };
-                    if c.restrict(desk, remaining).is_err() {
-                        self.retire(i);
+                    if let Err(e) = c.restrict(desk, remaining) {
+                        self.fail(i, e);
                     } else {
                         let _ = debug_write(self.log, "extension reduced to geometry");
                     }
@@ -555,9 +563,9 @@ impl Hub {
             for i in 0..self.slots.len() {
                 if matches!(self.slots[i].mode, SLOW | WEDGED)
                     && let Some(c) = &mut self.slots[i].client
-                    && c.blocked_reader().is_err()
+                    && let Err(e) = c.blocked_reader()
                 {
-                    self.retire(i);
+                    self.fail(i, e);
                 }
             }
             return;
@@ -649,14 +657,8 @@ impl Hub {
                 .chain(right.iter())
                 .find(|v| v.binding.launch == w.target)
                 .and_then(|v| v.client.as_ref());
-            if owner
-                .client
-                .as_mut()
-                .unwrap()
-                .packet(p, desk, l, s, target)
-                .is_err()
-            {
-                self.retire(i)
+            if let Err(e) = owner.client.as_mut().unwrap().packet(p, desk, l, s, target) {
+                self.fail(i, e)
             }
             return;
         }
@@ -695,7 +697,7 @@ impl Hub {
             {
                 return Err(Error::AccessDenied);
             }
-            self.retire(i);
+            self.retire(i, "ended by the test");
         }
         Ok(())
     }
@@ -868,7 +870,7 @@ impl Handler for Hub {
             self.requested = None;
         }
         if let Some(i) = self.slots.iter().position(|s| s.owner == conn) {
-            self.forget(i);
+            self.forget(i, "its broker left");
         }
         #[cfg(feature = "desktop-tests")]
         if self.control.is_some_and(|(id, _)| id == conn) {
@@ -881,7 +883,7 @@ impl Handler for Hub {
                 .iter()
                 .position(|s| !self.brokers.contains_key(&s.owner))
             {
-                self.forget(i);
+                self.forget(i, "its broker left");
             }
         }
     }

@@ -49,6 +49,8 @@ pub(crate) fn check(
     };
     let (menu, draft, command) = (shot("menu"), shot("draft"), shot("command"));
     let hello_png = shot("hello-c");
+    let grown = dir.join("grown.ppm");
+    let appeared = dir.join("hello-appeared.ppm");
     let mut steps = vec![
         Forbid {
             tag: "windowd",
@@ -280,19 +282,80 @@ pub(crate) fn check(
         },
         Pause(300),
         Type(
-            "tcc -o hello hello.c && tcc -o check check.c && tcc -static -o sc check.c && echo ok > built\n",
+            "tcc -o hello hello.c && tcc -o check check.c && tcc -static -o sc check.c \
+             && tcc -o hold hold.c && echo ok > built\n",
         ),
         Expect {
             tag: "appd",
             text: "TCC built window clients",
         },
         Pause(260),
-        Type("./hello > cout && echo ok > hellook\n"),
+        // Two programs hold so much memory that the terminal gets none for a picture
+        // of the whole HD screen. On the small screen there is enough. If the second
+        // cannot start, its marker says so.
+        //
+        // The terminal's job has 5632 pages. It uses about 1887, 310 for its picture.
+        // The two take 2 x 1281 and a little more. So at most 1493 are left, and the
+        // picture needs more than 2000. The shell's own job has 4096: Fude's 1000 or so and the
+        // two programs fit.
+        Type("./hold 2 & ./hold && echo ok > released || echo ended >> held\n"),
         Expect {
             tag: "appd",
-            text: "attached hello client",
+            text: "program holds memory",
         },
+        Monitor("sendkey meta_l-up"),
+        if large {
+            Expect {
+                tag: "windowd",
+                text: "got no memory for a picture",
+            }
+        } else {
+            Pause(450)
+        },
+        // The terminal still takes keys. This one ends the program.
+        Type("\n"),
+        Expect {
+            tag: "appd",
+            text: "terminal ran on without a picture",
+        },
+        // Then the picture comes by itself. Until it does, the desktop shows the
+        // old one and a plain area here.
+        Within(4),
+        Screendump {
+            capture: &grown,
+            wait_for: Some(qemu::PixelMatch {
+                reference: qemu::PixelSource::Solid([0x32, 0x33, 0x32]),
+                from: (0, 0),
+                to: if large { (1900, 1000) } else { (1260, 600) },
+                alternate: None,
+                size: (1, 1),
+            }),
+        },
+        Monitor("sendkey meta_l-down"),
         Pause(450),
+        // This program opens its window while the person is on another console.
+        // windowd says that it refused the first picture there. After the return
+        // the window has to appear by itself. The point lies inside it, whether it
+        // is cascaded or not, and the terminal behind it has no such colour. Only
+        // then come the keys below: they close what is in front.
+        Type("sleep 2 && ./hello > cout && echo ok > hellook\n"),
+        Monitor("sendkey ctrl-alt-f1"),
+        Expect {
+            tag: "windowd",
+            text: "waits for the seat with its first picture",
+        },
+        Monitor("sendkey ctrl-alt-f6"),
+        Within(4),
+        Screendump {
+            capture: &appeared,
+            wait_for: Some(qemu::PixelMatch {
+                reference: qemu::PixelSource::Solid([0xe4, 0xe0, 0xd9]),
+                from: (0, 0),
+                to: (480, 280),
+                alternate: None,
+                size: (1, 1),
+            }),
+        },
         Monitor("sendkey meta_l-esc"),
         Pause(250),
         Monitor("sendkey c"),

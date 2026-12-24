@@ -83,6 +83,12 @@ impl Geometry {
         }
     }
 }
+/// Whether a borrower has done nothing for too long and loses the screen. One
+/// that waits for its picture to be shown can do nothing: it is the terminal that
+/// owes, for example while it has no memory for a bigger window.
+pub fn stuck(active: bool, waiting: bool, now: u64, deadline: u64) -> bool {
+    active && !waiting && now >= deadline
+}
 pub struct Image {
     geometry: Geometry,
     bytes: Vec<u8>,
@@ -297,5 +303,14 @@ mod tests {
         let mut dst = [1; 4];
         image.draw(&mut dst, (2, 2)).unwrap();
         assert_eq!(dst, [0, 0x123456, 0, 0]);
+    }
+    #[test]
+    fn a_borrower_loses_the_screen_only_for_its_own_silence() {
+        assert!(!stuck(true, false, 9, 10));
+        assert!(stuck(true, false, 10, 10));
+        // Behind another window it is told to rest.
+        assert!(!stuck(false, false, 10, 10));
+        // Its picture lies here and the terminal cannot show it.
+        assert!(!stuck(true, true, u64::MAX, 10));
     }
 }

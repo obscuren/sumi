@@ -15,7 +15,7 @@ use sumi_rt::{
 };
 use suzuri::{
     Pane,
-    pixels::{Geometry, Image},
+    pixels::{Geometry, Image, stuck},
 };
 pub const HOST: u64 = 6;
 pub const BASE: u64 = 100;
@@ -197,7 +197,7 @@ impl Host {
         if self
             .loan
             .as_ref()
-            .is_some_and(|l| l.active && clock_get() >= l.deadline)
+            .is_some_and(|l| stuck(l.active, l.waiting, clock_get(), l.deadline))
         {
             self.release(tty, pane, true)
         }

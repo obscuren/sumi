@@ -289,6 +289,22 @@ impl Bridge {
             }
         }
     }
+    /// If the picture is refused for now, `Redraw` comes and the program is asked
+    /// to draw again. It needs to know nothing of the refusal.
+    fn show(&mut self, paint: impl FnOnce(&mut [u32])) -> Result<()> {
+        self.draw = false;
+        let mut f = self.window.as_mut().and_then(Window::frame).ok_or(BUSY)?;
+        paint(f.pixels());
+        match f.offer() {
+            Ok(_) => Ok(()),
+            // The desktop is gone. `next` finds out and tells the program.
+            Err(UNAVAILABLE) => {
+                self.draw = true;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
     fn finish(&mut self, r: &Record) -> Result<()> {
         if self.frame.is_some() {
             return Err(BUSY);
@@ -300,14 +316,7 @@ impl Bridge {
         match (k, t) {
             (3, _) if !self.shown => self.app.quit(),
             (6, _) if !self.painted => {
-                let mut f = self.window.as_mut().and_then(Window::frame).ok_or(BUSY)?;
-                f.pixels().fill(0x00e4e0d9);
-                self.draw = false;
-                match f.commit() {
-                    Ok(_) => (),
-                    Err(UNAVAILABLE) => self.draw = true,
-                    Err(e) => return Err(e),
-                }
+                self.show(|pixels| pixels.fill(0x00e4e0d9))?;
             }
             (7 | 11, Some(t)) => {
                 let vote = match r.value {
@@ -359,13 +368,7 @@ impl Bridge {
                 self.frame = None;
                 if op == 9 {
                     self.painted = true;
-                    self.draw = false;
-                    let f = self.window.as_mut().and_then(Window::frame).ok_or(BUSY)?;
-                    match f.commit() {
-                        Ok(_) => (),
-                        Err(UNAVAILABLE) => self.draw = true,
-                        Err(e) => return Err(e),
-                    }
+                    self.show(|_| ())?;
                 }
             }
             11 if self.frame.is_none() => self.app.quit(),
