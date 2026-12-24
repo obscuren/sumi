@@ -219,8 +219,10 @@ it as “the stored accounts or service data may be incompatible”.
 Version 1 accepts settled account storage and known desktop service
 layouts. The [desktop validator](../../../crates/sumi-kurafs/src/pool/compat/data/desktop.rs)
 checks versioned records, including registry references, grant fields,
-handler keys and window placements. The traversal limit is 65,536
-entries per service store. Application file contents stay opaque.
+the app chosen for each file type and window placements. The table of
+chosen apps is called `choices`. It replaced an older table, `handlers`,
+which is still accepted. The traversal limit is 65,536 entries per
+service store. Application file contents stay opaque.
 An unknown service layout fails the check. No migration runs.
 
 ### Installation media and selection

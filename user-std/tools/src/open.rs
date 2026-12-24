@@ -499,7 +499,7 @@ fn told(answer: Answer, about: About) -> Result<(), Failure> {
             };
             format!(
                 "The desktop refused this. Among the possible reasons: {first}you did not allow \
-                 the app what it needs, or the screen is locked"
+                 the app what it needs, your space in /tmp is full, or the screen is locked"
             )
         }
         Answer::Expired => {

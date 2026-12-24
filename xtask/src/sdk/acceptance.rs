@@ -3,6 +3,7 @@ use crate::{MONITOR_SOCKET, boot_files, guest::Guest, image, kura, qemu, std_too
 use std::{fs, path::Path, time::Duration};
 
 mod fault;
+pub(crate) mod open;
 mod policy;
 mod profile;
 use profile::boot_checks;
@@ -10,6 +11,70 @@ use profile::boot_checks;
 static ENABLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub(crate) fn enabled() -> bool {
     ENABLED.get().is_some()
+}
+
+/// An app of a check, made from a new project.
+#[derive(Clone, Copy, Default)]
+struct Fixture<'a> {
+    name: &'a str,
+    main: &'a str,
+    /// Added to the project's Cargo.toml and app.toml.
+    dependencies: &'a str,
+    manifest: &'a str,
+}
+
+/// Build `fixture` in the folder `source`, for the folder `to` of the system volume.
+fn bundle(
+    root: &Path,
+    guest: Guest,
+    source: &Path,
+    to: &str,
+    fixture: Fixture<'_>,
+) -> Result<Vec<image::SysFile>, String> {
+    let Fixture {
+        name,
+        main,
+        dependencies,
+        manifest,
+    } = fixture;
+    let project = source.join(name);
+    super::create(root, &project)?;
+    let tools = std_toolchain::ensure_for(root, guest)?;
+    fs::write(project.join("src/main.rs"), main).map_err(|e| e.to_string())?;
+    for (file, from, more) in [
+        ("Cargo.toml", "[dependencies]\n", dependencies),
+        ("app.toml", "", manifest),
+    ] {
+        let path = project.join(file);
+        let mut text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let at = match from {
+            "" => text.len(),
+            _ => text.find(from).ok_or("no place for more dependencies")? + from.len(),
+        };
+        text.insert_str(at, more);
+        fs::write(path, text).map_err(|e| e.to_string())?;
+    }
+    let out = root.join(crate::boot_parent(guest)).join("sketch-target");
+    let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)?
+        .args(["--bin", name])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("{name} build failed: {status}"));
+    }
+    let binary = out.join(format!("{}-unknown-sumi/release/{name}", guest.name()));
+    Ok(super::package::collect(&project, name, &binary, guest)?
+        .into_iter()
+        .map(|(path, data)| image::SysFile {
+            mode: if path.starts_with("bin/") {
+                0o755
+            } else {
+                0o644
+            },
+            path: format!("{to}/{name}.app/{path}"),
+            data,
+        })
+        .collect())
 }
 
 fn fixtures(root: &Path, guest: Guest, dir: &Path, sketch_only: bool) -> Result<Vec<image::SysFile>, String> {
@@ -23,45 +88,25 @@ fn fixtures(root: &Path, guest: Guest, dir: &Path, sketch_only: bool) -> Result<
         if sketch_only && name != "Sketch" {
             continue;
         }
-        let project = source.join(name);
-        super::create(root, &project)?;
-        let tools = std_toolchain::ensure_for(root, guest)?;
-        fs::write(project.join("src/main.rs"), main).map_err(|e| e.to_string())?;
-        if name == "Sketch" {
-            let spec = project.join("app.toml");
-            let mut manifest = fs::read_to_string(&spec).map_err(|e| e.to_string())?;
-            manifest.push_str(
+        let manifest = match name {
+            "Sketch" => {
                 r#"
 [actions.double]
 description="Double an integer"
 arguments=["integer"]
 result="integer"
 caller="user"
-"#,
-            );
-            fs::write(spec, manifest).map_err(|e| e.to_string())?;
-        }
-        let out = root.join(crate::boot_parent(guest)).join("sketch-target");
-        let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)?
-            .args(["--bin", name])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("{name} build failed: {status}"));
-        }
-        let binary = out.join(format!("{}-unknown-sumi/release/{name}", guest.name()));
-
-        for (path, data) in super::package::collect(&project, name, &binary, guest)? {
-            files.push(image::SysFile {
-                path: format!("share/test/{name}.app/{path}"),
-                mode: if path.starts_with("bin/") {
-                    0o755
-                } else {
-                    0o644
-                },
-                data,
-            });
-        }
+"#
+            }
+            _ => "",
+        };
+        let app = Fixture {
+            name,
+            main,
+            manifest,
+            ..Fixture::default()
+        };
+        files.extend(bundle(root, guest, &source, "share/test", app)?);
     }
     fs::remove_dir_all(source).map_err(|e| e.to_string())?;
     if sketch_only {

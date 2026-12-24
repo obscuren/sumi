@@ -11,6 +11,9 @@ sources:
   - user-std/tools/src/bin/rm.rs
   - user-std/tools/src/bin/mkdir.rs
   - user-std/tools/src/bin/sudo.rs
+  - user-std/privd/src/lib.rs
+  - user/conf/policy.conf
+  - user/conf/services-system.conf
   - crates/sumi-ramfs/src/lib.rs
   - user-std/ramfsd/src/main.rs
   - user-std/tools/src/open.rs
@@ -22,7 +25,9 @@ sources:
   - user-std/sumi/src/clipboard.rs
   - user-std/suzuri/src/input.rs
   - user-std/appd/src/programs.rs
+  - user-std/appd/src/files.rs
   - user-std/sumi-shell/src/launcher.rs
+  - user-std/sumi-shell/src/paint.rs
   - apps/Edit/src/main.rs
   - apps/Edit/src/workspace.rs
   - user-std/sumi-bundle/src/code.rs
@@ -71,6 +76,12 @@ You can also press **Super+Space**, type the app's name and press **Enter**. Whi
 the launcher says `Looking for programs`, wait until it shows the apps. If your app
 is not among them, close the launcher and open it again.
 
+![The launcher over a Suzuri window. Sketch is at the top of its list and selected, with Home Sketch.app on the right. Sumi Edit, Suzuri and commands such as cat follow.](assets/install-launcher.png)
+
+**Figure 1. The new app in the launcher, on an ARM64 test build.** The command in
+the terminal has just copied Sketch. `Home` means that this copy is in
+`~/applications`. Your list will differ.
+
 Every account has `~/applications`. An older account without it gets it when it
 next starts a desktop session. If you delete the folder, make it again with
 `mkdir ~/applications` before you copy an app. Otherwise `cp` turns the app
@@ -90,10 +101,24 @@ ls -d /applications/Sketch.app
 - If it prints the path, the app is there. Do not copy.
   Go to [Replace an app](#replace-an-app).
 
+### Before you copy for everybody
+
 A program that `sudo` starts cannot read your home folder. So the app goes to
 `/applications` by way of `/tmp`. Every account can put things in `/tmp`. That is why
 you first make a new folder of your own there. No other user can add, replace or remove
 anything in it.
+
+- **The name must be new.** If `mkdir` says `exists`, the folder can belong to somebody
+  else. Do not use it and do not remove it. Choose another name.
+- **Your folder's name goes in every line.** The commands here use `sketch-install`.
+- **`sudo` does not always ask.** In a Suzuri window you get the admin box each time.
+  Type your password there, or press **Esc** to stop. On a text console, Sumi does not
+  ask again for five minutes after you allowed a `sudo`. The command then starts at
+  once. So check every path before you press **Enter**.
+- **There is a size limit.** All that one account has in `/tmp` can be about 64 MiB.
+  A larger app cannot be installed for everybody this way.
+
+### Copy it for everybody
 
 Type the three lines as one command. After `&&` at the end of a line, press **Enter**
 and go on with the next line. Nothing runs before the last line is complete. If one
@@ -105,20 +130,42 @@ cp -r ~/downloads/Sketch.app /tmp/sketch-install &&
 sudo cp -r /tmp/sketch-install/Sketch.app /applications
 ```
 
-- **If `mkdir` says `exists`, the name is taken.** The folder can belong to somebody
-  else. Do not use it and do not remove it. Choose another name, and write that name
-  in every command here.
-- **Sumi asks for your password in the admin box.** Press **Esc** there to stop. The
-  app is then not installed.
-- **If a copy fails,** see
-  [If the copy for everybody stops](#if-the-copy-for-everybody-stops).
+![The box Administrator permission says that sudo wants to run cp -r /tmp/sketch-install/Sketch.app /applications as root. Below are the user shelltest, an empty password field, and the buttons Cancel and Allow. The screen has a red border.](assets/install-admin-box.png)
 
-Last, remove your folder in `/tmp`. Do this too if you pressed **Esc**. Do not do it
-if `mkdir` failed, since the folder is then not yours.
+**Figure 2. The admin box for the last line, on an ARM64 test build.** It names the
+program and the paths. Check that they are the ones you typed before you give your
+password.
+
+If you see a message, go to
+[If the copy for everybody stops](#if-the-copy-for-everybody-stops). If not, the app is
+in `/applications`. Now remove your folder:
 
 ```sh
 rm -r /tmp/sketch-install
 ```
+
+### If the copy for everybody stops
+
+This is for a new app and for a replacement. Starting again is always safe, as long as
+you still have the new version in `~/downloads`:
+
+1. Remove your folder with `rm -r /tmp/sketch-install`. **Leave this step out if `mkdir`
+   failed, or if the machine has restarted.** A folder of that name can then belong to
+   somebody else, since a restart empties `/tmp`.
+2. Put right what the message says.
+3. Start again at [Install an app for everybody](#install-an-app-for-everybody). Its
+   first command shows whether the app, or a part of it, is in `/applications`. If it
+   is, go to [Replace the copy for everybody](#replace-the-copy-for-everybody).
+
+Do not repeat only the last line. It can fail on files that the first try left behind.
+After a restart it could install what somebody else has put in `/tmp`.
+
+| Message | What to do |
+| --- | --- |
+| `sudo: rm: cancelled` | You pressed **Esc**, and the old app is still there. If you do not want to go on, do only step 1. |
+| `sudo: cp: cancelled` | You pressed **Esc**, and the app is not in `/applications`. If you were replacing it, nobody has it now, so do all the steps. |
+| `no space`, with a path in `/tmp` | Remove what you no longer need from `/tmp`. If that is not enough, the app is too large for this way. Until there is room, no app starts for you. |
+| `sudo cp` may not read a file, or others cannot start the app | Only you may use that file. In `~/downloads`, run `chmod a+rx` on the app's program and `chmod a+r` on any other file it names. |
 
 ## If an app does not start
 
@@ -136,6 +183,9 @@ rm -r /tmp/sketch-install
 - **`This app is in both folders`** means that you have it in `/applications`
   and in `~/applications`. Name the one you want by its path, for example
   `open ~/applications/Edit.app`.
+- **The launcher shows only `No matching programs`,** before you type anything. Run
+  `ls -l ~`. A plain file called `applications` there, instead of a folder, leaves the
+  launcher without any program until you rename or remove that file.
 
 ## Replace an app
 
@@ -171,8 +221,8 @@ it back afterwards, find the new copy in the launcher, right-click it and press
 
 ### Replace your own copy
 
-Type the three lines as one command. `ls` looks whether the new version is there. If
-it is not, the old copy stays.
+Type the three lines as one command, with **Enter** after each `&&`. If `ls` does not
+find the new version, the old copy stays.
 
 ```sh
 ls -d ~/downloads/Sketch.app &&
@@ -180,13 +230,16 @@ rm -r ~/applications/Sketch.app &&
 cp -r ~/downloads/Sketch.app ~/applications
 ```
 
-If `cp` fails, the old copy is gone, but the new version is still in `~/downloads`.
-Put right what the message says and run the `cp` line again.
+If `rm` or `cp` fails, the app in `~/applications` is not complete. The new version is
+still in `~/downloads`. Put right what the message says. Then look with
+`ls -d ~/applications/Sketch.app`. If it prints the path, type the three lines again.
+If it says `not found`, type only the `cp` line.
 
 ### Replace the copy for everybody
 
-Type the four lines as one command. The old copy is removed only after the whole new
-version is in your own folder in `/tmp`.
+First read [Before you copy for everybody](#before-you-copy-for-everybody). Then type
+the four lines as one command. The old copy is removed only after the whole new version
+is in your own folder in `/tmp`.
 
 ```sh
 mkdir /tmp/sketch-install &&
@@ -195,51 +248,13 @@ sudo rm -r /applications/Sketch.app &&
 sudo cp -r /tmp/sketch-install/Sketch.app /applications
 ```
 
-If `mkdir` says `exists`, do not use that folder and do not remove it. Choose another
-name, and write that name in every command here. If you press **Esc** in the first
-admin box, the old copy stays.
-
-If the command stops after `sudo rm -r`, do not remove your folder in `/tmp` yet. It
-holds the new version. See
-[If the copy for everybody stops](#if-the-copy-for-everybody-stops).
-
-Last, when the new version is in `/applications`, remove your folder. Do this too if
-you pressed **Esc** in the first admin box. Do not do it if `mkdir` failed, since the
-folder is then not yours.
+If you see a message, go to
+[If the copy for everybody stops](#if-the-copy-for-everybody-stops). If not, the new
+version is in `/applications`. Now remove your folder:
 
 ```sh
 rm -r /tmp/sketch-install
 ```
-
-### If the copy for everybody stops
-
-The message begins with the name of the command that failed. If you pressed **Esc**,
-it is for example `sudo: rm: cancelled`.
-
-| What failed | What it means | What to do |
-| --- | --- | --- |
-| `mkdir` | Nothing has changed. | Choose another name and start again. |
-| `cp`, before the admin box | `/applications` has not changed. | Remove your folder in `/tmp`, put right what the message says and start again. |
-| `sudo rm`, with `cancelled` or `not allowed` | The old copy is still there. | Remove your folder in `/tmp`. |
-| `sudo rm`, with another message | A part of the old copy can be gone. | Run the `sudo rm` line again, then the `sudo cp` line. |
-| `sudo cp` | The app is missing or not complete in `/applications`. | Run the `sudo cp` line again. |
-
-This is the `sudo cp` line. It needs your folder in `/tmp`, so do not remove that
-folder and do not restart the machine before it has worked:
-
-```sh
-sudo cp -r /tmp/sketch-install/Sketch.app /applications
-```
-
-If `sudo cp` may not read a file, only you can read that file. Allow it for everybody
-in your folder, and run the line again. For example:
-
-```sh
-chmod a+r /tmp/sketch-install/Sketch.app/app.toml
-```
-
-`/tmp` is kept in memory and has a limit for each account. If the first `cp` says
-`no space`, remove what you no longer need from `/tmp`.
 
 ### After the change
 

@@ -1363,6 +1363,35 @@ impl Image {
         Ok(())
     }
 
+    /// Let `sudo` remember as on a real system. The test policy never does, so a boot with
+    /// it cannot tell who asks again.
+    pub(crate) fn use_shipped_policy(&mut self, root: &Path) -> Result<(), String> {
+        let shipped = root.join("user/conf/policy.conf");
+        let shipped = std::fs::read(&shipped).map_err(|e| format!("{}: {e}", shipped.display()))?;
+        let mut out = Writer::new();
+        let mut changed = false;
+        for entry in sumi_initrd::Archive::new(&self.initrd).entries() {
+            let entry = entry.map_err(|e| format!("{e:?}"))?;
+            let path = entry.path();
+            if path == "etc/policy.conf" {
+                changed = true;
+                out.add_file(path, &shipped)
+            } else if matches!(entry.kind, sumi_initrd::EntryKind::Dir) {
+                out.add_dir(path)
+            } else {
+                out.add_file(path, entry.data)
+            }
+            .map_err(|e| format!("{path}: {e:?}"))?;
+        }
+        if !changed {
+            return Err("no policy.conf in the test ramdisk".into());
+        }
+        self.initrd = out.finish();
+        self.initrd
+            .resize(self.initrd.len().next_multiple_of(PAGE), 0);
+        Ok(())
+    }
+
     /// Reuse the compiled login system. Change just the first-stage service arguments.
     pub fn shutdown_test(&self) -> Result<Self, String> {
         let mut out = Writer::new();

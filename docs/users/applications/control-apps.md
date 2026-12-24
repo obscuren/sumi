@@ -77,6 +77,11 @@ After `->` comes what you get back. The words on the right are the app's own.
 
 Every app has the last two actions. Many apps have no others.
 
+![A Suzuri window beside Sumi Edit. The command tell lists Edit and Suzuri. The command tell Edit lists two actions: activate, Show its window, and quit, Ask it to quit.](assets/tell-list.png)
+
+**Figure 1. The running apps, and what Edit can do, on an ARM64 test build.** Each app
+runs once here, so there are no numbers.
+
 Meter is an example and does not come with Sumi. `tell` cannot pass on a
 document yet, so it refuses `print` and `save` here.
 
@@ -115,7 +120,8 @@ If an action has no answer and it worked, `tell` prints nothing.
 
 **`quit` only asks.** If you have unsaved text, the app can ask you what to do
 with it. So do not take the end of `tell` as a sign that the app is gone. Run
-`tell` again to see that.
+`tell` again to see that. Straight after `quit` the app can still be in the list. Wait
+a moment then and look once more.
 
 ## If an app runs more than once
 
@@ -131,6 +137,9 @@ If you replaced, moved or removed an app while it was running, the old copy goes
 and still listens to `tell`. **Do not quit it yet, and do not save in it.** Nothing
 can reach what you save inside it once it has quit. First copy your text to another
 window, as in [If the app was still open](install-apps.md#if-the-app-was-still-open).
+
+Both can also have the same path, for example if you replaced an app while it was
+running. The lower number is the older one.
 
 Pick one:
 

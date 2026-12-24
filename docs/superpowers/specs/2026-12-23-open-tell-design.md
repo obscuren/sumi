@@ -5,8 +5,9 @@ Written 2026-12-23, on main at 5ea70a4f. Status: checked once by a fresh reviewe
 get desktop access from the shell (§3).
 **[decided]** is the owner's (design talk of 2026-12-23). **[proposed]** is a call made while
 writing, which the approval covers. **[added while building]** is a rule written after the
-approval, which does not cover it: these await the owner's word. Parts of this design are now built
-on the branch `claude/open-tell-design`. None of it is merged.
+approval, which does not cover it: these await the owner's word. Parts 1 and 2 (§8) are built on
+the branch `claude/open-tell-design` and have run in a guest. Part 3, saving back, is not built.
+None of it is merged.
 
 ## 1. Intent
 
@@ -385,17 +386,19 @@ Three parts, each landing on its own:
    in `dispd`, the desktop checks in `xtask` and the docs. Delete Fude's installer.
 3. **Saving back:** the new request, both file services, the SDK's document type, and Edit.
 
-What must be shown to work, beyond host tests of the rules above:
+What must be shown to work, beyond host tests of the rules above. **Shown** means in a guest, by
+`cargo xtask open-check`. What concerns saving belongs to part 3 and has not run in a guest.
 
-- In a guest: open by extension, by contents and by parent type; choose once and be remembered;
+- **Shown.** Open by extension, by contents and by parent type; choose once and be remembered;
   keep the choice after the app is replaced with a newer build.
 - In a guest: edit a file in `~` with `open`, save, and read the change back with `cat`; its mode and
   owner are unchanged. Repeat for a file in `/tmp`, a file the user cannot write, and `--read-only`.
 - A save after another program changed, deleted or replaced the file does not overwrite anything.
 - A crash at any point of a save leaves the old or the new contents.
-- `open`, `tell` and `security` work when typed in Suzuri. Started by another program, through
-  `only`, or as a copy outside `/bin`, they get no connection and change nothing.
-- An app opened with one file cannot reach its folder or any other file.
+- **Shown.** `open`, `tell` and `security` work when typed in Suzuri. Started by another program,
+  through `only`, or as a copy outside `/bin`, they get no connection and change nothing.
+- **Shown.** An app opened with one file cannot reach its folder or any other file. Until part 3 it
+  cannot change the file either.
 - No desktop check loses coverage without a stated reason. Starting, scripting and permission checks
   move to the new commands. Refresh, listing and removal checks move to the launcher, `ls`, `rm` or
   `appd`'s log. The check that a remembered choice stops working after the app changes is reversed

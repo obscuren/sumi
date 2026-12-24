@@ -781,6 +781,7 @@ fn every_answer_says_what_to_do() {
                     "Among the possible",
                     "ordinary file",
                     "allow",
+                    "/tmp is full",
                     "locked",
                 ],
                 &[
@@ -788,9 +789,16 @@ fn every_answer_says_what_to_do() {
                     "Among the possible",
                     "ordinary file",
                     "allow",
+                    "/tmp is full",
                     "locked",
                 ],
-                &["refused", "Among the possible", "allow", "locked"],
+                &[
+                    "refused",
+                    "Among the possible",
+                    "allow",
+                    "/tmp is full",
+                    "locked",
+                ],
             ],
         ),
         (

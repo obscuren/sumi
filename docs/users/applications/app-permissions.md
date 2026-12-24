@@ -21,9 +21,9 @@ sources:
 # See and take back what apps may do
 
 Some things on the desktop need your permission. An app that wants one of them
-makes Sumi ask you. Sumi draws that question itself, over the whole screen, with
-`app permissions` in the status row. The question names the app and lists what it
-wants:
+makes Sumi ask you. Sumi draws that question itself. While it is there, the screen has a
+red border, and the bottom row says `app permissions`. The question names the app and
+lists what it wants:
 
 | Name in `security` | What the question says |
 | --- | --- |
@@ -31,8 +31,13 @@ wants:
 | `geometry` | Read all window positions, sizes and stacking order |
 | `desktop` | Draw on the desktop behind ordinary windows |
 
-The reason at the bottom of the question comes from the app. Sumi does not check
-whether it is true.
+The text under `Explanation supplied by the app` comes from the app. Sumi does not
+check whether it is true.
+
+![The box Application permissions over a Suzuri window. It names Glaze, a personal installation, and one permission: Read all window positions, sizes and stacking order. Below are the app's explanation, Place windows side by side, and four buttons: Cancel, Deny, Allow once and Remember. The bottom row says app permissions.](assets/permission-question.png)
+
+**Figure 1. The question for one permission, on an ARM64 test build.** `Personal
+installation` means that this copy of the app is in `~/applications`.
 
 | Answer | What it does |
 | --- | --- |
@@ -40,6 +45,14 @@ whether it is true.
 | **Deny (D)** | The app does not get it. Sumi remembers that and does not ask again. |
 | **Allow once (O)** | The app has it until it ends. |
 | **Remember (R)** | The app has it, now and the next time it runs. |
+
+**Ctrl+C** does not close the question. Press **Esc**, which is the same as **Cancel**.
+If you lock the screen or go to a text console, the question closes too, and the app
+does not get the permission.
+
+Sumi asks at most twice for one app in 30 seconds, and at most six times for all apps
+together. After that, the app is refused without a question. Wait half a minute and try
+again.
 
 This question is the only way to give an app a permission. The command
 `security` can show your answers and take them back, but it can never give a
@@ -96,6 +109,11 @@ security apps reset Glaze
 If it worked, it prints nothing. Sumi has forgotten your answer, also if the
 answer was **Deny**. If the app is running, it loses the permission at once, and
 normally goes on running. When it wants the permission again, Sumi asks you again.
+
+![A Suzuri window. The command security apps lists system Glaze.app with allowed=geometry. After security apps reset Glaze, which prints nothing, security apps says: No app has asked for anything.](assets/security-list.png)
+
+**Figure 2. The list before and after a reset, on an ARM64 test build.** Here Glaze is in
+`/applications`, so its line begins with `system`.
 
 Put quotes around a name with spaces, as in `security apps reset "My App"`. If the
 app is in both folders, use its path:

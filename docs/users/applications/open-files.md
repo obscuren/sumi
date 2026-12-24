@@ -15,6 +15,8 @@ sources:
   - user-std/appd/src/open/tests/
   - user-std/appd/src/opening.rs
   - user-std/appd/src/choices.rs
+  - user-std/appd/src/policy.rs
+  - user-std/appd/src/files.rs
   - user-std/appd/data/types.toml
   - user-std/sumi-bundle/src/types.rs
   - fude/src/desktop.rs
@@ -31,6 +33,12 @@ open Edit
 ```
 
 If everything opened, it prints nothing.
+
+![A Suzuri window with the command open notes.txt on the left. On the right, Sumi Edit shows the text of notes.txt. Its bottom line says: Read-only source. Save creates a private copy.](assets/open-edit.png)
+
+**Figure 1. A text file opened in Sumi Edit, on an ARM64 test build.** The bottom line
+in Edit says that it cannot change the file itself. See
+[how Sumi picks the app](#how-it-picks-the-app).
 
 **Type `open` yourself, in a Suzuri window.** Suzuri is the terminal of the
 desktop. `open` does not work on a text console, in a script, behind an `&`,
@@ -93,7 +101,8 @@ then lost. So save your work first if an app seems to hang.
 ## Choose from a list
 
 If several apps fit equally well, `open` lists them and asks. It also asks when
-you use `--ask`, which forgets an earlier choice. Here `Rusty` stands for a second editor that you installed:
+you use `--ask`, which forgets an earlier choice. Here `Sketch` stands for a second
+editor that you installed:
 
 ```sh
 open --ask x.rs
@@ -101,16 +110,24 @@ open --ask x.rs
 
 ```text
 x.rs can be opened by:
-  1  Rusty, ~/applications/Rusty.app, as text/x-rust
-  2  Sumi Edit, /applications/Edit.app, as text/x-rust
+  1  Sumi Edit, ~/applications/Edit.app, as text/x-rust
+  2  Sketch, ~/applications/Sketch.app, as text/x-rust
 Which one opens files of that type from now on? 1 to 2:
 ```
+
+![A Suzuri window with the command open --ask x.rs, the two numbered apps and the question, which waits for a number.](assets/open-question.png)
+
+**Figure 2. The question in Suzuri, on an ARM64 test build.** The question waits
+for a number.
 
 The words after `as` are the technical name of the file's type. Here it is Rust
 source.
 
 Type a number and press **Enter**. The file opens, and Sumi remembers the app for
 all files of that type. Any other answer opens nothing.
+
+If the screen locks meanwhile, the question is still there after you unlock it. You can
+then answer it.
 
 To use an app only this time, press **Enter** without a number. Then name the
 app:
@@ -156,9 +173,20 @@ file opens in that app.
 | `Nothing opens folders yet` | Use `ls` or `cd`. No app opens folders in this version. |
 | `This app is in both folders` | Name one by its path: `open -a ~/applications/Edit.app notes.txt`. |
 | `This app is not in /applications or ~/applications` | [Install it](install-apps.md) first. Apps run only from those two folders. |
+| `The desktop refused this` | The message lists possible reasons. If your space in `/tmp` is full, no app can start: remove what you no longer need from `/tmp`. If the screen was locked, unlock it. If the app needs a permission, see below. |
 | `The app may have opened this` | Look at the screen before you try again. |
 | `was built for an older Sumi` | The app has to be replaced. [Save the files inside it first](install-apps.md#replace-an-app). |
 | `ended before it took the file` | Try again. If it happens each time, the app is probably too old. Replace it as above. |
+
+The whole message about a refusal is:
+
+```text
+open: x.rs: The desktop refused this. Among the possible reasons: it is not an ordinary file, it changed meanwhile, you did not allow the app what it needs, your space in /tmp is full, or the screen is locked
+```
+
+An app can need a [permission](app-permissions.md) before it starts. If you cancel that
+question and try again, Sumi asks at most twice for one app in 30 seconds. After that,
+`open` is refused without a question. Wait half a minute and try again.
 
 With several files, `open` tries each of them. The exit status is 0 if all of
 them opened, 1 if any did not, and 2 if you typed the command wrongly.

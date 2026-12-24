@@ -480,8 +480,10 @@ Sumi menu. To put the new copy back, right-click it in the launcher and
 press F2.
 
 Type the three lines as one command, with Enter after each `&&`. If `ls` does
-not find the new copy, nothing is removed. If `cp` fails, put right what the
-message says and run the `cp` line again. The new copy in `/sys` stays there.
+not find the new copy, nothing is removed. If `rm` or `cp` fails, put right
+what the message says. If the old copy is still listed by `ls`, type the
+three lines again. If it is gone, type only the `cp` line. The new copy in
+`/sys` stays there.
 
 For the copy in `~/applications`:
 
@@ -492,7 +494,9 @@ cp -r /sys/share/applications/Edit.app ~/applications
 ```
 
 For the copy in `/applications`, once every account has its files and has
-quit Edit:
+quit Edit. In a Suzuri window, Sumi asks for your password twice. On a text
+console it does not ask again for five minutes after you allowed a `sudo`, so
+`rm` can then start at once:
 
 ```sh
 ls -d /sys/share/applications/Edit.app &&
@@ -662,6 +666,7 @@ They use separate disks and never load `conf/accounts.local`.
 | Command | Scope |
 |---|---|
 | `cargo xtask applications-check --arch aarch64` | Eight boots at 8 GiB covering installation, exchange, consent, two accounts, catalogue overflow, replacement, policy write failure and logout under a desktop volume quota. Repeat with `x86_64` |
+| `cargo xtask open-check --arch aarch64` | Two boots of one disposable disk. They type the commands of [the install guide](users/applications/install-apps.md) that install and replace an app, for everybody and for the user alone, and the one that removes it for everybody. They also cover `open` with a choice between two apps, an older home, what `open`, `tell` and `security` refuse, and a lock during a permission question. Repeat with `x86_64` |
 | `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |
 | `cargo xtask desktop --terminal --headless` | Terminal internals, shell jobs, borrowing, C and Rust lifecycle traces |
 | `cargo xtask desktop --headless` | Window server, isolated apps, widgets, optional permissions and shell replacement |

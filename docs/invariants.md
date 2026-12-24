@@ -1089,6 +1089,14 @@ The connections of the three programs are checked by the tests in
 also has Fude start `tell` with and without its channel, and applies
 `appd::tool`'s rules to its request: the offered process is permitted, and
 an offer of another process is not.
+`cargo xtask open-check` boots a desktop twice. It types the guide's commands
+that install and replace an app, for everybody and for the user alone, and the
+one that removes it for everybody. It shows that a choice for a type of file
+outlives a newer build and a restart. A lock takes a permission question back:
+nothing starts, nothing is kept, and the next `open` asks again. In the check,
+`open`, `tell` and `security` do nothing when a program, a script, `&` or
+`only` starts them, or as a copy. An app reaches only the file that it was
+opened with, and only to read it.
 Installed and dynamically linked bundles remain gated by storage integration.
 
 **D7g. A client draws only inside its current buffer and clip.**
