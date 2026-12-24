@@ -4,8 +4,8 @@ use sumi_gfx::text::Face;
 /// Everything outside the tree that sizes and places follow from.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Basis {
-    style: Style,
-    gap: u32,
+    pub(super) style: Style,
+    pub(super) gap: u32,
     rtl: bool,
 }
 impl Basis {

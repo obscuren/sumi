@@ -2534,6 +2534,103 @@ mod describing {
             assert_eq!(this(&mut scene), shown, "{number}");
         }
     }
+    #[test]
+    fn a_list_that_moves_into_another_container_was_not_seen_yet() {
+        let place = State::new(1);
+        let now = place.clone();
+        let mut scene = window((300, 200), move || {
+            let ink = || FileTree::new(vec![(1, "Ink".into())], State::new(vec![1]).binding());
+            let half = |n| Column::new(Vec::from_iter((now.get() == n).then(|| ink().key(1))));
+            Row::new((half(1).key(2), half(2).key(3)))
+        });
+        let before = describe(&mut scene);
+        assert!(matches!(before.subject, Subject::Items { .. }));
+        place.set(2);
+        let moved = describe(&mut scene);
+        assert_eq!((moved.revision, moved.subject), (2, Subject::Nothing));
+        show_at(&mut scene, (300, 200), 1).unwrap();
+        let after = describe(&mut scene);
+        assert_eq!(after.revision, 3);
+        let nodes = [&before, &after].map(|s| match &s.subject {
+            Subject::Items { node, items, .. } => (*node, items[0].key),
+            other => panic!("{other:?}"),
+        });
+        assert!(nodes[0].0 != nodes[1].0 && nodes[0].1 == nodes[1].1);
+    }
+    /// What happens in a private part or a password can move a list that nobody saw yet into view.
+    /// Then the list is told, once, and no more than that.
+    #[test]
+    fn what_is_private_can_bring_a_list_into_its_first_picture() {
+        const SIZE: (u32, u32) = (300, 200);
+        let list = || {
+            let rows = vec![(1, "Ink".to_owned())];
+            FileTree::new(rows, State::new(vec![1]).binding()).key(1)
+        };
+        // `change` brings it into view with `true`, and out of view with `false`.
+        let check = |scene: &mut Scene, hidden: &str, change: &dyn Fn(&mut Scene, bool)| {
+            let before = describe(scene);
+            assert_eq!(before.subject, Subject::Nothing);
+            change(scene, true);
+            // Not before a person sees it.
+            let now = describe(scene);
+            assert_eq!(
+                (now.revision, now.subject),
+                (before.revision, Subject::Nothing)
+            );
+            for (at, into) in [true, false, true, true].into_iter().enumerate() {
+                if at > 0 {
+                    change(scene, into)
+                }
+                show_at(scene, SIZE, 1).unwrap();
+                let r = scene.tree().bounds(scene.id(1).unwrap()).unwrap();
+                assert_eq!(r.h > 0, into, "{hidden} {at}");
+                let now = describe(scene);
+                assert_eq!(now.revision, before.revision + 1, "{hidden} {at}");
+                let Subject::Items { items, .. } = &now.subject else {
+                    panic!("{hidden} {at}: {:?}", now.subject)
+                };
+                assert_eq!(items[0].key, 1);
+                assert_eq!(now.nodes.len(), before.nodes.len() + usize::from(into));
+                assert!(!format!("{now:?}").contains(hidden));
+                assert!(!contents(scene).contains(hidden))
+            }
+        };
+
+        let notes = State::new(40);
+        let many = notes.clone();
+        let mut scene = window(SIZE, move || {
+            let notes = (0..many.get()).map(|_| Text::new("margin"));
+            Column::new((Column::new(notes.collect::<Vec<_>>()).private(), list()))
+        });
+        check(&mut scene, "margin", &|_, into| {
+            notes.set(if into { 1 } else { 40 })
+        });
+
+        // The list comes when the person has already scrolled away from the password.
+        let loaded = State::new(false);
+        let there = loaded.clone();
+        let mut scene = window(SIZE, move || {
+            let mut all = vec![Password::new(9, "Portal password").key(2)];
+            all.extend(there.get().then(list));
+            all.extend((0..60).map(|_| Text::new("x")));
+            Scroll::new(all).key(3)
+        });
+        let area = |scene: &mut Scene| {
+            let r = scene.tree().bounds(scene.id(3).unwrap()).unwrap();
+            scene.wheel(r.x + 9, r.y + 9, 9_000).unwrap()
+        };
+        scene.focus(scene.id(2).unwrap()).unwrap();
+        area(&mut scene);
+        loaded.set(true);
+        show_at(&mut scene, SIZE, 1).unwrap();
+        check(&mut scene, "swordfish", &|scene, into| {
+            if into {
+                scene.edit(Edit::Insert("swordfish")).unwrap()
+            } else {
+                area(scene)
+            }
+        });
+    }
     /// The person selected a text and then went to a list where nothing is selected.
     #[test]
     fn a_text_goes_before_the_rows_of_a_list_that_had_no_focus() {
@@ -2552,6 +2649,39 @@ mod describing {
             scene.focus(scene.id(key).unwrap()).unwrap();
             let this = describe(&mut scene).subject;
             assert!(matches!(this, Subject::Text { .. }), "{key}")
+        }
+    }
+    /// Seeing a window is not reading all that is in it.
+    #[test]
+    fn a_field_tells_what_the_person_scrolled_to() {
+        let text = "Ink for order 1042, and glue for the one that comes after it";
+        let note = State::new(text.to_owned());
+        let mut scene = window((160, 100), move || {
+            TextEditor::new(note.binding())
+                .label("Note")
+                .autofocus(true)
+        });
+        // It opens with the caret at the end.
+        for (key, start, end) in [
+            (None, false, true),
+            (Some(kami::keys::HOME), true, false),
+            (Some(kami::keys::END), false, true),
+        ] {
+            if let Some(key) = key {
+                scene.key(key, 0, false)
+            }
+            let s = describe(&mut scene);
+            let field = node(&s, "Note");
+            let said = field.value.as_deref().unwrap();
+            assert!(!said.is_empty());
+            assert_eq!((text.starts_with(said), text.ends_with(said)), (start, end));
+            assert_eq!(said.len() as u64 + field.more, text.len() as u64);
+            assert_eq!(s.revision, 1);
+            let line = format!(
+                "field \"Note\": \"{said}\", focused, {} bytes more",
+                field.more
+            );
+            assert!(contents(&mut scene).contains(&line), "{line}");
         }
     }
     /// The name of a row around choices is the question that they answer.

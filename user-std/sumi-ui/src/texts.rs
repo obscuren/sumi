@@ -168,6 +168,18 @@ impl Texts {
         self.measured = self.measured.saturating_add(new.into());
         Ok(line)
     }
+    /// As `line`, for a text that is not painted now. A new one is not kept, as between two paints
+    /// nothing would bound how many there are.
+    pub fn look(&mut self, face: Face, text: &str) -> Result<Rc<Line>, Error> {
+        let scale = self.style.scale;
+        let (known, px) = self.known(face);
+        if let Some(line) = known.lines.get(text) {
+            return Ok(line.clone());
+        }
+        self.measured = self.measured.saturating_add(1);
+        let line = text::layout(text, face, px, scale).map_err(|_| Error::Text)?;
+        Ok(line.into())
+    }
     /// A text of the elements as it fits in so many pixels of the screen, with `…` at its end if
     /// something is missing. None if there is no room even for that.
     pub fn fitting<'a>(&mut self, text: &'a str, room: u32) -> Result<Option<Cow<'a, str>>, Error> {

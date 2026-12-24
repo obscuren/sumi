@@ -186,7 +186,7 @@ impl Tree {
             });
             let light = rgb(theme.light);
             let dark = rgb(theme.shadow);
-            let y = r.y + r.h.saturating_sub(height) as i32 / 2;
+            let y = edit::middle(r, height);
             c.with_clip(n.clip, |c| -> Result<(), Error> {
                 let mut draw = |c: &mut Canvas<'_>, label: &str, x, y, color| {
                     let line = self.texts.borrow_mut().draw(face, label)?;
@@ -301,13 +301,7 @@ impl Tree {
                         let d = n.field.display(n.kind == Kind::Secret);
                         let across = |end| d.across(end, scale, |str| Ok(line(str)?.width()));
                         let cursor = across(d.caret)?;
-                        let inner = Rect::new(
-                            r.x + gap,
-                            r.y + 1,
-                            r.w.saturating_sub((gap * 2) as u32),
-                            r.h.saturating_sub(2),
-                        );
-                        let x = inner.x - (cursor + 1 - inner.w as i32).max(0);
+                        let (inner, x) = edit::place(r, gap, cursor);
                         c.with_clip(inner, |c| -> Result<(), Error> {
                             let a = across(d.range.start)?;
                             let b = across(d.range.end)?;

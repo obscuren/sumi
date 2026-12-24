@@ -1,6 +1,11 @@
 //! What the app does with a row can change which rows there are. After that no command, no menu, no
 //! key and no `on_open` may get a row that is gone, in a table, in a list or among tabs.
-use kami::{prelude::*, table::*};
+use kami::{
+    Effect, Schema, Spec,
+    prelude::*,
+    semantics::{Surface, text},
+    table::*,
+};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -222,6 +227,54 @@ fn nobody_is_asked_about_a_row_that_is_gone() {
         assert_eq!(mail.given.take(), [Some(3)], "{table}")
     }
 }
+/// A command that is for no row is possible or not, whatever the app changes when it is asked.
+#[test]
+fn a_command_without_a_row_is_asked_about_in_any_case() {
+    use sumi::action::{Caller, Method, Type};
+    let asked = State::new(0);
+    let (count, log) = (asked.clone(), Rc::new(RefCell::new(vec![])));
+    let given = log.clone();
+    let names = ["check", "send"];
+    let mut app = App::new("Mail");
+    for name in names {
+        let method = Method {
+            name: name.into(),
+            arguments: vec![],
+            result: Type::Unit,
+            policy: Caller::Private,
+        };
+        app = app.export(method, |_| None).unwrap()
+    }
+    app = app.window("Mail", move |_| {
+        let mut view = Text::new(format!("Asked {} times", count.get()));
+        for name in names {
+            let (count, given) = (count.clone(), given.clone());
+            let ask = move |row| {
+                given.borrow_mut().push((name, row));
+                count.update(|count| *count += 1);
+                true
+            };
+            view = view.on_command(Command::Custom(format!("mail.{name}")), ask, |_| {})
+        }
+        view
+    });
+    for name in names {
+        let spec = Spec::new(Command::Custom(format!("mail.{name}")), name, Schema::None).unwrap();
+        let spec = spec.explain("Does it.", Effect::Changes, true).unwrap();
+        app = app.command(spec.exported(name).unwrap()).unwrap()
+    }
+    let scene = app.scene().unwrap();
+    scene.update(300, 200, 1).unwrap();
+    let window = Surface {
+        session: 1,
+        generation: 1,
+        window: 1,
+    };
+    let said = text("Mail", "Mail", &scene.describe(window).unwrap()).head;
+    assert_eq!(log.take(), names.map(|name| (name, None)));
+    assert!(names.iter().all(|name| said.contains(name)), "{said}");
+    assert!(!said.contains("not possible now"), "{said}")
+}
 /// `on_key` can change the rows and still leave the key to Kami.
 #[test]
 fn a_key_is_for_the_rows_that_on_key_has_left() {
@@ -324,6 +377,51 @@ fn a_key_is_for_nothing_if_on_key_takes_the_element_away() {
     assert_eq!((names.get(), log.take()), (vec!["B"], vec![]));
     scene.key(SPACE, 0, false);
     assert_eq!(log.take(), ["B"])
+}
+/// The table that has the focus after that gets no key for the one before. A shortcut is for what
+/// has the focus, so it goes on there, with a row of that table.
+#[test]
+fn a_key_does_not_reach_the_next_table_but_a_shortcut_does() {
+    const W: u16 = 26;
+    for (code, mods, expected) in [
+        (DOWN, 0, vec![]),
+        (RETURN, 0, vec![]),
+        (SPACE, CTRL, vec![]),
+        (W, CTRL, vec![("close", Some(2))]),
+    ] {
+        let (first, picked) = (State::new(true), State::new(one(2)));
+        let (shown, selection) = (first.clone(), picked.clone());
+        let log = Rc::new(RefCell::new(vec![]));
+        let given = log.clone();
+        let mut scene = Scene::new(move |_| {
+            let rows = Rc::new(Mails(Version::new(), (1..=9).collect()));
+            if shown.get() {
+                let shown = shown.clone();
+                let own = State::new(Picked::default());
+                return Table::new(vec![], rows, own.binding())
+                    .key(1)
+                    .autofocus(true)
+                    .on_key(move |_, _, _| {
+                        shown.set(false);
+                        false
+                    });
+            }
+            let (open, close) = (given.clone(), given.clone());
+            Table::new(vec![], rows, selection.binding())
+                .key(2)
+                .autofocus(true)
+                .on_open(move |row| open.borrow_mut().push(("open", Some(row))))
+                .on_command(
+                    Command::Close,
+                    |_| true,
+                    move |row| close.borrow_mut().push(("close", row)),
+                )
+        });
+        scene.update(300, 200, 1).unwrap();
+        scene.key(code, mods, false);
+        assert_eq!(scene.focused(), scene.id(2), "{code}");
+        assert_eq!((picked.get(), log.take()), (one(2), expected), "{code}")
+    }
 }
 #[test]
 fn a_press_is_for_the_rows_that_on_point_has_left() {

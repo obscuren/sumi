@@ -305,8 +305,9 @@ impl Scene {
     /// closed, the answer is [`Error::NoWindow`].
     ///
     /// What is out of sight comes last and without its texts, of which only the length is told.
-    /// That goes by element: a field of which only a part is in view gives all of its text. An
-    /// open menu that lies over the window is not described.
+    /// That goes by element, but a field gives only the letters that are in view, and tells how many
+    /// bytes there are besides them. The whole text still counts for the revision. An open menu that
+    /// lies over the window is not described.
     ///
     /// The numbers of the elements in it are not those of [`id`](Self::id), which would tell how
     /// much is in a private part. The subject names its element by such a number too.

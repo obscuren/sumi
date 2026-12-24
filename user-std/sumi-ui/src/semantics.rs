@@ -442,7 +442,11 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
                 }
             }
             Kind::Field => {
-                (node.value, node.more) = shown(&node, tree.value(id).unwrap_or_default())
+                let whole = tree.value(id).unwrap_or_default();
+                // An empty one that is out of sight is not called empty.
+                let given = tree.value_in_view(id).filter(|_| node.bounds.is_some());
+                node.value = given.map(str::to_owned);
+                node.more = (whole.len() - given.map_or(0, str::len)) as u64
             }
             Kind::Progress => node.value = Some(format!("{}%", n.progress)),
             Kind::Checkbox | Kind::Radio => node.states |= when(n.checked, state::CHECKED),
@@ -610,7 +614,8 @@ impl Tree {
     /// selection is shown in a picture, it can become the subject, or be one too many for that, see
     /// [`selected_in`](Self::selected_in).
     ///
-    /// What is out of sight comes after what is on screen, and its texts are only counted.
+    /// What is out of sight comes after what is on screen, and its texts are only counted. Of a field
+    /// that is on screen the letters out of view are only counted too.
     pub fn describe(
         &self,
         names: &mut Names,
@@ -682,7 +687,8 @@ impl Tree {
     ///
     /// If that is no list or table, the only one with something selected takes its place, of those
     /// that were shown in a picture since they are in the window. If there are several, only the
-    /// focus can tell which one a person means. One that was never shown is not what they mean. Whether it is in view now does not count, or "this" would change by scrolling.
+    /// focus can tell which one a person means. One that was never shown is not what they mean.
+    /// Whether it is in view now does not count, or "this" would change by scrolling.
     pub fn selected_in(&self, names: &Names) -> Option<Id> {
         let selects = |(id, n): &(&Id, &super::Node)| {
             // Of a private table nothing may be asked, so this comes first.
@@ -720,10 +726,12 @@ impl Tree {
             return (Subject::Nothing, false);
         };
         if let Some(text) = self.selection(id) {
+            // No more than this can be told. The revision counts all of the field.
+            let told = &text[..text.floor_char_boundary(SUBJECT)];
             let subject = Subject::Text {
                 node,
                 total: text.len() as u64,
-                text: text.to_owned(),
+                text: told.to_owned(),
             };
             return (subject, false);
         }
@@ -797,6 +805,7 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod field;
     mod table;
     use crate::Node as Widget;
     use sumi_exchange::Peer;

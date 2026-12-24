@@ -71,6 +71,21 @@ impl Display {
         })
     }
 }
+/// Where the text of a field can be seen, and where in points it starts. It is moved to the left so
+/// that the caret, which is `cursor` points behind the start, is always in view.
+pub(super) fn place(field: Rect, gap: i32, cursor: i32) -> (Rect, i32) {
+    let inner = Rect::new(
+        field.x.saturating_add(gap),
+        field.y.saturating_add(1),
+        field.w.saturating_sub(2 * gap as u32),
+        field.h.saturating_sub(2),
+    );
+    (inner, inner.x - (cursor + 1 - inner.w as i32).max(0))
+}
+/// Where a line that is so high starts in an element.
+pub(super) fn middle(r: Rect, high: u32) -> i32 {
+    r.y + r.h.saturating_sub(high) as i32 / 2
+}
 /// How many bytes are drawn for a text.
 fn drawn(text: &str) -> usize {
     texts::clean(text, usize::MAX).0.len()
@@ -164,6 +179,36 @@ impl Field {
         }
         Ok(())
     }
+    /// From the first to the last letter of the text that is drawn, at least in part, in these bytes
+    /// of what [`display`](Self::display) gives. What is composed is no part of the text yet. If it
+    /// stands in the place of selected letters, these can be in between.
+    fn letters(&self, seen: Range<usize>) -> Option<Range<usize>> {
+        let end = self.cut().unwrap_or(self.text.len());
+        let hidden = if self.composition.is_empty() {
+            0..0
+        } else {
+            self.range()
+        };
+        let composed = drawn(&self.composition);
+        let mut letters: Option<Range<usize>> = None;
+        let mut next = 0;
+        for (i, letter) in self.text[..end].grapheme_indices(true) {
+            if hidden.contains(&i) {
+                continue;
+            }
+            let at = next + if i < hidden.end { 0 } else { composed };
+            if at >= seen.end {
+                break;
+            }
+            let long = drawn(letter);
+            next += long;
+            if at + long > seen.start {
+                let first = letters.map_or(i, |letters| letters.start);
+                letters = Some(first..i + letter.len())
+            }
+        }
+        letters
+    }
     pub(super) fn display(&self, secret: bool) -> Display {
         let end = self.cut().unwrap_or(self.text.len());
         let mut text = self.text[..end].to_owned();
@@ -206,6 +251,44 @@ impl Tree {
     pub fn value(&self, id: Id) -> Option<&str> {
         let n = self.nodes.get(&id)?;
         (n.kind == Kind::Field).then_some(&n.field.text)
+    }
+    /// The letters of a field that can be seen, also those that are only partly in view. None if a
+    /// text is there and nothing of it can be seen. The places are those of the painter. What counts
+    /// is the box of a letter and of the line, not its ink. So a letter is told too if only its
+    /// empty edge is in view, or the caret lies over its first pixel.
+    pub(crate) fn value_in_view(&self, id: Id) -> Option<&str> {
+        use sumi_gfx::text::Face;
+        let text = self.value(id)?;
+        if text.is_empty() {
+            return Some(text);
+        }
+        let n = &self.nodes[&id];
+        // There can be thousands out of sight, with long texts.
+        if n.clip.w == 0 {
+            return None;
+        }
+        let (basis, scale) = (self.basis?, u32::from(self.snapshot?.2));
+        let mut texts = self.texts.borrow_mut();
+        texts.style(basis.style);
+        let d = n.field.display(false);
+        let before = texts.look(Face::Mono, &d.text[..d.caret]).ok()?;
+        let line = texts.look(Face::Mono, &d.text).ok()?;
+        let cursor = before.width();
+        let (inner, x) = place(n.rect, basis.gap as i32, cursor.div_ceil(scale) as i32);
+        let high = line.height().div_ceil(scale);
+        let y = middle(n.rect, high);
+        let on_screen = layout::clip(n.clip, inner);
+        let view = layout::clip(on_screen, Rect::new(on_screen.x, y, on_screen.w, high));
+        if view.w == 0 {
+            return None;
+        }
+        // In pixels from the start of the line. The letter where the view starts is behind all that
+        // end before it, and the one where it ends is the first that does not end in it.
+        let from = (view.x - x).max(0) as u32 * scale;
+        let to = (view.x + view.w as i32 - x).max(0) as u32 * scale;
+        let last = line.prefix(to.saturating_sub(1));
+        let seen = line.prefix(from)..boundary(&d.text, last + 1);
+        Some(&text[n.field.letters(seen)?])
     }
     /// Whether a field shows only the start of its text, as that is too long. It cannot be changed
     /// then, but selected and copied, all of it.
@@ -333,9 +416,8 @@ impl Tree {
         let d = n.field.display(n.kind == Kind::Secret);
         let gap = s.theme.spacing as i32;
         let scale = self.snapshot?.2;
-        let w = d.width(d.caret, s, scale).ok()? as u32;
-        let inside = w.min(n.rect.w.saturating_sub(2 * gap as u32 + 1)) as i32;
-        Some(n.rect.x.saturating_add(gap + inside))
+        let cursor = d.width(d.caret, s, scale).ok()?;
+        Some(place(n.rect, gap, cursor).1.saturating_add(cursor))
     }
     /// Secondary clicks inside a selection leave the range intact.
     pub fn place_caret(
@@ -357,8 +439,7 @@ impl Tree {
         let d = f.display(secret);
         let width = |end| d.width(end, s, scale);
         let gap = s.theme.spacing as i32;
-        let left = n.rect.x + gap
-            - (width(d.caret)? + 1 - n.rect.w.saturating_sub(2 * gap as u32) as i32).max(0);
+        let (_, left) = place(n.rect, gap, width(d.caret)?);
         let x = x.saturating_sub(left);
         if keep_selection && x >= width(d.range.start)? && x < width(d.range.end)? {
             return Ok(());

@@ -3,8 +3,8 @@
 //!
 //! A key is a place on the keyboard, numbered as in the table of USB for keyboards. A letter or a
 //! digit is named after what its key gives with the US layout. With another layout, such as Dvorak,
-//! the same place gives another letter. So a [`Shortcut`](crate::Shortcut) with [`S`] is at another
-//! letter there, while the menu still says Ctrl+S. What a person writes comes by
+//! the same place may give another letter. So a [`Shortcut`](crate::Shortcut) with [`S`] is at
+//! another letter there, while the menu still says Ctrl+S. What a person writes comes by
 //! [`View::on_text`](crate::View::on_text).
 //!
 //! ```
