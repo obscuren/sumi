@@ -1,14 +1,27 @@
-//! What is typed right after a paste, in Edit, which is a Kami app. In the first two parts the next
-//! press goes before the desktop has answered, so Kami has to hold it back. On x86_64 both failed
-//! in a Kami that does not wait; on ARM nobody has tried that. The third part, a paste and Ctrl+W,
-//! passed there too. It shows only that the question about the changes comes and stays open.
+//! What is typed right after a paste, and right after a window was detached.
 //!
-//! A paste that is lost, or that comes too late, is in the text of the saved file. No step waits for
-//! a time, and no wait depends on that text: a wrong one gets as far as the disk and is told.
-use super::{boot, boot_checks, find_saved};
+//! **With an empty clipboard** the paste brings nothing, and a Return that comes at once would act on
+//! a line or a form without the text. The terminal leaves out all that is pressed within half a
+//! second after the refusal. Edit, which is a Kami app, leaves out the Return and takes the letter.
+//!
+//! **With a text**, in Edit, the next press goes before the desktop has answered, so Kami has to hold
+//! it back. On x86_64 "Return and x" and "two quick" failed in a Kami that does not wait; on ARM nobody
+//! has tried that. A paste and Ctrl+W passed there too. It shows only that the question about the
+//! changes comes and stays open.
+//!
+//! A paste that is lost, or that comes too late, is in the text of the saved file. No wait depends
+//! on that text: a wrong one gets as far as the disk and is told.
+//!
+//! **After Detach** the terminal behind has the focus, and no picture has shown it yet. What is typed
+//! then waits for that picture.
+use super::{
+    boot, boot_checks, find_saved,
+    look::{self, INK, RED, TERMINAL, front, limited, name, pixel, text},
+};
 use crate::{
+    desktop::login::LOOK,
     desktop_memory,
-    qemu::{self, PixelMatch, PixelSource::Solid, Step, Step::*},
+    qemu::{self, Step, Step::*},
 };
 use std::{
     fs,
@@ -19,20 +32,35 @@ use std::{
 const COPIED: &str = "suminine";
 /// The user `shelltest`.
 const USER: u32 = 1002;
-/// For the whole boot, in seconds: about ten times what it needs on a quiet host.
+/// For the whole boot, in seconds: many times what it needs on a quiet host.
 const LIMIT: u64 = 600;
-/// For each line or picture, in seconds. On a quiet host each comes in a few.
-const STEP: u64 = 60;
+
+const SCREEN: (usize, usize) = (1280, 800);
+/// The paper of a terminal.
+const PAPER: u32 = 0x323332;
+/// The window of Edit is there.
+const EDIT: Step<'static> = Expect {
+    tag: "windowd",
+    text: "size=800x600 serial=1",
+};
 
 struct Part {
     what: &'static str,
-    /// In one go, and the last one opens the panel for the name of the file.
+    /// In one go. The last one opens the panel for the name of the file, but not in `NOTHING`.
     keys: &'static [&'static str],
     file: &'static str,
     text: &'static str,
 }
 
-const PARTS: [Part; 3] = [
+/// The clipboard is empty.
+const NOTHING: Part = Part {
+    what: "Super+V with an empty clipboard, then at once Return and x",
+    keys: &["meta_l-v", "ret", "x"],
+    file: "nothing.txt",
+    text: "x",
+};
+const PARTS: [Part; 4] = [
+    NOTHING,
     Part {
         what: "Super+V, then at once Return and x",
         keys: &["meta_l-v", "ret", "x", "ctrl-s"],
@@ -56,32 +84,11 @@ const PARTS: [Part; 3] = [
     },
 ];
 
-/// Waits until one of these pixels has this colour. All are on parts of a window that are there
-/// whatever text it has, apart from [`COPIED`] itself.
-fn pixel(capture: &Path, rgb: u32, to: (usize, usize), or: Option<(usize, usize)>) -> Step<'_> {
-    let [_, r, g, b] = rgb.to_be_bytes();
-    Screendump {
-        capture,
-        wait_for: Some(PixelMatch {
-            reference: Solid([r, g, b]),
-            from: (0, 0),
-            to,
-            alternate: or,
-            size: (1, 1),
-        }),
-    }
-}
-/// The title of the terminal, as of a window with the focus.
-fn terminal(capture: &Path) -> Step<'_> {
-    pixel(capture, 0x4a4a47, (600, 96), None)
-}
-/// The ring around Edit's text, which has the focus.
-fn text(capture: &Path) -> Step<'_> {
-    pixel(capture, 0x5e5e5a, (600, 204), None)
-}
-/// The row with the name of the file, where the text was.
-fn name(capture: &Path) -> Step<'_> {
-    pixel(capture, 0xc9c8c3, (600, 233), None)
+/// One every 50 ms.
+const RETURNS: &str = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+/// The caret behind the `x` of `NOTHING`, in the first line. Or in the second, if the Return counted.
+fn letter(capture: &Path) -> Step<'_> {
+    pixel(capture, INK, (178, 215), Some((178, 236)))
 }
 /// The ring around Cancel, right of the question about the changes. Or the one around the name of the
 /// file.
@@ -93,25 +100,65 @@ fn steps<'a>(shots: &'a Shots, saves: &'a [String]) -> Vec<Step<'a>> {
     let shot = &shots.now;
     let mut steps = boot_checks(desktop_memory::selected(), crate::gpu::enabled());
     steps.extend([
-        Part("a text on the desktop clipboard"),
+        Part("the sign-in"),
         Await { tag: "windowd", text: "desk ready 1280x800" },
         Await { tag: "dispd", text: "protected form Entry" },
         Type("shelltest\n"),
         Secret(qemu::Protected("sumi-test-password\n")),
         Expect { tag: "logind", text: "desktop session 1 verified" },
         Await { tag: "windowd", text: "launcher shortcuts registered" },
-        // While the launcher looks for programs, it drops the shortcut of the terminal without a
-        // word. It is on screen when it is done.
-        Monitor("sendkey meta_l-spc"),
-        Expect { tag: "windowd", text: "size=500x320 serial=1" },
-        Monitor("sendkey esc"),
-        Monitor("sendkey meta_l-ret"),
-        terminal(shot),
-        // On a red ground, so that a pixel tells when it is there.
-        Type("app install /sys/share/test/Edit.app && printf '\\033[2J\\033[H\\033[41m"),
+    ]);
+    steps.extend(TERMINAL);
+    steps.extend([
+        Part("a paste of nothing in the terminal, then at once Return and x"),
+        front(shot, 0),
+        // The last letter comes later. If the Return ran the line, or the `x` is in it, the line is
+        // broken and no window opens. This is all one line, as nothing is typed while a command runs.
+        Type("app install /sys/share/test/Edit.app && app run Edi"),
+        // The desktop refuses the paste only after these three, and a terminal always left out what
+        // came before that. So Returns follow until past the slowest refusal. Suzuri's test
+        // `a_row_of_returns_behind_a_lost_paste_runs_nothing` has these very keys.
+        Batch(NOTHING.keys),
+        Type(RETURNS),
+        Pause(LOOK),
+        Type("t\n"),
+        EDIT,
+        Part(NOTHING.what),
+        text(shot),
+        Batch(NOTHING.keys),
+        letter(shot),
+        Pause(LOOK),
+        Monitor("sendkey ctrl-s"),
+        name(shot),
+        Type(&saves[0]),
+    ]);
+    steps.extend(look::close(shot, SCREEN));
+    steps.extend([
+        Part("a second terminal over all of the first one, and Detach"),
+        front(shot, 0),
+    ]);
+    steps.extend(TERMINAL);
+    steps.extend([
+        front(shot, 1),
+        Monitor("sendkey meta_l-up"),
+        // Its paper, where the desktop was.
+        pixel(shot, PAPER, (1260, 600), None),
+    ]);
+    steps.extend(look::detach(shot, SCREEN));
+    steps.extend([
+        // Typed at once, on purpose: without the first letters it is no command, and nothing gets
+        // red. So wait for no more than the line in the log, as `detach` does. windowd drops a letter
+        // that was pressed before the window went, so they cannot go in one batch with the X. It writes
+        // the line a moment before keys begin to wait, in the same turn, and a letter from here takes
+        // longer than that. If the terminal is on screen before the first letter comes, this passes in a
+        // windowd that keeps no keys too, so only a failure tells something. The red ground also tells
+        // later when the text is there.
+        Part("what is typed right after Detach"),
+        Type("printf '\\033[2J\\033[H\\033[41m"),
         Type(COPIED),
         Type("\\033[0m\\n'\n"),
-        pixel(shot, 0xe17f6c, (110, 118), None),
+        pixel(shot, RED, (110, 118), None),
+        Part("a text on the desktop clipboard"),
     ]);
     steps.extend((0..12).map(|_| Monitor("mouse_move -110 -110")));
     steps.extend([
@@ -122,15 +169,12 @@ fn steps<'a>(shots: &'a Shots, saves: &'a [String]) -> Vec<Step<'a>> {
         Monitor("mouse_button 0"),
         Monitor("sendkey meta_l-c"),
     ]);
-    for (i, part) in PARTS.iter().enumerate() {
+    for (part, save) in PARTS.iter().zip(saves).skip(1) {
         steps.extend([
             Part(part.what),
-            terminal(shot),
+            front(shot, 0),
             Type("app run Edit\n"),
-            Expect {
-                tag: "windowd",
-                text: "size=800x600 serial=1",
-            },
+            EDIT,
             text(shot),
             Batch(part.keys),
         ]);
@@ -145,33 +189,11 @@ fn steps<'a>(shots: &'a Shots, saves: &'a [String]) -> Vec<Step<'a>> {
                 Batch(&["ctrl-shift-s"]),
             ]);
         }
-        steps.extend([
-            name(shot),
-            Type(&saves[i]),
-            // Edit closes after it has saved.
-            Monitor("sendkey meta_l-esc"),
-            Monitor("sendkey c"),
-            Expect {
-                tag: "windowd",
-                text: "retired launch",
-            },
-        ]);
+        steps.extend([name(shot), Type(save)]);
+        // Edit closes after it has saved.
+        steps.extend(look::close(shot, SCREEN));
     }
     limited(steps)
-}
-
-/// Gives each step that waits its own limit.
-fn limited(steps: Vec<Step<'_>>) -> Vec<Step<'_>> {
-    let waits = |step: &Step<'_>| matches!(step, Expect { .. } | Screendump { .. });
-    steps
-        .into_iter()
-        .flat_map(|step| {
-            waits(&step)
-                .then_some(Within(STEP))
-                .into_iter()
-                .chain([step])
-        })
-        .collect()
 }
 
 struct Shots {
@@ -208,7 +230,12 @@ pub(super) fn check(root: &Path, files: &qemu::Files) -> Result<(), String> {
         let bytes = find_saved(&disk, USER, part.file.as_bytes())?.map(|(_, bytes)| bytes);
         Ok(bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
     });
-    judge(ran, &saved).map_err(|e| format!("typing right after a paste: {e}"))?;
+    judge(ran, &saved).map_err(|e| {
+        format!(
+            "typing right after a paste or Detach: {e}\n{}",
+            super::pictures(&disk)
+        )
+    })?;
     fs::remove_file(&disk).map_err(|e| e.to_string())
 }
 
@@ -216,7 +243,7 @@ pub(super) fn check(root: &Path, files: &qemu::Files) -> Result<(), String> {
 /// names its part itself, so a text that is not there yet is not told.
 fn judge(
     ran: Result<(), String>,
-    saved: &[Result<Option<String>, String>; 3],
+    saved: &[Result<Option<String>, String>; PARTS.len()],
 ) -> Result<(), String> {
     let mut wrong: Vec<String> = PARTS
         .iter()
@@ -244,13 +271,13 @@ fn a_wrong_text_is_told_with_its_part() {
     let right = || PARTS.map(|part| Ok(Some(part.text.to_owned())));
     assert_eq!(judge(Ok(()), &right()), Ok(()));
     let mut saved = right();
-    saved[1] = Ok(Some("z".into()));
+    saved[2] = Ok(Some("z".into()));
     let told = judge(Ok(()), &saved).unwrap_err();
     assert_eq!(
         told,
         "two quick Super+V, then at once z: the text was \"z\" and not \"sumininesumininez\""
     );
-    saved[2] = Ok(None);
+    saved[3] = Ok(None);
     let told = judge(Err("timed out".into()), &saved).unwrap_err();
     assert!(told.starts_with("two quick"), "{told}");
     assert!(
@@ -276,20 +303,70 @@ fn each_wait_has_a_limit() {
         question: "question".into(),
     };
     let saves = PARTS.map(|part| format!("{}\n", part.file));
-    let steps = steps(&shots, &saves);
-    let mut waits = 0;
-    for (i, step) in steps.iter().enumerate() {
-        if matches!(step, Expect { .. } | Screendump { .. }) {
-            assert_eq!(steps[i - 1], Within(STEP), "{step:?}");
-            waits += 1;
-        }
-    }
+    let waits = look::count_waits(&steps(&shots, &saves));
     assert!(waits > 15, "{waits}");
+}
+
+/// Something on the clipboard would hide a paste that is refused wrongly. And a wait after Detach
+/// would hide keys that are lost before the terminal is on screen.
+#[test]
+fn nothing_is_copied_too_early_and_nothing_waits_after_detach() {
+    let shots = Shots {
+        now: "now".into(),
+        question: "question".into(),
+    };
+    let saves = PARTS.map(|part| format!("{}\n", part.file));
+    let steps = steps(&shots, &saves);
+    let copied = steps
+        .iter()
+        .position(|step| matches!(step, Monitor("sendkey meta_l-c")));
+    let pastes: Vec<_> = (0..steps.len())
+        .filter(|&i| matches!(steps[i], Batch(keys) if keys == NOTHING.keys))
+        .collect();
+    assert_eq!(pastes.len(), 2);
+    assert!(pastes[1] < copied.unwrap());
+    let detach = steps
+        .iter()
+        .position(|step| matches!(step, Type("x")))
+        .unwrap();
+    let after = &steps[detach + 1..detach + 5];
+    assert!(
+        matches!(after, [Within(_), Expect { .. }, Part(_), Type(_)]),
+        "{after:?}"
+    );
+}
+
+/// The desktop can take 330 ms to refuse a paste, and the clock of the guest can run at half speed.
+#[test]
+fn a_key_that_has_to_count_comes_late_enough_after_a_lost_paste() {
+    const { assert!(LOOK >= 2 * (330 + 500)) }
+    let shots = Shots {
+        now: "now".into(),
+        question: "question".into(),
+    };
+    let saves = PARTS.map(|part| format!("{}\n", part.file));
+    let steps = steps(&shots, &saves);
+    let mut pastes = steps
+        .split(|step| matches!(step, Batch(keys) if *keys == NOTHING.keys))
+        .skip(1);
+    let terminal = &pastes.next().unwrap()[..3];
+    assert!(
+        matches!(terminal, [Type(RETURNS), Pause(LOOK), Type("t\n")]),
+        "{terminal:?}"
+    );
+    let row = u128::try_from(RETURNS.len()).unwrap() * qemu::TYPE_GAP.as_millis();
+    assert!(row > 2 * 330);
+    let edit = pastes.next().unwrap();
+    let save = edit
+        .iter()
+        .position(|step| matches!(step, Monitor("sendkey ctrl-s")))
+        .unwrap();
+    assert!(matches!(edit[save - 1], Pause(LOOK)));
 }
 
 #[test]
 fn the_parts_paste_what_was_copied() {
-    for part in PARTS {
+    for part in &PARTS[1..] {
         let pastes = part.keys.iter().filter(|&&key| key == "meta_l-v").count();
         assert!(
             part.text.starts_with(&COPIED.repeat(pastes)),

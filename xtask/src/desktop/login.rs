@@ -3,6 +3,11 @@ use super::*;
 mod reopen;
 mod soak;
 
+/// After a paste that brought nothing, a key counts only this many milliseconds later. The desktop can
+/// take 330 to refuse the paste, and then a terminal leaves keys out until none has come for 500. The
+/// clock of a guest on a busy host runs at half speed, so that can be 1.7 s here.
+pub(crate) const LOOK: u64 = 1800;
+
 // Keep the trusted field focused. A pasted byte or a shortcut routed as
 // text breaks the subsequent password check. A leaked launch or edit
 // must also fail the script before the password is submitted.
@@ -785,8 +790,9 @@ pub(crate) fn check_machine(
         },
         Pause(390),
         Type("echo "),
+        // This user has nothing on the clipboard. This Return has to count.
         Monitor("sendkey meta_l-v"),
-        Pause(300),
+        Pause(LOOK),
         Monitor("sendkey ret"),
         Pause(350),
         Monitor(&other),

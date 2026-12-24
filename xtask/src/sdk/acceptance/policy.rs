@@ -277,6 +277,13 @@ pub(super) fn steps<'a>(
 }
 
 #[test]
+fn each_wait_of_the_policy_boots_has_a_limit() {
+    use super::look::{count_waits, limited};
+    let waits = steps("", "", "", "").map(|steps| count_waits(&limited(steps)));
+    assert_eq!(waits, [15, 15, 20]);
+}
+
+#[test]
 fn policy_boot_replay_requires_exact_review_counts() {
     // Replay the ordered serial evidence without monitor delays. One extra
     // review anywhere (including before Sketch or at logout) must fail.

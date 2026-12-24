@@ -169,8 +169,8 @@ fn frame_samples(steps: &mut Vec<qemu::Step<'_>>) {
 // Shared wall clock for the multi-application walkthroughs. A busy TCG
 // host can take over 120 s to reach logout while the guest is making
 // progress. This is the limit of one boot. The slowest `desk-hd` that
-// passed took 205 s, with its second boot of about 3 s. Per-step, idle,
-// reboot and fault deadlines are independent.
+// passed took 205 s, with its second boot of a few seconds. Per-step,
+// idle, reboot and fault deadlines are independent.
 pub(super) const WALKTHROUGH_TIMEOUT: u64 = 240;
 pub(super) fn check(
     place: &Place,

@@ -11,6 +11,7 @@ sources:
   - xtask/src/sdk/shop.rs
   - xtask/src/sdk/fixtures/signal.rs
   - xtask/src/sdk/acceptance.rs
+  - xtask/src/sdk/acceptance/look.rs
   - xtask/src/sdk.rs
   - apps/Shop/
 ---
@@ -87,16 +88,21 @@ The guest gets 8 GiB (`SUMI_DESKTOP_MEMORY_MIB=512` gives it less). The command 
 directory of the pictures, and `xtask: elements-check: the small screen passed`, then
 the same for the large one.
 
-**Limits.** 260 s for each boot, and 30 s for each point or part that a picture is checked for. The
-picture is taken again until it is right.
+**Limits.** 260 s for each boot, 30 s for each point or part that a picture is checked for, and 60 s
+for each line of the log that a step waits for, but 20 s for that of the launcher. The picture is taken
+again until it is right. Most of the time of a boot is pauses and the gaps between keys and moves of the
+mouse, about 130 s on the large screen. A slow guest does not make those longer.
 
 **Failure criteria.** A picture that does not come in its time, a line that does not come, a
 `FAIL` or a crash in the log, or files in `/sys` that changed. If a step fails, look at the last
 picture before you repeat the run: it shows what the window had instead. It is the only `.ppm`
-file left. The log is what the command printed, so save that too.
+file left. If QEMU still runs when a step fails, the check also takes a picture of the whole screen
+at that moment. The error names that file, `failed.png` in `elements-PID/`, and the load of the
+computer with its number of processors. If the load is higher than that number, repeat the run when
+the computer is quiet. The log is what the command printed, so save that too.
 
 **Clean up.** The PNG pictures are in `target/sumi/boots/elements-shots-PID/` (on ARM in
-`target/arm-boots/`), 67 for a whole run. Keep them with the record of the run. The disk of the
+`target/arm-boots/`), 77 for a whole run. Keep them with the record of the run. The disk of the
 last boot stays beside them, in `elements-PID/`, also after a run that failed. Remove both. Check
 with `ls target/sumi/boots` (on ARM `ls target/arm-boots`) that no `elements-` is left. `git status`
 does not show them, because Git ignores `target/`.
@@ -162,7 +168,7 @@ page opened, and the pointer was beside the table when the wheel turned. The six
 hand, because it had the last fault too.
 
 The two runs of tree `7f2c0197`, on two architectures, gave the same 81 pictures of the window, but
-for a cursor or the line around a field. A run takes 67 pictures now.
+for a cursor or the line around a field. A run takes 77 pictures now.
 
 **Time from an edit to its picture on the screen**, as `windowd` logs it (`edit_to_shown`), in
 milliseconds. The medians are the lowest and the highest of the first four passing runs on x86. These

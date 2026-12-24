@@ -1113,6 +1113,60 @@ const QUOTED_LINES: usize = 40;
 /// How long a failed boot check keeps reading serial output for its quote.
 const AFTER_FAILURE: Duration = Duration::from_secs(1);
 
+/// How long a failed boot check waits for the picture of its screen.
+const LAST_PICTURE: Duration = Duration::from_secs(10);
+
+/// Where the picture of a failed boot goes: beside the socket of its monitor.
+fn picture_path(monitor: &Path) -> PathBuf {
+    monitor.with_file_name("failed.png")
+}
+
+/// Takes a picture of the screen, as the lines do not say what a person would see. A machine that
+/// does not answer, or that has no screen, gives none.
+fn last_picture(connected: Option<Monitor>, monitor: &Path, wait: Duration) -> Option<PathBuf> {
+    let deadline = Instant::now() + wait;
+    let mut connected = match connected {
+        Some(monitor) => monitor,
+        None => Monitor::connect_within(monitor, wait).ok()?,
+    };
+    let path = picture_path(monitor);
+    let command = format!("screendump {} -f png", path.display());
+    connected.command_until(&command, deadline).ok()?;
+    // After a command without an answer this prompt can be that of the one before. So look for the
+    // end of the file.
+    loop {
+        if std::fs::read(&path).is_ok_and(|png| png.ends_with(b"IEND\xae\x42\x60\x82")) {
+            return Some(path);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// How busy this computer is: its load in the last minute and its processors. A boot that fails on
+/// a limit at a high load says little about Sumi.
+fn host_load() -> Option<String> {
+    let out = Command::new("uptime").env("LC_ALL", "C").output().ok()?;
+    let load = load_in(&String::from_utf8_lossy(&out.stdout))?;
+    let cores = std::thread::available_parallelism().ok()?;
+    let busy = if load > cores.get() as f64 {
+        ", so it was busy"
+    } else {
+        ""
+    };
+    Some(format!(
+        "this computer had a load of {load:.0} on {cores} processors{busy}"
+    ))
+}
+/// The first of the three numbers after "load average" (Linux) or "load averages" (macOS).
+fn load_in(uptime: &str) -> Option<f64> {
+    let (_, rest) = uptime.split_once("load average")?;
+    let first = rest.split_once(':')?.1.split_whitespace().next()?;
+    first.trim_end_matches(',').parse().ok()
+}
+
 /// Appends `line` to the last [`QUOTED_LINES`] lines.
 fn keep(last: &mut VecDeque<String>, line: String) {
     if last.len() == QUOTED_LINES {
@@ -1601,7 +1655,9 @@ impl<'a> Script<'a> {
 /// monitor command fails, if a step bounded by a `Within` step is late or one bounded by a
 /// `NotWithin` step early, if an `ExpectAtMost` number is too large, if QEMU prints nothing
 /// for too long ([`QUIET`]), or after `timeout` (even while lines keep coming); the error names
-/// the steps it was waiting for and quotes the last 40 lines. QEMU is killed when done.
+/// the steps it was waiting for and quotes the last 40 lines, and with a monitor it names a picture
+/// of the screen (`failed.png` beside the socket). It says how busy this computer was too. QEMU is
+/// killed when done.
 pub fn run_until(
     cmd: Command,
     script: &[Step],
@@ -1728,10 +1784,13 @@ fn run_script(
     quiet: Quiet,
 ) -> Result<(), String> {
     if let Some(path) = monitor {
-        match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
+        // The picture too: one of an earlier boot must not be taken for this one's.
+        for path in [path, &picture_path(path)] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
+            }
         }
     }
     // The script may just have replaced the initial pool with zeros. Take
@@ -1986,7 +2045,13 @@ fn run_script(
             break Err(why);
         }
     };
-    drop(connected);
+    let load = result.is_err().then(host_load).flatten();
+    let picture = match monitor {
+        Some(monitor) if result.is_err() && matches!(child.try_wait(), Ok(None)) => {
+            last_picture(connected, monitor, LAST_PICTURE)
+        }
+        _ => None,
+    };
     // Killed, so that its stdout closes and the reader ends.
     drop(child);
     let _ = reader.join();
@@ -1999,8 +2064,12 @@ fn run_script(
     result.map_err(|why| {
         let quoted: Vec<&str> = last.iter().map(String::as_str).collect();
         let part = part.map(|p| format!("{p}: ")).unwrap_or_default();
+        let picture = picture
+            .map(|path| format!("; the screen then: {}", path.display()))
+            .unwrap_or_default();
+        let load = load.map(|load| format!("; {load}")).unwrap_or_default();
         format!(
-            "{part}{why}, waiting for {}; the last {} lines:\n{}",
+            "{part}{why}, waiting for {}{picture}{load}; the last {} lines:\n{}",
             script.waiting_for(),
             quoted.len(),
             quoted.join("\n")
@@ -2265,6 +2334,106 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A monitor that answers each command with a prompt, after `answer` did what it asks for.
+    fn fake_monitor(path: &Path, answer: impl Fn(&str) + Send + 'static) {
+        use std::io::Write;
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(MONITOR_PROMPT.as_bytes()).unwrap();
+            let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            for line in lines.map_while(Result::ok) {
+                answer(&line);
+                let _ = stream.write_all(format!("{line}\r\n{MONITOR_PROMPT}").as_bytes());
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_boot_names_a_picture_and_the_load() {
+        let dir = std::env::temp_dir().join(format!("sumi-failed-{}", std::process::id()));
+        let _gone = TempDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("monitor");
+        let picture = dir.join("failed.png");
+        std::fs::write(&picture, "of an earlier boot").unwrap();
+        let ready = dir.join("ready");
+        // The run removes an old socket before it starts the machine.
+        let (at, start) = (socket.clone(), ready.clone());
+        let monitor = std::thread::spawn(move || {
+            while !start.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            fake_monitor(&at, |line| {
+                let path = line.strip_prefix("screendump ").unwrap();
+                let path = path.strip_suffix(" -f png").unwrap();
+                std::fs::write(path, b"pixels IEND\xae\x42\x60\x82").unwrap();
+            });
+        });
+        let run = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script).arg(&ready);
+            run_until(
+                cmd,
+                &[
+                    Step::Within(1),
+                    Step::Expect {
+                        tag: "",
+                        text: "never",
+                    },
+                ],
+                &[],
+                false,
+                Duration::from_secs(20),
+                Some(&socket),
+                &Console::kept(),
+            )
+            .unwrap_err()
+        };
+        let why = run("touch \"$0\"; echo a line; exec sleep 60");
+        monitor.join().unwrap();
+        let named = format!(
+            "; the screen then: {}; this computer had",
+            picture.display()
+        );
+        assert!(why.contains(&named), "{why}");
+        assert!(why.starts_with("step 2 not within 1s"), "{why}");
+        assert!(std::fs::read(&picture).unwrap().starts_with(b"pixels"));
+
+        // A machine that has ended has no screen, and nobody waits for one. The old picture is not
+        // its own.
+        let start = Instant::now();
+        let why = run("echo a line");
+        assert!(start.elapsed() < LAST_PICTURE / 2);
+        assert!(!why.contains("the screen then"), "{why}");
+        assert!(!picture.exists());
+    }
+
+    #[test]
+    fn no_picture_from_a_machine_that_gives_none() {
+        let dir = std::env::temp_dir().join(format!("sumi-blind-{}", std::process::id()));
+        let _gone = TempDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("monitor");
+        fake_monitor(&socket, |line| {
+            let half = line.split(' ').nth(1).unwrap();
+            std::fs::write(half, "half of a pict").unwrap();
+        });
+        assert_eq!(
+            last_picture(None, &socket, Duration::from_millis(300)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_load_is_read_on_macos_and_linux() {
+        let macos = "19:04  up 22 days,  1:49, 2 users, load averages: 38.08 35.23 31.38";
+        let linux = " 19:04:01 up 1 day,  2 users,  load average: 0.52, 0.58, 0.59";
+        assert_eq!(load_in(macos), Some(38.08));
+        assert_eq!(load_in(linux), Some(0.52));
+        assert_eq!(load_in("up 22 days"), None);
     }
 
     /// The bytes of `path` at the start and at the end, `n` of each.

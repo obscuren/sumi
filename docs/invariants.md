@@ -2147,7 +2147,11 @@ In a Kami that does not wait, the first two parts failed; that was seen on x86_6
 only. The third, with Ctrl+W, passed there too, so it shows only that the question
 comes and stays open. Both pastes are the same text, so this boot does not show
 their order. Nor does it copy or cut in a Kami app and type at once, or paste into
-a text field. `cargo xtask elements-check` types right after a Tab into fields, on
+a text field. It also sends Super+V with an empty clipboard and, without a pause,
+Return and a letter, in the terminal and in Edit; the Return must do nothing. In
+the terminal more Returns follow until the desktop has refused the paste. And it
+types right after Detach, for the window behind, but on a fast guest that passes
+also if `windowd` keeps no keys. `cargo xtask elements-check` types right after a Tab into fields, on
 both architectures. With a Kami that asks for the text only as it makes the
 picture that shows the focus, and the `windowd` of that time, its run on x86_64 lost the first letter
 of the name and of the password. No boot has shown that an accent does not come

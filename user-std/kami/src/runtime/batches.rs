@@ -1634,6 +1634,8 @@ struct Shop {
     by: State<Option<Sort>>,
     /// How often it has made new ones of these.
     renewed: Cell<u32>,
+    /// The rows that the table was last made with.
+    table: RefCell<Vec<Id>>,
     backup: State<bool>,
     at: State<Option<i32>>,
     log: Log,
@@ -1648,6 +1650,7 @@ impl Shop {
             picked: State::new(Picked::default()).into(),
             by: State::new(None),
             renewed: Cell::new(0),
+            table: RefCell::default(),
             backup: State::new(false),
             at: State::new(None),
             log: Log::default(),
@@ -1798,6 +1801,7 @@ impl Shop {
                             sorts: true,
                             ..TableColumn::new(key, name)
                         });
+                        shop.table.replace(rows.clone());
                         let picked = shop.picked.borrow().binding();
                         Table::new(columns.collect(), Rc::new(Numbers(rows)), picked)
                             .sorted(shop.by.binding())
@@ -2077,7 +2081,24 @@ fn fast_input_does_the_same_as_slow_input() {
         let before = if new { Picked::default() } else { before };
         let now = shop.picked.borrow().get();
         let chosen = first && table && now.lead == *row;
-        assert!(now == before || chosen, "{seed}: {now:?} for {label:?}");
+        // A shortcut can make a new table, and a row that is not in it is not selected any more.
+        let there = shop.table.borrow();
+        let still = |key: Option<Id>| key.filter(|key| there.contains(key));
+        let left = Picked {
+            keys: before
+                .keys
+                .iter()
+                .copied()
+                .filter(|key| there.contains(key))
+                .collect(),
+            lead: still(before.lead),
+            anchor: still(before.anchor),
+        };
+        let left = shortcut && now == left;
+        assert!(
+            now == before || left || chosen,
+            "{seed}: {now:?} for {label:?}"
+        );
         let sorted = shop.by.get();
         let named = match seen.spot {
             Some(seen::InTable::Column(name)) => sorted.is_some_and(|by| by.column == name),

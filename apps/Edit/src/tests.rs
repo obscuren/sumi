@@ -1172,3 +1172,23 @@ fn quit_during_save_waits_and_rechecks_the_current_revision() {
     }
     std::fs::remove_dir(dir).unwrap();
 }
+/// `cargo xtask editor-check` goes there with the same keys, and waits for the same pixel.
+#[test]
+fn new_view_is_three_steps_back_from_the_text() {
+    let (_ui, mut scene) = launch();
+    let ring = |scene: &mut Scene| {
+        let mut pixels = vec![0; 800 * 600];
+        let mut canvas =
+            kami::Canvas::new(&mut pixels, 800, 600, 800, 1, sumi_gfx::Format::Opaque).unwrap();
+        scene.paint(&mut canvas, true).unwrap();
+        // (540, 146) on the screen, in a window at (132, 140).
+        pixels[6 * 800 + 408] == 0xff5e5e5a
+    };
+    for _ in 0..3 {
+        assert!(!ring(&mut scene));
+        scene.key(kami::keys::TAB, mods::SHIFT, false);
+        scene.update(800, 600, 1).unwrap();
+    }
+    assert_eq!(scene.focused(), scene.id(700));
+    assert!(ring(&mut scene));
+}

@@ -707,8 +707,12 @@ call `Clipboard` or `Scene::window_focus`. In a guest,
 `cargo xtask test --boots`, `editor-check` and `applications-check` pass on both architectures.
 They type and click in Kami windows. `editor-check` also types right after a paste in Edit, before
 the desktop has answered, and compares the saved text. On x86_64 this failed in a Kami that does not
-wait; on ARM nobody has tried that. Its third part, a paste and then Ctrl+W, passed there too. It
-shows only that the question about unsaved changes comes and stays open. [`elements-check`](../../engineering/kami/element-checks.md)
+wait; on ARM nobody has tried that. Another part, a paste and then Ctrl+W, passed there too. It
+shows only that the question about unsaved changes comes and stays open. `editor-check` also sends
+Super+V with an empty clipboard, and Return and a letter at once, in the terminal and in Edit: the
+Return must do nothing. In the terminal more Returns follow until the desktop has refused the paste.
+And it types right after Detach, for the window behind. On a fast guest that
+passes also if `windowd` keeps no keys. [`elements-check`](../../engineering/kami/element-checks.md)
 uses a `Table` in the test app Print Shop by keys and by mouse: it scrolls, sorts and selects two rows.
 
 No step in these boots clicks while rows move or after a dropped picture, checks what several inputs

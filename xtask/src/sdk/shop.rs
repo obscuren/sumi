@@ -30,8 +30,10 @@ const DARK: [u8; 3] = [0x4a, 0x4a, 0x47];
 const QUIET: [u8; 3] = [0xb3, 0xb2, 0xad];
 /// The line around the element with the focus.
 const MARK: [u8; 3] = [0x5e, 0x5e, 0x5a];
-/// The paper of a terminal.
+/// The paper of a terminal, its letters, and a text between quotes in Fude.
 const TERMINAL: [u8; 3] = [0x32, 0x33, 0x32];
+const LETTER: [u8; 3] = [0xd3, 0xd2, 0xcd];
+const QUOTED: [u8; 3] = [0x9c, 0xbf, 0x84];
 /// Where a scroll bar is free, and behind selected text.
 const TRACK: [u8; 3] = [0xbd, 0xbc, 0xb7];
 
@@ -77,6 +79,14 @@ impl Place {
     /// The end of the table. The status bar is below it.
     fn bottom(&self) -> i32 {
         self.size.1 - 36
+    }
+    /// A point of the screen as one of the window. The terminal is at the same place on each screen.
+    fn point(&self, (x, y): Point) -> Point {
+        (x - self.origin.0, y - self.origin.1)
+    }
+    /// The terminal is on screen again. A window that filled the screen covered all of it.
+    fn terminal(&self) -> Look {
+        Colour(self.point((300, 400)), TERMINAL)
     }
     /// The page "Description" has more lines than fit, so it scrolls.
     fn scrolls(&self) -> bool {
@@ -152,13 +162,18 @@ fn drag(from: Point, to: Point) -> [Act; 5] {
     ]
 }
 
-/// Opens Print Shop with the launcher, and fills a large screen with it.
-fn open(place: &Place) -> Vec<Act> {
-    let mut acts = vec![pause(600)];
+/// Opens Print Shop with the launcher, and fills a large screen with it. The names are those of the
+/// pictures before that: the terminal, and the launcher.
+fn open(place: &Place, terminal: &'static str, launcher: &'static str) -> Vec<Act> {
+    let mut acts = vec![See(terminal, vec![place.terminal()])];
     acts.extend(acceptance::LAUNCHER.map(Do));
+    // The launcher is in the middle, and at 11 of 60 parts of the height. Its first row is chosen.
+    // While it looks for programs it has none, and Return only closes it.
+    let (width, height) = place.screen.unwrap_or((1280, 800));
+    let row = place.point((width as i32 / 2 - 40, height as i32 * 11 / 60 + 57));
     acts.extend([
         Do(Step::Type("print")),
-        pause(500),
+        See(launcher, vec![Colour(row, DARK)]),
         key("sendkey ret"),
         log("size=800x600 serial=1"),
         pause(300),
@@ -297,7 +312,7 @@ fn by_keys(place: &Place) -> Vec<Act> {
         ],
     ));
     // The name goes to the terminal, where a shell compares it.
-    let terminal = Colour((300 - place.origin.0, 400 - place.origin.1), TERMINAL);
+    let pasted = |colour| Colour(place.point((298, 183)), colour);
     acts.extend(keys("sendkey shift-tab", 6));
     acts.extend([
         key("sendkey home"),
@@ -307,18 +322,18 @@ fn by_keys(place: &Place) -> Vec<Act> {
             vec![Colour((12, 62), TRACK), Colour((80, 62), TRACK)],
         ),
         key("sendkey meta_l-c"),
-        // Nothing on screen says that the text was copied.
+        // Nothing says that the text was copied.
         pause(1500),
         key("sendkey meta_l-tab"),
-        See("keys-terminal", vec![terminal]),
+        See("keys-terminal", vec![place.terminal()]),
         Do(Step::Type("[ '")),
         key("sendkey meta_l-v"),
-        pause(1500),
+        // The `n` of "Ink". It turns green with the second quote.
+        See("keys-paste", vec![pasted(LETTER)]),
         Do(Step::Type(
             "' = 'Ink Works' ] && /sys/share/test/signal 310 210",
         )),
-        pause(1000),
-        See("keys-pasted", vec![terminal]),
+        See("keys-pasted", vec![place.terminal(), pasted(QUOTED)]),
         key("sendkey ret"),
         log("size=310x210 serial=1"),
         log("retired launch"),
@@ -522,14 +537,15 @@ fn walk(place: &Place) -> Vec<Act> {
         log("size=310x210 serial=1"),
         log("retired launch"),
     ];
-    acts.extend(open(place));
+    acts.extend(open(place, "terminal-first", "launcher-first"));
     acts.extend(by_keys(place));
     acts.extend(close(place, "keys-menu"));
-    acts.extend(open(place));
+    acts.extend(open(place, "terminal-second", "launcher-second"));
     acts.extend(by_mouse(place));
     acts.extend(close(place, "mouse-menu"));
-    // The desktop still opens a window. The terminal has the focus again, and it has asked for the
-    // text of its keys long ago, so nothing is typed too early.
+    // The desktop still opens a window. This is typed at once, on purpose: the window that closed
+    // covered all of the terminal on the large screen, and no picture has shown the terminal yet.
+    // What a person types right after a window closes has to arrive all the same. So never wait here.
     acts.extend([
         Do(Step::Type("/sys/share/test/signal 320 220\n")),
         log("size=320x220 serial=1"),
@@ -663,7 +679,7 @@ fn signal_in(root: &Path, guest: Guest, dir: &Path) -> Result<SysFile, String> {
 
 /// Boot a disposable desktop with Print Shop and `signal` in `/sys/share/test`, sign in as
 /// `shelltest` with a terminal in front, and run `steps`. The files `extra` are in `/sys` too, and
-/// `etc` in `/etc`. `seconds` is the limit for the whole boot.
+/// `etc` in `/etc`. `seconds` is the limit for the whole boot, and each step that waits has one too.
 pub(crate) fn boot(
     root: &Path,
     guest: Guest,
@@ -690,6 +706,7 @@ pub(crate) fn boot(
     kura::sync_sys(&disk, &sys, kura::now_ns())?;
     let mut script = acceptance::signed_in(desktop_memory::selected());
     script.extend_from_slice(steps);
+    let script = acceptance::limited(script);
     let started = std::time::Instant::now();
     acceptance::boot(root, &files, &script, seconds, &[])?;
     println!(
