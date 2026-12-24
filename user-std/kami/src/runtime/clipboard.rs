@@ -74,6 +74,9 @@ pub(super) enum Left {
     Nothing,
     /// The proof was for a drag, and is used up.
     Dragged,
+    /// The proof was that of a press that did nothing, as it came behind a lost paste. It is for
+    /// nothing else either.
+    Blind,
     /// Super+O or Super+S.
     Key(u16, Gesture),
     Close,
@@ -88,6 +91,8 @@ pub(super) struct Clipboard<D> {
     key: Option<u16>,
     /// Such a proof is of no use any more from then on.
     key_ends: u64,
+    /// The last press did nothing, see [`Left::Blind`].
+    blind: bool,
     /// The desktop owes an answer, also if nobody wants it any more.
     asked: bool,
     responder: Option<Responder>,
@@ -113,6 +118,7 @@ impl<D: Desktop> Clipboard<D> {
             focus: None,
             key: None,
             key_ends: 0,
+            blind: false,
             asked: false,
             responder: None,
             pastes: false,
@@ -279,7 +285,12 @@ impl<D: Desktop> Clipboard<D> {
                 if last_press.left_out || unseen {
                     self.cancel(scene)
                 }
+                // Its proof comes after this batch, maybe when the time to look is over.
+                if time.is_some() {
+                    self.blind = last_press.left_out
+                }
             }
+            Turn::Proof(_) if self.blind => return Ok(Left::Blind),
             Turn::Proof(g) if Some(g.epoch) == self.focus => return Ok(self.proof(g, scene, now)),
             Turn::Proof(_) | Turn::Lost => (),
         }

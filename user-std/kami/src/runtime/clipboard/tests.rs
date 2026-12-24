@@ -14,6 +14,7 @@ use sumi_proto::{
 mod cuts;
 mod lost;
 mod typing;
+mod views;
 
 const MS: u64 = 1_000_000;
 // Written out: a person notices if these change.
@@ -395,7 +396,7 @@ impl Rig {
             match left.unwrap() {
                 Left::Close => self.app.close(),
                 Left::Key(key, _) => self.log.borrow_mut().push(format!("key {key}")),
-                Left::Nothing | Left::Dragged => (),
+                Left::Nothing | Left::Dragged | Left::Blind => (),
             }
         }
     }

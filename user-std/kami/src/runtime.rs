@@ -22,6 +22,8 @@ use sumi_window::hold::is_press;
 mod menu_input;
 #[cfg(test)]
 mod pointer_input;
+#[cfg(any(test, target_os = "sumi"))]
+mod views;
 use super::*;
 use sumi_ui::{Step, semantics::ArgumentKind};
 
@@ -63,8 +65,11 @@ struct Closing {
     pending: Option<(Token, Rc<Cell<Vote>>)>,
 }
 
-/// A button may request a new view on the next UI turn. Requests
-/// coalesce and still require an unconsumed foreground gesture.
+/// A button or a command asks for a new view with this. The view opens for the press of the person
+/// that ran it, and one press opens at most one. The desktop accepts Return and the left mouse
+/// button, without a modifier, and Super+O if Kami has not opened the document picker with it. It
+/// refuses other keys. A request that no input made, such as one from a background job, opens
+/// nothing, also not at the next press.
 #[derive(Clone, Default)]
 pub struct WindowRequest(Rc<Cell<bool>>);
 impl WindowRequest {
@@ -247,6 +252,8 @@ impl App {
     /// Install a factory for additional independent views. The primary
     /// scene owns application lifetime and the close decision for shared
     /// documents. Closing an extra view destroys only that view.
+    /// A view opens only for a press in the main window, see [`WindowRequest`]. Nothing opens if
+    /// two are open, or if the desktop refuses.
     /// The factory gets a view slot (2 or 3) reused only after close.
     pub fn additional_window(
         self,
@@ -914,6 +921,7 @@ mod guest {
     use super::{
         clipboard::{COPY, CUT, Clipboard, Desktop, Left, OPEN, Turn},
         describing::{Asked, Describing, Shown, Target},
+        views::Views,
         *,
     };
     use std::os::sumi::{handle::IntoRawHandle, startup};
@@ -1014,7 +1022,7 @@ mod guest {
         connection: Connection,
         pub(super) events: background::Events,
         window_armed: bool,
-        gesture: Option<Gesture>,
+        pub(super) views: Views,
         picker: Option<sumi::lifecycle::activation::Picker>,
         pub(super) export: Option<ExportHandler>,
         publishing: Option<PendingCopy>,
@@ -1049,10 +1057,9 @@ mod guest {
         }
         pub(super) fn pump(&mut self, extra: Option<&Extra>, prepared: bool) {
             if let Some(extra) = extra
-                && extra.request.take()
+                && let Some(gesture) = self.views.take(clock_get())
                 && !prepared
                 && self.roots.len() < 2
-                && let Some(gesture) = self.gesture.take()
                 && let Some(key) = self.extra_key.checked_add(1)
                 && key != u64::MAX // Reserved for Inbox completions.
                 && let Ok((end, lease)) = self.connection.reserve_root(&gesture)
@@ -1183,11 +1190,12 @@ mod guest {
         ) -> Result<()> {
             match wire {
                 Wire::Focus(f) => {
-                    self.gesture = None;
+                    self.views.forget();
                     self.leave(scene, app)?;
                     self.clipboard.focus(f.focused.then_some(f.epoch), scene)
                 }
                 Wire::Activity(a) if a.main_visibility != sumi_proto::window::VISIBLE => {
+                    self.views.forget();
                     self.leave(scene, app)?
                 }
                 Wire::Text(_) => self.clipboard.cancel(scene),
@@ -1202,15 +1210,9 @@ mod guest {
             app: &mut Dispatcher<()>,
         ) -> Result<()> {
             let prepared = app.prepared();
-            match &turn {
-                Turn::Proof(g) if !prepared => self.gesture = Some(g.clone()),
-                Turn::Batch(b, ..) if exchange_press(&b.events).is_none() => (),
-                Turn::Lost => (),
-                _ => self.gesture = None,
-            }
-            match self.clipboard.turn(turn, scene, prepared, clock_get())? {
-                Left::Nothing => (),
-                Left::Dragged => self.gesture = None,
+            let act = |turn| self.clipboard.turn(turn, scene, prepared, clock_get());
+            match self.views.turn(turn, prepared, act)? {
+                Left::Nothing | Left::Dragged | Left::Blind => (),
                 Left::Close => app.close(),
                 Left::Key(OPEN, g) => {
                     if self.document.is_some()
@@ -1476,7 +1478,7 @@ mod guest {
                         connection,
                         events: background::Events::new()?,
                         window_armed: false,
-                        gesture: None,
+                        views: Views::default(),
                         picker: None,
                         export: None,
                         publishing: None,
@@ -1555,6 +1557,9 @@ fn run(
     let (mut broker, mut win, launch) = guest::start(title, size, document, services.0)?;
     if let Some(b) = broker.as_mut() {
         b.export = services.2;
+        if let Some(extra) = &services.1 {
+            b.views = views::Views::new(extra.request.clone())
+        }
         b.reader = services.4.clone();
     }
     let mut direct = if broker.is_none() && services.3.is_some() {

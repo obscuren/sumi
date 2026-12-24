@@ -37,6 +37,8 @@ sources:
   - user-std/kami/src/runtime/clipboard/tests/cuts.rs
   - user-std/kami/src/runtime/clipboard/tests/lost.rs
   - user-std/kami/src/runtime/clipboard/tests/typing.rs
+  - user-std/kami/src/runtime/clipboard/tests/views.rs
+  - user-std/kami/src/runtime/views.rs
   - user-std/kami/src/runtime/drag.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/lost.rs
@@ -333,6 +335,20 @@ kinds of things in it (`Turn`): a batch of input, the proof of a press, and the 
 window. The proof comes from the desktop right after the press. The app has to show it, once, to ask
 for the clipboard. After a copy, a cut or a paste nothing leaves the queue until the desktop has
 answered or the wait is over.
+
+**Another window of the app needs such a proof too** (`Views` in `runtime/views.rs`). A button acts
+at the press of a key, but at the release of the mouse. So with a key the app asks for the window in
+the turn before that of the proof, and with a click in a later one. A request therefore stays until
+the proof of its press is there. Only a request that is made during a turn of input counts. `Views`
+drops any other, or a job that ends could open a window with a press that was for something else.
+The desktop decides in the end (`Keyboard::issue` and `Keyboard::exchange` of `windowd`). Of the keys
+it accepts only a plain Return, and Super+O if the document picker has not used its proof.
+
+A press that did nothing behind a lost paste (see `Lost` below) has a proof too, and the desktop would
+accept it. So `Clipboard` remembers that press, and gives `Left::Blind` when its proof comes. `Views`
+then forgets the proof. Otherwise the release of a button that was pressed before the paste, or a turn
+of the wheel, could open a window with it. `Turn::Lost` is no input: `Views` counts no request from
+it, and forgets nothing.
 
 An example, with an answer that takes 40 ms:
 

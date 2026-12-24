@@ -1183,6 +1183,31 @@ driver/desktop/clients.rs beside it.
 the text of the code. **tested**, on the host; no host test runs the lines of
 windowd's and appd's run loops that call these, and no boot has a `windowd` that hangs.
 
+A Kami app opens another window only for a press in its main window, and shows the
+proof of that press for it. `windowd` accepts that of Return and of the left mouse
+button, both without a modifier, and that of Super+O if the document picker has not
+used it. One press opens at most one window. A request that input made waits for
+the proof of its press, as a key acts before its proof comes. It ends with the next
+press, with a new focus, when the window is hidden or closed, when a drag uses the
+proof, when the app is ready to end, and with the proof, 2 seconds after the press.
+A press that Kami holds back behind a clipboard press opens nothing if another
+document, or a wish that the app or the session ends, comes while it waits. One
+that is left out behind a lost paste (D7s) opens nothing, neither then nor later:
+its proof is for no other request either, such as that of the release of a button
+that was pressed before the paste. A request that no input made, such as one from
+background work, opens nothing, also not at the next press.
+
+*Where (another window):* `Views` in `user-std/kami/src/runtime/views.rs`;
+`Keyboard::issue` and `Keyboard::exchange` in `user-std/windowd/src/keyboard.rs`.
+
+*Checked by (another window):* the tests in
+`user-std/kami/src/runtime/clipboard/tests/views.rs`, such as
+`a_view_opens_for_a_key`, `a_request_without_a_press_opens_nothing`,
+`a_press_without_a_proof_opens_nothing`, `one_press_opens_one_view`,
+`a_press_behind_a_lost_paste_opens_nothing` and
+`the_proof_of_a_blind_press_is_for_nothing_else`. **tested**, on the host; no host
+test runs the lines of Kami's run loop that call `Views`.
+
 A Kami window describes itself only when asked, and an app answers only for
 a window of which something is on the screen. If it is minimised, on another
 desktop or wholly behind others, or while the screen is locked or shows a

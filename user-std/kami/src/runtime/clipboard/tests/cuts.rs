@@ -252,7 +252,7 @@ impl Known {
             match r.clip.turn(turn, &mut r.scene, prepared, r.now).unwrap() {
                 Left::Close => r.app.close(),
                 Left::Key(key, _) => r.log.borrow_mut().push(format!("key {key}")),
-                Left::Nothing | Left::Dragged => (),
+                Left::Nothing | Left::Dragged | Left::Blind => (),
             }
             assert!(!blind || r.log.borrow().len() == acts, "{:?}", r.log);
             self.look(r)

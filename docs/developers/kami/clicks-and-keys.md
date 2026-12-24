@@ -22,6 +22,8 @@ sources:
   - user-std/kami/src/runtime/clipboard/tests/cuts.rs
   - user-std/kami/src/runtime/clipboard/tests/lost.rs
   - user-std/kami/src/runtime/clipboard/tests/typing.rs
+  - user-std/kami/src/runtime/clipboard/tests/views.rs
+  - user-std/kami/src/runtime/views.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/drag.rs
   - user-std/kami/src/runtime/lost.rs
@@ -396,9 +398,32 @@ clipboard of that window alone, which answers at once.
 **The removal after a cut** is not done in the same cases, or if something else is selected by then.
 The text then stays in the window, and can be on the clipboard all the same.
 
-**Super+O, Super+S, a drag of text and another window that a click opens** are lost if another key
-or click comes before Kami has asked the desktop. After a copy, cut or paste these wait too, so
-there is more time for that.
+**Super+O, Super+S, a drag of text and another window that a click or a key opens** are lost if
+another key or click comes before Kami has asked the desktop. After a copy, cut or paste these wait
+too, so there is more time for that.
+
+**Another window** (`App::additional_window`) opens only for a press in the main window. Call
+`WindowRequest::open` in what the press runs, such as the handler of a button or a command. The
+desktop accepts these presses for it:
+
+- **Return** and the left mouse button, both without Ctrl, Shift, Alt or Super;
+- **Super+O**, unless Kami has opened the document picker with it.
+
+So Space on a button, or any other shortcut, opens no window. A request that no input made, such as
+one from background work that ends, is dropped, also if somebody presses something right after it. One
+press opens at most one window. The request is lost too if one of these happens before Kami has asked
+the desktop:
+
+- Another key or click comes.
+- Somebody closes the window, or it loses the focus or is hidden.
+- The app is ready to end.
+- The press starts a drag.
+- 2 seconds have passed since the press, such as when the mouse button was down for so long.
+
+A press that waits behind a copy, a cut or a paste also opens no window if, while it waits, the window
+gets another document, the app is asked to quit, or the session to end. Nor does one that does nothing
+because it came behind a paste that got no text, see above. Later input opens no window with it either,
+such as the release of a button that was pressed before the paste.
 
 **Text that is dropped on the window** is lost if one of these happens before it comes:
 
