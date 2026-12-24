@@ -1525,9 +1525,19 @@ fn resynchronise_after_a_missed_publication() {
     let mut s = sample();
     let mut mirror = Mirror::new(s.surface);
     assert!(mirror.replace(s.clone()).is_ok());
-    assert_eq!(mirror.replace(s.clone()), Err(Error::Stale));
     s.revision = 4;
     assert_eq!(mirror.replace(s.clone()), Ok(true));
+    // Only places and the focus differ then.
+    s.nodes[0].bounds = None;
+    s.nodes.truncate(1);
+    assert_eq!(mirror.replace(s.clone()), Ok(false));
+    assert_eq!(mirror.current(), Some(&s));
+    let mut old = s.clone();
+    old.revision = 3;
+    assert_eq!(mirror.replace(old), Err(Error::Stale));
+    assert_eq!(mirror.current(), Some(&s));
+    s.revision = 5;
+    assert_eq!(mirror.replace(s.clone()), Ok(false));
     s.surface.window += 1;
     assert_eq!(mirror.replace(s), Err(Error::Stale));
 }

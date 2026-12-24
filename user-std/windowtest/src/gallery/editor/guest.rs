@@ -103,7 +103,7 @@ pub fn run() -> Result<(), Status> {
     let mut dirty = true;
     let mut action = None;
     let mut click = None;
-    let mut revision = 0;
+    let mut published = None;
 
     let mut ready = false;
     let mut applied = false;
@@ -263,9 +263,11 @@ pub fn run() -> Result<(), Status> {
                                 }
                             }
                             let snap = publisher.publish(&editor.tree).map_err(|_| BAD_MESSAGE)?;
-                            if snap.revision != revision {
+                            // The focus does not raise the revision, but readers follow it.
+                            let now = Some((snap.revision, editor.tree.focused()));
+                            if published != now {
                                 send(Message::Publish(snap.clone()))?;
-                                revision = snap.revision
+                                published = now
                             }
                             if !ready {
                                 send(Message::Ready)?;

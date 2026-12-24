@@ -3,6 +3,7 @@
 pub mod document;
 pub use document::DocumentApp;
 mod describe;
+pub use describe::Selected;
 mod menu;
 mod runtime;
 mod state;
@@ -10,14 +11,19 @@ mod view;
 pub use menu::{Menu, MenuKey, MenuRow};
 pub use runtime::{App, Background, CloseReply, Export, WindowRequest};
 pub use state::{Binding, State};
-use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    sync::Arc,
+};
 pub use sumi_gfx::{Canvas, Color, Rect, appearance::Snapshot as Environment};
 use sumi_gfx::{appearance::Appearance, text::Text as Fonts};
 pub use sumi_ui::{
     Direction, Edit, Id, Status,
     command::{Command, Reject, Schema, Shortcut, Spec},
     semantics,
-    semantics::{Drawn, Thing},
+    semantics::{Drawn, Effect, Item, Thing},
 };
 use sumi_ui::{Kind, Node, Tree};
 pub use view::*;
@@ -145,6 +151,11 @@ pub struct Scene {
     history: BTreeMap<Id, History>,
     clipboard: String,
     commands: sumi_ui::command::Commands,
+    /// The commands that are described, in the order of the app, with the kinds of the arguments
+    /// of their actions.
+    exported: Vec<(Command, Vec<semantics::ArgumentKind>)>,
+    /// What was logged and is still wrong, so that it is not logged each time.
+    mistakes: BTreeSet<String>,
     popup: Option<menu::Popup>,
     redraw: bool,
     command_press: Option<menu::Press>,
@@ -169,6 +180,8 @@ impl Scene {
             history: BTreeMap::new(),
             clipboard: String::new(),
             commands: menu::defaults(),
+            exported: Vec::new(),
+            mistakes: BTreeSet::new(),
             popup: None,
             redraw: false,
             command_press: None,

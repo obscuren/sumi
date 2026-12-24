@@ -574,7 +574,8 @@ pub(super) fn exercise(log: Handle, view: Handle, parent: Handle) -> Check<()> {
         let sender = authenticate(session, editor.owner, &stamp).map_err(err)?;
         match m {
             Publish(s) => {
-                require(s.surface == surface && s.revision > revision)?;
+                // It stays the same if only the focus moved.
+                require(s.surface == surface && s.revision >= revision)?;
                 revision = s.revision;
                 let field = s
                     .nodes

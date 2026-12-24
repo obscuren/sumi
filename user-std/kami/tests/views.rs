@@ -684,9 +684,13 @@ fn a_menu_keeps_the_wheel_from_what_is_behind_it() -> kami::Result<()> {
 mod describing {
     use super::*;
     use kami::{
-        Drawn, Thing,
-        semantics::{Node, Position, Role, Snapshot, Surface, state, text as printed},
+        Drawn, Effect, Item, Reject, Schema, Selected, Spec, Thing,
+        semantics::{
+            ArgumentKind, FOCUS, Node, PRESS, Position, Role, Snapshot, Subject, Surface, state,
+            text as printed,
+        },
     };
+    use sumi::action::{Caller, Method, Type};
     const WINDOW: Surface = Surface {
         session: 1,
         generation: 2,
@@ -1311,5 +1315,640 @@ mod describing {
             Button::new("Save", || {}).shows(|| panic!("a button shows its label"))
         });
         assert_eq!(contents(&mut scene), "contents:\n  button \"Save\"\n");
+    }
+
+    fn text(key: u64, text: &str) -> Option<Selected> {
+        Some(Selected::Text {
+            key,
+            total: text.len() as u64,
+            text: text.into(),
+        })
+    }
+    fn order(key: u64, name: &str) -> Item {
+        Item {
+            key,
+            thing: Some(thing(name)),
+            cells: vec![],
+        }
+    }
+    fn method(name: &str, arguments: Vec<Type>) -> Method {
+        Method {
+            name: name.into(),
+            arguments,
+            result: Type::Unit,
+            policy: Caller::Private,
+        }
+    }
+    fn spec(id: &str, label: &str) -> Spec {
+        Spec::new(Command::Custom(id.into()), label, Schema::None).unwrap()
+    }
+    /// As an app does it: a method, and a command of the same name that explains it.
+    fn with_paid(build: impl Fn() -> View + 'static) -> App {
+        let paid = spec("shop.paid", "Mark as paid");
+        let paid = paid.explain("Marks the selected orders as paid.", Effect::Changes, true);
+        App::new("Shop")
+            .export(method("paid", vec![]), |_| None)
+            .unwrap()
+            .window("Orders", move |_| build())
+            .command(paid.unwrap().exported("paid").unwrap())
+            .unwrap()
+    }
+    fn paid() -> Command {
+        Command::Custom("shop.paid".into())
+    }
+    fn click(scene: &mut Scene, key: u64) {
+        let r = scene.tree().bounds(scene.id(key).unwrap()).unwrap();
+        for down in [true, false] {
+            scene.pointer(r.x + 5, r.y + 5, false, down).unwrap()
+        }
+    }
+
+    #[test]
+    fn scrolling_moving_and_focus_keep_the_revision() {
+        let share = State::new(500);
+        let at = share.clone();
+        let name = State::new("North Paper".to_owned());
+        let mut scene = window((360, 200), move || {
+            let rows = (0..50).map(|i| (100 + i, format!("Order {i}")));
+            let list = FileTree::new(rows.collect(), State::new(vec![101]).binding());
+            let texts = (0..50).map(|i| Text::new(format!("Row {i}")));
+            Column::new((
+                TextEditor::new(name.binding()).key(1),
+                Button::new("Save", || {}).key(2),
+                Split::at(
+                    (
+                        list.key(3),
+                        Scroll::new(texts.collect::<Vec<_>>()).key(4).label("Page"),
+                    ),
+                    at.binding(),
+                )
+                .key(5),
+            ))
+        });
+        scene.focus(scene.id(3).unwrap()).unwrap();
+        let first = describe(&mut scene);
+        assert_eq!(first.revision, 1);
+        let mut last = first.clone();
+        for step in 0..8 {
+            match step {
+                0 | 1 => {
+                    let r = scene.tree().bounds(scene.id(3 + step).unwrap()).unwrap();
+                    scene.wheel(r.x + 5, r.y + 5, 5).unwrap()
+                }
+                2 => scene.wheel(300, 190, 500).unwrap(),
+                3 => share.set(200),
+                4 => drop(scene.update(500, 300, 1).unwrap()),
+                5 => scene.focus(scene.id(1).unwrap()).unwrap(),
+                6 => scene.edit(Edit::Move(Direction::Home, false)).unwrap(),
+                _ => click(&mut scene, 2),
+            }
+            let now = describe(&mut scene);
+            if step != 6 {
+                assert_ne!(now, last, "{step} changed nothing");
+            }
+            assert_eq!(now.revision, 1, "{step}");
+            last = now
+        }
+    }
+    #[test]
+    fn selection_content_and_commands_raise_it() {
+        let name = State::new("a".to_owned());
+        let picked = State::new(vec![1]);
+        let sent = State::new(false);
+        let open = State::new("2026".to_owned());
+        let (field, rows, done, folder) =
+            (name.clone(), picked.clone(), sent.clone(), open.clone());
+        let mut app = with_paid(move || {
+            let list = vec![(1, "Ink".into()), (2, "Paper".into())];
+            let done = done.clone();
+            Column::new((
+                TextEditor::new(field.binding()).key(1),
+                FileTree::new(list, rows.binding()).key(2),
+                Checkbox::new("Sent", done.binding()),
+            ))
+            .on_command(paid(), move |_| !done.get(), |_| {})
+            .open_thing(thing(&folder.get()))
+        });
+        let scene = app.scene().unwrap();
+        scene.update(300, 300, 1).unwrap();
+        scene.focus(scene.id(2).unwrap()).unwrap();
+        let mut last = describe(scene).revision;
+        for step in 0..7 {
+            match step {
+                0 => name.set("b".into()),
+                1 => picked.set(vec![2]),
+                2 => picked.set(vec![1, 2]),
+                3 => picked.set(vec![]),
+                4 => {
+                    scene.focus(scene.id(1).unwrap()).unwrap();
+                    scene.edit(Edit::SelectAll).unwrap()
+                }
+                // The checkbox and the command, at once.
+                5 => sent.set(true),
+                _ => open.set("2027".into()),
+            }
+            assert_eq!(describe(scene).revision, last + 1, "{step}");
+            last += 1;
+            assert_eq!(describe(scene).revision, last, "{step}");
+        }
+    }
+    #[test]
+    fn a_password_or_private_part_does_not_raise_it() {
+        let (a, b) = (State::new("a".to_owned()), State::new("b".to_owned()));
+        let what = State::new(0);
+        let picked = State::new(vec![]);
+        let (one, now, rows) = (a.clone(), what.clone(), picked.clone());
+        let mut scene = window((360, 400), move || {
+            let n = now.get();
+            let status = Text::status("Paid", if n == 1 { Status::Error } else { Status::Ok });
+            let editor = TextEditor::new(if n == 2 { &b } else { &one }.binding());
+            let list = FileTree::new(vec![(1, "Margin".into())], rows.binding());
+            let grown = (0..20 * u64::from(n == 4)).map(|_| Text::new("margin"));
+            Column::new((
+                Password::new(1, "Pin").describe(format!("{n}")),
+                status.private(),
+                editor.key(2).private(),
+                Text::new("x").key(if n == 3 { 51 } else { 50 }).private(),
+                Column::new((list.key(3), Column::new(grown.collect::<Vec<_>>()))).private(),
+                Button::new("Save", || {}).key(4),
+            ))
+        });
+        assert_eq!(describe(&mut scene).revision, 1);
+        for i in [1, 2, 3, 4, 0] {
+            what.set(i);
+            assert_eq!(describe(&mut scene).revision, 1, "{i}");
+        }
+        picked.set(vec![1]);
+        assert_eq!(describe(&mut scene).revision, 1);
+        for key in [1, 2, 3, 4] {
+            scene.focus(scene.id(key).unwrap()).unwrap();
+            if key < 3 {
+                for edit in [Edit::Insert("7731"), Edit::Preedit("x"), Edit::SelectAll] {
+                    scene.edit(edit).unwrap();
+                    assert_eq!(describe(&mut scene).revision, 1, "{key}");
+                }
+            }
+            assert_eq!(describe(&mut scene).revision, 1, "{key}");
+        }
+        assert_eq!(a.get(), "a7731");
+    }
+    /// The subject stays what it was in the open part, whatever is done in the private one.
+    #[test]
+    fn a_selection_in_a_private_part_is_no_subject() {
+        for open in [false, true] {
+            let mut scene = window((360, 400), move || {
+                let list = |key: u64, name: &str| {
+                    let rows = vec![(1, name.to_owned())];
+                    let list = FileTree::new(rows, State::new(vec![1]).binding());
+                    list.key(key).label("Lines")
+                };
+                let margin = State::new("41 percent".to_owned());
+                let inside =
+                    Column::new((list(2, "Margin"), TextEditor::new(margin.binding()).key(3)));
+                Scroll::new(Column::new((list(1, "Ink"), inside.private())))
+            });
+            if open {
+                scene.focus(scene.id(1).unwrap()).unwrap();
+            }
+            let before = describe(&mut scene);
+            assert_eq!(before.subject != Subject::Nothing, open);
+            for key in [2, 3, 2] {
+                click(&mut scene, key);
+                if key == 3 {
+                    scene.edit(Edit::SelectAll).unwrap();
+                }
+                let s = describe(&mut scene);
+                assert_eq!((&s.subject, s.revision), (&before.subject, 1), "{key}");
+            }
+            let all = format!("{:?}", describe(&mut scene));
+            assert!(!all.contains("Margin") && !all.contains("41"));
+        }
+    }
+    #[test]
+    fn a_subject_that_names_a_hidden_node_is_dropped() {
+        let says = State::new(None);
+        let now = says.clone();
+        let mut scene = window((360, 400), move || {
+            let now = now.clone();
+            let field =
+                |key, text: &str| TextEditor::new(State::new(text.to_owned()).binding()).key(key);
+            Column::new((
+                Password::new(1, "Pin"),
+                Column::new((field(2, "41"), field(9, "41")))
+                    .key(3)
+                    .private(),
+                field(4, "North").autofocus(true),
+                Row::new((field(5, "a"), field(9, "b"))),
+            ))
+            .subject(move || now.get())
+        });
+        scene.edit(Edit::SelectAll).unwrap();
+        // Nothing from the app: Kami decides.
+        let own = describe(&mut scene);
+        assert!(matches!(&own.subject, Subject::Text { text, .. } if text == "North"));
+        says.set(text(5, "margin"));
+        let open = describe(&mut scene);
+        assert!(matches!(&open.subject, Subject::Text { text, .. } if text == "margin"));
+        // The password, what is in the private part, the part, one that is not there, and one
+        // that is there twice. Kami's own choice does not come back either.
+        for (i, key) in [1, 2, 3, 77, 9].into_iter().enumerate() {
+            says.set(text(key, "margin"));
+            let s = describe(&mut scene);
+            assert_eq!(s.subject, Subject::Nothing, "{key}");
+            assert!(!format!("{s:?}").contains("margin"));
+            // Nor does the revision tell which it was, or that it changed.
+            assert_eq!(s.revision, open.revision + 1, "{i}");
+            says.set(text(key, "41"));
+            assert_eq!(describe(&mut scene), s);
+        }
+    }
+    #[test]
+    fn an_open_folder_stays_with_a_selection() {
+        let picked = State::new(false);
+        let now = picked.clone();
+        let mut scene = window((300, 200), move || {
+            let now = now.clone();
+            let items = vec![order(2, "1042"), order(3, "1043")];
+            FileTree::new(vec![(2, "a".into())], State::new(vec![]).binding())
+                .key(1)
+                .open_thing(Thing {
+                    kind: "folder".into(),
+                    name: "Orders 2026".into(),
+                    ..Thing::default()
+                })
+                .subject(move || {
+                    now.get().then(|| Selected::Items {
+                        key: 1,
+                        total: 5,
+                        items: items.clone(),
+                    })
+                })
+        });
+        let head = |scene: &mut Scene| printed("Shop", "Orders", &describe(scene)).head;
+        assert_eq!(
+            head(&mut scene),
+            "window \"Orders\" of app \"Shop\"\nopen: \"folder\" \"Orders 2026\"\n\
+             selected: nothing\ncommands: none\n"
+        );
+        picked.set(true);
+        assert_eq!(
+            head(&mut scene),
+            "window \"Orders\" of app \"Shop\"\nopen: \"folder\" \"Orders 2026\"\n\
+             selected: 5 of 1\n  \"order\" \"1042\", type \"text/x-order\"\n  \
+             \"order\" \"1043\", type \"text/x-order\"\n  (3 more not given)\ncommands: none\n"
+        );
+    }
+    /// Only the root view speaks for the window.
+    #[test]
+    fn what_another_view_says_of_the_window_is_ignored() {
+        let mut scene = window((300, 200), || {
+            let field = TextEditor::new(State::new("a".to_owned()).binding()).key(1);
+            Column::new(
+                field
+                    .open_thing(thing("1042"))
+                    .subject(|| panic!("nobody may ask")),
+            )
+        });
+        let s = describe(&mut scene);
+        assert_eq!((s.open, s.subject), (None, Subject::Nothing));
+    }
+    #[test]
+    fn a_command_that_is_not_exported_is_not_described() {
+        let told = spec("shop.print", "Print").explain("Prints it.", Effect::Shows, false);
+        let mut app = App::new("Shop")
+            .export(method("print", vec![]), |_| None)
+            .unwrap()
+            .window("Orders", |_| Text::new("x"))
+            .command(spec("shop.paid", "Mark as paid"))
+            .unwrap()
+            .command(told.unwrap())
+            .unwrap();
+        let scene = app.scene().unwrap();
+        assert!(matches!(scene.describe(WINDOW), Err(kami::Error::NoWindow)));
+        scene.update(300, 200, 1).unwrap();
+        let s = describe(scene);
+        assert_eq!((s.commands, s.more_commands), (vec![], 0));
+        assert!(App::new("No window").scene().is_none());
+    }
+    #[test]
+    fn an_exported_command_needs_its_method() {
+        let told = |action: &str, names: &[&str]| {
+            let id = format!("shop.{action}-{}", names.len());
+            let first = spec(&id, "A").explain("Does it.", Effect::Shows, false);
+            let first = first.unwrap().exported(action).unwrap();
+            names
+                .iter()
+                .fold(first, |spec, n| spec.argument(n).unwrap())
+        };
+        let app = || {
+            let many = vec![Type::Integer; 9];
+            App::new("Shop")
+                .export(method("rename", vec![Type::String]), |_| None)
+                .unwrap()
+                .export(method("many", many), |_| None)
+                .unwrap()
+                .window("Orders", |_| Text::new("x"))
+        };
+        let refused = |spec| app().command(spec).err() == Some(Reject::Invalid);
+        assert!(refused(told("paid", &[])));
+        assert!(refused(told("rename", &[])));
+        assert!(refused(told("rename", &["name", "place"])));
+        // A description has room for 8 arguments, so nobody could name all of these.
+        let names = ["1", "2", "3", "4", "5", "6", "7", "8"];
+        assert!(refused(told("many", &names)));
+        assert!(!refused(told("rename", &["name"])));
+        // Of two commands for one action a reader could not tell which is meant.
+        let again = spec("shop.again", "B").explain("Does it.", Effect::Shows, false);
+        let again = again.unwrap().argument("name").unwrap().exported("rename");
+        let one = app().command(told("rename", &["name"])).unwrap();
+        assert_eq!(one.command(again.unwrap()).err(), Some(Reject::Invalid));
+        // The method has to be there before.
+        let late = App::new("Shop").window("Orders", |_| Text::new("x"));
+        assert!(late.command(told("rename", &["name"])).is_err());
+        // A window alone knows no methods.
+        let mut scene = window((300, 200), || Text::new("x"));
+        let alone = scene.register(told("rename", &["name"]));
+        assert_eq!(alone, Err(Reject::Invalid));
+        assert_eq!(scene.register(spec("shop.rename-1", "A")), Ok(()));
+    }
+    #[test]
+    fn a_described_command_has_the_actions_name() {
+        let kinds = vec![Type::String, Type::Integer, Type::Boolean];
+        let rename = spec("shop.new-name", "Rename...")
+            .explain("Gives the order another name.", Effect::Changes, true)
+            .and_then(|s| s.exported("rename"))
+            .and_then(|s| s.argument("name")?.argument("copies")?.argument("notify"));
+        let trash = spec("shop.trash", "Delete").explain("Deletes it.", Effect::Deletes, false);
+        let mut app = App::new("Shop")
+            .export(method("rename", kinds), |_| None)
+            .unwrap()
+            .export(method("bin", vec![]), |_| None)
+            .unwrap()
+            .window("Orders", |_| Text::new("x"))
+            .command(rename.unwrap())
+            .unwrap()
+            .command(trash.unwrap().exported("bin").unwrap())
+            .unwrap();
+        let scene = app.scene().unwrap();
+        scene.update(300, 200, 1).unwrap();
+        let s = describe(scene);
+        let kinds: Vec<_> = s.commands[0].arguments.iter().map(|a| a.1).collect();
+        use ArgumentKind::{Flag, Number, Text as Words};
+        assert_eq!(kinds, [Words, Number, Flag]);
+        assert_eq!(
+            printed("Shop", "Orders", &s).head,
+            "window \"Orders\" of app \"Shop\"\nselected: nothing\ncommands:\n  \
+             \"rename\" \"Rename...\": changes, can be undone, needs text \"name\", \
+             needs number \"copies\", needs yes or no \"notify\". \
+             \"Gives the order another name.\"\n  \
+             \"bin\" \"Delete\": deletes, cannot be undone. \"Deletes it.\"\n"
+        );
+    }
+    /// Whether the command would do something now, which menus show too.
+    #[test]
+    fn a_command_is_possible_if_what_is_selected_takes_it() {
+        let picked = State::new(vec![]);
+        let rows = picked.clone();
+        let mut app = with_paid(move || {
+            let list = |rows: &State<Vec<u64>>| {
+                let list = FileTree::new(vec![(1, "Ink".into())], rows.binding());
+                list.on_command(paid(), |item| item.is_some(), |_| {})
+            };
+            Column::new((
+                list(&rows).key(1),
+                Button::new("Save", || {}).key(2),
+                // Neither of these says that something could be done.
+                list(&State::new(vec![1])).key(3).private(),
+                Password::new(4, "Pin").on_command(paid(), |_| true, |_| {}),
+            ))
+        });
+        let scene = app.scene().unwrap();
+        scene.update(300, 400, 1).unwrap();
+        let mut last = 1;
+        for (selected, keys) in [
+            (false, [1, 2, 3, 4]),
+            (true, [1, 2, 3, 4]),
+            (false, [4, 3, 2, 1]),
+        ] {
+            picked.set(if selected { vec![1] } else { vec![] });
+            let first = describe(scene).revision;
+            assert!(first >= last);
+            for key in keys {
+                scene.focus(scene.id(key).unwrap()).unwrap();
+                let s = describe(scene);
+                assert_eq!(s.commands[0].enabled, selected, "{key}");
+                // The subject may come with the first focus. A command follows no focus.
+                last = s.revision;
+            }
+            assert!(last <= first + 1);
+        }
+        // One that no view takes is the app's own, and can always be asked for.
+        let mut app = with_paid(|| Text::new("x"));
+        let scene = app.scene().unwrap();
+        scene.update(300, 400, 1).unwrap();
+        assert!(describe(scene).commands[0].enabled);
+    }
+    /// Nothing is selected, so any view that can do it is enough.
+    #[test]
+    fn a_command_is_possible_if_any_view_can_do_it() {
+        for (first, second) in [(true, false), (false, true), (false, false), (true, true)] {
+            let mut app = with_paid(move || {
+                let takes = |yes| Text::new("x").on_command(paid(), move |_| yes, |_| {});
+                Column::new((takes(first), takes(second)))
+            });
+            let scene = app.scene().unwrap();
+            scene.update(300, 200, 1).unwrap();
+            let s = describe(scene);
+            assert_eq!(s.commands[0].enabled, first || second);
+        }
+    }
+    #[test]
+    fn a_button_does_not_take_the_subject() {
+        let mut scene = window((300, 300), || {
+            let rows = vec![(1, "Ink".into()), (2, "Paper".into())];
+            Column::new((
+                FileTree::new(rows, State::new(vec![2]).binding())
+                    .key(1)
+                    .label("Orders"),
+                Button::new("Save", || {}).key(2),
+                Checkbox::new("Sent", State::new(false).binding()).key(3),
+            ))
+        });
+        scene.focus(scene.id(1).unwrap()).unwrap();
+        let before = describe(&mut scene).subject;
+        let Subject::Items { total, items, .. } = &before else {
+            panic!("no items")
+        };
+        assert_eq!((*total, items.len(), items[0].key), (1, 1, 2));
+        assert_eq!(items[0].cells, [("Orders".into(), "Paper".into())]);
+        for key in [2, 3] {
+            click(&mut scene, key);
+            assert_eq!(scene.focused(), scene.id(key));
+            assert_eq!(describe(&mut scene).subject, before);
+        }
+    }
+    #[test]
+    fn a_private_drawing_still_gets_the_first_focus() {
+        let mut scene = window((300, 200), || {
+            let drawing = Drawing::new("Margins", |_, _| {}).on_key(|_, _, _| true);
+            Column::new((Text::new("x"), drawing.key(1).private()))
+        });
+        assert!(scene.focused().is_some());
+        assert_eq!(scene.focused(), scene.id(1));
+        assert!(describe(&mut scene).nodes.iter().all(|n| !n.focused));
+    }
+    /// The same words mean something else in another order.
+    #[test]
+    fn swapped_elements_raise_the_revision_and_sorted_rows_do_not() {
+        let (swap, sort) = (State::new(false), State::new(false));
+        let (swapped, sorted) = (swap.clone(), sort.clone());
+        let mut scene = window((300, 400), move || {
+            let (a, b) = if swapped.get() { (2, 1) } else { (1, 2) };
+            let name = |key| Text::new(if key == 1 { "A" } else { "B" }).key(key);
+            let mut rows = vec![(1, "Ink".into()), (2, "Paper".into())];
+            if sorted.get() {
+                rows.reverse()
+            }
+            Column::new((
+                Text::new("To delete").key(3),
+                name(a),
+                Text::new("To keep").key(4),
+                name(b),
+                FileTree::new(rows, State::new(vec![]).binding()).key(5),
+            ))
+        });
+        assert_eq!(describe(&mut scene).revision, 1);
+        sort.set(true);
+        assert_eq!(describe(&mut scene).revision, 1);
+        swap.set(true);
+        assert_eq!(describe(&mut scene).revision, 2);
+    }
+    #[test]
+    fn another_word_that_reads_the_same_raises_the_revision() {
+        for by_app in [false, true] {
+            let note = State::new("ink and ink".to_owned());
+            let mut scene = window((300, 200), move || {
+                let field = TextEditor::new(note.binding()).key(1).autofocus(true);
+                Column::new(field).subject(move || if by_app { text(1, "ink") } else { None })
+            });
+            let mut select = |first: bool| {
+                use Direction::{End, Home, Left, Right};
+                let from = if first { Home } else { End };
+                scene.edit(Edit::Move(from, false)).unwrap();
+                for _ in 0..3 {
+                    let to = if first { Right } else { Left };
+                    scene.edit(Edit::Move(to, true)).unwrap()
+                }
+                let s = describe(&mut scene);
+                assert!(matches!(s.subject, Subject::Text { total: 3, .. }));
+                s.revision
+            };
+            assert_eq!(select(true), 1);
+            assert_eq!(select(false), 2, "{by_app}");
+        }
+    }
+    /// Two orders are selected, then a sentence in the note beside them.
+    #[test]
+    fn this_is_where_the_person_selected_later() {
+        let note = State::new("Pay soon.".to_owned());
+        let search = State::new("ink".to_owned());
+        let title = State::new("a".to_owned());
+        let shown = title.clone();
+        let mut scene = window((300, 400), move || {
+            let rows = vec![(1, "Ink".into()), (2, "Paper".into())];
+            Column::new((
+                Text::new(shown.get()),
+                FileTree::new(rows, State::new(vec![1, 2]).binding()).key(1),
+                TextEditor::new(note.binding()).key(2),
+                TextEditor::new(search.binding()).key(3),
+                Password::new(4, "Pin"),
+                Column::new(Button::new("x", || {}).key(5)).key(6).private(),
+            ))
+        });
+        let is_text = |scene: &mut Scene| match describe(scene).subject {
+            Subject::Text { text, .. } => {
+                assert_eq!(text, "Pay soon.");
+                true
+            }
+            Subject::Items { total, .. } => {
+                assert_eq!(total, 2);
+                false
+            }
+            Subject::Nothing => panic!("nothing is selected"),
+        };
+        scene.focus(scene.id(1).unwrap()).unwrap();
+        assert!(!is_text(&mut scene));
+        scene.focus(scene.id(2).unwrap()).unwrap();
+        // The person has selected nothing here yet.
+        assert!(!is_text(&mut scene));
+        scene.edit(Edit::SelectAll).unwrap();
+        assert!(is_text(&mut scene));
+        // Which of them was later stays, also when the window is built again.
+        scene.focus(scene.id(4).unwrap()).unwrap();
+        title.set("b".into());
+        assert!(is_text(&mut scene));
+        scene.focus(scene.id(1).unwrap()).unwrap();
+        scene.focus(scene.id(5).unwrap()).unwrap();
+        title.set("c".into());
+        assert!(!is_text(&mut scene));
+        // Typing in the field for searching leaves the orders selected.
+        scene.focus(scene.id(3).unwrap()).unwrap();
+        scene.edit(Edit::Insert("p")).unwrap();
+        assert!(!is_text(&mut scene));
+    }
+    #[test]
+    fn the_subject_is_asked_for_only_on_request() {
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = asked.clone();
+        let mut scene = window((300, 200), move || {
+            let count = count.clone();
+            let field = TextEditor::new(State::new("a".to_owned()).binding());
+            field.key(1).autofocus(true).subject(move || {
+                count.set(count.get() + 1);
+                None
+            })
+        });
+        scene.edit(Edit::Insert("b")).unwrap();
+        scene.update(400, 200, 1).unwrap();
+        assert_eq!(asked.get(), 0);
+        describe(&mut scene);
+        assert_eq!(asked.get(), 1);
+    }
+    #[test]
+    fn a_private_window_says_nothing_of_itself_as_a_whole() {
+        let mut app = with_paid(|| {
+            let field = TextEditor::new(State::new("41 percent".to_owned()).binding());
+            Column::new(field.key(1))
+                .private()
+                .open_thing(thing("1042"))
+                .subject(|| panic!("nobody may ask"))
+                .on_command(paid(), |_| panic!("nobody may ask"), |_| {})
+        });
+        let scene = app.scene().unwrap();
+        scene.update(300, 200, 1).unwrap();
+        scene.focus(scene.id(1).unwrap()).unwrap();
+        scene.edit(Edit::SelectAll).unwrap();
+        let s = describe(scene);
+        assert_eq!((s.open, s.subject), (None, Subject::Nothing));
+        assert_eq!(
+            (s.commands, s.more_commands, s.cut_short),
+            (vec![], 0, false)
+        );
+    }
+    /// The numbers that the subject and a request use are those of the nodes, not of the app.
+    #[test]
+    fn a_request_finds_the_element_by_its_number() {
+        let mut scene = window((300, 200), || {
+            Column::new((
+                Column::new(Text::new("41 percent")).private(),
+                Button::new("Save", || {}).key(5),
+            ))
+        });
+        let s = describe(&mut scene);
+        let save = node(&s, "Save").id;
+        assert_ne!(Some(save), scene.id(5));
+        for action in [PRESS, FOCUS] {
+            assert!(s.validate(s.request(save, action).unwrap()).is_ok());
+        }
     }
 }

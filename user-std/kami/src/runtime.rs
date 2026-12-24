@@ -7,7 +7,7 @@ mod menu_input;
 #[cfg(test)]
 mod pointer_input;
 use super::*;
-use sumi_ui::Step;
+use sumi_ui::{Step, semantics::ArgumentKind};
 
 type Observer = Box<dyn FnMut(&sumi::lifecycle::Event<()>)>;
 
@@ -243,14 +243,59 @@ impl App {
         self.window = Some((title.into(), Scene::new(build)));
         self
     }
-    /// Register an application command before the first view evaluation.
+    /// Register an application command before the first view evaluation. One that is
+    /// [`exported`](Spec::exported) needs its method before: [`export`](Self::export) that first.
+    /// It is [`Reject::Invalid`] if there is no such method, if the command names another number
+    /// of arguments, or if another command already stands for that method.
+    ///
+    /// ```
+    /// use kami::{Effect, Schema, Spec, prelude::*};
+    /// # use kami::semantics::{Surface, text};
+    /// use sumi::action::{Caller, Method, Type};
+    /// # let window = Surface { session: 1, generation: 1, window: 1 };
+    /// let paid = Command::Custom("shop.paid".into());
+    /// let method = Method {
+    ///     name: "paid".into(),
+    ///     arguments: vec![],
+    ///     result: Type::Unit,
+    ///     policy: Caller::Private,
+    /// };
+    /// let spec = Spec::new(paid, "Mark as paid", Schema::None)?
+    ///     .explain("Marks the open order as paid.", Effect::Changes, true)?
+    ///     .exported("paid")?;
+    /// let mut app = App::new("Shop")
+    ///     .export(method, |_| None)?
+    ///     .window("Order", |_| Text::new("Order 1042"))
+    ///     .command(spec)?;
+    /// let scene = app.scene().unwrap();
+    /// scene.update(400, 300, 1).unwrap();
+    /// assert_eq!(
+    ///     text("Shop", "Order", &scene.describe(window).unwrap()).head,
+    ///     "window \"Order\" of app \"Shop\"\nselected: nothing\ncommands:\n  \
+    ///      \"paid\" \"Mark as paid\": changes, can be undone. \"Marks the open order as paid.\"\n",
+    /// );
+    /// # Ok::<(), kami::Reject>(())
+    /// ```
     pub fn command(mut self, spec: Spec) -> std::result::Result<Self, Reject> {
-        self.window
-            .as_mut()
-            .ok_or(Reject::Invalid)?
-            .1
-            .register(spec)?;
+        let (_, scene) = self.window.as_mut().ok_or(Reject::Invalid)?;
+        let Some(action) = spec.action() else {
+            scene.register(spec)?;
+            return Ok(self);
+        };
+        let mut methods = self.exports.0.iter().map(|(method, _)| method);
+        let method = methods.find(|m| m.name == action).ok_or(Reject::Invalid)?;
+        let kinds = method.arguments.iter().map(|kind| match kind {
+            Type::String => Ok(ArgumentKind::Text),
+            Type::Integer => Ok(ArgumentKind::Number),
+            Type::Boolean => Ok(ArgumentKind::Flag),
+            _ => Err(Reject::Invalid),
+        });
+        scene.register_exported(spec, kinds.collect::<std::result::Result<_, _>>()?)?;
         Ok(self)
+    }
+    /// The main window with its commands, for the app's own tests. They run without a desktop.
+    pub fn scene(&mut self) -> Option<&mut Scene> {
+        self.window.as_mut().map(|(_, scene)| scene)
     }
     pub fn run(self) -> Result<()> {
         let (title, scene) = self.window.ok_or(Error::NoWindow)?;

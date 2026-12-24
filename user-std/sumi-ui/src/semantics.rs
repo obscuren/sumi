@@ -4,13 +4,18 @@
 //! Of a private part and a password field nothing is collected beyond what
 //! `sumi_exchange::semantics` lets them say. It checks that once more.
 use super::{Id, Kind, Status, Tree, layout::clip};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    hash::{BuildHasher, Hash, RandomState},
+    ops::Range,
+};
+pub use sumi_exchange::Error;
+use sumi_exchange::Result;
 pub use sumi_exchange::semantics::{
     ArgumentKind, Assembler, Bounds, COMMANDS, CommandNote, Effect, FOCUS, Item, NODES, Node, PART,
     PARTS, PRESS, Position, Request, Role, SELECT, SUBJECT, Snapshot, Subject, Surface, Synthetic,
     TOTAL, Thing, quoted, state, text,
 };
-use sumi_exchange::{Error, Result};
 
 /// One part of what an app draws itself, such as a bar of a chart.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -37,8 +42,20 @@ pub struct About {
     /// What a drawing shows.
     pub parts: Vec<Drawn>,
 }
+/// What an app says of its window as a whole.
+#[derive(Default)]
+pub struct Whole {
+    /// The open document or folder.
+    pub open: Option<Thing>,
+    /// What is selected. Its node is a number of [`Names`]. Without it the window's own list or
+    /// field decides, as [`Tree::selected_in`] says.
+    pub subject: Option<Subject>,
+    pub commands: Vec<CommandNote>,
+}
 /// How many parts of one drawing are given, so that it leaves room for the rest of the window.
 const DRAWN: usize = 256;
+/// How many selected rows are given, which is as many as a description takes.
+const PICKED: usize = 64;
 /// The numbers of the elements in the descriptions of one window. The ids would not do: they count
 /// up over all elements, so they would tell how much there is in a private part.
 ///
@@ -50,22 +67,119 @@ pub struct Names {
     last: u32,
     /// What the last description listed.
     told: BTreeMap<Id, u64>,
+    /// Counts the descriptions with another content than the one before.
+    revision: u64,
+    /// The sum of the last content, and what it is made with.
+    content: u64,
+    keys: RandomState,
 }
 impl Default for Names {
     fn default() -> Self {
         Self {
             last: 1,
             told: BTreeMap::new(),
+            revision: 0,
+            content: 0,
+            keys: RandomState::new(),
         }
     }
 }
 impl Names {
-    /// The element that has this number in the last description. A private part, a row and a part
-    /// of a drawing are none, as nothing can be done with them.
+    /// The element that has this number. A private part, a row and a part of a drawing are none, as
+    /// nothing can be done with them.
+    ///
+    /// It also knows elements that the last description had no room for. Before anything is done
+    /// for a reader, ask the snapshot whether it lists the number, as [`Snapshot::validate`] does.
     pub fn element(&self, number: u64) -> Option<Id> {
         let mut told = self.told.iter();
         told.find_map(|(&id, &n)| (n == number).then_some(id))
     }
+    /// The number of this element. One in a private part has none, and neither has a private part
+    /// itself.
+    pub fn number(&self, element: Id) -> Option<u64> {
+        self.told.get(&element).copied()
+    }
+    fn revise(&mut self, content: Content) -> Result<u64> {
+        if self.revision == 0 || content.sum != self.content {
+            self.revision = self.revision.checked_add(1).ok_or(Error::TooLarge)?;
+            self.content = content.sum
+        }
+        Ok(self.revision)
+    }
+}
+/// What counts for the revision, as one number that is another one if any of it changes. It holds
+/// all that a window may tell, also what is out of sight and what a description has no room for, so
+/// that scrolling and another size change nothing. Its parts are added in no order, so neither
+/// does sorting. Nothing of a private part or a password gets into it.
+///
+/// Who chooses the texts, such as the names of files, must not find others with the same sum. So
+/// it is made with random keys, which are other ones for each window.
+struct Content {
+    sum: u64,
+    keys: RandomState,
+}
+impl Content {
+    fn new(keys: RandomState) -> Self {
+        Self { sum: 0, keys }
+    }
+    fn add(&mut self, what: impl Hash) {
+        self.sum = self.sum.wrapping_add(self.keys.hash_one(what))
+    }
+    /// A node with its whole texts, which it does not have itself if it is out of sight. Its place
+    /// and size, its focus and how rows are sorted do not count.
+    fn node(&mut self, n: &Node, label: &str, value: Option<&str>) {
+        let states = n.states & !(state::SORTED_UP | state::SORTED_DOWN);
+        let thing = words(&n.thing);
+        let said = (&n.description, thing, states, n.enabled, n.rows);
+        self.add(("node", n.id, n.role as u8, label, value, said))
+    }
+    fn rows(&mut self, n: &super::Node, number: u64) {
+        for (key, label) in &n.rows {
+            self.add(("row", number, key, label, n.is_selected(*key)))
+        }
+    }
+    fn parts(&mut self, parts: &[Drawn], number: u64) {
+        for p in parts {
+            let what = (&p.label, &p.value, p.selected, words(&p.thing));
+            self.add(("part", number, p.key, what))
+        }
+    }
+    /// What is in an element, in order. A button means something else beside another text.
+    fn order(&mut self, of: u64, numbers: &[u64]) {
+        self.add(("order", of, numbers))
+    }
+    /// Of a private part only that it is there. Its place among the others does not count.
+    fn private(&mut self, number: u64) {
+        self.add(("private", number))
+    }
+    /// With `own` it is from a list or field of the window. The selected rows of a list count
+    /// already, and which of many are given depends on their order. `place` is where in a field
+    /// the selection is, as the same word can be there twice.
+    fn subject(&mut self, subject: &Subject, own: bool, place: Option<Range<usize>>) {
+        match subject {
+            Subject::Nothing => {}
+            Subject::Items { node, total, items } => {
+                self.add(("items", node, total));
+                for i in items.iter().filter(|_| !own) {
+                    self.add(("item", i.key, words(&i.thing), &i.cells))
+                }
+            }
+            Subject::Text { node, text, total } => self.add(("text", node, total, text, place)),
+        }
+    }
+    fn open_and_commands(&mut self, open: &Option<Thing>, commands: &[CommandNote]) {
+        self.add(("open", words(open)));
+        for (at, c) in commands.iter().enumerate() {
+            let arguments = c.arguments.iter().map(|(name, kind)| (name, *kind as u8));
+            let does = (&c.what, c.effect as u8, c.undo, c.enabled);
+            let how = (arguments.collect::<Vec<_>>(), does);
+            self.add(("command", at, &c.id, &c.label, how))
+        }
+    }
+}
+fn words(thing: &Option<Thing>) -> Option<[&str; 3]> {
+    let t = thing.as_ref()?;
+    Some([&t.kind, &t.media, &t.name])
 }
 /// What is in node `of` without being an element with a number.
 fn within(of: u64, at: usize) -> u64 {
@@ -77,6 +191,8 @@ pub struct Publisher {
     last: Option<Snapshot>,
 }
 impl Publisher {
+    /// It belongs to one window, as the numbers and the revisions go on from one description to
+    /// the next.
     pub fn new(surface: Surface) -> Self {
         Self {
             names: Names::default(),
@@ -85,15 +201,9 @@ impl Publisher {
         }
     }
     pub fn publish(&mut self, tree: &Tree) -> Result<&Snapshot> {
-        let mut next = tree.describe(&mut self.names, self.surface, |_| About::default())?;
-        if let Some(old) = &self.last {
-            next.revision = old.revision;
-            if next != *old {
-                next.revision = old.revision.checked_add(1).ok_or(Error::Stale)?
-            }
-        }
-        self.last = Some(next);
-        Ok(self.last.as_ref().unwrap())
+        let (about, whole) = (|_| About::default(), |_: &Names| Whole::default());
+        let next = tree.describe(&mut self.names, self.surface, about, whole)?;
+        Ok(self.last.insert(next))
     }
     /// Give the focus, or return the element that is to be pressed, for the application's ordinary
     /// command path. It cannot serve as physical input or a fresh consent gesture.
@@ -103,10 +213,10 @@ impl Publisher {
             return Err(Error::Denied);
         }
         last.validate(action.request)?;
-        let current = tree.describe(&mut self.names, self.surface, |_| About::default())?;
-        if current.nodes != last.nodes {
-            return Err(Error::Stale);
-        }
+        let (about, whole) = (|_| About::default(), |_: &Names| Whole::default());
+        let current = tree.describe(&mut self.names, self.surface, about, whole)?;
+        // The window may have changed since. Where things are now does not matter.
+        current.validate(action.request).map_err(|_| Error::Stale)?;
         let id = self.names.element(action.request.node);
         let id = id.ok_or(Error::Stale)?;
         match action.request.action {
@@ -180,6 +290,7 @@ struct Collector<'a, F> {
     /// The numbers of the description before.
     before: BTreeMap<Id, u64>,
     nodes: Vec<Node>,
+    content: Content,
     /// Less is given than there is, and the nodes do not show it.
     cut: bool,
 }
@@ -201,6 +312,7 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
     fn window(&mut self) -> Result<()> {
         let root = &self.tree.nodes[&self.tree.root];
         if root.visible && root.private {
+            self.content.private(1);
             self.nodes.push(Node::private(1, None, role(root.kind)))
         } else if root.visible {
             self.element(root.id, None)?
@@ -210,17 +322,21 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
     /// Of a private part nobody looks further, so nothing of it can get into the description.
     fn children(&mut self, of: &super::Node, number: u64) -> Result<()> {
         let mut private = 0;
+        let mut order = Vec::new();
         for id in &of.children {
             let child = &self.tree.nodes[id];
             if child.visible && child.private {
                 let id = within(number, private);
                 private += 1;
+                self.content.private(id);
                 self.nodes
                     .push(Node::private(id, Some(number), role(child.kind)))
             } else if child.visible {
-                self.element(*id, Some(number))?
+                self.element(*id, Some(number))?;
+                order.extend(self.names.number(*id))
             }
         }
+        self.content.order(number, &order);
         Ok(())
     }
     /// One that is on, and not private.
@@ -260,6 +376,7 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
         let mut inside = Vec::new();
         match n.kind {
             Kind::Secret => {
+                self.content.node(&node, &n.label, None);
                 self.nodes.push(node);
                 return Ok(());
             }
@@ -292,10 +409,12 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
             }
             Kind::List | Kind::Menu => {
                 node.rows = Some(n.rows.len() as u64);
+                self.content.rows(n, node.id);
                 inside = rows(n, &node)
             }
             Kind::Canvas => {
                 self.cut |= about.parts.len() > DRAWN;
+                self.content.parts(&about.parts, node.id);
                 inside = parts(about.parts, &node)
             }
             Kind::Scroll => {
@@ -313,6 +432,8 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
         }
         node.description = about.description;
         node.thing = about.thing;
+        let value = tree.value(id).or(node.value.as_deref());
+        self.content.node(&node, &n.label, value);
         let number = node.id;
         self.nodes.push(node);
         self.nodes.append(&mut inside);
@@ -369,7 +490,15 @@ fn part(of: &Node, at: usize) -> Node {
 impl Tree {
     /// What this window says of itself now, after a layout. `names` belongs to this window alone.
     /// `about` gives what the app adds to an element. It is not called for a private part or what
-    /// is in one, and of a password field it can only say that it is required.
+    /// is in one, and of a password field it can only say that it is required. `whole` gives what
+    /// it says of the window, when all elements have their numbers. What it selected in a private
+    /// part, in a password field or in nothing that is told is no subject.
+    ///
+    /// The revision goes up if the content differs from the last description that `names` was used
+    /// for: texts, states, things, rows, the order of elements, the open thing, the subject or the
+    /// commands. Of a selected text in a field it also counts where in the field that is. It stays
+    /// for places on the screen, sizes, scrolling and the order of rows, and for all that is
+    /// private. A focus move counts only if it changes the subject.
     ///
     /// What is out of sight comes after what is on screen, and its texts are only counted.
     pub fn describe(
@@ -377,32 +506,126 @@ impl Tree {
         names: &mut Names,
         surface: Surface,
         about: impl Fn(Id) -> About,
+        whole: impl FnOnce(&Names) -> Whole,
     ) -> Result<Snapshot> {
         if self.needs_layout {
             return Err(Error::Stale);
         }
-        let (nodes, cut) = self.nodes(names, about)?;
+        let (nodes, mut content, cut) = self.nodes(names, about)?;
+        // If all of it is private, so is what the app says of it.
+        let private = self.nodes[&self.root].private;
+        let Whole {
+            open,
+            subject,
+            commands,
+        } = if private {
+            Whole::default()
+        } else {
+            whole(names)
+        };
+        let own = subject.is_none();
+        let subject = match subject {
+            None => self.selected(names),
+            // Dropped before it counts, as a revision that goes up would tell of it too.
+            Some(Subject::Items { node, .. } | Subject::Text { node, .. })
+                if !names.element(node).is_some_and(|id| self.tells(names, id)) =>
+            {
+                Subject::Nothing
+            }
+            Some(subject) => subject,
+        };
+        let place = match &subject {
+            Subject::Text { node, .. } => names.element(*node),
+            _ => None,
+        };
+        let place = place.and_then(|id| self.selected_range(id));
+        content.subject(&subject, own, place);
+        content.open_and_commands(&open, &commands);
         let mut snapshot = Snapshot {
             nodes,
-            ..Snapshot::new(surface, 1)
+            open,
+            subject,
+            commands,
+            ..Snapshot::new(surface, names.revise(content)?)
         };
+        // `fit` must not hear yet that something is missing: it would take a node that is not
+        // listed for one that was cut away.
         snapshot.fit();
         snapshot.cut_short |= cut;
         snapshot.check()?;
         Ok(snapshot)
     }
-    /// Also whether less is given than there is.
-    fn nodes(&self, names: &mut Names, about: impl Fn(Id) -> About) -> Result<(Vec<Node>, bool)> {
+    /// Whether a description tells more of this element than that it is there: it is no password
+    /// field, and neither private nor in a private part.
+    pub fn tells(&self, names: &Names, id: Id) -> bool {
+        let secret = |n: &super::Node| n.kind == Kind::Secret;
+        names.number(id).is_some() && !self.nodes.get(&id).is_none_or(secret)
+    }
+    /// The element whose selection "this" is, if the app does not say so itself. Of the list and
+    /// the field that last had the focus it is the later one, or if nothing is selected in that,
+    /// the other one.
+    pub fn selected_in(&self, names: &Names) -> Option<Id> {
+        let list = self.last_list.filter(|id| self.tells(names, *id));
+        let list = list.filter(|id| {
+            let n = &self.nodes[id];
+            n.rows.iter().any(|(key, _)| n.is_selected(*key))
+        });
+        let field = self.last_field.filter(|id| self.tells(names, *id));
+        let field = field.filter(|id| self.selection(*id).is_some());
+        if self.field_later {
+            field.or(list)
+        } else {
+            list.or(field)
+        }
+    }
+    /// What is selected there. Nothing can be in a list or a field, so what this gives cannot
+    /// repeat a private part.
+    fn selected(&self, names: &Names) -> Subject {
+        let Some((id, node)) = self.selected_in(names).and_then(|id| {
+            let number = names.number(id)?;
+            Some((id, number))
+        }) else {
+            return Subject::Nothing;
+        };
+        if let Some(text) = self.selection(id) {
+            return Subject::Text {
+                node,
+                total: text.len() as u64,
+                text: text.to_owned(),
+            };
+        }
+        let n = &self.nodes[&id];
+        let picked = || n.rows.iter().filter(|(key, _)| n.is_selected(*key));
+        // A row is one cell, and the list is its column.
+        let item = |(key, label): &(Id, std::rc::Rc<str>)| Item {
+            key: *key,
+            thing: None,
+            cells: vec![(n.label.to_string(), label.to_string())],
+        };
+        Subject::Items {
+            node,
+            total: picked().count() as u64,
+            items: picked().take(PICKED).map(item).collect(),
+        }
+    }
+    /// Also what counts of them, and whether less is given than there is.
+    fn nodes(
+        &self,
+        names: &mut Names,
+        about: impl Fn(Id) -> About,
+    ) -> Result<(Vec<Node>, Content, bool)> {
+        let content = Content::new(names.keys.clone());
         let mut all = Collector {
             tree: self,
             about,
             before: std::mem::take(&mut names.told),
             names,
             nodes: Vec::new(),
+            content,
             cut: false,
         };
         all.window()?;
-        Ok((all.nodes, all.cut))
+        Ok((all.nodes, all.content, all.cut))
     }
 }
 impl Tree {
@@ -605,9 +828,18 @@ mod tests {
         tree.layout(w, h, 1, &Appearance::new(1).snapshot())
             .unwrap()
     }
+    /// An app that says nothing of the window as a whole.
+    fn nothing(_: &Names) -> Whole {
+        Whole::default()
+    }
     fn described(tree: &Tree) -> Snapshot {
-        tree.describe(&mut Names::default(), SURFACE, |_| About::default())
-            .unwrap()
+        tree.describe(
+            &mut Names::default(),
+            SURFACE,
+            |_| About::default(),
+            nothing,
+        )
+        .unwrap()
     }
     fn contents(s: &Snapshot) -> String {
         s.check().unwrap();
@@ -633,8 +865,12 @@ mod tests {
                 (1, Widget::new(7, Kind::List).label("Prices").private(true)),
                 (1, Widget::new(8, Kind::Canvas).label("Sums").private(true)),
                 (1, Widget::new(9, Kind::Secret).private(true).label("Pin")),
+                (1, Widget::new(10, Kind::List).label("Costs").private(true)),
+                (1, Widget::new(11, Kind::Label).label("Loss").private(true)),
             ],
         );
+        // One that is off is not told at all, and takes no place among the others.
+        t.show(10, false).unwrap();
         t.items(7, &[(1, "41 percent")]).unwrap();
         t.set_value(4, "41").unwrap();
         t.focus(2).unwrap();
@@ -654,9 +890,10 @@ mod tests {
             }
         };
         let mut names = Names::default();
-        let (nodes, cut) = t.nodes(&mut names, about).unwrap();
+        let (nodes, _, cut) = t.nodes(&mut names, about).unwrap();
         assert!(!cut);
         let r = t.bounds(2).unwrap();
+        assert_eq!(names.element(1 << 32 | 1), None);
         let password = Node {
             bounds: Some(Bounds {
                 x: r.x as u32,
@@ -679,6 +916,7 @@ mod tests {
                 private(2, Role::List),
                 private(3, Role::Canvas),
                 private(4, Role::Secret),
+                private(5, Role::Text),
             ]
         );
         assert_eq!(names.told, BTreeMap::from([(1, 1), (2, 2)]));
@@ -888,7 +1126,7 @@ mod tests {
         );
         let mut numbers = |t: &mut Tree| {
             lay_out(t, (300, 300));
-            let s = t.describe(&mut names, SURFACE, |_| About::default());
+            let s = t.describe(&mut names, SURFACE, |_| About::default(), nothing);
             let numbers: Vec<_> = s.unwrap().nodes.iter().map(|n| n.id).collect();
             let elements = numbers
                 .iter()
@@ -920,12 +1158,12 @@ mod tests {
         names.last = u32::MAX - 1;
         t.add(1, Widget::new(70, Kind::Button)).unwrap();
         lay_out(&mut t, (300, 300));
-        let s = t.describe(&mut names, SURFACE, |_| About::default());
+        let s = t.describe(&mut names, SURFACE, |_| About::default(), nothing);
         assert_eq!(s.unwrap().nodes.last().unwrap().id, u32::MAX.into());
         t.add(1, Widget::new(80, Kind::Button)).unwrap();
         lay_out(&mut t, (300, 300));
         for _ in 0..2 {
-            let s = t.describe(&mut names, SURFACE, |_| About::default());
+            let s = t.describe(&mut names, SURFACE, |_| About::default(), nothing);
             assert_eq!(s, Err(Error::TooLarge));
         }
     }
@@ -937,8 +1175,23 @@ mod tests {
             [(1, Widget::new(2, Kind::Button).label("Save"))],
         );
         t.nodes.get_mut(&1).unwrap().private = true;
-        let s = described(&t);
+        let mut names = Names::default();
+        let mut told = |name: &str| {
+            let whole = |_: &Names| Whole {
+                open: Some(Thing {
+                    kind: "folder".into(),
+                    name: name.into(),
+                    ..Thing::default()
+                }),
+                ..Whole::default()
+            };
+            t.describe(&mut names, SURFACE, |_| About::default(), whole)
+                .unwrap()
+        };
+        let s = told("Margins");
         assert_eq!(s.nodes, [Node::private(1, None, Role::Group)]);
+        assert_eq!(s.open, None);
+        assert_eq!(told("Sums"), s);
     }
     #[test]
     fn a_request_reaches_the_element_behind_the_number() {
@@ -966,6 +1219,16 @@ mod tests {
         assert_eq!(p.receive(&mut t, press), Ok(Some(9)));
         assert_eq!(p.receive(&mut t, focus), Ok(None));
         assert_eq!(t.focused(), Some(9));
+        // The focus, another size of the window and scrolling do not make it stale.
+        lay_out(&mut t, (200, 90));
+        assert_eq!(p.receive(&mut t, press), Ok(Some(9)));
+        // Another text does, also before it was published.
+        t.set_label(2, "Delete all").unwrap();
+        lay_out(&mut t, (200, 90));
+        for _ in 0..2 {
+            assert_eq!(p.receive(&mut t, press), Err(Error::Stale));
+        }
+        assert_eq!(p.publish(&t).unwrap().revision, 2);
     }
     #[test]
     fn a_state_that_an_element_cannot_have_is_not_said() {
@@ -986,7 +1249,10 @@ mod tests {
             ..About::default()
         };
         assert_eq!(
-            contents(&t.describe(&mut Names::default(), SURFACE, about).unwrap()),
+            contents(
+                &t.describe(&mut Names::default(), SURFACE, about, nothing)
+                    .unwrap()
+            ),
             "contents:\n  group, busy\n    text \"Text\", busy\n    \
              field \"Field\", busy, required, read only, empty\n    \
              button \"Button\", busy\n    checkbox \"Checkbox\", off, busy, required\n"
@@ -1015,12 +1281,505 @@ mod tests {
             ..About::default()
         };
         assert_eq!(
-            t.describe(&mut Names::default(), SURFACE, about)
+            t.describe(&mut Names::default(), SURFACE, about, nothing)
                 .unwrap()
                 .nodes
                 .len(),
             2
         );
+        // One that is not listed uses up no number.
+        let t = tree(
+            (300, 100),
+            [
+                (1, Widget::new(2, Kind::Label)),
+                (1, Widget::new(3, Kind::Button).label("Save")),
+            ],
+        );
+        assert_eq!(node(&described(&t), 2).label, "Save");
+    }
+    #[test]
+    fn a_part_of_a_drawing_out_of_sight_has_its_value_counted() {
+        let t = tree(
+            (300, 100),
+            [
+                (1, Widget::new(2, Kind::Scroll).grow(1)),
+                (2, Widget::new(3, Kind::Canvas).min(10, 1_000)),
+                (2, Widget::new(4, Kind::Canvas).label("Weeks")),
+            ],
+        );
+        let about = |id| About {
+            parts: vec![Drawn {
+                label: "Week 1".into(),
+                value: Some("120 euro".into()),
+                ..Drawn::default()
+            }]
+            .into_iter()
+            .filter(|_| id == 4)
+            .collect(),
+            ..About::default()
+        };
+        let s = t.describe(&mut Names::default(), SURFACE, about, nothing);
+        let s = s.unwrap();
+        let part = s.nodes.iter().find(|n| n.label == "Week 1").unwrap();
+        assert_eq!((part.bounds, &part.value, part.more), (None, &None, 8));
+        assert!(s.cut_short);
+    }
+    /// A list and a field that are open to all, and the same in a private part.
+    fn two_of_each() -> Tree {
+        let mut t = tree(
+            (300, 400),
+            [
+                (1, Widget::new(10, Kind::List).label("Orders")),
+                (1, Widget::new(11, Kind::Field).label("Name")),
+                (1, Widget::new(12, Kind::Button).label("Save")),
+                (1, Widget::new(13, Kind::Secret).label("Pin")),
+                (1, Widget::new(14, Kind::Column).private(true)),
+                (14, Widget::new(15, Kind::List).label("Costs")),
+                (14, Widget::new(16, Kind::Field).label("Margin")),
+            ],
+        );
+        for id in [10, 15] {
+            t.items(id, &[(7, "Ink"), (8, "Paper"), (9, "Glue")])
+                .unwrap();
+        }
+        for id in [11, 16] {
+            t.set_value(id, "North Paper").unwrap();
+        }
+        lay_out(&mut t, (300, 400));
+        t
+    }
+    fn item(key: u64, text: &str) -> Item {
+        Item {
+            key,
+            thing: None,
+            cells: vec![("Orders".into(), text.into())],
+        }
+    }
+    #[test]
+    fn the_subject_is_in_the_list_or_field_that_last_had_the_focus() {
+        let mut t = two_of_each();
+        let mut names = Names::default();
+        let mut subject = |t: &Tree| {
+            let s = t
+                .describe(&mut names, SURFACE, |_| About::default(), nothing)
+                .unwrap();
+            assert_eq!(s.check(), Ok(()));
+            s.subject
+        };
+        // What is selected in a list counts from when the person was there.
+        t.highlight(10, &[9, 7, 44]).unwrap();
+        assert_eq!(subject(&t), Subject::Nothing);
+        t.focus(11).unwrap();
+        assert_eq!(subject(&t), Subject::Nothing);
+        t.edit(crate::Edit::SelectAll).unwrap();
+        let text = Subject::Text {
+            node: 3,
+            text: "North Paper".into(),
+            total: 11,
+        };
+        assert_eq!(subject(&t), text);
+        t.focus(10).unwrap();
+        // In the order of the rows, without the one that is gone.
+        let items = Subject::Items {
+            node: 2,
+            total: 2,
+            items: vec![item(7, "Ink"), item(9, "Glue")],
+        };
+        assert_eq!(subject(&t), items);
+        // The later one counts. If nothing is selected there, as in a field for searching, the
+        // other one does.
+        t.focus(11).unwrap();
+        assert_eq!(subject(&t), text);
+        t.edit(crate::Edit::Move(crate::Direction::End, false))
+            .unwrap();
+        assert_eq!(subject(&t), items);
+        t.edit(crate::Edit::SelectAll).unwrap();
+        assert_eq!(subject(&t), text);
+        t.focus(10).unwrap();
+        t.highlight(10, &[]).unwrap();
+        assert_eq!(subject(&t), text);
+        t.remove(11).unwrap();
+        lay_out(&mut t, (300, 400));
+        assert_eq!(subject(&t), Subject::Nothing);
+    }
+    #[test]
+    fn a_later_focus_on_a_button_or_what_is_hidden_does_not_count() {
+        for last in [10, 11] {
+            let mut t = two_of_each();
+            t.highlight(10, &[7]).unwrap();
+            t.focus(11).unwrap();
+            t.edit(crate::Edit::SelectAll).unwrap();
+            t.focus(10).unwrap();
+            t.focus(last).unwrap();
+            let mut names = Names::default();
+            let mut told = |t: &Tree| {
+                let s = t.describe(&mut names, SURFACE, |_| About::default(), nothing);
+                let s = s.unwrap();
+                (s.revision, s.subject)
+            };
+            let before = told(&t);
+            assert_eq!(matches!(before.1, Subject::Text { .. }), last == 11);
+            // A button, the password, and a list and a field in the private part.
+            for id in [12, 13, 15, 16, 15] {
+                t.focus(id).unwrap();
+                if id == 13 {
+                    t.edit(crate::Edit::Insert("7731")).unwrap();
+                }
+                if [13, 16].contains(&id) {
+                    t.edit(crate::Edit::SelectAll).unwrap();
+                }
+                if id == 15 {
+                    t.highlight(15, &[8]).unwrap();
+                }
+                assert_eq!(told(&t), before, "{last} {id}");
+            }
+        }
+    }
+    #[test]
+    fn a_selection_that_became_private_is_no_subject_and_hides_no_other() {
+        let mut t = two_of_each();
+        t.focus(11).unwrap();
+        t.edit(crate::Edit::SelectAll).unwrap();
+        t.highlight(10, &[7]).unwrap();
+        t.focus(10).unwrap();
+        assert!(matches!(described(&t).subject, Subject::Items { .. }));
+        t.nodes.get_mut(&10).unwrap().private = true;
+        assert!(matches!(described(&t).subject, Subject::Text { .. }));
+        t.nodes.get_mut(&11).unwrap().private = true;
+        assert_eq!(described(&t).subject, Subject::Nothing);
+    }
+    #[test]
+    fn many_selected_rows_are_counted_and_the_first_given() {
+        let mut t = two_of_each();
+        let rows: Vec<_> = (1..=5_000).map(|i| (i, "Order")).collect();
+        t.items(10, &rows).unwrap();
+        let keys: Vec<_> = (1..=5_000).collect();
+        t.highlight(10, &keys).unwrap();
+        lay_out(&mut t, (300, 400));
+        t.focus(10).unwrap();
+        let s = described(&t);
+        assert_eq!(s.check(), Ok(()));
+        let Subject::Items { total, items, .. } = s.subject else {
+            panic!("no items")
+        };
+        assert_eq!((total, items.len()), (5_000, 64));
+        assert!(items.iter().zip(1..).all(|(item, key)| item.key == key));
+        assert!(s.cut_short);
+    }
+    /// The app may be wrong. That less is given than there is must not let such a node through.
+    #[test]
+    fn a_subject_without_an_open_element_is_dropped() {
+        let t = two_of_each();
+        let private = 1 << 32 | 1;
+        for many in [1, DRAWN + 1] {
+            let about = |id| About {
+                parts: vec![Drawn::default(); if id == 12 { many } else { 0 }],
+                ..About::default()
+            };
+            // The password, the private part, a row, the app's own id of an element, and none.
+            for node in [5, private, 2 << 32 | 1, 11, 99, 0, u64::MAX] {
+                let mut names = Names::default();
+                let mut told = |text: &str| {
+                    let text = text.to_owned();
+                    let whole = |_: &Names| Whole {
+                        subject: Some(Subject::Text {
+                            node,
+                            total: 4,
+                            text,
+                        }),
+                        ..Whole::default()
+                    };
+                    t.describe(&mut names, SURFACE, about, whole).unwrap()
+                };
+                let s = told("7731");
+                assert_eq!(s.subject, Subject::Nothing, "{node}");
+                // Nor does it show in the revision.
+                assert_eq!(told("41"), s, "{node}");
+            }
+        }
+    }
+    /// Each description of `t`, and by how much its revision went up.
+    fn risen(names: &mut Names, t: &Tree) -> u64 {
+        let before = names.revision;
+        let s = t.describe(names, SURFACE, |_| About::default(), nothing);
+        s.unwrap().revision - before
+    }
+    #[test]
+    fn a_first_description_has_revision_1() {
+        assert_eq!(risen(&mut Names::default(), &two_of_each()), 1);
+        assert_eq!(described(&two_of_each()).revision, 1);
+    }
+    #[test]
+    fn what_is_out_of_sight_counts_and_where_it_is_does_not() {
+        let mut t = tree(
+            (300, 100),
+            [
+                (1, Widget::new(2, Kind::Scroll).grow(1)),
+                (2, Widget::new(3, Kind::Label).label("Orders")),
+                (2, Widget::new(4, Kind::Canvas).min(10, 1_000)),
+                (2, Widget::new(5, Kind::Label).label("Total")),
+                (2, Widget::new(6, Kind::Field).label("Name")),
+                (2, Widget::new(7, Kind::List).label("Lines")),
+            ],
+        );
+        t.set_value(6, "a").unwrap();
+        let rows: Vec<_> = (1..=40).map(|i| (i, "Ink")).collect();
+        t.items(7, &rows).unwrap();
+        lay_out(&mut t, (300, 100));
+        let mut names = Names::default();
+        assert_eq!(risen(&mut names, &t), 1);
+        for (scroll, size) in [(400, (300, 100)), (5_000, (300, 100)), (0, (500, 4_000))] {
+            t.scroll(2, scroll).unwrap();
+            lay_out(&mut t, size);
+            assert_eq!(risen(&mut names, &t), 0, "{scroll}");
+        }
+        t.scroll(2, 0).unwrap();
+        lay_out(&mut t, (300, 100));
+        t.focus(6).unwrap();
+        assert_eq!(risen(&mut names, &t), 0);
+        // The rows in another order, as after sorting.
+        let mut turned = rows.clone();
+        turned.reverse();
+        t.items(7, &turned).unwrap();
+        lay_out(&mut t, (300, 100));
+        assert_eq!(risen(&mut names, &t), 0);
+        // Now what counts, all of it out of sight.
+        t.set_value(6, "b").unwrap();
+        assert_eq!(risen(&mut names, &t), 1);
+        t.set_label(5, "Sum").unwrap();
+        lay_out(&mut t, (300, 100));
+        assert_eq!(risen(&mut names, &t), 1);
+        t.highlight(7, &[39]).unwrap();
+        assert_eq!(risen(&mut names, &t), 1);
+        turned[0].1 = "Glue";
+        t.items(7, &turned).unwrap();
+        lay_out(&mut t, (300, 100));
+        assert_eq!(risen(&mut names, &t), 1);
+        t.items(7, &turned[1..]).unwrap();
+        lay_out(&mut t, (300, 100));
+        assert_eq!(risen(&mut names, &t), 1);
+        t.enable(6, false).unwrap();
+        assert_eq!(risen(&mut names, &t), 1);
+        assert_eq!(risen(&mut names, &t), 0);
+    }
+    #[test]
+    fn all_that_an_app_says_of_an_element_counts() {
+        let thing = |name: &str| Thing {
+            kind: "order".into(),
+            media: String::new(),
+            name: name.into(),
+        };
+        let part = |key, label: &str| Drawn {
+            key,
+            label: label.into(),
+            ..Drawn::default()
+        };
+        let t = tree(
+            (300, 300),
+            [(1, Widget::new(2, Kind::Canvas).label("Weeks"))],
+        );
+        let with = |parts| About {
+            parts,
+            ..About::default()
+        };
+        let stands_for = |name| About {
+            thing: Some(thing(name)),
+            ..About::default()
+        };
+        let first = |change: fn(&mut Drawn)| {
+            let mut one = part(1, "one");
+            change(&mut one);
+            with(vec![one, part(2, "two")])
+        };
+        let steps = [
+            (1, About::default()),
+            (
+                1,
+                About {
+                    description: "a".into(),
+                    ..About::default()
+                },
+            ),
+            (1, stands_for("1042")),
+            (1, stands_for("1043")),
+            (
+                1,
+                About {
+                    busy: true,
+                    ..About::default()
+                },
+            ),
+            (1, first(|_| {})),
+            // The parts in another order.
+            (0, with(vec![part(2, "two"), part(1, "one")])),
+            (1, first(|one| one.label = "1".into())),
+            (1, first(|one| one.value = Some("41".into()))),
+            (1, first(|one| one.selected = true)),
+            (1, first(|one| one.thing = Some(Thing::default()))),
+            (1, first(|one| one.key = 3)),
+        ];
+        let mut names = Names::default();
+        let mut last = 0;
+        for (i, (by, said)) in steps.into_iter().enumerate() {
+            let said = std::cell::Cell::new(said);
+            let about = |id| {
+                if id == 2 {
+                    said.take()
+                } else {
+                    About::default()
+                }
+            };
+            let s = t.describe(&mut names, SURFACE, about, nothing).unwrap();
+            assert_eq!(s.revision - last, by, "{i}");
+            last = s.revision;
+        }
+    }
+    #[test]
+    fn the_open_thing_the_subject_and_the_commands_count() {
+        let t = two_of_each();
+        let mut names = Names::default();
+        let command = |id: &str, enabled| CommandNote {
+            id: id.into(),
+            label: "Print".into(),
+            what: "Prints the order.".into(),
+            arguments: vec![],
+            effect: Effect::Shows,
+            undo: false,
+            enabled,
+        };
+        let items = |keys: &[u64], total| {
+            let items = keys.iter().map(|key| item(*key, "Ink")).collect();
+            Some(Subject::Items {
+                node: 2,
+                total,
+                items,
+            })
+        };
+        let folder = Thing {
+            kind: "folder".into(),
+            ..Thing::default()
+        };
+        let open = |subject, commands| Whole {
+            open: Some(folder.clone()),
+            subject,
+            commands,
+        };
+        let steps = [
+            (1, Whole::default()),
+            (1, open(None, vec![])),
+            (0, open(None, vec![])),
+            (1, open(items(&[1, 2], 2), vec![])),
+            (0, open(items(&[2, 1], 2), vec![])),
+            (1, open(items(&[1, 3], 2), vec![])),
+            (1, open(items(&[1, 3], 3), vec![])),
+            (1, open(None, vec![command("print", true)])),
+            (1, open(None, vec![command("print", false)])),
+            (1, open(None, vec![command("mail", false)])),
+        ];
+        let mut last = 0;
+        for (i, (by, whole)) in steps.into_iter().enumerate() {
+            let s = t.describe(&mut names, SURFACE, |_| About::default(), |_| whole);
+            let s = s.unwrap();
+            assert_eq!(s.revision - last, by, "{i}");
+            last = s.revision;
+        }
+    }
+    /// The word that was asked about is not the one that would be changed now.
+    #[test]
+    fn the_same_text_at_another_place_counts() {
+        let mut t = two_of_each();
+        t.set_value(11, "ink and ink").unwrap();
+        t.focus(11).unwrap();
+        let mut names = Names::default();
+        for own in [true, false] {
+            let mut told = |t: &Tree| {
+                // The app may say what it is, but the field knows where.
+                let subject = Subject::Text {
+                    node: 3,
+                    total: 3,
+                    text: "ink".into(),
+                };
+                let whole = |_: &Names| Whole {
+                    subject: (!own).then_some(subject.clone()),
+                    ..Whole::default()
+                };
+                let s = t.describe(&mut names, SURFACE, |_| About::default(), whole);
+                let s = s.unwrap();
+                assert_eq!(s.subject, subject, "{own}");
+                s.revision
+            };
+            let select = |t: &mut Tree, first: bool| {
+                use crate::Direction::{End, Home, Left, Right};
+                let from = if first { Home } else { End };
+                t.edit(crate::Edit::Move(from, false)).unwrap();
+                for _ in 0..3 {
+                    let to = if first { Right } else { Left };
+                    t.edit(crate::Edit::Move(to, true)).unwrap()
+                }
+            };
+            select(&mut t, true);
+            let first = told(&t);
+            assert_eq!(told(&t), first);
+            select(&mut t, false);
+            assert_eq!(told(&t), first + 1, "{own}");
+            select(&mut t, true);
+            assert_eq!(told(&t), first + 2, "{own}");
+        }
+        // Where the caret is without a selection does not count.
+        t.edit(crate::Edit::Move(crate::Direction::End, false))
+            .unwrap();
+        risen(&mut names, &t);
+        t.edit(crate::Edit::Move(crate::Direction::Home, false))
+            .unwrap();
+        assert_eq!(risen(&mut names, &t), 0);
+    }
+    /// Whoever chooses the names in a list could look for others with the same sum.
+    #[test]
+    fn the_sum_of_the_same_content_is_another_one_in_another_window() {
+        let t = two_of_each();
+        let sum = || {
+            let mut names = Names::default();
+            risen(&mut names, &t);
+            names.content
+        };
+        assert!(sum() != sum());
+    }
+    #[test]
+    fn the_order_of_elements_counts_but_not_where_a_private_part_is() {
+        let mut t = tree((300, 300), []);
+        for (id, text) in [(2, "To delete"), (3, "A"), (4, "To keep"), (5, "B")] {
+            t.add(1, Widget::new(id, Kind::Label).label(text)).unwrap();
+        }
+        t.add(1, Widget::new(6, Kind::Label).private(true)).unwrap();
+        t.add(1, Widget::new(7, Kind::Label)).unwrap();
+        let mut names = Names::default();
+        let mut order = |children: [Id; 6]| {
+            t.nodes.get_mut(&1).unwrap().children = children.into();
+            lay_out(&mut t, (300, 300));
+            risen(&mut names, &t)
+        };
+        assert_eq!(order([2, 3, 4, 5, 6, 7]), 1);
+        assert_eq!(order([2, 5, 4, 3, 6, 7]), 1);
+        // The private part and one that is not listed stand somewhere else.
+        assert_eq!(order([6, 2, 5, 7, 4, 3]), 0);
+        assert_eq!(order([2, 3, 4, 5, 6, 7]), 1);
+    }
+    /// No element is sorted yet. When one is, its mark must not count.
+    #[test]
+    fn a_mark_for_sorting_does_not_count() {
+        let keys = RandomState::new();
+        let count = |states| {
+            let node = Node {
+                states,
+                ..Node::new(1, None, Role::Header)
+            };
+            let mut content = Content::new(keys.clone());
+            content.node(&node, "Name", None);
+            content.sum
+        };
+        assert_eq!(count(state::SORTED_UP), count(state::SORTED_DOWN));
+        assert_eq!(count(state::SORTED_UP), count(0));
+        assert_ne!(count(state::BUSY), count(0));
     }
     #[test]
     fn stale_synthetic_input_is_not_dispatched() {

@@ -180,9 +180,13 @@ impl Tree {
         (n.kind == Kind::Field).then_some(&n.field.text)
     }
     pub fn selection(&self, id: Id) -> Option<&str> {
-        let value = self.value(id)?;
+        Some(&self.value(id)?[self.selected_range(id)?])
+    }
+    /// Where in a field the selection is, in bytes. None if nothing is selected.
+    pub(crate) fn selected_range(&self, id: Id) -> Option<Range<usize>> {
+        self.value(id)?;
         let r = self.nodes[&id].field.range();
-        (!r.is_empty()).then(|| &value[r])
+        (!r.is_empty()).then_some(r)
     }
     /// Consuming access reserved for the owning application.
     pub fn take_secret(&mut self, id: Id) -> Result<String, Error> {
@@ -246,6 +250,9 @@ impl Tree {
         self.focus = old
             .focus
             .filter(|id| self.active(*id) && self.nodes[id].focusable());
+        (self.last_list, self.last_field) = (old.last_list, old.last_field);
+        self.field_later = old.field_later;
+        self.remember_focus();
         self.drag = drag.filter(|drag| self.active(drag.id));
     }
     /// Reconcile a keyed password control within the same document. No

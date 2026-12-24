@@ -288,6 +288,12 @@ pub struct Tree {
     nodes: BTreeMap<Id, Node>,
     used: BTreeSet<Id>,
     focus: Option<Id>,
+    /// The list and the field that last had the focus and were not private then. What is selected
+    /// there stays "this" while the person goes to a button.
+    last_list: Option<Id>,
+    last_field: Option<Id>,
+    /// Which of the two had it later.
+    field_later: bool,
     pressed: Option<Id>,
     /// Not in `pressed`, which a layout clears.
     drag: Option<scrollbar::Drag>,
@@ -321,6 +327,9 @@ impl Tree {
             nodes: BTreeMap::from([(root, node)]),
             used: BTreeSet::from([root]),
             focus: None,
+            last_list: None,
+            last_field: None,
+            field_later: false,
             pressed: None,
             drag: None,
             modal: None,
@@ -509,8 +518,22 @@ impl Tree {
         if let Some(old) = self.focus.replace(id) {
             self.mark(self.frame(old))
         }
+        self.remember_focus();
         self.mark(self.frame(id));
         Ok(())
+    }
+    /// That the focus went to a private part is nobody's business, so the last one stays.
+    fn remember_focus(&mut self) {
+        let Some(id) = self.focus else { return };
+        let mut around = std::iter::successors(Some(id), |id| self.nodes[id].parent);
+        if around.any(|id| self.nodes[&id].private) {
+            return;
+        }
+        match self.nodes[&id].kind {
+            Kind::List => (self.last_list, self.field_later) = (Some(id), false),
+            Kind::Field => (self.last_field, self.field_later) = (Some(id), true),
+            _ => {}
+        }
     }
     /// Move the focus to the next element that takes it, and scroll that into view.
     pub fn traverse(&mut self, back: bool) -> Option<Id> {

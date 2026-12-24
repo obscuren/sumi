@@ -346,8 +346,100 @@ impl Handler for Router<'_> {
     }
 }
 impl Scene {
+    /// Only [`App::command`] takes a command that is [`exported`](Spec::exported), as a window
+    /// alone does not know the methods of its app.
     pub fn register(&mut self, spec: Spec) -> StdResult<(), Reject> {
+        if spec.action().is_some() {
+            return Err(Reject::Invalid);
+        }
         self.commands.add(spec)
+    }
+    /// `kinds` are those of the arguments of its action.
+    pub(crate) fn register_exported(
+        &mut self,
+        spec: Spec,
+        kinds: Vec<semantics::ArgumentKind>,
+    ) -> StdResult<(), Reject> {
+        let known = |(c, _): &(Command, _)| self.commands.get(c).and_then(Spec::action);
+        // With other arguments than its action it cannot be described.
+        if spec.note(&kinds, true).is_none()
+            || self.exported.iter().any(|e| known(e) == spec.action())
+        {
+            return Err(Reject::Invalid);
+        }
+        let command = spec.command().clone();
+        self.commands.add(spec)?;
+        self.exported.push((command, kinds));
+        Ok(())
+    }
+    /// The exported commands, for a description. What the person selected is in `subject`.
+    pub(crate) fn notes(
+        &self,
+        names: &semantics::Names,
+        subject: Option<Id>,
+    ) -> Vec<semantics::CommandNote> {
+        let possible = self.possible(names, subject);
+        let notes = self.exported.iter().filter_map(|(command, kinds)| {
+            let spec = self.commands.get(command)?;
+            spec.note(
+                kinds,
+                possible.get(command).copied().flatten().unwrap_or(true),
+            )
+        });
+        notes.collect()
+    }
+    /// Whether each exported command would do something now: for what is selected, or else for any
+    /// view that takes it. None if no view takes it, as it is the app's own then. The focus has no
+    /// say, as it may be in a private part, and neither has such a part or a password field.
+    fn possible(
+        &self,
+        names: &semantics::Names,
+        subject: Option<Id>,
+    ) -> BTreeMap<&Command, Option<bool>> {
+        let state = |command: &Command, id| {
+            let spec = self.commands.get(command)?;
+            let item = self.current_item(id);
+            let router = Router {
+                scene: self,
+                item,
+                chosen: None,
+            };
+            Some(self.context().state(spec, Origin::Context(id), &router))
+        };
+        let mut all = BTreeMap::new();
+        // Those that what is selected does not decide on.
+        let mut open = BTreeSet::new();
+        for (command, _) in &self.exported {
+            let decided = match subject.and_then(|id| state(command, id)) {
+                Some(cmd::State::Enabled) => Some(true),
+                Some(cmd::State::Disabled) => Some(false),
+                Some(cmd::State::Unsupported) | None => {
+                    open.insert(command);
+                    None
+                }
+            };
+            all.insert(command, decided);
+        }
+        // Once over the views for all commands, as there can be many of both.
+        for (&id, v) in &self.controls.views {
+            if open.is_empty() {
+                break;
+            }
+            if v.actions.is_empty() || !self.tree.tells(names, id) {
+                continue;
+            }
+            for a in &v.actions {
+                let Some(&command) = open.get(&a.command) else {
+                    continue;
+                };
+                let yes = state(command, id) == Some(cmd::State::Enabled);
+                all.insert(command, Some(yes));
+                if yes {
+                    open.remove(command);
+                }
+            }
+        }
+        all
     }
     fn context(&self) -> Context<'_> {
         Context {
