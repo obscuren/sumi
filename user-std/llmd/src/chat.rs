@@ -31,6 +31,10 @@ pub const LIST_MAX: usize = 256 * 1024;
 const ID_MAX: usize = 4096;
 /// Why there is no whole answer when the body has ended.
 const EARLY: &str = "the answer ended early";
+/// Why there is no whole answer when the server names no reason that can be told.
+const NO_REASON: &str = "the server reported an error";
+/// The same when the server did not let the model go on.
+const FILTERED: &str = "the server's filter stopped the answer";
 /// Why a list that is not read to its end names no model, for the person who asks.
 pub const LIST_TOO_LONG: &str = "the server's list of its models is too long, so model in \
                                  /etc/models.toml has to name one";
@@ -258,10 +262,13 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
         // The answer ends here. `[DONE]`, and what a server may send before it, is not needed.
         match words(&choice["finish_reason"]) {
             "" => {}
-            reason => self.end(matches!(
-                reason,
-                "length" | "content_filter" | "error" | "abort"
-            )),
+            // Only this one is a limit. With the others the model, or the server, gave up.
+            "length" => self.end(true),
+            "content_filter" => self.fail(FILTERED),
+            "error" => self.fail(NO_REASON),
+            "abort" => self.fail(EARLY),
+            // `stop`, and what a server has beside it, such as `tool_calls`.
+            _ => self.end(false),
         }
     }
 
@@ -321,7 +328,7 @@ fn error(event: &Value) -> Option<String> {
     }
     let told = why(error.as_str().unwrap_or(words(&error["message"])));
     Some(if told.is_empty() {
-        "the server reported an error".into()
+        NO_REASON.into()
     } else {
         told
     })
@@ -629,16 +636,28 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_that_is_not_whole_is_cut_short() {
+    fn how_an_answer_ended_is_told() {
         for (reason, end) in [
             ("stop", END),
             ("tool_calls", END),
+            ("a reason of its own", END),
             ("length", CUT_SHORT),
-            ("content_filter", CUT_SHORT),
-            ("error", CUT_SHORT),
-            ("abort", CUT_SHORT),
+            (
+                "content_filter",
+                failed("the server's filter stopped the answer"),
+            ),
+            ("error", failed("the server reported an error")),
+            ("abort", failed("the answer ended early")),
         ] {
-            let event = json!({"choices": [{"delta": {}, "finish_reason": reason}]});
+            // Some servers say more here. It is not told.
+            let event = json!({"choices": [{
+                "delta": {},
+                "finish_reason": reason,
+                "stop_reason": "SECRET",
+                "content_filter_results": {"message": "SECRET"},
+            }]});
+            let nothing = format!("data: {event}\n\n");
+            assert_eq!(read([nothing.as_bytes()]), (vec![end.clone()], false));
             let finish = format!("{}data: {event}\n\n", said("a"));
             // The answer has ended there: that write fails, and what comes after it, in the same
             // write or not at all, changes nothing.

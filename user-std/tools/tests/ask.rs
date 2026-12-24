@@ -567,15 +567,44 @@ fn a_cut_answer_is_said() {
     );
 }
 
+/// Thinking counts among what a model may write, so there can be no room left for an answer.
 #[test]
-fn an_answer_that_fails_keeps_what_came() {
-    let fake = Fake::new().answers(vec![text("half"), Err(Error::Gone)]);
-    let (code, out, said) = ask(&fake, &words("hi"), None);
-    assert_eq!((code, out.as_str()), (1, "half\n"));
+fn a_cut_answer_without_text_is_said() {
+    let cut = || Ok(Piece::End { cut_short: true });
+    for (pieces, printed) in [
+        (vec![cut()], ""),
+        (vec![Ok(Piece::Thinking), cut()], ""),
+        (vec![text("\u{200b}"), cut()], ""),
+        (vec![text(" "), text("\n"), cut()], " \n"),
+    ] {
+        let fake = Fake::new().answers(pieces);
+        let (code, out, said) = ask(&fake, &words("hi"), None);
+        assert_eq!((code, out.as_str()), (1, printed));
+        let why = "\nask: the model used up its room before it began to answer; ask in other \
+                   words, or ask for less\n";
+        assert!(said.ends_with(why), "{said}");
+    }
+    // Blanks at the end take nothing back.
+    let fake = Fake::new().answers(vec![text("half"), text("\n"), cut()]);
+    let (_, _, said) = ask(&fake, &words("hi"), None);
     assert!(
-        said.ends_with("\nask: the model service stopped in the middle\n"),
+        said.ends_with("\nask: the answer was cut short\n"),
         "{said}"
     );
+}
+
+#[test]
+fn an_answer_that_fails_keeps_what_came() {
+    let filtered = "My Mac: the server's filter stopped the answer";
+    for (error, why) in [
+        (Error::Gone, "the model service stopped in the middle"),
+        (Error::Failed(filtered.into()), filtered),
+    ] {
+        let fake = Fake::new().answers(vec![text("half"), Err(error)]);
+        let (code, out, said) = ask(&fake, &words("hi"), None);
+        assert_eq!((code, out.as_str()), (1, "half\n"));
+        assert!(said.ends_with(&format!("\nask: {why}\n")), "{said}");
+    }
 }
 
 #[test]

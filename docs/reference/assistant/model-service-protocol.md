@@ -155,8 +155,8 @@ The first byte is the kind.
 | --- | --- | --- |
 | 0 `Text` | str16, at most 16 KiB | More of the answer |
 | 1 `Thinking` | none | A sign of life: the model thinks, or the server sent a comment line in its stream. It can come at any time before the end. What the model thinks is not passed on. |
-| 2 `End` | bool `cut_short` | The answer is over. `cut_short`: it is not whole, because it reached a limit or the server said that it stopped early or failed. |
-| 3 `Failed` | str16, at most 1024 bytes | There will be no more. Why, for a person to read. |
+| 2 `End` | bool `cut_short` | The answer is over. `cut_short`: it is not whole, because it reached a limit, of `llmd` or of the server. |
+| 3 `Failed` | str16, at most 1024 bytes | There will be no more, also if some text came. Why, for a person to read. |
 
 `Failed` can have the server's own words. It has no control characters and none of
 `is_unseen`. A client still filters what it prints: the text of an answer is not

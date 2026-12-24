@@ -472,6 +472,20 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ndata: 1",
                 "My Mac: the answer ended early",
             ),
+            // A model that stopped, in words of `llmd` that do not say that nobody was reached.
+            (
+                "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"},\
+                 \"finish_reason\":\"content_filter\",\"stop_reason\":\"SECRET\"}]}\n\n",
+                "My Mac: the server's filter stopped the answer",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\":[{\"finish_reason\":\"error\"}]}\n\n",
+                "My Mac: the server reported an error",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\":[{\"finish_reason\":\"abort\"}]}\n\n",
+                "My Mac: the answer ended early",
+            ),
             // An error with the status 200, and no stream.
             (
                 "HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n{\"error\":\"no m on localhost\"}\n",

@@ -60,9 +60,10 @@ The air scatters blue light more than red light.
 ```
 
 A model can think for a long time before its first word. `ask` waits and shows nothing
-meanwhile. In a trial a model on a Mac wrote nothing for 8 to 10 seconds before a long
-list of numbers. After 5 minutes without a sign of work from the model it gives up and says
-so.
+meanwhile. In a trial with a large model on a busy Mac the first word came after 8 to 17
+seconds with 1 KiB of text along. With 64 KiB it came after about a minute, almost all of it
+without any sign of work from the model. After 5 minutes without such a sign `ask` gives up
+and says so.
 
 Some characters mean something to the shell, such as `?`, `*`, `'` and `|`. Put the
 question in double quotes if it has any of them:
@@ -204,7 +205,10 @@ and changes no file.
 | `ask: … may have changed or moved; nothing was sent` | Your administrator has just changed this model or where it runs, or Sumi's model service was started again. Ask again, and read the first line: it names the place. If it is the same as before, ask your administrator whether another server is there now. |
 | `ask: the model service is busy; try again in a moment` | You can have two answers at a time. Wait for one of them, or stop it. Other people can also be keeping the service busy. |
 | `ask: cannot reach …` | The other computer is off, its model server is not running, or the network does not work. |
-| `ask: the answer was cut short` | What you see is only a part. The answer reached a limit, or the server failed. Ask again, or ask for something shorter. |
+| `ask: the model used up its room before it began to answer; …` | The model thought for so long that nothing was left for an answer. Ask again in other words, or ask for something smaller. |
+| `ask: the answer was cut short` | What you see is only a part, as the answer reached a limit. Ask for something shorter. |
+| `ask: … the server's filter stopped the answer` | The model's server did not want to go on. What you see can be only a part. Ask in other words. |
+| `ask: … the server reported an error`, `ask: … the answer ended early` | The model's server failed. What you see can be only a part. Ask again. |
 | `ask: … sent nothing for 5 minutes` | The model gave no sign of work. Try again, or ask something smaller. |
 
 All messages are in [the reference of
@@ -219,6 +223,9 @@ and a server whose certificate is refused.
 On the same day it asked a real model on the Mac that ran QEMU, in Fude on both. Three short
 questions were answered in about a second each, one of them about a piped text. **Ctrl+C**
 stopped a long answer, and the next question was answered.
+
+The waiting times above are from another trial on that day. There a test program on the Mac asked
+the same model, and not `ask`.
 
 The test server was also used for the reasons in `ask -l`, for two answers at a time with a
 third one refused, and for a model that has moved. For the last one a test program

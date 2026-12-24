@@ -183,7 +183,7 @@ fn the_button_ends_a_read_that_waits() {
 ## Keep a conversation
 
 Nobody remembers it for you. The service keeps nothing, so each question carries all
-that was said. Add the answer yourself, and then the next question:
+that was said. Add the question and its answer yourself:
 
 ```rust
 use sumi_ai::{Conversation, Model, Models, Piece, Stop, To};
@@ -192,30 +192,48 @@ fn answer(
     models: &impl Models,
     model: &Model,
     conversation: &mut Conversation,
-) -> sumi_ai::Result<String> {
+    question: &str,
+) -> sumi_ai::Result<Option<String>> {
+    // A copy, so that a question without an answer leaves nothing behind.
+    let mut asked = conversation.clone();
+    asked.user(question);
     // The oldest turns go if it is too long. Tell the person if any went.
-    let gone = conversation.shorten()?;
+    let gone = asked.shorten()?;
     if gone > 0 {
         println!("The {gone} oldest messages are not sent any more.");
     }
     let mut text = String::new();
+    let mut cut = false;
     // The place that the person was told. All of the conversation goes there.
-    for piece in models.ask(To::Announced(model), conversation, &Stop::new())? {
+    for piece in models.ask(To::Announced(model), &asked, &Stop::new())? {
         match piece? {
             Piece::Text(more) => text.push_str(&more),
-            Piece::End { cut_short: true } => println!("The answer was cut short."),
-            // The end of a whole answer, `Thinking`, and kinds that a later version adds.
+            Piece::End { cut_short } => cut = cut_short,
+            // `Thinking`, and kinds that a later version adds.
             _ => {}
         }
     }
-    conversation.assistant(text.as_str());
-    Ok(text)
+    if text.trim().is_empty() {
+        println!("The model gave no answer. Ask in other words, or ask for less.");
+        return Ok(None);
+    }
+    if cut {
+        println!("The answer was cut short.");
+    }
+    asked.assistant(text.as_str());
+    *conversation = asked;
+    Ok(Some(text))
 }
 ```
 
 This returns the text as the model sent it, so filter it before you show it. If an error
-ends the answer, the text that came is dropped, and the conversation still has the
+ends the answer, the text that came is dropped, and the conversation is as it was before the
 question.
+
+**`End { cut_short: true }` can come without any text.** What a model thinks counts too, so it can
+use up all that it may write before its first word. Say so to the person, add no empty turn, and
+give them their question back, for example in the field where they typed it. The example returns
+`None` then.
 
 A conversation can have 256 turns and 256 KiB of text (`Conversation::MAX_BYTES`), the
 instructions included. `shorten` keeps the instructions and the last turn.
@@ -266,7 +284,14 @@ selected: 1 of 40
 - **What a window shows can try to give the model orders.** Its texts are in quotes, and
   characters that nobody can see are left out. `<` is written as `\u{3c}`, so a sign such as
   `<|im_end|>` does not end the turn. Signs that begin with another character, such as `[INST]`, are
-  not covered. A model can still be fooled. Never do what an answer says without asking the person.
+  not covered. Characters that only look like `"` and `<`, such as U+FF02 and U+FF1C, go as they are,
+  and a server that normalises text to NFKC would turn them into the real ones. A model can still be
+  fooled. Never do what an answer says without asking the person.
+- **`RULES` helps against that, but it is no protection.** A document that contains `(cut short)` can
+  still make the model say that something is missing. In a trial on 24 December 2026 one model
+  (Qwen3.8 27B, 4 bit, on `mlx-vlm`) was asked 51 questions about windows with orders in them and
+  obeyed none, or five with only the first sentence of `RULES`, but that does not show what another
+  model or setting does, or what somebody reaches who tries for long.
 
 ## Handle the errors
 

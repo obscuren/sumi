@@ -151,6 +151,11 @@ fn a_refused_place_is_said_whatever_the_windows_do() {
     assert_eq!(desk.kokoro.labels().len(), 2);
 }
 
+const CUT_SHORT: sumi_ai::Result<Piece> = Ok(Piece::End { cut_short: true });
+/// Thinking counts among what a model may write, so there can be no room left for an answer.
+const NO_ROOM: &str = "The model used up its room before it began to answer. Ask in other words, or \
+                       ask for less.";
+
 #[test]
 fn a_question_without_an_answer_gives_the_words_back() {
     for (pieces, notice) in [
@@ -168,6 +173,8 @@ fn a_question_without_an_answer_gives_the_words_back() {
         ),
         (vec![Err(Error::NoModel)], "There is no default model."),
         (vec![text(" \n"), END], "The model gave no answer."),
+        (vec![Ok(Piece::Thinking), CUT_SHORT], NO_ROOM),
+        (vec![text(" \n"), CUT_SHORT], NO_ROOM),
     ] {
         let mut desk = Desk::opened()
             .answers(pieces)
@@ -215,9 +222,12 @@ fn words_are_never_lost() {
 fn an_answer_that_breaks_off_stays_and_goes_along() {
     for (last, notice) in [
         (Err(Error::Gone), "The model service stopped in the middle."),
+        (CUT_SHORT, "The answer is cut short: it was too long."),
         (
-            Ok(Piece::End { cut_short: true }),
-            "The answer is cut short: it was too long.",
+            Err(Error::Failed(
+                "My Mac: the server's filter stopped the answer".into(),
+            )),
+            "The model service says: My Mac: the server's filter stopped the answer.",
         ),
     ] {
         let mut desk = Desk::opened()

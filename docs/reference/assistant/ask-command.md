@@ -118,7 +118,7 @@ more than mislead its reader.
 | Code | Meaning |
 | --- | --- |
 | 0 | The whole answer was printed, or the list |
-| 1 | It failed, or the answer was cut short |
+| 1 | It failed, or the answer was cut short, also before its first word |
 | 2 | The command line is wrong, or there is nothing to ask |
 | 141 | The reader of standard output went away, for example when the answer is piped to `head -1` |
 
@@ -143,7 +143,8 @@ Each is on standard error. With code 2 the usage follows.
 | `ask: NAME may have changed or moved; nothing was sent` | The file has another `place`, `address` or `model` for it than when `ask` printed the line before, or `llmd` was started again. No server got anything of the question. The place can read the same as before. |
 | `ask: the model service is busy; try again in a moment` | The user has two answers under way, or another [limit of the service](model-service-protocol.md#limits) is reached |
 | `ask: the list of models has just changed; try again` | The model was added while `ask` ran. The question was not sent. |
-| `ask: the answer was cut short` | It reached [a limit](model-service-protocol.md#limits), or the server said that it stopped early or failed (`finish_reason` is `length`, `content_filter`, `error` or `abort`) |
+| `ask: the model used up its room before it began to answer; ask in other words, or ask for less` | The answer ended as in the next row, but before there was any text to see. As a rule the model spent its 8192 tokens on thinking. |
+| `ask: the answer was cut short` | It reached [a limit](model-service-protocol.md#limits), of `llmd` or of the server (`finish_reason` is `length`) |
 | `ask: the model service stopped in the middle` | `llmd` ended |
 | `ask: the model service does not answer` | `llmd` gave no reply to a request within 10 s. This does not hold for the answer itself. |
 | `ask: this program may not use the model service`, `ask: there is no room for another request to the model service`, `ask: the model service sent …`, `ask: the model service did not accept the request (status N)` | The call to `llmd` failed in another way |
@@ -190,9 +191,10 @@ these the question was not sent.
 | --- | --- |
 | `PLACE answered STATUS REASON` | A status that is not 2xx, for example `404 Not Found` or `413 Payload Too Large`. A redirect is such a status: it is not followed. |
 | `PLACE sent nothing for 5 minutes` | No text and no other sign of work. That the model thinks is one, and so is a comment line in the server's stream. |
-| `PLACE: the answer ended early` | The connection closed before the end of the answer |
+| `PLACE: the answer ended early` | The connection closed before the end of the answer, or the server gave it up (`finish_reason` is `abort`) |
+| `PLACE: the server's filter stopped the answer` | The server did not let the model go on (`finish_reason` is `content_filter`) |
 | `PLACE: the server's answer cannot be read` | It is not in the form that is expected |
-| `PLACE: the server reported an error`, or its own words | The server sent an error in place of the answer, or in the middle of it |
+| `PLACE: the server reported an error`, or its own words | The server sent an error in place of the answer or in the middle of it, or `finish_reason` is `error` |
 | `PLACE: the server sent too much`, `PLACE: the server sent a line that is too long`, `PLACE: the server sent an event that is too long`, `PLACE: the server sent an event with too many parts` | A limit of `llmd` on what it reads |
 | `the answer was not read for 5 minutes` | `ask` asked for no more for so long, for example because the program that reads its output waited |
 

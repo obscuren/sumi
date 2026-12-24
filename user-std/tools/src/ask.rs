@@ -16,6 +16,10 @@ use crate::specs::ASK;
 /// What is asked of a model that the list does not have, only to learn why.
 const STAND_IN: &str = "?";
 
+/// Why there is no answer, if the model was at a limit before its first word.
+const NO_ROOM: &str =
+    "the model used up its room before it began to answer; ask in other words, or ask for less";
+
 /// What a shell gives a program that wrote to a pipe nobody reads, as `Out` exits.
 const BROKEN_PIPE: u8 = 141;
 
@@ -201,10 +205,14 @@ fn print_answer(
 ) -> u8 {
     // Whether what was written stops in the middle of a line.
     let mut open = false;
+    // Whether there is anything to read. Thinking counts too, so a model can use up all that it may
+    // write without a word of an answer.
+    let mut begun = false;
     for piece in answer {
         let why = match piece {
             Ok(Piece::Text(text)) => {
                 let text = visible(&text);
+                begun |= !text.trim().is_empty();
                 if let Some(last) = text.chars().last() {
                     if let Err(e) = put(stdout, &text) {
                         return unwritten(&e, say);
@@ -213,7 +221,9 @@ fn print_answer(
                 }
                 continue;
             }
-            Ok(Piece::End { cut_short }) => cut_short.then(|| "the answer was cut short".into()),
+            Ok(Piece::End { cut_short: false }) => None,
+            Ok(Piece::End { cut_short: true }) if begun => Some("the answer was cut short".into()),
+            Ok(Piece::End { cut_short: true }) => Some(NO_ROOM.into()),
             Err(e) => Some(reason(&e)),
             // `Thinking`, and kinds that a later version adds.
             Ok(_) => continue,

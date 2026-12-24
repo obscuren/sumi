@@ -17,6 +17,8 @@ use crate::text::{self, because, sentence};
 const PLACE_CHANGED: &str = "The model may have changed or moved.";
 const AGAIN: &str = "Press Enter again to ask.";
 const NOTHING_SENT: &str = "Nothing was sent.";
+const NO_ROOM: &str = "The model used up its room before it began to answer. Ask in other words, or \
+                       ask for less.";
 const TAKEN_OUT: &str = "Characters that cannot be seen were taken out of your words.";
 
 /// Belongs to one [`Act`]. Its answer has to come with it, once.
@@ -65,7 +67,8 @@ pub enum Doing {
     Looking,
     /// Enter was pressed. Before anything is sent, Kokoro looks whether all is as it is shown.
     Comparing,
-    /// The question was sent, and the model has said nothing yet. That can take 10 seconds.
+    /// The question was sent, and the model has said nothing yet. That can take a minute: 52 seconds
+    /// were seen with 64 KiB of windows.
     Waiting,
     /// The answer is coming.
     Answering,
@@ -396,6 +399,10 @@ impl Kokoro {
         }
         match piece {
             Ok(Piece::Text(text)) => text::append(&mut turn.answer, &text),
+            // It can think until nothing is left for an answer.
+            Ok(Piece::End { cut_short: true }) if turn.answer.is_empty() => {
+                self.over([NO_ROOM.into()]);
+            }
             Ok(Piece::End { .. }) if turn.answer.is_empty() => {
                 self.over(["The model gave no answer.".into()]);
             }
