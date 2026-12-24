@@ -1,5 +1,5 @@
 mod background;
-pub use background::Background;
+pub use background::{Background, Pieces};
 mod reading;
 pub use reading::Reader;
 #[cfg(test)]
