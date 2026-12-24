@@ -2,7 +2,7 @@
 //! what the run loop and `windowd` do.
 use super::{super::pointer_input::*, *};
 use crate::keys::{DOWN, END, ESCAPE, HOME, LEFT, MENU, RETURN, SPACE, TAB};
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::VecDeque};
 use sumi::lifecycle::{Launch, Token, Vote};
 use sumi_exchange::wire;
 use sumi_proto::{
@@ -11,6 +11,8 @@ use sumi_proto::{
     window::{CANCEL_TEXT, COMMIT_TEXT, Configure, KEY, LocalInput, NORMAL, PREEDIT},
 };
 
+mod cuts;
+mod lost;
 mod typing;
 
 const MS: u64 = 1_000_000;
@@ -145,6 +147,9 @@ struct Screen {
     /// How often the text mode was asked for.
     asked: u32,
     pictures: u32,
+    /// It takes its time to show a picture, and until then it takes no other one.
+    slow: bool,
+    sent: bool,
 }
 impl draw::Screen for Screen {
     fn input_supported(&self) -> bool {
@@ -159,11 +164,12 @@ impl draw::Screen for Screen {
         Ok(true)
     }
     fn prepare_single(&mut self, _: u64) -> Result<bool> {
-        Ok(true)
+        Ok(!self.sent)
     }
     fn show(&mut self, paint: impl FnOnce(&mut [u32]) -> Result<()>) -> Result<bool> {
         paint(&mut vec![0; 300 * HIGH as usize])?;
         self.pictures += 1;
+        self.sent = true;
         Ok(true)
     }
 }
@@ -278,7 +284,10 @@ impl Rig {
             } else {
                 second()
             });
-            Column::new(all)
+            let (saved, exists) = (log.clone(), |_| true);
+            Column::new(all).on_command(Command::Save, exists, move |_| {
+                saved.borrow_mut().push("save".into())
+            })
         });
         let app = Dispatcher::new(Launch {
             reason: sumi::Intent::Launch,
@@ -361,19 +370,24 @@ impl Rig {
             scale: 1,
             state: NORMAL,
         };
-        let before = self.screen.pictures;
         let (redraw, mode) = (&mut self.redraw, &mut self.mode);
         draw::draw(&mut self.screen, &mut self.scene, &size, true, redraw, mode).unwrap();
-        if self.screen.pictures > before {
-            self.scene.tree.picture_ended(true)
+        if self.screen.sent && !self.screen.slow {
+            self.shown(true)
         }
+    }
+    /// The picture that was sent is on screen, or the desktop has dropped it.
+    fn shown(&mut self, yes: bool) {
+        assert!(std::mem::take(&mut self.screen.sent));
+        self.scene.picture_ended(yes, self.now);
+        self.redraw |= !yes
     }
     /// The run loop, until there is nothing to do.
     fn turns(&mut self) {
         loop {
             self.app_events();
             self.draw();
-            let Some(turn) = self.clip.next(self.now) else {
+            let Some(turn) = self.clip.next(&mut self.scene, self.now) else {
                 break;
             };
             let prepared = self.app.prepared();
@@ -402,7 +416,8 @@ impl Rig {
             self.turns();
         }
     }
-    fn arriving(&mut self, events: Vec<LocalInput>) -> OrderedInput {
+    fn arriving(&mut self, mut events: Vec<LocalInput>) -> OrderedInput {
+        events.iter_mut().for_each(|e| e.time_ns = self.now);
         let edits = events.iter().enumerate().filter_map(|(i, e)| {
             let (kind, text) = self.screen.edit(e)?;
             Some(sumi_proto::window::Edit {
@@ -480,7 +495,8 @@ impl Rig {
         for focused in [false, back] {
             self.leave();
             self.epoch += 1;
-            self.clip.focus(focused.then_some(self.epoch));
+            let epoch = focused.then_some(self.epoch);
+            self.clip.focus(epoch, &mut self.scene);
             self.scene.window_focus();
             self.redraw = true;
             self.screen.accent = false;
@@ -564,8 +580,9 @@ fn a_key_that_waited_is_for_what_has_the_focus_at_its_turn() {
             r.input(vec![held(press, 0, 2)]);
             r.input(vec![held(press, 0, 0)]);
             end(&mut r);
-            let text = if answers { "sumi" } else { "" };
-            assert_eq!(*r.log.borrow(), [format!("send {text}")]);
+            // Without the text the button would send the form without it.
+            let (sent, text) = if answers { (1, "sumi") } else { (0, "") };
+            assert_eq!(*r.log.borrow(), vec!["send sumi"; sent]);
             assert_eq!(r.text(), text);
         }
         // From a drawing to a field, with capitals, an accent and a key that is held down.
@@ -669,7 +686,7 @@ fn quick_requests_all_arrive_in_order() {
     assert!(r.nothing_waits());
 }
 #[test]
-fn whatever_the_answer_is_no_key_is_lost() {
+fn whatever_the_answer_is_no_letter_is_lost() {
     for say in [Say::No, Say::Yes, Say::Gone] {
         let gone = matches!(say, Say::Gone);
         let mut r = Rig::new();
@@ -1088,7 +1105,8 @@ fn a_dialog_that_opens_meanwhile_gets_nothing_that_waited() {
             assert!(r.nothing_waits() && r.scene.held.is_none());
             assert_eq!(r.texts.each_ref().map(State::get), ["", ""], "{end}");
             assert_eq!((r.log.take(), r.asked()), (vec![], vec![PASTE]), "{end}");
-            // From here on the person sees it.
+            // From here on the person has seen it.
+            r.now += sumi_window::hold::LOOK_NS;
             r.letters("b");
             r.key(TAB, 0);
             r.key(RETURN, 0);
@@ -1522,7 +1540,7 @@ fn nothing_is_asked_without_a_press_of_its_own() {
         );
         r.clip.push(proof(epoch, 91, expires));
         r.turns();
-        assert!(r.nothing_waits());
+        assert!(!r.clip.holds());
         // One press has one proof.
         r.key(ESCAPE, 0);
         r.clip.push(proof(r.epoch, 92, later));
@@ -1641,13 +1659,30 @@ struct Plain {
     granted: BTreeSet<u64>,
     told: BTreeSet<u64>,
     asked: Vec<u64>,
+    /// Of each batch to come, whether it came behind a lost paste in the slow window.
+    behind: VecDeque<bool>,
 }
 impl Rig {
     fn plain(&mut self, batch: OrderedInput, press: bool) {
         let first = batch.events[0].clone();
         let menu = self.scene.popup.is_some();
+        let behind = self.plain.as_mut().unwrap().behind.pop_front().unwrap();
+        if behind && first.value > 0 && !self.only_types(&first, !batch.edits.is_empty()) {
+            self.serial += u64::from(press);
+            // An accent ends all the same, or is nobody's.
+            if first.ends_composition() {
+                self.scene.accent = None;
+                self.scene.tree.cancel_preedit()
+            }
+            for edit in batch.edits {
+                self.scene.own_edit(TextOwner::Nobody, edit);
+            }
+            return self.turns();
+        }
+        let mut look = self.scene.look_at(&batch.events);
+        look.pastes = true;
         self.scene
-            .dispatch_input(batch.events, batch.edits)
+            .dispatch_seen(batch.events, batch.edits, look)
             .unwrap();
         self.turns();
         self.serial += u64::from(press);
@@ -1683,6 +1718,23 @@ impl Rig {
             _ => (),
         }
         self.turns()
+    }
+}
+impl Rig {
+    /// What goes on behind a lost paste, in the window of the random test.
+    fn only_types(&self, e: &LocalInput, has_text: bool) -> bool {
+        let is_field = |id| [1, 2].iter().any(|key| self.scene.id(*key) == Some(id));
+        let in_field = self.scene.popup.is_none() && self.scene.focused().is_some_and(is_field);
+        match (e.kind, e.code, e.mods) {
+            _ if has_text => in_field || self.scene.popup.is_some(),
+            (BUTTON, 1, _) => {
+                let (x, y) = e.position.unwrap();
+                self.scene.popup.is_none() && self.scene.tree.hit(x, y).is_some_and(is_field)
+            }
+            (KEY, COPY | CUT | PASTE, mods::SUPER) | (KEY, TAB, 0 | mods::SHIFT) => true,
+            (KEY, 0x2a | 0x4c | LEFT | DOWN | HOME | END | 0x4f, 0 | mods::SHIFT) => in_field,
+            _ => false,
+        }
     }
 }
 /// The desktop of the random test. It takes its time, and sometimes more than a window waits.
@@ -1817,8 +1869,8 @@ impl Do {
 fn a_slow_desktop_does_the_same_as_a_quick_one() {
     let seeds = std::env::var("KAMI_SEEDS").map_or(200, |seeds| seeds.parse().unwrap());
     // Requests, those that were answered in time, steps that waited, answers that came too late,
-    // requests that were never sent, and drags.
-    let mut count = [0; 6];
+    // requests that were never sent, drags, and batches behind a lost paste.
+    let mut count = [0; 7];
     for seed in 1_u64..=seeds {
         let mut dice = Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
         let steps: Vec<(Do, u64)> = (0..12 + dice.below(20))
@@ -1845,7 +1897,7 @@ fn a_slow_desktop_does_the_same_as_a_quick_one() {
                     24 => dice.one(&[Do::Focus, Do::Hide]),
                     _ => Do::Close,
                 };
-                (what, dice.below(30) as u64 * MS)
+                (what, dice.below(30) as u64 * MS + 1)
             })
             .collect();
         let hangs = dice.below(3) == 0;
@@ -1898,6 +1950,8 @@ fn a_slow_desktop_does_the_same_as_a_quick_one() {
         let Slow { late, drags, .. } = desktop;
         assert!(slow.nothing_waits(), "{seed}");
         let (mut quick, quick_codes, _) = window();
+        count[6] += slow.clip.behind.iter().filter(|behind| **behind).count();
+        plain.behind = std::mem::take(&mut slow.clip.behind).into();
         quick.plain = Some(plain);
         for (step, _) in &steps {
             step.run(&mut quick)

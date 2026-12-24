@@ -78,7 +78,7 @@ pub(super) fn draw(
         });
         // One that was refused is still due, and nobody saw it.
         if matches!(shown, Ok(true)) {
-            scene.tree.picture_sent();
+            scene.picture_sent();
             *redraw = false
         } else {
             scene.tree.picture_refused()

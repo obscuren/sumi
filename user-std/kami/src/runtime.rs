@@ -12,6 +12,12 @@ mod describing;
 mod drag;
 #[cfg(any(test, target_os = "sumi"))]
 mod draw;
+#[cfg(any(test, target_os = "sumi"))]
+mod lost;
+#[cfg(any(test, target_os = "sumi"))]
+pub(crate) use lost::Lost;
+#[cfg(any(test, target_os = "sumi"))]
+use sumi_window::hold::is_press;
 #[cfg(test)]
 mod menu_input;
 #[cfg(test)]
@@ -89,13 +95,17 @@ pub(crate) enum TextOwner {
 }
 
 #[cfg(any(test, target_os = "sumi"))]
+fn takes_text(view: &View) -> bool {
+    matches!(view.kind, Kind::Field | Kind::Secret) || view.text_handler.is_some()
+}
+#[cfg(any(test, target_os = "sumi"))]
 impl TextOwner {
     pub(crate) fn of(scene: &Scene) -> Self {
         if scene.popup.is_some() {
             Self::Menu
         } else if let Some(id) = scene.focused()
             && let view = &scene.controls.views[&id]
-            && (matches!(view.kind, Kind::Field | Kind::Secret) || view.text_handler.is_some())
+            && takes_text(view)
         {
             Self::Responder(id)
         } else {
@@ -116,7 +126,8 @@ impl Scene {
     /// The window gets or loses the focus. `windowd` forgets a dead key then, and only then.
     fn window_focus(&mut self) {
         self.cancel();
-        self.accent = None
+        self.accent = None;
+        self.out.clear()
     }
 }
 #[cfg(target_os = "sumi")]
@@ -1098,18 +1109,12 @@ mod guest {
                 self.move_support = clip.enable_move_drops().is_ok();
             }
         }
-        fn arm_clipboard(&mut self) {
-            if let Some(clip) = &self.clipboard.desktop
-                && wait_async(
-                    clip.handle(),
-                    SIG_READABLE | SIG_PEER_CLOSED,
-                    self.port(),
-                    CLIPBOARD,
-                )
-                .is_err()
-            {
-                self.clipboard.lost()
-            }
+        /// Returns whether the clipboard can still be used, if there is one.
+        fn arm_clipboard(&self) -> bool {
+            let signals = SIG_READABLE | SIG_PEER_CLOSED;
+            self.clipboard.desktop.as_ref().is_none_or(|clip| {
+                wait_async(clip.handle(), signals, self.port(), CLIPBOARD).is_ok()
+            })
         }
         /// The desktop asks what is in a window. That can also come while input waits. It gets the
         /// window as it is then, and the input goes on waiting.
@@ -1148,7 +1153,7 @@ mod guest {
         }
         /// What came from the window. Input and its proofs can have to wait, and so can the wish
         /// to close it.
-        fn arrived(&mut self, event: Wire, scene: &Scene) -> Option<Next> {
+        fn arrived(&mut self, event: Wire, scene: &mut Scene) -> Option<Next> {
             match event {
                 Wire::Input(b) => {
                     let batch = OrderedInput {
@@ -1163,7 +1168,7 @@ mod guest {
                 Wire::Close => self.clipboard.push(Turn::Close),
                 event => return Some(Next::Event(event)),
             }
-            self.clipboard.next(clock_get()).map(Next::Turn)
+            self.clipboard.next(scene, clock_get()).map(Next::Turn)
         }
         /// Let what waits go on before something that it must not come after.
         fn leave(&mut self, scene: &mut Scene, app: &mut Dispatcher<()>) -> Result<()> {
@@ -1180,12 +1185,12 @@ mod guest {
                 Wire::Focus(f) => {
                     self.gesture = None;
                     self.leave(scene, app)?;
-                    self.clipboard.focus(f.focused.then_some(f.epoch))
+                    self.clipboard.focus(f.focused.then_some(f.epoch), scene)
                 }
                 Wire::Activity(a) if a.main_visibility != sumi_proto::window::VISIBLE => {
                     self.leave(scene, app)?
                 }
-                Wire::Text(_) => self.clipboard.cancel(),
+                Wire::Text(_) => self.clipboard.cancel(scene),
                 _ => (),
             }
             Ok(())
@@ -1200,6 +1205,7 @@ mod guest {
             match &turn {
                 Turn::Proof(g) if !prepared => self.gesture = Some(g.clone()),
                 Turn::Batch(b, ..) if exchange_press(&b.events).is_none() => (),
+                Turn::Lost => (),
                 _ => self.gesture = None,
             }
             match self.clipboard.turn(turn, scene, prepared, clock_get())? {
@@ -1282,7 +1288,7 @@ mod guest {
                 }
             });
             if self.session_ending {
-                self.clipboard.cancel();
+                self.clipboard.give_up();
             }
             self.session_ending
         }
@@ -1297,7 +1303,7 @@ mod guest {
             self.connection.flush_votes(app)?;
             self.describing.expire(clock_get());
             // One at a time, so that each finds the window as the one before it left it.
-            if let Some(turn) = self.clipboard.next(clock_get()) {
+            if let Some(turn) = self.clipboard.next(scene, clock_get()) {
                 return Ok(Some(Next::Turn(turn)));
             }
             // Synchronous frame operations may have queued surface events.
@@ -1362,7 +1368,9 @@ mod guest {
                     } else if let Some(message) = message {
                         self.reader.receive(message)
                     }
-                    self.arm_clipboard()
+                    if !self.arm_clipboard() {
+                        self.clipboard.lost(scene)
+                    }
                 }
                 APPLICATION => {
                     match self.connection.incoming(deadline_after(TIMEOUT))? {
@@ -1488,7 +1496,9 @@ mod guest {
                         // Without it nobody asks, and all else works.
                         let _ = desktop.enable_describing();
                     }
-                    broker.arm_clipboard();
+                    if !broker.arm_clipboard() {
+                        broker.clipboard.desktop = None
+                    }
                     (Some(broker), Some(window), launch)
                 }
                 (None, None) => (
@@ -1686,7 +1696,7 @@ fn run(
             broker.event(wire, &mut scene, &mut app)?;
         }
         if let Ok(wire) = &event {
-            auxiliary::picture(&mut scene, wire)
+            auxiliary::picture(&mut scene, wire, sumi_rt::clock_get())
         }
         match event {
             Ok(Wire::Configure(c)) => {
@@ -1865,6 +1875,15 @@ fn deferred_replies_are_bound_to_one_request_and_session_allow_waits_for_commit(
     assert!(matches!(poll(&mut app), Some(WillClose)));
 }
 
+/// What became of the last press of a batch.
+#[cfg(any(test, target_os = "sumi"))]
+#[derive(Default)]
+struct LastPress {
+    /// It did nothing, as it came behind a lost paste.
+    left_out: bool,
+    /// The desktop may be asked for what it stands for. In a menu it stands for nothing.
+    asks: bool,
+}
 #[cfg(any(test, target_os = "sumi"))]
 impl Scene {
     fn dispatch_input(
@@ -1873,7 +1892,8 @@ impl Scene {
         edits: Vec<sumi_proto::window::Edit>,
     ) -> Result<()> {
         let look = self.look_at(&events);
-        self.dispatch_seen(events, edits, look)
+        self.dispatch_seen(events, edits, look)?;
+        Ok(())
     }
     /// A person presses what the last picture shows, whatever the input before that changes.
     fn look_at(&self, events: &[sumi_proto::window::LocalInput]) -> seen::Look {
@@ -1887,6 +1907,7 @@ impl Scene {
             seen: events.iter().map(look).collect(),
             rows: self.tree.on_screen(),
             last: None,
+            pastes: false,
         }
     }
     /// The same for input that had to wait, with what the person saw when it came.
@@ -1895,9 +1916,16 @@ impl Scene {
         events: Vec<sumi_proto::window::LocalInput>,
         edits: Vec<sumi_proto::window::Edit>,
         look: seen::Look,
-    ) -> Result<()> {
+    ) -> Result<LastPress> {
+        use sumi_proto::window::{KEY, LocalInput};
         self.tree.look_at(look.rows);
-        let done = self.dispatch(events, edits, &look.seen, look.last);
+        // More of a held Super+V does nothing. Another key would act before the text is there.
+        let acts = |e: &LocalInput| {
+            let repeat = e.kind == KEY && e.value == 2 && e.code < 0xe0;
+            is_press(e) || repeat && e.code != clipboard::PASTE
+        };
+        let proven = events.iter().rposition(acts).filter(|_| look.pastes);
+        let done = self.dispatch(events, edits, &look.seen, look.last, proven);
         self.tree.look_at(Default::default());
         done
     }
@@ -1938,16 +1966,38 @@ impl Scene {
         edits: Vec<sumi_proto::window::Edit>,
         seen: &[Option<seen::Seen>],
         last: Option<Id>,
-    ) -> Result<()> {
+        proven: Option<usize>,
+    ) -> Result<LastPress> {
         use sumi_proto::window::{BUTTON, COMMIT_TEXT, KEY, MOTION, PREEDIT, SCROLL};
         // As in the terminal.
         const WHEEL_LINES: i32 = 3;
         let mut edits = edits.into_iter().peekable();
+        let mut last_press = LastPress::default();
         for (i, e) in events.into_iter().enumerate() {
             let edit = edits.next_if(|edit| usize::from(edit.index) == i);
             // A release only ends what was pressed before.
             let press = matches!(e.kind, KEY | BUTTON) && e.value > 0;
             let dropped = press && last.is_some_and(|last| self.asks_since(last));
+            // Of what came before the loss, also if that was a key of this batch.
+            let behind = press && self.is_behind(&e);
+            let left_out_before = e.kind == KEY && e.value == 2 && self.out.contains(&e.code);
+            if e.kind == KEY && e.value == 1 {
+                self.out.retain(|code| *code != e.code)
+            }
+            if is_press(&e) {
+                let pastes = e.kind == KEY && (e.code, e.mods) == (clipboard::PASTE, keys::SUPER);
+                // Something may stand behind it, or this window has no clipboard.
+                let unproven = pastes && proven.is_none_or(|last| i < last);
+                // The batch can have opened or closed the menu before this press.
+                let in_menu = self.popup.is_some();
+                last_press = LastPress {
+                    left_out: false,
+                    asks: !in_menu && !unproven,
+                };
+                if unproven && !in_menu {
+                    self.paste_lost()
+                }
+            }
             if e.ends_composition() {
                 self.accent = None
             }
@@ -1988,6 +2038,19 @@ impl Scene {
             if e.ends_composition() {
                 self.tree.cancel_preedit();
             }
+            if left_out_before || behind && !self.only_types(&e, seen[i].as_ref()) {
+                last_press.left_out |= is_press(&e);
+                if e.kind == KEY && !self.out.contains(&e.code) {
+                    self.out.push(e.code)
+                }
+                if e.kind == BUTTON {
+                    // As at any press: what is still held has lost its release.
+                    self.held = None;
+                    self.held_second = None;
+                    self.tree.unpress()
+                }
+                continue;
+            }
             match (e.kind, e.position) {
                 (KEY, _) if e.value > 0 => self.key(e.code, e.mods, e.value != 1),
                 (BUTTON, _) if matches!(e.code, 1 | 2) => {
@@ -2002,7 +2065,7 @@ impl Scene {
                 _ => (),
             }
         }
-        Ok(())
+        Ok(last_press)
     }
 }
 
@@ -2095,15 +2158,8 @@ fn the_wheel_reaches_the_scene() {
 // the previous responder. Releases and modifier changes leave it untouched.
 #[cfg(any(test, target_os = "sumi"))]
 fn exchange_press(events: &[sumi_proto::window::LocalInput]) -> Option<Option<u16>> {
-    use sumi_proto::{
-        screen::mods::SUPER,
-        window::{BUTTON, KEY},
-    };
-    if let Some(e) = events
-        .iter()
-        .rev()
-        .find(|e| e.value == 1 && (e.kind == BUTTON || e.kind == KEY && e.code < 0xe0))
-    {
+    use sumi_proto::{screen::mods::SUPER, window::KEY};
+    if let Some(e) = events.iter().rev().find(|e| is_press(e)) {
         return Some(
             (e.kind == KEY && e.mods == SUPER && matches!(e.code, 6 | 27 | 25 | 18 | 22))
                 .then_some(e.code),

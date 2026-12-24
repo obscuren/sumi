@@ -1833,8 +1833,8 @@ A wait has an end. It is over 2 seconds after the press of the request, when
 its proof ends too, or when more than 64 keys and clicks wait, or more than 1024
 events of any kind such as motion. It is over at once when the window's focus
 changes, and no request that waited is sent. A text is only for the focus in which
-it was asked for. Then the input goes on, but in Suzuri without the keys behind a
-paste that got no text, see below.
+it was asked for. Then the input goes on, but behind a paste that got no text Suzuri
+leaves the keys out, and Kami leaves out what could act on them, see below.
 
 A copy takes the text that is selected when its keys are handled, also if it
 can only be sent later. A drag that had to wait tells the desktop once that
@@ -1924,6 +1924,30 @@ to close that waited is dropped when the session asks, as it would stop the
 logout. An app that loses its connection to the clipboard goes on without one,
 and nothing waits any more.
 
+Behind a paste that ends without its text, whatever the reason, a press in a Kami
+window only types. Letters go on, and so do Tab, a copy, a cut or another paste, a
+click into a field or into a `Drawing` that takes text, and there the keys that
+move or delete. They stay where the person sees them. Everything else does
+nothing, as it could send or save the form without the text: Return, Escape, a
+shortcut, Super+S and Super+O, a key on a button or a list, a click on anything
+else, a menu. This ends 500 ms (`LOOK_NS`) after a picture that was made after the
+loss came on the screen, so that the person has had time to see that the text is
+missing. Kami makes that picture as soon as the wait for the text or the proof is
+over, also if nothing else happens. So what is pressed long after that is not left
+out. The time of the press counts, also if it comes later. If the press of a key
+was left out, so are its repeats, however late they come, until the key is pressed
+anew or the window has a new focus. More keys do not make it longer, and one more
+paste does not end it. The release of a button that was pressed before the paste
+still counts. A text that comes later (above) does not take this back.
+
+Only the main window of an app has the desktop's clipboard. In its other windows a
+Super+V never gets a text, so there it is always a lost paste. In an open menu
+Super+V is no paste in any window, so nothing is lost and a Return acts after the
+menu is closed. What counts is whether the menu is open at the place of the
+Super+V in its batch: one that the key before it closed is no longer there. If
+another key repeats behind a Super+V in the same batch, the paste is lost, as that
+key would come before the text.
+
 A press of a mouse button that waits is for what was there when it came (D7l).
 A key is for what has the focus at its turn, and nobody knows before that what
 this will be. So a Kami window asks `windowd` once for the text of its keys,
@@ -1946,10 +1970,9 @@ changed meanwhile and the window was built anew. Anything else, such as a
 shows the same document.
 
 As long as the window is open, no key or click that waits is dropped, except in
-Suzuri the keys behind a paste that got no text, and in Kami those that find a newer
-`Dialog` at their turn (D7p), and those that wait when the app has said that it is
-ready for the session to end. In Kami a Return or a click behind a lost paste goes
-on, so it can send a form without the text.
+Suzuri the keys behind a paste that got no text, and in Kami those behind such a paste
+that do not only type, those that find a newer `Dialog` at their turn (D7p), and those
+that wait when the app has said that it is ready for the session to end.
 *Why:* a Return that overtakes the paste before it runs another command than
 the person typed. A Ctrl+C that overtakes it would leave the text and the
 Return for the next prompt. In an app a Return would send a form without the
@@ -1959,7 +1982,8 @@ user-std/sumi-window/src/hold.rs; `Requests` user-std/suzuri/src/requests.rs,
 `Drag` drag.rs, `Outbox` outbox.rs and `Clipboard::drain` client.rs beside it;
 `Outbox::takes_input` user-std/windowd/src/outbox.rs; in Kami `Clipboard`
 user-std/kami/src/runtime/clipboard.rs, and `Responder`, `TextOwner`,
-`Scene::own_edit`, `Scene::keep_accent`, `Scene::dispatch` and the broker's
+`Scene::own_edit`, `Scene::keep_accent`, `Scene::dispatch`, `Lost` and
+`Scene::only_types` runtime/lost.rs beside it, and the broker's
 `wait`, `turn` and `event` user-std/kami/src/runtime.rs, and `draw` runtime/draw.rs
 beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
 `unaccented` crates/sumi-proto/src/window.rs. See
@@ -2002,7 +2026,25 @@ beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
 `a_borrower_of_the_screen_gets_what_waited_in_few_messages`; in `kami`
 `what_is_typed_after_a_paste_comes_after_a_slow_text`,
 `a_cut_is_done_before_what_is_typed_after_it`,
-`quick_requests_all_arrive_in_order`, `whatever_the_answer_is_no_key_is_lost`,
+`quick_requests_all_arrive_in_order`, `whatever_the_answer_is_no_letter_is_lost`,
+`behind_a_lost_paste_nothing_acts`,
+`behind_a_paste_that_got_its_text_all_acts`,
+`a_paste_that_is_never_asked_for_is_lost_too`,
+`a_paste_in_the_middle_of_a_batch_is_lost`,
+`what_is_only_typed_goes_on_behind_a_lost_paste`,
+`it_ends_when_the_person_has_seen_it`,
+`a_return_that_was_pressed_blind_sends_nothing`,
+`a_held_key_that_was_left_out_does_nothing_until_it_is_pressed_anew`,
+`a_loss_counts_from_its_own_time`,
+`a_menu_counts_as_it_is_at_the_paste`,
+`a_paste_right_behind_a_new_dialog_or_field_is_for_that`,
+`a_key_that_is_held_behind_a_paste_in_its_batch_ends_it`,
+`a_paste_of_another_focus_is_lost`,
+`in_a_window_without_a_clipboard_a_return_behind_a_paste_does_nothing`,
+`however_the_input_is_cut_the_same_happens`,
+`nothing_is_dragged_behind_a_lost_paste`,
+`a_press_long_after_the_wait_counts`,
+`a_press_that_does_nothing_ends_an_older_one`,
 `a_key_that_waited_is_for_what_has_the_focus_at_its_turn`,
 `letters_right_after_tab_reach_the_field`,
 `keys_right_after_a_field_are_no_text`,

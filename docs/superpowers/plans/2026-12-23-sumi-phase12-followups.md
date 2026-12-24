@@ -98,11 +98,12 @@ Open items from part A (the kernel's wall clock) and part B (TLS) and their revi
   document. A field keeps its paste. A name for the document, given by the app, would end this.
 - **Closed: Suzuri counted the 2 seconds of a wait from the turn of a request.** Several quick pastes could
   hold the keys of a terminal for about 4 seconds. Now both count from the press.
-- **Nobody is told of a paste that was refused**, neither the app nor the person. In Suzuri the keys behind
-  it are left out too (D7s). It writes a line about that to its error output, but `appd` gives an app none
-  (`user-std/appd/src/guest.rs`), so nobody can read it yet.
-- **In a Kami app a Return or a click on a button behind a lost paste still goes on**, so it can send a form
-  without the text. Suzuri leaves such keys out (D7s).
+- **Nobody is told of a paste that was refused**, neither the app nor the person. What is pressed behind it
+  is left out too, in Suzuri all keys and in Kami what could act (D7s). Suzuri writes a line about that to
+  its error output, but `appd` gives an app none (`user-std/appd/src/guest.rs`), so nobody can read it yet.
+- **Closed: in a Kami app a Return or a click on a button behind a lost paste sent the form without the
+  text.** Until half a second after the window has shown that the text is missing, what is pressed can only
+  type (D7s).
 - **Closed: three rare gaps in what Suzuri does behind a lost paste** (D7s): nine or more clipboard presses
   in one batch, Escape and Super+V in one batch during a drag, and a new focus while the keys of a second
   paste are still down.

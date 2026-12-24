@@ -2,6 +2,7 @@
 //! Registration and application lifecycle remain with the primary root.
 use super::{draw::draw, *};
 use sumi_proto::window::{Configure, VISIBLE};
+use sumi_rt::clock_get;
 use sumi_window::{Event as Wire, Window};
 
 pub(super) struct Surface {
@@ -72,7 +73,7 @@ impl Surface {
                 self.more = false;
                 return Ok(true);
             };
-            picture(&mut self.scene, &event);
+            picture(&mut self.scene, &event, clock_get());
             match event {
                 Wire::Configure(c) => {
                     self.config = Some(c);
@@ -115,10 +116,10 @@ impl Surface {
 
 /// A picture came on screen, or the desktop dropped it, and then nobody knows whether it did. The
 /// input before this event was for the picture before.
-pub(super) fn picture(scene: &mut Scene, event: &Wire) {
+pub(super) fn picture(scene: &mut Scene, event: &Wire, now: u64) {
     match event {
-        Wire::FrameDone(_) => scene.tree.picture_ended(true),
-        Wire::Discarded(_) => scene.tree.picture_ended(false),
+        Wire::FrameDone(_) => scene.picture_ended(true, now),
+        Wire::Discarded(_) => scene.picture_ended(false, now),
         _ => (),
     }
 }

@@ -8,6 +8,9 @@
 //!
 //! If the answer takes too long, the input goes on without it. The request then stands until the
 //! next press, as nobody has typed anything after it yet. From that press on its text is refused.
+//!
+//! A paste that ends without its text, for whatever reason, is lost. See [`Lost`] for what becomes of
+//! the input behind it.
 use super::{drag, *};
 use sumi::clipboard::{Content, Event, about_windows};
 use sumi::lifecycle::Dispatcher;
@@ -51,6 +54,8 @@ pub(super) enum Turn {
     /// The person closes the window. What was typed and pasted before that belongs in it, so that
     /// the app can ask whether to save it.
     Close,
+    /// Only for the picture: a paste was lost, and nothing else is there to do.
+    Lost,
 }
 impl Held for Turn {
     fn size(&self) -> (usize, usize) {
@@ -81,9 +86,14 @@ pub(super) struct Clipboard<D> {
     focus: Option<u64>,
     /// Of the last press, until its proof comes.
     key: Option<u16>,
+    /// Such a proof is of no use any more from then on.
+    key_ends: u64,
     /// The desktop owes an answer, also if nobody wants it any more.
     asked: bool,
     responder: Option<Responder>,
+    /// The wait is for the text of a paste. If it ends before that, the paste is lost, although the text
+    /// can still come.
+    pastes: bool,
     /// Pressed while an answer that nobody wants any more was still due.
     queued: Option<(u16, Gesture, Responder)>,
     drag: Option<drag::Source>,
@@ -91,6 +101,9 @@ pub(super) struct Clipboard<D> {
     /// The pointer moved, and the desktop has not been told.
     moved: bool,
     preview: Option<drag::Target>,
+    /// Of each batch, whether it came behind a lost paste.
+    #[cfg(test)]
+    behind: Vec<bool>,
 }
 impl<D: Desktop> Clipboard<D> {
     pub fn new(desktop: Option<D>) -> Self {
@@ -99,13 +112,17 @@ impl<D: Desktop> Clipboard<D> {
             input: Hold::default(),
             focus: None,
             key: None,
+            key_ends: 0,
             asked: false,
             responder: None,
+            pastes: false,
             queued: None,
             drag: None,
             held: false,
             moved: false,
             preview: None,
+            #[cfg(test)]
+            behind: Vec::new(),
         }
     }
     /// A batch that came just now. The person clicked at what the window shows now, also if the
@@ -113,6 +130,7 @@ impl<D: Desktop> Clipboard<D> {
     pub fn batch(&mut self, b: OrderedInput, scene: &Scene) {
         let mut look = scene.look_at(&b.events);
         look.last = self.holds().then_some(scene.next);
+        look.pastes = true;
         let pressed = exchange_press(&b.events).is_some() && scene.popup.is_none();
         let drag = (pressed && self.desktop.is_some())
             .then(|| drag::Source::pressed(scene, &b.events))
@@ -126,30 +144,58 @@ impl<D: Desktop> Clipboard<D> {
     pub fn push(&mut self, turn: Turn) {
         self.input.push(turn)
     }
-    /// What the window gets next, unless it waits.
-    pub fn next(&mut self, now: u64) -> Option<Turn> {
-        self.input.take(now)
+    /// What the window gets next, unless it waits. Make a picture before the next call.
+    pub fn next(&mut self, scene: &mut Scene, now: u64) -> Option<Turn> {
+        let turn = self.input.take(now);
+        let unproved = self.key == Some(PASTE) && now >= self.key_ends;
+        if unproved {
+            self.key = None
+        }
+        let over = !self.input.waits() && std::mem::take(&mut self.pastes);
+        if over {
+            // The answer before it can still come, but this one is not asked for then.
+            self.queued = None
+        }
+        if !unproved && !over {
+            return turn;
+        }
+        scene.paste_lost();
+        turn.or(Some(Turn::Lost))
     }
     /// Call `next` then, also if nothing else happens.
     pub fn deadline(&self) -> u64 {
-        self.input.deadline()
+        let proof = if self.key == Some(PASTE) {
+            self.key_ends
+        } else {
+            u64::MAX
+        };
+        self.input.deadline().min(proof)
     }
-    pub fn cancel(&mut self) {
+    /// Nothing that was asked for is wanted any more.
+    pub fn cancel(&mut self, scene: &mut Scene) {
+        if self.give_up() {
+            scene.paste_lost()
+        }
+    }
+    /// Returns whether the keys of a paste still waited for their proof. One that has been asked for
+    /// is lost with its answer or with the end of the wait.
+    pub fn give_up(&mut self) -> bool {
         if let Some(desktop) = &mut self.desktop {
             desktop.invalidate()
         }
-        self.key = None;
+        let unproved = self.key.take() == Some(PASTE);
         self.queued = None;
         self.drag = None;
         self.held = false;
         self.moved = false;
         self.preview = None;
         self.responder = None;
+        unproved
     }
     /// The desktop has no clipboard for this window any more.
-    pub fn lost(&mut self) {
+    pub fn lost(&mut self, scene: &mut Scene) {
         self.desktop = None;
-        self.cancel();
+        self.cancel(scene);
         self.input.go_on();
     }
     /// The window's focus changes, or another document comes. What waited was typed before that, so
@@ -180,14 +226,14 @@ impl<D: Desktop> Clipboard<D> {
         self.input.go_on();
         self.input.drop_proofs();
         let mut close = false;
-        while let Some(turn) = self.input.take(now) {
+        while let Some(turn) = self.next(scene, now) {
             close |= self.turn(turn, scene, prepared, now)? == Left::Close
         }
-        self.cancel();
+        self.cancel(scene);
         Ok(close)
     }
-    pub fn focus(&mut self, epoch: Option<u64>) {
-        self.cancel();
+    pub fn focus(&mut self, epoch: Option<u64>, scene: &mut Scene) {
+        self.cancel(scene);
         self.focus = epoch
     }
     /// Give the window what is next.
@@ -200,56 +246,68 @@ impl<D: Desktop> Clipboard<D> {
     ) -> Result<Left> {
         match turn {
             Turn::Close => {
-                self.cancel();
+                self.cancel(scene);
                 return Ok(Left::Close);
             }
             // The session ends, and the window stays as it is.
-            _ if prepared => self.cancel(),
+            _ if prepared => self.cancel(scene),
             Turn::Batch(b, look, drag) => {
                 let (press, last) = (exchange_press(&b.events), look.last);
-                if let Some(key) = press {
-                    self.cancel();
+                if press.is_some() {
+                    self.cancel(scene);
                     if self.focus == Some(b.epoch) && scene.popup.is_none() {
-                        self.key = key;
                         self.drag = drag
                     }
                 } else {
                     self.dragged(&b, scene)
                 }
-                scene.dispatch_seen(b.events, b.edits, look)?;
+                #[cfg(test)]
+                self.behind.push(scene.is_behind(&b.events[0]));
+                let time = b.events.iter().rfind(|e| is_press(e)).map(|e| e.time_ns);
+                let last_press = scene.dispatch_seen(b.events, b.edits, look)?;
+                if last_press.asks
+                    && let (Some(Some(key)), Some(time)) = (press, time)
+                {
+                    self.key = Some(key);
+                    self.key_ends = time.saturating_add(LIMIT_NS);
+                    if self.focus != Some(b.epoch) {
+                        self.cancel(scene)
+                    }
+                }
                 // A paste that waited is not for a field that nobody had seen, and so on.
-                if press.is_some() && last.is_some_and(|last| scene.asks_since(last)) {
-                    self.cancel()
+                let unseen = press.is_some() && last.is_some_and(|last| scene.asks_since(last));
+                if last_press.left_out || unseen {
+                    self.cancel(scene)
                 }
             }
             Turn::Proof(g) if Some(g.epoch) == self.focus => return Ok(self.proof(g, scene, now)),
-            Turn::Proof(_) => (),
+            Turn::Proof(_) | Turn::Lost => (),
         }
         // Motion that waited comes in one go. It has no place in it, so once is enough.
         if self.input.is_empty() {
-            self.tell_motion()
+            self.tell_motion(scene)
         }
         Ok(Left::Nothing)
     }
-    fn dragged(&mut self, b: &OrderedInput, scene: &Scene) {
+    fn dragged(&mut self, b: &OrderedInput, scene: &mut Scene) {
         let Some(source) = &self.drag else { return };
         let mut events = b.events.iter();
         let released = events.any(|e| (e.kind, e.code, e.value) == (BUTTON, 1, 0));
         if self.focus != Some(b.epoch) || !source.active(scene) || released && !self.held {
-            self.cancel()
+            self.cancel(scene)
         } else if released {
-            self.tell_motion();
+            self.tell_motion(scene);
             self.held = false;
             if !self.desktop.as_mut().is_some_and(D::drag_release) {
-                self.cancel()
+                self.cancel(scene)
             }
         } else if self.held {
             self.moved |= b.events.iter().any(|e| e.kind == MOTION)
         }
     }
-    fn tell_motion(&mut self) {
+    fn tell_motion(&mut self, scene: &mut Scene) {
         if std::mem::take(&mut self.moved) && !self.desktop.as_mut().is_some_and(D::drag_motion) {
-            self.cancel()
+            self.cancel(scene)
         }
     }
     fn proof(&mut self, g: Gesture, scene: &mut Scene, now: u64) -> Left {
@@ -260,32 +318,47 @@ impl<D: Desktop> Clipboard<D> {
                     .as_mut()
                     .is_some_and(|desktop| desktop.begin_drag(&g, &source.snapshot));
             if !self.held {
-                self.cancel()
+                self.cancel(scene)
             }
             return Left::Dragged;
         }
         match self.key.take() {
             Some(key @ (OPEN | SAVE)) => return Left::Key(key, g),
             Some(key) => {
-                if let Some(target) = Responder::new(scene, key == PASTE, key == CUT) {
-                    self.ask(key, g, target, now)
-                }
+                let target = Responder::new(scene, key == PASTE, key == CUT);
+                self.ask(key, g, target, scene, now)
             }
             None => (),
         }
         Left::Nothing
     }
-    fn ask(&mut self, key: u16, g: Gesture, target: Responder, now: u64) {
+    /// Without a `target` there is nothing to copy, or nobody who takes a text.
+    fn ask(
+        &mut self,
+        key: u16,
+        g: Gesture,
+        target: Option<Responder>,
+        scene: &mut Scene,
+        now: u64,
+    ) {
         let ends = g.expires;
-        let Some(desktop) = self.desktop.as_mut().filter(|_| now < ends) else {
-            return;
-        };
-        if self.asked {
-            self.queued = Some((key, g, target))
-        } else if desktop.request(key, &g, &target) {
-            self.asked = true;
-            self.responder = Some(target)
-        } else {
+        let desktop = self.desktop.as_mut().filter(|_| now < ends);
+        let mut taken = false;
+        if let (Some(desktop), Some(target)) = (desktop, target) {
+            if self.asked {
+                self.queued = Some((key, g, target));
+                taken = true
+            } else if desktop.request(key, &g, &target) {
+                self.asked = true;
+                self.responder = Some(target);
+                taken = true
+            }
+        }
+        self.pastes = taken && key == PASTE;
+        if !taken {
+            if key == PASTE {
+                scene.paste_lost()
+            }
             return;
         }
         // The proof ends as long after its press as a wait may last. So a request that was late at
@@ -299,7 +372,7 @@ impl<D: Desktop> Clipboard<D> {
             Ok(message) if about_windows(&message) => return Some(message),
             Ok(message) => message,
             Err(_) => {
-                self.lost();
+                self.lost(scene);
                 return None;
             }
         };
@@ -309,7 +382,7 @@ impl<D: Desktop> Clipboard<D> {
         // secret, can change after the release without an event or a new window.
         let changed = |source: &drag::Source| !source.unchanged(scene);
         if prepared || self.drag.as_ref().is_some_and(changed) {
-            self.cancel()
+            self.cancel(scene)
         }
         let desktop = self.desktop.as_mut()?;
         let target = self.responder.as_ref();
@@ -360,10 +433,12 @@ impl<D: Desktop> Clipboard<D> {
                 }
                 self.input.go_on();
                 if let Some((key, g, target)) = self.queued.take() {
-                    self.ask(key, g, target, now)
+                    self.ask(key, g, Some(target), scene, now)
+                } else if std::mem::take(&mut self.pastes) && event != Event::Inserted {
+                    scene.paste_lost()
                 }
             }
-            Err(_) => self.lost(),
+            Err(_) => self.lost(scene),
         }
         None
     }

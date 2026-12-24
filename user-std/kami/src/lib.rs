@@ -202,6 +202,12 @@ pub struct Scene {
     /// Who had the dead key whose letter has not come yet.
     #[cfg(any(test, target_os = "sumi"))]
     accent: Option<runtime::TextOwner>,
+    #[cfg(any(test, target_os = "sumi"))]
+    lost: runtime::Lost,
+    /// The keys whose press was left out behind a lost paste. Their repeats are left out too, however late
+    /// they come, until the key is pressed anew or the window has a new focus.
+    #[cfg(any(test, target_os = "sumi"))]
+    out: Vec<u16>,
 }
 impl Scene {
     pub fn new(build: impl Fn(&Environment) -> View + 'static) -> Self {
@@ -234,6 +240,10 @@ impl Scene {
             typed: false,
             #[cfg(any(test, target_os = "sumi"))]
             accent: None,
+            #[cfg(any(test, target_os = "sumi"))]
+            lost: Default::default(),
+            #[cfg(any(test, target_os = "sumi"))]
+            out: Vec::new(),
         }
     }
     /// Last caption requested by the root view, if any.

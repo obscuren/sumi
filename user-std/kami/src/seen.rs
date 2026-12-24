@@ -99,6 +99,9 @@ pub(crate) struct Look {
     /// If the batch has to wait: the last element that there was. A dialog with a higher number has
     /// opened since. Nobody has seen it when they pressed, so nothing here is an answer to it.
     pub last: Option<Id>,
+    /// The window asks the desktop for pastes, by the proof of the last press in the batch. So a paste
+    /// before that one gets no text. In the other windows of an app no paste does.
+    pub pastes: bool,
 }
 /// What a mouse button went down on, until it goes up.
 ///

@@ -19,9 +19,12 @@ sources:
   - user-std/kami/src/runtime/batches/dialogs.rs
   - user-std/kami/src/runtime/clipboard.rs
   - user-std/kami/src/runtime/clipboard/tests.rs
+  - user-std/kami/src/runtime/clipboard/tests/cuts.rs
+  - user-std/kami/src/runtime/clipboard/tests/lost.rs
   - user-std/kami/src/runtime/clipboard/tests/typing.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/drag.rs
+  - user-std/kami/src/runtime/lost.rs
   - user-std/sumi/src/clipboard.rs
   - user-std/sumi/src/clipboard/drag.rs
   - user-std/sumi-ui/src/lib.rs
@@ -346,11 +349,17 @@ and two fast pastes both arrive. Meanwhile your window is still drawn, and backg
   it comes in time. When the app is asked to quit or the session to end, nothing waits: the keys go
   on and the paste is lost.
 - **It has an end.** Kami waits for 2 seconds from the press of Super+C, Super+X or Super+V, and not
-  for more than 64 keys and clicks. Then these go on without the answer. A text that comes later is
+  for more than 64 keys and clicks. Then these go on without the answer, see below for a paste. A text that comes later is
   inserted only if nobody has pressed a key or a button after the Super+V.
 
-There are two cases in which **what was typed is lost**:
+There are three cases in which **what was pressed is lost**:
 
+- **A paste got no text**, as the desktop refused it or did not answer in time. Then a Return, a
+  shortcut or a click on a button does nothing until half a second (500 ms) after your window has
+  shown the field without the text. A key that is still held down then does nothing until it is pressed
+  anew. So no form is sent without the text. Letters, Tab, Backspace and the arrow keys go on in the
+  field, and so does a click into a field. In a `Drawing` with `.on_text(...)` the same keys and clicks
+  go on. The person sees what is missing and pastes again, or presses Return again.
 - **A `Dialog` opens in the meantime.** Keys and clicks that waited do nothing if it is open at their
   turn, neither to the dialog nor to what is behind it. The person had not seen the question. So a
   Return that was meant for a form does not press "Delete it". This holds after a copy, a cut and a
@@ -359,7 +368,8 @@ There are two cases in which **what was typed is lost**:
   more.
 
 This section is about the main window. The other windows of your app do not reach the desktop's
-clipboard. In a field, Ctrl+C, Ctrl+X, Ctrl+V and the same commands in a menu or a tool bar use a
+clipboard. A Super+V there gets no text, so it is a lost paste as above: a Return right behind it
+does nothing. In a field, Ctrl+C, Ctrl+X, Ctrl+V and the same commands in a menu or a tool bar use a
 clipboard of that window alone, which answers at once.
 
 ## What Kami drops

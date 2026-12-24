@@ -34,9 +34,12 @@ sources:
   - user-std/kami/src/runtime/batches/tables.rs
   - user-std/kami/src/runtime/clipboard.rs
   - user-std/kami/src/runtime/clipboard/tests.rs
+  - user-std/kami/src/runtime/clipboard/tests/cuts.rs
+  - user-std/kami/src/runtime/clipboard/tests/lost.rs
   - user-std/kami/src/runtime/clipboard/tests/typing.rs
   - user-std/kami/src/runtime/drag.rs
   - user-std/kami/src/runtime/draw.rs
+  - user-std/kami/src/runtime/lost.rs
   - user-std/kami/src/runtime/pointer_input.rs
   - user-std/kami/tests/rows.rs
   - user-std/kami/tests/tables.rs
@@ -360,6 +363,50 @@ than 1024 events of any kind. Then the input goes on. A text that comes later is
 nobody has pressed a key or a button after the Super+V: each press gives up the request before it
 when it has its turn (`Clipboard::turn`). A Return that waited is such a press.
 
+**If the text does not come, a Return must not send the form without it.** So behind a lost paste a
+press can only type (`Scene::only_types` in `runtime/lost.rs`). Letters go on, and Tab, the keys that
+move or delete in a field, a click into a field, a copy, a cut and another paste. A `Drawing` that takes
+text counts as a field here. All else does nothing. `Lost` says how far "behind" goes:
+
+| State | What it means | What is behind the paste |
+| --- | --- | --- |
+| `No` | No paste was lost | Nothing |
+| `Unseen` | The paste is lost, and no picture was sent since. One that is on its way is older | Every press |
+| `Sent` | A picture without the text was sent | Every press |
+| `Shown(time)` | It came on the screen then | What was pressed up to 500 ms after that time (`LOOK_NS`) |
+
+`Scene::paste_lost` starts this and asks for a picture, so that there is one also if nothing else has
+changed. If the desktop drops the picture, the state is `Unseen` again.
+
+**A held key goes the way of its press.** Many keyboards begin to repeat about 500 ms after the press, just
+when `Lost` ends. So `Scene` keeps the keys whose press was left out (`out`), and leaves out their
+repeats until the key is pressed anew or the window has a new focus.
+
+**A loss must be noticed when it happens.** If it were first noticed at the next press, the person would
+press Return long after a paste that did nothing, and it would be left out as "unseen". So
+`Clipboard::deadline` wakes the loop when the wait for the text or for the proof ends. `Clipboard::next`
+then gives `Turn::Lost`, which does nothing. But the loop makes a picture after each turn, and would go
+to sleep without one otherwise.
+
+**Why a picture and not the moment of the loss?** Nothing else tells the person. On a slow machine a
+picture can take most of a second, and a Return in that time was pressed without knowing. **Why 500 ms
+more?** A picture must be looked at. A Return 100 ms after Super+V was pressed blind. If it is left
+out, the person presses it again; if it goes on, a form is sent without its text. The terminal has the
+same 500 ms, but counts them from the loss or from the last key that it left out: it leaves out the
+letters too, and the end of a line must not become a command of its own. **Why the time of the
+press?** A key that was pressed before the picture can come after it. The time in the input is of the
+same clock.
+
+A paste is lost in more ways than by an answer. `Clipboard` finds them all in four places: the wait for
+the text or the proof ends (`next`), it asks and cannot (`ask`), the answer has no text (`receive`), or
+something gives up the request (`cancel`). There is one more, in `Scene::dispatch`: a paste with another
+press or a repeat of another key behind it in its batch. The desktop gives a proof only for the last
+press. In a window without a clipboard, so in all but the main one, every paste is lost there.
+
+**A batch can close a menu and paste.** So `Scene::dispatch` looks for an open menu at the place of each
+press, and tells `Clipboard` with `LastPress` whether the last one may ask the desktop. Before the batch
+or after it would both be wrong.
+
 **Some things do not wait.** `Clipboard::leave` lets everything go on at once, without the text and
 without asking for more. The run loop calls it before the focus changes, when the window is hidden,
 before another document comes and before the app is asked to quit. `Clipboard::session` does the
@@ -560,8 +607,10 @@ nothing. `a_click_counts_if_a_picture_comes_between_press_and_release` and
 - **Rows that change after all.** If an app changes the rows that it gave to a table, the table
   may show or select wrong ones. Nothing else in the window suffers
   (`rows_that_are_wrong_do_no_harm`).
-- **The desktop does not answer a paste.** After 2 seconds the keys and clicks go on without the
-  text.
+- **The desktop does not answer a paste.** After 2 seconds the letters go on without the text. A Return
+  or a click on a button that waited does nothing. The person sees the field and presses it again.
+- **A picture takes long after a lost paste**, as the app is busy. Until 500 ms after
+  it is on the screen no Return and no click on a button does anything.
 - **The clipboard of the desktop is gone.** The app goes on without one, and nothing waits any
   more.
 - **The text of another document in the same state.** If background work puts it there while a
@@ -598,6 +647,7 @@ The first five are [invariant D7l](../../invariants.md). The others name theirs,
 | Fast input does the same as slow input | `Scene::renew`, `Scene::button` | `fast_input_does_the_same_as_slow_input` |
 | What comes after a copy, a cut or a paste is handled after the answer or the end of the wait, in its order ([D7s](../../invariants.md)) | `Clipboard`, `Hold` | `what_is_typed_after_a_paste_comes_after_a_slow_text`, `a_cut_is_done_before_what_is_typed_after_it`, `a_slow_desktop_does_the_same_as_a_quick_one` |
 | A letter right after a **Tab**, a click or a dialog that opens or closes is for the field that has the focus then ([D7s](../../invariants.md)) | `draw`, `TextOwner` | `letters_right_after_tab_reach_the_field`, `letters_right_after_a_click_reach_the_field`, `letters_go_to_a_dialog_that_opens_and_to_the_field_behind_one_that_closes`, `the_text_mode_is_asked_for_once` |
+| Behind a paste without a text nothing acts until the window has shown that ([D7s](../../invariants.md)) | `Lost`, `Scene::only_types`, `Clipboard::cancel` | `behind_a_lost_paste_nothing_acts`, `what_is_only_typed_goes_on_behind_a_lost_paste`, `it_ends_when_the_person_has_seen_it`, `a_return_that_was_pressed_blind_sends_nothing`, `a_held_key_that_was_left_out_does_nothing_until_it_is_pressed_anew`, `a_loss_counts_from_its_own_time`, `a_menu_counts_as_it_is_at_the_paste`, `however_the_input_is_cut_the_same_happens`, `a_paste_in_the_middle_of_a_batch_is_lost` |
 | An accent is only for a letter in the same element ([D7s](../../invariants.md)) | `Scene::own_edit`, `Scene::keep_accent` | `an_accent_does_not_come_along_to_another_element`, `an_accent_ends_when_the_app_moves_the_focus`, `an_accent_that_was_called_off_does_not_come_back` |
 | A press that waited is for what was there, and for the rows on the screen, when it came ([D7l](../../invariants.md)) | `Scene::look_at`, `Scene::dispatch_seen`, `Tree::look_at` | `a_click_that_waits_is_for_what_was_seen`, `a_click_that_waits_is_for_the_rows_of_its_moment`, `a_press_that_waited_acts_once_on_the_rows_that_the_app_has_left` |
 | What waited does nothing to a dialog that is newer ([D7p](../../invariants.md)) | `Scene::asks_since` | `a_dialog_that_opens_meanwhile_gets_nothing_that_waited`, `a_dialog_that_a_waiting_key_opens_is_not_answered_by_the_next_one`, `a_dialog_that_was_seen_gets_what_waited` |
@@ -627,7 +677,8 @@ not in it.
 
 `a_slow_desktop_does_the_same_as_a_quick_one` does the like for the clipboard. It gives the same
 random keys, clicks, drags, copies and pastes to a window with a slow desktop and to one that never
-waits, and compares the texts and what ran. It leaves out dialogs, as what waited does nothing to a
+waits, and compares the texts and what ran. The second one is told which input came behind a lost
+paste, and has a list of its own of what may go on there. It leaves out dialogs, as what waited does nothing to a
 new one.
 
 `any_keys_do_the_same_at_any_pace` types 300 random sequences of keys in a window with two fields, a
@@ -738,7 +789,7 @@ in `user-std/kami/src/`.
 
 **Evidence.** The host tests in `pictures.rs`, `presses.rs`, `table.rs` and `scrolling.rs` of
 `user-std/sumi-ui/src/tests/`, in `pointer_input.rs`, `batches.rs`, `batches/clicks.rs`, `batches/tables.rs`,
-`clipboard/tests.rs`, `clipboard/tests/typing.rs` and `draw.rs` of `user-std/kami/src/runtime/`, and in
+`clipboard/tests.rs`, `clipboard/tests/cuts.rs`, `clipboard/tests/lost.rs`, `clipboard/tests/typing.rs` and `draw.rs` of `user-std/kami/src/runtime/`, and in
 `user-std/kami/tests/tables.rs`.
 
 **Further reading.**
