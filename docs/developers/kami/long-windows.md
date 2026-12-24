@@ -1,6 +1,6 @@
 ---
 title: Scroll, and show thousands of elements
-description: Choose between a list and a scroll area, keep the place while the content changes, and know what a large window costs.
+description: Choose between a list, a scroll area and a long text, keep the place while the content changes, and know what a large window costs.
 audience: developers
 subsystem: kami
 topic: long-windows
@@ -20,8 +20,14 @@ sources:
   - user-std/sumi-ui/src/paint.rs
   - user-std/sumi-ui/src/pictures.rs
   - user-std/sumi-ui/src/layout.rs
+  - user-std/sumi-ui/src/texts.rs
+  - user-std/sumi-ui/src/flow.rs
+  - user-std/sumi-ui/src/tests/flow.rs
   - user-std/sumi-ui/src/edit.rs
+  - user-std/sumi-gfx/src/text.rs
   - user-std/appd/src/guest.rs
+  - apps/Shop/src/description.rs
+  - xtask/src/sdk/shop.rs
 ---
 
 # Scroll, and show thousands of elements
@@ -42,9 +48,10 @@ scrolls a table and a long text.
 | Many rows of one line of text, to select from | `FileTree` | One element for all rows. Only the rows in view are drawn |
 | Rows with columns, to sort or to select several | [`Table`](table.md) | One element for all rows. Your app is asked for the rows in view only |
 | Buttons, fields and texts together | `Scroll` | One element for each. All of them are built again at each change |
+| One long text, such as a letter or an answer | [`Paragraph` in a `Scroll`](#show-a-long-text) | One element. Only the lines in view are drawn |
 
 Start with `FileTree` if a row is one text. 5,000 rows are one element there, and at least
-5,000 in a `Scroll`. This page is about these two. A `Table` has [a page of its own](table.md).
+5,000 in a `Scroll`. A `Table` has [a page of its own](table.md). This page is about the others.
 
 Beside something else, a `FileTree` gets its share of the room that is left, however long its
 rows are. What does not fit of a row is cut off. With `.grow(0)` it is as wide as its longest row.
@@ -105,6 +112,66 @@ fn another_folder_opens_at_the_top() {
 gives the place to your app, in thousandths for the first part. So you can store it, or
 start with 300. A split has at most two children.
 
+## Show a long text
+
+A `Text` is always one line. What has no room is cut off. A `Paragraph` goes on in the next line. It
+is as wide as its place and as high as its lines need, so put one that can get long in a `Scroll`:
+
+```rust
+use kami::prelude::*;
+
+fn reading(answer: State<String>) -> Scene {
+    Scene::new(move |_| Scroll::new(Paragraph::new(answer.get()).label("Answer")).key(1))
+}
+```
+
+An answer can come in pieces, such as from [work in a second thread](background-work.md). Add each
+to the state. What is in view stays where it is, as this test
+shows:
+
+```rust
+#[test]
+fn more_text_leaves_the_place_as_it_is() {
+    let answer = State::new(String::from(
+        "Order 1042 is not paid.\nOrder 1043 is.\nInk is sold out.\nPaper is there.",
+    ));
+    let mut scene = reading(answer.clone());
+    scene.update(240, 36, 1).unwrap();
+    let said = |scene: &mut Scene| {
+        let window = kami::semantics::Surface { session: 1, generation: 1, window: 1 };
+        kami::semantics::text("Shop", "Orders", &scene.describe(window).unwrap()).contents
+    };
+    // The person scrolls to the end.
+    scene.focus(scene.id(1).unwrap()).unwrap();
+    scene.key(kami::keys::END, 0, false);
+    let in_view = r#""…Order 1043 is.\u{a}Ink is sold out.\u{a}Paper is there.""#;
+    assert!(said(&mut scene).contains(&format!("{in_view}, 24 bytes more")));
+    // The next piece arrives.
+    answer.update(|text| text.push_str("\nAnd so is glue."));
+    scene.update(240, 36, 1).unwrap();
+    assert!(said(&mut scene).contains(&format!("{in_view}, 40 bytes more")));
+}
+```
+
+So the text does not scroll along with its end. Kami has no call for that yet.
+
+- **Lines end at spaces.** Only a word that is wider than a whole line is broken inside. A line break in
+  the text ends a line too.
+- **In a `Row`** a `Paragraph` takes the width that the others leave, without `.grow(...)`, and so does a
+  `Column` that holds one. **Below something wider**, such as a long `Text`, it still keeps to the
+  width of its container.
+- **The text may come from outside.** Control characters and marks for the direction of text show as
+  `�`, and so does a tab. Of more than 256 KiB the end is left out, with a line `…` in its place.
+- **It is only for reading.** A person cannot select or copy text in it yet. It takes no focus. The
+  `Scroll` around it does, if it has a bar.
+- **An assistant gets [the lines in view](describing-your-window.md#a-text-that-is-not-all-in-view)**,
+  and not the rest. The `.label(...)` is its name for a reader, and is not shown.
+- **Text that is added at the end is cheap.** Only the last lines are worked out again. If the text is
+  long, keep it as an `Rc<str>` in your state. Then it is not copied each time the window is built.
+
+The page Description of the [Print Shop](../../../apps/Shop/README.md) is a `Paragraph` in a `Scroll`.
+[`elements-check`](../../engineering/kami/element-checks.md) scrolls it in a guest.
+
 ## Keep the place
 
 Kami matches the new views with the old ones by their place, or by `.key(...)` if they have
@@ -115,6 +182,8 @@ one. An area keeps its position as long as it is the same one.
 - Rows added at the end do not move what is in view. Rows added at the start push it down.
 - It stays even if all children are other ones. So give an area with other content another
   key, as above.
+- If the window gets another width, a `Paragraph` has its lines elsewhere. So another line can be at
+  the top then.
 
 **In a `FileTree`** the ids of the rows decide.
 
@@ -180,7 +249,8 @@ click or a key is for](clicks-and-keys.md) says what your handlers get then.
 | The id of a row of a `FileTree` | Not 0, and no other row has it |
 | A `.key(...)` | No other child of the same parent has it |
 | The text of a field | 4096 bytes are shown |
-| A label, or a row of a `FileTree` | 1024 bytes are shown |
+| A label, a `Text`, or a row of a `FileTree` | 1024 bytes are shown |
+| The text of a `Paragraph` | 256 KiB are shown |
 | The title of the window | 128 bytes |
 
 Beyond one of the first three `Scene::update` returns an error. On the desktop `App::run`
@@ -237,7 +307,11 @@ repeat them:
 cargo run --release --manifest-path user-std/Cargo.toml -p kami --example keypress
 ```
 
-**Watch the memory.** The window of 5,000 elements took up to 18.7 MiB during a key press,
+A `Paragraph` with 256 KiB of words in a `Scroll` took 0.5 ms for a scroll, and also for a word more
+at its end, with the drawing. When all of the text was new, it took 4.5 ms. These are from another
+run, while the Mac was busier.
+
+**Watch the memory.** The window of 5,000 elements took up to 19.9 MiB during a key press,
 without its pixels, because the old and the new views are there at the same time. The
 desktop gives an app 22 MiB in all. So a window of 5,000 such views is close to the limit.
 Show fewer at a time, or use a `FileTree` or a `Table`.
@@ -250,6 +324,7 @@ first. The others work as ever.
 - [Show rows in a table](table.md)
 - [What a click or a key is for](clicks-and-keys.md)
 - [Describe your window](describing-your-window.md)
+- [Do slow work without stopping your window](background-work.md)
 - [Layout and measuring](../../internals/kami/layout-and-measuring.md)
 - [Which row a click is for](../../internals/kami/rows-and-clicks.md)
 - [Build a Kami form](../../desktop.md#build-a-kami-form)

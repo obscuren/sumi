@@ -13,6 +13,8 @@ sources:
   - user-std/sumi-exchange/src/semantics.rs
   - user-std/sumi-ui/src/semantics.rs
   - user-std/sumi-ui/src/edit.rs
+  - user-std/sumi-ui/src/flow.rs
+  - user-std/sumi-ui/src/semantics/tests/flow.rs
   - user-std/kami/tests/views.rs
   - user-std/kami/src/runtime/batches/dialogs.rs
   - crates/sumi-proto/src/llm.rs
@@ -66,7 +68,8 @@ contents:
 (cut short)
 ```
 
-This is what the elements of Kami print today (`every_element_describes_itself`):
+This is what other elements of Kami print (`every_element_describes_itself`). A `Paragraph` is a
+`text` too, [with its lines as the value](#a-text-that-is-not-all-in-view):
 
 ```text
 contents:
@@ -145,15 +148,15 @@ A line has these parts, in this order. Each is there only if there is something 
 | Part | Example | Meaning |
 | --- | --- | --- |
 | Role | `field` | [See below](#words-for-the-roles) |
-| Label | `"Name"` | |
-| Value | `: "North Paper"` | The part of a field's text that is in view, how far a progress is, the colour of a status, the value of a drawn part |
+| Label | `"Name"` | Of a `Text` it is the text itself. If that has more than 256 bytes, it is the part in view |
+| Value | `: "North Paper"` | The part of the text of a field or a `Paragraph` that is in view, how far a progress is, the colour of a status, the value of a drawn part |
 | Position | `, 2 of 5` | The place among all rows. In a table it belongs to the word: `row 3 of 5000` |
 | | `, scrolled to 40%` | Of a scroll area. `0%` only at the start and `100%` only at the end. Not there if everything fits |
 | Thing | `, "order" "1042"` | What it stands for. `, type "text/x-order"` follows if it has a type |
 | Rows | `, 5000 rows` | All rows, also those out of view |
 | Rows shown | `, rows 3 to 20 shown` | [See below](#rows) |
 | States | `, selected` | [See below](#words-for-the-states) |
-| Missing text | `, 25 bytes more` | So much of its texts is not given |
+| Missing text | `, 25 bytes more` | So much of its texts is not given. [A `…` is not counted](#a-text-that-is-not-all-in-view) |
 | Cells | <code>, cells "1042" &#124; "Ink"</code> | The cells of a row |
 | Description | `. "Printed on the invoice."` | The app's sentence about it |
 
@@ -242,16 +245,33 @@ contents:
 - A field that is `out of sight` is `empty` only if it says so. Otherwise it has text, and
   `bytes more` says how much.
 
-### A long text in a field
+### A text that is not all in view
 
-A field in view gives only the letters that are in view. This one has 57 bytes:
+A field gives only the letters that are in view. This one has 57 bytes:
 
 ```text
-  field "Note": ", but not on a rainy day", 33 bytes more
+  field "Note": "…, but not on a rainy day", 33 bytes more
 ```
 
-Nothing says whether the other bytes are before or after these. If only the edge of a field with a
-text is in view, it has `bytes more` and no value, but it is not `out of sight`.
+The `…` in front says that something is missing before. A `Paragraph` gives the lines in view. This one
+is scrolled down, and the line above ends in "Do not":
+
+```text
+  text "Answer": "…delete the orders\u{a}North Paper has not paid yet, so keep its ", 836 bytes more
+```
+
+- **Without a `…` in front the text begins at its start.** What is missing after the end has no sign.
+  Only `bytes more` counts it, together with what is missing before.
+- `\u{a}` is a line break of the text. Where a line ends only because the place is too narrow, nothing
+  is said.
+- In a line of a `Paragraph` that is cut off at a side, a `…` stands where letters are missing.
+- A `Text` of more than 256 bytes gives the letters in view too, in its label. A shorter one is
+  whole.
+- An app can write a `…` itself, and it looks the same. If nothing is missing, there is no `bytes
+  more`.
+
+If only the edge of such an element is in view and no letter, it has `bytes more` and no text, but it
+is not `out of sight`.
 
 ### Disabled behind a dialog
 
@@ -280,7 +300,7 @@ has no call to disable a single element, so today `disabled` always means that a
 `9 bytes more`, `(3 more not given)`, or the number of rows. Elements that were left out, and parts
 of a drawing after the first 256, have no such sign. Nearly every window that scrolls is cut short,
 because a text out of sight is only counted. So is a window with a text that is longer than its
-field.
+place.
 
 That something is private never makes a description cut short.
 
@@ -300,8 +320,9 @@ become `\u{…}` with their number:
 ```
 
 In a label, a row of a list or a cell of a table, Kami has already put `�` for control characters
-and marks for the direction of text. What is given of a field is as the app has it. So it can have
-both, and they are printed as above. On the screen the field shows `�` for them.
+and marks for the direction of text. What is given of a field or a `Paragraph` is as the app has it. So
+it can have both, and they are printed as above. On the screen they show as `�`, but a line break in a
+`Paragraph` ends the line.
 
 So a text cannot end its quotes or look like another line. Signs that do not begin with `<`,
 such as `[INST]`, stay as they are. A model can still be misled by what a quoted text says.

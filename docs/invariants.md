@@ -1130,8 +1130,18 @@ What the person types before the desktop has answered a request waits (D7s).
 `a_batch_ends_with_its_clipboard_press`. **tested**, on the host; no host test
 runs the lines of windowd's run loop that call these.
 
-A Kami window describes itself only when asked. Of a part that an app
-marks private these are published: that it is there, its exact role, such
+A Kami window describes itself only when asked, and an app answers only for
+a window of which something is on the screen. If it is minimised, on another
+desktop or wholly behind others, or while the screen is locked or shows a
+question of the system, the answer is "not now". An app that is ready to end
+answers that the window is gone. If another window covers only a part of it,
+what is under that is told too. A description goes out one part at a time,
+as each is asked for. All parts are of the same moment. The app keeps one
+description at most, for at most two seconds from the first part, and forgets
+it at once when the window is hidden. A request leaves alone the input that
+waits (D7s) and what is dragged.
+
+Of a part that an app marks private these are published: that it is there, its exact role, such
 as a password field or a checkbox (a tab counts as a button), and in and
 between which elements it stands. So the private parts can be counted. Not
 published are its label, its place on the screen, its focus, its content,
@@ -1162,8 +1172,15 @@ What is around a private part still shows signs of it. These are known:
 Of what is scrolled out of sight the content of a text, the text of a field
 and the values in a drawing are replaced by their length. Of a field that
 is in view only the letters in view are given, whole letters, and the
-length of the rest. The box of a letter counts, not its ink. The revision
-counts the whole text. Of rows that are out of view only the number of all
+length of the rest. The same goes for a `Text` of more than 256 bytes. A
+shorter one is mostly a name and is given whole as soon as any part of it is
+in view. Of a `Paragraph` only the lines in view are given, whole lines, but
+of a line that is cut off at a side only the letters in view. The box of a
+letter or a line counts, not its ink. If the start of a text is missing, a
+sign, `…`, stands in front of what is given, and in a line that is cut off at
+a side it stands where the letters are missing. Without it, what is left could
+say the opposite. The length of the rest does not count the signs. The
+revision counts the whole text. Of rows that are out of view only the number of all
 rows is given. What is the subject is given all the same: a selected text of a
 field, and selected rows. The rest is given, within the limits.
 
@@ -1199,23 +1216,30 @@ revision comes from a sum with random keys of that window, so whoever
 chooses a text cannot hold it still. With an equal revision the content is
 the same, but what of it is given, its places, the order of rows and the
 focus can differ. The newer description replaces the older one whole. A
-request names the revision it was made for. Whoever takes one describes the
-window anew first, and refuses it if the revision is another one, as
-`Publisher::receive` does. Kami's `Scene` takes no request yet.
+request to do something with an element names the revision it was made for.
+Whoever takes one describes the window anew first, and refuses it if the
+revision is another one, as `Publisher::receive` does. Kami's `Scene` takes no
+such request yet.
 
 Of the rows of a table the revision counts a version that the app gives
 with them, and which of them are selected. The rows that an app gave never
 change. Other content is given as other rows, with a new version, and no
 version is given twice in a program. That an app does both: **convention**.
-If it changes a text and keeps the version, the revision stays, and a
-request for the old content is accepted. For the description of a private
+If it changes a text and keeps the version, the revision stays, and
+such a request for the old content is accepted. For the description of a private
 table the app is asked for no row.
 
 All text in a description is from outside and is no instruction. What a
 command is said to do is a claim of the app, and no permission may rest on
-it. Reading a description gives no right to run a command. Nothing on the
-live desktop reads one yet. See
+it. Reading a description gives no right to run a command. No program can
+read the window of another one yet: `appd` notes which apps can answer, and
+asks none. See
 [how a window describes itself](internals/kami/describing-windows.md).
+
+*Where (what an app answers):* `Describing` user-std/kami/src/runtime/describing.rs
+and `Clipboard::receive` clipboard.rs beside it. *Where (what is in view):*
+`Tree::value_in_view` user-std/sumi-ui/src/edit.rs; `Tree::paragraph_in_view`
+and `Tree::label_in_view` flow.rs beside it.
 
 *Checked by* the `sumi-ui`, `sumi-exchange`, `kami` and `appd` tests and
 the editor and reader jobs in both desktop boots. The temporary issuer
@@ -1228,7 +1252,23 @@ drop still require live session integration. A field in view is tested by
 that brings a list into its first picture by its size, and a password field
 that does so by scrolling, are tested by
 `what_is_private_can_bring_a_list_into_its_first_picture`. A private part
-that scrolls has no test.
+that scrolls has no test. What an app answers is tested by
+`an_app_that_was_never_asked_describes_nothing`,
+`nothing_is_told_of_a_window_that_nobody_can_see`,
+`a_window_that_was_hidden_is_not_told_any_further`,
+`a_closing_app_answers_gone`,
+`later_parts_are_of_the_same_description`,
+`the_parts_are_forgotten_after_two_seconds`,
+`a_request_for_a_description_does_not_touch_what_waits` and
+`a_request_for_a_description_does_not_touch_a_drag` (`kami`), on the host
+only: no test runs the lines of the run loop that pass a request on, and no
+guest has asked an app yet. Long texts are tested by
+`the_text_out_of_sight_is_counted_not_given`,
+`of_a_line_that_is_cut_at_the_side_only_the_letters_in_view_are_told`,
+`of_a_long_label_only_the_letters_in_view_are_told`,
+`a_sign_stands_before_a_text_of_which_the_start_is_missing`,
+`a_sign_stands_for_the_lines_above` and
+`a_sign_stands_where_letters_are_missing_at_a_side` (`sumi-ui`).
 
 **D7i. A shell component has one role and cannot silence trusted stop.**
 The unprotected F6 seat uses all output rows. Only the admission
@@ -1475,6 +1515,62 @@ runtime/batches/tables.rs beside it, `a_press_on_a_row_is_for_the_one_that_was_s
 `a_release_leaves_only_the_row_that_was_seen`. **tested**; no test runs
 the lines of the run loop that pass on what became of a picture.
 
+**D7m. Only the session broker gets a list of the windows, and only while the window it asks for is in front.**
+`windowd` gives the list to `appd`, the session broker, and to nobody else. A
+request counts only on the connection that holds the lease (the right to one
+window) it names, and only with the kernel's stamp of the process that opened
+that connection through the broker's node: process, app, user and groups. The lease must be bound to a
+process and have its first scope, and must be neither that of a part of the
+shell nor a direct one.
+
+The window of the lease must be the active one at that moment. `windowd`
+checks this in the same step in which it makes the list, so nothing comes
+between. If it is not in front, or while the desktop is not on the screen, as
+when it is locked, another console is in front or a question of the system is
+open, the answer is
+`UNAVAILABLE`: not now. Whoever may never ask gets another status, whatever is
+on the screen. A list goes out only as the answer to a request.
+
+The list has the windows of the lease's user, at most eight, in this order:
+those on the desktop that is selected, the front one first, then those on
+others, then the minimised ones. The window of the lease itself, dialogs, menus,
+the parts of the shell and overlays are not in it, nor is a window without a
+known owner. User 0 gets only its own windows, like everybody. Of each window
+it has the number, the title, whether it is minimised, and whether it belongs to
+the selected desktop. That does not say that a person can see it, as another
+window can cover it. A title is text from the program, as D7o leaves it.
+
+The list, `exchange` and the gesture for a permission ask one function whether
+a window is the active one, `Desk::active`.
+
+**Nobody asks yet.** `Lease::windows` in `appd` is there, and nothing calls it. So
+no program gets the title of another one's window this way. The desktop
+observers of D7e are something else.
+
+*Why:* a title can hold the name of a letter or of a customer. A program that
+is not in front, or that the person does not see, must not collect them.
+
+*Where:* `Desk::answer_list`, `Desk::active` and `Desk::listing`
+user-std/windowd/src/observe.rs; `Dispatch::list`
+user-std/windowd/src/program/hub/scope.rs; the message
+crates/sumi-proto/src/window/listing.rs; `Lease::windows`
+user-std/appd/src/admission.rs.
+
+*Checked by:* `a_stranger_on_the_admission_path_is_refused`,
+`a_component_or_direct_lease_is_refused`,
+`another_users_windows_are_left_out`, `the_askers_own_window_is_left_out`,
+`only_programs_windows_are_listed`, `the_front_window_comes_first`,
+`what_a_full_screen_covers_is_still_here`, `a_suspended_desk_lists_nothing`,
+`an_asker_behind_another_window_is_told_not_now`,
+`an_asker_that_loses_the_front_gets_no_second_list`,
+`each_refusal_reaches_the_broker_with_its_status`,
+`the_hub_tells_of_the_lease_what_it_holds` and
+`a_consent_gesture_needs_the_active_window_too` (`windowd`; the last two read
+the text of files that are built only for Sumi); `a_listing_decodes_back`,
+`nine_rows_are_refused` and `a_refusal_gives_its_status` (`sumi-proto`).
+**tested**, on the host only: no test runs `Dispatch::list` or
+`Lease::windows`, and no guest has asked for a list.
+
 **D7n. A window outlives a shortage of memory.**
 If a window grows and there is no memory for a picture of the new size, it
 stays and its program goes on. The last picture stays, with padding beside
@@ -1626,8 +1722,8 @@ row in `picked` that is gone.
 - in the handler that takes rows away, after it has done so;
 - in a second window that uses the same `picked`, until the window with the
   table is made again;
-- in what Kami calls without an update before it: `App::on_background`, both
-  the function that prepares a job and the one that takes its result,
+- in what Kami calls without an update before it: `App::on_background`,
+  the function that prepares a job and those that take its result and its pieces,
   `on_export`, `on_event`, `on_close`, `can_close` and exported actions. For
   a table in an additional window also `on_document`, as only the main
   window is updated before that.
@@ -1691,10 +1787,20 @@ logout. An app that loses its connection to the clipboard goes on without one,
 and nothing waits any more.
 
 A press of a mouse button that waits is for what was there when it came (D7l).
-A key is for what has the focus at its turn. So Kami asks `windowd` for the
-text of every key while something waits. There is a gap: if the focus was on
-something that takes no text, a letter that comes before `windowd` knows of this
-has no text, and a field that has the focus at its turn takes nothing from it.
+A key is for what has the focus at its turn, and nobody knows before that what
+this will be. So a Kami window asks `windowd` once for the text of its keys,
+before its first picture and whatever has the focus, and never switches it off.
+A key whose text nobody takes at its turn is a plain key. So a letter right
+after a Tab reaches the field, with or without a copy before it. A window may ask
+for text before it has the input, but gets text only while it has it.
+
+The accent of a dead key (Alt with ' or `) is only for a letter in the element
+that had the focus at that key. `windowd` does not know the elements, so Kami
+takes the accent off a letter for another one. It is lost when the focus leaves
+that element, also if it comes back, when a menu opens or closes, when the window
+is hidden and when the person is asked about closing. So none gets into a password
+from a field beside it.
+
 A text, or the removal after a cut, is only for the element that had the focus
 at the request, and only if it still has it. A field takes it also if a state
 changed meanwhile and the window was built anew. Anything else, such as a
@@ -1711,9 +1817,11 @@ text.
 *Where:* `parts` user-std/windowd/src/keyboard.rs; `Hold`
 user-std/sumi-window/src/hold.rs; `Requests` user-std/suzuri/src/requests.rs,
 `Drag` drag.rs and `Clipboard::drain` client.rs beside it; in Kami `Clipboard`
-user-std/kami/src/runtime/clipboard.rs, and `Responder`, `TextMode::due`,
-`Scene::dispatch` and the broker's `wait`, `turn` and `event`
-user-std/kami/src/runtime.rs. See
+user-std/kami/src/runtime/clipboard.rs, and `Responder`, `TextOwner`,
+`Scene::own_edit`, `Scene::keep_accent`, `Scene::dispatch` and the broker's
+`wait`, `turn` and `event` user-std/kami/src/runtime.rs, and `draw` runtime/draw.rs
+beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
+`unaccented` crates/sumi-proto/src/window.rs. See
 [rows and clicks](internals/kami/rows-and-clicks.md#input-that-waits-for-the-clipboard).
 *Checked by:* in `suzuri` `return_after_a_paste_comes_after_a_slow_text`,
 `a_late_text_is_refused_and_the_keys_have_gone_on`,
@@ -1728,6 +1836,14 @@ user-std/kami/src/runtime.rs. See
 `a_cut_is_done_before_what_is_typed_after_it`,
 `quick_requests_all_arrive_in_order`, `whatever_the_answer_is_no_key_is_lost`,
 `a_key_that_waited_is_for_what_has_the_focus_at_its_turn`,
+`letters_right_after_tab_reach_the_field`,
+`keys_right_after_a_field_are_no_text`,
+`the_text_mode_is_asked_for_once`,
+`a_window_asks_for_text_before_it_has_the_focus_and_whatever_has_it_there`,
+`an_accent_does_not_come_along_to_another_element`,
+`an_accent_ends_when_the_app_moves_the_focus`,
+`an_accent_that_was_called_off_does_not_come_back`,
+`any_keys_do_the_same_at_any_pace`,
 `a_request_waits_no_longer_than_its_proof_is_good`,
 `past_two_seconds_the_keys_go_on_without_the_text`,
 `past_sixty_four_keys_all_go_on_without_the_text`,
@@ -1742,7 +1858,9 @@ user-std/kami/src/runtime.rs. See
 `a_job_that_ends_meanwhile_is_shown_and_costs_no_text`,
 `a_drawing_takes_no_text_after_a_new_window`,
 `nothing_is_asked_without_a_press_of_its_own` and
-`a_slow_desktop_does_the_same_as_a_quick_one`. **tested**, on the host, with
+`a_slow_desktop_does_the_same_as_a_quick_one`; in `windowd`
+`a_window_without_the_focus_can_only_ask_for_text`; in `sumi-proto`
+`a_letter_is_whole_again_without_its_accent`. **tested**, on the host, with
 gaps: no test refuses a drag while a paste is under way, or has a `Table` take
 a paste. No host test runs the lines of windowd's, Suzuri's and Kami's run loops
 that call these. `cargo xtask editor-check` does, in a boot of its own. In Edit it
@@ -1753,7 +1871,11 @@ In a Kami that does not wait, the first two parts failed; that was seen on x86_6
 only. The third, with Ctrl+W, passed there too, so it shows only that the question
 comes and stays open. Both pastes are the same text, so this boot does not show
 their order. Nor does it copy or cut in a Kami app and type at once, or paste into
-a text field.
+a text field. `cargo xtask elements-check` types right after a Tab into fields, on
+both architectures. With a Kami that asks for the text only as it makes the
+picture that shows the focus, and the `windowd` of that time, its run on x86_64 lost the first letter
+of the name and of the password. No boot has shown that an accent does not come
+along to another field.
 
 **D8. Only `logind` sets a screen's mark or user, through its ticket on the marks connection, and `dispd` shows `■ admin` itself while its admin box is up; a console never can.**
 `dispd` decides what a connection may do by how it was opened (N10, as D6): an open of `""` on its `outgoing` (`/svc/display`) is a screen connection, which may attach one screen and send its damage; `SetMark` and `SetUser` there are `AccessDenied` (`from_error(Error::AccessDenied)`, ruling H4). The marks node is a `NODE` open of `marks` on `outgoing`, which only its supervisor can send (N8); `init` binds it at `/admin/display/marks`, and only an open of `""` on it is a marks connection. Any other open is `NOT_FOUND`. On the marks connection `SetMark { ticket, mark }` and `SetUser { ticket, name }` name a screen by its ticket: 16 bytes from `random_get`, new each time a screen attaches and given only to its program in `Attached`; a ticket no attached screen has is `NOT_FOUND`, and a screen's ticket, mark and user end with its connection. The status row shows the mark (`■ login`, `■ admin`) and user of the screen in front, and nothing else sets them. On the desktop screen (F6), while the login gate holds it, `dispd`'s login-screen bar takes the status row's place and shows `■ login` by the same `State::mark` (phase 9.11 K1, V03-1). No view in any shipped or test configuration keeps `/admin/display/marks` but `logind`'s (plan 7d Task 4) and the consoles boot's `termtest`, its stand-in; `privd` does not keep it (plan 7d Task 5, a departure from the brief's view, for least authority): while `dispd`'s admin box (A7) is shown on a screen, `dispd` itself shows `■ admin` there (`screen N mark admin`) and puts the screen's own mark back when the last box closes; a console hands its ticket only to `/admin/login`, with its session (`AttachConsole`). `logind` sets `login` while a console's login dialogue runs, `none` when a session starts, the screen's user to the user logged in (`dispd` logs `screen N user NAME`), and clears the user when the session ends; it sends them on a marks connection it opens without waiting (a pipelined open), so a slow or restarting `dispd` never stalls a dialogue. Departure from the spec (ruling H24): spec §6.2 point 7 asks for a handle that names the screen and that the console can only pass on; the kernel gives no way to tell which object a handle passed back names, so the ticket is bytes. The property holds: a console has no marks connection, so it cannot use its own ticket, and nobody can name another screen without its 128 random bits. A ticket is new at every attach, so after a `dispd` restart the holder's ticket names no screen and the screen's mark is lost until the holder learns the new ticket: since plan 7d Task 4 (ruling K20) a console that attaches again sends `Reticket { console, old, new }` to `/admin/login` (`consoled` logs `new ticket handed to /admin/login`), and `logind` takes the new ticket on any `/admin/login` connection (a reticket comes on a fresh one) only with the console's old ticket, 128 secret bits only that console and `logind` know, then sets the mark and user again (task 4 review M1). Each login dialogue sets the screen's user to none when it starts, so after a `logind` restart the row no longer names the user of a session that is gone (final review M1).

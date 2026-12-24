@@ -12,6 +12,8 @@ sources:
   - user-std/kami/src/describe/tests.rs
   - user-std/kami/src/menu.rs
   - user-std/kami/src/runtime.rs
+  - user-std/kami/src/runtime/describing.rs
+  - user-std/kami/src/runtime/describing/tests.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/view.rs
   - user-std/kami/tests/views.rs
@@ -19,8 +21,12 @@ sources:
   - user-std/sumi-ui/src/pictures.rs
   - user-std/sumi-ui/src/semantics.rs
   - user-std/sumi-ui/src/semantics/tests/field.rs
+  - user-std/sumi-ui/src/semantics/tests/flow.rs
   - user-std/sumi-ui/src/edit.rs
+  - user-std/sumi-ui/src/flow.rs
   - user-std/appd/src/guest.rs
+  - user-std/appd/src/driver/desktop/clients.rs
+  - user-std/windowd/src/layers.rs
 ---
 
 # Describe your window to an assistant or a screen reader
@@ -30,9 +36,11 @@ assistant cannot see pixels. It gets a *description* of the window: a text with 
 elements, what is selected and what the app can do. Kami writes most of it without your
 help. This page shows what you add, and how to keep things out of it.
 
-**Nothing on the desktop reads a description so far.** Kokoro, the assistant, will be the
-first. Until then only your tests can ask for one. What you add now is ready for that day,
-and changes nothing in how the window looks or works.
+**No program can read the window of another one yet.** Kokoro, the assistant, will be the
+first. Your app can [answer already](#when-your-app-is-asked), but only tests ask for a
+description so far. What you add now is ready for that day, and changes nothing in how the
+window looks or works. `kami` already exports `Reader`, to ask with. Do not use it yet: the desktop
+does not know its messages, and ends an app that sends one.
 
 ## Requirements
 
@@ -68,16 +76,17 @@ three numbers in `Surface` say which window is meant. In a test any numbers but 
 ### Told without your help
 
 - What each element is, and its label.
-- The text of a field, [as far as it is in view](#a-text-that-is-longer-than-its-field).
+- The text of a field, a `Paragraph` or a `Text`. Of a longer one only [what is in
+  view](#a-text-that-is-not-all-in-view).
 - Whether a checkbox or radio button is set, which tab is open, how far
   a progress is, and the colour of a `Text::status` as a word.
 - The rows of a list or a [table](table.md#what-a-reader-is-told) that are in view, their place,
   how many there are, and which are selected. Of a table also the names of the columns, and by
   which one it is sorted.
 - How far an area is scrolled, and what has the focus.
-- What is scrolled out of sight too. Only the content of a `Text`, the text of a field and the
-  values in a drawing are then replaced by their length, and the rows of a list or a table are
-  left out. Labels, descriptions, things, states, progress, the word of a status and what the
+- What is scrolled out of sight too. Only the content of a `Text` or a `Paragraph`, the text of a
+  field and the values in a drawing are then replaced by their length, and the rows of a list or a
+  table are left out. Labels, descriptions, things, states, progress, the word of a status and what the
   [subject](#say-what-this-is) names are given, within the limits.
 - The numbers that you gave to rows and items: the ids of the rows in view, and the `key` of
   each drawn part and of each selected item. The printed text does not show them, but the
@@ -86,32 +95,45 @@ three numbers in `Surface` say which window is meant. In a test any numbers but 
 - What cannot be used now, because a [`Dialog`](clicks-and-keys.md#ask-in-a-dialog) is open: all
   behind it is `disabled`.
 
-So give each field, list, table, drawing and progress a `.label(...)`. For a reader the text beside
-a field is just another text.
+So give each field, list, table, drawing, progress and `Paragraph` a `.label(...)`. For a reader the
+text beside a field is just another text. The label of a `Paragraph` is only for a reader, and is not
+shown.
 
 Popup menus are not described, also while they are open.
 
-### A text that is longer than its field
+### A text that is not all in view
 
 A person sees only a part of such a text, and an assistant gets no more than that:
 
 ```text
-  field "Note": ", but not on a rainy day", 33 bytes more
+  field "Note": "…, but not on a rainy day", 33 bytes more
 ```
 
-It gets the letters that are in view, whole ones, also if one is only partly in view. And it learns
-how many bytes there are besides, but not whether they are before or after. A field opens with the
-caret at the end, so the end is in view first. When the person goes elsewhere in the text, another
-part is told.
+| Text | What is told |
+| --- | --- |
+| A field | The letters in view |
+| A [`Paragraph`](long-windows.md#show-a-long-text) | The lines in view. Of a line that is cut off at a side, only the letters in view |
+| A `Text` or `Text::status` of more than 256 bytes | The letters in view |
+| A shorter one | All of it, as soon as any part of it is in view |
 
-- **The rest is not told,** unless the person selects it and it is [what "this"
-  is](#say-what-this-is). Then it is told also where it is out of view.
+Letters and lines are told whole, also if only a part of one is in view. The reader learns how many
+bytes there are besides.
+
+**A `…` in front says that something is missing before.** Without it, what is left could say the
+opposite: "Do not" can stand in the line above "delete the orders". In a line of a `Paragraph` that is
+cut off at a side, a `…` also stands where the letters are missing. For what is missing after the end
+there is only the number of bytes. A reader cannot tell this `…` from one that your app wrote.
+
+- **The rest is not told.** There is one exception: a text that the person selected in a field, if
+  it is [what "this" is](#say-what-this-is). It is told also where it is out of view.
 - **If an assistant needs more, say it yourself,** such as with
   [`.describe(...)`](#say-more-about-an-element).
-- In a test the width that you give to `update` decides what is in view.
+- A field opens with the caret at the end, so the end is in view first. When the person goes
+  elsewhere in the text, another part is told.
+- In a test the size that you give to `update` decides what is in view.
 
-This is only about fields. A `Text` of which any part is in view is told whole, within the limits,
-also if the edge of the window cuts it off.
+This is about texts. A name, such as the label of a button or a row in view, is told whole, within
+the limits, also if the edge of the window cuts it off.
 
 ### Never told
 
@@ -124,6 +146,32 @@ also if the edge of the window cuts it off.
   some signs of it remain.
 - Rows of a list or a table that are out of view. Only the number of all rows is told, and those
   that are [selected](#say-what-this-is).
+
+### When your app is asked
+
+You need no code for this. An app that runs with `App::run` tells the desktop at its start that it
+can describe its windows, and answers each request. It never sends a description unasked.
+
+**Only a window that a person can see is described**, or at least a part of it. The answer is "not
+now" if the window is minimised, on another desktop or wholly behind other windows, or if the screen
+is locked or shows a question of the system. So nothing is told of a window that is wholly out of
+sight. **If another window covers only a part of yours, what is under it is told too:** "in view" on
+this page means not scrolled away or cut off. It is "not now", too, while your app still waits for
+the document that it was opened with. An app that is ready to end answers that the window is gone.
+
+What this means for your code:
+
+- **The window is brought up to date first.** So a request can run the function that builds your
+  views, and the closures of `shows`, `subject` and `enabled`. As at any other time, they should only
+  read.
+- **A request can come at any moment**, also while a paste waits for its text. The description then has
+  the window as it was before the paste.
+- **A large window is sent in several parts.** All of them are of the same moment, also if your window
+  changes meanwhile.
+
+Host tests hold this. No app has been asked in a guest yet, as nothing there asks.
+`Scene::describe`, which [your tests](#test-what-your-window-says) call, does not look at whether a
+window can be seen.
 
 ## Say more about an element
 
@@ -487,5 +535,6 @@ a window description](../../reference/kami/description-limits.md) has all number
 
 - [Show rows in a table](table.md)
 - [Scroll, and show thousands of elements](long-windows.md)
-- [How a window describes itself](../../internals/kami/describing-windows.md)
+- [How a window describes itself](../../internals/kami/describing-windows.md), and [how an app is
+  asked](../../internals/kami/describing-windows.md#how-an-app-is-asked)
 - [Register commands and actions](../../desktop.md#register-commands-and-actions)

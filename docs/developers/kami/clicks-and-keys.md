@@ -18,6 +18,8 @@ sources:
   - user-std/kami/src/runtime/batches/dialogs.rs
   - user-std/kami/src/runtime/clipboard.rs
   - user-std/kami/src/runtime/clipboard/tests.rs
+  - user-std/kami/src/runtime/clipboard/tests/typing.rs
+  - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/drag.rs
   - user-std/sumi/src/clipboard.rs
   - user-std/sumi/src/clipboard/drag.rs
@@ -46,19 +48,19 @@ picture. Kami makes the window anew before each of them, if a state changed. So:
 - **A click is for the element that was at that point** before the first of these clicks and keys
   changed anything. If the element moved, it is pressed where it is now. If it is gone, nothing
   happens.
-- **A key is for what has the focus** when it is its turn, also if that has only just come.
+- **A key is for what has the focus** when it is its turn, also if that has only just come. So a letter
+  right after **Tab** or a click is in the field that they lead to.
+- **An accent is for the field where it was typed.** Alt+' and then "e" give "é". If the focus leaves
+  the field in between, the accent is lost, also if the focus comes back. The next letter is a plain
+  "e", in whichever field. The accent is lost too when a menu opens or closes, when the window is
+  hidden, and when the person is asked about closing it.
 - **What is typed after a copy, cut or paste comes after it.** See [Copy, cut and
   paste](#copy-cut-and-paste).
 
-Two things work otherwise:
-
-- **Letters while a field opens.** If your app opens another field while somebody types, such as the
-  second box of a code, letters that come before the next picture can still go to the first field.
-  So use one field for the whole code. The same goes for a `Dialog` that opens because of what
-  somebody types.
-- **A letter right after the focus came to a field.** If the focus was on something that takes no
-  text, such as a button, and somebody presses **Tab** and a letter in a moment, the letter can be
-  lost. The desktop gives a key its text only once it knows that the window takes text.
+One thing works otherwise: **letters while a field opens**. If your app opens another field while
+somebody types, such as the second box of a code, letters that come before the next picture can still
+go to the first field. So use one field for the whole code. The same goes for a `Dialog` that opens
+because of what somebody types.
 
 ## Give each row a key
 
@@ -321,7 +323,7 @@ and two fast pastes both arrive. Meanwhile your window is still drawn, and backg
   for more than 64 keys and clicks. Then these go on without the answer. A text that comes later is
   inserted only if nobody has pressed a key or a button after the Super+V.
 
-There are three cases in which **what was typed is lost**:
+There are two cases in which **what was typed is lost**:
 
 - **A `Dialog` opens in the meantime.** Keys and clicks that waited do nothing if it is open at their
   turn, neither to the dialog nor to what is behind it. The person had not seen the question. So a
@@ -329,9 +331,6 @@ There are three cases in which **what was typed is lost**:
   paste.
 - **Your app has agreed that the session ends**, as at a logout. Then its window does not change any
   more.
-- **A letter comes right after the focus came to a field**, [as without a
-  copy](#what-you-can-rely-on). An example is Super+C in a drawing that takes no text, then **Tab**
-  and a letter, all in a moment.
 
 This section is about the main window. The other windows of your app do not reach the desktop's
 clipboard. In a field, Ctrl+C, Ctrl+X, Ctrl+V and the same commands in a menu or a tool bar use a
@@ -396,5 +395,6 @@ destroy something that cannot be brought back, or offer an undo.
 
 - [Show rows in a table](table.md)
 - [Scroll, and show thousands of elements](long-windows.md)
+- [Do slow work without stopping your window](background-work.md), so that clicks and keys go on
 - [Which row a click is for](../../internals/kami/rows-and-clicks.md), for how this works
 - [Build a Kami form](../../desktop.md#build-a-kami-form)

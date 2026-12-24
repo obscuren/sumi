@@ -32,6 +32,7 @@ sources:
   - user-std/kami/src/runtime/batches/tables.rs
   - user-std/kami/src/runtime/clipboard.rs
   - user-std/kami/src/runtime/clipboard/tests.rs
+  - user-std/kami/src/runtime/clipboard/tests/typing.rs
   - user-std/kami/src/runtime/drag.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/pointer_input.rs
@@ -40,6 +41,7 @@ sources:
   - user-std/kami/examples/keypress.rs
   - user-std/sumi-window/src/hold.rs
   - user-std/windowd/src/keyboard.rs
+  - crates/sumi-proto/src/window.rs
 ---
 
 # Rows: which are read, which stay, and which one a click is for
@@ -289,17 +291,6 @@ what was pressed before. A dialog that has the same id is the same one, whatever
 key its id goes by its place in the parent, so it is a new one if an element before it comes or
 goes.
 
-**The text of a key.** `windowd` adds the text to a key when the key comes, and only if the window
-has asked for text (`Keyboard::edits`). Kami asks while a field, a menu or something else that takes
-text has the focus. While something waits, it asks always (`TextMode::due`), as a **Tab** in the
-queue can lead to a field. At its turn, a key whose text nobody takes is handled as the plain key
-(`Scene::takes_text`). So a Space that waited still presses a button.
-
-Asking takes a moment too. If the focus was on something that takes no text, a letter can come right
-after the Super+C and before `windowd` knows that the window wants text. Then it has none, and a
-field that has the focus at its turn takes nothing from it. Without a copy this can happen after a
-**Tab** to a field.
-
 **The wait ends** when the desktop has answered, whichever way. It also ends 2 seconds after the
 press that asked, as the proof of the press ends then, and with more than 64 keys and clicks or more
 than 1024 events of any kind. Then the input goes on. A text that comes later is inserted only if
@@ -317,6 +308,33 @@ it is ready to end, what waits is dropped.
 has to have the focus, with no menu open and the same document. A field takes the text also in a
 window that was built anew. Anything else, such as a drawing or a table, does not, as nothing says
 what it shows now.
+
+### The text of a key
+
+This goes for all keys, not only for those that waited. `windowd` adds the text to a key when the
+key comes, and only if the window has asked for text (`Keyboard::edits`). At that moment nobody
+knows yet who will take the key: a **Tab** before it can lead to a field. If Kami asked only when a
+field gets the focus, a letter right after the Tab could come before `windowd` knew of it, without
+its text, and be lost. So each window asks once, before its first picture and whatever has the
+focus, and never switches it off (`draw`). For that `windowd` takes this one wish also from a window
+that does not have the input yet (`may_ask`). It still makes text only for the window that has it.
+
+At its turn Kami looks who takes the text (`TextOwner`): a field or something else that takes text, or
+an open menu. If nobody does, the key is handled as the plain key. So a Space that waited still
+presses a button.
+
+**An accent belongs to one element.** Alt+' and Alt+`` ` `` are *dead keys*: they show an accent, and
+the next letter gets it. `windowd` puts the two together, but it knows windows and not fields. It
+would also give the accent to a letter in the next field, or in a password, if the focus moved in
+between by a shortcut or by the app. So Kami remembers who had the dead key (`Scene::own_edit`). It
+compares that with who takes text after each layout (`Scene::keep_accent`), before the next key has its
+turn. If it is somebody else, such as a menu that opened, the accent is nobody's, also if the focus comes
+back. The next letter still arrives with it, and Kami takes it off (`unaccented`). The same goes after
+the window was hidden or the person was asked about closing it, as the accent is not shown any more
+then.
+
+If `windowd` refuses the wish for text, such as for lack of memory, Kami asks again later. Letters
+until then have no text, and a field takes nothing from them.
 
 ### After the click
 
@@ -375,8 +393,9 @@ This is done for the tables that are in the window, and before each input for th
   only when it is done.
 - **In the handler that takes the rows away,** after it has done so.
 - **In a second window** that uses the same `picked`, until the window with the table is made again.
-- **In what is not input:** `App::on_background`, both the function that prepares a job and the
-  one that takes its result, `on_export`, `on_event`, `on_close`, `can_close` and exported actions.
+- **In what is not input:** `App::on_background`, the function that prepares a job and
+  those that take its result and its pieces, `on_export`, `on_event`, `on_close`, `can_close` and
+  exported actions.
   Nothing renews the window before them. Before `on_document` only the main window is renewed
   (`Scene::takes_document`). The loop draws before it waits, so mostly nothing is old. But the
   handler that ran just before can have changed the rows, and a window beside the main one draws
@@ -508,6 +527,8 @@ The first five are [invariant D7l](../../invariants.md). The others name theirs,
 | In one batch a press is for the element that was there before the first input, or for nothing ([D7l](../../invariants.md)) | `Scene::look`, `Scene::there` | `a_click_is_for_the_element_that_was_seen`, `a_press_on_what_has_gone_does_nothing`, `a_new_state_is_not_the_one_that_was_seen` |
 | Fast input does the same as slow input | `Scene::renew`, `Scene::button` | `fast_input_does_the_same_as_slow_input` |
 | What comes after a copy, a cut or a paste is handled after the answer or the end of the wait, in its order ([D7s](../../invariants.md)) | `Clipboard`, `Hold` | `what_is_typed_after_a_paste_comes_after_a_slow_text`, `a_cut_is_done_before_what_is_typed_after_it`, `a_slow_desktop_does_the_same_as_a_quick_one` |
+| A letter right after a **Tab**, a click or a dialog that opens or closes is for the field that has the focus then ([D7s](../../invariants.md)) | `draw`, `TextOwner` | `letters_right_after_tab_reach_the_field`, `letters_right_after_a_click_reach_the_field`, `letters_go_to_a_dialog_that_opens_and_to_the_field_behind_one_that_closes`, `the_text_mode_is_asked_for_once` |
+| An accent is only for a letter in the same element ([D7s](../../invariants.md)) | `Scene::own_edit`, `Scene::keep_accent` | `an_accent_does_not_come_along_to_another_element`, `an_accent_ends_when_the_app_moves_the_focus`, `an_accent_that_was_called_off_does_not_come_back` |
 | A press that waited is for what was there, and for the rows on the screen, when it came ([D7l](../../invariants.md)) | `Scene::look_at`, `Scene::dispatch_seen`, `Tree::look_at` | `a_click_that_waits_is_for_what_was_seen`, `a_click_that_waits_is_for_the_rows_of_its_moment`, `a_press_that_waited_acts_once_on_the_rows_that_the_app_has_left` |
 | What waited does nothing to a dialog that is newer ([D7p](../../invariants.md)) | `Scene::asks_since` | `a_dialog_that_opens_meanwhile_gets_nothing_that_waited`, `a_dialog_that_a_waiting_key_opens_is_not_answered_by_the_next_one`, `a_dialog_that_was_seen_gets_what_waited` |
 | Input does not reach what is behind a dialog, also in the batch that opens it ([D7p](../../invariants.md)) | `Tree::active`, `Scene::there` | `no_click_gets_behind_a_dialog`, `the_wheel_and_the_keys_stay_in_the_dialog`, `a_dropped_text_does_not_get_behind_a_dialog`, `the_clipboard_of_the_desktop_stays_in_the_dialog` |
@@ -534,14 +555,19 @@ random keys, clicks, drags, copies and pastes to a window with a slow desktop an
 waits, and compares the texts and what ran. It leaves out dialogs, as what waited does nothing to a
 new one.
 
+`any_keys_do_the_same_at_any_pace` types 300 random sequences of keys in a window with two fields, a
+password, a dialog and a menu, with a picture after each key, with none until the end, and all in one
+batch. The texts have to be the same. The model of `windowd` in these tests makes text only for a window
+that has asked. No guest has shown that a letter right after a **Tab** arrives.
+
 No host test runs the lines of the run loop that pass on `FrameDone` and `Discarded`, or those that
-call `Clipboard`. In a guest,
+call `Clipboard` or `Scene::window_focus`. In a guest,
 `cargo xtask test --boots`, `editor-check` and `applications-check` pass on both architectures.
 They type and click in Kami windows. `editor-check` also types right after a paste in Edit, before
 the desktop has answered, and compares the saved text. On x86_64 this failed in a Kami that does not
 wait; on ARM nobody has tried that. Its third part, a paste and then Ctrl+W, passed there too. It
-shows only that the question about unsaved changes comes and stays open. `elements-check` shows a
-`Table` in the test app Print Shop.
+shows only that the question about unsaved changes comes and stays open. [`elements-check`](../../engineering/kami/element-checks.md)
+uses a `Table` in the test app Print Shop by keys and by mouse: it scrolls, sorts and selects two rows.
 
 No step in these boots clicks while rows move or after a dropped picture, checks what several inputs
 in one batch do, or opens a `Dialog`. No app has a `Dialog` yet.
@@ -632,7 +658,7 @@ in `user-std/kami/src/`.
 
 **Evidence.** The host tests in `pictures.rs`, `table.rs` and `scrolling.rs` of
 `user-std/sumi-ui/src/tests/`, in `pointer_input.rs`, `batches.rs`, `batches/tables.rs`,
-`clipboard/tests.rs` and `draw.rs` of `user-std/kami/src/runtime/`, and in
+`clipboard/tests.rs`, `clipboard/tests/typing.rs` and `draw.rs` of `user-std/kami/src/runtime/`, and in
 `user-std/kami/tests/tables.rs`.
 
 **Further reading.**

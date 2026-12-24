@@ -31,7 +31,8 @@ page once by keys alone and once by mouse alone, at 1280x800 and at 1920x1200.
 
 An app has no log. There are two kinds of proof:
 
-- **Pixels.** Each step waits until chosen points of the screen have a certain colour: a selected
+- **Pixels.** Each step, but for the keys [right after **Tab**](#letters-right-after-tab), waits
+  until chosen points of the screen have a certain colour: a selected
   row, the thumb of a scroll bar, the arrow in a header, the line around the element with the
   focus. The walk with the mouse goes further. Its pictures must be the same, pixel for pixel, as
   those of the walk with keys, in the whole window or in the parts where the focus makes no
@@ -59,11 +60,13 @@ git status --short
 cargo test --locked --offline -p xtask shop
 ```
 
-**Failure:** any test that fails, or fewer than six tests run.
+**Failure:** any test that fails, or fewer than seven tests run.
 
 `the_steps_of_elements_check_name_real_lines` holds the lines that the steps wait for against
 lines from a boot that passed. `the_mouse_goes_where_the_walk_says` follows the pointer.
-`the_shop_is_in_no_shipped_image` looks at the images and at the sources of xtask.
+`the_keys_do_not_wait_for_the_focus` holds the walk to typing [right after
+**Tab**](#letters-right-after-tab). `the_shop_is_in_no_shipped_image` looks at the images and at the
+sources of xtask.
 
 ## Guest boots
 
@@ -93,23 +96,27 @@ picture before you repeat the run: it shows what the window had instead. It is t
 file left. The log is what the command printed, so save that too.
 
 **Clean up.** The PNG pictures are in `target/sumi/boots/elements-shots-PID/` (on ARM in
-`target/arm-boots/`), 81 for a whole run. Keep them with the record of the run. The disk of the
+`target/arm-boots/`), 67 for a whole run. Keep them with the record of the run. The disk of the
 last boot stays beside them, in `elements-PID/`, also after a run that failed. Remove both. Check
 with `ls target/sumi/boots` (on ARM `ls target/arm-boots`) that no `elements-` is left. `git status`
 does not show them, because Git ignores `target/`.
 
 ### Letters right after Tab
 
-The check waits for the line around an element before it types. A fast typist does not. `windowd`
-gives a key its letter only if the element with the focus takes text, and Kami says so with its
-next picture. Until then:
+A fast typist does not wait for the line around a field, and neither does the walk with keys. The
+**Tab** and the first letter go to QEMU in one write, 2 ms apart, and the next letters follow 50 ms
+apart. The same goes for **Tab** and **Space** on the checkbox, on a radio button and on a tab. A
+large window under emulation needs up to a second for a picture, so most of these keys come before
+the picture that shows the focus.
 
-- a letter right after a **Tab** into a field is lost,
-- a **Space** right after a **Tab** out of a field onto a checkbox or a button does nothing.
+The walk with the mouse waits for the line, and its picture of the page must be the same. So a letter
+that is lost or goes to another element fails the check: in `keys-filled`, in `keys-selected`, in
+`mouse-filled`, or in the terminal, where a shell compares the name.
 
-A large window under emulation needs up to a second for a picture, and there the first version of
-this check lost a **Space** on the checkbox and the first letter of the password. The check no
-longer shows this fault, because it waits.
+It would fail with a `windowd` that gives a key its text only if the element with the focus in the
+last picture takes text. Then a letter right after a **Tab** into a field is lost, and a **Space**
+right after a **Tab** out of one does nothing. Kami
+[asks for the text once, before its first picture](../../internals/kami/rows-and-clicks.md#the-text-of-a-key).
 
 ## Read the pictures
 
@@ -119,7 +126,8 @@ down what you see for each picture, also when nothing is wrong.
 
 ## What it does not show
 
-- Letters typed right after **Tab** ([why](#letters-right-after-tab)).
+- Letters typed right after a click into a field, or right after the launcher or a new terminal
+  opens. The check waits there.
 - The commands "Mark as paid" and "Rename", which do nothing in this app, and a menu on a row or a
   tab.
 - A wider column, the dark colours, and a screen with two pixels for each point.
@@ -143,6 +151,9 @@ emulates the processor for both architectures. Other work ran on the Mac at the 
 | The same | aarch64, small and large | 14 to 15 | Passed in 127 s and 140 s |
 | Working tree on tree `7f2c0197`, with more points for each page | x86_64, small and large | 15 to 21 | Passed in 146 s and 167 s |
 | The same | aarch64, small and large | 16 to 18 | Passed in 141 s and 155 s |
+| Tree `f8ba9f47`, typing right after **Tab** | x86_64, small and large | 21 at the start | Passed in 132 s and 148 s |
+| The same | aarch64, small and large | 21 at the start | Passed in 132 s and 144 s |
+| The same, but Kami and `windowd` as they were before the first letter after **Tab** was kept | x86_64, small | Not noted | Failed in `keys-filled`, as it should: the name was "nk Works" and the password had nine dots of ten |
 
 Six more runs are not in the table, as they failed through faults of the check itself. Its test
 program ended before `windowd` had written its line, pauses were too short for the large window, a
@@ -150,8 +161,8 @@ picture was taken before the last letters were in it, the table no longer had th
 page opened, and the pointer was beside the table when the wheel turned. The sixth was stopped by
 hand, because it had the last fault too.
 
-The last two runs, on two architectures, gave the same 81 pictures of the window, but for a cursor
-or the line around a field.
+The two runs of tree `7f2c0197`, on two architectures, gave the same 81 pictures of the window, but
+for a cursor or the line around a field. A run takes 67 pictures now.
 
 **Time from an edit to its picture on the screen**, as `windowd` logs it (`edit_to_shown`), in
 milliseconds. The medians are the lowest and the highest of the first four passing runs on x86. These

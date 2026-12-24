@@ -12,22 +12,34 @@ sources:
   - user-std/kami/src/describe/tests.rs
   - user-std/kami/src/menu.rs
   - user-std/kami/src/runtime.rs
+  - user-std/kami/src/runtime/auxiliary.rs
+  - user-std/kami/src/runtime/clipboard.rs
+  - user-std/kami/src/runtime/clipboard/tests.rs
+  - user-std/kami/src/runtime/describing.rs
+  - user-std/kami/src/runtime/describing/tests.rs
   - user-std/kami/src/runtime/draw.rs
+  - user-std/kami/src/runtime/reading.rs
   - user-std/kami/tests/views.rs
   - user-std/sumi-ui/src/semantics.rs
   - user-std/sumi-ui/src/semantics/tests/field.rs
+  - user-std/sumi-ui/src/semantics/tests/flow.rs
   - user-std/sumi-ui/src/semantics/tests/table.rs
   - user-std/sumi-ui/src/table.rs
   - user-std/sumi-ui/src/command.rs
   - user-std/sumi-ui/src/lib.rs
   - user-std/sumi-ui/src/edit.rs
+  - user-std/sumi-ui/src/flow.rs
   - user-std/sumi-ui/src/texts.rs
   - user-std/sumi-ui/src/pictures.rs
   - user-std/sumi-exchange/src/semantics.rs
   - user-std/sumi-exchange/src/semantics/parts.rs
   - user-std/sumi-exchange/src/semantics/text.rs
   - user-std/sumi-exchange/src/semantics/tests.rs
+  - user-std/sumi-exchange/src/wire.rs
+  - user-std/sumi/src/clipboard.rs
   - user-std/appd/src/exchange.rs
+  - user-std/appd/src/driver/desktop/clients.rs
+  - user-std/windowd/src/layers.rs
 ---
 
 # How a window describes itself
@@ -50,14 +62,20 @@ window](../../developers/kami/describing-your-window.md) shows what an app adds.
 - say why an element's number in it is not its id in the window;
 - say what raises the revision, and why its hash has random keys;
 - say why both `fit` and `check` exist, and which side runs which;
+- say when an app refuses to describe a window, and why it hands out one part at a time;
 - find the code and the tests that hold invariant D7h.
 
 **What is there, and what is not.** The app's side is built: `Scene::describe` returns a
-checked description, the format can cut it into messages and put them together, and `text`
-prints it. What this page says of tables holds for Kami's `Table`, which is `Kind::Table` in
-`sumi-ui`. The way between is missing. Nothing on the desktop asks an app
-for a description so far. Only tests do. `appd` has an older path between two programs
-(`Route` in `exchange.rs`), and only its boot tests use it.
+checked description, the format can cut it into messages and put them together, `text`
+prints it, and an app [answers when it is asked](#how-an-app-is-asked). What this page says of
+tables holds for Kami's `Table`, which is `Kind::Table` in `sumi-ui`.
+
+The way between is missing. `appd`, the session broker, notes which apps can answer, but asks none
+of them. A Kami app has the side that asks too, `Reader`. But `appd` does not know its messages yet,
+and ends an app that sends one. **So no app may use `Reader` yet.** `windowd` can give `appd` a list of the windows
+([D7m](../../invariants.md)), and `appd` does not ask for it either. So no program can read the
+window of another one. Only tests ask for a description so far. `appd` has an older path between two
+programs (`Route` in `exchange.rs`), and only its boot tests use it.
 
 ## The problem: two sides that do not trust each other
 
@@ -173,33 +191,51 @@ length nor what is in it is given.
 ### Out of sight
 
 What is scrolled away has no place on the screen, and comes last. Three things are replaced
-by their length: the content of a `Text`, the text of a field, and the values in a drawing
-(`shown`). The rows of a list or a table that are out of view are not given at all, only the
+by their length: the content of a `Text` or a `Paragraph`, the text of a field, and the values in a
+drawing. The rows of a list or a table that are out of view are not given at all, only the
 number of all rows (`rows`). So that such a row is selected is seen only if the subject names
 it. Labels, the names of columns, descriptions, things, states, a progress, the word of a
 status and what the subject names are given, within the limits. So of a field out of sight the
 selected text is given, if it is the subject.
 
-This goes by element, but a field gives only the letters that are in view, and counts the other
-bytes in `more` (`Tree::value_in_view`). Most texts that are longer than their field are still
-short. So a limit in bytes would nearly always tell what nobody sees.
+This goes by element. But an element can be in view and its text only in part. Then only what is in
+view is given, and `more` counts the other bytes:
 
-- **The places are those of the painter.** Both ask `edit::place` and `edit::middle` where the text
-  stands. So the description and the picture cannot differ.
+| Text | What is given | Worked out by |
+| --- | --- | --- |
+| Of a field | The letters in view | `Tree::value_in_view` |
+| Of a `Paragraph` | The lines in view, as the app gave them. Of a line that is cut off at a side only the letters in view | `Tree::paragraph_in_view` |
+| Of a `Text` or a `Text::status` of more than 256 bytes | The letters in view | `Tree::label_in_view` |
+| Of a shorter one | All of it, as soon as any part of the element is in view | The same |
+
+Why not simply a limit in bytes? Most texts that are longer than their field are still short. So such
+a limit would nearly always tell what nobody sees. And why is a short `Text` told whole? The
+[design](../../superpowers/specs/2026-12-23-kami-elements-design.md) allows "the text that is on
+screen or selected", and this is a little more. But a short `Text` is mostly a name, and half a name
+misleads more than it protects. A longer one is taken for content.
+Names, such as the label of a button, a row or a cell, are given whole, within the limits.
+
+- **The places are those of the painter.** Both ask the same functions where a text stands:
+  `edit::place` and `edit::middle` for a field, `Node::text_x` for a label or a line, and
+  `Node::lines_in_view` for the lines. So the description and the picture cannot differ.
 - **The box counts, not the ink.** A letter is told whole if any part of its box is in view, also if
-  that part is empty.
+  that part is empty. So is a line. A letter without width at the start or the end of a text counts
+  as in view if nothing is cut off there.
+- **A sign stands for what is missing before.** Under the line "Do not" can stand "delete the
+  orders". If the person scrolls one line down, the rest says the opposite. So `…` comes in front if
+  the start of the text is missing. In a line of a paragraph that is cut off at a side it stands
+  where letters are missing, on either side. What is missing after the end has no sign, as `more`
+  alone says that. A sign is not counted in `more`, but it takes room in the 4,096 bytes that a value
+  may have. A reader cannot tell it from a `…` of the app.
+- **The spaces and the line break after a cut line are told with it.** Otherwise its last word would
+  run into the first one of the next line.
 - **An accent that still waits for its letter is not told,** as it is not in the text yet. It moves
   the letters behind it.
 - **The whole text counts for the revision.** So a change out of view raises it, and going to
   another place in the text does not.
 - **Asking keeps nothing.** The laid out letters of the last picture are used if they are there
   (`Texts::look`), but no new ones are kept. Otherwise each description could leave some behind,
-  until the next picture. For a field out of view nothing is laid out.
-
-A reader cannot tell whether the missing bytes are before or after. And a `Text` that the edge of
-the window cuts off still gives all of its text, within the limits. **That is more than the
-[design](../../superpowers/specs/2026-12-23-kami-elements-design.md) says**, which allows "the text
-that is on screen or selected". It will be decided before any program can read windows.
+  until the next picture. For a text out of view nothing is laid out.
 
 ### The subject
 
@@ -278,8 +314,8 @@ order of rows and the focus can differ. So the newer description replaces the ol
 whole.
 
 That goes for the selected rows too. If somebody sorts a table, the subject lists them in the
-new order, and of more than 64 it gives other ones. A request names an element by its number
-and not by its place, so an older one still means the same element.
+new order, and of more than 64 it gives other ones. A request to do something with an element names it by
+its number and not by its place, so an older one still means the same element.
 
 **Rows that nobody reads.** A table can have 50,000 rows, and Kami reads only those on the
 screen. So it cannot compare the others. Instead the app gives a `Version` with its rows. It
@@ -287,7 +323,7 @@ stands for all they say, in whatever order. `Version::new` never gives the same 
 program, so two folders cannot have the same by accident. Rows that only were sorted keep
 their version, and so do the same rows in another `Rc`. That the version changes with the
 content is a promise of the app. If it changes a text and keeps the version, the revision
-stays, and a request that was made for the old content is accepted.
+stays, and such a request that was made for the old content is accepted.
 
 **How it is found.** Keeping the whole content to compare would take memory for a second
 copy. So `Content` keeps one number of 64 bits. Each fact, such as "element 5 is a field
@@ -340,6 +376,63 @@ no clock: whoever waits for the next part decides how long.
 
 A record of an unknown kind from 128 on is skipped. So a later version can add something
 that older readers may miss. Any other unknown record is refused.
+
+### How an app is asked
+
+An app has a channel to `appd` already, for the clipboard. Requests for a description come the same
+way (`user-std/sumi-exchange/src/wire.rs`):
+
+| Message | From | Says |
+| --- | --- | --- |
+| `Describes` | The app, once at its start | It answers the next message. `appd` must not send it to a program that has not said this, as an older one does not know it |
+| `Describe(serial, window, part)` | `appd`. **It does not send it yet** | Which part of the description of this window is wanted. Part 0 asks for a new description. The others are of that one, under the same serial |
+| `Described(serial, bytes)` | The app | That part. How many there are is in it |
+| `ReadFailed(serial, why)` | The app | There is none |
+
+`Describing::answer` in `user-std/kami/src/runtime/describing.rs` decides what an app says.
+
+**Why one part at a time?** 1 MiB at once would fill the channel, which the clipboard needs too. But
+then the window can change between two parts, and they must be of one description. So part 0 makes all
+of them, and the app keeps them until the last one is fetched. A reader may never come for the rest.
+So they are kept for no more than two seconds from part 0, and to fetch one does not make that longer.
+There is never more than one description, of at most 1 MiB. If one part is all of it, nothing is
+kept.
+
+**When there is none:**
+
+| Answer | Reason |
+| --- | --- |
+| `Gone` | The app has no such window, or it is closed, or the app is ready to end |
+| `NotNow` | Nothing of the window is on the screen, or it has no size yet, or the main window still waits for the document that the app was opened with |
+| `NotDescribed` | The window cannot be laid out or described |
+| `NoAnswer` | This part is not kept: two seconds are over, the serial or the window is another one, or there is no such part |
+
+After each of these nothing is kept.
+
+**Only a window that a person can see, at least in part.** `windowd` tells each window whether any
+of it is on the screen (`Activity`). It says no if the window is minimised, on another desktop or
+wholly behind others, and for all windows while the screen is locked or a question of the system has
+it. The app looks at this again for each part, and forgets the description as soon as it hears that
+the window is hidden (`Describing::hidden`), also if the window comes back at once. A window beside
+the main one can have events that the app has not read yet. One of them can say "hidden", so it does
+not count as visible until they are read. This has a price: if the window of the reader wholly
+covers another one, that one cannot be read.
+
+The answer of `windowd` is a yes or no for the whole window (`Layers::visible`). If another window
+covers a part, what is under it is told too. "In view" in this chapter means not scrolled away or cut
+off.
+
+An app can only go by what it has heard. A message that the window is hidden can still be on its way
+when it answers. So whoever passes a part on has to look once more. That is for `appd`, and is not
+built yet.
+
+**A request changes nothing for the person.** The window is brought up to date first, as before each
+input, and what that makes is still painted. A request does not wait for input that waits, such as
+the letters after a paste, and does not run it either: the description has the window as it is before
+the paste. It is sorted out before anything of the clipboard is looked at (`Clipboard::receive`), so
+it does not end a drag.
+
+If there is no room in the channel for an answer, it is dropped, and the app goes on.
 
 ### Texts
 
@@ -401,6 +494,7 @@ in the description would change as they do on the screen, and the revision would
   refuses the set, and `text` prints only that the app gave no valid description. A hostile
   app can still lie within the rules: a description is what the app claims.
 - **A part gets lost.** The set is dropped, and the reader has to ask again.
+- **The reader does not come back** for the rest. The app forgets it after two seconds.
 
 ## What it guarantees
 
@@ -415,11 +509,22 @@ in the description would change as they do on the screen, and the revision would
 | Of a table the version and the selection count, and the order does not | `Content::table` | `a_new_version_or_selection_of_a_table_counts_and_its_order_does_not`, `no_version_is_given_twice` |
 | For the description of a private table the app is asked for no row | `Collector::children`, `Tree::tells` | `a_table_takes_part_in_this_like_a_list` |
 | A list that nobody saw is not the subject, unless it had the focus | `Tree::was_shown`, `selected_in`, `draw` | `a_list_that_was_never_seen_is_not_this`, `a_list_in_a_picture_that_nobody_saw_is_not_this`, `what_becomes_of_a_picture_decides_whether_its_lists_were_seen`, `scrolling_sizes_and_private_parts_do_not_change_this`, `a_page_that_comes_back_was_not_seen_yet`, `a_list_that_moves_into_another_container_was_not_seen_yet` |
+| Nothing is described unasked | `Describing::answer` is the only way out | `an_app_that_was_never_asked_describes_nothing`, `nothing_is_described_unasked` |
+| Of a window that nobody can see nothing is told, nor the rest of what was asked before | `Describing::part`, `Describing::hidden`, `Shown::new` | `nothing_is_told_of_a_window_that_nobody_can_see`, `a_window_that_was_hidden_is_not_told_any_further`, `a_window_with_unread_events_does_not_count_as_visible` |
+| All parts are of one description, of which there is one at most, for two seconds | `Kept`, `Describing::expire` | `later_parts_are_of_the_same_description`, `the_parts_are_forgotten_after_two_seconds`, `a_thousand_requests_leave_one_description` |
+| A request leaves alone what waits and what is dragged | `Clipboard::receive` | `a_request_for_a_description_does_not_touch_what_waits`, `a_request_for_a_description_does_not_touch_a_drag` |
+| A paragraph gives only its lines in view, and of a line that is cut off at a side only the letters. All of its text counts for the revision | `Tree::paragraph_in_view`, `Collector` | `the_text_out_of_sight_is_counted_not_given`, `of_a_line_that_is_cut_at_the_side_only_the_letters_in_view_are_told`, `a_change_of_a_paragraph_out_of_view_makes_another_revision` |
+| A `Text` of more than 256 bytes gives only its letters in view | `Tree::label_in_view` | `of_a_long_label_only_the_letters_in_view_are_told`, `a_short_label_is_told_whole_as_soon_as_a_part_of_it_is_in_view` |
+| A sign says that something is missing before what is told | `on_a_line`, `Tree::paragraph_in_view` | `a_sign_stands_before_a_text_of_which_the_start_is_missing`, `a_sign_stands_for_the_lines_above`, `a_sign_stands_where_letters_are_missing_at_a_side` |
 | A field gives only its letters in view, and all of its text counts for the revision | `Tree::value_in_view`, `Collector` | `a_field_tells_the_letters_that_are_in_view`, `no_letter_is_told_of_which_nothing_is_in_view`, `a_field_tells_what_the_person_scrolled_to`, `a_change_out_of_view_makes_another_revision` |
 | A hidden selection is never the subject | `Tree::tells`, `Scene::told` | `a_selection_in_a_private_part_is_no_subject`, `a_subject_that_names_a_hidden_node_is_dropped` |
 | A window works the same with a private part | The mark is read only for descriptions | `a_window_works_the_same_with_a_private_part` |
 | Any window with any mistake is described and keeps its secrets | All of the above | `any_window_with_any_mistake_is_described_and_keeps_its_secrets` |
 | A text cannot look like a line of ours | `Out`, `quoted` | `a_hostile_name_stays_one_quoted_string` |
+
+**What no test runs** is compiled for Sumi only: that a Kami app says `Describes` at its start, that its
+loop passes a request on and sends the answer, that it wakes up after the two seconds, and that it
+passes on what `windowd` says of its windows. No guest has asked an app yet.
 
 It does not guarantee that:
 
@@ -438,7 +543,8 @@ It does not guarantee that:
 revision counts them. It is one pass and one hash for each element and each row of a list. Of a
 table the rows on screen are there already. The app is asked only for selected rows out of sight, at
 most 64 of them, and once for the key of every row if something is selected. Of a field in view it
-goes through the letters that are drawn, at most 4,096 bytes. For whether commands are possible the
+goes through the letters that are drawn, at most 4,096 bytes, and of a paragraph through the lines in
+view. For whether commands are possible the
 app's own `enabled` functions are asked, in the worst case each one in the window.
 
 **Measured** on the host, an Apple M5 Max, in a release build, while other programs were
@@ -452,6 +558,9 @@ busy. There is no measurement in a guest.
 | `Tree::describe`, a table of 50,000 rows | 0.004 ms |
 | The same, all rows selected | 1.7 ms |
 | A description of 15 fields in view with 4,096 bytes each | 1.8 ms |
+| A description with a paragraph of 256 KiB | 0.05 ms |
+| 1,000 requests for part 0 in a row, 20 buttons, 1 part | 10 ms in all |
+| The same, 5,000 buttons, 5 parts | 5.6 ms each |
 | `Scene::describe`, 5,000 views that each take all of 60 commands, none possible | 75 to 82 ms |
 | `parts` for 5,000 elements, 6 messages with 287 KiB | 0.4 ms |
 | `Assembler`, the same | 0.5 ms |
@@ -459,6 +568,10 @@ busy. There is no measurement in a guest.
 
 They come from programs that were written for the measurement and are not kept. The rows
 were measured at different points of the work, so do not add them up.
+
+The app answers one request in a turn of its loop. Input and events of the main window go first, so a
+key waits for one description at most. The app does not limit how often it is asked. With 5,000
+buttons it kept 366 KB between two parts.
 
 ## Alternatives considered
 
@@ -484,7 +597,9 @@ its form, but not on its truth.
 
 **Implementation.** Start with `Scene::describe` in `user-std/kami/src/describe.rs`. Then
 `Tree::describe`, `Collector`, `Names` and `Content` in `user-std/sumi-ui/src/semantics.rs`,
-and `Snapshot::fit` and `check` in `user-std/sumi-exchange/src/semantics.rs`.
+and `Snapshot::fit` and `check` in `user-std/sumi-exchange/src/semantics.rs`. What an app answers is
+in `user-std/kami/src/runtime/describing.rs`, and which lines and letters are in view in
+`user-std/sumi-ui/src/flow.rs`.
 
 **Evidence.** The host tests of `sumi-exchange`, `sumi-ui` and `kami` named above. There is
 no check in a guest yet that a window of today describes itself to another program.

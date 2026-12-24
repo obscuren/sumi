@@ -18,18 +18,19 @@ Three crates share the work:
 These pages cover three parts:
 
 - **Large windows.** There is no limit on the number of elements any more. Kami measures
-  only what is new, and an area can scroll.
+  only what is new, and an area can scroll. A long text wraps to the width of its place, and only the
+  lines in view are drawn.
 - **Rows and clicks.** A list or a table keeps its place while its rows change, and a click is for
   the row that was on the screen. Quick clicks and keys do the same as slow ones, but for some
-  letters while a field opens or gets the focus. What is typed after a copy, a cut or a paste
+  letters while a field opens. What is typed after a copy, a cut or a paste
   comes after it. While a `Dialog` is open, nothing behind it can be used.
 - **Descriptions.** A window can say what is in it, what is selected and what the app can
   do. It is meant for an assistant or a screen reader. The elements do most of it without
   help from the app.
 
-**Not there yet.** Nothing on the desktop reads a description so far. Only tests ask for
-one. The way from an app to a reader, and Kokoro as the first reader, are later steps of the
-same plan. Popup menus are not described. A page about a first window is still to come.
+**Not there yet.** No program can read the window of another one. An app answers when it is asked, but
+only tests ask so far. The way from an app to a reader, and Kokoro as the first reader, are later
+steps of the same plan. Popup menus are not described. A page about a first window is still to come.
 Until then, start with the [Developer
 Library](../../developers/README.md#open-your-first-project).
 
@@ -43,6 +44,7 @@ Start with the page for your role.
 - developers · [What a click or a key is for](../../developers/kami/clicks-and-keys.md) (current)
 - developers · [Show rows in a table](../../developers/kami/table.md) (current)
 - developers · [Scroll, and show thousands of elements](../../developers/kami/long-windows.md) (current)
+- developers · [Do slow work without stopping your window](../../developers/kami/background-work.md) (current)
 - internals · [Layout and measuring: only what changed](../../internals/kami/layout-and-measuring.md) (current)
 - internals · [Rows: which are read, which stay, and which one a click is for](../../internals/kami/rows-and-clicks.md) (current)
 - internals · [How a window describes itself](../../internals/kami/describing-windows.md) (current)
@@ -55,9 +57,9 @@ Start with the page for your role.
 ## Contracts and evidence
 
 [Invariant D7h](../../invariants.md) says what an editor or a window may tell another program, D7l
-which row a click is for, D7n what a window does without memory, D7p what an open dialog holds back,
-D7q that a field does not change a text that it cannot show whole, D7r that what is selected in a
-table is there, and D7s that what is typed after a copy or a paste comes after it. The limits are
+which row a click is for, D7m who gets a list of the windows, D7n what a window does without memory,
+D7p what an open dialog holds back, D7q that a field does not change a text that it cannot show
+whole, D7r that what is selected in a table is there, and D7s that what is typed after a copy or a paste comes after it. The limits are
 constants in `user-std/sumi-exchange/src/semantics.rs` and `semantics/parts.rs`.
 
 Decisions are in the [design of Kami's
@@ -68,7 +70,10 @@ the descriptions are for.
 
 The host tests are in `user-std/kami/tests/views.rs` and `tables.rs`,
 `user-std/kami/src/describe/tests.rs`, `user-std/sumi-ui/src/tests.rs`, and beside the format in
-`user-std/sumi-exchange/src/semantics/`. Those for rows and clicks are in
+`user-std/sumi-exchange/src/semantics/`. Those for a text that wraps are in
+`user-std/sumi-ui/src/tests/flow.rs`, `user-std/sumi-ui/src/semantics/tests/flow.rs` and
+`user-std/sumi-gfx/src/text/tests.rs`, and those for what an app answers in
+`user-std/kami/src/runtime/describing/tests.rs`. Those for rows and clicks are in
 `user-std/sumi-ui/src/tests/pictures.rs`, `user-std/sumi-ui/src/tests/table.rs`,
 `user-std/kami/src/runtime/pointer_input.rs` and `user-std/kami/src/runtime/batches.rs`, and those
 for tables and dialogs in `tables.rs` and `dialogs.rs` of `user-std/kami/src/runtime/batches/`.

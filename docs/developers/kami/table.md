@@ -365,8 +365,8 @@ below. From this follows:
 - **In the handler that takes rows away,** after it has done so.
 - **In a second window** that uses the same `picked`, until the window with the table is made again.
 - **In what is not input for the window:** `App::on_background`, both when you prepare a job and
-  when you take its result, `on_export`, `on_event`, `on_close`, `can_close` and exported actions.
-  Kami does not update the window before it calls them. Before `on_document` it updates only the
+  when you take its result and [its pieces](background-work.md), `on_export`, `on_event`, `on_close`,
+  `can_close` and exported actions. Kami does not update the window before it calls them. Before `on_document` it updates only the
   main window.
 
 So take the keys in the handler of the click or the command, and give them to the job.
@@ -626,5 +626,6 @@ Nothing on the desktop reads this so far.
 
 - [What a click or a key is for](clicks-and-keys.md)
 - [Scroll, and show thousands of elements](long-windows.md), for lists and other content
+- [Do slow work without stopping your window](background-work.md), such as reading the rows
 - [Describe your window](describing-your-window.md)
 - [Which row a click is for](../../internals/kami/rows-and-clicks.md), for how this works

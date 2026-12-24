@@ -24,7 +24,7 @@ The parts so far are round 1 of the [assistant
 design](../../superpowers/specs/2026-12-23-assistant-design.md). These are planned and
 not built: Kokoro's window, keys for paid services, a model on this computer that
 Sumi brings itself, reading windows, and actions that a person approves. An app can
-already [describe its window](../kami/README.md), but nothing asks for it yet. Apps
+already [describe its window](../kami/README.md) when it is asked, but nothing asks yet. Apps
 opened from the desktop have no access to `/svc/llm`, except the terminal.
 
 ## Reading paths

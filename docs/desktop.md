@@ -263,7 +263,8 @@ bullet per grapheme. Resolve the key with `Scene::id` and pass the
 resulting control ID to `Scene::take_secret` to take the value and clear
 the field. Keep the returned value out of logs and clipboard data.
 
-Put what may not fit in a `Scroll`, or rows of text in a `FileTree`. `Split::at`
+Put what may not fit in a `Scroll`, or rows of text in a `FileTree`. A `Text`
+is always one line. A `Paragraph` wraps, so it is for a longer text. `Split::at`
 keeps the place of a divider in your app. See
 [Scroll, and show thousands of elements](developers/kami/long-windows.md).
 For rows with columns, sorting or several selected rows use a `Table`, with a
@@ -288,7 +289,7 @@ description of the window. Add what they cannot know with `.describe(...)`,
 `.required(true)`, `.busy(true)`, `.thing(...)` and, for a `Drawing`,
 `.shows(...)`. On the root view, `.subject(...)` says what is selected and
 `.open_thing(...)` what is open. Keep a part to the app with `.private()`.
-Nothing on the desktop reads a description yet. See
+A Kami app can answer when it is asked, but nothing on the desktop asks yet. See
 [Describe your window](developers/kami/describing-your-window.md).
 
 Field values use JetBrains Mono. Labels use IBM Plex Sans. The simple

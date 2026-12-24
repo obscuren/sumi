@@ -62,6 +62,8 @@ Only build projects you trust. Build scripts execute on your host.
 | Handle clicks and keys, or ask before something is lost | [What a click or a key is for](kami/clicks-and-keys.md) |
 | Show rows with columns, sort them and select several | [Show rows in a table](kami/table.md) |
 | Show thousands of elements, or let something scroll | [Scroll, and show thousands of elements](kami/long-windows.md) |
+| Show a long text in lines | [Show a long text](kami/long-windows.md#show-a-long-text) |
+| Do slow work while the window goes on | [Do slow work without stopping your window](kami/background-work.md) |
 | Follow a real editor from its views to document commands | [Sumi Edit](../../apps/Edit/README.md) |
 | Understand which paths a program can see | [Sumi's file hierarchy](../hierarchy.md) |
 | Package an app | Inspect `app.toml`, choose a unique application ID and follow the [bundle instructions](../desktop.md#build-a-rust-application-from-the-host). |
