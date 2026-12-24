@@ -466,6 +466,22 @@ impl Client {
         }
         Ok(())
     }
+    /// `exchange`, and a line in the log if it was about the clipboard.
+    pub fn answer(
+        &mut self,
+        desk: &mut Desk,
+        launch: u64,
+        q: sumi_proto::window::admission::Evidence,
+    ) -> Result<(), Status> {
+        let pressed = self.live.as_ref().and_then(|s| s.keyboard.pressed(&q));
+        let answer = self.exchange(desk, launch, q);
+        if let Some(s) = self.live.as_mut()
+            && let Some(note) = s.keyboard.note(&q, pressed, clock_get(), answer.is_ok())
+        {
+            let _ = sumi_rt::debug_format(self.log, format_args!("{note}"));
+        }
+        answer
+    }
     pub fn consume_permission(
         &mut self,
         desk: &Desk,

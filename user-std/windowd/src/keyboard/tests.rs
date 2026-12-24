@@ -448,3 +448,72 @@ fn responder_changes_end_composition_before_the_next_batched_key() {
         );
     }
 }
+/// What a program can put into the log is bounded by what the person pressed.
+#[test]
+fn a_clipboard_press_has_one_line_in_the_log() {
+    use admission::{Evidence, Purpose::*};
+    let say = |k: &mut Keyboard, q: Evidence, ms: u64| {
+        let pressed = k.pressed(&q);
+        let allowed = k.exchange(q, ms * MS).is_ok();
+        k.note(&q, pressed, ms * MS, allowed).map(|n| n.to_string())
+    };
+    let line = |text: &str| Some(format!("clipboard: {text}"));
+    // Whichever it is, the last press or an earlier one.
+    for (e, purpose, what) in [
+        (at(10, 6, mods::SUPER), Copy, "copy"),
+        (at(10, 0x1b, mods::SUPER), Cut, "cut"),
+        (at(10, 0x19, mods::SUPER), Paste, "paste"),
+        (middle(10), Primary, "middle click"),
+    ] {
+        for earlier in [false, true] {
+            let mut k = Keyboard::default();
+            let q = Evidence {
+                purpose,
+                ..press(&mut k, e.clone())
+            };
+            if earlier {
+                press(&mut k, at(20, 4, 0));
+            }
+            let allowed = format!("{what} allowed 1312 ms after its press");
+            assert_eq!(say(&mut k, q, 1322), line(&allowed));
+            assert_eq!(say(&mut k, q, 1323), None, "it asks again");
+            // Too late, and then again and again.
+            let mut k = Keyboard::default();
+            let q = Evidence {
+                purpose,
+                ..press(&mut k, e.clone())
+            };
+            if earlier {
+                press(&mut k, at(20, 4, 0));
+            }
+            let refused = format!("{what} refused 2000 ms after its press");
+            assert_eq!(say(&mut k, q, 2010), line(&refused));
+            assert_eq!(say(&mut k, q, 2011), None);
+        }
+    }
+    // The window has lost the focus since, or another program has the serial.
+    let mut k = Keyboard::default();
+    let q = press(&mut k, at(10, 0x19, mods::SUPER));
+    k.reset();
+    let gone = line("paste refused, its press does not count any more");
+    assert_eq!(say(&mut k, q, 20), gone);
+    // There was no such press.
+    for serial in [0, 2, u64::MAX] {
+        assert_eq!(say(&mut k, Evidence { serial, ..q }, 20), None);
+    }
+    // One that is allowed after a refusal is told too, as when the window came back.
+    let mut k = Keyboard::default();
+    let q = press(&mut k, at(10, 0x19, mods::SUPER));
+    let pressed = k.pressed(&q);
+    assert!(k.note(&q, pressed, 20 * MS, false).is_some());
+    assert_eq!(
+        say(&mut k, q, 30),
+        line("paste allowed 20 ms after its press")
+    );
+    // Other questions have none.
+    for purpose in [Active, Drag, Open, SaveAs] {
+        let mut k = Keyboard::default();
+        let q = press(&mut k, at(10, 0x19, mods::SUPER));
+        assert_eq!(say(&mut k, Evidence { purpose, ..q }, 20), None);
+    }
+}

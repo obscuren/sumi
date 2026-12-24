@@ -3,7 +3,7 @@
 //! replacement. Offset zero is the clipboard, the rest belong to Fude.
 use super::*;
 use appd::admission::shell::{Event, Listener};
-use appd::exchange::Pending;
+use appd::exchange::{PRESS_NS, Pending};
 use sumi_exchange::{
     Peer,
     transfer::{Format, Gesture, Operation, Payload, Session, Slot},
@@ -357,7 +357,7 @@ impl Clients {
                 ) {
                     return self.send(peer, Denied);
                 }
-                if child.exchange(q, deadline_after(500_000_000)).is_err() {
+                if child.exchange(q, deadline_after(PRESS_NS)).is_err() {
                     return self.send(
                         peer,
                         if tagged {
@@ -413,7 +413,7 @@ impl Clients {
                             src,
                             dst: peer,
                             ticket: t,
-                            until: now.saturating_add(2_000_000_000),
+                            until: now.saturating_add(PRESS_NS),
                             delivered: false,
                         });
                         let fetch = if t.offer.slot == Slot::Primary {
@@ -456,13 +456,12 @@ impl Clients {
                         epoch: 0,
                         serial: 0,
                     };
-                    let until = p.until.min(deadline_after(500_000_000));
                     let receiver = self
                         .clients
                         .iter()
                         .find(|(_, c)| c.peer == p.dst)
                         .and_then(|(i, _)| jobs.get(i));
-                    if receiver.is_none_or(|job| job.exchange(active, until).is_err()) {
+                    if receiver.is_none_or(|job| job.exchange(active, p.until).is_err()) {
                         self.cancel();
                         return Ok(());
                     }

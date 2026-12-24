@@ -557,6 +557,11 @@ fn a_consent_gesture_needs_the_active_window_too() {
             "s.keyboard.exchange(q, now)?;",
         ],
     );
+    // The one for the log only passes on what `exchange` says.
+    holds(
+        &part(client, "pub fn answer(", "\n    }"),
+        &["let answer = self.exchange(desk, launch, q);", "} answer"],
+    );
     holds(
         &part(client, "pub fn consume_permission(", "\n    }"),
         &[refuses, "s.keyboard.consume("],

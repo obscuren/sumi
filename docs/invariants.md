@@ -1150,18 +1150,38 @@ of a paste can do no more than ask for the clipboard once, within 2 seconds afte
 the person pressed the keys for that in its window, and while that window still
 has the focus.
 
+`appd` waits for `windowd`'s answer as long as a proof can last, so for 2 seconds
+at most. This gives no program more: `windowd` alone decides, by the time at which
+it looks, and uses the proof up then. With a shorter wait it could use up a proof
+for an answer that nobody heard. Silence is a refusal, and a late answer is never
+taken for that to a later question. Before a text goes to a program `appd` asks
+again whether that program's window still has the focus, until the time for that
+paste is over. While it waits `appd` does nothing else, so a `windowd` that hangs
+costs 2 seconds for each request. When the desktop asks about a press, `windowd`
+writes a line to the log: what was asked for, whether it was allowed and how long
+after the press. It names no program and no text. One press gives at most two
+lines: the first answer, and a permission that comes after a refusal. A program
+that asks again and again adds nothing more. One that claims a paste for another
+press, such as a letter, gives a line with a refusal. `appd` writes nothing, as in
+a login session it has no log (A4).
+
 What the person types before the desktop has answered a request waits (D7s).
 
-*Where (proofs):* `Keyboard::issue`, `Keyboard::exchange` and `parts` in
-`user-std/windowd/src/keyboard.rs`.
+*Where (proofs):* `Keyboard::issue`, `Keyboard::exchange`, `Keyboard::note` and
+`parts` in `user-std/windowd/src/keyboard.rs`; `Client::answer` client.rs beside it;
+`PRESS_NS` user-std/appd/src/exchange.rs and `Clients::message`
+driver/desktop/clients.rs beside it.
 
 *Checked by (proofs):*
 `a_quick_next_press_does_not_take_the_proof_of_a_clipboard_press`,
 `two_quick_pastes_have_a_proof_each_and_go_in_order`,
 `a_kept_proof_ends_with_its_time_the_focus_and_the_bound`,
-`only_clipboard_presses_outlive_the_next_press` and
-`a_batch_ends_with_its_clipboard_press`. **tested**, on the host; no host test
-runs the lines of windowd's run loop that call these.
+`only_clipboard_presses_outlive_the_next_press`,
+`a_clipboard_press_has_one_line_in_the_log` and
+`a_batch_ends_with_its_clipboard_press`; in `appd`
+`windowd_has_as_long_as_the_proof_lasts_and_silence_is_a_refusal`, which only reads
+the text of the code. **tested**, on the host; no host test runs the lines of
+windowd's and appd's run loops that call these, and no boot has a `windowd` that hangs.
 
 A Kami window describes itself only when asked, and an app answers only for
 a window of which something is on the screen. If it is minimised, on another

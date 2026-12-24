@@ -106,7 +106,7 @@ impl Dispatch<'_> {
         if h.ordinal != SCOPE {
             let old = slot.scope.ok_or(NOT_FOUND)?;
             if h.ordinal == EXCHANGE {
-                return c.exchange(self.desk, binding.launch, Evidence::decode(b)?);
+                return c.answer(self.desk, binding.launch, Evidence::decode(b)?);
             }
             let (_, q) = parse_proof(b)?;
             if h.ordinal == PROVE {
