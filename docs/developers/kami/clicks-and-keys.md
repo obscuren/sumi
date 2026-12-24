@@ -5,7 +5,7 @@ audience: developers
 subsystem: kami
 topic: clicks-and-keys
 status: current
-verified_at: "75329e0e897bcfe811c10faee28133906c89ea5b"
+verified_at: "9bc26597434e3c55924149befd5b11d276239032"
 order: 25
 sources:
   - user-std/kami/src/seen.rs
