@@ -15,10 +15,12 @@ Three crates share the work:
 - **`sumi-exchange`** has the format of a description, its limits, and the text that a
   reader gets. An app reaches it as `kami::semantics`.
 
-These pages cover two parts:
+These pages cover three parts:
 
 - **Large windows.** There is no limit on the number of elements any more. Kami measures
   only what is new, and an area can scroll.
+- **Rows and clicks.** A list keeps its place while its rows change, and a click is for the
+  row that was on the screen.
 - **Descriptions.** A window can say what is in it, what is selected and what the app can
   do. It is meant for an assistant or a screen reader. The elements do most of it without
   help from the app.
@@ -38,6 +40,7 @@ Start with the page for your role.
 - developers · [Describe your window to an assistant or a screen reader](../../developers/kami/describing-your-window.md) (current)
 - developers · [Scroll, and show thousands of elements](../../developers/kami/long-windows.md) (current)
 - internals · [Layout and measuring: only what changed](../../internals/kami/layout-and-measuring.md) (current)
+- internals · [Rows: which are read, which stay, and which one a click is for](../../internals/kami/rows-and-clicks.md) (current)
 - internals · [How a window describes itself](../../internals/kami/describing-windows.md) (current)
 - reference · [Limits of a window description](../../reference/kami/description-limits.md) (current)
 - reference · [The text of a window description](../../reference/kami/description-text.md) (current)
@@ -47,8 +50,8 @@ Start with the page for your role.
 ## Contracts and evidence
 
 [Invariant D7h](../../invariants.md) says what an editor or a window may tell another
-program. The limits are constants in `user-std/sumi-exchange/src/semantics.rs` and
-`semantics/parts.rs`.
+program, and D7l which row a click is for. The limits are constants in
+`user-std/sumi-exchange/src/semantics.rs` and `semantics/parts.rs`.
 
 Decisions are in the [design of Kami's
 elements](../../superpowers/specs/2026-12-23-kami-elements-design.md) and in the [plan of
@@ -58,4 +61,6 @@ the descriptions are for.
 
 The host tests are in `user-std/kami/tests/views.rs`, `user-std/kami/src/describe/tests.rs`,
 `user-std/sumi-ui/src/tests.rs`, and beside the format in
-`user-std/sumi-exchange/src/semantics/`.
+`user-std/sumi-exchange/src/semantics/`. Those for rows and clicks are in
+`user-std/sumi-ui/src/tests/pictures.rs`, `user-std/sumi-ui/src/tests/table.rs` and
+`user-std/kami/src/runtime/pointer_input.rs`.

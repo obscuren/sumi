@@ -197,9 +197,9 @@ rows and the focus can differ. So the newer snapshot always replaces the older o
 [How a window describes itself](../../internals/kami/describing-windows.md#the-revision)
 says what counts.
 
-Four changes do not raise it yet: another role of a private part, another place of it among
-the elements around it, another order of a drawing's parts, and another order of the items
-that the app names as selected.
+A request names the revision of the description it was made for. Whoever takes a request
+describes the window anew first, and refuses it as `Stale` if the revision is another one.
+`Publisher::receive` in `sumi-ui` does this. Kami's `Scene` takes no request yet.
 
 ## Errors
 
@@ -209,7 +209,7 @@ that the app names as selected.
 | --- | --- |
 | `TooLarge` | A length or a number is over its limit |
 | `Invalid` | Another rule is broken. For example an element comes before the one it is in, two elements have the focus, two commands have one name, a hidden element says more than it may, or something is missing without `cut_short` |
-| `Stale` | Only from `Assembler::push`: the part is of another window or revision |
+| `Stale` | From `Assembler::push`: the part is of another window or revision. `check` and `parts` never give it |
 
 `Scene::describe` gives Kami's errors:
 

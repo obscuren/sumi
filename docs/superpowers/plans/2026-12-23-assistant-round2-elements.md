@@ -36,7 +36,7 @@ Where a design left something open, or the code says something else. The first e
 6. **Earlier questions and answers go along, earlier window contents do not.** Less leaves the computer, and the conversation stays short.
 7. **Kokoro starts from today's launcher**, as a second sealed app beside Suzuri. It uses the default model; choosing one comes with its settings.
 8. **The rights table changes D7j and AI3, not D7i.** The assistant design names D7i, but that rule is about shell components. The Suzuri-only check
-   (`appd::terminal::verifies`) belongs to D7j. A new rule D7l says who may read windows. Task 27 corrects the design.
+   (`appd::terminal::verifies`) belongs to D7j. A new rule D7m says who may read windows. Task 27 corrects the design.
 9. **Every text in a description counts as text from outside.** The design wants outside text marked. A mark set by the app could lie, so
    there is none: only role, state, position and effect are Kami's words. All the rest is quoted, the kind of a thing and the id of a command too.
 10. **The list of windows comes from `windowd` on request**, through `appd`. Kokoro gets no standing `Observer` grant, so it learns nothing while it does not ask.
@@ -436,6 +436,8 @@ An app never sees the numbers of a description: it names the element by the key 
 
 **Tier:** Standard. **Files:** create `user-std/sumi-ui/src/table.rs`; modify `user-std/sumi-ui/src/{lib,layout,paint,semantics,tests}.rs`.
 
+**Changed by ruling while it was built:** rows that were given never change, a `Version` stands for their content, and everything goes by the key of a row, not by its place. The interface below is the old one. `user-std/sumi-ui/src/table.rs` has the one that counts, also for Task 11.
+
 **Interfaces — Produces:**
 ```rust
 pub struct RowData { pub key: Id, pub cells: Vec<String>, pub thing: Option<Thing> }
@@ -618,7 +620,7 @@ One read at a time; a second gets `Busy`. No call waits for an app: the second i
   `a_reader_that_is_not_in_front_gets_nothing` (`active` says no: `NotNow`, and nothing is kept), `a_read_ends_when_either_side_leaves`, `a_second_read_is_busy`, `a_late_answer_goes_to_nobody`, `nothing_is_kept_after_the_last_part`.
   `clients.rs` builds only for Sumi, so a check of its text joins these: `a_reader_without_the_right_is_denied` (an ordinary app and Suzuri send `Windows` and `Read`: `allowed` gives `Denied`, `clients.rs` asks it first, they live on, and no app is asked), `the_protected_branch_answers_a_reader`, `a_retired_client_leaves_its_read`.
 - [ ] **Step 2:** `cargo test --manifest-path user-std/Cargo.toml -p appd`; FAIL. **Step 3: implement.** **Step 4:** PASS.
-- [ ] **Step 5: invariants.** New **D7l**: only an instance started from the boot image whose entry has `reads_windows` gets a list of windows or a description; on its request only, and only while it is in front; checked as untrusted; kept for the request only; nothing while locked or while a system prompt is up. **Step 6: commit** `appd: reading a window`.
+- [ ] **Step 5: invariants.** New **D7m**: only an instance started from the boot image whose entry has `reads_windows` gets a list of windows or a description; on its request only, and only while it is in front; checked as untrusted; kept for the request only; nothing while locked or while a system prompt is up. **Step 6: commit** `appd: reading a window`.
 
 ### Task 19: a reader's side in Kami
 

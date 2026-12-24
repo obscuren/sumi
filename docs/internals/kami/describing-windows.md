@@ -14,6 +14,8 @@ sources:
   - user-std/kami/src/runtime.rs
   - user-std/kami/tests/views.rs
   - user-std/sumi-ui/src/semantics.rs
+  - user-std/sumi-ui/src/semantics/tests/table.rs
+  - user-std/sumi-ui/src/table.rs
   - user-std/sumi-ui/src/command.rs
   - user-std/sumi-ui/src/lib.rs
   - user-std/sumi-exchange/src/semantics.rs
@@ -47,9 +49,10 @@ window](../../developers/kami/describing-your-window.md) shows what an app adds.
 
 **What is there, and what is not.** The app's side is built: `Scene::describe` returns a
 checked description, the format can cut it into messages and put them together, and `text`
-prints it. The way between is missing. Nothing on the desktop asks an app for a description
-so far. Only tests do. `appd` has an older path between two programs (`Route` in
-`exchange.rs`), and only its boot tests use it.
+prints it. Kami has no view for a table yet, so what this page says of tables holds for
+`Kind::Table` in `sumi-ui`. The way between is missing. Nothing on the desktop asks an app
+for a description so far. Only tests do. `appd` has an older path between two programs
+(`Route` in `exchange.rs`), and only its boot tests use it.
 
 ## The problem: two sides that do not trust each other
 
@@ -126,8 +129,10 @@ among the private parts of that parent, from 1: *p* · 2³² + *n*. So the first
 in element 5 always has the same number, whatever it is.
 
 Rows of a list and parts of a drawing get numbers in the same way, as they are no elements
-either. All of these are above 2³² and `Names::element` knows none of them, so nothing can
-be done with them.
+either. In a table the columns come first, from 1, and the row at place *n*, counted from 0,
+has *n* + 17, as there can be 16 columns. So a row keeps its number while the table scrolls,
+and gets another one when the table is sorted. Its key stays. All of these numbers are above
+2³² and `Names::element` knows none of them, so nothing can be done with them.
 
 ### What a private part still tells
 
@@ -141,11 +146,12 @@ Other signs do not come from the stand-in, but from what is around it. These are
 - **The size.** What is around the part moves when it grows. And `position.of` of a `Scroll` is
   how far it can be scrolled in pixels, plus 1. That includes what is private in it, so a
   reader can work out about how many lines there are. The printed text has only a percentage.
-- **The scrolling.** Every `Scroll` around an element moves to show it when it gets the focus
-  or somebody types in it (`Tree::reveal`). In a list it shows the chosen row, also when an
-  arrow key moves the choice. It does so also if the element is private or a password field.
-  The position is published. With many private buttons in a `Scroll` it tells which one has the
-  focus, and with a private list about which row is chosen. No committed test covers this.
+- **The scrolling.** Every `Scroll` around an element moves to show it when it gets the
+  focus or somebody types in it (`Tree::reveal`). In a list it shows the chosen row, and in
+  a table the row that keys go on from, also when an arrow key moves on. It does so also if
+  the element is private or a password field. The position is published. With many private
+  buttons in a `Scroll` it tells which one has the focus, and with a private list about
+  which row is chosen. No committed test covers this.
 - **The focus that is gone.** If it was on an element that is told and is now on none, it is
   probably in a private part.
 - **Shared state.** An element outside that shares its state with a private one, such as a
@@ -161,10 +167,11 @@ length nor what is in it is given.
 
 What is scrolled away has no place on the screen, and comes last. Three things are replaced
 by their length: the content of a `Text`, the text of a field, and the values in a drawing
-(`shown`). The rows of a list that are out of view are not given at all, only the number of
-all rows (`rows`). So that such a row is selected is seen only if the subject names it.
-Labels, descriptions, things, states, a progress, the word of a status and what the subject
-names are given, within the limits.
+(`shown`). The rows of a list or a table that are out of view are not given at all, only the
+number of all rows (`rows`). So that such a row is selected is seen only if the subject names
+it. Labels, the names of columns, descriptions, things, states, a progress, the word of a
+status and what the subject names are given, within the limits. So of a field out of sight the
+selected text is given, if it is the subject.
 
 This goes by element. A field of which one line of pixels is in view gives all of its text, up
 to 4096 bytes. **That is more than the
@@ -174,10 +181,10 @@ text that is on screen or selected". It will be changed before any program can r
 ### The subject
 
 What does the person mean by "this"? The app can say so. If it does not, the tree remembers
-which list and which field last had the focus, and which of the two later (`selected_in`).
-The later one counts, or if nothing is selected in it, the other. The focus itself would be
-a bad answer: a person selects a row and then goes to a button, or into the assistant's own
-window.
+which list or table and which field last had the focus, and which of the two later
+(`selected_in`). The later one counts, or if nothing is selected in it, the other. The focus
+itself would be a bad answer: a person selects a row and then goes to a button, or into the
+assistant's own window.
 
 A focus in a private part is not remembered, so it cannot push out what counted before. A
 subject that names an element in a private part, a password field, or nothing that is told,
@@ -189,23 +196,50 @@ A reader that has a description wants to know whether a newer one says something
 `revision` starts at 1, and goes up if the content is another one than in the description
 before.
 
-| It goes up for | It stays for |
-| --- | --- |
-| Any text, also one that is out of sight | Places on the screen, sizes, scrolling |
-| States, things, whether an element is disabled | The focus, unless it changes what "this" is |
-| Rows and which of them are selected | The order of rows, and the mark for how they are sorted |
-| The order of elements | |
-| The open thing, the subject, where in a field a selected word is | |
-| Commands, and whether each is possible | |
+| Of | Counts | Does not count |
+| --- | --- | --- |
+| An element | Its number, role, label, value, description, thing and states, how many rows it has, whether it is disabled. Texts count whole, also out of sight | Its place and size, how far it is scrolled, how much of it is given, the focus |
+| What is in an element | Which elements and private parts, in order | |
+| The rows of a list | The key and label of each, and whether it is selected, also out of sight | Their order |
+| The columns of a table | Name and order | The mark for how it is sorted |
+| The rows of a table | The version that the app gives, and the keys of the selected rows that are there | Their order |
+| The parts of a drawing | All that the app says of them, in order, also of those after the first 256 | |
+| A private part | That it is there, its role, its place among the others | Anything in it |
+| A password field | Its label, whether it is required or disabled | Its text, the length, the caret |
+| The subject, from the app | The element, how many are selected, and the items in order, or the text. If it is in a field, also where the selection is | |
+| The subject, from a list or a table | The element and how many are selected. The rows count already | The order of the items, and which 64 of more are given |
+| The subject, from a field | The selected text and where it is | |
+| The open thing, the commands | All that is said of them, in order, also of commands that are not given | |
 
-Nothing in a private part raises it by itself, only that such a part comes or goes, with
-one exception: a private part that gains or loses an element with the key that the app's
-`subject` names. Then that key names nothing any more, or does again. An app avoids this by
-using a key once. Nothing that is typed in a password field raises it.
+What an element can be asked for (`actions`) does not count either. It follows from what
+does count, and from whether there is something to scroll, which is a size.
+
+A focus move raises the revision only if it changes what "this" is.
+
+Two private parts with the same role can change places, and the revision stays. Nobody can
+tell from outside which is which, so the description is the same too.
+
+Nothing in a private part raises it by itself, only that such a part comes, goes, moves
+among the others or gets another role, with one exception: a private part that gains or
+loses an element with the key that the app's `subject` names. Then that key names nothing
+any more, or does again. An app avoids this by using a key once. Nothing that is typed in a
+password field raises it.
 
 With an equal revision the content is the same. But what of it is given, its places, the
 order of rows and the focus can differ. So the newer description replaces the older one
 whole.
+
+That goes for the selected rows too. If somebody sorts a table, the subject lists them in the
+new order, and of more than 64 it gives other ones. A request names an element by its number
+and not by its place, so an older one still means the same element.
+
+**Rows that nobody reads.** A table can have 50,000 rows, and Kami reads only those on the
+screen. So it cannot compare the others. Instead the app gives a `Version` with its rows. It
+stands for all they say, in whatever order. `Version::new` never gives the same one twice in a
+program, so two folders cannot have the same by accident. Rows that only were sorted keep
+their version, and so do the same rows in another `Rc`. That the version changes with the
+content is a promise of the app. If it changes a text and keeps the version, the revision
+stays, and a request that was made for the old content is accepted.
 
 **How it is found.** Keeping the whole content to compare would take memory for a second
 copy. So `Content` keeps one number of 64 bits. Each fact, such as "element 5 is a field
@@ -222,11 +256,6 @@ the app, and without them there is nothing to calculate with
 (`the_sum_of_the_same_content_is_another_one_in_another_window`).
 
 Two different contents can still have the same sum by chance, about once in 2⁶⁴ comparisons.
-
-**Four gaps today.** The description changes and the revision does not if a private part gets
-another role, if it gets another place among the elements around it, if a drawing gives its
-parts in another order, or if the app names the selected items in another order. All four are
-known and will be closed.
 
 ### `fit` and `check`
 
@@ -334,6 +363,9 @@ in the description would change as they do on the screen, and the revision would
 | Of a private part itself only the role and the element it is in are given | `Collector::children`, `Node::bare` | `a_private_part_gives_its_role_only`, `hidden_content_is_not_even_collected`, `a_private_or_secret_node_with_anything_else_is_refused` |
 | The numbers of the elements do not tell how much is in a private part | `Names`, `within` | `no_id_tells_how_much_is_private`, `a_private_part_does_not_tell_that_it_is_another` |
 | What is typed or changed in a private part or a password field is not given and does not raise the revision | `Content` never gets it | `changing_a_private_part_changes_nothing`, `a_password_or_private_part_does_not_raise_it`, `protected_edits_do_not_even_change_revision` |
+| What a private part tells raises the revision: that it is there, its role and its place | `Content::private`, `Content::order` | `a_private_part_that_comes_or_goes_counts_and_so_does_its_role`, `the_order_of_elements_counts_and_so_does_where_a_private_part_is` |
+| Of a table the version and the selection count, and the order does not | `Content::table` | `a_new_version_or_selection_of_a_table_counts_and_its_order_does_not`, `no_version_is_given_twice` |
+| For the description of a private table the app is asked for no row | `Collector::children`, `Tree::tells` | `a_table_takes_part_in_this_like_a_list` |
 | A hidden selection is never the subject | `Tree::tells`, `Scene::told` | `a_selection_in_a_private_part_is_no_subject`, `a_subject_that_names_a_hidden_node_is_dropped` |
 | A window works the same with a private part | The mark is read only for descriptions | `a_window_works_the_same_with_a_private_part` |
 | Any window with any mistake is described and keeps its secrets | All of the above | `any_window_with_any_mistake_is_described_and_keeps_its_secrets` |
@@ -353,9 +385,11 @@ It does not guarantee that:
 ## Costs
 
 **Derived.** A description walks all elements, also those that do not fit in it, because the
-revision counts them. It is one pass and one hash for each element and each row. For whether
-commands are possible the app's own `enabled` functions are asked, in the worst case each
-one in the window.
+revision counts them. It is one pass and one hash for each element and each row of a list. Of a
+table the rows on screen are there already. The app is asked only for selected rows out of
+sight, at most 64 of them, and once for the key of every row if something is selected. For
+whether commands are possible the app's own `enabled` functions are asked, in the worst case
+each one in the window.
 
 **Measured** on the host, an Apple M5 Max, in a release build, while other programs were
 busy. There is no measurement in a guest.
@@ -365,6 +399,8 @@ busy. There is no measurement in a guest.
 | `Scene::describe`, 5,000 labels and buttons | 2.3 ms |
 | `Scene::describe`, a list of 5,000 rows | 0.07 ms |
 | The same, all rows selected | 0.23 ms |
+| `Tree::describe`, a table of 50,000 rows | 0.004 ms |
+| The same, all rows selected | 1.7 ms |
 | `Scene::describe`, 5,000 views that each take all of 60 commands, none possible | 75 to 82 ms |
 | `parts` for 5,000 elements, 6 messages with 287 KiB | 0.4 ms |
 | `Assembler`, the same | 0.5 ms |

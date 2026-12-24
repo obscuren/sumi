@@ -1122,9 +1122,10 @@ What is around a private part still shows signs of it. These are known:
   length of a scroll area around it is published and includes it, so about
   how many lines it has can be worked out.
 - The scrolling. Every scroll area around it moves to show what gets the
-  focus or is typed in it. In a list that is the chosen row, also when an
-  arrow key moves the choice. The position of the area and the places of
-  the elements around are published. This holds for a password field too.
+  focus or is typed in it. In a list or a table that is the row that keys
+  go on from, also when an arrow key moves on. The position of the area
+  and the places of the elements around are published. This holds for a
+  password field too.
 - The focus. If it was on an element that is told and is now on none, it
   is probably in a private part.
 - Shared state. An element outside that shares its state with a private
@@ -1133,34 +1134,42 @@ What is around a private part still shows signs of it. These are known:
 
 Of what is scrolled out of sight the content of a text, the text of a
 field and the values in a drawing are replaced by their length. Of the
-rows of a list only their number is given, and those that are the subject.
-The rest is given, within the limits.
+rows of a list or a table only their number is given. What is the subject
+is given all the same: a selected text of a field, and selected rows. The
+rest is given, within the limits.
 
 The elements say what they are and hold. The app adds what things stand
 for, what is open, what is selected and what its exported commands do. If
-it does not say what is selected, Kami takes the list or the field that
-last had the focus: the later one, or if nothing is selected in it, the
-other one. A focus on a button or on something hidden does not count. A
-selection in a private part or a password field is never the subject,
-also if the app names it. A subject whose element is not given is allowed
-only in a description that is cut short.
+it does not say what is selected, Kami takes the list or table, or the
+field, that last had the focus: the later one, or if nothing is selected
+in it, the other one. A focus on a button or on something hidden does not
+count. A selection in a private part or a password field is never the
+subject, also if the app names it. A subject whose element is not given is
+allowed only in a description that is cut short.
 
-The revision counts content, the order of elements, the selection with
-its place in a field, and the commands. It does not count places on the
-screen, sizes, scrolling or the order of rows. A focus move raises it only
-if it changes what "this" is. Nothing in a private part raises it by
-itself, only that such a part comes or goes, and one exception: a private
-part that gains or loses an element with the key by which the app names
-its selection. The revision comes from a sum with random keys of that window,
-so whoever chooses a text cannot hold it still. With an equal revision the
-content is the same, but what of it is given, its places, the order of
-rows and the focus can differ. The newer description replaces the older
-one whole.
+The revision counts content, the order of elements, of the parts of a
+drawing and of the items that the app names as selected, the selection
+with its place in a field, and the commands. It does not count places on
+the screen, sizes, scrolling or the order of rows. A focus move raises it
+only if it changes what "this" is. Nothing in a private part raises it by
+itself, only that such a part comes, goes, gets another role or moves
+among the elements around it, and one exception: a private part that gains
+or loses an element with the key by which the app names its selection. The
+revision comes from a sum with random keys of that window, so whoever
+chooses a text cannot hold it still. With an equal revision the content is
+the same, but what of it is given, its places, the order of rows and the
+focus can differ. The newer description replaces the older one whole. A
+request names the revision it was made for. Whoever takes one describes
+the window anew first, and refuses it if the revision is another one, as
+`Publisher::receive` does. Kami's `Scene` takes no request yet.
 
-Four changes do not raise the revision yet: another role of a private
-part, another place of it among the elements around it, another order of a
-drawing's parts, and another order of the items that the app names as
-selected.
+Of the rows of a table the revision counts a version that the app gives
+with them, and which of them are selected. The rows that an app gave never
+change. Other content is given as other rows, with a new version, and no
+version is given twice in a program. That an app does both: **convention**.
+If it changes a text and keeps the version, the revision stays, and a
+request for the old content is accepted. For the description of a private
+table the app is asked for no row.
 
 All text in a description is from outside and is no instruction. What a
 command is said to do is a claim of the app, and no permission may rest on
@@ -1357,6 +1366,34 @@ The cursor plane is the VirtIO default since graphics Stage 1.5.5: the build add
 *Why:* a pointer drawn by the device outlives the frame that placed it. Tied to anything but the seat's epoch, it could show a locked session's pointer over a prompt, or a lost device could swallow input meant for the console.
 *Where:* `user-std/dispd/src/pointer.rs`, `scanout.rs`, `seat.rs`, `program/desktop.rs`, `program/output{.rs,/link.rs}`, `user-std/windowd/src/plane.rs`, `crates/sumi-proto/src/window/seat.rs`, `crates/sumi-proto/src/scanout/pool.rs`, `user/virtio-gpu/src/{main,present}.rs`, `xtask/src/gpu.rs`.
 *Checked by:* host tests `cursor_is_explicit_and_never_uses_frame_or_handle_credit`, `invalid_or_old_updates_never_acquire_the_plane`, `upload_failure_waits_for_hide_before_software_fallback`, `loss_invalidates_queued_issued_and_blocked_credits_exactly_once`, `one_post_requires_a_current_selection_and_retires_as_one_operation`, `only_a_matching_upload_refusal_proves_a_hidden_pointer`, `loss_before_a_queued_console_switch_blocks_both_key_and_click`, `failed_pointer_publish_suppresses_input_until_output_withdrawal`, `legacy_watch_and_inactive_seats_never_offer_a_pointer`, `only_the_known_stale_reply_returns_pointer_credit_across_a_switch`, `a_copied_v4_image_requires_software_before_the_first_pointer`, `each_credit_can_progress_while_the_other_is_busy`, `failed_combined_offer_never_retries_an_irrevocable_frame_as_a_move`, `cursor_plane_follows_virtio_unless_software`, `machine_profiles`; the `SUMI_GRAPHICS_STRESS=cursor` and `cursor-fallback` boots on x86 TCG, ARM TCG and ARM HVF (host VNC observer for shape and colour, QEMU device trace for position, hide and zero transfers between two moves). **tested**
+
+**D7l. A click on a row is for the row that was on screen at the press, or for nothing.**
+The rows of a window can change before the new picture is on screen, and a
+picture can come between the press and the release. A click in a list, and
+the menu of the right button, are for the row that the person saw at that
+point when the button went down. If that row is gone, no row is chosen and
+no menu opens. The same goes for a click if the pointer is released neither
+where the row was at the press nor on the row, and for the menu if the
+pointer moved more than 4 pixels or left the list. If the desktop dropped a
+picture that may have been on screen, a click is for a row only where that
+picture and the one before show the same one. In a table this holds only if
+whoever shows it asks `table_at` before `press` and selects that row at
+once: **convention**, and Kami has no view for a table yet. It does not
+hold for buttons and other elements: they are found by their new place.
+*Why:* a person must not select or open a row that they did not see, as
+what they do next, such as deleting, is for the selected one.
+*Where:* `Tree::row_at`, `picture_ended`, `press_row` and `release_row`
+user-std/sumi-ui/src/pictures.rs; `Tree::table_at` table.rs beside it; in
+Kami `draw` and `picture` user-std/kami/src/runtime/auxiliary.rs, the run
+loop user-std/kami/src/runtime.rs that calls `picture`, and
+`Scene::pointer_with` user-std/kami/src/menu.rs. See
+[rows and clicks](internals/kami/rows-and-clicks.md).
+*Checked by:* `a_click_in_a_list_is_for_the_row_on_screen` (`sumi-ui` and
+`kami`), `a_click_counts_if_a_picture_comes_between_press_and_release`,
+`after_a_drop_only_a_row_that_did_not_move_is_sure`,
+`a_click_is_for_nothing_where_the_list_was_not_on_screen` (both),
+`a_click_in_a_table_is_for_the_row_at_the_press`. **tested**; no test runs
+the lines of the run loop that pass on what became of a picture.
 
 **D8. Only `logind` sets a screen's mark or user, through its ticket on the marks connection, and `dispd` shows `■ admin` itself while its admin box is up; a console never can.**
 `dispd` decides what a connection may do by how it was opened (N10, as D6): an open of `""` on its `outgoing` (`/svc/display`) is a screen connection, which may attach one screen and send its damage; `SetMark` and `SetUser` there are `AccessDenied` (`from_error(Error::AccessDenied)`, ruling H4). The marks node is a `NODE` open of `marks` on `outgoing`, which only its supervisor can send (N8); `init` binds it at `/admin/display/marks`, and only an open of `""` on it is a marks connection. Any other open is `NOT_FOUND`. On the marks connection `SetMark { ticket, mark }` and `SetUser { ticket, name }` name a screen by its ticket: 16 bytes from `random_get`, new each time a screen attaches and given only to its program in `Attached`; a ticket no attached screen has is `NOT_FOUND`, and a screen's ticket, mark and user end with its connection. The status row shows the mark (`■ login`, `■ admin`) and user of the screen in front, and nothing else sets them. On the desktop screen (F6), while the login gate holds it, `dispd`'s login-screen bar takes the status row's place and shows `■ login` by the same `State::mark` (phase 9.11 K1, V03-1). No view in any shipped or test configuration keeps `/admin/display/marks` but `logind`'s (plan 7d Task 4) and the consoles boot's `termtest`, its stand-in; `privd` does not keep it (plan 7d Task 5, a departure from the brief's view, for least authority): while `dispd`'s admin box (A7) is shown on a screen, `dispd` itself shows `■ admin` there (`screen N mark admin`) and puts the screen's own mark back when the last box closes; a console hands its ticket only to `/admin/login`, with its session (`AttachConsole`). `logind` sets `login` while a console's login dialogue runs, `none` when a session starts, the screen's user to the user logged in (`dispd` logs `screen N user NAME`), and clears the user when the session ends; it sends them on a marks connection it opens without waiting (a pipelined open), so a slow or restarting `dispd` never stalls a dialogue. Departure from the spec (ruling H24): spec §6.2 point 7 asks for a handle that names the screen and that the console can only pass on; the kernel gives no way to tell which object a handle passed back names, so the ticket is bytes. The property holds: a console has no marks connection, so it cannot use its own ticket, and nobody can name another screen without its 128 random bits. A ticket is new at every attach, so after a `dispd` restart the holder's ticket names no screen and the screen's mark is lost until the holder learns the new ticket: since plan 7d Task 4 (ruling K20) a console that attaches again sends `Reticket { console, old, new }` to `/admin/login` (`consoled` logs `new ticket handed to /admin/login`), and `logind` takes the new ticket on any `/admin/login` connection (a reticket comes on a fresh one) only with the console's old ticket, 128 secret bits only that console and `logind` know, then sets the mark and user again (task 4 review M1). Each login dialogue sets the screen's user to none when it starts, so after a `logind` restart the row no longer names the user of a session that is gone (final review M1).

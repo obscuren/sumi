@@ -39,7 +39,9 @@ the existing VirtIO GPU design and its integration evidence.
 ## Kami
 
 1. [Follow one letter through a window of 5,000 elements](kami/layout-and-measuring.md).
-2. [See how a window describes itself](kami/describing-windows.md), and how a private part stays
+2. [See which row a click is for](kami/rows-and-clicks.md) while the rows change, and how a table
+   of 50,000 rows reads only those on screen.
+3. [See how a window describes itself](kami/describing-windows.md), and how a private part stays
    out of it.
 
 ## Language models

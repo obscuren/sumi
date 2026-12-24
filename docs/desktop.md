@@ -117,7 +117,8 @@ the log. Switch back to F6 to continue.
 | Open a new Suzuri terminal | Super+Enter or Sumi → Terminal |
 | Search installed entries | Super+Space or Sumi → Launch…, type a name, Enter |
 | Review a shell command | Super+Space, Tab, type a draft, Enter. Fude waits for a separate Enter to run it. |
-| Switch windows | Hold Super, press Tab and release Super |
+| Switch windows | Hold Super, press Tab and release Super. What you type right after waits for the new window, for at most 2 seconds. If it takes longer, what waited is lost, and what you type then goes to the window in front. If it is more than 64 keys, all of it is lost. |
+| Scroll | Turn the mouse wheel over a terminal, a list or a part of a window that has a scroll bar. In a menu of the panel it moves the choice. The launcher's list does not take the wheel yet: use the arrow keys. |
 | Go to a workspace | Super+1 through Super+4 |
 | Send a window to a workspace | Super+Shift+1 through Super+Shift+4 |
 | Snap, maximise or restore | Super with an arrow key. The square title bar button toggles maximise and restore on resizable windows. |

@@ -140,7 +140,7 @@ at a random point would hit.
 ```mermaid
 flowchart TD
     A["build all views from the state"] --> B["make a new tree, with the old ids"]
-    B --> C["retain_controls: focus, scroll positions,<br/>carets, a held handle"]
+    B --> C["retain_controls: focus, scroll positions,<br/>carets, a held handle, a pressed row"]
     C --> D["the dragged places of splits"]
     D --> E["adopt: sizes and places"]
     E --> F["retain_secret: typed passwords"]
@@ -183,7 +183,9 @@ The bar takes its room from the area only if the content does not fit. Whether i
 known only after the children are measured, so `arrange` decides it.
 
 `Scene` also does a layout before each key and each press. Several can come before the next
-picture, and a press means the row that is there by then.
+picture. So the places in the tree can be newer than what the person sees. The next
+chapter says [which row a click is for](rows-and-clicks.md) then, and how a table reads its
+rows.
 
 ## A worked example
 
@@ -272,12 +274,12 @@ three:
 
 | | Median | Most memory | Work |
 | --- | --- | --- | --- |
-| 200 elements, a key press | 143 µs | 790 KiB | 1 text, 0 places |
-| 200 elements, a scroll | 56 µs | 430 KiB | 0 texts, 203 places |
-| 5,000 elements, a key press | 3.28 ms | 19,009 KiB | 2 texts, 4 places |
-| 5,000 elements, a scroll | 0.49 ms | 11,144 KiB | 0 texts, 5,003 places |
+| 200 elements, a key press | 146 µs | 796 KiB | 1 text, 0 places |
+| 200 elements, a scroll | 57 µs | 433 KiB | 0 texts, 203 places |
+| 5,000 elements, a key press | 3.27 ms | 19,152 KiB | 2 texts, 4 places |
+| 5,000 elements, a scroll | 0.43 ms | 11,216 KiB | 0 texts, 5,003 places |
 
-- All of it ran on an Apple M5 Max with other programs busy (a load of 7 to 10), as a
+- All of it ran on an Apple M5 Max with other programs busy (a load of 6 to 10), as a
   program of the host. **There is no measurement in a guest.**
 - The memory does not include the pixels.
 - `measured` counts texts whose size was not known. The letters of a known text that comes
@@ -305,17 +307,18 @@ come up, places go down, and each pass stops where nothing is different. What is
 cost is the app's own function, which builds the window anew.
 
 **Implementation.** Start with `Scene::update` in `user-std/kami/src/lib.rs`. Then
-`Tree::adopt` in `texts.rs`, `Tree::layout`, `measure` and `arrange` in `layout.rs`, and
-`Tree::wheel` in `scrollbar.rs`, all in `user-std/sumi-ui/src/`.
+`Tree::adopt` in `texts.rs`, `Tree::layout`, `measure` and `arrange` in `layout.rs`,
+and `Tree::wheel` in `scrollbar.rs`, all in `user-std/sumi-ui/src/`.
 
 **Evidence.** The host tests of `sumi-ui` and `kami`. The tests named above are in
-`user-std/sumi-ui/src/tests.rs` and `user-std/kami/tests/views.rs`. Scrolling has not been
-tried in a guest yet.
+`user-std/sumi-ui/src/tests.rs`, in the files of `tests/` beside it, and in
+`user-std/kami/tests/views.rs`. Scrolling has not been tried in a guest yet.
 
 **Further reading.**
 
 - [Scroll, and show thousands of elements](../../developers/kami/long-windows.md), for the
   author of an app.
+- [Rows and clicks](rows-and-clicks.md), for what happens while a new picture is on its way.
 - [How a window describes itself](describing-windows.md), which walks the same tree.
 - [The design of Kami's
   elements](../../superpowers/specs/2026-12-23-kami-elements-design.md).

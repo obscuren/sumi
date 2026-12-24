@@ -17,6 +17,8 @@ sources:
   - user-std/sumi-ui/src/lib.rs
   - user-std/sumi-ui/src/scrollbar.rs
   - user-std/sumi-ui/src/paint.rs
+  - user-std/sumi-ui/src/pictures.rs
+  - user-std/sumi-ui/src/layout.rs
   - user-std/sumi-ui/src/edit.rs
   - user-std/appd/src/guest.rs
 ---
@@ -95,8 +97,7 @@ fn another_folder_opens_at_the_top() {
 
 `Split::new` starts with two halves and remembers where the line was dragged to. `Split::at`
 gives the place to your app, in thousandths for the first part. So you can store it, or
-start with
-300. A split has at most two children.
+start with 300. A split has at most two children.
 
 ## Keep the place
 
@@ -111,9 +112,17 @@ one. An area keeps its position as long as it is the same one.
 
 **In a `FileTree`** the ids of the rows decide.
 
+One rule goes before the others: if the row that a person chose last was in view and would not
+be any more, the list moves until it is. This ends when the person turns the wheel or opens the
+menu of a row with the right button. It starts again with the next click on a row or arrow key.
+
 - Give a row the same id as long as it stands for the same thing, also when you read the
-  rows again. Then the list stays where it is.
-- If all ids are new, the list starts at the top.
+  rows again. Then the first row in view that is still there stays in its place, also if
+  others come or go above it.
+- At the very top the list stays at the top, so that a new first row shows.
+- If you sort the rows, the list goes with the first row that was in view to its new place.
+- If all ids are new, the list starts at the top. So give another folder ids that the old one
+  does not have. Otherwise the list can go to where a common row is now.
 - Do not show an empty list while you read the rows again. It loses its place. Keep the old
   rows until the new ones are there.
 - A row that your app selects is highlighted, but not scrolled into view.
@@ -125,12 +134,20 @@ You need no code for any of this.
 | Input | What happens |
 | --- | --- |
 | Wheel | Moves what is under the pointer: three lines for one turn, or three rows of a list. If that is at its end, the area around it moves |
+| Click on a row of a list | Selects the row that was on the screen there when the button went down, also if the rows change before it comes up. If that row is gone, or you let go somewhere else than on it or where it was, no row is selected |
 | Drag the handle of the bar | Moves the content with it |
 | Press beside the handle | Moves one page |
 | **Page Up**, **Page Down** | Move the area around the focus by a page, from any element |
 | **Up**, **Down**, **Home**, **End** | Scroll too, unless the focus is in a field or a list |
 | **Tab** | Goes to the area itself, if it has a bar, and then to what is in it |
 | **Left**, **Right**, **Home**, **End** with the focus on the line of a split | Move the line |
+
+Two more cases in which a click on a row selects nothing:
+
+- Only the size of the window changed between the press and the release. That cancels the click.
+- The desktop dropped a picture, as it can when the window gets another size. Until the next one
+  is on the screen, Kami does not know which of the two the person sees. So a click counts only
+  where both have the same row.
 
 What gets the focus by **Tab**, by `autofocus` or by `Scene::focus` is scrolled into view.
 So is a field when somebody types in it. In a list the arrow keys select the row above or
@@ -161,8 +178,8 @@ One key press or one step of scrolling, with the drawing of the window, took thi
 
 | Labels and buttons in a `Scroll` | A key press | A scroll |
 | --- | --- | --- |
-| 200 | 0.14 ms | 0.06 ms |
-| 5,000 | 3.3 ms | 0.49 ms |
+| 200 | 0.15 ms | 0.06 ms |
+| 5,000 | 3.3 ms | 0.43 ms |
 
 These are times on the host, an Apple M5 Max, in a release build with a window of 640 × 480
 pixels. A guest is slower. [How they were
@@ -173,7 +190,7 @@ repeat them:
 cargo run --release --manifest-path user-std/Cargo.toml -p kami --example keypress
 ```
 
-**Watch the memory.** The window of 5,000 elements took up to 18.6 MiB during a key press,
+**Watch the memory.** The window of 5,000 elements took up to 18.7 MiB during a key press,
 without its pixels, because the old and the new views are there at the same time. The
 desktop gives an app 22 MiB in all. So a window of 5,000 such views is close to the limit.
 Show fewer at a time, or use a `FileTree`.
@@ -185,4 +202,5 @@ first. The others work as ever.
 
 - [Describe your window](describing-your-window.md)
 - [Layout and measuring](../../internals/kami/layout-and-measuring.md)
+- [Which row a click is for](../../internals/kami/rows-and-clicks.md)
 - [Build a Kami form](../../desktop.md#build-a-kami-form)
