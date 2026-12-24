@@ -624,6 +624,41 @@ fn a_tool_bar_leaves_an_unfinished_composition() -> kami::Result<()> {
     Ok(())
 }
 #[test]
+fn another_folder_opens_at_the_top() -> kami::Result<()> {
+    // By keys, by the wheel, and by the wheel and a click on a row.
+    for way in 0..3 {
+        let folder = State::new(0_u64);
+        let selected = State::new(vec![]);
+        let (open, row) = (folder.clone(), selected.clone());
+        let mut scene = Scene::new(move |_| {
+            let folder = open.get();
+            let name = |i| (folder * 100 + i, format!("Folder {folder} file {i}"));
+            FileTree::new((1..=40).map(name).collect(), row.binding()).key(1)
+        });
+        show(&mut scene, 1)?;
+        let id = scene.id(1).unwrap();
+        scene.focus(id)?;
+        if way == 0 {
+            scene.key(UP, 0, false);
+        } else {
+            scene.wheel(20, 20, 20)?;
+        }
+        if way == 2 {
+            scene.pointer(20, 20, false, true)?;
+            scene.pointer(20, 20, false, false)?;
+            assert_eq!(selected.get().len(), 1);
+        }
+        let drawn = show(&mut scene, 1)?.0;
+        assert!(!drawn.contains(&"Folder 0 file 1".to_owned()), "{way}");
+        folder.set(1);
+        selected.set(vec![]);
+        let drawn = show(&mut scene, 1)?.0;
+        assert_eq!(scene.id(1), Some(id));
+        assert!(drawn.contains(&"Folder 1 file 1".to_owned()), "{way}");
+    }
+    Ok(())
+}
+#[test]
 fn a_menu_keeps_the_wheel_from_what_is_behind_it() -> kami::Result<()> {
     let mut scene = Scene::new(|_| {
         let rows = (0..50).map(|i| Text::new(format!("Row {i}")).key(10 + i));

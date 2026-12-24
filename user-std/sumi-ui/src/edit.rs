@@ -228,6 +228,7 @@ impl Tree {
             if let Some(prev) = old.nodes.get(&id).filter(alike) {
                 n.scroll = prev.scroll;
                 n.loose = prev.loose;
+                n.start_other_rows(&prev.rows);
                 // The next layout sets it. Until then it tells whether this takes the focus.
                 n.bar = prev.bar;
                 if old.dragging() == Some(id) {

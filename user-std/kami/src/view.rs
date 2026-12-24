@@ -476,6 +476,8 @@ impl Drawing {
 }
 #[allow(clippy::new_ret_no_self)]
 impl FileTree {
+    /// A row keeps its id as long as it stands for the same content, also when the rows are read
+    /// again. A list whose rows all get new ids starts at the top, as another folder should.
     pub fn new(rows: Vec<(Id, String)>, selected: Binding<Vec<Id>>) -> View {
         let mut v = View::new(Kind::List);
         v.rows = rows;

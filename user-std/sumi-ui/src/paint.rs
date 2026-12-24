@@ -11,6 +11,16 @@ impl Node {
     pub(super) fn first_row(&self) -> usize {
         self.scroll as usize
     }
+    /// A list whose rows are all other ones than `old` starts at the top. It is another folder, say.
+    pub(super) fn start_other_rows(&mut self, old: &[(Id, Rc<str>)]) {
+        if old.is_empty() {
+            return;
+        }
+        let keys: BTreeSet<Id> = self.rows.iter().map(|row| row.0).collect();
+        if !old.iter().any(|row| keys.contains(&row.0)) {
+            self.scroll = 0
+        }
+    }
     /// Bring the chosen row into view. Without one the rows stay, as long as the last one allows.
     pub(super) fn reveal_row(&mut self) {
         let Some(selected) = self.rows.iter().position(|p| Some(p.0) == self.chosen) else {
@@ -25,6 +35,8 @@ impl Node {
     }
 }
 impl Tree {
+    /// Set the rows of a list or menu. A row keeps its id as long as it stands for the same
+    /// content: a list whose rows all get new ids starts at the top.
     pub fn items(&mut self, id: Id, entries: &[(Id, &str)]) -> Result<(), Error> {
         let n = self.nodes.get_mut(&id).ok_or(Error::Identity)?;
         if !matches!(n.kind, Kind::Menu | Kind::List) {
@@ -40,7 +52,9 @@ impl Tree {
             return Err(Error::Invalid);
         }
         n.chosen = n.chosen.filter(|k| keys.contains(k));
-        n.rows = entries.iter().map(|&(k, l)| (k, l.into())).collect();
+        let rows = entries.iter().map(|&(k, l)| (k, l.into())).collect();
+        let old = std::mem::replace(&mut n.rows, rows);
+        n.start_other_rows(&old);
         self.invalidate(id);
         Ok(())
     }

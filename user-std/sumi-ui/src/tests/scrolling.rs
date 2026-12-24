@@ -495,6 +495,94 @@ fn a_press_ends_a_composition_but_looking_for_a_bar_does_not() {
     }
 }
 #[test]
+fn the_wheel_does_nothing_while_a_bar_is_held() {
+    let s = english();
+    let mut t = laid_out(&area(), &s);
+    let (x, y) = middle(t.nodes[&3].handle());
+    t.press(x, y);
+    assert!(!t.wheel(x, y, 3));
+    again(&mut t, &s);
+    assert_eq!(t.nodes[&3].scroll, 0);
+    t.release(x, y);
+    assert!(t.wheel(x, y, 3));
+}
+#[test]
+fn page_keys_on_a_list_never_move_only_its_view() {
+    let s = english();
+    let mut window = area();
+    let mut list = part(4, Kind::List, "", vec![]);
+    list.rows = (1..=20).map(|i| (i, "item".into())).collect();
+    window.parts[1].parts.insert(0, list);
+    let mut t = window.build();
+    t.layout(301, 260, 1, &s).unwrap();
+    t.focus(4).unwrap();
+    t.choose(false);
+    // They are for the area around it, and the row that the keys move stays in the list's view.
+    for (pages, moves) in [(1, true), (-1, true), (-1, false)] {
+        assert_eq!(t.step(Step::Pages(pages)), moves);
+        t.layout(301, 260, 1, &s).unwrap();
+        assert_eq!(
+            (t.nodes[&4].first_row(), t.nodes[&3].scroll > 0),
+            (0, pages > 0)
+        );
+    }
+    // Without an area around it nothing moves.
+    let mut list = window.parts.remove(1).parts.remove(0);
+    list.id = 5;
+    window.parts.push(list);
+    let mut t = window.build();
+    t.layout(301, 160, 1, &s).unwrap();
+    t.focus(5).unwrap();
+    assert!(!t.step(Step::Pages(1)));
+    assert_eq!(t.nodes[&5].first_row(), 0);
+}
+#[test]
+fn content_that_was_hidden_comes_back_where_it_was() {
+    let s = english();
+    let mut t = laid_out(&area(), &s);
+    t.wheel(20, 100, 3);
+    again(&mut t, &s);
+    let (scroll, first) = (t.nodes[&3].scroll, t.nodes[&100].rect);
+    assert!(scroll > 0);
+    for shown in [false, true] {
+        for id in 100..110 {
+            t.show(id, shown).unwrap();
+        }
+        again(&mut t, &s);
+    }
+    assert_eq!((t.nodes[&3].scroll, t.nodes[&100].rect), (scroll, first));
+}
+#[test]
+fn a_list_with_other_rows_starts_at_the_top() {
+    let s = english();
+    let rows = |ids: std::ops::Range<Id>| ids.map(|i| (i, "item".to_owned())).collect::<Vec<_>>();
+    let mut window = part(1, Kind::Column, "", vec![part(2, Kind::List, "", vec![])]);
+    let first_after = |window: &mut Part, now: std::ops::Range<Id>, rebuild: bool| {
+        window.parts[0].rows = rows(1..41);
+        let mut t = laid_out(window, &s);
+        t.wheel(5, 5, 9);
+        again(&mut t, &s);
+        assert_eq!(t.nodes[&2].first_row(), 9);
+        window.parts[0].rows = rows(now);
+        if rebuild {
+            t = window.rebuild(&mut t);
+        } else {
+            let rows = window.parts[0].rows.iter();
+            let rows: Vec<_> = rows.map(|(id, text)| (*id, text.as_str())).collect();
+            t.items(2, &rows).unwrap();
+        }
+        again(&mut t, &s);
+        t.nodes[&2].first_row()
+    };
+    for rebuild in [true, false] {
+        assert_eq!(first_after(&mut window, 41..81, rebuild), 0);
+        assert_eq!(first_after(&mut window, 0..0, rebuild), 0);
+        // One row that stays is enough to stay.
+        assert_eq!(first_after(&mut window, 40..80, rebuild), 9);
+        assert_eq!(first_after(&mut window, 1..61, rebuild), 9);
+    }
+}
+#[test]
 fn between_two_dividers_the_one_under_the_pointer_is_taken() {
     // The inner split fills the second part, and its first part is as narrow as can be.
     let s = english();
