@@ -705,8 +705,10 @@ that has asked. No guest has shown that a letter right after a **Tab** arrives.
 No host test runs the lines of the run loop that pass on `FrameDone` and `Discarded`, or those that
 call `Clipboard` or `Scene::window_focus`. In a guest,
 `cargo xtask test --boots`, `editor-check` and `applications-check` pass on both architectures.
-They type and click in Kami windows. `editor-check` also types right after a paste in Edit, before
-the desktop has answered, and compares the saved text. On x86_64 this failed in a Kami that does not
+They type and click in Kami windows. `editor-check` opens "New View" with Return, the only check of
+`Views` with a key in a guest; `applications-check` opens a second window with a click.
+`editor-check` also types right after a paste in Edit, before the desktop has answered, and
+compares the saved text. On x86_64 this failed in a Kami that does not
 wait; on ARM nobody has tried that. Another part, a paste and then Ctrl+W, passed there too. It
 shows only that the question about unsaved changes comes and stays open. `editor-check` also sends
 Super+V with an empty clipboard, and Return and a letter at once, in the terminal and in Edit: the
@@ -808,9 +810,10 @@ For a table the same goes for what is selected: a row that is gone is not select
 in `user-std/kami/src/`.
 
 **Evidence.** The host tests in `pictures.rs`, `presses.rs`, `table.rs` and `scrolling.rs` of
-`user-std/sumi-ui/src/tests/`, in `pointer_input.rs`, `batches.rs`, `batches/clicks.rs`, `batches/tables.rs`,
-`clipboard/tests.rs`, `clipboard/tests/cuts.rs`, `clipboard/tests/lost.rs`, `clipboard/tests/typing.rs` and `draw.rs` of `user-std/kami/src/runtime/`, and in
-`user-std/kami/tests/tables.rs`.
+`user-std/sumi-ui/src/tests/`, in `pointer_input.rs`, `batches.rs`, `batches/clicks.rs`,
+`batches/tables.rs`, `clipboard/tests.rs`, `clipboard/tests/cuts.rs`, `clipboard/tests/lost.rs`,
+`clipboard/tests/typing.rs`, `clipboard/tests/views.rs` and `draw.rs` of
+`user-std/kami/src/runtime/`, and in `user-std/kami/tests/tables.rs`.
 
 **Further reading.**
 

@@ -100,7 +100,8 @@ Open items from part A (the kernel's wall clock) and part B (TLS) and their revi
   hold the keys of a terminal for about 4 seconds. Now both count from the press.
 - **Nobody is told of a paste that was refused**, neither the app nor the person. What is pressed behind it
   is left out too, in Suzuri all keys and in Kami what could act (D7s). Suzuri writes a line about that to
-  its error output, but `appd` gives an app none (`user-std/appd/src/guest.rs`), so nobody can read it yet.
+  its error output, but `appd` gives an app none (`user-std/appd/src/guest.rs`), so nobody can read it yet. `windowd` writes to
+  the log if it refuses the press (D7h), but not if the clipboard is empty.
 - **Closed: in a Kami app a Return or a click on a button behind a lost paste sent the form without the
   text.** Until half a second after the window has shown that the text is missing, what is pressed can only
   type (D7s).

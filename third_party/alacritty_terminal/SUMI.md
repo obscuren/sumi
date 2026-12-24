@@ -193,8 +193,8 @@ December 2026, for the selection in Suzuri and for the view of older lines.
 15. The view of older lines never leaves the history. Upstream moved the view (`display_offset`)
     up with every scroll up, but the history grows only if the region that scrolls begins at the
     first row. A program that scrolled lower rows while somebody looked at older lines moved the view
-    beyond the oldest line, and the next read of a visible row was out of bounds: any program
-    could end Suzuri or a console in that way.
+    beyond the oldest line. The rows it then showed were wrong, and soon the read of a visible row
+    was out of bounds: any program could end Suzuri or a console in that way.
     - `src/grid/mod.rs` `scroll_up`: the view moves only if `region.start == 0`. All else that
       changes the history or the view keeps the one within the other.
     - Tests: `sumi_view_stays_in_the_history` (it panicked before the patch) and

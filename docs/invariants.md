@@ -1044,7 +1044,9 @@ or that refuses and goes later, leaves the next window nothing. The window must 
 because its program gives it back, or because windowd detaches it. If the program
 crashes, only exits, breaks a rule or is ended, the next window gets no keys, also
 right after the close key. The same holds for a window that goes by itself, or that
-was closed with the pointer or by another program.
+was closed with the pointer or by another program. One case `windowd` cannot tell
+from a close: a program that ignores the close, and then gives its window back for
+another reason within the 2 seconds, with no press in between.
 
 A window that no frame has shown does not hear of Close or Detach. But they end the
 wait: after two closes in a row, or a switch and a close, no waiting key goes to a
@@ -1197,6 +1199,11 @@ its proof is for no other request either, such as that of the release of a butto
 that was pressed before the paste. A request that no input made, such as one from
 background work, opens nothing, also not at the next press.
 
+Three presses that did nothing still keep their proof until it ends: one that waited
+while a newer `Dialog` opened (D7p), one that went on because another document came,
+and one made while the app was ready to end, if that was called off. An app that
+asks for a window at a motion or the wheel could get one with it, and only one.
+
 *Where (another window):* `Views` in `user-std/kami/src/runtime/views.rs`;
 `Keyboard::issue` and `Keyboard::exchange` in `user-std/windowd/src/keyboard.rs`.
 
@@ -1206,7 +1213,9 @@ background work, opens nothing, also not at the next press.
 `a_press_without_a_proof_opens_nothing`, `one_press_opens_one_view`,
 `a_press_behind_a_lost_paste_opens_nothing` and
 `the_proof_of_a_blind_press_is_for_nothing_else`. **tested**, on the host; no host
-test runs the lines of Kami's run loop that call `Views`.
+test runs the lines of Kami's run loop that call `Views`. In a guest,
+`cargo xtask editor-check` opens "New View" in Edit with Return, and
+`applications-check` opens a second window with a click.
 
 A Kami window describes itself only when asked, and an app answers only for
 a window of which something is on the screen. If it is minimised, on another
@@ -1578,8 +1587,9 @@ another key: **convention**. The pointer has to be on the element, or where
 that was at the press while nothing else that can be pressed is there and
 some of the element is in view, which for a column means its name. A
 checkbox, or a button that shows whether something is on, does nothing if
-the app or a key has turned it over since the press, and the name of a column does nothing if the order by that
-column in `sorted` is another one. A button for a command or with a menu does
+the app or a key has turned it over since the press, and the name of a column
+does nothing if the order by that column in `sorted` is another one. A button
+for a command or with a menu does
 nothing if the focus has moved, by the person or the app, as the command is for
 what has the focus. What looks pressed is what a release can still act on. A press
 that has ended does not come back.
@@ -1590,7 +1600,8 @@ must work while the app writes, but never do what the person did not press.
 `release_row` user-std/sumi-ui/src/pictures.rs; `Tree::ends_click` and
 `release_on` lib.rs beside it; `Tree::table_at` and `name_place` table.rs
 beside it; in Kami `draw` user-std/kami/src/runtime/draw.rs and `picture`
-auxiliary.rs beside it, the run loop user-std/kami/src/runtime.rs that calls `picture`,
+auxiliary.rs beside it, the run loop user-std/kami/src/runtime.rs that calls
+`picture`,
 `Scene::look`, `there`, `hold`, `holds`, `ends` and `end_lost_click`
 user-std/kami/src/seen.rs,
 `Scene::button` and `renew` menu.rs beside it, `Scene::press_row`
@@ -2461,7 +2472,7 @@ The console terminal (`sumi-term`) is built on `alacritty_terminal`. Its source 
 *Where:* `third_party/alacritty_terminal/` and `third_party/alacritty_terminal/SUMI.md`, pinned at upstream `94e7c88` (tag `alacritty_terminal_v0.26.0`, 2026-04-06).
 Patch 12 (7c's final fix wave) bounds what a program's output can make it hold: at most 2 combining marks a cell, no hyperlinks or underline colours stored (the renderer draws neither; revisit when it does), a title stack 8 deep, 64 spare rows, and a shrunk history's rows freed; D12 relies on it.
 Patch 14 keeps a selection with its text when lines move or something beside it is erased; D7s relies on it.
-Patch 15 keeps the view of older lines within the history when a program scrolls only lower rows. Without it any program could end a console or Suzuri while somebody looks at older lines: the read of a row outside the history panics, and a panic ends the process.
+Patch 15 keeps the view of older lines within the history when a program scrolls only lower rows. Without it any program could end a console or Suzuri while somebody looks at older lines: the view then shows wrong lines, and soon the read of a row that is not there panics, which ends the process.
 *Checked by:* nothing automatic yet; its own 85 tests (84 unit and 1 doc; 86 with `--features serde`; `cargo +1.98 test --offline` in that directory) check the kept code, patch 12's three among them (`sumi_zerowidth_capped`, `sumi_no_hyperlink_or_underline_colour`, `sumi_title_stack_shallow`) and patch 14's two (`sumi_selection_in_history_keeps_its_text`, `sumi_selection_stays_beside_what_is_cleared`) and patch 15's two (`sumi_view_stays_in_the_history`, `sumi_view_follows_its_lines`); host tests `no_output_ends_a_console_scrolled_back` (consoled's `scrolled`) and `no_output_ends_the_terminal_scrolled_back` (suzuri) print random control sequences while the view moves, and read every visible cell; upstream's 45 reference tests are not vendored (46 MB) and are rerun from upstream's `tests/` as `SUMI.md` says (124 passed with `--features serde`); a later check could compare the tree against the pinned upstream commit plus the listed patches. **convention**
 
 **T5. musl is pinned to one release; its only changes are `syscall_arch.h`, the files in `third_party/musl/sumi/` and one marked edit of `src/time/__tz.c` (a summer name with no change rules gets `M3.2.0,M11.1.0`; phase 7.6 Task 3 fix round 1), listed in `SUMI.md`; no object of musl, in `libc.a` or in `libc.so`, issues `syscall` itself, and `libc.so` leaves nothing to be bound outside itself but the symbols of musl's `dynamic.list`.**

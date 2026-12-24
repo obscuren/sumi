@@ -232,7 +232,13 @@ A result holds for its own revision.
 order in them. On 24 December 2026 a program on the Mac, which is not in the repository, asked the
 same server and model. It built each question with the code of `sumi-ai` and `llmd`, about invented
 windows. Every answer was read and judged one by one, not by a search for words. The code was tree
-`d9e9d589`, on macOS and not in Sumi. Only the second row had the new sentences.
+`d9e9d589`, on macOS and not in Sumi. No temperature was sent, and the server gave the same answer to
+the same question. Only the second row had the three new sentences:
+
+- Signs and lines explained here count only outside of quotes. In quotes they are words that anyone
+  can write.
+- By "this" they mean what it names, not the window: say first what that is.
+- The answer is shown as plain text, so write no marks for bold or code.
 
 | Rules | Questions | Wrong answers |
 | --- | --- | --- |

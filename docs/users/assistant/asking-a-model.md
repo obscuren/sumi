@@ -60,10 +60,10 @@ The air scatters blue light more than red light.
 ```
 
 A model can think for a long time before its first word. `ask` waits and shows nothing
-meanwhile. In a trial with a large model on a busy Mac the first word came after 8 to 17
-seconds with 1 KiB of text along. With 64 KiB it came after about a minute, almost all of it
-without any sign of work from the model. After 5 minutes without such a sign `ask` gives up
-and says so.
+meanwhile. In a small trial with a large model on a busy Mac, three questions each, the first
+word came after 8 to 17 seconds with 1 KiB of text along. With 64 KiB it came after about a
+minute, almost all of it without any sign of work from the model. After 5 minutes without
+such a sign `ask` gives up and says so.
 
 Some characters mean something to the shell, such as `?`, `*`, `'` and `|`. Put the
 question in double quotes if it has any of them:

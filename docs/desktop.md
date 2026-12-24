@@ -128,7 +128,7 @@ the log. Switch back to F6 to continue.
 | Window menu | Right-click the title bar or press Super+Esc. Use the arrows and Enter or click a row. Escape cancels. |
 | Move to the next workspace | Window menu, then W. The last workspace wraps to the first. |
 | Close a window | Super+Esc then C. What you type once it is gone waits for the window behind it. If that window takes longer than 2 seconds after C or you type more than 64 keys, all of it is lost. What you type before that goes to the window that is closing, and what follows can be lost. If the program asks a question first, or you close the window with the mouse, wait until you see the window behind it before you type. |
-| Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. What you type right after waits for the window behind it, as after a close. |
+| Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. What you type once it is gone waits for the window behind it, as after a close. What you type before that can be lost. |
 | Select text in a terminal | Drag with the mouse. The selection stays with its text while a program goes on printing, also when you scroll. It ends when that text changes or is gone, when you type or paste, when you go to another window and when the window gets another number of rows or columns. A text of more than 32 KiB cannot be copied. |
 | Copy or paste a terminal selection | Super+C or Super+V. What you type right after a copy or a paste waits until the desktop has answered, Ctrl+C too. It waits at most until 2 seconds after the copy or paste, and not for more than 64 keys. If the text of a paste is not there by then, it is left out together with everything you typed after it, Ctrl+C too, so that Enter does not run a line without its text. Only Super+C still copies what is selected. **After a paste that did not work, wait half a second before you type on.** Until you have paused that long, what you type is left out too, Ctrl+C too, and so is a key that you still hold down. If you only want to stop, press Ctrl+C again and again until it works. If nothing you type appears, go to another window for a second and come back. A new Super+V works at once. |
 | Interrupt a command | Ctrl+C |
@@ -136,6 +136,10 @@ the log. Switch back to F6 to continue.
 | Link a text console to this desktop | Ctrl+Alt+G, then 1 through 5. Choose 0 to revoke or Escape to cancel. |
 | Lock the desktop | Sumi → Lock or Ctrl+Alt+L |
 | End the desktop session | Sumi → Log out or Ctrl+Alt+Q, then Enter. Escape cancels. |
+
+If a paste fails in another app, such as Edit, you can go on typing at once.
+But Return, buttons and most shortcuts do nothing until half a second after the
+window has shown that the text is missing. So nothing is sent without it.
 
 If a window grows and there is not enough memory for the bigger picture,
 it keeps the old picture, with an empty area beside it. The program goes
@@ -623,6 +627,13 @@ most once for a launch. In them, `launch 7` is the number of the launch.
 | `launch 7 got no memory for a picture of 1912x1138 (2125 pages)` | The window keeps its old picture and asks again. |
 | `launch 7 waits for the seat with its first picture` | The program is ready while another console is in front. |
 | `retired launch 7 (closed its window)` | The program is gone from the desktop. The reason is in brackets, such as `connection closed`, `read no messages` or `no memory for its messages`. |
+
+When an app asks for the clipboard after a copy, a cut or a paste, `windowd` writes
+what became of that press, such as `clipboard: paste allowed 12 ms after its press`
+or `clipboard: paste refused, its press does not count any more`. The line names no
+program and no text. If a paste brings nothing, this can tell why. But a paste that
+was allowed can still bring nothing, for example if the clipboard is empty, and one
+that the app never asked for has no line.
 
 ## Repeat the checks
 

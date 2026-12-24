@@ -197,7 +197,8 @@ fn answer(
     // A copy, so that a question without an answer leaves nothing behind.
     let mut asked = conversation.clone();
     asked.user(question);
-    // The oldest turns go if it is too long. Tell the person if any went.
+    // The oldest turns go if it is too long. Tell the person if any went. This line is there
+    // too if the question then fails.
     let gone = asked.shorten()?;
     if gone > 0 {
         println!("The {gone} oldest messages are not sent any more.");
