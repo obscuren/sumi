@@ -822,7 +822,7 @@ pub enum PixelSource<'a> {
 impl PixelMatch<'_> {
     /// The previous capture can show either target, or both. Wait for
     /// any missing region rather than accepting the same region twice.
-    fn complements(
+    pub fn complements(
         &self,
         reference: &[u8],
         previous: &[u8],
@@ -843,7 +843,7 @@ impl PixelMatch<'_> {
         Ok((a || b) && (x || y) && (a || x) && (b || y))
     }
 
-    fn matches(&self, reference: &[u8], capture: &[u8]) -> Result<bool, String> {
+    pub fn matches(&self, reference: &[u8], capture: &[u8]) -> Result<bool, String> {
         if let Some(to) = self.alternate {
             let first = PixelMatch {
                 alternate: None,

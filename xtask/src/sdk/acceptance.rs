@@ -7,6 +7,18 @@ mod policy;
 mod profile;
 use profile::boot_checks;
 
+/// Opens the launcher and waits until it is on screen. Letters that are typed before that go to the
+/// window below, and on a busy host it can take longer than any fixed pause.
+const LAUNCHER: [qemu::Step<'static>; 4] = [
+    qemu::Step::Monitor("sendkey meta_l-spc"),
+    qemu::Step::Within(20),
+    qemu::Step::Expect {
+        tag: "windowd",
+        text: "size=500x320 serial=1",
+    },
+    qemu::Step::Pause(700),
+];
+
 static ENABLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub(crate) fn enabled() -> bool {
     ENABLED.get().is_some()
@@ -246,8 +258,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(500),
             Type("sleep 4 && mv incoming Edit.app &\n"),
             Pause(450),
-            Monitor("sendkey meta_l-spc"),
-            Pause(650),
+        ]);
+        steps.extend(LAUNCHER);
+        steps.extend([
             Type("edit"),
             Pause(450),
             Monitor(&before),
@@ -609,9 +622,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     "app run Glaze\n"
                 }));
             } else {
+                steps.extend(LAUNCHER);
                 steps.extend([
-                    Monitor("sendkey meta_l-spc"),
-                    Pause(650),
                     Type(if rust { "sketch" } else { "glaze" }),
                     Pause(350),
                     Monitor("sendkey ret"),
@@ -772,7 +784,11 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             ("init", "appd crashed"),
         ]),
         false,
-        Duration::from_secs(if editor { 160 } else { 165 }),
+        // The editor's walk needs 152 to 154 s on a quiet host, nearly all of it fixed pauses. At
+        // load 25 it needed 158 s and was not at its end. The walk of the applications needs about
+        // 110 s. A step without a limit of its own that never comes costs all of this: a terminal
+        // with the focus writes about two lines a second, so the boot is never silent.
+        Duration::from_secs(if editor { 200 } else { 165 }),
         Some(&monitor),
         &qemu::Console::live(),
     )?;
@@ -1070,14 +1086,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(900),
             Monitor("sendkey meta_l-c"),
             Pause(600),
-            Monitor("sendkey meta_l-spc"),
-            // Letters typed before the launcher is on screen go to the window
-            // below, here Sketch.
-            Expect {
-                tag: "windowd",
-                text: "size=500x320 serial=1",
-            },
-            Pause(700),
+        ];
+        relay.extend(LAUNCHER);
+        relay.extend([
             Type("paper"),
             Pause(500),
             Monitor("sendkey shift-f10"),
@@ -1111,7 +1122,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Monitor(&verified),
             Monitor("sendkey meta_l-tab"),
             Pause(800),
-        ];
+        ]);
         // Sketch is in front. Press in its left (copy) or right (move)
         // half. First try a move over the exposed strip of Suzuri,
         // which only understands copies. Its shell must survive to run
@@ -1241,7 +1252,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 &qemu::Console::live(),
             )
         };
-        for (steps, timeout) in [(relay, 85), (review, 120), (guest_policy, 120), (restore, 120)] {
+        // On a quiet host these need about 80, 80, 105 and 115 s.
+        for (steps, timeout) in [(relay, 110), (review, 120), (guest_policy, 140), (restore, 140)] {
             run(&steps, timeout)?;
         }
         fault::check(&disk, |steps| run(steps, 100))?;

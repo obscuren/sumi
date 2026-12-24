@@ -2,6 +2,24 @@
 //! a launch shortcut, a command, or an application name before capture.
 use super::soak;
 use super::*;
+
+/// The prompt of whichever of the two terminals is in front. The prompt of the snapped window stays
+/// in sight above the normal one, whose frame begins at y=80, and its shell can be ready first. So
+/// the lines below the prompt count too: they are empty in the front window, and the frame of the
+/// other one runs through them in the window behind.
+///
+/// The part begins after five letters of the prompt. `original` was taken with the pointer at
+/// (134, 143), and a screen without a cursor plane has the pointer in its pictures.
+fn front_prompt(original: &Path) -> qemu::PixelMatch<'_> {
+    qemu::PixelMatch {
+        reference: qemu::PixelSource::Screenshot(original),
+        from: (148, 116),
+        to: (148, 116),
+        alternate: Some((52, 36)),
+        size: (104, 60),
+    }
+}
+
 pub(super) fn check(
     mut cmd: std::process::Command,
     dir: &Path,
@@ -27,13 +45,7 @@ pub(super) fn check(
     // Process startup order is unconstrained on remount. A submitted
     // window can still be blank while its shell starts. Wait for the
     // prompt pixels before switching, then verify both distinct positions.
-    let prompt = qemu::PixelMatch {
-        reference: qemu::PixelSource::Screenshot(&original),
-        from: (108, 116),
-        to: (108, 116),
-        alternate: Some((12, 36)),
-        size: (144, 19),
-    };
+    let prompt = front_prompt(&original);
     let image = format!("{} -f png", shot("restored.png"));
     let mut steps = Vec::new();
     steps.extend([
@@ -399,4 +411,62 @@ pub(super) fn check(
         ));
     }
     Ok(())
+}
+
+/// A picture with the two terminals, the front one last, and the pointer. `ready` tells for each
+/// whether its shell has written the prompt.
+#[cfg(test)]
+fn terminals(windows: &[(&str, bool)], pointer: (usize, usize)) -> Vec<u8> {
+    let (w, h) = (900, 800);
+    let mut px = vec![[0x8c, 0x8b, 0x85]; w * h];
+    let mut fill = |x: usize, y: usize, width: usize, height: usize, color| {
+        for row in px.chunks_mut(w).skip(y).take(height) {
+            row[x..x + width].fill(color);
+        }
+    };
+    for &(name, ready) in windows {
+        let (x, y, width, height) = match name {
+            "normal" => (100, 108, 720, 440),
+            _ => (4, 28, 632, 738),
+        };
+        fill(x - 4, y - 28, width + 8, height + 32, [0xb3, 0xb2, 0xad]);
+        fill(x, y, width, height, [50, 51, 50]);
+        if ready {
+            fill(x + 8, y + 12, 140, 10, [0x8f, 0xa8, 0xc4]);
+        }
+    }
+    fill(pointer.0, pointer.1, 12, 21, [0, 0, 0]);
+    let mut picture = format!("P6\n{w} {h}\n255\n").into_bytes();
+    picture.extend(px.into_iter().flatten());
+    picture
+}
+
+#[test]
+fn only_the_prompt_of_the_front_terminal_lets_the_check_go_on() {
+    // The first boot leaves the pointer in the reference. The next one has it in the middle.
+    let original = terminals(&[("normal", true)], (134, 143));
+    let terminals = |windows: &[(&str, bool)]| terminals(windows, (450, 400));
+    let path = Path::new("");
+    let seen = |windows: &[(&str, bool)]| {
+        let picture = terminals(windows);
+        front_prompt(path).matches(&original, &picture).unwrap()
+    };
+    // The shell behind is ready and in sight. Super+Tab now would hide the one that is not.
+    assert!(!seen(&[("snapped", true), ("normal", false)]));
+    assert!(seen(&[("snapped", true), ("normal", true)]));
+    assert!(seen(&[("snapped", false), ("normal", true)]));
+    assert!(!seen(&[("normal", true), ("snapped", false)]));
+    assert!(seen(&[("normal", false), ("snapped", true)]));
+
+    // After Super+Tab the other one has to be in front with its prompt.
+    let switched = |before: &[(&str, bool)], after: &[(&str, bool)]| {
+        let (before, after) = (terminals(before), terminals(after));
+        let prompt = front_prompt(path);
+        prompt.complements(&original, &before, &after).unwrap()
+    };
+    let normal = [("snapped", true), ("normal", true)];
+    let snapped = [("normal", true), ("snapped", true)];
+    assert!(switched(&normal, &snapped) && switched(&snapped, &normal));
+    assert!(!switched(&normal, &normal) && !switched(&snapped, &snapped));
+    assert!(!switched(&normal, &[("normal", true), ("snapped", false)]));
 }
