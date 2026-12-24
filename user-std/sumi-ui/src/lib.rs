@@ -473,7 +473,8 @@ impl Tree {
         self.invalidate(p);
         Ok(())
     }
-    fn active(&self, id: Id) -> bool {
+    /// Whether input can reach an element: it is there and on, and not behind an open dialog.
+    pub fn active(&self, id: Id) -> bool {
         let mut cursor = Some(id);
         let mut allowed = self.modal.is_none();
         while let Some(i) = cursor {
@@ -515,10 +516,17 @@ impl Tree {
         self.mark(self.frame(id));
         Ok(())
     }
+    /// Open a dialog, so that no input reaches anything outside of it, or close the open one.
     pub fn modal(&mut self, dialog: Option<Id>) -> Result<(), Error> {
+        if self.modal == dialog {
+            return Ok(());
+        }
+        // It can stand beside the open one, so behind that.
+        let open = self.modal.take();
         if let Some(id) = dialog
             && (!self.active(id) || self.nodes[&id].kind != Kind::Dialog)
         {
+            self.modal = open;
             return Err(Error::Inactive);
         }
         self.modal = dialog;

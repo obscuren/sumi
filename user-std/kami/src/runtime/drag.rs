@@ -21,6 +21,7 @@ impl Target {
         !scene.closed
             && !scene.dirty.get()
             && scene.popup.is_none()
+            && scene.tree.active(self.id)
             && Rc::ptr_eq(&self.bindings, &scene.dirty)
             && Arc::ptr_eq(&self.generation.0, &scene.generation)
     }

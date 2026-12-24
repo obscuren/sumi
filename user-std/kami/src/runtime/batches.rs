@@ -7,6 +7,8 @@ use sumi_proto::{
     window::{BUTTON, COMMIT_TEXT, KEY, LocalInput, MOTION, PREEDIT, SCROLL},
 };
 
+mod dialogs;
+
 const DOWN: u16 = 0x51;
 const RETURN: u16 = 0x28;
 const SPACE: u16 = 0x2c;
@@ -920,7 +922,50 @@ fn a_new_state_is_not_the_one_that_was_seen() {
             ))
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}")
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // A split without a state can get one, or lose it. It has the same place and kind then, so also
+    // the same id.
+    for from in [false, true] {
+        for apart in [false, true] {
+            let (with, share) = (State::new(from), State::new(500));
+            let (own, state) = (with.clone(), share.clone());
+            let mut scene = Scene::new(move |_| {
+                let (now, next) = (own.get(), own.clone());
+                let parts = (Text::new("a"), Button::new("b", || {}).key(1));
+                let split = if now {
+                    Split::at(parts, state.binding())
+                } else {
+                    Split::new(parts)
+                };
+                Column::new(split).on_command(Command::Save, |_| true, move |_| next.set(!now))
+            });
+            show(&mut scene);
+            let button = scene.id(1).unwrap();
+            scene.focus(button).unwrap();
+            let at = |x: &i32| scene.tree.bar_at(*x, 9).is_some();
+            let x = (0..300).find(at).unwrap() + 2;
+            let mut events = vec![
+                event(BUTTON, 1, 1, (x, 9)),
+                ctrl(S),
+                event(MOTION, 0, 0, (x + 40, 9)),
+                event(BUTTON, 1, 0, (x + 40, 9)),
+            ];
+            let before = scene.tree.bounds(button);
+            if apart {
+                for e in events {
+                    receive(&mut scene, vec![e]);
+                    show(&mut scene)
+                }
+            } else {
+                events.swap(0, 1);
+                receive(&mut scene, events);
+                show(&mut scene)
+            }
+            assert_eq!(with.get(), !from);
+            assert_eq!((share.get(), scene.tree.bounds(button)), (500, before))
+        }
+    }
 }
 /// Another text beside a menu, a list or a field does not matter, but the state that they belong to
 /// does.
@@ -1293,6 +1338,183 @@ fn a_letter_for_the_app_comes_after_the_key_before_it() {
         assert_eq!(text.get(), expected);
     }
 }
+/// The app can select a row itself, such as the folder that it has just made. The arrows go on from
+/// what is marked, whoever marked it.
+#[test]
+fn the_arrows_go_on_from_what_the_app_has_selected() {
+    const UP: u16 = 0x52;
+    for (app, down, up) in [
+        (vec![4], 5, 3),
+        (vec![5], 1, 4),
+        // From the first of several, unless one of them is where the person is.
+        (vec![5, 3], 4, 2),
+        (vec![2, 4], 3, 1),
+        // Without a mark they go on from where the person is, and so if the app marks nothing that
+        // is in the list.
+        (vec![], 3, 1),
+        (vec![99], 3, 1),
+    ] {
+        for (arrow, expected) in [(DOWN, down), (UP, up)] {
+            for batch in [false, true] {
+                let picked = State::new(vec![]);
+                let (state, next) = (picked.clone(), app.clone());
+                let mut scene = Scene::new(move |_| {
+                    let files = (1..=5).map(|i| (i, format!("File {i}"))).collect();
+                    let (save, next) = (state.clone(), next.clone());
+                    let list = FileTree::new(files, state.binding()).key(1);
+                    list.on_command(Command::Save, |_| true, move |_| save.set(next.clone()))
+                });
+                show(&mut scene);
+                let list = scene.id(1).unwrap();
+                scene.focus(list).unwrap();
+                // The person is at row 2.
+                let events = vec![key(DOWN), key(DOWN), ctrl(S), key(arrow)];
+                if batch {
+                    receive(&mut scene, events);
+                } else {
+                    for e in events {
+                        receive(&mut scene, vec![e]);
+                        show(&mut scene)
+                    }
+                }
+                assert_eq!(picked.get(), [expected], "{app:?} {arrow:#x} {batch}");
+                assert_eq!(scene.tree.chosen(list), Some(expected))
+            }
+        }
+    }
+}
+/// A field for a name can get one from anywhere. That never ends the app, and the app never gets back
+/// less than it gave.
+#[test]
+fn a_field_keeps_what_it_cannot_show() {
+    let long = "x".repeat(5_000);
+    let odd = "é\n".repeat(200);
+    for (text, typed_on) in [
+        ("a\nb\0", Some("a\nb\0oo")),
+        ("a\u{202e}b", Some("a\u{202e}boo")),
+        (&odd, Some(&*(odd.clone() + "oo"))),
+        // These are shown cut, so they stay as they are.
+        (&long, None),
+        (&"\n".repeat(4_000), None),
+    ] {
+        for (batch, own) in [(false, false), (true, false), (false, true), (true, true)] {
+            let value = State::new("old".to_owned());
+            let (state, next) = (value.clone(), text.to_owned());
+            let mut scene = Scene::new(move |_| {
+                let (save, next) = (state.clone(), next.clone());
+                let (letters, before) = (state.clone(), state.get());
+                let field = TextEditor::new(state.binding()).key(1).on_command(
+                    Command::Save,
+                    |_| true,
+                    move |_| save.set(next.clone()),
+                );
+                if own {
+                    field.on_text(move |more| letters.set(before.clone() + more))
+                } else {
+                    field
+                }
+            });
+            show(&mut scene);
+            scene.focus(scene.id(1).unwrap()).unwrap();
+            let events = [
+                ctrl(S),
+                key(4),
+                key(4),
+                key(4),
+                key(0x2a),
+                key(0x4a),
+                key(0x4c),
+            ];
+            // The last two would take the first letter.
+            let events = &events[..if typed_on.is_some() { 5 } else { 7 }];
+            let edit = |i| match i {
+                1..=2 => Some((COMMIT_TEXT, "o")),
+                3 => Some((PREEDIT, "n")),
+                _ => None,
+            };
+            let mut edits = Vec::from_iter((0..events.len()).filter_map(edit));
+            if batch {
+                let edits = edits.iter().zip(1..).map(|(e, i)| typed(i, e.0, e.1));
+                scene
+                    .dispatch_input(events.to_vec(), edits.collect())
+                    .unwrap()
+            } else {
+                for (i, e) in events.iter().enumerate() {
+                    let edit = edit(i).map(|_| edits.remove(0));
+                    let edit = edit.map(|e| typed(0, e.0, e.1));
+                    scene
+                        .dispatch_input(vec![e.clone()], Vec::from_iter(edit))
+                        .unwrap();
+                    show(&mut scene)
+                }
+            }
+            show(&mut scene);
+            // Backspace took one of three, or the letters that were not there.
+            let expected = typed_on.map(|text| text.strip_suffix('o').unwrap());
+            assert_eq!(value.get(), expected.unwrap_or(text), "{own}");
+
+            scene.invoke(Command::SelectAll).unwrap();
+            assert_eq!(scene.selection(scene.id(1).unwrap()), Some(&*value.get()));
+            assert!(scene.keyboard_menu());
+            let rows = scene.menu_rows();
+            let on = |label| rows.iter().find(|row| row.label == label).unwrap().enabled;
+            assert!(on("Copy"));
+            // A field does not take a line break back.
+            let cuts = typed_on.is_some() && !text.contains(char::is_control);
+            assert_eq!(on("Cut"), cuts);
+            scene.dismiss();
+            // The clipboard of the desktop asks here.
+            assert!(Responder::new(&scene, false, false).is_some());
+            assert_eq!(Responder::new(&scene, false, true).is_some(), cuts);
+            let pastes = Responder::new(&scene, true, false).is_some();
+            assert_eq!(pastes, typed_on.is_some());
+            let window = semantics::Surface {
+                session: 1,
+                generation: 1,
+                window: 1,
+            };
+            let said = scene.describe(window).unwrap();
+            let field = said.nodes.iter().find(|n| n.role == semantics::Role::Field);
+            let states = field.unwrap().states & semantics::state::READ_ONLY;
+            assert_eq!(states != 0, typed_on.is_none());
+
+            // With another text it is as any other field.
+            value.set("new".into());
+            show(&mut scene);
+            scene.commit_text("!");
+            assert_eq!(value.get(), "new!")
+        }
+    }
+}
+/// A line break cannot be pasted into a field, so it is not cut out of one either.
+#[test]
+fn what_a_field_cannot_take_back_is_not_cut() {
+    for (text, may) in [("one", true), ("on\ne", false), ("on\u{202e}e", true)] {
+        let value = State::new(text.to_owned());
+        let field = value.clone();
+        let mut scene = Scene::new(move |_| {
+            TextEditor::new(field.binding())
+                .key(1)
+                .context_menu(|m| m.command(Command::Cut).command(Command::Copy))
+        });
+        show(&mut scene);
+        scene.focus(scene.id(1).unwrap()).unwrap();
+        scene.invoke(Command::SelectAll).unwrap();
+        assert!(scene.keyboard_menu());
+        let on: Vec<_> = scene.menu_rows().iter().map(|row| row.enabled).collect();
+        assert_eq!(on, [may, true], "{text:?}");
+        scene.dismiss();
+        assert_eq!(Responder::new(&scene, false, true).is_some(), may);
+        assert!(Responder::new(&scene, false, false).is_some());
+        assert_eq!(scene.invoke(Command::Cut).is_ok(), may);
+        assert_eq!(value.get(), if may { "" } else { text });
+        if may {
+            show(&mut scene);
+            scene.invoke(Command::Paste).unwrap();
+            assert_eq!(value.get(), text)
+        }
+    }
+}
 /// A window of its own for each letter would be much work.
 #[test]
 fn typing_builds_no_window_before_the_next_picture() {
@@ -1481,12 +1703,24 @@ impl Shop {
             if now > 0 && dice.below(2) == 0 {
                 all.reverse()
             }
-            let mut file = act("File".into());
             let bar = MenuBar::item("File", |m| m.command(Command::Save).command(Command::Open));
             all.insert(0, MenuBar::new(maybe(bar, 1)).grow(0));
-            if seed % 4 == 3 && now == 4 {
-                let ok = Button::new("OK", std::mem::replace(&mut file, act("File".into())));
-                all.push(Dialog::new(ok))
+            // With a dialog only what is in it takes input, until that closes it or opens another one
+            // beside it.
+            let open = match now {
+                2 | 4 if seed % 4 >= 2 => 1,
+                3 if seed % 4 == 3 => 2,
+                _ => 0,
+            };
+            for (i, answer) in ["OK", "Yes"].into_iter().take(open).enumerate() {
+                let (ok, save) = (act(answer.into()), act("Save".into()));
+                let name = TextEditor::new(shop.texts[1].binding());
+                let name = name.on_command(Command::Save, |_| true, move |_| save());
+                let mut inside = vec![maybe(name, 1), maybe(Button::new(answer, ok), 2)];
+                if dice.below(2) == 0 {
+                    inside.reverse()
+                }
+                all.push(maybe(Dialog::new(inside).grow(0), 30 + i as Id))
             }
             let mut all = Column::new(all);
             for (command, name) in [
@@ -1519,15 +1753,17 @@ type Step = Vec<(LocalInput, Option<(u8, &'static str)>)>;
 /// that element may do something, and the first such press of either button is checked for that.
 ///
 /// What this cannot see: `Scene::look` and `Scene::there`, the code under test, also say here what is
-/// the same element, but for lists and dividers whose state is new. If they take two others for one,
-/// only the tests above with a name for the case notice.
+/// the same element. If they take two for one, only the tests above with a name for the case notice.
+/// Of lists and dividers with a new state this test knows it itself. But two states that are only
+/// taken for one if they get the same memory are again left to
+/// `a_new_state_is_not_the_one_that_was_seen`, as here that is chance.
 #[test]
 fn fast_input_does_the_same_as_slow_input() {
     const HIGH: u32 = 700;
     let seeds = std::env::var("KAMI_SEEDS").map_or(200, |seeds| seeds.parse().unwrap());
     // How many clicks were the same, how many came where something else is by now, and how many of
-    // those opened a menu.
-    let mut clicks = [0; 3];
+    // those opened a menu or were behind a dialog by now.
+    let mut clicks = [0; 4];
     for seed in 1_u64..=seeds {
         let mut dice = Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
         let start = dice.below(5) as u64;
@@ -1690,10 +1926,16 @@ fn fast_input_does_the_same_as_slow_input() {
         send(&mut fast, &steps[..=same].concat());
         let ran = shop.log.borrow_mut().split_off(one.log.borrow().len());
         let shortcut = step.iter().any(|e| e.0.kind == KEY);
+        // A dialog has opened since, and this is behind it.
+        let behind = |on: &seen::Element| {
+            slow.controls.views.contains_key(&on.id) && !slow.tree.active(on.id)
+        };
+        let behind = seen.on.as_ref().is_some_and(behind);
+        clicks[3] += usize::from(behind);
         for run in &ran {
             let own = label.as_ref().is_some_and(|label| run.starts_with(label));
             let key = shortcut && (run.starts_with("Save") || run.starts_with("Close"));
-            assert!(own || key, "{seed}: {ran:?} for {label:?}")
+            assert!(own && !behind || key, "{seed}: {ran:?} for {label:?}")
         }
         // Only the list, the divider and the element that were seen can have changed.
         let new = shop.renewed.get() > one.renewed.get();
@@ -1729,7 +1971,8 @@ fn fast_input_does_the_same_as_slow_input() {
         }
     }
     let least = seeds as usize / 2;
-    assert!(clicks[0] > least && clicks[1] > least / 4, "{clicks:?}")
+    assert!(clicks[0] > least && clicks[1] > least / 4, "{clicks:?}");
+    assert!(clicks[3] > 0, "{clicks:?}")
 }
 /// What a handler holds is what the input before it left, however fast it came.
 #[test]

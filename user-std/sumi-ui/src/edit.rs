@@ -1,6 +1,7 @@
 use super::*;
 use std::{mem::discriminant, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
+/// How many bytes of a field are drawn. A longer text is cut there.
 const LIMIT: usize = 4096;
 pub enum Direction {
     Home,
@@ -70,6 +71,10 @@ impl Display {
         })
     }
 }
+/// How many bytes are drawn for a text.
+fn drawn(text: &str) -> usize {
+    texts::clean(text, usize::MAX).0.len()
+}
 fn boundary(text: &str, at: usize) -> usize {
     text.grapheme_indices(true)
         .find(|(i, _)| *i >= at)
@@ -79,23 +84,36 @@ impl Field {
     fn range(&self) -> Range<usize> {
         self.anchor.min(self.caret)..self.anchor.max(self.caret)
     }
+    /// Where the text is cut, if it is too long to be drawn.
+    fn cut(&self) -> Option<usize> {
+        let left_out = |limit| texts::clean(&*self.text, limit).1 as usize;
+        (left_out(LIMIT) > 0).then(|| self.text.len() - left_out(LIMIT - '…'.len_utf8()))
+    }
+    /// Where the caret can be. The `…` of a cut text is one letter, and stands for all the rest.
+    fn stops(&self) -> impl DoubleEndedIterator<Item = usize> {
+        let end = self.text.len();
+        let cut = self.cut();
+        let shown = &self.text[..cut.unwrap_or(end)];
+        let letters = shown.grapheme_indices(true).map(|(i, _)| i);
+        letters.chain(cut).chain([end])
+    }
     fn left(&self) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .map(|(i, _)| i)
-            .take_while(|i| *i < self.caret)
-            .last()
-            .unwrap_or(0)
+        self.stops().rfind(|i| *i < self.caret).unwrap_or(0)
     }
     fn right(&self) -> usize {
-        boundary(&self.text, self.caret + 1)
+        let next = self.stops().find(|i| *i > self.caret);
+        next.unwrap_or(self.text.len())
     }
     fn apply(&mut self, e: Edit<'_>) -> Result<(), Error> {
+        // Who changed a cut text would do so without seeing the rest.
+        if !matches!(e, Edit::Move(..) | Edit::SelectAll) && self.cut().is_some() {
+            return Err(Error::Text);
+        }
         let mut r = self.range();
         let insertion = match e {
             Edit::Insert(s) | Edit::Preedit(s) => {
-                if s.len() > LIMIT - (self.text.len() - r.len()) || s.chars().any(char::is_control)
-                {
+                let kept = drawn(&self.text) - drawn(&self.text[r.clone()]);
+                if drawn(s) > LIMIT - kept || s.chars().any(char::is_control) {
                     return Err(Error::Text);
                 }
                 if matches!(e, Edit::Preedit(_)) {
@@ -147,9 +165,15 @@ impl Field {
         Ok(())
     }
     pub(super) fn display(&self, secret: bool) -> Display {
-        let mut text = self.text.clone();
+        let end = self.cut().unwrap_or(self.text.len());
+        let mut text = self.text[..end].to_owned();
+        if end < self.text.len() {
+            text.push('…')
+        }
+        let at = |i| if i > end { text.len() } else { i };
+        let mut caret = at(self.caret);
         let mut range = self.range();
-        let mut caret = self.caret;
+        range = at(range.start)..at(range.end);
         let composing = !self.composition.is_empty();
         if composing {
             text.replace_range(range.clone(), &self.composition);
@@ -164,6 +188,10 @@ impl Field {
             // Display offsets index UTF-8 bytes, while one bullet covers one grapheme.
             range = range.start * "•".len()..range.end * "•".len();
             caret *= "•".len();
+        } else {
+            let at = |i: usize| drawn(&text[..i]);
+            (range, caret) = (at(range.start)..at(range.end), at(caret));
+            text = texts::clean(text, usize::MAX).0.into_owned();
         }
         Display {
             text,
@@ -178,6 +206,12 @@ impl Tree {
     pub fn value(&self, id: Id) -> Option<&str> {
         let n = self.nodes.get(&id)?;
         (n.kind == Kind::Field).then_some(&n.field.text)
+    }
+    /// Whether a field shows only the start of its text, as that is too long. It cannot be changed
+    /// then, but selected and copied, all of it.
+    pub fn is_cut(&self, id: Id) -> bool {
+        let n = self.nodes.get(&id);
+        n.is_some_and(|n| n.kind == Kind::Field && n.field.cut().is_some())
     }
     pub fn selection(&self, id: Id) -> Option<&str> {
         Some(&self.value(id)?[self.selected_range(id)?])
@@ -272,15 +306,21 @@ impl Tree {
             n.field = prev.field.clone();
         }
     }
+    /// A field takes every text and keeps it as it is, as it can come from anywhere. What cannot be
+    /// drawn shows as [`one_line`] does it, and more than 4,096 bytes are cut, see
+    /// [`is_cut`](Self::is_cut).
     pub fn set_value(&mut self, id: Id, text: &str) -> Result<(), Error> {
         let node = self.nodes.get_mut(&id).ok_or(Error::Identity)?;
         if !matches!(node.kind, Kind::Field | Kind::Secret) {
             return Err(Error::Invalid);
         }
         if node.field.text != text {
-            let mut field = Field::default();
-            field.apply(Edit::Insert(text))?;
-            node.field = field;
+            node.field = Field {
+                text: text.to_owned(),
+                anchor: text.len(),
+                caret: text.len(),
+                composition: String::new(),
+            };
             self.mark(self.nodes[&id].clip);
         }
         Ok(())
@@ -322,9 +362,16 @@ impl Tree {
         if keep_selection && x >= width(d.range.start)? && x < width(d.range.end)? {
             return Ok(());
         }
-        let mut stops: Vec<_> = f.text.grapheme_indices(true).map(|(i, _)| i).collect();
-        stops.push(f.text.len());
-        let at = |i: usize| width(if secret { i * "•".len() } else { stops[i] });
+        let stops: Vec<_> = f.stops().collect();
+        let at = |i: usize| {
+            width(if secret {
+                i * "•".len()
+            } else if i + 1 == stops.len() {
+                d.text.len()
+            } else {
+                drawn(&f.text[..stops[i]])
+            })
+        };
         let (mut lo, mut hi) = (0, stops.len() - 1);
         while lo < hi {
             let mid = (lo + hi) / 2;

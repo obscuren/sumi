@@ -172,7 +172,8 @@ impl App {
         self
     }
     /// Handle one broker-selected file on the UI thread, before the first
-    /// paint on a cold open. Return an error to reject the request.
+    /// paint on a cold open. Return an error to reject the request. While a [`Dialog`] is open no
+    /// file comes: Super+O does nothing, and a file from the desktop is refused.
     pub fn on_document(
         mut self,
         handler: impl Fn(sumi::document::selected::Selected) -> sumi::document::Result<()> + 'static,
@@ -704,6 +705,15 @@ fn activation_keeps_one_window_until_quit() {
 }
 
 #[cfg(any(test, target_os = "sumi"))]
+impl Scene {
+    /// Whether the app may get another document now. Not while a dialog is open, as what it asks is
+    /// about the one that is there. The input before this can have opened or closed one, so this
+    /// makes the window that is due.
+    fn takes_document(&mut self) -> bool {
+        self.renew().is_ok() && self.controls.dialog.is_none()
+    }
+}
+#[cfg(any(test, target_os = "sumi"))]
 struct Responder {
     id: Id,
     // A rebuild can replace handlers while preserving key and focus.
@@ -724,6 +734,7 @@ impl Responder {
             || scene.popup.is_some()
             || scene.dirty.get()
             || ((paste || cut) && view.readonly)
+            || (cut && view.field.is_some() && !scene.may_cut(id))
         {
             return None;
         }
@@ -989,7 +1000,7 @@ mod guest {
             self.preview = None;
             self.responder = None;
         }
-        pub(super) fn input(&mut self, wire: &Wire, scene: &Scene, prepared: bool) {
+        pub(super) fn input(&mut self, wire: &Wire, scene: &mut Scene, prepared: bool) {
             let batch = match wire {
                 Wire::Input(b) => Some((b.epoch, b.events.as_slice())),
                 Wire::Ordered(b) => Some((b.epoch, b.events.as_slice())),
@@ -1102,6 +1113,7 @@ mod guest {
                     if key == 18 {
                         if self.document.is_some()
                             && self.picker.is_none()
+                            && scene.takes_document()
                             && let Ok(p) = self.connection.pick_document(g)
                             && wait_async(
                                 p.handle(),
@@ -1283,6 +1295,8 @@ mod guest {
                 PICKER => {
                     if let Some(p) = self.picker.take()
                         && !app.prepared()
+                        // The app can have asked something since.
+                        && scene.takes_document()
                         && let Some(handle) = self.document.as_ref()
                         && let Ok(file) = p.finish()
                         && sumi::document::selected::Selected::read(file)
@@ -1332,9 +1346,10 @@ mod guest {
                                 self.cancel();
                                 match (self.document.as_ref(), work.transfer) {
                                     (Some(handle), Some(file)) if !app.prepared() => {
-                                        if sumi::document::selected::Selected::read(file)
-                                            .and_then(handle)
-                                            .is_ok()
+                                        if scene.takes_document()
+                                            && sumi::document::selected::Selected::read(file)
+                                                .and_then(handle)
+                                                .is_ok()
                                         {
                                             scene.change_document();
                                             sumi::Reply::Handled
@@ -1599,7 +1614,7 @@ fn run(
             Ok(event)
         };
         if let (Some(broker), Ok(wire)) = (&mut broker, &event) {
-            broker.input(wire, &scene, app.prepared());
+            broker.input(wire, &mut scene, app.prepared());
         }
         if let Ok(wire) = &event {
             auxiliary::picture(&mut scene, wire)

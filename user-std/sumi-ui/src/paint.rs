@@ -95,6 +95,7 @@ impl Tree {
     pub fn chosen(&self, id: Id) -> Option<Id> {
         self.nodes.get(&id)?.chosen
     }
+    /// Go to the next row of the list or menu with the focus, or to the one before.
     pub fn choose(&mut self, back: bool) -> Option<Id> {
         let id = self.focus?;
         let n = self.nodes.get_mut(&id)?;
@@ -102,7 +103,12 @@ impl Tree {
         if len == 0 {
             return None;
         }
-        let at = n.rows.iter().position(|(key, _)| Some(*key) == n.chosen);
+        let chosen = n.rows.iter().position(|(key, _)| Some(*key) == n.chosen);
+        // The app may have selected another row since. A person goes on from what is marked.
+        let at = chosen
+            .filter(|at| n.is_selected(n.rows[*at].0))
+            .or_else(|| n.rows.iter().position(|(key, _)| n.is_selected(*key)))
+            .or(chosen);
         let next = if back {
             (at.unwrap_or(0) + len - 1) % len
         } else {

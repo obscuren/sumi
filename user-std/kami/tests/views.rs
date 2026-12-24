@@ -926,7 +926,7 @@ mod describing {
             let rows = vec![(11, "Ink".into()), (12, "Paper".into())];
             let lists = Split::new((
                 Scroll::new(FileTree::new(rows, picked.binding()).label("Lines")).label("Page"),
-                Dialog::new(Drawing::new("Weeks", |_, _| {}).shows(|| {
+                Column::new(Drawing::new("Weeks", |_, _| {}).shows(|| {
                     let part = |key, label: &str, value: &str| Drawn {
                         key,
                         label: label.into(),
@@ -974,10 +974,9 @@ mod describing {
       list "Lines", 2 rows, rows 1 to 2 shown
         item "Ink", 1 of 2
         item "Paper", 2 of 2, selected
-    dialog
-      drawing "Weeks"
-        item "Week 1": "€ 120"
-        item "Week 2": "€ 80", "order" "1043", type "text/x-order", selected
+    drawing "Weeks"
+      item "Week 1": "€ 120"
+      item "Week 2": "€ 80", "order" "1043", type "text/x-order", selected
   (private part)
 "#
         );

@@ -360,7 +360,8 @@ tuple!(0, 1, 2, 3);
 tuple!(0, 1, 2, 3, 4);
 tuple!(0, 1, 2, 3, 4, 5);
 macro_rules! container {
-    ($name:ident,$kind:expr) => {
+    ($(#[$doc:meta])* $name:ident,$kind:expr) => {
+        $(#[$doc])*
         pub struct $name;
         impl $name {
             #[allow(clippy::new_ret_no_self)]
@@ -432,7 +433,49 @@ impl Split {
         v
     }
 }
-container!(Dialog, Kind::Dialog);
+container!(
+    /// A question, or a task of its own, that has to be finished before the rest of the window can
+    /// be used. As long as it is in the window, all input is for what is in it: no click, key,
+    /// shortcut, wheel or dropped text gets behind it, and commands are not looked for there. Of
+    /// several dialogs that is so for the last one in the window. The focus goes to the first
+    /// element in it that takes it, or to one with [`autofocus`](View::autofocus), and afterwards
+    /// back to where it was.
+    ///
+    /// While it is open the app gets no other document either, see
+    /// [`on_document`](crate::App::on_document). Super+S still calls
+    /// [`on_export`](crate::App::on_export), so that an app can save as an answer to its own
+    /// question. If yours should not, return `None` there.
+    ///
+    /// It has no key of its own that closes it. Leave it out of the window to do that. The
+    /// [`label`](View::label) is its name for a reader, and is not shown.
+    ///
+    /// ```
+    /// use kami::prelude::*;
+    ///
+    /// let asks = State::new(false);
+    /// let open = asks.clone();
+    /// let mut scene = Scene::new(move |_| {
+    ///     let (yes, no) = (open.clone(), open.clone());
+    ///     let mut all = vec![Button::new("Delete", move || yes.set(true)).key(1)];
+    ///     if open.get() {
+    ///         let keep = Button::new("Keep", move || no.set(false)).key(2);
+    ///         all.push(Dialog::new((Text::new("Delete order 1042?"), keep)).label("Delete"))
+    ///     }
+    ///     Column::new(all)
+    /// });
+    /// scene.update(300, 200, 1)?;
+    /// scene.focus(scene.id(1).unwrap())?;
+    /// scene.key(0x28, 0, false); // Return
+    /// scene.update(300, 200, 1)?;
+    /// assert_eq!(scene.focused(), scene.id(2));
+    /// scene.key(0x28, 0, false);
+    /// scene.update(300, 200, 1)?;
+    /// assert_eq!(scene.focused(), scene.id(1));
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    Dialog,
+    Kind::Dialog
+);
 pub struct Text;
 pub struct TextEditor;
 pub struct Button;

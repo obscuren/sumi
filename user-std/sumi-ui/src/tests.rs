@@ -24,6 +24,129 @@ fn edit_clusters_and_repair_boundaries() {
         assert_eq!(t.selection(6), Some("!"));
     }
 }
+/// The text of a field comes from the app, and that may have it from anywhere.
+#[test]
+fn a_field_takes_every_text_and_changes_none() {
+    let s = Appearance::new(1).snapshot();
+    let long = "é".repeat(3_000);
+    for (text, drawn) in [
+        ("", ""),
+        ("a\nb\0", "a�b�"),
+        ("a\u{202e}fdp.exe", "a�fdp.exe"),
+        ("\r\n\u{301}", "��\u{301}"),
+        (&"x".repeat(4096), &"x".repeat(4096)),
+        (&"x".repeat(4097), &("x".repeat(4093) + "…")),
+        (&long, &("é".repeat(2_046) + "…")),
+        // Few bytes, but too many to draw.
+        (&"\n".repeat(4_000), &("�".repeat(1_364) + "…")),
+        (
+            &"👩\u{200d}🔬".repeat(1_000),
+            &("👩\u{200d}🔬".repeat(372) + "…"),
+        ),
+    ] {
+        let mut t = tree();
+        t.set_value(6, text).unwrap();
+        t.focus(6).unwrap();
+        t.layout(320, 180, 1, &s).unwrap();
+        assert_eq!(t.value(6), Some(text));
+        assert_eq!(t.nodes[&6].field.display(false).text, drawn);
+        let cut = drawn.ends_with('…');
+        assert_eq!(t.is_cut(6), cut);
+        // The caret comes by every letter that is drawn, in both directions, and by a click.
+        let mut places = vec![t.caret_x(6, &s).unwrap()];
+        let home = |t: &mut Tree| t.edit(Edit::Move(Direction::Home, false)).unwrap();
+        for _ in 0..3 {
+            t.edit(Edit::Move(Direction::Left, false)).unwrap();
+            places.push(t.caret_x(6, &s).unwrap())
+        }
+        assert!(places.is_sorted_by(|a, b| a >= b));
+        for _ in 0..3 {
+            t.edit(Edit::Move(Direction::Right, false)).unwrap();
+            assert!(t.caret_x(6, &s).unwrap() >= *places.last().unwrap())
+        }
+        for x in [i32::MIN, 0, 40, 200, i32::MAX] {
+            home(&mut t);
+            t.place_caret(6, x, false, &s).unwrap();
+            t.caret_x(6, &s).unwrap();
+        }
+        // A copy of all is really all of it.
+        t.edit(Edit::SelectAll).unwrap();
+        assert_eq!(t.selection(6).unwrap_or_default(), text);
+        // What is shown cut could only be saved cut, so it cannot be changed.
+        if cut {
+            for edit in [
+                Edit::Insert("a"),
+                Edit::Insert(""),
+                Edit::Preedit("a"),
+                Edit::Backspace,
+                Edit::Delete,
+            ] {
+                assert_eq!(t.edit(edit), Err(Error::Text))
+            }
+            assert_eq!(t.value(6), Some(text));
+        }
+    }
+}
+/// The `…` of a cut text is one letter for the caret, and stands for all that is left out.
+#[test]
+fn the_rest_of_a_cut_text_is_selected_as_one_letter() {
+    let text = "x".repeat(4_093) + &"y".repeat(5_000);
+    let mut t = tree();
+    t.set_value(6, &text).unwrap();
+    t.focus(6).unwrap();
+    let mut select = |direction, times| {
+        let back = matches!(direction, Direction::End);
+        t.edit(Edit::Move(direction, false)).unwrap();
+        for _ in 0..times {
+            let next = if back {
+                Direction::Left
+            } else {
+                Direction::Right
+            };
+            t.edit(Edit::Move(next, true)).unwrap()
+        }
+        t.selection(6).unwrap().to_owned()
+    };
+    assert_eq!(select(Direction::End, 1), "y".repeat(5_000));
+    assert_eq!(
+        select(Direction::End, 2),
+        "x".to_owned() + &"y".repeat(5_000)
+    );
+    assert_eq!(select(Direction::Home, 4_093), "x".repeat(4_093));
+    assert_eq!(select(Direction::Home, 5_000), text);
+    // The caret at the end is behind the `…`.
+    t.edit(Edit::Move(Direction::End, false)).unwrap();
+    let d = t.nodes[&6].field.display(false);
+    assert!(d.text.ends_with('…') && d.caret == d.text.len())
+}
+/// What is drawn in place of an odd character can be longer than that.
+#[test]
+fn a_field_with_odd_characters_is_edited_like_any_other() {
+    let s = Appearance::new(1).snapshot();
+    let mut t = tree();
+    t.layout(320, 180, 1, &s).unwrap();
+    t.set_value(6, "a\n\u{202e}b").unwrap();
+    t.focus(6).unwrap();
+    let end = t.caret_x(6, &s).unwrap();
+    // A click just before the last letter.
+    t.place_caret(6, end - 6, false, &s).unwrap();
+    t.edit(Edit::Insert("c")).unwrap();
+    assert_eq!(t.value(6), Some("a\n\u{202e}cb"));
+    let d = t.nodes[&6].field.display(false);
+    assert_eq!((d.text.as_str(), d.caret), ("a��cb", "a��c".len()));
+    t.edit(Edit::Preedit("n")).unwrap();
+    let d = t.nodes[&6].field.display(false);
+    assert_eq!((d.text.as_str(), &d.text[d.range.clone()]), ("a��cnb", "n"));
+    t.edit(Edit::Backspace).unwrap();
+    t.edit(Edit::Backspace).unwrap();
+    assert_eq!(t.value(6), Some("a\nb"));
+    // What is typed counts as it is drawn, so nothing typed cuts a text.
+    t.set_value(6, &"\n".repeat(1_365)).unwrap();
+    assert!(!t.is_cut(6));
+    assert!(t.edit(Edit::Insert("ab")).is_err());
+    t.edit(Edit::Insert("a")).unwrap();
+    assert!(!t.is_cut(6));
+}
 #[test]
 fn secrets_have_no_copy_or_value_and_owner_consumes_once() {
     let mut t = tree();
@@ -245,6 +368,8 @@ fn modal_and_cancelled_clicks_cannot_reach_the_background() {
     t.reset();
     assert_eq!(t.release(p.x + 1, p.y + 1), None);
     t.modal(Some(7)).unwrap();
+    // What is no dialog cannot take its place.
+    assert!(t.modal(Some(3)).is_err());
     assert!(t.focus(3).is_err());
     assert_eq!(t.traverse(false), Some(8));
     assert_eq!(t.traverse(false), Some(8));

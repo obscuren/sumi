@@ -87,10 +87,10 @@ impl Scene {
             bar: self.tree.bar_at(x, y).and_then(element),
         }
     }
-    /// Whether an element is still there.
+    /// Whether an element is still there, and not behind a dialog that has opened since.
     pub(crate) fn there(&self, element: &Element) -> bool {
         let v = self.controls.views.get(&element.id);
-        v.is_some_and(|v| element.is(v))
+        v.is_some_and(|v| element.is(v)) && self.tree.active(element.id)
     }
     pub(crate) fn hold(&self, on: &Option<Element>, at: (i32, i32)) -> Option<Held> {
         let on = on.clone()?;

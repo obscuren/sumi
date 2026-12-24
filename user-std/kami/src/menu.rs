@@ -320,7 +320,7 @@ impl Handler for Router<'_> {
         {
             match command {
                 Copy => s.selection(id).is_some(),
-                Cut => !v.readonly && s.selection(id).is_some(),
+                Cut => s.may_cut(id),
                 Paste => !v.readonly && !s.clipboard.is_empty(),
                 SelectAll => s.tree.value(id).is_some_and(|t| !t.is_empty()),
                 Undo | Redo => {
@@ -538,12 +538,22 @@ impl Scene {
                 .find(|key| v.rows.iter().any(|r| r.0 == *key))
         })
     }
+    /// Whether the selected text of a field can be cut. A line break could not be pasted into it
+    /// again, so a text that has one can only be copied or deleted.
+    pub(crate) fn may_cut(&self, id: Id) -> bool {
+        !self.controls.views[&id].readonly
+            && self
+                .selection(id)
+                .is_some_and(|text| !text.chars().any(char::is_control))
+    }
     /// Shared entry point for shortcuts, the tool bar and the app's own code. The command works on
     /// the window as the input before it left it, so this makes the one that is due.
     pub fn invoke(&mut self, command: Command) -> StdResult<(), Reject> {
         // The next update gives the same error to the one who can act on it.
         self.renew().map_err(|_| Reject::Stale)?;
-        let id = self.focused().ok_or(Reject::Unsupported)?;
+        // In a dialog that has only a text nothing can have the focus.
+        let id = self.focused().or(self.controls.dialog);
+        let id = id.ok_or(Reject::Unsupported)?;
         let item = self.current_item(id);
         let selection = self.resolve(&command, id, item)?;
         self.execute(selection, item)
@@ -916,7 +926,10 @@ impl Scene {
             if down {
                 self.held = None;
                 self.tree.reset();
-                self.held_second = self.hold(&seen.on, seen.at);
+                // As with the first button: what is behind a dialog now, or gone, takes no press, even
+                // if it is there again at the release.
+                let on = seen.on.clone().filter(|on| self.there(on));
+                self.held_second = self.hold(&on, seen.at);
                 return Ok(());
             }
             let Some(mut held) = self.held_second.take() else {

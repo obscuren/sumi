@@ -63,6 +63,8 @@ struct History {
 struct Controls {
     views: BTreeMap<Id, View>,
     paths: BTreeMap<(Id, bool, u64), Id>,
+    /// The last dialog in the window. All input is for that one.
+    dialog: Option<Id>,
 }
 impl Controls {
     fn add(
@@ -96,6 +98,9 @@ impl Controls {
                 .label()
                 .to_owned();
         }
+        if v.kind == Kind::Dialog {
+            self.dialog = Some(id)
+        }
         let kind = match &v.share {
             Some(share) => Kind::Split(share.get().min(1000)),
             None => v.kind,
@@ -115,6 +120,8 @@ impl Controls {
         )?;
         if let Some(b) = &v.field {
             tree.set_value(id, &b.get())?;
+            // Else the app would get back only what is shown of it.
+            v.readonly |= tree.is_cut(id)
         }
         if let Some(selection) = &v.selected {
             tree.items(
@@ -164,6 +171,8 @@ pub struct Scene {
     /// What the first mouse button went down on, and the second one.
     held: Option<seen::Held>,
     held_second: Option<seen::Held>,
+    /// The dialogs that are open, and what had the focus before each of them.
+    behind: Vec<(Id, Option<Id>)>,
     /// The window that is due only follows text that was typed in a field. The field has that text
     /// already, see [`renew_to_type`](Self::renew_to_type).
     typed: bool,
@@ -195,6 +204,7 @@ impl Scene {
             redraw: false,
             held: None,
             held_second: None,
+            behind: Vec::new(),
             typed: false,
         }
     }
@@ -276,9 +286,11 @@ impl Scene {
                     tree.retain_secret(&self.tree, id);
                 }
             }
+            let behind = self.open_dialog(&mut tree, &controls)?;
             tree.layout(w, h, scale, &self.env)?;
             let request = controls.views.iter().find(|(id, v)| {
                 v.autofocus
+                    && tree.active(**id)
                     && (tree.focused().is_none()
                         || self.controls.views.get(id).is_none_or(|old| !old.autofocus))
             });
@@ -294,9 +306,19 @@ impl Scene {
                     }
                 }
             } else if self.controls.views.is_empty()
-                && let Some((&id, _)) = controls.views.iter().find(|(_, v)| v.interactive_canvas())
+                && let Some((&id, _)) = controls
+                    .views
+                    .iter()
+                    .find(|(id, v)| v.interactive_canvas() && tree.active(**id))
             {
                 tree.focus(id)?;
+            }
+            // The keys are for the dialog from the start.
+            if controls.dialog.is_some()
+                && tree.focused().is_none()
+                && tree.traverse(false).is_some()
+            {
+                tree.layout(w, h, scale, &self.env)?
             }
             // A rebind may retire an editor even when the caller reused a key.
             if self
@@ -310,6 +332,7 @@ impl Scene {
             self.history
                 .retain(|&id, _| tree.value(id).is_some() && tree.value(id) == self.tree.value(id));
             self.tree = tree;
+            self.behind = behind;
             if title.is_some() && self.title != title {
                 self.title = title;
                 self.title_changed = true;
@@ -328,6 +351,30 @@ impl Scene {
         self.size = (w, h, scale);
         let damage = self.tree.take_damage().is_some();
         Ok(std::mem::take(&mut self.redraw) || rebuild || damage)
+    }
+    /// Open the dialog of a new window, if there is one, and give the focus back to what had it
+    /// before a dialog that is gone. Returns what `behind` is then.
+    fn open_dialog(&self, tree: &mut Tree, controls: &Controls) -> Result<Vec<(Id, Option<Id>)>> {
+        let mut behind = self.behind.clone();
+        let open = behind
+            .iter()
+            .position(|(id, _)| Some(*id) == controls.dialog);
+        let still = |(id, _): &&(Id, Option<Id>)| controls.views.contains_key(id);
+        let stay = open.map_or_else(|| behind.iter().take_while(still).count(), |at| at + 1);
+        // What had the focus before the first of those that are gone.
+        let gone = behind.get(stay).map(|(_, focus)| *focus);
+        behind.truncate(stay);
+        if let Some(id) = controls.dialog
+            && open.is_none()
+        {
+            behind.push((id, gone.unwrap_or(self.tree.focused())))
+        }
+        tree.modal(controls.dialog)?;
+        if let Some(Some(id)) = gone {
+            // It may be gone, behind this dialog, or something now that does not take the focus.
+            let _ = tree.focus(id);
+        }
+        Ok(behind)
     }
     pub fn paint(&mut self, c: &mut Canvas<'_>, active: bool) -> Result<()> {
         self.tree
