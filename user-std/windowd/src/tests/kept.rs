@@ -9,6 +9,7 @@ use sumi_proto::{
     input::{BUTTON, KEY},
     screen::{Rect, mods::SUPER},
     window::{
+        MOTION,
         admission::Component,
         desktop::{ACTIVATE, Hotkey, Manage, chooser::*},
     },
@@ -53,6 +54,12 @@ fn desk() -> (Desk, AttachedDesktop) {
         h: 600,
     };
     publish(&mut d, &l, OLD, big);
+    bind_switcher(&mut d);
+    present(&mut d, &l);
+    assert!(d.focused(OLD) && !d.visible(NEW));
+    (d, l)
+}
+fn bind_switcher(d: &mut Desk) {
     let tab = Hotkey {
         generation: 1,
         key: TAB,
@@ -61,9 +68,6 @@ fn desk() -> (Desk, AttachedDesktop) {
     };
     d.bind_key(SWITCHER, budget::grants(Component::Switcher), &tab)
         .unwrap();
-    present(&mut d, &l);
-    assert!(d.focused(OLD) && !d.visible(NEW));
-    (d, l)
 }
 fn present(d: &mut Desk, l: &AttachedDesktop) {
     let mut pixels = vec![0; (l.stride * l.height) as usize];
@@ -546,7 +550,7 @@ fn a_switch_without_the_keyboard_keeps_nothing() {
     // The bar activates a window for a click.
     let (mut d, l) = desk();
     let rights = budget::grants(Component::Panel);
-    d.manage_by(11, &l, rights, 1, &activate(NEW), Ok(()))
+    d.manage_by(BAR, &l, rights, 1, &activate(NEW), Ok(()))
         .unwrap();
     assert!(d.focused(NEW));
     assert_eq!(feed(&mut d, &l, &tap(8)), []);
@@ -644,9 +648,8 @@ fn a_click_after_the_choice_takes_the_keys() {
     assert_eq!(keys_of(d.take_kept(T)), [(NEW, 12, 1), (NEW, 12, 0)]);
 }
 
-#[test]
-fn a_click_on_the_bar_after_the_choice_takes_the_keys() {
-    let (mut d, l) = three();
+const BAR: u64 = 11;
+fn publish_bar(d: &mut Desk, l: &AttachedDesktop) {
     let bar = Rect {
         x: 0,
         y: l.height - 30,
@@ -659,12 +662,18 @@ fn a_click_on_the_bar_after_the_choice_takes_the_keys() {
     geometry.role = sumi_proto::window::desktop::PANEL;
     geometry.content = bar;
     let image = Image {
-        surface: 11,
+        surface: BAR,
         commit: 1,
         geometry,
     };
-    d.publish(&l, image, "Bar", vec![0; (bar.w * bar.h) as usize])
+    d.publish(l, image, "Bar", vec![0; (bar.w * bar.h) as usize])
         .unwrap();
+}
+
+#[test]
+fn a_click_on_the_bar_after_the_choice_takes_the_keys() {
+    let (mut d, l) = three();
+    publish_bar(&mut d, &l);
     present(&mut d, &l);
     choose(&mut d, &l);
     assert_eq!(feed(&mut d, &l, &tap(27)), []);
@@ -678,6 +687,16 @@ fn a_click_on_the_bar_after_the_choice_takes_the_keys() {
     assert_eq!(feed(&mut d, &l, &[(12, 1, 0)]), [(OLD, 12, 1)]);
     assert!(answer(&mut d, &l, NEW).is_err());
     assert!(d.focused(OLD));
+}
+fn show_launcher(d: &mut Desk, l: &AttachedDesktop) {
+    let geometry = budget::initial(Component::Launcher, (l.width, l.height), (448, 304)).unwrap();
+    let image = Image {
+        surface: LAUNCHER,
+        commit: 1,
+        geometry,
+    };
+    d.publish(l, image, "Launcher", vec![0; 448 * 304]).unwrap();
+    present(d, l);
 }
 
 #[test]
@@ -694,16 +713,7 @@ fn text_for_the_launcher_never_reaches_a_window() {
             assert_eq!(feed(&mut d, &l, &start), []);
         }
         assert_eq!(d.kept_deadline(), u64::MAX);
-        let geometry =
-            budget::initial(Component::Launcher, (l.width, l.height), (448, 304)).unwrap();
-        let image = Image {
-            surface: LAUNCHER,
-            commit: 1,
-            geometry,
-        };
-        d.publish(&l, image, "Launcher", vec![0; 448 * 304])
-            .unwrap();
-        present(&mut d, &l);
+        show_launcher(&mut d, &l);
         assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), [(LAUNCHER, 8, 1)]);
         assert!(answer(&mut d, &l, NEW).is_err());
         assert!(d.focused(LAUNCHER));
@@ -740,7 +750,7 @@ fn a_shortcut_after_the_choice_does_not_lose_the_count_of_answers() {
         }
         choose(&mut d, &l);
         assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), []);
-        let _ = answer(&mut d, &l, OLD);
+        assert!(answer(&mut d, &l, OLD).is_err());
         present(&mut d, &l);
         assert!(d.take_kept(T).is_none(), "{way:?}");
         assert_eq!(feed(&mut d, &l, &[(8, 0, 0)]), [], "{way:?}");
@@ -983,4 +993,352 @@ fn a_shortcut_that_picks_no_window_does_not_end_the_wait() {
     answer(&mut d, &l, NEW).unwrap();
     present(&mut d, &l);
     assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+}
+
+#[test]
+fn the_desktop_in_front_picked_again_keeps_the_keys_for_its_window() {
+    let (mut d, l) = desk();
+    choose(&mut d, &l);
+    answer(&mut d, &l, NEW).unwrap();
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    assert_eq!(feed(&mut d, &l, &[(0x1e, 1, SUPER), (0x1e, 0, 0)]), []);
+    assert!(d.focused(NEW));
+    present(&mut d, &l);
+    assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+}
+
+#[test]
+fn a_switcher_that_goes_owes_no_answer() {
+    let (mut d, l) = desk();
+    choose(&mut d, &l);
+    d.remove_surface(SWITCHER);
+    bind_switcher(&mut d);
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    answer(&mut d, &l, NEW).unwrap();
+    present(&mut d, &l);
+    assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+}
+
+#[test]
+fn moving_the_window_away_from_its_menu_overrules_the_choice() {
+    let (mut d, l) = three();
+    choose(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &[(0x29, 1, SUPER), (0x29, 0, 0)]), []);
+    assert!(d.menu_open());
+    // "Move to the next workspace" leaves OLD in front.
+    assert_eq!(feed(&mut d, &l, &tap(0x1a)), []);
+    assert!(!d.menu_open() && d.focused(OLD));
+    assert!(answer(&mut d, &l, NEW).is_err());
+    assert!(d.focused(OLD));
+}
+
+/// The answers have no number, so this is as far as the count can go.
+#[test]
+fn a_very_late_answer_is_taken_for_the_next_choice() {
+    let (mut d, l) = three();
+    choose(&mut d, &l);
+    let again = [(TAB, 1, SUPER), (TAB, 0, SUPER), (SUPER_KEY, 0, 0)];
+    d.seat_input(&l, &at(1, T + LIMIT, &again));
+    point(&mut d, 100, 100);
+    d.seat_input(&l, &batch(1, &[(BUTTON, 1, 1), (BUTTON, 1, 0)]));
+    assert!(d.focused(OLD));
+    assert!(answer(&mut d, &l, SIDE).is_err());
+    answer(&mut d, &l, NEW).unwrap();
+    assert!(d.focused(NEW));
+}
+
+/// A frame that was on its way when the person came back to NEW shows it
+/// covered, although it has the focus and saw a press.
+fn covered_by_a_late_frame() -> (Desk, AttachedDesktop) {
+    let (mut d, l) = desk();
+    let late = frame_on_its_way(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), [(NEW, 8, 1)]);
+    ack(&mut d, late, true);
+    assert!(d.focused(NEW));
+    (d, l)
+}
+/// NEW is in front and on screen. This frame, not shown yet, covers it.
+fn frame_on_its_way(d: &mut Desk, l: &AttachedDesktop) -> SeatDamage {
+    d.raise(NEW);
+    present(d, l);
+    d.raise(OLD);
+    let mut pixels = vec![0; (l.stride * l.height) as usize];
+    let late = d.paint(l, &mut pixels).unwrap().unwrap();
+    d.raise(NEW);
+    assert!(d.focused(NEW));
+    late
+}
+fn press_in_new(d: &mut Desk, l: &AttachedDesktop) {
+    let c = d
+        .scene
+        .unwrap()
+        .layers
+        .top()
+        .unwrap()
+        .image
+        .geometry
+        .content;
+    point(d, c.x + 5, c.y + 5);
+    let routes = d.seat_input(l, &batch(1, &[(BUTTON, 1, 1)]));
+    assert_eq!(buttons_of(&routes), [(NEW, 1)]);
+}
+fn buttons_of(routes: &[(u64, Routing)]) -> Vec<(u64, i32)> {
+    let mut got = Vec::new();
+    for (id, r) in routes {
+        for a in &r.actions {
+            if let Action::Input(events) = a {
+                let events = events.iter().filter(|e| e.kind == BUTTON);
+                got.extend(events.map(|e| (*id, e.value)));
+            }
+        }
+    }
+    got
+}
+/// All that any window hears.
+fn heard(routes: &[(u64, Routing)]) -> usize {
+    routes.iter().map(|(_, r)| r.actions.len()).sum()
+}
+fn resets(routes: &[(u64, Routing)]) -> Vec<u64> {
+    let reset = |r: &Routing| matches!(r.actions.as_slice(), [Action::Focus(true)]);
+    routes
+        .iter()
+        .filter(|(_, r)| reset(r))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+#[test]
+fn a_late_frame_leaves_no_key_down_in_the_window_it_covers() {
+    // The release itself, a repeat, or another key is the first to be dropped.
+    for keys in [&[(8, 0, 0)][..], &[(8, 2, 0)], &[(27, 1, 0), (27, 0, 0)]] {
+        let (mut d, l) = covered_by_a_late_frame();
+        let routes = d.seat_input(&l, &at(1, T, keys));
+        assert_eq!(resets(&routes), [NEW], "{keys:?}");
+        assert_eq!(keys_of(routes), []);
+        // It has no key down now, so one reset is enough.
+        let routes = d.seat_input(&l, &at(1, T, &[(12, 1, 0), (8, 0, 0)]));
+        assert_eq!(resets(&routes), []);
+        assert_eq!(keys_of(routes), []);
+        present(&mut d, &l);
+        assert_eq!(
+            feed(&mut d, &l, &[(8, 0, 0), (12, 0, 0), (27, 1, 0)]),
+            [(NEW, 27, 1)]
+        );
+    }
+}
+
+#[test]
+fn motion_over_the_covered_window_lifts_its_keys_too() {
+    let (mut d, l) = covered_by_a_late_frame();
+    let routes = d.seat_input(&l, &batch(1, &[(MOTION, 0, 1)]));
+    assert_eq!(resets(&routes), [NEW]);
+    present(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &[(8, 0, 0)]), []);
+}
+
+#[test]
+fn a_late_frame_brings_no_focus_back() {
+    // A click on the desk takes the focus, and that is a reset already.
+    let (mut d, l) = covered_by_a_late_frame();
+    point(&mut d, 1, 1);
+    let click = [(BUTTON, 1, 1), (BUTTON, 1, 0)];
+    let routes = d.seat_input(&l, &batch(1, &click));
+    assert!(!d.focused(NEW));
+    let focus: Vec<_> = routes
+        .iter()
+        .flat_map(|(id, r)| r.actions.iter().map(move |a| (*id, a)))
+        .collect();
+    assert!(
+        matches!(focus.as_slice(), [(NEW, Action::Focus(false))]),
+        "{focus:?}"
+    );
+
+    // A window that saw no press gets no reset.
+    let (mut d, l) = desk();
+    d.raise(NEW);
+    let routes = d.seat_input(&l, &at(1, T, &tap(8)));
+    assert_eq!(resets(&routes), []);
+    assert_eq!(keys_of(routes), []);
+}
+
+#[test]
+fn a_late_frame_leaves_no_button_down_in_the_window_it_covers() {
+    let (mut d, l) = desk();
+    let late = frame_on_its_way(&mut d, &l);
+    press_in_new(&mut d, &l);
+    ack(&mut d, late, true);
+    let up = batch(1, &[(BUTTON, 1, 0)]);
+    let routes = d.seat_input(&l, &up);
+    // Only the reset: a release would be a click.
+    assert_eq!(resets(&routes), [NEW]);
+    assert_eq!(heard(&routes), 1);
+    present(&mut d, &l);
+    assert_eq!(heard(&d.seat_input(&l, &up)), 0);
+    press_in_new(&mut d, &l);
+    assert_eq!(buttons_of(&d.seat_input(&l, &up)), [(NEW, 0)]);
+}
+
+/// What happens to a drag from NEW to SIDE.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Late {
+    Never,
+    BeforeMotion,
+    BeforeRelease,
+    /// A key is down since before the drag. The frame comes when the button
+    /// is up again, and a repeat is the first event to be dropped.
+    AfterReleaseWithAKey,
+}
+#[test]
+fn a_late_frame_over_its_source_ends_a_drag_without_a_drop() {
+    use sumi_proto::window::admission::{Evidence, Purpose};
+    let q = |purpose, epoch| Evidence {
+        purpose,
+        epoch,
+        serial: 4,
+    };
+    for when in [
+        Late::Never,
+        Late::BeforeMotion,
+        Late::BeforeRelease,
+        Late::AfterReleaseWithAKey,
+    ] {
+        let (mut d, l) = three();
+        let late = frame_on_its_way(&mut d, &l);
+        if when == Late::AfterReleaseWithAKey {
+            assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), [(NEW, 8, 1)]);
+        }
+        press_in_new(&mut d, &l);
+        d.drag_start(NEW, 88, q(Purpose::Drag, 1), 8).unwrap();
+        point(&mut d, 900, 80);
+        d.drag_target(SIDE, q(Purpose::Hover, 88), 9).unwrap();
+        let motion = batch(1, &[(MOTION, 0, 1)]);
+        let up = batch(1, &[(BUTTON, 1, 0)]);
+        let ended = match when {
+            Late::Never => {
+                d.seat_input(&l, &motion);
+                d.drag_target(SIDE, q(Purpose::Hover, 88), 9).unwrap();
+                assert_eq!(buttons_of(&d.seat_input(&l, &up)), [(NEW, 0)]);
+                // It covers the source too late to matter, as no key is down.
+                ack(&mut d, late, true);
+                let routes = d.seat_input(&l, &motion);
+                assert_eq!(resets(&routes), []);
+                d.drag_target(SIDE, q(Purpose::Drop, 88), 10).unwrap();
+                d.drag_target(SIDE, q(Purpose::Deliver, 88), 11).unwrap();
+                continue;
+            }
+            Late::BeforeMotion => {
+                ack(&mut d, late, true);
+                let routes = d.seat_input(&l, &motion);
+                assert!(d.drag_target(SIDE, q(Purpose::Hover, 88), 9).is_err());
+                assert_eq!(heard(&d.seat_input(&l, &up)), 0);
+                routes
+            }
+            Late::BeforeRelease => {
+                ack(&mut d, late, true);
+                d.seat_input(&l, &up)
+            }
+            Late::AfterReleaseWithAKey => {
+                assert_eq!(buttons_of(&d.seat_input(&l, &up)), [(NEW, 0)]);
+                ack(&mut d, late, true);
+                d.seat_input(&l, &at(1, T, &[(8, 2, 0)]))
+            }
+        };
+        assert_eq!(resets(&ended), [NEW], "{when:?}");
+        assert_eq!(heard(&ended), 1, "{when:?}");
+        // Not at once, and not when a frame shows the source again.
+        for now in [10, T + LIMIT - 1] {
+            assert!(
+                d.drag_target(SIDE, q(Purpose::Drop, 88), now).is_err(),
+                "{when:?}"
+            );
+            present(&mut d, &l);
+        }
+    }
+}
+
+#[test]
+fn a_late_frame_frees_the_pointer_of_the_window_it_covers() {
+    use sumi_proto::window::{FREE_POINTER, RELATIVE};
+    let (mut d, l) = desk();
+    let late = frame_on_its_way(&mut d, &l);
+    d.pointer.peers.insert(NEW);
+    d.constrain(NEW, RELATIVE).unwrap();
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), [(NEW, 8, 1)]);
+    ack(&mut d, late, true);
+    let move_by = |x| batch(1, &[(MOTION, 0, x)]);
+    assert_eq!(resets(&d.seat_input(&l, &move_by(1))), [NEW]);
+    // The client takes a reset as the end of its lock, so it is one here.
+    assert_eq!(d.pointer.mode, FREE_POINTER);
+    present(&mut d, &l);
+    let x = d.pointer().0;
+    let routes = d.seat_input(&l, &move_by(30));
+    assert_eq!(d.pointer().0, x + 30);
+    assert!(routes.iter().flat_map(|(_, r)| &r.actions).all(|a| {
+        !matches!(a, Action::Input(events)
+            if events.iter().any(|e| e.code == sumi_proto::window::RELATIVE_X))
+    }));
+}
+
+#[test]
+fn a_late_frame_over_a_window_leaves_a_press_with_the_bar() {
+    let (mut d, l) = desk();
+    publish_bar(&mut d, &l);
+    let late = frame_on_its_way(&mut d, &l);
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), [(NEW, 8, 1)]);
+    point(&mut d, 500, l.height - 10);
+    let routes = d.seat_input(&l, &batch(1, &[(BUTTON, 1, 1)]));
+    assert_eq!(buttons_of(&routes), [(BAR, 1)]);
+    ack(&mut d, late, true);
+    let routes = d.seat_input(&l, &at(1, T, &[(8, 0, 0)]));
+    assert_eq!(resets(&routes), [NEW]);
+    let routes = d.seat_input(&l, &batch(1, &[(BUTTON, 1, 0)]));
+    assert_eq!(buttons_of(&routes), [(BAR, 0)]);
+}
+
+#[test]
+fn the_window_behind_a_closed_launcher_gets_none_of_its_input() {
+    let (mut d, l) = three();
+    bind_launcher(&mut d);
+    let open = |d: &mut Desk| {
+        d.request_launcher(T).unwrap();
+        show_launcher(d, &l);
+    };
+    // The client withdraws its surface once it is no longer the chooser.
+    let close = |d: &mut Desk| {
+        assert!(!d.choosing(LAUNCHER));
+        d.detach_role(LAUNCHER);
+        assert!(d.focused(SIDE));
+        present(d, &l);
+    };
+    open(&mut d);
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), [(LAUNCHER, 8, 1)]);
+    d.seat_input(&l, &at(1, T, &tap(0x29)));
+    close(&mut d);
+    assert_eq!(feed(&mut d, &l, &[(8, 2, 0), (8, 0, 0)]), []);
+
+    // The launcher's own clicks need no grab. One that comes after Escape,
+    // before the surface is gone, takes it like that of any window.
+    open(&mut d);
+    let c = d
+        .scene
+        .unwrap()
+        .layers
+        .top()
+        .unwrap()
+        .image
+        .geometry
+        .content;
+    point(&mut d, c.x + 5, c.y + 5);
+    d.seat_input(&l, &at(1, T, &tap(0x29)));
+    let routes = d.seat_input(&l, &batch(1, &[(BUTTON, 1, 1)]));
+    assert_eq!(buttons_of(&routes), [(LAUNCHER, 1)]);
+    close(&mut d);
+    let routes = d.seat_input(&l, &batch(1, &[(BUTTON, 1, 0)]));
+    assert_eq!(buttons_of(&routes), []);
+
+    // A window that is not in front takes no key from the one that is.
+    assert_eq!(feed(&mut d, &l, &[(12, 1, 0)]), [(SIDE, 12, 1)]);
+    d.detach_role(OLD);
+    assert_eq!(feed(&mut d, &l, &[(12, 0, 0)]), [(SIDE, 12, 0)]);
 }

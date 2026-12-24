@@ -7,16 +7,19 @@
 //! or a shortcut that picks a window or a desktop ends the wait: the keys that
 //! waited are dropped, and the switcher's answer to the older choice is
 //! refused. Only a shortcut that leaves in front the very window the keys wait
-//! for changes nothing. Another Super+Tab drops them as well, and the keys
-//! after it wait for its own answer.
+//! for changes nothing. Another Super+Tab drops them when its choice is made,
+//! not when Tab goes down, and the keys after it wait for its own answer.
 //!
 //! The 65th key drops all of them. So do two seconds since the choice, a
-//! refused switch, the loss of the new window or of its focus, and a new seat
-//! epoch: what is typed around a lock screen or an admin box is not theirs.
+//! refused switch, the end of the switcher before its answer, the loss of the
+//! new window or of its focus, and a new seat epoch: what is typed around a
+//! lock screen or an admin box is not theirs.
 //!
 //! The protocol does not number the answers. They are counted, and a choice
 //! that has no answer after two seconds is forgotten at the next choice. If
 //! its answer still comes then, it is taken for the answer to that next one.
+//! The next choice's own answer then has nothing to be checked against, and is
+//! carried out even if the person has overruled that choice.
 use super::{controls::Controls, *};
 use crate::observe::Grants;
 use sumi_proto::{

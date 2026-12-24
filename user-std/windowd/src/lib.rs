@@ -181,6 +181,11 @@ impl Desk {
         self.detach_role(id);
     }
     fn detach_role(&mut self, id: u64) {
+        // What is down in it is not for the window behind.
+        if self.front() == Some(id) {
+            self.held = [0; 4];
+            self.grab = Grab::None;
+        }
         self.pointer.peers.remove(&id);
         if self.pointer.capture.is_some_and(|(target, _)| target == id) {
             self.pointer.capture = None;
@@ -358,12 +363,17 @@ impl Desk {
     /// but never deliver a key or click to an as-yet invisible recipient.
     /// Drop the matching grab or held keys too so a later repeat or break
     /// cannot disclose a press suppressed at the presentation boundary.
+    /// A late frame can cover the window in front after it saw a press. It
+    /// will not get the release either, so a reset lifts its keys and
+    /// buttons and frees its pointer. That also ends a drag from it, and
+    /// nothing is dropped.
     /// Only a switch by keyboard keeps its keys until then (kept.rs).
     pub fn seat_input(
         &mut self,
         layout: &AttachedDesktop,
         batch: &SeatInput,
     ) -> Vec<(u64, Routing)> {
+        let pressed = self.held != [0; 4] || matches!(self.grab, Grab::Client(_));
         let mut routes = self.input(layout, batch);
         for (id, route) in &mut routes {
             if self
@@ -379,6 +389,12 @@ impl Desk {
             if self.front() == Some(*id) {
                 self.held = [0; 4];
                 self.grab = Grab::None;
+                if pressed && self.focused(*id) {
+                    route.actions.push(Action::Focus(true));
+                    self.drag = None;
+                    // Not a full reset: the bar may hold a press of its own.
+                    self.pointer.mode = sumi_proto::window::FREE_POINTER;
+                }
             }
             if self.pointer.hover == Some(*id) {
                 self.pointer.hover = None;
