@@ -226,9 +226,16 @@ fn one_key_measures_only_the_changed_text() -> kami::Result<()> {
 
 /// Draws the scene, and returns the texts that were drawn and the work it took.
 fn show(scene: &mut Scene, scale: u8) -> kami::Result<(Vec<String>, sumi_ui::Work)> {
-    let (w, h) = (360 * u32::from(scale), 200 * u32::from(scale));
+    show_at(scene, (360, 200), scale)
+}
+fn show_at(
+    scene: &mut Scene,
+    (w, h): (u32, u32),
+    scale: u8,
+) -> kami::Result<(Vec<String>, sumi_ui::Work)> {
+    scene.update(w, h, scale)?;
+    let (w, h) = (w * u32::from(scale), h * u32::from(scale));
     let mut pixels = vec![0; (w * h) as usize];
-    scene.update(360, 200, scale)?;
     let format = sumi_gfx::Format::Opaque;
     let mut c = kami::Canvas::new(&mut pixels, w, h, w as usize, scale, format).unwrap();
     scene.paint(&mut c, true)?;
@@ -264,6 +271,158 @@ fn five_thousand_elements_open_scroll_and_take_typing() -> kami::Result<()> {
         assert!(drawn.contains(&"Button 2499".to_owned()));
         assert!(work.measured <= 2 && work.arranged <= 8, "{work:?}");
     }
+    Ok(())
+}
+/// The person sets the line of a split, not the name of a file.
+#[test]
+fn a_long_row_takes_no_room_from_what_is_beside_its_list() {
+    let names = ["a".to_owned(), "a long name ".repeat(40)];
+    for (alone, split) in [(true, true), (false, true), (true, false), (false, false)] {
+        let [short, long] = names.each_ref().map(|name| {
+            let (name, share) = (name.clone(), State::new(300));
+            let mut scene = Scene::new(move |_| {
+                let list = FileTree::new(vec![(1, name.clone())], State::new(vec![]).binding());
+                let list = list.key(1);
+                let first = if alone {
+                    list
+                } else {
+                    Column::new((Text::new("Files"), list))
+                };
+                let second = Drawing::new("Text", |_, _| {}).key(2);
+                if split {
+                    Split::at((first, second), share.binding()).key(9)
+                } else {
+                    Row::new((first, second)).key(9)
+                }
+            });
+            show(&mut scene, 1).unwrap();
+            let id = |scene: &Scene, key| scene.id(key).unwrap();
+            let bounds = |scene: &Scene| [1, 2].map(|k| scene.tree().bounds(id(scene, k)).unwrap());
+            let before = bounds(&scene);
+            if split {
+                // The line goes to the left too.
+                scene.focus(id(&scene, 9)).unwrap();
+                scene.key(0x50, 0, false);
+                show(&mut scene, 1).unwrap();
+                assert!(bounds(&scene)[0].w < before[0].w, "{alone}");
+            }
+            before
+        });
+        assert_eq!(long[1].x + long[1].w as i32, short[1].x + short[1].w as i32);
+        assert!(long[1].w >= 100, "{alone} {split} {long:?}");
+        if split {
+            assert_eq!(long, short, "{alone}")
+        }
+    }
+    // One that does not grow has no other way to say how wide it is.
+    let mut scene = Scene::new(move |_| {
+        let list = FileTree::new(vec![(1, names[1].clone())], State::new(vec![]).binding());
+        Row::new((list.grow(0).key(1), Drawing::new("Text", |_, _| {})))
+    });
+    show(&mut scene, 1).unwrap();
+    // To the edge of the window, which cuts it off.
+    assert_eq!(scene.tree().bounds(scene.id(1).unwrap()).unwrap().w, 360);
+}
+
+/// A file can have any name, and the name of a customer can come from anywhere.
+#[test]
+fn a_text_from_outside_never_ends_the_app() -> kami::Result<()> {
+    let long = "漢字 and é ".repeat(1_000);
+    let cut = format!("{}…", &long[..long.floor_char_boundary(1_021)]);
+    let marks = "a\u{202e}b\u{2066}c\u{200f}d\u{61c}e\u{2028}f\u{85}g\0h\u{7f}";
+    let names = [
+        ("two\nlines\r\n", "two\u{fffd}lines\u{fffd}\u{fffd}"),
+        (
+            marks,
+            "a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e\u{fffd}f\u{fffd}g\u{fffd}h\u{fffd}",
+        ),
+        (&long, &cut),
+        ("\n", "\u{fffd}"),
+        ("", ""),
+        // Neither of these is odd.
+        ("👩‍🔬 e\u{301} شهر", "👩‍🔬 e\u{301} شهر"),
+    ];
+    let full = |len| "x".repeat(len);
+    let ends = [
+        (full(1_024), full(1_024)),
+        (full(1_025), full(1_021) + "…"),
+        ("\n".repeat(1_024), "\u{fffd}".repeat(340) + "…"),
+    ];
+    let names = names.map(|(name, shown)| (name.to_owned(), shown.to_owned()));
+    for (name, shown) in names.into_iter().chain(ends) {
+        let picked = State::new(vec![]);
+        let pressed = State::new(false);
+        let (selection, press, text) = (picked.clone(), pressed.clone(), name.clone());
+        let mut scene = Scene::new(move |_| {
+            let (press, name) = (press.clone(), || text.clone());
+            let all: Vec<View> = vec![
+                Button::new(name(), move || press.set(true)).key(1),
+                FileTree::new(vec![(8, name()), (9, "b".into())], selection.binding())
+                    .label(name())
+                    .key(2),
+                Text::new(name()),
+                Text::status(name(), Status::Ok),
+                Checkbox::new(name(), State::new(false).binding()),
+                Radio::new(name(), 1, State::new(1).binding()),
+                Tab::new(3, name(), State::new(3).binding()),
+                Progress::new(1).label(name()),
+                Password::new(4, name()),
+                TextEditor::new(State::new("a".into()).binding()).label(name()),
+                Drawing::new(name(), |_, _| {}),
+                Row::new(Button::menu(name(), |m| {
+                    m.submenu(name(), |m| m.command(Command::Open))
+                }))
+                .label(name()),
+            ];
+            Column::new(all)
+        });
+        for scale in [1, 2] {
+            for size in [(16_000, 700), (20, 20)] {
+                show_at(&mut scene, size, scale)?;
+            }
+        }
+        let (drawn, _) = show_at(&mut scene, (360, 700), 1)?;
+        // The button, the row, two texts, two choices, the tab and the button of the menu.
+        let all = drawn.iter().filter(|text| **text == shown).count();
+        assert_eq!(all, 8, "{name:?}: {drawn:?}");
+        // The elements work as with any other name.
+        for key in [1, 2] {
+            let r = scene.tree().bounds(scene.id(key).unwrap()).unwrap();
+            for down in [true, false] {
+                scene.pointer(r.x + 5, r.y + 5, false, down)?
+            }
+            scene.update(360, 700, 1)?;
+        }
+        assert_eq!((pressed.get(), picked.get()), (true, vec![8]));
+        let window = kami::semantics::Surface {
+            session: 1,
+            generation: 1,
+            window: 1,
+        };
+        let told = scene.describe(window)?;
+        assert_eq!(told.check(), Ok(()));
+        let labels = told.nodes.iter().filter(|n| n.label == shown).count();
+        assert!(labels >= 10, "{name:?}: {labels}");
+    }
+    Ok(())
+}
+/// The name of a file in a menu, such as one that was open lately.
+#[test]
+fn a_menu_shows_a_text_from_outside() -> kami::Result<()> {
+    let mut scene = Scene::new(|_| {
+        Button::new("Open", || {}).key(1).context_menu(|m| {
+            ["a\nb", &"é".repeat(10_000), "\u{202e}c", " "]
+                .into_iter()
+                .fold(m, |m, name| m.submenu(name, |m| m.command(Command::Open)))
+        })
+    });
+    show(&mut scene, 1)?;
+    scene.focus(scene.id(1).unwrap())?;
+    assert!(scene.keyboard_menu());
+    show(&mut scene, 1)?;
+    let labels: Vec<_> = scene.menu_rows().into_iter().map(|row| row.label).collect();
+    let cut = "é".repeat(510) + "…";
+    assert_eq!(labels, ["a\u{fffd}b", &cut, "\u{fffd}c"]);
     Ok(())
 }
 
@@ -1037,6 +1196,128 @@ mod describing {
             assert_eq!(contents(&mut scene), before, "{i}");
         }
     }
+    /// What is around a private part works as ever, and that can be seen.
+    #[test]
+    fn a_scroll_area_shows_where_the_focus_in_a_private_part_is() {
+        let told = |hidden: bool| {
+            let mut scene = window((300, 200), move || {
+                let button = |i: u64| Button::new(format!("Margin {i}"), || {}).key(i);
+                let part = Column::new((1..=30).map(button).collect::<Vec<_>>());
+                let all = Scroll::new((Text::new("Order 1042"), part.private()));
+                let all = all.key(100).label("Page");
+                Column::new(if hidden { all.private() } else { all })
+            });
+            [1, 10, 30].map(|key| {
+                scene.focus(scene.id(key).unwrap()).unwrap();
+                describe(&mut scene)
+            })
+        };
+        let seen = told(false);
+        let at = seen.each_ref().map(|s| {
+            // Not even the area around it is said to have the focus.
+            assert!(s.nodes.iter().all(|n| !n.focused));
+            assert!(!format!("{s:?}").contains("Margin"));
+            assert_eq!(s.revision, 1);
+            node(s, "Page").position.unwrap().at
+        });
+        assert!(at[0] < at[1] && at[1] < at[2], "{at:?}");
+        // The remedy.
+        let seen = told(true);
+        assert!(seen.iter().all(|s| *s == seen[0]));
+    }
+    #[test]
+    fn a_state_that_a_private_part_shares_is_told_outside() {
+        let by = State::new(7);
+        let mut scene = window((300, 200), move || {
+            Column::new((
+                Radio::new("Paper", 7, by.binding()),
+                Radio::new("Card", 8, by.binding()).key(1).private(),
+            ))
+        });
+        let before = describe(&mut scene);
+        assert_eq!(node(&before, "Paper").states, state::CHECKED);
+        click(&mut scene, 1);
+        let after = describe(&mut scene);
+        assert_eq!(node(&after, "Paper").states, 0);
+        assert_eq!(after.revision, before.revision + 1);
+        assert_eq!(part(&after), part(&before));
+    }
+    #[test]
+    fn a_private_part_that_comes_or_goes_raises_the_revision() {
+        let shown = State::new(false);
+        let now = shown.clone();
+        let mut scene = window((300, 200), move || {
+            let mut all = vec![Text::new("Order 1042").key(1)];
+            if now.get() {
+                all.push(Text::new("Loss").key(2).private())
+            }
+            Column::new(all)
+        });
+        assert_eq!(describe(&mut scene).revision, 1);
+        for (yes, revision) in [(true, 2), (false, 3), (true, 4)] {
+            shown.set(yes);
+            assert_eq!(describe(&mut scene).revision, revision);
+            assert_eq!(describe(&mut scene).revision, revision);
+        }
+    }
+    #[test]
+    fn what_an_app_says_is_told_out_of_sight_too() {
+        let mut scene = window((300, 100), || {
+            Scroll::new((
+                Drawing::new("Map", |_, _| {}),
+                Column::new((0..30).map(|_| Text::new("x")).collect::<Vec<_>>()),
+                Text::new("North Paper")
+                    .describe("Who pays.")
+                    .thing(thing("1042")),
+                Text::status("Not paid", Status::Warn),
+                Progress::new(40).label("Printing"),
+            ))
+        });
+        let s = describe(&mut scene);
+        let hidden = |role| {
+            let mut all = s.nodes.iter().filter(|n| n.role == role);
+            let n = all.next_back().unwrap();
+            assert_eq!(n.bounds, None);
+            n
+        };
+        // Of the texts themselves only the length.
+        let status = hidden(Role::Text);
+        assert_eq!((status.label.as_str(), status.more), ("", 8));
+        assert_eq!(status.value.as_deref(), Some("warning"));
+        let paper = s.nodes.iter().find(|n| n.more == 11).unwrap();
+        assert_eq!((paper.label.as_str(), paper.bounds), ("", None));
+        assert_eq!(paper.description, "Who pays.");
+        assert_eq!(paper.thing, Some(thing("1042")));
+        let progress = hidden(Role::Progress);
+        assert_eq!(progress.label, "Printing");
+        assert_eq!(progress.value.as_deref(), Some("40%"));
+    }
+    /// A key means something only to the app, and to a reader that asks for something by it.
+    #[test]
+    fn a_key_is_for_the_reader_and_not_in_the_text() {
+        let mut scene = window((300, 300), || {
+            let rows = vec![(4_711, "Ink".into()), (4_712, "Paper".into())];
+            let weeks = Drawing::new("Weeks", |_, _| {}).shows(|| {
+                vec![Drawn {
+                    key: 4_713,
+                    label: "Week 1".into(),
+                    ..Drawn::default()
+                }]
+            });
+            Column::new((
+                FileTree::new(rows, State::new(vec![4_712]).binding()).key(4_714),
+                weeks,
+            ))
+        });
+        scene.focus(scene.id(4_714).unwrap()).unwrap();
+        let s = describe(&mut scene);
+        let keys: Vec<_> = s.nodes.iter().filter_map(|n| n.key).collect();
+        assert_eq!(keys, [4_711, 4_712, 4_713]);
+        assert!(matches!(&s.subject, Subject::Items { items, .. } if items[0].key == 4_712));
+        let text = printed("Shop", "Orders", &s);
+        assert!(text.head.contains("Paper") && text.contents.contains("Week 1"));
+        assert!(!(text.head + &text.contents).contains("471"));
+    }
     /// The numbers in a description count up. They must not count what is private.
     #[test]
     fn no_id_tells_how_much_is_private() {
@@ -1564,6 +1845,35 @@ mod describing {
             assert_eq!(describe(&mut scene), s);
         }
     }
+    /// The app says that it is nothing. So Kami does not look for something else either.
+    #[test]
+    fn an_empty_selection_of_the_app_is_no_subject() {
+        let says = State::new(None);
+        let now = says.clone();
+        let mut scene = window((300, 200), move || {
+            let now = now.clone();
+            let field = TextEditor::new(State::new("North".to_owned()).binding());
+            field.key(1).autofocus(true).subject(move || now.get())
+        });
+        scene.edit(Edit::SelectAll).unwrap();
+        assert_ne!(describe(&mut scene).subject, Subject::Nothing);
+        let items = Selected::Items {
+            key: 1,
+            total: 0,
+            items: vec![],
+        };
+        for empty in [text(1, ""), Some(items)] {
+            says.set(empty);
+            assert_eq!(describe(&mut scene).subject, Subject::Nothing);
+        }
+        // This one could not be given. That is not the same as nothing.
+        says.set(Some(Selected::Text {
+            key: 1,
+            total: 7,
+            text: String::new(),
+        }));
+        assert_ne!(describe(&mut scene).subject, Subject::Nothing);
+    }
     #[test]
     fn an_open_folder_stays_with_a_selection() {
         let picked = State::new(false);
@@ -1659,6 +1969,20 @@ mod describing {
         let names = ["1", "2", "3", "4", "5", "6", "7", "8"];
         assert!(refused(told("many", &names)));
         assert!(!refused(told("rename", &["name"])));
+        // For other arguments than these three a description has no word. An app cannot even have
+        // such a method.
+        for (kind, fits) in [
+            (Type::String, true),
+            (Type::Integer, true),
+            (Type::Boolean, true),
+            (Type::Unit, false),
+            (Type::Document, false),
+        ] {
+            let app = App::new("Shop").export(method("send", vec![kind]), |_| None);
+            let app = app.map(|app| app.window("Orders", |_| Text::new("x")));
+            let app = app.and_then(|app| app.command(told("send", &["what"])));
+            assert_eq!(app.is_ok(), fits, "{kind:?}");
+        }
         // Of two commands for one action a reader could not tell which is meant.
         let again = spec("shop.again", "B").explain("Does it.", Effect::Shows, false);
         let again = again.unwrap().argument("name").unwrap().exported("rename");
@@ -1749,6 +2073,35 @@ mod describing {
         let scene = app.scene().unwrap();
         scene.update(300, 400, 1).unwrap();
         assert!(describe(scene).commands[0].enabled);
+    }
+    /// The app may not say of a private part what can be done in it.
+    #[test]
+    fn a_command_that_only_a_private_part_takes_counts_as_possible() {
+        let mut app = with_paid(|| {
+            let part = Text::new("x").on_command(paid(), |_| panic!("nobody may ask"), |_| {});
+            Column::new((Text::new("Order"), Column::new(part).private()))
+        });
+        let scene = app.scene().unwrap();
+        scene.update(300, 200, 1).unwrap();
+        assert!(describe(scene).commands[0].enabled);
+    }
+    /// Its no counts, although another view would do it.
+    #[test]
+    fn what_is_selected_decides_whether_a_command_is_possible() {
+        for possible in [false, true] {
+            let mut app = with_paid(move || {
+                let list = FileTree::new(vec![(1, "Ink".into())], State::new(vec![1]).binding());
+                let other = Text::new("x").on_command(paid(), move |_| !possible, |_| {});
+                let list = list.on_command(paid(), move |_| possible, |_| {});
+                Column::new((other, list.key(1)))
+            });
+            let scene = app.scene().unwrap();
+            scene.update(300, 200, 1).unwrap();
+            // Before the list has had the focus, what is selected in it is not meant.
+            assert!(describe(scene).commands[0].enabled);
+            scene.focus(scene.id(1).unwrap()).unwrap();
+            assert_eq!(describe(scene).commands[0].enabled, possible);
+        }
     }
     /// Nothing is selected, so any view that can do it is enough.
     #[test]

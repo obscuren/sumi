@@ -191,12 +191,9 @@ impl Tree {
         self.mark(self.nodes[&id].clip);
         true
     }
-    /// Whether a press at a point is for a scroll bar or a divider, and not for the element there.
-    pub fn on_bar(&self, x: i32, y: i32) -> bool {
-        self.bar_at(x, y).is_some()
-    }
-    /// The scroll area, table or split whose bar or divider takes a press at a point.
-    fn bar_at(&self, x: i32, y: i32) -> Option<Id> {
+    /// The scroll area, table or split whose bar or divider takes a press at a point. Such a press
+    /// is not for the element there.
+    pub fn bar_at(&self, x: i32, y: i32) -> Option<Id> {
         let id = self.under(x, y)?;
         // On its own pixels each comes first. Beside a divider is mostly another element.
         if contains(self.nodes[&id].bar, x, y) {

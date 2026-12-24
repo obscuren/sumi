@@ -66,19 +66,28 @@ fn a_mistake_is_left_out_and_logged_once() {
     );
     let media = |n: &semantics::Node| n.thing.as_ref().is_some_and(|t| t.media.is_empty());
     assert!(s.nodes.iter().any(|n| n.label == "Ink" && media(n)));
-    let logged = [
+    let all = [
         "the thing of \"Ink\" is told without \"text\", which is no media type",
         "the thing of \"North\" with key 4 is left out: \"Order\\u{a}\" is no kind",
         "the thing of \"Weeks\" is left out: \"Order\\u{a}\" is no kind",
         "the thing of what is open is left out: \"Order\\u{a}\" is no kind",
         "what is selected is left out: the key 77 is not that of one element that may be told",
     ];
-    assert_eq!(scene.mistakes.iter().collect::<Vec<_>>(), logged);
-    // What was said is known, and gone once it is right.
+    assert_eq!(scene.logged, all);
+    // Asked again, also when the window was built again, it says nothing new.
+    scene.describe(WINDOW).unwrap();
+    scene.environment(scene.env.clone());
+    scene.describe(WINDOW).unwrap();
+    assert_eq!(scene.logged, all);
+    // Once it was right, it is a new mistake.
     wrong.set(false);
     let s = scene.describe(WINDOW).unwrap();
     assert!(matches!(s.subject, Subject::Items { total: 1, .. }));
-    assert!(scene.mistakes.iter().eq(&logged[..1]));
+    assert!(scene.mistakes.iter().eq(&all[..1]));
+    assert_eq!(scene.logged, all);
+    wrong.set(true);
+    scene.describe(WINDOW).unwrap();
+    assert_eq!(scene.logged, [&all[..], &all[1..]].concat());
 }
 #[test]
 fn a_wrong_surface_is_logged_as_that() {
@@ -138,7 +147,7 @@ fn more_mistakes_than_are_logged_at_once_are_heard_later() {
     scene.update(300, 200, 1).unwrap();
     for heard in [20, 40, 45, 45] {
         scene.describe(WINDOW).unwrap();
-        assert_eq!(scene.mistakes.len(), heard);
+        assert_eq!(scene.logged.len(), heard);
     }
 }
 /// The private one may be meant, and what the app says of it would be told as if it were open.

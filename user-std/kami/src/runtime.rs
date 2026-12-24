@@ -1,5 +1,7 @@
 mod background;
 pub use background::Background;
+#[cfg(test)]
+mod batches;
 #[cfg(any(test, target_os = "sumi"))]
 mod drag;
 #[cfg(test)]
@@ -223,7 +225,7 @@ impl App {
             Self {
                 extra: Some(Extra {
                     request,
-                    title: title.into(),
+                    title: view::caption(title.into()),
                     build: Box::new(build),
                 }),
                 ..self
@@ -240,7 +242,7 @@ impl App {
         title: impl Into<String>,
         build: impl Fn(&Environment) -> View + 'static,
     ) -> Self {
-        self.window = Some((title.into(), Scene::new(build)));
+        self.window = Some((view::caption(title.into()), Scene::new(build)));
         self
     }
     /// Register an application command before the first view evaluation. One that is
@@ -297,9 +299,16 @@ impl App {
     pub fn scene(&mut self) -> Option<&mut Scene> {
         self.window.as_mut().map(|(_, scene)| scene)
     }
+    /// The title that the main window opens with. The name of the app stands for an empty one.
+    fn title(&self) -> String {
+        let title = self.window.as_ref().map(|(title, _)| title.clone());
+        title
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| view::caption(self.name.clone()))
+    }
     pub fn run(self) -> Result<()> {
-        let (title, scene) = self.window.ok_or(Error::NoWindow)?;
-        let title = if title.is_empty() { self.name } else { title };
+        let title = self.title();
+        let (_, scene) = self.window.ok_or(Error::NoWindow)?;
         #[cfg(target_os = "sumi")]
         {
             run(
@@ -329,6 +338,9 @@ impl Scene {
         if self.closed || self.popup.is_some() {
             return false;
         }
+        if self.renew_to_type(|v| v.text_handler.is_some()).is_err() {
+            return false;
+        }
         let Some(view) = self.focused().and_then(|id| self.controls.views.get(&id)) else {
             return false;
         };
@@ -347,7 +359,24 @@ impl Scene {
         if self.closed {
             return;
         }
-        let shift = modifiers & mods::SHIFT != 0;
+        let (shift, ctrl) = (modifiers & mods::SHIFT != 0, modifiers & mods::CTRL != 0);
+        let edit = match code {
+            0x2a => Some(Edit::Backspace),
+            0x4c => Some(Edit::Delete),
+            0x50 => Some(Edit::Move(Direction::Left, shift)),
+            0x4f => Some(Edit::Move(Direction::Right, shift)),
+            0x4a => Some(Edit::Move(Direction::Home, shift)),
+            0x4d => Some(Edit::Move(Direction::End, shift)),
+            _ => None,
+        };
+        let ready = if edit.is_some() {
+            self.renew_to_type(|v| v.key_handler.is_some())
+        } else {
+            self.renew()
+        };
+        if ready.is_err() {
+            return;
+        }
         if self.popup.is_some() {
             use MenuKey::*;
             let key = match code {
@@ -379,17 +408,13 @@ impl Scene {
             self.redraw = true;
             return;
         }
-        if modifiers & mods::CTRL != 0 {
+        if ctrl {
             if !repeat {
                 let _ = self.shortcut(Shortcut {
                     key: code,
                     modifiers,
                 });
             }
-            return;
-        }
-        // Several keys may come before the next picture.
-        if self.place().is_err() {
             return;
         }
         let focus = self.focused().map(|id| (id, self.controls.views[&id].kind));
@@ -419,16 +444,10 @@ impl Scene {
                     _ => Step::Lines(-1),
                 });
             }
-            (0x28 | 0x2c, _) if !repeat => {
-                if self
-                    .focused()
-                    .is_some_and(|id| self.controls.views[&id].kind == Kind::MenuItem)
-                {
+            (0x28 | 0x2c, Some((id, kind))) if !repeat => {
+                if kind == Kind::MenuItem {
                     self.keyboard_menu();
-                } else if let Some(action) = self
-                    .focused()
-                    .and_then(|id| self.controls.views.get(&id)?.click.as_ref())
-                {
+                } else if let Some(action) = &self.controls.views[&id].click {
                     action()
                 }
             }
@@ -441,16 +460,9 @@ impl Scene {
                 }
             }
             _ => {
-                let edit = match code {
-                    0x2a => Edit::Backspace,
-                    0x4c => Edit::Delete,
-                    0x50 => Edit::Move(Direction::Left, shift),
-                    0x4f => Edit::Move(Direction::Right, shift),
-                    0x4a => Edit::Move(Direction::Home, shift),
-                    0x4d => Edit::Move(Direction::End, shift),
-                    _ => return,
-                };
-                let _ = self.edit(edit);
+                if let Some(edit) = edit {
+                    let _ = self.edit(edit);
+                }
             }
         }
     }
@@ -1779,6 +1791,12 @@ impl Scene {
         use sumi_proto::window::{BUTTON, COMMIT_TEXT, KEY, MOTION, PREEDIT, SCROLL};
         // As in the terminal.
         const WHEEL_LINES: i32 = 3;
+        // A person presses what the last picture shows, whatever the input before that changes.
+        let look = |e: &sumi_proto::window::LocalInput| {
+            let (x, y) = e.position.filter(|_| e.kind == BUTTON)?;
+            Some(self.look(x, y))
+        };
+        let seen: Vec<_> = events.iter().map(look).collect();
         let mut edits = edits.into_iter().peekable();
         for (i, e) in events.into_iter().enumerate() {
             if let Some(edit) = edits.next_if(|edit| usize::from(edit.index) == i) {
@@ -1808,8 +1826,10 @@ impl Scene {
             }
             match (e.kind, e.position) {
                 (KEY, _) if e.value > 0 => self.key(e.code, e.mods, e.value != 1),
-                (BUTTON, Some((x, y))) if matches!(e.code, 1 | 2) => {
-                    self.pointer_with(x, y, e.code == 2, e.value != 0, e.mods)?
+                (BUTTON, _) if matches!(e.code, 1 | 2) => {
+                    if let Some(seen) = &seen[i] {
+                        self.button(seen, e.code == 2, e.value != 0, e.mods)?
+                    }
                 }
                 (MOTION, Some((x, y))) if e.code == SCROLL => {
                     self.wheel(x, y, e.value.saturating_mul(WHEEL_LINES))?
@@ -1887,15 +1907,15 @@ fn the_wheel_reaches_the_scene() {
     assert!(scene.update(300, 200, 1).unwrap());
     let turn = y(&scene);
     assert!((-75..-45).contains(&turn), "{turn}");
-    // Turns and a click may come at once, and the click means the row that is there by then.
+    // Turns and a click may come at once, and the click means the row that was in the picture.
+    let mut rows = (1..=50).map(|i| (i, scene.tree.bounds(scene.id(i).unwrap()).unwrap()));
+    let seen = rows.find(|(_, r)| (r.y..r.y + r.h as i32).contains(&100));
     let press = [event(BUTTON, 1, 1), event(BUTTON, 1, 0)];
     let events = [wheel(1), wheel(2)].into_iter().chain(press);
     scene.dispatch_input(events.collect(), vec![]).unwrap();
     scene.update(300, 200, 1).unwrap();
     assert_eq!(y(&scene), 4 * turn);
-    let row = clicked.get().unwrap();
-    let r = scene.tree.bounds(scene.id(row).unwrap()).unwrap();
-    assert!((r.y..r.y + r.h as i32).contains(&100), "{row} at {r:?}");
+    assert_eq!(clicked.get(), Some(seen.unwrap().0));
     // Up, and at the top there is nothing to draw again.
     scene.dispatch_input(vec![wheel(-9)], vec![]).unwrap();
     assert!(scene.update(300, 200, 1).unwrap());
@@ -2096,4 +2116,29 @@ fn revoked_window_does_not_depend_on_a_destroy_reply() {
         retire_window(sink.clone(), false, destroy),
         Err(Error::Platform(sumi_proto::UNAVAILABLE))
     ));
+}
+
+/// The title goes to windowd as it is, and it takes no more than this.
+#[test]
+fn a_title_from_outside_does_not_stop_the_app() {
+    use sumi_proto::window::{CreateSurface, NORMAL, title_char};
+    for (name, shown) in [
+        ("two\nlines\u{202e}", "twolines".to_owned()),
+        (&"é".repeat(100), "é".repeat(64)),
+        ("Orders", "Orders".into()),
+        // The name of the app stands for this one, and that can be as odd.
+        ("\n", format!("Shop{}", "é".repeat(62))),
+    ] {
+        let app = App::new(format!("Sh\nop{}", "é".repeat(100))).window(name, |_| Text::new("x"));
+        let title = app.title();
+        assert_eq!(title, shown);
+        assert!(title.chars().all(title_char));
+        let ask = CreateSurface {
+            role: NORMAL,
+            width: 400,
+            height: 200,
+            title,
+        };
+        assert!(ask.encode(&mut [0; 512]).is_ok());
+    }
 }

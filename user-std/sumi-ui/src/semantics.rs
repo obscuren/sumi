@@ -725,11 +725,10 @@ impl Tree {
 }
 impl Tree {
     /// An application may give a custom canvas an accessible name and
-    /// implement its press handler, or leave it unnamed and passive.
+    /// implement its press handler, or leave it unnamed and passive. The label is changed as in
+    /// [`one_line`](super::one_line).
     pub fn set_label(&mut self, id: Id, label: &str) -> Result<()> {
-        if label.len() > 1024 || label.chars().any(char::is_control) {
-            return Err(Error::Invalid);
-        }
+        let label = super::one_line(label);
         let n = self.nodes.get_mut(&id).ok_or(Error::Stale)?;
         if *n.label != *label {
             n.label = label.into();

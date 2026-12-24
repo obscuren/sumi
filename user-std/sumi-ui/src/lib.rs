@@ -19,6 +19,7 @@ pub mod table;
 mod texts;
 pub use edit::{Direction, Edit};
 pub use scrollbar::Step;
+pub use texts::one_line;
 #[cfg(test)]
 mod tests;
 pub type Id = u64;
@@ -226,8 +227,9 @@ impl Node {
     fn has_bar(&self) -> bool {
         self.bar.w > 0 && self.bar.h > 0
     }
+    /// The text of an element on one line, see [`one_line`].
     pub fn label(mut self, text: &str) -> Self {
-        self.label = text.into();
+        self.label = one_line(text).into();
         self
     }
     pub fn min(mut self, w: u32, h: u32) -> Self {
@@ -280,11 +282,7 @@ impl Node {
         if self.id == 0 {
             return Err(Error::Identity);
         }
-        if self.label.len() > 1024
-            || self.label.chars().any(char::is_control)
-            || self.min.w > MAX_SIZE
-            || self.min.h > MAX_SIZE
-        {
+        if self.min.w > MAX_SIZE || self.min.h > MAX_SIZE {
             return Err(Error::Limit);
         }
         match self.kind {
@@ -626,8 +624,17 @@ impl Tree {
         if self.press_bar(x, y) {
             return;
         }
+        match self.hit(x, y) {
+            Some(id) => self.press_on(id, x, y),
+            None => self.reset(),
+        }
+    }
+    /// Press the element that a person saw at a point. It can be at another place by now.
+    pub fn press_on(&mut self, mut id: Id, x: i32, y: i32) {
         self.reset();
-        let Some(mut id) = self.hit(x, y) else { return };
+        if !self.active(id) {
+            return;
+        }
         if !self.nodes[&id].focusable() {
             // A click on a text in a scroll area is for the area.
             let mut around = std::iter::successors(Some(id), |id| self.nodes[id].parent);
@@ -642,11 +649,15 @@ impl Tree {
         }
     }
     pub fn release(&mut self, x: i32, y: i32) -> Option<Id> {
+        self.release_on(self.hit(x, y), x, y)
+    }
+    /// The button goes up over the element that a person saw at a point.
+    pub fn release_on(&mut self, on: Option<Id>, x: i32, y: i32) -> Option<Id> {
         self.let_go();
         let row = self.pressed_row.take();
         let old = self.pressed.or(row.as_ref().map(|press| press.list))?;
         self.reset();
-        if self.hit(x, y) != Some(old) {
+        if on != Some(old) {
             return None;
         }
         let n = &self.nodes[&old];

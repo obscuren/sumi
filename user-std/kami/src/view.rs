@@ -1,4 +1,4 @@
-use super::*;
+use super::{state::same, *};
 /// An immutable snapshot of one selection. Rich data is opaque and must
 /// represent the same selection as the plain fallback.
 #[derive(PartialEq, Eq)]
@@ -113,16 +113,20 @@ pub struct View {
     pub(crate) private: bool,
     pub(crate) said: Option<Box<describe::Said>>,
 }
+/// A title as windowd takes it. A longer one, or one with other characters, is an error there, and
+/// then there is no window.
+pub(crate) fn caption(mut title: String) -> String {
+    use sumi_proto::window::{MAX_TITLE_BYTES, title_char};
+    title.retain(title_char);
+    title.truncate(title.floor_char_boundary(MAX_TITLE_BYTES));
+    title
+}
 impl View {
     /// On the root view, update the window caption. Omitting this modifier
     /// leaves the previous caption in place. Titles may be visible to desktop
     /// observers. Keep private paths and document contents out of them.
     pub fn window_title(mut self, title: impl Into<String>) -> Self {
-        use sumi_proto::window::{MAX_TITLE_BYTES, title_char};
-        let mut title = title.into();
-        title.retain(title_char);
-        title.truncate(title.floor_char_boundary(MAX_TITLE_BYTES));
-        self.window_title = Some(title);
+        self.window_title = Some(caption(title.into()));
         self
     }
 
@@ -172,10 +176,18 @@ impl View {
         self.latched = value;
         self
     }
+    /// Tell this element from the others in the same parent. Kami then knows it also at another place
+    /// or with another name. Give a key to each row that stands for something, such as the id of an
+    /// order: without one, a click that comes just after the row went is for the next row, which is
+    /// at its place by then.
     pub fn key(mut self, id: Id) -> Self {
         self.key = Some(id);
         self
     }
+    /// The text on this element, or its name if it shows something else. It may come from outside,
+    /// such as the name of a file, and is shown on one line: control characters and marks for the
+    /// direction of text become `�`, and more than 1,024 bytes end in `…`. The same goes for the
+    /// texts that elements are made with, for the rows of a list and for the names in a menu.
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = label.into();
         self
@@ -321,13 +333,7 @@ impl View {
         self
     }
     pub(crate) fn compatible(&self, old: &Self) -> bool {
-        self.kind == old.kind
-            && self.tab == old.tab
-            && match (&self.field, &old.field) {
-                (Some(a), Some(b)) => a.same(b),
-                (None, None) => true,
-                _ => false,
-            }
+        self.kind == old.kind && self.tab == old.tab && same(&self.field, &old.field)
     }
 }
 pub trait Children {

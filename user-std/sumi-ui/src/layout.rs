@@ -151,9 +151,18 @@ impl Tree {
             if matches!(n.kind, Kind::Menu | Kind::List) {
                 // Every text of a face is equally high.
                 n.line_height = h + 2 * gap;
+                // One that may grow asks for little, and gets what is left. If it asked for its
+                // longest row, a long name would push away what is beside it, also in a split that
+                // a person set. In a column its width is that of the column, or this little one if
+                // the column does not grow. One with `grow(0)` asks for its longest row.
+                let most = if n.grow > 0 {
+                    4 * n.line_height
+                } else {
+                    MAX_SIZE
+                };
                 for (_, label) in &mut n.rows {
                     let w = texts.size(face, label)?.w.div_ceil(scale);
-                    size.w = size.w.max(w + 4 * gap).min(MAX_SIZE)
+                    size.w = size.w.max((w + 4 * gap).min(most))
                 }
                 size.h = size.h.max(n.line_height * n.rows.len().min(8) as u32);
             }

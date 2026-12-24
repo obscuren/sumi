@@ -280,6 +280,12 @@ fn after_a_drop_only_a_row_that_did_not_move_is_sure() {
     t.picture_sent();
     t.picture_ended(false);
     assert_eq!(t.row_at(2, 9, place(&t, 2)), Some(3));
+    // It can be on screen all the same, and what is painted after it is not yet.
+    let turned: Vec<Id> = (1..=30).rev().collect();
+    change(&mut t, true, &turned, &s);
+    paint(&t, &s, 1, true);
+    let y = place(&t, 2);
+    assert_eq!(click(&mut t, y), Some(3));
 }
 #[test]
 fn a_click_counts_if_a_picture_comes_between_press_and_release() {

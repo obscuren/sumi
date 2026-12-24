@@ -183,6 +183,41 @@ fn nesting_and_sizes_have_finite_limits() {
     );
 }
 #[test]
+fn every_text_on_one_line_can_be_shown() {
+    for (text, shown) in [
+        ("a\nb\u{202e}".to_owned(), "a\u{fffd}b\u{fffd}".to_owned()),
+        ("é".repeat(512), "é".repeat(512)),
+        ("é".repeat(513), "é".repeat(510) + "…"),
+    ] {
+        assert_eq!(one_line(&text), shown);
+        let mut t = Tree::new(1, Kind::Column).unwrap();
+        t.add(1, Node::new(2, Kind::List).label(&text)).unwrap();
+        t.add(1, Node::new(3, Kind::Button)).unwrap();
+        t.items(2, &[(1, &text)]).unwrap();
+        t.set_label(3, &text).unwrap();
+        assert_eq!([2, 3].map(|id| &*t.nodes[&id].label), [&*shown; 2]);
+        assert_eq!(&*t.nodes[&2].rows[0].1, shown);
+        t.layout(300, 200, 1, &Appearance::new(1).snapshot())
+            .unwrap();
+        // It is the same label, so nothing has to be done.
+        t.set_label(3, &text).unwrap();
+        assert!(!t.needs_layout);
+    }
+}
+#[test]
+fn an_element_that_was_seen_is_pressed_where_it_is_now() {
+    let mut t = tree();
+    let nowhere = (900, 900);
+    t.press_on(3, nowhere.0, nowhere.1);
+    assert_eq!(t.focused(), Some(3));
+    assert_eq!(t.release_on(Some(3), nowhere.0, nowhere.1), Some(3));
+    t.press_on(3, nowhere.0, nowhere.1);
+    assert_eq!(t.release_on(Some(4), nowhere.0, nowhere.1), None);
+    // One that has gone.
+    t.press_on(99, 5, 5);
+    assert_eq!((t.focused(), t.release_on(Some(99), 5, 5)), (Some(3), None));
+}
+#[test]
 fn hit_testing_preserves_clips_and_focus_order() {
     let mut t = tree();
     let p = t.bounds(3).unwrap();

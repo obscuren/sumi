@@ -4,6 +4,45 @@ use std::{borrow::Cow, mem};
 use sumi_gfx::text::{self, Face, Line};
 use unicode_segmentation::UnicodeSegmentation;
 
+/// How many bytes of a text on one line are used.
+const LINE: usize = 1024;
+/// Not `char::is_control` alone: a mark for the direction would turn the text around it, so that a
+/// name reads as another one, and a separator ends the line.
+fn is_odd(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
+        || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+/// A text of at most `limit` bytes that can be drawn, and how many bytes were left out.
+pub(super) fn clean<'a>(text: impl Into<Cow<'a, str>>, limit: usize) -> (Cow<'a, str>, u64) {
+    let text = text.into();
+    if text.len() <= limit && !text.chars().any(is_odd) {
+        return (text, 0);
+    }
+    let mut out = String::new();
+    for (at, c) in text.char_indices() {
+        let c = if is_odd(c) { '\u{fffd}' } else { c };
+        if out.len() + c.len_utf8() > limit {
+            return (out.into(), (text.len() - at) as u64);
+        }
+        out.push(c)
+    }
+    (out.into(), 0)
+}
+/// A text as it is shown on one line. It can come from anywhere, such as the name of a file, so
+/// there is one for every text: control characters and marks for the direction of text show as `�`,
+/// and of more than 1,024 bytes the end is left out, with `…` in its place.
+///
+/// ```
+/// assert_eq!(sumi_ui::one_line("a\nb"), "a\u{fffd}b");
+/// ```
+pub fn one_line(text: &str) -> Cow<'_, str> {
+    let (all, 0) = clean(text, LINE) else {
+        let (start, _) = clean(text, LINE - '…'.len_utf8());
+        return (start.into_owned() + "…").into();
+    };
+    all
+}
 /// The sizes of text in the theme, and the scale of the screen.
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(super) struct Style {

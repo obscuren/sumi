@@ -5,6 +5,7 @@
 //! once. Painting and describing use what was read then, so both show the same.
 use super::{
     layout::{beside_bar, clip, distribute, place},
+    texts::clean,
     *,
 };
 use crate::semantics::Thing;
@@ -270,28 +271,6 @@ pub(super) struct Table {
     /// What was read of the rows on screen. A layout fills it if there is none.
     pub shown: Option<Vec<Shown>>,
 }
-/// Not `char::is_control` alone: a mark for the direction would turn the text around it, so that a
-/// name reads as another one, and a separator ends the line.
-fn is_odd(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
-        || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-}
-/// A text of at most `limit` bytes that can be drawn, and how many bytes were left out.
-fn clean(text: String, limit: usize) -> (String, u64) {
-    if text.len() <= limit && !text.chars().any(is_odd) {
-        return (text, 0);
-    }
-    let mut out = String::new();
-    for (at, c) in text.char_indices() {
-        let c = if is_odd(c) { '\u{fffd}' } else { c };
-        if out.len() + c.len_utf8() > limit {
-            return (out, (text.len() - at) as u64);
-        }
-        out.push(c)
-    }
-    (out, 0)
-}
 /// The nearest place to `scroll` where all from `start` can be seen, in a view of this size.
 pub(super) fn into_view(scroll: u32, start: u32, size: u32, view: u32) -> u32 {
     scroll.clamp(
@@ -328,7 +307,7 @@ impl Table {
         let cells = self.columns.iter().map(|_| {
             let (text, cut) = clean(cells.next().unwrap_or_default(), CELL);
             more += cut;
-            text
+            text.into_owned()
         });
         Shown {
             at,
@@ -538,7 +517,7 @@ impl Tree {
             return Err(Error::Limit);
         }
         let columns = columns.into_iter().map(|c| Column {
-            name: clean(c.name, NAME).0,
+            name: clean(c.name, NAME).0.into_owned(),
             ..c
         });
         let mut t = Table {

@@ -329,7 +329,7 @@ fn logout_discard_waits_for_commit_and_can_be_aborted() {
 }
 
 #[test]
-fn quit_second_prompt_defaults_to_cancel_and_ignores_duplicate_discard() {
+fn a_second_return_does_not_discard_the_second_file() {
     let (ui, mut scene) = launch();
     let vote = Rc::new(RefCell::new(None));
     let out = vote.clone();
@@ -346,12 +346,11 @@ fn quit_second_prompt_defaults_to_cancel_and_ignores_duplicate_discard() {
     scene.update(800, 600, 1).unwrap();
     scene.key(0x2b, mods::SHIFT, false);
     scene.key(0x28, 0, false);
-    scene.key(0x28, 0, false);
     assert_eq!(*vote.borrow(), None);
-    assert_eq!(ui.model.borrow().buffer().text(), "second");
-    scene.update(800, 600, 1).unwrap();
+    // It comes before the next prompt is on screen, and "Cancel" has the focus there.
     scene.key(0x28, 0, false);
     assert_eq!(*vote.borrow(), Some(false));
+    assert_eq!(ui.model.borrow().buffer().text(), "second");
     assert_eq!(ui.model.borrow().tabs.keys().len(), 2);
 }
 

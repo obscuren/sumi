@@ -1,10 +1,10 @@
 use super::*;
 use sumi_proto::{
     screen::mods,
-    window::{BUTTON, LocalInput, MOTION, SCROLL},
+    window::{BUTTON, COMMIT_TEXT, KEY, LocalInput, MOTION, SCROLL},
 };
 
-fn event(kind: u16, code: u16, value: i32, at: (i32, i32)) -> LocalInput {
+pub(super) fn event(kind: u16, code: u16, value: i32, at: (i32, i32)) -> LocalInput {
     LocalInput {
         time_ns: 1,
         kind,
@@ -15,7 +15,7 @@ fn event(kind: u16, code: u16, value: i32, at: (i32, i32)) -> LocalInput {
     }
 }
 /// What the runtime does with a batch of input: it looks for a text drag, then the scene gets it.
-fn receive(scene: &mut Scene, events: Vec<LocalInput>) -> Option<drag::Source> {
+pub(super) fn receive(scene: &mut Scene, events: Vec<LocalInput>) -> Option<drag::Source> {
     let mut source = None;
     if exchange_press(&events).is_some() && scene.popup.is_none() {
         source = drag::Source::pressed(scene, &events);
@@ -72,15 +72,15 @@ fn only_a_plain_press_that_is_still_held_starts_a_text_drag() {
     }
 }
 
-struct Dice(u64);
+pub(super) struct Dice(pub(super) u64);
 impl Dice {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 % n as u64) as usize
     }
-    fn one<T: Copy>(&mut self, of: &[T]) -> T {
+    pub(super) fn one<T: Copy>(&mut self, of: &[T]) -> T {
         of[self.below(of.len())]
     }
 }
@@ -210,7 +210,7 @@ fn a_pointer_anywhere_never_ends_the_app() {
 }
 
 /// Paint a picture and let it come on screen.
-fn show_at(scene: &mut Scene, high: u32) {
+pub(super) fn show_at(scene: &mut Scene, high: u32) {
     assert!(scene.update(300, high, 1).is_ok());
     let mut pixels = vec![0; 300 * high as usize];
     let format = sumi_gfx::Format::Opaque;
@@ -219,7 +219,7 @@ fn show_at(scene: &mut Scene, high: u32) {
     scene.tree.picture_sent();
     scene.tree.picture_ended(true)
 }
-fn show(scene: &mut Scene) {
+pub(super) fn show(scene: &mut Scene) {
     show_at(scene, 200)
 }
 /// The app reads its files again while the last picture is still on screen.
@@ -303,26 +303,26 @@ fn a_click_in_a_list_is_for_the_row_on_screen() {
     }
 }
 #[test]
-fn a_menu_of_a_button_is_called_off_by_another_window() {
-    let label = State::new("Go".to_owned());
-    let text = label.clone();
-    let mut scene = Scene::new(move |_| {
-        Button::new(text.get(), || {})
-            .context_menu(|m| m.command(Command::SelectAll))
-            .key(7)
-    });
-    scene.update(300, 200, 1).unwrap();
-    let r = scene.tree.bounds(scene.id(7).unwrap()).unwrap();
-    for changes in [false, true] {
-        let press = |down| vec![event(BUTTON, 2, down, (r.x + 5, r.y + 5))];
-        receive(&mut scene, press(1));
-        if changes {
-            label.set("Stop".into());
-            scene.update(300, 200, 1).unwrap();
+fn a_menu_of_a_button_without_a_key_is_called_off_by_another_window() {
+    for key in [false, true] {
+        let label = State::new("Go".to_owned());
+        let text = label.clone();
+        let mut scene = Scene::new(move |_| {
+            let go = Button::new(text.get(), || {}).context_menu(|m| m.command(Command::SelectAll));
+            Column::new(if key { go.key(7) } else { go })
+        });
+        scene.update(300, 200, 1).unwrap();
+        for changes in [false, true] {
+            let press = |down| vec![event(BUTTON, 2, down, (5, 5))];
+            receive(&mut scene, press(1));
+            if changes {
+                label.set("Stop".into());
+                scene.update(300, 200, 1).unwrap();
+            }
+            receive(&mut scene, press(0));
+            assert_eq!(scene.popup.is_some(), key || !changes);
+            scene.dismiss();
         }
-        receive(&mut scene, press(0));
-        assert_eq!(scene.popup.is_some(), !changes);
-        scene.dismiss();
     }
 }
 #[test]
@@ -402,6 +402,43 @@ fn a_row_stays_under_the_pointer_while_its_menu_is_open() {
         }
     }
 }
+/// Unlike the menu, a click with the first button brings a row into view that is cut off. That is so
+/// too if a shortcut has made another window before it.
+#[test]
+fn a_click_brings_a_row_into_view() {
+    let mut moved = [0, 0];
+    for high in 196..224 {
+        for later in [false, true] {
+            let picked = State::new(vec![]);
+            let selection = picked.clone();
+            let mut scene = Scene::new(move |_| {
+                let files = (1..=60).map(|i| (i, format!("File {i}"))).collect();
+                FileTree::new(files, selection.binding()).key(7)
+            });
+            show_at(&mut scene, high);
+            let list = scene.id(7).unwrap();
+            let at = (9, high as i32 - 1);
+            let row = scene.tree.row_at(list, at.0, at.1).unwrap();
+            let mut click = [1, 0].map(|down| event(BUTTON, 1, down, at)).to_vec();
+            if later {
+                picked.set(vec![2]);
+                let save = LocalInput {
+                    mods: 2,
+                    ..event(KEY, 22, 1, (0, 0))
+                };
+                click.insert(0, save)
+            }
+            receive(&mut scene, click);
+            show_at(&mut scene, high);
+            assert_eq!(picked.get(), [row]);
+            // What was cut off has gone up.
+            let first = scene.tree.row_at(list, 9, 1);
+            moved[usize::from(later)] += usize::from(first != Some(1));
+        }
+    }
+    assert!(moved[0] > 0);
+    assert_eq!(moved[0], moved[1]);
+}
 /// The desktop sends together what comes between two pictures.
 #[test]
 fn a_menu_opens_right_after_a_click_with_the_other_button() {
@@ -420,13 +457,20 @@ fn a_menu_opens_right_after_a_click_with_the_other_button() {
             })
             .context_menu(|m| m.command(Command::SelectAll))
             .key(8),
+            Button::new("Again", {
+                let clicked = count.clone();
+                move || clicked.set(clicked.get() + 1)
+            })
+            .context_menu(|m| m.command(Command::SelectAll))
+            .key(6),
             FileTree::new(files, selection.binding())
                 .context_menu(|m| m.command(Command::SelectAll))
                 .key(7),
         ))
     });
     show(&mut scene);
-    let [button, list] = [8, 7].map(|key| scene.tree.bounds(scene.id(key).unwrap()).unwrap());
+    let [button, again, list] =
+        [8, 6, 7].map(|key| scene.tree.bounds(scene.id(key).unwrap()).unwrap());
     let line = 20;
     let on = |r: sumi_gfx::Rect, down| (r.x + 5, r.y + 5 + down);
     let batch = |left, right| {
@@ -444,9 +488,13 @@ fn a_menu_opens_right_after_a_click_with_the_other_button() {
         assert!(scene.popup.is_some(), "{down}");
         scene.dismiss();
     }
-    // A button that changes at the click.
-    receive(&mut scene, batch(on(button, 0), on(button, 0)));
+    // With the same key it is the same button, whatever the click changed.
+    receive(&mut scene, batch(on(again, 0), on(again, 0)));
     assert_eq!(clicks.get(), 1);
+    assert!(scene.popup.is_some());
+    scene.dismiss();
+    receive(&mut scene, batch(on(button, 0), on(button, 0)));
+    assert_eq!(clicks.get(), 2);
     assert!(scene.popup.is_some());
     scene.dismiss();
     // The left one took this file away, so there is no menu for it.
@@ -457,4 +505,215 @@ fn a_menu_opens_right_after_a_click_with_the_other_button() {
     assert!(scene.popup.is_none());
     // But what the click changed is still to be drawn.
     assert!(scene.update(300, 200, 1).unwrap());
+}
+/// What came just before in the same batch changed something, so a new window is due.
+#[test]
+fn a_menu_opens_in_the_window_that_is_due() {
+    let key = |code| LocalInput {
+        position: None,
+        ..event(KEY, code, 1, (0, 0))
+    };
+    const DOWN: u16 = 0x51;
+    const MENU: u16 = 0x65;
+    const ENTER: u16 = 0x28;
+    let picked = State::new(vec![]);
+    let note = State::new(String::new());
+    let opened = Rc::new(Cell::new(None));
+    let (selection, text, last) = (picked.clone(), note.clone(), opened.clone());
+    let mut scene = Scene::new(move |_| {
+        let files = (1..=30).map(|i| (i, format!("File {i}"))).collect();
+        let last = last.clone();
+        let files = FileTree::new(files, selection.binding())
+            .on_command(Command::Open, |_| true, move |item| last.set(item))
+            .context_menu(|m| m.command(Command::Open));
+        let note = TextEditor::new(text.binding());
+        let mut all = vec![note.key(9)];
+        // One file closes the list, with one there is no menu bar, and with one it is lower.
+        if selection.get() != [2] {
+            all.push(files.key(7))
+        }
+        if selection.get() != [3] {
+            let file = MenuBar::item("File", |m| m.command(Command::Open)).key(8);
+            all.insert(0, MenuBar::new(file).grow(0).key(6))
+        }
+        if selection.get() == [4] {
+            all.insert(0, Text::new("Read only"))
+        }
+        Column::new(all)
+    });
+    show(&mut scene);
+    let bounds = |scene: &Scene, key| scene.tree.bounds(scene.id(key).unwrap()).unwrap();
+    let click = |at| [1, 0].map(|down| event(BUTTON, 1, down, at)).to_vec();
+    for row in 1..=5 {
+        picked.set(vec![]);
+        show(&mut scene);
+        let list = scene.id(7).unwrap();
+        let r = bounds(&scene, 7);
+        let mut down = r.y..r.y + r.h as i32;
+        let y = down.find(|y| scene.tree.row_at(list, 9, *y) == Some(row));
+        let bar = bounds(&scene, 8);
+        let clicks = [(9, y.unwrap() + 2), (bar.x + 5, bar.y + 5)].map(click);
+        receive(&mut scene, clicks.concat());
+        assert_eq!(picked.get(), [row]);
+        // The bar can be at another place by now, or be gone.
+        assert_eq!(scene.popup.is_some(), row != 3, "{row}");
+        if row == 3 {
+            continue;
+        }
+        // It is still open in the next picture, and at its button.
+        show(&mut scene);
+        assert!(scene.popup.is_some(), "{row}");
+        let bar = bounds(&scene, 8);
+        receive(&mut scene, click((bar.x + 1, bar.y + bar.h as i32 + 1)));
+        // It is for the row that was clicked, unless that closed the list.
+        assert_eq!(opened.take(), Some(row).filter(|row| *row != 2));
+        scene.dismiss()
+    }
+    // An arrow key while the button is held. The menu is for the list that had the focus, unless the
+    // key closed that.
+    for (from, opens) in [(1, false), (4, true)] {
+        picked.set(vec![from]);
+        show(&mut scene);
+        let list = scene.id(7).unwrap();
+        scene.focus(list).unwrap();
+        assert!(scene.tree.choose_row(list, from));
+        let bar = bounds(&scene, 8);
+        let mut held = click((bar.x + 5, bar.y + 5));
+        held.insert(1, key(DOWN));
+        receive(&mut scene, held);
+        assert_eq!(picked.get(), [from + 1]);
+        assert_eq!(scene.popup.is_some(), opens);
+        scene.dismiss()
+    }
+    // The menu is for the row that the arrow key went to, and all of it can be one batch.
+    picked.set(vec![5]);
+    show(&mut scene);
+    receive(&mut scene, vec![key(DOWN), key(MENU)]);
+    assert_eq!(picked.get(), [6]);
+    show(&mut scene);
+    assert!(scene.popup.is_some());
+    scene.dismiss();
+    receive(&mut scene, vec![key(DOWN), key(MENU), key(ENTER)]);
+    assert_eq!(opened.take(), Some(7));
+    // After typing it opens at the caret.
+    scene.focus(scene.id(9).unwrap()).unwrap();
+    show(&mut scene);
+    let edits = vec![sumi_proto::window::Edit {
+        index: 0,
+        kind: COMMIT_TEXT,
+        text: "note".into(),
+    }];
+    scene
+        .dispatch_input(vec![key(4), key(MENU)], edits)
+        .unwrap();
+    assert_eq!(note.get(), "note");
+    show(&mut scene);
+    let caret = scene.tree.caret_x(scene.id(9).unwrap(), &scene.env);
+    let field = bounds(&scene, 9);
+    // The first of it is Undo.
+    let below = (caret.unwrap(), field.y + field.h as i32 + 1);
+    receive(&mut scene, click(below));
+    assert_eq!(note.get(), "");
+}
+/// A command too is for the window as the input just before it left it.
+#[test]
+fn a_command_works_in_the_window_that_is_due() {
+    const DOWN: u16 = 0x51;
+    const CLOSE: u16 = 0x1a;
+    let key = |code, mods| LocalInput {
+        mods,
+        ..event(KEY, code, 1, (0, 0))
+    };
+    let ctrl = |code| key(code, mods::CTRL);
+    let typed = |index, text: &str| sumi_proto::window::Edit {
+        index,
+        kind: COMMIT_TEXT,
+        text: text.into(),
+    };
+    let picked = State::new(vec![]);
+    let note = State::new(String::new());
+    let open = State::new(true);
+    let done = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (selection, text, shown, log) = (picked.clone(), note.clone(), open.clone(), done.clone());
+    let mut scene = Scene::new(move |_| {
+        // What a command sees is what the window was made with.
+        let (now, row) = (text.get(), selection.get());
+        let say = |what: &'static str| {
+            let (log, now, row) = (log.clone(), now.clone(), row.clone());
+            move |_| log.borrow_mut().push(format!("{what} {now:?} {row:?}"))
+        };
+        let files = (1..=9).map(|i| (i, format!("File {i}"))).collect();
+        let files = FileTree::new(files, selection.binding())
+            .on_command(Command::SelectAll, |_| true, say("all"))
+            .key(7);
+        let close = shown.clone();
+        let clear = text.clone();
+        let mut all = vec![
+            Row::new((
+                Button::command(Command::Save).key(8),
+                Button::new("Close", move || close.set(false)).key(6),
+            )),
+            files,
+        ];
+        if shown.get() {
+            let note = TextEditor::new(text.binding());
+            all.push(note.key(9).on_command(
+                Command::Close,
+                |_| true,
+                move |_| clear.set("new".into()),
+            ))
+        }
+        Column::new(all).on_command(Command::Save, |_| true, say("save"))
+    });
+    show(&mut scene);
+    let at = |scene: &Scene, key| {
+        let r = scene.tree.bounds(scene.id(key).unwrap()).unwrap();
+        (r.x + 5, r.y + 5)
+    };
+    let click = |at| [1, 0].map(|down| event(BUTTON, 1, down, at)).to_vec();
+    let focus = |scene: &mut Scene, key| scene.focus(scene.id(key).unwrap()).unwrap();
+    let (list, save, close) = (at(&scene, 7), at(&scene, 8), at(&scene, 6));
+
+    focus(&mut scene, 7);
+    let keys = [key(DOWN, 0), ctrl(22), key(DOWN, 0), ctrl(4)];
+    receive(&mut scene, keys.into());
+    assert_eq!(done.take(), ["save \"\" [1]", "all \"\" [2]"]);
+    // The click that chose a row and that on the button, together and apart.
+    for apart in [false, true] {
+        picked.set(vec![5]);
+        show(&mut scene);
+        let mut first = [click(list), click(save)].concat();
+        let last = first.split_off(if apart { 3 } else { 4 });
+        receive(&mut scene, first);
+        if apart {
+            show(&mut scene);
+            assert!(done.borrow().is_empty());
+        }
+        receive(&mut scene, last);
+        assert_eq!(done.take(), ["save \"\" [1]"], "{apart}");
+    }
+    // Something may change while the button is held too.
+    let mut held = click(save);
+    held.insert(1, key(DOWN, 0));
+    receive(&mut scene, held);
+    assert_eq!(done.take(), ["save \"\" [2]"]);
+
+    focus(&mut scene, 9);
+    show(&mut scene);
+    let events = vec![key(4, 0), ctrl(22)];
+    scene.dispatch_input(events, vec![typed(0, "a")]).unwrap();
+    assert_eq!(done.take(), ["save \"a\" [2]"]);
+    // Text goes on from what a command made of it.
+    show(&mut scene);
+    let events = vec![ctrl(CLOSE), key(5, 0), ctrl(22)];
+    scene.dispatch_input(events, vec![typed(1, "b")]).unwrap();
+    assert_eq!(note.get(), "newb");
+    assert_eq!(done.take(), [format!("save {:?} [2]", note.get())]);
+
+    // The field had the focus, and it is gone.
+    show(&mut scene);
+    let events = [click(close), vec![ctrl(22)]].concat();
+    receive(&mut scene, events);
+    assert!(!open.get());
+    assert_eq!(done.take(), [format!("save {:?} [2]", note.get())]);
 }

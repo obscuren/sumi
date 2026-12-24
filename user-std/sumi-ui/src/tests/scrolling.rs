@@ -486,7 +486,7 @@ fn a_press_ends_a_composition_but_looking_for_a_bar_does_not() {
     for (at, taken) in [(on_bar, true), (on_label, false)] {
         t.edit(Edit::Preedit("kana")).unwrap();
         assert_eq!(
-            (t.on_bar(at.0, at.1), t.press_bar(at.0, at.1)),
+            (t.bar_at(at.0, at.1).is_some(), t.press_bar(at.0, at.1)),
             (taken, taken)
         );
         assert_eq!(composed(&t).is_empty(), taken);

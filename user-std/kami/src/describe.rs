@@ -101,14 +101,24 @@ impl View {
     pub fn busy(self, yes: bool) -> Self {
         self.say(|said| said.busy = yes)
     }
-    /// Keep this and everything in it to the app. A reader learns that there is a private part and
-    /// whether that is a list, a drawing or another element, and nothing else: no label, no
-    /// content, not where it is, not whether it has the focus and not that it changed. On the root
-    /// view this holds for the whole window.
+    /// Keep this and everything in it to the app. On the root view this holds for the whole window.
     ///
-    /// The window works as ever, so what is around it moves if it gets larger. A label, a
-    /// description or a title elsewhere that repeats what is in it is read as any other. A
-    /// [`Password`] keeps its content to the app without this.
+    /// A reader learns that there is a private part, exactly what it is, such as a list, a checkbox
+    /// or a dialog, in which element and between which others it stands, and how many of them there
+    /// are. It is not told a label or any content, where on the screen the part is, that it has the
+    /// focus or that something in it changed.
+    ///
+    /// But the window works as ever, and some signs of that can be seen in what is around it:
+    ///
+    /// - A [`Scroll`] around it moves to show what has the focus in it, and tells how far it is
+    ///   scrolled and how much there is. If that says too much, make the outermost `Scroll` around
+    ///   it private.
+    /// - If no element that is told has the focus any more, it is probably in a private part.
+    /// - What is around it moves if it gets larger.
+    /// - A label, a description or a title elsewhere that repeats what is in it is read as any
+    ///   other, and so is a state that an element outside shares with it.
+    ///
+    /// A [`Password`] keeps its content to the app without this.
     ///
     /// ```
     /// use kami::prelude::*;
@@ -403,11 +413,13 @@ impl Scene {
         self.mistakes.retain(|text| wrong.contains(text));
         let new = wrong.difference(&self.mistakes).take(MISTAKES);
         let new: Vec<_> = new.cloned().collect();
-        // The tests look at `mistakes`.
         for text in new.iter().filter(|_| !cfg!(test)) {
             // Without somewhere to write to there is nobody to tell.
             let _ = writeln!(std::io::stderr(), "kami: {text}");
         }
+        // The tests read them here.
+        #[cfg(test)]
+        self.logged.extend(new.iter().cloned());
         self.mistakes.extend(new)
     }
 }

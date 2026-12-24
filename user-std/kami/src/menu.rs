@@ -124,12 +124,9 @@ pub enum MenuKey {
     Escape,
     Type(char),
 }
-pub(crate) struct Press {
-    button: Id,
-    responder: Id,
-    item: Option<Id>,
-    action: Option<Selection>,
-}
+/// A place in an open menu: how deep it is in it, what is there, and the text of that.
+#[derive(PartialEq)]
+pub(crate) struct Spot(usize, Hit, String);
 pub(crate) struct Popup {
     levels: Vec<Level>,
     item: Option<Id>,
@@ -138,7 +135,7 @@ pub(crate) struct Popup {
     pressed: Option<(Hit, bool)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Hit {
+pub(crate) enum Hit {
     Row(usize),
     Back,
     Earlier,
@@ -170,6 +167,14 @@ impl Popup {
             width,
             height,
         )
+    }
+    fn spot(&self, x: i32, y: i32) -> Option<Spot> {
+        let hit = self.hit(x, y)?;
+        let text = match hit {
+            Hit::Row(i) => self.level().items[i].row.label.clone(),
+            _ => String::new(),
+        };
+        Some(Spot(self.levels.len(), hit, text))
     }
     // Keep navigation separate from the item column, even in a one-row dialog.
     fn rail(&self) -> Vec<(Rect, Hit, &'static str)> {
@@ -533,8 +538,11 @@ impl Scene {
                 .find(|key| v.rows.iter().any(|r| r.0 == *key))
         })
     }
-    /// Shared entry point for toolbar and menu bar commands.
+    /// Shared entry point for shortcuts, the tool bar and the app's own code. The command works on
+    /// the window as the input before it left it, so this makes the one that is due.
     pub fn invoke(&mut self, command: Command) -> StdResult<(), Reject> {
+        // The next update gives the same error to the one who can act on it.
+        self.renew().map_err(|_| Reject::Stale)?;
         let id = self.focused().ok_or(Reject::Unsupported)?;
         let item = self.current_item(id);
         let selection = self.resolve(&command, id, item)?;
@@ -577,17 +585,15 @@ impl Scene {
                     )
                 }
                 Entry::Group(label, sub) => {
-                    if label.trim().is_empty()
-                        || label.len() > sumi_gfx::text::MAX_LINE - 16
-                        || label.chars().any(char::is_control)
-                    {
+                    if label.trim().is_empty() {
                         continue;
                     }
                     let children = self.entries(sub, id, item, depth + 1, left);
                     if children.is_empty() {
                         continue;
                     }
-                    (label.clone(), None, false, None, children)
+                    let label = sumi_ui::one_line(label).into_owned();
+                    (label, None, false, None, children)
                 }
             };
             rows.push(Item {
@@ -606,6 +612,18 @@ impl Scene {
             separator = false;
         }
         rows
+    }
+    /// Make the window that is due, if input just before in the same batch changed something. Input
+    /// works on what the input before it left, and handlers and menus hold what the app had when
+    /// their window was made.
+    pub(crate) fn renew(&mut self) -> Result<()> {
+        let (w, h, scale) = self.size;
+        // Before the first update there is no size, and nothing to open.
+        if w != 0 {
+            // The next update still has to say that there is something to paint.
+            self.redraw = self.update(w, h, scale)?
+        }
+        Ok(())
     }
     fn open(&mut self, id: Id, item: Option<Id>, anchor: (i32, i32)) -> bool {
         self.present(id, id, item, anchor)
@@ -628,8 +646,8 @@ impl Scene {
         }
         self.tree.reset();
         self.tree.let_go();
-        self.command_press = None;
-        self.secondary = None;
+        self.held = None;
+        self.held_second = None;
         self.popup = Some(Popup {
             levels: vec![Level::new(items)],
             item,
@@ -642,7 +660,7 @@ impl Scene {
         true
     }
     pub fn keyboard_menu(&mut self) -> bool {
-        if self.place().is_err() {
+        if self.renew().is_err() {
             return false;
         }
         let Some(id) = self.focused() else {
@@ -762,19 +780,29 @@ impl Scene {
     }
 }
 impl Scene {
+    pub(crate) fn spot(&self, x: i32, y: i32) -> Option<Spot> {
+        self.popup.as_ref()?.spot(x, y)
+    }
     pub fn motion(&mut self, x: i32, y: i32) {
-        if let Some(id) = self.tree.dragging() {
-            if self.place().is_ok() {
+        if self.tree.dragging().is_some() {
+            if self.renew().is_err() {
+                return;
+            }
+            // What is in an area can change while its bar is held, and that goes on.
+            let held = self.held.as_ref().filter(|held| self.there(&held.on));
+            if held.is_some()
+                && let Some(id) = self.tree.dragging()
+            {
                 self.tree.drag(x, y);
                 self.store_share(id)
+            } else {
+                self.tree.let_go();
+                self.held = None
             }
             return;
         }
-        if let Some((_, a, b, _)) = self.secondary
-            && (a.abs_diff(x) > 4 || b.abs_diff(y) > 4)
-        {
-            self.secondary = None
-        }
+        let far = |held: &mut seen::Held| held.at.0.abs_diff(x) > 4 || held.at.1.abs_diff(y) > 4;
+        self.held_second.take_if(far);
     }
     /// Tell the app how its split is divided now.
     pub(super) fn store_share(&self, id: Id) {
@@ -791,7 +819,7 @@ impl Scene {
         if self.closed || self.popup.is_some() {
             return Ok(());
         }
-        self.place()?;
+        self.renew()?;
         self.tree.wheel(x, y, lines);
         Ok(())
     }
@@ -806,11 +834,24 @@ impl Scene {
         y: i32,
         secondary: bool,
         down: bool,
+        mods: u16,
+    ) -> Result<()> {
+        self.place()?;
+        let seen = self.look(x, y);
+        self.button(&seen, secondary, down, mods)
+    }
+    /// A button went down or up at a point of the window that the person saw.
+    pub(crate) fn button(
+        &mut self,
+        seen: &seen::Seen,
+        secondary: bool,
+        down: bool,
         _mods: u16,
     ) -> Result<()> {
         if self.closed {
             return Ok(());
         }
+        let (x, y) = seen.at;
         if down && !secondary {
             // If a bar is still held, its release was lost.
             self.tree.let_go();
@@ -822,7 +863,11 @@ impl Scene {
             }
             return Ok(());
         }
-        self.place()?;
+        self.renew()?;
+        // A menu can have opened, closed or changed since. Then the release is for nothing too.
+        if down && self.spot(x, y) != seen.menu {
+            return Ok(());
+        }
         if let Some(p) = &mut self.popup {
             let hit = p.hit(x, y);
             if down && hit.is_none() {
@@ -869,130 +914,111 @@ impl Scene {
         }
         if secondary {
             if down {
-                self.command_press = None;
+                self.held = None;
                 self.tree.reset();
-                let hit = self.tree.hit(x, y);
-                self.secondary = hit.map(|id| (id, x, y, self.tree.row_at(id, x, y)));
+                self.held_second = self.hold(&seen.on, seen.at);
                 return Ok(());
             }
-            let Some((id, _, _, row)) = self.secondary.take() else {
+            let Some(mut held) = self.held_second.take() else {
                 return Ok(());
             };
-            if self.dirty.get() {
-                // A click just before, in the same batch, changed something. The next window would
-                // close the menu, so it opens in that one.
-                self.update(self.size.0, self.size.1, self.size.2)?;
-                self.redraw = true
-            }
-            if self.tree.hit(x, y) != Some(id) {
+            if !seen.is_on(&held.on) || !self.there(&held.on) {
                 return Ok(());
             }
-            let Some(v) = self.controls.views.get(&id).filter(|v| v.menu.is_some()) else {
+            // The click itself may change the name, as of a drawing that says what is selected.
+            held.on.label = None;
+            let on = &held.on;
+            let id = on.id;
+            let v = &self.controls.views[&id];
+            if v.menu.is_none() {
                 return Ok(());
-            };
+            }
             let mut item = v.tab;
             if v.field.is_some() {
-                self.tree.place_caret(id, x, true, &self.env)?;
+                seen.caret(&mut self.tree, id, true, &self.env)?
             }
             if let Some(b) = &v.selected {
                 // Keys go on from this row too.
-                let Some(row) = row.filter(|row| self.tree.choose_row(id, *row)) else {
+                let Some(row) = held.row.filter(|row| self.tree.choose_row(id, *row)) else {
                     return Ok(());
                 };
                 item = Some(row);
                 if !b.get().contains(&row) {
                     b.set(vec![row]);
-                    self.update(self.size.0, self.size.1, self.size.2)?;
-                    self.redraw = true;
+                    self.renew()?;
+                    if !self.there(on) {
+                        return Ok(());
+                    }
                 }
             }
-            if let Some(handler) = self
-                .controls
-                .views
-                .get(&id)
-                .and_then(|v| v.context_point.as_ref())
-                && let Some((dx, dy)) = self.tree.local_point(id, x, y)
-            {
-                handler(dx, dy);
-                self.update(self.size.0, self.size.1, self.size.2)?;
+            if let Some(handler) = &self.controls.views[&id].context_point {
+                handler(seen.within.0, seen.within.1);
+                // What a drawing shows need not be in a `State`.
                 self.redraw = true;
-                if self.tree.hit(x, y) != Some(id) {
+                self.renew()?;
+                if !self.there(on) {
                     return Ok(());
                 }
             }
             self.open(id, item, (x, y));
         } else if down {
-            self.secondary = None;
-            self.command_press = None;
-            if self.tree.press_bar(x, y) {
-                return Ok(());
-            }
-            if let Some(button) = self.tree.hit(x, y)
-                && let Some(view) = self.controls.views.get(&button)
-                && (view.bar || view.toolbar.is_some())
-            {
-                // Keep the existing responder for command routing. An initial
-                // click on a menu bar may precede any responder selection.
-                if view.kind == Kind::MenuItem && self.focused().is_none() {
-                    self.tree.focus(button)?;
-                }
-                if let Some(responder) = self.focused() {
-                    let item = self.current_item(responder);
-                    let action = view
-                        .toolbar
-                        .as_ref()
-                        .and_then(|c| self.resolve(c, responder, item).ok());
-                    self.command_press = Some(Press {
-                        button,
-                        responder,
-                        item,
-                        action,
-                    });
+            self.held_second = None;
+            self.held = None;
+            if let Some(bar) = &seen.bar {
+                if self.there(bar) && self.tree.bar_at(x, y) == Some(bar.id) {
+                    self.tree.press_bar(x, y);
+                    self.held = self.hold(&seen.bar, seen.at)
                 }
                 return Ok(());
             }
-            self.tree.press(x, y);
-            if let Some(id) = self.tree.hit(x, y)
-                && let Some(handler) = self
-                    .controls
-                    .views
-                    .get(&id)
-                    .and_then(|v| v.point_handler.as_ref())
-                && let Some((dx, dy)) = self.tree.local_point(id, x, y)
-            {
-                handler(dx, dy);
+            let Some(on) = seen.on.as_ref().filter(|on| self.there(on)) else {
+                self.tree.reset();
+                return Ok(());
+            };
+            let id = on.id;
+            // A click on the menu bar can come before anything has the focus. Otherwise its
+            // commands, like those of a tool bar, are for what has it.
+            if self.controls.views[&id].kind == Kind::MenuItem && self.focused().is_none() {
+                self.tree.focus(id)?
+            }
+            self.held = self.hold(&seen.on, seen.at);
+            let view = &self.controls.views[&id];
+            if view.bar || view.toolbar.is_some() {
+                return Ok(());
+            }
+            self.tree.press_on(id, x, y);
+            if let Some(handler) = &view.point_handler {
+                handler(seen.within.0, seen.within.1);
                 self.redraw = true;
             }
-            if let Some(id) = self.tree.hit(x, y)
-                && matches!(
-                    self.controls.views.get(&id).map(|v| v.kind),
-                    Some(Kind::Field | Kind::Secret)
-                )
-            {
-                self.tree.place_caret(id, x, false, &self.env)?
+            if matches!(view.kind, Kind::Field | Kind::Secret) {
+                seen.caret(&mut self.tree, id, false, &self.env)?
             }
-        } else if let Some(press) = self.command_press.take() {
-            if self.tree.hit(x, y) == Some(press.button) && self.focused() == Some(press.responder)
-            {
-                if let Some(selection) = press.action {
-                    let _ = self.execute(selection, press.item);
-                } else if self.controls.views[&press.button].bar {
-                    let r = self.tree.bounds(press.button).unwrap();
-                    self.present(
-                        press.button,
-                        press.responder,
-                        press.item,
-                        (r.x, r.y + r.h as i32),
-                    );
-                }
+        } else if let Some(held) = self.held.take() {
+            let id = held.on.id;
+            if !seen.is_on(&held.on) || !self.there(&held.on) {
+                self.tree.reset();
+                return Ok(());
             }
-        } else if let Some(id) = self.tree.release(x, y) {
             let v = &self.controls.views[&id];
-            if let Some(action) = &v.click {
-                action()
-            }
-            if let (Some(b), Some(row)) = (&v.selected, self.tree.chosen(id)) {
-                b.set(vec![row])
+            if v.bar || v.toolbar.is_some() {
+                let Some(responder) = held.responder.filter(|id| self.focused() == Some(*id))
+                else {
+                    return Ok(());
+                };
+                if let Some(command) = v.toolbar.clone() {
+                    let _ = self.invoke(command);
+                } else if let Some(r) = self.tree.bounds(id) {
+                    let item = self.current_item(responder);
+                    self.present(id, responder, item, (r.x, r.y + r.h as i32));
+                }
+            } else if self.tree.release_on(Some(id), x, y).is_some() {
+                if let Some(action) = &v.click {
+                    action()
+                }
+                if let (Some(b), Some(row)) = (&v.selected, self.tree.chosen(id)) {
+                    b.set(vec![row])
+                }
             }
         }
         Ok(())

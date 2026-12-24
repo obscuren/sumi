@@ -6,6 +6,7 @@ mod describe;
 pub use describe::Selected;
 mod menu;
 mod runtime;
+mod seen;
 mod state;
 mod view;
 pub use menu::{Menu, MenuKey, MenuRow};
@@ -156,11 +157,16 @@ pub struct Scene {
     exported: Vec<(Command, Vec<semantics::ArgumentKind>)>,
     /// What was logged and is still wrong, so that it is not logged each time.
     mistakes: BTreeSet<String>,
+    #[cfg(test)]
+    logged: Vec<String>,
     popup: Option<menu::Popup>,
     redraw: bool,
-    command_press: Option<menu::Press>,
-    /// The element and the point where the second button went down, and in a list the row there.
-    secondary: Option<(Id, i32, i32, Option<u64>)>,
+    /// What the first mouse button went down on, and the second one.
+    held: Option<seen::Held>,
+    held_second: Option<seen::Held>,
+    /// The window that is due only follows text that was typed in a field. The field has that text
+    /// already, see [`renew_to_type`](Self::renew_to_type).
+    typed: bool,
 }
 impl Scene {
     pub fn new(build: impl Fn(&Environment) -> View + 'static) -> Self {
@@ -183,10 +189,13 @@ impl Scene {
             commands: menu::defaults(),
             exported: Vec::new(),
             mistakes: BTreeSet::new(),
+            #[cfg(test)]
+            logged: Vec::new(),
             popup: None,
             redraw: false,
-            command_press: None,
-            secondary: None,
+            held: None,
+            held_second: None,
+            typed: false,
         }
     }
     /// Last caption requested by the root view, if any.
@@ -307,10 +316,8 @@ impl Scene {
             }
             self.controls = controls;
             self.dirty = dirty;
+            self.typed = false;
             self.popup = None;
-            self.command_press = None;
-            // Rows can change under the button. It is for the same one, if that is still there.
-            self.secondary = self.secondary.take().filter(|press| press.3.is_some());
         } else {
             // Something may have scrolled.
             self.tree.layout(w, h, scale, &self.env)?;
@@ -350,8 +357,8 @@ impl Scene {
     }
     /// Give an element the focus, and scroll it into view.
     pub fn focus(&mut self, id: Id) -> Result<()> {
+        self.renew()?;
         self.dismiss();
-        self.place()?;
         self.tree.focus(id)?;
         self.tree.reveal(id);
         Ok(())
@@ -366,6 +373,15 @@ impl Scene {
         }
         Ok(())
     }
+    /// As [`renew`](Self::renew), but a window for each letter is much work. The field has what was
+    /// typed, so more typing in it goes without, unless a handler of the app gets that.
+    fn renew_to_type(&mut self, handler: impl Fn(&View) -> bool) -> Result<()> {
+        let handled = |id| handler(&self.controls.views[&id]);
+        if self.typed && !self.focused().is_some_and(handled) {
+            return Ok(());
+        }
+        self.renew()
+    }
     pub fn focused(&self) -> Option<Id> {
         self.tree.focused()
     }
@@ -376,8 +392,8 @@ impl Scene {
         if self.closed {
             return Err(Error::NoWindow);
         }
+        self.renew_to_type(|_| false)?;
         self.dismiss();
-        self.place()?;
         let id = self.focused().ok_or(sumi_ui::Error::Inactive)?;
         let v = &self.controls.views[&id];
 
@@ -401,6 +417,7 @@ impl Scene {
             }
             h.undo.push(before);
             h.redo.clear();
+            self.typed = true;
             binding.set(after.to_owned());
         }
         Ok(())
@@ -413,8 +430,10 @@ impl Scene {
     /// A held scroll bar or divider goes on.
     fn interrupt(&mut self) {
         self.dismiss();
-        self.command_press = None;
-        self.secondary = None;
+        if self.tree.dragging().is_none() {
+            self.held = None
+        }
+        self.held_second = None;
         self.tree.reset()
     }
 }

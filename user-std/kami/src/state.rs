@@ -77,3 +77,11 @@ impl<T: Clone> Binding<T> {
         Rc::ptr_eq(&self.0.0, &other.0.0)
     }
 }
+/// Whether two views have the same state, or both none.
+pub(crate) fn same<T: Clone>(a: &Option<Binding<T>>, b: &Option<Binding<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.same(b),
+        (None, None) => true,
+        _ => false,
+    }
+}

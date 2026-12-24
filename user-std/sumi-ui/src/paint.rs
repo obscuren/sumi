@@ -60,23 +60,23 @@ impl Tree {
     /// Set the rows of a list or menu. A row keeps its id as long as it stands for the same
     /// content: a list whose rows all get new ids starts at the top. Otherwise it stays with the
     /// first row in view that is still there, and moves to where that is now, also if you sort them
-    /// or give other content in which some ids of the old one come back.
+    /// or give other content in which some ids of the old one come back. A row shows its text as
+    /// [`one_line`] gives it.
     pub fn items(&mut self, id: Id, entries: &[(Id, &str)]) -> Result<(), Error> {
         let n = self.nodes.get_mut(&id).ok_or(Error::Identity)?;
         if !matches!(n.kind, Kind::Menu | Kind::List) {
             return Err(Error::Invalid);
         }
         let mut keys = BTreeSet::new();
-        if entries.iter().any(|&(key, label)| {
-            key == 0
-                || !keys.insert(key)
-                || label.len() > 256
-                || label.chars().any(char::is_control)
-        }) {
+        if entries
+            .iter()
+            .any(|&(key, _)| key == 0 || !keys.insert(key))
+        {
             return Err(Error::Invalid);
         }
         n.chosen = n.chosen.filter(|k| keys.contains(k));
-        let rows = entries.iter().map(|&(k, l)| (k, l.into())).collect();
+        let rows = entries.iter().map(|&(k, l)| (k, one_line(l).into()));
+        let rows = rows.collect();
         let view = n.list_rows_in_view();
         let old = std::mem::replace(&mut n.rows, rows);
         n.follow_rows(&old, view);
