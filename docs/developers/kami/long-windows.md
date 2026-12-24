@@ -23,8 +23,10 @@ sources:
   - user-std/sumi-ui/src/texts.rs
   - user-std/sumi-ui/src/flow.rs
   - user-std/sumi-ui/src/tests/flow.rs
+  - user-std/sumi-ui/src/tests/following.rs
   - user-std/sumi-ui/src/edit.rs
   - user-std/sumi-gfx/src/text.rs
+  - user-std/sumi-gfx/src/text/breaks.rs
   - user-std/appd/src/guest.rs
   - apps/Shop/src/description.rs
   - xtask/src/sdk/shop.rs
@@ -126,8 +128,7 @@ fn reading(answer: State<String>) -> Scene {
 ```
 
 An answer can come in pieces, such as from [work in a second thread](background-work.md). Add each
-to the state. What is in view stays where it is, as this test
-shows:
+to the state. What is in view stays where it is, also if that is the end, as this test shows:
 
 ```rust
 #[test]
@@ -153,10 +154,16 @@ fn more_text_leaves_the_place_as_it_is() {
 }
 ```
 
-So the text does not scroll along with its end. Kami has no call for that yet.
+If the person should see the new text come, let the area [follow its end](#follow-the-end).
 
-- **Lines end at spaces.** Only a word that is wider than a whole line is broken inside. A line break in
-  the text ends a line too.
+- **Lines end** after a space, after the hyphen inside a word, and between Chinese, Japanese and Korean
+  letters. No line starts with a sign that closes something, such as `。`, or ends with one that opens
+  something, such as `「`. A minus sign stays with its number, and an option such as `--boots` in one
+  piece. A line break in the text ends a line too.
+- **A web address or a path** gets a line of its own if it has room there. A longer one goes on in the
+  next line after `/`, `?`, `&`, `=`, `.` or a hyphen. Kami takes any word with such a sign inside for
+  one, so `and/or` too.
+- **Any other word** is broken inside only if it is wider than a whole line.
 - **In a `Row`** a `Paragraph` takes the width that the others leave, without `.grow(...)`, and so does a
   `Column` that holds one. **Below something wider**, such as a long `Text`, it still keeps to the
   width of its container.
@@ -172,6 +179,59 @@ So the text does not scroll along with its end. Kami has no call for that yet.
 The page Description of the [Print Shop](../../../apps/Shop/README.md) is a `Paragraph` in a `Scroll`.
 [`elements-check`](../../engineering/kami/element-checks.md) scrolls it in a guest.
 
+## Follow the end
+
+In a conversation, or a log, people want to see what comes last. `.follow_end(true)` is for that:
+
+```rust
+use kami::prelude::*;
+
+fn conversation(answer: State<String>) -> Scene {
+    Scene::new(move |_| {
+        let text = Paragraph::new(answer.get()).label("Answer");
+        Scroll::new(text).follow_end(true).key(1)
+    })
+}
+```
+
+- The area first shows its end, or its start if all of it fits.
+- As long as the end is in view, it stays in view: when more comes, when the window gets another size
+  and when you build the window anew.
+- **If the person scrolls up, nothing moves any more.** They can read in peace. As soon as the end is in
+  view again, the area goes on following it, whether they got there by the wheel, the bar or a key.
+
+This test shows it:
+
+```rust
+#[test]
+fn an_answer_follows_until_the_person_scrolls_up() {
+    let answer = State::new(String::from("Order 1040"));
+    let mut scene = conversation(answer.clone());
+    // Another line comes. Returns whether it is in view.
+    let mut next = 1041;
+    let mut comes = |scene: &mut Scene| {
+        answer.update(|text| text.push_str(&format!("\nOrder {next}")));
+        next += 1;
+        scene.update(240, 60, 1).unwrap();
+        let window = kami::semantics::Surface { session: 1, generation: 1, window: 1 };
+        let said = kami::semantics::text("Shop", "Orders", &scene.describe(window).unwrap());
+        said.contents.contains(&format!("Order {}", next - 1))
+    };
+    for _ in 0..20 {
+        assert!(comes(&mut scene));
+    }
+    scene.wheel(20, 20, -1).unwrap();
+    assert!(!comes(&mut scene));
+    assert!(!comes(&mut scene));
+    scene.wheel(20, 20, 100).unwrap();
+    assert!(comes(&mut scene));
+}
+```
+
+It works for a `Scroll` with any content, and does nothing for other views. What is above the new text
+moves up while it comes. So put a button that a person needs meanwhile, such as "Stop", beside the area
+and not in it.
+
 ## Keep the place
 
 Kami matches the new views with the old ones by their place, or by `.key(...)` if they have
@@ -179,7 +239,8 @@ one. An area keeps its position as long as it is the same one.
 
 **In a `Scroll`** the position is a number of pixels, not a row.
 
-- Rows added at the end do not move what is in view. Rows added at the start push it down.
+- Rows added at the end do not move what is in view, unless the area [follows its
+  end](#follow-the-end). Rows added at the start push it down.
 - It stays even if all children are other ones. So give an area with other content another
   key, as above.
 - If the window gets another width, a `Paragraph` has its lines elsewhere. So another line can be at
@@ -215,7 +276,7 @@ You need no code for any of this.
 | --- | --- |
 | Wheel | Moves what is under the pointer: three lines for one turn, or three rows of a list. If that is at its end, the area around it moves |
 | Click on a row of a list | Selects the row that was on the screen there when the button went down, also if the rows change before it comes up. If that row is gone, or you let go somewhere else than on it or where it was, no row is selected |
-| Drag the handle of the bar | Moves the content with it |
+| Drag the handle of the bar | Moves the content with it. Pulled beyond the end of the bar, it goes to the very end of the content |
 | Press beside the handle | Moves one page |
 | **Page Up**, **Page Down** | Move the area around the focus by a page, from any element but a table |
 | **Up**, **Down**, **Home**, **End** | Scroll too, unless the focus is in a field, a list or a table |
@@ -311,7 +372,7 @@ A `Paragraph` with 256 KiB of words in a `Scroll` took 0.5 ms for a scroll, and 
 at its end, with the drawing. When all of the text was new, it took 4.5 ms. These are from another
 run, while the Mac was busier.
 
-**Watch the memory.** The window of 5,000 elements took up to 19.9 MiB during a key press,
+**Watch the memory.** The window of 5,000 elements took up to 20.1 MiB during a key press,
 without its pixels, because the old and the new views are there at the same time. The
 desktop gives an app 22 MiB in all. So a window of 5,000 such views is close to the limit.
 Show fewer at a time, or use a `FileTree` or a `Table`.

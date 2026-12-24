@@ -344,13 +344,15 @@ impl Tree {
             let alike = |p: &&Node| discriminant(&p.kind) == discriminant(&n.kind);
             if let Some(prev) = old.nodes.get(&id).filter(alike) {
                 n.scroll = prev.scroll;
+                n.at_end = prev.at_end;
                 n.loose = prev.loose;
                 n.follow_rows(&prev.rows, prev.list_rows_in_view());
                 if let (Some(t), Some(old)) = (&mut n.table, &prev.table) {
                     n.scroll = t.follow(old, n.scroll)
                 }
-                // The next layout sets it. Until then it tells whether this takes the focus.
-                n.bar = prev.bar;
+                // The next layout sets these. Until then they tell whether this takes the focus, and
+                // where its handle is.
+                (n.bar, n.overflow) = (prev.bar, prev.overflow);
                 if old.dragging() == Some(id) {
                     drag = old.drag
                 }

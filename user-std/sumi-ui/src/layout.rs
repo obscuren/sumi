@@ -352,6 +352,8 @@ impl Tree {
             return seen;
         }
         self.arranged = self.arranged.saturating_add(1);
+        let held = self.drag.is_some_and(|drag| drag.id == id) && n.follow_end && n.has_bar();
+        let handle = held.then(|| n.handle().y);
         n.state = State::Placed;
         n.rect = r;
         n.clip = area;
@@ -384,6 +386,7 @@ impl Tree {
             }
         }
         if tracks.ids.is_empty() {
+            self.nodes.get_mut(&id).unwrap().at_end = true;
             return seen;
         }
         let wraps = self.holds_paragraph(&tracks);
@@ -393,12 +396,20 @@ impl Tree {
             let (side, rest) = beside_bar(r, rtl);
             let mut content = total(&tracks.rows, gap);
             if wraps && content <= r.h {
-                // In less width a text is never lower. So if all fits beside a bar, it fits without
-                // one too. If it does not, there is a bar, and a long text is wrapped only once.
-                let mut beside = tracks.clone();
-                share_width(kind, &mut beside, rest.w, gap);
-                self.fit_rows(&mut beside, gap);
-                content = total(&beside.rows, gap)
+                // The width beside a bar decides, so a long text is wrapped only once.
+                let mut high = |w| {
+                    let mut tracks = tracks.clone();
+                    share_width(kind, &mut tracks, w, gap);
+                    self.fit_rows(&mut tracks, gap);
+                    total(&tracks.rows, gap)
+                };
+                content = high(rest.w);
+                // What fits beside a bar nearly always fits without one too. But an address that has
+                // room for a line of its own only there can make the text higher. Then the room for a
+                // bar stays empty.
+                if content <= r.h && high(r.w) > r.h {
+                    r = rest
+                }
             }
             if content > r.h {
                 (bar, r) = (side, rest)
@@ -434,7 +445,15 @@ impl Tree {
         n.bar = bar;
         if kind == Kind::Scroll {
             n.overflow = content.saturating_sub(r.h);
-            n.scroll = n.scroll.min(n.overflow)
+            if n.scroll > n.overflow || n.follow_end && n.at_end {
+                n.scroll = n.overflow
+            }
+            n.at_end = n.scroll == n.overflow;
+            // The handle got shorter, or went up. The hand goes on from where it is now, or its next
+            // little move would take the view away from its place.
+            if let (Some(old), Some(drag)) = (handle.filter(|_| n.has_bar()), &mut self.drag) {
+                drag.grab = drag.grab.saturating_sub(n.handle().y.saturating_sub(old))
+            }
         }
         let mut y = i64::from(r.y) - i64::from(n.scroll);
         let mut in_view: Option<Range<usize>> = None;
@@ -480,6 +499,7 @@ impl Tree {
             return Err(Error::Invalid);
         }
         n.scroll = n.scroll.saturating_add_signed(delta);
+        n.at_end = n.scroll >= n.overflow;
         self.invalidate(id);
         Ok(())
     }

@@ -170,6 +170,10 @@ pub struct Node {
     preferred: Size,
     /// How far the view is down: in rows for a list or menu, and in pixels for the others.
     scroll: u32,
+    /// The end of this area stays in view when more comes, as long as nobody scrolls up.
+    follow_end: bool,
+    /// The end of this area is in view. So it is in a new one, before anything has a place.
+    at_end: bool,
     field: edit::Field,
     rows: Vec<(Id, Rc<str>)>,
     chosen: Option<Id>,
@@ -216,6 +220,8 @@ impl Node {
             state: State::Stale,
             preferred: Size::default(),
             scroll: 0,
+            follow_end: false,
+            at_end: true,
             field: edit::Field::default(),
             rows: Vec::new(),
             chosen: None,
@@ -298,6 +304,12 @@ impl Node {
         self.grow = weight;
         self
     }
+    /// A scroll area starts at its end if not all fits, and stays there when its content or its size
+    /// changes. If the person scrolls up, it stays where it is, until its end is in view again.
+    pub fn follow_end(mut self, yes: bool) -> Self {
+        self.follow_end = yes;
+        self
+    }
     /// Whether this element measures and places the same as `old`, if its children do.
     fn same(&self, old: &Self) -> bool {
         self.kind == old.kind
@@ -306,6 +318,8 @@ impl Node {
             && self.padding == old.padding
             && self.grow == old.grow
             && self.scroll == old.scroll
+            && self.follow_end == old.follow_end
+            && self.at_end == old.at_end
             && self.loose == old.loose
             && self.chosen == old.chosen
             && self.children == old.children

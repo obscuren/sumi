@@ -206,6 +206,138 @@ fn a_long_word_breaks_inside() {
     // There is no line without a letter, also where not even one fits.
     assert_eq!(lines("ab c", 0), ["a", "b ", "c"]);
 }
+/// A word with a hyphen can go on in the next line. What only looks like one cannot.
+#[test]
+fn a_line_ends_after_a_hyphen() {
+    assert_eq!(lines("a well-known b", 8), ["a well-", "known b"]);
+    assert_eq!(lines("state-of-the-art", 9), ["state-of-", "the-art"]);
+    // The hyphen has to fit too. If nothing in the word does, all of it goes on.
+    assert_eq!(lines("a well-known", 6), ["a ", "well-", "known"]);
+    assert_eq!(lines("COVID-19 e\u{301}-e", 7), ["COVID-", "19 e\u{301}-e"]);
+    assert_eq!(
+        lines("so well\u{2010}known", 9),
+        ["so well\u{2010}", "known"]
+    );
+    for (text, letters, broken) in [
+        // A minus sign stays with its number, and the hyphens of an option with its name.
+        ("from -5", 6, ["from ", "-5"]),
+        ("is 1e-5", 6, ["is ", "1e-5"]),
+        ("run --boots", 7, ["run ", "--boots"]),
+        ("run -b", 5, ["run ", "-b"]),
+        ("a (-5)", 4, ["a ", "(-5)"]),
+        // There is nothing on the other side.
+        ("pre- or", 4, ["pre- ", "or"]),
+        ("so pre-", 6, ["so ", "pre-"]),
+        ("so on--off", 7, ["so ", "on--off"]),
+        // This one is there to keep both together.
+        ("so a\u{2011}b", 5, ["so ", "a\u{2011}b"]),
+        ("so a-\u{301}b", 5, ["so ", "a-\u{301}b"]),
+    ] {
+        assert_eq!(lines(text, letters), broken)
+    }
+    // An option has hyphens inside as well.
+    assert_eq!(lines("run --follow-end", 13), ["run --follow-", "end"]);
+}
+/// An address can be copied more easily if it is on one line. If it is too long, it ends where a
+/// reader sees that it goes on.
+#[test]
+fn an_address_breaks_only_if_it_is_wider_than_a_line() {
+    let address = "http://sumi.example/docs/well-known?page=2&all=1";
+    let text = format!("see {address} now");
+    let whole = address.len() as u32;
+    let line = format!("{address} ");
+    assert_eq!(lines(&text, whole), ["see ", &line, "now"]);
+    assert_eq!(
+        lines(&text, 24),
+        [
+            "see http://sumi.example/",
+            "docs/well-known?page=2&",
+            "all=1 now"
+        ]
+    );
+    assert_eq!(
+        lines(&text, 14),
+        [
+            "see http://",
+            "sumi.example/",
+            "docs/well-",
+            "known?page=2&",
+            "all=1 now"
+        ]
+    );
+    // Where nothing better is, it breaks between two letters, as any word.
+    assert_eq!(lines("/a/abcdefgh", 5), ["/a/", "abcde", "fgh"]);
+    for (text, letters, broken) in [
+        // It has a hyphen, and stays whole all the same.
+        ("in a/b-c", 7, vec!["in ", "a/b-c"]),
+        ("in my-site.org", 11, vec!["in ", "my-site.org"]),
+        ("in ../../etc/fs", 7, vec!["in ../", "../etc/", "fs"]),
+        ("in ~/.config/a", 8, vec!["in ~/", ".config/", "a"]),
+        // The path begins only after the letter.
+        ("abcd a-b漢字/c", 7, vec!["abcd a-", "b漢字/c"]),
+        // What ends a sentence is not part of it.
+        ("is it well-known?", 11, vec!["is it well-", "known?"]),
+        // A minus sign, and the point of a number.
+        ("/x?y=-5", 6, vec!["/x?", "y=-5"]),
+        ("x 3.14159265", 8, vec!["x ", "3.141592", "65"]),
+    ] {
+        assert_eq!(lines(text, letters), broken)
+    }
+}
+/// These languages have no spaces, or do not need one there.
+#[test]
+fn chinese_japanese_and_korean_break_between_letters() {
+    // Each letter is one wide here, as in `lines`.
+    assert_eq!(lines("a 漢字漢字", 4), ["a 漢字", "漢字"]);
+    assert_eq!(lines("한국어", 2), ["한국", "어"]);
+    assert_eq!(lines("カタカナ", 3), ["カタカ", "ナ"]);
+    // Nothing that closes comes first, and nothing that opens last.
+    assert_eq!(lines("漢字漢。字", 3), ["漢字", "漢。字"]);
+    assert_eq!(lines("漢字「漢」", 3), ["漢字", "「漢」"]);
+    assert_eq!(lines("漢字漢」。字", 4), ["漢字", "漢」。字"]);
+    assert_eq!(lines("漢字ゃー漢", 3), ["漢", "字ゃー", "漢"]);
+    assert_eq!(lines("（（漢字", 2), ["（（", "漢字"]);
+    // Letters of others stay together, and so do numbers.
+    assert_eq!(lines("漢字Sumi", 5), ["漢", "字Sumi"]);
+    assert_eq!(lines("漢字１２", 3), ["漢", "字１２"]);
+    // A mark goes with its letter.
+    assert_eq!(lines("かか\u{3099}か", 2), ["かか\u{3099}", "か"]);
+    // An address right after one goes on with it.
+    assert_eq!(lines("漢漢a/b", 4), ["漢", "漢a/b"]);
+}
+#[test]
+fn no_line_starts_or_ends_with_what_does_not_go_there() {
+    let (mut closing, mut opening) = (0, 0);
+    for c in '\u{3001}'..='\u{ffef}' {
+        if breaks::closes(c) {
+            closing += 1;
+            let text = format!("漢字{c}漢");
+            assert_eq!(lines(&text, 2), ["漢", &format!("字{c}"), "漢"], "{c}")
+        }
+        if breaks::opens(c) {
+            opening += 1;
+            let text = format!("漢{c}漢字");
+            assert_eq!(lines(&text, 2), ["漢", &format!("{c}漢"), "字"], "{c}")
+        }
+    }
+    assert!(closing > 60 && opening > 12, "{closing} {opening}")
+}
+/// The letters stand in the wrong order for them anyway, as in all of Sumi. What was there is there
+/// still.
+#[test]
+fn arabic_and_hebrew_break_at_spaces() {
+    for text in ["سلام على من اتبع الهدى", "שלום עולם טוב מאוד"] {
+        for letters in 0..12 {
+            let lines = lines(text, letters);
+            for pair in lines.windows(2) {
+                let word = text
+                    .split(' ')
+                    .any(|word| word.chars().count() > letters as usize);
+                assert!(word || pair[0].ends_with(' '), "{lines:?}")
+            }
+        }
+    }
+}
 #[test]
 fn a_letter_is_never_cut() {
     let science = "👩\u{200d}🔬";
@@ -260,6 +392,15 @@ fn texts() -> Vec<String> {
         "\u{200d}",
         "WW",
         "\u{1ab0}",
+        "\u{fdfd}",
+        "/",
+        ".",
+        "=",
+        "5",
+        "漢",
+        "。",
+        "「",
+        "bc",
     ];
     let mut dice = 7u64;
     let mut below = |n: usize| {
@@ -273,6 +414,29 @@ fn texts() -> Vec<String> {
         (0..count).map(|_| parts[below(parts.len())]).collect()
     };
     (0..300).map(|_| text()).collect()
+}
+/// No letter is cut, and a word is only broken between any two letters if the line has no better place.
+fn broken_well(line: &str, rest: &str) {
+    if line.is_empty() || rest.is_empty() || rest.starts_with(['\n', '\r']) {
+        return;
+    }
+    let both = line.to_owned() + rest;
+    let letters: Vec<_> = both.grapheme_indices(true).collect();
+    let places = letters.windows(2).map(|pair| {
+        let [(_, last), (at, next)] = pair else {
+            unreachable!()
+        };
+        let space = |letter: &str| letter.chars().all(is_space);
+        let good = !space(next) && (space(last) || gap(&both[..*at], last, next) != Gap::Closed);
+        (*at, good)
+    });
+    let places: Vec<_> = places.take_while(|(at, _)| *at <= line.len()).collect();
+    let (end, good) = *places.last().unwrap();
+    assert_eq!(end, line.len(), "{line:?} {rest:?}");
+    assert!(
+        good || places.iter().all(|place| !place.1),
+        "{line:?} {rest:?}"
+    );
 }
 /// The painter lays out each line for itself. Then it is as wide as `wrap` took it for.
 #[test]
@@ -292,6 +456,7 @@ fn each_line_fits_and_nothing_is_left_out() {
                 let wide = layout(seen, face, 13, scale).unwrap().width();
                 let letters = seen.graphemes(true).count();
                 assert!(wide <= width || letters == 1, "{seen:?} in {width}");
+                broken_well(&text[line.clone()], &text[line.end..]);
                 full += u32::from(wide > width / 2);
             }
             assert!(["", "\n", "\r\n"].contains(&&text[end..]), "{text:?}");
@@ -334,8 +499,10 @@ fn more_text_changes_only_the_open_lines() {
     // The mark is in no font. So a very wide letter becomes a `�`, which has room beside the word
     // before it, and with it beside the one before that.
     let narrower = "x bcde\u{fdfd}\u{1ab0}".to_owned();
-    for text in texts().into_iter().take(30).chain([narrower]) {
-        for width in [0, 30, 55, 90] {
+    // A path breaks at three places, and with the mark it is on one line again.
+    let path = "WWW a/bbbbbb/cc\u{fdfd}\u{1ab0}".to_owned();
+    for text in texts().into_iter().take(60).chain([narrower, path]) {
+        for width in [0, 30, 55, 90, 100] {
             let wrap = |text| wrap(text, Face::Ui, 13, 1, width).unwrap();
             let all = wrap(&text);
             for (cut, _) in text.char_indices() {
@@ -384,6 +551,13 @@ fn no_word_and_no_letter_is_cut_where_a_line_is_too_long() {
         }
     }
 }
+/// Also if its first sign is behind the place where the line has to end.
+#[test]
+fn an_address_stays_whole_where_a_line_is_too_long() {
+    let text = "x".repeat(MAX_LINE - 6) + " a-bcdefghijk/l";
+    let lines = wrap(&text, Face::Ui, 13, 1, u32::MAX).unwrap();
+    assert_eq!(&text[lines[1].clone()], "a-bcdefghijk/l");
+}
 /// Otherwise each of its lines reads it to the end again.
 #[test]
 fn a_letter_longer_than_a_line_is_not_read_to_its_end() {
@@ -398,4 +572,51 @@ fn a_letter_longer_than_a_line_is_not_read_to_its_end() {
         }
         assert!(pen.read < 2 * text.len(), "{} of {}", pen.read, text.len());
     }
+}
+/// The same for what can change most: a word of many parts, with a letter at its end that gets
+/// narrower. All of it comes in pieces of any size.
+#[test]
+fn a_text_can_come_in_any_pieces() {
+    let mut dice = 99u64;
+    let mut one = |of: &[&'static str]| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        of[(dice % of.len() as u64) as usize]
+    };
+    let mut most = 0;
+    for i in 0..1_500 {
+        let mut text = String::new();
+        for _ in 0..i % 4 {
+            text += one(&["a ", "bb ", "W ", "漢", "「", "a-", "\n"])
+        }
+        for _ in 0..1 + i % 11 {
+            text += one(&[
+                "a", "bb", "W", "/", "-", ".", "a/", "b-", "c.", "漢", "。", "5",
+            ])
+        }
+        text += one(&["\u{fdfd}", "W", "🇳", "👩"]);
+        text += one(&["\u{1ab0}", "\u{301}", "\u{200d}🔬", "/b", " c"]);
+        if i % 5 == 0 {
+            text = "WWW a/bbbbbb/cc\u{fdfd}\u{1ab0}".into()
+        }
+        let width = 5 + i % 127;
+        let wrap = |text| wrap(text, Face::Ui, 13, 1, width).unwrap();
+        let (mut lines, mut end) = (wrap(""), 0);
+        while end < text.len() {
+            let more = one(&["1", "2", "3", "9", "30"]).parse::<usize>().unwrap();
+            end = text.ceil_char_boundary(end + more);
+            let before = lines.clone();
+            let open = lines.len().saturating_sub(OPEN_LINES);
+            let start = lines[open].start;
+            lines.truncate(open);
+            let rest = wrap(&text[start..end]).into_iter();
+            lines.extend(rest.map(|line| line.start + start..line.end + start));
+            assert_eq!(lines, wrap(&text[..end]), "{text:?} up to {end} in {width}");
+            let same = before.iter().zip(&lines).take_while(|(a, b)| a == b);
+            most = most.max(before.len() - same.count())
+        }
+    }
+    // Fewer would not be enough.
+    assert_eq!(most, OPEN_LINES)
 }

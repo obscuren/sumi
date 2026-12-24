@@ -3,7 +3,7 @@ use super::{
     *,
 };
 use crate::flow::LIMIT;
-use sumi_gfx::text::{Face, layout};
+use sumi_gfx::text::{Face, OPEN_LINES, layout};
 
 const TEXT: Id = 3;
 /// A scroll area with a paragraph, and a button after it.
@@ -84,7 +84,10 @@ fn more_text_wraps_only_the_last_line() {
             t = next(&mut t, &text);
             shown(&mut t, (300, 160), 1, &s);
             // The lines at the end that could change, and the new ones.
-            assert!(t.take_work().measured <= 3 + 3, "{more:?}");
+            assert!(
+                t.take_work().measured as usize <= OPEN_LINES + 3,
+                "{more:?}"
+            );
             let mut fresh = window(&text);
             shown(&mut fresh, (300, 160), 1, &s);
             assert_eq!(places(&t), places(&fresh));
@@ -207,7 +210,7 @@ fn a_text_over_the_limit_ends_in_a_line_of_dots() {
         t.scroll(2, 1 << 30).unwrap();
         let lines = shown(&mut t, (300, 160), 1, &s);
         assert_eq!(lines[lines.len() - 2..], ["a", "…"]);
-        assert!(t.take_work().measured <= 3);
+        assert!(t.take_work().measured as usize <= OPEN_LINES);
     }
 }
 /// The bar takes some of the width, so more lines are needed. It never stands without a need, and no
@@ -506,4 +509,32 @@ fn a_refused_window_leaves_the_text_of_the_old_one() {
     let mut drawn = t.drawn();
     drawn.retain(|text| text != "Next");
     assert_eq!(drawn, lines);
+}
+/// An address that just fits on a line gets one of its own. In less width it is broken, and the text
+/// can be lower. So what fits beside a bar may need one without.
+#[test]
+fn an_address_makes_no_bar_come_and_go() {
+    let (mut lower, address) = (0, "see http://sumi.example/docs/kami/long-windows now ");
+    for s in [english(), arabic()] {
+        for count in 1..4 {
+            let mut t = window(&address.repeat(count));
+            for w in 60..400 {
+                t.layout(w, 2_000, 1, &s).unwrap();
+                let below = |t: &Tree| t.nodes[&4].rect.y as u32 + t.nodes[&4].rect.h;
+                let high = below(&t);
+                t.layout(w - 14, 2_000, 1, &s).unwrap();
+                let beside = below(&t);
+                for h in [high - 1, high, beside - 1, beside] {
+                    t.layout(w, h, 1, &s).unwrap();
+                    let area = &t.nodes[&2];
+                    assert_eq!(area.has_bar(), area.overflow > 0, "{w} x {h}");
+                    assert_eq!(area.has_bar(), h < beside, "{w} x {h}");
+                    let end = below(&t).saturating_sub(h);
+                    assert_eq!(area.overflow, end, "{w} x {h}");
+                }
+                lower += u32::from(beside < high)
+            }
+        }
+    }
+    assert!(lower > 50, "{lower}")
 }

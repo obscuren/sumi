@@ -306,12 +306,58 @@ fn an_answer_that_grows_costs_only_its_end() -> kami::Result<()> {
             answer.update(|text| text.push_str(piece));
             let (now, work) = show(&mut scene, 1)?;
             assert_eq!((&now[..5], high(&scene)), (&drawn[..5], place));
-            assert!((1..=4).contains(&work.measured), "{work:?}");
+            assert!((1..=5).contains(&work.measured), "{work:?}");
         }
         scene.wheel(100, 50, i32::MAX)?;
         let (drawn, _) = show(&mut scene, 1)?;
         assert!(drawn.contains(&"The end".to_owned()), "{drawn:?}");
     }
+    Ok(())
+}
+/// The same with the end in view all the time. It costs no more, and typing beside it moves nothing.
+#[test]
+fn an_answer_is_read_while_it_grows() -> kami::Result<()> {
+    let line = |n| format!("Sentence {n} of this answer.\n");
+    let answer = State::new((0..2_000).map(line).collect::<String>());
+    let (shown, question) = (answer.clone(), State::new(String::new()));
+    let follows = State::new(true);
+    let wish = follows.clone();
+    let mut scene = Scene::new(move |_| {
+        let area = Scroll::new(Paragraph::new(shown.get()));
+        Column::new((
+            area.follow_end(wish.get()).key(2),
+            TextEditor::new(question.binding()).autofocus(true),
+        ))
+    });
+    let last = |drawn: &[String]| -> usize {
+        let numbers = drawn.iter().filter_map(|line| line.split(' ').nth(1));
+        numbers.filter_map(|n| n.parse().ok()).max().unwrap()
+    };
+    let (drawn, _) = show(&mut scene, 1)?;
+    assert_eq!(last(&drawn), 1_999);
+    let more = |n| answer.update(|text| text.push_str(&line(n)));
+    for n in 2_000..2_020 {
+        more(n);
+        scene.edit(Edit::Insert("a"))?;
+        let (drawn, work) = show(&mut scene, 1)?;
+        assert_eq!(last(&drawn), n);
+        assert!(work.measured <= 6, "{work:?}");
+    }
+    // The person reads what is above, also in the round in which more comes.
+    scene.wheel(100, 50, -2)?;
+    more(2_020);
+    let (above, _) = show(&mut scene, 1)?;
+    assert!(last(&above) < 2_019);
+    more(2_021);
+    let (drawn, _) = show(&mut scene, 1)?;
+    assert_eq!(last(&drawn), last(&above));
+    // Back at the end, and then the app does not want it any more.
+    scene.wheel(100, 50, 9)?;
+    more(2_022);
+    assert_eq!(last(&show(&mut scene, 1)?.0), 2_022);
+    follows.set(false);
+    more(2_023);
+    assert_eq!(last(&show(&mut scene, 1)?.0), 2_022);
     Ok(())
 }
 /// The person sets the line of a split, not the name of a file.

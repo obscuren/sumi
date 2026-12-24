@@ -258,7 +258,8 @@ type Act = fn(&mut Scene, &State<Rc<str>>, usize);
 fn reading(pixels: &mut [u32], what: &str, text: &str) {
     println!("A text of {} KiB, {what}", text.len() / 1024);
     let used = USED.load(Relaxed);
-    let steps: [(&str, Act); 4] = [
+    let more: Act = |_, text, _| text.set((text.get().to_string() + " more").into());
+    let steps: [(&str, Act); 5] = [
         ("a scroll", |scene, _, _| scene.wheel(20, 20, 1).unwrap()),
         ("a key press beside it", |scene, _, i| {
             if i % 40 == 0 {
@@ -266,9 +267,8 @@ fn reading(pixels: &mut [u32], what: &str, text: &str) {
             }
             scene.edit(Edit::Insert("a")).unwrap()
         }),
-        ("a word more", |_, text, _| {
-            text.set((text.get().to_string() + " more").into())
-        }),
+        ("a word more", more),
+        ("a word more, with the end in view", more),
         ("all of it anew", |_, text, i| {
             // Another start, so nothing of the lines can stay.
             let old = text.get();
@@ -278,11 +278,13 @@ fn reading(pixels: &mut [u32], what: &str, text: &str) {
     for (step, act) in steps {
         PEAK.store(used, Relaxed);
         // So that also the last word is within the limit.
-        let text = State::new(Rc::from(&text[..text.len() - 5 * STEPS]));
+        let end = text.floor_char_boundary(text.len() - 5 * STEPS);
+        let text = State::new(Rc::from(&text[..end]));
         let (shown, question) = (text.clone(), State::new(String::new()));
+        let at_end = step.ends_with("in view");
         let mut scene = Scene::new(move |_| {
             Column::new((
-                Scroll::new(Paragraph::new(shown.get())),
+                Scroll::new(Paragraph::new(shown.get())).follow_end(at_end),
                 TextEditor::new(question.binding()).autofocus(true),
             ))
         });
@@ -311,9 +313,15 @@ fn main() {
             ("in lines", format!("{words}\n")),
             ("in one line", words.to_owned()),
             ("without a space", "x".to_owned()),
+            ("in Chinese", "墨在纸上慢慢地散开，留下一个字。".to_owned()),
+            (
+                "of web addresses",
+                "http://sumi.example/docs/kami/long-windows?page=2&all=well-known#costs "
+                    .to_owned(),
+            ),
             ("of characters that show as \u{fffd}", "\u{1}".to_owned()),
         ] {
-            let text = part.repeat(kib * 1024 / part.len());
+            let text = "a".to_owned() + &part.repeat(kib * 1024 / part.len());
             reading(&mut pixels, what, &text)
         }
     }

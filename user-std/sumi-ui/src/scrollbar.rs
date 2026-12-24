@@ -25,7 +25,7 @@ pub enum Step {
 pub(super) struct Drag {
     pub id: Id,
     /// Where the pointer holds it, from its start. Beside a divider this can be negative.
-    grab: i32,
+    pub grab: i32,
 }
 impl Node {
     /// The part of the bar that stands for what is in view.
@@ -133,6 +133,7 @@ impl Tree {
             return false;
         }
         n.scroll = to;
+        n.at_end = to >= n.overflow;
         if let Some(t) = &mut n.table {
             t.wanted = None
         }
@@ -229,12 +230,16 @@ impl Tree {
         }
         let handle = n.handle();
         let travel = i64::from(n.bar.h - handle.h);
-        let down = i64::from(y) - i64::from(grab) - i64::from(n.bar.y);
-        let down = down.clamp(0, travel);
+        let wanted = i64::from(y) - i64::from(grab) - i64::from(n.bar.y);
         // One pixel of the bar can stand for many of the content. So where the handle stays, the
-        // content stays too.
-        if down != i64::from(handle.y) - i64::from(n.bar.y) {
-            let to = (down * i64::from(n.overflow) + travel / 2) / travel;
+        // content stays too. But who pulls beyond the end of the bar wants the very end.
+        if wanted != i64::from(handle.y) - i64::from(n.bar.y) {
+            let last = i64::from(n.overflow);
+            let to = match wanted {
+                ..=0 => 0,
+                _ if wanted >= travel => last,
+                _ => (wanted * last + travel / 2) / travel,
+            };
             self.scroll_to(id, to as u32);
         }
     }

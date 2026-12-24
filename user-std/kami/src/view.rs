@@ -95,6 +95,7 @@ pub struct View {
     pub(crate) key: Option<Id>,
     pub(crate) padding: u16,
     pub(crate) grow: u8,
+    pub(crate) follow_end: bool,
     pub(crate) children: Vec<View>,
     pub(crate) field: Option<Binding<String>>,
     pub(crate) readonly: bool,
@@ -154,6 +155,7 @@ impl View {
             key: None,
             padding: 0,
             grow: 0,
+            follow_end: false,
             children: vec![],
             field: None,
             readonly: false,
@@ -214,6 +216,40 @@ impl View {
     }
     pub fn grow(mut self, n: u8) -> Self {
         self.grow = n;
+        self
+    }
+    /// Keep the end of a [`Scroll`] in view while more comes there, as in a conversation or a log. It
+    /// does nothing for other views.
+    ///
+    /// At first the area shows its end, or its start if all of it fits. If the person scrolls up,
+    /// what they read stays where it is. As soon as the end is in view again, by the wheel, the bar, a
+    /// key or a larger window, the area goes on following it.
+    ///
+    /// ```
+    /// use kami::prelude::*;
+    ///
+    /// let answer = State::new(String::from("Two orders are not paid:"));
+    /// let shown = answer.clone();
+    /// let mut scene = Scene::new(move |_| {
+    ///     let end = Text::new("The end").key(2);
+    ///     Scroll::new((Paragraph::new(shown.get()), end)).follow_end(true).key(1)
+    /// });
+    /// let end_in_view = |scene: &mut Scene| {
+    ///     scene.update(200, 60, 1).unwrap();
+    ///     scene.tree().bounds(scene.id(2).unwrap()).unwrap().h > 0
+    /// };
+    /// for order in 1042..1062 {
+    ///     answer.update(|text| *text += &format!("\nOrder {order}"));
+    ///     assert!(end_in_view(&mut scene));
+    /// }
+    /// // The person reads what is above.
+    /// scene.wheel(20, 20, -3)?;
+    /// answer.update(|text| *text += "\nOrder 1062");
+    /// assert!(!end_in_view(&mut scene));
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn follow_end(mut self, yes: bool) -> Self {
+        self.follow_end = yes;
         self
     }
     /// Request focus when this control appears or the flag turns on.
@@ -769,14 +805,18 @@ impl Paragraph {
     /// so put a longer one in a [`Scroll`]. In a [`Row`] it gets the width that the others leave, also
     /// if it stands in a [`Column`] there. For a few words on one line there is [`Text`].
     ///
-    /// The lines end at spaces, and in the middle of a word only if it is wider than a whole line. A
-    /// line break in the text ends a line too. The text may come from outside, such as an answer or
-    /// a file: control characters and marks for the direction of text show as `�`, and of more than
-    /// 256 KiB the end is left out, with a line `…` in its place. The [`label`](View::label) is its
-    /// name for a reader, and is not shown.
+    /// The lines end at spaces, after the hyphen inside a word, and between Chinese, Japanese and
+    /// Korean letters. A web address or a path stays on one line if it has room there, and else goes on
+    /// in the next one after a sign such as `/`. Any other word is broken only if it is wider than a
+    /// whole line. A line break in the text ends a line too.
+    ///
+    /// The text may come from outside, such as an answer or a file: control characters and marks for
+    /// the direction of text show as `�`, and of more than 256 KiB the end is left out, with a line `…`
+    /// in its place. The [`label`](View::label) is its name for a reader, and is not shown.
     ///
     /// If the text gets longer at its end, only its last lines are worked out again. An `Rc<str>`
-    /// that the app keeps is not copied for each window.
+    /// that the app keeps is not copied for each window. The `Scroll` can
+    /// [follow the end](View::follow_end).
     ///
     /// Whoever reads the window gets the lines that are in view, and how much more there is. Of lines
     /// that are cut off at a side, as in a row that is too narrow, it is only the letters in view,

@@ -429,6 +429,64 @@ fn the_wheel_moves_what_has_just_come() {
     };
     assert!(first(&scene) > 40)
 }
+/// What is above the end of an area that follows it goes up when more comes. Until the picture of
+/// that is there, a click is for what the person sees.
+#[test]
+fn a_click_is_for_what_was_there_before_an_area_followed_its_end() {
+    let (log, picked) = (Log::default(), State::new(vec![]));
+    let (answer, said) = (State::new("An answer.\n".repeat(20)), log.clone());
+    let (shown, rows) = (answer.clone(), picked.clone());
+    let mut scene = Scene::new(move |_| {
+        let more = shown.clone();
+        let files = (1..=2).map(|i| (i, format!("File {i}"))).collect();
+        let copy = |n: u64| Button::new(format!("Copy {n}"), say(&said, &format!("{n}"))).key(n);
+        let inside = (
+            Paragraph::new(shown.get()),
+            Row::new((copy(11), copy(12))),
+            FileTree::new(files, rows.binding()).grow(0).key(1),
+            // Here more comes, and everything above goes up.
+            Paragraph::new(shown.get()).key(3),
+        );
+        let add = move || more.update(|text| text.push_str("More.\n"));
+        Column::new((
+            Button::new("More", add).key(2),
+            Scroll::new(inside).follow_end(true).key(4),
+        ))
+    });
+    answer.set("One line.\n".into());
+    show(&mut scene);
+    let place = |scene: &Scene| at(scene, 12).1;
+    let area = scene.id(4).unwrap();
+    let mut moved = 0;
+    for _ in 0..12 {
+        // A click that makes more come, and in the same batch one on a button in the area.
+        log.borrow_mut().clear();
+        let (before, there) = (place(&scene), scene.tree.bounds(scene.id(12).unwrap()));
+        let seen = there.unwrap().h > 10;
+        let clicks = [click(at(&scene, 2)), click(at(&scene, 12))].concat();
+        receive(&mut scene, clicks);
+        show(&mut scene);
+        if seen {
+            assert_eq!(*log.borrow(), ["12"]);
+            moved += u32::from(place(&scene) < before)
+        }
+    }
+    assert!(moved > 0 && scene.tree.bounds(area).unwrap().h > 50);
+    // A row goes by the picture, also if the window is newer by then.
+    answer.set("One line.\n".into());
+    let mut moved = 0;
+    for _ in 0..3 {
+        picked.set(vec![]);
+        show(&mut scene);
+        let (x, y) = at(&scene, 1);
+        answer.update(|text| text.push_str("More.\n"));
+        scene.update(300, 200, 1).unwrap();
+        moved += u32::from(at(&scene, 1).1 < y);
+        receive(&mut scene, click((x, y)).to_vec());
+        assert_eq!(picked.get(), [1]);
+    }
+    assert!(moved > 0)
+}
 /// The other button chooses the row first, and that can close the list. What a click changes in the
 /// name of its element does not matter, and a drawing is painted again.
 #[test]

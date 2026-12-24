@@ -2,6 +2,7 @@
 //! Keep UTF-8 offsets and never truncate inside a grapheme. The current
 //! fonts cover simple runs. This is not a complex-script shaping engine.
 use super::{Canvas, Color, Rect};
+mod breaks;
 mod cjk;
 mod font;
 
@@ -37,6 +38,7 @@ impl Source {
         }
     }
 }
+use breaks::{Gap, gap};
 use font::Font;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -51,8 +53,9 @@ pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_GLYPHS: usize = 512;
 pub const MAX_LINE: usize = 8192;
 /// If text is added at the end, [`wrap`] can change so many of the last lines, and none before them.
-/// The third is for a letter that gets narrower by what is added to it.
-pub const OPEN_LINES: usize = 3;
+/// Most take a letter that gets narrower by what is added to it. If it is the last one of an address
+/// that takes four lines, the address can have room on one of its own after that.
+pub const OPEN_LINES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum Face {
@@ -379,11 +382,15 @@ impl Pen {
     /// How many bytes of a text without a line break go on its first line, see [`wrap`].
     fn first_line(&mut self, text: &str, width: u32) -> Result<usize, Error> {
         self.restart();
+        let all = text;
         // One letter can be as long as the text, and its end does not matter beyond a line. So much is
         // always more than a line, also if a character is cut there.
         let text = &text[..text.floor_char_boundary(MAX_LINE + 4)];
-        // Where the last word starts that is not the first.
-        let mut word = 0;
+        // Where the last word starts that is not the first, and the last place inside it where it can
+        // be broken.
+        let (mut word, mut inside) = (0, 0);
+        // The letter before this one.
+        let mut last = "";
         let mut after_space = false;
         for (at, letter) in text.grapheme_indices(true) {
             #[cfg(test)]
@@ -391,10 +398,19 @@ impl Pen {
                 self.read += letter.len()
             }
             let space = letter.chars().all(is_space);
-            if after_space && !space {
-                word = at
+            if !space && at > 0 {
+                let gap = if after_space {
+                    Gap::Word
+                } else {
+                    gap(&text[..at], last, letter)
+                };
+                match gap {
+                    Gap::Word => word = at,
+                    Gap::Hyphen | Gap::Address => inside = at,
+                    Gap::Closed => (),
+                }
             }
-            after_space = space;
+            (last, after_space) = (letter, space);
             let too_long = at + letter.len() > MAX_LINE;
             if too_long && at == 0 {
                 return Ok(text.floor_char_boundary(MAX_LINE));
@@ -403,10 +419,48 @@ impl Pen {
                 self.skip(letter)?;
             }
             if too_long || !space && at > 0 && self.width() > width {
-                return Ok(if word > 0 && !space { word } else { at });
+                if space {
+                    return Ok(at);
+                }
+                // The first word is too wide for a line of its own, as this is one.
+                let broken = inside > word && (word == 0 || !self.is_whole(&all[word..], width)?);
+                let end = if broken { inside } else { word };
+                return Ok(if end > 0 { end } else { at });
             }
         }
         Ok(text.len())
+    }
+    /// Whether the word at the start of this text is an address and has room on a line of its own.
+    /// Any other word may break at a hyphen also if it has room there.
+    fn is_whole(&mut self, text: &str, width: u32) -> Result<bool, Error> {
+        self.restart();
+        let mut address = false;
+        let mut last = "";
+        for (at, letter) in text.grapheme_indices(true) {
+            #[cfg(test)]
+            {
+                self.read += letter.len()
+            }
+            if letter.chars().all(is_space) {
+                break;
+            }
+            if at > 0 {
+                match gap(&text[..at], last, letter) {
+                    Gap::Word => break,
+                    Gap::Address => address = true,
+                    Gap::Hyphen | Gap::Closed => (),
+                }
+            }
+            last = letter;
+            if at + letter.len() > MAX_LINE {
+                return Ok(false);
+            }
+            self.skip(letter)?;
+            if self.width() > width {
+                return Ok(false);
+            }
+        }
+        Ok(address)
     }
 }
 fn layout_run(
@@ -464,7 +518,7 @@ fn layout_run(
     });
     Ok(line)
 }
-/// Where a line can end. The spaces that keep two words together are not among them.
+/// After these a line can end. The spaces that keep two words together are not among them.
 fn is_space(c: char) -> bool {
     c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')
 }
@@ -472,10 +526,22 @@ fn is_space(c: char) -> bool {
 /// at least one. A line break, `\n` or `\r\n`, ends a line and is in none. Any other control character
 /// is an error.
 ///
-/// A line that is too wide ends after a space, and the spaces there belong to it, though they may go
-/// beyond the width. A word that is wider than a whole line breaks between two letters. So does what
-/// would be longer than [`MAX_LINE`]. A line has at least one letter, also if not even that fits, and
-/// a letter is cut only if it alone has more than `MAX_LINE` bytes.
+/// A line that is too wide ends
+///
+/// - after a space. The spaces there belong to it, though they may go beyond the width;
+/// - after a hyphen between two letters or digits. A minus sign stays with its number, and the first
+///   hyphens of an option such as `--boots` with its name;
+/// - between two Chinese, Japanese or Korean letters, but not before a sign that closes something or
+///   after one that opens something;
+/// - in a web address or a path after `/`, `?`, `&`, `=`, `.` or a hyphen, but only if all of it has no
+///   room on a line of its own. Any word with such a sign inside counts as one.
+///
+/// A word that is wider than a whole line and has no such place breaks between two letters. So does
+/// what would be longer than [`MAX_LINE`]. A line has at least one letter, also if not even that fits,
+/// and a letter is cut only if it alone has more than `MAX_LINE` bytes.
+///
+/// In less width a text can have fewer lines, if an address in it does not get a line of its own any
+/// more.
 ///
 /// If text is added at the end, at most the last [`OPEN_LINES`] change.
 ///

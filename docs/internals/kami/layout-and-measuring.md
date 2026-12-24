@@ -18,7 +18,9 @@ sources:
   - user-std/sumi-ui/src/tests.rs
   - user-std/sumi-ui/src/tests/scrolling.rs
   - user-std/sumi-ui/src/tests/flow.rs
+  - user-std/sumi-ui/src/tests/following.rs
   - user-std/sumi-gfx/src/text.rs
+  - user-std/sumi-gfx/src/text/breaks.rs
   - user-std/sumi-gfx/src/text/tests.rs
   - user-std/kami/src/lib.rs
   - user-std/kami/src/menu.rs
@@ -213,8 +215,24 @@ for it (`LIMIT` in `flow.rs`). The text is cut between two letters.
 A `Paragraph` is as wide as its place and as high as its lines. `sumi_gfx::text::wrap` finds the
 lines, and goes on from letter to letter by the same code as `layout`, which the painter uses. So a
 line is as wide in the picture as it was when it was broken
-(`wrap_and_layout_take_a_text_for_equally_wide`). A line ends after a space. A word that is wider than
-a whole line breaks between two letters, and so does a line of more than 8,192 bytes.
+(`wrap_and_layout_take_a_text_for_equally_wide`).
+
+**Where a line ends.** `gap` in `breaks.rs` says what is between two letters without a space:
+
+| Gap | Where | What `wrap` does |
+| --- | --- | --- |
+| `Word` | Between two Chinese, Japanese or Korean letters, but not before a closing sign or after an opening one | As at a space: the line can end there |
+| `Hyphen` | After a hyphen between two letters or digits. Not after a minus sign, as in `-5` or `1e-5`, and not after the first hyphens of `--boots` | The line can end there, unless the word is an address |
+| `Address` | After `/`, `?`, `&`, `=` or `.` inside a word | The word is taken for an address or a path. The line can end there or at a hyphen, but only if all of the word has no room on a line of its own |
+| `Closed` | Anywhere else | The line ends there only if a word is wider than a line and has no better place. So does a line of more than 8,192 bytes |
+
+If a word does not fit, the last good place in it that does is taken. If there is none, the whole word
+goes to the next line. `gap` sees only what stands in the same line. Otherwise a text that grows could
+not go on from the start of a line.
+
+The rule for an address has a price: **in less width a text can have fewer lines.** An address that just
+fits on a line gets one of its own. In a little less width it is broken, and its first part stands behind
+the words before it. [Scrolling](#scrolling) has to allow for that.
 
 **Its height in two steps.** Measuring wraps nothing. It gives a paragraph the height of one line and a
 small width, and marks it and all that holds it (`wraps`). When `arrange` knows the width of a marked
@@ -228,9 +246,13 @@ container, and not that of the widest child. Otherwise a long `Text` above it wo
 of the window (`a_wide_text_above_it_does_not_make_it_wider`).
 
 **A text that grows.** An answer comes in pieces, and what stands above its end stays as it is. So if
-the new text begins with the old one, only the last three lines are wrapped again (`OPEN_LINES`). Why
-three? A mark that is added to a letter can make it narrower, and then more fits on the two lines
-before it as well (`a_letter_that_gets_narrower_changes_the_lines_above_it`).
+the new text begins with the old one, only the last four lines are wrapped again (`OPEN_LINES`). Why
+four? Take a path such as `a/bbbbbb/cc` with one very wide letter at its end, which makes it too long for
+a line of its own. So its first part stands behind the word before it, and `bbbbbb/`, `cc` and the wide
+letter have a line each. Now a mark comes that no font has. It joins the last letter, and both become a
+narrow `�`. The path has room on a line of its own, and all four lines change
+(`a_text_can_come_in_any_pieces`). It is never more: without its last letter such a path has room on one
+line. So after the line where it begins there is at most one more break in it before that letter.
 
 The painter asks `Node::lines_in_view` which lines to draw, and so does [the
 description](describing-windows.md#out-of-sight).
@@ -250,9 +272,23 @@ known only after the children are measured, so `arrange` decides it.
 
 A text that wraps makes this harder: the bar makes the area narrower, and the text gets higher. If a
 layout first tried without a bar, then with one, the answer could depend on where it began. So for an
-area with a paragraph the width *beside* a bar decides. In less width a text is never lower. If all
-fits there, it fits without a bar too, and there is none. If it does not, there is one, and the long
-text was wrapped only once (`a_bar_is_there_exactly_if_something_does_not_fit`).
+area with a paragraph the width *beside* a bar decides. If all fits there, there is no bar. If it does
+not, there is one, and the long text was wrapped only once
+(`a_bar_is_there_exactly_if_something_does_not_fit`). What fits beside a bar nearly always fits without
+one too. Only an address can make it higher there. Then the content keeps the smaller width, and the
+room for a bar stays empty (`an_address_makes_no_bar_come_and_go`).
+
+**An area that follows its end** (`Node::follow_end`) has one more thing to remember: whether its end was
+in view (`at_end`). Whatever moves the view sets it: the wheel, a key, the bar, or an element that is
+scrolled into view. `arrange` reads it. If the end was in view, the area goes to its new end, and
+otherwise it stays. Then it sets `at_end` anew, as the end can also come into view because the window
+got larger or the content shorter. A new area starts with `at_end` set. So its first picture shows the
+end, or the start if all fits. The next tree gets it with the scroll position, and `same` compares it
+(`an_area_follows_exactly_while_its_end_is_in_view`).
+
+While a person holds the handle of such a bar, new content makes the handle shorter and moves it. The
+next small move of the hand would then take the view away. So `arrange` moves the point where the handle
+is held along with it (`a_held_handle_stays_under_the_pointer`).
 
 Several keys and clicks can come before the next picture. Before each of them `Scene::renew` does
 an update: all of Figure 2 if a state changed, and otherwise the layout. Only typing in a field
@@ -307,8 +343,10 @@ press costs now.
 | --- | --- | --- |
 | A window never shows a size or place from before | `Node::same`, `Tree::stale`, the order in `Scene::update` | `what_is_kept_never_shows_something_old`, `a_moved_branch_is_arranged_again` |
 | A paragraph is as high as its lines, in whatever it stands | `Tree::height`, `Tree::fit_rows` | `it_wraps_in_every_container`, `a_narrower_window_makes_it_higher` |
-| There is a bar exactly if something does not fit | `Tree::arrange` | `a_bar_is_there_exactly_if_something_does_not_fit` |
+| There is a bar exactly if something does not fit | `Tree::arrange` | `a_bar_is_there_exactly_if_something_does_not_fit`, `an_address_makes_no_bar_come_and_go` |
 | More text at the end wraps only the end again | `Flow::new` | `more_text_wraps_only_the_last_line`, `an_answer_that_grows_costs_only_its_end` |
+| No letter is cut, and a word is broken only at a good place if there is one | `gap`, `Pen::first_line` | `each_line_fits_and_nothing_is_left_out`, `a_letter_is_never_cut` |
+| An area that follows its end shows it, until the person scrolls up | `Tree::arrange`, `Tree::scroll_to` | `an_area_follows_exactly_while_its_end_is_in_view`, `who_scrolled_up_stays_there_until_the_end_is_in_view` |
 | Any text can be shown in lines | `clean_lines` | `control_characters_do_not_close_the_window`, `a_text_over_the_limit_ends_in_a_line_of_dots` |
 | A text that is known is not measured again | `Texts::size` | `an_equal_tree_measures_nothing`, `a_resize_of_the_window_measures_nothing`, `one_key_measures_only_the_changed_text` |
 | Another font size or scale measures all again | `Texts::style`, `Basis` | `a_new_theme_or_scale_measures_again` |
@@ -326,8 +364,9 @@ It does not guarantee a time. An app can build its views as slowly as it likes.
 measured text, and one place for each level around it. A scroll costs one place for each
 child of the area, and no text.
 
-A new text in a paragraph costs all of its lines, more text at its end the last three and the new
-ones, and a scroll none.
+A new text in a paragraph costs all of its lines, more text at its end the last four and the new
+ones, and a scroll none. An address that is not at the start of its line is measured once more, but never
+further than one line.
 
 **Measured.** The example `keypress` draws a window of 640 × 480 into memory. It also measures
 tables, see [rows and clicks](rows-and-clicks.md#costs), and a long text. It takes 200
@@ -358,13 +397,13 @@ what else the Mac does:
 
 | | Median | Most memory | Work |
 | --- | --- | --- | --- |
-| 200 elements, a key press | 146 µs | 845 KiB | 1 text, 0 places |
-| 200 elements, a scroll | 57 µs | 461 KiB | 0 texts, 203 places |
-| 5,000 elements, a key press | 3.27 ms | 20,411 KiB | 2 texts, 4 places |
-| 5,000 elements, a scroll | 0.43 ms | 11,974 KiB | 0 texts, 5,003 places |
+| 200 elements, a key press | 146 µs | 851 KiB | 1 text, 0 places |
+| 200 elements, a scroll | 57 µs | 464 KiB | 0 texts, 203 places |
+| 5,000 elements, a key press | 3.27 ms | 20,554 KiB | 2 texts, 4 places |
+| 5,000 elements, a scroll | 0.43 ms | 12,045 KiB | 0 texts, 5,003 places |
 
-A `Paragraph` in a `Scroll`, with a field below it, on the same day with the code that this page
-describes, as the middle of three:
+A `Paragraph` in a `Scroll`, with a field below it, on the same day as the middle of three. This is from
+before a line could end anywhere but at a space:
 
 | | 4 KiB of words | 256 KiB of words | 256 KiB without a space | 256 KiB of `�` |
 | --- | --- | --- | --- | --- |
@@ -376,6 +415,12 @@ describes, as the middle of three:
 
 The Mac was busy, and the three runs differ by up to three quarters. So small differences in this table
 mean nothing. What it shows is that only a text that is all new depends on its length.
+
+The code that this page describes ran in turn with the one from before, three times each, with 256 KiB
+and a load of 22 to 25. So only the comparison counts. A scroll, a key press and a word more took as long
+as before, also with the end in view. A text that was all new took as long as before if it had words or
+no space, about a fifth longer in Chinese, and twice as long if it had only web addresses. The most
+memory was the same within 2 KiB, and 15 KiB more in an area that follows its end.
 
 - All of it ran on an Apple M5 Max with other programs busy (a load of 6 to 12), as a
   program of the host. **There is no measurement in a guest.**

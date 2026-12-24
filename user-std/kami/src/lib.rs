@@ -130,6 +130,7 @@ impl Controls {
                 .progress(v.progress)
                 .label(&v.label)
                 .grow(v.grow)
+                .follow_end(v.follow_end)
                 .padding(v.padding),
         )?;
         if let Some(b) = &v.field {
