@@ -12,6 +12,7 @@ sources:
   - user-std/tools/src/fetch.rs
   - user-std/sumi-http/src/
   - user-std/tools/src/bin/fetch.rs
+  - user-std/llmd/src/worker.rs
   - user-std/tools/src/bin/tee.rs
   - user-std/tools/src/bin/sudo.rs
   - crates/sumi-kurafs-serve/src/certs.rs
@@ -45,8 +46,11 @@ the line `-----BEGIN CERTIFICATE-----`. If you have another form, convert it on
 another machine. With OpenSSL: `openssl x509 -inform der -in ca.cer -out ca.pem`.
 
 **Who is affected.** Every user, and every program that uses Sumi's TLS library.
-A program reads these files once. `fetch` reads them each time it runs. A program
-that is already running does not notice a change until it is started again.
+`fetch` reads these files each time it runs. `llmd`, the service that asks
+[language models](../assistant/setting-up-models.md), reads them again at each
+question to an `https` server. Another program reads them when it sets up its TLS
+configuration. If it keeps that configuration, it does not notice a change until it is
+started again.
 
 > **Warning: a file in `trusted` can vouch for any site.** This holds for *any*
 > certificate you put there, also for one that belongs to a single server.

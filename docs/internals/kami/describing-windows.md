@@ -142,9 +142,10 @@ Other signs do not come from the stand-in, but from what is around it. These are
   how far it can be scrolled in pixels, plus 1. That includes what is private in it, so a
   reader can work out about how many lines there are. The printed text has only a percentage.
 - **The scrolling.** Every `Scroll` around an element moves to show it when it gets the focus
-  or somebody types in it (`Tree::reveal`), also if it is private or a password field. The
-  position is published. With many private buttons in a `Scroll` it tells which one has the
-  focus. No committed test covers this.
+  or somebody types in it (`Tree::reveal`). In a list it shows the chosen row, also when an
+  arrow key moves the choice. It does so also if the element is private or a password field.
+  The position is published. With many private buttons in a `Scroll` it tells which one has the
+  focus, and with a private list about which row is chosen. No committed test covers this.
 - **The focus that is gone.** If it was on an element that is told and is now on none, it is
   probably in a private part.
 - **Shared state.** An element outside that shares its state with a private one, such as a

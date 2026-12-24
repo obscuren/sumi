@@ -324,10 +324,11 @@ Some signs of it remain. Watch these yourself:
 - **That it is there can tell something.** If you show a private part only when there is a
   loss, a reader learns of the loss. Keep it there always. Mark the container and not each
   entry, as private parts can be counted.
-- **A `Scroll` around it moves** to show what has the focus or is typed in it. How far it is
-  scrolled is told, and where the elements around are. With 30 private buttons in a `Scroll`
-  its position told which one had the focus. If that must not be seen, make the outermost
-  `Scroll` around it private.
+- **A `Scroll` around it moves** to show what gets the focus or is typed in it. In a list it
+  shows the chosen row, also when an arrow key moves the choice. How far it is scrolled is
+  told, and where the elements around are. With 30 private buttons in a `Scroll` its position
+  told which one had the focus. If that must not be seen, make the outermost `Scroll` around it
+  private.
 - **The focus can tell something.** If it was on an element that is told and is now on none,
   it is probably in a private part.
 - **Do not share its state with an element outside.** If one of several radio buttons is

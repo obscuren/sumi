@@ -1121,9 +1121,10 @@ What is around a private part still shows signs of it. These are known:
 - Its size. What is around it moves when it grows, as on the screen. The
   length of a scroll area around it is published and includes it, so about
   how many lines it has can be worked out.
-- The scrolling. Every scroll area around it moves to show what has the
-  focus or is typed in it. The position of the area and the places of the
-  elements around are published. This holds for a password field too.
+- The scrolling. Every scroll area around it moves to show what gets the
+  focus or is typed in it. In a list that is the chosen row, also when an
+  arrow key moves the choice. The position of the area and the places of
+  the elements around are published. This holds for a password field too.
 - The focus. If it was on an element that is told and is now on none, it
   is probably in a private part.
 - Shared state. An element outside that shares its state with a private
