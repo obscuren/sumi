@@ -185,7 +185,7 @@ Anything else is explained under [Read the failures](#read-the-failures).
 `host` prints an answer from `/etc/hosts` and one from a server alike. To see
 which servers `dnsd` can ask, run `net dns`.
 
-For more, read the system log with `bootlog`. After a restart, look for these
+For more, read the system log on a console, with `bootlog`. After a restart, look for these
 lines.
 
 ```sh

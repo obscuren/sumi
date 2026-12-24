@@ -232,7 +232,8 @@ The first number is the app. The list does not name the program. `net sockets`
 and `net grants` without `-a` show what your own login session holds. A
 grant that `nc` has already given back is not in `net grants`.
 
-For a service that did not start, read the log.
+For a service that did not start, read the log. Do this on a console, because a terminal
+window of the desktop cannot read it.
 
 ```sh
 bootlog | grep <service>

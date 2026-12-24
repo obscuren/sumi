@@ -36,4 +36,8 @@ the existing VirtIO GPU design and its integration evidence.
    (rules NET12 to NET14): what `sumi-tls` reads, when it refuses, and how it looks
    for a blocked key.
 
+## Language models
+
+[Follow a question through `llmd`, and a cancel back](assistant/llmd.md).
+
 [All Sumi documentation](../README.md)

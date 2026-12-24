@@ -4,7 +4,7 @@ See [ARM platform invariants](arm64.md#platform-invariants) for the correspondin
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of 23 December 2026** · Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
+**As of 24 December 2026** · Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`). The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
 
 **Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. The three host failures recorded on `cecb03fc` were `sumi-config`'s `consoles_fit_the_memory` and `desktop_is_optional_and_only_windowd_keeps_registration` (the K2 panel quota and scripted desktop floor), and xtask's `no_uid_gates` (N10; KuraFS stored record ownership). The housekeeping changes passed these checks and both standard per-architecture suites ([23 December evidence](engineering/networking/guest-network-checks.md#housekeeping-23-december-2026)). `cargo xtask test --all-arch` runs both targets and the additional architecture checks. `cargo xtask test --boots` runs the boots without the host tests. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
@@ -1021,7 +1021,51 @@ on withdrawal without losing independent geometry access. A granted
 rectangle operation conveys neither close nor termination. One shared
 copy pool bounds simultaneous candidates while retaining the last image.
 
-*Checked by:* `repeat_cannot_cross_a_temporary_desktop_switch`,
+Keys pressed after the keyboard chose another window wait for that window: at
+most 64, and at most 2 seconds from the choice. They go only to that window,
+once it has the focus and a frame shows it. The person's last choice wins. A
+button press, the start of the launcher or a shortcut that picks a window or a
+desktop drops the waiting keys, and the switcher's answer to the older choice
+is refused. A shortcut that leaves in front the very window the keys wait for
+changes nothing, and neither do shortcuts that pick no window or desktop, those
+of extensions among them. Completing another Super+Tab drops them as well, and
+later keys wait for its own answer. The 65th key drops all of them. So do a
+refused switch, the end of the switcher before it answered, the loss of the
+window or of its focus, and a new seat epoch.
+
+The switcher's answers carry no number and are counted. A choice without an
+answer after 2 seconds is forgotten at the next choice. An answer that comes
+even later is taken for the answer to that next choice, whose own answer is then
+carried out even if the person has overruled it. The same holds for an answer to
+a choice that began when there was no window.
+
+A frame that was on its way can cover the window with the focus while a key or a
+button is down in it. The next input for it is dropped, and the window gets a focus
+reset instead: its keys and buttons are up, its pointer is free, and a drag from
+it ends without a drop. No other window hears of that input. What is down in a
+surface that is withdrawn, such as the launcher, is not given to the window
+behind it.
+
+*Why* — keys typed for one window can be a password. Those that waited reach the
+window that the person chose, or none. The late answer described above is a known
+exception: the keys that wait then can reach the window of the older choice. After
+the wait, keys go to the window in front again, so that a switcher that does not
+answer cannot hold the keyboard.
+
+*Where (waiting keys):* `Kept`, `Choice` and `Desk::manage_by` in
+`user-std/windowd/src/kept.rs`. *Where (covered windows):* `Desk::seat_input` and
+`Desk::detach_role` in `user-std/windowd/src/lib.rs`.
+
+*Checked by:* `no_key_crosses_a_lock_an_admin_box_or_a_session`,
+`keys_after_super_tab_reach_the_new_window_once_and_in_order`,
+`a_click_after_the_choice_takes_the_keys`,
+`text_for_the_launcher_never_reaches_a_window`,
+`an_answer_from_before_a_new_epoch_is_not_for_a_later_choice`,
+`a_late_frame_leaves_no_key_down_in_the_window_it_covers`,
+`a_late_frame_over_its_source_ends_a_drag_without_a_drop`,
+`a_late_frame_frees_the_pointer_of_the_window_it_covers`,
+`the_window_behind_a_closed_launcher_gets_none_of_its_input`,
+`repeat_cannot_cross_a_temporary_desktop_switch`,
 `gesture_rejects_reuse_expiry_repeat_other_connection_and_old_focus`,
 `filtered_revisions_do_not_reveal_title_or_pid_changes`,
 `tiler_is_bound_to_operation_session_and_target`,
@@ -1151,7 +1195,11 @@ code and the terminal's view, `appd::terminal::VIEW`: `/bin`, `/usr`,
 view keeps too. A service among them that is not bound when the view is made
 is left out, and the terminal starts without it. If what is bound cannot be
 looked up, nothing is left out: `init` logs that, and the view is refused if a
-service is not there. What runs in the
+service is not there. `init`'s log tells only what `init` saw when it made the
+desktop's view: `appd` has no log (A4), so what it leaves out of a terminal's
+view later is told nowhere. If a service goes between the look and the making of
+the view (`NOT_FOUND`), `init`, `appd`, `logind` and `privd` look and make it once more.
+What runs in the
 terminal inherits that view unless `only` narrows it, so it does reach
 the network and model services: the programs its shell starts, windowed ones
 included, and Doom, which the panel's shortcut starts in the shell's
@@ -1504,7 +1552,7 @@ Phase 7.7 Task 8, rewritten by phase 7.6 Task 1 (owner's ruling R4, closed). `pr
 *What it does not cover: what Linux leaves, by design* (owner's decision 1; ruling 76-C8 I2). The asker's **arguments** choose what runs: `sudo fude -c /tmp/evil` runs a file of `/tmp` as root one step down (`sudo /tmp/evil` itself is still refused: `RUN_AS_ROOT`'s program must be below `/bin/`, `/sys/bin/` or `/boot/`, A6), and with `remember=5m` on `run-as-root` in the shipped policy a second call within five minutes shows no box. The box shows the command line, not only the program (`run fude -c /tmp/evil as root`, `box_command`): the program and its arguments with every run of whitespace, in or between them, made one space (so padding cannot push the rest out of sight; fix round 1, review I2), at most `BOX_COMMAND_MAX` = 128 characters over the box's three rows (final fix wave, review I-B, ruling 76-T2b-cmd: what three rows of 56 hold besides `Unknown executable wants to run ` and ` as root`), fewer when the rows' breaks leave less room, so `as root` always shows: a longer line is cut and ends with `…`, and what was cut is not shown, so a cut box does not show everything that will run. A control character or a Unicode format character (category Cf: zero-width characters, bidi embeddings, overrides and isolates, the byte-order mark, tags; `box_hides`) in an argument is shown as `�` (`BOX_MARK`, U+FFFD), so a right-to-left override or a zero-width space cannot make the box show another command than the one that runs (ruling 76-final-B; before, a control character was `BAD_MESSAGE` and a format character passed); in the program, which the log names, it is `BAD_MESSAGE` before any box. The asker's **streams** (`fd:0`–`fd:2` and the `tty`) are the program's: `… | sudo fude` runs, as root, whatever the asker's stream feeds the shell, and the box says only `run fude as root`. The asker's **working directory** reaches the program as a path, resolved in the system's view and not checked (`sudo ls` from a home root cannot enter fails as on Linux: `ls: .: permission denied`, status 1). A **`TZ`** that names no file reaches it. That is all, as on Linux: the arguments and the streams choose what the root program does; the directory and the `TZ` reach it; no view, no other variable, and no file of the asker's choosing besides what the arguments, the streams and the directory name.
 *For whoever writes the next broker.* A service that starts a program with more authority (another identity, more handles) than the party that chose its arguments must give it a view of its own making (never the asker's), an environment of its own making, mark the start (`CommandExt::secure`), and give the program its own `/sys` as `sys`; and it must build the start-up message itself, never pass the asker's bytes on. One alone is not enough: the mark without `sys` loads nothing, `sys` without the mark is not used, the mark without the view leaves the children to the asker, and the view without a fresh environment leaves `PATH` and `HOME` to point into `/tmp`.
 *Why:* the admin box asks the user about one command line (`run fude -c id as root`). If the asker's view or environment could put other code into that program or the programs it starts, a password typed for the image's `id` would run code chosen by neither the box's line nor the arguments; any program of the session can call `sudo`. What runs is what the arguments and the asker's streams choose, as on Linux; the box shows the start of the command line, not a promise about all of it.
-*Where:* `root_environment`, `tz_is_a_rule`, `RootAccount`, `KEPT_VARIABLES`, `box_command`, `BOX_COMMAND_MAX`, `box_hides`, `BOX_MARK`, `Wanted::run_as_root`, `strip_ld`, `startup_parts`, `StartupParts` (it has no flags) user-std/privd/src/lib.rs; `Shared::run_as_root`, `Shared::root_view`, `Shared::root_account`, `Shared::names_in` user-std/privd/src/program.rs; `KEEP`, `OPTIONAL`, `VIEW_QUOTA_PAGES`, `keeps` crates/sumi-config/src/session_view.rs; `privd`'s `ns` in user/conf/services.conf and user/testconf/login.conf; `FLAG_SECURE`, `FLAGS`, `Startup::flags` crates/sumi-proto/src/startup.rs; `CommandExt::secure` in `third_party/rust-std-sumi/files/std/src/os/sumi/process.rs` and `Command::set_secure`, `spawn` in `…/sys/pal/sumi/process.rs`; `Posix::mark`, `Posix::road`, `image_path`, `Road`, `Posix::open` (`through_sys`), `Posix::map_file` user-std/sumi-posix/src/calls.rs; `File::through_sys` user-std/sumi-posix/src/fd.rs; `Sumi::open_on`, `Sumi::dir_request` user-std/sumi-posix/src/sys.rs; `begin`, `Vector::build` user-std/sumi-posix/src/start.rs.
+*Where:* `root_environment`, `tz_is_a_rule`, `RootAccount`, `KEPT_VARIABLES`, `box_command`, `BOX_COMMAND_MAX`, `box_hides`, `BOX_MARK`, `Wanted::run_as_root`, `strip_ld`, `startup_parts`, `StartupParts` (it has no flags) user-std/privd/src/lib.rs; `Shared::run_as_root`, `Shared::root_view`, `Shared::root_account` user-std/privd/src/program.rs; `names_in` user/sumi-rt/src/ns.rs; `KEEP`, `OPTIONAL`, `VIEW_QUOTA_PAGES`, `keeps` crates/sumi-config/src/session_view.rs; `privd`'s `ns` in user/conf/services.conf and user/testconf/login.conf; `FLAG_SECURE`, `FLAGS`, `Startup::flags` crates/sumi-proto/src/startup.rs; `CommandExt::secure` in `third_party/rust-std-sumi/files/std/src/os/sumi/process.rs` and `Command::set_secure`, `spawn` in `…/sys/pal/sumi/process.rs`; `Posix::mark`, `Posix::road`, `image_path`, `Road`, `Posix::open` (`through_sys`), `Posix::map_file` user-std/sumi-posix/src/calls.rs; `File::through_sys` user-std/sumi-posix/src/fd.rs; `Sumi::open_on`, `Sumi::dir_request` user-std/sumi-posix/src/sys.rs; `begin`, `Vector::build` user-std/sumi-posix/src/start.rs.
 *Checked by:* host tests. The view: sumi-config's `session_keeps_sys_and_bin` (moved from `logind`: `logind`'s `ns` covers `KEEP` in both configurations) and `privd_view_covers_the_session_keep_list` (every `KEEP` path is at or below a path of `privd`'s `ns` in both, and `/svc` is kept whole; with `privd`'s old `ns` it failed, `/svc/privilege is not in privd's view`), `privd_is_configured`. The environment: privd's `root_environment_is_reset` (an asker's `PATH=/tmp/x:/bin HOME=/tmp/h TERM LANG LC_ALL TZ=CET-1 COLORTERM EDITOR LD_PRELOAD FOO` gives exactly `TERM`, `LANG`, `LC_ALL`, `TZ`, `PATH=/bin:/usr/local/bin:/usr/bin`, `HOME=/home/root`, `USER`, `LOGNAME`, `SHELL`, `SUDO_USER`, `SUDO_UID`, `SUDO_GID`; a `TZ` that is no rule is dropped, `/etc/localtime`, `/x`, `:/x`, `.z`, `:.z`, `./z`, `z.z`, `junk`, `Europe/Amsterdam` and `:UTC` among them (kept, the first check failed it in fix round 1 and the rule check failed `junk` in Task 3); `CET-1`, `UTC`, `<+03>-3`, `EST5EDT` and the rules with dates and times (`CET-1CEST,M3.5.0,M10.5.0/3`, `<-03>3<-02>,M3.5.0/-2,M10.5.0/-1`) stay; no home gives `HOME=/`), `strips_every_ld_variable` (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `LD_DEBUG`, `LD_`, an empty value and a name given twice all go; `ld_preload`, `XLD_PRELOAD` and the like stay, in order), `root_environment_has_no_ld_variables`, `askers_flags_are_not_passed_on` (the asker's message with the mark and without it read the same). The box: `box_shows_the_command_line` (a 120-character `fude -c 'cd /tmp && tar …'` shown whole, which the 24-character cut failed; a long argument cut with `…`; every shape of words and lengths up to 200 shown whole in the three rows with the longest program, `as root` last; since fix round 1 a padded `id<20 spaces>; /tmp/evil` shows `fude -c id ; /tmp/evil`, which the version that kept the spaces failed, and other whitespace and empty arguments go too), `box_marks_controls_and_format_characters` (each Cf range and C0, DEL and C1 shown as `�`: `cat /tmp/\u{202e}txt.exe` shows `cat /tmp/�txt.exe`; it failed with only controls marked), `wanted_from_requests` (`\x1b` in an argument is marked, in the program `BAD_MESSAGE`). The mark: sumi-proto's `startup_v3_round_trips_flags`, `startup_v2_still_decodes`, `unknown_flag_bits_refused`; sumi-posix's `secure_sets_at_secure`, `secure_static_start_sets_at_secure`. The image through `sys`: `secure_opens_the_image_through_sys` (28 cases of road and path), `secure_without_sys_fails_closed`, `unmarked_start_ignores_a_sys_handle`. Code from `sys` only: `secure_maps_code_only_from_sys`. Taking a lock out by hand turns these red: `mark` doing nothing fails the three `secure_…` tests of the road and `secure_sets_at_secure`; a road that is always the view fails the same three; an identity `strip_ld` fails the two strip tests. `selftest`'s `startup_message` (services boot) shows a message's flags byte reaching a child as sent.
 The fude-sudo boot (`fude-libs`' second half since phase 7.6 Task 8) shows the results. Phase 7.7's steps: `LD_PRELOAD=/sys/lib/libshout.so sudo cgreet` and `LD_LIBRARY_PATH=/sys/lib/second sudo cgreet` answer `s1.out`, `s2.out: cgreet: first 5 uid 0`; `stacktest secure` (`s3`, `s4`, `s6` to `s9`) and `stacktest secure-nosys` (`s5`: `Error loading shared library libgreet.so: Permission denied (needed by /bin/cgreet)`, `exit 127`) tell the mark and `sys` apart in a view of its own making; `stacktest secure-sudo` hands `sudo` that made view and gets `s10.out: cgreet: first 5 uid 0`. With the three locks taken out they answered `preloaded` or `second` (phase 7.7 Task 8's report), and xtask's `fude_libs_tells_the_locks_from_the_window` walks the script over those lines: it never completes. Phase 7.6 Task 1's steps, after a `Forbid` of any `checker` line holding `fake` or `s12.out: made`: `stacktest sudo-view-id` runs `sudo fude -c id` in a view whose `/bin` is a folder holding `cfake` (it prints `fake: <its name>`) as `id`: `s11.out: uid=0(root)`; `stacktest sudo-view-file` runs `sudo cat /tmp/x` in a view whose `/tmp` holds an `x` saying `made`: `s12.out: real`; `PATH=/tmp/p:/bin sudo fude -c id`: `s13.out: uid=0(root)`; `HOME=/tmp/h sudo fude`, interactive, whose `/tmp/h/.config/fude/init` would write `s14f.out: fake`: `s14.out: /home/root`, `s14s.out: 0`; `cd ~; sudo ls`: `s15.out: ls: .: permission denied`, `s15.out: 1`. With Task 1's view and environment taken out of `run_as_root` by hand, the same boot answered `s11.out: fake: /bin/id`, `s12.out: made`, `s13.out: fake: /tmp/p/id`, `s14f.out: fake` and `s14.out: /tmp/h`, and `s15.out` the same two lines (Task 1's report); `fude_libs_tells_the_locks_from_the_window` walks the script over each of those lines: the first four fail it at once (forbidden), the last never completes. Not run by any test: `privd` refusing a run because `/sys` cannot be opened or the view cannot be derived (its view always has both); a program or library with a run path (`DT_RUNPATH`, `$ORIGIN`: none is built; by reading musl's `fixup_rpath` and by `secure_maps_code_only_from_sys`); `privd`'s strip in a boot (the mark gives the same answer); a root account that cannot be read (`HOME=/`, by `root_environment_is_reset` and reading `Shared::root_account`). **tested**; those four **convention**
 
@@ -2518,7 +2566,8 @@ covers rescan and O2 covers power.
 *7F image creation (D13, D16).* [xtask](../xtask/src/kura.rs)
 writes a new persistent `kura-image --run` image with
 `Pool::format_fresh_install` by default. No local account file is
-read. The fresh image holds `etc/console.conf`, no account files,
+read. The fresh image holds `etc/console.conf` and `etc/models.toml` (the
+language models `llmd` may ask, AI1; no secret; only `--run` puts it there), no account files,
 no `service/accountd` and no provisioning boundary. `--first-boot`
 also explicitly requests this state. On a new development run image
 `--seed-accounts` instead requires a nonempty local account source.
@@ -3190,7 +3239,8 @@ configure grant: `net0 taken down`, `net0 taken up` and a new lease),
 lease`, and a lease again). `net sockets` on a plain connection says `no
 open sockets` while other programs have some, and `net sockets -a`
 (`net.sockets`, granted) lists those of `dnsfake`, `httpfake` and
-`ncpeer`, and since phase 12 part B those of `tlsfake`. The x86 login boot showed all of it, and so did the aarch64 one
+`ncpeer`, and since phase 12 part B those of `tlsfake`. Since assistant round 1
+the boot has `llmfake`'s too, and both architectures listed it on 24 December 2026. The x86 login boot showed all of it, and so did the aarch64 one
 once its machine had the card. Later that day, with the final code (`9c132226`), the
 login boot of both also ran `net static net0 10.0.2.15/24` and `net dhcp net0`,
 each behind its admin box: `net0 reconfigured`, `No route to host` for a ping to
@@ -3829,8 +3879,166 @@ console session and of `appd` hold all that `only net` keeps),
 `a_narrowed_view_keeps_what_the_shells_own_view_has` (fude).
 *Status* — **tested** for `only net`, on the host and in the `fude-net` boot of 23
 December 2026 on x86 and aarch64: a page came with an authority that an admin
-had added, and was refused once it was blocked. For `llmd`'s view, on the host.
+had added, and was refused once it was blocked. For `llmd`'s view, on the host, and in the
+`fude-net` boot of 24 December 2026 on both: `llmd` read the authorities and refused a server
+that none of them vouches for.
 **convention** for any other service.
+
+## 19. Models (assistant round 1)
+
+`llmd` serves `/svc/llm`. It puts a question to a language model on a server and
+gives the answer back in pieces. `ask`, the command line tool of the assistant Kokoro, uses
+it through the framework `sumi-ai`. "The guest boots" below are those of 24 December 2026, on x86
+and aarch64, with the code of `e751a628`: part 10 of `FUDE` in `xtask/src/net_tools.rs`, and the
+`ask` line in `xtask/src/desktop/login.rs`. The place in `Ask`, the reasons in the list and the
+second answer for a user came later that day. The steps `n54.out` to `n63.out` of `FUDE` showed
+them on both, with the code of `f0c657ee`.
+
+**AI1. `llmd` connects only to servers in `/etc/models.toml`.** A client names a model,
+and never an address. `llmd` looks at the file at each question and reads it again if its
+size or the time of its last change is another one, so a server that an administrator took
+out gets no further question. If the file cannot be read as a whole, no model can be asked,
+and what it listed before is not used. An entry with a mistake cannot be asked and leaves the
+others alone. A redirect is not followed: it is a failure, since it could name a server that
+is not in the file. A name in an address is looked up, and any address that `dnsd` gives for
+it is used. For `https` the server must then prove the name (NET12). This is a rule of
+`llmd`'s own, and not of `netd`'s: a program with `/svc/net` can still connect anywhere,
+to a model too.
+
+A client that has told a person where a model runs sends that place along, as `ask` does. If the
+entry has another place by then, or is no longer on this computer, or now is, `llmd` refuses the
+question with `CHANGED`, before a worker exists that could send it. `llmd` compares the words in
+`place`, and not the address: an administrator who changes only the address is not noticed.
+
+An entry can leave out what the server calls its model. Then `llmd` first asks the same
+server for its list, under the same rules and with no word of the question. The question is
+sent only if the list names exactly one model.
+
+*Why* — people send their questions, logs and files to a model. Only an administrator
+decides whom they can reach through the service. And a person who read "this computer" must not
+have asked another one.
+*Where* — `List::parse` and `List::find` in `user-std/llmd/src/models.rs`;
+`ModelsFile::now` in `user-std/llmd/src/file.rs`; `Questions::ask` in
+`user-std/llmd/src/questions.rs`, which gives a worker its `Entry`, and `is_at` there; `answer`, `only_model`
+and `refused` in `user-std/llmd/src/worker.rs`, which connect to that entry's addresses and
+take each status but 2xx as a failure.
+*Checked by* — host tests (llmd) `questions_go_below_the_address`,
+`one_bad_entry_leaves_the_others`, `the_file_is_read_when_it_has_changed`,
+`a_file_that_cannot_be_read_has_a_reason`, `a_model_that_cannot_be_asked`,
+`the_question_is_sent`, `a_failure_names_the_place` and
+`without_one_model_nothing_is_asked` (one of the answers in each is a redirect), and
+`a_model_without_a_name_is_the_servers_only_one`. For the place:
+`a_changed_place_is_refused_before_anything_is_sent`,
+`a_model_on_this_computer_is_announced_by_its_name` and, for the guest, `asktest place` in `FUDE`.
+*Status* — **tested** on the host. The guest boots asked the servers in the file by their names,
+also one whose model `llmd` had to look up. After an administrator had changed the place, a
+program that knew the old one was refused, and its question did not reach the server.
+No boot has a redirect. That `llmd` has no other way to connect holds by
+the code: only `worker.rs` makes a connection. **convention**.
+
+**AI2. Without HTTPS no question and no answer leaves the computer, except to 10.0.2.2
+where an administrator allowed it.** `llmd` uses `http` only if two things are true. The
+host is `localhost`, in 127.0.0.0/8, or exactly 10.0.2.2. And the entry says
+`plain_http = true`. Every other `http` address is refused, whatever the entry says, before
+any connection. 10.0.2.2 is how a guest of QEMU sees the computer that QEMU runs on. `llmd`
+cannot tell whether it is in QEMU. On a real network the address can be a stranger's, so the
+entry is never there by default: only `kura-image --run`, which makes disks for QEMU, writes
+it. A model at 10.0.2.2 is shown as on another computer. `localhost` is always 127.0.0.1: `dnsd` answers it itself,
+before `/etc/hosts` and any server. For `https`, whom to trust is read again for each question
+(NET12), and nothing is sent before the certificate was accepted.
+
+What still leaves without encryption is the server's name: in the question to a DNS server,
+and at the start of the TLS connection. A server on this computer can pass a question on, and
+`llmd` cannot know that.
+
+*Why* — on the way, a question without encryption can be read by anyone, and an answer
+changed.
+*Where* — `read_entry`, `is_here` and `QEMU_HOST` in `user-std/llmd/src/models.rs`;
+`answer` and `Sockets::trust` in `user-std/llmd/src/worker.rs`; `run_etc_files` in
+`xtask/src/kura.rs`; `Resolver::local` in `user-std/dnsd/src/resolver.rs`.
+*Checked by* — host tests `plain_http_is_for_this_machine_and_the_qemu_host`,
+`here_is_only_this_computer`, `nobody_to_trust_means_no_connection` (llmd),
+`only_the_run_disk_names_the_mac` (xtask), `localhost_and_dotted_quads_answer_at_once`
+(dnsd). For the guest: `ask -m plain` and `ask -m badcert` in `FUDE`. By `a_wrong_answer_never_passes`
+(xtask) the boot fails without either refusal, without the server's alert, or if a question reached
+the server with the bad certificate.
+*Status* — **tested** on the host for which addresses are refused. That nothing is sent to a
+server with a bad certificate is **tested** on the host for `sumi-tls` (NET12), and for `llmd` in
+the guest boots: `badcert` was refused, the server got the alert `UnknownCA` and no question, and
+`plain` was refused.
+
+**AI3. Of what runs for a user, only console sessions, desktop terminals and what `privd`
+starts as root have `/svc/llm`.** What a shell starts there has it too, unless `only`
+narrows it: `only net` does not give it. No other application that the desktop starts has
+it. Its view starts empty, and it cannot ask for the path. `appd` has the path in its own
+view, only to pass it on to a terminal. Of the services that `init` starts, only `logind` and
+`privd` have it, because they keep `/svc` whole for the views that they make. Whoever has the
+path may ask every model in the file. The user's id decides nothing but the share: two answers
+at a time, three workers with those of cancelled answers, 16 connections, 512 KiB of questions
+that are being sent. In all there are four workers, so one uid always leaves
+one for others. What `sudo` starts counts for root, so an administrator can take all four.
+
+*Why* — a model costs time and sometimes money, and gets whatever it is asked. An
+application that can read a person's documents should not be able to send them away because it
+was opened.
+*Where* — `KEEP` and `DESKTOP_VIEW` in `crates/sumi-config/src/session_view.rs`; `VIEW` and
+`ORDINARY` in `user-std/appd/src/terminal.rs`; the views of other applications in
+`user-std/appd/src/files.rs`; `NETWORK` in `fude/src/narrow.rs`; `Llmd::open` in
+`user-std/llmd/src/program.rs`; `Slots` and `Waiting` in `user-std/llmd/src/slots.rs`.
+*Checked by* — host tests `llmd_is_configured` and
+`the_desktop_view_is_a_sessions_and_two_nodes_more` (sumi-config), `only_a_terminal_gets_the_model`
+and `desktop_terminal_view_keeps_the_network` (appd), `two_answers_a_user_and_four_in_all`,
+`one_place_stays_for_others` and `questions_being_sent_are_counted` (llmd). For the guest: `only net -- ask hello` in `FUDE`, and two
+answers of one user with a third refused (`n55.out` to `n59.out`).
+*Status* — **tested** on the host for the lists of paths and the shares. That `appd` makes a
+terminal's view and those of other applications from these lists is **untested** on the host:
+`files.rs` and `desktop.rs` build only for Sumi. In the guest boots `ask` reached `llmd` from a
+console session and from a desktop terminal, and not under `only net`. A user's third answer was
+`BUSY`, and after one of the two had ended the next question was answered. Two
+users at once are **untested** in a guest. That another application
+does not reach it is **untested** in a guest.
+
+**AI4. No question, no answer and no words of a model's server are logged.** For each answer
+`llmd` logs one line: the model's name, the bytes of the question and of the answer, the
+seconds, and `whole`, `cut short`, `cancelled` or `failed`. It also logs why the file of models
+cannot be read, which quotes nothing of the file, and troubles of its own.
+What a server says about a failure goes to the client that asked, and to nobody else. `sumi-ai`
+logs nothing, and `ask` only prints. `llmd` stores no conversation: it drops a question when it is answered or ended.
+
+*Why* — the log is kept, and is read by others than the person who asked.
+*Where* — `Running::line` in `user-std/llmd/src/questions.rs`; every `debug_write` and
+`debug_format` in `user-std/llmd/src/program.rs`. Whatever `llmd` prints, and the message of a
+panic, goes to the log too, from any of its files. So nothing there may print, or panic with, a
+text from outside.
+*Checked by* — host test (llmd) `the_log_tells_how_an_answer_ended` (the whole line, also
+for a failure with words of a server's). For the guest: four forbidden texts of `llmd`'s log in
+`FUDE`, pinned by `llmd_logs_no_words` (xtask).
+*Status* — **tested** on the host for the line of an answer, and in the guest boots, whose log had
+none of the four texts. That no other line of `program.rs` has such words, and that
+nothing prints one or panics with one: **convention**.
+
+**AI5. Login and the desktop never wait for `llmd`.** A session's view, and the desktop's,
+keep `/svc/llm` only if it is bound when the view is made. If it is not, the session starts
+without it, and `logind` or `init` logs that. A session does not get it later: the person logs
+in again, or opens a new terminal if `appd` has it. If `logind` or `privd` cannot look up what
+is bound, it logs that and goes on without `/svc/net`, `/svc/dns` and `/svc/llm`. (`init` and
+`appd` then leave nothing out: D7j.) No service depends on `llmd`, and `init` starts it again if
+it ends. Nothing connects to a model before somebody asks.
+
+*Why* — a model is an extra. A mistake in its service, or a server that does not answer, must
+not keep anybody from the computer.
+*Where* — `OPTIONAL`, `bound` and `bound_or_all` in `crates/sumi-config/src/session_view.rs`;
+`Logind::keeps` in `user-std/logind/src/session.rs`; `Shared::root_view` in
+`user-std/privd/src/program.rs`; `desktop_view` in
+`user/init/src/graphical.rs`; `Driver::terminal` in `user-std/appd/src/driver/desktop.rs`;
+`[service llmd]` in `user/conf/services-system.conf` (`restart = always`).
+*Checked by* — host tests `a_path_that_is_not_bound_is_left_out`,
+`a_failed_look_up_leaves_no_service_out`, `llmd_is_configured` (sumi-config) and
+`a_terminal_starts_without_the_services_that_are_not_there` (appd).
+*Status* — **tested** on the host for the views. A failed look-up in `logind` or `privd` is
+**untested**. On 24 December 2026 a build without `llmd` was tried once: `fude-net` on x86 and
+aarch64 and the desktop login on x86 passed, and `ask` said that there is no model service. No
+boot repeats this. An `llmd` that crashes or hangs is **untested** in a guest.
 
 ## Trust assumptions
 

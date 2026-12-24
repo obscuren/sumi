@@ -34,4 +34,8 @@ evidence that would demonstrate it.
 [Change networking without widening who can reach what](networking/networking-changes.md).
 The same page covers [whom programs trust for `https`](networking/networking-changes.md#change-whom-programs-trust).
 
+## Language models
+
+[Change the protocol of `/svc/llm`](assistant/changing-the-protocol.md).
+
 [All Sumi documentation](../README.md)

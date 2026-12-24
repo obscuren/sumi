@@ -12,6 +12,10 @@ piece, so a slow client holds back the model and closing the connection cancels.
 **Tech Stack:** Rust. `std` for `llmd`, `ask` and `sumi-ai`; `no_std` for `sumi-proto`. `rustls` through `sumi-tls`. New
 dependency: `serde_json`, in `llmd` and the test server only. `toml` as `sumi-bundle` uses it.
 
+**Status:** approved by the owner on 2026-12-23, to be built with subagents.
+
+The model service, `llmd`, was called `modeld` until 2026-12-24.
+
 **Spec:** [assistant design](../specs/2026-12-23-assistant-design.md) §2, §3, §4.1, §4.6, §4.7, §5 (round 1), §6. Framework rules:
 [frameworks design](../specs/2026-12-20-sumi-frameworks-design.md).
 
@@ -43,8 +47,8 @@ dependency: `serde_json`, in `llmd` and the test server only. `toml` as `sumi-bu
   `cargo test -p <crate>` or `cargo test --manifest-path user-std/Cargo.toml -p <crate>`. Never `--workspace`.
 - Subagents use opus or sonnet, never fable.
 - Implementers never stage or commit. The coordinator stages a candidate, has it reviewed as its tier asks, and commits it.
-- Every commit passes the AGENTS.md tier its diff calls for. Tasks 1, 2, 4, 5 and 7 are **Full** (protocol, network, configuration,
-  untrusted input), and so is Task 8, for the invariants. Tasks 3 and 6 are **Standard**. The round as a whole gets **Full** before it
+- Every commit passes the AGENTS.md tier its diff calls for. Tasks 1, 2, 4, 5, 6 and 7 are **Full** (protocol, network, configuration,
+  untrusted input), and so is Task 8, for the invariants. Task 3 is **Standard**. The round as a whole gets **Full** before it
   lands on main. Commit steps below mean "after that review".
 - Never read, print or change `conf/accounts.local`.
 - Never run `cargo fmt` on existing crates. Format new files only.
@@ -141,7 +145,7 @@ fn post_sends_its_body_and_length() {
 
 ### Task 2: The protocol of `/svc/llm`
 
-**Files:** Create `crates/sumi-proto/src/llm.rs`. Modify `crates/sumi-proto/src/lib.rs` (`pub mod model;`).
+**Files:** Create `crates/sumi-proto/src/llm.rs`. Modify `crates/sumi-proto/src/lib.rs` (`pub mod llm;`).
 
 **Interfaces — Produces** (codec form of `dns.rs`; `Turn` and `Ask` are answered with a bare `OK` header; every reply that is not `OK`
 is a bare status):
@@ -200,8 +204,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// This program's view has no model service, or it is not running.
     NoService,
-    /// No model is set up.
+    /// There is no default model.
     NoModel,
+    /// The conversation has no turn.
+    Empty,
     UnknownModel(String),
     Busy,
     /// The conversation is longer than `Conversation::MAX_BYTES` or has too many turns.
@@ -265,7 +271,8 @@ layer = "application"
 - [ ] **Step 4: Run the tests and the example.** `cargo run --manifest-path frameworks/Cargo.toml -p sumi-ai --example one_question`
   prints a scripted answer. Expected: PASS.
 - [ ] **Step 5: Fill in the checklist** of the frameworks design §1 in `README.md`: why a framework, who uses it, layer, dependencies
-  (`sumi-proto`, and `sumi-rt` on Sumi), what is outside its scope, and that linking it gives no access to a model.
+  (`sumi-proto`, and `sumi-rt` on Sumi), what is outside its scope, and that linking it gives no access to a model. The owner's approval of the assistant
+  design (§4.6) is the architectural review that the checklist asks for.
 - [ ] **Step 6: Run** `cargo test -p xtask host_tests`. Expected: PASS, and the test checks that `host_tests` calls the new command, not only
   that the list names it.
 - [ ] **Step 7: Commit** `frameworks: the workspace, and sumi-ai`.
@@ -359,7 +366,7 @@ data: [DONE]
 
 ```
 
-  `reasoning` is read as `reasoning_content` is. `length_means_cut_short`. `an_error_in_the_stream_is_told`, for `{"error":"no memory"}` and
+  `reasoning` is read as `reasoning_content` is. `an_answer_that_is_not_whole_is_cut_short`. `an_error_in_the_stream_is_told`, for `{"error":"no memory"}` and
   `{"error":{"message":"no memory"}}`, cut to `WHY_MAX`. `an_end_without_an_end_is_a_failure`: "the answer ended early".
   `broken_json_is_a_failure`. `a_line_too_long_is_refused` at 256 KiB. `an_endless_answer_stops_at_its_limit`: after `ANSWER_MAX` bytes of
   text, `End { cut_short: true }`, and the write fails. `endless_thinking_stops_at_the_byte_limit`: after 32 MiB, `Failed`.
@@ -370,7 +377,7 @@ data: [DONE]
 - [ ] **Step 5: Implement.** `serde_json = { version = "1", default-features = false, features = ["std"] }`, read as `Value`, no derive.
   Record its version, licence and `cargo tree` in the session.
 - [ ] **Step 6: Run the tests.** Expected: PASS.
-- [ ] **Step 7: Commit** `llmd: the list of models, chat completions and the limits`.
+- [ ] **Step 7: Commit** `modeld: the list of models, chat completions and the limits`.
 
 ### Task 5: `llmd`, the service
 
@@ -428,7 +435,7 @@ It stands after `dnsd` and before `logind`.
   `only_the_run_disk_names_the_mac`: with `run`, both forms have the file; without it, `--first-boot` and the development image do not.
 - [ ] **Step 6: Check for the target.** `cargo check` for `x86_64-unknown-sumi` and `aarch64-unknown-sumi`, as earlier service plans did.
   Then `cargo test -p sumi-config -p xtask`. Expected: PASS.
-- [ ] **Step 7: Commit** `llmd: the model service`.
+- [ ] **Step 7: Commit** `modeld: the model service`.
 
 ### Task 6: `ask`
 
@@ -453,7 +460,7 @@ pub fn run(options: &Options, models: &impl sumi_ai::Models, piped: Option<&mut 
 | `ask -l` | lists: `mac  another computer (My Mac)  default` |
 
 Before it sends anything it says on standard error `ask: asking mac on another computer (My Mac)`. For a model that `list` does not have it
-says nothing, and still asks: `llmd` then gives the reason, and the question goes nowhere. Only the answer goes to standard output,
+says nothing and sends only a stand-in (`?`), to learn `llmd`'s reason. The person's words never leave without that line. Only the answer goes to standard output,
 flushed after every piece, with a newline at the end if it has none. Exit codes: 0 the whole answer; 1 a failure, or an answer cut short
 (`ask: the answer was cut short`); 2 a bad command line.
 
@@ -461,7 +468,7 @@ flushed after every piece, with a newline at the end if it has none. Exit codes:
   `a_model_not_listed_gives_its_reason`,
   `piped_bytes_become_text`, `a_long_question_is_refused_before_it_is_sent` (`ask: the question is longer than 256 KiB`; `asked()` is empty),
   `a_cut_answer_is_said`, `lists_models`, `nothing_to_ask_is_a_usage_error`,
-  `no_model_says_what_to_do` (`ask: no model is set up; an administrator can add one in /etc/models.toml`), and:
+  `no_model_says_what_to_do` (`ask: there is no default model; an administrator can set one in /etc/models.toml`), and:
 
 ```rust
 #[test]
@@ -491,7 +498,7 @@ fn control_characters_never_reach_the_terminal() {
 | `broken` | half a JSON object, then the end |
 | `endless` | the line `more` ten times a second, until the client goes; then it logs `llmfake: client left` |
 
-The login disk's `models.toml` has `fake` (default), `badcert` (`https://127.0.0.1:8445/v1`, `tlsfake`'s unknown authority) and `plain`
+The login disk's `models.toml` has `fake` (default, with `plain_http = true`), `badcert` (`https://127.0.0.1:8445/v1`, `tlsfake`'s unknown authority) and `plain`
 (`http://10.0.2.101/v1` with `plain_http = true`, which is refused). `login_etc_files` gives it, and its tests in `image.rs` (near 3160 to 3219) change with it.
 
 - [ ] **Step 1: Write `llmfake`'s host tests and program**, and `llmfake_is_in_the_login_image_only`. Run them. Expected: PASS.
@@ -512,17 +519,17 @@ The login disk's `models.toml` has `fake` (default), `badcert` (`https://127.0.0
 | n49 | `only net -- ask hello` | `ask: there is no model service here`, exit 1 |
 
   `Forbid` lines with the tag `llmd` for `fake model`, `log line` and `twee` show that it logs no question or answer.
-  In the desktop boot, whose configuration has `llmd` and no `models.toml`: login and Suzuri work, and `ask hello` says that no model is set up.
+  In the desktop boot, whose configuration has `llmd` and no `models.toml`: login and Suzuri work, and `ask hello` says that there is no default model.
 - [ ] **Step 3: Run the guest checks**, once the owner clears them: the login, desktop and `fude-net` boots on x86 and aarch64, then by hand
   the console and the desktop with `[service llmd]` removed from the configuration, without the model steps. Expected: PASS; without `llmd`
   the login works, Suzuri opens, and `ask hello` says there is no model service. Record commands and results.
-- [ ] **Step 4: Commit** `llmd: guest checks against a fake model`.
+- [ ] **Step 4: Commit** `modeld: guest checks against a fake model`.
 
 ### Task 8: Documentation, invariants and the real model
 
 **Files:** Create `docs/subsystems/assistant/{README.md,subsystem.toml}` and the pages below. Modify `docs/invariants.md` (new section
 "19. Models"), `docs/README.md`, the seven publications' indexes, `docs/subsystems/frameworks/subsystem.toml` and the framework guides that say no
-framework exists, the frameworks design §6 and the Asobi pilot plan (the workspace exists; Asobi is the second framework).
+framework exists, the frameworks design (header; §6 already says it) and the Asobi pilot plan (the workspace exists; Asobi is the second framework).
 
 | Reader | Page |
 |---|---|
@@ -534,11 +541,14 @@ framework exists, the frameworks design §6 and the Asobi pilot plan (the worksp
 | Contributing, Engineering | changing the protocol; the fake model and the check with the real one |
 
 - [ ] **Step 1: Write the invariants**, each to be read on its own, with where and how it is checked:
-  - **AI1.** Only `llmd` connects to a model, and only to addresses in `/etc/models.toml`. (Its own rule, not `netd`'s.)
+  - **AI1.** `llmd` connects only to addresses in `/etc/models.toml`. (Its own rule, not `netd`'s: a program with `/svc/net` can still
+    connect anywhere.)
   - **AI2.** Without HTTPS nothing leaves the computer, except to `10.0.2.2` where an administrator allowed it.
-  - **AI3.** Only console sessions, desktop terminals and what `privd` starts have `/svc/llm`. No other desktop app does.
+  - **AI3.** Of what runs for a user, only console sessions, desktop terminals and what `privd` starts have `/svc/llm`. No other
+    desktop app does.
   - **AI4.** No question, answer or server error text is logged.
   - **AI5.** Login and the desktop never wait for `llmd`.
+  Also add to the desktop design §8.5, at line 421 and line 846 that Kokoro's runner will replace the launcher (assistant design §4.5).
 - [ ] **Step 2: Write the pages** by `docs/AGENTS.md`. Run `cargo xtask docs check` and `cargo xtask docs build`. Expected: both pass.
 - [ ] **Step 3: Try the real model, with the owner.** The model server on the Mac must be running; the owner starts it or says to. On a new
   run disk: `ask "why is the sky blue"`, `bootlog | ask "what failed"`, Ctrl+C in the middle, and `ask` with the server stopped. Record the time to

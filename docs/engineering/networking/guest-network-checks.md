@@ -5,7 +5,7 @@ audience: engineering
 subsystem: networking
 topic: guest-network-checks
 status: current
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "f0c657ee54bec05c2a8ba7282ccd625e5d21b836"
 order: 10
 sources:
   - xtask/src/net.rs
@@ -14,6 +14,8 @@ sources:
   - xtask/src/qemu.rs
   - xtask/src/main.rs
   - xtask/src/image.rs
+  - xtask/src/image/desktop.rs
+  - xtask/src/desktop/login.rs
   - user/testprogs/src/bin/netcheck.rs
   - user/testprogs/src/bin/dnscheck.rs
   - user/testprogs/src/bin/dnsfake.rs
@@ -26,6 +28,7 @@ sources:
   - user/testprogs/scripts/
   - user/testconf/login-system.conf
   - user/testconf/models.toml
+  - user/testconf/desktop-clients.conf
   - user/testconf/policy.conf
   - user/testconf/services.conf
 ---
@@ -82,13 +85,12 @@ steps.
   existing files, 160 KiB through `fetch` and `nc`, a listen grant cancelled
   and granted, **Ctrl+C** on `ping` and on `fetch`, and `only net` with
   `reach`. Since phase 12 part B it also has steps for 8 MiB over `https` and for an
-  authority that is added and then blocked. Its last steps, for `ask` and `llmd`, have not run in
-  a guest yet.
+  authority that is added and then blocked. Its last steps are for [`ask` and
+  `llmd`](#the-cases-of-ask).
 - **The `graphical` boot** runs `ping` and `host` in a Suzuri window, whose session is
   one of its own (D7j in the
   [invariants](../../invariants.md#11-services-phase-6)). It runs `ask` there too, which must say that
   there is no default model: `llmd` runs in this boot, and its disk has no `/etc/models.toml`.
-  This step for `ask` has not run in a guest yet either.
 
 Every boot of the login image starts the nine test services. Only the login
 boot has the network forwards and checks every one's lines.
@@ -207,9 +209,10 @@ The boots must print these lines, on both architectures:
    `unexpected end of file` in place of the alert means that `fetch` closed the
    connection without giving its reason.
 8. **The network tools** (`fude-net` boot): the lines of the files `n01.out`
-   to `n52.out` in `/tmp`, in the order of `FUDE`. `tlsfake` logs an alert here too,
+   to `n63.out` in `/tmp`, in the order of `FUDE`. `tlsfake` logs an alert here too,
    `CertificateUnknown` for a blocked authority, but the boot does not wait for it.
-   The files from `n41.out` on are [`ask`'s](#the-cases-of-ask).
+   The files from `n41.out` on are of [`ask`, and of the programs beside
+   it](#the-cases-of-ask).
 
 Each `netcheck`, `dnscheck` and `stdnet` line starts with the program's name and a
 colon, for example `netcheck: ping 10.0.2.2 ok`. The lists leave the
@@ -234,8 +237,9 @@ These lines fail the login boot:
 
 `clockd`'s lines and those of `httpfake`, `ncpeer`, `tlsfake` and `llmfake` fail `fude-net` too.
 In `fude-net`, so does a line of `llmd` with words of a question or an answer (`fake model`,
-`log line`, `twee`), and one of `tlsfake` that starts `tlsfake: 8445 /`: a question sent to a server
-whose certificate was refused.
+`log line`, `twee`) or with a server's (`Payload Too Large`), and one of `tlsfake` that starts `tlsfake: 8445 /`: a question sent to a server
+whose certificate was refused. From `n62.out` on, so does `llmfake: answered another question`: a
+question that reached the server although its model had moved.
 A tool that prints something else than expected fails its step after 60 s, and its
 real lines are among the last ones shown.
 
@@ -290,29 +294,51 @@ on the host only, and only in part. No case makes a `bind` lose its grant, or
 ## The cases of ask
 
 `fude-net` ends with questions to `llmfake`
-([`user-std/llmfake/src/lib.rs`](../../../user-std/llmfake/src/lib.rs)). Each file holds what `ask`
-printed, both outputs, and then its exit code. `n47.out` and `n50.out` have no exit code:
-**Ctrl+C** ends `ask` there. The host tests of `llmfake` run `llmd`'s worker, `ask` and the server
-against each other and compare the same text, but not for `n45.out`, `n46.out` and `n49.out`. For
-these three, a test of xtask looks for the words in the sources and tests that have them.
+([`user-std/llmfake/src/lib.rs`](../../../user-std/llmfake/src/lib.rs)). Up to `n57.out` and in
+`n59.out` a file holds what `ask` printed, both outputs, and then its exit code. `n47.out` and
+`n50.out` have no exit code, because **Ctrl+C** ends `ask` there, and `n55.out`, `n56.out` and
+`n62.out` have none, because their programs run in the background. `n58.out` and `n60.out` are of
+`kill`, and `n63.out` has only the exit code of `sudo tee`. `n61.out` and `n62.out` are of
+[`asktest`](../../../user-std/llmfake/src/bin/asktest.rs), a client for what `ask` cannot show.
+
+Which host tests know these texts? Up to `n53.out` the host tests of `llmfake` run `llmd`'s worker, `ask` and the server
+against each other and expect the same text, but not for `n45.out`, `n46.out` and `n49.out`. For
+these three, only the boot shows what `ask` prints. For `n53.out` they have the answer and the server's lines, but not what `ask` prints. For
+`n47.out` and `n50.out` they compare only the first text of the answer, without `ask`. From
+`n54.out` on `ask_steps_say_what_the_programs_say` in `net_tools.rs` compares the steps with the
+sources: all of `n54.out`, the messages in `n57.out`, `n61.out` and `n62.out`, and `llmfake`'s
+lines.
 
 | File | Question | What must hold |
 | --- | --- | --- |
 | `n41.out` | `hello` | The answer, whole |
 | `n42.out` | `pieces` | `één, twee, drie`, although the server's writes cut letters in two |
-| `n43.out` | `echo`, with a line piped in | The words, an empty line and the piped line reached the server |
+| `n43.out` | `echo`, with a line piped in | The words, an empty line and the piped line reached the server. The first line of the file ends `, with 9 bytes of piped text`. |
 | `n44.out` | `broken` | An answer that stops within an object is a failure: `the answer ended early` |
 | `n45.out` | `hello` to `badcert`, port 8445 of `tlsfake` | The certificate is refused, `tlsfake` gets the alert `UnknownCA`, and no question |
 | `n46.out` | `hello` to `plain` | Plain `http` is refused for 10.0.2.101 |
 | `n47.out` | `endless`, then **Ctrl+C** | Within 10 s the server sees `llmd` leave, and `llmd` logs `cancelled` |
-| `n48.out` | `hello` | The user's place is free again: an answer, and not that the service is busy |
+| `n48.out` | `hello` | An answer, and not that the service is busy |
 | `n49.out` | `hello` under `only net` | `ask: there is no model service here` |
 | `n50.out`, `n51.out` | `silent`, then **Ctrl+C**, then `hello` | The same as `n47.out` and `n48.out` when no more of the answer comes, so only a broken connection can end it |
-| `n52.out` | 200 KiB, piped in from `fetch` | The server refuses it unread, and `ask` says so: `answered 413 Payload Too Large` |
+| `n52.out` | 200 KiB, piped in from `fetch` | The server refuses it unread, and `ask` says so: `answered 413 Payload Too Large`. The first line of the file ends `, with 204800 bytes of piped text`. |
+| `n53.out` | `hello` to `unnamed`, which has no `model` | The answer. `llmfake` logs `listed its model`: `llmd` asked it for the name |
+| `n54.out` | None: `ask -l` | The three usable models in the order of the file, then `plain: plain http is not allowed for this address` |
+| `n55.out`, `n56.out` | `silent one` and `silent other`, both in the background | Both print `wait`, so two answers of one user are open at once |
+| `n57.out` | `hello` | `ask: the model service is busy; try again in a moment`, and exit code 1 |
+| `n58.out` | `kill` of the first | Within 10 s `llmd` logs `cancelled`, and `llmfake` logs `left during the silence, asked 10 bytes` |
+| `n59.out` | `hello` | The answer, while the second silent one is still open |
+| `n60.out` | `kill` of the second | As `n58.out`, with 12 bytes |
+| `n61.out` | `asktest stop`, then **Enter** twice | After the first **Enter** the answer ends: `cancelled`, 20 bytes, and `asktest: the question was stopped`. The second one ends the program, so what comes before it is not the end of a process. |
+| `n62.out`, `n63.out` | `asktest place` in the background, then `sudo tee /etc/models.toml` with another place for `fake` | `asktest: the place of the model has changed; nothing was sent`, and no question at `llmfake` |
 
-`llmd` frees the place in the same step in which it logs how the answer ended. The boot waits for
-that line, at most 10 s, before it types the next question, so the time that typing takes cannot hide
-a place that is freed late.
+`n62.out` comes last because it changes the list of the disk. A new step that reads the list has to
+stand before it.
+
+`llmd` frees the place of an answer in the same step in which it logs how the answer ended. The
+boot waits for that line, at most 10 s, before it types the next question. So the line, and not the
+next answer, shows that a place is not freed late: a user may have a second answer at a time, and
+`n48.out` would come even if the first place were still taken.
 
 **Not covered in a guest:** a server that resets the connection. In `n52.out` `llmfake` leaves most
 of the question unread, but `netd` sends no reset for that.
@@ -440,6 +466,31 @@ No command runs the login boot alone.
 The runs are recorded in [the invariants](../../invariants.md#18-network-phase-11)
 and in the [open items](../../superpowers/plans/2026-12-19-sumi-phase11-followups.md).
 The milestone observations below were taken from the recorded runs.
+
+### Assistant round 1, 24 December 2026
+
+Both architectures ran `test --boots` with the code of `e751a628`, under QEMU on a Mac. On
+aarch64 all 50 boots passed. On x86 49 passed and `desk-hd` failed
+([below](#failures-you-can-expect-that-are-not-networkings)). This counts the names in the log,
+those that end in `boot passed` and the eight that end in `boot check passed`.
+
+- **`fude-net`** (x86 157.7 s, aarch64 166.9 s) passed on both, with `n41.out` to `n53.out`. After
+  each **Ctrl+C** `llmfake` saw the client leave and `llmd` logged `cancelled`. `tlsfake` got the
+  alert `UnknownCA` and no question. aarch64 also passed it alone.
+- **Login boot** (x86 111.9 s, aarch64 111.8 s) passed on both. `net sockets -a` listed `llmfake`'s
+  `127.0.0.1:8081`.
+- **`graphical` and `graphical-hd`** passed on both. In the terminal window `ask hello` said that
+  there is no default model. The desktop login alone passed too: on x86, on x86 at 1920x1200, and
+  on aarch64.
+- **Without `llmd`,** in a build made for that, `fude-net` passed on both and the desktop login on
+  x86. `ask` said `ask: there is no model service here`.
+- **With a real model** on the Mac, in a build made for that, `fude-net` passed on both. [Check
+  asking](../assistant/model-checks.md#the-trial-with-a-real-model) has the questions and the times.
+
+The code of `llmd`, `sumi-ai` and `ask` changed after these runs, and the steps from `n54.out` on
+came later the same day. `fude-net` alone passed with the code of `f0c657ee` on both, `n41.out` to
+`n63.out` included. The last line came 183 s into the guest on x86 and 189 s on aarch64. The boot
+may take 300 s. x86 has no command for one Fude boot, so that run used a trial one.
 
 ### Housekeeping, 23 December 2026
 
@@ -606,7 +657,8 @@ ARM had no card then, so its checks took another form that no longer exists.
 
 ## Failures you can expect that are not networking's
 
-These observations come from the runs of milestones 4 and 5 and of phase 12. For
+These observations come from the runs of milestones 4 and 5, of phase 12 and of
+24 December 2026. For
 new runs, compare against the actual starting revision. Recheck any failure of a
 Kura boot using the [focused KuraFS cases](../kurafs/qualification.md). The
 [open items](../../superpowers/plans/2026-12-19-sumi-phase11-followups.md)
@@ -624,14 +676,36 @@ record each one.
   window coordinates and the pointer covering the compared word. The
   same boots failed in milestone 3, `graphical-hd` then at step 150: three
   steps have been added before it.
-- **`graphical-hd` types before the window has switched.** On x86 it failed in the full
+- **`graphical-hd` typed before the window had switched.** On x86 it failed in the full
   run of phase 12 with `timed out waiting for screen pixels` (`switched.ppm`), and once
   more alone, waiting for `mapped: 2`. Near its end the first login sends Super-Tab, waits a
-  fixed 430 ms and types `exit`. When the switch takes longer, the first letters are
-  lost, so the terminal stays open and the windows that come back are not the expected ones. In
+  fixed 430 ms and types `exit`. When the switch took longer, the first letters were
+  lost, so the terminal stayed open and the windows that came back were not the expected ones. In
   the first failure, `before-lock-menu.ppm` shows `command not found: xit`. Alone it passed 7
   times of 8 with phase 12 and 5 of 5 on `5ea70a4f`, without it. In the runs that
-  passed, the switch took as long on both. aarch64 passed.
+  passed, the switch took as long on both. aarch64 passed. `windowd` now keeps keys typed
+  during a switch by keyboard for the new window, for at most 2 seconds
+  ([D7e](../../invariants.md#11-services-phase-6)). The boot keeps its 430 ms, because it now
+  tests this. With this change `graphical-hd` passed on both architectures on 24 December 2026.
+  A lost letter is a new fault.
+- **`graphical` looked for the end of a drag too early.** On aarch64 it failed on
+  24 December 2026 with `cancel drag indicator`. The boot cancels a drag, lets the mouse button go
+  and checks that the mark at the drop place is gone. It took its picture 330 ms after the button. On
+  a busy Mac the window's next frame came only after 480 ms, so the mark was still there. The boot
+  now waits up to 4 s for the place to look as it did before the drag. With this
+  change `graphical` passed on both architectures on 24 December 2026. A mark that stays longer is a
+  new fault.
+- **`desk-hd` ran out of memory for a test program.** On x86 it failed on 24 December 2026 with
+  `bundle check failed tray spawn /boot/bin/gallery not enough memory`. The limit is the one that this
+  test gives `appd`, and not one of the product. aarch64 passed. While a program starts from `/boot`
+  its file counts twice, and the test program `gallery` had grown. The boot alone failed at the
+  same place again, with 1,716 of its 3,088 frames in use and a start that needs about 1,380 more.
+  The limit is 3,584 frames now. With it `desk-hd` passed twice and `desk` once on x86 with the code
+  of `e751a628`. With the code of `674ab333` `desk-hd` passed on x86 and aarch64, and `desk` on x86.
+  All this was on the same day. When the test programs grow too large again, the boot does not start:
+  building the image ends with `the tray of the desktop test boots may not start`, the pages of each
+  program, and the limit. If the growth is intended, raise the limit of `appd` in
+  [`desktop-clients.conf`](../../../user/testconf/desktop-clients.conf), where the rule stands.
 - **The admin box without its backdrop.** `graphical-hd` (aarch64) failed with
   `admin box: bare desk behind the dialog`, after `dispd` logged
   `dialog backdrop: no memory, desk shown`. `desk-hd` logged that line too and

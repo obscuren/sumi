@@ -252,7 +252,7 @@ fetch: cannot use /etc/certs/blocked/bad-authority.pem: it holds no certificate
 | Another reason, with a folder's name | The folder is missing or cannot be read | See below |
 
 **A missing folder.** Sumi makes missing folders at each start, if the disk can be
-written. Look for the reason with `bootlog | grep 'certificate folders'`. A disk
+written. Look for the reason on a console, with `bootlog | grep 'certificate folders'`. A disk
 that is too full has no room for them. Each start then tries again, and each try
 can delete the oldest [automatic version](../../kura.md) of a home. Make room and
 restart. A disk that an older Sumi made has no folders until Sumi has started

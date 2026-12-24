@@ -6,8 +6,10 @@ subsystem: frameworks
 topic: asobi
 status: current
 order: 5
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "f0c657ee54bec05c2a8ba7282ccd625e5d21b836"
 sources:
+  - frameworks/Cargo.toml
+  - frameworks/ai/Cargo.toml
   - docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md
   - docs/invariants.md
   - Cargo.toml
@@ -25,8 +27,8 @@ Could a game and a level editor draw the same animated scene without making
 the game depend on the editor's UI toolkit? Use that question to review
 Asobi, the proposed 2D game framework.
 
-**Design walkthrough.** This checkout has no `frameworks/` workspace or
-Asobi crate. The revision above verifies the [design](../../superpowers/specs/2026-12-20-sumi-frameworks-design.md)
+**Design walkthrough.** This checkout has no Asobi crate. The `frameworks/` workspace is there,
+with the private framework [`sumi-ai`](../../../frameworks/ai/README.md), and Asobi will join it. The revision above verifies the [design](../../superpowers/specs/2026-12-20-sumi-frameworks-design.md)
 and existing packages. Both imports below await compilation. For a public
 API you can try today, see the [Kami example](README.md).
 

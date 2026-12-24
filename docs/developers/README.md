@@ -2,7 +2,8 @@
 
 Build a native Rust application with Kami, or learn how to design a reusable Sumi
 framework. The application walkthrough uses the Cargo plugin in this checkout.
-The [framework guides](frameworks/README.md) cover the proposed Asobi pilot.
+The [framework guides](frameworks/README.md) cover the first framework, `sumi-ai`, and the
+proposed Asobi pilot.
 
 ## Open your first project
 
@@ -61,6 +62,7 @@ Only build projects you trust. Build scripts execute on your host.
 | Package an app | Inspect `app.toml`, choose a unique application ID and follow the [bundle instructions](../desktop.md#build-a-rust-application-from-the-host). |
 | Share a development API across applications | [Frameworks](frameworks/README.md) |
 | Connect, listen or look up a host name | [Use the network with std::net](networking/std-net.md) |
+| Ask a language model, in a program of this repository | [Use `sumi-ai`](assistant/using-sumi-ai.md) |
 | Make a secure connection, as for `https` | [Connect over TLS](networking/std-net.md#connect-over-tls) |
 
 If Cargo cannot find `sumi`, check that the checkout's `target/debug` is on
@@ -121,10 +123,16 @@ clock, or a date that changes. [Rule X11](../invariants.md#9-hardware) has the e
 3. [Look up a host name with its TTL](networking/resolving-names.md), with the
    same crate.
 
+## Language models
+
+[Ask a model from a program with `sumi-ai`](assistant/using-sumi-ai.md). An app opened from
+the desktop cannot do this yet.
+
 ## Design a framework
 
 Use the proposed Asobi pilot to work through these decisions. Its crate
-and examples are still pending.
+and examples are still pending. For a framework that is built, read
+[`sumi-ai`](../../frameworks/ai/README.md) and its admission checklist.
 
 1. [Walk through Asobi](frameworks/asobi.md) from a game author's perspective.
 2. [Choose a framework boundary](frameworks/architecture.md) and trace its dependencies.

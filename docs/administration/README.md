@@ -27,7 +27,8 @@ the time zone in `TZ`, which each login sets from `timezone` in `/etc/console.co
    Sumi. Sumi reads the file once, when it starts. The status row of the consoles
    reads the image's own copy instead, `/boot/etc/console.conf`, also once at the
    start. That copy changes only with a new image.
-3. If `date -u` is wrong, see what the start found:
+3. If `date -u` is wrong, see on a console what the start found. A terminal window of the
+   desktop cannot read the log:
 
    ```sh
    bootlog | grep clockd
@@ -78,5 +79,10 @@ right date. None had a missing clock, or a date that changed.
 3. [Decide who may listen for outside connections](networking/listen-grants.md).
 4. [Decide whom programs trust for `https`](networking/trusted-authorities.md): add,
    remove and block certificate authorities.
+
+## Language models
+
+[Set up the models that people can ask](assistant/setting-up-models.md): what leaves this
+computer, `https` and plain `http`, and the entry for a disk that you already have.
 
 [All Sumi documentation](../README.md)

@@ -6,8 +6,10 @@ subsystem: frameworks
 topic: architecture
 status: current
 order: 10
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "f0c657ee54bec05c2a8ba7282ccd625e5d21b836"
 sources:
+  - frameworks/Cargo.toml
+  - frameworks/ai/Cargo.toml
   - docs/superpowers/specs/2026-12-20-sumi-frameworks-design.md
   - Cargo.toml
   - user-std/Cargo.toml
@@ -22,11 +24,12 @@ sources:
 A game can avoid every UI call and still pull in a toolkit through a
 dependency. To catch this before admitting a framework, trace every path
 from the game to the toolkit. This review uses the [approved design](../../superpowers/specs/2026-12-20-sumi-frameworks-design.md).
-The [Asobi pilot](asobi.md) and its workspace remain proposed.
+The [Asobi pilot](asobi.md) remains proposed. The workspace that it will join exists, with one
+private framework, [`sumi-ai`](../../../frameworks/ai/README.md).
 
 ## Locate the package owner
 
-The planned workspace at `frameworks/Cargo.toml` owns its lockfile,
+The workspace at [`frameworks/Cargo.toml`](../../../frameworks/Cargo.toml) owns its lockfile,
 shared dependencies, edition and lints. Each framework owns its version.
 For Asobi, look for one public entry crate at `frameworks/asobi/Cargo.toml`
 with its interface in `src/lib.rs`. Start with modules. If a component

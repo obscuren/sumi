@@ -1,7 +1,11 @@
 # The assistant: a model, Kokoro and what it may do (design)
 
 Written 2026-12-23, on main at 87e326da. Status: **approved by the owner on 2026-12-23**, with the look of
-mockup 23. A fresh reader checked it against the code before §4.5 was rewritten and §4.6 and §4.7 were added. Nothing here is built.
+mockup 23. A fresh reader checked it against the code before §4.5 was rewritten and §4.6 and §4.7 were added.
+Round 1 (the connection, `llmd`, `sumi-ai` and `ask`) is built since 2026-12-24. Of the rest, only the way
+windows describe themselves is begun.
+
+The model service, `llmd`, was called `modeld` until 2026-12-24.
 
 **[decided]** is the owner's, from the talk of 2026-12-23 or the vision. **[proposed]** is a call made while
 writing. Approving this design approves those calls.
@@ -87,7 +91,7 @@ the computer without the user having seen that it would, or if a second kind of 
 | `llmd`, a system service | the network, the list of models, later the keys | windows, files, a user's session |
 | Kokoro, a system app in the user's session | the right to read descriptions, window titles and app names, `/svc/llm` | network, keys, files |
 | `appd` | the checks for reading and acting (§4.4) | anything to decide about models |
-| `ask`, a command | `/svc/llm` | windows. It sees only its words and what is piped into it. |
+| `ask`, Kokoro's command in the terminal | `/svc/llm` | windows. It sees only its words and what is piped into it. |
 
 **Kokoro is an ordinary app with extra rights**, not a shell component, because those cannot have windows. It ships in
 the sealed boot image like Suzuri. `appd` gets a table of recognised system apps, each with the rights it may
@@ -112,7 +116,6 @@ default = "mac"
 [model.mac]
 kind = "chat-completions"
 address = "http://10.0.2.2:8081/v1"
-model = "Qwen3.8-27B-MLX-4bit"
 place = "My Mac"
 plain_http = true
 ```
@@ -120,14 +123,18 @@ plain_http = true
 - **HTTPS is required.** `plain_http = true` is accepted only for this computer itself and for `10.0.2.2`,
   the Mac as QEMU shows it. On a real machine `10.0.2.2` may be someone else's computer, so the entry is never put
   there by default. Redirects are refused. [proposed]
+- `model` may be left out, as here. `llmd` then asks the server for its only model, before each question and with nothing of the question in
+  it. With several models, or none, nothing is asked, and `ask` says so. [added while building: the Mac's server calls its model by the path of a
+  folder on that Mac]
 - A new run disk gets this entry. An existing one does not, so the guide shows the administrator what to add.
 - **Keys come after round 1.** The Mac needs none. Most paid services do, so this is a small milestone of its own: an
   administrator hands `llmd` a key that nobody can read back, kept in `llmd`'s own storage. A file in `/etc` is
   not enough, since other system programs could read it. A key never appears in a reply, an error or a log. [proposed]
 - `llmd` connects only to the addresses in its list. This is its own rule. `netd` does not enforce it, since
   it has no such grant today. Adding one is worthwhile later, and not needed first.
-- Limits: one answer at a time per user, a fixed size for a question and an answer, and a time limit that starts
-  again with every piece. A cancelled or closed request closes the connection.
+- Limits: two answers at a time per user, so that Kokoro's window and `ask` can be used together (the first
+  version allowed one), a fixed size for a question and an answer, and a time limit that starts again with every
+  piece. A cancelled or closed request closes the connection.
 - It logs time, model, size and result. Never the text.
 - `llmd` keeps no conversation. The client sends all of it each time.
 
@@ -257,7 +264,7 @@ stay as they are. [proposed]
 
 ### 4.6 The AI framework
 
-What a program needs to talk to a model and act on the answer is a framework, not part of Kokoro. `ask` and Kokoro both use it
+What a program needs to talk to a model and act on the answer is a framework, not part of Kokoro. `ask` and Kokoro's window both use it
 from the start. [decided: that it is built]
 
 | Part | Does | Round |
@@ -291,10 +298,34 @@ The owner wants the integration as tight as it can be. [decided] What that means
 - **The whole desktop, not only Kami apps.** Suzuri and the bar do not use Kami, so they describe themselves through the same
   interface. Suzuri gives its title, the current folder, and the last command with its result. Its output is included only when
   the user selects it or adds the label, because a terminal often shows private things.
+- **`ask` is Kokoro in the terminal.** [decided] It is Kokoro's command line tool, not a second assistant: the same name in its texts, the same
+  models, settings and wording, and the same line on where a question goes. It works on a console too, where there is no window.
+  From round 3 on: [proposed]
+  - `ask` can go on with the last conversation of its own terminal session. Without the flag each question stands alone, as now, so that
+    scripts give the same answer every time.
+  - Kokoro's window can take over what was asked in a terminal, when the user picks it there.
+  - It never works the other way by itself: `ask` gets no window descriptions and nothing from the window's conversation. Any script can
+    start `ask`, and must not be able to read the desktop through it.
 - **One place for settings.** Kokoro's settings are a page in Settings, as mockup 22 shows, not a window of its own.
 - **Describing is part of done.** An element, app or command that does not describe itself is not finished. A test fails on it.
 
 Tight for the user does not mean mixed inside. The network, the reading of windows and the approval stay in separate programs (§4).
+
+### 4.8 Room to grow: network, files and more
+
+A capable Kokoro needs the network and many other permissions later: look something up on the web, read a folder, send a mail,
+run a command. [decided: that it gets them; proposed: how] The first rounds start with little, and nothing in them may stand in the way.
+
+- **A permission comes with a tool.** Each ability is a small program or an app's command with its own rights: one fetches web
+  pages, one reads the folders the user picked. Kokoro asks it, and gets the result. So Kokoro can do much, while the
+  process that reads windows still has no open network of its own.
+- **The user gives each one, and can take it back**, once, for this conversation or always. `security` and Settings show them.
+- **The mix is what needs care, not one permission.** A web page can hold text meant to mislead the model. After Kokoro has read
+  something from outside, sending things out or deleting asks first, even if it was allowed always (§4.3).
+- **What a tool did is shown** in the conversation: which one, on what, and where it went.
+
+Which tools come first is decided after round 4, when actions work. The framework's action part is written so that a tool and an app's
+command look the same to Kokoro.
 
 ## 5. The rounds
 

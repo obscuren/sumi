@@ -119,12 +119,17 @@ Write docs, tests and public examples with each increment.
 
 ### P1 — Workspace, dependency graph and target probe
 
+> **Changed on 2026-12-23:** the workspace exists. Round 1 of the [assistant](../specs/2026-12-23-assistant-design.md) (§4.6) set it up with
+> its first framework, the private `sumi-ai`. Asobi is the second. So P1 does not make the workspace: it adds `asobi` to `members` in
+> `frameworks/Cargo.toml` and `workspace = ".."` to the package, without which `user-std` cannot use it. The shared edition, lints and lock are
+> there, and `cargo xtask test` already runs the host tests of every member.
+
 **Own** `frameworks/Cargo.toml`, `frameworks/Cargo.lock`, `frameworks/asobi/`,
 `user-std/lantern/`, the consumer workspace manifest and lock, and the build
 portion of the proposed runner. Check root membership before changing it.
 
-- [ ] Record the initial absence of `sumi-asobi` and its consumer. Establish
-  the dedicated workspace, shared edition, dependencies, lints, independent
+- [ ] Record the initial absence of `sumi-asobi` and its consumer. Join
+  the dedicated workspace with its shared edition, dependencies and lints. Add an independent
   version and exactly one entry crate. Use public Experimental specialized
   metadata from Asobi §3. Discover through metadata before relying on future
   catalog tooling. Keep modules private behind `sumi_asobi::prelude`.

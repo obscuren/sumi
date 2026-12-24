@@ -65,9 +65,14 @@ A new `kura-image --run` waits for you to
 in Sumi. Press **Ctrl+Alt+F1** for setup, then **Ctrl+Alt+F6** to return
 to graphical login. Use `--run --seed-accounts` only for development
 when you want the local accounts instead. Use `--run --console` for a
-disk without Edit. Every new run disk lists one language model in
-`/etc/models.toml`: a server on port 8081 of the Mac that runs Sumi. If no
-server is there, nothing else changes. `--first-boot` explicitly requires a fresh setup
+disk without Edit. Every disk that `kura-image --run` makes lists one language
+model in `/etc/models.toml`: a server on port 8081 of the Mac that runs Sumi. If no
+server is there, nothing else changes. If another program listens on that port and
+answers as a model server does, it gets the questions. Remove the entry if you have no
+model server. The disposable disks of `cargo xtask
+desktop` and of the tests do not have it. For a run disk that you have already,
+[add it by hand](administration/assistant/setting-up-models.md#add-the-model-server-of-the-computer-that-runs-qemu).
+`--first-boot` explicitly requires a fresh setup
 image and cannot be combined with `--seed-accounts`. These options
 apply when making a disk. They do not reconfigure a retained disk.
 If `kura-image --run` finds an older, smaller staging image, it leaves it

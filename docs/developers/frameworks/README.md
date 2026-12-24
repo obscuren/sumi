@@ -5,10 +5,13 @@ A game author should be able to draw a sprite without knowing how the window
 service exchanges buffers. A developer writing a custom terminal should be able
 to open a window without importing a game engine.
 
-**Pilot status.** Asobi is the first planned framework under this design. This
-checkout already supports [building applications with Kami](../README.md).
-The dedicated framework workspace, Asobi imports and framework management
-commands describe future work. You can try the example below today.
+**Status.** The framework workspace is at
+[`frameworks/Cargo.toml`](../../../frameworks/Cargo.toml). Its one member is
+[`sumi-ai`](../../../frameworks/ai/README.md), a private framework with which Sumi's own
+programs [ask a language model](../assistant/using-sumi-ai.md). Asobi, a game framework, is
+planned as the second and the first public one. Asobi imports and framework management commands
+describe future work. This checkout also supports
+[building applications with Kami](../README.md). You can try the example below today.
 
 ## Follow one type through Kami
 
@@ -38,7 +41,7 @@ coordinates carry different meaning, such as a world position measured in metres
 | If you need to… | Choose… | Example |
 | --- | --- | --- |
 | Share an API with application authors | A public framework with a stated maturity level | Asobi's proposed game and scene API |
-| Share a domain only among Sumi components | A private framework | A set of internal facilities with no external compatibility promise |
+| Share a domain only among Sumi components | A private framework | [`sumi-ai`](../../../frameworks/ai/README.md), with no external compatibility promise |
 | Split work inside one framework | A module or an owner-only crate | A renderer implementation |
 | Run independently and mediate access to a resource | A service with an explicit protocol | The [window service](../../../user-std/windowd/src/main.rs) |
 

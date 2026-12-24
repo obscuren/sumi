@@ -42,4 +42,10 @@ check its scope and status before relying on it.
 - [The `/svc/net` protocol](networking/net-service-protocol.md)
 - [The `/svc/dns` protocol](networking/dns-service-protocol.md)
 
+## Language models
+
+- [`ask`](assistant/ask-command.md)
+- [`/etc/models.toml`](assistant/models-file.md)
+- [The `/svc/llm` protocol](assistant/model-service-protocol.md)
+
 [All Sumi documentation](../README.md)

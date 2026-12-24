@@ -1,0 +1,226 @@
+---
+title: Check asking with the fake model and a real one
+description: Repeat the checks of llmd and ask on the host, in guest boots with llmfake, and by hand with a real model, and record the results.
+audience: engineering
+subsystem: assistant
+topic: model-checks
+status: current
+verified_at: "f0c657ee54bec05c2a8ba7282ccd625e5d21b836"
+order: 10
+sources:
+  - user-std/llmfake/
+  - user-std/llmd/src/
+  - user-std/tools/src/ask.rs
+  - user-std/tools/tests/ask.rs
+  - frameworks/ai/
+  - user/testconf/models.toml
+  - user/testconf/login-system.conf
+  - xtask/src/net_tools.rs
+  - xtask/src/desktop/login.rs
+  - xtask/src/kura.rs
+  - xtask/src/image.rs
+---
+
+# Check asking with the fake model and a real one
+
+There are three levels. Each shows something that the one before cannot.
+
+| Level | Shows | Needs |
+| --- | --- | --- |
+| [Host tests](#host-tests) | The rules, the texts, and `llmd`'s worker against a server on loopback | A Mac, a few minutes |
+| [Guest boots](#guest-boots) | The service, the views, **Ctrl+C** and the certificates in Sumi | The owner's go and the QEMU lock |
+| [A real model](#a-real-model-by-hand) | The way from QEMU to the Mac, and the stream that a real server sends | The same, and a model server |
+
+**State on 24 December 2026:** the host tests, the guest boots and a trial with a real model have
+passed.
+[Observations](#observations) has the runs.
+
+No automatic check asks a real model. Its answers differ each time, and the test boots
+have no way out of the guest.
+
+## The fake model
+
+[`llmfake`](../../../user-std/llmfake/src/lib.rs) is a server on 127.0.0.1:8081 with
+the interface of a real one. It answers by the last thing the user said:
+
+| Question | Answer |
+| --- | --- |
+| `hello` | `Hello from the fake model.` |
+| `pieces` | `één, twee, drie`, sent so that letters of two bytes are cut in the middle |
+| `echo`, also with more text | All the messages it got, one on a line, as `role: text` |
+| `broken` | Half of a JSON object, and then the end |
+| `endless` | The line `more`, ten times a second, until the client leaves |
+| `silent`, also with more text | The line `wait`, and then nothing until the client leaves. The log then has the length of the question, which tells several clients apart. |
+| Anything else | `This model does not know that question.` |
+
+It lists one model, `fake`, at `/v1/models`, and does not look at the name in a question.
+
+It refuses a question of more than 100 KiB with `413 Payload Too Large` before it has
+read it. It logs what it did, and never the text of a question. It is in the login image
+and in the images made from it, and in no image for users
+(`llmfake_is_in_the_login_image_only`).
+
+[`asktest`](../../../user-std/llmfake/src/bin/asktest.rs) is in the same images. It is a client
+of `sumi-ai` for two things that `ask` cannot show. `asktest stop` stops a waiting answer from
+another thread. `asktest place` reads the list, waits until its model has another place, and
+then asks at the old one.
+
+The test disk's [`models.toml`](../../../user/testconf/models.toml) names it `fake`, the
+default. `unnamed` is the same server without `model`, so `llmd` has to ask it for the name.
+Two more entries are there to be refused: `badcert`, an `https` server with a
+certificate from an unknown authority, and `plain`, an `http` address that is not
+allowed.
+
+## Host tests
+
+**Initial state.** The pinned toolchain and the dependencies are there. No guest, no
+lock and no network are needed: the servers of the tests listen on loopback.
+
+```sh
+git rev-parse HEAD
+git status --short
+cargo test --locked --offline -p sumi-proto
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p llmd
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p llmfake
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p tools --test ask
+cargo test --locked --offline --manifest-path frameworks/Cargo.toml -p sumi-ai
+cargo test --locked --offline -p xtask net_tools
+```
+
+**Failure:** any test that fails, or a command that runs no test.
+
+The tests of `llmfake` in `tests/llmd.rs` are the widest: `llmd`'s own worker asks
+the server, and the real code of `ask` prints the answer. They expect the same text as the
+guest steps. Up to `n53.out` each has it written out for itself: if you change one, change the
+other. The lines of `n54.out` are compared with `LIST` in that file, and the messages of
+`n57.out`, `n61.out` and `n62.out` with the sources (`ask_steps_say_what_the_programs_say` in
+`net_tools.rs`).
+
+**What they do not show.** `llmd`'s port loop and its threads (`program.rs`), the
+connection in `sumi-ai` (`platform` in `service.rs`), and the views need Sumi.
+
+## Guest boots
+
+| Boot | What it checks |
+| --- | --- |
+| `fude-net` | `ask` in Fude, with every question of the table above, the entry without `model`, both entries that are refused, **Ctrl+C**, and `only net`. Then the list with a reason, two answers at once and a refused third, `Stop`, and a model that has moved. |
+| `graphical` | `ask hello` in a terminal window of the desktop. That disk has no `models.toml`, so `ask` must say that there is no default model. |
+| Every boot of the login image | `llmd` and `llmfake` start, and login works |
+
+[The cases of ask](../networking/guest-network-checks.md#the-cases-of-ask) says for each
+step what must hold. For the environment, the lock and the commands, follow the same
+page: [take the lock](../networking/guest-network-checks.md#take-the-qemu-lock), then
+[run and record](../networking/guest-network-checks.md#run-and-record). On ARM, this
+runs the first boot alone:
+
+```sh
+cargo xtask --arch aarch64 fude-boot fude-net
+```
+
+**Failure criteria.** A step that does not come in its time, `llmfake: FAIL …`, a line
+of `llmd` with words of a question or an answer, or a question that reaches the server
+with the bad certificate.
+
+**Not covered in any boot:** a system without `llmd` ([tried by hand](#login-without-llmd)), a
+server that resets the connection, a server on the internet, the times of 60 s and 300 s, two
+users at once, what `ask -l` says of a wrong file or default, `ask` itself at a changed place
+(`asktest` asks there), and an `llmd` that ends or hangs in the middle. The host tests cover the
+times, the shares, these messages and a service that goes away.
+
+### Login without `llmd`
+
+AI5 says that login and the desktop do not wait for `llmd`. To see it, take `[service
+llmd]` out of the configurations of the login and the desktop boot in a worktree made
+for that, and change the counts of services and the expected lines of `ask` to `ask:
+there is no model service here`. Then run `fude-net` and `graphical`. Both must log in,
+and the terminal must open. The host tests fail in that worktree, because they expect
+`llmd`. Remove the worktree afterwards.
+
+This was done on 24 December 2026, and it passed. The [table](#observations) says where.
+It does not show what happens with an `llmd` that crashes or hangs.
+
+## A real model, by hand
+
+This is the only check of the way to the Mac and of a real server's stream. On 24 December 2026
+a build made for it typed other questions than those below, in the `fude-net` boot.
+[Observations](#observations) has its result. The steps below have not been done one by one.
+
+**Controls and initial state**
+
+- A new run disk, made for this check, in a worktree that has no disk of yours in
+  `run/`. Its `/etc/models.toml` has the entry `mac`. On another disk, [add the
+  entry](../../administration/assistant/setting-up-models.md#add-the-model-server-of-the-computer-that-runs-qemu).
+- A model server on the Mac, on 127.0.0.1:8081. Whoever owns it starts it. It must
+  list one model at `/v1/models`: the entry `mac` names none.
+- Nothing private in the questions and in the log that is piped in: this text goes to
+  the server.
+
+**Before the first step,** write down the revision, the architecture, whether QEMU uses
+the Mac's processor directly or emulates one, the server's name and version, the model's
+name, and whether the model is loaded already.
+
+**Where.** Steps 3 and 7 need a console. A terminal window of the desktop cannot open
+`/svc/log`, so there step 3 sends the question without the log. Its first line must end
+in `bytes of piped text`.
+
+**Failure criteria.** A step whose result is not the expected one. A slow model alone is
+no failure, unless `ask` says `sent nothing for 5 minutes`.
+
+| Step | Type | Expected |
+| --- | --- | --- |
+| 1 | `ask -l` | `mac  another computer (…)  default` |
+| 2 | `ask "why is the sky blue"` | The line `ask: asking mac on another computer (…)`, then the text in pieces, not all at once. `echo $?` prints 0. |
+| 3 | On a console: `bootlog \| ask "what failed"` | An answer about the log |
+| 4 | `ask "write a long story"`, and **Ctrl+C** in the middle | The prompt comes back at once. The server's own log or its use of the processor shows that it stopped. |
+| 5 | `ask hello`, right after step 4 | An answer, and not that the service is busy |
+| 6 | `ask hello`, with the server stopped | `ask: cannot reach …: Connection refused`, and `echo $?` prints 1 |
+| 7 | On a console: `bootlog \| grep llmd` | One line for each answer, with `whole`, `cancelled` and `failed`, and no word of a question or an answer |
+
+**Measure** the time from **Enter** to the first letter in step 2, in seconds, with a
+clock, three times. Say for each if the model was loaded. This is the time of the model
+and the way together. It is not a measurement of `llmd`.
+
+**Also look at** the stream itself, once, on the Mac. Ask the server directly with
+`"stream": true` and count the `{`, `[` and `,` outside strings in the largest event.
+`llmd` refuses more than 1024 (`PARTS_MAX`). The number should be far below that. If
+it is not, the limit is wrong for this server.
+
+**Clean up.** Shut the guest down, stop the server if you started it, and remove the
+disk and the worktree that you made. Check with `git status --short` that nothing is
+left.
+
+## Observations
+
+| Date | Revision | Level | Result |
+| --- | --- | --- | --- |
+| 23 December 2026 | Working tree on `958e7bbe` | The host tests above, on aarch64 macOS | All passed: `sumi-proto` 264, `llmd` 93, `llmfake` 45, `ask` 28, `sumi-ai` 33, `net_tools` 20 |
+| 24 December 2026 | `e751a628` | Guest boots: `test --boots` on x86 and aarch64, under QEMU on a Mac | `fude-net`, `graphical`, `graphical-hd` and the login boot passed on both. Of 50 boots, aarch64 passed all and x86 passed 49. `desk-hd` failed there, which has nothing to do with models ([why](../networking/guest-network-checks.md#failures-you-can-expect-that-are-not-networkings)) |
+| 24 December 2026 | `e751a628` | `fude-net` alone, on aarch64 | Passed |
+| 24 December 2026 | `e751a628` | The desktop login alone, with `ask hello` in a terminal window: x86, x86 at 1920x1200, aarch64 | Passed. `ask` said that there is no default model. No model was asked. |
+| 24 December 2026 | `e751a628`, without `llmd` | `fude-net` on x86 and aarch64, the desktop login on x86 | Passed. Login and the desktop worked, and `ask` said `ask: there is no model service here`. |
+| 24 December 2026 | `674ab333` | The host tests above, on aarch64 macOS | All passed: `sumi-proto` 269, `llmd` 114, `llmfake` 17, `ask` 33, `sumi-ai` 58, `net_tools` 18 |
+| 24 December 2026 | `e751a628`, with trial edits | A real model, first run on x86 and aarch64 | Failed, by a mistake of the trial: it waited for `mac  My Mac  default`, and `ask -l` rightly said `mac  another computer (My Mac)  default`. No question reached the model. |
+| 24 December 2026 | The same, with that text corrected | [A real model](#the-trial-with-a-real-model), on x86 and aarch64 | Passed on both |
+| 24 December 2026 | `f0c657ee` | The host tests above without `net_tools`, on aarch64 macOS | All passed: `sumi-proto` 269, `llmd` 114, `llmfake` 23, `ask` 33, `sumi-ai` 60 |
+| 24 December 2026 | The code of `f0c657ee`, before its commit | `fude-net` alone, now with `n54.out` to `n63.out`, on x86 and aarch64 | Passed on both. The last line came 183 s into the guest on x86 and 189 s on aarch64, of 300 s allowed. |
+| 24 December 2026 | The same | The desktop login alone, on x86 | Passed |
+
+### The trial with a real model
+
+The server was `mlx-vlm` with Qwen3.8 27B in 4 bit, on the Mac that ran QEMU. The model was
+asked from Fude, through the entry `mac` without a `model`, so `llmd` learned the name from the
+server. The guest's network was open for this, so it is no permanent check.
+
+| Question | Result | `llmd`'s time, x86 and aarch64 |
+| --- | --- | --- |
+| 17 + 25 | `42` | 1 s, 1 s |
+| How many ladders, with a piped sentence of 37 bytes | `19` | 1 s, 1 s |
+| The numbers 1 to 1000, then **Ctrl+C** | 3 and 6 numbers came. `llmd` logged `cancelled` less than 0.1 s after the last one. | 10 s, 8 s |
+| 50 + 13, right after that | `63` | 1 s, 1 s |
+
+The server's own log had `Generation cancelled` in the same second, after 383 and 391 tokens. In
+the third question nothing came for most of the 8 to 10 s: the model was thinking, and `ask`
+does not show that. `llmd` logs whole seconds.
+
+For a run, keep the transcript, the two revisions if x86 and ARM differ, and the times.
+A result holds for its own revision.

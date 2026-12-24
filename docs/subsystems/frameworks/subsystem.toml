@@ -1,7 +1,7 @@
 [subsystem]
 id = "frameworks"
 name = "Frameworks"
-description = "Designing Sumi frameworks using the proposed Asobi pilot"
+description = "Designing Sumi frameworks: the rules, the first one (sumi-ai) and the proposed Asobi pilot"
 
 [documentation]
 users = []
@@ -13,9 +13,9 @@ engineering = []
 reference = []
 
 [exclusions]
-users = "The proposal supplies no application or user task. Revisit when a game ships."
+users = "A framework is for programs. What a person does with one is documented with its subsystem, as ask is with the assistant. Revisit when a game ships."
 administration = "There is no framework package to deploy or manage. Revisit at SDK distribution."
-internals = "The proposed workspace has no runtime implementation to trace. Revisit with the first working scene."
-contributing = "There is no framework source tree to patch. Document contribution paths when the workspace lands."
-engineering = "There is no runnable pilot workload. Record reproducible procedures with the first guest trials."
-reference = "Proposed imports carry no released API contract. Reassess shared contracts when the public crate lands."
+internals = "How sumi-ai works is in its README and with the assistant subsystem. Revisit with Asobi's first working scene."
+contributing = "The workspace has one framework, and its README and the assistant subsystem say how to change it. Revisit when a second framework joins."
+engineering = "The checks of sumi-ai are with the assistant subsystem. There is no runnable Asobi workload. Revisit with its first guest trials."
+reference = "sumi-ai is private, and rustdoc describes its interface. Reassess when the first public crate lands."

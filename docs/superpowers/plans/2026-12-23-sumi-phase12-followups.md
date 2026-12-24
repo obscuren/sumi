@@ -69,12 +69,37 @@ Open items from part A (the kernel's wall clock) and part B (TLS) and their revi
 
 ## For the desktop's work
 
-- **Keys typed while Super-Tab switches windows can be lost.** The `graphical-hd` boot
-  sends Super-Tab and types `exit` 430 ms later. When the switch took longer, the terminal
-  got `xit`. Decide whether `windowd` should keep such keys for the new window.
-- **That boot should wait for the switch, not for 430 ms** (`xtask/src/desktop/login.rs`, before
-  `Type("exit\n")`): for the active title, as it does at `switched-drag.ppm`. Until then it fails
-  now and then on x86 (2 of 9 runs on 23 December 2026).
+- **Done: keys typed while Super-Tab switches windows.** `windowd` keeps them for the new window
+  (D7e).
+- **Done: the `graphical-hd` boot and its 430 ms** (`xtask/src/desktop/login.rs`, before
+  `Type("exit\n")`). The boot keeps the fixed time, because it now tests that no key is lost.
+- **A choice without an answer can cost the next Super-Tab.** The person chooses a window with
+  Super-Tab, then clicks or picks another one, and the switcher never answers the first choice,
+  for example because that window closed. The next Super-Tab within 2 seconds then does nothing, and
+  the person has to press it again. The switcher's answers have no number, so `windowd` can only count
+  them. A number in the message would end this. It changes the protocol.
+- **The bar and the tray are not told that a press is lost.** When a late frame covers them after a
+  press, `windowd` drops the release and clears `Pointer::capture` without a word (`seat_input`, and
+  `Pointer::panel` for a bar that is covered). At worst a button looks pressed until the next click.
+  They never have the focus, so a focus reset does not fit. Since 16 December 2026.
+- **Three more of the same kind, found by a random test of `windowd`.** The launcher gets a mouse press
+  but never its release. After Escape or Super frees a locked pointer, the window is told to lift its
+  keys, but `windowd` still counts them as held and sends their releases, and sometimes repeats.
+  `detach_role` does not free a pointer that the withdrawn surface had locked; no shell surface is known
+  to lock one.
+- **A paste typed very fast is refused.** With Super-V and another key in one batch of input, only the
+  last press gets a proof (`Keyboard::issue`), so the paste is refused. It fails closed. Keys that waited
+  for a new window come in one batch, so they meet this more often.
+- **An app that was just closed still counts for a moment.** `Driver::retire`
+  (`user-std/appd/src/driver.rs`) frees the app's place at once. Its job is killed, and nobody waits
+  until the memory is back. An app that starts in the next moments counts together with the one that is
+  ending. It can only be refused if the desktop is within that app's size of its limit. Apps that end by
+  themselves are not affected. Read in the code, not seen.
+- **The launcher's list ignores the wheel.** `user-std/sumi-shell/src/guest/launcher.rs` handles the
+  mouse button and the keys, but not the wheel. Terminal windows and the panel's menus do handle it.
+- **No boot test turns the wheel.** A trial on 24 December 2026 did, once on x86 and once on aarch64:
+  up showed older lines in Suzuri, and down went back. A step in the `graphical` boot would keep it so.
+  The panel's menus and a real mouse or trackpad have not been tried.
 
 ## Memory
 

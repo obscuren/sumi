@@ -5,7 +5,7 @@ audience: contributing
 subsystem: networking
 topic: networking-changes
 status: current
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "f0c657ee54bec05c2a8ba7282ccd625e5d21b836"
 order: 10
 sources:
   - user/virtio-net/src/main.rs
@@ -375,8 +375,11 @@ they need the owner's go and the shared QEMU lock.
   from it. No image for users has them.
 - **`llmfake`** is a language model with set answers, on 127.0.0.1:8081, in the same images. The
   `fude-net` boot asks it through `llmd` with `ask`: whole and broken answers, a refused
-  certificate, **Ctrl+C**, and a question that is refused before it is read. These steps have not
-  run in a guest yet.
+  certificate, **Ctrl+C**, and a question that is refused before it is read. Then it checks the
+  list with a reason, two answers at once and a refused third. The program `asktest` stops an
+  answer and asks at a place that has changed. The [recorded
+  runs](../../engineering/networking/guest-network-checks.md#assistant-round-1-24-december-2026) say
+  where they passed.
 
 A regression shows up in one of the following ways:
 

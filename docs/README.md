@@ -27,10 +27,12 @@ For a quick lookup from any of these paths, use the shared
 | [Fude](subsystems/fude/README.md) | [Change how ls shows your files](users/fude/listing-files.md) |
 | Graphics | [VirtIO GPU 2D](virtio-gpu.md) · [Measurements](graphics-stage1.md) · [Integration checks](graphics-validation.md) |
 | ARM | [Run Sumi on ARM](arm64.md) · [Platform invariants](arm64.md#platform-invariants) |
+| [Kokoro, the assistant](subsystems/assistant/README.md) | [Ask a language model](users/assistant/asking-a-model.md) · [Set up the models](administration/assistant/setting-up-models.md) · [Ask from a program](developers/assistant/using-sumi-ai.md) · [Model invariants](invariants.md#19-models-assistant-round-1) |
 | [Frameworks](subsystems/frameworks/README.md) | [Overview and Kami example](developers/frameworks/README.md) · [Creating a framework](developers/frameworks/creating-frameworks.md) · [Conventions](developers/frameworks/conventions.md) |
 | [Networking](subsystems/networking/README.md) | [Use the network](users/networking/network-tools.md) · [Use the network with std::net](developers/networking/std-net.md) · [Network settings](administration/networking/network-settings.md) · [How names are resolved](administration/networking/name-resolution.md) · [Whom programs trust for https](administration/networking/trusted-authorities.md) · [Network invariants](invariants.md#18-network-phase-11) |
 
-The framework guides distinguish today's Kami examples from the proposed Asobi pilot.
+The first framework is `sumi-ai`, for Sumi's own programs. The framework guides distinguish
+it and today's Kami examples from the proposed Asobi pilot.
 
 ## Trace a decision or write a page
 
