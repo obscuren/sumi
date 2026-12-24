@@ -6,7 +6,7 @@ subsystem: frameworks
 topic: asobi
 status: current
 order: 5
-verified_at: "9bc26597434e3c55924149befd5b11d276239032"
+verified_at: "803417f15ddf7ccb73d9e7659dd00e1f50bc0443"
 sources:
   - frameworks/Cargo.toml
   - frameworks/ai/Cargo.toml
