@@ -1899,3 +1899,33 @@ fn escape_ends_a_drag_and_takes_nothing_else_with_it() {
     uncut(&mut r, &[(4, 0), (ESCAPE, 0)]);
     assert_eq!(r.typed, "p\u{1b}");
 }
+/// The steps of `cargo xtask editor-check`, by the clock of the host: Super+V, Return and `x` in a few
+/// milliseconds, which is before the desktop has refused the paste. So a terminal that leaves out only
+/// what came before that would pass without the row of Returns behind them. Then a pause, and the end
+/// of the line.
+#[test]
+fn a_row_of_returns_behind_a_lost_paste_runs_nothing() {
+    for refusal in [6, 10, 50, 330] {
+        // The clock of the guest runs as fast as that of the host, or half as fast.
+        for slow in [1, 2] {
+            let mut r = Rig::new();
+            r.press(4, 0);
+            let start = r.now;
+            let mut keys = vec![(0, V, SUPER), (1, ENTER, 0), (2, 0x1b, 0)];
+            keys.extend((1..=14).map(|n| (50 * n, ENTER, 0)));
+            keys.extend([(700 + 1800, 0x17, 0), (2550, ENTER, 0)]);
+            let mut refused = false;
+            for (ms, code, mods) in keys {
+                let now = start + ms * MS / slow;
+                if now > start + refusal * MS && !refused {
+                    refused = true;
+                    r.now = start + refusal * MS;
+                    r.answer(None);
+                }
+                r.now = now;
+                r.press(code, mods);
+            }
+            assert_eq!(r.typed, "at\r", "{refusal} ms, {slow}");
+        }
+    }
+}
