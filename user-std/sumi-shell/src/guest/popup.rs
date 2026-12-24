@@ -125,9 +125,7 @@ impl Popup {
                                 .step(self.menu.rows.len() as i32 - 1 - self.menu.selected as i32),
                             (KEY, 0x51, 1 | 2, _) => self.menu.step(1),
                             (KEY, 0x52, 1 | 2, _) => self.menu.step(-1),
-                            (MOTION, sumi_proto::window::SCROLL, v, _) => {
-                                self.menu.step(-v.signum())
-                            }
+                            (MOTION, sumi_proto::window::SCROLL, v, _) => self.menu.wheel(v),
                             (MOTION, _, _, Some((x, y))) => self.menu.hover(x, y),
                             (BUTTON, 1 | 2, _, _) => (),
                             _ => continue,

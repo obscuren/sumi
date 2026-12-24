@@ -119,6 +119,17 @@ impl Mouse {
         })
     }
 
+    /// The axis of [`Mouse::motion`] that a VirtIO relative event is of, and how far it moved.
+    pub fn virtio_axis(code: u16, value: i32) -> Option<(usize, i32)> {
+        match code {
+            0 | 1 => Some((usize::from(code), value)),
+            // VirtIO has Linux's `REL_WHEEL`: positive is away from the user.
+            // Here positive is toward the user, as a PS/2 mouse says it.
+            8 => Some((2, value.saturating_neg())),
+            _ => None,
+        }
+    }
+
     /// Relative axes at SYN_REPORT after explicit button transitions.
     pub fn motion(&mut self, [x, y, wheel]: [i32; 3], now: u64) -> impl Iterator<Item = InputEvent> + use<> {
         self.events(x, y, wheel, self.buttons, now)

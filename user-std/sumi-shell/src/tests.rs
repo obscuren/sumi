@@ -129,6 +129,18 @@ fn menus_only_act_on_live_windows_and_matching_clicks() {
     assert_eq!(m.choose(&bar), None);
     assert!(Menu::open(&bar, Target::Window(3)).is_none());
 }
+/// One row for each event, however far it turned.
+#[test]
+fn the_wheel_goes_the_way_it_is_rolled() {
+    let mut m = Menu::open(&model(3), Target::Window(3)).unwrap();
+    assert_eq!(m.selected, 0);
+    m.wheel(1);
+    assert_eq!(m.selected, 1);
+    m.wheel(3);
+    assert_eq!(m.selected, 2);
+    m.wheel(-1);
+    assert_eq!(m.selected, 1);
+}
 #[test]
 fn start_menu_fits_all_pins_and_rejects_stale_choices() {
     for n in [0, 8] {

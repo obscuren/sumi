@@ -497,3 +497,21 @@ fn explicit_release_after_restart_clears_the_previous_drivers_press() {
     assert_eq!(mouse.virtio_button(0x112, true, 16).unwrap().code, 3);
     assert_eq!(mouse.motion([1, 0, 0], 17).count(), 1);
 }
+
+/// A notch up is 1 for VirtIO, and a notch down is 1 here.
+#[test]
+fn virtio_turns_the_wheel_the_other_way() {
+    for (code, value, axis) in [
+        (8, 1, Some((2, -1))),
+        (8, -1, Some((2, 1))),
+        (8, i32::MIN, Some((2, i32::MAX))),
+        (0, 5, Some((0, 5))),
+        (0, i32::MIN, Some((0, i32::MIN))),
+        (1, -5, Some((1, -5))),
+        // The sideways wheel, and the wheel in finer steps.
+        (6, 1, None),
+        (11, 120, None),
+    ] {
+        assert_eq!(Mouse::virtio_axis(code, value), axis, "{code} {value}");
+    }
+}

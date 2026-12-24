@@ -73,9 +73,10 @@ impl Input {
                     server.push(0, self.keys.event(key, value != 0, now));
                 }
             }
-            (2, 0 | 1 | 8) if self.mouse => {
-                let axis = if code == 8 { 2 } else { usize::from(code) };
-                self.delta[axis] = self.delta[axis].saturating_add(value);
+            (2, _) if self.mouse => {
+                if let Some((axis, value)) = Mouse::virtio_axis(code, value) {
+                    self.delta[axis] = self.delta[axis].saturating_add(value);
+                }
             }
             (0, 0) if self.mouse => {
                 for e in self.pointer.motion(core::mem::take(&mut self.delta), now) {
