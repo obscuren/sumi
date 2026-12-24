@@ -194,6 +194,7 @@ impl Tree {
                 };
                 match n.kind {
                     Kind::MenuBar => c.fill(Rect::new(r.x, r.y + r.h as i32 - 1, r.w, 1), dark),
+                    Kind::StatusBar => c.fill(Rect::new(r.x, r.y, r.w, 1), dark),
                     Kind::Progress => {
                         let y = r.y + r.h as i32 / 2 - 5;
                         c.bevel(Rect::new(r.x, y, r.w, 10), dark, light);
@@ -367,7 +368,11 @@ impl Tree {
                     Kind::Dialog => c.bevel(r, light, dark),
                     _ => {}
                 }
-                if focused && (n.kind == Kind::Table || !n.has_bar()) {
+                let whole = match n.kind {
+                    Kind::Table => self.focused_column().is_none(),
+                    _ => !n.has_bar(),
+                };
+                if focused && whole {
                     c.outline(r, rgb(theme.outline))
                 }
                 Ok(())

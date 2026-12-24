@@ -166,7 +166,7 @@ impl Rows for Orders {
     }
     fn row(&self, at: usize) -> RowData {
         RowData {
-            cells: vec![format!("Order {}", self.0[at])],
+            cells: vec![(1, format!("Order {}", self.0[at]))],
             ..RowData::default()
         }
     }
@@ -179,10 +179,9 @@ fn a_click_in_a_table_is_for_the_row_on_screen_too() {
     let s = english();
     let give = |t: &mut Tree, keys: Vec<Id>| {
         let column = Column {
-            name: "Order".into(),
             width: 90,
             grow: 1,
-            ..Column::default()
+            ..Column::new(1, "Order")
         };
         let rows = Rc::new(Orders(keys));
         t.table(2, vec![column], rows, Picked::default(), None)
@@ -218,9 +217,8 @@ fn a_row_is_named_as_it_was_painted() {
     let mut table = Tree::new(1, Kind::Column).unwrap();
     table.add(1, Node::new(2, Kind::Table).grow(1)).unwrap();
     let column = Column {
-        name: "Order".into(),
         width: 90,
-        ..Column::default()
+        ..Column::new(1, "Order")
     };
     let rows = Rc::new(Orders((1..=30).collect()));
     table
@@ -360,9 +358,8 @@ fn a_press_that_is_called_off_chooses_nothing_later() {
 fn a_click_in_a_table_is_for_the_row_at_the_press() {
     let s = english();
     let column = || Column {
-        name: "Order".into(),
         width: 90,
-        ..Column::default()
+        ..Column::new(1, "Order")
     };
     let give = |t: &mut Tree, keys: Vec<Id>, picked| {
         t.table(2, vec![column()], Rc::new(Orders(keys)), picked, None)

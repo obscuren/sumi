@@ -78,6 +78,8 @@ pub enum Kind {
     Menu,
     Canvas,
     Table,
+    /// One line at the bottom of a window, for what is going on.
+    StatusBar,
 }
 impl Kind {
     fn container(self) -> bool {
@@ -90,6 +92,7 @@ impl Kind {
                 | Self::Split(_)
                 | Self::Scroll
                 | Self::Dialog
+                | Self::StatusBar
         )
     }
     fn focusable(self) -> bool {
@@ -300,6 +303,9 @@ pub struct Tree {
     /// Those of the kind `Table`. Each layout reads their rows on screen.
     tables: BTreeSet<Id>,
     focus: Option<Id>,
+    /// If a table has the focus, the column whose name has it. Without one the rows have it. Ask
+    /// [`focused_column`](Self::focused_column), as the columns can be other ones by now.
+    column: Option<Id>,
     /// The list or table and the field that last had the focus and were not private then. What is
     /// selected there stays "this" while the person goes to a button.
     last_list: Option<Id>,
@@ -342,6 +348,7 @@ impl Tree {
             used: BTreeSet::from([root]),
             tables: BTreeSet::new(),
             focus: None,
+            column: None,
             last_list: None,
             last_field: None,
             field_later: false,
@@ -547,6 +554,7 @@ impl Tree {
         if let Some(old) = self.focus.replace(id) {
             self.mark(self.frame(old))
         }
+        self.column = None;
         self.remember_focus();
         self.mark(self.frame(id));
         Ok(())
@@ -564,8 +572,17 @@ impl Tree {
             _ => {}
         }
     }
-    /// Move the focus to the next element that takes it, and scroll that into view.
+    /// Move the focus to the next element that takes it, and scroll that into view. In a table each
+    /// column that sorts is a stop of its own, before the rows.
     pub fn traverse(&mut self, back: bool) -> Option<Id> {
+        if let Some(id) = self.focus
+            && let Some(column) = self.column_beside(back)
+        {
+            self.column = column;
+            self.mark(self.frame(id));
+            self.reveal(id);
+            return Some(id);
+        }
         let top = self.modal.unwrap_or(self.root);
         let mut next = None;
         let mut cursor = self.focus;
@@ -590,6 +607,10 @@ impl Tree {
         }
         let id = next.or_else(|| self.stop(&[top], back))?;
         self.focus(id).ok()?;
+        if !back {
+            let table = self.nodes[&id].table.as_ref();
+            self.column = table.and_then(|t| t.sorting().next())
+        }
         self.reveal(id);
         Some(id)
     }

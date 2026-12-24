@@ -30,14 +30,35 @@ const NAME: usize = 64;
 const MARK: u32 = 7;
 
 /// What a row shows, as the app gives it. Its key comes from [`Rows::key`] alone.
+///
+/// ```
+/// # use sumi_ui::table::RowData;
+/// const NAME: u64 = 1;
+/// const SIZE: u64 = 2;
+/// let row = RowData::default().cell(NAME, "Notes.txt").cell(SIZE, "2 KB");
+/// ```
+// Later a row can have more, such as an icon. So nobody writes all of it out.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RowData {
-    /// A text for each column. One that is missing is empty, and what is too many is not used.
-    /// Control characters and marks for the direction of text show as `�`. Of more than 1,024
-    /// bytes the end is left out.
-    pub cells: Vec<String>,
+    /// The texts, each with the key of its column.
+    pub cells: Vec<(Id, String)>,
     /// What the row stands for, such as a file or an order.
     pub thing: Option<Thing>,
+}
+impl RowData {
+    /// Add the text for a column, in any order. A column without one is empty, and a text for a
+    /// column that is not shown is not used. Control characters and marks for the direction of text
+    /// show as `�`. Of more than 1,024 bytes the end is left out.
+    pub fn cell(mut self, column: Id, text: impl Into<String>) -> Self {
+        self.cells.push((column, text.into()));
+        self
+    }
+    /// Say what the row stands for.
+    pub fn thing(mut self, thing: Thing) -> Self {
+        self.thing = Some(thing);
+        self
+    }
 }
 /// Stands for what an app has in its rows, so that nobody has to compare them.
 ///
@@ -60,8 +81,8 @@ impl Version {
 /// The rows of a table, in the order in which they are shown.
 ///
 /// **They never change after a table was given them.** Another order or another content is another
-/// `Rows`, given with [`Tree::table`]. Until then the table works on with the ones it has, so that
-/// a click is for the row that the person saw. The easy way is to keep them in an `Rc` and to
+/// `Rows`, given to the table. Until then it works on with the ones it has, so that a click is for
+/// the row that the person saw. The easy way is to keep them in an `Rc` and to
 /// change them through [`Rc::make_mut`], which makes a copy if a table still has them.
 ///
 /// Each change costs a copy of the list, so let changes that come soon after each other go
@@ -84,8 +105,12 @@ impl Version {
 /// longer there, but nothing else in the window suffers.
 ///
 /// ```
+/// # use sumi_ui as kami;
+/// use kami::table::*;
 /// use std::rc::Rc;
-/// use sumi_ui::{Kind, Node, Tree, table::*};
+///
+/// const CUSTOMER: u64 = 1;
+/// const TOTAL: u64 = 2;
 ///
 /// #[derive(Clone)]
 /// struct Order {
@@ -111,17 +136,16 @@ impl Version {
 ///     }
 ///     fn row(&self, at: usize) -> RowData {
 ///         let order = &self.list[at];
-///         RowData {
-///             cells: vec![order.customer.to_string(), format!("€ {:.2}", order.total)],
-///             ..RowData::default()
-///         }
+///         RowData::default()
+///             .cell(CUSTOMER, &*order.customer)
+///             .cell(TOTAL, format!("€ {:.2}", order.total))
 ///     }
 /// }
 /// impl Orders {
 ///     /// These are the same orders, so the version stays.
 ///     fn sort(&mut self, by: Sort) {
 ///         self.list.sort_by(|a, b| match by.column {
-///             0 => a.customer.cmp(&b.customer),
+///             CUSTOMER => a.customer.cmp(&b.customer),
 ///             _ => a.total.total_cmp(&b.total),
 ///         });
 ///         if by.down {
@@ -133,45 +157,20 @@ impl Version {
 ///         self.version = Version::new()
 ///     }
 /// }
-/// fn show(tree: &mut Tree, orders: &Rc<Orders>, sort: Sort) -> Result<(), sumi_ui::Error> {
-///     let customer = Column {
-///         name: "Customer".into(),
-///         width: 80,
-///         grow: 1,
-///         sorts: true,
-///         ..Column::default()
-///     };
-///     let total = Column {
-///         name: "Total".into(),
-///         width: 80,
-///         end: true,
-///         sorts: true,
-///         ..Column::default()
-///     };
-///     let picked = tree.picked(2).unwrap_or_default();
-///     tree.table(2, vec![customer, total], orders.clone(), picked, Some(sort))
-/// }
-///
-/// let mut tree = Tree::new(1, Kind::Column)?;
-/// tree.add(1, Node::new(2, Kind::Table).label("Orders").grow(1))?;
 /// let order = |id, customer: &str, total| Order { id, customer: customer.into(), total };
 /// let mut orders = Rc::new(Orders {
 ///     version: Version::new(),
 ///     list: vec![order(1042, "Ink & Co", 80.0), order(1043, "North Paper", 120.0)],
 /// });
-/// let mut sort = Sort { column: 0, down: false };
-/// show(&mut tree, &orders, sort)?;
-/// let picked = tree.move_lead(2, 1, Pick::Only).unwrap();
-/// assert_eq!(picked.lead, Some(1042));
+/// // What a table has.
+/// let shown = orders.clone();
 ///
-/// // The table still has the old ones, so this changes a copy of them.
+/// // So this changes a copy of them.
 /// Rc::make_mut(&mut orders).add(order(1044, "West Print", 300.0));
-/// sort = Sort { column: 1, down: true };
-/// Rc::make_mut(&mut orders).sort(sort);
-/// show(&mut tree, &orders, sort)?;
-/// // The same order is selected, and it is the last one now.
-/// assert_eq!(tree.move_lead(2, -1, Pick::Only).unwrap().lead, Some(1043));
-/// # Ok::<(), sumi_ui::Error>(())
+/// Rc::make_mut(&mut orders).sort(Sort { column: TOTAL, down: true });
+/// assert_eq!((orders.len(), orders.key(0)), (3, 1044));
+/// assert_eq!((shown.len(), shown.key(0)), (2, 1042));
+/// assert!(orders.version() != shown.version());
 /// ```
 #[allow(clippy::len_without_is_empty)]
 pub trait Rows {
@@ -188,8 +187,13 @@ pub trait Rows {
     /// What the row at this place shows.
     fn row(&self, at: usize) -> RowData;
 }
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// A column that is shown. The columns of a table can come and go and change places, and each keeps
+/// what belongs to it, as that goes by its key.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Column {
+    /// What it is called by in a cell, in [`Sort`] and in [`Spot`]. No other column of the table has
+    /// it, and it is not 0.
+    pub key: Id,
     /// As in a cell, but at most 64 bytes.
     pub name: String,
     /// In pixels. If there is no room for all, every column gets narrower in the same proportion.
@@ -201,17 +205,32 @@ pub struct Column {
     /// Whether a click on its name is for sorting. The table itself never sorts.
     pub sorts: bool,
 }
+impl Column {
+    /// One that takes its part of the room there is, and does not sort. Give one with a `width` that
+    /// should stay as it is a `grow` of 0.
+    pub fn new(key: Id, name: impl Into<String>) -> Self {
+        Self {
+            key,
+            name: name.into(),
+            width: 0,
+            grow: 1,
+            end: false,
+            sorts: false,
+        }
+    }
+}
 /// The column by which the app sorted its rows. The table marks it in the header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Sort {
-    pub column: usize,
+    /// The key of the column. If that is not shown, there is no mark.
+    pub column: Id,
     /// The largest comes first.
     pub down: bool,
 }
 /// Which rows of a table are selected, by their keys. So it stays right when they are sorted.
 ///
-/// The one that an app keeps can still have keys of rows that are gone. They select nothing, and
-/// what [`Tree::picked`], [`Tree::pick`] and [`Tree::move_lead`] return is without them.
+/// Kami takes the keys of rows that are gone out of the one that an app keeps. Whoever shows a table
+/// without Kami does that. Until then they select nothing.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Picked {
     pub keys: BTreeSet<Id>,
@@ -233,8 +252,8 @@ pub enum Pick {
 /// What is at a point of a table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Spot {
-    /// The name of a column.
-    Column(usize),
+    /// The name of a column, by its key.
+    Column(Id),
     /// A row, by its key.
     Row(Id),
 }
@@ -266,6 +285,9 @@ pub(super) struct Table {
     pub line: u32,
     /// The next layout brings this row into view.
     pub wanted: Option<Id>,
+    /// If the lead went with its row, the place where that was, from 0 before the first row to
+    /// `len` after the last. The keys go on from there.
+    pub gap: Option<usize>,
     /// The left side and the width of each column.
     pub places: Vec<(i32, u32)>,
     /// What was read of the rows on screen. A layout fills it if there is none.
@@ -300,12 +322,28 @@ impl Table {
         }
         self.find(key)
     }
+    /// Where the keys go on if the row of the lead is gone, see [`gap`](Self::gap). The places are
+    /// counted anew with each change, by the nearest row that is left.
+    fn gap_after(&self, old: &Self) -> Option<usize> {
+        // Whoever selected the lead had to find it, so the old table knows its place.
+        let place = |key: &Id| old.index.get()?.get(key).copied();
+        let from = match old.picked.lead.and_then(|key| Some((key, place(&key)?))) {
+            Some((key, at)) => self.find(key).is_none().then_some(at),
+            None => old.gap,
+        }?;
+        // An app can have made its old rows fewer, though it should not.
+        let len = old.len().min(old.rows.len());
+        let left = |at| self.locate((at, old.rows.key(at)));
+        let after = (from..len).find_map(left);
+        after.or_else(|| Some((0..from.min(len)).rev().find_map(left)? + 1))
+    }
     fn read(&self, at: usize) -> Shown {
-        let RowData { cells, thing } = self.rows.row(at);
-        let mut cells = cells.into_iter();
+        let RowData { mut cells, thing } = self.rows.row(at);
         let mut more = 0;
-        let cells = self.columns.iter().map(|_| {
-            let (text, cut) = clean(cells.next().unwrap_or_default(), CELL);
+        let cells = self.columns.iter().map(|column| {
+            let own = cells.iter_mut().find(|(key, _)| *key == column.key);
+            let text = own.map(|(_, text)| std::mem::take(text));
+            let (text, cut) = clean(text.unwrap_or_default(), CELL);
             more += cut;
             text.into_owned()
         });
@@ -331,6 +369,19 @@ impl Table {
         let keys = self.picked.keys.iter().copied();
         keys.filter(|key| self.find(*key).is_some())
     }
+    /// Whether a click on the name of this column is for sorting.
+    pub fn sorts(&self, column: Id) -> bool {
+        self.sorting().any(|key| key == column)
+    }
+    /// The columns whose names can be pressed, as they stand on screen.
+    pub fn sorting(&self) -> impl DoubleEndedIterator<Item = Id> {
+        self.columns.iter().filter(|c| c.sorts).map(|c| c.key)
+    }
+    /// The place of the first selected row on screen.
+    fn first_picked(&self) -> Option<usize> {
+        let keys = self.picked.keys.iter();
+        keys.filter_map(|key| self.find(*key)).min()
+    }
     /// The places of the selected rows, in the order on screen.
     pub fn picked_places(&self) -> Vec<usize> {
         let keys = self.picked.keys.iter();
@@ -349,8 +400,10 @@ impl Table {
         if Rc::ptr_eq(&self.rows, &old.rows) && self.count == old.count {
             self.index = old.index.clone();
             self.seen = old.seen.clone();
+            self.gap = old.gap;
             return scroll;
         }
+        self.gap = self.gap_after(old);
         let still = |&row: &(usize, Id)| Some((row.0, self.locate(row)?, row.1));
         let mut stay: Vec<_> = old.seen.iter().filter_map(still).collect();
         if stay.is_empty()
@@ -500,7 +553,7 @@ impl Tree {
     ///
     /// `picked` and `sort` are kept by the app too: [`pick`](Self::pick) and
     /// [`move_lead`](Self::move_lead) return what is selected next, and the app sorts. More than
-    /// [`COLUMNS`] columns are refused.
+    /// [`COLUMNS`] columns are refused, and so are two with the same key, or one with the key 0.
     pub fn table(
         &mut self,
         id: Id,
@@ -515,6 +568,10 @@ impl Tree {
         }
         if columns.len() > COLUMNS {
             return Err(Error::Limit);
+        }
+        let mut keys = BTreeSet::new();
+        if columns.iter().any(|c| c.key == 0 || !keys.insert(c.key)) {
+            return Err(Error::Invalid);
         }
         let columns = columns.into_iter().map(|c| Column {
             name: clean(c.name, NAME).0.into_owned(),
@@ -531,6 +588,7 @@ impl Tree {
             seen: Vec::new(),
             line: 0,
             wanted: None,
+            gap: None,
             places: Vec::new(),
             shown: None,
         };
@@ -558,6 +616,84 @@ impl Tree {
             anchor: still(t.picked.anchor),
         })
     }
+    /// Whether [`picked`](Self::picked) leaves out a row that is gone. With many rows selected this
+    /// is quicker than to compare it with [`given_picked`](Self::given_picked).
+    pub fn picked_gone(&self, id: Id) -> bool {
+        let table = self.nodes.get(&id).and_then(|n| n.table.as_ref());
+        table.is_some_and(|t| {
+            let Picked { keys, lead, anchor } = &t.picked;
+            let mut all = keys.iter().chain(lead).chain(anchor);
+            all.any(|key| t.find(*key).is_none())
+        })
+    }
+    /// What is selected in a table as it was last given or picked, also with keys of rows that are
+    /// gone. If the app's own is another one, the app has changed it since.
+    pub fn given_picked(&self, id: Id) -> Option<&Picked> {
+        Some(&self.nodes.get(&id)?.table.as_ref()?.picked)
+    }
+    /// The one row that a command on a single row is for: the lead if it is selected, or else the
+    /// first selected one, as they stand on screen.
+    pub fn picked_row(&self, id: Id) -> Option<Id> {
+        let t = self.nodes.get(&id)?.table.as_ref()?;
+        let lead = t.picked.lead.filter(|key| t.is_picked(*key));
+        let lead = lead.and_then(|key| t.find(key));
+        lead.or_else(|| t.first_picked()).map(|at| t.rows.key(at))
+    }
+    /// Whether a row of a table is selected and still there.
+    pub fn is_picked(&self, id: Id, row: Id) -> bool {
+        let table = self.nodes.get(&id).and_then(|n| n.table.as_ref());
+        table.is_some_and(|t| t.is_picked(row) && t.find(row).is_some())
+    }
+    /// Whether this is a table with a row that can be selected.
+    pub fn has_rows(&self, id: Id) -> bool {
+        let table = self.nodes.get(&id).and_then(|n| n.table.as_ref());
+        table.is_some_and(|t| t.len() > 0)
+    }
+    /// Select all rows. The view and the lead stay. Returns what is selected now, or `None` if there
+    /// is no row or the table is disabled.
+    pub fn pick_all(&mut self, id: Id) -> Option<Picked> {
+        let before = self.picked(id)?;
+        let t = self.active_table(id).filter(|t| t.len() > 0)?;
+        t.picked = Picked {
+            keys: (0..t.len()).map(|at| t.rows.key(at)).collect(),
+            ..before
+        };
+        let picked = t.picked.clone();
+        self.mark(self.nodes[&id].clip);
+        Some(picked)
+    }
+    /// The column whose name has the focus. The focus of a table is either on its rows or on the
+    /// name of a column that sorts.
+    pub fn focused_column(&self) -> Option<Id> {
+        let t = self.nodes.get(&self.focus?)?.table.as_ref()?;
+        self.column.filter(|key| t.sorts(*key))
+    }
+    /// Give the focus to the name of a column that sorts.
+    pub fn focus_column(&mut self, id: Id, column: Id) -> Result<(), Error> {
+        if !self.sorts(id, column) {
+            return Err(Error::Inactive);
+        }
+        self.focus(id)?;
+        self.column = Some(column);
+        Ok(())
+    }
+    /// Whether a table has this column now, and a press on its name is for sorting.
+    pub fn sorts(&self, id: Id, column: Id) -> bool {
+        let table = self.nodes.get(&id).and_then(|n| n.table.as_ref());
+        table.is_some_and(|t| t.sorts(column))
+    }
+    /// Where Tab goes from here within the table that has the focus: to a column, or to the rows if
+    /// that is `None`. Without anything it leaves the table.
+    pub(super) fn column_beside(&self, back: bool) -> Option<Option<Id>> {
+        let t = self.nodes.get(&self.focus?)?.table.as_ref()?;
+        let mut stops = t.sorting();
+        match (self.focused_column(), back) {
+            (Some(now), false) => Some(stops.skip_while(|key| *key != now).nth(1)),
+            (Some(now), true) => stops.take_while(|key| *key != now).last().map(Some),
+            (None, true) => stops.next_back().map(Some),
+            (None, false) => None,
+        }
+    }
     /// The table, if a person can work with it.
     fn active_table(&mut self, id: Id) -> Option<&mut Table> {
         if !self.active(id) {
@@ -568,7 +704,7 @@ impl Tree {
     /// Select a row, as with a click, and bring it into view. Returns what is selected now, or
     /// `None` if there is no such row or the table is disabled.
     ///
-    /// A range starts at the anchor, or at the lead if there is no anchor.
+    /// A range starts at the anchor, or without one at the lead, and else at the first selected row.
     pub fn pick(&mut self, id: Id, key: Id, how: Pick) -> Option<Picked> {
         let t = self.active_table(id)?;
         let at = t.find(key)?;
@@ -584,13 +720,19 @@ impl Tree {
             }
             Pick::Extend => {
                 let mut starts = t.picked.anchor.into_iter().chain(t.picked.lead);
-                if let Some((from, key)) = starts.find_map(|key| Some((t.find(key)?, key))) {
+                // The app can have selected rows without naming either.
+                let start = starts
+                    .find_map(|key| t.find(key))
+                    .or_else(|| t.first_picked());
+                if let Some(from) = start {
+                    let key = t.rows.key(from);
                     let range = from.min(at)..=from.max(at);
                     keys = range.map(|at| t.rows.key(at)).collect();
                     anchor = key
                 }
             }
         }
+        t.gap = None;
         t.picked = Picked {
             keys,
             lead: Some(key),
@@ -602,19 +744,30 @@ impl Tree {
     }
     /// Move the lead by so many rows, as with a key, and no further than to the first or the last
     /// one: `isize::MIN` is Home, and `isize::MAX` is End. With [`Pick::Toggle`] the selection
-    /// stays as it is. Without a lead, down starts before the first row and up after the last.
+    /// stays as it is. Without a lead it goes from the first selected row, and without that from the
+    /// place where the row of the lead was. Without any of them down starts before the first row and
+    /// up after the last.
     /// Returns what is selected now, or `None` if there is no row or the table is disabled.
     pub fn move_lead(&mut self, id: Id, by: isize, how: Pick) -> Option<Picked> {
         let t = self.active_table(id)?;
         let last = t.len().checked_sub(1)? as isize;
         let lead = t.picked.lead.and_then(|key| t.find(key));
-        let from = lead.map_or(if by > 0 { -1 } else { last + 1 }, |at| at as isize);
+        // The app can have selected rows without naming a lead.
+        let lead = lead.or_else(|| t.first_picked());
+        let from = match (lead, t.gap) {
+            (Some(at), _) => at as isize,
+            // The gap is between two rows, and down goes to the second one.
+            (None, Some(gap)) => gap as isize - isize::from(by > 0),
+            (None, None) if by > 0 => -1,
+            _ => last + 1,
+        };
         let at = from.saturating_add(by).clamp(0, last) as usize;
         let key = t.rows.key(at);
         if how != Pick::Toggle {
             return self.pick(id, key, how);
         }
         t.picked.lead = Some(key);
+        t.gap = None;
         self.bring(id, at, key);
         self.picked(id)
     }
@@ -640,7 +793,7 @@ impl Tree {
         self.invalidate(id)
     }
     /// What is at a point of a table. The scroll bar and the space below the last row are nothing.
-    /// Ask this before [`press`](Self::press): a press can scroll what the table is in, and then
+    /// Ask this before [`press`](Self::press): a press on a scroll bar can move the rows, and then
     /// nothing has a place until the next layout.
     ///
     /// A row is the one that a person sees there, see [`row_at`](Self::row_at).
@@ -654,7 +807,8 @@ impl Tree {
             return self.row_at(id, x, y).map(Spot::Row);
         }
         let on_name = |c: &(i32, u32)| contains(n.head_place(*c), x, y);
-        t.places.iter().position(on_name).map(Spot::Column)
+        let at = t.places.iter().position(on_name)?;
+        Some(Spot::Column(t.columns[at].key))
     }
     /// How many whole rows of a table can be seen at once, and at least 1. A key for a page moves
     /// by one less, so that a row of the page before stays.
@@ -678,16 +832,19 @@ impl Tree {
         c.fill(head, rgb(theme.face));
         c.bevel(head, rgb(theme.light), rgb(theme.shadow));
         let Some(t) = &n.table else { return Ok(()) };
+        // Either the name of a column has the focus, or the rows.
+        let named = self.focused_column().filter(|_| focused);
+        let focused = focused && named.is_none();
         let gap = u32::from(theme.spacing);
         let inner = |r: Rect| {
             let gap = gap.min(r.w / 2);
             Rect::new(r.x + gap as i32, r.y + gap as i32, r.w - 2 * gap, r.h)
         };
-        for (at, (column, &x)) in t.columns.iter().zip(&t.places).enumerate() {
+        for (column, &x) in t.columns.iter().zip(&t.places) {
             let cell = n.head_place(x);
             c.bevel(cell, rgb(theme.light), rgb(theme.shadow));
             let mut room = inner(cell);
-            if let Some(sort) = t.sort.filter(|sort| sort.column == at) {
+            if let Some(sort) = t.sort.filter(|sort| sort.column == column.key) {
                 // At the other side than the name, so that this stays above the texts.
                 let left = column.end != self.rtl();
                 let (w, all) = (MARK.min(room.w), room);
@@ -707,7 +864,10 @@ impl Tree {
                     }
                 })
             }
-            self.draw_cell(c, text, &column.name, room, column.end, ink)?
+            self.draw_cell(c, text, &column.name, room, column.end, ink)?;
+            if named == Some(column.key) {
+                c.outline(cell, rgb(theme.outline))
+            }
         }
         c.with_clip(n.body(), |c| -> Result<(), Error> {
             for row in t.shown.iter().flatten() {

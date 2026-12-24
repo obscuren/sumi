@@ -1,4 +1,4 @@
-use super::*;
+use super::{seen::InTable, *};
 #[cfg(test)]
 mod tests;
 use std::result::Result as StdResult;
@@ -315,7 +315,10 @@ impl Handler for Router<'_> {
         let Some(v) = s.controls.views.get(&id) else {
             return Unsupported;
         };
-        let enabled = if v.field.is_some()
+        let own = v.actions.iter().find(|a| &a.command == command);
+        let enabled = if v.table.is_some() && *command == SelectAll && own.is_none() {
+            s.tree.has_rows(id)
+        } else if v.field.is_some()
             && matches!(command, Undo | Redo | Copy | Cut | Paste | SelectAll)
         {
             match command {
@@ -335,8 +338,9 @@ impl Handler for Router<'_> {
                 }
                 _ => false,
             }
-        } else if let Some(a) = v.actions.iter().find(|a| &a.command == command) {
-            (a.enabled)(self.item)
+        } else if let Some(a) = own {
+            // The one asked before can have taken the item away.
+            (self.item.is_none() || !s.dirty.get()) && (a.enabled)(self.item)
         } else {
             return Unsupported;
         };
@@ -522,16 +526,19 @@ impl Scene {
                 _ => (),
             }
         }
-        let a = v
-            .actions
-            .iter()
-            .find(|a| a.command == command)
-            .ok_or(Reject::Unsupported)?;
+        let Some(a) = v.actions.iter().find(|a| a.command == command) else {
+            // A table selects its rows itself, if the app does not.
+            let done = command == SelectAll && self.select_all(id);
+            return done.then_some(()).ok_or(Reject::Unsupported);
+        };
         (a.invoke)(item);
         Ok(())
     }
     fn current_item(&self, id: Id) -> Option<Id> {
         let v = self.controls.views.get(&id)?;
+        if v.table.is_some() {
+            return self.tree.picked_row(id);
+        }
         v.tab.or_else(|| {
             v.selected
                 .as_ref()?
@@ -539,6 +546,18 @@ impl Scene {
                 .into_iter()
                 .find(|key| v.rows.iter().any(|r| r.0 == *key))
         })
+    }
+    /// Whether a menu can be for this item: a selected row that is there now, or a tab. What the app
+    /// did since the row was taken can have hidden it or selected others, and a command can also be
+    /// for all that is selected.
+    fn has_item(&self, id: Id, item: Id) -> bool {
+        let Some(v) = self.controls.views.get(&id) else {
+            return false;
+        };
+        let selected = |rows: &Binding<Vec<Id>>| rows.get().contains(&item);
+        v.tab == Some(item)
+            || self.tree.is_picked(id, item)
+            || v.selected.as_ref().is_some_and(selected) && v.rows.iter().any(|r| r.0 == item)
     }
     /// Whether the selected text of a field can be cut. A line break could not be pasted into it
     /// again, so a text that has one can only be copied or deleted.
@@ -641,7 +660,7 @@ impl Scene {
         self.present(id, id, item, anchor)
     }
     fn present(&mut self, source: Id, id: Id, item: Option<Id>, anchor: (i32, i32)) -> bool {
-        if self.closed || self.dirty.get() {
+        if self.closed || self.dirty.get() || item.is_some_and(|item| !self.has_item(id, item)) {
             return false;
         }
         let Some(menu) = self
@@ -815,6 +834,11 @@ impl Scene {
         }
         let far = |held: &mut seen::Held| held.at.0.abs_diff(x) > 4 || held.at.1.abs_diff(y) > 4;
         self.held_second.take_if(far);
+        if let Some(held) = &mut self.held
+            && far(held)
+        {
+            held.one = false
+        }
     }
     /// Tell the app how its split is divided now.
     pub(super) fn store_share(&self, id: Id) {
@@ -838,8 +862,8 @@ impl Scene {
     pub fn pointer(&mut self, x: i32, y: i32, secondary: bool, down: bool) -> Result<()> {
         self.pointer_with(x, y, secondary, down, 0)
     }
-    /// A button went down or up. `mods` are the modifier keys held meanwhile, for elements where
-    /// a click with one of them means something else. None has such a click yet.
+    /// A button went down or up. `mods` are the modifier keys held meanwhile. In a table a click with
+    /// one of them means something else.
     pub fn pointer_with(
         &mut self,
         x: i32,
@@ -858,7 +882,7 @@ impl Scene {
         seen: &seen::Seen,
         secondary: bool,
         down: bool,
-        _mods: u16,
+        mods: u16,
     ) -> Result<()> {
         if self.closed {
             return Ok(());
@@ -931,18 +955,16 @@ impl Scene {
                 // As with the first button: what is behind a dialog now, or gone, takes no press, even
                 // if it is there again at the release.
                 let on = seen.on.clone().filter(|on| self.there(on));
-                self.held_second = self.hold(&on, seen.at);
+                self.held_second = self.hold(&on, seen);
                 return Ok(());
             }
-            let Some(mut held) = self.held_second.take() else {
+            let Some(held) = self.held_second.take() else {
                 return Ok(());
             };
             if !seen.is_on(&held.on) || !self.there(&held.on) {
                 return Ok(());
             }
-            // The click itself may change the name, as of a drawing that says what is selected.
-            held.on.label = None;
-            let on = &held.on;
+            let on = &held.on.unnamed();
             let id = on.id;
             let v = &self.controls.views[&id];
             if v.menu.is_none() {
@@ -966,6 +988,20 @@ impl Scene {
                     }
                 }
             }
+            if self.controls.views[&id].table.is_some() {
+                // None on the name of a column or below the last row.
+                let Some(InTable::Row(row)) = held.spot else {
+                    return Ok(());
+                };
+                if !self.select_for_menu(id, row) {
+                    return Ok(());
+                }
+                item = Some(row);
+                self.renew()?;
+                if !self.there(on) {
+                    return Ok(());
+                }
+            }
             if let Some(handler) = &self.controls.views[&id].context_point {
                 handler(seen.within.0, seen.within.1);
                 // What a drawing shows need not be in a `State`.
@@ -982,7 +1018,7 @@ impl Scene {
             if let Some(bar) = &seen.bar {
                 if self.there(bar) && self.tree.bar_at(x, y) == Some(bar.id) {
                     self.tree.press_bar(x, y);
-                    self.held = self.hold(&seen.bar, seen.at)
+                    self.held = self.hold(&seen.bar, seen)
                 }
                 return Ok(());
             }
@@ -996,7 +1032,7 @@ impl Scene {
             if self.controls.views[&id].kind == Kind::MenuItem && self.focused().is_none() {
                 self.tree.focus(id)?
             }
-            self.held = self.hold(&seen.on, seen.at);
+            self.held = self.hold(&seen.on, seen);
             let view = &self.controls.views[&id];
             if view.bar || view.toolbar.is_some() {
                 return Ok(());
@@ -1008,6 +1044,19 @@ impl Scene {
             }
             if matches!(view.kind, Kind::Field | Kind::Secret) {
                 seen.caret(&mut self.tree, id, false, &self.env)?
+            }
+            if let Some(held) = &self.held
+                && let Some(InTable::Row(row)) = held.spot
+            {
+                // The handler above can have changed the rows.
+                if self.dirty.get() {
+                    self.renew()?;
+                    if !self.there(&on.clone().unnamed()) {
+                        return Ok(());
+                    }
+                }
+                let one = self.press_row(id, row, mods);
+                self.held.as_mut().unwrap().one = one
             }
         } else if let Some(held) = self.held.take() {
             let id = held.on.id;
@@ -1027,12 +1076,21 @@ impl Scene {
                     let item = self.current_item(responder);
                     self.present(id, responder, item, (r.x, r.y + r.h as i32));
                 }
-            } else if self.tree.release_on(Some(id), x, y).is_some() {
-                if let Some(action) = &v.click {
-                    action()
+            } else {
+                if self.tree.release_on(Some(id), x, y).is_some() {
+                    if let Some(action) = &v.click {
+                        action()
+                    }
+                    if let (Some(b), Some(row)) = (&v.selected, self.tree.chosen(id)) {
+                        b.set(vec![row])
+                    }
                 }
-                if let (Some(b), Some(row)) = (&v.selected, self.tree.chosen(id)) {
-                    b.set(vec![row])
+                match held.spot {
+                    Some(InTable::Column(column)) if seen.spot == held.spot => {
+                        self.sort(id, column)
+                    }
+                    Some(InTable::Row(row)) if held.one => self.select_one(id, row),
+                    _ => {}
                 }
             }
         }

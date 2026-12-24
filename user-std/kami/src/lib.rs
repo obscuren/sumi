@@ -8,6 +8,7 @@ mod menu;
 mod runtime;
 mod seen;
 mod state;
+mod tables;
 mod view;
 pub use menu::{Menu, MenuKey, MenuRow};
 pub use runtime::{App, Background, CloseReply, Export, WindowRequest};
@@ -20,6 +21,7 @@ use std::{
 };
 pub use sumi_gfx::{Canvas, Color, Rect, appearance::Snapshot as Environment};
 use sumi_gfx::{appearance::Appearance, text::Text as Fonts};
+pub use sumi_ui::table::Column as TableColumn;
 pub use sumi_ui::{
     Direction, Edit, Id, Status,
     command::{Command, Reject, Schema, Shortcut, Spec},
@@ -28,11 +30,16 @@ pub use sumi_ui::{
 };
 use sumi_ui::{Kind, Node, Tree};
 pub use view::*;
+/// What an app gives a [`Table`], and what it gets back.
+pub mod table {
+    pub use sumi_ui::table::{COLUMNS, Picked, RowData, Rows, Sort, Version};
+}
+use table::{Picked, Rows, Sort};
 pub mod prelude {
     pub use crate::{
         App, Binding, Button, Checkbox, Column, Command, Dialog, Direction, DocumentApp, Drawing,
         Edit, FileTree, Menu, MenuBar, MenuKey, Password, Progress, Radio, Row, Scene, Scroll,
-        Split, State, Status, Tab, Text, TextEditor, View,
+        Split, State, Status, StatusBar, Tab, Table, TableColumn, Text, TextEditor, View,
     };
 }
 #[derive(Debug)]
@@ -132,6 +139,14 @@ impl Controls {
                     .collect::<Vec<_>>(),
             )?;
             tree.highlight(id, &selection.get())?;
+        }
+        if let Some(t) = &v.table {
+            let (mut columns, rows) = (t.columns.clone(), t.rows.clone());
+            for column in &mut columns {
+                // Else the name could be pressed, and nobody would hear of it.
+                column.sorts &= t.by.is_some() || t.on_sort.is_some()
+            }
+            tree.table(id, columns, rows, t.picked.get(), t.sort)?;
         }
         for (i, child) in std::mem::take(&mut v.children).into_iter().enumerate() {
             self.add(commands, old, tree, next, (id, i), child)?;
@@ -251,6 +266,27 @@ impl Scene {
         self.dirty.set(true)
     }
     pub fn update(&mut self, w: u32, h: u32, scale: u8) -> Result<bool> {
+        // Without a new window the tables have the rows that they had.
+        let rebuild = self.dirty.get();
+        let changed = self.make(w, h, scale)?;
+        if !(changed && rebuild) {
+            return Ok(changed);
+        }
+        // The app may show what is selected, so it makes its window again. That can take away more
+        // rows, as those of a folder that is not selected any more. An app could go on like that.
+        for _ in 0..8 {
+            if !self.drop_gone_rows() {
+                return Ok(true);
+            }
+            self.make(w, h, scale)?;
+        }
+        // No handler may get what is gone. The tables do not show it anyway, so this window counts as
+        // made: else it would be due for ever, and no command or menu goes in one that is due.
+        self.drop_gone_rows();
+        self.dirty.set(false);
+        Ok(true)
+    }
+    fn make(&mut self, w: u32, h: u32, scale: u8) -> Result<bool> {
         if self.closed {
             return Ok(false);
         }
@@ -273,6 +309,9 @@ impl Scene {
                 )
             })?;
             tree.retain_controls(&self.tree);
+            for (&id, _) in controls.views.iter().filter(|(_, v)| v.table.is_some()) {
+                tables::show_picked(&mut tree, &self.tree, id)
+            }
             for (&id, v) in &controls.views {
                 if v.share.is_none()
                     && let Some(share) = self.tree.share(id)

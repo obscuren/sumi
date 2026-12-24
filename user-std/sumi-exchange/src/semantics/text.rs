@@ -167,7 +167,8 @@ fn not_given(out: &mut Out, n: u64) {
 }
 fn bytes_more(out: &mut Out, n: u64) {
     if n > 0 {
-        out.ours(", ").number(n).ours(" bytes more");
+        let more = if n == 1 { " byte more" } else { " bytes more" };
+        out.ours(", ").number(n).ours(more);
     }
 }
 fn sentence(out: &mut Out, s: &str) {

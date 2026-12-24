@@ -8,6 +8,7 @@
 //! now. If that is not there any more, nothing happens. Keys have no point. They are for what has
 //! the focus now.
 use super::{state::same, *};
+pub(crate) use sumi_ui::table::Spot as InTable;
 
 /// What tells an element from another one that has its id later.
 #[derive(Clone)]
@@ -17,10 +18,11 @@ pub(crate) struct Element {
     /// now.
     pub label: Option<String>,
     command: Option<Command>,
-    /// Where the app keeps the selection of a list, and how a split is divided. A field with another
-    /// text gets another id. These hold on to the states: what the app let go of could otherwise
-    /// give its address to a new one, which would then pass for the same.
+    /// Where the app keeps the selection of a list or a table, and how a split is divided. A field
+    /// with another text gets another id. These hold on to the states: what the app let go of could
+    /// otherwise give its address to a new one, which would then pass for the same.
     selected: Option<Binding<Vec<Id>>>,
+    picked: Option<Binding<Picked>>,
     share: Option<Binding<u16>>,
 }
 impl Element {
@@ -30,13 +32,23 @@ impl Element {
             label: v.key.is_none().then(|| v.label.clone()),
             command: v.toolbar.clone(),
             selected: v.selected.clone(),
+            picked: v.picked().cloned(),
             share: v.share.clone(),
+        }
+    }
+    /// The same one, whatever its name is now. What the app does in answer to an input can change
+    /// the name, as of a drawing that says what is selected.
+    pub fn unnamed(self) -> Self {
+        Self {
+            label: None,
+            ..self
         }
     }
     fn is(&self, v: &View) -> bool {
         self.label.as_ref().is_none_or(|label| *label == v.label)
             && self.command == v.toolbar
             && same(&self.selected, &v.selected)
+            && same(&self.picked, &v.picked().cloned())
             && same(&self.share, &v.share)
     }
 }
@@ -48,6 +60,8 @@ pub(crate) struct Seen {
     pub on: Option<Element>,
     /// Where the point is in that element.
     pub within: (i32, i32),
+    /// In a table, the row or the column there.
+    pub spot: Option<InTable>,
     /// Whose scroll bar or divider is there. A press is for that, then.
     pub bar: Option<Element>,
 }
@@ -70,12 +84,17 @@ pub(crate) struct Held {
     pub at: (i32, i32),
     /// In a list, the row there.
     pub row: Option<Id>,
+    /// In a table, the row or the column that the person saw there.
+    pub spot: Option<InTable>,
+    /// The row is selected with others. They stay until the button goes up, as all of them could be
+    /// dragged. If the pointer moves away first, they stay altogether.
+    pub one: bool,
     /// What had the focus. A command is for that.
     pub responder: Option<Id>,
 }
 impl Scene {
     pub(crate) fn look(&self, x: i32, y: i32) -> Seen {
-        let element = |id| Some(Element::new(id, self.controls.views.get(&id)?));
+        let element = |id| self.element(id);
         let on = self.tree.hit(x, y);
         Seen {
             at: (x, y),
@@ -83,21 +102,33 @@ impl Scene {
             within: on
                 .and_then(|id| self.tree.local_point(id, x, y))
                 .unwrap_or_default(),
+            spot: on.and_then(|id| self.tree.table_at(id, x, y)),
             on: on.and_then(element),
             bar: self.tree.bar_at(x, y).and_then(element),
         }
+    }
+    pub(crate) fn element(&self, id: Id) -> Option<Element> {
+        Some(Element::new(id, self.controls.views.get(&id)?))
     }
     /// Whether an element is still there, and not behind a dialog that has opened since.
     pub(crate) fn there(&self, element: &Element) -> bool {
         let v = self.controls.views.get(&element.id);
         v.is_some_and(|v| element.is(v)) && self.tree.active(element.id)
     }
-    pub(crate) fn hold(&self, on: &Option<Element>, at: (i32, i32)) -> Option<Held> {
-        let on = on.clone()?;
+    pub(crate) fn hold(&self, on: &Option<Element>, seen: &Seen) -> Option<Held> {
+        let (on, (x, y)) = (on.clone()?, seen.at);
+        let row = self.tree.row_at(on.id, x, y);
+        // What is gone at the press can be there again at the release.
+        let still = |spot: &InTable| match *spot {
+            InTable::Column(key) => self.tree.sorts(on.id, key),
+            InTable::Row(key) => row == Some(key),
+        };
         Some(Held {
-            row: self.tree.row_at(on.id, at.0, at.1),
+            row,
+            spot: seen.spot.filter(still),
+            one: false,
             on,
-            at,
+            at: seen.at,
             responder: self.focused(),
         })
     }

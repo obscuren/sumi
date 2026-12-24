@@ -527,6 +527,7 @@ fn a_group_with_something_to_say_has_a_line() {
     with(|n| n.focused = true, "  group, focused\n");
     with(|n| n.enabled = false, "  group, disabled\n");
     with(|n| n.more = 5, "  group, 5 bytes more\n");
+    with(|n| n.more = 1, "  group, 1 byte more\n");
 }
 #[test]
 fn a_field_is_empty_only_if_nothing_is_missing() {

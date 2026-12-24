@@ -702,17 +702,17 @@ impl Part {
             t.items(self.id, &rows).unwrap();
         }
         if self.kind == Kind::Table {
-            let column = |name: &str, grow, end| crate::table::Column {
-                name: name.into(),
+            let column = |key, name: &str, grow, end| crate::table::Column {
                 width: 50,
                 grow,
                 end,
                 sorts: true,
+                ..crate::table::Column::new(key, name)
             };
-            let name = column(&self.label, self.grow, false);
-            let columns = vec![name, column("Total", 0, true)];
+            let name = column(1, &self.label, self.grow, false);
+            let columns = vec![name, column(2, "Total", 0, true)];
             let sort = self.rows.first().map(|row| crate::table::Sort {
-                column: row.0 as usize % 3,
+                column: 1 + row.0 % 3,
                 down: row.0 % 2 == 0,
             });
             let rows = Rc::new(Listed(self.rows.clone()));
@@ -749,7 +749,7 @@ impl crate::table::Rows for Listed {
     fn row(&self, at: usize) -> crate::table::RowData {
         let (key, text) = &self.0[at];
         crate::table::RowData {
-            cells: vec![text.clone(), format!("{key}.00")],
+            cells: vec![(1, text.clone()), (2, format!("{key}.00"))],
             thing: None,
         }
     }
@@ -1233,6 +1233,7 @@ fn forgetful(t: &Tree) -> Tree {
         new.nodes.insert(id, node);
     }
     new.focus = t.focus;
+    new.column = t.column;
     new.drag = t.drag;
     new.modal = t.modal;
     new

@@ -287,6 +287,7 @@ impl Tree {
         self.focus = old
             .focus
             .filter(|id| self.active(*id) && self.nodes[id].focusable());
+        self.column = old.column;
         self.pictures = old.pictures.clone();
         self.pressed_row = old.pressed_row.filter(|press| {
             self.active(press.list)

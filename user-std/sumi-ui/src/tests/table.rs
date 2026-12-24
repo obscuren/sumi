@@ -2,6 +2,9 @@ use super::{scrolling::*, *};
 use crate::table::*;
 use std::cell::{Cell, OnceCell, RefCell};
 
+const NAME: Id = 1;
+const TOTAL: Id = 2;
+
 /// The rows of an app, which count what they are asked.
 struct Orders {
     rows: Vec<(Id, Vec<String>)>,
@@ -37,8 +40,9 @@ impl Rows for Orders {
     }
     fn row(&self, at: usize) -> RowData {
         self.asked.set(self.asked.get() + 1);
+        let cells = self.rows[at].1.iter().cloned();
         RowData {
-            cells: self.rows[at].1.clone(),
+            cells: (NAME..).zip(cells).collect(),
             ..RowData::default()
         }
     }
@@ -47,17 +51,20 @@ impl Rows for Orders {
         self.rows[at].0
     }
 }
-fn column(name: &str, width: u16, grow: u8, end: bool) -> Column {
+fn column(key: Id, name: &str, width: u16, grow: u8, end: bool) -> Column {
     Column {
-        name: name.into(),
         width,
         grow,
         end,
         sorts: true,
+        ..Column::new(key, name)
     }
 }
 fn columns() -> Vec<Column> {
-    vec![column("Name", 100, 1, false), column("Total", 80, 0, true)]
+    vec![
+        column(NAME, "Name", 100, 1, false),
+        column(TOTAL, "Total", 80, 0, true),
+    ]
 }
 fn picked(keys: &[Id], lead: Id, anchor: Id) -> Picked {
     Picked {
@@ -220,8 +227,8 @@ fn a_point_is_a_column_a_row_or_nothing() {
             (0, 300 - bar.w as i32)
         };
         let at = |t: &Tree, x, y| t.table_at(2, x, y);
-        assert_eq!(at(&t, first, 0), Some(Spot::Column(0)));
-        assert_eq!(at(&t, last, line - 1), Some(Spot::Column(1)));
+        assert_eq!(at(&t, first, 0), Some(Spot::Column(NAME)));
+        assert_eq!(at(&t, last, line - 1), Some(Spot::Column(TOTAL)));
         assert_eq!(at(&t, first, line), Some(Spot::Row(1)));
         assert_eq!(at(&t, last, 3 * line), Some(Spot::Row(3)));
         assert_eq!(
@@ -238,7 +245,7 @@ fn a_point_is_a_column_a_row_or_nothing() {
         t.layout(301, 160, 1, &s).unwrap();
         assert_eq!(at(&t, first, 4 * line - 1), Some(Spot::Row(3)));
         assert_eq!(at(&t, first, 4 * line), None);
-        assert_eq!(at(&t, last, 1), Some(Spot::Column(1)));
+        assert_eq!(at(&t, last, 1), Some(Spot::Column(TOTAL)));
         // Nothing has a place while a layout is due.
         t.invalidate(2);
         assert_eq!(at(&t, last, 1), None);
@@ -276,7 +283,7 @@ fn a_point_is_a_column_a_row_or_nothing() {
     t.layout(301, 100, 1, &s).unwrap();
     let area = t.nodes[&3].rect.y;
     assert_eq!(t.nodes[&2].rect.y, area - 10);
-    assert_eq!(t.table_at(2, 20, area), Some(Spot::Column(0)));
+    assert_eq!(t.table_at(2, 20, area), Some(Spot::Column(NAME)));
     assert_eq!(t.table_at(2, 20, area - 1), None);
 }
 #[test]
@@ -298,7 +305,7 @@ fn the_selection_stays_with_its_keys_after_sorting() {
     let s = english();
     let rows = Orders::new(1..=6);
     let chosen = picked(&[2, 5], 5, 5);
-    let sort = |down| Some(Sort { column: 0, down });
+    let sort = |down| Some(Sort { column: NAME, down });
     let mut t = window(rows.clone(), chosen.clone(), sort(false));
     fit(&mut t, 8, 0, &s);
     let selected = |t: &Tree| {
@@ -443,9 +450,9 @@ fn columns_share_the_width() {
     };
     let three = || {
         vec![
-            column("Name", 100, 3, false),
-            column("Total", 60, 0, true),
-            column("Town", 40, 1, false),
+            column(NAME, "Name", 100, 3, false),
+            column(TOTAL, "Total", 60, 0, true),
+            column(3, "Town", 40, 1, false),
         ]
     };
     for s in [english(), arabic()] {
@@ -460,17 +467,26 @@ fn columns_share_the_width() {
         assert_eq!(widths(100, three(), 2, &s), (vec![50, 30, 20], 0));
         assert_eq!(widths(19, three(), 2, &s).0.iter().sum::<u32>(), 19);
         assert_eq!(widths(400, vec![], 2, &s), (vec![], 0));
-        let none = vec![column("", 0, 0, false); 16];
+        let none = (1..=16).map(|key| column(key, "", 0, 0, false)).collect();
         assert_eq!(widths(400, none, 2, &s), (vec![0; 16], 0));
     }
     let mut t = window(Orders::new(1..=2), Picked::default(), None);
-    let mut set = |id, count| {
-        let columns = vec![column("x", 9, 0, false); count];
-        t.table(id, columns, Orders::new([1]), Picked::default(), None)
+    let mut set = |id, keys: &[Id]| {
+        let columns = |keys: &[Id]| {
+            keys.iter()
+                .map(|key| column(*key, "x", 9, 0, false))
+                .collect()
+        };
+        t.table(id, columns(keys), Orders::new([1]), Picked::default(), None)
     };
-    assert_eq!(set(2, 17), Err(Error::Limit));
-    assert_eq!(set(1, 2), Err(Error::Invalid));
-    assert_eq!(set(9, 2), Err(Error::Identity));
+    let many: Vec<Id> = (1..=17).collect();
+    assert_eq!(set(2, &many[..16]), Ok(()));
+    assert_eq!(set(2, &many), Err(Error::Limit));
+    assert_eq!(set(1, &many[..2]), Err(Error::Invalid));
+    assert_eq!(set(9, &many[..2]), Err(Error::Identity));
+    // One without a key, and two with the same one.
+    assert_eq!(set(2, &[1, 0]), Err(Error::Invalid));
+    assert_eq!(set(2, &[1, 2, 1]), Err(Error::Invalid));
 }
 /// The pixels of a column from a row on that are not paper, as the first and the last x.
 fn ink(t: &Tree, px: &[u32], column: usize, row: u32) -> (i32, i32) {
@@ -598,7 +614,7 @@ fn clean_len(text: String) -> (usize, u64) {
 fn an_empty_table_draws_its_header() {
     for s in [english(), arabic()] {
         let sort = Some(Sort {
-            column: 1,
+            column: TOTAL,
             down: true,
         });
         let mut t = window(Orders::new([]), Picked::default(), sort);
@@ -611,7 +627,7 @@ fn an_empty_table_draws_its_header() {
         for sort in [
             None,
             Some(Sort {
-                column: 1,
+                column: TOTAL,
                 down: false,
             }),
         ] {
@@ -786,7 +802,7 @@ fn another_folder_starts_at_the_top() {
 #[test]
 fn after_sorting_a_lead_that_was_in_view_still_is() {
     let s = english();
-    let sort = |down| Some(Sort { column: 0, down });
+    let sort = |down| Some(Sort { column: NAME, down });
     for lead in [12, 50] {
         let rows = Orders::new(1..=100);
         let mut t = window(rows.clone(), picked(&[lead], lead, lead), sort(false));
@@ -1044,7 +1060,7 @@ impl Rows for Liar {
     fn row(&self, at: usize) -> RowData {
         let cells = (0..self.number().min(20)).map(|i| "x\n漢".repeat((at + i) % 700));
         RowData {
-            cells: cells.collect(),
+            cells: (self.number() as Id % 5..).zip(cells).collect(),
             thing: None,
         }
     }
@@ -1097,7 +1113,7 @@ fn rows_that_are_wrong_do_no_harm() {
                     })
                 };
                 let sort = Some(Sort {
-                    column: dice.below(4),
+                    column: dice.below(4) as Id,
                     down: false,
                 });
                 let mut next = build(liar, picked, sort);
@@ -1164,7 +1180,7 @@ fn more_rows_than_can_be_reached_are_cut_and_not_waited_for() {
         }
         fn row(&self, at: usize) -> RowData {
             RowData {
-                cells: vec![format!("Order {at}")],
+                cells: vec![(NAME, format!("Order {at}"))],
                 ..RowData::default()
             }
         }
@@ -1500,5 +1516,249 @@ fn the_area_around_shows_the_lead_and_the_row_that_a_key_went_to() {
         assert!(show(&mut t).contains(&"Order 50".to_owned()));
         assert!(t.wheel(20, 60, -50));
         show(&mut t);
+    }
+}
+/// Tab goes through the names that sort, from the first to the last, and then to the rows.
+#[test]
+fn each_column_that_sorts_is_a_stop_before_the_rows() {
+    let s = english();
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    for (id, kind) in [(3, Kind::Button), (2, Kind::Table), (4, Kind::Button)] {
+        t.add(1, Node::new(id, kind).label("x").grow(1)).unwrap()
+    }
+    // Their order on screen counts, and not that of their keys.
+    let mut columns = [columns(), columns()].concat();
+    for (column, key) in columns.iter_mut().zip([4, 1, 9, 3]) {
+        column.key = key
+    }
+    columns[1].sorts = false;
+    let give = |t: &mut Tree, columns| {
+        t.table(2, columns, Orders::new(1..=9), Picked::default(), None)
+            .unwrap();
+        t.layout(300, 200, 1, &s).unwrap()
+    };
+    give(&mut t, columns.clone());
+    let stops = [
+        (3, None),
+        (2, Some(4)),
+        (2, Some(9)),
+        (2, Some(3)),
+        (2, None),
+        (4, None),
+    ];
+    for back in [false, true] {
+        let mut order = stops.to_vec();
+        if back {
+            order.reverse()
+        }
+        t.focus(order[0].0).unwrap();
+        // Around the whole window, and on to the first again.
+        for stop in order.iter().skip(1).chain(&order[..1]) {
+            assert_eq!(t.traverse(back), Some(stop.0), "{back}");
+            assert_eq!((t.focused().unwrap(), t.focused_column()), *stop, "{back}");
+        }
+    }
+    // Only a name that sorts can have it.
+    for (column, can) in [(4, true), (1, false), (3, true), (5, false)] {
+        t.focus(2).unwrap();
+        assert_eq!(t.focus_column(2, column).is_ok(), can, "{column}");
+        assert_eq!(t.focused_column(), can.then_some(column));
+    }
+    assert!(t.focus_column(3, 4).is_err());
+    // It stays when the window is made anew, unless that column does not sort any more.
+    t.focus_column(2, 3).unwrap();
+    for sorts in [true, false] {
+        let mut next = Tree::new(1, Kind::Column).unwrap();
+        next.add(1, Node::new(2, Kind::Table).grow(1)).unwrap();
+        columns[3].sorts = sorts;
+        next.table(
+            2,
+            columns.clone(),
+            Orders::new(1..=9),
+            Picked::default(),
+            None,
+        )
+        .unwrap();
+        next.retain_controls(&t);
+        next.adopt(&mut t);
+        next.layout(300, 200, 1, &s).unwrap();
+        assert_eq!(next.focused(), Some(2));
+        assert_eq!(next.focused_column(), sorts.then_some(3));
+        t = next;
+    }
+    // A click on the rows, or the app, gives it to the rows.
+    t.focus_column(2, 4).unwrap();
+    t.press(20, 60);
+    assert_eq!((t.focused(), t.focused_column()), (Some(2), None));
+}
+#[test]
+fn a_focused_name_has_the_frame_and_not_the_rows() {
+    let s = english();
+    let mut t = window(Orders::new(1..=9), picked(&[1], 1, 1), None);
+    fit(&mut t, 5, 0, &s);
+    let colour = |c| sumi_gfx::Color::rgb(c).premultiplied() & 0xffffff;
+    let outline = colour(s.theme.outline);
+    let at = |px: &[u32], x: i32, y: i32| px[(y * 301 + x) as usize] & 0xffffff;
+    let corner = |t: &Tree, column: usize| {
+        let n = &t.nodes[&2];
+        let r = n.head_place(n.table.as_ref().unwrap().places[column]);
+        (r.x + r.w as i32 / 2, r.y + r.h as i32 - 1)
+    };
+    // Beside the text of the selected row, inside the frame of the lead.
+    let row = (2, t.nodes[&2].line_height as i32 + 2);
+    t.focus(2).unwrap();
+    let rows = picture(&t, &s, 1);
+    assert_eq!(at(&rows, row.0, row.1), colour(s.theme.title));
+    for column in [0, 1] {
+        t.focus_column(2, columns()[column].key).unwrap();
+        assert!(t.take_damage().is_some());
+        let px = picture(&t, &s, 1);
+        for other in [0, 1] {
+            let (x, y) = corner(&t, other);
+            assert_eq!(at(&px, x, y) == outline, other == column, "{column}");
+            assert_ne!(at(&rows, x, y), outline);
+        }
+        // The selected row is as pale as without the focus.
+        assert_eq!(at(&px, row.0, row.1), colour(s.theme.inactive));
+    }
+}
+/// An area around the table shows the name that Tab went to, and then the lead again.
+#[test]
+fn the_area_around_shows_the_focused_name() {
+    let s = english();
+    let mut t = Tree::new(1, Kind::Scroll).unwrap();
+    t.add(1, Node::new(3, Kind::Button).label("x").min(20, 300))
+        .unwrap();
+    t.add(1, Node::new(2, Kind::Table).min(200, 400)).unwrap();
+    t.table(2, columns(), Orders::new(1..=9), picked(&[9], 9, 9), None)
+        .unwrap();
+    t.layout(300, 100, 1, &s).unwrap();
+    t.focus(3).unwrap();
+    t.traverse(false);
+    t.layout(300, 100, 1, &s).unwrap();
+    let n = &t.nodes[&2];
+    let line = n.line_height as i32;
+    assert_eq!(t.focused_column(), Some(NAME));
+    assert!(n.rect.y >= 0 && n.rect.y + line <= 100, "{:?}", n.rect);
+    t.traverse(false);
+    t.traverse(false);
+    t.layout(300, 100, 1, &s).unwrap();
+    let lead = t.nodes[&2].row_place(8);
+    assert!(lead.y >= 0 && lead.y + line <= 100, "{lead:?}");
+}
+#[test]
+fn all_can_be_selected_without_moving_the_view() {
+    let s = english();
+    let rows = Orders::new(1..=5_000);
+    let mut t = window(rows.clone(), picked(&[2, 77_777], 77_777, 2), None);
+    fit(&mut t, 5, 0, &s);
+    let before = names(&t, &s);
+    t.take_damage();
+    rows.asked.set(0);
+    let all = t.pick_all(2).unwrap();
+    assert!(t.take_damage().is_some());
+    assert_eq!(all.keys, (1..=5_000).collect());
+    assert_eq!((all.lead, all.anchor), (None, Some(2)));
+    assert_eq!(t.given_picked(2), Some(&all));
+    assert_eq!(names(&t, &s), before);
+    assert_eq!(rows.asked.get(), 0);
+    t.enable(2, false).unwrap();
+    assert_eq!(t.pick_all(2), None);
+    assert_eq!(window(Orders::new([]), all, None).pick_all(2), None);
+    assert_eq!(t.pick_all(1), None);
+}
+#[test]
+fn a_selection_without_a_lead_goes_on_from_its_first_row() {
+    let only = |keys: &[Id], lead| Picked {
+        keys: keys.iter().copied().collect(),
+        lead,
+        anchor: None,
+    };
+    // On screen the highest key comes first.
+    for (given, row, down, up) in [
+        (only(&[3, 7], None), Some(7), 6, 8),
+        (only(&[3, 7], Some(3)), Some(3), 2, 4),
+        (only(&[3, 7], Some(5)), Some(7), 4, 6),
+        // This one is gone.
+        (only(&[3, 7], Some(50)), Some(7), 6, 8),
+        (only(&[], Some(5)), None, 4, 6),
+        (only(&[], None), None, 9, 1),
+    ] {
+        let mut t = window(Orders::new((1..=9).rev()), given.clone(), None);
+        assert_eq!(t.picked_row(2), row, "{given:?}");
+        for (by, to) in [(1, down), (-1, up)] {
+            t.table(
+                2,
+                columns(),
+                Orders::new((1..=9).rev()),
+                given.clone(),
+                None,
+            )
+            .unwrap();
+            let now = t.move_lead(2, by, Pick::Only).unwrap();
+            assert_eq!(now.lead, Some(to), "{given:?}");
+        }
+    }
+}
+/// An app can hide columns, show others and change their places.
+#[test]
+fn what_belongs_to_a_column_goes_with_its_key() {
+    let s = english();
+    let sort = Some(Sort {
+        column: TOTAL,
+        down: true,
+    });
+    let mut t = window(Orders::new(1..=9), Picked::default(), sort);
+    t.layout(301, 160, 1, &s).unwrap();
+    t.focus_column(2, TOTAL).unwrap();
+    let town = Column {
+        width: 60,
+        ..Column::new(7, "Town")
+    };
+    let [name, total] = <[Column; 2]>::try_from(columns()).unwrap();
+    for (shown, texts) in [
+        (vec![&name, &total], ["Order 1", "1.00"].as_slice()),
+        (vec![&total, &town, &name], &["1.00", "", "Order 1"]),
+        (vec![&total], &["1.00"]),
+        (vec![&name], &["Order 1"]),
+    ] {
+        let columns: Vec<Column> = shown.into_iter().cloned().collect();
+        // The other places of the mark are those without it.
+        let plain = {
+            let mut t = window(Orders::new(1..=9), Picked::default(), None);
+            let rows = Orders::new(1..=9);
+            t.table(2, columns.clone(), rows, Picked::default(), None)
+                .unwrap();
+            t.layout(301, 160, 1, &s).unwrap();
+            t.focus(2).unwrap();
+            if columns.contains(&total) {
+                t.focus_column(2, TOTAL).unwrap()
+            }
+            picture(&t, &s, 1)
+        };
+        let rows = Orders::new(1..=9);
+        t.table(2, columns.clone(), rows, Picked::default(), sort)
+            .unwrap();
+        t.layout(301, 160, 1, &s).unwrap();
+        let there = columns.iter().position(|c| c.key == TOTAL);
+        assert_eq!(t.focused(), Some(2));
+        assert_eq!(t.focused_column(), there.map(|_| TOTAL));
+        let marked = picture(&t, &s, 1);
+        let n = &t.nodes[&2];
+        let table = n.table.as_ref().unwrap();
+        assert_eq!(table.shown.as_ref().unwrap()[0].cells, texts);
+        for (column, (x, w)) in columns.iter().zip(&table.places) {
+            assert_eq!(t.table_at(2, x + 5, 1), Some(Spot::Column(column.key)));
+            if column.grow == 0 {
+                assert_eq!(*w, column.width.into())
+            }
+        }
+        let changed = (0..marked.len()).filter(|i| marked[*i] != plain[*i]);
+        let changed: BTreeSet<_> = changed.map(|i| (i % 301) as i32).collect();
+        let place = there.map(|at| table.places[at]);
+        assert_eq!(changed.is_empty(), place.is_none());
+        if let Some((x, w)) = place {
+            assert!(changed.iter().all(|at| (x..x + w as i32).contains(at)))
+        }
     }
 }

@@ -6,7 +6,10 @@ use sumi_rt::{
     SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, bootstrap, deadline_after, port_create, wait_async,
 };
 use sumi_ui::Edit;
-use sumi_ui::{Direction, semantics::Publisher};
+use sumi_ui::{
+    Direction,
+    semantics::{Pressed, Publisher},
+};
 use sumi_window::{Event, Window as Client};
 fn button(id: u64) -> Option<Purpose> {
     match id {
@@ -156,7 +159,8 @@ pub fn run() -> Result<(), Status> {
                 }
                 Message::Perform(s) => {
                     if focus.is_some()
-                        && let Ok(Some(SAVE)) = publisher.receive(&mut editor.tree, s)
+                        && let Ok(Some(Pressed::Element(SAVE))) =
+                            publisher.receive(&mut editor.tree, s)
                         && editor.command(0x16) == Some(Command::Save)
                     {
                         applied = true;

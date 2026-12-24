@@ -1,15 +1,18 @@
 //! What one key press and one step of a scroll cost in a window of 200 labels and buttons with
-//! a field, and in one of 5,000 where a label repeats what is typed. It draws into memory, so it
-//! needs no desktop:
+//! a field, and in one of 5,000 where a label repeats what is typed. After that, what it costs to
+//! move, to select and to scroll in a table of 5,000 rows and in one of 50,000. It draws into memory,
+//! so it needs no desktop:
 //! `cargo run --release --manifest-path user-std/Cargo.toml -p kami --example keypress`
-use kami::{Canvas, prelude::*};
+use kami::{Canvas, prelude::*, table::*};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     hint::black_box,
+    rc::Rc,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use sumi_gfx::Format;
+use sumi_proto::screen::mods;
 use sumi_ui::Work;
 
 /// Counts the bytes that are in use, and the most there were.
@@ -124,11 +127,141 @@ fn scrolling(pixels: &mut [u32], pairs: u64) {
     assert_ne!(scene.tree().drawn(), first);
 }
 
+#[derive(Clone)]
+struct Numbers {
+    rows: u64,
+    /// The largest comes first.
+    down: bool,
+    version: Version,
+}
+impl Rows for Numbers {
+    fn len(&self) -> usize {
+        self.rows as usize
+    }
+    fn version(&self) -> Version {
+        self.version
+    }
+    fn key(&self, at: usize) -> u64 {
+        let at = at as u64;
+        if self.down { self.rows - 1 - at } else { at }
+    }
+    fn row(&self, at: usize) -> RowData {
+        let i = self.key(at);
+        let row = RowData::default().cell(1, format!("Document {i}.txt"));
+        row.cell(2, format!("{} KB", i * 7 % 900))
+    }
+}
+/// A table, and below it a status that shows `turn`.
+struct Window {
+    scene: Scene,
+    numbers: State<Rc<Numbers>>,
+    picked: State<Picked>,
+    turn: State<usize>,
+}
+impl Window {
+    fn new(rows: u64) -> Self {
+        let numbers = State::new(Rc::new(Numbers {
+            rows,
+            down: false,
+            version: Version::new(),
+        }));
+        let (picked, turn) = (State::new(Picked::default()), State::new(0));
+        let (shown, selected, step) = (numbers.clone(), picked.clone(), turn.clone());
+        let scene = Scene::new(move |_| {
+            let name = TableColumn {
+                width: 200,
+                ..TableColumn::new(1, "Name")
+            };
+            let size = TableColumn {
+                width: 90,
+                grow: 0,
+                end: true,
+                ..TableColumn::new(2, "Size")
+            };
+            let table = Table::new(vec![name, size], shown.get(), selected.binding());
+            let status = Text::new(format!("Step {}", step.get()));
+            Column::new((table.key(1).autofocus(true), StatusBar::new(status)))
+        });
+        Self {
+            scene,
+            numbers,
+            picked,
+            turn,
+        }
+    }
+    fn down(&mut self) {
+        self.scene.key(0x51, 0, false)
+    }
+    fn click(&mut self, i: usize, held: u16) {
+        let r = self.scene.tree().bounds(1).unwrap();
+        let (x, y) = (r.x + 20, r.y + 40 + 20 * (i % 10) as i32);
+        for down in [true, false] {
+            self.scene.pointer_with(x, y, false, down, held).unwrap()
+        }
+    }
+    fn select_all(&mut self) {
+        self.scene.invoke(Command::SelectAll).unwrap()
+    }
+}
+/// What a person or the app does, whether all rows are selected before, and the step.
+type Case = (&'static str, bool, fn(&mut Window, usize));
+
+fn table(pixels: &mut [u32], rows: u64) {
+    let wheel = |w: &mut Window, _| {
+        let r = w.scene.tree().bounds(1).unwrap();
+        w.scene.wheel(r.x + 20, r.y + 60, 3).unwrap()
+    };
+    let status = |w: &mut Window, i| w.turn.set(i + 1);
+    let turned = |w: &mut Window, _| {
+        w.numbers.update(|now| {
+            let now = Rc::make_mut(now);
+            now.down = !now.down
+        })
+    };
+    let cases: [Case; 9] = [
+        ("an arrow key", false, |w, _| w.down()),
+        ("a click", false, |w, i| w.click(i, 0)),
+        ("a turn of the wheel", false, wheel),
+        ("the other order", false, turned),
+        ("select all, then one", false, |w, i| match i % 2 {
+            0 => w.select_all(),
+            _ => w.down(),
+        }),
+        ("all selected, a click with Ctrl", true, |w, i| {
+            w.click(i, mods::CTRL)
+        }),
+        ("all selected, a turn of the wheel", true, wheel),
+        ("all selected, another status", true, status),
+        ("all selected, the other order", true, turned),
+    ];
+    for (what, all, step) in cases {
+        let used = USED.load(Relaxed);
+        PEAK.store(used, Relaxed);
+        let mut w = Window::new(rows);
+        show(&mut w.scene, pixels);
+        w.down();
+        if all {
+            w.select_all()
+        }
+        show(&mut w.scene, pixels);
+        let selected = if all { rows } else { 1 };
+        assert_eq!(w.picked.get().keys.len(), selected as usize);
+        measure(what, used, |i| {
+            step(&mut w, i);
+            show(&mut w.scene, pixels)
+        })
+    }
+}
+
 fn main() {
     let mut pixels = vec![0; (WIDTH * HEIGHT) as usize];
     for (pairs, repeat) in [(100, false), (2_500, true)] {
         println!("{} labels and buttons", 2 * pairs);
         typing(&mut pixels, pairs, repeat);
         scrolling(&mut pixels, pairs);
+    }
+    for rows in [5_000, 50_000] {
+        println!("A table of {rows} rows");
+        table(&mut pixels, rows)
     }
 }

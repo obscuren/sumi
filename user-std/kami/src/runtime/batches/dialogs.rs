@@ -494,13 +494,13 @@ fn a_command_behind_a_dialog_is_described_as_not_possible() {
         assert_eq!(said.commands[0].enabled, possible)
     }
 }
-/// With a row selected in a list behind it, which is the usual case for a question. What is described as
+/// With a row selected in a list or a table behind it, which is the usual case for a question. What is described as
 /// possible is what the command does then.
 #[test]
 fn what_a_dialog_takes_is_possible_whatever_is_selected_behind_it() {
     #[derive(Clone, Copy, Debug)]
     struct Case {
-        /// Whether the list and the dialog take the command, and whether they can do it now.
+        /// Whether the list or the table and the dialog take the command, and whether they can do it now.
         behind: Option<bool>,
         dialog: Option<bool>,
         /// Whether it is possible without the dialog and with it.
@@ -512,16 +512,19 @@ fn what_a_dialog_takes_is_possible_whatever_is_selected_behind_it() {
         possible,
     };
     let command = Command::Custom("shop.delete".into());
-    for case in [
-        // What no view takes is the app's own, and that does not depend on the window.
-        case(None, None, [true, true]),
-        case(None, Some(true), [true, true]),
-        case(None, Some(false), [true, false]),
-        case(Some(true), None, [true, false]),
-        case(Some(true), Some(true), [true, true]),
-        case(Some(true), Some(false), [true, false]),
-        case(Some(false), Some(true), [false, true]),
-    ] {
+    for (table, case) in [false, true].into_iter().flat_map(|table| {
+        [
+            // What no view takes is the app's own, and that does not depend on the window.
+            case(None, None, [true, true]),
+            case(None, Some(true), [true, true]),
+            case(None, Some(false), [true, false]),
+            case(Some(true), None, [true, false]),
+            case(Some(true), Some(true), [true, true]),
+            case(Some(true), Some(false), [true, false]),
+            case(Some(false), Some(true), [false, true]),
+        ]
+        .map(|case| (table, case))
+    }) {
         let method = Method {
             name: "delete".into(),
             arguments: vec![],
@@ -541,8 +544,20 @@ fn what_a_dialog_takes_is_possible_whatever_is_selected_behind_it() {
                 }
                 None => v,
             };
-            let files = vec![(1, "One".into()), (2, "Two".into())];
-            let part = FileTree::new(files, rows.binding());
+            let part = if table {
+                let columns = vec![TableColumn::new(1, "Name")];
+                let picked = crate::table::Picked {
+                    keys: rows.get().into_iter().collect(),
+                    ..Default::default()
+                };
+                Table::new(
+                    columns,
+                    Rc::new(Numbers(vec![1, 2])),
+                    State::new(picked).binding(),
+                )
+            } else {
+                FileTree::new(vec![(1, "One".into()), (2, "Two".into())], rows.binding())
+            };
             let mut all = vec![take(part.key(LIST), case.behind, "behind")];
             if open.get() {
                 let ask = Dialog::new(Button::new("OK", || {}).key(OK));
@@ -559,7 +574,7 @@ fn what_a_dialog_takes_is_possible_whatever_is_selected_behind_it() {
         for (open, possible) in [false, true].into_iter().zip(case.possible) {
             asks.set(open);
             show(scene);
-            let what = format!("{case:?}, dialog {open}");
+            let what = format!("table {table}, {case:?}, dialog {open}");
             let window = semantics::Surface {
                 session: 1,
                 generation: 1,

@@ -403,12 +403,38 @@ impl Scene {
             }
             return;
         }
-        if let Some(handler) = self
-            .focused()
-            .and_then(|id| self.controls.views.get(&id)?.key_handler.as_ref())
-            && handler(code, modifiers, repeat)
+        // The handler of a table is for its rows. On a name these keys sort, whatever they do there.
+        if matches!(code, 0x28 | 0x2c)
+            && self.tree.focused_column().is_some()
+            && self.table_key(code, modifiers, repeat)
         {
-            self.redraw = true;
+            return;
+        }
+        let mut here = true;
+        if let Some(id) = self.focused()
+            && let Some(handler) = &self.controls.views[&id].key_handler
+        {
+            let on = self.element(id);
+            if handler(code, modifiers, repeat) {
+                self.redraw = true;
+                return;
+            }
+            // It can have changed the window all the same. The key is for the rows that are left then,
+            // but not for another element.
+            if self.dirty.get() {
+                if self.renew().is_err() {
+                    return;
+                }
+                here = self.focused() == Some(id)
+                    && on.is_some_and(|on| {
+                        // Return must not press the next button, which has moved up.
+                        let pressed = self.controls.views[&id].click.is_some();
+                        self.there(&if pressed { on } else { on.unnamed() })
+                    })
+            }
+        }
+        // Ctrl with an arrow is no shortcut there.
+        if here && self.table_key(code, modifiers, repeat) {
             return;
         }
         if ctrl {
@@ -418,6 +444,9 @@ impl Scene {
                     modifiers,
                 });
             }
+            return;
+        }
+        if !here {
             return;
         }
         let focus = self.focused().map(|id| (id, self.controls.views[&id].kind));

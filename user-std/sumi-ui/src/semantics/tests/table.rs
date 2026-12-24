@@ -2,6 +2,9 @@ use super::*;
 use crate::table::{Column, Pick, Picked, RowData, Rows, Sort, Version};
 use std::{cell::Cell, collections::BTreeSet, rc::Rc};
 
+const ORDER: Id = 31;
+const TOTAL: Id = 30;
+
 /// The rows of a table: their keys, and how many were read.
 struct Sold {
     keys: Vec<Id>,
@@ -31,7 +34,7 @@ impl Rows for Sold {
         self.asked.set(self.asked.get() + 1);
         let key = self.keys[at];
         RowData {
-            cells: vec![format!("{key}"), format!("€ {key}\n")],
+            cells: vec![(TOTAL, format!("€ {key}\n")), (ORDER, format!("{key}"))],
             thing: key.is_multiple_of(2).then(|| Thing {
                 kind: "order".into(),
                 media: String::new(),
@@ -44,12 +47,11 @@ impl Rows for Sold {
     }
 }
 fn columns() -> Vec<Column> {
-    let column = |name: &str| Column {
-        name: name.into(),
+    let column = |key, name| Column {
         width: 80,
-        ..Column::default()
+        ..Column::new(key, name)
     };
-    vec![column("Order"), column("Total")]
+    vec![column(ORDER, "Order"), column(TOTAL, "Total")]
 }
 fn picked(keys: &[Id]) -> Picked {
     Picked {
@@ -121,7 +123,7 @@ fn visible_rows_are_described_with_total_and_position() {
     assert_eq!((bounds(2).y, bounds(2).h), (area.y + line, line - 7));
     assert_eq!(bounds(2).w, area.w - crate::scrollbar::BAR);
     assert_eq!(bounds(7).h, 7);
-    // No two have the same number, and nothing can be done with these yet.
+    // No two have the same number, and nothing can be done with these, as no column sorts.
     let ids: BTreeSet<_> = s.nodes.iter().map(|n| n.id).collect();
     assert_eq!(ids.len(), s.nodes.len());
     assert!(inside.iter().all(|n| n.actions == 0 && n.enabled));
@@ -142,7 +144,10 @@ fn an_empty_table_says_so_and_a_sorted_column_too() {
     };
     assert_eq!(contents(&described(&t)), expected(""));
     for (down, sorted) in [(false, ", sorted up"), (true, ", sorted down")] {
-        let sort = Some(Sort { column: 1, down });
+        let sort = Some(Sort {
+            column: TOTAL,
+            down,
+        });
         t.table(2, columns(), Sold::new([]), picked(&[]), sort)
             .unwrap();
         again(&mut t);
@@ -270,7 +275,7 @@ impl Rows for Long {
     }
     fn row(&self, _: usize) -> RowData {
         RowData {
-            cells: vec!["a".repeat(1_030), "b".repeat(1_025)],
+            cells: vec![(ORDER, "a".repeat(1_030)), (TOTAL, "b".repeat(1_025))],
             ..RowData::default()
         }
     }
@@ -313,7 +318,7 @@ fn a_thing_that_cannot_be_is_left_out_and_the_window_is_still_described() {
                 name: "x\n\u{202e}".repeat(9_000),
             };
             RowData {
-                cells: vec!["Ink".into()],
+                cells: vec![(ORDER, "Ink".into())],
                 thing: Some(thing),
             }
         }
@@ -345,7 +350,10 @@ fn a_new_version_or_selection_of_a_table_counts_and_its_order_does_not() {
     for down in [true, false] {
         let mut columns = columns();
         columns[0].width = 200;
-        let sort = Some(Sort { column: 0, down });
+        let sort = Some(Sort {
+            column: ORDER,
+            down,
+        });
         let sorted = Sold::with((1..=50).rev(), rows.version);
         t.table(2, columns, sorted, picked(&[]), sort).unwrap();
         t.move_lead(2, 1, Pick::Toggle).unwrap();
@@ -427,4 +435,125 @@ fn sorting_rows_that_are_selected_does_not_count() {
     again(&mut t);
     assert_eq!(first(&t), (70, 70));
     assert_eq!(risen(&mut names, &t), 0);
+}
+/// The names of the columns can have the focus and be pressed, if they sort.
+#[test]
+fn a_reader_sorts_by_pressing_a_name() {
+    // The same rows all the time, so that only the columns can make a request too old.
+    let rows = Sold::new(1..=50);
+    let mut t = window(rows.clone(), &[]);
+    let mut own = columns();
+    own[1].sorts = true;
+    let give = |t: &mut Tree, own: &[Column]| {
+        t.table(2, own.to_vec(), rows.clone(), picked(&[]), None)
+            .unwrap();
+        again(t)
+    };
+    give(&mut t, &own);
+    let surface = described(&t).surface;
+    let mut p = Publisher::new(surface);
+    let s = p.publish(&t).unwrap().clone();
+    let name = |s: &Snapshot, label: &str| s.nodes.iter().find(|n| n.label == label).cloned();
+    let [order, total] = ["Order", "Total"].map(|label| name(&s, label).unwrap());
+    assert_eq!((order.actions, total.actions), (0, FOCUS | PRESS));
+    assert!(s.request(order.id, PRESS).is_err());
+    let caller = Peer {
+        session: surface.session,
+        uid: 0,
+        app: 2,
+        pid: 3,
+    };
+    let ask = |s: &Snapshot, id, action| Synthetic {
+        caller,
+        request: s.request(id, action).unwrap(),
+    };
+    let pressed = p.receive(&mut t, ask(&s, total.id, PRESS));
+    assert_eq!(pressed, Ok(Some(Pressed::Column(2, TOTAL))));
+    // One thing has the focus: the name, and not the table too.
+    assert_eq!(p.receive(&mut t, ask(&s, total.id, FOCUS)), Ok(None));
+    assert_eq!((t.focused(), t.focused_column()), (Some(2), Some(TOTAL)));
+    let now = p.publish(&t).unwrap().clone();
+    let focused: Vec<_> = now.nodes.iter().filter(|n| n.focused).collect();
+    assert_eq!(focused.len(), 1);
+    assert_eq!(focused[0].id, total.id);
+    assert_eq!(now.revision, s.revision);
+    assert!(contents(&now).contains("column \"Total\", focused\n"));
+    // The number of a row or of a column that is not there is none of a column.
+    let row = now.nodes.iter().find(|n| n.role == Role::Row).unwrap().id;
+    let table = table(&now).id;
+    for (number, column) in [
+        (order.id, Some((2, ORDER))),
+        (total.id, Some((2, TOTAL))),
+        (total.id + 1, None),
+        (row, None),
+        (table, None),
+        (table << 32, None),
+        (0, None),
+        (u64::MAX, None),
+    ] {
+        assert_eq!(p.names.column(number), column, "{number}");
+        assert!(column.is_none() || p.names.element(number).is_none());
+    }
+    // Another column of the same name is at its place, or it does not sort any more, though the last
+    // description said so.
+    let press = ask(&now, total.id, PRESS);
+    let mut other = own.clone();
+    other[1].key = 32;
+    give(&mut t, &other);
+    assert_eq!(p.receive(&mut t, press), Err(Error::Stale));
+    give(&mut t, &own);
+    let now = p.publish(&t).unwrap().clone();
+    let press = ask(&now, name(&now, "Total").unwrap().id, PRESS);
+    assert!(p.receive(&mut t, press).is_ok());
+    give(&mut t, &columns());
+    assert_eq!(p.receive(&mut t, press), Err(Error::Stale));
+    // Nobody can press it if the table is off.
+    give(&mut t, &own);
+    t.enable(2, false).unwrap();
+    again(&mut t);
+    let s = described(&t);
+    let total = name(&s, "Total").unwrap();
+    assert_eq!((total.actions, total.enabled), (0, false));
+}
+/// A window that is open for days can have shown many tables.
+#[test]
+fn the_columns_of_a_table_that_is_gone_are_forgotten() {
+    let t = window(Sold::new(1..=50), &[]);
+    let mut names = Names::default();
+    risen(&mut names, &t);
+    assert_eq!(names.columns.len(), 1);
+    risen(&mut names, &tree((300, 100), []));
+    assert!(names.columns.is_empty())
+}
+#[test]
+fn a_status_bar_is_one_line_with_its_texts() {
+    let mut t = tree(
+        (300, 100),
+        [
+            (1, Widget::new(2, Kind::Canvas).grow(1)),
+            (1, Widget::new(3, Kind::StatusBar).label("State")),
+            (3, Widget::new(4, Kind::Label).label("3 of 50")),
+            (3, Widget::new(5, Kind::Progress).progress(40).min(60, 12)),
+        ],
+    );
+    lay_out(&mut t, (300, 100));
+    let expected = "contents:\n  status line \"State\"\n    text \"3 of 50\"\n    \
+                    progress: \"40%\"\n";
+    assert!(contents(&described(&t)).ends_with(&expected["contents:\n".len()..]));
+    let [canvas, bar, text, progress] = [2, 3, 4, 5].map(|id| t.nodes[&id].rect);
+    // At the bottom, as wide as the window, and what is in it is beside each other.
+    assert_eq!((bar.x, bar.w, bar.y + bar.h as i32), (0, 300, 100));
+    assert!(canvas.h > 50 && canvas.y + canvas.h as i32 <= bar.y);
+    assert_eq!(text.y, progress.y);
+    assert!(text.x < progress.x);
+    // The line on top of it does not touch the text, and it is as high without any.
+    assert!(bar.h > t.line());
+    let mut empty = tree((300, 100), [(1, Widget::new(3, Kind::StatusBar))]);
+    lay_out(&mut empty, (300, 100));
+    assert_eq!(empty.nodes[&3].preferred.h, bar.h);
+    // Nobody can operate it, so it is never disabled.
+    t.enable(3, false).unwrap();
+    let s = described(&t);
+    let bar = s.nodes.iter().find(|n| n.role == Role::Status).unwrap();
+    assert!(bar.enabled);
 }

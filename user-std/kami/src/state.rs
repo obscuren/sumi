@@ -53,6 +53,25 @@ impl<T: Clone> State<T> {
             return;
         }
         self.0.value.replace(value);
+        self.mark()
+    }
+    /// Change the value where it is, as with a list that is long or that cannot be compared. The
+    /// windows that show it are made anew in any case, so do not call this if nothing changes. The
+    /// change must not read or set the same state.
+    ///
+    /// ```
+    /// use kami::State;
+    ///
+    /// let orders = State::new(vec!["North Paper"]);
+    /// orders.update(|all| all.push("Ink & Co"));
+    /// assert_eq!(orders.get(), ["North Paper", "Ink & Co"]);
+    /// ```
+    pub fn update(&self, change: impl FnOnce(&mut T)) {
+        change(&mut self.0.value.borrow_mut());
+        self.mark()
+    }
+    /// The windows that read it are due.
+    fn mark(&self) {
         self.0.listeners.borrow_mut().retain(|l| {
             if let Some(d) = l.upgrade() {
                 d.set(true);

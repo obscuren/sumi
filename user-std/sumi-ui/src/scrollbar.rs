@@ -298,13 +298,18 @@ impl Tree {
         true
     }
     /// Scroll the areas around an element so that it can be seen, or of a list its chosen row, or
-    /// of a table its lead. Before a layout nothing has a place yet, and nothing happens.
+    /// of a table its lead or the name that has the focus. Before a layout nothing has a place yet,
+    /// and nothing happens.
     pub fn reveal(&mut self, id: Id) {
         if self.needs_layout || !self.active(id) {
             return;
         }
         let n = &self.nodes[&id];
-        let (mut top, mut end) = n.focal();
+        let (mut top, mut end) = if self.focus == Some(id) && self.focused_column().is_some() {
+            span(n.head_place((n.rect.x, n.rect.w)))
+        } else {
+            n.focal()
+        };
         let mut cursor = n.parent;
         while let Some(i) = cursor {
             let n = &self.nodes[&i];

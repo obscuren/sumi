@@ -8,6 +8,8 @@ use sumi_proto::{
 };
 
 mod dialogs;
+mod linked;
+mod tables;
 
 const DOWN: u16 = 0x51;
 const RETURN: u16 = 0x28;
@@ -1546,12 +1548,31 @@ fn typing_builds_no_window_before_the_next_picture() {
     show(&mut scene);
     assert_eq!(builds.get(), before + 1);
 }
+/// The keys of a few rows.
+struct Numbers(Vec<Id>);
+impl Rows for Numbers {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn version(&self) -> crate::table::Version {
+        crate::table::Version::new()
+    }
+    fn key(&self, at: usize) -> Id {
+        self.0[at]
+    }
+    fn row(&self, at: usize) -> crate::table::RowData {
+        crate::table::RowData::default().cell(1, format!("Row {}", self.0[at]))
+    }
+}
 /// What the app in the random test keeps.
 struct Shop {
     turn: State<u64>,
     texts: [State<String>; 3],
     rows: RefCell<[State<Vec<Id>>; 2]>,
     share: RefCell<State<u16>>,
+    /// Of the table.
+    picked: RefCell<State<Picked>>,
+    by: State<Option<Sort>>,
     /// How often it has made new ones of these.
     renewed: Cell<u32>,
     backup: State<bool>,
@@ -1565,6 +1586,8 @@ impl Shop {
             texts: ["some words", "", ""].map(|text| State::new(text.to_owned())),
             rows: [vec![2], vec![]].map(State::new).into(),
             share: State::new(500).into(),
+            picked: State::new(Picked::default()).into(),
+            by: State::new(None),
             renewed: Cell::new(0),
             backup: State::new(false),
             at: State::new(None),
@@ -1578,7 +1601,8 @@ impl Shop {
         let texts = self.texts.each_ref().map(State::get);
         let rows = self.rows();
         let more = (self.share.borrow().get(), self.backup.get(), self.at.get());
-        format!("{} {texts:?} {rows:?} {more:?}", self.turn.get())
+        let table = (self.picked.borrow().get(), self.by.get());
+        format!("{} {texts:?} {rows:?} {more:?} {table:?}", self.turn.get())
     }
     /// One window never changes, in one only a status text does, and in the others elements come and
     /// go, with keys and without. All handlers hold what the app had when their window was made.
@@ -1596,6 +1620,7 @@ impl Shop {
                     if seed.is_multiple_of(5) {
                         shop.rows.replace([vec![], vec![]].map(State::new));
                         shop.share.replace(State::new(500));
+                        shop.picked.replace(State::new(Picked::default()));
                         shop.renewed.set(shop.renewed.get() + 1)
                     }
                     shop.turn.set(turn + 1)
@@ -1612,7 +1637,7 @@ impl Shop {
                 )
             };
             let mut all = vec![];
-            for i in 0..12 {
+            for i in 0..13 {
                 if now > 0 && dice.below(3) == 0 {
                     continue;
                 }
@@ -1694,6 +1719,35 @@ impl Shop {
                         let rows = (1..=9).map(|i| format!("Row {i}"));
                         let rows = rows.map(|row| Button::new(row.clone(), act(row)));
                         Scroll::new(Vec::from_iter(rows)).grow(1)
+                    }
+                    12 => {
+                        // Rows and columns come, go and change places.
+                        let from = 1 + dice.below(3) as Id;
+                        let mut rows = Vec::from_iter(from..from + 4);
+                        let by = shop.by.get();
+                        if by.is_some_and(|by| by.down) != (dice.below(3) == 0) {
+                            rows.reverse()
+                        }
+                        let mut columns = vec![(1, "Name"), (2, "Total")];
+                        match dice.below(4) {
+                            0 => columns.reverse(),
+                            1 => drop(columns.remove(0)),
+                            _ => (),
+                        }
+                        let columns = columns.into_iter().map(|(key, name)| TableColumn {
+                            width: 90,
+                            sorts: true,
+                            ..TableColumn::new(key, name)
+                        });
+                        let picked = shop.picked.borrow().binding();
+                        Table::new(columns.collect(), Rc::new(Numbers(rows)), picked)
+                            .sorted(shop.by.binding())
+                            .context_menu(|m| m.command(Command::Copy))
+                            .on_command(Command::Copy, |row| row.is_some(), {
+                                let copies =
+                                    [1, 2, 3, 4, 5, 6].map(|i| act(format!("Copy File {i}")));
+                                move |row| copies[row.unwrap() as usize - 1]()
+                            })
                     }
                     _ => continue,
                 };
@@ -1794,7 +1848,11 @@ fn fast_input_does_the_same_as_slow_input() {
             places.push((r.x + 5, r.y + 5));
             places.push((r.x + r.w as i32 / 2 + 3, r.y + r.h as i32 - 5));
             // The scroll bar of a list or an area.
-            places.push((r.x + r.w as i32 - 4, r.y + 8))
+            places.push((r.x + r.w as i32 - 4, r.y + 8));
+            if v.table.is_some() {
+                // The name of the other column, and a row between the first and the last.
+                places.extend([(r.x + 120, r.y + 5), (r.x + 5, r.y + r.h as i32 / 2)])
+            }
         }
         let mut steps: Vec<Step> = vec![];
         for _ in 0..3 + dice.below(8) {
@@ -1816,14 +1874,22 @@ fn fast_input_does_the_same_as_slow_input() {
                 5 | 6 => plain(TAB),
                 7 => shift(dice.one(&[TAB, 0x50, 0x4a])),
                 8 => plain(dice.one(&[RETURN, SPACE])),
-                9 => plain(dice.one(&[DOWN, 0x52])),
-                10 => plain(dice.one(&[0x50, 0x4f, 0x4a, 0x4d, 0x4b, 0x4e])),
+                9 | 10 => {
+                    let moves = [DOWN, 0x52, DOWN, 0x52, 0x50, 0x4f, 0x4a, 0x4d, 0x4b, 0x4e];
+                    let mods = dice.one(&[0, 0, 0, mods::SHIFT, mods::CTRL]);
+                    let code = dice.one(&moves);
+                    vec![(LocalInput { mods, ..key(code) }, None)]
+                }
                 11 => plain(dice.one(&[0x2a, 0x4c, 0x29, 0x65])),
                 12 => vec![(event(MOTION, SCROLL, 1, dice.one(&places)), None)],
                 n => {
                     let at = dice.one(&places);
                     let button = if n > 16 { 2 } else { 1 };
-                    let mut step = vec![(event(BUTTON, button, 1, at), None)];
+                    let press = LocalInput {
+                        mods: dice.one(&[0, 0, 0, mods::SHIFT, mods::CTRL]),
+                        ..event(BUTTON, button, 1, at)
+                    };
+                    let mut step = vec![(press, None)];
                     if dice.below(4) == 0 {
                         // Something else changes while the button is held.
                         step.push((ctrl(dice.one(&[S, 26])), None))
@@ -1857,7 +1923,7 @@ fn fast_input_does_the_same_as_slow_input() {
         };
         let holds = |scene: &Scene, on: &Option<seen::Element>| {
             let v = on.as_ref().map(|on| &scene.controls.views[&on.id]);
-            v.is_some_and(|v| v.selected.is_some() || v.share.is_some())
+            v.is_some_and(|v| v.selected.is_some() || v.share.is_some() || v.table.is_some())
         };
         let still = |shop: &Shop,
                      scene: &Scene,
@@ -1874,6 +1940,7 @@ fn fast_input_does_the_same_as_slow_input() {
             let old = shop.renewed.get() > 0;
             !(old && (holds(scene, &now.on) || holds(scene, &now.bar)))
                 && (row, now.within) == (*was, seen.within)
+                && now.spot == seen.spot
                 && now.menu == seen.menu
                 && same(&now.on, &seen.on)
                 && same(&now.bar, &seen.bar)
@@ -1923,6 +1990,7 @@ fn fast_input_does_the_same_as_slow_input() {
             .each_ref()
             .map(|state| list.is_some_and(|list| list.same(&state.binding())));
         let split = view(&seen.bar).is_some_and(|v| v.share.is_some());
+        let table = view(&seen.on).is_some_and(|v| v.table.is_some()) && seen.bar.is_none();
         send(&mut fast, &steps[..=same].concat());
         let ran = shop.log.borrow_mut().split_off(one.log.borrow().len());
         let shortcut = step.iter().any(|e| e.0.kind == KEY);
@@ -1946,6 +2014,17 @@ fn fast_input_does_the_same_as_slow_input() {
             let chosen = first && list[i] && *now == Vec::from_iter(*row);
             assert!(*now == before || chosen, "{seed}: {now:?} for {label:?}")
         }
+        let before = one.picked.borrow().get();
+        let before = if new { Picked::default() } else { before };
+        let now = shop.picked.borrow().get();
+        let chosen = first && table && now.lead == *row;
+        assert!(now == before || chosen, "{seed}: {now:?} for {label:?}");
+        let sorted = shop.by.get();
+        let named = match seen.spot {
+            Some(seen::InTable::Column(name)) => sorted.is_some_and(|by| by.column == name),
+            _ => false,
+        };
+        assert!(sorted == one.by.get() || first && named, "{seed}");
         let before = if new { 500 } else { one.share.borrow().get() };
         assert!(
             shop.share.borrow().get() == before || split && first,

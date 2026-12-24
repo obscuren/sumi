@@ -41,7 +41,7 @@ pub(super) fn beside_bar(r: Rect, rtl: bool) -> (Rect, Rect) {
 }
 fn axis(kind: Kind, count: usize) -> (usize, usize) {
     let cols = match kind {
-        Kind::MenuBar | Kind::Row | Kind::Split(_) => count,
+        Kind::MenuBar | Kind::Row | Kind::Split(_) | Kind::StatusBar => count,
         Kind::Grid(c) => c as usize,
         _ => 1,
     }
@@ -127,6 +127,10 @@ impl Tree {
             if n.kind != Kind::Scroll {
                 size.w = size.w.max(total(&t.cols, gap)).min(most);
                 size.h = size.h.max(total(&t.rows, gap)).min(most);
+            }
+            // Room for one line, and above it for the line that parts it from the window.
+            if n.kind == Kind::StatusBar {
+                size.h = size.h.max(self.line() + gap)
             }
         }
         let texts = self.texts.get_mut();
@@ -321,7 +325,12 @@ impl Tree {
             }
             distribute(&mut tracks.cols, &tracks.cx, r.w, gap);
         }
-        if tracks.rows.len() == 1 && matches!(kind, Kind::MenuBar | Kind::Row | Kind::Split(_)) {
+        if tracks.rows.len() == 1
+            && matches!(
+                kind,
+                Kind::MenuBar | Kind::Row | Kind::Split(_) | Kind::StatusBar
+            )
+        {
             tracks.rows[0] = tracks.rows[0].max(r.h)
         }
         distribute(&mut tracks.rows, &tracks.cy, r.h, gap);

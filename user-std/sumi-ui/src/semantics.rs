@@ -73,6 +73,8 @@ pub struct Names {
     told: BTreeMap<Id, u64>,
     /// Counts the descriptions with another content than the one before.
     revision: u64,
+    /// The columns of each table that the last description listed.
+    columns: BTreeMap<Id, Vec<Id>>,
     /// The sum of the last content, and what it is made with.
     content: u64,
     keys: RandomState,
@@ -83,14 +85,15 @@ impl Default for Names {
             last: 1,
             told: BTreeMap::new(),
             revision: 0,
+            columns: BTreeMap::new(),
             content: 0,
             keys: RandomState::new(),
         }
     }
 }
 impl Names {
-    /// The element that has this number. A private part, a row, a column and a part of a drawing are
-    /// none, as nothing can be done with them.
+    /// The element that has this number. A private part, a row and a part of a drawing are none, as
+    /// nothing can be done with them. For a column see [`column`](Self::column).
     ///
     /// It also knows elements that the last description had no room for. Before anything is done
     /// for a reader, ask the snapshot whether it lists the number, as [`Snapshot::validate`] does.
@@ -102,6 +105,12 @@ impl Names {
     /// itself.
     pub fn number(&self, element: Id) -> Option<u64> {
         self.told.get(&element).copied()
+    }
+    /// The column that has this number: its table, and its key in that.
+    pub fn column(&self, number: u64) -> Option<(Id, Id)> {
+        let table = self.element(number >> 32)?;
+        let at = (number as u32 as usize).checked_sub(1)?;
+        Some((table, *self.columns.get(&table)?.get(at)?))
     }
     fn revise(&mut self, content: Content) -> Result<u64> {
         if self.revision == 0 || content.sum != self.content {
@@ -146,6 +155,10 @@ impl Content {
     /// The version stands for all rows, as only the app can read those that are out of sight.
     fn table(&mut self, t: &Table, number: u64) {
         self.add(("table", number, t.version));
+        // Two columns can have the same name.
+        for column in &t.columns {
+            self.add(("column", number, column.key))
+        }
         for key in t.picked_keys() {
             self.add(("picked", number, key))
         }
@@ -201,6 +214,13 @@ fn words(thing: &Option<Thing>) -> Option<[&str; 3]> {
 fn within(of: u64, at: usize) -> u64 {
     of << 32 | (at as u64 + 1)
 }
+/// What is to be pressed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Pressed {
+    Element(Id),
+    /// The name of a column of this table, which means sorting by it.
+    Column(Id, Id),
+}
 pub struct Publisher {
     names: Names,
     surface: Surface,
@@ -221,9 +241,9 @@ impl Publisher {
         let next = tree.describe(&mut self.names, self.surface, about, whole)?;
         Ok(self.last.insert(next))
     }
-    /// Give the focus, or return the element that is to be pressed, for the application's ordinary
-    /// command path. It cannot serve as physical input or a fresh consent gesture.
-    pub fn receive(&mut self, tree: &mut Tree, action: Synthetic) -> Result<Option<Id>> {
+    /// Give the focus, or return what is to be pressed, for the application's ordinary command path.
+    /// It cannot serve as physical input or a fresh consent gesture.
+    pub fn receive(&mut self, tree: &mut Tree, action: Synthetic) -> Result<Option<Pressed>> {
         let last = self.last.as_ref().ok_or(Error::Stale)?;
         if !action.caller.valid() || action.caller.session != self.surface.session {
             return Err(Error::Denied);
@@ -233,14 +253,23 @@ impl Publisher {
         let current = tree.describe(&mut self.names, self.surface, about, whole)?;
         // The window may have changed since. Where things are now does not matter.
         current.validate(action.request).map_err(|_| Error::Stale)?;
-        let id = self.names.element(action.request.node);
-        let id = id.ok_or(Error::Stale)?;
+        let number = action.request.node;
+        let element = self.names.element(number).map(Pressed::Element);
+        let column = || {
+            let (table, column) = self.names.column(number)?;
+            Some(Pressed::Column(table, column))
+        };
+        let target = element.or_else(column).ok_or(Error::Stale)?;
         match action.request.action {
             FOCUS => {
-                tree.focus(id).map_err(|_| Error::Stale)?;
+                match target {
+                    Pressed::Element(id) => tree.focus(id),
+                    Pressed::Column(table, column) => tree.focus_column(table, column),
+                }
+                .map_err(|_| Error::Stale)?;
                 Ok(None)
             }
-            PRESS => Ok(Some(id)),
+            PRESS => Ok(Some(target)),
             _ => Err(Error::Invalid),
         }
     }
@@ -263,6 +292,7 @@ fn role(kind: Kind) -> Role {
         Kind::Menu => Role::Menu,
         Kind::Canvas => Role::Canvas,
         Kind::Table => Role::Table,
+        Kind::StatusBar => Role::Status,
     }
 }
 /// The states that an app can give to an element. The others would say something wrong, such as a
@@ -284,7 +314,8 @@ fn given_states(kind: Kind) -> u16 {
         | Kind::Dialog
         | Kind::Label
         | Kind::Button
-        | Kind::Menu => state::BUSY,
+        | Kind::Menu
+        | Kind::StatusBar => state::BUSY,
     }
 }
 /// These bits if it is so.
@@ -371,7 +402,7 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
             return Ok(());
         }
         // Nobody can operate a group. What is in it says itself if it is disabled.
-        let enabled = role == Role::Group || tree.active(id);
+        let enabled = matches!(role, Role::Group | Role::Status) || tree.active(id);
         let states = when(about.required, state::REQUIRED)
             | when(about.busy, state::BUSY)
             | when(about.read_only, state::READ_ONLY);
@@ -381,7 +412,7 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
             label: n.label.to_string(),
             states: states & given_states(n.kind),
             enabled,
-            focused: tree.focus == Some(id),
+            focused: tree.focus == Some(id) && tree.focused_column().is_none(),
             actions: match role {
                 _ if !enabled => 0,
                 Role::Canvas if n.label.is_empty() => 0,
@@ -445,7 +476,10 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
                 node.rows = Some(n.table.as_ref().map_or(0, |t| t.count as u64));
                 if let Some(t) = &n.table {
                     self.content.table(t, node.id);
-                    inside = headers(n, t, &node);
+                    let columns = t.columns.iter().map(|c| c.key);
+                    self.names.columns.insert(id, columns.collect());
+                    let focused = tree.focused_column().filter(|_| tree.focus == Some(id));
+                    inside = headers(n, t, &node, focused);
                     for column in &inside {
                         self.content.node(column, &column.label, None)
                     }
@@ -457,7 +491,8 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
             | Kind::Column
             | Kind::Grid(_)
             | Kind::Split(_)
-            | Kind::Dialog => {}
+            | Kind::Dialog
+            | Kind::StatusBar => {}
         }
         node.description = about.description;
         node.thing = about.thing;
@@ -493,16 +528,22 @@ fn rows(n: &super::Node, list: &Node) -> Vec<Node> {
     all.filter(|row| row.bounds.is_some()).collect()
 }
 /// The columns of a table, also those that are out of sight, as the cells need their names.
-fn headers(n: &super::Node, t: &Table, table: &Node) -> Vec<Node> {
+fn headers(n: &super::Node, t: &Table, table: &Node, focused: Option<Id>) -> Vec<Node> {
     let places = t.columns.iter().zip(&t.places);
     let all = places.enumerate().map(|(at, (column, &place))| {
-        let sort = t.sort.filter(|sort| sort.column == at);
+        let sort = t.sort.filter(|sort| sort.column == column.key);
         let sorted = |down| sort.is_some_and(|sort| sort.down == down);
         Node {
             role: Role::Header,
             bounds: bounds(clip(n.clip, n.head_place(place))),
             label: column.name.clone(),
             states: when(sorted(false), state::SORTED_UP) | when(sorted(true), state::SORTED_DOWN),
+            focused: focused == Some(column.key),
+            actions: if table.enabled && column.sorts {
+                Role::Header.actions()
+            } else {
+                0
+            },
             ..part(table, at)
         }
     });
@@ -545,8 +586,8 @@ fn parts(drawn: Vec<Drawn>, drawing: &Node) -> Vec<Node> {
     });
     all.collect()
 }
-/// A row or column of a table, a row of a list or a part of a drawing. It is no element, so nothing
-/// can be done with it.
+/// A row or column of a table, a row of a list or a part of a drawing. It is no element. Only with a
+/// column that sorts something can be done.
 fn part(of: &Node, at: usize) -> Node {
     Node {
         enabled: of.enabled,
@@ -710,6 +751,7 @@ impl Tree {
         about: impl Fn(Id) -> About,
     ) -> Result<(Vec<Node>, Content, bool)> {
         let content = Content::new(names.keys.clone());
+        names.columns.clear();
         let mut all = Collector {
             tree: self,
             about,
@@ -1314,12 +1356,12 @@ mod tests {
             request: s.request(2, action).unwrap(),
         };
         let (press, focus) = (call(PRESS), call(FOCUS));
-        assert_eq!(p.receive(&mut t, press), Ok(Some(9)));
+        assert_eq!(p.receive(&mut t, press), Ok(Some(Pressed::Element(9))));
         assert_eq!(p.receive(&mut t, focus), Ok(None));
         assert_eq!(t.focused(), Some(9));
         // The focus, another size of the window and scrolling do not make it stale.
         lay_out(&mut t, (200, 90));
-        assert_eq!(p.receive(&mut t, press), Ok(Some(9)));
+        assert_eq!(p.receive(&mut t, press), Ok(Some(Pressed::Element(9))));
         // Another text does, also before it was published.
         t.set_label(2, "Delete all").unwrap();
         lay_out(&mut t, (200, 90));
@@ -1992,7 +2034,7 @@ mod tests {
         assert_eq!(order([3, 6, 2, 4]), 0);
         assert_eq!(order([4, 6, 2, 3]), 1);
     }
-    /// No element is sorted yet. When one is, its mark must not count.
+    /// The order of rows does not count, so neither does the mark for it at a column.
     #[test]
     fn a_mark_for_sorting_does_not_count() {
         let keys = RandomState::new();
@@ -2022,7 +2064,7 @@ mod tests {
             },
             request,
         };
-        assert_eq!(p.receive(&mut t, call), Ok(Some(3)));
+        assert_eq!(p.receive(&mut t, call), Ok(Some(Pressed::Element(3))));
         t.enable(3, false).unwrap();
         assert_eq!(p.receive(&mut t, call), Err(Error::Stale));
         assert_eq!(p.publish(&t).unwrap().revision, 2);
