@@ -188,3 +188,38 @@ fn autofocus_restores_the_editor_without_stealing_focus_during_updates() -> kami
     assert_eq!(scene.focused(), scene.id(10));
     Ok(())
 }
+
+#[test]
+fn one_key_measures_only_the_changed_text() -> kami::Result<()> {
+    use kami::Canvas;
+    let text = State::new(String::new());
+    let mut scene = Scene::new(move |_| {
+        let mut rows = vec![Text::new(text.get())];
+        for i in 0..2_500 {
+            rows.push(Text::new(format!("Label {i}")));
+            rows.push(Button::new(format!("Button {i}"), || {}));
+        }
+        Column::new((
+            TextEditor::new(text.binding()).autofocus(true),
+            Scroll::new(rows),
+        ))
+    });
+    let mut pixels = vec![0; 360 * 200];
+    let mut show = |scene: &mut Scene| -> kami::Result<_> {
+        scene.update(360, 200, 1)?;
+        let mut c = Canvas::new(&mut pixels, 360, 200, 360, 1, sumi_gfx::Format::Opaque).unwrap();
+        scene.paint(&mut c, true)?;
+        Ok(scene.take_work())
+    };
+    assert!(show(&mut scene)?.measured >= 5_000);
+    for typed in ["a", "ab", "abc"] {
+        scene.edit(Edit::Insert(&typed[typed.len() - 1..]))?;
+        let work = show(&mut scene)?;
+        // Once in the font of the label and once in that of the field.
+        assert!((1..=2).contains(&work.measured), "{work:?}");
+        assert!((1..=8).contains(&work.arranged), "{work:?}");
+        let drawn = scene.tree().drawn();
+        assert_eq!(drawn.iter().filter(|t| *t == typed).count(), 2);
+    }
+    Ok(())
+}

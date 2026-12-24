@@ -1,8 +1,10 @@
 //! Retained client-side controls. The application owns the tree and all
 //! command state. Only clipped pixels cross the window connection.
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     marker::PhantomData,
+    ops::Range,
     rc::Rc,
 };
 use sumi_gfx::{Rect, appearance::Snapshot};
@@ -11,6 +13,7 @@ mod edit;
 mod layout;
 mod paint;
 pub mod semantics;
+mod texts;
 pub use edit::{Direction, Edit};
 #[cfg(test)]
 mod tests;
@@ -20,7 +23,8 @@ pub type Id = u64;
 pub const MAX_DEPTH: usize = 64;
 const MAX_SIZE: u32 = 16384;
 /// What a container's content may measure. It can be far larger than a window, as it may be
-/// scrolled, but any place in it must fit an `i32`.
+/// scrolled. A place that does not fit an `i32`, as after two contents of this size, is cut to
+/// the nearest that does. It is out of sight either way.
 const MAX_CONTENT: u32 = 1 << 30;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -96,15 +100,36 @@ impl Kind {
         )
     }
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct Size {
     w: u32,
     h: u32,
 }
+/// How much measuring and laying out was done.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Work {
+    /// Texts whose size was not known yet. Drawing the glyphs of a known text is not counted.
+    pub measured: u32,
+    /// Elements that were placed, and not left where they were.
+    pub arranged: u32,
+}
+/// How much of an element's last layout still holds.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum State {
+    /// Something in this branch changed. Then all elements around it are stale too.
+    Stale,
+    /// The size is right, the place is not.
+    Measured,
+    /// The size and all places in this branch are right.
+    Placed,
+    /// The size is right, and nothing in this branch has a place.
+    Hidden,
+}
+// A field that `measure` or `arrange` reads belongs in `same`.
 pub struct Node {
     id: Id,
     kind: Kind,
-    label: String,
+    label: Rc<str>,
     min: Size,
     padding: u16,
     checked: bool,
@@ -119,10 +144,13 @@ pub struct Node {
     children: Vec<Id>,
     rect: Rect,
     clip: Rect,
+    /// The first to the last child that can be seen. Only those are hit or painted.
+    in_view: Range<usize>,
+    state: State,
     preferred: Size,
     scroll: u32,
     field: edit::Field,
-    rows: Vec<(Id, String)>,
+    rows: Vec<(Id, Rc<str>)>,
     chosen: Option<Id>,
     highlighted: Option<BTreeSet<Id>>,
     line_height: u32,
@@ -133,7 +161,7 @@ impl Node {
         Self {
             id,
             kind,
-            label: String::new(),
+            label: Rc::default(),
             min: Size::default(),
             padding: 0,
             checked: false,
@@ -148,6 +176,8 @@ impl Node {
             children: Vec::new(),
             rect: EMPTY,
             clip: EMPTY,
+            in_view: 0..0,
+            state: State::Stale,
             preferred: Size::default(),
             scroll: 0,
             field: edit::Field::default(),
@@ -166,7 +196,7 @@ impl Node {
         self.interactive_canvas || self.kind.focusable()
     }
     pub fn label(mut self, text: &str) -> Self {
-        self.label = text.to_owned();
+        self.label = text.into();
         self
     }
     pub fn min(mut self, w: u32, h: u32) -> Self {
@@ -196,6 +226,19 @@ impl Node {
     pub fn grow(mut self, weight: u8) -> Self {
         self.grow = weight;
         self
+    }
+    /// Whether this element measures and places the same as `old`, if its children do.
+    fn same(&self, old: &Self) -> bool {
+        self.kind == old.kind
+            && self.visible == old.visible
+            && self.min == old.min
+            && self.padding == old.padding
+            && self.grow == old.grow
+            && self.scroll == old.scroll
+            && self.chosen == old.chosen
+            && self.children == old.children
+            && self.label == old.label
+            && self.rows == old.rows
     }
     fn check(&self) -> Result<(), Error> {
         if self.id == 0 {
@@ -227,6 +270,10 @@ pub struct Tree {
     viewport: Rect,
     needs_layout: bool,
     snapshot: Option<(u64, u64, u8)>,
+    basis: Option<layout::Basis>,
+    /// In a cell, as painting keeps texts too.
+    texts: RefCell<texts::Texts>,
+    arranged: u32,
     /// How many elements `visit` returned.
     #[cfg(test)]
     visited: std::cell::Cell<usize>,
@@ -254,6 +301,9 @@ impl Tree {
             viewport: EMPTY,
             needs_layout: true,
             snapshot: None,
+            basis: None,
+            texts: RefCell::default(),
+            arranged: 0,
             #[cfg(test)]
             visited: Default::default(),
             _owner: PhantomData,
@@ -281,10 +331,23 @@ impl Tree {
         self.nodes.get_mut(&parent).unwrap().children.push(n.id);
         self.used.insert(n.id);
         self.nodes.insert(n.id, n);
-        self.invalidate();
+        self.invalidate(parent);
         Ok(())
     }
-    fn invalidate(&mut self) {
+    /// Something changed that this element is measured or placed by.
+    fn stale(&mut self, id: Id) {
+        let mut cursor = Some(id);
+        while let Some(i) = cursor {
+            let n = self.nodes.get_mut(&i).unwrap();
+            if n.state == State::Stale {
+                break;
+            }
+            n.state = State::Stale;
+            cursor = n.parent
+        }
+    }
+    fn invalidate(&mut self, id: Id) {
+        self.stale(id);
         self.needs_layout = true;
         self.pressed = None;
         self.mark(self.viewport);
@@ -312,7 +375,7 @@ impl Tree {
         let r = self.nodes.get(&id)?.rect;
         Some((x.checked_sub(r.x)?, y.checked_sub(r.y)?))
     }
-    /// Every look at an element while finding or drawing goes through here, so tests can count.
+    /// Every element that a search or the list for painting looks at, so that tests can count.
     fn visit(&self, id: Id) -> &Node {
         #[cfg(test)]
         self.visited.set(self.visited.get() + 1);
@@ -347,7 +410,7 @@ impl Tree {
                 self.focus = None
             }
         }
-        self.invalidate();
+        self.invalidate(p);
         Ok(())
     }
     fn active(&self, id: Id) -> bool {
@@ -380,7 +443,7 @@ impl Tree {
     pub fn show(&mut self, id: Id, visible: bool) -> Result<(), Error> {
         self.nodes.get_mut(&id).ok_or(Error::Identity)?.visible = visible;
         self.reconcile();
-        self.invalidate();
+        self.invalidate(id);
         Ok(())
     }
     pub fn enable(&mut self, id: Id, enabled: bool) -> Result<(), Error> {
@@ -463,7 +526,7 @@ impl Tree {
         let holds = |id: &Id| contains(self.visit(*id).clip, x, y);
         let mut id = Some(self.modal.unwrap_or(self.root)).filter(holds)?;
         // A child's clip lies within its parent's, and later children are drawn on top.
-        while let Some(&child) = self.nodes[&id].children.iter().rev().find(|i| holds(i)) {
+        while let Some(&child) = self.nodes[&id].shown().iter().rev().find(|i| holds(i)) {
             id = child
         }
         self.active(id).then_some(id)
@@ -478,6 +541,8 @@ impl Tree {
             if matches!(n.kind, Kind::Menu | Kind::List) {
                 let row = (y - n.rect.y) as usize / n.line_height as usize + n.first_row();
                 n.chosen = n.rows.get(row).map(|p| p.0);
+                // The next layout moves the row into view if it was cut off.
+                self.stale(id)
             }
         }
     }

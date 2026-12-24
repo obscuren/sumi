@@ -1,9 +1,13 @@
-use super::*;
+use super::{texts::Style, *};
 use sumi_gfx::{
     Canvas, Color,
-    text::{self, Face, Line, Text},
+    text::{Face, Text},
 };
 impl Node {
+    /// The children that can be seen, and maybe some between them that cannot.
+    pub(super) fn shown(&self) -> &[Id] {
+        &self.children[self.in_view.clone()]
+    }
     pub(super) fn first_row(&self) -> usize {
         self.scroll as usize
     }
@@ -36,8 +40,8 @@ impl Tree {
             return Err(Error::Invalid);
         }
         n.chosen = n.chosen.filter(|k| keys.contains(k));
-        n.rows = entries.iter().map(|&(k, l)| (k, l.to_owned())).collect();
-        self.invalidate();
+        n.rows = entries.iter().map(|&(k, l)| (k, l.into())).collect();
+        self.invalidate(id);
         Ok(())
     }
     pub fn highlight(&mut self, id: Id, keys: &[Id]) -> Result<(), Error> {
@@ -77,7 +81,7 @@ impl Tree {
             return;
         }
         v.push(id);
-        for &child in &n.children {
+        for &child in n.shown() {
             self.shown(child, v)
         }
     }
@@ -96,6 +100,7 @@ impl Tree {
             return Err(Error::Invalid);
         }
         let theme = &s.theme;
+        self.texts.borrow_mut().start_paint(Style::new(s, scale));
         let rgb = Color::rgb;
         let mut shown = Vec::new();
         self.shown(self.root, &mut shown);
@@ -103,14 +108,13 @@ impl Tree {
         c.fill(self.viewport, rgb(theme.face));
         for id in shown {
             let n = &self.nodes[&id];
-            let (face, px) = if matches!(n.kind, Kind::Field | Kind::Secret) {
-                (Face::Mono, theme.mono_size)
+            let face = if matches!(n.kind, Kind::Field | Kind::Secret) {
+                Face::Mono
             } else {
-                (Face::Ui, theme.ui_size)
+                Face::Ui
             };
-            let line = |str: &str| -> Result<Line, Error> {
-                text::layout(str, face, px, scale).map_err(|_| Error::Text)
-            };
+            // Borrow for each text, as `custom` runs in between.
+            let line = |str: &str| self.texts.borrow_mut().line(face, str);
             let width = |str: &str| -> Result<i32, Error> {
                 Ok(line(str)?.width().div_ceil(scale as u32) as i32)
             };
@@ -128,8 +132,8 @@ impl Tree {
             let y = r.y + r.h.saturating_sub(height) as i32 / 2;
             c.with_clip(n.clip, |c| -> Result<(), Error> {
                 let mut draw = |c: &mut Canvas<'_>, label: &str, x, y, color| {
-                    text.draw(c, (x, y), &line(label)?, color)
-                        .map_err(|_| Error::Text)
+                    let line = self.texts.borrow_mut().draw(face, label)?;
+                    text.draw(c, (x, y), &line, color).map_err(|_| Error::Text)
                 };
                 match n.kind {
                     Kind::MenuBar => c.fill(Rect::new(r.x, r.y + r.h as i32 - 1, r.w, 1), dark),
@@ -140,7 +144,8 @@ impl Tree {
                             Rect::new(
                                 r.x + 1,
                                 y + 1,
-                                r.w.saturating_sub(2) * u32::from(n.progress) / 100,
+                                (u64::from(r.w.saturating_sub(2)) * u64::from(n.progress) / 100)
+                                    as u32,
                                 8,
                             ),
                             ink,
@@ -226,7 +231,8 @@ impl Tree {
                         c.fill(r, rgb(if enabled { theme.paper } else { theme.face }));
                         c.bevel(r, dark, light);
                         let d = n.field.display(n.kind == Kind::Secret);
-                        let cursor = d.width(d.caret, s, scale)?;
+                        let across = |end| d.across(end, scale, |str| Ok(line(str)?.width()));
+                        let cursor = across(d.caret)?;
                         let inner = Rect::new(
                             r.x + gap,
                             r.y + 1,
@@ -235,8 +241,8 @@ impl Tree {
                         );
                         let x = inner.x - (cursor + 1 - inner.w as i32).max(0);
                         c.with_clip(inner, |c| -> Result<(), Error> {
-                            let a = d.width(d.range.start, s, scale)?;
-                            let b = d.width(d.range.end, s, scale)?;
+                            let a = across(d.range.start)?;
+                            let b = across(d.range.end)?;
                             if b > a {
                                 if d.composing {
                                     c.fill(
@@ -256,7 +262,7 @@ impl Tree {
                             }
                             let mut offset = 0;
                             for run in d.runs() {
-                                draw(c, run, x + d.width(offset, s, scale)?, y, ink)?;
+                                draw(c, run, x + across(offset)?, y, ink)?;
                                 offset += run.len();
                             }
                             if focused {
@@ -307,6 +313,7 @@ impl Tree {
                 Ok(())
             })?;
         }
+        self.texts.borrow_mut().end_paint();
         Ok(())
     }
 }

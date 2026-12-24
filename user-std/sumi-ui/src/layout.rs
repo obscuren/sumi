@@ -1,14 +1,26 @@
-use super::*;
-use sumi_gfx::text::{self, Face};
+use super::{texts::Style, *};
+use sumi_gfx::text::Face;
 
+/// Everything outside the tree that sizes and places follow from.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct Basis {
+    style: Style,
+    gap: u32,
+    rtl: bool,
+}
 fn clip(parent: Rect, r: Rect) -> Rect {
+    let end = |at: i32, size: u32| i64::from(at) + i64::from(size);
     let (x, y) = (r.x.max(parent.x), r.y.max(parent.y));
-    let right = (r.x + r.w as i32).min(parent.x + parent.w as i32);
-    let bottom = (r.y + r.h as i32).min(parent.y + parent.h as i32);
-    if right <= x || bottom <= y {
+    let right = end(r.x, r.w).min(end(parent.x, parent.w)) - i64::from(x);
+    let bottom = end(r.y, r.h).min(end(parent.y, parent.h)) - i64::from(y);
+    if right <= 0 || bottom <= 0 {
         return EMPTY;
     }
-    Rect::new(x, y, (right - x) as u32, (bottom - y) as u32)
+    Rect::new(x, y, right as u32, bottom as u32)
+}
+/// The nearest place there is a number for.
+fn place(at: i64) -> i32 {
+    at.clamp(i32::MIN.into(), i32::MAX.into()) as i32
 }
 fn axis(kind: Kind, count: usize) -> (usize, usize) {
     let cols = match kind {
@@ -34,10 +46,14 @@ fn distribute(sizes: &mut [u32], weights: &[u32], available: u32, gap: u32) {
     }
 }
 fn total(items: &[u32], gap: u32) -> u32 {
-    items.iter().sum::<u32>() + gap * items.len().saturating_sub(1) as u32
+    let gaps = gap.saturating_mul(items.len().saturating_sub(1) as u32);
+    items
+        .iter()
+        .fold(gaps, |sum, &item| sum.saturating_add(item))
 }
 struct Tracks {
-    ids: Vec<Id>,
+    /// The visible children, with their place among all.
+    ids: Vec<(usize, Id)>,
     cols: Vec<u32>,
     rows: Vec<u32>,
     cx: Vec<u32>,
@@ -46,22 +62,17 @@ struct Tracks {
 impl Tree {
     fn tracks(&self, id: Id) -> Tracks {
         let n = &self.nodes[&id];
-        let ids: Vec<_> = n
-            .children
-            .iter()
-            .copied()
-            .filter(|i| self.nodes[i].visible)
-            .collect();
-        let (cols, rows) = axis(n.kind, ids.len());
+        let children = n.children.iter().map(|i| &self.nodes[i]).enumerate();
+        let shown: Vec<_> = children.filter(|(_, child)| child.visible).collect();
+        let (cols, rows) = axis(n.kind, shown.len());
         let mut t = Tracks {
-            ids,
+            ids: shown.iter().map(|(i, child)| (*i, child.id)).collect(),
             cols: vec![0; cols],
             rows: vec![0; rows],
             cx: vec![0; cols],
             cy: vec![0; rows],
         };
-        for (i, key) in t.ids.iter().enumerate() {
-            let child = &self.nodes[key];
+        for (i, (_, child)) in shown.into_iter().enumerate() {
             let (x, y) = (i % cols, i / cols);
             t.cols[x] = t.cols[x].max(child.preferred.w);
             t.rows[y] = t.rows[y].max(child.preferred.h);
@@ -70,8 +81,17 @@ impl Tree {
         }
         t
     }
-    fn measure(&mut self, id: Id, s: &Snapshot, scale: u8) -> Result<(), Error> {
-        let gap = s.theme.spacing as u32;
+    fn measure(&mut self, id: Id, gap: u32, scale: u32) -> Result<(), Error> {
+        let n = self.nodes.get_mut(&id).unwrap();
+        if n.state != State::Stale {
+            return Ok(());
+        }
+        let children = std::mem::take(&mut n.children);
+        let measured = children
+            .iter()
+            .try_for_each(|&child| self.measure(child, gap, scale));
+        self.nodes.get_mut(&id).unwrap().children = children;
+        measured?;
         let n = &self.nodes[&id];
         let mut size = n.min;
         let most = if n.kind.container() {
@@ -85,15 +105,18 @@ impl Tree {
                 size.w = size.w.max(total(&t.cols, gap)).min(most);
                 size.h = size.h.max(total(&t.rows, gap)).min(most);
             }
-        } else if n.kind != Kind::Canvas {
-            let (face, px) = if matches!(n.kind, Kind::Field | Kind::Secret) {
-                (Face::Mono, s.theme.mono_size)
+        }
+        let texts = self.texts.get_mut();
+        let n = self.nodes.get_mut(&id).unwrap();
+        if !n.kind.container() && n.kind != Kind::Canvas {
+            let face = if matches!(n.kind, Kind::Field | Kind::Secret) {
+                Face::Mono
             } else {
-                (Face::Ui, s.theme.ui_size)
+                Face::Ui
             };
-            let l = text::layout(&n.label, face, px, scale).map_err(|_| Error::Text)?;
-            let w = l.width().div_ceil(scale as u32);
-            let h = l.height().div_ceil(scale as u32);
+            let l = texts.size(face, &mut n.label)?;
+            let w = l.w.div_ceil(scale);
+            let h = l.h.div_ceil(scale);
             let padding = if n.kind == Kind::Label { 0 } else { gap };
             let extra = if matches!(n.kind, Kind::Checkbox | Kind::Radio) {
                 18
@@ -102,27 +125,21 @@ impl Tree {
             };
             size.w = size.w.max(w + extra + 4 * padding).min(MAX_SIZE);
             size.h = size.h.max(h + 2 * padding).min(MAX_SIZE);
-        }
-        if matches!(n.kind, Kind::Menu | Kind::List) {
-            let h = text::layout("M", Face::Ui, s.theme.ui_size, scale)
-                .map_err(|_| Error::Text)?
-                .height()
-                .div_ceil(scale as u32)
-                + 2 * gap;
-            for (_, label) in &n.rows {
-                let w = text::layout(label, Face::Ui, s.theme.ui_size, scale)
-                    .map_err(|_| Error::Text)?
-                    .width()
-                    .div_ceil(scale as u32);
-                size.w = size.w.max(w + 4 * gap).min(MAX_SIZE)
+            if matches!(n.kind, Kind::Menu | Kind::List) {
+                // Every text of a face is equally high.
+                n.line_height = h + 2 * gap;
+                for (_, label) in &mut n.rows {
+                    let w = texts.size(face, label)?.w.div_ceil(scale);
+                    size.w = size.w.max(w + 4 * gap).min(MAX_SIZE)
+                }
+                size.h = size.h.max(n.line_height * n.rows.len().min(8) as u32);
             }
-            size.h = size.h.max(h * n.rows.len().min(8) as u32);
-            self.nodes.get_mut(&id).unwrap().line_height = h;
         }
-        let inset = u32::from(self.nodes[&id].padding) * 2;
+        let inset = u32::from(n.padding) * 2;
         size.w = (size.w + inset).min(most);
         size.h = (size.h + inset).min(most);
-        self.nodes.get_mut(&id).unwrap().preferred = size;
+        n.preferred = size;
+        n.state = State::Measured;
         Ok(())
     }
     pub fn layout(&mut self, w: u32, h: u32, scale: u8, s: &Snapshot) -> Result<(), Error> {
@@ -134,23 +151,22 @@ impl Tree {
         if self.snapshot == tag && viewport == self.viewport && !self.needs_layout {
             return Ok(());
         }
-        let mut ids = Vec::new();
-        self.order(self.root, &mut ids);
-        for id in ids.into_iter().rev() {
-            self.measure(id, s, scale)?
+        let basis = Basis {
+            style: Style::new(s, scale),
+            gap: s.theme.spacing.into(),
+            rtl: s.locale.rtl(),
+        };
+        if self.basis != Some(basis) {
+            for n in self.nodes.values_mut() {
+                n.state = State::Stale
+            }
+            self.basis = Some(basis);
         }
-        for n in self.nodes.values_mut() {
-            n.clip = EMPTY;
-            n.rect = EMPTY;
-        }
+        self.texts.get_mut().style(basis.style);
+        self.measure(self.root, basis.gap, scale.into())?;
+        self.texts.get_mut().prune();
         self.viewport = viewport;
-        self.arrange(
-            self.root,
-            viewport,
-            viewport,
-            s.theme.spacing.into(),
-            s.locale.rtl(),
-        );
+        self.arrange(self.root, viewport, viewport, basis.gap, basis.rtl);
         self.mark(viewport);
         self.snapshot = tag;
         self.needs_layout = false;
@@ -158,38 +174,70 @@ impl Tree {
         self.pressed = None;
         Ok(())
     }
-    fn arrange(&mut self, id: Id, r: Rect, parent: Rect, gap: u32, rtl: bool) {
+    /// Clear the places in a hidden branch.
+    fn hide(&mut self, id: Id) {
+        let n = self.nodes.get_mut(&id).unwrap();
+        if n.state == State::Hidden {
+            return;
+        }
+        n.state = State::Hidden;
+        n.rect = EMPTY;
+        n.clip = EMPTY;
+        for i in 0..n.children.len() {
+            self.hide(self.nodes[&id].children[i])
+        }
+    }
+    /// Place a branch, and return whether any of it can be seen.
+    fn arrange(&mut self, id: Id, r: Rect, parent: Rect, gap: u32, rtl: bool) -> bool {
         let n = self.nodes.get_mut(&id).unwrap();
         if !n.visible {
-            return;
+            self.hide(id);
+            return false;
         }
         let pad = u32::from(n.padding);
         let r = Rect::new(
-            r.x + pad as i32,
-            r.y + pad as i32,
+            r.x.saturating_add(pad as i32),
+            r.y.saturating_add(pad as i32),
             r.w.saturating_sub(2 * pad),
             r.h.saturating_sub(2 * pad),
         );
         let area = clip(parent, r);
+        let seen = area != EMPTY;
+        // The places inside follow from these two and from what `same` compares.
+        if n.state == State::Placed && n.rect == r && n.clip == area {
+            return seen;
+        }
+        self.arranged += 1;
+        n.state = State::Placed;
         n.rect = r;
         n.clip = area;
+        n.in_view = 0..0;
         if matches!(n.kind, Kind::Menu | Kind::List) {
             n.reveal_row()
         }
         let kind = n.kind;
         if !kind.container() {
-            return;
+            return seen;
         }
+        let all = n.children.len();
         let mut tracks = self.tracks(id);
         let cols = tracks.cols.len();
+        if tracks.ids.len() < all {
+            for i in 0..all {
+                let child = self.nodes[&id].children[i];
+                if !self.nodes[&child].visible {
+                    self.hide(child)
+                }
+            }
+        }
         if tracks.ids.is_empty() {
-            return;
+            return seen;
         }
         if let Kind::Split(share) = kind
             && cols == 2
         {
             let avail = r.w.saturating_sub(gap);
-            let first = (avail * u32::from(share) / 1000)
+            let first = ((u64::from(avail) * u64::from(share) / 1000) as u32)
                 .min(avail.saturating_sub(tracks.cols[1]))
                 .max(tracks.cols[0]);
             tracks.cols[0] = first;
@@ -206,38 +254,40 @@ impl Tree {
         distribute(&mut tracks.rows, &tracks.cy, r.h, gap);
         let n = self.nodes.get_mut(&id).unwrap();
         n.scroll = n.scroll.min(total(&tracks.rows, gap).saturating_sub(r.h));
-        let mut y = r.y - n.scroll as i32;
+        let mut y = i64::from(r.y) - i64::from(n.scroll);
+        let mut in_view: Option<Range<usize>> = None;
         for (row, children) in tracks.ids.chunks(cols).enumerate() {
-            let mut dx = 0;
+            let mut dx = 0i64;
             let h = tracks.rows[row];
-            for (col, &child) in children.iter().enumerate() {
+            for (col, &(index, child)) in children.iter().enumerate() {
                 let w = tracks.cols[col];
                 let x = if rtl {
-                    r.x + r.w as i32 - dx - w as i32
+                    i64::from(r.x) + i64::from(r.w) - dx - i64::from(w)
                 } else {
-                    r.x + dx
+                    i64::from(r.x) + dx
                 };
-                let n = &self.nodes[&child];
-                let ch = if kind == Kind::Row
+                let mut ch = h;
+                if kind == Kind::Row
+                    && let n = &self.nodes[&child]
                     && matches!(
                         n.kind,
                         Kind::Button | Kind::Checkbox | Kind::Radio | Kind::Progress
-                    ) {
-                    h.min(n.preferred.h)
-                } else {
-                    h
-                };
-                self.arrange(
-                    child,
-                    Rect::new(x, y + ((h - ch) / 2) as i32, w, ch),
-                    area,
-                    gap,
-                    rtl,
-                );
-                dx += (w + gap) as i32;
+                    )
+                {
+                    ch = h.min(n.preferred.h)
+                }
+                let y = y + i64::from((h - ch) / 2);
+                let rect = Rect::new(place(x), place(y), w, ch);
+                if self.arrange(child, rect, area, gap, rtl) {
+                    let first = in_view.map_or(index, |view| view.start);
+                    in_view = Some(first..index + 1)
+                }
+                dx += i64::from(w) + i64::from(gap);
             }
-            y += (h + gap) as i32;
+            y += i64::from(h) + i64::from(gap);
         }
+        self.nodes.get_mut(&id).unwrap().in_view = in_view.unwrap_or_default();
+        seen
     }
     pub fn scroll(&mut self, id: Id, delta: i32) -> Result<(), Error> {
         if !self.active(id) {
@@ -248,7 +298,7 @@ impl Tree {
             return Err(Error::Invalid);
         }
         n.scroll = n.scroll.saturating_add_signed(delta);
-        self.invalidate();
+        self.invalidate(id);
         Ok(())
     }
     pub fn split(&mut self, id: Id, permille: u16) -> Result<(), Error> {
@@ -257,7 +307,7 @@ impl Tree {
             return Err(Error::Invalid);
         }
         n.kind = Kind::Split(permille);
-        self.invalidate();
+        self.invalidate(id);
         Ok(())
     }
 }

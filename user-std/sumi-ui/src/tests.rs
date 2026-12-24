@@ -487,3 +487,607 @@ fn a_window_too_large_for_a_snapshot_still_works() {
     t.press(r.x + 1, r.y + 1);
     assert_eq!(t.release(r.x + 1, r.y + 1), Some(5_899));
 }
+
+/// A window as an app describes it anew after each change.
+#[derive(Clone)]
+struct Part {
+    id: Id,
+    kind: Kind,
+    label: String,
+    min: (u32, u32),
+    padding: u16,
+    grow: u8,
+    shown: bool,
+    rows: Vec<(Id, String)>,
+    parts: Vec<Part>,
+}
+fn part(id: Id, kind: Kind, label: &str, parts: Vec<Part>) -> Part {
+    Part {
+        id,
+        kind,
+        label: label.into(),
+        min: (0, 0),
+        padding: 0,
+        grow: 0,
+        shown: true,
+        rows: Vec::new(),
+        parts,
+    }
+}
+impl Part {
+    fn build(&self) -> Tree {
+        let mut t = Tree::new(self.id, self.kind).unwrap();
+        for p in &self.parts {
+            p.add(self.id, &mut t);
+        }
+        t
+    }
+    fn add(&self, parent: Id, t: &mut Tree) {
+        let node = Node::new(self.id, self.kind)
+            .label(&self.label)
+            .min(self.min.0, self.min.1)
+            .padding(self.padding)
+            .grow(self.grow);
+        t.add(parent, node).unwrap();
+        if matches!(self.kind, Kind::Field | Kind::Secret) {
+            t.set_value(self.id, &self.label).unwrap();
+        }
+        if matches!(self.kind, Kind::List | Kind::Menu) {
+            let rows: Vec<_> = self.rows.iter().map(|(k, l)| (*k, l.as_str())).collect();
+            t.items(self.id, &rows).unwrap();
+        }
+        for p in &self.parts {
+            p.add(self.id, t);
+        }
+        if !self.shown {
+            t.show(self.id, false).unwrap();
+        }
+    }
+    /// The next tree after a change, as a scene makes it.
+    fn rebuild(&self, old: &mut Tree) -> Tree {
+        let mut t = self.build();
+        t.retain_controls(old);
+        t.adopt(old);
+        t
+    }
+}
+/// Two groups of a label and a button each, and a field.
+fn small() -> Part {
+    let group = |id, a, b| {
+        let parts = vec![
+            part(id + 1, Kind::Label, a, vec![]),
+            part(id + 2, Kind::Button, b, vec![]),
+        ];
+        part(id, Kind::Column, "", parts)
+    };
+    let parts = vec![
+        group(10, "One", "Two"),
+        group(20, "Three", "Four"),
+        part(30, Kind::Field, "Name", vec![]),
+    ];
+    part(1, Kind::Column, "", parts)
+}
+/// Every place in a window.
+fn places(t: &Tree) -> Vec<(Id, Rect, Rect)> {
+    t.nodes.iter().map(|(&i, n)| (i, n.rect, n.clip)).collect()
+}
+#[test]
+fn an_equal_tree_measures_nothing() {
+    let s = Appearance::new(1).snapshot();
+    let mut old = small().build();
+    old.layout(301, 160, 1, &s).unwrap();
+    let pixels = paint(&old, &s, 1, true);
+    // Each text once, and "M" and the start of the field while painting.
+    let first = old.take_work();
+    assert!(first.measured >= 5 && first.arranged == 8, "{first:?}");
+    assert_eq!(old.take_work(), Work::default());
+    let mut new = small().rebuild(&mut old);
+    new.layout(301, 160, 1, &s).unwrap();
+    assert_eq!(paint(&new, &s, 1, true), pixels);
+    assert_eq!(new.take_work(), Work::default());
+    assert_eq!(places(&new), places(&old));
+    // The old one still works, as the new one may have been refused.
+    assert_eq!(paint(&old, &s, 1, true), pixels);
+    old.set_label(11, "Uno").unwrap();
+    old.layout(301, 160, 1, &s).unwrap();
+    paint(&old, &s, 1, true);
+    assert_eq!(old.drawn()[0], "Uno");
+}
+#[test]
+fn a_new_theme_or_scale_measures_again() {
+    let mut a = Appearance::new(1);
+    let window = small();
+    let mut t = window.build();
+    t.layout(301, 160, 1, &a.snapshot()).unwrap();
+    t.take_work();
+    // The scale, two sizes of text, and then what moves elements but leaves texts as they are.
+    for (change, scale, texts) in [
+        ("", 2, 5),
+        ("font=16", 2, 5),
+        ("font=16\nmono=20", 2, 5),
+        ("font=16\nmono=20\nspacing=9", 2, 0),
+        ("font=16\nmono=20\nspacing=9\nlocale=ar", 2, 0),
+        ("", 1, 5),
+    ] {
+        let revision = a.snapshot().revision + 1;
+        a.update(1, revision, change).unwrap();
+        let s = a.snapshot();
+        for rebuilt in [false, true] {
+            if rebuilt {
+                t = window.rebuild(&mut t);
+            }
+            t.layout(301, 160, scale, &s).unwrap();
+            let work = t.take_work();
+            let expected = if rebuilt { (0, 0) } else { (texts, 8) };
+            assert_eq!((work.measured, work.arranged), expected, "{change}");
+            let mut fresh = window.build();
+            fresh.layout(301, 160, scale, &s).unwrap();
+            assert_eq!(places(&t), places(&fresh), "{change}");
+            assert!(paint(&t, &s, scale, true) == paint(&fresh, &s, scale, true));
+            t.take_work();
+        }
+    }
+}
+#[test]
+fn a_resize_of_the_window_measures_nothing() {
+    let s = Appearance::new(1).snapshot();
+    let mut t = small().build();
+    t.layout(301, 160, 1, &s).unwrap();
+    t.take_work();
+    for (w, h) in [(200, 160), (200, 40), (301, 160)] {
+        t.layout(w, h, 1, &s).unwrap();
+        let work = t.take_work();
+        assert!(work.measured == 0 && work.arranged > 0, "{work:?}");
+        let mut fresh = small().build();
+        fresh.layout(w, h, 1, &s).unwrap();
+        assert_eq!(places(&t), places(&fresh));
+    }
+}
+#[test]
+fn texts_that_went_away_are_dropped() {
+    let s = Appearance::new(1).snapshot();
+    let mut window = small();
+    let mut t = window.build();
+    t.layout(301, 160, 1, &s).unwrap();
+    paint(&t, &s, 1, true);
+    t.take_work();
+    // Coming back, the first text is new again.
+    for text in ["Uno", "One"] {
+        window.parts[0].parts[0].label = text.into();
+        t = window.rebuild(&mut t);
+        t.layout(301, 160, 1, &s).unwrap();
+        paint(&t, &s, 1, true);
+        assert_eq!(t.drawn()[0], text);
+        assert_eq!(t.take_work().measured, 1);
+    }
+}
+#[test]
+fn a_moved_branch_is_arranged_again() {
+    let s = Appearance::new(1).snapshot();
+    let mut window = small();
+    let mut old = window.build();
+    old.layout(301, 160, 1, &s).unwrap();
+    old.take_work();
+    // The button of the first group grows, so the second group and the field move down.
+    window.parts[0].parts[1].min.1 = 50;
+    let mut new = window.rebuild(&mut old);
+    new.layout(301, 160, 1, &s).unwrap();
+    // The window, the first group and its button, and the four elements that moved.
+    let expected = Work {
+        measured: 0,
+        arranged: 7,
+    };
+    assert_eq!(new.take_work(), expected);
+    assert!(new.bounds(20).unwrap().y > old.bounds(20).unwrap().y);
+    assert_eq!(new.bounds(11), old.bounds(11));
+    let mut fresh = window.build();
+    fresh.layout(301, 160, 1, &s).unwrap();
+    assert_eq!(places(&new), places(&fresh));
+}
+#[test]
+fn many_children_of_one_area_are_not_looked_at() {
+    for kind in [Kind::Scroll, Kind::Row, Kind::Grid(3)] {
+        let mut t = Tree::new(1, kind).unwrap();
+        for i in 0..5_000 {
+            t.add(1, Node::new(2 + i, Kind::Button).label("x")).unwrap()
+        }
+        // An element that is hidden does not end the search.
+        t.show(3, false).unwrap();
+        let s = Appearance::new(1).snapshot();
+        t.layout(301, 160, 1, &s).unwrap();
+        t.visited.set(0);
+        let last = t.nodes.values().rev().find(|n| n.clip != EMPTY).unwrap();
+        let (id, r) = (last.id, last.clip);
+        assert_eq!(t.hit(r.x, r.y), Some(id));
+        paint(&t, &s, 1, true);
+        assert!(t.visited.get() < 200, "{} elements", t.visited.get());
+    }
+}
+#[test]
+fn huge_contents_do_not_overflow() {
+    let s = Appearance::new(1).snapshot();
+    // A splitter over eight million pixels wide.
+    let mut t = Tree::new(1, Kind::Scroll).unwrap();
+    t.add(1, Node::new(2, Kind::Row)).unwrap();
+    for i in 0..530 {
+        let wide = Node::new(100 + i, Kind::Canvas).min(MAX_SIZE, 10);
+        t.add(2, wide).unwrap();
+    }
+    t.add(1, Node::new(3, Kind::Split(500))).unwrap();
+    for id in [4, 5] {
+        t.add(3, Node::new(id, Kind::Canvas).min(10, 10)).unwrap();
+    }
+    t.layout(301, 160, 1, &s).unwrap();
+    let gap = u32::from(s.theme.spacing);
+    let width = 530 * MAX_SIZE + 529 * gap;
+    assert_eq!(t.nodes[&4].rect.w, (width - gap) / 2);
+
+    // Contents of the largest size, one after the other, and something small after them. Two can
+    // be scrolled through, and with four no number holds how long they are.
+    for (kind, count) in [(Kind::Column, 2), (Kind::Row, 2), (Kind::Column, 4)] {
+        let mut t = Tree::new(1, Kind::Scroll).unwrap();
+        t.add(1, Node::new(2, Kind::Progress).progress(100).min(10, 300))
+            .unwrap();
+        let parent = if kind == Kind::Row { 3 } else { 1 };
+        if kind == Kind::Row {
+            t.add(1, Node::new(3, kind)).unwrap();
+        }
+        for id in 10..10 + count {
+            t.add(parent, Node::new(id, Kind::Column)).unwrap();
+            t.nodes.get_mut(&id).unwrap().min = Size {
+                w: MAX_CONTENT,
+                h: MAX_CONTENT,
+            };
+        }
+        let last = Node::new(6, Kind::Canvas).min(10, 10).padding(8);
+        t.add(parent, last).unwrap();
+        for locale in ["en-US", "ar"] {
+            let mut a = Appearance::new(1);
+            a.update(1, 2, &format!("locale={locale}")).unwrap();
+            for delta in [i32::MIN, i32::MIN, i32::MAX, i32::MAX] {
+                t.scroll(1, delta).unwrap();
+                t.layout(301, 160, 1, &a.snapshot()).unwrap();
+                paint(&t, &a.snapshot(), 1, true);
+            }
+            if kind == Kind::Row {
+                let x = t.nodes[&6].rect.x;
+                assert_eq!(x < 0, locale == "ar", "{x}");
+            } else if count == 2 {
+                let r = t.bounds(6).unwrap();
+                assert_eq!((r.y, r.h), (160 - 18, 10), "{locale}");
+            }
+        }
+    }
+}
+#[test]
+fn a_new_window_starts_at_its_own_place() {
+    let s = Appearance::new(1).snapshot();
+    let parts = (2..9).map(|id| part(id, Kind::Button, "x", vec![]));
+    let window = part(1, Kind::Scroll, "", parts.collect());
+    let mut old = window.build();
+    old.scroll(1, 30).unwrap();
+    old.layout(301, 60, 1, &s).unwrap();
+    // Without `retain_controls` nothing says that it was scrolled.
+    let mut new = window.build();
+    new.adopt(&mut old);
+    new.layout(301, 60, 1, &s).unwrap();
+    assert_eq!(new.nodes[&2].rect.y, 0);
+}
+#[test]
+fn an_emptied_group_shows_nothing() {
+    let s = Appearance::new(1).snapshot();
+    let mut window = small();
+    // The group itself stays in sight.
+    window.parts[0].min = (20, 20);
+    let mut t = window.build();
+    t.layout(301, 160, 1, &s).unwrap();
+    for id in [11, 12] {
+        t.remove(id).unwrap();
+    }
+    t.layout(301, 160, 1, &s).unwrap();
+    paint(&t, &s, 1, true);
+    assert_eq!(t.drawn(), ["Three", "Four", "Name"]);
+}
+#[test]
+fn a_chosen_row_that_was_cut_off_comes_into_view() {
+    let s = Appearance::new(1).snapshot();
+    let mut list = part(2, Kind::List, "", vec![]);
+    list.rows = (1..=12).map(|i| (i, "item".into())).collect();
+    list.grow = 1;
+    let window = part(1, Kind::Column, "", vec![list]);
+    let mut t = window.build();
+    t.layout(301, 400, 1, &s).unwrap();
+    // Eight rows, and a part of the ninth.
+    let nine = 8 * t.nodes[&2].line_height;
+    t.layout(301, nine + 5, 1, &s).unwrap();
+    t.press(2, nine as i32 + 2);
+    assert_eq!(t.release(2, nine as i32 + 2), Some(2));
+    assert_eq!((t.chosen(2), t.nodes[&2].first_row()), (Some(9), 0));
+    let mut new = window.rebuild(&mut t);
+    new.layout(301, nine + 5, 1, &s).unwrap();
+    assert_eq!((new.chosen(2), new.nodes[&2].first_row()), (Some(9), 1));
+}
+#[test]
+fn rebuilding_without_painting_forgets_as_well() {
+    let s = Appearance::new(1).snapshot();
+    let mut window = small();
+    let mut t = window.build();
+    for i in 0..20 {
+        window.parts[0].parts[0].label = format!("Text {i}");
+        t = window.rebuild(&mut t);
+        t.layout(301, 160, 1, &s).unwrap();
+        // The four labels and buttons, and what the tree before still held.
+        assert!(t.texts.borrow().known_texts()[0].len() <= 5);
+    }
+}
+#[test]
+fn a_disabled_button_is_not_hit_and_a_radio_leaves_a_checkbox() {
+    let mut t = Tree::new(1, Kind::Row).unwrap();
+    let kinds = [Kind::Button, Kind::Checkbox, Kind::Radio, Kind::Radio];
+    for (id, kind) in (2..).zip(kinds) {
+        t.add(1, Node::new(id, kind).label("x").checked(id == 3))
+            .unwrap();
+    }
+    t.layout(301, 160, 1, &Appearance::new(1).snapshot())
+        .unwrap();
+    let r = t.bounds(2).unwrap();
+    assert_eq!(t.hit(r.x, r.y), Some(2));
+    t.enable(2, false).unwrap();
+    assert_eq!(t.hit(r.x, r.y), None);
+    t.activate(5).unwrap();
+    assert_eq!(t.checked(5), Some(true));
+    assert_eq!(t.checked(3), Some(true));
+}
+
+/// Numbers that are the same in every run.
+struct Dice(u64);
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+    fn one<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len())]
+    }
+}
+const GROUPS: [Kind; 9] = [
+    Kind::Column,
+    Kind::Row,
+    Kind::Scroll,
+    Kind::Grid(2),
+    Kind::Grid(3),
+    Kind::Dialog,
+    Kind::MenuBar,
+    Kind::Scroll,
+    Kind::Split(400),
+];
+const LEAVES: [Kind; 12] = [
+    Kind::Label,
+    Kind::Button,
+    Kind::Field,
+    Kind::Secret,
+    Kind::List,
+    Kind::Menu,
+    Kind::Checkbox,
+    Kind::Radio,
+    Kind::Progress,
+    Kind::Canvas,
+    Kind::Status(Status::Warn),
+    Kind::MenuItem,
+];
+const WORDS: [&str; 7] = ["", "a", "Open", "Close all", "Ärger", "سلام", "漢字 mixed"];
+impl Part {
+    /// A splitter has room for two.
+    fn full(&self) -> bool {
+        !self.kind.container() || matches!(self.kind, Kind::Split(_)) && self.parts.len() >= 2
+    }
+    fn regroup(&mut self, dice: &mut Dice) {
+        self.kind = dice.one(&GROUPS);
+        if self.parts.len() > 2 && matches!(self.kind, Kind::Split(_)) {
+            self.kind = Kind::Column
+        }
+    }
+    fn count(&self) -> usize {
+        1 + self.parts.iter().map(Self::count).sum::<usize>()
+    }
+    /// The `n`th part in drawing order.
+    fn nth(&mut self, n: &mut usize) -> Option<&mut Self> {
+        if *n == 0 {
+            return Some(self);
+        }
+        *n -= 1;
+        self.parts.iter_mut().find_map(|p| p.nth(n))
+    }
+    fn any(&mut self, dice: &mut Dice) -> &mut Self {
+        let mut n = dice.below(self.count());
+        self.nth(&mut n).unwrap()
+    }
+    fn random(dice: &mut Dice, next: &mut Id, depth: usize) -> Self {
+        *next += 1;
+        let id = *next;
+        if depth == 0 || dice.below(3) == 0 {
+            let mut p = part(id, dice.one(&LEAVES), dice.one(&WORDS), vec![]);
+            p.change_rows(dice);
+            return p;
+        }
+        let count = dice.below(5);
+        let parts = (0..count).map(|_| Self::random(dice, next, depth - 1));
+        let mut p = part(id, Kind::Column, "", parts.collect());
+        p.regroup(dice);
+        p
+    }
+    fn change_rows(&mut self, dice: &mut Dice) {
+        let first = dice.below(4) as Id;
+        let rows = (0..dice.below(14) as Id).map(|i| (1 + first + i, dice.one(&WORDS).into()));
+        self.rows = rows.collect();
+    }
+    /// Change one thing. The whole window is `self`.
+    fn change(&mut self, dice: &mut Dice, next: &mut Id) {
+        let what = dice.below(12);
+        let whole = self.id;
+        let p = self.any(dice);
+        match what {
+            0 | 1 => p.label = dice.one(&WORDS).into(),
+            2 => p.min = (dice.below(90) as u32, dice.below(60) as u32),
+            3 => p.padding = dice.below(9) as u16,
+            4 => p.grow = dice.below(3) as u8,
+            5 | 6 if p.id != whole => p.shown = !p.shown,
+            7 => p.change_rows(dice),
+            8 if p.kind.container() => p.regroup(dice),
+            8 => p.kind = dice.one(&LEAVES),
+            9 if !p.full() => p.parts.push(Part::random(dice, next, 2)),
+            // Take one out, and maybe put it back elsewhere.
+            10 | 11 if !p.parts.is_empty() => {
+                let at = dice.below(p.parts.len());
+                let taken = p.parts.remove(at);
+                let to = self.any(dice);
+                if what == 11 && !to.full() {
+                    let at = dice.below(to.parts.len() + 1);
+                    to.parts.insert(at, taken)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+/// The same tree without anything that an earlier layout or paint left behind.
+fn forgetful(t: &Tree) -> Tree {
+    let mut new = Tree::new(t.root, t.nodes[&t.root].kind).unwrap();
+    for (&id, n) in &t.nodes {
+        let node = Node {
+            label: (&*n.label).into(),
+            min: n.min,
+            padding: n.padding,
+            checked: n.checked,
+            grow: n.grow,
+            enabled: n.enabled,
+            visible: n.visible,
+            parent: n.parent,
+            children: n.children.clone(),
+            scroll: n.scroll,
+            field: n.field.clone(),
+            rows: n.rows.iter().map(|(k, l)| (*k, (&**l).into())).collect(),
+            chosen: n.chosen,
+            highlighted: n.highlighted.clone(),
+            ..Node::new(id, n.kind)
+        };
+        new.nodes.insert(id, node);
+    }
+    new.focus = t.focus;
+    new.modal = t.modal;
+    new
+}
+/// Do to a tree what a person or an app does between two layouts.
+fn act(t: &mut Tree, dice: &mut Dice) {
+    let ids: Vec<Id> = t.nodes.keys().copied().collect();
+    let id = dice.one(&ids);
+    let (x, y) = (dice.below(301) as i32, dice.below(160) as i32);
+    // Most of these refuse most elements, which is as good a case.
+    match dice.below(16) {
+        0 | 1 => drop(t.scroll(id, dice.below(200) as i32 - 100)),
+        2 => drop(t.show(id, dice.below(2) == 0)),
+        3 => drop(t.enable(id, dice.below(2) == 0)),
+        4 => drop(t.set_label(id, dice.one(&WORDS))),
+        5 => drop(t.modal((dice.below(2) == 0).then_some(id))),
+        6 | 7 => {
+            t.press(x, y);
+            t.release(x, y);
+        }
+        8 => drop(t.choose(dice.below(2) == 0)),
+        9 => drop(t.traverse(dice.below(2) == 0)),
+        10 => drop(t.edit(Edit::Insert(dice.one(&WORDS)))),
+        11 => drop(t.edit(Edit::SelectAll)),
+        12 => drop(t.split(id, dice.below(1_001) as u16)),
+        13 => drop(t.remove(id)),
+        14 => drop(t.edit(Edit::Move(Direction::Left, dice.below(2) == 0))),
+        _ => drop(t.highlight(id, &[1, 3])),
+    }
+}
+#[test]
+fn what_is_kept_never_shows_something_old() {
+    let dice = &mut Dice(0x5eed);
+    let mut next = 1;
+    let mut appearance = Appearance::new(1);
+    let mut env = appearance.snapshot();
+    let (mut w, mut h, mut scale) = (301, 160, 1);
+    let mut window = part(1, Kind::Column, "", vec![]);
+    let mut t = window.build();
+    let mut kept = 0;
+    for step in 0..3_000 {
+        // Now and then another window, so that all shapes come by.
+        if step % 100 == 0 {
+            let parts = (0..4).map(|_| Part::random(dice, &mut next, 3)).collect();
+            window = part(1, dice.one(&[Kind::Column, Kind::Scroll]), "", parts);
+        }
+        let what = dice.below(8);
+        let mut fresh = match what {
+            0..4 => {
+                for _ in 0..=dice.below(3) {
+                    window.change(dice, &mut next)
+                }
+                let mut fresh = window.build();
+                fresh.retain_controls(&t);
+                t = window.rebuild(&mut t);
+                fresh
+            }
+            4..7 => {
+                act(&mut t, dice);
+                t.needs_layout = true;
+                forgetful(&t)
+            }
+            _ => {
+                match dice.below(3) {
+                    0 => (w, h) = (100 + dice.below(202) as u32, 40 + dice.below(121) as u32),
+                    1 => scale = 3 - scale,
+                    _ => {
+                        let changes = ["", "font=17", "mono=20", "spacing=8", "locale=ar"];
+                        let revision = env.revision + 1;
+                        appearance.update(1, revision, dice.one(&changes)).unwrap();
+                        env = appearance.snapshot();
+                    }
+                }
+                forgetful(&t)
+            }
+        };
+        t.layout(w, h, scale, &env).unwrap();
+        fresh.layout(w, h, scale, &env).unwrap();
+        // What stayed in place is drawn again too, as something may have moved off it.
+        let damage = t.take_damage();
+        assert!(
+            what == 7 || damage == Some(Rect::new(0, 0, w, h)),
+            "step {step}"
+        );
+        kept += fresh.take_work().arranged - t.take_work().arranged;
+        assert_eq!(places(&t), places(&fresh), "step {step}");
+        for (id, n) in &t.nodes {
+            let f = &fresh.nodes[id];
+            assert!(n.preferred == f.preferred, "step {step}");
+            assert_eq!(n.scroll, f.scroll, "step {step}");
+            assert_eq!(n.line_height, f.line_height, "step {step}");
+        }
+        assert!(
+            paint(&t, &env, scale, true) == paint(&fresh, &env, scale, true),
+            "step {step}"
+        );
+        assert_eq!(t.drawn(), fresh.drawn(), "step {step}");
+        for _ in 0..5 {
+            let (x, y) = (dice.below(301) as i32, dice.below(160) as i32);
+            assert_eq!(t.hit(x, y), fresh.hit(x, y), "step {step}");
+        }
+        // It knows no text that it would not know when made anew. A line keeps the size of its
+        // text, so sizes are compared for the texts without one.
+        let known = |t: &Tree| {
+            let mut known = t.texts.borrow().known_texts();
+            for face in known.chunks_mut(2) {
+                let (sizes, lines) = face.split_at_mut(1);
+                sizes[0].retain(|text| !lines[0].contains(text))
+            }
+            known
+        };
+        assert_eq!(known(&t), known(&fresh), "step {step}");
+    }
+    // The comparison is worth something only if much was kept.
+    assert!(kept > 10_000, "{kept}");
+}

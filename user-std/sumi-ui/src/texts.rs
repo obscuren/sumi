@@ -1,0 +1,180 @@
+//! What is known about the texts of a window, so that a change costs only the texts that are new.
+use super::*;
+use std::mem;
+use sumi_gfx::text::{self, Face, Line};
+
+/// The sizes of text in the theme, and the scale of the screen.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) struct Style {
+    ui: u8,
+    mono: u8,
+    scale: u8,
+}
+impl Style {
+    pub fn new(s: &Snapshot, scale: u8) -> Self {
+        Self {
+            ui: s.theme.ui_size,
+            mono: s.theme.mono_size,
+            scale,
+        }
+    }
+}
+#[derive(Default)]
+struct Known {
+    /// The sizes of the elements' texts. The elements hold the same copy of a text, which tells
+    /// whether it is still in use.
+    sizes: BTreeMap<Rc<str>, Size>,
+    /// What the last paint used, glyph by glyph. That is much larger than a size, so it is not
+    /// kept for texts that are out of sight.
+    lines: BTreeMap<Rc<str>, Rc<Line>>,
+    /// The lines of the paint before, while painting.
+    before: BTreeMap<Rc<str>, Rc<Line>>,
+}
+#[derive(Default)]
+pub(super) struct Texts {
+    style: Style,
+    ui: Known,
+    mono: Known,
+    drawn: Vec<Rc<str>>,
+    measured: u32,
+}
+impl Texts {
+    /// Everything known holds for one style only.
+    pub fn style(&mut self, style: Style) {
+        if self.style != style {
+            *self = Self {
+                style,
+                measured: self.measured,
+                ..Self::default()
+            }
+        }
+    }
+    fn known(&mut self, face: Face) -> (&mut Known, u8) {
+        if face == Face::Mono {
+            (&mut self.mono, self.style.mono)
+        } else {
+            (&mut self.ui, self.style.ui)
+        }
+    }
+    /// The texts with a size and those with a line, for each face.
+    #[cfg(test)]
+    pub fn known_texts(&self) -> [Vec<Rc<str>>; 4] {
+        let [ui, mono] = [&self.ui, &self.mono];
+        [
+            ui.sizes.keys().cloned().collect(),
+            ui.lines.keys().cloned().collect(),
+            mono.sizes.keys().cloned().collect(),
+            mono.lines.keys().cloned().collect(),
+        ]
+    }
+    /// The size of an element's text, in pixels of the screen. The element gets the kept copy.
+    pub fn size(&mut self, face: Face, text: &mut Rc<str>) -> Result<Size, Error> {
+        let scale = self.style.scale;
+        let (known, px) = self.known(face);
+        if let Some((key, size)) = known.sizes.get_key_value(&**text) {
+            *text = key.clone();
+            return Ok(*size);
+        }
+        let line = text::layout(text, face, px, scale).map_err(|_| Error::Text)?;
+        let size = Size {
+            w: line.width(),
+            h: line.height(),
+        };
+        known.sizes.insert(text.clone(), size);
+        self.measured += 1;
+        Ok(size)
+    }
+    /// Forget the sizes of texts that no element and no line holds any more.
+    pub fn prune(&mut self) {
+        for known in [&mut self.ui, &mut self.mono] {
+            known.sizes.retain(|text, _| Rc::strong_count(text) > 1)
+        }
+    }
+    pub fn start_paint(&mut self, style: Style) {
+        self.style(style);
+        self.drawn.clear();
+        for known in [&mut self.ui, &mut self.mono] {
+            known.before = mem::take(&mut known.lines)
+        }
+    }
+    pub fn end_paint(&mut self) {
+        for known in [&mut self.ui, &mut self.mono] {
+            known.before.clear()
+        }
+        self.prune()
+    }
+    /// A text as this paint needs it.
+    pub fn line(&mut self, face: Face, text: &str) -> Result<Rc<Line>, Error> {
+        let scale = self.style.scale;
+        let (known, px) = self.known(face);
+        if let Some(line) = known.lines.get(text) {
+            return Ok(line.clone());
+        }
+        let mut new = false;
+        let (key, line) = if let Some(kept) = known.before.remove_entry(text) {
+            kept
+        } else {
+            let line = text::layout(text, face, px, scale).map_err(|_| Error::Text)?;
+            let key = known.sizes.get_key_value(text).map(|(key, _)| key.clone());
+            new = key.is_none();
+            (key.unwrap_or_else(|| text.into()), Rc::new(line))
+        };
+        known.lines.insert(key, line.clone());
+        self.measured += u32::from(new);
+        Ok(line)
+    }
+    /// As `line`, for a text that is drawn and not only measured.
+    pub fn draw(&mut self, face: Face, text: &str) -> Result<Rc<Line>, Error> {
+        let line = self.line(face, text)?;
+        let (known, _) = self.known(face);
+        if let Some((key, _)) = known.lines.get_key_value(text) {
+            let key = key.clone();
+            self.drawn.push(key)
+        }
+        Ok(line)
+    }
+}
+impl Tree {
+    /// Take over what `old` knows, before the first layout. An element with the same content
+    /// keeps its size, and also its place if that comes out the same. `old` stays usable, in case
+    /// this tree cannot be laid out. It only has to measure texts again.
+    pub fn adopt(&mut self, old: &mut Tree) {
+        self.texts = mem::take(&mut old.texts);
+        self.arranged += mem::take(&mut old.arranged);
+        self.basis = old.basis;
+        let mut changed = Vec::new();
+        for (&id, n) in &mut self.nodes {
+            match old.nodes.get_mut(&id) {
+                Some(prev) if n.same(prev) => {
+                    n.state = prev.state;
+                    n.preferred = prev.preferred;
+                    n.line_height = prev.line_height;
+                    n.rect = prev.rect;
+                    n.clip = prev.clip;
+                    n.in_view = prev.in_view.clone();
+                    // The texts are equal, and the old ones are the copies that are kept.
+                    mem::swap(&mut n.label, &mut prev.label);
+                    mem::swap(&mut n.rows, &mut prev.rows);
+                }
+                _ => changed.push(id),
+            }
+        }
+        for id in changed {
+            if let Some(parent) = self.nodes[&id].parent {
+                self.stale(parent)
+            }
+        }
+    }
+    pub fn take_work(&mut self) -> Work {
+        Work {
+            measured: mem::take(&mut self.texts.get_mut().measured),
+            arranged: mem::take(&mut self.arranged),
+        }
+    }
+    /// The texts of the last paint in the order of drawing, whole even where they were cut off.
+    /// A password shows as bullets.
+    pub fn drawn(&self) -> Vec<String> {
+        let texts = self.texts.borrow();
+        texts.drawn.iter().map(|text| text.to_string()).collect()
+    }
+}

@@ -46,15 +46,28 @@ impl Display {
         let (first, last) = self.text.split_at(split);
         [first, last].into_iter().filter(|s| !s.is_empty())
     }
-    pub(super) fn width(&self, end: usize, s: &Snapshot, scale: u8) -> Result<i32, Error> {
-        use sumi_gfx::text::{Face, layout};
+    /// How far `end` is from the start of the text. `width` measures in pixels of the screen.
+    pub(super) fn across(
+        &self,
+        end: usize,
+        scale: u8,
+        width: impl FnOnce(&str) -> Result<u32, Error>,
+    ) -> Result<i32, Error> {
         let (text, count) = if self.masked {
             ("•", end / "•".len())
         } else {
             (&self.text[..end], 1)
         };
-        let line = layout(text, Face::Mono, s.theme.mono_size, scale).map_err(|_| Error::Text)?;
-        Ok((line.width() * count as u32).div_ceil(scale as u32) as i32)
+        Ok((width(text)? * count as u32).div_ceil(scale as u32) as i32)
+    }
+    /// The same between two paints. A click tries many ends, so none of them is kept.
+    fn width(&self, end: usize, s: &Snapshot, scale: u8) -> Result<i32, Error> {
+        use sumi_gfx::text::{Face, layout};
+        self.across(end, scale, |text| {
+            let line =
+                layout(text, Face::Mono, s.theme.mono_size, scale).map_err(|_| Error::Text)?;
+            Ok(line.width())
+        })
     }
 }
 fn boundary(text: &str, at: usize) -> usize {
@@ -260,7 +273,8 @@ impl Tree {
         let gap = s.theme.spacing as i32;
         let scale = self.snapshot?.2;
         let w = d.width(d.caret, s, scale).ok()? as u32;
-        Some(n.rect.x + gap + w.min(n.rect.w.saturating_sub(2 * gap as u32 + 1)) as i32)
+        let inside = w.min(n.rect.w.saturating_sub(2 * gap as u32 + 1)) as i32;
+        Some(n.rect.x.saturating_add(gap + inside))
     }
     /// Secondary clicks inside a selection leave the range intact.
     pub fn place_caret(

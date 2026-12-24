@@ -231,6 +231,7 @@ impl Scene {
                 )
             })?;
             tree.retain_controls(&self.tree);
+            tree.adopt(&mut self.tree);
             for (&id, v) in &controls.views {
                 if v.kind == Kind::Secret && v.key.is_some() {
                     tree.retain_secret(&self.tree, id);
@@ -289,6 +290,10 @@ impl Scene {
             menu.paint(c, &mut self.fonts, &self.env)?
         }
         Ok(())
+    }
+    /// What measuring and laying out took since the last call.
+    pub fn take_work(&mut self) -> sumi_ui::Work {
+        self.tree.take_work()
     }
     pub fn tree(&self) -> &Tree {
         &self.tree
@@ -364,4 +369,47 @@ fn root_title_sanitizes_and_only_changed_captions_need_delivery() {
     scene.change_document();
     scene.update(300, 200, 1).unwrap();
     assert!(!scene.title_changed);
+}
+
+/// 5,000 labels and buttons that scroll, below a field. The first label repeats what is typed.
+#[test]
+fn five_thousand_elements_open_scroll_and_take_typing() {
+    let text = State::new(String::new());
+    let mut scene = Scene::new(move |_| {
+        let mut rows = vec![Text::new(text.get())];
+        for i in 0..2_500 {
+            rows.push(Text::new(format!("Label {i}")));
+            rows.push(Button::new(format!("Button {i}"), || {}));
+        }
+        Column::new((
+            TextEditor::new(text.binding()).key(1).autofocus(true),
+            Scroll::new(rows).key(2),
+        ))
+    });
+    let mut pixels = vec![0; 360 * 200];
+    let mut show = |scene: &mut Scene| {
+        let mut c = Canvas::new(&mut pixels, 360, 200, 360, 1, sumi_gfx::Format::Opaque).unwrap();
+        scene.paint(&mut c, true).unwrap();
+        (scene.tree.drawn(), scene.take_work())
+    };
+    scene.update(360, 200, 1).unwrap();
+    let (drawn, work) = show(&mut scene);
+    assert!(drawn.contains(&"Label 0".to_owned()) && !drawn.contains(&"Label 2499".to_owned()));
+    assert!(work.measured > 5_000 && work.arranged > 5_000, "{work:?}");
+    // A scene has no wheel of its own yet.
+    let rows = scene.id(2).unwrap();
+    scene.tree.scroll(rows, i32::MAX).unwrap();
+    scene.tree.layout(360, 200, 1, &scene.env).unwrap();
+    let (drawn, work) = show(&mut scene);
+    assert!(drawn.contains(&"Button 2499".to_owned()) && !drawn.contains(&"Label 0".to_owned()));
+    assert_eq!(work.measured, 0);
+    // The rows stay where they are while the field is typed in.
+    for typed in ["a", "ab"] {
+        scene.edit(Edit::Insert(&typed[typed.len() - 1..])).unwrap();
+        assert!(scene.update(360, 200, 1).unwrap());
+        let (drawn, work) = show(&mut scene);
+        assert!(drawn.contains(&typed.to_owned()));
+        assert!(drawn.contains(&"Button 2499".to_owned()));
+        assert!(work.measured <= 2 && work.arranged <= 8, "{work:?}");
+    }
 }

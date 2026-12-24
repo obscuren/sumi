@@ -82,14 +82,14 @@ fn collect(t: &Tree, surface: Surface) -> Result<Snapshot> {
                 .rows
                 .iter()
                 .find(|p| Some(p.0) == n.chosen)
-                .map(|p| p.1.clone()),
+                .map(|p| p.1.to_string()),
             _ => None,
         };
         nodes.push(Node {
             id,
             parent: n.parent,
             role,
-            label: n.label.clone(),
+            label: n.label.to_string(),
             value,
             bounds: Bounds {
                 x: r.x as u32,
@@ -122,9 +122,9 @@ impl Tree {
             return Err(Error::Invalid);
         }
         let n = self.nodes.get_mut(&id).ok_or(Error::Stale)?;
-        if n.label != label {
+        if *n.label != *label {
             n.label = label.into();
-            self.invalidate()
+            self.invalidate(id)
         }
         Ok(())
     }
