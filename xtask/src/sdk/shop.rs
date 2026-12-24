@@ -119,21 +119,20 @@ fn log(text: &'static str) -> Act {
 fn pause(ms: u64) -> Act {
     Do(Step::Pause(ms))
 }
-/// Waits until this element has the focus on screen. The desktop gives a key its text if the element
-/// in the last picture takes text. So a letter right after a Tab into a field is lost, and so is a
-/// space right after a Tab out of one. A large window needs up to a second for a picture here.
+/// These keys and then this text, without waiting for a picture in between. A key is for whatever has
+/// the focus at its turn (D7s), and a large window needs up to a second for a picture here.
+fn at_once(first: &'static [&'static str], rest: &'static str) -> [Act; 2] {
+    [Do(Step::Batch(first)), Do(Step::Type(rest))]
+}
+/// Waits until this element has the focus on screen.
 fn focus(name: &'static str, element: Point) -> Act {
     See(name, vec![Colour(element, MARK)])
 }
-/// The line above the tab "Drawing".
-const DRAWING: Point = (155, 6);
 /// The dot in "Card" once it is chosen. No other page has something dark there.
 const CARD_CHOSEN: Look = Colour((136, 232), INK);
 /// The lines below these elements of the page "Customer".
 const NAME: Point = (300, 82);
 const PHONE: Point = (300, 186);
-const MAIL: Point = (300, 215);
-const CARD: Point = (160, 244);
 const PASSWORD: Point = (300, 296);
 fn click(at: Point) -> [Act; 4] {
     [
@@ -155,7 +154,8 @@ fn drag(from: Point, to: Point) -> [Act; 5] {
 
 /// Opens Print Shop with the launcher, and fills a large screen with it.
 fn open(place: &Place) -> Vec<Act> {
-    let mut acts: Vec<_> = acceptance::LAUNCHER.map(Do).into();
+    let mut acts = vec![pause(600)];
+    acts.extend(acceptance::LAUNCHER.map(Do));
     acts.extend([
         Do(Step::Type("print")),
         pause(500),
@@ -171,7 +171,7 @@ fn open(place: &Place) -> Vec<Act> {
 /// Closes the window with the menu of its frame. The menu is no window of its own, so no line tells
 /// of it, and a letter that comes too early would go to the page. It is 202 by 210 and in the
 /// middle of the screen, above the panel. Beside its heading is nothing but its colour.
-fn close(place: &Place, name: &'static str) -> [Act; 5] {
+fn close(place: &Place, name: &'static str) -> [Act; 4] {
     let (width, height) = place.screen.unwrap_or((1280, 800));
     let left = (width as i32 - 202) / 2 - place.origin.0;
     let top = (height as i32 - 30 - 210) / 2 - place.origin.1;
@@ -180,7 +180,6 @@ fn close(place: &Place, name: &'static str) -> [Act; 5] {
         See(name, vec![Colour((left + 120, top + 4), TRACK)]),
         key("sendkey c"),
         log("retired launch"),
-        pause(600),
     ]
 }
 
@@ -278,42 +277,29 @@ fn by_keys(place: &Place) -> Vec<Act> {
             ],
         ),
     ]);
-    acts.extend(keys("sendkey tab", 3));
-    acts.extend([
-        focus("keys-name", NAME),
-        Do(Step::Type("Ink Works")),
-        key("sendkey tab"),
-        key("sendkey tab"),
-        focus("keys-phone", PHONE),
-        Do(Step::Type("020 555 0142")),
-        key("sendkey tab"),
-        focus("keys-mail", MAIL),
-        key("sendkey spc"),
-        key("sendkey tab"),
-        key("sendkey tab"),
-        focus("keys-card", CARD),
-        key("sendkey spc"),
-        key("sendkey tab"),
-        focus("keys-password", PASSWORD),
-        Do(Step::Type("tulip-7731")),
-        See(
-            "keys-filled",
-            vec![
-                Colour((12, 206), PAPER),
-                Colour((63, 232), PAPER),
-                CARD_CHOSEN,
-                // The last digit of the telephone number.
-                Colour((102, 177), INK),
-                // The last of the ten dots.
-                Colour((85, 283), INK),
-            ],
-        ),
-    ]);
+    acts.extend(keys("sendkey tab", 2));
+    acts.extend(at_once(&["tab", "shift-i"], "nk Works"));
+    acts.extend(at_once(&["tab", "tab", "0"], "20 555 0142"));
+    // The checkbox and "Card".
+    acts.push(Do(Step::Batch(&["tab", "spc"])));
+    acts.push(Do(Step::Batch(&["tab", "tab", "spc"])));
+    acts.extend(at_once(&["tab", "t"], "ulip-7731"));
+    acts.push(See(
+        "keys-filled",
+        vec![
+            Colour((12, 206), PAPER),
+            Colour((63, 232), PAPER),
+            CARD_CHOSEN,
+            // The last digit of the telephone number.
+            Colour((102, 177), INK),
+            // The last of the ten dots.
+            Colour((85, 283), INK),
+        ],
+    ));
     // The name goes to the terminal, where a shell compares it.
     let terminal = Colour((300 - place.origin.0, 400 - place.origin.1), TERMINAL);
     acts.extend(keys("sendkey shift-tab", 6));
     acts.extend([
-        focus("keys-name-again", NAME),
         key("sendkey home"),
         key("sendkey shift-end"),
         See(
@@ -340,10 +326,9 @@ fn by_keys(place: &Place) -> Vec<Act> {
         key("sendkey meta_l-tab"),
         See("keys-front-again", vec![CARD_CHOSEN]),
     ]);
-    acts.extend(keys("sendkey shift-tab", 2));
     acts.extend([
-        See("keys-drawing-tab", vec![Colour(DRAWING, MARK), CARD_CHOSEN]),
-        key("sendkey spc"),
+        // Out of the field to the tab "Drawing".
+        Do(Step::Batch(&["shift-tab", "shift-tab", "spc"])),
         See(
             "keys-drawing",
             vec![
@@ -387,8 +372,8 @@ fn by_keys(place: &Place) -> Vec<Act> {
 fn description(place: &Place) -> Vec<Look> {
     // Two letters of the text. An empty page has none, and the other pages have nothing dark there.
     let mut looks = vec![
-        Colour((163, 65), INK),
-        Colour((87, 110), INK),
+        Colour((163, 61), INK),
+        Colour((87, 98), INK),
         Colour((700, 300), FACE),
     ];
     if place.scrolls() {
@@ -398,7 +383,7 @@ fn description(place: &Place) -> Vec<Look> {
         ]);
     } else {
         // A letter of the last line.
-        looks.push(Colour((129, 1013), INK));
+        looks.push(Colour((129, 829), INK));
     }
     looks
 }
@@ -411,7 +396,8 @@ fn description_end(place: &Place) -> Vec<Look> {
     ]
 }
 
-/// The same with the mouse. The keyboard only writes into the fields and holds Ctrl for a click.
+/// The same with the mouse. The keyboard only writes into the fields and holds Ctrl for a click. It
+/// waits for the line around a field, so that the letters typed at once are compared with these.
 /// What has the focus differs from the first time on some pages, and its marks are left out there.
 fn by_mouse(place: &Place) -> Vec<Act> {
     let (width, height) = place.size;
@@ -535,7 +521,6 @@ fn walk(place: &Place) -> Vec<Act> {
         Do(Step::Type(INSTALL)),
         log("size=310x210 serial=1"),
         log("retired launch"),
-        pause(600),
     ];
     acts.extend(open(place));
     acts.extend(by_keys(place));
@@ -543,7 +528,8 @@ fn walk(place: &Place) -> Vec<Act> {
     acts.extend(open(place));
     acts.extend(by_mouse(place));
     acts.extend(close(place, "mouse-menu"));
-    // The desktop still opens a window.
+    // The desktop still opens a window. The terminal has the focus again, and it has asked for the
+    // text of its keys long ago, so nothing is typed too early.
     acts.extend([
         Do(Step::Type("/sys/share/test/signal 320 220\n")),
         log("size=320x220 serial=1"),
@@ -796,6 +782,24 @@ mod tests {
                     place.name
                 );
             }
+        }
+    }
+
+    /// No picture comes between a Tab and what is typed into the element after it.
+    #[test]
+    fn the_keys_do_not_wait_for_the_focus() {
+        for place in PLACES {
+            let mut first = Vec::new();
+            for act in by_keys(place) {
+                let Do(Step::Batch(keys)) = act else { continue };
+                let (last, tabs) = keys.split_last().unwrap();
+                assert!(tabs.iter().all(|key| key.ends_with("tab")), "{keys:?}");
+                // The keyboard of a PC holds 16 bytes: three for a key, and as many for Shift.
+                let bytes: usize = keys.iter().map(|key| 3 * key.split('-').count()).sum();
+                assert!(!tabs.is_empty() && bytes <= 16, "{keys:?}");
+                first.push(*last);
+            }
+            assert_eq!(first, ["shift-i", "0", "spc", "spc", "t", "spc"]);
         }
     }
 

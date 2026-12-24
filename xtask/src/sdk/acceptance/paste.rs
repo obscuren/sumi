@@ -108,7 +108,9 @@ fn steps<'a>(shots: &'a Shots, saves: &'a [String]) -> Vec<Step<'a>> {
         Monitor("sendkey meta_l-ret"),
         terminal(shot),
         // On a red ground, so that a pixel tells when it is there.
-        Type("app install /sys/share/test/Edit.app && printf '\\033[2J\\033[H\\033[41msuminine\\033[0m\\n'\n"),
+        Type("app install /sys/share/test/Edit.app && printf '\\033[2J\\033[H\\033[41m"),
+        Type(COPIED),
+        Type("\\033[0m\\n'\n"),
         pixel(shot, 0xe17f6c, (110, 118), None),
     ]);
     steps.extend((0..12).map(|_| Monitor("mouse_move -110 -110")));
