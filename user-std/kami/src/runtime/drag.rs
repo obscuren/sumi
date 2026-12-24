@@ -1,4 +1,5 @@
 use super::*;
+use sumi_proto::window::{BUTTON, KEY, LocalInput};
 
 // Windowd authenticates the destination window. It does not disclose
 // coordinates to other clients or identify a widget inside that window.
@@ -55,14 +56,29 @@ pub(super) struct Source {
     pub(super) snapshot: DragText,
 }
 impl Source {
-    pub(super) fn press(scene: &Scene, x: i32, y: i32) -> Option<Self> {
+    /// What the last press of a batch may drag. The scene gets the batch after this.
+    pub(super) fn pressed(scene: &Scene, events: &[LocalInput]) -> Option<Self> {
+        // Match only the last gesture-producing press. A
+        // release already batched with it cannot start a drag.
+        let e = events
+            .iter()
+            .rev()
+            .find(|e| e.kind == BUTTON || e.kind == KEY && e.value == 1 && e.code < 0xe0)?;
+        if (e.kind, e.code, e.value, e.mods) != (BUTTON, 1, 1, 0) {
+            return None;
+        }
+        let (x, y) = e.position?;
+        Self::press(scene, x, y)
+    }
+    fn press(scene: &Scene, x: i32, y: i32) -> Option<Self> {
         // The scene gives such a press to the bar or divider, and the text stays.
         if scene.tree.on_bar(x, y) {
             return None;
         }
         let id = scene.tree.hit(x, y)?;
         let target = Target::new(scene, id)?;
-        let view = &scene.controls.views[&id];
+        // The padding of the root view belongs to the root of the tree, which has no view.
+        let view = scene.controls.views.get(&id)?;
         if view.kind != Kind::Canvas {
             return None;
         }
@@ -144,6 +160,23 @@ fn removal_is_bound_to_the_same_movable_range_and_window() {
     assert_eq!(rev.get(), 2);
     Source::press(&scene, 45, 10).unwrap().moved(&mut scene);
     assert_eq!(rev.get(), 0);
+}
+
+#[test]
+fn a_press_beside_the_root_view_starts_no_text_drag() {
+    let mut scene = Scene::new(|_| {
+        Drawing::new("source", |_, _| {})
+            .on_text_drag(
+                |_, _| DragText::new(1, "x".into(), DragOperation::Move, false),
+                |_| {},
+            )
+            .padding(8)
+    });
+    scene.update(150, 90, 1).unwrap();
+    assert!(Source::press(&scene, 8, 8).is_some());
+    for (x, y) in [(2, 2), (7, 40), (149, 89), (-1, 40), (40, 90)] {
+        assert!(Source::press(&scene, x, y).is_none());
+    }
 }
 
 #[test]

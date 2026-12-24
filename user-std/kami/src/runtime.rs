@@ -4,6 +4,8 @@ pub use background::Background;
 mod drag;
 #[cfg(test)]
 mod menu_input;
+#[cfg(test)]
+mod pointer_input;
 use super::*;
 use sumi_ui::Step;
 
@@ -957,21 +959,13 @@ mod guest {
                     self.focus = f.focused.then_some(f.epoch);
                 }
                 Wire::Input(_) | Wire::Ordered(_) => {
-                    use sumi_proto::window::{BUTTON, KEY, MOTION};
+                    use sumi_proto::window::{BUTTON, MOTION};
                     let Some((epoch, events)) = batch else { return };
                     if let Some((_, key)) = press {
                         self.cancel();
                         if self.focus == Some(epoch) && scene.popup.is_none() {
                             self.key = key;
-                            // Match only the last gesture-producing press. A
-                            // release already batched with it cannot start a drag.
-                            if let Some(e) = events.iter().rev().find(|e| {
-                                e.kind == BUTTON || e.kind == KEY && e.value == 1 && e.code < 0xe0
-                            }) && (e.kind, e.code, e.value, e.mods) == (BUTTON, 1, 1, 0)
-                                && let Some((x, y)) = e.position
-                            {
-                                self.drag = drag::Source::press(scene, x, y);
-                            }
+                            self.drag = drag::Source::pressed(scene, events);
                         }
                     } else if let Some(source) = &self.drag {
                         let released = events
