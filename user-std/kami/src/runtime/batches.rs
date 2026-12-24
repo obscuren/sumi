@@ -7,6 +7,7 @@ use sumi_proto::{
     window::{BUTTON, COMMIT_TEXT, KEY, LocalInput, MOTION, PREEDIT, SCROLL},
 };
 
+mod clicks;
 mod dialogs;
 mod linked;
 mod tables;
@@ -156,8 +157,8 @@ fn a_click_on_a_tool_bar_button_never_runs_another_command() {
                     receive(&mut scene, batches[1].clone());
                     let ran = log.take();
                     assert!(ran.iter().all(|run| *run == seen), "{what}: {ran:?}");
-                    // A rebuild between the two parts of a click always calls it off.
-                    if stays && (!held || batches[0].len() == 3) {
+                    // Another window between the two parts of a click does not matter.
+                    if stays {
                         assert_eq!(ran, [name], "{what}")
                     }
                 }

@@ -82,6 +82,9 @@ pub struct View {
     pub(crate) checked: bool,
     /// For a choice, where the app keeps the answer.
     pub(crate) group: u64,
+    /// Where the app keeps whether a box is ticked, or which choice or tab is the one.
+    pub(crate) ticked: Option<Binding<bool>>,
+    pub(crate) choice: Option<Binding<Id>>,
     pub(crate) default_button: bool,
     pub(crate) latched: bool,
     pub(crate) progress: u8,
@@ -140,6 +143,8 @@ impl View {
             kind,
             checked: false,
             group: 0,
+            ticked: None,
+            choice: None,
             default_button: false,
             latched: false,
             progress: 0,
@@ -188,6 +193,9 @@ impl View {
     /// or with another name. Give a key to each row that stands for something, such as the id of an
     /// order: without one, a click that comes just after the row went is for the next row, which is
     /// at its place by then.
+    ///
+    /// A button that gets another meaning needs another key. A click on "Stop" that becomes "Delete"
+    /// under one key while the mouse button is down deletes.
     pub fn key(mut self, id: Id) -> Self {
         self.key = Some(id);
         self
@@ -629,6 +637,7 @@ impl Checkbox {
     pub fn new(label: impl Into<String>, state: Binding<bool>) -> View {
         let mut v = View::new(Kind::Checkbox).label(label);
         v.checked = state.get();
+        v.ticked = Some(state.clone());
         v.click = Some(Box::new(move || state.set(!state.get())));
         v
     }
@@ -663,6 +672,7 @@ impl Radio {
         let mut v = View::new(Kind::Radio).label(label);
         v.checked = group.get() == choice;
         v.group = group.address();
+        v.choice = Some(group.clone());
         v.click = Some(Box::new(move || group.set(choice)));
         v
     }
@@ -881,7 +891,9 @@ impl Tab {
     /// ```
     pub fn new(id: Id, title: impl Into<String>, active: Binding<Id>) -> View {
         let open = active.get() == id;
+        let choice = Some(active.clone());
         let mut v = Button::new(title, move || active.set(id));
+        v.choice = choice;
         v.tab = Some(id);
         v.checked = open;
         v.key(id)

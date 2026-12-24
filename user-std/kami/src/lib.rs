@@ -348,7 +348,7 @@ impl Scene {
                         || self.controls.views.get(id).is_none_or(|old| !old.autofocus))
             });
             if let Some((&id, v)) = request {
-                match tree.focus(id) {
+                match tree.move_focus(id) {
                     // It has nothing to scroll or to divide yet. It asks again at each rebuild,
                     // so the view must not follow.
                     Err(_) if matches!(v.kind, Kind::Scroll | Kind::Split(_)) => (),
@@ -394,6 +394,7 @@ impl Scene {
             self.dirty = dirty;
             self.typed = false;
             self.popup = None;
+            self.end_lost_click();
         } else {
             // Something may have scrolled.
             self.tree.layout(w, h, scale, &self.env)?;

@@ -554,7 +554,6 @@ fn the_row_that_is_chosen_is_drawn_again() {
     let mut t = on_screen(1..=30, &s);
     let y = place(&t, 2);
     t.press(9, y);
-    // This layout ends the press of an element, but not that of a row.
     let same: Vec<Id> = (1..=30).collect();
     change(&mut t, false, &same, &s);
     show(&mut t, &s);

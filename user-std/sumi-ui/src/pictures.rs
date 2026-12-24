@@ -28,12 +28,28 @@ fn same(a: &Rows, b: &Rows) -> Rows {
         .filter_map(|(id, a)| Some((*id, rows(a, b.get(id)?))));
     both.collect()
 }
-/// A press on a row, from then to the release. Rows, places and pictures can change meanwhile.
+/// A press on an element, from then to the release. Rows, places and pictures can change meanwhile.
 #[derive(Clone, Copy)]
 pub(super) struct Press {
-    pub list: Id,
-    /// The row that a person saw there, and where.
-    row: Row,
+    pub on: Id,
+    pub kind: Kind,
+    /// Where the element was, or in a list the row.
+    pub place: Rect,
+    /// In a list, the row that a person saw there.
+    pub row: Option<Id>,
+    /// Whether it was on, see [`Node::is_on`].
+    on_then: Option<bool>,
+}
+impl Node {
+    /// Of a box, or of a button that can look pressed in, whether it is on. A click turns that over.
+    /// A choice or a tab always means the same: this one.
+    fn is_on(&self) -> Option<bool> {
+        match self.kind {
+            Kind::Checkbox => Some(self.checked),
+            Kind::Button if self.tab.is_none() => Some(self.latched),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Default)]
 pub(super) struct Pictures {
@@ -149,16 +165,41 @@ impl Tree {
         };
         there.then_some(row)
     }
-    /// Remember the row of a list that is pressed. It is not chosen before the release.
-    pub(super) fn press_row(&mut self, list: Id, x: i32, y: i32) {
-        let row = self.row_under(list, x, y);
-        self.pressed_row = row.map(|row| Press { list, row })
+    /// What to remember of a press on this element. The row of a list is not chosen before the
+    /// release.
+    pub(super) fn press_of(&self, id: Id, x: i32, y: i32) -> Press {
+        let n = &self.nodes[&id];
+        let list = matches!(n.kind, Kind::List | Kind::Menu);
+        let row = list.then(|| self.row_under(id, x, y)).flatten();
+        Press {
+            on: id,
+            kind: n.kind,
+            place: row.map_or(n.clip, |row| row.0),
+            row: row.map(|row| row.1),
+            on_then: n.is_on(),
+        }
+    }
+    /// Whether a press can still act: the element is there and takes input, and nobody else has turned
+    /// it on or off. If somebody has, a click would do the opposite of what the person wants.
+    pub(super) fn holds(&self, press: &Press) -> bool {
+        let same = |n: &Node| match press.row {
+            Some(_) => matches!(n.kind, Kind::List | Kind::Menu),
+            None => n.kind == press.kind && n.is_on() == press.on_then,
+        };
+        self.nodes.get(&press.on).is_some_and(same) && self.active(press.on)
+    }
+    /// Whether a box or a button that a click turns over is on. `None` for all others.
+    pub fn is_on(&self, id: Id) -> Option<bool> {
+        self.nodes.get(&id)?.is_on()
+    }
+    pub(super) fn is_pressed(&self, id: Id) -> bool {
+        self.pressed.is_some_and(|press| press.on == id)
     }
     /// Choose the pressed row, if the pointer is still where that was or is on it now.
     pub(super) fn release_row(&mut self, press: Press, x: i32, y: i32) -> Option<Id> {
-        let Press { list, row } = press;
-        let on_it = contains(row.0, x, y) || self.row_at(list, x, y) == Some(row.1);
-        if !on_it || !self.choose_row(list, row.1) {
+        let (list, row) = (press.on, press.row?);
+        let on_it = contains(press.place, x, y) || self.row_at(list, x, y) == Some(row);
+        if !on_it || !self.choose_row(list, row) {
             return None;
         }
         // The next layout brings it into view if it is cut off.

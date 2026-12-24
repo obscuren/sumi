@@ -349,9 +349,7 @@ pub struct Tree {
     last_field: Option<Id>,
     /// Which of the two had it later.
     field_later: bool,
-    pressed: Option<Id>,
-    /// These two are not in `pressed`, which a layout clears.
-    pressed_row: Option<pictures::Press>,
+    pressed: Option<pictures::Press>,
     drag: Option<scrollbar::Drag>,
     modal: Option<Id>,
     dirty: Option<Rect>,
@@ -390,7 +388,6 @@ impl Tree {
             last_field: None,
             field_later: false,
             pressed: None,
-            pressed_row: None,
             drag: None,
             modal: None,
             dirty: None,
@@ -449,7 +446,6 @@ impl Tree {
     fn invalidate(&mut self, id: Id) {
         self.stale(id);
         self.needs_layout = true;
-        self.pressed = None;
         self.mark(self.viewport);
     }
     fn mark(&mut self, r: Rect) {
@@ -513,6 +509,7 @@ impl Tree {
             if self.dragging() == Some(i) {
                 self.drag = None
             }
+            self.pressed.take_if(|press| press.on == i);
         }
         self.invalidate(p);
         Ok(())
@@ -546,7 +543,6 @@ impl Tree {
         if self.dragging().is_some_and(|id| !self.active(id)) {
             self.drag = None
         }
-        self.pressed = None;
     }
     pub fn show(&mut self, id: Id, visible: bool) -> Result<(), Error> {
         self.nodes.get_mut(&id).ok_or(Error::Identity)?.visible = visible;
@@ -594,6 +590,14 @@ impl Tree {
         self.column = None;
         self.remember_focus();
         self.mark(self.frame(id));
+        Ok(())
+    }
+    /// As [`focus`](Self::focus), if it is the app that wants this. A press on a button or a choice
+    /// goes on then, as the person has not let go of it.
+    pub fn move_focus(&mut self, id: Id) -> Result<(), Error> {
+        let press = self.pressed.filter(|press| press.row.is_none());
+        self.focus(id)?;
+        self.pressed = press;
         Ok(())
     }
     /// That the focus went to a private part is nobody's business, so the last one stays.
@@ -696,6 +700,9 @@ impl Tree {
         }
     }
     /// Press the element that a person saw at a point. It can be at another place by now.
+    ///
+    /// Until the release the window can change and be laid out anew. The press goes on as long as
+    /// this element is there and stands for the same, and with it how it looks.
     pub fn press_on(&mut self, mut id: Id, x: i32, y: i32) {
         self.reset();
         if !self.active(id) {
@@ -708,11 +715,27 @@ impl Tree {
             id = around.find(area).unwrap_or(id)
         }
         if self.focus(id).is_ok() {
-            self.pressed = Some(id);
-            if matches!(self.nodes[&id].kind, Kind::Menu | Kind::List) {
-                self.press_row(id, x, y)
-            }
+            self.pressed = Some(self.press_of(id, x, y))
         }
+    }
+    /// Whether a button that goes up at a point ends a click on this element, which was at `place`
+    /// when it was pressed. `on` is what the person sees at the point now. That has to be the element.
+    /// If it has moved, the point can also still be in `place`, but only if some of the element is in
+    /// view and nothing else that could be pressed has come there.
+    pub fn ends_click(&self, id: Id, on: Option<Id>, place: Rect, x: i32, y: i32) -> bool {
+        let in_view = |n: &Node| n.clip != EMPTY;
+        on == Some(id)
+            || contains(place, x, y)
+                && self.nodes.get(&id).is_some_and(in_view)
+                && self.is_free(x, y)
+    }
+    /// Whether a press at this point would be for no element. One that is disabled counts as one.
+    fn is_free(&self, x: i32, y: i32) -> bool {
+        let takes = |id| {
+            let n = &self.nodes[&id];
+            n.interactive_canvas || n.kind.focusable()
+        };
+        !self.needs_layout && self.bar_at(x, y).is_none() && !self.under(x, y).is_some_and(takes)
     }
     pub fn release(&mut self, x: i32, y: i32) -> Option<Id> {
         self.release_on(self.hit(x, y), x, y)
@@ -720,16 +743,14 @@ impl Tree {
     /// The button goes up over the element that a person saw at a point.
     pub fn release_on(&mut self, on: Option<Id>, x: i32, y: i32) -> Option<Id> {
         self.let_go();
-        let row = self.pressed_row.take();
-        let old = self.pressed.or(row.as_ref().map(|press| press.list))?;
+        let press = self.pressed?;
         self.reset();
-        if on != Some(old) {
-            return None;
-        }
-        let n = &self.nodes[&old];
-        match n.kind {
-            Kind::Button | Kind::MenuItem | Kind::Checkbox | Kind::Radio => self.activate(old),
-            Kind::List | Kind::Menu => self.release_row(row?, x, y),
+        match press.kind {
+            Kind::Button | Kind::MenuItem | Kind::Checkbox | Kind::Radio => {
+                let ends = self.ends_click(press.on, on, press.place, x, y);
+                (ends && self.holds(&press)).then(|| self.activate(press.on))?
+            }
+            Kind::List | Kind::Menu if on == Some(press.on) => self.release_row(press, x, y),
             _ => None,
         }
     }
@@ -763,9 +784,12 @@ impl Tree {
     }
     pub fn reset(&mut self) {
         self.cancel_preedit();
-        self.pressed_row = None;
-        if let Some(old) = self.pressed.take() {
-            self.mark(self.nodes[&old].clip)
+        self.unpress()
+    }
+    /// End a press without a release, as when the element stands for something else now.
+    pub fn unpress(&mut self) {
+        if let Some(press) = self.pressed.take() {
+            self.mark(self.nodes[&press.on].clip)
         }
     }
 }

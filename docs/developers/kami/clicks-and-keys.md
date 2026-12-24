@@ -15,6 +15,7 @@ sources:
   - user-std/kami/src/view.rs
   - user-std/kami/src/keys.rs
   - user-std/kami/src/runtime/batches.rs
+  - user-std/kami/src/runtime/batches/clicks.rs
   - user-std/kami/src/runtime/batches/dialogs.rs
   - user-std/kami/src/runtime/clipboard.rs
   - user-std/kami/src/runtime/clipboard/tests.rs
@@ -48,6 +49,22 @@ picture. Kami makes the window anew before each of them, if a state changed. So:
 - **A click is for the element that was at that point** before the first of these clicks and keys
   changed anything. If the element moved, it is pressed where it is now. If it is gone, nothing
   happens.
+- **A click counts, whatever your app changes while the button is down.** Your app can show each piece of an
+  answer as it comes, and "Stop" still works. The button has to be the same one at the release, in
+  the window and not disabled. If it has moved, the person can let go on it or where it was, unless
+  something else to press is there by then. Without a key, a button of another row with the same name
+  passes for it. So **a button that deletes needs a key**, see [Give each row a
+  key](#give-each-row-a-key). There are two exceptions: the click is lost if the person
+  or the desktop changes only the size of the window meanwhile. And a button for a command or with a
+  menu does nothing if the focus moves, also if your app moves it.
+- **A click never turns back a checkbox** that your app has set while the button was down. The box
+  stays as your app set it. The same goes for a button with `.pressed(...)`, also one for a command,
+  and for the name of a column if your app has changed the order by that column in `.sorted(...)`.
+  If a table has only `.on_sort(...)`, Kami does not know the order, and the click counts.
+- **A click on a checkbox, a radio button or a tab is for one `State`.** If it is bound to another
+  one by the release, such as that of the next order, nothing happens, with or without a key. So
+  keep each `State`, and do not make a new one whenever the window is built. A click during which
+  that happens is lost.
 - **A key is for what has the focus** when it is its turn, also if that has only just come. So a letter
   right after **Tab** or a click is in the field that they lead to.
 - **An accent is for the field where it was typed.** Alt+' and then "e" give "é". If the focus leaves
@@ -68,9 +85,14 @@ Kami has to know which element is the same one as before. With a `.key(...)` it 
 Without one it goes by the place, the kind and the label. All the "Delete" buttons of a list look
 the same then, and the second click is for the next order.
 
-So give a key to each row or group that stands for something. A key is a number (`u64`), such as
-the id of an order. If your things have only names, give each name a number when you first see
-it, and keep the two together. Do not take the place in the list: it changes.
+The same can happen during one click. Somebody presses "Delete" of order 1042, and before they let
+go that order leaves the list. Order 1043 moves up, with a "Delete" at the same place, and the
+release deletes 1043.
+
+So give a key to each row or group that stands for something, and always to one with a button that
+deletes. A key is a number (`u64`), such as the id of an order. If your things have only names, give
+each name a number when you first see it, and keep the two together. Do not take the place in the
+list: it changes.
 
 **A key does not guard against every double click.** It helps if the second click comes before
 Kami has updated the window. An ordinary double click is often slower. Then the next order is
@@ -123,6 +145,10 @@ Without `.key(number)` this test fails: only order 1044 is left.
 - An element with a key may change its label. A click on it still counts. If "Delete" becomes
   "Really delete?" under the same key, a fast double click confirms at once. So give the button
   that confirms another key.
+- **A button that gets another meaning needs another key.** "Stop (3 s)" may count down to "Stop
+  (2 s)" under one key, and a click that began before counts. If "Stop" becomes "Delete" under the
+  same key while the mouse button is down, the release deletes. Without a key, a button with another
+  name is another one, and that click does nothing.
 - The rows of a `FileTree` have ids for this, see [Keep the place](long-windows.md#keep-the-place),
   and those of a `Table` have [keys](table.md#a-table-that-works).
 
@@ -382,11 +408,14 @@ Two kinds of click do nothing either:
 ## Limits
 
 What this page promises about fast clicks holds for those that come together, before Kami updates
-the window. A click that comes later is for the button that is at that point by then:
+the window. A click whose press comes later is for the button that is at that point by then:
 
 - also if the button came there a moment before, as with an ordinary double click;
 - also if the picture that shows it there is still on the way. If there is no memory for the
   picture, this can last longer.
+
+Whether a checkbox or a button is on counts as it is when the press has its turn. If your app has
+just turned it on, and no picture has shown that yet, a click turns it off again.
 
 Only the rows of a `FileTree` or a `Table` go by the picture on the screen. So ask before you
 destroy something that cannot be brought back, or offer an undo.

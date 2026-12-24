@@ -150,7 +150,7 @@ at a random point would hit.
 ```mermaid
 flowchart TD
     A["build all views from the state"] --> B["make a new tree, with the old ids"]
-    B --> C["retain_controls: focus, scroll positions,<br/>carets, a held handle, a pressed row"]
+    B --> C["retain_controls: focus, scroll positions,<br/>carets, a held handle, a press"]
     C --> T["a row that the app has newly selected<br/>in a table: into view"]
     T --> D["the dragged places of splits"]
     D --> E["adopt: sizes and places"]

@@ -810,6 +810,13 @@ impl Tree {
         let at = t.places.iter().position(on_name)?;
         Some(Spot::Column(t.columns[at].key))
     }
+    /// Where the name of a column can be seen.
+    pub fn name_place(&self, id: Id, column: Id) -> Option<Rect> {
+        let n = self.nodes.get(&id)?;
+        let t = n.table.as_ref()?;
+        let at = t.columns.iter().position(|c| c.key == column)?;
+        Some(layout::clip(n.clip, n.head_place(*t.places.get(at)?)))
+    }
     /// How many whole rows of a table can be seen at once, and at least 1. A key for a page moves
     /// by one less, so that a row of the page before stays.
     pub fn rows_in_view(&self, id: Id) -> Option<usize> {

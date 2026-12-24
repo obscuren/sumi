@@ -1455,8 +1455,10 @@ The cursor plane is the VirtIO default since graphics Stage 1.5.5: the build add
 *Checked by:* host tests `cursor_is_explicit_and_never_uses_frame_or_handle_credit`, `invalid_or_old_updates_never_acquire_the_plane`, `upload_failure_waits_for_hide_before_software_fallback`, `loss_invalidates_queued_issued_and_blocked_credits_exactly_once`, `one_post_requires_a_current_selection_and_retires_as_one_operation`, `only_a_matching_upload_refusal_proves_a_hidden_pointer`, `loss_before_a_queued_console_switch_blocks_both_key_and_click`, `failed_pointer_publish_suppresses_input_until_output_withdrawal`, `legacy_watch_and_inactive_seats_never_offer_a_pointer`, `only_the_known_stale_reply_returns_pointer_credit_across_a_switch`, `a_copied_v4_image_requires_software_before_the_first_pointer`, `each_credit_can_progress_while_the_other_is_busy`, `failed_combined_offer_never_retries_an_irrevocable_frame_as_a_move`, `cursor_plane_follows_virtio_unless_software`, `machine_profiles`; the `SUMI_GRAPHICS_STRESS=cursor` and `cursor-fallback` boots on x86 TCG, ARM TCG and ARM HVF (host VNC observer for shape and colour, QEMU device trace for position, hide and zero transfers between two moves). **tested**
 
 **D7l. A click on a row is for the row that was on screen at the press, or for nothing.**
-This holds for the rows of a list and of a table. A weaker rule holds for
-buttons, the names of columns and other elements, see below.
+This holds for the rows of a list and of a table. Another rule holds for
+buttons, the names of columns and other elements, see below. A click on one
+of these acts once or not at all, whatever changes between its press and
+its release.
 The rows of a window can change before the new picture is on screen, and a
 picture can come between the press and the release. A click in a list, and
 the menu of the right button, are for the row that the person saw at that
@@ -1471,27 +1473,47 @@ does so at the release. Kami notes the row or the column that is at
 the point of each press before it handles any input of the batch, and finds
 it by its key. If it is not in the table at the press, or for the release
 at the release, nothing happens. A row goes by the picture on the screen,
-but the name of a column goes by the last layout. So like a button it is
-safe only within one batch. Whoever shows a table without Kami has to ask
+but the name of a column goes by the last layout. So like a button its press
+is safe only within one batch. Whoever shows a table without Kami has to ask
 `table_at` before `press`: **convention**.
-A button or another element is safe only within one batch. That is the
+The press on a button or another element is safe only within one batch. That is the
 input that Kami takes in before it draws again. A press is for the element
 that was at the point before the first input of the batch, wherever it is
 by then, or for nothing if it is gone or behind a dialog that has opened
 since (D7p). Without a key, another element with
-the same place, kind and label counts as the same one. In a later batch a
+the same place, kind and label counts as the same one. A checkbox, a radio
+button, a tab, a list, a table or a split is another one if it is bound to
+another state, also with a key. In a later batch a
 press is for what is at the point by then, also while the new picture is
 not on screen yet. That can take long if there is no memory for the
 picture. One exception: a press in a batch that had to wait for the clipboard
 (D7s) is for the element that was at the point, or the row that was on screen,
 when the batch came, or for nothing if that is gone.
+The window can change between that press and the release, in one batch or in
+many. A click on a button, a checkbox, a radio button, a tab or the name of a
+column acts at the release if it is still the same element, shown, enabled
+and not behind a dialog. If the size of the window changes and nothing
+else does, that calls the click off. The same means what it means for a press: with a key
+the label may change. So an app must give a button with another meaning
+another key: **convention**. The pointer has to be on the element, or where
+that was at the press while nothing else that can be pressed is there and
+some of the element is in view. A checkbox, or a button that shows whether
+something is on, does nothing if the app or a key has turned it over
+since the press, and the name of a column does nothing if the order by that
+column in `sorted` is another one. A button for a command or with a menu does
+nothing if the focus has moved, by the person or the app, as the command is for
+what has the focus. What looks pressed is what a release can still act on. A press
+that has ended does not come back.
 *Why:* a person must not select or open a row that they did not see, as
-what they do next, such as deleting, is for the selected one.
-*Where:* `Tree::row_at`, `picture_ended`, `press_row` and `release_row`
-user-std/sumi-ui/src/pictures.rs; `Tree::table_at` table.rs beside it; in
+what they do next, such as deleting, is for the selected one. And "Stop"
+must work while the app writes, but never do what the person did not press.
+*Where:* `Tree::row_at`, `picture_ended`, `press_of`, `holds` and
+`release_row` user-std/sumi-ui/src/pictures.rs; `Tree::ends_click` and
+`release_on` lib.rs beside it; `Tree::table_at` table.rs beside it; in
 Kami `draw` user-std/kami/src/runtime/draw.rs and `picture` auxiliary.rs
 beside it, the run loop user-std/kami/src/runtime.rs that calls `picture`,
-`Scene::look`, `there` and `hold` user-std/kami/src/seen.rs,
+`Scene::look`, `there`, `hold`, `holds`, `ends` and `end_lost_click`
+user-std/kami/src/seen.rs,
 `Scene::button` and `renew` menu.rs beside it, `Scene::press_row`
 tables.rs beside it, and `Scene::look_at` and `dispatch_seen` in the
 runtime.rs named before, with `Tree::look_at` pictures.rs. See
@@ -1512,7 +1534,20 @@ runtime/batches/tables.rs beside it, `a_press_on_a_row_is_for_the_one_that_was_s
 `a_range_goes_to_the_row_that_was_seen`,
 `a_press_on_a_name_is_for_the_column_that_was_seen`,
 `a_row_or_a_name_that_is_not_there_at_the_press_is_not_held` and
-`a_release_leaves_only_the_row_that_was_seen`. **tested**; no test runs
+`a_release_leaves_only_the_row_that_was_seen`. For the time between press
+and release `a_click_acts_by_the_rule_whatever_changes`,
+`a_click_counts_whatever_changes_beside_it`,
+`a_click_is_for_nothing_where_something_else_to_press_is_now`,
+`a_click_on_what_is_gone_or_behind_a_dialog_is_for_nothing`,
+`a_click_never_turns_off_what_the_person_saw_off`,
+`a_command_button_never_turns_back_what_was_turned_meanwhile`,
+`a_click_on_a_name_is_for_the_order_that_was_seen`,
+`a_command_button_does_nothing_if_the_focus_moves`,
+`a_box_or_a_choice_of_another_order_is_not_the_one_that_was_pressed`,
+`a_button_with_a_menu_opens_it_where_the_button_is_now` and
+`what_is_pressed_looks_so_until_it_can_not_act` in
+runtime/batches/clicks.rs, and user-std/sumi-ui/src/tests/presses.rs.
+**tested**; no test runs
 the lines of the run loop that pass on what became of a picture.
 
 **D7m. Only the session broker gets a list of the windows, and only while the window it asks for is in front.**

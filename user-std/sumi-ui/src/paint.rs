@@ -212,7 +212,7 @@ impl Tree {
                     Kind::Checkbox | Kind::Radio => {
                         let x = r.x + s.locale.leading(r.w, 14, 0) as i32;
                         let top = r.y + r.h as i32 / 2 - 7;
-                        let paper = rgb(if active && self.pressed == Some(id) {
+                        let paper = rgb(if active && self.is_pressed(id) {
                             theme.pressed
                         } else {
                             theme.paper
@@ -284,7 +284,7 @@ impl Tree {
                         let w = width(&n.label)? as u32;
                         let mut x = n.text_x(w, s.locale.rtl());
                         if n.kind != Kind::Label {
-                            let down = n.latched || self.pressed == Some(id) && active;
+                            let down = n.latched || self.is_pressed(id) && active;
                             let r = if n.default_button {
                                 c.outline(r, rgb(theme.outline));
                                 Rect::new(

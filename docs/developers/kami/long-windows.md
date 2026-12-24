@@ -224,7 +224,7 @@ You need no code for any of this.
 
 Two more cases in which a click on a row selects nothing:
 
-- Only the size of the window changed between the press and the release. That cancels the click.
+- Only the size of the window changed between the press and the release. That cancels any click.
 - The desktop dropped a picture, as it can when the window gets another size. Until the next one
   is on the screen, Kami does not know which of the two the person sees. So a click counts only
   where both have the same row.

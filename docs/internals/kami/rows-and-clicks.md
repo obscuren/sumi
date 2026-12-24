@@ -16,6 +16,7 @@ sources:
   - user-std/sumi-ui/src/edit.rs
   - user-std/sumi-ui/src/lib.rs
   - user-std/sumi-ui/src/tests/pictures.rs
+  - user-std/sumi-ui/src/tests/presses.rs
   - user-std/sumi-ui/src/tests/table.rs
   - user-std/sumi-ui/src/tests/scrolling.rs
   - user-std/kami/src/lib.rs
@@ -27,6 +28,7 @@ sources:
   - user-std/kami/src/runtime.rs
   - user-std/kami/src/runtime/auxiliary.rs
   - user-std/kami/src/runtime/batches.rs
+  - user-std/kami/src/runtime/batches/clicks.rs
   - user-std/kami/src/runtime/batches/dialogs.rs
   - user-std/kami/src/runtime/batches/linked.rs
   - user-std/kami/src/runtime/batches/tables.rs
@@ -151,7 +153,7 @@ If the very first picture is dropped, there is none before it, and it counts its
 
 They are two events, and new rows or a new picture can come between them.
 
-**In a list with the left button** the press remembers the row and its place (`press_row`).
+**In a list with the left button** the press remembers the row and its place (`press_of`).
 The release chooses that row if it still exists and the pointer is still on the list, and
 there at the old place or on the row where it is now (`release_row`). If not, no row is chosen,
 and keys go on from the one before.
@@ -168,9 +170,66 @@ new picture before the release changes nothing. There is one exception: without 
 them. The release then makes it the only one, if that row still exists and the pointer never was
 more than 4 pixels away.
 
-**The name of a column** counts at the release, if the pointer is on the same name as at the press
-and the rows can be sorted by it both times. A column goes by its key, like a row. So hiding the
-column beside it, or moving it, does not make the press one for another column.
+**On a button, a checkbox, a radio button, a tab or the name of a column** the click acts at the
+release, and once. A button for a command or with a menu is one of these too. The window can change
+in between as often as it likes, such as with each piece of an answer that streams in. If the
+size of the window changes and nothing else does, that [calls the click off](#failure). Otherwise the
+release acts if all of this is so (`Scene::holds`, `Scene::ends`):
+
+- **It is the same element**, by the rule of `Element::is` [below](#several-inputs-before-the-next-picture),
+  and it can be used: it is shown, not disabled, and no dialog is in front of it.
+- **Nobody else has turned it on or off.** A click turns a checkbox over. If the app or a key did
+  that during the press, the box is already as the person wanted it, and a click would undo it. The
+  same goes for a button that the app shows pressed, also one for a command, and for the name of a
+  column: if the rows go up, down or not at all by this column since the press, the click does
+  nothing. Kami knows that only from `.sorted(...)`. A table that has only `.on_sort(...)` keeps its
+  order to itself, and a click counts. A radio button and a tab always mean "this one", and a button
+  with a menu only opens that, so for them it does not matter.
+- **For a command or a menu, the focus is where it was** at the press. A command is for what has
+  the focus. If the person or the app has moved that, the command would be for something else, so
+  the press is over.
+- **The pointer is on it**, wherever it is now. Or the pointer is still where the element was at the
+  press, some of the element is in view, and nothing else that can be pressed has come there. A
+  disabled button and a scroll bar count as something else, a text does not (`Tree::ends_click`).
+
+A column goes by its key, like a row, and the rows have to be sortable by it both times. So hiding
+the column beside it, or moving it, does not make the press one for another column.
+
+What this compares with is the window in which the press had its turn. So two quick clicks on a
+checkbox turn it over twice, also in one batch.
+
+What is pressed looks pressed until then, also in a new window (`Press`, `Tree::holds`). Once it is
+another element, disabled, behind a dialog or turned over, the press is over. It does not come back
+if the element, the column or the order does (`Scene::end_lost_click`). The press also ends if the window is hidden or loses
+the focus, if the person presses another button of the mouse, and at a press after a release that
+never came. On a button or a choice it ends too if the person moves the focus by a key. If the app
+moves the focus, it goes on, but not for a command or a menu.
+
+**The key decides what the same button is.** With a key the name may change, so "Stop (3 s)" can
+count down under the pointer. But a "Stop" that becomes "Delete" under the same key acts too, and
+deletes. A button that gets another meaning has to get [another
+key](../../developers/kami/clicks-and-keys.md#give-each-row-a-key).
+
+**All that can be pressed**, with the first button of the mouse if nothing else is said:
+
+| What | It acts | It does nothing if |
+| --- | --- | --- |
+| Button, checkbox | At the release | It is another one, disabled, behind a dialog or turned over by then, or the pointer is on something else |
+| Radio button, tab | At the release | The same, but it acts also if it was turned over |
+| Button for a command (`Button::command`) | At the release | The same as for a button, or the focus has moved |
+| Button with a menu (`Button::menu`) | Opens the menu at the release, below where the button is then | The same as for a command, but it does not matter whether the app shows it pressed |
+| Name of a column | At the release | The same as for a button. The order by this column is what can be turned over |
+| Name in a menu bar (`MenuBar::item`) | Opens the menu at the release | It is another one, the focus has moved, or the pointer is not on it. Where it was does not count |
+| Row of an open menu | At the release | The pointer is not on the row that was pressed. A new window closes the menu |
+| Row of a list | At the release | The row is gone, or the pointer has left the list, or it is neither on the row nor where that was |
+| Row of a table | At the press. One of several selected rows becomes the only one at the release | The row is gone. At the release also if the pointer was more than 4 pixels away, or is not on the table |
+| Field | At the press: the focus and the caret | It is another one, or behind a dialog |
+| Drawing with `.on_point(...)` | At the press | The same |
+| Text to drag out of a drawing (`.on_text_drag(...)`) | The drag begins at the press | A scroll bar or a divider is there, a menu is open or a modifier key is held. It ends if the focus moves |
+| Scroll bar, divider | At the press, and it follows the pointer | It is another one, or not at that point any more |
+| Anything with a menu, by the right button | At the release | It or the row is gone, or the pointer has left it or was more than 4 pixels away |
+
+Texts, pictures and progress bars take no press. Only a scroll area around them gets the focus.
 
 Which row or column it is, `Tree::table_at` says. It uses `row_at`, so it names the row on screen.
 For a name it goes by the layout. Kami asks it before it does anything with the press
@@ -212,9 +271,11 @@ focus when it is their turn, also if that has only just come.
 | Any | It has the same id: the same parent, the same kind, and the same key or, without one, the same place among the children |
 | One without a key | Its label is the same too |
 | A button for a command (`Button::command`) | It stands for the same command, also if it has a key |
-| A list, a table or a split | It is bound to the same state |
+| A checkbox, a radio button, a tab, a list, a table or a split | It is bound to the same state, also if it has a key |
 
 So without a key, a button that took the place of another one with the same label passes for it.
+What its handler does Kami cannot compare, nor for what `.pressed(...)` stands. An app that makes new
+states at each change of the window loses the clicks during which that happens.
 An app that shows a "Delete" for each order [gives each row a
 key](../../developers/kami/clicks-and-keys.md#give-each-row-a-key).
 
@@ -490,8 +551,10 @@ nothing. `a_click_counts_if_a_picture_comes_between_press_and_release` and
 - **A click after a dropped picture** can be lost where rows moved. The person has to click
   again. Kami paints anew after `Discarded`, so there is a next picture.
 - **Another size of the window.** If only the size changes between the press and the release,
-  the click is cancelled (`Scene::interrupt`). If a state changed as well, there is a new tree,
-  and that keeps the press.
+  the click is cancelled (`Scene::interrupt`), on a row and on a button. If a state changed as well,
+  there is a new tree, and that keeps the press.
+- **An app that uses `sumi-ui` without Kami** and calls `show`, `enable` or `modal` on its tree ends
+  a press with that, on whichever element.
 - **Rows that change after all.** If an app changes the rows that it gave to a table, the table
   may show or select wrong ones. Nothing else in the window suffers
   (`rows_that_are_wrong_do_no_harm`).
@@ -517,12 +580,17 @@ The first five are [invariant D7l](../../invariants.md). The others name theirs,
 
 | Rule | Held by | Checked by |
 | --- | --- | --- |
-| A click in a list chooses the row that the person saw at the press, or nothing | `Tree::row_at`, `press_row`, `release_row` | `a_click_in_a_list_is_for_the_row_on_screen`, `a_click_counts_if_a_picture_comes_between_press_and_release`, `a_click_is_for_nothing_where_the_list_was_not_on_screen` |
+| A click in a list chooses the row that the person saw at the press, or nothing | `Tree::row_at`, `press_of`, `release_row` | `a_click_in_a_list_is_for_the_row_on_screen`, `a_click_counts_if_a_picture_comes_between_press_and_release`, `a_click_is_for_nothing_where_the_list_was_not_on_screen` |
 | A menu of the right button is for that row too, and opens only if it is there and selected | `Scene::hold`, `Scene::button`, `Scene::has_item` | `a_click_in_a_list_is_for_the_row_on_screen` in Kami, `a_menu_opens_only_for_a_row_that_is_still_there_and_selected`, `what_the_app_does_at_a_right_click_can_take_the_row_away` |
 | After a dropped picture only a row that did not move counts | `Tree::picture_ended`, `same` | `after_a_drop_only_a_row_that_did_not_move_is_sure` |
 | A press in a table is for the row that the person saw, or for nothing. Without Kami this is a convention | `Tree::table_at`, `Scene::look`, `Scene::press_row` | `a_click_in_a_table_is_for_the_row_on_screen_too`, `a_press_on_a_row_is_for_the_one_that_was_seen`, `a_range_goes_to_the_row_that_was_seen`, `a_release_leaves_only_the_row_that_was_seen` |
 | In one batch a press on the name of a column is for the one that was there before the first input, or for nothing | `Scene::look`, `Scene::hold` | `a_press_on_a_name_is_for_the_column_that_was_seen`, `a_row_or_a_name_that_is_not_there_at_the_press_is_not_held` |
 | What is selected in a table is in the table ([D7r](../../invariants.md)) | `Scene::drop_gone_rows` | `rows_that_go_are_not_selected_any_more`, `rows_that_go_with_a_selected_one_are_not_selected_any_more`, `an_app_that_selects_a_row_that_is_gone_again_and_again_does_not_hang`, `linked_tables_give_the_app_no_row_that_is_gone` |
+| A click on a button, a choice, a tab or the name of a column acts once, whatever changes beside it ([D7l](../../invariants.md)) | `Tree::ends_click`, `Scene::ends`, `Scene::holds` | `a_click_counts_whatever_changes_beside_it`, `a_click_counts_where_it_was_and_where_it_is`, `a_click_counts_after_a_layout_and_in_the_next_tree`, `a_button_with_a_menu_opens_it_where_the_button_is_now` |
+| It does nothing if that is gone, disabled or behind a dialog, or if something else to press is there now | `Scene::there`, `Tree::ends_click` | `a_click_on_what_is_gone_or_behind_a_dialog_is_for_nothing`, `a_click_is_for_nothing_where_something_else_to_press_is_now`, `a_box_or_a_choice_of_another_order_is_not_the_one_that_was_pressed`, `a_button_with_another_name_is_the_same_one_only_with_a_key` |
+| It never turns back what the app or a key has turned over | `Scene::holds`, `Tree::holds` | `a_click_never_turns_off_what_the_person_saw_off`, `a_command_button_never_turns_back_what_was_turned_meanwhile`, `a_click_on_a_name_is_for_the_order_that_was_seen`, `a_click_does_not_turn_back_what_was_turned_meanwhile` |
+| A command or a menu is for what had the focus at the press | `Scene::holds` | `a_command_button_does_nothing_if_the_focus_moves` |
+| What looks pressed can still act | `Tree::holds`, `Scene::end_lost_click` | `what_is_pressed_looks_so_until_it_can_not_act`, `a_press_without_a_release_ends_at_the_next_one` |
 | The keys go on at the place of a row that went | `Table::gap_after` | `the_keys_go_on_where_the_last_row_was`, `the_view_stays_when_the_row_of_the_lead_goes` |
 | In one batch a press is for the element that was there before the first input, or for nothing ([D7l](../../invariants.md)) | `Scene::look`, `Scene::there` | `a_click_is_for_the_element_that_was_seen`, `a_press_on_what_has_gone_does_nothing`, `a_new_state_is_not_the_one_that_was_seen` |
 | Fast input does the same as slow input | `Scene::renew`, `Scene::button` | `fast_input_does_the_same_as_slow_input` |
@@ -549,6 +617,11 @@ after a picture. Some of its windows have one or two dialogs, or a table. It lea
 that opens another one during typing. A click there seldom meets a table that has just changed. So
 `fast_keys_in_a_table_do_the_same_as_slow_ones` and the other tests in `batches/tables.rs` do
 that.
+
+`a_click_acts_by_the_rule_whatever_changes` presses and releases at random in windows whose lines
+come, go, move, get other names or are disabled in between, with and without keys. A small model of
+the rule above says what each release has to do. Tables, tabs and dialogs that answer something are
+not in it.
 
 `a_slow_desktop_does_the_same_as_a_quick_one` does the like for the clipboard. It gives the same
 random keys, clicks, drags, copies and pastes to a window with a slow desktop and to one that never
@@ -628,6 +701,10 @@ cargo run --release --manifest-path user-std/Cargo.toml -p kami --example keypre
   picture is on its way.
 - **Look it up again at the release.** Then a picture that comes between press and release
   changes the row under the pointer, and the click is lost or is for another one.
+- **End the press of a button when the window changes.** Kami did this. In an app that shows
+  each piece of an answer as it comes, a click on "Stop" was lost if a piece came during it.
+- **Let a button act at the press.** Then nothing can come in between. But a person could not
+  change their mind any more by moving away before they let go.
 - **Let a dropped picture count as never shown.** It can have been on screen, and then the click
   would be for a row that the person did not see.
 - **Give a click to the handler of the picture on screen.** That handler has old values. Whoever
@@ -646,7 +723,8 @@ in the layout, and a third state came on screen before the release. This works b
 tree keeps what each picture showed, and because rows go by their ids. Where the tree cannot
 know what was on screen, a click is for nothing. Other elements have no such memory. For them
 Kami notes what is at each point before a batch changes anything, and runs each input on the
-newest window. What comes after a copy, a cut or a paste waits for the desktop's answer, with a note
+newest window. A press on one of them goes on through any new window, as long as it is the same
+element. What comes after a copy, a cut or a paste waits for the desktop's answer, with a note
 of what was on the screen.
 
 For a table the same goes for what is selected: a row that is gone is not selected.
@@ -656,8 +734,8 @@ For a table the same goes for what is selected: a row that is gone is not select
 `Scene::look` in `seen.rs`, `Scene::button` and `Scene::renew` in `menu.rs`, and `tables.rs`, all
 in `user-std/kami/src/`.
 
-**Evidence.** The host tests in `pictures.rs`, `table.rs` and `scrolling.rs` of
-`user-std/sumi-ui/src/tests/`, in `pointer_input.rs`, `batches.rs`, `batches/tables.rs`,
+**Evidence.** The host tests in `pictures.rs`, `presses.rs`, `table.rs` and `scrolling.rs` of
+`user-std/sumi-ui/src/tests/`, in `pointer_input.rs`, `batches.rs`, `batches/clicks.rs`, `batches/tables.rs`,
 `clipboard/tests.rs`, `clipboard/tests/typing.rs` and `draw.rs` of `user-std/kami/src/runtime/`, and in
 `user-std/kami/tests/tables.rs`.
 

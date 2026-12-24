@@ -84,20 +84,14 @@ belong in a `FileTree` or a [`Table`](table.md). Then let `each` add a row.
 
 ## What you can rely on
 
-- **One job at a time.** Kami asks for the next one only after the end of this one. In the example,
-  pressing the button with **Space** during the work reads the manual once more after it.
+- **One job at a time.** Kami asks for the next one only after the end of this one. In the example a
+  second click during the work is not lost: the manual is read once more after it.
 - **The window goes on.** After at most 8 pieces it is painted and gets its input, however quick the
-  work is. But [a click can be lost](#a-click-while-pieces-come).
+  work is. A click counts also if a piece comes between the press and the release of the mouse button,
+  as long as [the same button](clicks-and-keys.md) is still there.
 - **Pieces do not pile up.** At most 32 wait. Then `send` waits until there is room.
 - **If the thread cannot start,** `done` gets `false` and there are no pieces, and `complete` gets
   `None`. Tell the person.
-
-### A click while pieces come
-
-This is a fault of Kami, and it is being fixed. If the window changes between the press and the release
-of the mouse button, a click on a button or a checkbox does nothing. A piece that changes a `State` is
-such a change. So in the example a click during the work is often lost. A row of a list can be chosen,
-and keys work: **Tab** to the button, then **Space**.
 
 ## What you have to do yourself
 
@@ -105,8 +99,7 @@ and keys work: **Tab** to the button, then **Space**.
   closures on the UI thread is called after that.
 - **Work that sends nothing does not hear of the close.** That goes for work that waits for something
   else, and for `Background::new`. Kami has no call to stop a job either. To let a person do that,
-  share an `Arc<AtomicBool>` with the work and look at it there. A button that sets it is subject to
-  [the same fault](#a-click-while-pieces-come), so give the command a key as well.
+  share an `Arc<AtomicBool>` with the work and look at it there.
 - **Give the work what it needs.** It cannot use a `State`, as that belongs to the UI thread. The
   compiler tells you. Copy the values out in `on_background`.
 - **Look whether the result still fits.** The person can have opened another document in the
