@@ -86,6 +86,13 @@ struct Live {
     timing: Option<FrameTiming>,
 }
 impl Live {
+    fn standing(&self) -> crate::observe::Standing {
+        crate::observe::Standing {
+            focused: self.focused,
+            mapped: self.mapped,
+            lost: self.lost,
+        }
+    }
     fn configure(&mut self, g: Geometry) -> Result<(), Error> {
         let old = self.state.geometry.content;
         let r = g.content;
@@ -445,7 +452,7 @@ impl Client {
             desk.drag_refused(s.state.id, q, now);
             return Err(sumi_proto::UNAVAILABLE);
         }
-        if !s.focused || !s.mapped || s.lost || desk.suspended || !desk.focused(s.state.id) {
+        if !desk.active(s.state.id, s.standing()) {
             return Err(sumi_proto::UNAVAILABLE);
         }
         if q.purpose == sumi_proto::window::admission::Purpose::Active {
@@ -464,7 +471,7 @@ impl Client {
         q: sumi_proto::app::permissions::Request,
     ) -> Result<(), Status> {
         let s = self.live.as_mut().ok_or(sumi_proto::UNAVAILABLE)?;
-        if !s.focused || !s.mapped || s.lost || desk.suspended || !desk.focused(s.state.id) {
+        if !desk.active(s.state.id, s.standing()) {
             return Err(sumi_proto::UNAVAILABLE);
         }
         s.keyboard.consume(
@@ -517,6 +524,10 @@ impl Client {
         }
         self.saved = Some(saved);
         Ok(())
+    }
+    /// None before the client makes its window.
+    pub fn standing(&self) -> Option<crate::observe::Standing> {
+        self.live.as_ref().map(Live::standing)
     }
     pub fn mapped(&self) -> bool {
         self.live.as_ref().is_some_and(|s| s.mapped)

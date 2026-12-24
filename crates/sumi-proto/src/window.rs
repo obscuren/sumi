@@ -233,6 +233,7 @@ pub mod placement;
 pub mod desktop;
 pub mod direct;
 pub mod fixture;
+pub mod listing;
 
 pub const MAJOR: u16 = 1;
 pub const MINOR: u16 = 0;

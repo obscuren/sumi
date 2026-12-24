@@ -3,7 +3,8 @@
 use super::*;
 mod placement;
 use sumi_proto::app::consent as rights;
-use sumi_proto::window::desktop;
+use sumi_proto::window::{desktop, listing};
+use windowd::observe::Asker;
 pub(crate) struct Dispatch<'a> {
     pub layout: &'a AttachedDesktop,
     pub hub: &'a mut Hub,
@@ -45,6 +46,32 @@ impl Dispatch<'_> {
             return Err(BAD_MESSAGE);
         }
         Ok(())
+    }
+    fn list(&self, conn: u64, h: Header, b: &[u8], info: &MsgInfo) -> Result<Reply, Status> {
+        if h.txid == 0 || h.status != OK || h.flags != 0 || info.handles != 0 {
+            return Err(BAD_MESSAGE);
+        }
+        // Refuses anything but 52 bytes.
+        let binding = Binding::decode(b)?;
+        let lease = self
+            .hub
+            .slots
+            .iter()
+            .find(|s| s.owner == conn && s.binding == binding)
+            .map(|s| Asker {
+                binding: s.binding,
+                live: s.client.is_some(),
+                window: s.client.as_ref().and_then(|c| c.standing()),
+                scoped: s.scope.is_some(),
+                component: s.component.is_some(),
+                direct: s.direct,
+            });
+        let rows = self
+            .desk
+            .answer_list(self.hub.brokers.get(&conn), &info.stamp, lease)?;
+        let mut reply = Reply::status(&h, OK);
+        listing::encode(&h.reply(OK), &rows, &mut reply.bytes)?;
+        Ok(reply)
     }
     fn scope(&mut self, conn: u64, h: Header, b: &[u8], info: &MsgInfo) -> Result<(), Status> {
         if h.txid == 0
@@ -142,6 +169,17 @@ impl Handler for Dispatch<'_> {
             }
             return (h.txid != 0).then(|| {
                 self.placement(conn, h, b, info)
+                    .unwrap_or_else(|e| Reply::status(&h, e))
+            });
+        }
+        if let Ok(h) = Header::decode(b)
+            && h.ordinal == listing::LIST
+        {
+            for &end in handles {
+                let _ = handle_close(end);
+            }
+            return (h.txid != 0).then(|| {
+                self.list(conn, h, b, info)
                     .unwrap_or_else(|e| Reply::status(&h, e))
             });
         }

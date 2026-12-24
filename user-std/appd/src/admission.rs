@@ -11,7 +11,13 @@ fn raw(h: &OwnedHandle) -> Handle {
     Handle(h.as_raw_handle())
 }
 use std::os::sumi::handle::OwnedHandle;
-use sumi_proto::{Header, OK, Stamp, kind, window::admission::*};
+use sumi_proto::{
+    ACCESS_DENIED, Header, OK, Stamp, Status, from_error, kind,
+    window::{
+        admission::*,
+        listing::{self, Row},
+    },
+};
 use sumi_rt::{Error, Handle, call, ns};
 
 pub struct Lease {
@@ -183,6 +189,28 @@ impl Lease {
             return Err(Error::AccessDenied);
         }
         Placement::decode(&bytes[16..]).map_err(|_| Error::Invalid)
+    }
+    /// The windows of the lease's user but this lease's own, the front one
+    /// first. The titles are text from the programs. `UNAVAILABLE` says not
+    /// now: this lease's window is not the active one, or the desktop is not on
+    /// the screen. Another status is a refusal for good, or the call itself
+    /// failed (`TimedOut`, `ShouldWait`).
+    pub fn windows(&self, until: u64) -> Result<Vec<Row>, Status> {
+        let mut req = self.binding.encode(Header::new(listing::LIST));
+        let mut bytes = [0; listing::SIZE];
+        let info = call(
+            raw(&self.connection),
+            &mut req,
+            &[],
+            &mut bytes,
+            &mut [],
+            until,
+        )
+        .map_err(from_error)?;
+        if info.stamp != self.server || info.handles != 0 {
+            return Err(ACCESS_DENIED);
+        }
+        listing::decode(&bytes[..info.bytes as usize])
     }
     pub fn restore(&self, p: crate::checkpoint::Placement, until: u64) -> Result<(), Error> {
         use sumi_proto::window::placement::{RESTORE, SIZE};
