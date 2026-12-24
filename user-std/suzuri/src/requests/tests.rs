@@ -14,7 +14,7 @@ use sumi_proto::{
     window::*,
 };
 use sumi_term::modes::Modes;
-use sumi_window::hold::{LIMIT_NS, MAX_KEYS};
+use sumi_window::hold::{LIMIT_NS, LOOK_NS, MAX_KEYS, is_press};
 
 const V: u16 = 0x19;
 const ENTER: u16 = 0x28;
@@ -119,8 +119,8 @@ impl Rig {
                 self.lent.as_mut().unwrap().push(b.events);
                 self.action = None;
             }
-            Input::Batch(b) => {
-                let news = self.drag.input(&b.events);
+            Input::Batch(mut b) => {
+                let news = self.drag.input(&mut b.events, &mut b.edits);
                 self.tell(news);
                 let (out, action) =
                     self.pane
@@ -150,9 +150,13 @@ impl Rig {
                     }
                     _ => return,
                 };
-                let text = (purpose == Purpose::Copy)
-                    .then(|| self.pane.selected(&self.term))
-                    .flatten();
+                let mut text = None;
+                if purpose == Purpose::Copy {
+                    text = self.pane.selected(&self.term);
+                    if text.is_none() {
+                        return;
+                    }
+                }
                 let r = self.requests.ask(purpose, g, text, self.now);
                 self.request(r);
             }
@@ -186,7 +190,7 @@ impl Rig {
     }
     /// The terminal has said that it is ready for the log-out, or that is called off.
     fn freeze(&mut self, on: bool) {
-        assert!(self.requests.freeze(on, self.now));
+        assert!(self.requests.freeze(on));
         self.turn();
         let rest = self.drag.cancel();
         self.tell(rest);
@@ -216,7 +220,7 @@ impl Rig {
             })
         });
         let edits = edits.collect();
-        let press = events.iter().any(|e| e.value == 1 && e.kind != MOTION);
+        let press = events.iter().any(is_press);
         self.requests.push(Input::Batch(OrderedInput {
             epoch: self.focus,
             events,
@@ -437,8 +441,8 @@ fn what_was_typed_behind_a_lost_paste_is_left_out_whatever_the_reason() {
             assert_eq!(r.requests.deadline(), u64::MAX, "{name}");
             assert!(r.requests.news() && !r.requests.news(), "{name}: once");
             assert_eq!(r.sent.len(), 1, "{name}");
-            // What is typed now is as always, Ctrl+C too.
-            r.now += 1;
+            // What is typed once they have seen it is as always, Ctrl+C too.
+            r.now += LOOK_NS;
             r.press(6, CTRL);
             r.press(7, 0);
             r.press(ENTER, 0);
@@ -493,6 +497,7 @@ fn a_key_is_left_out_up_to_the_moment_of_the_loss() {
     r.answer(None);
     // `answer` lets the time go on by one.
     let lost = r.now - 1;
+    let seen = lost + LOOK_NS;
     // Typed before the loss, and still on the way then. One batch has both sides
     // of that moment, and a letter keeps its own key.
     let letter = |index, text: &str| Edit {
@@ -506,9 +511,9 @@ fn a_key_is_left_out_up_to_the_moment_of_the_loss() {
             key(lost - 1, 4),
             key(lost, 5),
             key(lost, ENTER),
-            key(lost + 1, 6),
-            key(lost + 2, ENTER),
-            key(lost + 3, 7),
+            key(seen, 6),
+            key(seen + 1, ENTER),
+            key(seen + 2, 7),
         ],
         edits: vec![
             letter(0, "p"),
@@ -522,12 +527,12 @@ fn a_key_is_left_out_up_to_the_moment_of_the_loss() {
     // For a borrower too, whatever the order of two devices.
     r.requests.push(Input::Batch(OrderedInput {
         epoch: 1,
-        events: vec![key(lost + 4, 8)],
+        events: vec![key(seen + 3, 8)],
         edits: Vec::new(),
     }));
     r.requests.push(Input::Batch(OrderedInput {
         epoch: 1,
-        events: vec![key(lost, 9), key(lost + 5, 10)],
+        events: vec![key(lost, 9), key(seen + 4, 10)],
         edits: Vec::new(),
     }));
     r.lent = Some(Vec::new());
@@ -629,6 +634,7 @@ fn keys_behind_a_copy_go_on_whatever_becomes_of_it() {
     ];
     for end in ends {
         let mut r = Rig::new();
+        r.select("sumi");
         r.press(6, SUPER);
         r.press(4, 0);
         r.press(ENTER, 0);
@@ -640,6 +646,7 @@ fn keys_behind_a_copy_go_on_whatever_becomes_of_it() {
     // Two of them, and the second one waits for the first.
     for end in ends {
         let mut r = Rig::new();
+        r.select("sumi");
         r.press(6, SUPER);
         r.press(6, SUPER);
         r.press(4, 0);
@@ -651,6 +658,7 @@ fn keys_behind_a_copy_go_on_whatever_becomes_of_it() {
     }
     // The second one has had its turn, but the first one has no answer yet.
     let mut r = Rig::new();
+    r.select("sumi");
     r.press(6, SUPER);
     r.now += LIMIT_NS;
     r.turn();
@@ -662,6 +670,7 @@ fn keys_behind_a_copy_go_on_whatever_becomes_of_it() {
     assert!(!r.requests.news());
     // A paste that comes in time, and then the proof of the copy has ended.
     let mut r = Rig::new();
+    r.select("sumi");
     r.paste();
     r.press(6, SUPER);
     r.press(4, 0);
@@ -716,7 +725,7 @@ fn a_late_text_is_refused() {
     r.turn();
     assert_eq!(r.typed, "");
     assert_eq!(r.requests.deadline(), u64::MAX, "no wait without an end");
-    r.now += 1;
+    r.now += LOOK_NS;
     r.press(4, 0);
     assert_eq!(r.typed, "a");
     // The next paste does not take the late text for its own.
@@ -743,14 +752,14 @@ fn a_desktop_that_never_answers_holds_no_key_for_good() {
         r.now = r.requests.deadline();
         r.turn();
     }
-    r.now += 1;
-    r.press(5, 0);
-    assert_eq!(r.typed, "b");
-    assert_eq!(r.sent.len(), 1);
     assert!(
         r.now - start <= 600 * MS + LIMIT_NS,
         "two seconds after the last"
     );
+    r.now += LOOK_NS;
+    r.press(5, 0);
+    assert_eq!(r.typed, "b");
+    assert_eq!(r.sent.len(), 1);
 }
 #[test]
 fn past_sixty_four_keys_the_paste_is_lost_and_new_keys_count() {
@@ -762,7 +771,7 @@ fn past_sixty_four_keys_the_paste_is_lost_and_new_keys_count() {
     assert_eq!(r.typed, "");
     r.press(5, 0);
     assert_eq!(r.typed, "", "this one was typed for the text too");
-    r.now += 1;
+    r.now += LOOK_NS;
     r.press(6, 0);
     assert_eq!(r.typed, "c");
     assert!(!r.answer(Some("late")));
@@ -780,6 +789,7 @@ fn another_focus_gets_no_text() {
     assert_eq!(r.typed, "");
     assert_eq!((r.sent.len(), r.requests.deadline()), (1, u64::MAX));
     // The answer is for the focus before.
+    r.now += LOOK_NS;
     r.press(6, 0);
     assert!(!r.answer(Some("old")));
     assert_eq!(r.typed, "c");
@@ -880,6 +890,7 @@ fn a_proof_that_is_too_old_is_not_sent() {
 #[test]
 fn a_paste_right_after_a_copy_waits_for_the_copy() {
     let mut r = Rig::new();
+    r.select("sumi");
     r.press(6, SUPER);
     r.paste();
     r.press(4, 0);
@@ -968,6 +979,7 @@ fn a_copy_that_waits_has_the_text_that_was_chosen() {
 #[test]
 fn a_borrower_of_the_screen_gets_what_waited_in_few_messages() {
     let mut r = Rig::new();
+    r.select("sumi");
     r.press(6, SUPER);
     for n in 0..MAX_KEYS as i32 {
         r.press(4 + (n % 26) as u16, 0);
@@ -1011,6 +1023,7 @@ fn a_borrower_of_the_screen_gets_nothing_from_behind_a_lost_paste() {
     r.lent = Some(Vec::new());
     r.answer(None);
     r.button(0);
+    r.now += LOOK_NS;
     r.press(6, 0);
     let events = r.lent.iter().flatten().flatten();
     let events: Vec<_> = events.map(|e| (e.kind, e.code, e.value)).collect();
@@ -1302,6 +1315,8 @@ fn a_text_comes_at_the_place_of_its_own_paste_whatever_becomes_of_the_drags() {
     };
     let mut r = Rig::new();
     r.select("sumi");
+    // Until when a letter is typed blind behind a lost paste.
+    let mut blind = 0;
     for _ in 0..2000 {
         r.typed.clear();
         // What was typed, and where in it the text of each paste belongs.
@@ -1314,6 +1329,7 @@ fn a_text_comes_at_the_place_of_its_own_paste_whatever_becomes_of_the_drags() {
             match any(6) {
                 0 if left > 0 => {
                     r.paste();
+                    blind = 0;
                     places.push_back((wanted.len(), pastes));
                     wanted += &format!("<{pastes}>");
                     pastes += 1;
@@ -1322,8 +1338,12 @@ fn a_text_comes_at_the_place_of_its_own_paste_whatever_becomes_of_the_drags() {
                 1 | 2 if left > 0 => {
                     let code = 4 + any(20) as u16;
                     r.press(code, 0);
+                    left -= 1;
+                    if r.now < blind {
+                        blind = r.now + LOOK_NS;
+                        continue;
+                    }
                     wanted.push((b'a' + code as u8 - 4) as char);
-                    left -= 1
                 }
                 3 if left > 0 => {
                     r.mark();
@@ -1339,6 +1359,7 @@ fn a_text_comes_at_the_place_of_its_own_paste_whatever_becomes_of_the_drags() {
                     asked -= 1;
                     let (place, n) = places.pop_front().unwrap();
                     if any(4) == 0 {
+                        blind = r.now + LOOK_NS;
                         r.answer(None);
                         wanted.truncate(place);
                         places.clear();
@@ -1388,4 +1409,493 @@ fn a_batch_ends_a_drag_with_what_comes_first_in_it() {
     r.at(&[(BUTTON, 1, 1, 0), (BUTTON, 1, 0, 0)], (18, 10));
     assert_eq!(r.channel, []);
     assert!(!r.drag.held());
+}
+/// One batch as windowd sends it when it cuts no further: at these times, with the
+/// text of each letter, and with a proof for the last press only.
+fn uncut(r: &mut Rig, keys: &[(u16, u16)]) {
+    let time_ns = r.now;
+    let events: Vec<_> = keys
+        .iter()
+        .flat_map(|&(code, mods)| [(code, 1, mods), (code, 0, mods)])
+        .map(|(code, value, mods)| LocalInput {
+            time_ns,
+            kind: KEY,
+            code,
+            value,
+            mods,
+            position: None,
+        })
+        .collect();
+    let edits = events.iter().enumerate().filter_map(|(i, e)| {
+        let letter = (4..=0x1d).contains(&e.code) && (e.value, e.mods) == (1, 0);
+        letter.then(|| Edit {
+            index: i as u8,
+            kind: COMMIT_TEXT,
+            text: ((b'p' + e.code as u8 - 4) as char).into(),
+        })
+    });
+    let edits = edits.collect();
+    r.requests.push(Input::Batch(OrderedInput {
+        epoch: r.focus,
+        events,
+        edits,
+    }));
+    r.serial += 1;
+    r.requests.push(Input::Gesture(Gesture {
+        epoch: r.focus,
+        serial: r.serial,
+        expires: time_ns + LIMIT_NS,
+    }));
+    r.turn();
+    r.now += 1;
+}
+#[test]
+fn keys_behind_a_paste_in_one_batch_are_left_out_too() {
+    const C: u16 = 6;
+    let mut r = Rig::new();
+    uncut(&mut r, &[(4, 0), (V, SUPER), (5, 0), (ENTER, 0)]);
+    assert_eq!((r.typed.as_str(), r.sent.len()), ("p", 0));
+    assert!(r.requests.news());
+    r.now += LOOK_NS;
+    r.press(7, 0);
+    assert_eq!(r.typed, "pd");
+    // The proof is for the paste, but it was given up when the repeat came. So no text comes.
+    for paste in [(KEY, V, 1, SUPER), (BUTTON, 3, 1, 0)] {
+        let mut r = Rig::new();
+        r.window(&[(KEY, 4, 1, 0)]);
+        r.window(&[paste, (KEY, 4, 2, 0)]);
+        assert!(r.requests.news());
+        assert_eq!((r.typed.as_str(), r.sent.len()), ("a", 0));
+    }
+    // The last press has the proof, also if it is one more paste behind the lost one.
+    let mut r = Rig::new();
+    uncut(&mut r, &[(4, 0), (V, SUPER)]);
+    assert_eq!((r.typed.as_str(), r.sent.len()), ("p", 1));
+    assert!(r.answer(Some("one")));
+    assert_eq!(r.typed, "pone");
+    uncut(&mut r, &[(V, SUPER), (V, SUPER)]);
+    assert_eq!(r.sent.len(), 1);
+    assert!(r.requests.news());
+    // A copy types nothing, before or behind it.
+    let mut r = Rig::new();
+    r.select("sumi");
+    uncut(&mut r, &[(C, SUPER), (V, SUPER), (4, 0), (C, SUPER)]);
+    assert_eq!((r.typed.as_str(), r.purposes()), ("", vec![Purpose::Copy]));
+    assert_eq!(r.proposed.as_deref(), Some("sumi"));
+    // What was typed behind a copy was typed for no text.
+    let mut r = Rig::new();
+    uncut(&mut r, &[(C, SUPER), (4, 0), (ENTER, 0)]);
+    assert_eq!(r.typed, "p\r");
+    // It keeps its proof if only a modifier comes after it, or if it is held down.
+    for (code, value) in [(V, 2), (0xe1, 1)] {
+        let mut r = Rig::new();
+        r.window(&[(KEY, V, 1, SUPER), (KEY, code, value, SUPER)]);
+        assert_eq!(r.purposes(), [Purpose::Paste], "{code}");
+        assert!(r.answer(Some("one")));
+        assert_eq!(r.typed, "one");
+    }
+    // A middle click is a paste as well.
+    let mut r = Rig::new();
+    r.window(&[(BUTTON, 3, 1, 0), (BUTTON, 3, 0, 0), (KEY, 4, 1, 0)]);
+    assert_eq!((r.typed.as_str(), r.sent.len()), ("", 0));
+    assert!(r.requests.news());
+    // What has borrowed the screen gets all in one, as its channel is short.
+    let mut r = Rig::new();
+    r.lent = Some(Vec::new());
+    r.window(&[(KEY, V, 1, SUPER), (KEY, V, 1, SUPER), (KEY, 4, 1, 0)]);
+    assert_eq!(r.lent.map(|all| all.len()), Some(1));
+    // A key that is held down behind it is typed as well.
+    let mut r = Rig::new();
+    let time_ns = r.now;
+    let key = |code, value, mods| LocalInput {
+        time_ns,
+        kind: KEY,
+        code,
+        value,
+        mods,
+        position: None,
+    };
+    let events = vec![key(V, 1, SUPER), key(V, 2, SUPER), key(ENTER, 2, 0)];
+    r.requests.push(Input::Batch(OrderedInput {
+        epoch: 1,
+        events,
+        edits: Vec::new(),
+    }));
+    r.turn();
+    assert_eq!(r.typed, "");
+}
+/// It types nothing, and the person sees what is selected.
+#[test]
+fn a_copy_goes_on_behind_a_lost_paste() {
+    type End = fn(&mut Rig);
+    let ends: [End; 3] = [
+        |r| assert!(!r.answer(None)),
+        |r| {
+            r.now += LIMIT_NS - 1;
+            r.press(6, SUPER);
+            r.now += 1;
+            r.turn();
+            assert!(!r.answer(Some("late")));
+        },
+        |r| {
+            r.freeze(true);
+            r.answer(None);
+            r.freeze(false)
+        },
+    ];
+    for end in ends {
+        let mut r = Rig::new();
+        r.select("sumi");
+        r.paste();
+        r.press(4, 0);
+        r.press(6, SUPER);
+        r.press(5, 0);
+        r.press(ENTER, 0);
+        end(&mut r);
+        assert_eq!(r.typed, "", "the letters would have ended the selection");
+        assert_eq!(r.purposes(), [Purpose::Paste, Purpose::Copy]);
+        r.desktop(Message::Offered(1));
+        assert_eq!(r.offer.as_deref(), Some("sumi"));
+        assert_eq!((r.typed.as_str(), r.requests.deadline()), ("", u64::MAX));
+        // What is pressed once they have seen it is as always.
+        r.now += LOOK_NS;
+        r.press(4, 0);
+        assert_eq!(r.typed, "a");
+    }
+    // A paste behind it has no part in this.
+    let mut r = Rig::new();
+    r.select("sumi");
+    r.paste();
+    r.press(6, SUPER);
+    r.paste();
+    r.middle();
+    r.answer(None);
+    r.desktop(Message::Offered(1));
+    assert_eq!(r.purposes(), [Purpose::Paste, Purpose::Copy]);
+    // What has borrowed the screen would take it for its own key.
+    let mut r = Rig::new();
+    r.paste();
+    r.press(6, SUPER);
+    r.lent = Some(Vec::new());
+    r.answer(None);
+    assert_eq!(r.lent, Some(vec![]));
+}
+/// `a`, a paste that is refused after 5 ms, and then this at that time after it.
+fn refused(then: &[(u64, u16, u16)]) -> Rig {
+    let mut r = Rig::new();
+    r.press(4, 0);
+    r.paste();
+    r.now += 5 * MS;
+    r.answer(None);
+    let lost = r.now - 1;
+    for &(ms, code, mods) in then {
+        r.now = lost + ms * MS;
+        r.press(code, mods);
+    }
+    r
+}
+/// `rm -rf ` and a Return on an empty clipboard. Nobody can have seen by then that there is no text.
+#[test]
+fn a_return_that_was_pressed_blind_runs_nothing() {
+    for (then, typed) in [
+        (&[(95, ENTER, 0)][..], "a"),
+        (&[(499, ENTER, 0)], "a"),
+        (&[(500, ENTER, 0)], "a\r"),
+        // The end of a line that is still being typed is no command of its own.
+        (&[(95, 5, 0), (495, ENTER, 0)], "a"),
+        (&[(95, 5, 0), (594, ENTER, 0)], "a"),
+        (&[(95, 5, 0), (695, ENTER, 0)], "a\r"),
+        // Each press counts, a Ctrl+C too.
+        (&[(400, 5, 0), (800, 6, CTRL), (1200, ENTER, 0)], "a"),
+        (&[(400, 6, CTRL), (900, 6, CTRL)], "a\u{3}"),
+        // Whoever only wants to get out, again and again, gets through.
+        (&[(150, 6, CTRL), (300, 6, CTRL), (450, 6, CTRL)], "a"),
+        (
+            &[
+                (150, 6, CTRL),
+                (300, 6, CTRL),
+                (450, 6, CTRL),
+                (600, 6, CTRL),
+            ],
+            "a\u{3}",
+        ),
+        (&[(300, 6, CTRL), (600, 6, CTRL)], "a\u{3}"),
+        (&[(450, 6, CTRL), (900, 6, CTRL)], "a\u{3}"),
+        // Then the line is gone, and with it the reason to wait.
+        (&[(450, 6, CTRL), (600, 6, CTRL), (601, 5, 0)], "a\u{3}b"),
+        // But not from the middle of a line, nor does one that was left out open the way
+        // for others: what stands on the line is still there.
+        (&[(400, 5, 0), (600, 6, CTRL), (899, 6, CTRL)], "a"),
+        (&[(400, 5, 0), (600, 6, CTRL), (900, 6, CTRL)], "a\u{3}"),
+        (&[(450, 6, CTRL), (520, 5, 0), (600, ENTER, 0)], "a"),
+        // Super+C goes on and types nothing, so nobody waits longer for it.
+        (&[(400, 6, SUPER), (500, ENTER, 0)], "a\r"),
+        // Nor for a modifier.
+        (&[(400, 0xe1, 0), (500, ENTER, 0)], "a\r"),
+    ] {
+        assert_eq!(refused(then).typed, typed, "{then:?}");
+    }
+    // Whoever types on without a look, line after line. `rm -rf ` is still there, so none of
+    // them may go on, however long it takes.
+    let line = |n| if n % 5 == 4 { ENTER } else { 5 };
+    let mut all: Vec<_> = (0..100).map(|n| (100 * n, line(n), 0)).collect();
+    assert_eq!(refused(&all).typed, "a");
+    all.push((9900 + 500, ENTER, 0));
+    assert_eq!(refused(&all).typed, "a\r");
+    // A paste that is lost while they type begins it again.
+    let mut r = refused(&[(400, V, SUPER)]);
+    r.press(ENTER, 0);
+    r.now += 5 * MS;
+    r.answer(None);
+    r.now += 499 * MS;
+    r.press(ENTER, 0);
+    assert_eq!(r.typed, "a");
+    r.now += LOOK_NS;
+    r.press(ENTER, 0);
+    assert_eq!(r.typed, "a\r");
+}
+/// A keyboard begins to repeat about 500 ms after the press, so just when the time to look is over.
+#[test]
+fn a_held_key_is_left_out_until_it_is_let_go() {
+    // Its press comes after the loss, or was still on its way then.
+    for on_its_way in [false, true] {
+        for lent in [false, true] {
+            for first in [499, 500, 600, 1000] {
+                let mut r = Rig::new();
+                r.press(4, 0);
+                r.paste();
+                if on_its_way {
+                    r.window(&[(KEY, ENTER, 1, 0)]);
+                }
+                if lent {
+                    r.lent = Some(Vec::new());
+                }
+                r.answer(None);
+                if !on_its_way {
+                    r.now += 100 * MS;
+                    r.window(&[(KEY, ENTER, 1, 0)]);
+                }
+                r.now += first * MS;
+                for _ in 0..150 {
+                    r.window(&[(KEY, ENTER, 2, 0)]);
+                    r.now += 33 * MS;
+                }
+                let what = format!("{first} ms, {on_its_way}, {lent}");
+                assert_eq!(r.typed, "a", "{what}");
+                assert!(r.lent.as_ref().is_none_or(Vec::is_empty), "{what}");
+                r.window(&[(KEY, ENTER, 0, 0)]);
+                r.lent = None;
+                // The hand was on the keyboard until now.
+                r.now += LOOK_NS - 34 * MS;
+                r.press(ENTER, 0);
+                assert_eq!(r.typed, "a", "{what}");
+                r.now += LOOK_NS;
+                r.window(&[(KEY, ENTER, 1, 0), (KEY, ENTER, 2, 0)]);
+                assert_eq!(r.typed, "a\r\r", "{what}");
+            }
+        }
+    }
+    // Before a log-out that is called off, and in a new focus.
+    let mut r = refused(&[]);
+    r.window(&[(KEY, ENTER, 1, 0)]);
+    r.freeze(true);
+    r.freeze(false);
+    r.now += LOOK_NS;
+    r.window(&[(KEY, ENTER, 2, 0)]);
+    assert_eq!(r.typed, "a");
+    r.now += LOOK_NS;
+    r.window(&[(KEY, 5, 1, 0), (KEY, ENTER, 2, 0)]);
+    assert_eq!(r.typed, "ab", "another key does not change that");
+    r.now += LOOK_NS;
+    r.focus();
+    r.window(&[(KEY, ENTER, 2, 0)]);
+    assert_eq!(r.typed, "ab\r");
+    // The keys of a paste that are still down type nothing.
+    let mut r = refused(&[]);
+    r.now += 400 * MS;
+    r.window(&[(KEY, V, 2, SUPER)]);
+    r.now += 100 * MS;
+    r.press(ENTER, 0);
+    assert_eq!(r.typed, "a\r");
+}
+#[test]
+fn a_paste_or_a_copy_right_after_a_lost_paste_works_at_once() {
+    for middle in [false, true] {
+        let mut r = refused(&[(50, 5, 0), (60, ENTER, 0)]);
+        r.now += 10 * MS;
+        if middle {
+            r.middle()
+        } else {
+            r.paste()
+        }
+        r.press(ENTER, 0);
+        assert!(r.answer(Some("sumi")));
+        assert_eq!(r.typed, "asumi\r");
+        // That has ended it.
+        r.press(5, 0);
+        r.press(6, CTRL);
+        assert_eq!(r.typed, "asumi\rb\u{3}");
+    }
+    let mut r = refused(&[]);
+    r.select("sumi");
+    r.press(6, SUPER);
+    // What waits for the copy was typed blind all the same.
+    r.press(ENTER, 0);
+    r.desktop(Message::Offered(1));
+    assert_eq!(r.offer.as_deref(), Some("sumi"));
+    r.press(ENTER, 0);
+    assert_eq!(r.typed, "a");
+}
+#[test]
+fn a_quick_return_runs_the_line_with_its_text() {
+    let mut r = Rig::new();
+    r.paste();
+    r.press(ENTER, 0);
+    r.now += 5 * MS;
+    assert!(r.answer(Some("one")));
+    assert_eq!(r.typed, "one\r");
+    r.paste();
+    r.now += 5 * MS;
+    assert!(r.answer(Some("two")));
+    r.press(ENTER, 0);
+    assert_eq!(r.typed, "one\rtwo\r");
+}
+#[test]
+fn a_borrower_of_the_screen_gets_no_press_that_was_blind() {
+    let mut r = refused(&[]);
+    r.lent = Some(Vec::new());
+    r.now += 100 * MS;
+    r.window(&[(KEY, 5, 1, 0), (KEY, 5, 2, 0), (BUTTON, 1, 1, 0)]);
+    r.window(&[(KEY, V, 1, SUPER), (KEY, 6, 1, SUPER)]);
+    // Something can still be down from before.
+    r.window(&[(KEY, 5, 0, 0), (BUTTON, 1, 0, 0), (MOTION, 0, 1, 0)]);
+    // The way out of that program is always open.
+    r.window(&[(KEY, 0x2a, 1, SUPER)]);
+    r.now += LOOK_NS;
+    r.window(&[(KEY, 7, 1, 0)]);
+    let events = r.lent.iter().flatten().flatten();
+    let events: Vec<_> = events.map(|e| (e.kind, e.code, e.value)).collect();
+    let releases = [(KEY, 5, 0), (BUTTON, 1, 0), (MOTION, 0, 1)];
+    assert_eq!(events[..3], releases);
+    assert_eq!(events[3..], [(KEY, 0x2a, 1), (KEY, 7, 1)]);
+}
+/// They get no proof, so the one that comes is still for the key before them.
+#[test]
+fn a_movement_or_a_modifier_is_no_press() {
+    let scroll = (MOTION, SCROLL, 1, 0);
+    for after in [scroll, (MOTION, 0, 1, 0), (KEY, 0xe1, 1, SUPER)] {
+        let mut r = Rig::new();
+        r.window(&[(KEY, V, 1, SUPER), after]);
+        r.press(ENTER, 0);
+        assert!(r.answer(Some("sumi")), "{after:?}");
+        assert_eq!((r.typed.as_str(), r.sent.len()), ("sumi\r", 1));
+        // A letter behind them is typed all the same.
+        let mut r = Rig::new();
+        r.window(&[(KEY, V, 1, SUPER), after, (KEY, 4, 1, 0)]);
+        assert_eq!((r.typed.as_str(), r.sent.len()), ("", 0));
+        // Behind a lost paste.
+        let mut r = Rig::new();
+        r.select("sumi");
+        r.paste();
+        r.window(&[(KEY, 6, 1, SUPER), after]);
+        r.answer(None);
+        assert_eq!(r.action, None, "{after:?}: the proof was left out");
+        if after != scroll {
+            assert_eq!(r.purposes(), [Purpose::Paste, Purpose::Copy], "{after:?}");
+            assert_eq!(r.proposed.as_deref(), Some("sumi"));
+        } else {
+            // It ends the selection, as it always does.
+            assert_eq!(r.purposes(), [Purpose::Paste]);
+        }
+    }
+}
+#[test]
+fn a_key_long_after_a_lost_paste_is_not_left_out() {
+    // The proof of the paste went with the focus, and its keys were still down. Or
+    // the terminal was ready to end before the proof came.
+    let ends: [fn(&mut Rig); 3] = [
+        Rig::focus,
+        |r| {
+            r.freeze(true);
+            r.freeze(false);
+            r.answer(None);
+        },
+        |r| {
+            r.freeze(true);
+            r.focus();
+            r.freeze(false)
+        },
+    ];
+    for (i, end) in ends.into_iter().enumerate() {
+        let mut r = Rig::new();
+        r.select("sumi");
+        r.press(6, SUPER);
+        r.window(&[(KEY, V, 1, SUPER)]);
+        if i == 1 {
+            // Its batch has come, and no proof.
+            r = Rig::new();
+            r.select("sumi");
+            r.press(6, SUPER);
+            let events = vec![LocalInput {
+                time_ns: r.now,
+                kind: KEY,
+                code: V,
+                value: 1,
+                mods: SUPER,
+                position: None,
+            }];
+            r.requests.push(Input::Batch(OrderedInput {
+                epoch: 1,
+                events,
+                edits: Vec::new(),
+            }));
+            r.turn();
+        }
+        end(&mut r);
+        assert!(r.requests.news(), "{i}");
+        r.now += LIMIT_NS;
+        r.press(4, 0);
+        assert_eq!(r.typed, "a", "{i}");
+        assert!(!r.requests.news(), "{i}");
+        // And a paste is as always.
+        r.paste();
+        if i != 1 {
+            r.answer(None);
+        }
+        assert_eq!(r.purposes(), [Purpose::Copy, Purpose::Paste], "{i}");
+    }
+}
+#[test]
+fn escape_ends_a_drag_and_takes_nothing_else_with_it() {
+    const ESCAPE: u16 = 0x29;
+    let start = || {
+        let mut r = Rig::new();
+        r.select("sumi");
+        r.button(1);
+        r.channel.clear();
+        r
+    };
+    let mut r = start();
+    r.press(ESCAPE, 0);
+    assert_eq!(
+        (r.typed.as_str(), &r.channel[..]),
+        ("", &[Message::DragCancel][..])
+    );
+    r.press(ESCAPE, 0);
+    assert_eq!(r.typed, "\u{1b}");
+    // The paste behind it is asked for, and the Return waits for it.
+    let mut r = start();
+    r.window(&[(KEY, ESCAPE, 1, 0), (KEY, ESCAPE, 0, 0), (KEY, V, 1, SUPER)]);
+    r.press(ENTER, 0);
+    assert_eq!(r.purposes(), [Purpose::Paste]);
+    assert!(r.answer(Some("one")));
+    assert_eq!(r.typed, "one\r");
+    // Letters behind it keep their own keys, and a second Escape is for the program.
+    let mut r = start();
+    uncut(&mut r, &[(ESCAPE, 0), (4, 0), (ESCAPE, 0), (5, 0)]);
+    assert_eq!(r.typed, "p\u{1b}q");
+    // Another key has ended the drag before it.
+    let mut r = start();
+    uncut(&mut r, &[(4, 0), (ESCAPE, 0)]);
+    assert_eq!(r.typed, "p\u{1b}");
 }

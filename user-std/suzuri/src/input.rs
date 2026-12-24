@@ -59,7 +59,8 @@ impl Pane {
                 continue;
             }
             if k.mods & mods::SUPER != 0 {
-                if k.mods == mods::SUPER && k.value == 1 {
+                // The proof is not for a modifier either.
+                if k.mods == mods::SUPER && k.value == 1 && k.code < 0xe0 {
                     shortcut = match k.code {
                         6 => Some(Shortcut::Copy),
                         0x19 => Some(Shortcut::Paste),

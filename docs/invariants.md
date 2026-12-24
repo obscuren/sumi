@@ -1850,18 +1850,48 @@ whatever the reason: the time, more than 64 keys, a refusal, a new focus, a proo
 that `windowd` did not give or that has ended, or a text that a terminal does not
 take. Such keys were typed for a line that is not there. A Return would run what
 stands on the line without the text, and in a pager or at a question a letter is a
-command too. So letters, Backspace and Ctrl+C are left out as well, and so is a
-copy or a paste among them. All that was pressed until Suzuri learned of the loss
-is left out, also if it was still on its way then. What is pressed later is as
-always, also after the 64 keys were too many. So a Ctrl+C can be lost, for as long
-as a wait lasts, and the next one works. What an earlier paste brought and the keys
-between the two go on in their order. A copy that fails takes no key with it. The
-mouse goes on, as the terminal tells no program of it. A program that has borrowed
-the screen meanwhile gets nothing from behind the paste, the mouse neither. Three
-rare gaps are open: a key behind the last of nine or more clipboard presses in one
-batch, or behind a paste in the batch that ends a drag with Escape, still goes on, and
-after a new focus one later key can be left out. See the [follow-ups of
-phase 12](superpowers/plans/2026-12-23-sumi-phase12-followups.md).
+command too. So letters, Backspace and Ctrl+C are left out as well, and so is
+another paste among them.
+
+All that was pressed until Suzuri learned of the loss is left out, also if it was
+still on its way then, and also after the 64 keys were too many. Nobody has seen
+by then that the text is missing, and the end of a line that is still being typed
+must not become a command of its own. So keys are left out until 500 ms
+(`LOOK_NS`) have passed without one, counted from the loss or from the last key
+that was left out. A release, a modifier or a copy does not count. This has no
+longest time, as the line without the text still stands there, and whatever is
+typed without a pause would be put behind it.
+
+If the press of a key was left out, so are its repeats, however late they come,
+until the key is pressed anew or the window has a new focus. Many keyboards begin
+to repeat about 500 ms after the press, so a held Return would run the line
+otherwise. Each repeat that is left out counts as a key.
+
+A Ctrl+C is left out as well: some programs take it for a command, such as "send".
+But it counts only for the other keys and not for the next Ctrl+C. So whoever
+presses it again and again gets through 500 ms after the loss or after the last
+other key. A Ctrl+C that goes on ends all this, as the line is gone then. A new
+paste in this time works at once, and what is typed behind it waits for its text
+as always. If it is lost too, all this begins again.
+
+Only a copy goes on from behind a lost paste, as it types nothing. It takes what
+is selected at its turn, and keys that are left out do not end a selection. It
+copies nothing if its own proof is not good any more by then, for instance after a
+new focus or when the paste was answered late. A copy that fails takes no key with
+it. What an earlier paste brought and the keys between the two go on in their
+order. The mouse goes on, as the terminal tells no program of it.
+
+A program that has borrowed the screen meanwhile gets nothing from before the
+loss, neither the mouse nor a copy. In the time after it that program gets no
+press of a button or a key either, but the press of a modifier alone, such as Ctrl
+or Shift, and releases and motion. Only Super+Backspace, which takes the screen
+back, is never left out. It comes in its order: while a paste still waits for its
+text it waits too, for at most 2 seconds.
+
+`windowd` cuts a batch only a few times, so a batch can hold a paste with more
+behind it. Such a paste is lost, with the keys behind it in the batch. It has no
+proof, or, if only a repeat of another key comes behind it, its proof is not used.
+Escape during a drag ends that drag and nothing else: what comes with it goes on.
 
 A text that comes after the wait is refused. Closing the window does not wait. A
 terminal that is closed, or that loses its connection to the clipboard, ends with
@@ -1943,6 +1973,16 @@ beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
 `the_mouse_goes_on_behind_a_lost_paste`,
 `a_borrower_of_the_screen_gets_nothing_from_behind_a_lost_paste`,
 `a_kept_text_that_the_terminal_does_not_take_any_more_is_a_lost_paste`,
+`a_copy_goes_on_behind_a_lost_paste`,
+`keys_behind_a_paste_in_one_batch_are_left_out_too`,
+`a_key_long_after_a_lost_paste_is_not_left_out`,
+`a_movement_or_a_modifier_is_no_press`,
+`a_return_that_was_pressed_blind_runs_nothing`,
+`a_held_key_is_left_out_until_it_is_let_go`,
+`a_paste_or_a_copy_right_after_a_lost_paste_works_at_once`,
+`a_quick_return_runs_the_line_with_its_text`,
+`a_borrower_of_the_screen_gets_no_press_that_was_blind`,
+`escape_ends_a_drag_and_takes_nothing_else_with_it`,
 `a_batch_ends_a_drag_with_what_comes_first_in_it`,
 `answers_that_nobody_reads_have_a_bound`, `a_late_text_is_refused`,
 `a_desktop_that_never_answers_holds_no_key_for_good`,

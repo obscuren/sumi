@@ -318,7 +318,7 @@ impl Clipboard {
         pane: &mut Pane,
         tty: &mut Tty,
     ) -> Result<(), Error> {
-        let (mut events, edits) = match input {
+        let (mut events, mut edits) = match input {
             Input::Gesture(g) => return self.gesture(g, pane, tty),
             Input::Batch(b) => (b.events, b.edits),
         };
@@ -333,15 +333,8 @@ impl Clipboard {
                 *y = y.saturating_mul(scale)
             }
         }
-        let news: Vec<_> = self.drag.input(&events).collect();
-        let cancelling = news.contains(&Message::DragCancel)
-            && events
-                .iter()
-                .any(|e| (e.kind, e.code, e.value) == (KEY, 0x29, 1));
+        let news: Vec<_> = self.drag.input(&mut events, &mut edits).collect();
         self.tell(news)?;
-        if cancelling && edits.is_empty() {
-            return Ok(());
-        }
         let (out, action) = pane.input(&mut tty.term, &mut tty.jobs, &events, &edits);
         tty.apply(out);
         if action == Some(Shortcut::Select)
@@ -519,7 +512,7 @@ pub fn run() -> Result<(), Error> {
         }
         // Only here. A log-out that goes through is not `prepared` any more, but
         // the loop above has returned then, before what waits can go on.
-        if clip.requests.freeze(app.prepared(), clock_get()) {
+        if clip.requests.freeze(app.prepared()) {
             clip.drain(scale, &mut loans, &mut pane, &mut tty)?;
             // No release is taken while the terminal is ready to end.
             clip.cancel_drag()?

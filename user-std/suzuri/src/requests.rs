@@ -6,23 +6,90 @@
 //! it are left out. They were typed for a line that is not there, and a Return
 //! would run what stands on the line without the text. To keep only the letters
 //! would not be safe: in a pager or at a question a letter is a command too.
+//! Only a copy goes on, as it types nothing.
+//!
+//! This lasts beyond the loss, as nobody has seen then that the text is missing.
+//! A line that is being typed must not end in the middle either: its tail with a
+//! Return would be a command of its own. So it ends only when no key has come for
+//! `LOOK_NS`, or with a new paste. It has no longest time: the half line is still
+//! there, and whatever is typed without a pause would be put behind it. A Ctrl+C
+//! gets through soon all the same.
 //!
 //! When a bound of `Hold` is reached the request can still be answered: its text
 //! is refused, and the next request waits for that answer before it is sent.
 use sumi_proto::{
-    screen::{MAX_INPUTS, mods::SUPER},
+    screen::{
+        MAX_INPUTS,
+        mods::{CTRL, SUPER},
+    },
     window::{
-        Gesture, KEY, LocalInput, OrderedInput,
+        BUTTON, Edit, Gesture, KEY, LocalInput, OrderedInput,
         admission::{Evidence, Purpose},
     },
 };
-use sumi_window::hold::{Hold, Input, LIMIT_NS};
+use sumi_window::hold::{Hold, Input, LIMIT_NS, LOOK_NS, is_press};
 
 /// Super+Backspace takes the screen back from a program that has borrowed it.
 pub fn takes_back(events: &[LocalInput]) -> bool {
     events
         .iter()
         .any(|e| (e.kind, e.code, e.mods, e.value) == (KEY, 0x2a, SUPER, 1))
+}
+
+fn is_copy(e: &LocalInput) -> bool {
+    (e.kind, e.code, e.mods, e.value) == (KEY, 6, SUPER, 1)
+}
+fn is_paste(e: &LocalInput) -> bool {
+    matches!(
+        (e.kind, e.code, e.mods, e.value),
+        (KEY, 0x19, SUPER, 1) | (BUTTON, 3, 0, 1)
+    )
+}
+fn is_interrupt(e: &LocalInput) -> bool {
+    (e.kind, e.code, e.mods) == (KEY, 6, CTRL)
+}
+/// Leaves some events out. A letter stays with its own key.
+pub fn keep(
+    events: &mut Vec<LocalInput>,
+    edits: &mut Vec<Edit>,
+    mut stays: impl FnMut(usize, &LocalInput) -> bool,
+) {
+    let mut left = 0;
+    let places: Vec<_> = events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            stays(i, e).then(|| {
+                left += 1;
+                left - 1
+            })
+        })
+        .collect();
+    edits.retain_mut(|edit| {
+        let place = places.get(usize::from(edit.index)).copied().flatten();
+        edit.index = place.unwrap_or_default();
+        place.is_some()
+    });
+    let mut places = places.into_iter();
+    events.retain(|_| places.next().flatten().is_some());
+}
+/// A press, or a repeat of a key that is held down. Not a modifier, nor the keys of
+/// a paste that are still down: those type nothing.
+fn types(e: &LocalInput) -> bool {
+    is_press(e) || e.kind == KEY && e.code < 0xe0 && e.value == 2 && e.mods & SUPER == 0
+}
+/// `windowd` ends a batch at each copy and paste, but not beyond a few in one.
+/// The proof is then for the last press only, so a paste before that has none.
+/// This cuts there and gives what comes behind it.
+fn cut(b: &mut OrderedInput) -> Option<OrderedInput> {
+    let i = b.events.iter().position(is_paste)?;
+    if !b.events[i + 1..].iter().any(types) {
+        return None;
+    }
+    let mut rest = b.clone();
+    keep(&mut rest.events, &mut rest.edits, |n, _| n > i);
+    keep(&mut b.events, &mut b.edits, |n, _| n <= i);
+    Some(rest)
 }
 
 pub struct Request {
@@ -36,6 +103,14 @@ impl Request {
         matches!(self.evidence.purpose, Purpose::Paste | Purpose::Primary)
     }
 }
+
+/// Takes the place of a proof that will not come: the terminal takes none of
+/// another focus, and none when it is ready to end.
+const NO_MORE: Input = Input::Gesture(Gesture {
+    epoch: 0,
+    serial: 0,
+    expires: 0,
+});
 
 #[derive(Default)]
 pub struct Requests {
@@ -53,9 +128,22 @@ pub struct Requests {
     text: Option<String>,
     /// The keys of a paste were handled, and its proof comes next.
     pressed: bool,
+    /// The next proof goes on, as the press that it is for did.
+    proof: bool,
+    /// What `cut` has left of a batch. Nothing waits before it.
+    rest: Option<OrderedInput>,
     /// When the last paste was lost. Keys have the time of their press, by the
     /// same clock, so this also finds those that were still on their way.
     lost: u64,
+    /// A press before this is behind it too, and moves it on.
+    blind: u64,
+    /// The same for a Ctrl+C, which moves only the other one on. So whoever
+    /// presses it again and again gets through.
+    interrupt: u64,
+    /// The keys whose press was left out. Their repeats are left out too, however
+    /// late they come, until the key is pressed anew. A new focus has none of them.
+    out: Vec<u16>,
+    epoch: u64,
     news: bool,
 }
 impl Requests {
@@ -68,20 +156,24 @@ impl Requests {
     }
     fn next_for(&mut self, now: u64, lent: bool) -> Option<Input> {
         while !self.frozen {
-            let input = self.input.take(now);
+            let input = self.rest.take().map(Input::Batch);
+            let input = input.or_else(|| self.input.take(now));
             if !self.input.waits() {
                 self.abandon(now);
             }
             match input? {
+                NO_MORE => self.unproved(now),
                 Input::Gesture(g) => {
                     self.pressed = false;
-                    // All proofs are good for as long after their press.
-                    if g.expires.saturating_sub(LIMIT_NS) > self.lost {
+                    if self.proof {
                         return Some(Input::Gesture(g));
                     }
                 }
                 Input::Batch(mut b) => {
                     self.unproved(now);
+                    if !lent {
+                        self.rest = cut(&mut b);
+                    }
                     self.leave_out(&mut b, lent);
                     if !b.events.is_empty() {
                         return Some(Input::Batch(b));
@@ -91,30 +183,54 @@ impl Requests {
         }
         None
     }
-    /// Takes out what was typed behind a lost paste. The mouse goes on: the
+    /// Takes out what was typed behind a lost paste. A copy goes on: it types
+    /// nothing, and the person sees what is selected. So does the mouse: the
     /// terminal tells no program of it, and a selection or a drag must learn of
     /// its release. If programs can ask for the mouse one day, a press is like a
     /// key here. A program that has borrowed the screen gets the mouse already,
-    /// so there nothing goes on.
-    fn leave_out(&self, b: &mut OrderedInput, lent: bool) {
-        let stays = |e: &LocalInput| e.time_ns > self.lost || !(lent || e.kind == KEY);
-        let mut left = 0;
-        let places: Vec<_> = b
-            .events
-            .iter()
-            .map(|e| {
-                stays(e).then(|| {
-                    left += 1;
-                    left - 1
-                })
-            })
-            .collect();
-        b.edits.retain_mut(|edit| {
-            let place = places.get(usize::from(edit.index)).copied().flatten();
-            edit.index = place.unwrap_or_default();
-            place.is_some()
-        });
-        b.events.retain(stays);
+    /// so there only the keys that end the loan go on.
+    fn leave_out(&mut self, b: &mut OrderedInput, lent: bool) {
+        if self.epoch != b.epoch {
+            self.epoch = b.epoch;
+            self.out.clear()
+        }
+        keep(&mut b.events, &mut b.edits, |_, e| {
+            let repeat = e.kind == KEY && e.value == 2 && self.out.contains(&e.code);
+            if e.kind == KEY && e.value == 1 {
+                self.out.retain(|code| *code != e.code)
+            }
+            let until = if is_interrupt(e) {
+                self.interrupt
+            } else {
+                self.blind
+            };
+            let harmless = if lent {
+                takes_back(std::slice::from_ref(e))
+            } else {
+                e.kind != KEY || is_copy(e)
+            };
+            let on_its_way = e.time_ns <= self.lost;
+            let blind = e.time_ns < until && types(e) && (lent || !is_paste(e));
+            let stays = harmless || !on_its_way && !blind && !repeat;
+            if !stays && types(e) {
+                let until = e.time_ns.saturating_add(LOOK_NS);
+                self.blind = self.blind.max(until);
+                if !is_interrupt(e) {
+                    self.interrupt = self.interrupt.max(until)
+                }
+                if e.kind == KEY && !self.out.contains(&e.code) {
+                    self.out.push(e.code)
+                }
+            } else if is_interrupt(e) && is_press(e) {
+                // The line is gone, and so is the reason to wait.
+                self.blind = 0
+            }
+            if is_press(e) {
+                // The mouse goes on, but its paste was pressed before the loss as well.
+                self.proof = stays && (!on_its_way || is_copy(e))
+            }
+            stays
+        })
     }
     /// The next input for a program that has borrowed the screen. Its channel is
     /// short and a wait can have collected a lot, so batches go together as far
@@ -179,6 +295,11 @@ impl Requests {
         // The proof ends as long after its press as a wait may last. So a request
         // that was late at its turn waits for less.
         self.input.wait(now.min(expires.saturating_sub(LIMIT_NS)));
+        if r.is_paste() {
+            // What comes behind it waits for its text, or is lost with it.
+            self.blind = 0;
+            self.interrupt = 0
+        }
         if self.asked {
             self.queued = Some((r, expires));
             return None;
@@ -194,9 +315,12 @@ impl Requests {
         self.input.go_on();
         std::mem::take(&mut self.paste)
     }
-    /// A paste has ended without its text. What was typed until now is left out.
+    /// A paste has ended without its text. What was typed until now is left out,
+    /// and what is typed before anybody can have seen that.
     pub fn lost(&mut self, now: u64) {
         self.lost = now;
+        self.blind = now.saturating_add(LOOK_NS);
+        self.interrupt = self.blind;
         self.news = true;
     }
     /// The keys of a paste or a middle click were handled. `windowd` sends the
@@ -204,9 +328,10 @@ impl Requests {
     pub fn pressed(&mut self) {
         self.pressed = true;
     }
-    /// That proof will not come any more.
+    /// That proof will not come any more. If it does, it is too late for it.
     fn unproved(&mut self, now: u64) {
         if std::mem::take(&mut self.pressed) {
+            self.proof = false;
             self.lost(now)
         }
     }
@@ -217,12 +342,13 @@ impl Requests {
     /// Whether the terminal is ready to end, for instance before a log-out. It
     /// must not change then, so nothing goes on. All waits as it is until this
     /// is called off. Says whether that is new.
-    pub fn freeze(&mut self, on: bool, now: u64) -> bool {
+    pub fn freeze(&mut self, on: bool) -> bool {
+        let new = std::mem::replace(&mut self.frozen, on) != on;
         // The terminal takes no more proofs then.
-        if on {
-            self.unproved(now)
+        if on && new {
+            self.input.push(NO_MORE)
         }
-        std::mem::replace(&mut self.frozen, on) != on
+        new
     }
     pub fn frozen(&self) -> bool {
         self.frozen
@@ -248,9 +374,9 @@ impl Requests {
     /// nothing waits any more and nothing more is asked. Take what is left of it
     /// before the new focus counts.
     pub fn leave(&mut self, now: u64) {
-        self.unproved(now);
         self.abandon(now);
         self.input.drop_proofs();
+        self.input.push(NO_MORE);
     }
 }
 #[cfg(test)]

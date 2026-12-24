@@ -1,7 +1,8 @@
 //! A drag of the selection: its text, and what the desktop is told while the
 //! button is down.
+use crate::requests::keep;
 use sumi_exchange::wire::Message;
-use sumi_proto::window::{BUTTON, KEY, LocalInput, MOTION, admission::Evidence};
+use sumi_proto::window::{BUTTON, Edit, KEY, LocalInput, MOTION, admission::Evidence};
 
 /// Motion has no place in it, so once is enough for all that is handled together.
 /// Input that waited comes in one go, and the channel to the desktop is short.
@@ -47,9 +48,16 @@ impl Drag {
             None => Message::Refused(id),
         }
     }
-    pub fn input(&mut self, events: &[LocalInput]) -> impl Iterator<Item = Message> + use<> {
+    /// The first key or button ends a drag. If that is Escape it was for the drag
+    /// alone, and is taken out.
+    pub fn input(
+        &mut self,
+        events: &mut Vec<LocalInput>,
+        edits: &mut Vec<Edit>,
+    ) -> impl Iterator<Item = Message> + use<> {
         let mut tell = [None, None];
-        for e in events {
+        let mut escape = None;
+        for (i, e) in events.iter().enumerate() {
             if !self.held {
                 break;
             }
@@ -58,10 +66,16 @@ impl Drag {
                     tell = [self.settle(), Some(Message::DragRelease)];
                     self.held = false;
                 }
-                (KEY | BUTTON, _, 1) => tell = [None, self.cancel()],
+                (KEY | BUTTON, code, 1) => {
+                    tell = [None, self.cancel()];
+                    escape = ((e.kind, code) == (KEY, 0x29)).then_some(i);
+                }
                 (MOTION, ..) => self.moved = true,
                 _ => (),
             }
+        }
+        if let Some(escape) = escape {
+            keep(events, edits, |i, _| i != escape)
         }
         tell.into_iter().flatten()
     }

@@ -12,6 +12,10 @@ use sumi_proto::window::{BUTTON, Gesture, KEY, LocalInput, OrderedInput};
 /// The same as for keys that wait for another window (windowd's kept.rs).
 pub const MAX_KEYS: usize = 64;
 pub const LIMIT_NS: u64 = 2_000_000_000;
+/// How long a person has to see that a paste gave no text. A Return that comes
+/// sooner was pressed blind. If it is left out, they press it again. If it goes
+/// on, a form is sent or half a command runs. The harm is all on one side.
+pub const LOOK_NS: u64 = 500_000_000;
 /// Motion and releases count here, so that a wait has a bound in memory too.
 const MAX_EVENTS: usize = 1024;
 
@@ -29,6 +33,12 @@ pub fn count(events: &[LocalInput]) -> (usize, usize) {
         (e.kind == KEY && matches!(e.value, 1 | 2)) || (e.kind == BUTTON && e.value == 1)
     });
     (presses.count(), events.len())
+}
+
+/// `windowd` gives the proof of a batch for the last one of these. A modifier
+/// is none, and motion or a scroll can have the value 1 as well.
+pub fn is_press(e: &LocalInput) -> bool {
+    e.value == 1 && (e.kind == BUTTON || e.kind == KEY && e.code < 0xe0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
