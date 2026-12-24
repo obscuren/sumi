@@ -10,7 +10,7 @@ pub(super) struct Surface {
     config: Option<Configure>,
     active: bool,
     visible: bool,
-    text: TextMode,
+    text: bool,
     redraw: bool,
     more: bool,
     prepared: bool,
@@ -24,7 +24,7 @@ impl Surface {
             config: None,
             active: false,
             visible: false,
-            text: TextMode::Off,
+            text: false,
             redraw: false,
             more: false,
             prepared: false,
@@ -63,7 +63,7 @@ impl Surface {
                     &mut self.window,
                     &mut self.scene,
                     c,
-                    (self.active, false),
+                    self.active,
                     &mut self.redraw,
                     &mut self.text,
                 )?;
@@ -82,7 +82,7 @@ impl Surface {
                 Wire::Focus(f) => {
                     self.active = f.focused;
                     if !self.active || f.reset {
-                        self.scene.cancel();
+                        self.scene.window_focus();
                     }
                     self.redraw = true;
                 }

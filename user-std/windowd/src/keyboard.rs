@@ -49,6 +49,12 @@ pub fn parts(mut events: Vec<LocalInput>) -> Vec<Vec<LocalInput>> {
     parts.push(events);
     parts
 }
+/// Whether a window may ask for text, for the pointer or to activate another one. `front` is that it
+/// has the input. The first key after that has its text only if the window could ask before. It gets
+/// nothing by asking, as `Keyboard::edits` is for the window with the input.
+pub fn may_ask(ordinal: u32, front: bool) -> bool {
+    front || ordinal == SetTextInput::OP
+}
 #[derive(Default)]
 pub struct Keyboard {
     pub text: bool,
@@ -98,20 +104,7 @@ impl Keyboard {
         let Some(accent) = self.accent.take() else {
             return Some((COMMIT_TEXT, ch.to_string()));
         };
-        let base = "aeiouAEIOU";
-        let mapped = if accent == '´' {
-            "áéíóúÁÉÍÓÚ"
-        } else {
-            "àèìòùÀÈÌÒÙ"
-        };
-        let text = if ch == ' ' {
-            accent.to_string()
-        } else if let Some(i) = base.find(ch) {
-            mapped.chars().nth(i)?.to_string()
-        } else {
-            format!("{accent}{ch}")
-        };
-        Some((COMMIT_TEXT, text))
+        Some((COMMIT_TEXT, accented(accent, ch)))
     }
     pub fn edits(&mut self, events: &[LocalInput]) -> Vec<Edit> {
         if !self.text {

@@ -999,10 +999,11 @@ impl Client {
                 } else if !s.output.can_admit() {
                     Err(BUSY)
                 } else if !seat.enabled
-                    || !s.focused
-                    || !s.mapped
                     || s.lost
-                    || !desk.focused(s.state.id)
+                    || !crate::keyboard::may_ask(
+                        h.ordinal,
+                        s.focused && s.mapped && desk.focused(s.state.id),
+                    )
                 {
                     Err(sumi_proto::UNAVAILABLE)
                 } else {

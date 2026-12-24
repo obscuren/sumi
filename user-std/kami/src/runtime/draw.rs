@@ -8,7 +8,7 @@ use sumi_proto::window::Configure;
 /// error means that it never will. The tests have a window that refuses.
 pub(super) trait Screen {
     fn input_supported(&self) -> bool;
-    fn set_text_input(&mut self, on: bool) -> Result<bool>;
+    fn set_text_input(&mut self) -> Result<bool>;
     fn set_title(&mut self, title: &str) -> Result<bool>;
     fn prepare_single(&mut self, serial: u64) -> Result<bool>;
     /// Paints a picture and hands it over.
@@ -20,8 +20,8 @@ impl Screen for sumi_window::Window {
     fn input_supported(&self) -> bool {
         self.input_supported()
     }
-    fn set_text_input(&mut self, on: bool) -> Result<bool> {
-        let r = self.set_text_input(on);
+    fn set_text_input(&mut self) -> Result<bool> {
+        let r = self.set_text_input(true);
         Ok(self.tried(r)?)
     }
     fn set_title(&mut self, title: &str) -> Result<bool> {
@@ -40,25 +40,20 @@ impl Screen for sumi_window::Window {
     }
 }
 
-/// `waits` is that some input of this window has to wait, see `TextMode::due`.
+/// `text` is that the window has asked for the text of its keys. It asks once, before the first picture
+/// and whatever has the focus. Who a key is for is only known at its turn, and its text could not be
+/// had by then.
 pub(super) fn draw(
     w: &mut impl Screen,
     scene: &mut Scene,
     c: &Configure,
-    (active, waits): (bool, bool),
+    active: bool,
     redraw: &mut bool,
-    text: &mut TextMode,
+    text: &mut bool,
 ) -> Result<()> {
     *redraw |= scene.update(c.width, c.height, c.scale)?;
-    // windowd accepts text mode changes only on the active surface.
-    if active && w.input_supported() {
-        let wanted = text.due(scene, waits);
-        while let Some(next) = text.next(wanted) {
-            if !w.set_text_input(next != TextMode::Off)? {
-                break;
-            }
-            *text = next;
-        }
+    if !*text && w.input_supported() {
+        *text = w.set_text_input()?
     }
     if *redraw && w.prepare_single(c.serial)? {
         if scene.title_changed
@@ -153,11 +148,9 @@ mod tests {
         fn input_supported(&self) -> bool {
             !self.no_input
         }
-        fn set_text_input(&mut self, on: bool) -> Result<bool> {
+        fn set_text_input(&mut self) -> Result<bool> {
             let taken = self.ask(Ask::Text)?;
-            if taken {
-                self.typing = on
-            }
+            self.typing |= taken;
             Ok(taken)
         }
         fn set_title(&mut self, title: &str) -> Result<bool> {
@@ -198,7 +191,7 @@ mod tests {
                     .collect();
                 let what = format!("{status} {refused:?}");
                 let has = |ask| !refused.contains(&ask);
-                let (mut scene, mut redraw, mut text) = (app(), false, TextMode::Off);
+                let (mut scene, mut redraw, mut text) = (app(), false, false);
                 let mut w = Desktop {
                     refused: refused.clone(),
                     status,
@@ -206,7 +199,7 @@ mod tests {
                 };
                 let mut turn = |w: &mut Desktop, redraw: &mut bool| {
                     w.asked.clear();
-                    draw(w, &mut scene, &SIZE, (true, false), redraw, &mut text).expect(&what);
+                    draw(w, &mut scene, &SIZE, true, redraw, &mut text).expect(&what);
                     // Asking again at once would only keep the desktop busy.
                     assert!(
                         ALL.iter()
@@ -258,14 +251,7 @@ mod tests {
                     dead,
                     ..Default::default()
                 };
-                let end = draw(
-                    &mut w,
-                    &mut app(),
-                    &SIZE,
-                    (true, false),
-                    &mut false,
-                    &mut TextMode::Off,
-                );
+                let end = draw(&mut w, &mut app(), &SIZE, true, &mut false, &mut false);
                 assert!(
                     matches!(end, Err(Error::Platform(e)) if e == status),
                     "{ask:?}"
@@ -279,31 +265,22 @@ mod tests {
     #[test]
     fn the_title_and_the_text_mode_come_before_their_picture() {
         let (mut w, mut redraw) = (Desktop::default(), false);
-        let mut text = TextMode::Off;
-        draw(
-            &mut w,
-            &mut app(),
-            &SIZE,
-            (true, false),
-            &mut redraw,
-            &mut text,
-        )
-        .unwrap();
+        draw(&mut w, &mut app(), &SIZE, true, &mut redraw, &mut false).unwrap();
         assert_eq!(w.asked, [Ask::Text, Ask::Buffer, Ask::Title, Ask::Picture]);
     }
 
     #[test]
-    fn only_an_active_window_with_a_field_gets_text() {
+    fn a_window_asks_for_text_before_it_has_the_focus_and_whatever_has_it_there() {
         let mut scene = Scene::new(|_| {
-            let field = TextEditor::new(State::new(String::new()).binding());
-            let button = Button::new("OK", || {}).key(2);
-            Column::new((field.autofocus(true), button))
+            let field = TextEditor::new(State::new(String::new()).binding()).key(2);
+            let button = Button::new("OK", || {});
+            Column::new((field, button.autofocus(true)))
         });
-        let (mut w, mut text) = (Desktop::default(), TextMode::Off);
+        let (mut w, mut text) = (Desktop::default(), false);
         let mut turn = |w: &mut Desktop, scene: &mut Scene, active| {
             w.asked.clear();
             w.frame_done();
-            draw(w, scene, &SIZE, (active, false), &mut true, &mut text).unwrap();
+            draw(w, scene, &SIZE, active, &mut true, &mut text).unwrap();
             let mut pixels = vec![0; 300 * 200];
             let format = sumi_gfx::Format::Opaque;
             let mut canvas = Canvas::new(&mut pixels, 300, 200, 300, 1, format).unwrap();
@@ -311,18 +288,19 @@ mod tests {
             assert!(w.pixels == pixels);
             (w.typing, w.asked.contains(&Ask::Text), pixels)
         };
-        // windowd takes it from the active window only.
+        w.no_input = true;
         let (typing, asked, inactive) = turn(&mut w, &mut scene, false);
         assert!(!typing && !asked);
-        w.no_input = true;
-        let (typing, asked, active) = turn(&mut w, &mut scene, true);
-        assert!(!typing && !asked && active != inactive);
         w.no_input = false;
-        assert!(turn(&mut w, &mut scene, true).0);
+        let (typing, asked, _) = turn(&mut w, &mut scene, false);
+        assert!(typing && asked);
+        let (typing, asked, active) = turn(&mut w, &mut scene, true);
+        assert!(typing && !asked && active != inactive);
+        // And never again, wherever the focus goes.
         scene.focus(scene.id(2).unwrap()).unwrap();
-        let (typing, asked, _) = turn(&mut w, &mut scene, true);
-        assert!(!typing && asked);
-        assert!(!turn(&mut w, &mut scene, true).1)
+        for active in [true, false, true] {
+            assert!(!turn(&mut w, &mut scene, active).1)
+        }
     }
 
     #[test]
@@ -337,9 +315,9 @@ mod tests {
                 .collect();
             FileTree::new(files, State::new(vec![]).binding()).key(7)
         });
-        let (mut w, mut redraw, mut text) = (Desktop::default(), false, TextMode::Off);
+        let (mut w, mut redraw, mut text) = (Desktop::default(), false, false);
         let mut turn = |scene: &mut Scene, w: &mut Desktop| {
-            draw(w, scene, &SIZE, (true, false), &mut redraw, &mut text).unwrap();
+            draw(w, scene, &SIZE, true, &mut redraw, &mut text).unwrap();
             // Only a picture that is on its way can come on screen.
             scene.tree.picture_ended(true);
             w.frame_done();
@@ -386,9 +364,9 @@ mod tests {
                         _ => FileTree::new(rows, State::new(vec![1]).binding()).key(1),
                     }
                 });
-                let (mut w, mut redraw, mut text) = (Desktop::default(), false, TextMode::Off);
+                let (mut w, mut redraw, mut text) = (Desktop::default(), false, false);
                 let mut turn = |scene: &mut Scene, w: &mut Desktop, comes: bool| {
-                    let drawn = draw(w, scene, &SIZE, (true, false), &mut redraw, &mut text);
+                    let drawn = draw(w, scene, &SIZE, true, &mut redraw, &mut text);
                     let this = scene.describe(WINDOW).unwrap().subject;
                     // Not before it is on screen.
                     assert_eq!(this, Subject::Nothing, "{what}");

@@ -11,6 +11,8 @@ use sumi_proto::{
     window::{CANCEL_TEXT, COMMIT_TEXT, Configure, KEY, LocalInput, NORMAL, PREEDIT},
 };
 
+mod typing;
+
 const MS: u64 = 1_000_000;
 // Written out: a person notices if these change.
 const LIMIT_NS: u64 = 2_000 * MS;
@@ -137,15 +139,17 @@ struct Screen {
     /// The text mode. A key brings its text only if this is on when the key comes.
     typing: bool,
     accent: bool,
+    /// How often the text mode was asked for.
+    asked: u32,
     pictures: u32,
 }
 impl draw::Screen for Screen {
     fn input_supported(&self) -> bool {
         true
     }
-    fn set_text_input(&mut self, on: bool) -> Result<bool> {
-        self.typing = on;
-        self.accent &= on;
+    fn set_text_input(&mut self) -> Result<bool> {
+        self.asked += 1;
+        self.typing = true;
         Ok(true)
     }
     fn set_title(&mut self, _: &str) -> Result<bool> {
@@ -184,6 +188,7 @@ impl Screen {
             _ if e.mods & !mods::SHIFT != 0 => return None,
             4..30 => char::from(b'a' + e.code as u8 - 4),
             SPACE => ' ',
+            0x35 => '`',
             _ => return None,
         };
         let letter = if e.mods == 0 {
@@ -207,7 +212,7 @@ struct Rig {
     scene: Scene,
     clip: Clipboard<Desk>,
     screen: Screen,
-    mode: TextMode,
+    mode: bool,
     redraw: bool,
     texts: [State<String>; 2],
     /// What the app was told to send, and that the window is to be closed.
@@ -226,6 +231,8 @@ struct Rig {
     stays: bool,
     /// This window has no `Clipboard`: the test does at once what a desktop would do.
     plain: Option<Plain>,
+    /// The app is slow, and draws nothing.
+    late: bool,
 }
 impl Rig {
     fn new() -> Self {
@@ -283,7 +290,7 @@ impl Rig {
                 ..Desk::default()
             })),
             screen: Screen::default(),
-            mode: TextMode::Off,
+            mode: false,
             redraw: true,
             texts,
             log,
@@ -296,6 +303,7 @@ impl Rig {
             now: 10 * MS,
             stays: false,
             plain: None,
+            late: false,
         };
         rig.app_events();
         rig.app.opened();
@@ -340,6 +348,9 @@ impl Rig {
         self.app_events()
     }
     fn draw(&mut self) {
+        if self.late {
+            return;
+        }
         let size = Configure {
             serial: 1,
             width: 300,
@@ -348,17 +359,8 @@ impl Rig {
             state: NORMAL,
         };
         let before = self.screen.pictures;
-        let state = (true, self.clip.holds());
         let (redraw, mode) = (&mut self.redraw, &mut self.mode);
-        draw::draw(
-            &mut self.screen,
-            &mut self.scene,
-            &size,
-            state,
-            redraw,
-            mode,
-        )
-        .unwrap();
+        draw::draw(&mut self.screen, &mut self.scene, &size, true, redraw, mode).unwrap();
         if self.screen.pictures > before {
             self.scene.tree.picture_ended(true)
         }
@@ -476,7 +478,7 @@ impl Rig {
             self.leave();
             self.epoch += 1;
             self.clip.focus(focused.then_some(self.epoch));
-            self.scene.cancel();
+            self.scene.window_focus();
             self.redraw = true;
             self.screen.accent = false;
         }
@@ -537,8 +539,7 @@ fn what_is_typed_after_a_paste_comes_after_a_slow_text() {
     r.key(RETURN, 0);
     assert_eq!(r.log.borrow().len(), 3);
 }
-/// The desktop adds the text to a key when it comes, if the text mode is on then. But the focus is
-/// where the keys before it lead.
+/// The desktop adds the text to a key when it comes. But the focus is where the keys before it lead.
 #[test]
 fn a_key_that_waited_is_for_what_has_the_focus_at_its_turn() {
     // With an answer, and without one until the wait has to end.
@@ -583,7 +584,6 @@ fn a_key_that_waited_is_for_what_has_the_focus_at_its_turn() {
             });
             r.scene.focus(r.scene.id(5).unwrap()).unwrap();
             r.turns();
-            assert!(!r.screen.typing, "a drawing takes no text here");
             let field = r.at(2);
             r.desktop(COPY);
             r.letters("ab C");
@@ -620,22 +620,6 @@ fn a_key_that_waited_is_for_what_has_the_focus_at_its_turn() {
             assert_eq!(*codes.borrow(), all, "all that it would get without a wait");
         }
     }
-}
-/// The mode follows the focus again after the wait, and one that is on is not switched meanwhile.
-#[test]
-fn the_text_mode_is_on_only_while_something_waits_or_takes_text() {
-    let mut r = Rig::new();
-    r.key(TAB, 0);
-    assert!(!r.screen.typing);
-    r.key(TAB, mods::SHIFT);
-    r.desktop(PASTE);
-    r.key(TAB, 0);
-    r.say(Say::Yes);
-    assert!(!r.screen.typing && r.nothing_waits());
-    // Without a wait a quick key can come before the mode follows. Then too it is for the button.
-    r.screen.typing = true;
-    r.key(SPACE, 0);
-    assert_eq!(*r.log.borrow(), ["send sumi"]);
 }
 #[test]
 fn a_cut_is_done_before_what_is_typed_after_it() {
@@ -1155,7 +1139,7 @@ fn a_dialog_that_a_waiting_key_opens_is_not_answered_by_the_next_one() {
         assert!(!r.dialog.get());
     }
 }
-/// Keys that come in one batch follow the focus too, while the text mode is on.
+/// Keys that come in one batch follow the focus too.
 #[test]
 fn a_key_is_for_what_the_one_before_it_opened() {
     let mut r = Rig::new();
@@ -1184,7 +1168,6 @@ fn a_key_is_for_what_the_one_before_it_opened() {
         }
     });
     r.focus(true);
-    r.screen.typing = true;
     let keys = |all: &[u16]| all.iter().map(|code| held(*code, 0, 1)).collect();
     r.input(keys(&[SPACE, 4]));
     assert_eq!(text.get(), "a");

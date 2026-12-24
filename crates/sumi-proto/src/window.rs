@@ -478,6 +478,35 @@ pub struct Edit {
     pub kind: u8,
     pub text: String,
 }
+const LETTERS: &str = "aeiouAEIOU";
+const ACUTE: &str = "áéíóúÁÉÍÓÚ";
+const GRAVE: &str = "àèìòùÀÈÌÒÙ";
+
+/// What a dead key and the letter after it give together. A Space gives the accent alone, and a
+/// letter that has none with this accent comes after it.
+pub fn accented(accent: char, letter: char) -> String {
+    let whole = if accent == '´' { ACUTE } else { GRAVE };
+    let at = LETTERS.chars().position(|c| c == letter);
+    match at.and_then(|i| whole.chars().nth(i)) {
+        Some(c) => c.into(),
+        None if letter == ' ' => accent.into(),
+        None => String::from_iter([accent, letter]),
+    }
+}
+/// The letter alone, of a text that [`accented`] made.
+pub fn unaccented(text: &str) -> String {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some('´' | '`'), letter) => letter.unwrap_or(' ').into(),
+        (Some(c), None) => [ACUTE, GRAVE]
+            .iter()
+            .find_map(|all| all.chars().position(|a| a == c))
+            .and_then(|i| LETTERS.chars().nth(i))
+            .unwrap_or(c)
+            .into(),
+        _ => text.into(),
+    }
+}
 impl Field for Vec<Edit> {
     fn put(&self, w: &mut Writer<'_>) -> Result<(), Status> {
         require(!self.is_empty() && self.len() <= MAX_INPUTS)?;
@@ -503,6 +532,7 @@ impl Field for Vec<Edit> {
             .collect()
     }
 }
+// A window can ask before it has the input. It gets text only while it has it.
 message!(SetTextInput,0x1213,false,0,{enabled:bool},_v=>true);
 fn valid_edits(edits: &[Edit]) -> bool {
     edits.windows(2).all(|p| p[0].index < p[1].index)

@@ -83,17 +83,12 @@ fn popup_consumes_composition_and_ignores_modified_physical_letters() -> Result<
 }
 
 #[test]
-fn popup_switches_text_owner_and_resets_pending_accents() -> Result<()> {
-    use TextMode::*;
+fn popup_switches_the_text_owner() -> Result<()> {
+    use TextOwner::*;
     let mut scene = fixture()?;
-    assert_eq!(TextMode::wanted(&scene), Menu);
-    assert_eq!(Responder.next(Menu), Some(Off));
-    assert_eq!(Off.next(Menu), Some(Menu));
-    assert_eq!(Menu.next(Menu), None);
+    assert_eq!(TextOwner::of(&scene), Menu);
     scene.dispatch_input(vec![key(0x29)], vec![])?;
-    assert_eq!(TextMode::wanted(&scene), Responder);
-    assert_eq!(Menu.next(Responder), Some(Off));
-    assert_eq!(Off.next(Responder), Some(Responder));
+    assert!(matches!(TextOwner::of(&scene), Responder(_)));
 
     let mut plain = Scene::new(|_| {
         Drawing::new("Plain", |_, _| {})
@@ -101,11 +96,11 @@ fn popup_switches_text_owner_and_resets_pending_accents() -> Result<()> {
             .context_menu(|m| m.submenu("More", |m| m.command(Command::Open)))
     });
     plain.update(300, 200, 1)?;
-    assert_eq!(TextMode::wanted(&plain), Off);
+    assert_eq!(TextOwner::of(&plain), Nobody);
     assert!(plain.keyboard_menu());
-    assert_eq!(TextMode::wanted(&plain), Menu);
+    assert_eq!(TextOwner::of(&plain), Menu);
     plain.dispatch_input(vec![key(0x29)], vec![])?;
-    assert_eq!(TextMode::wanted(&plain), Off);
+    assert_eq!(TextOwner::of(&plain), Nobody);
     Ok(())
 }
 

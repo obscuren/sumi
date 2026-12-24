@@ -198,6 +198,9 @@ pub struct Scene {
     /// The window that is due only follows text that was typed in a field. The field has that text
     /// already, see [`renew_to_type`](Self::renew_to_type).
     typed: bool,
+    /// Who had the dead key whose letter has not come yet.
+    #[cfg(any(test, target_os = "sumi"))]
+    accent: Option<runtime::TextOwner>,
 }
 impl Scene {
     pub fn new(build: impl Fn(&Environment) -> View + 'static) -> Self {
@@ -228,6 +231,8 @@ impl Scene {
             held_second: None,
             behind: Vec::new(),
             typed: false,
+            #[cfg(any(test, target_os = "sumi"))]
+            accent: None,
         }
     }
     /// Last caption requested by the root view, if any.
@@ -397,6 +402,9 @@ impl Scene {
             }
         }
         self.size = (w, h, scale);
+        // The app may have moved the focus.
+        #[cfg(any(test, target_os = "sumi"))]
+        self.keep_accent(runtime::TextOwner::of(self));
         let damage = self.tree.take_damage().is_some();
         Ok(std::mem::take(&mut self.redraw) || rebuild || damage)
     }
@@ -520,6 +528,8 @@ impl Scene {
     pub fn cancel(&mut self) {
         // The release may go to another window.
         self.tree.let_go();
+        #[cfg(any(test, target_os = "sumi"))]
+        self.keep_accent(runtime::TextOwner::Nobody);
         self.interrupt()
     }
     /// A held scroll bar or divider goes on.

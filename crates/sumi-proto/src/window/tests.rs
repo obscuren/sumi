@@ -613,3 +613,19 @@ fn title_updates_are_negotiated_and_bounded() {
         assert!(SetTitle { title }.encode(&mut b).is_err());
     }
 }
+
+#[test]
+fn a_letter_is_whole_again_without_its_accent() {
+    let texts = ['´', '`'].map(|accent| {
+        ['e', 'U', 'x', ' ', '`'].map(|letter| {
+            let text = accented(accent, letter);
+            assert_eq!(unaccented(&text), String::from(letter));
+            text
+        })
+    });
+    assert_eq!(texts[0], ["é", "Ú", "´x", "´", "´`"]);
+    assert_eq!(texts[1], ["è", "Ù", "`x", "`", "``"]);
+    for letter in ["e", "x", "7", " "] {
+        assert_eq!(unaccented(letter), letter);
+    }
+}

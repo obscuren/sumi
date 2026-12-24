@@ -3,8 +3,8 @@
 //! and every proof goes through [`Hold`], in the order in which it came. One request is under way at
 //! a time. After a copy, a cut or a paste the rest waits until the desktop has answered.
 //!
-//! While something waits, the window's text mode is on, whatever has the focus. A key that waits has to
-//! bring its text, as the focus can be in a field at its turn.
+//! A key that waits brings its text, as every key does. Whether something takes that is asked at its
+//! turn, see `TextOwner`.
 //!
 //! If the answer takes too long, the input goes on without it. The request then stands until the
 //! next press, as nobody has typed anything after it yet. From that press on its text is refused.

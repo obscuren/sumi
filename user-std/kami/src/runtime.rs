@@ -76,43 +76,45 @@ fn view_requests_coalesce_and_do_not_replay() {
     assert!(q.take());
     assert!(!q.take());
 }
+/// Who takes the text of a key now. The window has the text of every key, and this is asked at the
+/// key's turn, as the focus can have come somewhere else since the last picture.
 #[cfg(any(test, target_os = "sumi"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TextMode {
-    Off,
-    Responder,
+pub(crate) enum TextOwner {
+    Nobody,
+    Responder(Id),
     Menu,
 }
 
 #[cfg(any(test, target_os = "sumi"))]
-impl TextMode {
-    fn wanted(scene: &Scene) -> Self {
+impl TextOwner {
+    pub(crate) fn of(scene: &Scene) -> Self {
         if scene.popup.is_some() {
             Self::Menu
-        } else if scene.focused().is_some_and(|id| {
-            matches!(scene.controls.views[&id].kind, Kind::Field | Kind::Secret)
-                || scene.controls.views[&id].text_handler.is_some()
-        }) {
-            Self::Responder
+        } else if let Some(id) = scene.focused()
+            && let view = &scene.controls.views[&id]
+            && (matches!(view.kind, Kind::Field | Kind::Secret) || view.text_handler.is_some())
+        {
+            Self::Responder(id)
         } else {
-            Self::Off
+            Self::Nobody
         }
     }
-
-    /// `waits` is that some input has to wait. What has the focus at its turn is not known yet, so
-    /// every key has to bring its text. It is left out then if nothing takes one.
-    fn due(self, scene: &Scene, waits: bool) -> Self {
-        match self {
-            _ if !waits => Self::wanted(scene),
-            Self::Off => Self::Responder,
-            on => on,
+}
+#[cfg(any(test, target_os = "sumi"))]
+impl Scene {
+    /// A dead key is for a letter in the same element. If something else takes the text by now, the
+    /// accent is nobody's, and stays so if the focus comes back. `windowd` still has it, so it is not
+    /// forgotten. `Scene::make` looks at this, so it is known before the next key and after each picture.
+    pub(crate) fn keep_accent(&mut self, owner: TextOwner) {
+        if self.accent.is_some_and(|had| had != owner) {
+            self.accent = Some(TextOwner::Nobody)
         }
     }
-
-    // Disable first when changing text owners. This clears windowd's
-    // pending dead key even when both owners accept committed text.
-    fn next(self, wanted: Self) -> Option<Self> {
-        (self != wanted).then_some(if self == Self::Off { wanted } else { Self::Off })
+    /// The window gets or loses the focus. `windowd` forgets a dead key then, and only then.
+    fn window_focus(&mut self) {
+        self.cancel();
+        self.accent = None
     }
 }
 #[cfg(target_os = "sumi")]
@@ -1139,10 +1141,6 @@ mod guest {
         fn leave(&mut self, scene: &mut Scene, app: &mut Dispatcher<()>) -> Result<()> {
             self.clipboard.leave(scene, app, clock_get())
         }
-        /// Some input has to wait for the clipboard.
-        pub(super) fn holds(&self) -> bool {
-            self.clipboard.holds()
-        }
         /// Call this with an event before the loop acts on it.
         pub(super) fn event(
             &mut self,
@@ -1528,7 +1526,7 @@ fn run(
     let mut redraw = false;
     let mut active = false;
     let mut visible = false;
-    let mut text = TextMode::Off;
+    let mut text = false;
     loop {
         while let Some(event) = next_event(&mut app, &mut observer, &mut closing) {
             match event {
@@ -1584,10 +1582,7 @@ fn run(
         if let Some(c) = &config
             && !broker.as_ref().is_some_and(|b| b.waiting_document)
         {
-            let holds = broker.as_ref().is_some_and(|b| b.holds());
-            if let Err(error) =
-                draw::draw(w, &mut scene, c, (active, holds), &mut redraw, &mut text)
-            {
+            if let Err(error) = draw::draw(w, &mut scene, c, active, &mut redraw, &mut text) {
                 // A failed channel write can report PeerClosed before
                 // the next receive marks the window disconnected.
                 let peer_closed = matches!(error, Error::Platform(PEER_CLOSED));
@@ -1664,7 +1659,7 @@ fn run(
                 active = f.focused;
                 app.focus(active);
                 if !active || f.reset {
-                    scene.cancel()
+                    scene.window_focus()
                 }
                 redraw = true
             }
@@ -1864,9 +1859,30 @@ impl Scene {
     fn asks_since(&mut self, last: Id) -> bool {
         self.renew().is_ok() && self.controls.dialog.is_some_and(|dialog| dialog > last)
     }
-    fn takes_text(&mut self) -> bool {
-        self.renew_to_type(|v| v.text_handler.is_some()).is_ok()
-            && TextMode::wanted(self) != TextMode::Off
+    fn text_owner(&mut self) -> TextOwner {
+        match self.renew_to_type(|v| v.text_handler.is_some()) {
+            Ok(()) => TextOwner::of(self),
+            Err(_) => TextOwner::Nobody,
+        }
+    }
+    /// What the text of a key is for `owner`, who takes it now. `windowd` does not know who that is, so
+    /// it gives the next letter the accent of a dead key also if somebody else had that key, or nobody.
+    /// The letter is whole then, and a key that would only have ended the accent is a plain one.
+    fn own_edit(
+        &mut self,
+        owner: TextOwner,
+        mut edit: sumi_proto::window::Edit,
+    ) -> Option<sumi_proto::window::Edit> {
+        use sumi_proto::window::{COMMIT_TEXT, PREEDIT, unaccented};
+        if edit.kind == PREEDIT {
+            self.accent = Some(owner)
+        } else if self.accent.take() == Some(TextOwner::Nobody) {
+            if edit.kind != COMMIT_TEXT {
+                return None;
+            }
+            edit.text = unaccented(&edit.text)
+        }
+        (owner != TextOwner::Nobody).then_some(edit)
     }
     // A single batch can hold printable characters, pointer changes and Enter.
     // The wire decoder checks that edit indices are unique and increasing.
@@ -1885,11 +1901,23 @@ impl Scene {
             let edit = edits.next_if(|edit| usize::from(edit.index) == i);
             // A release only ends what was pressed before.
             let press = matches!(e.kind, KEY | BUTTON) && e.value > 0;
-            if press && last.is_some_and(|last| self.asks_since(last)) {
+            let dropped = press && last.is_some_and(|last| self.asks_since(last));
+            if e.ends_composition() {
+                self.accent = None
+            }
+            let edit = edit.and_then(|edit| {
+                let owner = if dropped {
+                    TextOwner::Nobody
+                } else {
+                    self.text_owner()
+                };
+                self.own_edit(owner, edit)
+            });
+            if dropped {
                 continue;
             }
             // Without somebody to take the text it is a key as any other.
-            if let Some(edit) = edit.filter(|_| self.takes_text()) {
+            if let Some(edit) = edit {
                 // A paired edit owns the physical key, including Escape
                 // cancelling composition. Only committed text searches rows.
                 if self.popup.is_some() {

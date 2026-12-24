@@ -300,6 +300,19 @@ fn text_is_opt_in_and_never_derived_from_releases_or_shortcuts() {
         ]
     );
 }
+/// The first key can come right after the focus. Only the wish is taken before that.
+#[test]
+fn a_window_without_the_focus_can_only_ask_for_text() {
+    for ordinal in [SetTextInput::OP, SetPointer::OP, Activate::OP] {
+        assert!(may_ask(ordinal, true));
+        assert_eq!(may_ask(ordinal, false), ordinal == SetTextInput::OP);
+    }
+    let mut k = Keyboard::default();
+    k.set_text(true);
+    // As for a new focus.
+    k.reset();
+    assert_eq!(k.edits(&[key(8, 1, 0)])[0].text, "e");
+}
 #[test]
 fn a_dead_key_can_commit_once_cancel_or_be_lost_with_focus() {
     let mut k = Keyboard::default();
