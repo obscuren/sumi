@@ -13,9 +13,6 @@ use sumi_proto::window::admission::Purpose;
 use sumi_rt::channel_create;
 
 type Check<T> = Result<T, String>;
-/// Keeps 9 MiB until a line comes. The shell and it stay under the 16 MiB of
-/// their job. What is left of the terminal's 22 MiB does not hold a picture of
-/// a whole HD screen, but it does hold what the terminal itself needs.
 /// Holds memory until Enter. It runs twice at once, since Fude gives a pipeline
 /// no more than half of the shell's 4096 pages: `./hold 2 &` and `./hold`. The
 /// marker says which step failed.

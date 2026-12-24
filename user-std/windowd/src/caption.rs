@@ -59,3 +59,64 @@ impl Caption {
         Some(self.mask[((v - 4) * self.width + x) as usize] as u32)
     }
 }
+
+/// A program may give any characters when it creates a window. One that would
+/// break the caption or turn its direction becomes U+FFFD: to refuse the window
+/// would keep the program from starting. U+FFFD can be longer than what it
+/// replaces, so the end is cut if need be.
+#[cfg(any(test, target_os = "sumi"))]
+pub(crate) fn clean(title: String) -> String {
+    use sumi_proto::window::{MAX_TITLE_BYTES, title_char};
+    let mut title: String = title
+        .chars()
+        .map(|c| if title_char(c) { c } else { '\u{fffd}' })
+        .collect();
+    title.truncate(title.floor_char_boundary(MAX_TITLE_BYTES));
+    title
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean;
+    use sumi_proto::window::{MAX_TITLE_BYTES, title_char};
+
+    #[test]
+    fn an_ordinary_title_stays_as_it_is() {
+        let full = "a".repeat(MAX_TITLE_BYTES);
+        for title in [
+            "",
+            "notes.txt - Edit",
+            "\u{5d0}\u{5d1} \u{58a8}\u{1f58b}",
+            &full,
+        ] {
+            assert_eq!(clean(title.into()), title);
+        }
+    }
+    #[test]
+    fn a_character_that_breaks_the_caption_is_replaced() {
+        for c in [
+            '\0', '\n', '\u{7f}', '\u{85}', '\u{61c}', '\u{202e}', '\u{2067}',
+        ] {
+            assert_eq!(clean(format!("a{c}b")), "a\u{fffd}b");
+        }
+    }
+    #[test]
+    fn a_title_that_grows_keeps_its_limit() {
+        // One byte becomes three, so two go at the end.
+        let title = format!("\n{}", "a".repeat(MAX_TITLE_BYTES - 1));
+        assert_eq!(
+            clean(title),
+            format!("\u{fffd}{}", "a".repeat(MAX_TITLE_BYTES - 3))
+        );
+        // No character is cut in two.
+        for title in [
+            format!("\n{}b", "\u{e9}".repeat(63)),
+            "\n".repeat(MAX_TITLE_BYTES),
+        ] {
+            assert_eq!(title.len(), MAX_TITLE_BYTES);
+            let new = clean(title);
+            assert!((MAX_TITLE_BYTES - 3..=MAX_TITLE_BYTES).contains(&new.len()));
+            assert!(new.chars().all(title_char));
+        }
+    }
+}

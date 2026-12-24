@@ -566,7 +566,9 @@ impl Client {
             pool: self.pool.clone(),
             owed: Default::default(),
             state: Surface::negotiated(self.id, g, self.features),
-            title,
+            // Both ways to create a window come through here. `SetTitle` refuses
+            // such characters itself.
+            title: crate::caption::clean(title),
             shape: false,
             initial: None,
             restore: None,
