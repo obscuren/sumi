@@ -189,7 +189,8 @@ fn an_early_refusal_is_told() {
     for _ in 0..50 {
         let (got, exit, line) = ask("", Some(&page));
         let why = "ask: The test server answered 413 Payload Too Large\n";
-        assert_eq!(got, format!("{ASKING}{why}"));
+        let asking = "ask: asking fake on this computer, with 204800 bytes of piped text\n";
+        assert_eq!(got, format!("{asking}{why}"));
         assert_eq!(exit, 1);
         // More than the page: its newlines take two bytes each in JSON.
         let bytes = line.strip_prefix("refused ").unwrap();

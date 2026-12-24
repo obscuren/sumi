@@ -12,8 +12,10 @@
 //! - [`slots`]: how many answers, and how many bytes of questions, there may be at a time.
 //!
 //! **The server is not trusted.** What it sends is counted and has a limit wherever it is kept, and
-//! its words pass through [`why`] before a person reads them. Nothing here logs. A question, an
-//! answer and a server's words must not reach a log.
+//! its words pass through [`why`] before a person reads them.
+//!
+//! Nothing here writes to a log. [`questions`] and [`file`] make lines for the program to log, and
+//! these must hold no question, no answer and no word of a server's.
 
 use sumi_proto::llm::{WHY_MAX, is_unseen};
 

@@ -156,8 +156,8 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
         }
     }
 
-    /// For when all of the body has come: gives what the last event holds, and the last piece if none
-    /// was given. That is `Failed` unless the last event ends the answer.
+    /// For when all of the body has come: gives what the last event holds, and the last piece if
+    /// none was given. That is `Failed` unless the last event ends the answer.
     pub fn finish(mut self) {
         // The last event may lack its line end, or the blank line after it. One that is not whole
         // cannot be read, and then the answer has ended early.
@@ -510,7 +510,7 @@ mod tests {
         for event in [
             // Without the space, and with other fields.
             "data:{\"choices\":[{\"delta\":{\"content\":\"a\"}}]}",
-            "event: message\nid: 5\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\nretry: 1",
+            "event: message\nid: 5\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\nretry:",
             // In several lines, which are one text with line ends.
             "data: {\"choices\":\ndata: [{\"delta\":\ndata\ndata:{\"content\":\"a\"}}]}",
             // Of more than one choice the first counts.
@@ -570,8 +570,8 @@ mod tests {
         );
     }
 
-    /// A comment is all that comes from some servers while the model reads a long question. It is not
-    /// told what it says, and it may stand within an event.
+    /// A comment is all that comes from some servers while the model reads a long question. It is
+    /// not told what it says, and it may stand within an event.
     #[test]
     fn a_comment_is_a_sign_of_life() {
         let event = said("a");

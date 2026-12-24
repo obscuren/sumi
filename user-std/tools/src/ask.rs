@@ -107,9 +107,10 @@ pub fn run(
     };
     let place = model.place.to_string();
     let (name, place) = (one_line(&model.name), one_line(&place));
-    // In a loop that reads a file, `ask` takes the rest of it, which the person may not expect.
+    // In a loop that reads a file, `ask` takes the rest of it, which the person may not expect. For
+    // a blank line of the file that is all of the question.
     let more = match question.piped {
-        n if n == 0 || options.words.is_empty() => String::new(),
+        0 => String::new(),
         1 => ", with 1 byte of piped text".into(),
         n => format!(", with {n} bytes of piped text"),
     };

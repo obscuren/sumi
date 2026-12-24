@@ -403,8 +403,8 @@ impl Questions {
         vec![piece(conn, txid, &next)]
     }
 
-    /// The worker of `conn` has ended, or could not start. `last` is the answer's last piece. After a
-    /// cancel there may be none, and one that there is is told to nobody.
+    /// The worker of `conn` has ended, or could not start. `last` is the answer's last piece. After
+    /// a cancel there may be none, and one that there is is told to nobody.
     pub fn ended(&mut self, conn: u64, last: Option<Piece>, now: Instant) -> Vec<Act> {
         let Some(running) = self.running.remove(&conn) else {
             return Vec::new();

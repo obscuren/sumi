@@ -125,10 +125,10 @@ fn asks_with_words_and_piped_text() {
     );
 }
 
-/// In a loop such as `while read q; do ask "$q"; done < file`, the first `ask` reads the rest of the
-/// file. So the line says that there is more than the words, and how much.
+/// In a loop such as `while read q; do ask "$q"; done < file`, the first `ask` reads the rest of
+/// the file, also for a blank line. So the line says that there is piped text, and how much.
 #[test]
-fn says_that_piped_text_goes_with_the_words() {
+fn says_how_much_was_piped() {
     for (piped, more) in [
         (&b"the log\n"[..], ", with 8 bytes of piped text"),
         // As they were read, not as text.
@@ -140,10 +140,10 @@ fn says_that_piped_text_goes_with_the_words() {
         let said = ask(&fake, &named("small"), Some(piped)).2;
         assert_eq!(said, format!("ask: asking small on this computer{more}\n"));
     }
-    // Without words it is the question.
     let fake = mac().answers(vec![END]);
     let said = ask(&fake, &words(""), Some(b"why")).2;
-    assert_eq!(said, "ask: asking mac on another computer (My Mac)\n");
+    let line = "ask: asking mac on another computer (My Mac), with 3 bytes of piped text\n";
+    assert_eq!(said, line);
 }
 
 #[test]

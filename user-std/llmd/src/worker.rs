@@ -3,8 +3,8 @@
 //!
 //! **What a client is told.** A client knows a model by its place. So what went wrong is told as
 //! `cannot reach My Mac: Connection refused`: with the place, in our own words or the server's. The
-//! words of `sumi_http`'s `connect` start with the URL instead, so [`Sockets`] keeps words of its own.
-//! **Nothing here logs.**
+//! words of `sumi_http`'s `connect` start with the URL instead, so [`Sockets`] keeps words of its
+//! own. **Nothing here logs.**
 
 use std::io;
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
@@ -331,9 +331,9 @@ mod tests {
     }
 
     /// A server that sends each connection the next of `answers`, and then waits for the other end.
-    /// With `Connection: close` in an answer it ends its own side first. What it was sent comes when
-    /// the other end has closed, and before that no other connection is served. The listener is for
-    /// [`asked_no_more`].
+    /// With `Connection: close` in an answer it ends its own side first. What it was sent comes
+    /// when the other end has closed, and before that no other connection is served. The listener
+    /// is for [`asked_no_more`].
     fn servers(answers: &[&str]) -> (String, Receiver<String>, TcpListener) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let more = listener.try_clone().unwrap();
@@ -375,8 +375,8 @@ mod tests {
         assert!(listener.accept().is_err());
     }
 
-    /// Runs `work`; what comes is its last piece. It has a thread of its own, since one that waits for
-    /// a server's answer in vain would hold the test for minutes.
+    /// Runs `work`; what comes is its last piece. It has a thread of its own, since one that waits
+    /// for a server's answer in vain would hold the test for minutes.
     fn started(work: Work) -> Receiver<Option<Piece>> {
         let (ended, end) = channel();
         thread::spawn(move || run(work, || {}, |last| drop(ended.send(last))));

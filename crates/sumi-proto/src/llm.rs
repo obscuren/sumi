@@ -298,8 +298,8 @@ const FAILED: u8 = 3;
 pub enum Piece {
     /// More of the answer, at most [`PIECE_MAX`] bytes.
     Text(String),
-    /// The model is working and has no text yet. What it thinks is not passed on; this only
-    /// tells a slow model from a dead one.
+    /// The model is working and has no more text yet. It may come before the text and within it.
+    /// What the model thinks is not passed on; this only tells a slow model from a dead one.
     Thinking,
     /// The answer is over.
     End {

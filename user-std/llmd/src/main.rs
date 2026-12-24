@@ -8,8 +8,8 @@
 //!    administrator can change. The file is looked at for each `List` and `Ask`, and read again when
 //!    its size or modification time has changed. A missing file lists no models. ([`llmd::file`])
 //! 2. One port loop holds every client's connection: the order of its requests, the limits, the
-//!    times, and the slots ([`llmd::questions`]). The loop never waits for a model's server, for `netd`
-//!    or for a thread, only for the disk where the list of models is.
+//!    times, and the slots ([`llmd::questions`]). The loop never waits for a model's server, for
+//!    `netd` or for a thread, only for the disk where the list of models is.
 //! 3. Each question has a worker, a thread that finds the server, connects, does TLS, asks, and
 //!    reads the answer ([`llmd::worker`]). For a model whose name the list lacks, it first asks the
 //!    server for its models, on a connection of its own. It tells the loop of a piece, and of its

@@ -560,8 +560,8 @@ impl Fault {
 }
 
 /// Sends `request` for `url` on `s`, and reads the answer: the rest of [`get`], [`get_as`] and
-/// [`post`]. Where the request did not go out whole, only a refusal is taken for its answer. Without
-/// one the fault is TLS's if it has one, and else that of the sending.
+/// [`post`]. Where the request did not go out whole, only a refusal is taken for its answer.
+/// Without one the fault is TLS's if it has one, and else that of the sending.
 fn ask<S: Read + Write>(
     s: &mut S,
     url: &Url,

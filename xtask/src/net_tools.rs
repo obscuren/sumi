@@ -799,7 +799,7 @@ pub const FUDE: &[Step] = &[
         "fetch -q -o - http://127.0.0.1/bytes/204800 | ask > n52.out 2>&1; echo $? >> n52.out\n",
     ),
     LIMIT,
-    out("n52.out: ask: asking fake on this computer"),
+    out("n52.out: ask: asking fake on this computer, with 204800 bytes of piped text"),
     LIMIT,
     out("n52.out: ask: The test server answered 413 Payload Too Large"),
     LIMIT,
@@ -1657,8 +1657,16 @@ mod tests {
         ] {
             let mut more = log.clone();
             more.insert(log.len() - 1, (tag, text.into()));
-            // The window for the alert's port is open from its question on.
             assert!(!passes(&more), "{text}");
+            // Those of `tlsfake` count from the question on that must not reach it.
+            if tag == "tlsfake" {
+                let first = log
+                    .iter()
+                    .position(|(_, text)| text.starts_with("n45.out: "));
+                let mut more = log.clone();
+                more.insert(first.unwrap(), (tag, text.into()));
+                assert!(!passes(&more), "{text}");
+            }
         }
     }
 }

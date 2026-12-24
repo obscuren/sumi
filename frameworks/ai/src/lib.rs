@@ -83,7 +83,7 @@ pub struct Model {
 pub enum Piece {
     /// The next part of the text.
     Text(String),
-    /// The model is working and has no text yet.
+    /// The model is working and has no more text yet. It may come before the text and within it.
     Thinking,
     /// The answer is over.
     End {
