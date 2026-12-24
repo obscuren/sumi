@@ -92,6 +92,10 @@ impl<T: Clone> Binding<T> {
     {
         self.0.set(value)
     }
+    /// A number that no other state has for as long as this one is there.
+    pub(crate) fn address(&self) -> u64 {
+        Rc::as_ptr(&self.0.0).addr() as u64
+    }
     pub(crate) fn same(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0.0, &other.0.0)
     }

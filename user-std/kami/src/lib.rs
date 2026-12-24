@@ -118,6 +118,7 @@ impl Controls {
                 .interactive_canvas(v.interactive_canvas())
                 .private(v.private)
                 .checked(v.checked)
+                .group(v.group)
                 .default_button(v.default_button)
                 .pressed(v.latched)
                 .progress(v.progress)

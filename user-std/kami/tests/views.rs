@@ -2306,3 +2306,41 @@ mod describing {
         }
     }
 }
+/// Two questions beside each other. A press on the answer that is given already changes no state, so
+/// no new window puts right what it did to the other one.
+#[test]
+fn a_choice_leaves_the_other_groups_alone() -> kami::Result<()> {
+    for mouse in [false, true] {
+        let (on, by) = (State::new(1), State::new(4));
+        let mut scene = Scene::new(move |_| {
+            Row::new((
+                Radio::new("Paper", 1, on.binding()).key(1),
+                Radio::new("Card", 2, on.binding()).key(2),
+                Radio::new("Post", 3, by.binding()).key(3),
+                Radio::new("Courier", 4, by.binding()).key(4),
+            ))
+        });
+        scene.update(400, 200, 1)?;
+        let chosen = |scene: &Scene| {
+            [1, 2, 3, 4].map(|key| scene.tree().checked(scene.id(key).unwrap()).unwrap())
+        };
+        let press = |scene: &mut Scene, key| {
+            let id = scene.id(key).unwrap();
+            if mouse {
+                let r = scene.tree().bounds(id).unwrap();
+                scene.pointer(r.x + 5, r.y + 5, false, true)?;
+                scene.pointer(r.x + 5, r.y + 5, false, false)
+            } else {
+                scene.focus(id)?;
+                scene.key(0x2c, 0, false); // Space
+                Ok(())
+            }
+        };
+        press(&mut scene, 1)?;
+        assert_eq!(chosen(&scene), [true, false, false, true]);
+        press(&mut scene, 2)?;
+        scene.update(400, 200, 1)?;
+        assert_eq!(chosen(&scene), [false, true, false, true]);
+    }
+    Ok(())
+}

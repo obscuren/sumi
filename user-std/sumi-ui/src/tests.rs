@@ -472,6 +472,21 @@ fn choice_activation_and_cancel_preserve_groups() {
     }
 }
 #[test]
+fn a_choice_unticks_only_its_own_group() {
+    let mut t = Tree::new(1, Kind::Row).unwrap();
+    for (id, group) in [(2, 7), (3, 7), (4, 8), (5, 8)] {
+        let n = Node::new(id, Kind::Radio).group(group);
+        t.add(1, n.checked(id == 2 || id == 5)).unwrap();
+    }
+    t.layout(301, 160, 1, &Appearance::new(1).snapshot())
+        .unwrap();
+    let chosen = |t: &Tree| [2, 3, 4, 5].map(|id| t.checked(id).unwrap());
+    t.activate(2);
+    assert_eq!(chosen(&t), [true, false, false, true]);
+    t.activate(3);
+    assert_eq!(chosen(&t), [false, true, false, true]);
+}
+#[test]
 fn masked_grapheme_hit_testing_and_grey_focus() {
     let mut t = Tree::new(1, Kind::Column).unwrap();
     t.add(1, Node::new(2, Kind::Secret)).unwrap();

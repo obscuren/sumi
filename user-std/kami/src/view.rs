@@ -80,6 +80,8 @@ pub(crate) struct Action {
 pub struct View {
     pub(crate) window_title: Option<String>,
     pub(crate) checked: bool,
+    /// For a choice, where the app keeps the answer.
+    pub(crate) group: u64,
     pub(crate) default_button: bool,
     pub(crate) latched: bool,
     pub(crate) progress: u8,
@@ -135,6 +137,7 @@ impl View {
         Self {
             kind,
             checked: false,
+            group: 0,
             default_button: false,
             latched: false,
             progress: 0,
@@ -632,6 +635,7 @@ impl Radio {
     pub fn new(label: impl Into<String>, choice: Id, group: Binding<Id>) -> View {
         let mut v = View::new(Kind::Radio).label(label);
         v.checked = group.get() == choice;
+        v.group = group.address();
         v.click = Some(Box::new(move || group.set(choice)));
         v
     }

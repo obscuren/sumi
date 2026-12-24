@@ -143,6 +143,7 @@ pub struct Node {
     min: Size,
     padding: u16,
     checked: bool,
+    group: u64,
     progress: u8,
     default_button: bool,
     latched: bool,
@@ -185,6 +186,7 @@ impl Node {
             min: Size::default(),
             padding: 0,
             checked: false,
+            group: 0,
             progress: 0,
             default_button: false,
             latched: false,
@@ -245,6 +247,12 @@ impl Node {
     }
     pub fn checked(mut self, value: bool) -> Self {
         self.checked = value;
+        self
+    }
+    /// Which question a choice is an answer to. Only those in the same parent and with the same number
+    /// here are unticked by it. Without a call it is 0.
+    pub fn group(mut self, group: u64) -> Self {
+        self.group = group;
         self
     }
     pub fn progress(mut self, percent: u8) -> Self {
@@ -701,7 +709,7 @@ impl Tree {
         matches!(n.kind, Kind::Checkbox | Kind::Radio).then_some(n.checked)
     }
     /// Activate a button or choice from the keyboard or a completed press.
-    /// Radio groups consist of siblings sharing an immediate parent.
+    /// Radio groups consist of siblings with the same [`group`](Node::group).
     pub fn activate(&mut self, id: Id) -> Option<Id> {
         if !self.active(id) {
             return None;
@@ -711,10 +719,10 @@ impl Tree {
             Kind::Button | Kind::MenuItem => return Some(id),
             Kind::Checkbox => self.nodes.get_mut(&id)?.checked = !n.checked,
             Kind::Radio => {
-                let group = self.nodes[&n.parent?].children.clone();
-                for key in group {
+                let (group, beside) = (n.group, self.nodes[&n.parent?].children.clone());
+                for key in beside {
                     let node = self.nodes.get_mut(&key)?;
-                    if node.kind == Kind::Radio {
+                    if node.kind == Kind::Radio && node.group == group {
                         node.checked = key == id;
                     }
                 }
