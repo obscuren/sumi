@@ -30,12 +30,16 @@ sources:
   - user-std/kami/src/runtime/batches/dialogs.rs
   - user-std/kami/src/runtime/batches/linked.rs
   - user-std/kami/src/runtime/batches/tables.rs
+  - user-std/kami/src/runtime/clipboard.rs
+  - user-std/kami/src/runtime/clipboard/tests.rs
   - user-std/kami/src/runtime/drag.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/pointer_input.rs
   - user-std/kami/tests/rows.rs
   - user-std/kami/tests/tables.rs
   - user-std/kami/examples/keypress.rs
+  - user-std/sumi-window/src/hold.rs
+  - user-std/windowd/src/keyboard.rs
 ---
 
 # Rows: which are read, which stay, and which one a click is for
@@ -57,10 +61,11 @@ app gives a whole new tree after each change, and a layout gives each element it
 - say which row a click is for while the rows change, and when it is for none;
 - say what a dropped picture means for a click;
 - say what a quick second click or key is for, and what a handler knows by then;
+- say what becomes of keys and clicks that come right after a copy, a cut or a paste;
 - say where a list and a table are after their rows changed;
 - say which rows a table reads, and when;
 - say what is still selected after rows went;
-- find the code and the tests that hold invariants D7l and D7r.
+- find the code and the tests that hold invariants D7l, D7r and D7s.
 
 ## The problem: the tree is ahead of the screen
 
@@ -250,6 +255,69 @@ by that:
 
 Super+S, closing the window and calls of exported actions do not ask.
 
+### Input that waits for the clipboard
+
+A person pastes with Super+V and presses **Return** to send the form. The clipboard belongs to the
+desktop, and the text comes a moment later. The Return must not overtake it. So in the main window
+everything goes through one queue, in the order in which it came (`Clipboard` in
+`runtime/clipboard.rs`, with `Hold` of `sumi-window`, which the terminal uses too). There are three
+kinds of things in it (`Turn`): a batch of input, the proof of a press, and the wish to close the
+window. The proof comes from the desktop right after the press. The app has to show it, once, to ask
+for the clipboard. After a copy, a cut or a paste nothing leaves the queue until the desktop has
+answered or the wait is over.
+
+An example, with an answer that takes 40 ms:
+
+| Time | What comes | What Kami does |
+| --- | --- | --- |
+| 0 ms | Super+V and its proof | Asks for the text, and waits until 2000 ms at most |
+| 15 ms | Return | Puts it in the queue, with a note of what is on the screen |
+| 25 ms | Background work ends | Builds and draws the window anew. The field keeps its id |
+| 40 ms | The text | Puts it in the field, then handles the Return. The form has the text |
+
+**What the person saw is noted when the batch comes** (`Scene::look_at`, `Look`), as the window can
+change several times before its turn. The note has the element at each press, the rows on the screen
+(`Tree::on_screen`) and the highest id so far. `Scene::dispatch_seen` handles the batch with it. For
+that time `Tree::look_at` lets clicks go by the rows of the note. Which lists count as seen, for a
+description, stays as it is.
+
+**A dialog that opens meanwhile** gets nothing of it. Ids only go up, so a dialog with a higher id
+than the one in the note is newer than the batch (`Scene::asks_since`). Kami looks at this before
+each press in the batch, on the newest window. So it also holds if a key that waited opens the
+dialog itself, for all that comes after that key, and for letters. Releases still count, as they end
+what was pressed before. A dialog that has the same id is the same one, whatever it asks. Without a
+key its id goes by its place in the parent, so it is a new one if an element before it comes or
+goes.
+
+**The text of a key.** `windowd` adds the text to a key when the key comes, and only if the window
+has asked for text (`Keyboard::edits`). Kami asks while a field, a menu or something else that takes
+text has the focus. While something waits, it asks always (`TextMode::due`), as a **Tab** in the
+queue can lead to a field. At its turn, a key whose text nobody takes is handled as the plain key
+(`Scene::takes_text`). So a Space that waited still presses a button.
+
+Asking takes a moment too. If the focus was on something that takes no text, a letter can come right
+after the Super+C and before `windowd` knows that the window wants text. Then it has none, and a
+field that has the focus at its turn takes nothing from it. Without a copy this can happen after a
+**Tab** to a field.
+
+**The wait ends** when the desktop has answered, whichever way. It also ends 2 seconds after the
+press that asked, as the proof of the press ends then, and with more than 64 keys and clicks or more
+than 1024 events of any kind. Then the input goes on. A text that comes later is inserted only if
+nobody has pressed a key or a button after the Super+V: each press gives up the request before it
+when it has its turn (`Clipboard::turn`). A Return that waited is such a press.
+
+**Some things do not wait.** `Clipboard::leave` lets everything go on at once, without the text and
+without asking for more. The run loop calls it before the focus changes, when the window is hidden,
+before another document comes and before the app is asked to quit. `Clipboard::session` does the
+same when the session wants to end. It drops a wish to close that waited, as the app is asked about
+the same window now, and a second question would stop the logout. If the app has already said that
+it is ready to end, what waits is dropped.
+
+**Whether the text still fits** is checked when it comes (`Responder::current`). The same element
+has to have the focus, with no menu open and the same document. A field takes the text also in a
+window that was built anew. Anything else, such as a drawing or a table, does not, as nothing says
+what it shows now.
+
 ### After the click
 
 The two buttons leave the list in different states (`Node::loose`).
@@ -408,6 +476,13 @@ nothing. `a_click_counts_if_a_picture_comes_between_press_and_release` and
 - **Rows that change after all.** If an app changes the rows that it gave to a table, the table
   may show or select wrong ones. Nothing else in the window suffers
   (`rows_that_are_wrong_do_no_harm`).
+- **The desktop does not answer a paste.** After 2 seconds the keys and clicks go on without the
+  text.
+- **The clipboard of the desktop is gone.** The app goes on without one, and nothing waits any
+  more.
+- **The text of another document in the same state.** If background work puts it there while a
+  paste waits, without a file from the desktop, the field is the same one for Kami, and the paste
+  goes into that text.
 - **An id that is used again.** If an app gives another file the id of an old one, a click can
   be for the wrong file. Nothing can notice that.
 - **Everything that is not a row.** A button that moves under the pointer is still found by its
@@ -432,6 +507,9 @@ The first five are [invariant D7l](../../invariants.md). The others name theirs,
 | The keys go on at the place of a row that went | `Table::gap_after` | `the_keys_go_on_where_the_last_row_was`, `the_view_stays_when_the_row_of_the_lead_goes` |
 | In one batch a press is for the element that was there before the first input, or for nothing ([D7l](../../invariants.md)) | `Scene::look`, `Scene::there` | `a_click_is_for_the_element_that_was_seen`, `a_press_on_what_has_gone_does_nothing`, `a_new_state_is_not_the_one_that_was_seen` |
 | Fast input does the same as slow input | `Scene::renew`, `Scene::button` | `fast_input_does_the_same_as_slow_input` |
+| What comes after a copy, a cut or a paste is handled after the answer or the end of the wait, in its order ([D7s](../../invariants.md)) | `Clipboard`, `Hold` | `what_is_typed_after_a_paste_comes_after_a_slow_text`, `a_cut_is_done_before_what_is_typed_after_it`, `a_slow_desktop_does_the_same_as_a_quick_one` |
+| A press that waited is for what was there, and for the rows on the screen, when it came ([D7l](../../invariants.md)) | `Scene::look_at`, `Scene::dispatch_seen`, `Tree::look_at` | `a_click_that_waits_is_for_what_was_seen`, `a_click_that_waits_is_for_the_rows_of_its_moment`, `a_press_that_waited_acts_once_on_the_rows_that_the_app_has_left` |
+| What waited does nothing to a dialog that is newer ([D7p](../../invariants.md)) | `Scene::asks_since` | `a_dialog_that_opens_meanwhile_gets_nothing_that_waited`, `a_dialog_that_a_waiting_key_opens_is_not_answered_by_the_next_one`, `a_dialog_that_was_seen_gets_what_waited` |
 | Input does not reach what is behind a dialog, also in the batch that opens it ([D7p](../../invariants.md)) | `Tree::active`, `Scene::there` | `no_click_gets_behind_a_dialog`, `the_wheel_and_the_keys_stay_in_the_dialog`, `a_dropped_text_does_not_get_behind_a_dialog`, `the_clipboard_of_the_desktop_stays_in_the_dialog` |
 | A press on what is not there counts for nothing, also if it is there again at the release | `Scene::button` | `what_is_not_there_at_the_press_is_not_held` |
 | The focus goes into a dialog and back | `Scene::open_dialog` | `the_focus_goes_into_a_dialog_and_back`, `a_dialog_can_replace_another_or_lose_what_had_the_focus`, `a_dialog_and_autofocus_agree` |
@@ -451,17 +529,23 @@ that opens another one during typing. A click there seldom meets a table that ha
 `fast_keys_in_a_table_do_the_same_as_slow_ones` and the other tests in `batches/tables.rs` do
 that.
 
-No host test runs the lines of the run loop that pass on `FrameDone` and `Discarded`. In a guest,
+`a_slow_desktop_does_the_same_as_a_quick_one` does the like for the clipboard. It gives the same
+random keys, clicks, drags, copies and pastes to a window with a slow desktop and to one that never
+waits, and compares the texts and what ran. It leaves out dialogs, as what waited does nothing to a
+new one.
+
+No host test runs the lines of the run loop that pass on `FrameDone` and `Discarded`, or those that
+call `Clipboard`. In a guest,
 `cargo xtask test --boots`, `editor-check` and `applications-check` pass on both architectures.
 They type and click in Kami windows. But no step there clicks while rows move or after a dropped
-picture, checks what several inputs in one batch do, opens a `Dialog` or shows a `Table`. No app
-has one of the two yet.
+picture, checks what several inputs in one batch do, types right after a paste, opens a `Dialog` or
+shows a `Table`. No app has one of the two yet.
 
 ## Costs
 
 **Derived.** A picture is remembered as one rectangle and one id for each visible row, and one id
-for each list or table that was seen. At most three pictures are kept. It does not depend on how
-many rows there are. A dropped picture compares each visible row of a list with each one of the
+for each list or table that was seen. At most three pictures are kept. Their size does not depend on
+how many rows there are. A dropped picture compares each visible row of a list with each one of the
 picture before. A list looks a row up by going through all of them. A table makes an index of all
 its keys instead, once for the same rows.
 
@@ -519,6 +603,8 @@ cargo run --release --manifest-path user-std/Cargo.toml -p kami --example keypre
   types a letter and clicks "Save" at once would save without the letter.
 - **Hold changes back until a picture is shown.** The window would then disagree with the state
   of the app, which is what a declarative framework is there to avoid.
+- **Let the proof of a paste be good for longer, and do not wait.** Then the paste is not refused,
+  but the Return still comes before the text.
 - **An element for each row of a table.** Everything else in a window works like this. But with
   50,000 rows the app would build all of them again for each letter that somebody types.
 
@@ -529,7 +615,8 @@ in the layout, and a third state came on screen before the release. This works b
 tree keeps what each picture showed, and because rows go by their ids. Where the tree cannot
 know what was on screen, a click is for nothing. Other elements have no such memory. For them
 Kami notes what is at each point before a batch changes anything, and runs each input on the
-newest window.
+newest window. What comes after a copy, a cut or a paste waits for the desktop's answer, with a note
+of what was on the screen.
 
 For a table the same goes for what is selected: a row that is gone is not selected.
 
@@ -539,8 +626,9 @@ For a table the same goes for what is selected: a row that is gone is not select
 in `user-std/kami/src/`.
 
 **Evidence.** The host tests in `pictures.rs`, `table.rs` and `scrolling.rs` of
-`user-std/sumi-ui/src/tests/`, in `pointer_input.rs`, `batches.rs`, `batches/tables.rs` and
-`draw.rs` of `user-std/kami/src/runtime/`, and in `user-std/kami/tests/tables.rs`.
+`user-std/sumi-ui/src/tests/`, in `pointer_input.rs`, `batches.rs`, `batches/tables.rs`,
+`clipboard/tests.rs` and `draw.rs` of `user-std/kami/src/runtime/`, and in
+`user-std/kami/tests/tables.rs`.
 
 **Further reading.**
 

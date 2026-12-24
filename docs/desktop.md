@@ -270,8 +270,8 @@ For rows with columns, sorting or several selected rows use a `Table`, with a
 `StatusBar` below it. See [Show rows in a table](developers/kami/table.md).
 
 A field takes every text that your app gives it. It shows `�` for control
-characters. Of more than 4096 bytes it shows the beginning and is
-read-only. See
+characters. Of a text that takes more than 4096 bytes as it is drawn it
+shows the beginning and is read-only. See
 [Limits that remain](developers/kami/long-windows.md#limits-that-remain).
 
 Put a question in a `Dialog`. As long as it is in the window, nothing
@@ -334,8 +334,10 @@ one that the app was started to open.
 
 ### Exchange text between primary windows
 
-Super+C, Super+X and Super+V use the desktop clipboard. For a custom
-drawing, use `View::on_clipboard` and `View::on_text_checked`. To offer
+Super+C, Super+X and Super+V use the desktop clipboard. What somebody
+types right after them waits for the desktop's answer, and you need
+[no code for that](developers/kami/clicks-and-keys.md#copy-cut-and-paste).
+For a custom drawing, use `View::on_clipboard` and `View::on_text_checked`. To offer
 opaque bytes with a plain fallback, use `View::on_rich_clipboard` and
 `kami::ClipboardSelection::rich`. Accept rich data explicitly with
 `View::on_rich_paste`. Validate the entire untrusted payload before

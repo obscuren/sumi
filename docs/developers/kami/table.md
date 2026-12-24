@@ -132,10 +132,10 @@ the mouse and the keys. Four things need care:
 - **`picked`** says which rows are selected. Make it once, outside the function that builds the
   window, like every state. See [What is selected](#what-is-selected).
 - **The label.** If it can change while the table is in the window, such as "Orders, 2 selected",
-  give the table a `.key(...)`. Without one, a second click is lost if it comes before Kami has
-  updated the window. And if `.on_point(...)`, your own handler for a press, changes the label, a
-  click on a name does not sort, and a click on one of several selected rows leaves them all
-  selected.
+  give the table a `.key(...)`. Without one, if the first click changes the label, a second one that
+  comes before Kami has updated the window is lost. And if `.on_point(...)`, your own handler for a
+  press, changes the label, a click on a name does not sort, and a click on one of several selected
+  rows leaves them all selected.
 
 **Never change rows that a table has.** Keep them in an `Rc` and change them with `State::update`
 and `Rc::make_mut`, as the next example does. That makes a copy if the table still has the old

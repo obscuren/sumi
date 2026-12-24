@@ -20,8 +20,9 @@ These pages cover three parts:
 - **Large windows.** There is no limit on the number of elements any more. Kami measures
   only what is new, and an area can scroll.
 - **Rows and clicks.** A list or a table keeps its place while its rows change, and a click is for
-  the row that was on the screen. Quick clicks and keys do the same as slow ones, but for a paste
-  and for letters while a field opens. While a `Dialog` is open, nothing behind it can be used.
+  the row that was on the screen. Quick clicks and keys do the same as slow ones, but for some
+  letters while a field opens or gets the focus. What is typed after a copy, a cut or a paste
+  comes after it. While a `Dialog` is open, nothing behind it can be used.
 - **Descriptions.** A window can say what is in it, what is selected and what the app can
   do. It is meant for an assistant or a screen reader. The elements do most of it without
   help from the app.
@@ -53,10 +54,10 @@ Start with the page for your role.
 ## Contracts and evidence
 
 [Invariant D7h](../../invariants.md) says what an editor or a window may tell another program, D7l
-which row a click is for, D7n what a window does without memory, D7p what an open dialog holds
-back, D7q that a field does not change a text that it cannot show whole, and D7r that what is
-selected in a table is there. The limits are constants in
-`user-std/sumi-exchange/src/semantics.rs` and `semantics/parts.rs`.
+which row a click is for, D7n what a window does without memory, D7p what an open dialog holds back,
+D7q that a field does not change a text that it cannot show whole, D7r that what is selected in a
+table is there, and D7s that what is typed after a copy or a paste comes after it. The limits are
+constants in `user-std/sumi-exchange/src/semantics.rs` and `semantics/parts.rs`.
 
 Decisions are in the [design of Kami's
 elements](../../superpowers/specs/2026-12-23-kami-elements-design.md) and in the [plan of
@@ -70,4 +71,5 @@ The host tests are in `user-std/kami/tests/views.rs` and `tables.rs`,
 `user-std/sumi-ui/src/tests/pictures.rs`, `user-std/sumi-ui/src/tests/table.rs`,
 `user-std/kami/src/runtime/pointer_input.rs` and `user-std/kami/src/runtime/batches.rs`, and those
 for tables and dialogs in `tables.rs` and `dialogs.rs` of `user-std/kami/src/runtime/batches/`.
-That a refused picture does not end a window is tested in `user-std/kami/src/runtime/draw.rs`.
+That a refused picture does not end a window is tested in `user-std/kami/src/runtime/draw.rs`,
+and what waits for the clipboard in `user-std/kami/src/runtime/clipboard/tests.rs`.

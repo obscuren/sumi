@@ -15,10 +15,13 @@ sources:
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/tests/views.rs
   - user-std/sumi-ui/src/semantics.rs
+  - user-std/sumi-ui/src/semantics/tests/field.rs
   - user-std/sumi-ui/src/semantics/tests/table.rs
   - user-std/sumi-ui/src/table.rs
   - user-std/sumi-ui/src/command.rs
   - user-std/sumi-ui/src/lib.rs
+  - user-std/sumi-ui/src/edit.rs
+  - user-std/sumi-ui/src/texts.rs
   - user-std/sumi-ui/src/pictures.rs
   - user-std/sumi-exchange/src/semantics.rs
   - user-std/sumi-exchange/src/semantics/parts.rs
@@ -177,10 +180,26 @@ it. Labels, the names of columns, descriptions, things, states, a progress, the 
 status and what the subject names are given, within the limits. So of a field out of sight the
 selected text is given, if it is the subject.
 
-This goes by element. A field of which one line of pixels is in view gives all of its text, up
-to 4096 bytes. **That is more than the
-[design](../../superpowers/specs/2026-12-23-kami-elements-design.md) says**, which allows "the
-text that is on screen or selected". It will be changed before any program can read windows.
+This goes by element, but a field gives only the letters that are in view, and counts the other
+bytes in `more` (`Tree::value_in_view`). Most texts that are longer than their field are still
+short. So a limit in bytes would nearly always tell what nobody sees.
+
+- **The places are those of the painter.** Both ask `edit::place` and `edit::middle` where the text
+  stands. So the description and the picture cannot differ.
+- **The box counts, not the ink.** A letter is told whole if any part of its box is in view, also if
+  that part is empty.
+- **An accent that still waits for its letter is not told,** as it is not in the text yet. It moves
+  the letters behind it.
+- **The whole text counts for the revision.** So a change out of view raises it, and going to
+  another place in the text does not.
+- **Asking keeps nothing.** The laid out letters of the last picture are used if they are there
+  (`Texts::look`), but no new ones are kept. Otherwise each description could leave some behind,
+  until the next picture. For a field out of view nothing is laid out.
+
+A reader cannot tell whether the missing bytes are before or after. And a `Text` that the edge of
+the window cuts off still gives all of its text, within the limits. **That is more than the
+[design](../../superpowers/specs/2026-12-23-kami-elements-design.md) says**, which allows "the text
+that is on screen or selected". It will be decided before any program can read windows.
 
 ### The subject
 
@@ -252,7 +271,7 @@ two exceptions:
   key names nothing any more, or does again. An app avoids this by using a key once.
 - A private part or a password field brings a list or table with something selected into its first
   picture, by its size or by scrolling. That counts as any first picture does. It tells only that
-  the list was shown. No committed test covers this.
+  the list was shown. No committed test covers a private part that scrolls.
 
 With an equal revision the content is the same. But what of it is given, its places, the
 order of rows and the focus can differ. So the newer description replaces the older one
@@ -391,11 +410,12 @@ in the description would change as they do on the screen, and the revision would
 | --- | --- | --- |
 | Of a private part itself only the role and the element it is in are given | `Collector::children`, `Node::bare` | `a_private_part_gives_its_role_only`, `hidden_content_is_not_even_collected`, `a_private_or_secret_node_with_anything_else_is_refused` |
 | The numbers of the elements do not tell how much is in a private part | `Names`, `within` | `no_id_tells_how_much_is_private`, `a_private_part_does_not_tell_that_it_is_another` |
-| What is typed or changed in a private part or a password field is not given and does not raise the revision, except by the first picture of a list | `Content` never gets it | `changing_a_private_part_changes_nothing`, `a_password_or_private_part_does_not_raise_it`, `protected_edits_do_not_even_change_revision` |
+| What is typed or changed in a private part or a password field is not given and does not raise the revision, except by the first picture of a list | `Content` never gets it | `changing_a_private_part_changes_nothing`, `a_password_or_private_part_does_not_raise_it`, `protected_edits_do_not_even_change_revision`, `what_is_private_can_bring_a_list_into_its_first_picture` |
 | What a private part tells raises the revision: that it is there, its role and its place | `Content::private`, `Content::order` | `a_private_part_that_comes_or_goes_counts_and_so_does_its_role`, `the_order_of_elements_counts_and_so_does_where_a_private_part_is` |
 | Of a table the version and the selection count, and the order does not | `Content::table` | `a_new_version_or_selection_of_a_table_counts_and_its_order_does_not`, `no_version_is_given_twice` |
 | For the description of a private table the app is asked for no row | `Collector::children`, `Tree::tells` | `a_table_takes_part_in_this_like_a_list` |
-| A list that nobody saw is not the subject, unless it had the focus | `Tree::was_shown`, `selected_in`, `draw` | `a_list_that_was_never_seen_is_not_this`, `a_list_in_a_picture_that_nobody_saw_is_not_this`, `what_becomes_of_a_picture_decides_whether_its_lists_were_seen`, `scrolling_sizes_and_private_parts_do_not_change_this`, `a_page_that_comes_back_was_not_seen_yet` |
+| A list that nobody saw is not the subject, unless it had the focus | `Tree::was_shown`, `selected_in`, `draw` | `a_list_that_was_never_seen_is_not_this`, `a_list_in_a_picture_that_nobody_saw_is_not_this`, `what_becomes_of_a_picture_decides_whether_its_lists_were_seen`, `scrolling_sizes_and_private_parts_do_not_change_this`, `a_page_that_comes_back_was_not_seen_yet`, `a_list_that_moves_into_another_container_was_not_seen_yet` |
+| A field gives only its letters in view, and all of its text counts for the revision | `Tree::value_in_view`, `Collector` | `a_field_tells_the_letters_that_are_in_view`, `no_letter_is_told_of_which_nothing_is_in_view`, `a_field_tells_what_the_person_scrolled_to`, `a_change_out_of_view_makes_another_revision` |
 | A hidden selection is never the subject | `Tree::tells`, `Scene::told` | `a_selection_in_a_private_part_is_no_subject`, `a_subject_that_names_a_hidden_node_is_dropped` |
 | A window works the same with a private part | The mark is read only for descriptions | `a_window_works_the_same_with_a_private_part` |
 | Any window with any mistake is described and keeps its secrets | All of the above | `any_window_with_any_mistake_is_described_and_keeps_its_secrets` |
@@ -416,10 +436,10 @@ It does not guarantee that:
 
 **Derived.** A description walks all elements, also those that do not fit in it, because the
 revision counts them. It is one pass and one hash for each element and each row of a list. Of a
-table the rows on screen are there already. The app is asked only for selected rows out of
-sight, at most 64 of them, and once for the key of every row if something is selected. For
-whether commands are possible the app's own `enabled` functions are asked, in the worst case
-each one in the window.
+table the rows on screen are there already. The app is asked only for selected rows out of sight, at
+most 64 of them, and once for the key of every row if something is selected. Of a field in view it
+goes through the letters that are drawn, at most 4,096 bytes. For whether commands are possible the
+app's own `enabled` functions are asked, in the worst case each one in the window.
 
 **Measured** on the host, an Apple M5 Max, in a release build, while other programs were
 busy. There is no measurement in a guest.
@@ -431,6 +451,7 @@ busy. There is no measurement in a guest.
 | The same, all rows selected | 0.23 ms |
 | `Tree::describe`, a table of 50,000 rows | 0.004 ms |
 | The same, all rows selected | 1.7 ms |
+| A description of 15 fields in view with 4,096 bytes each | 1.8 ms |
 | `Scene::describe`, 5,000 views that each take all of 60 commands, none possible | 75 to 82 ms |
 | `parts` for 5,000 elements, 6 messages with 287 KiB | 0.4 ms |
 | `Assembler`, the same | 0.5 ms |

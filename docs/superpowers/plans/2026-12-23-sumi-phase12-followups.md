@@ -88,8 +88,22 @@ Open items from part A (the kernel's wall clock) and part B (TLS) and their revi
   `detach_role` does not free a pointer that the withdrawn surface had locked; no shell surface is known
   to lock one.
 - **Closed: a paste typed very fast is refused.** Only the last press had a proof, so the next key could
-  take it from a paste. Clipboard presses now keep theirs, and Suzuri holds back what is typed after a
-  paste until the text is there (D7h). Kami does not hold it back yet.
+  take it from a paste. Clipboard presses now keep theirs, and Suzuri and Kami hold back what is typed
+  after a copy, a cut or a paste until the desktop has answered (D7s).
+- **Super+S, Super+O, a drag or another window right after a paste can still be refused in a Kami app.**
+  Their proof ends at the next press. While a paste waits for its answer they wait too, so there is more
+  time for that next press.
+- **A paste into anything but a field, such as a Kami `Drawing` or `Table`, is lost if a state changes
+  before the answer.** The window is built anew, and nothing tells whether it still shows the same
+  document. A field keeps its paste. A name for the document, given by the app, would end this.
+- **A letter right after a copy or Tab can be without its text in a Kami app.** `windowd` adds the text only
+  once it knows that the window takes text, and Kami asks for that only when it is needed. If the focus goes
+  from something without text to a field, a letter that comes in that moment is lost. To have the text mode
+  always on would end it. That is a larger change.
+- **Suzuri counts the 2 seconds of a wait from the turn of a request, Kami from its press.** So several quick
+  pastes can hold the keys of a terminal for about 4 seconds, although the proof of the last one has ended
+  by then.
+- **Nobody is told of a paste that was refused**, neither the app nor the person.
 - **A click into selected text and Super+V right after it can still lose the paste in Suzuri.** The click
   asks for a drag, whose proof ends at the next press. The refusal of a drag looks like that of a paste,
   so Suzuri takes the paste for refused: no text comes, and the keys go on. `DragCopy`, whose refusal has

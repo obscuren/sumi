@@ -133,8 +133,9 @@ menu of a row with the right button. It starts again with the next click on a ro
 - A row that your app selects is highlighted, but not scrolled into view.
 
 If the label of the list can change while it is in the window, give the list a `.key(...)`. Without
-one, a second click is lost if it comes before Kami has updated the window. And if `.on_point(...)`,
-your own handler for a press, changes the label, a click selects nothing.
+one, if the first click changes the label, a second one that comes before Kami has updated the
+window is lost. And if `.on_point(...)`, your own handler for a press, changes the label, a click
+selects nothing.
 
 ## What people can do
 

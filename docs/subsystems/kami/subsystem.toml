@@ -15,5 +15,5 @@ reference = ["description-limits", "description-text"]
 [exclusions]
 users = "People meet Kami only in apps, and each app has its own pages. Revisit when keys and scrolling get a page for the whole desktop."
 administration = "Kami has nothing to set up or manage. Revisit if a setting for all windows is added."
-contributing = "The design, the plan and invariants D7h, D7l, D7n, D7p, D7q and D7r hold the rules for a change. Revisit with the next change of the format."
+contributing = "The design, the plan and invariants D7h, D7l, D7n, D7p, D7q, D7r and D7s hold the rules for a change. Revisit with the next change of the format."
 engineering = "The measurements so far are explained on the internals pages. Only the program `keypress` is in the repository. Revisit with the first checks of the elements in a guest."

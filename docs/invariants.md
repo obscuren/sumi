@@ -1117,41 +1117,18 @@ of a paste can do no more than ask for the clipboard once, within 2 seconds afte
 the person pressed the keys for that in its window, and while that window still
 has the focus.
 
-In Suzuri, what comes after a copy, a paste or a middle click waits for the
-desktop's answer, whichever that is. It waits for at most 2 seconds for each
-request, so about 4 seconds after several quick pastes. More than 64 keys and
-clicks, or more than 1024 events of any kind such as motion, end the wait too.
-Then the input goes on without the text, in its order, and a text that comes
-later is refused. A copy takes the text that is selected when its keys are
-handled, also if it can only be sent later. A drag that had to wait tells the
-desktop once that there was motion, not once for each batch.
-Input that waits is not dropped as long as the terminal runs: it was typed to
-this window. It goes on at once, without the text, when the window's focus
-changes. Ctrl+C waits too. A terminal that loses its connection to the clipboard
-ends, with what waits.
+What the person types before the desktop has answered a request waits (D7s).
 
-*Why (waiting input)* — a Return that overtakes the paste before it runs another
-command than the person typed. A Ctrl+C that overtakes it would leave the text
-and the Return for the next prompt.
+*Where (proofs):* `Keyboard::issue`, `Keyboard::exchange` and `parts` in
+`user-std/windowd/src/keyboard.rs`.
 
-*Where:* `Keyboard::issue`, `Keyboard::exchange` and `parts` in
-`user-std/windowd/src/keyboard.rs`; `Hold` in `user-std/sumi-window/src/hold.rs`;
-`Requests` in `user-std/suzuri/src/requests.rs`; `Drag` in
-`user-std/suzuri/src/drag.rs`.
-
-*Checked by:* `a_quick_next_press_does_not_take_the_proof_of_a_clipboard_press`,
+*Checked by (proofs):*
+`a_quick_next_press_does_not_take_the_proof_of_a_clipboard_press`,
 `two_quick_pastes_have_a_proof_each_and_go_in_order`,
 `a_kept_proof_ends_with_its_time_the_focus_and_the_bound`,
-`only_clipboard_presses_outlive_the_next_press`,
-`a_batch_ends_with_its_clipboard_press`,
-`return_after_a_paste_comes_after_a_slow_text`,
-`a_late_text_is_refused_and_the_keys_have_gone_on`,
-`a_request_that_was_given_up_is_never_sent_later`,
-`another_focus_gets_no_text_and_loses_no_key`,
-`a_copy_that_waits_has_the_text_that_was_chosen`,
-`a_drag_that_waited_does_not_fill_the_channel`,
-`a_borrower_of_the_screen_gets_what_waited_in_few_messages`. **tested**, on the host; no host
-test runs the lines of windowd's and Suzuri's run loops that call these.
+`only_clipboard_presses_outlive_the_next_press` and
+`a_batch_ends_with_its_clipboard_press`. **tested**, on the host; no host test
+runs the lines of windowd's run loop that call these.
 
 A Kami window describes itself only when asked. Of a part that an app
 marks private these are published: that it is there, its exact role, such
@@ -1182,11 +1159,13 @@ What is around a private part still shows signs of it. These are known:
   one, such as a radio button of the same group, changes with it, and that
   raises the revision.
 
-Of what is scrolled out of sight the content of a text, the text of a
-field and the values in a drawing are replaced by their length. Of the
-rows of a list or a table only their number is given. What is the subject
-is given all the same: a selected text of a field, and selected rows. The
-rest is given, within the limits.
+Of what is scrolled out of sight the content of a text, the text of a field
+and the values in a drawing are replaced by their length. Of a field that
+is in view only the letters in view are given, whole letters, and the
+length of the rest. The box of a letter counts, not its ink. The revision
+counts the whole text. Of rows that are out of view only the number of all
+rows is given. What is the subject is given all the same: a selected text of a
+field, and selected rows. The rest is given, within the limits.
 
 The elements say what they are and hold. The app adds what things stand
 for, what is open, what is selected and what its exported commands do. If
@@ -1238,13 +1217,18 @@ it. Reading a description gives no right to run a command. Nothing on the
 live desktop reads one yet. See
 [how a window describes itself](internals/kami/describing-windows.md).
 
-*Checked by* the `sumi-ui`, `sumi-exchange`, `kami` and `appd` tests and the
-editor and reader jobs in both desktop boots. The temporary issuer
+*Checked by* the `sumi-ui`, `sumi-exchange`, `kami` and `appd` tests and
+the editor and reader jobs in both desktop boots. The temporary issuer
 tests text within one editor and a cross-job semantic action. Persistent
-assistive grants, cross-application offers, primary selection and drag
-and drop still require live session integration. Two cases have no test yet:
-a list that moves into another container, and a private part or a password
-field that brings a list into its first picture.
+assistive grants, cross-application offers, primary selection and drag and
+drop still require live session integration. A field in view is tested by
+`a_field_tells_the_letters_that_are_in_view` and
+`a_change_out_of_view_makes_another_revision`, a list that moves by
+`a_list_that_moves_into_another_container_was_not_seen_yet`. A private part
+that brings a list into its first picture by its size, and a password field
+that does so by scrolling, are tested by
+`what_is_private_can_bring_a_list_into_its_first_picture`. A private part
+that scrolls has no test.
 
 **D7i. A shell component has one role and cannot silence trusted stop.**
 The unprotected F6 seat uses all output rows. Only the admission
@@ -1458,7 +1442,9 @@ since (D7p). Without a key, another element with
 the same place, kind and label counts as the same one. In a later batch a
 press is for what is at the point by then, also while the new picture is
 not on screen yet. That can take long if there is no memory for the
-picture.
+picture. One exception: a press in a batch that had to wait for the clipboard
+(D7s) is for the element that was at the point, or the row that was on screen,
+when the batch came, or for nothing if that is gone.
 *Why:* a person must not select or open a row that they did not see, as
 what they do next, such as deleting, is for the selected one.
 *Where:* `Tree::row_at`, `picture_ended`, `press_row` and `release_row`
@@ -1466,8 +1452,9 @@ user-std/sumi-ui/src/pictures.rs; `Tree::table_at` table.rs beside it; in
 Kami `draw` user-std/kami/src/runtime/draw.rs and `picture` auxiliary.rs
 beside it, the run loop user-std/kami/src/runtime.rs that calls `picture`,
 `Scene::look`, `there` and `hold` user-std/kami/src/seen.rs,
-`Scene::button` and `renew` menu.rs beside it, and `Scene::press_row`
-tables.rs beside it. See
+`Scene::button` and `renew` menu.rs beside it, `Scene::press_row`
+tables.rs beside it, and `Scene::look_at` and `dispatch_seen` in the
+runtime.rs named before, with `Tree::look_at` pictures.rs. See
 [rows and clicks](internals/kami/rows-and-clicks.md).
 *Checked by:* `a_click_in_a_list_is_for_the_row_on_screen` (`sumi-ui` and
 `kami`), `a_click_counts_if_a_picture_comes_between_press_and_release`,
@@ -1477,6 +1464,8 @@ tables.rs beside it. See
 `a_refused_picture_is_not_what_the_person_saw`,
 `a_click_is_for_the_element_that_was_seen`,
 `a_press_on_what_has_gone_does_nothing`,
+`a_click_that_waits_is_for_what_was_seen`,
+`a_click_that_waits_is_for_the_rows_of_its_moment` (`sumi-ui`),
 `what_is_not_there_at_the_press_is_not_held` and
 `fast_input_does_the_same_as_slow_input`, and for tables, in
 runtime/batches/tables.rs beside it, `a_press_on_a_row_is_for_the_one_that_was_seen`,
@@ -1564,10 +1553,15 @@ As long as a `Dialog` is in a window, no click, wheel, key, shortcut,
 command or dropped text reaches what is outside it, also not from the batch
 of input that opens it. Of several dialogs the last one in the window has
 the input. One exception: if typing in a field opens the dialog, letters of
-the same batch still go to that field. While one is open in the main
-window, the app gets no file: not from Super+O, not one picked before the
-dialog opened, and not one that the desktop brings. The file that the app
-was started to open does come, as that is before the first window.
+the same batch still go to that field. But keys and clicks that waited for the
+clipboard (D7s) do nothing, letters too, if at their turn a dialog has the
+input that opened after they came. A key that waited can open the dialog
+itself. Then those behind it do nothing. A dialog with another key counts as
+another one. So does one without a key that gets another place in its parent.
+While one is open in the main window, the app gets no file: not from Super+O,
+not one picked before the dialog opened, and not one that the desktop brings.
+The file that the app was started to open does come, as that is before the
+first window.
 It does not hold back what is not input for an element: Super+S, a request
 to close, and a call of an exported action reach the app. The description
 of the window says `disabled` of what is behind, and `not possible now` of
@@ -1580,14 +1574,18 @@ something else.
 user-std/sumi-ui/src/lib.rs; `Scene::open_dialog` user-std/kami/src/lib.rs;
 `Scene::there` seen.rs and `Scene::button`, `invoke` and `possible` menu.rs
 beside it;
-`Scene::takes_document` runtime.rs and `Target::current` runtime/drag.rs
-beside it.
+`Scene::takes_document` and `asks_since` runtime.rs and `Target::current`
+runtime/drag.rs beside it.
 *Checked by:* the tests in user-std/kami/src/runtime/batches/dialogs.rs,
 such as `no_click_gets_behind_a_dialog`,
 `the_wheel_and_the_keys_stay_in_the_dialog`,
 `a_dropped_text_does_not_get_behind_a_dialog`,
 `no_other_document_comes_while_a_dialog_is_open` and
-`what_a_dialog_takes_is_possible_whatever_is_selected_behind_it`; and
+`what_a_dialog_takes_is_possible_whatever_is_selected_behind_it`; in
+runtime/clipboard/tests.rs
+`a_dialog_that_opens_meanwhile_gets_nothing_that_waited`,
+`a_dialog_that_a_waiting_key_opens_is_not_answered_by_the_next_one` and
+`a_dialog_that_was_seen_gets_what_waited`; and
 `fast_input_does_the_same_as_slow_input`. **tested** on the host. No test
 runs the three places of the run loop that ask `takes_document`, and no app
 has a `Dialog` yet, so no boot shows one.
@@ -1655,6 +1653,99 @@ user-std/kami/tests/tables.rs; the tests in rows.rs beside it, such as
 `linked_tables_give_the_app_no_row_that_is_gone`
 user-std/kami/src/runtime/batches/linked.rs. **tested** on the host. The
 limits have no test, and no table was tried on a desktop.
+
+**D7s. What is typed after a copy or a paste comes after it.**
+The clipboard belongs to the desktop, and its answer takes a moment. In
+Suzuri, the terminal, and in the main window of a Kami app, all input that
+comes after a copy, a cut, a paste or a middle click waits for that answer,
+whichever it is. (Suzuri has no cut, and Kami no middle click.) Then it goes
+on in its order. One request is under way at a time. The next one waits like
+the keys, and is sent only if its proof (D7h) is still good then.
+
+A wait has an end. It is over after 2 seconds, or when more than 64 keys and
+clicks wait, or more than 1024 events of any kind such as motion. Then the
+input goes on without the text. When the window's focus changes, it goes on
+at once, without the text, and no request that waited is sent. A text is only
+for the focus in which it was asked for.
+
+A copy takes the text that is selected when its keys are handled, also if it
+can only be sent later. A drag that had to wait tells the desktop once that
+there was motion, not once for each batch.
+
+*In Suzuri* the 2 seconds count from when the request has its turn, so the
+wait can last about 4 seconds after several quick pastes. A text that comes
+after the wait is refused. If the desktop refuses a drag while a paste is under
+way, Suzuri takes that for the answer to the paste: its text is refused, and
+the keys go on. Closing the window does not wait. A terminal that is closed, or
+that loses its connection to the clipboard, ends with what waits.
+
+*In Kami* the 2 seconds count from the press. A text that comes after the wait
+is inserted only if nobody has pressed a key or a button after the request.
+Keys and clicks that waited count for this. A key that repeats counts too, and
+a modifier key alone does not. The wish to close the window also waits, so that
+the app is asked about the text that was pasted. Nothing waits when the app is
+asked to quit or the session to end, when the window is hidden, or before
+another document comes: the keys go on at once, and the paste is lost. A wish
+to close that waited is dropped when the session asks, as it would stop the
+logout. An app that loses its connection to the clipboard goes on without one,
+and nothing waits any more.
+
+A press of a mouse button that waits is for what was there when it came (D7l).
+A key is for what has the focus at its turn. So Kami asks `windowd` for the
+text of every key while something waits. There is a gap: if the focus was on
+something that takes no text, a letter that comes before `windowd` knows of this
+has no text, and a field that has the focus at its turn takes nothing from it.
+A text, or the removal after a cut, is only for the element that had the focus
+at the request, and only if it still has it. A field takes it also if a state
+changed meanwhile and the window was built anew. Anything else, such as a
+`Drawing` or a `Table`, then takes nothing, as nothing says whether it still
+shows the same document.
+
+As long as the window is open, no key or click that waits is dropped, except in
+Kami: those that find a newer `Dialog` at their turn (D7p), and those that wait
+when the app has said that it is ready for the session to end.
+*Why:* a Return that overtakes the paste before it runs another command than
+the person typed. A Ctrl+C that overtakes it would leave the text and the
+Return for the next prompt. In an app a Return would send a form without the
+text.
+*Where:* `parts` user-std/windowd/src/keyboard.rs; `Hold`
+user-std/sumi-window/src/hold.rs; `Requests` user-std/suzuri/src/requests.rs,
+`Drag` drag.rs and `Clipboard::drain` client.rs beside it; in Kami `Clipboard`
+user-std/kami/src/runtime/clipboard.rs, and `Responder`, `TextMode::due`,
+`Scene::dispatch` and the broker's `wait`, `turn` and `event`
+user-std/kami/src/runtime.rs. See
+[rows and clicks](internals/kami/rows-and-clicks.md#input-that-waits-for-the-clipboard).
+*Checked by:* in `suzuri` `return_after_a_paste_comes_after_a_slow_text`,
+`a_late_text_is_refused_and_the_keys_have_gone_on`,
+`a_desktop_that_never_answers_holds_no_key_for_good`,
+`past_sixty_four_keys_all_go_on_without_the_text`,
+`a_request_that_was_given_up_is_never_sent_later`,
+`another_focus_gets_no_text_and_loses_no_key`,
+`a_copy_that_waits_has_the_text_that_was_chosen`,
+`a_drag_that_waited_does_not_fill_the_channel` and
+`a_borrower_of_the_screen_gets_what_waited_in_few_messages`; in `kami`
+`what_is_typed_after_a_paste_comes_after_a_slow_text`,
+`a_cut_is_done_before_what_is_typed_after_it`,
+`quick_requests_all_arrive_in_order`, `whatever_the_answer_is_no_key_is_lost`,
+`a_key_that_waited_is_for_what_has_the_focus_at_its_turn`,
+`a_request_waits_no_longer_than_its_proof_is_good`,
+`past_two_seconds_the_keys_go_on_without_the_text`,
+`past_sixty_four_keys_all_go_on_without_the_text`,
+`past_a_thousand_events_of_any_kind_the_wait_ends`,
+`a_late_text_still_comes_if_nobody_has_typed`,
+`another_focus_gets_no_text_and_loses_no_key`,
+`a_window_that_was_hidden_gets_no_late_text`,
+`a_request_that_was_given_up_is_never_sent_later`,
+`a_window_is_closed_after_the_text_that_was_pasted_before`,
+`a_wish_to_close_that_waits_does_not_stop_the_end_of_the_session`,
+`an_app_that_is_ready_to_end_gets_no_input`,
+`a_job_that_ends_meanwhile_is_shown_and_costs_no_text`,
+`a_drawing_takes_no_text_after_a_new_window`,
+`nothing_is_asked_without_a_press_of_its_own` and
+`a_slow_desktop_does_the_same_as_a_quick_one`. **tested**, on the host, with
+gaps: no test refuses a drag while a paste is under way, or has a `Table` take
+a paste. No host test runs the lines of windowd's, Suzuri's and Kami's run loops
+that call these, and no boot types right after a paste in a Kami app.
 
 **D8. Only `logind` sets a screen's mark or user, through its ticket on the marks connection, and `dispd` shows `■ admin` itself while its admin box is up; a console never can.**
 `dispd` decides what a connection may do by how it was opened (N10, as D6): an open of `""` on its `outgoing` (`/svc/display`) is a screen connection, which may attach one screen and send its damage; `SetMark` and `SetUser` there are `AccessDenied` (`from_error(Error::AccessDenied)`, ruling H4). The marks node is a `NODE` open of `marks` on `outgoing`, which only its supervisor can send (N8); `init` binds it at `/admin/display/marks`, and only an open of `""` on it is a marks connection. Any other open is `NOT_FOUND`. On the marks connection `SetMark { ticket, mark }` and `SetUser { ticket, name }` name a screen by its ticket: 16 bytes from `random_get`, new each time a screen attaches and given only to its program in `Attached`; a ticket no attached screen has is `NOT_FOUND`, and a screen's ticket, mark and user end with its connection. The status row shows the mark (`■ login`, `■ admin`) and user of the screen in front, and nothing else sets them. On the desktop screen (F6), while the login gate holds it, `dispd`'s login-screen bar takes the status row's place and shows `■ login` by the same `State::mark` (phase 9.11 K1, V03-1). No view in any shipped or test configuration keeps `/admin/display/marks` but `logind`'s (plan 7d Task 4) and the consoles boot's `termtest`, its stand-in; `privd` does not keep it (plan 7d Task 5, a departure from the brief's view, for least authority): while `dispd`'s admin box (A7) is shown on a screen, `dispd` itself shows `■ admin` there (`screen N mark admin`) and puts the screen's own mark back when the last box closes; a console hands its ticket only to `/admin/login`, with its session (`AttachConsole`). `logind` sets `login` while a console's login dialogue runs, `none` when a session starts, the screen's user to the user logged in (`dispd` logs `screen N user NAME`), and clears the user when the session ends; it sends them on a marks connection it opens without waiting (a pipelined open), so a slow or restarting `dispd` never stalls a dialogue. Departure from the spec (ruling H24): spec §6.2 point 7 asks for a handle that names the screen and that the console can only pass on; the kernel gives no way to tell which object a handle passed back names, so the ticket is bytes. The property holds: a console has no marks connection, so it cannot use its own ticket, and nobody can name another screen without its 128 random bits. A ticket is new at every attach, so after a `dispd` restart the holder's ticket names no screen and the screen's mark is lost until the holder learns the new ticket: since plan 7d Task 4 (ruling K20) a console that attaches again sends `Reticket { console, old, new }` to `/admin/login` (`consoled` logs `new ticket handed to /admin/login`), and `logind` takes the new ticket on any `/admin/login` connection (a reticket comes on a fresh one) only with the console's old ticket, 128 secret bits only that console and `logind` know, then sets the mark and user again (task 4 review M1). Each login dialogue sets the screen's user to none when it starts, so after a `logind` restart the row no longer names the user of a session that is gone (final review M1).

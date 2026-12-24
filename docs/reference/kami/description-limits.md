@@ -14,6 +14,7 @@ sources:
   - user-std/sumi-ui/src/semantics.rs
   - user-std/sumi-ui/src/command.rs
   - user-std/sumi-ui/src/edit.rs
+  - user-std/sumi-ui/src/semantics/tests/field.rs
   - user-std/kami/src/describe.rs
 ---
 
@@ -42,7 +43,7 @@ to 3 bytes earlier.
 | Text | Limit | Beyond it |
 | --- | --- | --- |
 | Label of an element or a row | 1024 bytes | The end is cut |
-| Value, such as the text of a field | 4096 bytes | The end is cut |
+| Value, such as that of a drawn part. Of a field: its letters in view, see below | 4096 bytes | The end is cut |
 | Description of an element | 256 bytes | The end is cut |
 | One cell of a row | 1024 bytes | The end is cut |
 | Name of a thing | 256 bytes | The end is cut |
@@ -62,10 +63,15 @@ characters and marks for the direction of text. The description has the same tex
 nothing counts as cut. A cell of a table over 1024 bytes just loses its end, and `more` of its
 row counts what is missing.
 
-A field holds a text of any length, and the description has it as it is, without `�`. Of one over
-4096 bytes it gives the beginning, and `more` says how many bytes are missing. A field that cannot
-show all of its text is `read only`. That can also be a text of fewer than 4096 bytes, as a control
-character takes three bytes on the screen.
+A field holds a text of any length. The description gives the letters that are in view, as they are,
+without `�`. `more` says how many bytes there are besides, before and after them together. What
+counts is the box of a letter and of the line, and not the ink in it. So a letter is given whole if
+any part of its box is in view, also if that part is empty. An accent that still waits for its
+letter is not given.
+
+A field is `read only` if the app says so, or if its text takes more than 4096 bytes as it is
+drawn. A shorter text can reach that too, as each control character takes three bytes on the
+screen.
 
 **Keys.** A row, a drawn part and a selected item also have a `key`: the number that the app
 gave it, of 64 bits. It is given whole, and nothing in it is cut or hidden. [The printed
@@ -134,11 +140,12 @@ cannot be sent yet, and is `TooLarge`.
 
 - a text, an item, a cell, a command, a drawn part or an element was cut or left out;
 - a thing had a wrong kind or media type;
-- a text is out of sight, so only its length is given.
+- a text is out of sight, so only its length is given;
+- a field has letters that are not in view.
 
-So most windows that scroll are cut short. It is **not** set for rows of a list or a table that are
-out of view, or for anything private. That something private is kept back is never told that
-way.
+So most windows that scroll are cut short, and those with a text that is longer than its field. It
+is **not** set for rows of a list or a table that are out of view, or for anything private. That
+something private is kept back is never told that way.
 
 ## What is hidden
 
@@ -170,9 +177,10 @@ and not given, in `more`: the content of a `Text`, the value of a field, and the
 drawing. Rows of a list or a table that are out of view are not given, only the number of all
 rows, in `rows`.
 
-All else is given, within the limits: labels, descriptions, things, states, the value of a
-progress, the word of a status, and what the subject names. An element of which any part is
-in view gives all of its text, within the limits.
+All else is given, within the limits: labels, descriptions, things, states, the value of a progress,
+the word of a status, and what the subject names. An element of which any part is in view gives all
+of its text, within the limits. Only a field gives no more than [its letters in view](#texts). It
+has `bounds` also if only its edge is in view and no letter.
 
 ## Roles
 

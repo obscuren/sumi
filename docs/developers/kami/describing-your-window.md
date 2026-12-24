@@ -18,6 +18,8 @@ sources:
   - user-std/sumi-ui/src/command.rs
   - user-std/sumi-ui/src/pictures.rs
   - user-std/sumi-ui/src/semantics.rs
+  - user-std/sumi-ui/src/semantics/tests/field.rs
+  - user-std/sumi-ui/src/edit.rs
   - user-std/appd/src/guest.rs
 ---
 
@@ -66,7 +68,8 @@ three numbers in `Surface` say which window is meant. In a test any numbers but 
 ### Told without your help
 
 - What each element is, and its label.
-- The text of a field, whether a checkbox or radio button is set, which tab is open, how far
+- The text of a field, [as far as it is in view](#a-text-that-is-longer-than-its-field).
+- Whether a checkbox or radio button is set, which tab is open, how far
   a progress is, and the colour of a `Text::status` as a word.
 - The rows of a list or a [table](table.md#what-a-reader-is-told) that are in view, their place,
   how many there are, and which are selected. Of a table also the names of the columns, and by
@@ -75,8 +78,7 @@ three numbers in `Surface` say which window is meant. In a test any numbers but 
 - What is scrolled out of sight too. Only the content of a `Text`, the text of a field and the
   values in a drawing are then replaced by their length, and the rows of a list or a table are
   left out. Labels, descriptions, things, states, progress, the word of a status and what the
-  [subject](#say-what-this-is) names are given, within the limits. A field of which any part is in
-  view gives all of its text, up to 4096 bytes.
+  [subject](#say-what-this-is) names are given, within the limits.
 - The numbers that you gave to rows and items: the ids of the rows in view, and the `key` of
   each drawn part and of each selected item. The printed text does not show them, but the
   reader gets them. **Do not use a number there that is itself private.** The `.key(...)` of a
@@ -88,6 +90,28 @@ So give each field, list, table, drawing and progress a `.label(...)`. For a rea
 a field is just another text.
 
 Popup menus are not described, also while they are open.
+
+### A text that is longer than its field
+
+A person sees only a part of such a text, and an assistant gets no more than that:
+
+```text
+  field "Note": ", but not on a rainy day", 33 bytes more
+```
+
+It gets the letters that are in view, whole ones, also if one is only partly in view. And it learns
+how many bytes there are besides, but not whether they are before or after. A field opens with the
+caret at the end, so the end is in view first. When the person goes elsewhere in the text, another
+part is told.
+
+- **The rest is not told,** unless the person selects it and it is [what "this"
+  is](#say-what-this-is). Then it is told also where it is out of view.
+- **If an assistant needs more, say it yourself,** such as with
+  [`.describe(...)`](#say-more-about-an-element).
+- In a test the width that you give to `update` decides what is in view.
+
+This is only about fields. A `Text` of which any part is in view is told whole, within the limits,
+also if the edge of the window cuts it off.
 
 ### Never told
 

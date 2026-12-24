@@ -16,10 +16,14 @@ sources:
   - user-std/kami/src/keys.rs
   - user-std/kami/src/runtime/batches.rs
   - user-std/kami/src/runtime/batches/dialogs.rs
+  - user-std/kami/src/runtime/clipboard.rs
+  - user-std/kami/src/runtime/clipboard/tests.rs
   - user-std/kami/src/runtime/drag.rs
   - user-std/sumi/src/clipboard.rs
   - user-std/sumi/src/clipboard/drag.rs
   - user-std/sumi-ui/src/lib.rs
+  - user-std/sumi-window/src/hold.rs
+  - user-std/windowd/src/keyboard.rs
 ---
 
 # What a click or a key is for
@@ -43,15 +47,18 @@ picture. Kami makes the window anew before each of them, if a state changed. So:
   changed anything. If the element moved, it is pressed where it is now. If it is gone, nothing
   happens.
 - **A key is for what has the focus** when it is its turn, also if that has only just come.
+- **What is typed after a copy, cut or paste comes after it.** See [Copy, cut and
+  paste](#copy-cut-and-paste).
 
 Two things work otherwise:
 
-- **Letters while a field opens.** If your app opens another field while somebody types, such as
-  the second box of a code, letters that come before the next picture can still go to the first
-  field. So use one field for the whole code. The same goes for a `Dialog` that opens because of
-  what somebody types.
-- **A paste.** What is typed after Super+V does not wait for the text. If a key or a click comes
-  before it, the paste is lost. See [What Kami drops](#what-kami-drops).
+- **Letters while a field opens.** If your app opens another field while somebody types, such as the
+  second box of a code, letters that come before the next picture can still go to the first field.
+  So use one field for the whole code. The same goes for a `Dialog` that opens because of what
+  somebody types.
+- **A letter right after the focus came to a field.** If the focus was on something that takes no
+  text, such as a button, and somebody presses **Tab** and a letter in a moment, the letter can be
+  lost. The desktop gives a key its text only once it knows that the window takes text.
 
 ## Give each row a key
 
@@ -236,6 +243,10 @@ fn a_double_click_and_return_delete_nothing() {
 
 **What you do yourself:**
 
+- Give it a `.key(...)`, and another one for another question. Without one, it counts as a new
+  dialog if your app adds or removes an element before it in the same parent, such as when
+  background work ends. Then the focus starts anew, and [keys and clicks that
+  waited](#copy-cut-and-paste) are lost.
 - Close it. No key does that, not even Escape. Leave the `Dialog` out of the window.
 - Keep in the state what the question is about, here the number, and not "what is selected". An
   exported action or your own background work can change that while the dialog is open.
@@ -295,19 +306,73 @@ US layout. With another one, such as US Dvorak, that place may give another lett
 with `keys::S` is at the letter O, and the menu still says Ctrl+S. What a person writes comes by
 `.on_text(...)`.
 
+## Copy, cut and paste
+
+**You need no code for this.** The clipboard belongs to the desktop, and its answer takes a moment.
+After Super+C, Super+X or Super+V, Kami keeps back the keys and clicks that follow until the answer
+is there. So "Super+V, Return" sends the pasted text, a letter after Super+X comes after the cut,
+and two fast pastes both arrive. Meanwhile your window is still drawn, and background work goes on.
+
+- **A click that waits** is for what the person saw when it came.
+- **Closing the window waits too.** So `App::can_close` and `App::on_close` find the pasted text, if
+  it comes in time. When the app is asked to quit or the session to end, nothing waits: the keys go
+  on and the paste is lost.
+- **It has an end.** Kami waits for 2 seconds from the press of Super+C, Super+X or Super+V, and not
+  for more than 64 keys and clicks. Then these go on without the answer. A text that comes later is
+  inserted only if nobody has pressed a key or a button after the Super+V.
+
+There are three cases in which **what was typed is lost**:
+
+- **A `Dialog` opens in the meantime.** Keys and clicks that waited do nothing if it is open at their
+  turn, neither to the dialog nor to what is behind it. The person had not seen the question. So a
+  Return that was meant for a form does not press "Delete it". This holds after a copy, a cut and a
+  paste.
+- **Your app has agreed that the session ends**, as at a logout. Then its window does not change any
+  more.
+- **A letter comes right after the focus came to a field**, [as without a
+  copy](#what-you-can-rely-on). An example is Super+C in a drawing that takes no text, then **Tab**
+  and a letter, all in a moment.
+
+This section is about the main window. The other windows of your app do not reach the desktop's
+clipboard. In a field, Ctrl+C, Ctrl+X, Ctrl+V and the same commands in a menu or a tool bar use a
+clipboard of that window alone, which answers at once.
+
 ## What Kami drops
 
-The clipboard belongs to the desktop, and its answer takes a moment. Until then:
+**A copy, cut or paste** (Super+C, Super+X, Super+V) is not done if
 
-| What | Is lost if |
-| --- | --- |
-| A paste (Super+V) | Another key press, a repeat of a held key or a click comes, a state changes and the window is built anew, the focus goes elsewhere, or a menu opens |
-| The removal after a cut (Super+X) | The same. The text then stays in the window. It is on the clipboard too, unless the whole cut was lost (next row) |
-| A copy or a cut as a whole | The focus goes to another window before the desktop has checked the copy or cut. A key press or a click right after it does no harm: a copy succeeds, and of a cut only the removal is lost (row above) |
-| Text that is dropped on the window | A state changes and the window is built anew, a menu opens, a key press or a click comes to this window, or the window gets or loses the focus. Which of its elements has the focus does not matter |
+- the desktop refuses it;
+- a menu is open;
+- the window loses the focus before the desktop has checked it;
+- it still waits for the one before it when its 2 seconds end, or when more than 64 keys and clicks
+  have come after it;
+- it still waits for the one before it when the window is hidden or gets another document, the app
+  is asked to quit, or the session to end.
 
-A copy, cut or paste is also lost if the desktop has not yet answered the one before it. So of two
-fast pastes both can be lost.
+**The text of a paste** is lost if one of these happens before it comes:
+
+- The wait has ended, and somebody has pressed a key or a button after the Super+V.
+- The window loses the focus, is hidden or gets another document.
+- The app is asked to quit, or the session to end.
+- The focus goes to another element, such as in a dialog that opens.
+- In anything but a field, such as a `Drawing` or a `Table`: a state changes and the window is built
+  anew. It can show something else then.
+
+**The removal after a cut** is not done in the same cases, or if something else is selected by then.
+The text then stays in the window, and can be on the clipboard all the same.
+
+**Super+O, Super+S, a drag of text and another window that a click opens** are lost if another key
+or click comes before Kami has asked the desktop. After a copy, cut or paste these wait too, so
+there is more time for that.
+
+**Text that is dropped on the window** is lost if one of these happens before it comes:
+
+- A state changes and the window is built anew.
+- A menu opens.
+- A key press or a click comes to this window.
+- The window gets or loses the focus. Which of its elements has the focus does not matter.
+
+Your app is not told when a copy, cut or paste is lost.
 
 Two kinds of click do nothing either:
 
