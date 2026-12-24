@@ -527,7 +527,7 @@ impl Snapshot {
                 return Err(Error::TooLarge);
             }
             if !holds(bounds, n.bounds)
-                || places.seen.contains_key(&n.id)
+                || places.by_id.contains_key(&n.id)
                 || n.focused && focus
                 || n.bounds.is_some() && out_of_sight
             {
@@ -541,7 +541,7 @@ impl Snapshot {
         self.subject.check()?;
         if let Some(node) = self.subject.node() {
             // Without a cut, a node that is not here can only be a hidden one or a mistake.
-            let right = match places.seen.get(&node) {
+            let right = match places.by_id.get(&node) {
                 Some(Place::Seen { .. }) => true,
                 Some(Place::Hidden) => false,
                 None => self.cut_short && node != 0,
@@ -567,7 +567,7 @@ impl Snapshot {
     /// Whether its own numbers say that something is missing.
     fn gives_less(&self) -> bool {
         let (total, given) = self.subject.numbers();
-        total > given || self.more_commands > 0
+        total > given || self.more_commands > 0 || self.nodes.iter().any(|n| n.more > 0)
     }
     fn open_counted(&self) -> usize {
         self.open.as_ref().map_or(0, |thing| 64 + thing.counted())
@@ -612,13 +612,14 @@ impl Snapshot {
         let mut mixed = false;
         self.nodes.retain_mut(|n| {
             // A node that can be seen but has the id of a hidden one goes too, as nobody can tell
-            // which of them the others mean.
+            // which of them the others mean. If that is the root's, nothing is left, and
+            // `cut_short` does not say so. Kami never gives one id twice.
             if n.parent.is_some_and(|id| hidden.contains(&id))
                 || hidden.contains(&n.id) && !n.is_hidden()
             {
                 return false;
             }
-            let known = places.seen.contains_key(&n.id);
+            let known = places.by_id.contains_key(&n.id);
             let around = places.around(n);
             let Some(Place::Seen { depth, bounds }) = around else {
                 cut.any = true;
@@ -713,14 +714,14 @@ enum Place {
 /// The nodes so far, by their id.
 #[derive(Default)]
 struct Places {
-    seen: BTreeMap<u64, Place>,
+    by_id: BTreeMap<u64, Place>,
 }
 impl Places {
     /// What `n` is in: its parent, or the window for the first node.
     fn around(&self, n: &Node) -> Option<Place> {
         match n.parent {
-            Some(id) => self.seen.get(&id).copied(),
-            None => self.seen.is_empty().then_some(Place::Seen {
+            Some(id) => self.by_id.get(&id).copied(),
+            None => self.by_id.is_empty().then_some(Place::Seen {
                 depth: 0,
                 bounds: Some(Bounds::ALL),
             }),
@@ -735,7 +736,7 @@ impl Places {
                 bounds: n.bounds,
             }
         };
-        self.seen.insert(n.id, place);
+        self.by_id.insert(n.id, place);
     }
 }
 /// What is in what, for nodes in any order and also with mistakes.

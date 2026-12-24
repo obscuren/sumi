@@ -2,6 +2,7 @@
 //! Declarative, UI-thread owned windows for Sumi.
 pub mod document;
 pub use document::DocumentApp;
+mod describe;
 mod menu;
 mod runtime;
 mod state;
@@ -16,6 +17,7 @@ pub use sumi_ui::{
     Direction, Edit, Id, Status,
     command::{Command, Reject, Schema, Shortcut, Spec},
     semantics,
+    semantics::{Drawn, Thing},
 };
 use sumi_ui::{Kind, Node, Tree};
 pub use view::*;
@@ -95,6 +97,7 @@ impl Controls {
             parent,
             Node::new(id, kind)
                 .interactive_canvas(v.interactive_canvas())
+                .private(v.private)
                 .checked(v.checked)
                 .default_button(v.default_button)
                 .pressed(v.latched)
@@ -134,6 +137,7 @@ pub struct Scene {
     controls: Controls,
     tree: Tree,
     next: Id,
+    names: semantics::Names,
     size: (u32, u32, u8),
     fonts: Fonts,
     generation: Arc<()>,
@@ -157,6 +161,7 @@ impl Scene {
             controls: Controls::default(),
             tree: Tree::new(1, Kind::Column).unwrap(),
             next: 1,
+            names: semantics::Names::default(),
             size: (0, 0, 1),
             fonts: Fonts::default(),
             generation: Arc::new(()),

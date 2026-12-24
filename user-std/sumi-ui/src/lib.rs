@@ -141,6 +141,7 @@ pub struct Node {
     grow: u8,
     enabled: bool,
     interactive_canvas: bool,
+    private: bool,
     visible: bool,
     parent: Option<Id>,
     children: Vec<Id>,
@@ -179,6 +180,7 @@ impl Node {
             grow: 0,
             enabled: true,
             interactive_canvas: false,
+            private: false,
             visible: true,
             parent: None,
             children: Vec::new(),
@@ -201,6 +203,12 @@ impl Node {
     /// Opt a custom-painted input control into keyboard focus and traversal.
     pub fn interactive_canvas(mut self, enabled: bool) -> Self {
         self.interactive_canvas = enabled && self.kind == Kind::Canvas;
+        self
+    }
+    /// Nobody outside of the app may know what is in this. A description says only that there is
+    /// something, and of which kind. It looks and works as ever.
+    pub fn private(mut self, yes: bool) -> Self {
+        self.private = yes;
         self
     }
     fn focusable(&self) -> bool {

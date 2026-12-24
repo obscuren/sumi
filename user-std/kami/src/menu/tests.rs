@@ -211,11 +211,9 @@ fn translated_buttons_keep_focus_shortcuts_and_accessible_targets() -> Result<()
     assert!(english.x < scene.tree().bounds(cancel).unwrap().x);
     scene.key(0x2b, 0, false);
     assert_eq!(scene.focused(), Some(save));
-    let old = publisher
-        .publish(scene.tree())
-        .unwrap()
-        .request(save, PRESS)
-        .unwrap();
+    let first = publisher.publish(scene.tree()).unwrap();
+    let node = first.nodes.iter().find(|n| n.label == "Save").unwrap();
+    let old = first.request(node.id, PRESS).unwrap();
 
     let mut appearance = Appearance::new(1);
     appearance.update(1, 2, "locale=ar-EG").unwrap();
@@ -232,11 +230,10 @@ fn translated_buttons_keep_focus_shortcuts_and_accessible_targets() -> Result<()
     assert!(snapshot.validate(old).is_err());
     for (id, label, rect) in [(save, "حفظ التغييرات", right), (cancel, "إلغاء", left)]
     {
-        let node = snapshot.nodes.iter().find(|n| n.id == id).unwrap();
+        let node = snapshot.nodes.iter().find(|n| n.label == label).unwrap();
         assert_eq!(node.role, Role::Button);
-        assert_eq!(node.label, label);
         assert_eq!(node.focused, id == save);
-        assert!(snapshot.request(id, PRESS).is_ok());
+        assert!(snapshot.request(node.id, PRESS).is_ok());
         let b = node.bounds.unwrap();
         assert_eq!(
             (b.x as i32, b.y as i32, b.w, b.h),

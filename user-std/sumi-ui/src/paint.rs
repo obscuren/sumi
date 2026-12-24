@@ -11,6 +11,18 @@ impl Node {
     pub(super) fn first_row(&self) -> usize {
         self.scroll as usize
     }
+    /// The rows from the first in view to the end of the element, with their number and place. The
+    /// last one may be cut off.
+    pub(super) fn rows_in_place(&self) -> impl Iterator<Item = (usize, &(Id, Rc<str>), Rect)> {
+        let (r, line) = (self.rect, self.line_height);
+        let rows = self.rows.iter().enumerate().skip(self.first_row());
+        rows.zip((0..r.h).step_by(line as usize))
+            .map(move |((at, row), down)| (at, row, Rect::new(r.x, r.y + down as i32, r.w, line)))
+    }
+    pub(super) fn is_selected(&self, row: Id) -> bool {
+        let set = self.highlighted.as_ref();
+        set.map_or(self.chosen == Some(row), |set| set.contains(&row))
+    }
     /// A list whose rows are all other ones than `old` starts at the top. It is another folder, say.
     pub(super) fn start_other_rows(&mut self, old: &[(Id, Rc<str>)]) {
         if old.is_empty() {
@@ -289,27 +301,19 @@ impl Tree {
                     }
                     Kind::List | Kind::Menu => {
                         c.fill(r, rgb(theme.paper));
-                        for (row, (key, label)) in n.rows.iter().skip(n.first_row()).enumerate() {
-                            let offset = row as u32 * n.line_height;
-                            if offset >= r.h {
-                                break;
-                            }
-                            let y = r.y + offset as i32;
-                            let selected = n
-                                .highlighted
-                                .as_ref()
-                                .map_or(n.chosen == Some(*key), |set| set.contains(key));
+                        for (_, (key, label), place) in n.rows_in_place() {
+                            let selected = n.is_selected(*key);
                             if selected {
                                 c.fill(
-                                    Rect::new(r.x, y, r.w, n.line_height),
+                                    place,
                                     rgb(if focused { theme.title } else { theme.inactive }),
                                 )
                             }
                             draw(
                                 c,
                                 label,
-                                r.x + gap,
-                                y + gap,
+                                place.x + gap,
+                                place.y + gap,
                                 if selected && focused {
                                     rgb(theme.title_text)
                                 } else {

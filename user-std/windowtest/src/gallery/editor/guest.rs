@@ -157,8 +157,7 @@ pub fn run() -> Result<(), Status> {
                 }
                 Message::Perform(s) => {
                     if focus.is_some()
-                        && let Ok(Some(call)) = publisher.receive(&mut editor.tree, s)
-                        && call.request.node == SAVE
+                        && let Ok(Some(SAVE)) = publisher.receive(&mut editor.tree, s)
                         && editor.command(0x16) == Some(Command::Save)
                     {
                         applied = true;

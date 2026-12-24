@@ -110,6 +110,8 @@ pub struct View {
     pub(crate) selected: Option<Binding<Vec<Id>>>,
     pub(crate) tab: Option<Id>,
     pub(crate) share: Option<Binding<u16>>,
+    pub(crate) private: bool,
+    pub(crate) said: Option<Box<describe::Said>>,
 }
 impl View {
     /// On the root view, update the window caption. Omitting this modifier
@@ -158,6 +160,8 @@ impl View {
             selected: None,
             tab: None,
             share: None,
+            private: false,
+            said: None,
         }
     }
     pub fn default_button(mut self, value: bool) -> Self {
@@ -491,8 +495,10 @@ impl FileTree {
 #[allow(clippy::new_ret_no_self)]
 impl Tab {
     pub fn new(id: Id, title: impl Into<String>, active: Binding<Id>) -> View {
+        let open = active.get() == id;
         let mut v = Button::new(title, move || active.set(id));
         v.tab = Some(id);
+        v.checked = open;
         v.key(id).context_menu(|m| {
             m.command(Command::Save)
                 .command(Command::Close)

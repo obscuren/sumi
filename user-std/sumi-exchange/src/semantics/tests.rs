@@ -31,8 +31,10 @@ fn window(inside: impl IntoIterator<Item = Node>) -> Snapshot {
         bounds: Some(PLACE),
         ..Node::new(1, None, Role::Group)
     };
+    let nodes: Vec<_> = std::iter::once(root).chain(inside).collect();
     Snapshot {
-        nodes: std::iter::once(root).chain(inside).collect(),
+        cut_short: nodes.iter().any(|n| n.more > 0),
+        nodes,
         ..Snapshot::new(SURFACE, 1)
     }
 }
@@ -413,6 +415,8 @@ fn a_part_for_another_window_is_refused() {
         assert_eq!(a.push(&other[0]), Err(Error::Stale));
         assert_eq!(a.push(&parts[0]), Ok(None));
         assert_eq!(a.push(&other[1]), Err(Error::Stale));
+        // The set it came into is gone with it.
+        assert!(a.push(&parts[1]).is_err());
     }
 }
 /// The parts that a sender without limits would make of these records.
@@ -624,6 +628,18 @@ fn a_private_or_secret_node_with_anything_else_is_refused() {
     }
 }
 #[test]
+fn a_hidden_text_that_is_too_long_is_not_told() {
+    for hidden in [
+        Node::private(2, Some(1), Role::Field),
+        Node::new(2, Some(1), Role::Secret),
+    ] {
+        let s = window([hidden]);
+        let mut long = s.clone();
+        long.nodes[1].value = Some("x".repeat(5_000));
+        assert_eq!(fitted(long), s);
+    }
+}
+#[test]
 fn a_subject_in_a_hidden_node_is_refused() {
     for hidden in [
         Node::private(2, Some(1), Role::List),
@@ -655,7 +671,11 @@ fn a_subject_in_a_hidden_node_is_refused() {
         total: 0,
     };
     refused(&s);
-    assert_eq!(fitted(s), window([]));
+    assert_eq!(fitted(s.clone()), window([]));
+    // Node 0 is none, so it cannot be one that was cut away either.
+    s.cut_short = true;
+    refused(&s);
+    assert_eq!(fitted(s).subject, Subject::Nothing);
     // In something that is in a private part.
     let mut s = window([
         Node::private(2, Some(1), Role::Group),
@@ -769,7 +789,9 @@ fn less_than_there_is_counts_as_cut() {
     };
     let mut commands = window([]);
     commands.more_commands = 1;
-    for s in [text, items, commands] {
+    let mut bytes = window([Node::new(2, Some(1), Role::Text)]);
+    bytes.nodes[1].more = 1;
+    for s in [text, items, commands, bytes] {
         refused(&s);
         let cut = Snapshot {
             cut_short: true,
@@ -942,6 +964,85 @@ fn texts_over_a_limit_are_refused_and_cut_at_a_letter() {
             if i < 2 { (1, 0) } else { (0, 1) }
         );
     }
+}
+/// A text at its limit is accepted and stays, and one byte more is refused and cut.
+#[test]
+fn a_text_may_be_exactly_as_long_as_its_limit() {
+    let open = |s: &mut Snapshot, change: fn(&mut Thing, String), text| {
+        change(s.open.insert(thing("1042")), text)
+    };
+    let item = |s: &mut Snapshot, column: String, cell: String| {
+        s.subject = Subject::Items {
+            node: 1,
+            total: 1,
+            items: vec![Item {
+                cells: vec![(column, cell)],
+                ..Item::default()
+            }],
+        }
+    };
+    let set = |s: &mut Snapshot, which: usize, text: String| match which {
+        0 => item(s, text, "x".into()),
+        1 => item(s, "Customer".into(), text),
+        2 => s.nodes[0].cells = vec![text],
+        3 => open(s, |t, text| t.name = text, text),
+        _ => open(s, |t, text| t.media = format!("a/{}", &text[2..]), text),
+    };
+    for (which, limit) in [64, 1_024, 1_024, 256, 128].into_iter().enumerate() {
+        let of = |len| {
+            let mut s = window([]);
+            set(&mut s, which, "x".repeat(len));
+            s
+        };
+        accepted(&of(limit));
+        assert_eq!(fitted(of(limit)), of(limit));
+        let long = of(limit + 1);
+        refused(&long);
+        let mut cut = of(limit);
+        cut.cut_short = true;
+        match which {
+            2 => cut.nodes[0].more = 1,
+            // A type that is cut would be another one.
+            4 => cut.open.as_mut().unwrap().media.clear(),
+            _ => {}
+        }
+        assert_eq!(fitted(long), cut);
+    }
+}
+#[test]
+fn the_open_thing_and_the_items_share_one_limit() {
+    let long = "c".repeat(1_000);
+    let with_last = |len: usize| {
+        let mut cells = vec![(String::new(), long.clone()); 13];
+        cells.push((String::new(), "c".repeat(len)));
+        let mut s = window([]);
+        s.open = Some(thing("Orders 2026"));
+        s.subject = Subject::Items {
+            node: 1,
+            total: 1,
+            items: vec![Item {
+                key: 9,
+                thing: Some(thing("1042")),
+                cells,
+            }],
+        };
+        s
+    };
+    // Each text counts what is printed for it and 16 more, and both things 64.
+    let text = |s: &str| quoted(s).len() + 16;
+    let names = text("Orders 2026") + text("1042") + 2 * (text("order") + text("text/x-order"));
+    let room = SUBJECT - 2 * 64 - names - 13 * text(&long) - 14 * text("") - text("");
+    assert!((1..1_024).contains(&room));
+    accepted(&with_last(room));
+    let over = with_last(room + 1);
+    assert_eq!(over.check(), Err(Error::TooLarge));
+    refused(&over);
+    let s = fitted(over);
+    let Subject::Items { items, .. } = &s.subject else {
+        panic!()
+    };
+    assert!(s.cut_short);
+    assert_eq!(items[0].cells.len(), 13);
 }
 #[test]
 fn a_total_or_position_that_cannot_be_is_refused() {

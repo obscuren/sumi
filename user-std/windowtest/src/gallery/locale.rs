@@ -99,9 +99,9 @@ impl Pages {
                 tree.edit(Edit::Insert("f")).map_err(|_| ())?;
                 tree.edit(Edit::SelectAll).map_err(|_| ())?;
                 let after = self.publisher.publish(tree).map_err(|_| ())?;
-                let field = after.nodes.iter().find(|n| n.id == 3).ok_or(())?;
+                let field = after.nodes.iter().find(|n| n.role == Role::Secret);
+                let field = field.ok_or(())?;
                 if !field.focused
-                    || field.role != Role::Secret
                     || field.value.is_some()
                     || field.label != "كلمة المرور"
                     || after.parts().map_err(|_| ())? != before
@@ -145,8 +145,8 @@ impl Pages {
         if env.locale.tag() == "nl-NL" {
             let snapshot = self.publisher.publish(t).map_err(|_| ())?;
             for (id, label) in [(save, "Opslaan"), (cancel, "Annuleren")] {
-                let node = snapshot.nodes.iter().find(|n| n.id == id).ok_or(())?;
-                if node.label != label || node.focused != (id == save) || a.x >= b.x {
+                let node = snapshot.nodes.iter().find(|n| n.label == label).ok_or(())?;
+                if node.focused != (id == save) || a.x >= b.x {
                     return Err(());
                 }
             }
@@ -157,14 +157,13 @@ impl Pages {
             }
             for (id, label, rect) in [(save, "حفظ التغييرات", a), (cancel, "إلغاء", b)]
             {
-                let node = snapshot.nodes.iter().find(|n| n.id == id).ok_or(())?;
+                let node = snapshot.nodes.iter().find(|n| n.label == label).ok_or(())?;
                 let bounds = node.bounds.ok_or(())?;
                 if (bounds.x as i32, bounds.y as i32, bounds.w, bounds.h)
                     != (rect.x, rect.y, rect.w, rect.h)
                     || node.role != Role::Button
-                    || node.label != label
                     || node.focused != (id == save)
-                    || snapshot.request(id, PRESS).is_err()
+                    || snapshot.request(node.id, PRESS).is_err()
                     || t.hit(rect.x, rect.y) != Some(id)
                 {
                     return Err(());
