@@ -73,8 +73,11 @@ the crate. The second sends `Turn`, `Ask` and `Next` through `Questions`, the pa
   something that only a person can act on.
 - **The loop never waits.** What can take long belongs to a worker or the helper.
 - **The person is told where a question goes before it goes, and it goes there or nowhere.** A
-  new client shows the place and sends it along in `Ask`, as `ask` does. `llmd` compares it
-  before anything leaves (`CHANGED`).
+  new client shows the place and sends it along in `Ask` with the model's mark, as `ask` does.
+  `llmd` compares both before anything leaves (`CHANGED`).
+- **No client learns an address.** The mark is a hash with a key. If `Entry` in `models.rs` gets a
+  field that decides where a question goes, `Marks::of` has to take it in. It does not build until
+  you have decided.
 - **A stopped answer never keeps its user waiting,** but it keeps its place among the four
   until its worker has ended. The memory limit in `services-system.conf` counts on that.
 - **Every size has a limit** before memory is used for it, and a limit of the protocol
@@ -89,8 +92,8 @@ the crate. The second sends `Turn`, `Ask` and `Next` through `Questions`, the pa
    refuses the whole piece. So `llmd` sends it only to a client that asked for it with
    a new request. Do not send it in reply to today's `Next`.
 3. **Do not change a message that is there.** A new field at its end is refused by the
-   old codec. Make a new request. `Models` and `Ask` did change in place, on 24 December
-   2026, in the same round that made them. Nothing outside this repository uses them.
+   old codec. Make a new request. `Models` and `Ask` did change in place, twice on 24 December
+   2026. Nothing outside this repository uses them.
 4. Write the codec and its tests in `sumi-proto`: a message at its limit, one past it,
    and one cut at every byte.
 5. Write the order and the refusals in the text at the top of `llm.rs`. Then add a
@@ -132,6 +135,8 @@ What a failure tells:
 | --- | --- |
 | `plain_http_is_for_this_machine_and_the_qemu_host` | A question could leave the computer without encryption |
 | `a_changed_place_is_refused_before_anything_is_sent` | A question can go to another computer than the one that the person was told |
+| `another_server_behind_the_same_words_is_refused` | The same, if `place` reads as before |
+| `the_mark_says_nothing_of_the_address` | A client can find out a server's address, or that two models share a server |
 | `two_answers_a_user_and_four_in_all`, `one_place_stays_for_others` | One user can keep the service from others |
 | `the_log_tells_how_an_answer_ended` | The line in the log changed. Check that it has no words. |
 | `llmd_logs_no_words` (xtask) | The `fude-net` boot no longer watches the log for words |

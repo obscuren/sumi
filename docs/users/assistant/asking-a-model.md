@@ -171,9 +171,10 @@ keep the line you typed in its history, as with every command.
   the one that your administrator chose. `this computer` means that the program that gets
   the question runs here. That program could pass it on, and Sumi cannot see that. Ask
   your administrator if it matters.
-- **If the model moves.** If your administrator gives the model another place at that
-  moment, the question goes nowhere. Sumi goes by the name of the place that the
-  administrator wrote.
+- **If the model moves.** If your administrator gives the model another place or another server at
+  that moment, the question goes nowhere. This holds from the line `ask: asking …` on. For your next
+  question the line names the place as it is then. The name in it is the administrator's: Sumi
+  cannot check that it is the right one.
 - **What.** Your words, and the text you piped in. Sumi adds no files, no earlier
   questions and not your account's name. But the shell can put the name in your words:
   `$HOME`, in double quotes or without quotes, becomes the path of your home, and so does
@@ -200,7 +201,7 @@ and changes no file.
 | `ask: there is no model service here` | You may have limited the command with `only`. Run it without. If you did not, the service was not running, or not yet, when your session or terminal started: open a new terminal, and if that does not help, log in again. |
 | `ask: there is no default model; …` | Look at `ask -l` and choose one with `-m`, or ask your administrator. |
 | `ask: there is no model called "…"` | Look at the names in `ask -l`. |
-| `ask: the place of … has changed; nothing was sent` | Your administrator has just changed where this model runs. Ask again, and read the first line: it names the new place. |
+| `ask: … may have changed or moved; nothing was sent` | Your administrator has just changed this model or where it runs, or Sumi's model service was started again. Ask again, and read the first line: it names the place. If it is the same as before, ask your administrator whether another server is there now. |
 | `ask: the model service is busy; try again in a moment` | You can have two answers at a time. Wait for one of them, or stop it. Other people can also be keeping the service busy. |
 | `ask: cannot reach …` | The other computer is off, its model server is not running, or the network does not work. |
 | `ask: the answer was cut short` | What you see is only a part. The answer reached a limit, or the server failed. Ask again, or ask for something shorter. |

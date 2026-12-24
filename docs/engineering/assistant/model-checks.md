@@ -124,8 +124,9 @@ with the bad certificate.
 **Not covered in any boot:** a system without `llmd` ([tried by hand](#login-without-llmd)), a
 server that resets the connection, a server on the internet, the times of 60 s and 300 s, two
 users at once, what `ask -l` says of a wrong file or default, `ask` itself at a changed place
-(`asktest` asks there), and an `llmd` that ends or hangs in the middle. The host tests cover the
-times, the shares, these messages and a service that goes away.
+(`asktest` asks there), another server behind the same place, and an `llmd` that ends or hangs in the
+middle. The host tests cover the times, the shares, these messages, the other server and a service
+that goes away.
 
 ### Login without `llmd`
 

@@ -114,8 +114,10 @@ This prints the text as it comes. A real program filters it first
   with its name and the reason. `trouble` says what is wrong with the list or its default.
   You can show both to the person as they are.
 - **`To`** says which model. `To::Announced(model)` is for a person who was told the place:
-  if the model is at another place by now, `ask` gives `PlaceChanged` and no server gets the
-  question. `To::Default` and `To::Named("mac")` go wherever the model is.
+  if the model is at another place by now, or another server or model stands behind the same words,
+  `ask` gives `PlaceChanged` and no server gets the question. Give it the very `Model` that the
+  person saw, and not one from a newer list: the `Model` knows which server was meant. You cannot
+  see that in it. `To::Default` and `To::Named("mac")` go wherever the model is.
 - **`Stop`** ends the question from any thread. Make a new one for each question.
 - **`Conversation`** has the program's instructions (`system`), what the person said
   (`user`) and what the model answered (`assistant`).
@@ -276,7 +278,7 @@ call to the service itself went wrong.
 | `NoService` | `/svc/llm` is not in the view, or `llmd` is not running | Go on without a model. It is a normal state: login does not wait for `llmd`. |
 | `NoModel` | You named none and there is no default | Let the person choose from `list`, or name the administrator |
 | `UnknownModel` | No model has this name | The same |
-| `PlaceChanged` | You asked with `To::Announced`, and the model is at another place now. No server got the question. | Get the list again and show the new place before you ask again |
+| `PlaceChanged` | You asked with `To::Announced`, and the model has another place now, or another server or model stands behind the same words. It also comes after `llmd` was started again. No server got the question. | Get the list again, take the model from it, and show its place before you ask again, also if it reads the same |
 | `Busy` | The user has two answers under way over all programs, or four are under way on the computer | Try again in a moment. An `Answer` that you hold counts. After a stop or a drop the next question is taken at once, unless all four places are taken. After several, `Busy` can come until the service is done with them. |
 | `Stopped` | Your program called `stop()` | Keep the text that came |
 | `Empty` | The conversation has no turn. Nothing was sent. | Add a turn with `user` first |
@@ -312,7 +314,7 @@ fn it_asks_twice() {
 | Function | What it does |
 | --- | --- |
 | `Fake::new()` | One model, `fake`, on this computer, which is the default |
-| `with_models(…)` | Other models, for example one on another computer |
+| `with_models(…)` | Other models, for example one on another computer. Make them with `Model::new(name, place, default)`. The real service refuses such a model as `To::Announced`. |
 | `with_unusable(…)`, `with_trouble(…)` | An entry that cannot be asked, and something that is wrong with the list |
 | `answers(…)` | The pieces of the next answer. If the first one is an error other than `Failed` and `Gone`, `ask` itself returns it. |
 | `answers_then_waits(…)` | The same, and then nothing until the question is stopped. For a Stop button. |
@@ -321,7 +323,7 @@ fn it_asks_twice() {
 | `pieces_read()` | How many pieces were read, to see that your program shows each one as it comes |
 
 Two things that the service does come only from your script. `Fake` has no limit on answers
-under way, and it does not compare the place of `To::Announced` with its models. Use
+under way, and it does not compare the model of `To::Announced` with its own. Use
 `answers(vec![Err(Error::Busy)])` or `Err(Error::PlaceChanged)`. A script also answers for a
 model that is not in its list. `UnknownModel` and `NoModel` come only when no script is left.
 
@@ -336,5 +338,6 @@ model that is not in its list. `UnknownModel` and `NoModel` come only when no sc
 The example and the tests run on a Mac. On 24 December 2026 programs used `Service` in Sumi, on
 x86 and aarch64, with the code of `f0c657ee`: whole and broken answers, the
 reasons in `unusable`, `PlaceChanged`, `Busy` for a third answer, and a `Stop` that ended a
-real wait from another thread. The program for `Stop` and `PlaceChanged` is
+real wait from another thread. `PlaceChanged` for another server behind the same place has run on the
+host only. The program for `Stop` and `PlaceChanged` is
 [`asktest`](../../../user-std/llmfake/src/bin/asktest.rs).

@@ -109,6 +109,11 @@ computer` and `place`.
 size or the time of its last change is another one. No restart is needed. An answer
 under way is not changed.
 
+If `place`, `address` or `model` of an entry changes after a person was told where a question
+goes, and before it is sent, `llmd` refuses that question. Only the meaning counts: another order of
+the keys, a comment or a `/` at the end of `address` is no change. Capital letters in the host's name
+are one.
+
 - **No file:** there are no models. This is no error.
 - **The file cannot be read as a whole:** there are no models. `ask -l`, and whoever asks
   one, is told why. The models of before are not used. `llmd` logs the reason once: `llmd:

@@ -130,8 +130,9 @@ pub fn run(
     match models.ask(To::Announced(model), &conversation, &Stop::new()) {
         Ok(answer) => print_answer(answer, stdout, &mut say),
         Err(Error::PlaceChanged) => {
+            // The place can read the same as in the line above: another server can stand behind it.
             say(format!(
-                "ask: the place of {name} has changed; nothing was sent"
+                "ask: {name} may have changed or moved; nothing was sent"
             ));
             1
         }

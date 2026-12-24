@@ -37,8 +37,11 @@ pub struct Stop(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     stopped: bool,
-    /// What the questions with this `Stop` have open now, each with how to close it. Whoever
-    /// takes an entry out closes it: [`Stop::stop`] or the question, and so never both.
+    /// What the questions with this `Stop` have open now, each with how to close it.
+    ///
+    /// One rule for all: whoever takes an entry out closes it, and under the lock. So nothing is
+    /// closed twice, and when [`Stop::stop`] returns nothing that was open is still being closed. No
+    /// close waits for anything, or looks at a `Stop`.
     open: Vec<(u64, Close)>,
     /// The number of the next entry.
     next: u64,
@@ -61,9 +64,8 @@ impl Drop for Held {
             .open
             .iter()
             .position(|(entry, _)| *entry == self.entry);
-        let its = at.map(|at| state.open.swap_remove(at));
-        drop(state);
-        if let Some((_, close)) = its {
+        if let Some(at) = at {
+            let (_, close) = state.open.swap_remove(at);
             close();
         }
     }
@@ -78,16 +80,14 @@ impl Stop {
 
     /// Stops the question and closes its connection, whether a thread waits for the answer or not.
     /// One that waits gets [`Error::Stopped`] at once, and otherwise the next read does. This does
-    /// not wait for that. Once it returns, nothing more of the question is sent, also if another
-    /// thread stopped it at the same moment.
+    /// not wait for that. Once it returns, the connection is closed and nothing more of the question
+    /// is sent, also if another thread stopped or dropped it at the same moment.
     ///
     /// An answer that is over stays as it was, and stopping again does nothing. What was already
     /// sent cannot be taken back.
     pub fn stop(&self) {
         let mut state = self.state();
         state.stopped = true;
-        // Under the lock, so that no other stop returns before this is done. No close waits for
-        // anything, or looks at a `Stop`.
         for (_, close) in state.open.drain(..) {
             close();
         }
@@ -120,7 +120,6 @@ impl Stop {
         let entry = state.next;
         state.next += 1;
         if state.stopped {
-            drop(state);
             close();
         } else {
             state.open.push((entry, Box::new(close)));
@@ -202,31 +201,45 @@ mod tests {
         assert_eq!((over.get(), open.get()), (1, 2));
     }
 
-    /// A program that stops from two threads may count on it in both.
+    /// A program may count on it whatever closes at that moment: another stop, a question that ends
+    /// by itself, or one that opened too late.
     #[test]
     fn a_stop_returns_only_when_all_is_closed() {
-        let stop = Stop::new();
-        let (closing, closes) = channel();
-        let (go_on, waits) = channel();
-        let _held = stop.hold(move || {
-            closing.send(()).unwrap();
-            waits.recv().unwrap();
-        });
-        let first = stop.clone();
-        let first = thread::spawn(move || first.stop());
-        closes.recv().unwrap();
-        let (returned, returns) = channel();
-        let second = thread::spawn(move || {
-            stop.stop();
-            returned.send(()).unwrap();
-        });
-        // Only a stop that does not wait for the other returns here.
-        let early = returns.recv_timeout(Duration::from_millis(200));
-        go_on.send(()).unwrap();
-        first.join().unwrap();
-        second.join().unwrap();
-        assert_eq!(early, Err(RecvTimeoutError::Timeout));
-        assert_eq!(returns.recv(), Ok(()));
+        let closes: [fn(&Stop, Close); 3] = [
+            |stop, close| {
+                let _held = stop.hold(close);
+                stop.stop();
+            },
+            |stop, close| drop(stop.hold(close)),
+            |stop, close| {
+                stop.stop();
+                stop.hold(close);
+            },
+        ];
+        for (case, closes) in closes.into_iter().enumerate() {
+            let stop = Stop::new();
+            let (closing, begun) = channel();
+            let (go_on, waits) = channel();
+            let close = Box::new(move || {
+                closing.send(()).unwrap();
+                waits.recv().unwrap();
+            });
+            let its = stop.clone();
+            let first = thread::spawn(move || closes(&its, close));
+            begun.recv().unwrap();
+            let (returned, returns) = channel();
+            let second = thread::spawn(move || {
+                stop.stop();
+                returned.send(()).unwrap();
+            });
+            // Only a stop that does not wait for the close returns here.
+            let early = returns.recv_timeout(Duration::from_millis(200));
+            go_on.send(()).unwrap();
+            first.join().unwrap();
+            second.join().unwrap();
+            assert_eq!(early, Err(RecvTimeoutError::Timeout), "case {case}");
+            assert_eq!(returns.recv(), Ok(()));
+        }
     }
 
     /// Whichever comes first, nothing stays open.

@@ -7,7 +7,7 @@ use std::time::Duration;
 use sumi_proto::net::Ipv4;
 
 /// The other side.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Addr(Ipv4),
     /// A name for `dnsd`.

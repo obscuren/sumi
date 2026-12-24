@@ -65,8 +65,8 @@ protocol](../networking/net-service-protocol.md#messages). Every reply that is n
 is a header alone. No message carries handles, and `llmd` closes any that a request
 has.
 
-In the tables below, `str8` is a length in one byte and then UTF-8, and `str16` a length
-in two bytes, little-endian, and then UTF-8. A `bool` is one byte, 0 or 1. `List` and
+In the tables below, a `u64` has eight bytes, little-endian. `str8` is a length in one byte
+and then UTF-8, and `str16` a length in two bytes, little-endian, and then UTF-8. A `bool` is one byte, 0 or 1. `List` and
 `Next` have no body.
 
 ## Models
@@ -83,6 +83,7 @@ twice.
 | `place` | str8, 1 to 64 bytes | The computer it runs on, for a person |
 | `here` | bool | It runs on this computer, so the question does not leave it |
 | `default` | bool | An `Ask` without a name goes to it. At most one has it. |
+| `mark` | u64 | Stands for the server and the model there. Never 0. [What it tells](#the-mark). |
 
 **The entries that cannot be used.** A count in one byte, and then for each entry:
 
@@ -100,6 +101,14 @@ the trouble is the reason. A name that is not allowed is not repeated.
 
 If the file cannot be read, both lists are empty and the trouble says why. If it is
 missing, all three parts are empty.
+
+### The mark
+
+The mark is another one if the entry's `address` or `model` in the file has another meaning, and
+after `llmd` was started again. Then the same `place` can stand for another server. It is the same
+if the file was only written anew. It tells nothing else: a client cannot find out an address from
+it, or see that two models have the same server. Do not show it, and do not keep it longer than the
+list that it came with.
 
 The longest list has 34,933 bytes with its header (`LIST_MAX`), more than the longest piece. So
 a client needs room for `REPLY_MAX`.
@@ -125,9 +134,10 @@ For example, the user's turn `hi` has the body `01 00 02 00 68 69`.
 | `announced` | bool | A place follows |
 | `place` | str8, 1 to 64 bytes, only if `announced` | The `place` that the person was told |
 | `here` | bool, only if `announced` | The `here` of that model |
+| `mark` | u64, only if `announced` | The `mark` of that model. 0 if the client has none, and then the reply is `CHANGED`. |
 
 A client that has shown a person where the question goes sends that place along. If the
-model has another `place` or `here` by then, the reply is `CHANGED`, and no server gets
+model has another `place`, `here` or `mark` by then, the reply is `CHANGED`, and no server gets
 anything of the question. Without a place the question goes wherever the model is.
 
 There must be at least one turn before it, and none that is unfinished. `OK` says only
@@ -157,7 +167,7 @@ filtered.
 | Status | Reply to | Meaning |
 | --- | --- | --- |
 | `NOT_FOUND` (−100) | `Ask` | No such model in the file, or no name and the file has no default |
-| `CHANGED` (−116) | `Ask` | The model is not at the place that came with the request. Trying again as it is does not help: get the models again, and show the new place first. |
+| `CHANGED` (−116) | `Ask` | The model has not the place or the mark that came with the request. Trying again as it is does not help: get the models again, and show the place first, also if it reads the same. |
 | `BUSY` (−107) | `Ask` | The user or all users together have too many answers under way |
 | `BUSY` | `Turn` | Too many bytes of questions are being sent |
 | `INVALID` (−3) | `Turn`, `Ask`, `Next` | The order does not allow it, or a `Turn` passes a limit of the question. Trying again does not help. |
@@ -217,4 +227,5 @@ a client that asked for it with a new request.
 The host tests of `sumi-proto` and `llmd` check the codec, the order, the limits and
 the times. On 24 December 2026 `sumi-ai` and `llmd` spoke the protocol in the `fude-net`
 boot on x86 and aarch64, with the code of `f0c657ee`. The boot showed an entry that cannot be used
-with its reason, `CHANGED`, and `BUSY` to a third answer. The trouble has run on the host only. No boot reaches the times of 60 s and 300 s.
+with its reason, `CHANGED`, and `BUSY` to a third answer. The trouble and the mark have run
+on the host only. No boot reaches the times of 60 s and 300 s.

@@ -4492,8 +4492,22 @@ to a model too.
 
 A client that has told a person where a model runs sends that place along, as `ask` does. If the
 entry has another place by then, or is no longer on this computer, or now is, `llmd` refuses the
-question with `CHANGED`, before a worker exists that could send it. `llmd` compares the words in
-`place`, and not the address: an administrator who changes only the address is not noticed.
+question with `CHANGED`, before a worker exists that could send it.
+
+The words of a place can stay while the server behind them changes. So `llmd` gives each model in
+its list a mark, and the client sends it back with the place. The mark is another one if anything in
+the file changed that decides where the question goes: `http` or `https`, the host, the port, the
+path, the server's name for the model, or whether that name is given at all. Then the answer is
+`CHANGED` too. An entry that is written anew with the same meaning keeps its mark, but capital
+letters in the host's name count as a change. After `llmd` was started again all marks are other
+ones, and that costs the person one more look. A client without a mark, but with a place, is
+refused. One that announced nothing is taken at its word.
+
+The mark tells a client nothing of the address. It is a hash with a key that `llmd` draws from the
+kernel's generator when it starts, so nobody can try addresses until one fits. Two entries with one
+server have different marks. No mark is logged. What `llmd` cannot see is a change outside the file:
+a name that `dnsd` finds at another address, a server that passes questions on, or another model
+in a server that `llmd` has to ask for its model's name.
 
 An entry can leave out what the server calls its model. Then `llmd` first asks the same
 server for its list, under the same rules and with no word of the question. The question is
@@ -4508,8 +4522,8 @@ decides whom they can reach through the service. And a person who read "this com
 have asked another one.
 *Where* — `List::parse` and `List::find` in `user-std/llmd/src/models.rs`;
 `ModelsFile::now` in `user-std/llmd/src/file.rs`; `Questions::ask` in
-`user-std/llmd/src/questions.rs`, which gives a worker its `Entry`, and `is_at` there; `answer`, `only_model`
-and `refused` in `user-std/llmd/src/worker.rs`, which connect to that entry's addresses and
+`user-std/llmd/src/questions.rs`, which gives a worker its `Entry`, and `is_at` there; `Marks::of` in
+`user-std/llmd/src/marks.rs`; `answer`, `only_model` and `refused` in `user-std/llmd/src/worker.rs`, which connect to that entry's addresses and
 take each status but 2xx as a failure.
 *Checked by* — host tests (llmd) `questions_go_below_the_address`,
 `one_bad_entry_leaves_the_others`, `the_file_is_read_when_it_has_changed`,
@@ -4520,12 +4534,17 @@ take each status but 2xx as a failure.
 `a_model_without_a_name_is_the_servers_only_one`. For the place:
 `a_changed_place_is_refused_before_anything_is_sent`,
 `a_model_on_this_computer_is_announced_by_its_name`; (sumi-ai)
-`an_announced_model_carries_its_place`; (tools, `ask`) `ask_passes_the_place_it_announced`,
+`an_announced_model_carries_its_place`. For what is behind it: (llmd)
+`another_server_behind_the_same_words_is_refused`, `an_entry_that_is_written_anew_is_the_same`,
+`a_mark_from_before_a_restart_is_refused`, `a_mark_that_the_model_does_not_have_is_refused`,
+`the_mark_says_nothing_of_the_address`; (sumi-ai) `an_announced_model_carries_its_mark`; (tools,
+`ask`) `ask_passes_the_place_it_announced`,
 `a_changed_place_sends_nothing_and_says_so`, `a_question_whose_line_cannot_be_said_stays_here`,
 `a_question_for_a_model_not_listed_stays_here`; and, for the guest, `asktest place` in `FUDE`.
 *Status* — **tested** on the host. The guest boots asked the servers in the file by their names,
 also one whose model `llmd` had to look up. After an administrator had changed the place, a
-program that knew the old one was refused, and its question did not reach the server.
+program that knew the old one was refused, and its question did not reach the server. That another
+server behind the same place is noticed is **tested** on the host only.
 No boot has a redirect. That `llmd` has no other way to connect holds by
 the code: only `worker.rs` makes a connection. **convention**.
 

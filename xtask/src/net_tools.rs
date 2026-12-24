@@ -935,7 +935,7 @@ pub const FUDE: &[Step] = &[
     LIMIT,
     Step::Await {
         tag: "checker",
-        text: "n62.out: asktest: the place of the model has changed; nothing was sent",
+        text: "n62.out: asktest: the model may have changed or moved; nothing was sent",
     },
 ];
 
@@ -1732,7 +1732,7 @@ mod tests {
         ));
         let (tag, text) = (
             "checker",
-            "n62.out: asktest: the place of the model has changed; nothing was sent",
+            "n62.out: asktest: the model may have changed or moved; nothing was sent",
         );
         let refused = at(Step::Await { tag, text });
         assert!(forbidden < typed && typed < told && told < changed && changed < refused);
@@ -2018,7 +2018,7 @@ mod tests {
                 "n61.out: asktest: the model service stopped in the middle",
             ),
             (
-                "n62.out: asktest: the place of the model has changed; nothing was sent",
+                "n62.out: asktest: the model may have changed or moved; nothing was sent",
                 "n62.out: asktest: the question was taken",
             ),
             (

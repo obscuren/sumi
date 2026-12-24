@@ -53,7 +53,7 @@ const HOST_MAX: usize = 253;
 // URLs.
 
 /// An `http://` or `https://` URL, all of it visible ASCII.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Url {
     secure: bool,
     host: Target,

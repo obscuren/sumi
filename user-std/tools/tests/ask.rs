@@ -37,16 +37,8 @@ fn named(model: &str) -> Options {
 
 fn mac() -> Fake {
     Fake::new().with_models(vec![
-        Model {
-            name: "mac".into(),
-            place: Place::Another("My Mac".into()),
-            default: true,
-        },
-        Model {
-            name: "small".into(),
-            place: Place::ThisComputer("Sumi".into()),
-            default: false,
-        },
+        Model::new("mac", Place::Another("My Mac".into()), true),
+        Model::new("small", Place::ThisComputer("Sumi".into()), false),
     ])
 }
 
@@ -193,9 +185,9 @@ fn a_changed_place_sends_nothing_and_says_so() {
     assert_eq!(
         said,
         "ask: asking mac on another computer (My Mac)\n\
-         ask: the place of mac has changed; nothing was sent\n"
+         ask: mac may have changed or moved; nothing was sent\n"
     );
-    // Not tried again by itself: the person has not seen the new place.
+    // Not tried again by itself: the person has not seen where it goes now.
     assert_eq!(fake.asked().len(), 1);
 }
 
@@ -694,11 +686,7 @@ fn what_cannot_be_seen_is_taken_out_too() {
 #[test]
 fn everything_from_outside_is_filtered_and_kept_to_its_line() {
     let odd = "a\x1b\n\t\u{202e}b";
-    let fake = Fake::new().with_models(vec![Model {
-        name: odd.into(),
-        place: Place::Another(odd.into()),
-        default: true,
-    }]);
+    let fake = Fake::new().with_models(vec![Model::new(odd, Place::Another(odd.into()), true)]);
     let list = Options {
         list: true,
         ..words("")

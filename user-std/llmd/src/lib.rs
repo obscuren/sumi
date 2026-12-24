@@ -3,6 +3,7 @@
 //!
 //! - [`models`]: `/etc/models.toml`, the models the administrator lists, and which of them may be
 //!   asked without TLS. [`file`] reads it again when it has changed.
+//! - [`marks`]: what stands for a server's address towards a client, who may not know it.
 //! - [`questions`]: what each client may do next, the times, and what the loop is to do.
 //! - [`worker`]: the thread that puts one question to a model's server.
 //! - [`chat`]: chat completions, the one kind of model so far: the request, and the reader of the
@@ -21,6 +22,7 @@ use sumi_proto::llm::{WHY_MAX, is_unseen};
 
 pub mod chat;
 pub mod file;
+pub mod marks;
 pub mod models;
 pub mod pipe;
 pub mod questions;

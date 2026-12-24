@@ -21,8 +21,8 @@ use crate::{
 /// service would give it, and otherwise an answer that is only [`Error::Failed`].
 ///
 /// Two things that the service does come only from a script: it has no limit on how many answers
-/// are held at once ([`Error::Busy`]), and it does not compare the place of
-/// [`To::Announced`] with its models ([`Error::PlaceChanged`]).
+/// are held at once ([`Error::Busy`]), and it does not compare the model of
+/// [`To::Announced`] with its own ([`Error::PlaceChanged`]).
 #[derive(Debug)]
 pub struct Fake {
     listing: Listing,
@@ -61,11 +61,7 @@ impl Fake {
     pub fn new() -> Fake {
         Fake {
             listing: Listing {
-                models: vec![Model {
-                    name: "fake".into(),
-                    place: Place::ThisComputer("Sumi".into()),
-                    default: true,
-                }],
+                models: vec![Model::new("fake", Place::ThisComputer("Sumi".into()), true)],
                 ..Listing::default()
             },
             list_fails: None,

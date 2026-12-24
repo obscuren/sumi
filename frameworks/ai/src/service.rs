@@ -139,6 +139,7 @@ fn list(link: &mut impl Link) -> Result<Listing> {
             Place::Another(m.place)
         },
         default: m.default,
+        mark: m.mark,
     };
     Ok(Listing {
         models: list.models.into_iter().map(model).collect(),
@@ -167,7 +168,7 @@ fn ask(
     let named = Ask {
         model: to.name().unwrap_or_default().into(),
         place: match to {
-            To::Announced(model) => Some(announced(&model.place)),
+            To::Announced(model) => Some(announced(model)),
             To::Default | To::Named(_) => None,
         },
     };
@@ -189,11 +190,12 @@ fn ask(
     ))
 }
 
-/// A place as the person was told of it.
-fn announced(place: &Place) -> Announced {
+/// A model as the person was told of it.
+fn announced(model: &Model) -> Announced {
     Announced {
-        place: place.name().into(),
-        here: matches!(place, Place::ThisComputer(_)),
+        place: model.place.name().into(),
+        here: matches!(model.place, Place::ThisComputer(_)),
+        mark: model.mark,
     }
 }
 
@@ -701,26 +703,29 @@ mod tests {
 
     #[test]
     fn models_are_listed_with_their_place() {
-        let model = |name: &str, place: &str, here, default| wire::Model {
+        let model = |name: &str, place: &str, here, default, mark| wire::Model {
             name: name.into(),
             place: place.into(),
             here,
             default,
+            mark,
         };
         let (mut link, seen) = script([models(vec![
-            model("mac", "My Mac", false, true),
-            model("small", "Sumi", true, false),
+            model("mac", "My Mac", false, true, 7),
+            model("small", "Sumi", true, false, u64::MAX),
         ])]);
         let expected = vec![
             Model {
                 name: "mac".into(),
                 place: Place::Another("My Mac".into()),
                 default: true,
+                mark: 7,
             },
             Model {
                 name: "small".into(),
                 place: Place::ThisComputer("Sumi".into()),
                 default: false,
+                mark: u64::MAX,
             },
         ];
         assert_eq!(list(&mut link).unwrap().models, expected);
@@ -761,23 +766,47 @@ mod tests {
         Ask::decode(&seen.sent()[1].0).unwrap()
     }
 
-    fn told(place: &str, here: bool) -> Option<Announced> {
+    fn told(place: &str, here: bool, mark: u64) -> Option<Announced> {
         let place = place.into();
-        Some(Announced { place, here })
+        Some(Announced { place, here, mark })
+    }
+
+    fn mac() -> Model {
+        Model::new("mac", Place::Another("My Mac".into()), true)
     }
 
     #[test]
     fn an_announced_model_carries_its_place() {
-        let mac = Model {
-            name: "mac".into(),
-            place: Place::Another("My Mac".into()),
-            default: true,
-        };
+        let mac = mac();
         let sent = sent_for(To::Announced(&mac));
         assert_eq!(sent.model, "mac");
-        assert_eq!(sent.place, told("My Mac", false));
+        // It is from no list, so it has no mark, and the service refuses it.
+        assert_eq!(sent.place, told("My Mac", false, 0));
         // The name alone says nothing of a place.
         assert_eq!(sent_for(To::Named("mac")).place, None);
+    }
+
+    /// The service gave a mark with each model, and gets back the one of the model that the person
+    /// saw, also if the list has another by now. The program does not notice.
+    #[test]
+    fn an_announced_model_carries_its_mark() {
+        let listed = |mark| {
+            let (mut link, _) = script([models(vec![wire::Model {
+                name: "mac".into(),
+                place: "My Mac".into(),
+                here: false,
+                default: true,
+                mark,
+            }])]);
+            list(&mut link).unwrap().models.remove(0)
+        };
+        let (old, new) = (listed(7), listed(8));
+        assert_eq!((&old.name, &old.place), (&new.name, &new.place));
+        assert_ne!(old, new);
+        for (model, mark) in [(&old, 7), (&new, 8), (&old.clone(), 7)] {
+            let sent = sent_for(To::Announced(model));
+            assert_eq!(sent.place, told("My Mac", false, mark));
+        }
     }
 
     #[test]
@@ -787,22 +816,18 @@ mod tests {
             place: "Sumi".into(),
             here: true,
             default: false,
+            mark: 7,
         }])]);
         let listed = list(&mut link).unwrap().models;
         assert_eq!(listed[0].place, Place::ThisComputer("Sumi".into()));
         let sent = sent_for(To::Announced(&listed[0]));
-        assert_eq!(sent.place, told("Sumi", true));
+        assert_eq!(sent.place, told("Sumi", true, 7));
     }
 
     #[test]
     fn a_changed_place_is_an_error_of_its_own() {
         let (link, seen) = script([bare(TURN, OK), bare(ASK, CHANGED)]);
-        let mac = Model {
-            name: "mac".into(),
-            place: Place::Another("My Mac".into()),
-            default: true,
-        };
-        let refused = ask(link, To::Announced(&mac), &question("why"), &Stop::new());
+        let refused = ask(link, To::Announced(&mac()), &question("why"), &Stop::new());
         assert_eq!(refused.unwrap_err(), Error::PlaceChanged);
         assert_eq!(seen.sent().len(), 2, "it is not asked again");
         assert!(seen.closed());
@@ -998,6 +1023,7 @@ mod tests {
             let result = match status {
                 Ok(OK) => Ok(channel),
                 Ok(status) | Err(status) => {
+                    self.step();
                     self.close(channel);
                     Err(status)
                 }
@@ -1014,8 +1040,8 @@ mod tests {
             self.returns(written.and_then(|()| self.read(channel, |_| ())))
         }
 
+        /// No step of its own: a [`Stop`] closes under its lock, so no other stop comes between.
         fn close(&self, channel: u64) {
-            self.step();
             let mut table = self.table();
             table.closes += 1;
             table.open.remove(&channel);

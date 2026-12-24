@@ -54,7 +54,8 @@ question.
 
 `ask` gets the list of models first, and again after it has read an input. It sends the
 question with the name of the model and the place that the line below gives. If the model
-is at another place by then, `llmd` refuses the question and no server gets it. `ask` does
+is at another place by then, or another server or model stands behind the same place, `llmd` refuses
+the question and no server gets it. `ask` does
 not try again by itself.
 
 ## Output
@@ -139,7 +140,7 @@ Each is on standard error. With code 2 the usage follows.
 | `ask: there is no model service here` | The view has no `/svc/llm`, or `llmd` is not running. Under Fude's `only` it is there only if a folder that is named covers it, such as `/svc`. `only net` does not. |
 | `ask: there is no default model; an administrator can set one in /etc/models.toml` | No `-m`, and the file names no default or is not there |
 | `ask: there is no model called "NAME"` | `NAME` is not in the file |
-| `ask: the place of NAME has changed; nothing was sent` | The file names another place for the model than the line before. No server got anything of the question. |
+| `ask: NAME may have changed or moved; nothing was sent` | The file has another `place`, `address` or `model` for it than when `ask` printed the line before, or `llmd` was started again. No server got anything of the question. The place can read the same as before. |
 | `ask: the model service is busy; try again in a moment` | The user has two answers under way, or another [limit of the service](model-service-protocol.md#limits) is reached |
 | `ask: the list of models has just changed; try again` | The model was added while `ask` ran. The question was not sent. |
 | `ask: the answer was cut short` | It reached [a limit](model-service-protocol.md#limits), or the server said that it stopped early or failed (`finish_reason` is `length`, `content_filter`, `error` or `abort`) |
@@ -201,6 +202,6 @@ Host tests (`user-std/tools/tests/ask.rs`) check the options, the exit codes and
 own messages. On 24 December 2026 the [guest
 checks](../../engineering/networking/guest-network-checks.md#the-cases-of-ask) passed on x86
 and aarch64 with the code of `f0c657ee`. They include the reason of an
-entry with `-l` and the message that the service is busy. The message about a
-changed place was shown there by the test program `asktest`. From `ask` itself, and for the
-last line of `-l`, it has run on the host only.
+entry with `-l` and the message that the service is busy. The refusal at a
+changed place was shown there by the test program `asktest`. From `ask` itself, for a change of
+only `address` or `model`, and for the last line of `-l`, it has run on the host only.

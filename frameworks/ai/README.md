@@ -70,8 +70,9 @@ Things to know:
 
 - **A question can leave this computer.** `Models::list` says where each model runs. Tell the
   person before you ask, and ask with `To::Announced`. The administrator's list can change in between.
-  If the model is at another place by then, that is `Error::PlaceChanged`, and no model got the
-  question. `To::Default` and `To::Named` go wherever the model is.
+  If the model is at another place by then, or another server stands behind the same words, that is
+  `Error::PlaceChanged`, and no model got the question. Give it the `Model` that the person saw, not
+  one from a newer list. `To::Default` and `To::Named` go wherever the model is.
 - **`list` also says what does not work.** `Listing::unusable` has the entries that cannot be asked, and
   `Listing::trouble` what is wrong with the list or its default. Show the reasons as they are. They
   say what they are about.
@@ -110,15 +111,15 @@ Things to know:
 | `error.rs` | `Error`, in words for a person |
 
 `Service` makes a new connection for each call. A question is sent as turns, a long one in parts, and
-then the name of the model. After that every step of the `Answer` asks the service for one piece, so
-a slow program holds back the model and nothing piles up. The messages and their order are in
+then the name of the model. With `To::Announced` the place goes along, and the mark that the service
+gave the `Model`, from which it knows whether the same server is still meant. After that every step of
+the `Answer` asks the service for one piece, so a slow program holds back the model and nothing piles up. The messages and their order are in
 `crates/sumi-proto/src/llm.rs`.
 
 A `Stop` has a flag and a list of what its questions have open, under one lock. Stopping takes the
-channel out of the list and closes it, both under the lock, so `stop` returns only when nothing more
-is sent, also if two threads stop at once. A question that ends takes its channel out too, so one of
-the two closes it and never both. The kernel does the rest ([H3 and H6](../../docs/invariants.md)): closing a handle
-ends every wait through it, and its value never names anything again. So a thread that still uses it
+channel out of the list and closes it, both under the lock. A question that ends does the same. So
+one of the two closes it and never both, and `stop` returns only when it is closed, whoever did that.
+The kernel does the rest ([H3 and H6](../../docs/invariants.md)): closing a handle ends every wait through it, and its value never names anything again. So a thread that still uses it
 gets an error, which becomes `Error::Stopped`, and cannot reach the channel of another question.
 
 `Context` does not define what a window says of itself, or how that reads as text. Both are

@@ -314,10 +314,15 @@ badcert  this computer
 plain: plain http is not allowed for this address
 ";
 
-/// `msg` from a client that has just connected. The status of the reply, and the reply.
-fn told(listed: &Listed, msgs: &mut [Vec<u8>]) -> (Status, Vec<u8>) {
+/// `llmd` with one client, on the connection 1.
+fn one_client() -> Questions {
     let mut questions = Questions::default();
     questions.open(1, 1000).unwrap();
+    questions
+}
+
+/// The client sends `msgs`. The status of the last reply, and the reply.
+fn told(questions: &mut Questions, listed: &Listed, msgs: &mut [Vec<u8>]) -> (Status, Vec<u8>) {
     let mut last = Vec::new();
     for msg in msgs {
         set_txid(msg, 1).unwrap();
@@ -338,21 +343,23 @@ fn message(encode: impl Fn(&mut [u8]) -> Result<usize, Status>) -> Vec<u8> {
     msg
 }
 
+/// The list as the client gets it.
+fn models(questions: &mut Questions, listed: &Listed) -> Models {
+    let ask = message(|buf| ListModels.encode(buf));
+    let (status, reply) = told(questions, listed, &mut [ask]);
+    assert_eq!(status, OK);
+    Models::decode(&reply).unwrap()
+}
+
 /// The list as `llmd` sends it, with the reason beside the entry that it is about.
 #[test]
 fn the_list_is_shown_with_its_reasons() {
     let listed: Listed = Rc::new(List::parse(LISTED));
-    let (status, reply) = told(&listed, &mut [message(|buf| ListModels.encode(buf))]);
-    assert_eq!(status, OK);
-    let list = Models::decode(&reply).unwrap();
+    let list = models(&mut one_client(), &listed);
     assert_eq!(list.trouble, None);
     let models = list.models.into_iter().map(|m| {
         assert!(m.here, "{}", m.name);
-        sumi_ai::Model {
-            name: m.name,
-            place: sumi_ai::Place::ThisComputer(m.place),
-            default: m.default,
-        }
+        sumi_ai::Model::new(m.name, sumi_ai::Place::ThisComputer(m.place), m.default)
     });
     let mut fake = Fake::new().with_models(models.collect());
     for bad in list.unusable {
@@ -384,7 +391,11 @@ fn the_changed_list_of_the_boot_moves_the_model() {
     moved.place = "he test server".into();
     assert_eq!(*now, moved);
 
-    let listed: Listed = Rc::new(Ok(new.clone()));
+    let mut questions = one_client();
+    let [old, new]: [Listed; 2] = [old.clone(), new.clone()].map(|list| Rc::new(Ok(list)));
+    let [was, now] = [&old, &new].map(|list| models(&mut questions, list).models.remove(0));
+    // It is still the same server, so it is the place that is refused.
+    assert_eq!(was.mark, now.mark);
     let turn = Turn {
         role: Role::User,
         more: false,
@@ -395,13 +406,14 @@ fn the_changed_list_of_the_boot_moves_the_model() {
         place: Some(Announced {
             place: was.place.clone(),
             here: was.here,
+            mark: was.mark,
         }),
     };
     let mut msgs = [
         message(|buf| turn.encode(buf)),
         message(|buf| ask.encode(buf)),
     ];
-    assert_eq!(told(&listed, &mut msgs).0, CHANGED);
+    assert_eq!(told(&mut questions, &new, &mut msgs).0, CHANGED);
 }
 
 /// The other two models of the list: one is there, for `https`, and one cannot be used.

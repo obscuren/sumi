@@ -13,7 +13,7 @@
 //!    message goes in parts, each with `more` set but the last, all with the same role. Each
 //!    part is UTF-8 on its own, so the text is cut between characters. A turn may be empty, and
 //!    counts as one.
-//! 2. [`Ask`], which names a model, and may say which computer the person was told it runs on.
+//! 2. [`Ask`], which names a model, and may say what the person was told of where it runs.
 //!    There must be a turn before it, and no turn unfinished.
 //! 3. [`Next`], once for every [`Piece`] of the answer, until [`Piece::End`] or
 //!    [`Piece::Failed`]. The client pulls, so a slow client holds back the model and no queue
@@ -24,8 +24,10 @@
 //! be used, that is told like any other such model: `OK`, and then [`Piece::Failed`].
 //!
 //! The administrator's list can change between the moment a person reads where a question goes and
-//! the [`Ask`]. So a client that has shown a place sends it along ([`Ask::place`]). If the model is
-//! at another one now, the answer is `CHANGED`, and nothing of the question has left the service.
+//! the [`Ask`]. So a client that has shown a place sends it along ([`Ask::place`]), with the
+//! [`Model::mark`] that came with it. If the model is at another place now, or another server or
+//! model stands behind the same words, the answer is `CHANGED`, and nothing of the question has left
+//! the service.
 //!
 //! [`Turn`] and [`Ask`] are answered with a bare `OK` header. `OK` to [`Ask`] only says that
 //! the question was taken: a model in the administrator's list that cannot be used, a list that
@@ -50,8 +52,9 @@
 //! Every reply that is not `OK` is a bare status header, and a status is for a program to act
 //! on. What a person should read comes as [`Piece::Failed`] with text instead.
 //! - `NOT_FOUND`: there is no such model in the administrator's list.
-//! - `CHANGED`: the model is not at the place that the [`Ask`] announced. A client asks for the
-//!   models again, and the person has to see the new place before the question is sent once more.
+//! - `CHANGED`: the model may not be the one that the [`Ask`] announced: it has another place or
+//!   another mark. A client asks for the models again, and the person has to see what they say now
+//!   before the question is sent once more. The words can be the same as before.
 //! - `BUSY`: clears by waiting. Too many answers are under way, for the same user or for all
 //!   together, or too many bytes of questions are being sent. After an answer was cancelled the
 //!   next question is taken at once, unless all four places are taken. After several it can be
@@ -121,8 +124,8 @@ pub const PIECE_MAX: usize = 16 * 1024;
 pub const WHY_MAX: usize = 1024;
 /// The most bytes of an [`Unusable`]: its two texts, after a length of one byte and one of two.
 const UNUSABLE_MAX: usize = 1 + NAME_MAX + 2 + WHY_MAX;
-// A `Model` is shorter: two texts, a length for each, and two flags.
-const _: () = assert!(4 + NAME_MAX + PLACE_MAX < UNUSABLE_MAX);
+// A `Model` is shorter: two texts, a length for each, two flags, and the mark.
+const _: () = assert!(4 + NAME_MAX + PLACE_MAX + 8 < UNUSABLE_MAX);
 /// The longest reply to [`List`], in bytes: two counts, as many entries as there may be, none of
 /// which can be used, and the trouble after its flag and its length.
 pub const LIST_MAX: usize = HEADER_LEN + 2 + MODELS_MAX * UNUSABLE_MAX + 1 + 2 + WHY_MAX;
@@ -206,6 +209,10 @@ pub struct Model {
     pub here: bool,
     /// The one an [`Ask`] without a name goes to.
     pub default: bool,
+    /// Stands for the server and the model there that a question goes to. It is another one when
+    /// either is, and after the service was started again. It tells nothing else: not where the
+    /// server is, and not whether two entries have the same one. Never 0.
+    pub mark: u64,
 }
 
 /// An entry of the administrator's list that cannot be asked.
@@ -267,6 +274,7 @@ impl<'a> Body<'a> for Models {
             w.str8(&m.place, PLACE_MAX)?;
             w.bool(m.here)?;
             w.bool(m.default)?;
+            w.u64(m.mark)?;
         }
         w.u8(self.unusable.len() as u8)?;
         for u in &self.unusable {
@@ -287,6 +295,7 @@ impl<'a> Body<'a> for Models {
                     place: r.str8(PLACE_MAX)?.into(),
                     here: r.bool()?,
                     default: r.bool()?,
+                    mark: r.u64()?,
                 })
             })
             .collect::<Result<Vec<_>, Status>>()?;
@@ -371,6 +380,9 @@ pub struct Announced {
     pub place: String,
     /// The [`Model::here`].
     pub here: bool,
+    /// The [`Model::mark`]. A client that has none sends 0, which is no model's, so the answer is
+    /// `CHANGED`.
+    pub mark: u64,
 }
 
 /// Asks a model to answer the turns sent so far.
@@ -378,7 +390,7 @@ pub struct Announced {
 pub struct Ask {
     /// A [`Model::name`], or empty for the default. At most [`NAME_MAX`] bytes.
     pub model: String,
-    /// Where the person was told that the model runs. If either part is another one now, the
+    /// Where the person was told that the model runs. If any part of it is another one now, the
     /// answer is `CHANGED`. With none, the question goes wherever the model is.
     pub place: Option<Announced>,
 }
@@ -389,14 +401,15 @@ impl<'a> Body<'a> for Ask {
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
         w.str8(&self.model, NAME_MAX)?;
         w.bool(self.place.is_some())?;
-        let Some(Announced { place, here }) = &self.place else {
+        let Some(Announced { place, here, mark }) = &self.place else {
             return Ok(());
         };
         if place.is_empty() {
             return Err(BAD_MESSAGE);
         }
         w.str8(place, PLACE_MAX)?;
-        w.bool(*here)
+        w.bool(*here)?;
+        w.u64(*mark)
     }
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
@@ -408,6 +421,7 @@ impl<'a> Body<'a> for Ask {
                     place => place.into(),
                 },
                 here: r.bool()?,
+                mark: r.u64()?,
             }),
             false => None,
         };
@@ -519,6 +533,9 @@ mod tests {
     /// Random inputs per decoder.
     const FUZZ_INPUTS: usize = 10_000;
 
+    /// A mark whose bytes are all different.
+    const MARK: u64 = 0x0102_0304_0506_0708;
+
     /// The checks of the crate's `tests.rs` `check`: the message encodes and decodes to
     /// itself; every truncation and a trailing byte are `BAD_MESSAGE`; a buffer too small
     /// fails without writing past it; seeded random inputs never panic.
@@ -596,6 +613,7 @@ mod tests {
             place: "My Mac".into(),
             here: false,
             default,
+            mark: MARK,
         }
     }
 
@@ -691,6 +709,7 @@ mod tests {
             place: Some(Announced {
                 place: place.into(),
                 here,
+                mark: MARK,
             }),
         }
     }
@@ -702,6 +721,7 @@ mod tests {
             place: "p".repeat(PLACE_MAX),
             here: true,
             default: i == 0,
+            mark: u64::MAX,
         };
         listed((0..MODELS_MAX).map(model).collect())
     }
@@ -759,7 +779,8 @@ mod tests {
 
         // Made by hand: a model, or none, and then the entries that cannot be used.
         let list = |body: &[&[u8]]| Models::decode(&raw(LIST, &body.concat()));
-        let (one, none) = (&[1, 1, b'm', 1, b'p', 0, 0][..], &[0][..]);
+        let one = &[1, 1, b'm', 1, b'p', 0, 0, 1, 0, 0, 0, 0, 0, 0, 0][..];
+        let none = &[0][..];
         let (m, n) = (&[1, b'm', 1, 0, b'x'][..], &[1, b'n', 1, 0, b'x'][..]);
         assert!(list(&[one, &[1], n, &[0]]).is_ok());
         assert_eq!(list(&[one, &[1], m, &[0]]), Err(BAD_MESSAGE));
@@ -850,11 +871,24 @@ mod tests {
             assert_eq!(msg.encode(&mut buf), Err(BAD_MESSAGE));
         }
         let decode = |body: &[u8]| Ask::decode(&raw(ASK, body));
-        assert!(decode(&[1, b'm', 1, 1, b'p', 1]).is_ok());
+        let decode = |head: &[u8], mark: &[u8]| decode(&[head, mark].concat());
+        // Any mark can be sent, also none. Whether it is the model's is for the service to say.
+        for mark in [0, 1, u64::MAX] {
+            let ask = decode(&[1, b'm', 1, 1, b'p', 1], &mark.to_le_bytes()).unwrap();
+            assert_eq!(ask.place.unwrap().mark, mark);
+        }
         // No name of the place, a place that is neither there nor not, a `here` that is no boolean.
-        assert_eq!(decode(&[1, b'm', 1, 0, 1]), Err(BAD_MESSAGE));
-        assert_eq!(decode(&[1, b'm', 2, 1, b'p', 1]), Err(BAD_MESSAGE));
-        assert_eq!(decode(&[1, b'm', 1, 1, b'p', 2]), Err(BAD_MESSAGE));
+        assert_eq!(decode(&[1, b'm', 1, 0, 1], &[0; 8]), Err(BAD_MESSAGE));
+        assert_eq!(decode(&[1, b'm', 2, 1, b'p', 1], &[0; 8]), Err(BAD_MESSAGE));
+        assert_eq!(decode(&[1, b'm', 1, 1, b'p', 2], &[0; 8]), Err(BAD_MESSAGE));
+        // A place without its mark, with half of one, with more than one, and a mark without a
+        // place.
+        for len in [0, 4, 7, 9, 16] {
+            let mark = [1; 16];
+            let place = decode(&[1, b'm', 1, 1, b'p', 1], &mark[..len]);
+            assert_eq!(place, Err(BAD_MESSAGE), "{len}");
+        }
+        assert_eq!(decode(&[1, b'm', 0], &[1; 8]), Err(BAD_MESSAGE));
     }
 
     #[test]
@@ -887,6 +921,7 @@ mod tests {
                     place: "this computer".into(),
                     here: true,
                     default: true,
+                    mark: 1,
                 },
             ]),
         ];
@@ -1013,6 +1048,7 @@ mod tests {
             body.push(place as u8);
             body.extend(core::iter::repeat_n(b'p', place));
             body.extend([here, default]);
+            body.extend([1; 8]);
         }
         body.extend([0, 0]);
         body
@@ -1094,11 +1130,14 @@ mod tests {
         assert_eq!(list(&list_of(1, 1, 1, 2, 0)), Err(BAD_MESSAGE));
         assert_eq!(list(&list_of(1, 1, 1, 0, 2)), Err(BAD_MESSAGE));
         assert_eq!(list(&list_of(2, 1, 1, 0, 1)), Err(BAD_MESSAGE));
-        assert_eq!(list(&[1, 1, 0xFF, 0, 0, 0, 0, 0]), Err(BAD_MESSAGE));
+        assert_eq!(
+            list(&[&[1, 1, 0xFF, 1, b'p', 0, 0][..], &[1; 8], &[0, 0]].concat()),
+            Err(BAD_MESSAGE)
+        );
         // No name, no place, and one name twice.
         assert_eq!(list(&list_of(1, 0, 1, 0, 0)), Err(BAD_MESSAGE));
         assert_eq!(list(&list_of(1, 1, 0, 0, 0)), Err(BAD_MESSAGE));
-        let one = [1, b'm', 1, b'p', 0, 0];
+        let one = [1, b'm', 1, b'p', 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
         assert!(list(&[&[1], &one[..], &[0, 0]].concat()).is_ok());
         assert_eq!(
             list(&[&[2], &one[..], &one, &[0, 0]].concat()),
@@ -1108,9 +1147,11 @@ mod tests {
 
     /// The layouts, pinned: a role (u8), `more` (u8), then the text after its two-byte
     /// length; a piece's kind (u8) and what it carries; a list's count (u8), then each
-    /// model's name and place after one-byte lengths, `here` and `default`, then a count (u8)
+    /// model's name and place after one-byte lengths, `here`, `default` and the mark (u64), then a
+    /// count (u8)
     /// and the name and reason of each entry that cannot be used, then whether there is trouble
-    /// (u8) and what. An `Ask`'s name, then whether a place was announced (u8), it, and `here`.
+    /// (u8) and what. An `Ask`'s name, then whether a place was announced (u8), it, `here`, and
+    /// the mark.
     #[test]
     fn model_fixed_bytes() {
         let mut buf = vec![0u8; 64];
@@ -1156,11 +1197,16 @@ mod tests {
             place: "pl".into(),
             here: false,
             default: true,
+            mark: MARK,
         }]);
         let n = list.encode(&mut buf).unwrap();
         assert_eq!(
             &buf[HEADER_LEN..n],
-            &[1, 1, b'm', 2, b'p', b'l', 0, 1, 0, 0][..]
+            &[
+                1, 1, b'm', 2, b'p', b'l', 0, 1, // the model
+                8, 7, 6, 5, 4, 3, 2, 1, // its mark
+                0, 0,
+            ][..]
         );
         list.models.clear();
         list.unusable.push(unusable("b", "wh"));
@@ -1173,7 +1219,10 @@ mod tests {
         let n = ask("m").encode(&mut buf).unwrap();
         assert_eq!(&buf[HEADER_LEN..n], &[1, b'm', 0][..]);
         let n = announced("m", "p", true).encode(&mut buf).unwrap();
-        assert_eq!(&buf[HEADER_LEN..n], &[1, b'm', 1, 1, b'p', 1][..]);
+        assert_eq!(
+            &buf[HEADER_LEN..n],
+            &[1, b'm', 1, 1, b'p', 1, 8, 7, 6, 5, 4, 3, 2, 1][..]
+        );
     }
 
     /// Whether `input` decodes; if it does, the message encodes to the same ordinal and body.
@@ -1213,18 +1262,25 @@ mod tests {
                 *count += usize::from(took);
             }
         };
-        let models: &[u8] = &[2, 1, b'm', 1, b'p', 0, 1, 1, b'n', 0, 1, 0, 0, 0];
+        let models = [
+            &[2][..],
+            &[1, b'm', 1, b'p', 0, 1, 1, 2, 3, 4, 5, 6, 7, 8],
+            &[1, b'n', 1, b'p', 1, 0, 0, 0, 0, 0, 0, 0, 0, 9],
+            &[0, 0],
+        ]
+        .concat();
+        assert!(Models::decode(&raw(LIST, &models)).is_ok());
         let reasons: &[u8] = &[0, 1, 1, b'm', 1, 0, b'x', 1, 1, 0, b't'];
         let seeds: [(u32, &[u8]); 10] = [
             (LIST, &[]),
-            (LIST, models),
+            (LIST, &models),
             (LIST, reasons),
             // An empty place, which is refused, and so is most of what comes of it.
-            (LIST, &[1, 1, b'm', 0, 0, 0, 0, 0]),
+            (LIST, &[1, 1, b'm', 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0]),
             (ASK, &[1, b'm', 1, 0, 1]),
             (TURN, &[1, 1, 2, 0, b'a', b'b']),
             (ASK, &[1, b'm', 0]),
-            (ASK, &[1, b'm', 1, 1, b'p', 0]),
+            (ASK, &[1, b'm', 1, 1, b'p', 0, 1, 2, 3, 4, 5, 6, 7, 8]),
             (NEXT, &[]),
             (NEXT, &[3, 1, 0, b'a']),
         ];
