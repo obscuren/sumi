@@ -73,8 +73,10 @@ pub struct Pane {
     /// The rows of the last picture. Output comes at any time, and the mouse is on what
     /// the person sees.
     seen: Vec<u64>,
+    /// Where the last picture shows the selection, or where the mouse has put it since.
+    place: Option<(usize, usize)>,
 }
-/// The letters of a row, in short.
+/// The letters of a row, in short. Marks are left out, as the renderer never draws them.
 fn letters(t: &Terminal, row: usize) -> u64 {
     let mut hash = DefaultHasher::new();
     for col in 0..t.cols() {
@@ -120,6 +122,7 @@ impl Pane {
                 dirty: true,
                 cursor: true,
                 seen: Vec::new(),
+                place: None,
             },
             term,
         ))
@@ -178,7 +181,8 @@ impl Pane {
         (row, col)
     }
     fn see(&mut self, t: &Terminal) {
-        self.seen = (0..t.rows()).map(|row| letters(t, row)).collect()
+        self.seen = (0..t.rows()).map(|row| letters(t, row)).collect();
+        self.place = t.selection()
     }
     /// Whether the last picture shows these rows as they are now.
     fn as_seen(&self, t: &Terminal, mut rows: RangeInclusive<usize>) -> bool {
@@ -190,6 +194,7 @@ impl Pane {
         if self.as_seen(t, row..=row) {
             t.select(row, col);
             self.selection = Some(t.selected_text(MAX_COPY));
+            self.place = t.selection();
             self.dragging = true;
             self.invalidate();
         }
@@ -202,11 +207,15 @@ impl Pane {
         let (row, col) = self.cell_at(t, p);
         let before = t.selection();
         let (first, last) = before.unwrap_or((0, t.rows() * t.cols() - 1));
-        // If not, the next movement counts, and a release leaves it as it is.
-        if self.as_seen(t, row.min(first / t.cols())..=row.max(last / t.cols())) {
+        // If not, the next movement counts, and a release leaves it as it is. Rows out of
+        // view are taken as they are. Nobody has seen all that a wheel passes.
+        if before == self.place
+            && self.as_seen(t, row.min(first / t.cols())..=row.max(last / t.cols()))
+        {
             t.select_to(row, col);
             self.selection = Some(t.selected_text(MAX_COPY));
-            self.dirty |= t.selection() != before;
+            self.place = t.selection();
+            self.dirty |= self.place != before;
         }
         self.dragging = !end;
     }

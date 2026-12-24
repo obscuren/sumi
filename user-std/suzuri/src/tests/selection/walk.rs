@@ -132,11 +132,14 @@ struct Walk {
     s: Screen,
     m: Model,
     marked: Option<Marked>,
+    /// Where the last picture shows it, or where the mouse has put it since.
+    shown: Option<(usize, usize)>,
     any: u64,
     log: Vec<String>,
     /// How often something was compared that is worth it.
     kept: u32,
     moved: u32,
+    waited: u32,
     ended: u32,
 }
 impl Walk {
@@ -149,10 +152,12 @@ impl Walk {
             s,
             m,
             marked: None,
+            shown: None,
             any: seed * 2 + 1,
             log: Vec::new(),
             kept: 0,
             moved: 0,
+            waited: 0,
             ended: 0,
         }
     }
@@ -270,12 +275,23 @@ impl Walk {
         self.log.push(format!("{what:?}"));
         self.s.print(&what);
     }
+    /// Where it is in the view.
+    fn view(&self) -> Option<(usize, usize)> {
+        let marked = self.marked.as_ref()?;
+        let from = marked.place(&self.m)?;
+        let first = (self.m.top() - self.s.t.display_offset()) * COLS;
+        let to = (from + marked.cells.len() - 1).min(first + ROWS * COLS - 1);
+        let from = from.max(first);
+        (from <= to).then(|| (from - first, to - first))
+    }
     fn mouse(&mut self) {
         let at = (self.any(ROWS), self.any(COLS));
         let row = self.m.top() - self.s.t.display_offset() + at.0;
         let here = row * COLS + at.1;
         let now = letters(&self.s.t);
         let old = self.s.copy();
+        let still = self.view() == self.shown;
+        let was = self.s.t.selection();
         let what = self.any(8);
         self.log.push(format!("mouse {what} at {at:?}"));
         match what {
@@ -300,6 +316,7 @@ impl Walk {
                 }
                 let new = Marked::new(&self.m, here, here, true);
                 self.marked = (now[at.0] == self.s.seen[at.0]).then_some(new);
+                self.shown = self.view();
                 assert_eq!(self.s.copy(), self.marked.as_ref().map(|s| s.text.clone()));
             }
             n => {
@@ -332,6 +349,12 @@ impl Walk {
                     return;
                 };
                 let new = Marked::new(&self.m, anchor, here, !end);
+                if !still {
+                    // The same letters, but not where the picture shows them.
+                    assert_eq!((text, self.s.t.selection()), (old, was));
+                    self.waited += u32::from(now == self.s.seen);
+                    return;
+                }
                 if now == self.s.seen {
                     assert_eq!(text.as_ref(), Some(&new.text))
                 }
@@ -350,7 +373,8 @@ impl Walk {
                     (a + first, b + first) == (from.max(first), to.min(first + ROWS * COLS - 1))
                 }) && text.as_ref() == Some(&new.text)
                 {
-                    self.marked = Some(new)
+                    self.marked = Some(new);
+                    self.shown = self.view()
                 }
             }
         }
@@ -359,6 +383,7 @@ impl Walk {
         if look {
             self.log.push("picture".into());
             self.s.look();
+            self.shown = self.view()
         }
         let m = &self.m;
         assert_eq!(
@@ -409,7 +434,7 @@ impl Drop for Walk {
 }
 #[test]
 fn a_copy_is_always_what_is_shown_as_selected() {
-    let mut seen = (0, 0, 0);
+    let mut seen = (0, 0, 0, 0);
     for seed in 0..60 {
         let mut w = Walk::new(seed);
         for _ in 0..120 {
@@ -421,7 +446,11 @@ fn a_copy_is_always_what_is_shown_as_selected() {
             let look = w.any(2) == 0;
             w.check(look);
         }
-        seen = (seen.0 + w.kept, seen.1 + w.moved, seen.2 + w.ended);
+        seen.0 += w.kept;
+        seen.1 += w.moved;
+        seen.2 += w.ended;
+        seen.3 += w.waited;
     }
-    assert!(seen.0 > 1000 && seen.1 > 300 && seen.2 > 50, "{seen:?}");
+    let enough = seen.0 > 1000 && seen.1 > 300 && seen.2 > 50 && seen.3 > 5;
+    assert!(enough, "{seen:?}");
 }

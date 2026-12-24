@@ -361,6 +361,83 @@ fn nobody_selects_what_was_not_in_the_picture() {
     s.motion((3, 3));
     assert_eq!((s.copy(), s.button(0, (3, 3))), (None, None));
 }
+/// All rows say the same, so only the place shows that they have moved.
+#[test]
+fn nobody_selects_more_rows_than_the_picture_shows() {
+    let yes = || {
+        let mut s = Screen::new(12, 5);
+        s.print(&"y\r\n".repeat(20));
+        s.print("y");
+        s.look();
+        s
+    };
+    let mut s = yes();
+    s.button(1, (3, 0));
+    s.print("\r\ny\r\ny");
+    s.motion((4, 0));
+    assert_eq!(s.copy().as_deref(), Some("y"));
+    s.look();
+    // The next picture shows where it is now.
+    assert_eq!(s.turned(), [(1, 0)]);
+    s.motion((2, 0));
+    s.motion((3, 0));
+    assert_eq!(s.copy().as_deref(), Some("y\ny\ny"));
+    // A release leaves it as it is, too.
+    s.print("\r\ny");
+    s.button(0, (4, 0));
+    assert_eq!(s.copy().as_deref(), Some("y\ny\ny"));
+    // The view moves too.
+    let mut s = yes();
+    s.button(1, (3, 0));
+    s.wheel(1);
+    s.motion((4, 0));
+    assert_eq!(s.copy().as_deref(), Some("y"));
+}
+#[test]
+fn the_last_movement_of_a_batch_counts() {
+    let batch = |s: &mut Screen, all: &[(u16, u16, i32, (usize, usize))]| {
+        let events: Vec<_> = all
+            .iter()
+            .map(|&(kind, code, value, at)| LocalInput {
+                kind,
+                value,
+                position: Some(s.at(at.0, at.1)),
+                ..key(code, 0)
+            })
+            .collect();
+        s.p.input(&mut s.t, &mut Jobs::new(), &events, &[]).1
+    };
+    let to = |at| (MOTION, 0, 1, at);
+    let mut s = two();
+    s.button(1, (0, 0));
+    s.print("\x1b[4;1HX");
+    // The row of the last one has changed.
+    batch(&mut s, &[to((1, 1)), to((3, 1))]);
+    assert_eq!(s.copy().as_deref(), Some("o"));
+    batch(&mut s, &[to((3, 1)), to((0, 2)), to((0, 1))]);
+    assert_eq!(s.copy().as_deref(), Some("on"));
+    // What comes between two movements finds the first one done.
+    let release = (BUTTON, 1, 0, (1, 0));
+    let last = batch(&mut s, &[to((2, 0)), release, to((0, 0))]);
+    assert_eq!(last, Some(Shortcut::Select));
+    assert_eq!(s.copy().as_deref(), Some("one\na"));
+    // Also if the second one, or a release, comes too late for this picture.
+    for end in [(MOTION, SCROLL, -1, (0, 0)), (BUTTON, 1, 0, (3, 0))] {
+        let mut s = two();
+        s.print("\r\n\n");
+        s.look();
+        s.wheel(9);
+        s.look();
+        s.button(1, (0, 0));
+        s.print("\x1b[3;1HX");
+        batch(&mut s, &[to((1, 0)), end, to((3, 0))]);
+        assert_eq!(s.copy().as_deref(), Some("one\na"), "{end:?}");
+    }
+    // Each press has the movements that come after it.
+    let press = (BUTTON, 1, 1, (2, 0));
+    batch(&mut s, &[press, to((1, 0)), to((2, 2))]);
+    assert_eq!(s.copy().as_deref(), Some("thr"));
+}
 #[test]
 fn hidden_text_that_comes_out_was_not_in_the_picture() {
     let mut s = Screen::new(12, 5);

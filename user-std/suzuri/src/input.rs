@@ -20,6 +20,9 @@ pub enum Shortcut {
 fn brackets(t: &Bounded, jobs: &Jobs) -> bool {
     t.modes().bracketed_paste && !jobs.modes().canonical
 }
+fn moves(e: &LocalInput) -> bool {
+    e.position.is_some() && e.kind == MOTION && e.code != SCROLL
+}
 impl Pane {
     /// One event can yield either a text edit or a control sequence.
     /// Never re-encode a printable key after the compositor translated it.
@@ -50,6 +53,8 @@ impl Pane {
                     }
                     (BUTTON, 3, 1) if k.mods == 0 => shortcut = Some(Shortcut::Middle),
                     (MOTION, SCROLL, v) => self.scroll(term, v.saturating_mul(-3)),
+                    // Each one reads all rows it selects, and the next one does that again.
+                    (MOTION, _, _) if events.get(i + 1).is_some_and(moves) => (),
                     (MOTION, _, _) => self.extend(term, p, false),
                     _ => (),
                 }
