@@ -9,7 +9,7 @@ use profile::boot_checks;
 
 /// Opens the launcher and waits until it is on screen. Letters that are typed before that go to the
 /// window below, and on a busy host it can take longer than any fixed pause.
-const LAUNCHER: [qemu::Step<'static>; 4] = [
+pub(super) const LAUNCHER: [qemu::Step<'static>; 4] = [
     qemu::Step::Monitor("sendkey meta_l-spc"),
     qemu::Step::Within(20),
     qemu::Step::Expect {
@@ -22,6 +22,86 @@ const LAUNCHER: [qemu::Step<'static>; 4] = [
 static ENABLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub(crate) fn enabled() -> bool {
     ENABLED.get().is_some()
+}
+
+/// Build the program `name` of a Kami project that [`super::create`] made, and return its path.
+pub(super) fn build(
+    root: &Path,
+    guest: Guest,
+    project: &Path,
+    name: &str,
+) -> Result<std::path::PathBuf, String> {
+    let tools = std_toolchain::ensure_for(root, guest)?;
+    let out = root.join(crate::boot_parent(guest)).join("sketch-target");
+    let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)?
+        .args(["--bin", name])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("{name} build failed: {status}"));
+    }
+    Ok(out.join(format!("{}-unknown-sumi/release/{name}", guest.name())))
+}
+
+/// The checks of every boot, the sign-in of `shelltest` and a first terminal, in front.
+pub(super) fn signed_in(memory: crate::desktop_memory::Memory) -> Vec<qemu::Step<'static>> {
+    use qemu::Step::*;
+    let mut steps = boot_checks(memory, crate::gpu::enabled());
+    steps.extend([
+        Await {
+            tag: "dispd",
+            text: "protected form Entry",
+        },
+        Pause(300),
+        Type("shelltest\n"),
+        Secret(qemu::Protected("sumi-test-password\n")),
+        Expect {
+            tag: "logind",
+            text: "desktop session 1 verified",
+        },
+        Await {
+            tag: "windowd",
+            text: "launcher shortcuts registered",
+        },
+        Pause(600),
+        Monitor("sendkey meta_l-ret"),
+        Await {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        },
+        Pause(650),
+    ]);
+    steps
+}
+
+/// Boot the disk in `files` without a window and run `steps` on it. A desktop that ends fails the
+/// boot, and so does a line of `also`.
+pub(super) fn boot(
+    root: &Path,
+    files: &qemu::Files,
+    steps: &[qemu::Step<'_>],
+    seconds: u64,
+    also: &[(&'static str, &'static str)],
+) -> Result<(), String> {
+    let monitor = root.join(files.esp.parent().unwrap()).join(MONITOR_SOCKET);
+    let mut cmd = qemu::headless_command(root, files, qemu::CORES);
+    cmd.arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()));
+    let mut fail_on = crate::fail_on(&[
+        ("windowd", "desktop stopped"),
+        ("logind", "desktop broker disconnected"),
+        ("init", "appd crashed"),
+    ]);
+    fail_on.extend(also);
+    qemu::run_until(
+        cmd,
+        steps,
+        &fail_on,
+        false,
+        Duration::from_secs(seconds),
+        Some(&monitor),
+        &qemu::Console::live(),
+    )
 }
 
 fn fixtures(root: &Path, guest: Guest, dir: &Path, sketch_only: bool) -> Result<Vec<image::SysFile>, String> {
@@ -38,7 +118,6 @@ fn fixtures(root: &Path, guest: Guest, dir: &Path, sketch_only: bool) -> Result<
         }
         let project = source.join(name);
         super::create(root, &project)?;
-        let tools = std_toolchain::ensure_for(root, guest)?;
         fs::write(project.join("src/main.rs"), main).map_err(|e| e.to_string())?;
         if name == "Sketch" {
             let spec = project.join("app.toml");
@@ -68,16 +147,7 @@ caller="user"
                 );
             fs::write(spec, manifest).map_err(|e| e.to_string())?;
         }
-        let out = root.join(crate::boot_parent(guest)).join("sketch-target");
-        let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)?
-            .args(["--bin", name])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("{name} build failed: {status}"));
-        }
-        let binary = out.join(format!("{}-unknown-sumi/release/{name}", guest.name()));
-
+        let binary = build(root, guest, &project, name)?;
         for (path, data) in super::package::collect(&project, name, &binary, guest)? {
             files.push(image::SysFile {
                 path: format!("share/test/{name}.app/{path}"),
@@ -144,10 +214,6 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     }
     let disk = root.join(&files.disk);
     kura::sync_sys(&disk, &sys, kura::now_ns())?;
-    let monitor = dir.join(MONITOR_SOCKET);
-    let mut cmd = qemu::headless_command(root, &files, qemu::CORES);
-    cmd.arg("-monitor")
-        .arg(format!("unix:{},server,nowait", monitor.display()));
     let shot = |label: &str| {
         format!(
             "screendump {} -f png",
@@ -161,31 +227,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let system = shot("system");
     let filled = shot("filled");
     let captures = ["rust-fude", "c-fude", "rust-launcher", "c-launcher"].map(shot);
-    let mut steps = boot_checks(memory, crate::gpu::enabled());
-    steps.extend([
-        Await {
-            tag: "dispd",
-            text: "protected form Entry",
-        },
-        Pause(300),
-        Type("shelltest\n"),
-        Secret(qemu::Protected("sumi-test-password\n")),
-        Expect {
-            tag: "logind",
-            text: "desktop session 1 verified",
-        },
-        Await {
-            tag: "windowd",
-            text: "launcher shortcuts registered",
-        },
-        Pause(600),
-        Monitor("sendkey meta_l-ret"),
-        Await {
-            tag: "windowd",
-            text: "size=720x440 serial=1",
-        },
-        Pause(650),
-    ]);
+    let mut steps = signed_in(memory);
     let before = shot("before-watch");
     let after = shot("after-watch");
     let maximized = shot("maximized");
@@ -767,40 +809,29 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             ]);
         }
     }
-    qemu::run_until(
-        cmd,
+    boot(
+        root,
+        &files,
         &steps,
-        &crate::fail_on(&[
-            ("windowd", "desktop stopped"),
-            ("logind", "desktop broker disconnected"),
-            (
-                "logind",
-                if editor {
-                    "desktop session 3 ended"
-                } else {
-                    "desktop session 1 ended"
-                },
-            ),
-            ("init", "appd crashed"),
-        ]),
-        false,
         // The editor's walk needs 152 to 154 s on a quiet host, nearly all of it fixed pauses. At
         // load 25 it needed 158 s and was not at its end. The walk of the applications needs about
         // 110 s. A step without a limit of its own that never comes costs all of this: a terminal
         // with the focus writes about two lines a second, so the boot is never silent.
-        Duration::from_secs(if editor { 200 } else { 165 }),
-        Some(&monitor),
-        &qemu::Console::live(),
+        if editor { 200 } else { 165 },
+        &[(
+            "logind",
+            if editor {
+                "desktop session 3 ended"
+            } else {
+                "desktop session 1 ended"
+            },
+        )],
     )?;
     if editor {
         if memory == crate::desktop_memory::Memory::EightGiB {
             // Change the firmware display mode on the disposable ESP only.
             // Reuse the same Kura disk, account records and saved placements.
             image::assemble(root, &image, "sumi.boot=graphical", Some((1920, 1200)), &files)?;
-            let mut reboot = qemu::headless_command(root, &files, qemu::CORES);
-            reboot
-                .arg("-monitor")
-                .arg(format!("unix:{},server,nowait", monitor.display()));
             let after_reboot = shot("after-reboot");
             let guest_edit = shot("guest-edit");
             let alongside = shot("alongside");
@@ -1005,19 +1036,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                         text: "desktop session 2 ended, job empty",
                     },
             ]);
-            qemu::run_until(
-                reboot,
-                &resume,
-                &crate::fail_on(&[
-                    ("windowd", "desktop stopped"),
-                    ("logind", "desktop broker disconnected"),
-                    ("init", "appd crashed"),
-                ]),
-                false,
-                Duration::from_secs(115),
-                Some(&monitor),
-                &qemu::Console::live(),
-            )?;
+            boot(root, &files, &resume, 115, &[])?;
         }
         if memory == crate::desktop_memory::Memory::EightGiB {
             saved_for(&disk, 1001, b"hello.rs", b"guest only\n")?;
@@ -1232,25 +1251,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
         let (saved, replaced) = (shot("policy-saved"), shot("policy-replaced"));
         let [review, guest_policy, restore] = policy::steps(&denied, &live, &saved, &replaced);
         let run = |steps: &[qemu::Step<'_>], timeout| {
-            let mut reboot = qemu::headless_command(root, &files, qemu::CORES);
-            reboot
-                .arg("-monitor")
-                .arg(format!("unix:{},server,nowait", monitor.display()));
             let mut verified = boot_checks(memory, crate::gpu::enabled());
             verified.extend_from_slice(steps);
-            qemu::run_until(
-                reboot,
-                &verified,
-                &crate::fail_on(&[
-                    ("windowd", "desktop stopped"),
-                    ("logind", "desktop broker disconnected"),
-                    ("init", "appd crashed"),
-                ]),
-                false,
-                Duration::from_secs(timeout),
-                Some(&monitor),
-                &qemu::Console::live(),
-            )
+            boot(root, &files, &verified, timeout, &[])
         };
         // On a quiet host these need about 80, 80, 105 and 115 s.
         for (steps, timeout) in [(relay, 110), (review, 120), (guest_policy, 140), (restore, 140)] {

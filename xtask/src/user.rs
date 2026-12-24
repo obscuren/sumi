@@ -2325,6 +2325,15 @@ fn build_stable(
 mod tests {
     use super::*;
 
+    /// Print Shop and `signal` are test programs of `elements-check`, which builds them itself.
+    #[test]
+    fn the_shop_is_in_no_shipped_image() {
+        for program in PROGRAMS.iter().chain([&INPUT, &GPU]) {
+            let bin = program.bin;
+            assert!(!["Shop", "signal"].contains(&bin), "{bin}");
+        }
+    }
+
     #[test]
     fn desktop_has_real_sessions_without_login_probes() {
         for disk in RAMDISKS {

@@ -1652,7 +1652,7 @@ user-std/kami/tests/tables.rs; the tests in rows.rs beside it, such as
 `a_lead_or_an_anchor_that_is_gone_is_taken_out_too`;
 `linked_tables_give_the_app_no_row_that_is_gone`
 user-std/kami/src/runtime/batches/linked.rs. **tested** on the host. The
-limits have no test, and no table was tried on a desktop.
+limits have no test, and no check in a guest takes rows away.
 
 **D7s. What is typed after a copy or a paste comes after it.**
 The clipboard belongs to the desktop, and its answer takes a moment. In

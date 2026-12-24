@@ -32,7 +32,8 @@ helps you choose what, and shows how the place on the screen stays right when th
 changes.
 
 You need a [Kami app](../README.md#open-your-first-project) and nothing else. Scrolling has
-been checked with tests on the host. It has not been checked in a guest yet.
+been checked with tests on the host. A [check in a guest](../../engineering/kami/element-checks.md)
+scrolls a table and a long text.
 
 ## Choose what scrolls
 

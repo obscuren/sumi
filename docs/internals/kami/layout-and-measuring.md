@@ -341,7 +341,8 @@ and `Tree::wheel` in `scrollbar.rs`, all in `user-std/sumi-ui/src/`.
 
 **Evidence.** The host tests of `sumi-ui` and `kami`. The tests named above are in
 `user-std/sumi-ui/src/tests.rs`, in the files of `tests/` beside it, and in
-`user-std/kami/tests/views.rs`. Scrolling has not been tried in a guest yet.
+`user-std/kami/tests/views.rs`. A [check in a guest](../../engineering/kami/element-checks.md)
+scrolls a table and a long text by keys, wheel and scroll bar.
 
 **Further reading.**
 

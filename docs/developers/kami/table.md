@@ -32,7 +32,8 @@ Your shop has 5,000 orders. Each has a customer and a total. A person wants to s
 first, select three of them and mark them as paid. This page shows how to do that with `Table`.
 
 You need a [Kami app](../README.md#open-your-first-project) and nothing else. The examples and the
-table itself are tested on the host. No table has been tried on a desktop yet.
+table itself are tested on the host. A [check in a guest](../../engineering/kami/element-checks.md)
+uses a table of 5,000 rows by keys and by mouse.
 
 If a row is one text, a [`FileTree`](long-windows.md#choose-what-scrolls) is less work. If a row
 needs a button or a field in it, use a `Scroll` with a `Row` for each.

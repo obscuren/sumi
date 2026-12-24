@@ -46,6 +46,7 @@ Start with the page for your role.
 - internals · [Layout and measuring: only what changed](../../internals/kami/layout-and-measuring.md) (current)
 - internals · [Rows: which are read, which stay, and which one a click is for](../../internals/kami/rows-and-clicks.md) (current)
 - internals · [How a window describes itself](../../internals/kami/describing-windows.md) (current)
+- engineering · [Use each element of Kami in a guest](../../engineering/kami/element-checks.md) (current)
 - reference · [Limits of a window description](../../reference/kami/description-limits.md) (current)
 - reference · [The text of a window description](../../reference/kami/description-text.md) (current)
 
@@ -72,4 +73,6 @@ The host tests are in `user-std/kami/tests/views.rs` and `tables.rs`,
 `user-std/kami/src/runtime/pointer_input.rs` and `user-std/kami/src/runtime/batches.rs`, and those
 for tables and dialogs in `tables.rs` and `dialogs.rs` of `user-std/kami/src/runtime/batches/`.
 That a refused picture does not end a window is tested in `user-std/kami/src/runtime/draw.rs`,
-and what waits for the clipboard in `user-std/kami/src/runtime/clipboard/tests.rs`.
+and what waits for the clipboard in `user-std/kami/src/runtime/clipboard/tests.rs`. In a guest,
+[`elements-check`](../../engineering/kami/element-checks.md) uses each element with keys and with
+the mouse.

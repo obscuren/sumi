@@ -132,6 +132,7 @@ pub fn select(requested: Gpu, selected: Option<Guest>, args: &[String]) -> Resul
                 | "desktop"
                 | "applications-check"
                 | "editor-check"
+                | "elements-check"
                 | "desktop-power"
                 | "desktop-pressure"
                 | "screenshot"
