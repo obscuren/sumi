@@ -1,9 +1,9 @@
 use super::*;
 
-fn english() -> Rc<Snapshot> {
+pub(super) fn english() -> Rc<Snapshot> {
     Appearance::new(1).snapshot()
 }
-fn arabic() -> Rc<Snapshot> {
+pub(super) fn arabic() -> Rc<Snapshot> {
     let mut a = Appearance::new(1);
     a.update(1, 2, "locale=ar").unwrap();
     a.snapshot()
@@ -580,6 +580,44 @@ fn a_list_with_other_rows_starts_at_the_top() {
         // One row that stays is enough to stay.
         assert_eq!(first_after(&mut window, 40..80, rebuild), 9);
         assert_eq!(first_after(&mut window, 1..61, rebuild), 9);
+    }
+}
+#[test]
+fn rows_added_or_removed_above_leave_a_list_where_it_is() {
+    let s = english();
+    let mut window = part(1, Kind::Column, "", vec![part(2, Kind::List, "", vec![])]);
+    let mut first_after = |down: i32, now: Vec<Id>, rebuild: bool| {
+        let rows = |ids: Vec<Id>| ids.into_iter().map(|i| (i, "item".to_owned())).collect();
+        window.parts[0].rows = rows((1..41).collect());
+        let mut t = laid_out(&window, &s);
+        t.wheel(5, 5, down);
+        again(&mut t, &s);
+        window.parts[0].rows = rows(now);
+        if rebuild {
+            t = window.rebuild(&mut t);
+        } else {
+            let rows = window.parts[0].rows.iter();
+            let rows: Vec<_> = rows.map(|(id, text)| (*id, text.as_str())).collect();
+            t.items(2, &rows).unwrap();
+        }
+        again(&mut t, &s);
+        let n = &t.nodes[&2];
+        n.rows[n.first_row()].0
+    };
+    for rebuild in [true, false] {
+        // The tenth row is on top. Three come above it, and then five go.
+        let more = (101..104).chain(1..41).collect();
+        assert_eq!(first_after(9, more, rebuild), 10);
+        assert_eq!(first_after(9, (6..41).collect(), rebuild), 10);
+        // Without the two on top the next one stays where it was, so two come from above.
+        let without = (1..41).filter(|id| ![10, 11].contains(id)).collect();
+        assert_eq!(first_after(9, without, rebuild), 8);
+        // Sorted the other way, the list goes with that row.
+        assert_eq!(first_after(9, (1..41).rev().collect(), rebuild), 10);
+        // At the very top a new row shows.
+        assert_eq!(first_after(0, (1..42).rev().collect(), rebuild), 41);
+        // The end is still the end.
+        assert_eq!(first_after(99, (30..41).collect(), rebuild), 33);
     }
 }
 #[test]

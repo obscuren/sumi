@@ -1,7 +1,8 @@
 //! What is known about the texts of a window, so that a change costs only the texts that are new.
 use super::*;
-use std::mem;
+use std::{borrow::Cow, mem};
 use sumi_gfx::text::{self, Face, Line};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// The sizes of text in the theme, and the scale of the screen.
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -128,6 +129,27 @@ impl Texts {
         self.measured = self.measured.saturating_add(new.into());
         Ok(line)
     }
+    /// A text of the elements as it fits in so many pixels of the screen, with `…` at its end if
+    /// something is missing. None if there is no room even for that.
+    pub fn fitting<'a>(&mut self, text: &'a str, room: u32) -> Result<Option<Cow<'a, str>>, Error> {
+        // A letter takes at least one pixel. So of a long text only its start is looked at, and
+        // the glyphs of all of it are not kept.
+        let mut start = text;
+        if text.len() > room as usize {
+            let mut letters = text.grapheme_indices(true);
+            start = &text[..letters.nth(room as usize).map_or(text.len(), |(at, _)| at)]
+        }
+        let line = self.line(Face::Ui, start)?;
+        if start.len() == text.len() && line.width() <= room {
+            return Ok(Some(text.into()));
+        }
+        let dots = self.line(Face::Ui, "…")?.width();
+        let Some(room) = room.checked_sub(dots) else {
+            return Ok(None);
+        };
+        let start = start[..line.prefix(room)].trim_end();
+        Ok(Some(format!("{start}…").into()))
+    }
     /// As `line`, for a text that is drawn and not only measured.
     pub fn draw(&mut self, face: Face, text: &str) -> Result<Rc<Line>, Error> {
         let line = self.line(face, text)?;
@@ -162,6 +184,9 @@ impl Tree {
                     n.in_view = prev.in_view.clone();
                     n.bar = prev.bar;
                     n.overflow = prev.overflow;
+                    if let (Some(t), Some(old)) = (&mut n.table, &prev.table) {
+                        t.places = old.places.clone()
+                    }
                     // The texts are equal, and the old ones are the copies that are kept.
                     mem::swap(&mut n.label, &mut prev.label);
                     mem::swap(&mut n.rows, &mut prev.rows);
@@ -182,6 +207,7 @@ impl Tree {
         }
     }
     /// The texts of the last paint in the order of drawing, whole even where they were cut off.
+    /// Those of a table that are too long end in `…`, as on the screen.
     /// A password shows as bullets.
     pub fn drawn(&self) -> Vec<String> {
         let texts = self.texts.borrow();

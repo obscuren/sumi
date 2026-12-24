@@ -644,6 +644,8 @@ fn another_folder_opens_at_the_top() -> kami::Result<()> {
             scene.wheel(20, 20, 20)?;
         }
         if way == 2 {
+            // A click is for what is on screen, so this has to be there first.
+            show(&mut scene, 1)?;
             scene.pointer(20, 20, false, true)?;
             scene.pointer(20, 20, false, false)?;
             assert_eq!(selected.get().len(), 1);

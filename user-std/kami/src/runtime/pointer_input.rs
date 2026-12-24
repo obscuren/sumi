@@ -208,3 +208,58 @@ fn a_pointer_anywhere_never_ends_the_app() {
     }
     assert!(met.iter().all(|&times| times > 20), "{met:?}");
 }
+
+/// The app reads its files again while the last picture is still on screen.
+#[test]
+fn a_click_in_a_list_is_for_the_row_on_screen() {
+    let rows = State::new((1..=30).collect::<Vec<u64>>());
+    let picked = State::new(vec![1]);
+    let (files, selection) = (rows.clone(), picked.clone());
+    let mut scene = Scene::new(move |_| {
+        let files = files.get();
+        let files = files.iter().map(|i| (*i, format!("File {i}"))).collect();
+        FileTree::new(files, selection.binding())
+            .context_menu(|m| m.command(Command::SelectAll))
+            .key(7)
+    });
+    let turn = |scene: &mut Scene| assert!(scene.update(300, 200, 1).is_ok());
+    let click = |scene: &mut Scene, button, y| {
+        // As a rule both come in one batch, or the app draws in between.
+        for down in [1, 0] {
+            receive(scene, vec![event(BUTTON, button, down, (9, y))]);
+        }
+    };
+    turn(&mut scene);
+    let mut pixels = vec![0; 300 * 200];
+    let mut canvas = Canvas::new(&mut pixels, 300, 200, 300, 1, sumi_gfx::Format::Opaque).unwrap();
+    scene.paint(&mut canvas, true).unwrap();
+    scene.tree.picture_sent();
+    scene.tree.picture_ended(true);
+    let list = scene.id(7).unwrap();
+    let r = scene.tree.bounds(list).unwrap();
+    let mut places = r.y..r.y + r.h as i32;
+    let y = places.find(|y| scene.tree.row_at(list, *y) == Some(4));
+    let y = y.unwrap() + 1;
+    for button in [1, 2] {
+        for (files, right) in [
+            ((1..=30).rev().collect(), vec![4]),
+            ((100..=103).chain(1..=30).collect(), vec![4]),
+            ((5..=30).collect::<Vec<u64>>(), vec![1]),
+        ] {
+            rows.set(files);
+            picked.set(vec![1]);
+            turn(&mut scene);
+            click(&mut scene, button, y);
+            assert_eq!(picked.get(), right, "{button}");
+            // A menu for a file that is gone would be for another one.
+            assert_eq!(scene.popup.is_some(), button == 2 && right == [4]);
+            scene.dismiss();
+        }
+    }
+    // A key goes on from what is selected, wherever that is now.
+    rows.set((1..=30).rev().collect());
+    turn(&mut scene);
+    click(&mut scene, 1, y);
+    scene.key(0x51, 0, false);
+    assert_eq!(picked.get(), [3]);
+}

@@ -1591,6 +1591,9 @@ fn run(
         if let (Some(broker), Ok(wire)) = (&mut broker, &event) {
             broker.input(wire, &scene, app.prepared());
         }
+        if let Ok(wire) = &event {
+            auxiliary::picture(&mut scene, wire)
+        }
         match event {
             Ok(Wire::Configure(c)) => {
                 app.configured(&c);

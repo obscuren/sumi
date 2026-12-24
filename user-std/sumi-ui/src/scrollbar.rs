@@ -1,4 +1,5 @@
-//! What moves a view: the wheel, the bar of a scroll area, the divider of a split, and keys.
+//! What moves a view: the wheel, the bar of a scroll area or a table, the divider of a split, and
+//! keys.
 use super::*;
 
 /// The width of a scroll bar.
@@ -36,16 +37,26 @@ impl Node {
         let y = self.bar.y.saturating_add(down as i32);
         Rect::new(self.bar.x, y, self.bar.w, size as u32)
     }
-    fn rows_in_view(&self) -> u32 {
+    pub(super) fn list_rows_in_view(&self) -> u32 {
         (self.rect.h / self.line_height).max(1)
     }
     /// The first row in view when the last one is in view as well.
     pub(super) fn last_first_row(&self) -> u32 {
-        (self.rows.len() as u32).saturating_sub(self.rows_in_view())
+        (self.rows.len() as u32).saturating_sub(self.list_rows_in_view())
     }
-    /// The top and the end of what should be seen: the chosen row of a list, else all of it.
+    /// The top and the end of what should be seen: the chosen row of a list, or of a table the row
+    /// that is wanted or else the lead. Without one it is all of the element.
     fn focal(&self) -> (i64, i64) {
         let (top, end) = span(self.rect);
+        if let Some(t) = &self.table
+            && let Some(at) = t.wanted.or(t.picked.lead).and_then(|key| t.find(key))
+        {
+            let (body, row) = (span(self.body()), span(self.row_place(at)));
+            let (start, stop) = (row.0.max(body.0), row.1.min(body.1));
+            if start < stop {
+                return (start, stop);
+            }
+        }
         let row = self.rows.iter().position(|row| Some(row.0) == self.chosen);
         if let Some(down) = row.and_then(|row| row.checked_sub(self.first_row())) {
             let start = top + down as i64 * i64::from(self.line_height);
@@ -72,10 +83,10 @@ impl Tree {
     /// still move. Returns whether one did.
     pub fn step(&mut self, by: Step) -> bool {
         let Some(id) = self.focus else { return false };
-        // The keys of a list move its chosen row, and never only its view.
+        // The keys of a list or a table move its chosen row, and never only its view.
         let n = &self.nodes[&id];
         let from = match n.kind {
-            Kind::List | Kind::Menu => n.parent,
+            Kind::List | Kind::Menu | Kind::Table => n.parent,
             _ => Some(id),
         };
         from.is_some_and(|id| self.move_around(id, by))
@@ -95,10 +106,11 @@ impl Tree {
             return false;
         }
         let n = &self.nodes[&id];
-        // A list counts in rows, and an area in pixels.
+        // A list counts in rows, and an area or a table in pixels.
         let (last, view, line) = match n.kind {
             Kind::Scroll => (n.overflow, n.rect.h, self.line()),
-            Kind::List | Kind::Menu => (n.last_first_row(), n.rows_in_view(), 1),
+            Kind::Table => (n.overflow, n.body().h, n.line_height),
+            Kind::List | Kind::Menu => (n.last_first_row(), n.list_rows_in_view(), 1),
             _ => return false,
         };
         if last == 0 {
@@ -121,7 +133,10 @@ impl Tree {
             return false;
         }
         n.scroll = to;
-        if n.kind == Kind::Scroll {
+        if let Some(t) = &mut n.table {
+            t.wanted = None
+        }
+        if matches!(n.kind, Kind::Scroll | Kind::Table) {
             self.invalidate(id)
         } else {
             n.loose = true;
@@ -180,7 +195,7 @@ impl Tree {
     pub fn on_bar(&self, x: i32, y: i32) -> bool {
         self.bar_at(x, y).is_some()
     }
-    /// The scroll area or split whose bar or divider takes a press at a point.
+    /// The scroll area, table or split whose bar or divider takes a press at a point.
     fn bar_at(&self, x: i32, y: i32) -> Option<Id> {
         let id = self.under(x, y)?;
         // On its own pixels each comes first. Beside a divider is mostly another element.
@@ -197,7 +212,8 @@ impl Tree {
             .find(near)
             .filter(|id| self.active(*id))
     }
-    /// The scroll area or split whose handle or divider is held, from the press to the release.
+    /// The scroll area, table or split whose handle or divider is held, from the press to the
+    /// release.
     pub fn dragging(&self) -> Option<Id> {
         self.drag.map(|drag| drag.id)
     }
@@ -284,8 +300,8 @@ impl Tree {
         self.invalidate(id);
         true
     }
-    /// Scroll the areas around an element so that it can be seen, or of a list its chosen row.
-    /// Before a layout nothing has a place yet, and nothing happens.
+    /// Scroll the areas around an element so that it can be seen, or of a list its chosen row, or
+    /// of a table its lead. Before a layout nothing has a place yet, and nothing happens.
     pub fn reveal(&mut self, id: Id) {
         if self.needs_layout || !self.active(id) {
             return;

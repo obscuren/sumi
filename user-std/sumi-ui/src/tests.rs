@@ -1,6 +1,8 @@
 use super::{layout::clip, *};
 use sumi_gfx::appearance::Appearance;
+mod pictures;
 mod scrolling;
+mod table;
 #[test]
 fn edit_clusters_and_repair_boundaries() {
     let mut t = tree();
@@ -539,6 +541,24 @@ impl Part {
             let rows: Vec<_> = self.rows.iter().map(|(k, l)| (*k, l.as_str())).collect();
             t.items(self.id, &rows).unwrap();
         }
+        if self.kind == Kind::Table {
+            let column = |name: &str, grow, end| crate::table::Column {
+                name: name.into(),
+                width: 50,
+                grow,
+                end,
+                sorts: true,
+            };
+            let name = column(&self.label, self.grow, false);
+            let columns = vec![name, column("Total", 0, true)];
+            let sort = self.rows.first().map(|row| crate::table::Sort {
+                column: row.0 as usize % 3,
+                down: row.0 % 2 == 0,
+            });
+            let rows = Rc::new(Listed(self.rows.clone()));
+            t.table(self.id, columns, rows, Default::default(), sort)
+                .unwrap();
+        }
         for p in &self.parts {
             p.add(self.id, t);
         }
@@ -552,6 +572,26 @@ impl Part {
         t.retain_controls(old);
         t.adopt(old);
         t
+    }
+}
+/// The rows of a table as an app with few of them gives them.
+struct Listed(Vec<(Id, String)>);
+impl crate::table::Rows for Listed {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn version(&self) -> crate::table::Version {
+        crate::table::Version::new()
+    }
+    fn key(&self, at: usize) -> Id {
+        self.0[at].0
+    }
+    fn row(&self, at: usize) -> crate::table::RowData {
+        let (key, text) = &self.0[at];
+        crate::table::RowData {
+            cells: vec![text.clone(), format!("{key}.00")],
+            thing: None,
+        }
     }
 }
 /// Two groups of a label and a button each, and a field.
@@ -895,7 +935,8 @@ const GROUPS: [Kind; 9] = [
     Kind::Scroll,
     Kind::Split(400),
 ];
-const LEAVES: [Kind; 12] = [
+const LEAVES: [Kind; 13] = [
+    Kind::Table,
     Kind::Label,
     Kind::Button,
     Kind::Field,
@@ -1004,8 +1045,23 @@ fn forgetful(t: &Tree) -> Tree {
             rows: n.rows.iter().map(|(k, l)| (*k, (&**l).into())).collect(),
             chosen: n.chosen,
             highlighted: n.highlighted.clone(),
+            table: n.table.as_ref().map(|t| {
+                Box::new(crate::table::Table {
+                    columns: t.columns.clone(),
+                    rows: t.rows.clone(),
+                    picked: t.picked.clone(),
+                    seen: t.seen.clone(),
+                    index: Rc::default(),
+                    places: Vec::new(),
+                    shown: None,
+                    ..**t
+                })
+            }),
             ..Node::new(id, n.kind)
         };
+        if n.kind == Kind::Table {
+            new.tables.insert(id);
+        }
         new.nodes.insert(id, node);
     }
     new.focus = t.focus;
@@ -1019,7 +1075,7 @@ fn act(t: &mut Tree, dice: &mut Dice) {
     let id = dice.one(&ids);
     let (x, y) = (dice.below(301) as i32, dice.below(160) as i32);
     // Most of these refuse most elements, which is as good a case.
-    match dice.below(24) {
+    match dice.below(27) {
         0 | 1 => drop(t.scroll(id, dice.below(200) as i32 - 100)),
         2 => drop(t.show(id, dice.below(2) == 0)),
         3 => drop(t.enable(id, dice.below(2) == 0)),
@@ -1058,7 +1114,25 @@ fn act(t: &mut Tree, dice: &mut Dice) {
         } else {
             Direction::Right
         })),
-        _ => drop(t.highlight(id, &[1, 3])),
+        23 => drop(t.highlight(id, &[1, 3])),
+        _ => {
+            use crate::table::Pick::{Extend, Only, Toggle};
+            let tables = t.tables.iter().copied();
+            let tables: Vec<_> = tables.filter(|id| t.active(*id)).collect();
+            if !tables.is_empty() {
+                let (id, how) = (dice.one(&tables), dice.one(&[Only, Toggle, Extend]));
+                let rows = t.nodes[&id].table.as_ref().unwrap();
+                let key = match rows.count {
+                    0 => 7,
+                    all => rows.rows.key(dice.below(all)),
+                };
+                match dice.below(3) {
+                    0 => drop(t.pick(id, key, how)),
+                    1 => drop(t.move_lead(id, dice.below(20) as isize - 9, how)),
+                    _ => drop(t.reveal_row(id, key)),
+                }
+            }
+        }
     }
 }
 #[test]
@@ -1073,6 +1147,7 @@ fn what_is_kept_never_shows_something_old() {
     let mut kept = 0;
     let mut dropped = false;
     let mut moved = [0; 3];
+    let mut tables = [0; 3];
     for step in 0..3_000 {
         // Now and then another window, so that all shapes come by.
         if step % 100 == 0 {
@@ -1140,6 +1215,18 @@ fn what_is_kept_never_shows_something_old() {
             assert_eq!(n.scroll, f.scroll, "step {step}");
             assert_eq!((n.bar, n.overflow), (f.bar, f.overflow), "step {step}");
             assert_eq!(n.line_height, f.line_height, "step {step}");
+            if let (Some(t), Some(f)) = (&n.table, &f.table) {
+                let rows = |t: &crate::table::Table| -> Vec<_> {
+                    let shown = t.shown.as_ref().unwrap().iter();
+                    let row = |row: &crate::table::Shown| (row.at, row.key, row.cells.clone());
+                    shown.map(row).collect()
+                };
+                assert_eq!((&t.places, rows(t)), (&f.places, rows(f)), "step {step}");
+                assert_eq!(t.picked, f.picked, "step {step}");
+                tables[0] += u32::from(n.scroll > 0);
+                tables[1] += u32::from(!t.picked.keys.is_empty());
+                tables[2] += u32::from(rows(t).len() > 1);
+            }
         }
         assert!(
             paint(&t, &env, scale, true) == paint(&fresh, &env, scale, true),
@@ -1177,4 +1264,5 @@ fn what_is_kept_never_shows_something_old() {
     // The comparison is worth something only if much was kept.
     assert!(kept > 10_000, "{kept}");
     assert!(moved.iter().all(|&steps| steps > 30), "{moved:?}");
+    assert!(tables.iter().all(|&steps| steps > 30), "{tables:?}");
 }

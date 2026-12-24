@@ -232,7 +232,10 @@ impl Tree {
             if let Some(prev) = old.nodes.get(&id).filter(alike) {
                 n.scroll = prev.scroll;
                 n.loose = prev.loose;
-                n.start_other_rows(&prev.rows);
+                n.follow_rows(&prev.rows, prev.list_rows_in_view());
+                if let (Some(t), Some(old)) = (&mut n.table, &prev.table) {
+                    n.scroll = t.follow(old, n.scroll)
+                }
                 // The next layout sets it. Until then it tells whether this takes the focus.
                 n.bar = prev.bar;
                 if old.dragging() == Some(id) {
@@ -250,6 +253,7 @@ impl Tree {
         self.focus = old
             .focus
             .filter(|id| self.active(*id) && self.nodes[id].focusable());
+        self.pictures = old.pictures.clone();
         (self.last_list, self.last_field) = (old.last_list, old.last_field);
         self.field_later = old.field_later;
         self.remember_focus();
@@ -276,13 +280,6 @@ impl Tree {
             self.mark(self.nodes[&id].clip);
         }
         Ok(())
-    }
-    pub fn row_at(&self, id: Id, y: i32) -> Option<Id> {
-        let n = self.nodes.get(&id)?;
-        let offset = u32::try_from(y.checked_sub(n.rect.y)?).ok()?;
-        n.rows
-            .get(n.first_row() + (offset / n.line_height) as usize)
-            .map(|p| p.0)
     }
     /// Return the logical x coordinate of the insertion point, using
     /// the same scroll and glyph metrics as the field painter.

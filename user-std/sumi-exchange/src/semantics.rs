@@ -880,8 +880,9 @@ impl Mirror {
     pub fn current(&self) -> Option<&Snapshot> {
         self.state.as_ref()
     }
-    /// Take the next snapshot of the window. They come in order. With an equal revision only
-    /// places and the focus differ. Returns whether a revision was missed.
+    /// Take the next snapshot of the window. They come in order. With an equal revision the content
+    /// is the same, but what of it is given, its places, the order of rows and the focus can differ.
+    /// The newer snapshot replaces the older one whole. Returns whether a revision was missed.
     pub fn replace(&mut self, s: Snapshot) -> Result<bool> {
         s.check()?;
         let previous = self.state.as_ref().map_or(0, |p| p.revision);

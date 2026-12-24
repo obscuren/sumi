@@ -12,8 +12,10 @@ pub mod command;
 mod edit;
 mod layout;
 mod paint;
+mod pictures;
 mod scrollbar;
 pub mod semantics;
+pub mod table;
 mod texts;
 pub use edit::{Direction, Edit};
 pub use scrollbar::Step;
@@ -74,6 +76,7 @@ pub enum Kind {
     List,
     Menu,
     Canvas,
+    Table,
 }
 impl Kind {
     fn container(self) -> bool {
@@ -99,6 +102,7 @@ impl Kind {
                 | Self::Secret
                 | Self::List
                 | Self::Menu
+                | Self::Table
         )
     }
 }
@@ -151,18 +155,20 @@ pub struct Node {
     in_view: Range<usize>,
     state: State,
     preferred: Size,
+    /// How far the view is down: in rows for a list or menu, and in pixels for the others.
     scroll: u32,
     field: edit::Field,
     rows: Vec<(Id, Rc<str>)>,
     chosen: Option<Id>,
     highlighted: Option<BTreeSet<Id>>,
     line_height: u32,
-    /// The scroll bar of an area or the divider of a split, if there is one.
+    /// The scroll bar of an area or a table or the divider of a split, if there is one.
     bar: Rect,
-    /// How much of a scroll area's content does not fit, which is how far it can scroll.
+    /// How much of the content of an area or a table does not fit, which is how far it can scroll.
     overflow: u32,
     /// The wheel moved the rows of this list, so they do not follow the chosen one.
     loose: bool,
+    table: Option<Box<table::Table>>,
 }
 const EMPTY: Rect = Rect::new(0, 0, 0, 0);
 impl Node {
@@ -198,6 +204,7 @@ impl Node {
             bar: EMPTY,
             overflow: 0,
             loose: false,
+            table: None,
         }
     }
     /// Opt a custom-painted input control into keyboard focus and traversal.
@@ -214,7 +221,7 @@ impl Node {
     fn focusable(&self) -> bool {
         self.interactive_canvas || self.kind.focusable() || self.has_bar()
     }
-    /// Only a scroll area with more than fits and a split with two parts have one.
+    /// Only an area or a table with more than fits and a split with two parts have one.
     fn has_bar(&self) -> bool {
         self.bar.w > 0 && self.bar.h > 0
     }
@@ -263,6 +270,10 @@ impl Node {
             && self.children == old.children
             && self.label == old.label
             && self.rows == old.rows
+            && match (&self.table, &old.table) {
+                (Some(new), Some(old)) => new.same(old),
+                (new, old) => new.is_none() && old.is_none(),
+            }
     }
     fn check(&self) -> Result<(), Error> {
         if self.id == 0 {
@@ -287,9 +298,11 @@ pub struct Tree {
     root: Id,
     nodes: BTreeMap<Id, Node>,
     used: BTreeSet<Id>,
+    /// Those of the kind `Table`. Each layout reads their rows on screen.
+    tables: BTreeSet<Id>,
     focus: Option<Id>,
-    /// The list and the field that last had the focus and were not private then. What is selected
-    /// there stays "this" while the person goes to a button.
+    /// The list or table and the field that last had the focus and were not private then. What is
+    /// selected there stays "this" while the person goes to a button.
     last_list: Option<Id>,
     last_field: Option<Id>,
     /// Which of the two had it later.
@@ -299,6 +312,7 @@ pub struct Tree {
     drag: Option<scrollbar::Drag>,
     modal: Option<Id>,
     dirty: Option<Rect>,
+    pictures: pictures::Pictures,
     viewport: Rect,
     needs_layout: bool,
     snapshot: Option<(u64, u64, u8)>,
@@ -326,6 +340,7 @@ impl Tree {
             root,
             nodes: BTreeMap::from([(root, node)]),
             used: BTreeSet::from([root]),
+            tables: BTreeSet::new(),
             focus: None,
             last_list: None,
             last_field: None,
@@ -334,6 +349,7 @@ impl Tree {
             drag: None,
             modal: None,
             dirty: None,
+            pictures: Default::default(),
             viewport: EMPTY,
             needs_layout: true,
             snapshot: None,
@@ -366,6 +382,9 @@ impl Tree {
         n.parent = Some(parent);
         self.nodes.get_mut(&parent).unwrap().children.push(n.id);
         self.used.insert(n.id);
+        if n.kind == Kind::Table {
+            self.tables.insert(n.id);
+        }
         self.nodes.insert(n.id, n);
         self.invalidate(parent);
         Ok(())
@@ -439,6 +458,7 @@ impl Tree {
         self.order(id, &mut dead);
         for i in dead {
             self.nodes.remove(&i);
+            self.tables.remove(&i);
             if self.modal == Some(i) {
                 self.modal = None
             }
@@ -530,7 +550,7 @@ impl Tree {
             return;
         }
         match self.nodes[&id].kind {
-            Kind::List => (self.last_list, self.field_later) = (Some(id), false),
+            Kind::List | Kind::Table => (self.last_list, self.field_later) = (Some(id), false),
             Kind::Field => (self.last_field, self.field_later) = (Some(id), true),
             _ => {}
         }
@@ -613,10 +633,10 @@ impl Tree {
         }
         if self.focus(id).is_ok() {
             self.pressed = Some(id);
-            let n = self.nodes.get_mut(&id).unwrap();
-            if matches!(n.kind, Kind::Menu | Kind::List) {
-                let row = (y - n.rect.y) as usize / n.line_height as usize + n.first_row();
-                n.chosen = n.rows.get(row).map(|p| p.0);
+            if matches!(self.nodes[&id].kind, Kind::Menu | Kind::List) {
+                let row = self.row_at(id, y);
+                let n = self.nodes.get_mut(&id).unwrap();
+                n.chosen = row;
                 n.loose = false;
                 // The next layout moves the row into view if it was cut off.
                 self.stale(id)
@@ -634,8 +654,7 @@ impl Tree {
         match n.kind {
             Kind::Button | Kind::MenuItem | Kind::Checkbox | Kind::Radio => self.activate(old),
             Kind::List | Kind::Menu => {
-                let row = (y - n.rect.y) as usize / n.line_height as usize + n.first_row();
-                (n.chosen.is_some() && n.chosen == n.rows.get(row).map(|p| p.0)).then_some(old)
+                (n.chosen.is_some() && n.chosen == self.row_at(old, y)).then_some(old)
             }
             _ => None,
         }

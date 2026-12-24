@@ -60,6 +60,7 @@ impl Surface {
                 self.more = false;
                 return Ok(true);
             };
+            picture(&mut self.scene, &event);
             match event {
                 Wire::Configure(c) => {
                     self.config = Some(c);
@@ -147,12 +148,24 @@ pub(super) fn draw(
         // Focus and visibility are delivered separately. Retain the
         // invalidation if another window covered the frame meanwhile.
         match frame.commit() {
-            Ok(_) => *redraw = false,
+            Ok(_) => {
+                scene.tree.picture_sent();
+                *redraw = false
+            }
             Err(sumi_proto::UNAVAILABLE) if w.connected() => (),
             Err(e) => return Err(e.into()),
         }
     }
     Ok(())
+}
+
+/// A picture came on screen, or never will. The input before this event was for the picture before.
+pub(super) fn picture(scene: &mut Scene, event: &Wire) {
+    match event {
+        Wire::FrameDone(_) => scene.tree.picture_ended(true),
+        Wire::Discarded(_) => scene.tree.picture_ended(false),
+        _ => (),
+    }
 }
 
 pub(super) fn input(scene: &mut Scene, event: Wire) -> Result<()> {

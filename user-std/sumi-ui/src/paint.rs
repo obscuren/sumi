@@ -1,6 +1,7 @@
-use super::{texts::Style, *};
+use super::{table::into_view, texts::Style, *};
 use sumi_gfx::{
     Canvas, Color,
+    appearance::Theme,
     text::{Face, Text},
 };
 impl Node {
@@ -23,13 +24,22 @@ impl Node {
         let set = self.highlighted.as_ref();
         set.map_or(self.chosen == Some(row), |set| set.contains(&row))
     }
-    /// A list whose rows are all other ones than `old` starts at the top. It is another folder, say.
-    pub(super) fn start_other_rows(&mut self, old: &[(Id, Rc<str>)]) {
-        if old.is_empty() {
+    /// Keep the first row in view that was there before in its place, also if rows came or went
+    /// above it. A list whose rows are all other ones than `old` starts at the top. It is another
+    /// folder, say. `view` is how many rows could be seen.
+    pub(super) fn follow_rows(&mut self, old: &[(Id, Rc<str>)], view: u32) {
+        let first = self.first_row();
+        // At the very top nothing is above it, and there a new first row shows.
+        if old.is_empty() || first == 0 {
             return;
         }
-        let keys: BTreeSet<Id> = self.rows.iter().map(|row| row.0).collect();
-        if !old.iter().any(|row| keys.contains(&row.0)) {
+        let now = self.rows.iter().enumerate();
+        let now: BTreeMap<Id, usize> = now.map(|(at, row)| (row.0, at)).collect();
+        // The last one may be cut off.
+        let mut seen = old.iter().enumerate().skip(first).take(view as usize + 1);
+        if let Some((was, now)) = seen.find_map(|(was, row)| Some((was, *now.get(&row.0)?))) {
+            self.scroll = (first + now).saturating_sub(was) as u32
+        } else if !old.iter().any(|row| now.contains_key(&row.0)) {
             self.scroll = 0
         }
     }
@@ -39,16 +49,15 @@ impl Node {
             self.scroll = self.scroll.min(self.last_first_row());
             return;
         };
-        let visible = (self.rect.h / self.line_height).max(1) as usize;
-        self.scroll = self
-            .first_row()
-            .min(self.last_first_row() as usize)
-            .clamp((selected + 1).saturating_sub(visible), selected) as u32;
+        let scroll = self.scroll.min(self.last_first_row());
+        self.scroll = into_view(scroll, selected as u32, 1, self.list_rows_in_view())
     }
 }
 impl Tree {
     /// Set the rows of a list or menu. A row keeps its id as long as it stands for the same
-    /// content: a list whose rows all get new ids starts at the top.
+    /// content: a list whose rows all get new ids starts at the top. Otherwise it stays with the
+    /// first row in view that is still there, and moves to where that is now, also if you sort them
+    /// or give other content in which some ids of the old one come back.
     pub fn items(&mut self, id: Id, entries: &[(Id, &str)]) -> Result<(), Error> {
         let n = self.nodes.get_mut(&id).ok_or(Error::Identity)?;
         if !matches!(n.kind, Kind::Menu | Kind::List) {
@@ -65,8 +74,9 @@ impl Tree {
         }
         n.chosen = n.chosen.filter(|k| keys.contains(k));
         let rows = entries.iter().map(|&(k, l)| (k, l.into())).collect();
+        let view = n.list_rows_in_view();
         let old = std::mem::replace(&mut n.rows, rows);
-        n.start_other_rows(&old);
+        n.follow_rows(&old, view);
         self.invalidate(id);
         Ok(())
     }
@@ -103,7 +113,7 @@ impl Tree {
         self.chosen(id)
     }
     /// List what can be seen, in drawing order. Nothing can be inside an element that cannot.
-    fn shown(&self, id: Id, v: &mut Vec<Id>) {
+    pub(super) fn shown(&self, id: Id, v: &mut Vec<Id>) {
         let n = self.visit(id);
         if n.clip.w == 0 || n.clip.h == 0 {
             return;
@@ -112,6 +122,16 @@ impl Tree {
         for &child in n.shown() {
             self.shown(child, v)
         }
+    }
+    pub(super) fn paint_bar(&self, c: &mut Canvas<'_>, n: &Node, theme: &Theme) {
+        let rgb = Color::rgb;
+        let (light, dark) = (rgb(theme.light), rgb(theme.shadow));
+        c.fill(n.bar, rgb(theme.pressed));
+        c.bevel(n.bar, dark, light);
+        let handle = n.handle();
+        let held = self.dragging() == Some(n.id);
+        c.fill(handle, rgb(if held { theme.pressed } else { theme.face }));
+        c.bevel(handle, light, dark)
     }
     /// Paint a fresh lease. For retained pixels the caller may restrict
     /// the canvas to the union of damage since that buffer was released.
@@ -134,7 +154,7 @@ impl Tree {
         self.shown(self.root, &mut shown);
         let gap = i32::from(theme.spacing);
         c.fill(self.viewport, rgb(theme.face));
-        for id in shown {
+        for &id in &shown {
             let n = &self.nodes[&id];
             let face = if matches!(n.kind, Kind::Field | Kind::Secret) {
                 Face::Mono
@@ -323,15 +343,9 @@ impl Tree {
                         }
                         c.outline(r, dark)
                     }
+                    Kind::Table => self.paint_table(c, text, n, s, ink, focused)?,
                     Kind::Canvas => custom(id, r, c),
-                    Kind::Scroll if n.has_bar() => {
-                        c.fill(n.bar, rgb(theme.pressed));
-                        c.bevel(n.bar, dark, light);
-                        let handle = n.handle();
-                        let held = self.dragging() == Some(id);
-                        c.fill(handle, rgb(if held { theme.pressed } else { theme.face }));
-                        c.bevel(handle, light, dark)
-                    }
+                    Kind::Scroll if n.has_bar() => self.paint_bar(c, n, theme),
                     Kind::Split(_) if n.has_bar() => {
                         let held = self.dragging() == Some(id);
                         c.fill(n.bar, rgb(if held { theme.pressed } else { theme.face }));
@@ -344,7 +358,7 @@ impl Tree {
                     Kind::Dialog => c.bevel(r, light, dark),
                     _ => {}
                 }
-                if focused && !n.has_bar() {
+                if focused && (n.kind == Kind::Table || !n.has_bar()) {
                     c.outline(r, rgb(theme.outline))
                 }
                 Ok(())
@@ -359,6 +373,7 @@ impl Tree {
             c.outline(self.frame(id), rgb(theme.outline))
         }
         self.texts.borrow_mut().end_paint();
+        self.picture_painted(&shown);
         Ok(())
     }
 }

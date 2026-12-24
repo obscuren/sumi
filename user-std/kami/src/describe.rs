@@ -294,12 +294,13 @@ impl Scene {
     /// much is in a private part. The subject names its element by such a number too.
     ///
     /// The revision goes up if the content differs from the last description: texts, states,
-    /// things, rows, the order of elements, what is open or selected and where in a field that is,
-    /// or the commands. It stays the same for scrolling, other sizes and the order of rows. A focus
-    /// move raises it only if something else is selected then, see [`View::subject`]. Nothing that
-    /// is private or in a password field raises it, with one exception: if a private part gains or
-    /// loses an element with the key that `subject` names, that key names nothing any more, or
-    /// does again.
+    /// things, rows, the order of elements, of the parts of a drawing and of the items that
+    /// [`View::subject`] gives, what is open or selected and where in a field that is, or the
+    /// commands. It stays the same for scrolling, other sizes and the order of rows. A focus move
+    /// raises it only if something else is selected then, see [`View::subject`]. Nothing in a
+    /// password field raises it. Nothing in a private part raises it, only that such a part comes,
+    /// goes or moves among the others, and one exception: if a private part gains or loses an
+    /// element with the key that `subject` names, that key names nothing any more, or does again.
     ///
     /// A [`Thing`] with a kind or a media type that cannot be is left out, and so is a subject
     /// whose key is not that of one element. The app's error output then says which.

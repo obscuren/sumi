@@ -25,8 +25,19 @@ pub(super) fn clip(parent: Rect, r: Rect) -> Rect {
     Rect::new(x, y, right as u32, bottom as u32)
 }
 /// The nearest place there is a number for.
-fn place(at: i64) -> i32 {
+pub(super) fn place(at: i64) -> i32 {
     at.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+}
+/// The place of a scroll bar in a rectangle, at the side where a line ends, and the rest of it.
+pub(super) fn beside_bar(r: Rect, rtl: bool) -> (Rect, Rect) {
+    let w = BAR.min(r.w);
+    let left = i64::from(r.x);
+    let right = place(left + i64::from(r.w) - i64::from(w));
+    let rest = if rtl { place(left + i64::from(w)) } else { r.x };
+    (
+        Rect::new(if rtl { r.x } else { right }, r.y, w, r.h),
+        Rect::new(rest, r.y, r.w - w, r.h),
+    )
 }
 fn axis(kind: Kind, count: usize) -> (usize, usize) {
     let cols = match kind {
@@ -38,7 +49,7 @@ fn axis(kind: Kind, count: usize) -> (usize, usize) {
     .min(count.max(1));
     (cols, count.div_ceil(cols))
 }
-fn distribute(sizes: &mut [u32], weights: &[u32], available: u32, gap: u32) {
+pub(super) fn distribute(sizes: &mut [u32], weights: &[u32], available: u32, gap: u32) {
     let mut remaining = available.saturating_sub(total(sizes, gap));
     let mut sum = weights.iter().sum::<u32>();
     for (size, &weight) in sizes.iter_mut().zip(weights) {
@@ -146,6 +157,15 @@ impl Tree {
                 }
                 size.h = size.h.max(n.line_height * n.rows.len().min(8) as u32);
             }
+            if n.kind == Kind::Table {
+                // Its columns take the room there is, so none is asked for them. One that grows
+                // asks for one row. If it asked for more, a low window would cut off its end, where
+                // no scrolling gets to.
+                n.line_height = h + 2 * gap;
+                let most = if n.grow > 0 { 1 } else { 8 };
+                let rows = n.table.as_ref().map_or(0, |t| t.len().min(most));
+                size.h = size.h.max(n.line_height * (1 + rows as u32));
+            }
         }
         let inset = u32::from(n.padding) * 2;
         size.w = (size.w + inset).min(most);
@@ -179,6 +199,7 @@ impl Tree {
         self.texts.get_mut().prune();
         self.viewport = viewport;
         self.arrange(self.root, viewport, viewport, basis.gap, basis.rtl);
+        self.read_tables();
         self.mark(viewport);
         self.snapshot = tag;
         self.needs_layout = false;
@@ -199,6 +220,10 @@ impl Tree {
         n.clip = EMPTY;
         n.bar = EMPTY;
         n.overflow = 0;
+        if let Some(t) = &mut n.table {
+            t.places.clear();
+            t.shown = None
+        }
         for i in 0..n.children.len() {
             self.hide(self.nodes[&id].children[i])
         }
@@ -237,6 +262,9 @@ impl Tree {
                 n.reveal_row()
             }
         }
+        if n.kind == Kind::Table {
+            n.arrange_table(rtl)
+        }
         let kind = n.kind;
         if !kind.container() {
             return seen;
@@ -259,12 +287,7 @@ impl Tree {
         // The bar of a scroll area, and the room it leaves.
         let (mut bar, mut r) = (EMPTY, r);
         if kind == Kind::Scroll && content > r.h {
-            let w = BAR.min(r.w);
-            let left = i64::from(r.x);
-            let right = place(left + i64::from(r.w) - i64::from(w));
-            bar = Rect::new(if rtl { r.x } else { right }, r.y, w, r.h);
-            r.x = if rtl { place(left + i64::from(w)) } else { r.x };
-            r.w -= w;
+            (bar, r) = beside_bar(r, rtl)
         }
         let area = clip(area, r);
         if let Kind::Split(share) = kind
