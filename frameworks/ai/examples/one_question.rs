@@ -8,20 +8,23 @@
 use std::io::{self, Write};
 
 use sumi_ai::fake::Fake;
-use sumi_ai::{Conversation, Models, Piece};
+use sumi_ai::{Conversation, Error, Models, Piece, Stop, To};
 
 fn ask(models: &impl Models, question: &str) -> Result<(), Box<dyn std::error::Error>> {
     // A question can leave this computer, so say where it goes.
-    if let Some(model) = models.list()?.iter().find(|model| model.default) {
-        println!("Asking {} on {}.", model.name, model.place);
-    }
+    let list = models.list()?;
+    let default = list.models.iter().find(|model| model.default);
+    let model = default.ok_or(Error::NoModel)?;
+    println!("Asking {} on {}.", model.name, model.place);
 
     let mut conversation = Conversation::default();
     conversation.system("Answer in one sentence.");
     conversation.user(question);
 
     let mut stdout = io::stdout();
-    for piece in models.ask(None, &conversation)? {
+    // `Announced`: if the model has just moved, the question goes nowhere. A program with a window
+    // keeps a clone of the `Stop` for its button.
+    for piece in models.ask(To::Announced(model), &conversation, &Stop::new())? {
         match piece? {
             Piece::Text(text) => {
                 write!(stdout, "{text}")?;

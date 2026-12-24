@@ -1,18 +1,24 @@
 //! The client of `/svc/llm` (`sumi_proto::llm` has the messages and their order).
 //!
 //! What it says and how it reads the replies needs only a [`Link`], which the tests script. The
-//! system calls are in `platform`.
+//! real one is a [`Connection`], over the few calls of a [`System`]. Those are in `platform`.
 
+use std::cell::OnceCell;
 use std::iter;
 use std::time::Duration;
 
 use sumi_abi::Error as Kernel;
-use sumi_proto::llm::{self as wire, Ask, List, Next, TURN_TEXT_MAX, Turn};
+use sumi_proto::llm::{self as wire, Announced, Ask, List, Next, TURN_TEXT_MAX, Turn};
 use sumi_proto::{
-    ACCESS_DENIED, BUSY, HEADER_LEN, Header, NOT_FOUND, OK, Status, UNAVAILABLE, from_error,
+    ACCESS_DENIED, BUSY, CHANGED, HEADER_LEN, Header, NOT_FOUND, OK, Status, UNAVAILABLE,
+    from_error,
 };
 
-use crate::{Answer, Conversation, Error, Model, Models, Piece, Place, Result, Role, check};
+use crate::stop::Held;
+use crate::{
+    Answer, Conversation, Error, Listing, Model, Models, Piece, Place, Result, Role, Stop, To,
+    check,
+};
 
 /// How long the service may take to answer anything but [`Next`]. It does so at once, so this
 /// is only for one that hangs.
@@ -33,18 +39,24 @@ const INVALID: Status = from_error(Kernel::Invalid);
 pub struct Service;
 
 impl Models for Service {
-    fn list(&self) -> Result<Vec<Model>> {
-        list(&mut platform::Connection::open().map_err(unopened)?)
+    fn list(&self) -> Result<Listing> {
+        // Nobody stops this. Nothing in it waits long.
+        list(&mut Connection::open(platform::Here, &Stop::new())?)
     }
 
-    fn ask(&self, model: Option<&str>, conversation: &Conversation) -> Result<Answer> {
-        check(model, conversation)?;
-        let link = platform::Connection::open().map_err(unopened)?;
-        ask(link, model, conversation)
+    fn ask(&self, to: To<'_>, conversation: &Conversation, stop: &Stop) -> Result<Answer> {
+        check(to, conversation)?;
+        ask(
+            Connection::open(platform::Here, stop)?,
+            to,
+            conversation,
+            stop,
+        )
     }
 }
 
-/// A connection to the service. Dropping it closes it, which cancels a question.
+/// A connection to the service. Dropping it closes it, which cancels a question. A stop closes it
+/// too, and then a call fails, one that waits included. [`Stop::reason`] has the right error.
 trait Link {
     /// Sends `request`, a whole message, and gives the whole reply, whatever its status.
     /// Without a `limit` it waits as long as the service is there.
@@ -54,49 +66,130 @@ trait Link {
 /// The bytes of a reply, or the kernel's error if none came ([`from_error`]).
 type Reply = std::result::Result<Vec<u8>, Status>;
 
+/// What a [`Connection`] needs of the system it runs on.
+///
+/// Once a channel was closed every call on it fails, also one that waits, and so does closing it
+/// again. No later channel gets the same value (invariants H3 and H6). So no thread has to know
+/// whether another closed it.
+trait System: Clone + Send + 'static {
+    type Channel: Copy + Send + 'static;
+
+    /// Opens a channel to the service. It calls `waits_on` with it before each wait for the
+    /// service's answer. If it fails the channel is closed.
+    fn open(&self, waits_on: impl Fn(Self::Channel)) -> std::result::Result<Self::Channel, Status>;
+
+    /// [`Link::call`] on `channel`.
+    fn call(&self, channel: Self::Channel, request: &mut [u8], limit: Option<Duration>) -> Reply;
+
+    fn close(&self, channel: Self::Channel);
+}
+
+/// A channel to the service, which closes with this value or when its [`Stop`] is stopped.
+struct Connection<S: System> {
+    system: S,
+    /// Used without a look at the [`Stop`]: if that closed it, the call fails.
+    channel: S::Channel,
+    _held: Option<Held>,
+}
+
+impl<S: System> Connection<S> {
+    /// Opens one. A stop ends this too, but for one wait: on Sumi the program's view is opened
+    /// first, and that waits for as long as `nsd` takes.
+    fn open(system: S, stop: &Stop) -> Result<Connection<S>> {
+        stop.check()?;
+        let held = OnceCell::new();
+        let hold = |channel| {
+            held.get_or_init(|| {
+                let system = system.clone();
+                stop.hold(move || system.close(channel))
+            });
+        };
+        // If this fails it closes the channel, and dropping `held` tries it again for nothing.
+        let opened = system.open(hold);
+        let channel = opened.map_err(|why| stop.reason(unopened(why)))?;
+        // The answer can be there before any wait. If the stop came meanwhile, this closes it.
+        hold(channel);
+        Ok(Connection {
+            _held: held.into_inner(),
+            system,
+            channel,
+        })
+    }
+}
+
+impl<S: System> Link for Connection<S> {
+    fn call(&mut self, request: &mut [u8], limit: Option<Duration>) -> Reply {
+        self.system.call(self.channel, request, limit)
+    }
+}
+
 /// Asks for the models.
-fn list(link: &mut impl Link) -> Result<Vec<Model>> {
+fn list(link: &mut impl Link) -> Result<Listing> {
     let mut request = [0; HEADER_LEN];
     let n = List.encode(&mut request).map_err(unwritten)?;
     let reply = call(link, &mut request[..n], Some(LIMIT))?;
     accepted(&reply)?;
-    let models = wire::Models::decode(&reply).map_err(unread)?.models;
+    let list = wire::Models::decode(&reply).map_err(unread)?;
     let model = |m: wire::Model| Model {
         name: m.name,
         place: if m.here {
-            Place::ThisComputer
+            Place::ThisComputer(m.place)
         } else {
             Place::Another(m.place)
         },
         default: m.default,
     };
-    Ok(models.into_iter().map(model).collect())
+    Ok(Listing {
+        models: list.models.into_iter().map(model).collect(),
+        unusable: list.unusable.into_iter().map(|u| (u.name, u.why)).collect(),
+        trouble: list.trouble,
+    })
 }
 
 /// Sends the question. The answer keeps the connection.
 fn ask(
     mut link: impl Link + Send + 'static,
-    model: Option<&str>,
+    to: To<'_>,
     conversation: &Conversation,
+    stop: &Stop,
 ) -> Result<Answer> {
+    // After a stop the connection is closed, so nothing more of the question is sent.
+    let mut send =
+        |request: &mut [u8]| call(&mut link, request, Some(LIMIT)).map_err(|why| stop.reason(why));
     let mut request = vec![0; REQUEST_MAX];
     for (role, text) in conversation.turns() {
         for turn in parts(role, text) {
             let n = turn.encode(&mut request).map_err(unwritten)?;
-            accepted(&call(&mut link, &mut request[..n], Some(LIMIT))?)?;
+            accepted(&send(&mut request[..n])?)?;
         }
     }
     let named = Ask {
-        model: model.unwrap_or_default().into(),
-        place: None,
+        model: to.name().unwrap_or_default().into(),
+        place: match to {
+            To::Announced(model) => Some(announced(&model.place)),
+            To::Default | To::Named(_) => None,
+        },
     };
     let n = named.encode(&mut request).map_err(unwritten)?;
-    let reply = call(&mut link, &mut request[..n], Some(LIMIT))?;
+    let reply = send(&mut request[..n])?;
     if status(&reply)? == NOT_FOUND {
-        return Err(model.map_or(Error::NoModel, |name| Error::UnknownModel(name.into())));
+        return Err(to
+            .name()
+            .map_or(Error::NoModel, |name| Error::UnknownModel(name.into())));
     }
     accepted(&reply)?;
-    Ok(Answer::new(iter::repeat_with(move || next(&mut link))))
+    Ok(Answer::new(
+        iter::repeat_with(move || next(&mut link)),
+        stop,
+    ))
+}
+
+/// A place as the person was told of it.
+fn announced(place: &Place) -> Announced {
+    Announced {
+        place: place.name().into(),
+        here: matches!(place, Place::ThisComputer(_)),
+    }
 }
 
 /// Waits for the next piece. The service bounds the wait: a model may think for minutes.
@@ -167,6 +260,7 @@ fn unopened(status: Status) -> Error {
 fn refused(status: Status) -> Error {
     let why = match status {
         BUSY => return Error::Busy,
+        CHANGED => return Error::PlaceChanged,
         PEER_CLOSED => return Error::Gone,
         TIMED_OUT => "the model service does not answer",
         NO_MEMORY => "there is no room for another request to the model service",
@@ -191,43 +285,50 @@ fn unwritten(_: Status) -> Error {
     Error::Failed("the question cannot be sent".into())
 }
 
-/// The connection of the running system.
+/// The calls of Sumi.
 #[cfg(target_os = "sumi")]
 mod platform {
     use std::time::Duration;
 
     use sumi_proto::llm::{PATH, REPLY_MAX};
     use sumi_proto::{NOT_FOUND, Status, from_error};
-    use sumi_rt::{Handle, WAIT_FOREVER, deadline_after, handle_close, ns};
+    use sumi_rt::{
+        Handle, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, deadline_after, handle_close, ns,
+        wait_one,
+    };
 
-    use super::{LIMIT, Link, Reply};
+    use super::{LIMIT, Reply, System};
 
-    pub struct Connection(Handle);
+    #[derive(Clone)]
+    pub struct Here;
 
-    impl Connection {
-        pub fn open() -> Result<Connection, Status> {
+    impl System for Here {
+        type Channel = Handle;
+
+        fn open(&self, waits_on: impl Fn(Handle)) -> Result<Handle, Status> {
             // A program without a view has no service in it either.
             let view = ns::root().ok_or(NOT_FOUND)?;
-            let opened = ns::open(view, PATH, 0, deadline(Some(LIMIT)));
+            let until = deadline(Some(LIMIT));
+            let opened = ns::open_with(view, PATH, 0, ns::CREATE_MODE, until, |channel, until| {
+                waits_on(channel);
+                wait_one(channel, SIG_READABLE | SIG_PEER_CLOSED, until).map(drop)
+            });
             let _ = handle_close(view);
-            opened.map(|(channel, _)| Connection(channel))
+            opened.map(|(channel, _)| channel)
         }
-    }
 
-    impl Link for Connection {
-        fn call(&mut self, request: &mut [u8], limit: Option<Duration>) -> Reply {
+        fn call(&self, channel: Handle, request: &mut [u8], limit: Option<Duration>) -> Reply {
             let mut reply = vec![0; REPLY_MAX];
             // No message of the protocol carries handles, so there is room for none.
-            let info = sumi_rt::call(self.0, request, &[], &mut reply, &mut [], deadline(limit))
+            let until = deadline(limit);
+            let info = sumi_rt::call(channel, request, &[], &mut reply, &mut [], until)
                 .map_err(from_error)?;
             reply.truncate(info.bytes as usize);
             Ok(reply)
         }
-    }
 
-    impl Drop for Connection {
-        fn drop(&mut self) {
-            let _ = handle_close(self.0);
+        fn close(&self, channel: Handle) {
+            let _ = handle_close(channel);
         }
     }
 
@@ -238,35 +339,43 @@ mod platform {
     }
 }
 
-/// Another system has no `/svc/llm`, so there is never a connection.
+/// Another system has no `/svc/llm`, so there is never a channel.
 #[cfg(not(target_os = "sumi"))]
 mod platform {
+    use std::convert::Infallible;
     use std::time::Duration;
 
     use sumi_proto::{NOT_FOUND, Status};
 
-    use super::{Link, Reply};
+    use super::{Reply, System};
 
-    pub enum Connection {}
+    #[derive(Clone)]
+    pub struct Here;
 
-    impl Connection {
-        pub fn open() -> Result<Connection, Status> {
+    impl System for Here {
+        type Channel = Infallible;
+
+        fn open(&self, _: impl Fn(Infallible)) -> Result<Infallible, Status> {
             Err(NOT_FOUND)
         }
-    }
 
-    impl Link for Connection {
-        fn call(&mut self, _: &mut [u8], _: Option<Duration>) -> Reply {
-            match *self {}
+        fn call(&self, channel: Infallible, _: &mut [u8], _: Option<Duration>) -> Reply {
+            match channel {}
+        }
+
+        fn close(&self, channel: Infallible) {
+            match channel {}
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::collections::{HashSet, VecDeque};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::mpsc::channel;
+    use std::sync::{Arc, Barrier, Condvar, Mutex, MutexGuard};
+    use std::thread;
 
     use sumi_proto::BAD_MESSAGE;
     use sumi_proto::llm::{ASK, LIST, NAME_MAX, NEXT, TURN, WHY_MAX};
@@ -442,7 +551,7 @@ mod tests {
         ]);
         let mut conversation = question("why");
         conversation.system("be short");
-        let mut answer = ask(link, Some("mac"), &conversation).unwrap();
+        let mut answer = ask(link, To::Named("mac"), &conversation, &Stop::new()).unwrap();
 
         let sent = seen.sent();
         assert_eq!(sent.len(), 3);
@@ -478,7 +587,7 @@ mod tests {
     #[test]
     fn no_name_asks_for_the_default() {
         let (link, seen) = script([bare(TURN, OK), bare(ASK, OK)]);
-        let _answer = ask(link, None, &question("why")).unwrap();
+        let _answer = ask(link, To::Default, &question("why"), &Stop::new()).unwrap();
         let sent = seen.sent();
         let named = Ask {
             model: "".into(),
@@ -490,7 +599,7 @@ mod tests {
     #[test]
     fn dropping_an_answer_closes_the_connection() {
         let (link, seen) = script([bare(TURN, OK), bare(ASK, OK)]);
-        let answer = ask(link, None, &question("why")).unwrap();
+        let answer = ask(link, To::Default, &question("why"), &Stop::new()).unwrap();
         assert!(!seen.closed());
         drop(answer);
         assert!(seen.closed());
@@ -499,34 +608,34 @@ mod tests {
     #[test]
     fn a_service_that_goes_away_is_gone() {
         let (link, _) = script([bare(TURN, OK)]);
-        let gone = ask(link, None, &question("why")).unwrap_err();
+        let gone = ask(link, To::Default, &question("why"), &Stop::new()).unwrap_err();
         assert_eq!(gone, Error::Gone);
 
         let (link, _) = script([bare(TURN, OK), bare(ASK, OK)]);
-        let answer = ask(link, None, &question("why")).unwrap();
+        let answer = ask(link, To::Default, &question("why"), &Stop::new()).unwrap();
         assert_eq!(answer.collect::<Vec<_>>(), [Err(Error::Gone)]);
     }
 
     #[test]
     fn a_refusal_ends_the_question() {
-        let refused = |model, replies: Vec<Vec<u8>>| {
+        let refused = |to, replies: Vec<Vec<u8>>| {
             let requests = replies.len();
             let (link, seen) = script(replies);
-            let error = ask(link, model, &question("why")).unwrap_err();
+            let error = ask(link, to, &question("why"), &Stop::new()).unwrap_err();
             assert_eq!(seen.sent().len(), requests, "nothing is sent after it");
             assert!(seen.closed());
             error
         };
-        assert_eq!(refused(None, vec![bare(TURN, BUSY)]), Error::Busy);
+        assert_eq!(refused(To::Default, vec![bare(TURN, BUSY)]), Error::Busy);
         let at_ask = |status| vec![bare(TURN, OK), bare(ASK, status)];
-        assert_eq!(refused(None, at_ask(BUSY)), Error::Busy);
-        assert_eq!(refused(None, at_ask(NOT_FOUND)), Error::NoModel);
+        assert_eq!(refused(To::Default, at_ask(BUSY)), Error::Busy);
+        assert_eq!(refused(To::Default, at_ask(NOT_FOUND)), Error::NoModel);
         let unknown = Error::UnknownModel("mac".into());
-        assert_eq!(refused(Some("mac"), at_ask(NOT_FOUND)), unknown);
+        assert_eq!(refused(To::Named("mac"), at_ask(NOT_FOUND)), unknown);
         // Any other status, and a reply too short for one.
-        let other = refused(None, at_ask(sumi_proto::UNSUPPORTED));
+        let other = refused(To::Default, at_ask(sumi_proto::UNSUPPORTED));
         assert!(matches!(other, Error::Failed(_)), "{other:?}");
-        let short = refused(None, vec![vec![0; 3]]);
+        let short = refused(To::Default, vec![vec![0; 3]]);
         assert!(matches!(short, Error::Failed(_)), "{short:?}");
     }
 
@@ -598,7 +707,7 @@ mod tests {
             model("mac", "My Mac", false, true),
             model("small", "Sumi", true, false),
         ])]);
-        let expected = [
+        let expected = vec![
             Model {
                 name: "mac".into(),
                 place: Place::Another("My Mac".into()),
@@ -606,11 +715,11 @@ mod tests {
             },
             Model {
                 name: "small".into(),
-                place: Place::ThisComputer,
+                place: Place::ThisComputer("Sumi".into()),
                 default: false,
             },
         ];
-        assert_eq!(list(&mut link).unwrap(), expected);
+        assert_eq!(list(&mut link).unwrap().models, expected);
         assert_eq!(List::decode(&seen.sent()[0].0), Ok(List));
 
         let (mut link, _) = script([bare(LIST, OK)]);
@@ -619,23 +728,423 @@ mod tests {
         assert_eq!(list(&mut link), Err(Error::Busy));
     }
 
+    #[test]
+    fn the_reasons_are_listed() {
+        let mut reply = vec![0; 4096];
+        let sent = wire::Models {
+            models: vec![],
+            unusable: vec![wire::Unusable {
+                name: "bad".into(),
+                why: "bad: address is missing".into(),
+            }],
+            trouble: Some("the default model, bad, cannot be used".into()),
+        };
+        let n = sent.encode(&mut reply).unwrap();
+        reply.truncate(n);
+        let (mut link, _) = script([reply]);
+        let expected = Listing {
+            models: vec![],
+            unusable: vec![("bad".into(), "bad: address is missing".into())],
+            trouble: Some("the default model, bad, cannot be used".into()),
+        };
+        assert_eq!(list(&mut link), Ok(expected));
+    }
+
+    /// The [`Ask`] that is sent for `to`.
+    fn sent_for(to: To<'_>) -> Ask {
+        let (link, seen) = script([bare(TURN, OK), bare(ASK, OK)]);
+        ask(link, to, &question("why"), &Stop::new()).unwrap();
+        Ask::decode(&seen.sent()[1].0).unwrap()
+    }
+
+    fn told(place: &str, here: bool) -> Option<Announced> {
+        let place = place.into();
+        Some(Announced { place, here })
+    }
+
+    #[test]
+    fn an_announced_model_carries_its_place() {
+        let mac = Model {
+            name: "mac".into(),
+            place: Place::Another("My Mac".into()),
+            default: true,
+        };
+        let sent = sent_for(To::Announced(&mac));
+        assert_eq!(sent.model, "mac");
+        assert_eq!(sent.place, told("My Mac", false));
+        // The name alone says nothing of a place.
+        assert_eq!(sent_for(To::Named("mac")).place, None);
+    }
+
+    #[test]
+    fn a_model_on_this_computer_carries_its_name() {
+        let (mut link, _) = script([models(vec![wire::Model {
+            name: "small".into(),
+            place: "Sumi".into(),
+            here: true,
+            default: false,
+        }])]);
+        let listed = list(&mut link).unwrap().models;
+        assert_eq!(listed[0].place, Place::ThisComputer("Sumi".into()));
+        let sent = sent_for(To::Announced(&listed[0]));
+        assert_eq!(sent.place, told("Sumi", true));
+    }
+
+    #[test]
+    fn a_changed_place_is_an_error_of_its_own() {
+        let (link, seen) = script([bare(TURN, OK), bare(ASK, CHANGED)]);
+        let mac = Model {
+            name: "mac".into(),
+            place: Place::Another("My Mac".into()),
+            default: true,
+        };
+        let refused = ask(link, To::Announced(&mac), &question("why"), &Stop::new());
+        assert_eq!(refused.unwrap_err(), Error::PlaceChanged);
+        assert_eq!(seen.sent().len(), 2, "it is not asked again");
+        assert!(seen.closed());
+    }
+
+    /// The replies of a whole question: two turns, the ask, and two pieces.
+    fn whole() -> [Vec<u8>; 5] {
+        [
+            bare(TURN, OK),
+            bare(TURN, OK),
+            bare(ASK, OK),
+            piece(&wire::Piece::Text("a".into())),
+            piece(&wire::Piece::End { cut_short: false }),
+        ]
+    }
+
+    fn two_turns() -> Conversation {
+        let mut conversation = question("why");
+        conversation.system("be short");
+        conversation
+    }
+
+    /// What comes after a request, or after the open.
+    #[derive(Clone)]
+    enum Event {
+        /// This, before anybody has to wait for it.
+        Here(Vec<u8>),
+        /// This, after a wait.
+        Later(Vec<u8>),
+        /// The wait takes too long.
+        TimesOut,
+        /// The service closes its end.
+        Gone,
+        /// Nothing: the wait has no end.
+        Silent,
+    }
+
+    /// A system that behaves as invariants H3 and H6 say: a value names one channel ever, and
+    /// closing it ends every call on it. A stop can be set to come between any two steps.
+    #[derive(Clone, Default)]
+    struct Played(Arc<(Mutex<Table>, Condvar)>);
+
+    #[derive(Default)]
+    struct Table {
+        events: VecDeque<Event>,
+        /// How many channels were opened. The last one's value, too.
+        opened: u64,
+        open: HashSet<u64>,
+        sent: Vec<Vec<u8>>,
+        steps: usize,
+        stop: Option<(usize, Stop)>,
+        /// What was sent when the stop came, and whether something was still to be read.
+        stopped: Option<(usize, bool)>,
+        /// Whether an open or a call has not returned.
+        under_way: bool,
+        /// Whether a thread is in a wait without an end.
+        waits: bool,
+    }
+
+    impl Played {
+        fn new(events: impl IntoIterator<Item = Event>) -> Played {
+            let played = Played::default();
+            played.table().events.extend(events);
+            played
+        }
+
+        fn table(&self) -> MutexGuard<'_, Table> {
+            self.0.0.lock().unwrap()
+        }
+
+        /// A moment between two system calls.
+        fn step(&self) {
+            let mut table = self.table();
+            let at = table.steps;
+            table.steps += 1;
+            if let Some((_, stop)) = table.stop.take_if(|(when, _)| *when == at) {
+                let rest = table.under_way || !table.events.is_empty();
+                table.stopped = Some((table.sent.len(), rest));
+                drop(table);
+                stop.stop();
+            }
+        }
+
+        /// The table, if it still has `channel`.
+        fn with(&self, channel: u64) -> std::result::Result<MutexGuard<'_, Table>, Status> {
+            let table = self.table();
+            let open = table.open.contains(&channel);
+            open.then_some(table).ok_or(from_error(Kernel::BadHandle))
+        }
+
+        /// Reads the next message, as `ns::open_with` and `call` do it.
+        fn read(&self, channel: u64, waits_on: impl Fn(u64)) -> Reply {
+            let event = self.table().events.pop_front().unwrap_or(Event::Gone);
+            let mut waited = matches!(event, Event::Here(_));
+            loop {
+                self.step();
+                let table = self.with(channel)?;
+                if waited {
+                    let (Event::Here(message) | Event::Later(message)) = event else {
+                        return Err(from_error(Kernel::PeerClosed));
+                    };
+                    return Ok(message);
+                }
+                drop(table);
+                waits_on(channel);
+                self.step();
+                let result = self.wait(channel, &event);
+                self.step();
+                result?;
+                waited = true;
+            }
+        }
+
+        fn wait(&self, channel: u64, event: &Event) -> std::result::Result<(), Status> {
+            let mut table = self.with(channel)?;
+            match event {
+                Event::TimesOut => return Err(from_error(Kernel::TimedOut)),
+                Event::Silent => table.waits = true,
+                _ => return Ok(()),
+            }
+            self.0.1.notify_all();
+            while table.open.contains(&channel) {
+                table = self.0.1.wait(table).unwrap();
+            }
+            Err(from_error(Kernel::BadHandle))
+        }
+
+        /// The end of an open or a call. A stop can still come before the client has a result
+        /// that is good. One that is bad it has at once.
+        fn returns<T>(
+            &self,
+            result: std::result::Result<T, Status>,
+        ) -> std::result::Result<T, Status> {
+            self.table().under_way = false;
+            if result.is_ok() {
+                self.step();
+            }
+            result
+        }
+
+        /// Until a thread is in a wait without an end.
+        fn until_it_waits(&self) {
+            let waited = self
+                .0
+                .1
+                .wait_timeout_while(self.table(), LONG, |table| !table.waits);
+            assert!(!waited.unwrap().1.timed_out(), "nothing waits");
+        }
+
+        /// Asks two turns, and gives every piece or the error.
+        fn whole_question(&self, stop: &Stop) -> Vec<Result<Piece>> {
+            self.question(stop)
+                .map_or_else(|why| vec![Err(why)], |answer| answer.collect())
+        }
+
+        fn question(&self, stop: &Stop) -> Result<Answer> {
+            let link = Connection::open(self.clone(), stop)?;
+            ask(link, To::Default, &two_turns(), stop)
+        }
+    }
+
+    impl System for Played {
+        type Channel = u64;
+
+        fn open(&self, waits_on: impl Fn(u64)) -> std::result::Result<u64, Status> {
+            let mut table = self.table();
+            table.opened += 1;
+            table.under_way = true;
+            let channel = table.opened;
+            table.open.insert(channel);
+            drop(table);
+            let answer = self.read(channel, waits_on);
+            let status = answer.and_then(|reply| Ok(Header::decode(&reply)?.status));
+            let result = match status {
+                Ok(OK) => Ok(channel),
+                Ok(status) | Err(status) => {
+                    self.close(channel);
+                    Err(status)
+                }
+            };
+            self.returns(result)
+        }
+
+        fn call(&self, channel: u64, request: &mut [u8], _: Option<Duration>) -> Reply {
+            self.table().under_way = true;
+            self.step();
+            let written = self.with(channel).map(|mut table| {
+                table.sent.push(request.to_vec());
+            });
+            self.returns(written.and_then(|()| self.read(channel, |_| ())))
+        }
+
+        fn close(&self, channel: u64) {
+            self.step();
+            self.table().open.remove(&channel);
+            self.0.1.notify_all();
+        }
+    }
+
+    /// Longer than anything here takes, also on a busy computer.
+    const LONG: Duration = Duration::from_secs(10);
+
+    /// The open and then [`whole`].
+    fn course(event: fn(Vec<u8>) -> Event) -> Vec<Event> {
+        iter::once(bare(0, OK)).chain(whole()).map(event).collect()
+    }
+
+    /// The stop comes once between any two system calls of a question, whatever the calls give.
+    #[test]
+    fn a_stop_at_any_step_ends_the_question() {
+        let mut courses = vec![course(Event::Here), course(Event::Later)];
+        courses.push(vec![Event::Later(bare(0, NOT_FOUND))]);
+        for at in 0..=whole().len() {
+            for end in [Event::Gone, Event::TimesOut] {
+                let mut course = course(Event::Later);
+                course.truncate(at);
+                course.push(end);
+                courses.push(course);
+            }
+        }
+        for (course, events) in courses.into_iter().enumerate() {
+            let played = Played::new(events.clone());
+            let unstopped = played.whole_question(&Stop::new());
+            let steps = played.table().steps;
+            assert!(played.table().open.is_empty());
+            assert!(steps > 3, "{steps}");
+            for at in 0..steps {
+                let what = format!("course {course}, stopped at step {at} of {steps}");
+                let played = Played::new(events.clone());
+                let stop = Stop::new();
+                played.table().stop = Some((at, stop.clone()));
+                let mut read = played.whole_question(&stop);
+                let table = played.table();
+                let (sent, rest) = table.stopped.expect(&what);
+                assert_eq!(table.sent.len(), sent, "{what}: sent after it");
+                assert!(table.open.is_empty(), "{what}: left open");
+                assert_eq!(table.opened, 1, "{what}");
+                if rest || read != unstopped {
+                    assert_eq!(read.pop(), Some(Err(Error::Stopped)), "{what}");
+                    assert!(unstopped.starts_with(&read), "{what}: {read:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_every_wait() {
+        for at in 0..=whole().len() {
+            let mut events = course(Event::Later);
+            events[at] = Event::Silent;
+            let played = Played::new(events);
+            let stop = Stop::new();
+            let (done, result) = channel();
+            let (its, asked) = (stop.clone(), played.clone());
+            thread::spawn(move || done.send(asked.whole_question(&its)).unwrap());
+            played.until_it_waits();
+            stop.stop();
+            let read = result.recv_timeout(LONG).expect("it still waits");
+            assert_eq!(read.last(), Some(&Err(Error::Stopped)), "event {at}");
+            assert!(played.table().open.is_empty());
+        }
+    }
+
+    #[test]
+    fn stop_before_the_question_opens_nothing() {
+        let played = Played::new(course(Event::Later));
+        let stop = Stop::new();
+        stop.stop();
+        assert_eq!(played.whole_question(&stop), [Err(Error::Stopped)]);
+        assert_eq!(played.table().opened, 0);
+    }
+
+    #[test]
+    fn a_stop_closes_the_connection_that_nobody_reads() {
+        let played = Played::new(course(Event::Later));
+        let stop = Stop::new();
+        let mut answer = played.question(&stop).unwrap();
+        assert_eq!(answer.next(), Some(Ok(Piece::Text("a".into()))));
+        assert_eq!(played.table().open.len(), 1);
+        stop.stop();
+        assert!(played.table().open.is_empty());
+        assert_eq!(answer.next(), Some(Err(Error::Stopped)));
+        assert_eq!(answer.next(), None);
+    }
+
+    #[test]
+    fn an_old_stop_leaves_the_next_question_alone() {
+        let events = course(Event::Later);
+        let played = Played::new([events.clone(), events].concat());
+        let old = Stop::new();
+        let read = played.whole_question(&old);
+        let answer = played.question(&Stop::new()).unwrap();
+        old.stop();
+        old.clone().stop();
+        assert_eq!(played.table().open.len(), 1);
+        assert_eq!(answer.collect::<Vec<_>>(), read);
+        assert!(played.table().open.is_empty());
+    }
+
+    /// The question ends by itself at the same moment, on another thread.
+    #[test]
+    fn a_stop_and_a_drop_at_one_moment_close_once() {
+        for _ in 0..200 {
+            let played = Played::new(course(Event::Here));
+            let stop = Stop::new();
+            let answer = played.question(&stop).unwrap();
+            let both = Arc::new(Barrier::new(2));
+            let its = Arc::clone(&both);
+            let dropped = thread::spawn(move || {
+                its.wait();
+                drop(answer);
+            });
+            both.wait();
+            stop.stop();
+            dropped.join().unwrap();
+            assert!(played.table().open.is_empty());
+        }
+    }
+
     /// Before there is any connection, on every system.
     #[test]
     fn a_question_that_cannot_be_sent_is_refused_first() {
-        let ask = |model, text: &str| Service.ask(model, &question(text)).unwrap_err();
+        let ask = |to, text: &str| {
+            let refused = Service.ask(to, &question(text), &Stop::new());
+            refused.unwrap_err()
+        };
         let long = "a".repeat(Conversation::MAX_BYTES + 1);
-        assert_eq!(ask(None, &long), Error::TooLong);
+        assert_eq!(ask(To::Default, &long), Error::TooLong);
         let name = "n".repeat(NAME_MAX + 1);
-        assert_eq!(ask(Some(&name), "why"), Error::UnknownModel(name.clone()));
-        let empty = Service.ask(None, &Conversation::default()).unwrap_err();
-        assert_eq!(empty, Error::Empty);
+        assert_eq!(
+            ask(To::Named(&name), "why"),
+            Error::UnknownModel(name.clone())
+        );
+        let empty = Service.ask(To::Default, &Conversation::default(), &Stop::new());
+        assert_eq!(empty.unwrap_err(), Error::Empty);
+        let stop = Stop::new();
+        stop.stop();
+        let stopped = Service.ask(To::Default, &question("why"), &stop);
+        assert_eq!(stopped.unwrap_err(), Error::Stopped);
     }
 
     #[cfg(not(target_os = "sumi"))]
     #[test]
     fn another_system_has_no_service() {
         assert_eq!(Service.list(), Err(Error::NoService));
-        let refused = Service.ask(None, &question("why")).unwrap_err();
-        assert_eq!(refused, Error::NoService);
+        let refused = Service.ask(To::Default, &question("why"), &Stop::new());
+        assert_eq!(refused.unwrap_err(), Error::NoService);
     }
 }

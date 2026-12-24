@@ -160,9 +160,11 @@ pub(crate) fn wait_readable(h: Handle, deadline_ns: u64) -> Result<(), Error> {
     wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns).map(drop)
 }
 
-/// [`open_mode`], each wait for the answer `wait(client, deadline_ns)`'s: a supervisor that
-/// serves something itself while it waits (`supervise::Ctx::wait`) passes its own.
-pub(crate) fn open_with(
+/// [`open_mode`], each wait for the answer `wait(client, deadline_ns)`'s: for a supervisor that
+/// serves something itself while it waits (`supervise::Ctx::wait`), and for a program that ends
+/// the wait by closing `client` from another thread. If that happens as the answer comes, this
+/// can still return `client`, closed.
+pub fn open_with(
     dir: Handle,
     path: &str,
     flags: u32,

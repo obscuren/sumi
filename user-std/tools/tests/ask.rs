@@ -8,7 +8,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::rc::Rc;
 
 use sumi_ai::fake::Fake;
-use sumi_ai::{Answer, Conversation, Error, Model, Models, Piece, Place, Role};
+use sumi_ai::{Answer, Conversation, Error, Listing, Model, Models, Piece, Place, Role, Stop, To};
 use tools::ask::{Options, parse};
 use tools::specs::ASK;
 
@@ -44,7 +44,7 @@ fn mac() -> Fake {
         },
         Model {
             name: "small".into(),
-            place: Place::ThisComputer,
+            place: Place::ThisComputer("Sumi".into()),
             default: false,
         },
     ])
@@ -172,6 +172,42 @@ fn says_where_before_it_asks() {
     );
 }
 
+/// The question goes only where the line says: with the name goes the place that was shown.
+#[test]
+fn ask_passes_the_place_it_announced() {
+    let fake = mac().answers(vec![END]).answers(vec![END]);
+    ask(&fake, &words("hi"), None);
+    ask(&fake, &named("small"), Some(b"text"));
+    let another = Place::Another("My Mac".into());
+    let here = Place::ThisComputer("Sumi".into());
+    assert_eq!(fake.asked_places(), [Some(another), Some(here)]);
+}
+
+#[test]
+fn a_changed_place_sends_nothing_and_says_so() {
+    let fake = mac()
+        .answers(vec![Err(Error::PlaceChanged)])
+        .answers(vec![text("yes"), END]);
+    let (code, out, said) = ask(&fake, &words("hi"), None);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        said,
+        "ask: asking mac on another computer (My Mac)\n\
+         ask: the place of mac has changed; nothing was sent\n"
+    );
+    // Not tried again by itself: the person has not seen the new place.
+    assert_eq!(fake.asked().len(), 1);
+}
+
+#[test]
+fn ask_sends_only_the_words_and_the_input() {
+    let fake = mac().answers(vec![END]);
+    ask(&fake, &words("what failed"), Some(b"the log\n"));
+    let mut conversation = Conversation::default();
+    conversation.user("what failed\n\nthe log\n");
+    assert_eq!(fake.asked(), [conversation]);
+}
+
 /// Standard error that the models can read while `ask` writes it.
 #[derive(Clone, Default)]
 struct Said(Rc<RefCell<Vec<u8>>>);
@@ -200,13 +236,13 @@ struct Told {
 }
 
 impl Models for Told {
-    fn list(&self) -> sumi_ai::Result<Vec<Model>> {
+    fn list(&self) -> sumi_ai::Result<Listing> {
         self.fake.list()
     }
 
-    fn ask(&self, model: Option<&str>, conversation: &Conversation) -> sumi_ai::Result<Answer> {
+    fn ask(&self, to: To<'_>, conversation: &Conversation, stop: &Stop) -> sumi_ai::Result<Answer> {
         assert_eq!(self.said.text(), self.line, "asked before it was said");
-        self.fake.ask(model, conversation)
+        self.fake.ask(to, conversation, stop)
     }
 }
 
@@ -308,16 +344,22 @@ fn each_piece_is_shown_before_the_next_is_read() {
 
 #[test]
 fn a_question_for_a_model_not_listed_stays_here() {
+    // Nor does it go along with a place, since none was said.
+    let unsaid = |fake: &Fake| assert_eq!(fake.asked_places(), [None]);
     // The reason may come instead of an answer, or as its first piece.
     for error in [Error::Busy, Error::Failed("\"other\" has no url".into())] {
         let fake = mac().answers(vec![Err(error.clone())]);
         let (code, _, said) = ask(&fake, &named("other"), Some(b"secret"));
         assert_eq!((code, said), (1, format!("ask: {error}\n")));
         assert_eq!(asked(&fake), ["?"]);
+        assert_eq!(fake.asked_models(), [Some("other".into())]);
+        unsaid(&fake);
     }
     let fake = Fake::new().with_models(vec![]);
     ask(&fake, &words("secret"), None);
     assert_eq!(asked(&fake), ["?"]);
+    assert_eq!(fake.asked_models(), [None]);
+    unsaid(&fake);
 }
 
 /// Models whose list is out of date: whatever it leaves out, they answer.
@@ -344,16 +386,16 @@ struct Moved {
 }
 
 impl Models for Moved {
-    fn list(&self) -> sumi_ai::Result<Vec<Model>> {
+    fn list(&self) -> sumi_ai::Result<Listing> {
         let mut list = self.fake.list()?;
         if self.listed.replace(true) {
-            list[0].place = Place::Another("Elsewhere".into());
+            list.models[0].place = Place::Another("Elsewhere".into());
         }
         Ok(list)
     }
 
-    fn ask(&self, model: Option<&str>, conversation: &Conversation) -> sumi_ai::Result<Answer> {
-        self.fake.ask(model, conversation)
+    fn ask(&self, to: To<'_>, conversation: &Conversation, stop: &Stop) -> sumi_ai::Result<Answer> {
+        self.fake.ask(to, conversation, stop)
     }
 }
 
@@ -577,6 +619,35 @@ fn lists_models() {
 }
 
 #[test]
+fn the_list_shows_why_an_entry_cannot_be_used() {
+    let list = Options {
+        list: true,
+        ..words("")
+    };
+    let why = "bad: plain http is not allowed for this address";
+    let models = "mac  another computer (My Mac)  default\nsmall  this computer\n";
+    let fake = mac().with_unusable("bad", why);
+    let shown = (0, format!("{models}{why}\n"), String::new());
+    assert_eq!(ask(&fake, &list, None), shown);
+
+    // The default cannot be used: its reason, and that it is the default.
+    let trouble = "the default model, bad, cannot be used";
+    let fake = Fake::new()
+        .with_models(vec![])
+        .with_unusable("bad", why)
+        .with_trouble(trouble);
+    let shown = (0, format!("{why}\n{trouble}\n"), String::new());
+    assert_eq!(ask(&fake, &list, None), shown);
+
+    // The file as a whole.
+    let trouble = "the list of models cannot be read at line 1";
+    let fake = Fake::new().with_models(vec![]).with_trouble(trouble);
+    let shown = (0, format!("{trouble}\n"), String::new());
+    assert_eq!(ask(&fake, &list, None), shown);
+    assert!(fake.asked().is_empty());
+}
+
+#[test]
 fn nothing_to_ask_is_a_usage_error() {
     let fake = Fake::new();
     for piped in [None, Some(&b""[..]), Some(&b" \n"[..])] {
@@ -636,6 +707,11 @@ fn everything_from_outside_is_filtered_and_kept_to_its_line() {
         ask(&fake, &list, None).1,
         "a  b  another computer (a  b)  default\n"
     );
+    let unusable = Fake::new()
+        .with_models(vec![])
+        .with_unusable("a", odd)
+        .with_trouble(odd);
+    assert_eq!(ask(&unusable, &list, None).1, "a  b\na  b\n");
     let fake = fake.answers(vec![Err(Error::Failed(odd.into()))]);
     assert_eq!(
         ask(&fake, &words("hi"), None).2,

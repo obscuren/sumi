@@ -1,13 +1,14 @@
 //! `ask`: its command line, and its run over [`sumi_ai::Models`].
 //!
 //! A question can leave this computer, so where it goes is said before it is sent, and it is not
-//! sent if that cannot be said: the person's words go to no model that the list does not have.
+//! sent if that cannot be said: the person's words go to no model that the list does not have, and
+//! to no other place than the one that was said.
 //! Everything that comes from outside (the answer, the reasons, the names) is filtered before it
 //! reaches the terminal; what goes to the model is not.
 
 use std::io::{self, ErrorKind, Read, Write};
 
-use sumi_ai::{Conversation, Error, Model, Models, Piece};
+use sumi_ai::{Conversation, Error, Listing, Models, Piece, Stop, To};
 use sumi_proto::llm::is_unseen;
 
 use crate::specs::ASK;
@@ -98,7 +99,7 @@ pub fn run(
             Err(e) => return failed(&e, &mut say),
         };
     }
-    let found = list.iter().find(|m| match &options.model {
+    let found = list.models.iter().find(|m| match &options.model {
         Some(name) => m.name == *name,
         None => m.default,
     });
@@ -124,9 +125,16 @@ pub fn run(
     let mut say = |line: String| drop(writeln!(said, "{line}"));
     let mut conversation = Conversation::default();
     conversation.user(question.text);
-    // By its name, so that the question goes where the line above says.
-    match models.ask(Some(&model.name), &conversation) {
+    // With its place, so that the question goes where the line above says or nowhere. Nothing here
+    // stops it: Ctrl+C ends the program.
+    match models.ask(To::Announced(model), &conversation, &Stop::new()) {
         Ok(answer) => print_answer(answer, stdout, &mut say),
+        Err(Error::PlaceChanged) => {
+            say(format!(
+                "ask: the place of {name} has changed; nothing was sent"
+            ));
+            1
+        }
         Err(e) => failed(&e, &mut say),
     }
 }
@@ -138,7 +146,11 @@ fn why_not(models: &impl Models, model: Option<&str>, say: &mut impl FnMut(Strin
     conversation.user(STAND_IN);
     // The answer is dropped with its first piece, which stops the model.
     match models
-        .ask(model, &conversation)
+        .ask(
+            model.map_or(To::Default, To::Named),
+            &conversation,
+            &Stop::new(),
+        )
         .map(|mut answer| answer.next())
     {
         Err(e) | Ok(Some(Err(e))) => failed(&e, say),
@@ -216,13 +228,18 @@ fn print_answer(
     failed(&Error::Gone, say)
 }
 
-/// `-l`: a model a line.
-fn print_list(list: &[Model], stdout: &mut impl Write, say: &mut impl FnMut(String)) -> u8 {
-    for model in list {
+/// `-l`: a line for each model, then one for each entry that cannot be asked, then what else is
+/// wrong with the list. The reasons are the service's and say what they are about.
+fn print_list(list: &Listing, stdout: &mut impl Write, say: &mut impl FnMut(String)) -> u8 {
+    let models = list.models.iter().map(|model| {
         let place = model.place.to_string();
         let default = if model.default { "  default" } else { "" };
-        let line = format!("{}  {}{default}\n", one_line(&model.name), one_line(&place));
-        if let Err(e) = put(stdout, &line) {
+        format!("{}  {}{default}", one_line(&model.name), one_line(&place))
+    });
+    let reasons = list.unusable.iter().map(|(_, why)| why);
+    let reasons = reasons.chain(&list.trouble).map(|why| one_line(why));
+    for line in models.chain(reasons) {
+        if let Err(e) = put(stdout, &(line + "\n")) {
             return unwritten(&e, say);
         }
     }

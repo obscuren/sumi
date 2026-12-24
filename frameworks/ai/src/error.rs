@@ -17,9 +17,16 @@ pub enum Error {
     UnknownModel(String),
     /// Too much is being asked, by this user or by all together. It passes by waiting.
     ///
-    /// The program's own earlier question counts: one whose [`Answer`](crate::Answer) it still
-    /// holds, and for a moment one that it just dropped.
+    /// The program's own questions count: a user has two answers at a time, and one whose
+    /// [`Answer`](crate::Answer) is still held is among them. Several that were stopped or dropped
+    /// shortly before can count too, until the service is done with them.
     Busy,
+    /// The model is not at the place that the person was told
+    /// ([`To::Announced`](crate::To::Announced)). No model got anything of the question. Ask for
+    /// the models again, and show the new place before you ask once more.
+    PlaceChanged,
+    /// The program stopped the question, with [`Stop`](crate::Stop).
+    Stopped,
     /// The conversation has no turns.
     Empty,
     /// The conversation is longer than [`Conversation::MAX_BYTES`] or has too many turns.
@@ -39,6 +46,10 @@ impl fmt::Display for Error {
             Error::NoModel => f.write_str("there is no default model"),
             Error::UnknownModel(name) => write!(f, "there is no model called \"{name}\""),
             Error::Busy => f.write_str("the model service is busy; try again in a moment"),
+            Error::PlaceChanged => {
+                f.write_str("the place of the model has changed; nothing was sent")
+            }
+            Error::Stopped => f.write_str("the question was stopped"),
             Error::Empty => f.write_str("there is no question"),
             Error::TooLong => f.write_str("the conversation is too long"),
             Error::Failed(why) => f.write_str(why),

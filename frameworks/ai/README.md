@@ -27,12 +27,18 @@ it. `frameworks/Cargo.toml` says why.)
 Then ask:
 
 ```rust
-use sumi_ai::{Conversation, Models, Piece};
+use sumi_ai::{Conversation, Error, Models, Piece, Stop, To};
 
-fn ask(models: &impl Models, question: &str) -> sumi_ai::Result<()> {
+fn ask(models: &impl Models, question: &str, stop: &Stop) -> sumi_ai::Result<()> {
+    // Say where the question goes, and then send it there or nowhere.
+    let list = models.list()?;
+    let model = list.models.iter().find(|model| model.default);
+    let model = model.ok_or(Error::NoModel)?;
+    println!("Asking {} on {}.", model.name, model.place);
+
     let mut conversation = Conversation::default();
     conversation.user(question);
-    for piece in models.ask(None, &conversation)? {
+    for piece in models.ask(To::Announced(model), &conversation, stop)? {
         match piece? {
             Piece::Text(text) => print!("{text}"),
             Piece::End { cut_short } => println!("{}", if cut_short { " [cut short]" } else { "" }),
@@ -48,31 +54,42 @@ In the program, `models` is `&sumi_ai::Service`. In its tests it is a `sumi_ai::
 
 ```rust
 use sumi_ai::fake::Fake;
-use sumi_ai::{Conversation, Error, Models, Piece};
+use sumi_ai::{Conversation, Error, Models, Piece, Stop, To};
 
 let models = Fake::new()
     .answers(vec![Ok(Piece::Text("Hello.".into())), Ok(Piece::End { cut_short: false })])
     .answers(vec![Err(Error::Busy)]);
 let mut conversation = Conversation::default();
 conversation.user("Say hello.");
-assert_eq!(models.ask(None, &conversation).unwrap().count(), 2);
-assert_eq!(models.ask(None, &conversation).unwrap_err(), Error::Busy);
+assert_eq!(models.ask(To::Default, &conversation, &Stop::new()).unwrap().count(), 2);
+assert_eq!(models.ask(To::Default, &conversation, &Stop::new()).unwrap_err(), Error::Busy);
 assert_eq!(models.asked().len(), 2);
 ```
 
 Things to know:
 
 - **A question can leave this computer.** `Models::list` says where each model runs. Tell the
-  person before you ask.
+  person before you ask, and ask with `To::Announced`. The administrator's list can change in between.
+  If the model is at another place by then, that is `Error::PlaceChanged`, and no model got the
+  question. `To::Default` and `To::Named` go wherever the model is.
+- **`list` also says what does not work.** `Listing::unusable` has the entries that cannot be asked, and
+  `Listing::trouble` what is wrong with the list or its default. Show the reasons as they are. They
+  say what they are about.
 - **The text comes from a model.** Treat it as input from outside. A terminal program must take out
   the control characters.
-- **Drop the `Answer` to cancel.** That closes the connection.
-- **Reading waits**, for minutes if the model thinks that long. A program with a window reads on
-  another thread. An `Answer` can be sent to one. While a read waits, another thread cannot end it yet. A
-  way to do that has to come before the first program with a Stop button. A command needs none:
-  Ctrl+C ends the program, and that closes the connection.
-- **One answer at a time.** `Error::Busy` can come from the program's own earlier question: its
-  `Answer` is still held, or was dropped a moment ago and the service is not done with it. `Fake` allows two at once.
+- **Reading waits**, for minutes if the model thinks that long. A program with a window asks and reads
+  on another thread. An `Answer` can also be sent to one.
+- **`Stop` ends a question from any thread.** Make a new one for each question and keep a clone for
+  the button. The connection closes at once, whether a thread waits or not, and that cancels the
+  question. The thread that asks or reads gets `Error::Stopped`. A stop after the end does nothing.
+  One wait it cannot end: `ask` first opens the program's view, and if `nsd` hangs that takes as long
+  as it does.
+- **Dropping the `Answer` cancels too.** A command needs nothing else: Ctrl+C ends the program, and
+  that closes the connection. It gives `&Stop::new()`.
+- **Two answers at a time** for each user, over all programs, and four on the whole computer. More
+  is `Error::Busy`. After a stop or a drop the next question can be asked at once, if one of the four
+  places is free. After several, one soon after the other, `Busy` can come until the service is done
+  with them. `Fake` has no such limit: script an `Error::Busy`.
 - **Nothing is remembered.** The whole conversation goes with every question. `shorten` drops the
   oldest turns when it gets too long and says how many went, so that you can tell the person.
 
@@ -80,7 +97,8 @@ Things to know:
 
 | Module | Has |
 | --- | --- |
-| `lib.rs` | `Models`, `Model`, `Place`, `Answer`, `Piece`, and the checks before a question is sent |
+| `lib.rs` | `Models`, `Listing`, `Model`, `Place`, `To`, `Answer`, `Piece`, and the checks before a question is sent |
+| `stop.rs` | `Stop`, and what it closes |
 | `conversation.rs` | The turns, their limits, `shorten` |
 | `service.rs` | `Service`: the client of `/svc/llm` |
 | `fake.rs` | `Fake`: answers from a script |
@@ -91,14 +109,22 @@ then the name of the model. After that every step of the `Answer` asks the servi
 a slow program holds back the model and nothing piles up. The messages and their order are in
 `crates/sumi-proto/src/llm.rs`.
 
-Only opening the connection, one call on it and closing it need Sumi. They are in the `platform` module
-of `service.rs`. The rest is the same on every system, and the host tests cover it:
+A `Stop` has a flag and a list of what its questions have open, under one lock. Stopping takes the
+channel out of the list and closes it. A question that ends does the same, so one of the two closes
+it and never both. The kernel does the rest ([H3 and H6](../../docs/invariants.md)): closing a handle
+ends every wait through it, and its value never names anything again. So a thread that still uses it
+gets an error, which becomes `Error::Stopped`, and cannot reach the channel of another question.
+
+Only opening a channel, one call on it and closing it need Sumi. They are in the `platform` module of
+`service.rs`. The rest is the same on every system, and the host tests cover it, with a stop between
+any two system calls:
 
 ```sh
 cargo test --manifest-path frameworks/Cargo.toml -p sumi-ai
 ```
 
-Not covered by them: the system calls in `platform`. They are tried in a guest once the service exists.
+Not covered by them: the system calls in `platform`, and so a `Stop` that ends a real wait. Only a guest
+can try those.
 
 ## Admission checklist
 

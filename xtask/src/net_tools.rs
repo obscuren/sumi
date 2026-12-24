@@ -403,7 +403,7 @@ const BOX: Step<'static> = Step::Expect {
 /// 10. `ask`, through `llmd`, of `llmfake`: whole answers, one whose letters are cut in two, a
 ///    piped question, an answer that breaks off, a server with a bad certificate, an address that
 ///    may not be used, and a view without `/svc/llm`. Ctrl+C on an answer without an end, between
-///    its lines and in a silence, frees the user's place for the next question. A question that the
+///    its lines and in a silence, frees its place for the next question. A question that the
 ///    server refuses before it has read it gets the refusal. A model whose name `llmd` first has to
 ///    ask for answers like any other.
 pub const FUDE: &[Step] = &[
@@ -1503,7 +1503,7 @@ mod tests {
     }
 
     /// After Ctrl+C the next question is typed only when the server has seen `llmd` leave and
-    /// `llmd` has said that the answer ended, which it does as it frees the user's place. Both
+    /// `llmd` has said that the answer ended, which it does as it frees the place. Both
     /// have [`FREED_S`], so a place that is freed late fails there: the time that typing takes
     /// cannot hide it. The question after it then gets its answer, and no `BUSY`.
     #[test]
