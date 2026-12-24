@@ -13,6 +13,7 @@ sources:
   - user-std/sumi-exchange/src/association.rs
   - user-std/sumi-ui/src/semantics.rs
   - user-std/sumi-ui/src/command.rs
+  - user-std/sumi-ui/src/edit.rs
   - user-std/kami/src/describe.rs
 ---
 
@@ -58,7 +59,12 @@ with a control character is refused too.
 
 Kami shows the beginning and `…` of a label or a row over 1024 bytes, and `�` for control
 characters and marks for the direction of text. The description has the same text. So for these
-nothing counts as cut. A field holds at most 4096 bytes.
+nothing counts as cut.
+
+A field holds a text of any length, and the description has it as it is, without `�`. Of one over
+4096 bytes it gives the beginning, and `more` says how many bytes are missing. A field that cannot
+show all of its text is `read only`. That can also be a text of fewer than 4096 bytes, as a control
+character takes three bytes on the screen.
 
 **Keys.** A row, a drawn part and a selected item also have a `key`: the number that the app
 gave it, of 64 bits. It is given whole, and nothing in it is cut or hidden. [The printed

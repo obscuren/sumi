@@ -1384,7 +1384,8 @@ once: **convention**, and Kami has no view for a table yet.
 A button or another element is safe only within one batch. That is the
 input that Kami takes in before it draws again. A press is for the element
 that was at the point before the first input of the batch, wherever it is
-by then, or for nothing if it is gone. Without a key, another element with
+by then, or for nothing if it is gone or behind a dialog that has opened
+since (D7p). Without a key, another element with
 the same place, kind and label counts as the same one. In a later batch a
 press is for what is at the point by then, also while the new picture is
 not on screen yet. That can take long if there is no memory for the
@@ -1405,7 +1406,8 @@ beside it, the run loop user-std/kami/src/runtime.rs that calls `picture`,
 `a_click_in_a_table_is_for_the_row_at_the_press`; in `kami`
 `a_refused_picture_is_not_what_the_person_saw`,
 `a_click_is_for_the_element_that_was_seen`,
-`a_press_on_what_has_gone_does_nothing` and
+`a_press_on_what_has_gone_does_nothing`,
+`what_is_not_there_at_the_press_is_not_held` and
 `fast_input_does_the_same_as_slow_input`. **tested**; no test runs
 the lines of the run loop that pass on what became of a picture.
 
@@ -1458,8 +1460,8 @@ another console is in front. In the applications check the main window of an
 installed Kami app gets no memory for a bigger picture. It gets the memory
 back without an event, and the picture comes. **tested**, with gaps: no boot
 shows this for a Kami window beside the main one, or for a Kami program
-without a broker that uses `on_background`. No test refuses memory to a C
-program or to a part of the shell.
+without a broker. No test refuses memory to a C program or to a part of
+the shell.
 
 **D7o. A title cannot break the frame.**
 A program chooses the title of its window, and `windowd` draws it in the
@@ -1481,6 +1483,56 @@ user-std/kami/src/view.rs.
 `title_updates_are_negotiated_and_bounded` (`sumi-proto`) refuses such a
 `SetTitle`.
 **tested**.
+
+**D7p. An open `Dialog` has all input of its Kami window.**
+As long as a `Dialog` is in a window, no click, wheel, key, shortcut,
+command or dropped text reaches what is outside it, also not from the batch
+of input that opens it. Of several dialogs the last one in the window has
+the input. One exception: if typing in a field opens the dialog, letters of
+the same batch still go to that field. While one is open in the main
+window, the app gets no file: not from Super+O, not one picked before the
+dialog opened, and not one that the desktop brings. The file that the app
+was started to open does come, as that is before the first window.
+It does not hold back what is not input for an element: Super+S, a request
+to close, and a call of an exported action reach the app. The description
+of the window says `disabled` of what is behind, and `not possible now` of
+an exported command that only something behind takes. The other windows of
+the app work as before.
+*Why:* a person answers a question about what the window shows. If a quick
+click or another file changed that meanwhile, the answer would be for
+something else.
+*Where:* `Tree::modal`, `active`, `under` and `traverse`
+user-std/sumi-ui/src/lib.rs; `Scene::open_dialog` user-std/kami/src/lib.rs;
+`Scene::there` seen.rs and `Scene::button` and `invoke` menu.rs beside it;
+`Scene::takes_document` runtime.rs and `Target::current` runtime/drag.rs
+beside it.
+*Checked by:* the tests in user-std/kami/src/runtime/batches/dialogs.rs,
+such as `no_click_gets_behind_a_dialog`,
+`the_wheel_and_the_keys_stay_in_the_dialog`,
+`a_dropped_text_does_not_get_behind_a_dialog`,
+`no_other_document_comes_while_a_dialog_is_open` and
+`what_a_dialog_takes_is_possible_whatever_is_selected_behind_it`; and
+`fast_input_does_the_same_as_slow_input`. **tested** on the host. No test
+runs the three places of the run loop that ask `takes_document`, and no app
+has a `Dialog` yet, so no boot shows one.
+
+**D7q. A field does not change a text that it cannot show whole.**
+A Kami field takes every text from its app and keeps it as it is. Only what
+it draws differs: U+FFFD for control characters and marks for the direction
+of text, and the beginning with `…` if that would be more than 4096 bytes.
+A field that shows `…` is read-only, for keys, paste, undo and `on_text`.
+Copy gives the text itself. A selected text with a control character is not
+cut, as the field would refuse it in a paste.
+*Why:* a name or a note can come from anywhere. It must not end the app,
+and the app must not get back less than it gave without anybody seeing it.
+*Where:* `Field` and `Tree::is_cut` user-std/sumi-ui/src/edit.rs;
+`Controls::add` user-std/kami/src/lib.rs; `Scene::may_cut` menu.rs beside
+it, which `Responder::new` runtime.rs beside it asks too.
+*Checked by:* `a_field_takes_every_text_and_changes_none`,
+`a_field_with_odd_characters_is_edited_like_any_other` and
+`the_rest_of_a_cut_text_is_selected_as_one_letter` (`sumi-ui`);
+`a_field_keeps_what_it_cannot_show` and
+`what_a_field_cannot_take_back_is_not_cut` (`kami`). **tested**
 
 **D8. Only `logind` sets a screen's mark or user, through its ticket on the marks connection, and `dispd` shows `■ admin` itself while its admin box is up; a console never can.**
 `dispd` decides what a connection may do by how it was opened (N10, as D6): an open of `""` on its `outgoing` (`/svc/display`) is a screen connection, which may attach one screen and send its damage; `SetMark` and `SetUser` there are `AccessDenied` (`from_error(Error::AccessDenied)`, ruling H4). The marks node is a `NODE` open of `marks` on `outgoing`, which only its supervisor can send (N8); `init` binds it at `/admin/display/marks`, and only an open of `""` on it is a marks connection. Any other open is `NOT_FOUND`. On the marks connection `SetMark { ticket, mark }` and `SetUser { ticket, name }` name a screen by its ticket: 16 bytes from `random_get`, new each time a screen attaches and given only to its program in `Attached`; a ticket no attached screen has is `NOT_FOUND`, and a screen's ticket, mark and user end with its connection. The status row shows the mark (`■ login`, `■ admin`) and user of the screen in front, and nothing else sets them. On the desktop screen (F6), while the login gate holds it, `dispd`'s login-screen bar takes the status row's place and shows `■ login` by the same `State::mark` (phase 9.11 K1, V03-1). No view in any shipped or test configuration keeps `/admin/display/marks` but `logind`'s (plan 7d Task 4) and the consoles boot's `termtest`, its stand-in; `privd` does not keep it (plan 7d Task 5, a departure from the brief's view, for least authority): while `dispd`'s admin box (A7) is shown on a screen, `dispd` itself shows `■ admin` there (`screen N mark admin`) and puts the screen's own mark back when the last box closes; a console hands its ticket only to `/admin/login`, with its session (`AttachConsole`). `logind` sets `login` while a console's login dialogue runs, `none` when a session starts, the screen's user to the user logged in (`dispd` logs `screen N user NAME`), and clears the user when the session ends; it sends them on a marks connection it opens without waiting (a pipelined open), so a slow or restarting `dispd` never stalls a dialogue. Departure from the spec (ruling H24): spec §6.2 point 7 asks for a handle that names the screen and that the console can only pass on; the kernel gives no way to tell which object a handle passed back names, so the ticket is bytes. The property holds: a console has no marks connection, so it cannot use its own ticket, and nobody can name another screen without its 128 random bits. A ticket is new at every attach, so after a `dispd` restart the holder's ticket names no screen and the screen's mark is lost until the holder learns the new ticket: since plan 7d Task 4 (ruling K20) a console that attaches again sends `Reticket { console, old, new }` to `/admin/login` (`consoled` logs `new ticket handed to /admin/login`), and `logind` takes the new ticket on any `/admin/login` connection (a reticket comes on a fresh one) only with the console's old ticket, 128 secret bits only that console and `logind` know, then sets the mark and user again (task 4 review M1). Each login dialogue sets the screen's user to none when it starts, so after a `logind` restart the row no longer names the user of a session that is gone (final review M1).

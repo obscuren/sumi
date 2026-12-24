@@ -411,6 +411,8 @@ impl Scene {
             };
             Some(self.context().state(spec, Origin::Context(id), &router))
         };
+        // What is selected behind an open dialog is still told, but no command is for that now.
+        let subject = subject.filter(|id| self.tree.active(*id));
         let mut all = BTreeMap::new();
         // Those that what is selected does not decide on.
         let mut open = BTreeSet::new();

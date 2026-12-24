@@ -78,6 +78,8 @@ three numbers in `Surface` say which window is meant. In a test any numbers but 
   each drawn part and of each selected item. The printed text does not show them, but the
   reader gets them. **Do not use a number there that is itself private.** The `.key(...)` of a
   view is not given.
+- What cannot be used now, because a [`Dialog`](clicks-and-keys.md#ask-in-a-dialog) is open: all
+  behind it is `disabled`.
 
 So give each field, list, drawing and progress a `.label(...)`. For a reader the text beside
 a field is just another text.
@@ -287,6 +289,10 @@ of `on_command`, in this order:
    first one that takes the command decides, also if it says no.
 2. If none of these takes it, all other views that do. One yes is enough.
 3. If no view takes it, it counts as possible.
+
+While a `Dialog` is open, a command that only something behind it takes is not possible. If the
+selection is behind it, the first step is left out. This is only told. A call of the action still
+runs in your app.
 
 A private part and a `Password` are never asked. So a command that only a private part takes
 counts as possible. The closures are called often, so keep them short and without side

@@ -256,10 +256,14 @@ Put what may not fit in a `Scroll`, or rows of text in a `FileTree`. `Split::at`
 keeps the place of a divider in your app. See
 [Scroll, and show thousands of elements](developers/kami/long-windows.md).
 
-Check a text before your app puts it in the state of a field. A control
-character, even a tab, or more than 4096 bytes ends the app, or closes the
-window if it is one beside the main one. See
+A field takes every text that your app gives it. It shows `�` for control
+characters. Of more than 4096 bytes it shows the beginning and is
+read-only. See
 [Limits that remain](developers/kami/long-windows.md#limits-that-remain).
+
+Put a question in a `Dialog`. As long as it is in the window, nothing
+behind it can be used. See
+[Ask in a `Dialog`](developers/kami/clicks-and-keys.md#ask-in-a-dialog).
 
 Several clicks and keys can come before the next picture. Give a `.key(...)`
 to each row that stands for something and to each prompt, and ask before
@@ -312,6 +316,8 @@ For a file open, declare accepted types under `[files]` and register
 `App::on_document`. The [Edit implementation](../apps/Edit/src/main.rs)
 validates the supplied selection and updates the same model the window
 renders. The handler may reject the request before the first paint.
+While a `Dialog` is open in the main window, no file comes, except the
+one that the app was started to open.
 
 ### Exchange text between primary windows
 

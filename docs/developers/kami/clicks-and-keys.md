@@ -14,6 +14,7 @@ sources:
   - user-std/kami/src/lib.rs
   - user-std/kami/src/view.rs
   - user-std/kami/src/runtime/batches.rs
+  - user-std/kami/src/runtime/batches/dialogs.rs
   - user-std/kami/src/runtime/drag.rs
   - user-std/sumi/src/clipboard.rs
   - user-std/sumi/src/clipboard/drag.rs
@@ -46,7 +47,8 @@ Two things work otherwise:
 
 - **Letters while a field opens.** If your app opens another field while somebody types, such as
   the second box of a code, letters that come before the next picture can still go to the first
-  field. So use one field for the whole code.
+  field. So use one field for the whole code. The same goes for a `Dialog` that opens because of
+  what somebody types.
 - **A paste.** What is typed after Super+V does not wait for the text. If a key or a click comes
   before it, the paste is lost. See [What Kami drops](#what-kami-drops).
 
@@ -118,7 +120,8 @@ Without `.key(number)` this test fails: only order 1044 is left.
 A second **Return** can come before the person has seen your next prompt. It presses what has the
 focus there. A second click can come just as fast, or a little later. So do three things:
 
-1. **Give the focus to the button that does no harm.**
+1. **Give the focus to the button that does no harm.** In a `Dialog` put it first, or give it
+   `.autofocus(true)`.
 2. **Give each prompt a key of its own.** Otherwise the next prompt is the same one for Kami, and
    the focus stays where it was, maybe on "Discard".
 3. **Do not put the button that destroys at the same place in the next prompt**, or where the one
@@ -165,8 +168,109 @@ is at the same place each time, so an ordinary double click on it discards both 
 files, ask once for all of them, such as "Discard 2 files?", or show the next prompt at another
 place.
 
-A `Dialog` only groups what is in it. It does not hold back clicks and keys for what is around it.
-While a question is open, show nothing else that must not be used, or let its handlers do nothing.
+### Ask in a `Dialog`
+
+If the rest of the window stays in view, put the question in a `Dialog`. As long as it is in the
+window, nothing behind it can be used:
+
+```rust
+use kami::prelude::*;
+
+fn orders_that_ask(open: State<Vec<u64>>, asks: State<Option<u64>>) -> Scene {
+    Scene::new(move |_| {
+        let row = |number: u64| {
+            let asks = asks.clone();
+            let delete = Button::new("Delete", move || asks.set(Some(number)));
+            Row::new((Text::new(format!("Order {number}")), delete.key(1)))
+                .grow(0)
+                .key(number)
+        };
+        let rows = Scroll::new(open.get().into_iter().map(row).collect::<Vec<_>>());
+        let mut all = vec![rows];
+        if let Some(number) = asks.get() {
+            let (left, done, keep) = (open.clone(), asks.clone(), asks.clone());
+            let delete = move || {
+                let others = left.get().into_iter().filter(|n| *n != number);
+                left.set(others.collect());
+                done.set(None)
+            };
+            let answers = Row::new((
+                Button::new("Keep", move || keep.set(None)),
+                Text::new("").grow(1),
+                // Not where a row has its button.
+                Button::new("Delete it", delete),
+            ));
+            let ask = Dialog::new((Text::new(format!("Delete order {number}?")), answers));
+            all.push(ask.label("Delete").key(number).grow(0))
+        }
+        Column::new(all)
+    })
+}
+
+#[test]
+fn a_double_click_and_return_delete_nothing() {
+    // Ten orders fit in the window. The dialog opens over the lower ones.
+    for number in 1041..=1050 {
+        // All before the next picture, and with a picture after each.
+        for slow in [false, true] {
+            let (open, asks) = (State::new((1041..=1060).collect()), State::new(None));
+            let mut scene = orders_that_ask(open.clone(), asks.clone());
+            scene.update(400, 300, 1).unwrap();
+            let place = |key| scene.tree().bounds(scene.id(key).unwrap()).unwrap();
+            let (x, y) = (place(1).x + 5, place(number).y + 5);
+            for down in [true, false, true, false] {
+                scene.pointer(x, y, false, down).unwrap();
+                if slow {
+                    scene.update(400, 300, 1).unwrap();
+                }
+            }
+            assert_eq!(asks.get(), Some(number));
+            scene.key(0x28, 0, false); // Return, for "Keep"
+            assert_eq!((open.get().len(), asks.get()), (20, None));
+        }
+    }
+}
+```
+
+**What you do yourself:**
+
+- Close it. No key does that, not even Escape. Leave the `Dialog` out of the window.
+- Keep in the state what the question is about, here the number, and not "what is selected". An
+  exported action or your own background work can change that while the dialog is open.
+- Give it room. It stands in the layout like a `Column` and does not float. Below the edge of a
+  small window it still has all the input, but nobody sees it. So put it below a `Scroll` with the
+  rest, as here, and give it `.grow(0)`. Not inside that `Scroll`: the wheel and **Page Down** do
+  not move it while the dialog is open.
+- Mind where it opens. It can come up under the pointer, and then a second click that comes after
+  its picture is for what is there. So the third rule above holds here too. Here "Delete it" is at
+  the right, where no row has a button.
+
+`.label("Delete")` is the name of the dialog for a reader. It is not shown.
+
+**What it holds back.** No click, wheel, key, shortcut or command reaches what is behind, and no
+text that is dropped on the window. This is so at once, also for clicks and keys that come before
+the first picture of the dialog, except for letters that somebody is typing in a field, [see
+above](#what-you-can-rely-on). A dialog that wants a shortcut, such as Ctrl+S, takes the command
+itself with `.on_command(...)`.
+
+**The focus** goes to the element in it with `.autofocus(true)`, or else to the first one that takes
+it. When the dialog is gone, the focus goes back to where it was, if that is still there.
+`Scene::focus` on something behind it returns an error.
+
+**Several dialogs.** The last one in the window has the input. Each window is on its own: a dialog
+does not hold back the other windows of your app.
+
+**Files do not come either** while a dialog is open in the main window. Super+O does nothing, and a
+file that the desktop brings is refused. If the person was already picking a file when the dialog
+opened, that file is dropped, and neither the person nor your app is told. The file that your app
+was started to open does come: Kami gives it to `on_document` before it makes the first window.
+
+**What still works:**
+
+- Super+S. It calls `App::on_export`, so that your app can save as an answer to its own question.
+  Return `None` there if it should not.
+- Closing the window and logging out. They ask `App::can_close` or `App::on_close`.
+- A call of an exported action. It runs in your app, whatever the window shows.
 
 ## What Kami drops
 

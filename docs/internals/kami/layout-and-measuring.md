@@ -145,8 +145,9 @@ flowchart TD
     C --> D["the dragged places of splits"]
     D --> E["adopt: sizes and places"]
     E --> F["retain_secret: typed passwords"]
-    F --> G["layout: measure, then arrange"]
-    G --> H["autofocus, scroll it into view,<br/>layout again"]
+    F --> M["open_dialog: which dialog has the input,<br/>the focus back from one that is gone"]
+    M --> G["layout: measure, then arrange"]
+    G --> H["autofocus, or the first element of a dialog:<br/>scroll it into view, layout again"]
     H --> I["the new tree replaces the old"]
 ```
 
@@ -176,6 +177,13 @@ A label, or a row of a list, can be the name of a file or of a customer, and hol
 `one_line` in `texts.rs` makes a text of it that can be drawn on one line, when the element gets
 it. Control characters and marks for the direction of text become `�`. Of more than 1,024 bytes
 the end is left out, with `…` in its place. Measuring, painting and describing all use that text.
+
+A field keeps its text whole (`Field` in `edit.rs`), as what it holds goes back to the app. Only
+`Field::display` makes the text that is drawn: the same characters become `�`, and of more than
+4,096 bytes *as drawn* the end is left out, with `…` in its place. Such a field refuses each change
+(`Field::apply`), and Kami makes it read-only (`Tree::is_cut`, asked in `Controls::add`). Without
+that, the app could get back a text that nobody saw whole. For the caret the `…` is one letter, and
+stands for all the rest (`Field::stops`). So a selection to the end has the whole rest.
 
 A list that may grow asks for the width of its longest row, but for no more than four times the
 height of a line. Then it gets its share of what is left. Otherwise one long name would push away
@@ -230,10 +238,10 @@ press costs now.
 
 ## Failure
 
-- **An error in the views.** Two children with the same key, two rows with the same id, too many
-  levels, or a state with a text that a field cannot hold: `update` returns an error, the old
-  tree stays, and `App::run` ends with it. A window beside the main one is only closed. A label
-  or the text of a row never does this (`a_text_from_outside_never_ends_the_app`).
+- **An error in the views.** Two children with the same key, two rows with the same id, or too many
+  levels: `update` returns an error, the old tree stays, and `App::run` ends with it. A window
+  beside the main one is only closed. The text of a label, a row or a field never does this
+  (`a_text_from_outside_never_ends_the_app`, `a_field_keeps_what_it_cannot_show`).
 - **A window with no room.** An element that gets no room has an empty place. It is not
   drawn and cannot be pressed.
 - **A forgotten comparison.** If somebody adds a field to `Node` that layout reads, and not
@@ -252,6 +260,7 @@ press costs now.
 | Texts that are gone take no memory | `Texts::prune` | `texts_that_went_away_are_dropped` |
 | What is out of view is not looked at for a press or a picture | `in_view` | `many_children_of_one_area_are_not_looked_at` |
 | A label or a row from outside can always be shown | `one_line` | `every_text_on_one_line_can_be_shown`, `a_text_from_outside_never_ends_the_app` |
+| A field takes every text, and nobody changes one that it cannot show whole | `Field::apply`, `Field::display`, `Tree::is_cut` | `a_field_takes_every_text_and_changes_none`, `a_field_keeps_what_it_cannot_show`, `the_rest_of_a_cut_text_is_selected_as_one_letter` |
 | A password is not kept as a text | `Field::display` | `a_password_is_never_kept_as_a_text` |
 
 It does not guarantee a time. An app can build its views as slowly as it likes.

@@ -26,6 +26,8 @@ sources:
   - user-std/kami/src/runtime.rs
   - user-std/kami/src/runtime/auxiliary.rs
   - user-std/kami/src/runtime/batches.rs
+  - user-std/kami/src/runtime/batches/dialogs.rs
+  - user-std/kami/src/runtime/drag.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/pointer_input.rs
 ---
@@ -159,7 +161,7 @@ between. The rule for this is: **fast input does the same as slow input.** Two s
 2. **Renew.** Before each input, `Scene::renew` makes the window that is due. The input works on
    that one. So a handler, a command and a menu are always those of the newest window, and have
    what the input before left. A press goes to the element of the note, wherever it is by now.
-   If that is gone, nothing happens.
+   If that is gone, or behind a dialog that has opened since, nothing happens (`Scene::there`).
 
 The wheel moves what is under the pointer by then. Keys have no point. They are for what has the
 focus when it is their turn, also if that has only just come.
@@ -181,13 +183,40 @@ key](../../developers/kami/clicks-and-keys.md#give-each-row-a-key).
 be much work. The field has the letters already, so more typing goes on without a new window:
 letters, **Backspace**, **Delete** and the keys that move the caret. If the field has a handler of
 the app for the input, it gets the newest window all the same. This has a price: if the app opens
-another field in the middle of the typing, letters that come in the same batch still go to the
-first one.
+another field or a dialog in the middle of the typing, letters that come in the same batch still go
+to the first field.
 
 **From one batch to the next** this does not help. The note says what is at the point in the
 newest layout, and its picture may still be on the way. For a row, the pictures correct that. For
 a button nothing does: a press is for what is at that point by now. Mostly this lasts for one
 picture. If there is no memory for a picture, it lasts until there is.
+
+### An open dialog
+
+As long as a `Dialog` is in the window, all input is for what is in it. `Controls::add` notes the
+last one in the window. `Scene::open_dialog` gives it to `Tree::modal` in each update, before the
+layout. `Tree::active` then says of everything outside it that input cannot reach it. The rest goes
+by that:
+
+- **Clicks.** `Scene::there` asks `active`, at the press and at the release. So a press in the batch
+  that opens the dialog counts for nothing, for both buttons, also if the dialog is gone again at
+  the release. The wheel and `Tree::hit` start at the dialog and not at the root.
+- **Keys.** Nothing outside can have the focus, and **Tab** stays inside (`Tree::traverse`).
+- **Commands** go up from the focus and stop at the dialog. If nothing in it takes the focus,
+  `Scene::invoke` starts at the dialog itself.
+- **Dropped text** is for the root view, and that is behind (`Target::current` in
+  `runtime/drag.rs`).
+- **The focus** that a dialog took is kept in `Scene::behind`, one entry for each dialog that had
+  the input. Two that open in the same update get one entry, for the last. When some of them are
+  gone, the focus goes back to what had it before the first of these.
+- **Files.** `Scene::takes_document` makes the window that is due and says no if that has a dialog.
+  The run loop asks it for the main window at three places: before it opens the picker for Super+O,
+  when a picked file comes, and when the desktop brings one. The second of these drops the file
+  without a message. The file that the app was started to open comes before the first update. No
+  dialog is known then, so it is taken. Only if a call of an exported action comes before it, the
+  window is made first, and the file is one like any other.
+
+Super+S, closing the window and calls of exported actions do not ask.
 
 ### After the click
 
@@ -204,6 +233,10 @@ The two buttons leave the list in different states (`Node::loose`).
 A list that is left alone in this way stays so, also when the menu is closed. If the window
 gets lower or rows come above, the chosen row can go out of view. It is the same after the
 wheel. The next arrow key, or a click on a row with the left button, ends it.
+
+An arrow key goes on from the row that was chosen last, if it is still selected. If the app has
+selected others since, it goes on from the first of these in the list. If none is selected, it goes
+on from the one chosen last after all (`Tree::choose`).
 
 ### Where the rows go
 
@@ -308,6 +341,11 @@ The first five are [invariant D7l](../../invariants.md).
 | `table_at` names the row on screen. That a click selects this one is a convention | `Tree::table_at` | `a_click_in_a_table_is_for_the_row_on_screen_too`, `a_click_in_a_table_is_for_the_row_at_the_press` |
 | In one batch a press is for the element that was there before the first input, or for nothing | `Scene::look`, `Scene::there` | `a_click_is_for_the_element_that_was_seen`, `a_press_on_what_has_gone_does_nothing`, `a_new_state_is_not_the_one_that_was_seen` |
 | Fast input does the same as slow input | `Scene::renew`, `Scene::button` | `fast_input_does_the_same_as_slow_input` |
+| Input does not reach what is behind a dialog, also in the batch that opens it ([D7p](../../invariants.md)) | `Tree::active`, `Scene::there` | `no_click_gets_behind_a_dialog`, `the_wheel_and_the_keys_stay_in_the_dialog`, `a_dropped_text_does_not_get_behind_a_dialog`, `the_clipboard_of_the_desktop_stays_in_the_dialog` |
+| A press on what is not there counts for nothing, also if it is there again at the release | `Scene::button` | `what_is_not_there_at_the_press_is_not_held` |
+| The focus goes into a dialog and back | `Scene::open_dialog` | `the_focus_goes_into_a_dialog_and_back`, `a_dialog_can_replace_another_or_lose_what_had_the_focus`, `a_dialog_and_autofocus_agree` |
+| No file comes while a dialog is open | `Scene::takes_document` | `no_other_document_comes_while_a_dialog_is_open`. That the run loop asks has no test |
+| The arrow keys go on from what the app has selected | `Tree::choose` | `the_arrows_go_on_from_what_the_app_has_selected` |
 | A handler has what the input before it left | `Scene::renew` | `a_handler_has_what_was_typed_just_before`, `a_click_after_many_changes_has_what_they_left` |
 | A picture that the desktop refused does not count | `draw` | `a_refused_picture_is_not_what_the_person_saw` |
 | A table reads only the rows on screen for a picture | `Node::read_rows` | `a_table_asks_only_for_rows_on_screen` |
@@ -316,12 +354,13 @@ The first five are [invariant D7l](../../invariants.md).
 `fast_input_does_the_same_as_slow_input` gives the same random input to two windows, once in one
 batch and once with a picture after each event. Then what ran, the state of the app and all pixels
 have to be equal. It compares up to the first press where something else would be at the point
-after a picture. It leaves out the field that opens another one during typing.
+after a picture. Some of its windows have one or two dialogs. It leaves out the field that opens
+another one during typing.
 
 No host test runs the lines of the run loop that pass on `FrameDone` and `Discarded`. In a guest,
 `cargo xtask test --boots`, `editor-check` and `applications-check` pass on both architectures.
 They type and click in Kami windows. But no step there clicks while rows move or after a dropped
-picture, or checks what several inputs in one batch do.
+picture, checks what several inputs in one batch do, or opens a `Dialog`. No app has one yet.
 
 ## Costs
 

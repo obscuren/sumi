@@ -13,6 +13,7 @@ sources:
   - user-std/sumi-exchange/src/semantics.rs
   - user-std/sumi-ui/src/semantics.rs
   - user-std/kami/tests/views.rs
+  - user-std/kami/src/runtime/batches/dialogs.rs
   - crates/sumi-proto/src/llm.rs
 ---
 
@@ -86,10 +87,9 @@ contents:
       list "Lines", 2 rows, rows 1 to 2 shown
         item "Ink", 1 of 2
         item "Paper", 2 of 2, selected
-    dialog
-      drawing "Weeks"
-        item "Week 1": "€ 120"
-        item "Week 2": "€ 80", "order" "1043", type "text/x-order", selected
+    drawing "Weeks"
+      item "Week 1": "€ 120"
+      item "Week 2": "€ 80", "order" "1043", type "text/x-order", selected
   (private part)
 ```
 
@@ -125,7 +125,7 @@ counts there too.
 | `EFFECT` | `shows`, `changes`, `deletes` or `sends something out` |
 | `UNDO` | `can be undone` or `cannot be undone`. Not said for `shows` |
 | `needs` | `needs text`, `needs number` or `needs yes or no`, once for each argument |
-| `not possible now` | Only if the app says that it would do nothing now |
+| `not possible now` | Only if the app says that it would do nothing now, or if only something behind an open dialog takes it |
 
 `(3 more not given)` counts commands that are left out.
 
@@ -242,19 +242,24 @@ contents:
 
 ### Disabled behind a dialog
 
-While a dialog is open that must be closed first, everything behind it is `disabled`, also
-its texts. That does not mean that the app switched it off:
+While a dialog is open, everything behind it is `disabled`, also its texts and rows. That does not
+mean that the app switched it off. `a_description_says_what_a_dialog_blocks` prints this:
 
 ```text
 contents:
-  text "Name", disabled
+  text "Files", disabled
+  list, 2 rows, rows 1 to 2 shown, disabled
+    item "One", 1 of 2, disabled
+    item "Two", 2 of 2, selected, disabled
   button "Save", disabled
-  dialog
-    button "Yes"
+  dialog "Delete"
+    text "Delete Two?"
+    button "Keep", focused
 ```
 
-Kami has no call for such a dialog yet, and none to disable an element. A `Dialog` in a view
-only groups what is in it. So no window of a Kami app says `disabled` today.
+In a Kami app this is so as long as a `Dialog` is in the window. If there are several, the last one
+is open, and the others are `disabled` too. A group is never `disabled`, only what is in it. Kami
+has no call to disable a single element, so today `disabled` always means that a dialog is open.
 
 ### Cut short
 
@@ -281,8 +286,8 @@ become `\u{…}` with their number:
 ```
 
 In a label, a row of a list or a cell of a table, Kami has already put `�` for control characters
-and marks for the direction of text. The text of a field can have such marks, but no control
-characters.
+and marks for the direction of text. The text of a field is given as the app has it. So it can have
+both, and they are printed as above. On the screen the field shows `�` for them.
 
 So a text cannot end its quotes or look like another line. Signs that do not begin with `<`,
 such as `[INST]`, stay as they are. A model can still be misled by what a quoted text says.

@@ -494,6 +494,93 @@ fn a_command_behind_a_dialog_is_described_as_not_possible() {
         assert_eq!(said.commands[0].enabled, possible)
     }
 }
+/// With a row selected in a list behind it, which is the usual case for a question. What is described as
+/// possible is what the command does then.
+#[test]
+fn what_a_dialog_takes_is_possible_whatever_is_selected_behind_it() {
+    #[derive(Clone, Copy, Debug)]
+    struct Case {
+        /// Whether the list and the dialog take the command, and whether they can do it now.
+        behind: Option<bool>,
+        dialog: Option<bool>,
+        /// Whether it is possible without the dialog and with it.
+        possible: [bool; 2],
+    }
+    let case = |behind, dialog, possible| Case {
+        behind,
+        dialog,
+        possible,
+    };
+    let command = Command::Custom("shop.delete".into());
+    for case in [
+        // What no view takes is the app's own, and that does not depend on the window.
+        case(None, None, [true, true]),
+        case(None, Some(true), [true, true]),
+        case(None, Some(false), [true, false]),
+        case(Some(true), None, [true, false]),
+        case(Some(true), Some(true), [true, true]),
+        case(Some(true), Some(false), [true, false]),
+        case(Some(false), Some(true), [false, true]),
+    ] {
+        let method = Method {
+            name: "delete".into(),
+            arguments: vec![],
+            result: Type::Unit,
+            policy: Caller::Private,
+        };
+        let spec = Spec::new(command.clone(), "Delete", Schema::None).unwrap();
+        let spec = spec.explain("Deletes the order.", Effect::Deletes, true);
+        let (asks, rows, log) = (State::new(false), State::new(vec![2]), Log::default());
+        let (open, taken, output) = (asks.clone(), command.clone(), log.clone());
+        let app = App::new("Shop").export(method, |_| None).unwrap();
+        let app = app.window("Orders", move |_| {
+            let take = |v: View, can: Option<bool>, what| match can {
+                Some(can) => {
+                    let act = say(&output, what);
+                    v.on_command(taken.clone(), move |_| can, move |_| act())
+                }
+                None => v,
+            };
+            let files = vec![(1, "One".into()), (2, "Two".into())];
+            let part = FileTree::new(files, rows.binding());
+            let mut all = vec![take(part.key(LIST), case.behind, "behind")];
+            if open.get() {
+                let ask = Dialog::new(Button::new("OK", || {}).key(OK));
+                all.push(take(ask, case.dialog, "dialog"))
+            }
+            Column::new(all)
+        });
+        let mut app = app
+            .command(spec.unwrap().exported("delete").unwrap())
+            .unwrap();
+        let scene = app.scene().unwrap();
+        show(scene);
+        scene.focus(scene.id(LIST).unwrap()).unwrap();
+        for (open, possible) in [false, true].into_iter().zip(case.possible) {
+            asks.set(open);
+            show(scene);
+            let what = format!("{case:?}, dialog {open}");
+            let window = semantics::Surface {
+                session: 1,
+                generation: 1,
+                window: 1,
+            };
+            let said = scene.describe(window).unwrap();
+            // The dialog has none of its own, so this is still the row behind it.
+            assert!(
+                matches!(&said.subject, semantics::Subject::Items { total: 1, .. }),
+                "{what}"
+            );
+            assert_eq!(said.commands[0].enabled, possible, "{what}");
+            // With a view that takes it this is what it does.
+            let taker = if open { case.dialog } else { case.behind };
+            let done = scene.invoke(command.clone());
+            assert_eq!(done.is_ok(), taker == Some(true), "{what}");
+            let ran = done.map(|()| if open { "dialog" } else { "behind" });
+            assert_eq!(log.take(), Vec::from_iter(ran.ok()), "{what}")
+        }
+    }
+}
 /// The question of the dialog is about the document that is there.
 #[test]
 fn no_other_document_comes_while_a_dialog_is_open() {

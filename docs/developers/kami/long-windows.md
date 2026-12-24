@@ -154,7 +154,9 @@ Two more cases in which a click on a row selects nothing:
 
 What gets the focus by **Tab**, by `autofocus` or by `Scene::focus` is scrolled into view.
 So is a field when somebody types in it. In a list the arrow keys select the row above or
-below, and only that one.
+below, and only that one. They go on from the row that the person chose last. If that is not
+selected any more, they go on from the first selected row, and if none is selected, from the chosen
+one after all. The row they reach is scrolled into view.
 
 A view with `.on_key(...)` gets the keys first. Return `false` for those you do not use, so
 that scrolling still works. Several clicks and keys can come before the next picture. [What a
@@ -167,17 +169,37 @@ click or a key is for](clicks-and-keys.md) says what your handlers get then.
 | Views in each other | 63 |
 | The id of a row of a `FileTree` | Not 0, and no other row has it |
 | A `.key(...)` | No other child of the same parent has it |
-| The text of a field | 4096 bytes, no control characters |
+| The text of a field | 4096 bytes are shown |
 | A label, or a row of a `FileTree` | 1024 bytes are shown |
 | The title of the window | 128 bytes |
 
-Beyond one of the first four `Scene::update` returns an error. On the desktop `App::run`
-then returns it too, so your app ends. A window beside the main one is only closed. A field
-refuses such a text if somebody types it. But if your app puts one in the state of a field, that
-is such an error. So check a text from outside first: a line break is enough, and so is a tab.
+Beyond one of the first three `Scene::update` returns an error. On the desktop `App::run`
+then returns it too, so your app ends. A window beside the main one is only closed.
 
 **A label or a row can have any text**, such as the name of a file. Of a longer one Kami shows
 the beginning with `…`. Control characters and marks for the direction of text show as `�`.
+
+**A field can have any text too.** It keeps the text that your app gave it, and only shows it in
+another way:
+
+- It shows `�` for control characters, such as a line break or a tab, and for marks for the
+  direction of text. The person can edit such a text. The odd characters stay in it unless they are
+  deleted.
+- Of a text that is too long it shows the beginning with `…`. What counts is what is shown: a line
+  break is one byte, but its `�` is three.
+- **A field that shows `…` is read-only**, as nobody can see what they would change. When your app
+  gives it a shorter text, it works again.
+
+What people type or paste does not make a text too long, as the field refuses that. It refuses
+control characters too. But if the field has `.on_text(...)`, your handler gets what is typed or
+pasted, also with a line break in it, and decides itself. If it makes the text too long, the field
+becomes read-only, and only your app can make the text shorter again.
+
+**Copy gives the text itself**, not what is shown. The `…` counts as one letter and stands for all
+the rest. So "select all" and Copy give the whole text, with its line breaks. With Super+C the
+desktop takes at most 48 KiB. Of a longer text nothing is copied. **A selection with a control
+character in it can be copied, but not cut**, also in a field with `.on_text(...)`. A plain field
+would not take it back.
 
 **A title** loses the end if it is longer, and all control characters and marks for the direction
 of text. This goes for `App::window`, `App::additional_window` and `.window_title(...)`. If
