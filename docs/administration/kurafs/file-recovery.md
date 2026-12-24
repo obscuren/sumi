@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: file-recovery
 status: current
 order: 40
-verified_at: "acc89746137f848171070e0df2305a2895864cd7"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 sources:
   - crates/sumi-proto/src/kura/recovery.rs
   - user-std/kurafsd/src/conn/recover.rs
