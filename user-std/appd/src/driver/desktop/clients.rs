@@ -16,6 +16,8 @@ struct Client {
     peer: Peer,
     terminal: bool,
     move_support: bool,
+    /// It answers when it is asked what is in one of its windows.
+    describes: bool,
     direct: Option<Listener>,
     exchange: OwnedHandle,
     port: Handle,
@@ -123,6 +125,7 @@ impl Clients {
             peer,
             terminal: direct.is_some(),
             move_support: false,
+            describes: false,
             direct,
             exchange,
             port,
@@ -268,6 +271,12 @@ impl Clients {
         // Old clients (including Suzuri) must never get unknown message tags.
         if m == Clip::MoveSupport {
             c.move_support = true;
+            return None;
+        }
+        // The same for a description of its windows. It is said once, at the start, so this comes before
+        // the branch below: an app that starts while the screen is locked can be read later too.
+        if m == Clip::Describes {
+            c.describes = true;
             return None;
         }
         if protected {

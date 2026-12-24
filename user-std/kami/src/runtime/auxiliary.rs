@@ -9,6 +9,7 @@ pub(super) struct Surface {
     scene: Scene,
     config: Option<Configure>,
     active: bool,
+    visible: bool,
     text: TextMode,
     redraw: bool,
     more: bool,
@@ -22,11 +23,18 @@ impl Surface {
             scene,
             config: None,
             active: false,
+            visible: false,
             text: TextMode::Off,
             redraw: false,
             more: false,
             prepared: false,
         }
+    }
+
+    /// For somebody who asks what is in this window.
+    pub(super) fn target(&mut self, session: u64) -> describing::Target<'_> {
+        let shown = describing::Shown::new(self.config.as_ref(), self.visible, self.more);
+        describing::Target::new(&mut self.scene, session, self.window.identity(), shown)
     }
 
     pub(super) fn arm(&self, port: sumi_rt::Handle, key: u64) -> Result<()> {
@@ -40,7 +48,11 @@ impl Surface {
         if self.more { 0 } else { self.window.wake_at() }
     }
 
-    pub(super) fn pump(&mut self, prepared: bool) -> Result<bool> {
+    pub(super) fn pump(
+        &mut self,
+        prepared: bool,
+        describing: &mut describing::Describing,
+    ) -> Result<bool> {
         if prepared && !self.prepared {
             self.scene.cancel();
         }
@@ -74,7 +86,13 @@ impl Surface {
                     }
                     self.redraw = true;
                 }
-                Wire::Activity(a) if a.main_visibility != VISIBLE => self.scene.cancel(),
+                Wire::Activity(a) => {
+                    self.visible = a.main_visibility == VISIBLE;
+                    if !self.visible {
+                        self.scene.cancel();
+                        describing.hidden(self.window.identity().1)
+                    }
+                }
                 event @ (Wire::Input(_) | Wire::Ordered(_)) if !prepared => {
                     input(&mut self.scene, event)?;
                 }

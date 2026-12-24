@@ -9,8 +9,9 @@
 //! If the answer takes too long, the input goes on without it. The request then stands until the
 //! next press, as nobody has typed anything after it yet. From that press on its text is refused.
 use super::{drag, *};
-use sumi::clipboard::{Content, Event};
+use sumi::clipboard::{Content, Event, about_windows};
 use sumi::lifecycle::Dispatcher;
+use sumi_exchange::wire::Message;
 use sumi_proto::window::{BUTTON, Gesture, MOTION, OrderedInput};
 use sumi_window::hold::{Held, Hold, LIMIT_NS, count};
 
@@ -24,8 +25,12 @@ pub(super) trait Desktop {
     fn drag_release(&mut self) -> bool;
     /// Nobody wants what was asked for any more. Its answer still comes.
     fn invalidate(&mut self);
+    /// What came. It changes nothing yet.
+    fn message(&mut self) -> sumi::clipboard::Result<Message>;
+    /// Acts on a message that is about the clipboard.
     fn receive(
         &mut self,
+        message: Message,
         focus: Option<u64>,
         insert: impl FnOnce(Content<'_>) -> bool,
         drop_text: impl FnOnce(&str, bool) -> bool,
@@ -287,8 +292,17 @@ impl<D: Desktop> Clipboard<D> {
         // its turn waits for less.
         self.input.wait(now.min(ends.saturating_sub(LIMIT_NS)))
     }
-    /// The desktop has a message.
-    pub fn receive(&mut self, scene: &mut Scene, prepared: bool, now: u64) {
+    /// The desktop has a message. Returns it if it is about the reading of windows, which comes the
+    /// same way. What waits and what is dragged stay as they are then.
+    pub fn receive(&mut self, scene: &mut Scene, prepared: bool, now: u64) -> Option<Message> {
+        let message = match self.desktop.as_mut()?.message() {
+            Ok(message) if about_windows(&message) => return Some(message),
+            Ok(message) => message,
+            Err(_) => {
+                self.lost();
+                return None;
+            }
+        };
         // An app that is ready to end does not change any more.
         //
         // The text of a drag is only asked for at the drop. What is selected, or whether it is
@@ -297,15 +311,14 @@ impl<D: Desktop> Clipboard<D> {
         if prepared || self.drag.as_ref().is_some_and(changed) {
             self.cancel()
         }
-        let Some(desktop) = &mut self.desktop else {
-            return;
-        };
+        let desktop = self.desktop.as_mut()?;
         let target = self.responder.as_ref();
         let preview = &mut self.preview;
         let result = {
             // One incoming message selects exactly one synchronous handler.
             let ui = std::cell::RefCell::new(&mut *scene);
             desktop.receive(
+                message,
                 self.focus,
                 |content| target.is_some_and(|t| t.insert(&mut ui.borrow_mut(), content)),
                 |text, moving| {
@@ -352,6 +365,7 @@ impl<D: Desktop> Clipboard<D> {
             }
             Err(_) => self.lost(),
         }
+        None
     }
 }
 #[cfg(test)]

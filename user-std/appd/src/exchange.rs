@@ -166,6 +166,19 @@ mod protected_tests {
         transfer::{Format, Gesture, Session, Slot},
     };
 
+    /// `clients.rs` is only built for Sumi, so this reads its text. An app says once that it describes
+    /// its windows, right at its start. Any message that nobody knows ends the app.
+    #[test]
+    fn every_client_may_say_that_it_describes_also_while_the_screen_is_locked() {
+        let text = include_str!("driver/desktop/clients.rs");
+        let (_, dispatch) = text.split_once("fn dispatch(").unwrap();
+        let (early, _) = dispatch.split_once("if protected {").unwrap();
+        let (_, known) = early.split_once("appd::exchange::authenticate(").unwrap();
+        let taken = "if m == Clip::Describes { c.describes = true; return None; }";
+        let words: Vec<_> = known.split_whitespace().collect();
+        assert!(words.join(" ").contains(taken));
+    }
+
     #[test]
     fn lock_revokes_primary_until_a_fresh_selection() {
         let mut s = Session::new(8, 3).unwrap();

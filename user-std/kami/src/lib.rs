@@ -20,6 +20,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+pub use sumi_exchange::wire::{ReadError, WindowRow};
 pub use sumi_gfx::{Canvas, Color, Format, Rect, appearance::Snapshot as Environment};
 use sumi_gfx::{appearance::Appearance, text::Text as Fonts};
 pub use sumi_ui::table::Column as TableColumn;

@@ -101,7 +101,8 @@ impl Events {
     }
 
     /// The key of what is ready. `None` sends the loop round again: a result came in, or it is
-    /// `until`, when a window asks again for what was refused.
+    /// `until`. Something is to be done then even if nothing arrived: a window asks again for what
+    /// was refused, input has waited long enough for the clipboard, or a kept description is dropped.
     pub(super) fn wait(&mut self, until: u64) -> Result<Option<u64>, sumi_rt::Error> {
         match self.inbox.wait(until) {
             Ok(Wake::Ready(key)) => Ok(Some(key)),

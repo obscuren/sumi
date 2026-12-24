@@ -54,6 +54,16 @@ impl<'a> RichSelection<'a> {
     }
 }
 
+/// Whether a message is about the reading of windows. It comes over the same channel, and that is all:
+/// a copy or a drag goes on as if it had not come.
+pub fn about_windows(m: &sumi_exchange::wire::Message) -> bool {
+    use sumi_exchange::wire::Message::*;
+    matches!(
+        m,
+        Describe(..) | WindowRows(..) | ReadPart(..) | ReadFailed(..)
+    )
+}
+
 #[cfg(any(test, target_os = "sumi"))]
 mod drag;
 #[cfg(any(test, target_os = "sumi"))]
@@ -87,6 +97,15 @@ mod state {
         last: u64,
         drag: Option<drag::Drag>,
         preview: bool,
+    }
+
+    /// Whether a program may send this for the reading of windows.
+    pub(super) fn sends_reading(m: &Message) -> Result<()> {
+        use Message::*;
+        match m {
+            Described(..) | ReadFailed(..) | Windows(..) | Read(..) => Ok(()),
+            _ => Err(Error::Invalid),
+        }
     }
 
     impl State {
@@ -201,6 +220,9 @@ mod state {
             drop_text: impl FnOnce(&str, bool) -> bool,
         ) -> Result<(Event, Option<Message>)> {
             use Message::*;
+            if about_windows(&m) {
+                return Ok((Event::Idle, None));
+            }
             if self.drag.as_ref().is_some_and(|d| !d.current(focus, now)) {
                 let expired = self.drag.take().unwrap();
                 match m {
@@ -358,6 +380,16 @@ mod guest {
         pub fn enable_move_drops(&self) -> Result<()> {
             channel::send(self.handle(), &Message::MoveSupport)
         }
+        /// Say that this program answers when it is asked what is in a window. Call it once, and
+        /// receive with [`message`](Self::message) from then on.
+        pub fn enable_describing(&self) -> Result<()> {
+            channel::send(self.handle(), &Message::Describes)
+        }
+        /// Send what belongs to the reading of windows, and nothing else.
+        pub fn send_reading(&self, m: &Message) -> Result<()> {
+            state::sends_reading(m)?;
+            channel::send(self.handle(), m)
+        }
         fn request(&mut self, g: &Gesture, op: Purpose, data: Request<'_>) -> Result<()> {
             let m = self.state.begin(g, op, data, clock_get())?;
             channel::send(self.handle(), &m).inspect_err(|_| self.state.unsent())
@@ -459,7 +491,23 @@ mod guest {
             apply: impl FnOnce(Content<'_>) -> bool,
             drop_text: impl FnOnce(&str, bool) -> bool,
         ) -> Result<Event> {
-            let (_, m) = channel::receive(self.handle(), Some(self.issuer), until)?;
+            let m = self.message(until)?;
+            self.receive_message(m, focus, apply, drop_text)
+        }
+        /// The first half of [`receive_exchange`](Self::receive_exchange), for a program that is also
+        /// asked about its windows. It changes nothing yet. The program answers a message that is
+        /// [`about_windows`], and gives any other to [`receive_message`](Self::receive_message).
+        pub fn message(&self, until: u64) -> Result<Message> {
+            Ok(channel::receive(self.handle(), Some(self.issuer), until)?.1)
+        }
+        /// The second half.
+        pub fn receive_message(
+            &mut self,
+            m: Message,
+            focus: Option<u64>,
+            apply: impl FnOnce(Content<'_>) -> bool,
+            drop_text: impl FnOnce(&str, bool) -> bool,
+        ) -> Result<Event> {
             let (event, reply) =
                 self.state
                     .receive_exchange(m, focus, clock_get(), apply, drop_text)?;
@@ -476,7 +524,10 @@ mod tests {
     use super::*;
     use state::Request;
     use sumi_exchange::wire::Message::*;
-    use sumi_proto::window::{Gesture, admission::Purpose};
+    use sumi_proto::window::{
+        Gesture,
+        admission::{Evidence, Purpose},
+    };
     fn gesture(serial: u64) -> Gesture {
         Gesture {
             serial,
@@ -631,6 +682,76 @@ mod tests {
             s.receive(Offered(4), Some(1), |_| panic!()),
             Err(Error::Stale)
         );
+    }
+    #[test]
+    fn the_reading_of_windows_does_not_touch_the_clipboard() {
+        use sumi_exchange::wire::{ReadError, WindowRow};
+        let row = WindowRow {
+            window: 7,
+            ..WindowRow::default()
+        };
+        let mut s = state::State::default();
+        s.begin(&gesture(1), Purpose::Cut, Request::Plain("text"), 1)
+            .unwrap();
+        for m in [
+            Describe(9, 7, 0),
+            WindowRows(9, vec![row]),
+            ReadPart(9, vec![1]),
+            ReadFailed(9, ReadError::Gone),
+        ] {
+            assert!(about_windows(&m));
+            assert_eq!(s.receive(m, Some(1), |_| panic!()), Ok((Event::Idle, None)));
+        }
+        // What only the broker gets is still an error here.
+        for m in [Describes, Described(9, vec![1]), Windows(9), Read(9, 7, 0)] {
+            assert!(!about_windows(&m));
+            assert_eq!(s.receive(m, Some(1), |_| panic!()), Err(Error::Invalid));
+        }
+        assert_eq!(
+            s.receive(Offered(2), Some(1), |_| panic!()),
+            Ok((Event::Cut, None))
+        );
+        // Not even a drag that is over ends with one of these: its own end is still to come.
+        s.begin_drag(&gesture(2), "text", false, false, 3).unwrap();
+        let late = |s: &mut state::State, m| {
+            s.receive_exchange(m, None, 200, |_| panic!(), |_, _| panic!())
+        };
+        assert_eq!(late(&mut s, Describe(9, 7, 0)), Ok((Event::Idle, None)));
+        assert_eq!(late(&mut s, DragCancelled(2)), Ok((Event::DragEnded, None)));
+    }
+    #[test]
+    fn only_what_is_about_the_reading_of_windows_goes_out_as_that() {
+        use sumi_exchange::wire::ReadError;
+        for m in [
+            Described(9, vec![1]),
+            ReadFailed(9, ReadError::Gone),
+            Windows(9),
+            Read(9, 7, 0),
+        ] {
+            assert_eq!(state::sends_reading(&m), Ok(()), "{m:?}");
+        }
+        let evidence = Evidence {
+            purpose: Purpose::Copy,
+            epoch: 1,
+            serial: 1,
+        };
+        for m in [
+            Input(evidence),
+            RichInput(evidence),
+            DragCopy(evidence),
+            DragCancel,
+            Data(9, "text".into()),
+            Accepted(9),
+            Published(9),
+            MoveSupport,
+            Describes,
+            // What only the broker sends.
+            Describe(9, 7, 0),
+            WindowRows(9, vec![]),
+            ReadPart(9, vec![1]),
+        ] {
+            assert_eq!(state::sends_reading(&m), Err(Error::Invalid), "{m:?}");
+        }
     }
     #[test]
     fn paste_is_scoped_to_one_live_epoch_and_requires_acceptance() {

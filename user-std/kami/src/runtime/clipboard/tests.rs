@@ -4,6 +4,7 @@ use super::{super::pointer_input::*, *};
 use crate::keys::{DOWN, END, ESCAPE, HOME, LEFT, MENU, RETURN, SPACE, TAB};
 use std::cell::RefCell;
 use sumi::lifecycle::{Launch, Token, Vote};
+use sumi_exchange::wire;
 use sumi_proto::{
     app::termination::{Attempt, Message, Reason, Step},
     screen::mods,
@@ -22,6 +23,8 @@ enum Say {
     No,
     /// The connection has ended.
     Gone,
+    /// It asks for a description, with this serial.
+    Describe(u64),
     Else(Event),
 }
 /// Refuses what `sumi::clipboard` refuses.
@@ -83,16 +86,26 @@ impl Desktop for Desk {
             self.told.push("cancel")
         }
     }
+    fn message(&mut self) -> sumi::clipboard::Result<wire::Message> {
+        match self.say {
+            Some(Say::Gone) => Err(sumi::clipboard::Error::Unavailable),
+            Some(Say::Describe(serial)) => Ok(wire::Message::Describe(serial, 4, 0)),
+            // What it says of the clipboard is in `say`.
+            _ => Ok(wire::Message::Cancelled),
+        }
+    }
     fn receive(
         &mut self,
+        message: wire::Message,
         focus: Option<u64>,
         insert: impl FnOnce(Content<'_>) -> bool,
         drop_text: impl FnOnce(&str, bool) -> bool,
     ) -> sumi::clipboard::Result<Event> {
+        assert_eq!(message, wire::Message::Cancelled);
         let yes = match self.say.take().expect("nothing was said") {
             Say::Yes => true,
             Say::No => false,
-            Say::Gone => return Err(sumi::clipboard::Error::Unavailable),
+            Say::Gone | Say::Describe(_) => panic!("not about the clipboard"),
             Say::Else(event) => {
                 if let (Event::Dropped(_), Some((text, moving, taken))) =
                     (&event, &mut self.dropped)
@@ -449,7 +462,7 @@ impl Rig {
     fn hears(&mut self, say: Say) {
         self.desk().say = Some(say);
         let prepared = self.app.prepared();
-        self.clip.receive(&mut self.scene, prepared, self.now)
+        assert_eq!(self.clip.receive(&mut self.scene, prepared, self.now), None)
     }
     fn leave(&mut self) {
         let (scene, app) = (&mut self.scene, &mut self.app);
@@ -1953,4 +1966,79 @@ fn a_slow_desktop_does_the_same_as_a_quick_one() {
     let least = seeds as usize;
     assert!(count[1] > least && count[2] > least, "{count:?}");
     assert!(count[3..].iter().all(|n| *n > least / 10), "{count:?}")
+}
+
+/// The answer to a paste is still to come, and the assistant wants to know what is in the window.
+#[test]
+fn a_request_for_a_description_does_not_touch_what_waits() {
+    use super::super::describing::{Asked, Describing, Shown, Target};
+    use sumi_exchange::semantics::{Assembler, Surface};
+    let mut r = Rig::new();
+    let mut describing = Describing::default();
+    let surface = Surface {
+        session: 1,
+        generation: 1,
+        window: 4,
+    };
+    let mut describe = |r: &mut Rig, serial| {
+        r.desk().say = Some(Say::Describe(serial));
+        let message = r.clip.receive(&mut r.scene, false, r.now);
+        assert_eq!(message, Some(wire::Message::Describe(serial, 4, 0)));
+        let asked = Asked {
+            serial,
+            window: 4,
+            part: 0,
+        };
+        let window = Target {
+            scene: &mut r.scene,
+            surface,
+            shown: Shown {
+                size: Some((300, HIGH, 1)),
+                visible: true,
+            },
+        };
+        let answer = describing.answer(asked, [window], false, r.now);
+        let wire::Message::Described(_, part) = answer else {
+            panic!("{answer:?}")
+        };
+        let snapshot = Assembler::new(surface).push(&part).unwrap().unwrap();
+        let mut values = snapshot.nodes.into_iter().filter_map(|n| n.value);
+        values.next().unwrap()
+    };
+    r.letters("a");
+    r.desktop(PASTE);
+    r.letters("b");
+    r.key(RETURN, 0);
+    let (asked, waits_until) = (r.asked(), r.clip.deadline());
+    // The window as it is now: nothing of what waits is in it.
+    assert_eq!(describe(&mut r, 1), "a");
+    r.turns();
+    assert_eq!((r.text(), r.log.borrow().len()), ("a".into(), 0));
+    assert!(r.clip.holds());
+    assert_eq!((r.asked(), r.clip.deadline()), (asked, waits_until));
+    // The answer comes, and all goes on in its order.
+    r.say(Say::Yes);
+    assert_eq!(r.text(), "asumib");
+    assert_eq!(*r.log.borrow(), ["send asumib"]);
+    assert_eq!(describe(&mut r, 2), "asumib");
+    assert!(r.nothing_waits());
+}
+#[test]
+fn a_request_for_a_description_does_not_touch_a_drag() {
+    // What is dragged can change and change back, and the desktop asks in between. So it does while the
+    // app is ready to end, which can still be called off.
+    for prepared in [false, true] {
+        let (mut r, text) = page();
+        r.press();
+        r.motion();
+        text.set("other".into());
+        r.desk().say = Some(Say::Describe(1));
+        let message = r.clip.receive(&mut r.scene, prepared, r.now);
+        assert_eq!(message, Some(wire::Message::Describe(1, 4, 0)));
+        text.set("text".into());
+        r.release();
+        r.say(Say::Else(Event::Moved));
+        assert_eq!(r.told(), ["drag", "motion", "release"]);
+        assert_eq!(r.log.take(), ["moved"]);
+    }
 }

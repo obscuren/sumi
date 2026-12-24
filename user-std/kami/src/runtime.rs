@@ -5,6 +5,8 @@ mod batches;
 #[cfg(any(test, target_os = "sumi"))]
 mod clipboard;
 #[cfg(any(test, target_os = "sumi"))]
+mod describing;
+#[cfg(any(test, target_os = "sumi"))]
 mod drag;
 #[cfg(any(test, target_os = "sumi"))]
 mod draw;
@@ -888,6 +890,7 @@ fn delayed_cut_and_paste_never_target_a_replacement_selection_or_document() {
 mod guest {
     use super::{
         clipboard::{COPY, CUT, Clipboard, Desktop, Left, OPEN, Turn},
+        describing::{Asked, Describing, Shown, Target},
         *,
     };
     use std::os::sumi::{handle::IntoRawHandle, startup};
@@ -898,8 +901,11 @@ mod guest {
             activation::{Connection, Incoming},
         },
     };
+    use sumi_exchange::wire::Message;
     use sumi_proto::window::{Gesture, OrderedInput};
-    use sumi_rt::{Handle, SIG_PEER_CLOSED, SIG_READABLE, clock_get, deadline_after, wait_async};
+    use sumi_rt::{
+        Handle, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, clock_get, deadline_after, wait_async,
+    };
     use sumi_window::{Event as Wire, Window};
 
     const WINDOW: u64 = 1;
@@ -955,13 +961,17 @@ mod guest {
         fn invalidate(&mut self) {
             sumi::clipboard::Clipboard::invalidate(self)
         }
+        fn message(&mut self) -> sumi::clipboard::Result<Message> {
+            sumi::clipboard::Clipboard::message(self, deadline_after(TIMEOUT))
+        }
         fn receive(
             &mut self,
+            message: Message,
             focus: Option<u64>,
             insert: impl FnOnce(sumi::clipboard::Content<'_>) -> bool,
             drop_text: impl FnOnce(&str, bool) -> bool,
         ) -> sumi::clipboard::Result<sumi::clipboard::Event> {
-            self.receive_exchange(focus, deadline_after(TIMEOUT), insert, drop_text)
+            self.receive_message(message, focus, insert, drop_text)
         }
     }
 
@@ -987,6 +997,8 @@ mod guest {
         extra_key: u64,
         roots: BTreeMap<u64, Root>,
         clipboard: Clipboard<sumi::clipboard::Clipboard>,
+        session: u64,
+        pub(super) describing: Describing,
         move_support: bool,
     }
 
@@ -1047,7 +1059,7 @@ mod guest {
             let port = self.port();
             let mut closed = Vec::new();
             for (&key, root) in &mut self.roots {
-                if !matches!(root.surface.pump(prepared), Ok(true))
+                if !matches!(root.surface.pump(prepared, &mut self.describing), Ok(true))
                     || (!root.armed && root.surface.arm(port, key).is_err())
                 {
                     closed.push(key);
@@ -1084,6 +1096,25 @@ mod guest {
             {
                 self.clipboard.lost()
             }
+        }
+        /// The desktop asks what is in a window. That can also come while input waits. It gets the
+        /// window as it is then, and the input goes on waiting.
+        fn describe(&mut self, asked: Asked, main: Target<'_>, ending: bool) {
+            let session = self.session;
+            let more = self.roots.values_mut().map(|r| r.surface.target(session));
+            let windows = std::iter::once(main).chain(more);
+            let answer = self.describing.answer(asked, windows, ending, clock_get());
+            if let Some(desktop) = &self.clipboard.desktop {
+                // If there is no room for it, the desktop hears nothing for a second and gives up.
+                let _ = desktop.send_reading(&answer);
+            }
+        }
+        /// The earliest time at which something is to be done even if nothing arrives.
+        fn deadline(&self) -> u64 {
+            let roots = self.roots.values().map(|r| r.surface.wake_at());
+            roots
+                .chain([self.clipboard.deadline(), self.describing.deadline()])
+                .fold(WAIT_FOREVER, u64::min)
         }
         /// What came from the window. Input and its proofs can have to wait, and so can the wish
         /// to close it.
@@ -1235,8 +1266,10 @@ mod guest {
             w: &mut Window,
             app: &mut Dispatcher<()>,
             scene: &mut Scene,
+            shown: Shown,
         ) -> Result<Option<Next>> {
             self.connection.flush_votes(app)?;
+            self.describing.expire(clock_get());
             // One at a time, so that each finds the window as the one before it left it.
             if let Some(turn) = self.clipboard.next(clock_get()) {
                 return Ok(Some(Next::Turn(turn)));
@@ -1249,8 +1282,7 @@ mod guest {
                 w.arm(self.port(), WINDOW)?;
                 self.window_armed = true;
             }
-            let roots = self.roots.values().map(|r| r.surface.wake_at());
-            let until = roots.fold(w.wake_at().min(self.clipboard.deadline()), u64::min);
+            let until = w.wake_at().min(self.deadline());
             let Some(key) = self.events.wait(until)? else {
                 return Ok(None);
             };
@@ -1285,7 +1317,23 @@ mod guest {
                     }
                 }
                 CLIPBOARD => {
-                    self.clipboard.receive(scene, app.prepared(), clock_get());
+                    let ending = app.prepared();
+                    let message = self.clipboard.receive(scene, ending, clock_get());
+                    if let Some(Message::Describe(serial, window, part)) = message {
+                        let asked = Asked {
+                            serial,
+                            window,
+                            part,
+                        };
+                        // The app has not read the file yet that this window is to show.
+                        let shown = if self.waiting_document {
+                            Shown::default()
+                        } else {
+                            shown
+                        };
+                        let main = Target::new(scene, self.session, w.identity(), shown);
+                        self.describe(asked, main, ending)
+                    }
                     self.arm_clipboard()
                 }
                 APPLICATION => {
@@ -1404,7 +1452,13 @@ mod guest {
                                 .ok()
                                 .flatten(),
                         ),
+                        session,
+                        describing: Describing::default(),
                     };
+                    if let Some(desktop) = &broker.clipboard.desktop {
+                        // Without it nobody asks, and all else works.
+                        let _ = desktop.enable_describing();
+                    }
                     broker.arm_clipboard();
                     (Some(broker), Some(window), launch)
                 }
@@ -1473,6 +1527,7 @@ fn run(
     let mut config: Option<Configure> = None;
     let mut redraw = false;
     let mut active = false;
+    let mut visible = false;
     let mut text = TextMode::Off;
     loop {
         while let Some(event) = next_event(&mut app, &mut observer, &mut closing) {
@@ -1552,7 +1607,8 @@ fn run(
             }
         }
         let event = if let Some(broker) = &mut broker {
-            match broker.wait(w, &mut app, &mut scene) {
+            let shown = describing::Shown::new(config.as_ref(), visible, false);
+            match broker.wait(w, &mut app, &mut scene, shown) {
                 Ok(None) => continue,
                 Ok(Some(guest::Next::Turn(turn))) => {
                     broker.turn(turn, &mut scene, &mut app)?;
@@ -1614,8 +1670,12 @@ fn run(
             }
             Ok(Wire::Activity(a)) => {
                 app.activity(&a);
-                if a.main_visibility != VISIBLE {
-                    scene.cancel()
+                visible = a.main_visibility == VISIBLE;
+                if !visible {
+                    scene.cancel();
+                    if let Some(broker) = &mut broker {
+                        broker.describing.hidden(w.identity().1)
+                    }
                 }
             }
             Ok(event @ (Wire::Input(_) | Wire::Ordered(_))) if !app.prepared() => {
