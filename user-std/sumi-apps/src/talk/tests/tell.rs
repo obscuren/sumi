@@ -1,5 +1,4 @@
-//! What `tell` asks. Two of these come from Fude's `app`: the activation of one instance, and
-//! that an unclear outcome is never tried again.
+//! What `tell` asks.
 use super::*;
 use crate::UNCLEAR;
 use std::collections::BTreeMap;

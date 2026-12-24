@@ -182,7 +182,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
     let external = shot("external");
     let details = shot("details");
     let picked = shot("picked");
-    // Either restored process can finish mapping last. Click Edit below
+    // Either restored process can finish mapping last. Click Edit right of
     // Suzuri at (835, 550), then move to the document end with Ctrl+End.
     let focus_editor = |steps: &mut Vec<qemu::Step<'_>>| {
         steps.extend((0..12).map(|_| Monitor("mouse_move -110 -110")));
@@ -205,11 +205,11 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(700),
             Type("echo reopen=on > .sumi-desktop; echo documents=on >> .sumi-desktop\n"),
             Pause(500),
-            Type("app install /sys/share/test/Edit.app\n"),
+            Type("cp -r /sys/share/test/Edit.app applications/\n"),
             Pause(2000),
             Type("cd applications; mv Edit.app incoming\n"),
             Pause(500),
-            Type("app refresh\n"),
+            Type("ls\n"),
             Pause(700),
             Monitor(&installed),
             // Copy an actual Suzuri selection into the new editor job.
@@ -249,19 +249,20 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             },
             Pause(1000),
             // Exercise the same placement path as the keyboard using the
-            // actual frame buttons. Restore the original pointer for M1.
-            Monitor("mouse_move 110 -26"),
+            // actual frame buttons. Edit opens 32 pixels right of and below
+            // Suzuri. For M1 leave the pointer that much further on, too.
+            Monitor("mouse_move 110 6"),
         ]);
         steps.extend((0..5).map(|_| Monitor("mouse_move 110 0")));
         steps.extend([
-            Monitor("mouse_move 42 0"),
+            Monitor("mouse_move 74 0"),
             Monitor("mouse_button 1"),
             Pause(150),
             Monitor("mouse_button 0"),
             Expect { tag: "windowd", text: "size=1272x738 serial=2" },
             Pause(450),
             Monitor(&maximized),
-            Monitor("mouse_move 110 -80"),
+            Monitor("mouse_move 78 -112"),
         ]);
         steps.extend((0..2).map(|_| Monitor("mouse_move 110 0")));
         steps.extend([
@@ -272,13 +273,13 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Expect { tag: "windowd", text: "size=800x600 serial=3" },
             Pause(450),
             Monitor(&normal_frame),
-            Monitor("mouse_move -110 80"),
+            Monitor("mouse_move -78 112"),
         ]);
         steps.extend((0..8).map(|_| Monitor("mouse_move -110 0")));
         steps.extend([
             Monitor("mouse_move -88 26"),
             Pause(300),
-            // Start at the Suzuri endpoint (166,122). Select the temporary
+            // Start at (198,154), as far into Edit as (166,122) is into Suzuri. Select the temporary
             // marker through the editor's context menu. A failed command
             // or lost range leaves the marker in the remounted file.
             Type("remove me"),
@@ -380,9 +381,10 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(700),
             // Mapping alone does not establish that the issuer got Handled.
             // Only a successful cold New lets the shell send the quit.
-            // Fail a pin without removing the installation. Recovery must
+            // Each `open` reads the folders itself, so none waits for the
+            // launcher. Fail a pin without removing the installation. Recovery must
             // keep both saves in the same private directory on remount.
-            Type("mv Edit.app/bin/Edit held && app refresh && ! app run Edit && mv held Edit.app/bin/Edit && app run Edit && sleep 1 && app activate Edit && app quit Edit\n"),
+            Type("mv Edit.app/bin/Edit held && ! open -a Edit 2> why && grep 'missing its executable' why && mv held Edit.app/bin/Edit && open -a Edit && sleep 1 && tell Edit activate && tell Edit quit\n"),
             Expect {
                 tag: "windowd",
                 text: "size=800x600 serial=1",
@@ -392,11 +394,11 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 text: "retired launch",
             },
             Pause(700),
-            Type("app open Edit /sys/share/test/Edit.app/app.toml && sleep 1 && app quit Edit\n"),
+            Type("open -a Edit /sys/share/test/Edit.app/app.toml && sleep 1 && tell Edit quit\n"),
             Expect{tag:"windowd",text:"size=800x600 serial=1"},
             Expect{tag:"windowd",text:"retired launch"},
             Pause(700),
-            Type("app open Edit /sys/share/test/Edit.app/app.toml\n"),
+            Type("open -a Edit /sys/share/test/Edit.app/app.toml\n"),
             Expect {
                 tag: "windowd",
                 text: "size=800x600 serial=1",
@@ -480,7 +482,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Expect { tag: "windowd", text: "retired launch" },
             Pause(700),
             // A valid but different manifest must select a fresh generation.
-            Type("grep ^picked$ ../documents/export.txt && echo >> Edit.app/app.toml && app refresh && app run Edit\n"),
+            Type("grep ^picked$ ../documents/export.txt && echo >> Edit.app/app.toml && open -a Edit\n"),
             Expect { tag: "windowd", text: "size=800x600 serial=1" },
             Pause(1000),
             Type("new generation\n"),
@@ -564,9 +566,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
         }
     } else {
         steps.extend([
-            Type("app install /sys/share/test/Sketch.app\n"),
+            Type("cp -r /sys/share/test/Sketch.app applications/\n"),
             Pause(1200),
-            Type("app list\n"),
+            Type("ls applications\n"),
             Pause(700),
             Monitor(&installed),
             Type("mkdir Glaze.app; mkdir Glaze.app/bin\n"),
@@ -575,9 +577,9 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(350),
             Type("tcc -o Glaze.app/bin/glaze /sys/share/test/glaze.c\n"),
             Pause(1800),
-            Type("app install Glaze.app\n"),
+            Type("cp -r Glaze.app applications/\n"),
             Pause(800),
-            Type("app refresh\n"),
+            Type("ls applications\n"),
             Pause(900),
             Monitor(&ready),
         ]);
@@ -585,16 +587,16 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             let rust = i % 2 == 0;
             if i < 2 {
                 steps.push(Type(if rust {
-                    "app run Sketch\n"
+                    "open -a Sketch\n"
                 } else {
-                    "app run Glaze\n"
+                    "open -a Glaze\n"
                 }));
             } else {
                 steps.extend([
                     Monitor("sendkey meta_l-spc"),
                     Pause(650),
                     Type(if rust { "sketch" } else { "glaze" }),
-                    Pause(350),
+                    Pause(900),
                     Monitor("sendkey ret"),
                 ]);
             }
@@ -622,7 +624,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
         // The test broker checks every exit status. A final launch proves
         // the last client passed its lifecycle assertions and released its slot.
         steps.extend([
-            Type("app info --home Sketch && app run --home Sketch\n"),
+            Type("open -a ~/applications/Sketch.app\n"),
             Expect {
                 tag: "windowd",
                 text: "size=400x200 serial=1",
@@ -655,16 +657,18 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             steps.extend([
                 Pause(800),
                 Monitor(&peak),
-                Type("app run Glaze || exit\n"),
+                Type("open -a Glaze || exit\n"),
                 Expect {
                     tag: "windowd",
                     text: "retired launch",
                 },
                 Pause(850),
-                Type("app actions Sketch && app send Sketch double 21 && app reset Sketch geometry\n"),
+                Type("tell Sketch && tell Sketch double 21 && security apps reset Sketch geometry\n"),
                 Pause(1300),
                 Monitor(&action),
-                Type("app list --running > live && grep ' Sketch[.]app foreground ready$' live && app send Sketch double 21 && app reset Sketch geometry && app run Glaze\n"),
+                // The row is only the name if one Sketch runs, in the
+                // foreground and ready. A result can be used by the shell.
+                Type("tell > live && grep '^Sketch$' live && x=$(tell Sketch double 21) && test $x = 42 && security apps reset Sketch geometry && open -a Glaze\n"),
                 Expect {
                     tag: "windowd",
                     text: "size=380x190 serial=1",
@@ -675,7 +679,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 Monitor("sendkey c"),
                 Expect {tag:"windowd",text:"retired launch"},
                 Pause(500),
-                // The text console has no desktop issuer. It can install
+                // The text console has no desktop, so the three programs are
+                // refused there, and sudo asks only after that. It can install
                 // system-wide only via a separate administrator decision.
                 Monitor("sendkey ctrl-alt-f1"),
                 Pause(500),
@@ -683,20 +688,20 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 Secret(qemu::Protected("sumi-test-password\n")),
                 Expect {tag:"logind",text:"shelltest logged in on 1 (session 2)"},
                 Pause(700),
-                Type("sudo fude -c 'app install --system /sys/share/test/Sketch.app'\n"),
+                Type("! open -a Sketch 2> why && ! tell 2>> why && ! security apps 2>> why && test $(grep -c 'has no connection to the desktop' why) = 3 && sudo cp -r /sys/share/test/Sketch.app /applications/\n"),
                 Expect {tag:"dispd",text:"prompt on 1"},
                 Pause(300),
                 Secret(qemu::Protected("sumi-test-password\n")),
-                Expect {tag:"privd",text:"run-as-root fude for shelltest: granted (password)"},
+                Expect {tag:"privd",text:"run-as-root cp for shelltest: granted (password)"},
                 Pause(1900),
                 Monitor("sendkey ctrl-alt-f6"),
                 Pause(900),
-                Type("app refresh\n"),
+                Type("ls applications /applications\n"),
                 Pause(900),
                 Monitor(&system),
                 // Both copies exist. Removing the running installation
                 // does not redirect an ambiguous bare name or kill its job.
-                Type("app info --home Sketch && app info --system Sketch && ! app run Sketch && app remove --home Sketch && app run --system Sketch\n"),
+                Type("! open -a Sketch 2> both && grep 'in both folders' both && rm -r applications/Sketch.app && open -a /applications/Sketch.app\n"),
                 Expect {tag:"windowd",text:"size=400x200 serial=1"},
                 Pause(600),
             ]);
@@ -761,13 +766,13 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             resume.extend([
                     Monitor(&after_reboot),
                     // The compositor owns title-bar context menus in both modes.
-                    // From (835,550) to (276,96) on the restored title bar.
+                    // From (835,550) to (308,128) on the restored title bar.
                     Monitor("mouse_move -110 -110"),
                     Monitor("mouse_move -110 -110"),
                     Monitor("mouse_move -110 -110"),
                     Monitor("mouse_move -110 -110"),
                     Monitor("mouse_move -110 0"),
-                    Monitor("mouse_move -9 -14"),
+                    Monitor("mouse_move 23 18"),
                     Monitor("mouse_button 2"),
                     Pause(160),
                     Monitor("mouse_button 0"),
@@ -776,7 +781,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     Monitor("sendkey m"),
                     Expect { tag: "windowd", text: "size=1912x1138 serial=2" },
                     Pause(450),
-                    Monitor("mouse_move 0 -80"),
+                    Monitor("mouse_move 0 -112"),
                     Monitor("mouse_button 2"),
                     Pause(160),
                     Monitor("mouse_button 0"),
@@ -799,7 +804,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                         text: "retired launch",
                     },
                     Pause(800),
-                    Type("app open Edit /sys/share/test/Edit.app/app.toml\n"),
+                    Type("open -a Edit /sys/share/test/Edit.app/app.toml\n"),
                     Expect {
                         tag: "windowd",
                         text: "size=800x600 serial=1",
@@ -839,7 +844,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     // This account starts with neither the home installation
                     // nor anything else of the previous user's. It can install its own.
                     Type(
-                        "! app info --home Edit && app install /sys/share/test/Edit.app && app run Edit\n",
+                        "! ls applications/Edit.app && cp -r /sys/share/test/Edit.app applications/ && open -a Edit\n",
                     ),
                     Expect {
                         tag: "windowd",
@@ -858,7 +863,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     // the third mapping and Sketch's distinct frame size.
                     Monitor("sendkey meta_l-tab"),
                     Pause(600),
-                    Type("app install /sys/share/test/Sketch.app && app run Sketch\n"),
+                    Type("cp -r /sys/share/test/Sketch.app applications/ && open -a Sketch\n"),
                     Await {
                         tag: "windowd",
                         text: "capacity peak Usage { roots: 3, children: 0, mapped: 3,",
@@ -984,6 +989,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
         let reply = shot("plain-received");
         let verified = shot("rich-verified");
         let dropped = shot("drag-confirmed");
+        let copied = shot("launcher-copied");
         let mut relay = vec![
             Await {
                 tag: "dispd",
@@ -1008,7 +1014,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             },
             Pause(900),
             Type(
-                "app permissions && app install /sys/share/test/Paper.app && app run --system Sketch\n",
+                "security apps && cp -r /sys/share/test/Paper.app applications/ && open -a /applications/Sketch.app\n",
             ),
             Expect {
                 tag: "windowd",
@@ -1018,9 +1024,16 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Monitor("sendkey meta_l-c"),
             Pause(600),
             Monitor("sendkey meta_l-spc"),
+            // Its first frame takes text. Its list may come much later, as this
+            // opening is the first to read all of a bundle that `cp` filled.
+            Expect {
+                tag: "windowd",
+                text: "size=500x320 serial=1",
+            },
             Pause(700),
             Type("paper"),
-            Pause(500),
+            Pause(2000),
+            Monitor(&copied),
             Monitor("sendkey shift-f10"),
             Pause(400),
             Monitor("sendkey f2"),
@@ -1083,7 +1096,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 relay.extend([Monitor("mouse_move 110 0"), Monitor("mouse_move 110 0")]);
             }
             if i == 0 {
-                relay.extend([Monitor("mouse_move 110 0"), Monitor("mouse_move 50 0")]);
+                // Suzuri shows from x=768 on, right of the cascaded Paper.
+                relay.extend([Monitor("mouse_move 110 0"), Monitor("mouse_move 90 0")]);
             }
             if i == 1 {
                 relay.extend([
@@ -1128,7 +1142,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Pause(750),
             // Failed receipt assertions kill the fixture broker. Require an
             // independently installed dynamic client to start afterwards.
-            Type("app run Glaze\n"),
+            Type("open -a Glaze\n"),
             Expect {
                 tag: "windowd",
                 text: "size=380x190 serial=1",
@@ -1181,7 +1195,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 &qemu::Console::live(),
             )
         };
-        for (steps, timeout) in [(relay, 85), (review, 120), (guest_policy, 120), (restore, 120)] {
+        // Most of the time goes into the keys, about 50 ms each.
+        for (steps, timeout) in [(relay, 100), (review, 120), (guest_policy, 180), (restore, 180)] {
             run(&steps, timeout)?;
         }
         fault::check(&disk, |steps| run(steps, 100))?;

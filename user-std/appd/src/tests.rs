@@ -367,7 +367,7 @@ fn a_start_that_the_lock_refused_does_not_go_on() {
     assert!(s.lock(true).is_empty());
     assert_eq!(s.take(t.id), Some(Outcome::Cancelled));
     assert_eq!(s.abandoned_starts().collect::<Vec<_>>(), [t.instance]);
-    // One by `app run` or the launcher goes on, and has its window after it.
+    // One by the launcher goes on, and has its window after it.
     let mut s = Session::new(1, 7).unwrap();
     let t = ask(&mut s, Intent::Launch, 1);
     assert!(s.lock(true).is_empty());

@@ -58,6 +58,9 @@ The original product names were approved on 2026-12-06 and revised on 2026-12-07
 | Keyring | `keyringd` | later |
 | Kept boot log and panic report | `bootlog` (command) | phase 7 |
 | Driver status and restart | `devctl` (command) | phase 7 |
+| Open a file in the app for its type, or start an app | `open` (command) | [open and tell](superpowers/specs/2026-12-23-open-tell-design.md) |
+| Control a running app | `tell` (command) | [open and tell](superpowers/specs/2026-12-23-open-tell-design.md) |
+| What apps may do, and taking it back | `security` (command) | [open and tell](superpowers/specs/2026-12-23-open-tell-design.md) |
 | Day-one tools (`ls`, `cat`, `grep`, `id`, `env`, `uptime`, …; 27 in all) | plain words, as on Unix | phase 7 (7e) |
 | Text editor (ported, keeps its name) | `kibi`; a menu or listing says "Text editor" | phase 7.6 |
 | Rescue model library: normal start or rescue, access, menu, typed confirmation | crate `sumi-rescue` (approved: owner ruling Q2, 2026-12-19) | phase 10 stage 6 (6J-2) |

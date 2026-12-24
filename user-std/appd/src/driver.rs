@@ -215,12 +215,13 @@ impl Driver {
             self.permissions(self.issuer, q)?;
             return self.watch_issuer();
         }
-        let open = Open::decode(b, usize::from(transfer.is_some())).map_err(|_| Error::Invalid)?;
+        let handles = usize::from(transfer.is_some());
+        let open = Open::decode(b, handles).map_err(|_| Error::Invalid)?;
         if open.serial <= self.serial {
             return Err(Error::Invalid);
         }
         self.serial = open.serial;
-        match self.submit(open, transfer, Source::Issuer) {
+        match self.submit(open, None, Source::Issuer) {
             Ok(t) => {
                 self.pending.insert(t.id, (open.serial, t.instance.serial));
             }

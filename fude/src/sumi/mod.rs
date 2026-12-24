@@ -667,12 +667,23 @@ fn direct_child(command: &mut Command) -> Option<(std::sync::Arc<OwnedHandle>, O
     Some((desktop, owned(a)))
 }
 
+/// The channel to appd that Suzuri gave this shell, until appd closes it. The first call takes
+/// it. The shell can only offer a program on it, and gets no answer.
+fn issuer() -> Option<&'static OwnedHandle> {
+    static CHANNEL: OnceLock<Option<OwnedHandle>> = OnceLock::new();
+    let channel = CHANNEL
+        .get_or_init(|| startup::take("app-issuer"))
+        .as_ref()?;
+    let closed = wait_one(Handle(channel.as_raw_handle()), SIG_PEER_CLOSED, 0).is_ok();
+    (!closed).then_some(channel)
+}
+
 /// For `open`, `tell` and `security` alone ([`crate::desktop::wants_apps`]): a channel of the
 /// program's own to appd. The shell keeps its own channel, `app-issuer`, on which it offers the
 /// other end once the program runs. None if this shell was not started by Suzuri, or if appd
 /// closed the channel. Then the program starts without `apps`, and says so itself.
-fn apps_child(command: &mut Command) -> Option<(std::sync::Arc<OwnedHandle>, OwnedHandle)> {
-    let issuer = crate::application::issuer()?;
+fn apps_child(command: &mut Command) -> Option<(&'static OwnedHandle, OwnedHandle)> {
+    let issuer = issuer()?;
     let (a, b) = sumi_rt::channel_create().ok()?;
     command.handle(sumi_proto::app::tool::HANDLE, owned(b));
     Some((issuer, owned(a)))

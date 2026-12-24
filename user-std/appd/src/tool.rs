@@ -15,6 +15,7 @@ use sumi_proto::{
         action::{ACTION, Body, Message},
         control::{OPEN, Open},
         permissions::{INSPECT, Query},
+        tool::Offer,
     },
 };
 
@@ -76,8 +77,15 @@ pub fn accept(shell: Owner, offered: u64, sender: Owner, image_tag: u64) -> Opti
     Tool::of(image_tag)
 }
 
-/// What `packet` asks for. None for a broken message, and for everything that
-/// only the shell itself may send, such as its older ways to open and start.
+/// The process that `packet` offers, on the channel of a shell. None for
+/// everything else, and then that channel must close: the shell itself asks for
+/// nothing.
+pub fn offered(packet: &[u8], handles: usize) -> Option<u64> {
+    Offer::decode(packet, handles).ok().map(|o| o.0)
+}
+
+/// What `packet` asks for, on the connection of a program. None for a broken
+/// message, and for everything that only the launcher, an app or a shell sends.
 pub fn kind(packet: &[u8], handles: usize) -> Option<Kind> {
     if packet.starts_with(Request::PREFIX) {
         return Request::decode(packet, handles).ok().map(|_| Kind::Open);
@@ -211,7 +219,7 @@ mod tests {
         Instance,
         action::{Call, Caller, MAX, Value},
         permissions::{Identity, Operation, Place},
-        tool::{BUSY, Offer},
+        tool::BUSY,
     };
 
     fn tag(name: &str) -> u64 {
@@ -292,7 +300,7 @@ mod tests {
         let n = q.encode(&mut b).unwrap();
         b[..n].to_vec()
     }
-    /// The two requests of today, each with its number of handles.
+    /// The two requests of `open`, each with its number of handles.
     fn opens() -> [(Vec<u8>, usize); 2] {
         let app = App {
             origin: None,
@@ -310,7 +318,7 @@ mod tests {
     fn action(body: Body) -> Vec<u8> {
         // Only these name no instance.
         let target = match body {
-            Body::List(_) | Body::Send { .. } | Body::Cancel(_) => Instance {
+            Body::List(_) | Body::Send { .. } => Instance {
                 session: 0,
                 serial: 0,
             },
@@ -385,19 +393,16 @@ mod tests {
         }
     }
 
-    /// The shell's old requests, an app's messages and an offer of another process.
+    /// The launcher's requests, an app's messages and an offer of another process.
     #[test]
-    fn what_only_the_shell_or_an_app_sends_is_no_request() {
+    fn what_others_send_is_no_request() {
         for (packet, handles) in [
             (Offer(9).encode().to_vec(), 2),
             (BUSY.to_vec(), 0),
             (Program::Scan(1).encode().unwrap(), 0),
             (Program::Open(1, 5).encode().unwrap(), 0),
             (open(Intent::Launch), 0),
-            (open(Intent::Documents), 1),
-            (open(Intent::New), 0),
             (open(Intent::Login), 0),
-            (action(Body::Cancel(1)), 0),
             (
                 action(Body::Invoke {
                     caller: Caller::User,
@@ -410,6 +415,46 @@ mod tests {
             (vec![], 0),
         ] {
             assert_eq!(kind(&packet, handles), None, "{packet:?}");
+        }
+    }
+
+    /// Everything else closes the shell's channel, so a process that got hold of
+    /// it cannot act on an app with it.
+    #[test]
+    fn the_shell_can_only_offer_a_process() {
+        assert_eq!(offered(&Offer(9).encode(), 2), Some(9));
+        for handles in [0, 1, 3] {
+            assert_eq!(offered(&Offer(9).encode(), handles), None);
+        }
+        assert_eq!(offered(&Offer(9).encode()[..11], 2), None);
+        let mut longer = Offer(9).encode().to_vec();
+        longer.push(0);
+        assert_eq!(offered(&longer, 2), None);
+        let [(file, one), (start, none)] = opens();
+        for (packet, handles) in [
+            (file, one),
+            (start, none),
+            (BUSY.to_vec(), 0),
+            (Program::Scan(1).encode().unwrap(), 0),
+            (Program::Open(1, 5).encode().unwrap(), 0),
+            (open(Intent::Launch), 0),
+            (open(Intent::Reopen), 0),
+            (open(Intent::Quit), 0),
+            (action(Body::List(0)), 0),
+            (action(Body::Describe(0)), 0),
+            (
+                action(Body::Send {
+                    directory: "Edit.app".into(),
+                    call: call(),
+                }),
+                0,
+            ),
+            (rights(Operation::List(None)), 0),
+            (vec![], 0),
+            (vec![], 2),
+        ] {
+            assert_eq!(offered(&packet, handles), None, "{packet:?}");
+            assert_eq!(offered(&packet, 2), None, "{packet:?} with two handles");
         }
     }
 

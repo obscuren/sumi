@@ -1,5 +1,4 @@
-//! `tell` against a desktop that only takes notes. Fude's `app` has the same rules for values and
-//! answers, and its tests of them are here too.
+//! `tell` against a desktop that only takes notes.
 
 mod common;
 
@@ -166,6 +165,24 @@ fn the_running_apps_have_a_number_only_where_the_name_is_not_enough() {
          Edit, number 9, ~/applications/Edit.app\n\
          Meter, background\n"
     );
+}
+
+/// The desktop gives the system's terminal an address in `/applications`, but it is not there. A
+/// user's own app of that name is where it says.
+#[test]
+fn the_terminal_of_the_system_has_no_path() {
+    let mut desk = desktop();
+    desk.running = vec![
+        runs(1, Origin::System, "Suzuri"),
+        runs(3, Origin::System, "Suzuri"),
+        runs(4, Origin::Home, "Suzuri"),
+    ];
+    let rows = "Suzuri, number 1\n\
+                Suzuri, number 3\n\
+                Suzuri, number 4, ~/applications/Suzuri.app\n";
+    assert_eq!(fine(&mut desk, &[]), rows);
+    let err = fails(&mut desk, &["Suzuri", "activate"], &[]);
+    assert!(err.ends_with(rows), "{err}");
 }
 
 #[test]
@@ -513,10 +530,14 @@ fn all_from_an_app_or_the_command_line_is_shown_safely() {
     }
     // An app that cannot be called this is not looked for.
     desk.no_list = Some(ErrorKind::Other.into());
-    for name in ["", bad, ".app", "a/b", "/applications/Edit.app"] {
+    for name in [bad, ".app", "a/b", "/applications/Edit.app"] {
         let err = fails(&mut desk, &[name, "quit"], &[]);
         assert!(err.contains("No app can have this name"), "{err}");
     }
+    assert_eq!(
+        fails(&mut desk, &["", "quit"], &[]),
+        "tell: The name of the app is empty. Nothing was sent\n"
+    );
 }
 
 #[test]

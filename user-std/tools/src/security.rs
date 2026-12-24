@@ -102,8 +102,7 @@ pub fn run(
         (Asked::Apps, Some(desk)) => match desk.rights() {
             Ok(all) => rows(&all),
             Err(e) => {
-                say.failed = true;
-                say.line(&format!("security: {}", unseen(&e)));
+                say.fail("", unseen(&e));
                 vec![]
             }
         },
@@ -201,10 +200,12 @@ fn unseen(e: &io::Error) -> &'static str {
         (Some(ResultCode::Busy), _) => {
             "Too much is being asked at once. Wait a little and try again"
         }
-        // Without its list the desktop refuses every right.
+        // Without its list the desktop refuses every right. A login reads the stored one again,
+        // which helps if only storing a change went wrong.
         (Some(ResultCode::Failed), _) => {
             "The desktop cannot use its list of permissions, so no app has any of these rights. \
-             Log in again"
+             Log in again. If that does not help, the stored list cannot be read, and the desktop \
+             does not repair it"
         }
         (Some(_), _) => "The desktop did not give its list of permissions. Try again",
         (None, ErrorKind::NotConnected) => {

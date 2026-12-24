@@ -15,7 +15,6 @@ use sumi_bundle::{
 pub(super) enum Source<'a> {
     Issuer,
     Application,
-    Fude,
     Launcher(&'a appd::programs::Choice),
     Action {
         call: &'a Call,
@@ -42,16 +41,8 @@ impl Driver {
         source: Source<'_>,
     ) -> Result<Ticket, Code> {
         self.broker.check_launch()?;
-        if open.intent == Intent::Documents {
-            return Err(Code::Unsupported);
-        }
         let selected = match source {
             Source::Launcher(choice) => Some(choice),
-            Source::Fude
-                if !matches!(open.intent, Intent::Launch | Intent::Reopen | Intent::Quit) =>
-            {
-                return Err(Code::Unsupported);
-            }
             _ => None,
         };
         let until = deadline_after(STARTUP);
@@ -81,27 +72,12 @@ impl Driver {
             if selected.is_some_and(|choice| !choice.matches(&d.entry, d.record.code)) {
                 return Err(Code::Stale);
             }
-            if open.intent == Intent::Launch && open.target == 0 {
-                return self.open_terminal(None);
-            }
-            if !matches!(open.intent, Intent::Reopen | Intent::Quit) {
+            // On a desktop only the launcher gets here, and it only starts apps.
+            // `tell` shows or quits a terminal through `submit_running`.
+            if open.intent != Intent::Launch || open.target != 0 {
                 return Err(Code::Unsupported);
             }
-            // A live request can never manufacture a second terminal or
-            // receive its shell handles. Revalidate the system identity.
-            let set =
-                sumi_bundle::guest::pin_boot(self.root, &d.entry, 4 << 20, deadline_after(STARTUP))
-                    .map_err(|_| Code::Stale)?;
-            self.registry
-                .launch_static(&at, &d.record, set)
-                .map_err(|_| Code::Stale)?;
-            return self.broker.admit(
-                Destination::Bundle(terminal_profile(&d.record), self.target(&open)),
-                open.intent,
-                clock_get(),
-                deadline_after(STARTUP),
-                None,
-            );
+            return self.open_terminal(None);
         }
         let entry = catalogue.get(&at).map_err(|_| Code::Stale)?;
         if let Source::Action { call, method } = source {

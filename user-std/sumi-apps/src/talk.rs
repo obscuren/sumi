@@ -33,13 +33,17 @@ pub struct Talk<W> {
     installed: Vec<(Place, Identity)>,
 }
 impl<W: Wire> Talk<W> {
-    pub fn new(wire: W) -> Self {
+    /// `serial` is that of the last request that `appd` had on this connection.
+    pub fn after(wire: W, serial: u64) -> Self {
         Self {
             wire: Some(wire),
-            serial: 0,
+            serial,
             session: 0,
             installed: Vec::new(),
         }
+    }
+    pub fn new(wire: W) -> Self {
+        Self::after(wire, 0)
     }
     pub fn open(&mut self, file: W::File, q: File) -> io::Result<Answer> {
         let serial = self.serial + 1;

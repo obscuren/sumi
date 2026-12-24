@@ -1,25 +1,20 @@
-//! A separate endpoint for the verified terminal's Fude process, and the
-//! requests that it shares with the programs it connects (`tools.rs`). The
-//! private login controller, shell role attachment and arbitrary
+//! The channel of the verified terminal's Fude process, on which it can only
+//! offer the programs it starts, and the requests of those programs (`tools.rs`).
+//! The private login controller, shell role attachment and arbitrary
 //! paths are deliberately unreachable from these channels.
 use super::*;
 use actions::Actions;
 use open::Work;
 use sumi_exchange::open::Answer as Opened;
-use sumi_exchange::program::Message as ProgramRequest;
-use sumi_proto::app::{action::Body, control, permissions, tool};
+use sumi_proto::app::{action::Body, control, permissions};
 /// The shells' keys end where those of the programs they connect begin.
 pub(super) const SHELLS: u64 = 2 << 60;
-/// One caller's channel. It has one request at a time, and nothing more is read
-/// from it until that is answered.
+/// The channel of one program. It has one request at a time, and nothing more is
+/// read from it until that is answered.
 pub(super) struct Line {
     channel: OwnedHandle,
     last: u64,
-    book: appd::programs::Book,
     work: Option<Work>,
-    /// Whether a request may start its app. Only the shell's may. One of `tell`
-    /// goes to the copy that runs, whatever has become of its bundle.
-    starts: bool,
 }
 /// What answering takes, apart from the line itself.
 pub(super) struct Answering<'a> {
@@ -33,7 +28,7 @@ pub(super) struct Answering<'a> {
     pub(super) may_open: bool,
 }
 pub(super) struct Shell {
-    line: Line,
+    channel: OwnedHandle,
     terminal: Owner,
     sender: Option<Stamp>,
 }
@@ -48,28 +43,34 @@ impl Shell {
             return Err(Error::Invalid);
         }
         let s = Self {
-            line: Line::new(channel, true),
+            channel,
             terminal,
             sender: None,
         };
-        s.line.arm(port, SHELLS | i.serial)?;
+        s.arm(port, SHELLS | i.serial)?;
         Ok(s)
     }
+    fn arm(&self, port: Handle, key: u64) -> Result<(), Error> {
+        wait_async(
+            raw(&self.channel),
+            SIG_READABLE | SIG_PEER_CLOSED,
+            port,
+            key,
+        )
+    }
     pub(super) fn queued(&self) -> bool {
-        self.line.queued()
+        wait_one(raw(&self.channel), SIG_READABLE | SIG_PEER_CLOSED, 0).is_ok()
     }
     /// The shell has ended, even if its channel is not being read now.
     pub(super) fn closed(&self) -> bool {
-        self.line.closed()
+        wait_one(raw(&self.channel), SIG_PEER_CLOSED, 0).is_ok()
     }
-    pub(super) fn ticket(&self) -> Option<Ticket> {
-        self.line.ticket()
-    }
+    /// An error closes the channel.
     fn request(&mut self, d: &mut Driver, i: Instance) -> Result<(), Error> {
         let mut b = vec![0; action::MAX];
         let mut info = MsgInfo::default();
         let mut handles = [Handle(0); 2];
-        channel_read(self.line.handle(), &mut b, &mut handles, &mut info)?;
+        channel_read(raw(&self.channel), &mut b, &mut handles, &mut info)?;
         let [first, second] = [0, 1].map(|n| (n < info.handles).then(|| own(handles[n as usize])));
         let sender = info.stamp;
         if sender.pid == 0
@@ -85,29 +86,21 @@ impl Shell {
         }
         self.sender = Some(sender);
         let packet = &b[..info.bytes as usize];
-        if packet.starts_with(tool::Offer::PREFIX) {
-            let offer =
-                tool::Offer::decode(packet, info.handles as usize).map_err(|_| Error::Invalid)?;
-            let (Some(channel), Some(process)) = (first, second) else {
-                return Err(Error::Invalid);
-            };
-            d.connect_tool(i, Owner::from(&sender), offer.0, channel, process);
-            return Ok(());
-        }
-        if second.is_some() {
-            return Err(Error::AccessDenied);
-        }
-        self.line.request(d, packet, first)
+        let offered =
+            appd::tool::offered(packet, info.handles as usize).ok_or(Error::AccessDenied)?;
+        let (Some(channel), Some(process)) = (first, second) else {
+            return Err(Error::Invalid);
+        };
+        d.connect_tool(i, Owner::from(&sender), offered, channel, process);
+        Ok(())
     }
 }
 impl Line {
-    pub(super) fn new(channel: OwnedHandle, starts: bool) -> Self {
+    pub(super) fn new(channel: OwnedHandle) -> Self {
         Self {
             channel,
             last: 0,
-            book: Default::default(),
             work: None,
-            starts,
         }
     }
     pub(super) fn handle(&self) -> Handle {
@@ -135,13 +128,11 @@ impl Line {
         self.work.as_ref().and_then(Work::ticket)
     }
     /// The caller is gone: nothing may start for it any more, and what `tell`
-    /// asked is taken back unless the app has it already. An older request of the
-    /// shell goes on. The result is the ticket to collect.
+    /// asked is taken back unless the app has it already. The result is the
+    /// ticket to collect.
     pub(super) fn abandon(&self, broker: &mut Broker) -> Option<u64> {
         let t = self.ticket()?;
-        if !self.starts || matches!(self.work, Some(Work::App(_, Some(_)))) {
-            broker.abandon(t);
-        }
+        broker.abandon(t);
         Some(t.id)
     }
     pub(super) fn deadline(&self, now: u64) -> u64 {
@@ -198,10 +189,7 @@ impl Line {
         end: Option<OwnedHandle>,
     ) -> Result<(), Error> {
         let h = raw(&self.channel);
-        if end.is_some()
-            && !packet.starts_with(Request::PREFIX)
-            && sumi_proto::Header::decode(packet).map(|h| h.ordinal) != Ok(control::OPEN)
-        {
+        if end.is_some() && !packet.starts_with(Request::PREFIX) {
             return Err(Error::AccessDenied);
         }
         let deny = !d.may_open();
@@ -221,55 +209,20 @@ impl Line {
                 Err(a) => self.tell(&a),
             };
         }
-        if packet.starts_with(b"SP02") {
-            let request = ProgramRequest::decode(packet).map_err(|_| Error::Invalid)?;
-            let serial = request.serial();
-            self.next(serial)?;
-            if deny {
-                return reply(serial, Code::Denied);
-            }
-            return match request {
-                ProgramRequest::Scan(_) => d.list_programs(h, &mut self.book, serial, None),
-                ProgramRequest::Open(_, id) => {
-                    let Some(choice) = self.book.select(id) else {
-                        return reply(serial, Code::Stale);
-                    };
-                    let open = Open {
-                        serial,
-                        target: 0,
-                        directory: &choice.location.directory,
-                        intent: Intent::Launch,
-                    };
-                    match d.submit(open, None, Source::Launcher(choice)) {
-                        Ok(ticket) => {
-                            self.work = Some(Work::App(ticket, None));
-                            Ok(())
-                        }
-                        Err(code) => reply(serial, code),
-                    }
-                }
-                _ => reply(serial, Code::Denied),
-            };
-        }
         match sumi_proto::Header::decode(packet)
             .map_err(|_| Error::Invalid)?
             .ordinal
         {
             control::OPEN => {
-                let q =
-                    Open::decode(packet, usize::from(end.is_some())).map_err(|_| Error::Invalid)?;
+                let handles = usize::from(end.is_some());
+                let q = Open::decode(packet, handles).map_err(|_| Error::Invalid)?;
                 self.next(q.serial)?;
                 if deny {
                     return reply(q.serial, Code::Denied);
                 }
-                let ticket = if self.starts {
-                    d.submit(q, end, Source::Fude)
-                } else {
-                    d.running(q.directory, q.target)
-                        .map(|(i, _)| i)
-                        .and_then(|i| d.submit_running(i, q.intent, None))
-                };
-                match ticket {
+                // It goes to the copy that runs, whatever has become of its bundle.
+                let running = d.running(q.directory, q.target).map(|(i, _)| i);
+                match running.and_then(|i| d.submit_running(i, q.intent, None)) {
                     Ok(ticket) => {
                         self.work = Some(Work::App(ticket, None));
                         Ok(())
@@ -292,14 +245,7 @@ impl Line {
                     return reply(m.serial, Code::Denied);
                 }
                 if let Body::Send { directory, call } = m.body {
-                    return match d.start_action(
-                        m.serial,
-                        m.target,
-                        directory,
-                        call,
-                        None,
-                        self.starts,
-                    ) {
+                    return match d.start_action(m.serial, m.target, directory, call, None, false) {
                         Ok(ticket) => {
                             self.work = Some(Work::App(ticket, None));
                             Ok(())
@@ -320,13 +266,6 @@ impl Line {
     }
 }
 impl Driver {
-    pub(in crate::driver) fn invalidate_shell_books(&mut self) {
-        if let Some(desktop) = &mut self.desktop {
-            for shell in desktop.shells.values_mut() {
-                shell.line.book.invalidate();
-            }
-        }
-    }
     pub(super) fn shell_command(&mut self, key: u64) {
         let i = Instance {
             session: self.generation,
@@ -339,24 +278,8 @@ impl Driver {
         else {
             return;
         };
-        if shell.request(self, i).is_ok()
-            && (shell.line.busy() || shell.line.arm(raw(&self.port), key).is_ok())
-        {
+        if shell.request(self, i).is_ok() && shell.arm(raw(&self.port), key).is_ok() {
             self.desktop.as_mut().unwrap().shells.insert(i, shell);
-        }
-    }
-    pub(in crate::driver) fn advance_shells(&mut self) {
-        let shells = self.desktop.iter().flat_map(|d| &d.shells);
-        let waiting = shells.filter(|(_, s)| s.line.looking());
-        for i in waiting.map(|(i, _)| *i).collect::<Vec<_>>() {
-            let shell = self.desktop.as_mut().and_then(|d| d.shells.remove(&i));
-            let Some(mut shell) = shell else { continue };
-            let caller = self.children.contains_key(&i);
-            if shell.line.advance(self, caller, SHELLS | i.serial)
-                && let Some(d) = &mut self.desktop
-            {
-                d.shells.insert(i, shell);
-            }
         }
     }
     pub(in crate::driver) fn settle_shells(&mut self) {
@@ -370,32 +293,22 @@ impl Driver {
             uid: self.owner.uid,
             may_open,
         };
-        d.shells.retain(|i, shell| {
-            if !self.children.contains_key(i) {
-                d.panel_tickets.extend(shell.line.abandon(a.broker));
-                return false;
-            }
-            shell.line.settle(&mut a, true, SHELLS | i.serial)
-        });
+        d.shells.retain(|i, _| self.children.contains_key(i));
         d.settle_tools(&mut a);
     }
 }
 impl Desktop {
     /// Before the screen locks: whoever asked is told that it was refused, so an
-    /// app must not go on starting for it. What `app run` or the launcher started
-    /// does go on, as before. The lines collect their outcomes themselves.
+    /// app must not go on starting for it. What the launcher started does go on.
+    /// The lines collect their outcomes themselves.
     pub(super) fn abandon_lines(&self, broker: &mut Broker) {
-        for shell in self.shells.values() {
-            shell.line.abandon(broker);
-        }
         for program in self.tools.programs() {
             program.abandon(broker);
         }
     }
     /// When a request that is with a worker has to be looked at again.
     pub(in crate::driver) fn work_deadline(&self, now: u64) -> u64 {
-        let shells = self.shells.values().map(|s| s.line.deadline(now));
-        let tools = self.tools.programs().map(|p| p.deadline(now));
-        shells.chain(tools).min().unwrap_or(WAIT_FOREVER)
+        let all = self.tools.programs().map(|p| p.deadline(now));
+        all.min().unwrap_or(WAIT_FOREVER)
     }
 }

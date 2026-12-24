@@ -1503,7 +1503,11 @@ pub(super) fn check(
             },
             Expect {
                 tag: "appd",
-                text: "Fude app commands and background discovery passed",
+                text: "listed, described, sent, reset and quit through sumi-apps",
+            },
+            Expect {
+                tag: "appd",
+                text: "only the tell that Fude offered is permitted",
             },
             Expect {
                 tag: "appd",

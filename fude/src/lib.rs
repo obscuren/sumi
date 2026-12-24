@@ -11,8 +11,6 @@
 
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 
-#[cfg(any(test,target_os="sumi"))]
-mod application;
 pub mod alerts;
 pub mod backend;
 pub mod builtins;

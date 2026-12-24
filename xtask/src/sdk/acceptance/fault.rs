@@ -108,9 +108,10 @@ pub(super) fn check(
         // Only retire Suzuri after the failed Remember has disabled the
         // ledger and a second launch has failed without another prompt.
         Type(concat!(
-            "app permissions > rights",
-            " && grep '^home Glaze[.]app allowed=- denied=- live=-$' rights",
-            " && ! app run Glaze && ! app permissions && ! app run Glaze && exit\n",
+            "security apps > rights",
+            " && grep '^No app has asked for anything$' rights",
+            " && ! open -a Glaze && ! security apps 2> why",
+            " && grep 'cannot use its list of permissions' why && ! open -a Glaze && exit\n",
         )),
     ]);
     failed.extend(remember);
@@ -140,9 +141,9 @@ pub(super) fn check(
 
     let mut recovered = policy::login("shelltest\n").to_vec();
     recovered.push(Type(concat!(
-        "app permissions > rights",
-        " && grep '^home Glaze[.]app allowed=- denied=- live=-$' rights",
-        " && app run Glaze\n",
+        "security apps > rights",
+        " && grep '^No app has asked for anything$' rights",
+        " && open -a Glaze\n",
     )));
     recovered.extend(remember);
     recovered.push(Expect {
@@ -152,7 +153,7 @@ pub(super) fn check(
     recovered.extend(policy::close());
     recovered.extend([
         Type(concat!(
-            "app permissions > rights",
+            "security apps > rights",
             " && grep '^home Glaze[.]app allowed=geometry,desktop denied=- live=-$' rights",
             " && exit\n",
         )),

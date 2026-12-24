@@ -232,7 +232,6 @@ pub enum Body {
         call: Call,
     },
     Result(Value),
-    Cancel(u64),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
@@ -265,7 +264,6 @@ impl Message {
             Body::List(_) => empty,
             Body::Running { directory, .. } => live && path(directory),
             Body::Send { directory, .. } => (empty || live) && path(directory),
-            Body::Cancel(id) => empty && *id != 0 && *id < self.serial,
             _ => live,
         };
         if !ok || matches!(&self.body, Body::Register(_)) != (self.serial == 0) {
@@ -328,10 +326,6 @@ impl Message {
                 w.u8(8)?;
                 value.write(&mut w)?;
             }
-            Body::Cancel(id) => {
-                w.u8(9)?;
-                w.u64(*id)?;
-            }
         }
         if w.len() > MAX {
             return Err(BAD_MESSAGE);
@@ -384,7 +378,6 @@ impl Message {
                 call: Call::read(&mut r)?,
             },
             8 => Body::Result(Value::read(&mut r)?),
-            9 => Body::Cancel(r.u64()?),
             _ => return Err(BAD_MESSAGE),
         };
         r.end()?;

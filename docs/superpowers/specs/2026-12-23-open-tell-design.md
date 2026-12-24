@@ -106,6 +106,10 @@ security apps reset Glaze geometry
 - With several files, each is tried. The exit status is 1 if any failed.
 - When there is a choice to make, `open` on a terminal lists the apps by number, asks, and
   remembers the answer. Without a terminal it lists them, opens nothing and fails.
+- The path as it is written says which folder is meant, also if one of the two folders is a link to
+  the other. If that does not decide and both are the same folder, the app is refused, and the
+  message asks for a path that begins with the one that is meant. This also holds for `security apps
+  reset`. [added while building]
 - `--ask` takes exactly one file, and its word is always a file. With a second file of the same
   type, the second question would forget the answer to the first. More than one is a usage error
   (exit status 2), before anything is sent. [added while building]
@@ -123,6 +127,8 @@ works when both applications folders hold an app of that name. [proposed]
   itself still does (§7), as soon as `appd` reads the folders again. [added while building]
 - The running apps are read by number, so none is missed when another one ends meanwhile. [added
   while building]
+- When two copies of an app run, their rows have the number and the path. The system's terminal has
+  only its number, because its bundle is not in `/applications`. [added while building]
 - Ctrl+C takes back a request that the app does not have yet. An app that has it goes on. [added
   while building]
 - A result is one line on standard output. A new line or a control character in a text is written
@@ -147,9 +153,16 @@ desktop design's list (§8.10) and needs adding there when Settings is designed.
 - An app that is in both folders is refused with both paths, also if only one of them has a right.
   The path of one picks it, by the rule that `open -a` has. [added while building]
 - A reset also ends the right of a running app, at once. Resetting a right that nobody decided about
-  succeeds. If the app was replaced after `security` looked, nothing is reset. [added while building]
+  succeeds. If the app was replaced after `security` looked and the desktop has read the folders
+  since, nothing is reset. [added while building]
 - The apps are read by folder and name, so none is missed when another one goes meanwhile. [added
   while building]
+- The list holds the apps that the desktop knows. A bundle that was only just copied, or that is
+  broken, may not be in it yet. [added while building]
+- A reset between a replacement and the next reading of the folders forgets the old copy's answer. It
+  never touches the new one. [added while building]
+- If a decision cannot be stored, no app has any of these rights until the next login. If the stored
+  list itself cannot be read, a login does not help. [added while building]
 
 **Gone without a replacement:** `install`, `remove`, `info`, `list` and `refresh`. `cp -r`,
 `rm -r` and `ls` do those jobs. [decided] There is no `app` alias. [proposed]
@@ -161,6 +174,8 @@ stays the source of the right, and the shell passes on a small part of it: [prop
 - When the shell in a Suzuri window starts one of the three from `/bin`, it gives that process a
   connection of its own to `appd`. Fude already does this for drawing: each program it starts gets
   a separate `direct` channel, which the desktop ties to that process.
+- That is all the shell can do on its own connection. `appd` closes it if it gets anything but such an
+  offer. [added while building]
 - `appd` accepts the connection only from the system's own copy of the program, recognised by its
   code as `privd` recognises who is asking. The connection ends with the process.
 - No other program gets one. A program that starts `tell` itself gets a `tell` without access, so
@@ -341,10 +356,13 @@ The risk the owner accepted: an app can damage the file it was opened with, but 
   actions. That becomes: an authorised Fude, or one of the three system programs it started and
   connected (§3). The owner's approval of this design covers all three changes.
 - **Copying must be enough to install.** After `cp -r Edit.app ~/applications` from `/home` or
-  `/tmp`, the launcher and `open` find the app without a refresh. The code reads that way, but it has
-  not been tried in a guest. Two things change for it:
-  - `~/applications` always exists, for old accounts too. Only `app install` creates it today, and
-    without it `cp` would turn the bundle itself into `~/applications`.
+  `/tmp`, the launcher and `open` find the app without a refresh. `appd` hears of a change in the
+  folder, such as the start of a copy, but not of one inside a bundle. So each opening of the
+  launcher asks for a new list, and one that is already open shows such a change at the next opening.
+  Its window takes text at once, but shows no app before that list is there. Enter before then
+  closes the launcher and starts nothing, as before. [added while building] Two things change for it:
+  - `~/applications` always exists, for old accounts too. Before this branch only `app install`
+    created it, and without it `cp` would turn the bundle itself into `~/applications`.
   - An app does not start until the icon its manifest names is there. An app started in the middle
     of a copy can still miss other resources. Starting it again after the copy puts that right.
     Files will copy under a temporary name and rename, which closes the gap. [proposed]

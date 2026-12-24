@@ -668,13 +668,7 @@ impl Driver {
         if desktop.locked {
             // Never execute a command queued during the protected interval.
             // A caller which raced unlock must reconnect in a new terminal.
-            desktop.shells.retain(|_, shell| {
-                if !shell.queued() {
-                    return true;
-                }
-                desktop.panel_tickets.extend(shell.ticket().map(|t| t.id));
-                false
-            });
+            desktop.shells.retain(|_, shell| !shell.queued());
             desktop.unlock_tools();
         } else {
             desktop.abandon_lines(&mut self.broker);

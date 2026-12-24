@@ -961,13 +961,13 @@ pub const TELL: sumi_args::Spec = sumi_args::Spec {
 /// `security` (the `open`, `tell` and `security` design §3).
 pub const SECURITY: sumi_args::Spec = sumi_args::Spec {
     name: "security",
-    about: "Show what you have chosen to trust, and take it back. It never grants anything. Without a COMMAND, list what it can show. The RIGHTs of an app are overlay (draw above other windows), geometry (read where all windows are) and desktop (draw on the desktop, behind the windows). security apps works only when you type it in a Suzuri window, not in a script or behind an &.",
+    about: "Show what you have chosen to trust, and take it back. It never grants anything. Without a COMMAND, list what it can show. The RIGHTs of an app are overlay (draw above ordinary windows without taking input), geometry (read all window positions, sizes and stacking order) and desktop (draw on the desktop behind ordinary windows). security apps works only when you type it in a Suzuri window, not in a script or behind an &.",
     flags: &[],
     operands: "[COMMAND]",
     commands: &[
         (
             "apps",
-            "List the apps with a RIGHT that you allowed or denied for good, or that is live: the app runs and has it now.",
+            "List the apps with a RIGHT that you denied, or allowed with Remember, or that is live: the app runs and has it now. The desktop forgets your answer when the app is replaced, updated or removed.",
         ),
         (
             "apps reset APP [RIGHT]",

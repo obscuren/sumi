@@ -38,7 +38,8 @@ pub struct File<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Running {
     pub instance: u64,
-    /// Where its bundle was when it started.
+    /// Where its bundle was when it started. The system's terminal is `Suzuri.app` in
+    /// [`Origin::System`], although it is not in that folder.
     pub place: Place,
     /// It may go on without a window.
     pub background: bool,
@@ -71,13 +72,14 @@ pub struct Method {
 
 /// The rights that an app can have beyond its own window, in the order of [`Rights`].
 pub const RIGHTS: [&str; 3] = ["overlay", "geometry", "desktop"];
-/// What an installed app may do. Each list has names of [`RIGHTS`].
+/// What an installed app may do. Each list has names of [`RIGHTS`]. The desktop remembers an
+/// answer of the user until the app is replaced, updated or removed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rights {
     pub place: Place,
-    /// The user allowed these for good.
+    /// The user allowed these, and had that remembered.
     pub allowed: Vec<String>,
-    /// The user denied these for good.
+    /// The user denied these.
     pub denied: Vec<String>,
     /// The app runs and has these now, also if the user allowed them only once.
     pub live: Vec<String>,

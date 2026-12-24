@@ -22,6 +22,7 @@ For a quick lookup from any of these paths, use the shared
 
 | Subject | Guides and evidence |
 | --- | --- |
+| [Applications](subsystems/applications/README.md) | [Install, replace or remove an app](users/applications/install-apps.md) · [Open files and start apps](users/applications/open-files.md) · [Control a running app](users/applications/control-apps.md) · [What apps may do](users/applications/app-permissions.md) · [Open files in your app](developers/applications/file-types.md) |
 | Desktop | [Run a session](desktop.md) · [Review the release checks](desktop-release.md) |
 | [KuraFS](subsystems/kurafs/README.md) | [Operator guide](kura.md) · [Recover an item or a tree](kura.md#recover-an-item-or-a-tree) · [Storage invariants](invariants.md#16-kura-phase-10) |
 | [Fude](subsystems/fude/README.md) | [Change how ls shows your files](users/fude/listing-files.md) |

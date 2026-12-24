@@ -149,21 +149,26 @@ impl Args {
         app &= !word.contains('/');
         let directory = bundle(word);
         if app && matches!(&seen, Err(e) if e.kind() == ErrorKind::NotFound) {
-            let directory =
-                directory.ok_or("There is no such file here, and no app can have this name")?;
+            let directory = directory
+                .map_err(|_| "There is no such file here, and no app can have this name")?;
             return Ok(Target::App(Named {
                 origin: None,
                 directory,
             }));
         }
-        if bundled && let Some(app) = self.folders.installed(&path) {
-            return Ok(Target::App(app));
+        let mut elsewhere = None;
+        if bundled {
+            match self.folders.installed(&path) {
+                Ok(app) => return Ok(Target::App(app)),
+                Err(why @ Unnamed::Elsewhere { .. }) => elsewhere = Some(why),
+                Err(why) => return Err(unnamed(why)),
+            }
         }
         let seen = seen.map_err(|e| reason(&e))?;
         if seen.is_dir() {
-            return Err(match (bundled, app) {
-                (true, _) => unnamed(self.folders.elsewhere()),
-                (_, true) if directory.is_some() => {
+            return Err(match (elsewhere, app) {
+                (Some(why), _) => unnamed(why),
+                (_, true) if directory.is_ok() => {
                     "Nothing opens folders yet. If you mean an app, name it with -a".into()
                 }
                 _ => "Nothing opens folders yet".into(),

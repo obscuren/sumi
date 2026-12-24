@@ -79,6 +79,13 @@ fn each_request_gets_its_own_answer() {
     assert_eq!(Request::decode(open, 1), Ok(expected));
 }
 #[test]
+fn a_connection_in_use_goes_on_with_the_next_serial() {
+    let mut appd = replies(&[Answer::Missing.encode(8).unwrap()]);
+    let answer = Talk::after(&mut appd, 7).start(EDIT).unwrap();
+    assert_eq!(answer, Answer::Missing);
+    assert_eq!(Request::decode(&appd.got[0].0, 0).unwrap().serial(), 8);
+}
+#[test]
 fn too_many_connections_is_busy_even_if_the_request_was_not_sent() {
     for refuses in [0, 1] {
         let mut appd = replies(&[BUSY.to_vec()]);

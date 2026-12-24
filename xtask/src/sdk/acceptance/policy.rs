@@ -95,9 +95,9 @@ pub(super) fn steps<'a>(
         Type(concat!(
             "cd applications && printf '\\n[permissions.essential]\\n",
             "geometry=\"Place windows\"\\ndesktop=\"Draw background\"\\n' >> Glaze.app/app.toml",
-            " && app refresh && ! app run Glaze && app permissions > rights",
+            " && ! open -a Glaze && security apps > rights",
             " && grep '^home Glaze[.]app allowed=- denied=geometry,desktop live=-$' rights",
-            " && ! app run Glaze && app run --system Sketch\n",
+            " && ! open -a Glaze && open -a /applications/Sketch.app\n",
         )),
         review,
         quiet,
@@ -112,12 +112,13 @@ pub(super) fn steps<'a>(
     steps.extend([
         permit,
         Type(concat!(
-            "app reset Glaze geometry && app reset Glaze desktop && app run Glaze",
-            " && sleep 1 && app permissions > rights",
+            "security apps reset Glaze geometry && security apps reset Glaze desktop",
+            " && open -a Glaze",
+            " && sleep 1 && security apps > rights",
             " && grep '^home Glaze[.]app allowed=geometry,desktop denied=- live=geometry,desktop$' rights",
-            " && app reset Glaze geometry && app permissions > rights",
+            " && security apps reset Glaze geometry && security apps > rights",
             " && grep '^home Glaze[.]app allowed=desktop denied=- live=desktop$' rights",
-            " && app run --system Sketch\n",
+            " && open -a /applications/Sketch.app\n",
         )),
         review,
         quiet,
@@ -140,18 +141,18 @@ pub(super) fn steps<'a>(
     guest.extend([
         permit,
         Type(concat!(
-            "! app info --home Glaze && app info --system Sketch",
-            " && ! app remove --system Sketch && app info --system Sketch",
+            "! ls applications/Glaze.app && ls /applications/Sketch.app/app.toml",
+            " && ! rm -r /applications/Sketch.app && ls /applications/Sketch.app/app.toml",
             " && mkdir Glaze.app && mkdir Glaze.app/bin",
             " && cp /sys/share/test/glaze.toml Glaze.app/app.toml",
             " && printf '\\n[permissions.essential]\\n",
             "geometry=\"Place windows\"\\ndesktop=\"Draw background\"\\n' >> Glaze.app/app.toml",
             " && tcc -o Glaze.app/bin/glaze /sys/share/test/glaze.c",
-            " && app install --home Glaze.app && app permissions > rights",
-            " && grep '^home Glaze[.]app allowed=- denied=- live=-$' rights",
-            " && ! app run Glaze && app permissions > rights",
+            " && cp -r Glaze.app applications/ && security apps > rights",
+            " && grep '^No app has asked for anything$' rights",
+            " && ! open -a Glaze && security apps > rights",
             " && grep '^home Glaze[.]app allowed=- denied=geometry,desktop live=-$' rights",
-            " && app run --system Sketch\n",
+            " && open -a /applications/Sketch.app\n",
         )),
         review,
         quiet,
@@ -162,17 +163,22 @@ pub(super) fn steps<'a>(
     guest.extend(close());
     // Add one essential scope to the installed guest copy. Without
     // publisher continuity, all previous decisions must be cleared.
+    // It is told of changes in the folder but not inside a bundle, so
+    // `touch` makes it read the bundles again.
     guest.extend([
         permit,
         Type(concat!(
             "printf 'overlay=\"Draw snow\"\\n' >> applications/Glaze.app/app.toml",
-            " && app refresh && app permissions > rights",
-            " && grep '^home Glaze[.]app allowed=- denied=- live=-$' rights",
-            " && ! app run Glaze && app permissions > rights",
+            " && touch applications/again",
+            " && for i in 1 2 3 4 5 6 7 8 9; do security apps > rights",
+            " && grep '^No app has asked for anything$' rights && break; sleep 1; done",
+            " && grep '^No app has asked for anything$' rights",
+            " && ! open -a Glaze && security apps > rights",
             " && grep '^home Glaze[.]app allowed=- denied=overlay,geometry,desktop live=-$' rights",
-            " && ! app run Glaze",
-            " && app remove --home Glaze && ! app info --home Glaze",
-            " && app run --system Sketch\n",
+            " && ! open -a Glaze",
+            " && rm -r applications/Glaze.app && ! open -a Glaze 2> why",
+            " && grep 'There is no Glaze.app' why",
+            " && open -a /applications/Sketch.app\n",
         )),
         review,
         quiet,
@@ -181,13 +187,18 @@ pub(super) fn steps<'a>(
         sketch,
     ]);
     guest.extend(close());
+    // The launcher follows the folder. appd's probe writes how far it is.
     guest.extend([
         Type(concat!(
-            "cd applications && mkdir WatchProbe.app && app refresh > ../armed",
-            " && grep WatchArmed ../armed && for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16",
+            "cd applications && mkdir WatchProbe.app && for i in 1 2 3 4 5 6 7 8 9",
+            "; do grep WatchArmed ../watch-probe && break; sleep 1; done",
+            " && grep WatchArmed ../watch-probe",
+            " && for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16",
             " 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33; do echo a > w$i; done",
-            " && mkdir WatchDone.app && app refresh > ../result && grep WatchRecovered ../result",
-            " && app run --system Sketch\n",
+            " && mkdir WatchDone.app && for i in 1 2 3 4 5 6 7 8 9",
+            "; do grep WatchRecovered ../watch-probe && break; sleep 1; done",
+            " && grep WatchRecovered ../watch-probe",
+            " && open -a /applications/Sketch.app\n",
         )),
         sketch,
     ]);
@@ -199,9 +210,9 @@ pub(super) fn steps<'a>(
     steps.extend([
         permit,
         Type(concat!(
-            "cd applications && app permissions > rights",
+            "cd applications && security apps > rights",
             " && grep '^home Glaze[.]app allowed=desktop denied=- live=-$' rights",
-            " && app run Glaze\n",
+            " && open -a Glaze\n",
         )),
         review,
         quiet,
@@ -212,18 +223,20 @@ pub(super) fn steps<'a>(
     ]);
     steps.extend(close());
     // A fully remembered launch must map without another decision.
-    steps.extend([Type("app run Glaze\n"), glaze]);
+    steps.extend([Type("open -a Glaze\n"), glaze]);
     steps.extend(close());
     // Keep the same path and executable. Even a valid manifest change
     // has no verified continuity and must clear both remembered grants.
     steps.extend([
         permit,
         Type(concat!(
-            "app permissions > rights",
+            "security apps > rights",
             " && grep '^home Glaze[.]app allowed=geometry,desktop denied=- live=-$' rights",
-            " && echo >> Glaze.app/app.toml && app refresh && app permissions > rights",
-            " && grep '^home Glaze[.]app allowed=- denied=- live=-$' rights",
-            " && app run Glaze\n",
+            " && echo >> Glaze.app/app.toml && touch again",
+            " && for i in 1 2 3 4 5 6 7 8 9; do security apps > rights",
+            " && grep '^No app has asked for anything$' rights && break; sleep 1; done",
+            " && grep '^No app has asked for anything$' rights",
+            " && open -a Glaze\n",
         )),
         review,
         quiet,
@@ -237,16 +250,17 @@ pub(super) fn steps<'a>(
     // Sketch gates the next input on the exact permission row.
     steps.extend([
         Type(concat!(
-            "app permissions > rights",
-            " && grep '^home Glaze[.]app allowed=- denied=- live=-$' rights",
-            " && app run --system Sketch\n",
+            "security apps > rights",
+            " && grep '^No app has asked for anything$' rights",
+            " && open -a /applications/Sketch.app\n",
         )),
         sketch,
     ]);
     steps.extend(close());
     // Change the manifest while the protected review owns input. If
     // the write runs too early or too late, Remember would open Glaze
-    // and fail this check. Inspect decisions before refreshing too.
+    // and fail this check. Inspect the decisions at once, and again when
+    // appd's probe says that all bundles were read after the change.
     steps.extend([
         Forbid {
             tag: "windowd",
@@ -255,11 +269,13 @@ pub(super) fn steps<'a>(
         permit,
         Type(concat!(
             "sleep 2 && echo >> Glaze.app/app.toml && echo done > changed & ",
-            "! app run Glaze && grep '^done$' changed && app permissions > rights",
-            " && grep '^home Glaze[.]app allowed=- denied=- live=-$' rights",
-            " && app refresh && app permissions > rights",
-            " && grep '^home Glaze[.]app allowed=- denied=- live=-$' rights",
-            " && app run --system Sketch\n",
+            "! open -a Glaze && grep '^done$' changed && security apps > rights",
+            " && grep '^No app has asked for anything$' rights",
+            " && mkdir ReadSince.app && for i in 1 2 3 4 5 6 7 8 9",
+            "; do ls ../bundles-read && break; sleep 1; done",
+            " && ls ../bundles-read && rm -r ReadSince.app && security apps > rights",
+            " && grep '^No app has asked for anything$' rights",
+            " && open -a /applications/Sketch.app\n",
         )),
         review,
         quiet,

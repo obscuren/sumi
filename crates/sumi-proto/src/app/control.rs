@@ -26,20 +26,12 @@ impl<'a> Open<'a> {
             || s.chars().any(char::is_control)
             || !matches!(
                 self.intent,
-                Intent::Launch
-                    | Intent::Login
-                    | Intent::Reopen
-                    | Intent::Quit
-                    | Intent::New
-                    | Intent::Documents
+                Intent::Launch | Intent::Login | Intent::Reopen | Intent::Quit
             )
         {
             return Err(BAD_MESSAGE);
         }
         Ok(self)
-    }
-    pub fn handles(self) -> usize {
-        usize::from(self.intent == Intent::Documents)
     }
     pub fn encode(self, b: &mut [u8]) -> Result<usize, Status> {
         self.check()?;
@@ -52,9 +44,10 @@ impl<'a> Open<'a> {
         w.str8(self.directory, 255)?;
         Ok(w.len())
     }
+    /// `handles` came with it, which must be none. A file is opened with a message of its own.
     pub fn decode(b: &'a [u8], handles: usize) -> Result<Self, Status> {
         let mut r = Reader::new(b);
-        if r.header()? != Header::new(OPEN) || r.u16()? != VERSION {
+        if handles != 0 || r.header()? != Header::new(OPEN) || r.u16()? != VERSION {
             return Err(BAD_MESSAGE);
         }
         let req = Self {
@@ -65,9 +58,6 @@ impl<'a> Open<'a> {
         }
         .check()?;
         r.end()?;
-        if req.handles() != handles {
-            return Err(BAD_MESSAGE);
-        }
         Ok(req)
     }
 }
@@ -155,16 +145,23 @@ mod tests {
             serial: 123,
             target: 1,
             directory: "Notes.app",
-            intent: Intent::Documents,
+            intent: Intent::Login,
         };
         let n = req.encode(&mut buf).unwrap();
-        assert_eq!(Open::decode(&buf[..n], 1), Ok(req));
-        assert_eq!(Open::decode(&buf[..n], 0), Err(BAD_MESSAGE));
+        assert_eq!(Open::decode(&buf[..n], 0), Ok(req));
+        for handles in [1, 2] {
+            assert_eq!(Open::decode(&buf[..n], handles), Err(BAD_MESSAGE));
+        }
         for i in 0..n {
-            assert_eq!(Open::decode(&buf[..i], 1), Err(BAD_MESSAGE))
+            assert_eq!(Open::decode(&buf[..i], 0), Err(BAD_MESSAGE))
         }
         buf[16] = 0;
-        assert_eq!(Open::decode(&buf[..n], 1), Err(BAD_MESSAGE));
+        assert_eq!(Open::decode(&buf[..n], 0), Err(BAD_MESSAGE));
+        // Files, a new window and an action are asked for in other messages.
+        for intent in [Intent::Documents, Intent::New, Intent::Action] {
+            let other = Open { intent, ..req };
+            assert_eq!(other.encode(&mut buf), Err(BAD_MESSAGE));
+        }
         for name in ["Notes", "../Notes.app", "a/b.app", ".app", "a\n.app"] {
             assert_eq!(
                 Open {

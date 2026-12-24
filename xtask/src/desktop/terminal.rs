@@ -431,7 +431,7 @@ pub(crate) fn check(
         Within(4),
         launcher_face(&launcher, large),
         Type("suz"),
-        Pause(350),
+        Pause(900),
         Monitor("sendkey ret"),
         Expect {
             tag: "appd",

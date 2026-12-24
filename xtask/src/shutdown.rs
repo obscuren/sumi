@@ -523,7 +523,7 @@ fn desktop_check(place: &Place, image: &image::Image, pressure: bool) -> Result<
         Type("echo 'version = \"0.1.0\"' >> Veto.app/app.toml\n"),
         Type("echo 'executable = \"bin/veto\"' >> Veto.app/app.toml\n"),
         Pause(400),
-        Type("app install Veto.app && app refresh && app run Veto\n"),
+        Type("cp -r Veto.app applications/ && open -a Veto\n"),
         Within(20),
         Expect {
             tag: "windowd",

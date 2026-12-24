@@ -9,6 +9,13 @@ If someone has already set up Sumi for you, begin with step 2.
 3. Find out [where your files live](../hierarchy.md) before saving your work.
 4. Save your changes, then [shut down or restart](../desktop.md#shut-down-or-restart).
 
+## Apps
+
+- [Install, replace or remove an app](applications/install-apps.md).
+- [Open files and start apps](applications/open-files.md).
+- [Control a running app](applications/control-apps.md).
+- [See and take back what apps may do](applications/app-permissions.md).
+
 ## Network
 
 [See your connection, test it, download a page and limit what a command can reach](networking/network-tools.md).

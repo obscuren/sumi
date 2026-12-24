@@ -1,0 +1,19 @@
+[subsystem]
+id = "applications"
+name = "Applications"
+description = "Installing apps, opening files by type, and the programs open, tell and security"
+
+[documentation]
+users = ["install-apps", "open-files", "control-apps", "app-permissions"]
+developers = ["file-types", "application-bundles"]
+administration = []
+internals = ["application-launch"]
+reference = []
+contributing = []
+engineering = []
+
+[exclusions]
+administration = "Installing for everybody is the same copy with sudo, and the users page shows it. Revisit when administrators can limit apps."
+reference = "The --help text of each command and types.toml are the reference today. Revisit when app.toml gets a page."
+contributing = "The design and the invariants still hold this material. Revisit when it moves to a page."
+engineering = "The guest checks are described where they are defined, in xtask. Revisit with the first measurement worth repeating."

@@ -30,9 +30,14 @@ impl<'a> Voice<'a> {
         // Nobody is left to tell if this fails.
         let _ = writeln!(self.err, "{}", safe(text));
     }
+    /// `word` is what the user called it, and may be empty.
     pub(crate) fn fail(&mut self, word: &str, why: &str) {
         self.failed = true;
-        self.line(&format!("{}: {word}: {why}", self.tool));
+        let word = match word {
+            "" => String::new(),
+            _ => format!("{word}: "),
+        };
+        self.line(&format!("{}: {word}{why}", self.tool));
     }
     /// The program was not started by the shell of a Suzuri window.
     pub(crate) fn no_connection(&mut self) {
@@ -48,13 +53,15 @@ impl<'a> Voice<'a> {
     }
 }
 
-/// The bundle of the app `name`, which may end in `.app` already. None if no app can have that
-/// name.
-pub(crate) fn bundle(name: &str) -> Option<String> {
+/// The bundle of the app `name`, which may end in `.app` already.
+pub(crate) fn bundle(name: &str) -> Result<String, Unnamed> {
+    if name.is_empty() {
+        return Err(Unnamed::Empty);
+    }
     let stem = name.strip_suffix(".app").unwrap_or(name);
     let bad = |c: char| c.is_control() || matches!(c, '/' | '\\');
     let valid = (1..=251).contains(&stem.len()) && !stem.starts_with('.') && !stem.contains(bad);
-    valid.then(|| format!("{stem}.app"))
+    valid.then(|| format!("{stem}.app")).ok_or(Unnamed::Name)
 }
 pub(crate) fn folder(origin: Origin) -> &'static str {
     match origin {
@@ -94,7 +101,10 @@ impl Named {
 }
 /// Why a word names no app.
 pub(crate) enum Unnamed {
+    Empty,
     Name,
+    /// The path is in a folder that holds the apps of both the system and the user.
+    Shared,
     /// The path of something else. `home`: it is known where `~/applications` is.
     Elsewhere {
         home: bool,
@@ -103,7 +113,12 @@ pub(crate) enum Unnamed {
 impl fmt::Display for Unnamed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Empty => "The name of the app is empty",
             Self::Name => "No app can have this name",
+            Self::Shared => {
+                "/applications and ~/applications are the same folder here. Begin the path with \
+                 the one that you mean"
+            }
             Self::Elsewhere { home: true } => "This app is not in /applications or ~/applications",
             Self::Elsewhere { home: false } => {
                 "This app is not in /applications. HOME does not say where ~/applications is"
@@ -132,35 +147,52 @@ impl Folders {
     /// The app that `word` names: by its path if it has a `/`, else by its name.
     pub(crate) fn named(&self, word: &str) -> Result<Named, Unnamed> {
         if word.contains('/') {
-            let app = self.installed(&self.path(word));
-            return app.ok_or_else(|| self.elsewhere());
+            return self.installed(&self.path(word));
         }
-        let directory = bundle(word).ok_or(Unnamed::Name)?;
         Ok(Named {
             origin: None,
-            directory,
+            directory: bundle(word)?,
         })
     }
     /// The app at `path`, with or without `.app`, if that is directly in one of the two folders
     /// for apps. Whether it is there is for the desktop to say.
-    pub(crate) fn installed(&self, path: &Path) -> Option<Named> {
-        let name = path.file_name()?.to_str()?;
-        let directory = bundle(name)?;
-        let parent = full(path.parent()?);
-        let system = Some(PathBuf::from("/applications"));
+    ///
+    /// One folder may be a link to the other. The path as the user wrote it says which is meant,
+    /// and what it leads to counts only after that. If HOME is `/` both have the same path, which
+    /// is the system's.
+    pub(crate) fn installed(&self, path: &Path) -> Result<Named, Unnamed> {
+        let elsewhere = Unnamed::Elsewhere {
+            home: self.home.is_some(),
+        };
+        let name = path.file_name().and_then(|n| n.to_str());
+        let (Some(name), Some(parent)) = (name, path.parent()) else {
+            return Err(elsewhere);
+        };
+        let Ok(directory) = bundle(name) else {
+            return Err(elsewhere);
+        };
+        let system = PathBuf::from("/applications");
         let home = self.home.as_ref().map(|h| h.join("applications"));
-        [(Origin::System, system), (Origin::Home, home)]
-            .into_iter()
-            .find(|(_, folder)| folder.as_ref().is_some_and(|f| full(f) == parent))
-            .map(|(origin, _)| Named {
+        let both = [(Origin::System, Some(system)), (Origin::Home, home)];
+        // Both folders can match, the system's first, or none.
+        let find = |same: &dyn Fn(&Path) -> bool| {
+            let matches = |f: &Option<PathBuf>| f.as_deref().is_some_and(same);
+            let found = both.iter().filter(|(_, folder)| matches(folder));
+            found.map(|(origin, _)| *origin).collect::<Vec<_>>()
+        };
+        let mut found = find(&|folder| folder == parent);
+        found.truncate(1);
+        if found.is_empty() {
+            let parent = full(parent);
+            found = find(&|folder| full(folder) == parent);
+        }
+        match found[..] {
+            [] => Err(elsewhere),
+            [origin] => Ok(Named {
                 origin: Some(origin),
                 directory,
-            })
-    }
-    /// About an app that is not [`Folders::installed`].
-    pub(crate) fn elsewhere(&self) -> Unnamed {
-        Unnamed::Elsewhere {
-            home: self.home.is_some(),
+            }),
+            _ => Err(Unnamed::Shared),
         }
     }
 }

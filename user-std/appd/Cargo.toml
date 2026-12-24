@@ -7,7 +7,7 @@ publish = false
 
 [features]
 application-check = []
-desktop-tests = []
+desktop-tests = ["dep:sumi-apps"]
 
 [dependencies]
 sumi-gfx = { path = "../sumi-gfx" }
@@ -20,6 +20,8 @@ sumi-abi = { path = "../../crates/sumi-abi" }
 
 [target.'cfg(target_os = "sumi")'.dependencies]
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+# Only the disposable boot asks its own issuer for something.
+sumi-apps = { path = "../sumi-apps", optional = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

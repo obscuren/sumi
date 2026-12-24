@@ -1,10 +1,11 @@
-//! `security` against a desktop that only takes notes. Fude's `app permissions` and `app reset`
-//! have the same rules, and its tests of them are here too.
+//! `security` against a desktop that only takes notes.
 
 mod common;
 
 use common::Dir;
 use std::io::{self, ErrorKind};
+use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::process::ExitCode;
 use sumi_apps::{Origin, Place, RIGHTS, Refused, ResultCode as Code, Rights};
 use tools::security::{Args, Desk, run};
@@ -133,7 +134,6 @@ fn only_the_part_about_apps_needs_the_desktop() {
     }
 }
 
-/// From Fude's `permission_rows_distinguish_remembered_decisions_from_live_grants`.
 #[test]
 fn an_app_with_a_right_or_a_denial_has_a_row() {
     assert_eq!(
@@ -218,7 +218,6 @@ fn a_reset_takes_one_right_or_all_of_them() {
     assert_eq!(desk.asked, [(meter, Some("overlay".into()))]);
 }
 
-/// Also from Fude's `reset_rejects_stale_records_duplicate_names_and_missing_targets`.
 #[test]
 fn an_unclear_target_or_right_resets_nothing() {
     for (words, why) in [
@@ -243,7 +242,7 @@ fn an_unclear_target_or_right_resets_nothing() {
             &["a\\b"],
             "a\\b: No app can have this name. Nothing was reset\n",
         ),
-        (&[""], ": No app can have this name. Nothing was reset\n"),
+        (&[""], "The name of the app is empty. Nothing was reset\n"),
         (
             &["/tmp/Glaze.app"],
             "/tmp/Glaze.app: This app is not in /applications or ~/applications. Nothing was reset\n",
@@ -276,6 +275,45 @@ fn a_path_picks_one_of_two_apps() {
         assert_eq!((ran.code, &*ran.out), (ExitCode::SUCCESS, ""), "{ran:?}");
         assert_eq!(desk.asked, [edit(origin)]);
     }
+}
+
+/// `/applications` may be there on this machine or not.
+#[test]
+fn one_folder_for_all_apps_leaves_a_path_as_written() {
+    let dir = Dir::new();
+    let user = dir.folder("home/ann");
+    let link = user.join("applications");
+    let other = dir.path().join("other");
+    symlink("/applications", &link).unwrap();
+    symlink(&link, &other).unwrap();
+    for (path, origin) in [
+        ("/applications/Edit.app", Origin::System),
+        ("/applications/./Edit", Origin::System),
+        (link.join("Edit.app").to_str().unwrap(), Origin::Home),
+        ("home/ann/applications/Edit", Origin::Home),
+    ] {
+        let mut desk = desktop();
+        let ran = security_in(&dir, &mut desk, &reset(&[path, "desktop"]));
+        assert_eq!(ran.code, ExitCode::SUCCESS, "{path}: {ran:?}");
+        assert_eq!(desk.asked[0].0, place(origin, "Edit.app"), "{path}");
+    }
+    const SAME: &str = "/applications and ~/applications are the same folder here. Begin the \
+                        path with the one that you mean. Nothing was reset\n";
+    if Path::new("/applications").exists() {
+        let mut desk = desktop();
+        let ran = security_in(&dir, &mut desk, &reset(&["other/Edit.app"]));
+        assert_eq!(ran.err, format!("security: other/Edit.app: {SAME}"));
+        assert_eq!(desk.asked, []);
+    }
+    // With this HOME both have the same path, which is the system's.
+    let words = ["apps", "reset", "/applications/Edit.app"];
+    let parsed = SECURITY.parse(words.map(str::to_owned).into_iter());
+    let parsed = parsed.unwrap();
+    let args = Args::new(&parsed, dir.path().into(), Some("/".into())).unwrap();
+    let (mut out, mut err, mut desk) = (Vec::new(), Vec::new(), desktop());
+    let code = run(&args, Some(&mut desk), &mut out, &mut err);
+    assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+    assert_eq!(desk.asked[0].0, place(Origin::System, "Edit.app"));
 }
 
 /// It is never sent twice.
@@ -328,7 +366,11 @@ fn a_refused_look_is_no_empty_list_and_resets_nothing() {
         for (e, part) in [
             (refused(Code::Denied), "locked"),
             (refused(Code::Busy), "Too much"),
-            (refused(Code::Failed), "Log in again"),
+            // A login reads the stored list again, and repairs nothing.
+            (
+                refused(Code::Failed),
+                "Log in again. If that does not help, the stored list cannot be read",
+            ),
             (refused(Code::Unsupported), "Try again"),
             (Some(ErrorKind::NotConnected.into()), "connection"),
             (Some(ErrorKind::OutOfMemory.into()), "did not get"),

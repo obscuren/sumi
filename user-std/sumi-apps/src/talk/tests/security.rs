@@ -1,4 +1,4 @@
-//! What `security` asks. The rules for a reset come from Fude's `app reset`.
+//! What `security` asks.
 use super::*;
 use crate::UNCLEAR;
 use sumi_proto::app::{
@@ -144,6 +144,29 @@ fn a_reset_names_the_installation_that_was_listed() {
             }
         }
     }
+}
+
+/// Glaze was replaced between the two, and Snow removed.
+#[test]
+fn the_last_list_decides_what_a_reset_means() {
+    let mut appd = replies(&[
+        row(1, true, "Glaze.app", 1, [GEOMETRY, 0, 0]),
+        row(2, true, "Snow.app", 2, [OVERLAY, 0, 0]),
+        code(3, Code::Stale),
+        row(4, true, "Glaze.app", 3, [0; 3]),
+        code(5, Code::Stale),
+        code(6, Code::Reset),
+    ]);
+    let mut t = Talk::new(&mut appd);
+    let [glaze, snow] = ["Glaze.app", "Snow.app"].map(|d| place(Origin::Home, d));
+    assert_eq!(t.rights().unwrap().len(), 2);
+    let again = t.rights().unwrap();
+    assert_eq!(again.len(), 1);
+    assert!(again[0].allowed.is_empty());
+    assert_eq!(why(t.reset(&snow, None)), Some(Code::Stale));
+    t.reset(&glaze, None).unwrap();
+    assert_eq!(appd.got.len(), 6);
+    assert_eq!(operation(&appd.got[5].0), Operation::Reset(id(3), ALL));
 }
 
 #[test]

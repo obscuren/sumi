@@ -5,8 +5,8 @@ mod common;
 use common::Dir;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use sumi_apps::{Answer, App, Choice, File, Keep, Origin, Place};
 use tools::open::{Args, Desk, Handed, Input, run};
@@ -337,7 +337,10 @@ fn folders_and_what_is_no_file_are_refused() {
         assert!(err.contains("Nothing opens folders yet"), "{err}");
     }
     assert!(refused(&dir, &["/dev/null"]).contains("not a file that an app can open"));
-    assert!(refused(&dir, &[""]).contains("The name is empty"));
+    assert_eq!(refused(&dir, &[""]), "open: The name is empty\n");
+    for words in [&["-a", ""][..], &["-a", "", "docs"]] {
+        assert_eq!(refused(&dir, words), "open: The name of the app is empty\n");
+    }
     for words in [
         &["./gone.txt"][..],
         &["-a", "Edit", "gone.txt"],
@@ -347,6 +350,30 @@ fn folders_and_what_is_no_file_are_refused() {
             refused(&dir, words),
             format!("open: {}: not found\n", words[words.len() - 1])
         );
+    }
+}
+
+/// Such a path could start the wrong copy, unless it begins with the one that is meant.
+#[test]
+fn a_path_to_one_folder_for_all_apps_must_say_which() {
+    let dir = Dir::new();
+    let link = dir.folder(HOME).join("applications");
+    symlink("/applications", &link).unwrap();
+    symlink(&link, dir.path().join("other")).unwrap();
+    for (path, origin) in [
+        ("home/jo/applications/Edit.app", Origin::Home),
+        ("/applications/Edit.app", Origin::System),
+    ] {
+        for words in [&["-a", path][..], &[path]] {
+            assert_eq!(fine(&dir, words), [start(Some(origin), "Edit.app")]);
+        }
+    }
+    // Not every machine that runs this has the folder.
+    if Path::new("/applications").exists() {
+        for words in [&["-a", "other/Edit.app"][..], &["other/Edit.app"]] {
+            let err = refused(&dir, words);
+            assert!(err.contains("are the same folder here"), "{err}");
+        }
     }
 }
 

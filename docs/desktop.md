@@ -259,15 +259,18 @@ result = "integer"
 caller = "user"
 ```
 
-With this version of Sketch running, `app actions Sketch` lists the
-export. In the authenticated Suzuri shell, `app send Sketch double 21`
-prints `42`. Use `str=21` when an action expects text. A scalar string
+With this version of Sketch running, type `tell Sketch` in a Suzuri
+window to list the action. `tell Sketch double 21` prints `42`. Use
+`str=21` when an action expects text. Do not name an action `quit` or
+`activate`, since every app has those two already. A scalar string
 result can contain up to 4096 UTF-8 bytes. If delivery is uncertain,
 check what happened before repeating the command. Use the lower-level
 activation API for actions carrying document handles.
 
 For a file open, declare accepted types under `[files]` and register
-`App::on_document`. The [Edit implementation](../apps/Edit/src/main.rs)
+`App::on_document`. [Open files in your app](developers/applications/file-types.md)
+shows both and explains how to define a type of your own.
+The [Edit implementation](../apps/Edit/src/main.rs)
 validates the supplied selection and updates the same model the window
 renders. The handler may reject the request before the first paint.
 
@@ -312,45 +315,59 @@ On a new interactive desktop disk, press Super+Space, type `Sumi Edit`
 and press Enter. Both x86_64 and AArch64 desktop images made with
 `kura-image --run` or [blank installation](administration/kurafs/independent-recovery.md#install-on-a-new-blank-disk)
 include Edit. So does the disposable interactive x86_64 login desktop.
-You can also run `app run --system Edit` in Suzuri (Super+Enter).
+You can also type `open Edit` in Suzuri (Super+Enter).
 The system copy lives in `/applications/Edit.app`.
 
-Rebuilding refreshes the install source on `/sys` and leaves installed apps
-alone. On an existing disk without Edit, run the following in Suzuri after
-booting the updated desktop image.
+Rebuilding refreshes the copy in `/sys/share/applications` and leaves
+installed apps alone. An existing disk can be without Edit. Boot the updated
+desktop image and look in Suzuri first.
 
 ```sh
-app install /sys/share/applications/Edit.app
-app run --home Edit
+ls -d /applications/Edit.app ~/applications/Edit.app
 ```
 
-For a local installation, use the path to a copy already
-on the guest. The example assumes a copy in the current directory.
+If `ls` prints one of the two paths, Edit is there. Do not copy it again.
+`cp` overwrites it without asking, and the files saved inside it can then no
+longer be reached. To replace it, see
+[Move your files out of Edit](#move-your-files-out-of-edit). If `ls` says
+`not found` for both, install Edit.
 
 ```sh
-app install Edit.app
-app list
-app info --home Edit
-app run --home Edit
+cp -r /sys/share/applications/Edit.app ~/applications
+open ~/applications/Edit.app
 ```
 
-Install copies files into `~/applications` and refuses an occupied name.
-A new account has that folder from the start. An older account without it
-gets it when it next starts a desktop session. An application whose
-`app.toml` names an icon does not start while that file is missing. The
-launcher and `app list` then show `Check code, libraries and icon`. A copy
-that runs already is not affected.
-Use `app remove --home Edit` to remove that installation. This leaves its
-private data in place. The system location is `/applications`. The
-`--system` option selects that location and still requires write access.
-For example, in the applications-check fixture, use
-`sudo fude -c 'app install --system /sys/share/test/Sketch.app'` for a trusted
-bundle at that location. The admin shell manages files only. Use
-`app refresh` after a manual copy or a change inside a bundle. If two
-installations share a name, specify the origin for info, run and removal.
+An app is installed by copying its folder. Look first whether it is there
+already, since `cp` overwrites it without asking. Copy it to `~/applications`
+for your own account, or with `sudo` to `/applications` for everybody. A
+program that `sudo` starts cannot read your home folder. For an app that you
+have there, follow the steps in
+[Install an app for everybody](users/applications/install-apps.md#install-an-app-for-everybody).
+There is nothing to refresh. Every account has `~/applications`. An older
+account without it gets it when it next starts a desktop session.
+
+Files saved inside an app cannot be reached once the app is replaced,
+removed, renamed or moved. Read
+[Install, replace or remove an app](users/applications/install-apps.md)
+before you do that. To replace an app, first make sure that you have the new
+one. Then remove the old copy with `rm -r` and copy the new one. To remove an
+app, use `rm -r` alone.
+
+An application whose `app.toml` names an icon does not start while that
+file is missing. The launcher then shows `Check code, libraries and icon`.
+A copy that runs already is not affected.
+
+If the same app is in both folders, name one by its path, as in
+`open ~/applications/Edit.app`.
+
+The launcher opens with `Looking for programs` and then shows its list. You
+can type a name at once. Press Enter only when the list is there. Before that,
+Enter closes the launcher and starts nothing.
 The launcher highlights matching letters in SemiBold and shows the origin.
-Shift+Enter opens a supported selection as a draft in Suzuri. Review the
-command in Fude and press Enter there to run it.
+Shift+Enter puts a command for the selected app in Suzuri without running
+it, such as `open /applications/Edit.app` or
+`open ~/applications/'My App.app'`. Read it and press Enter there to run it.
+An app whose name has unusual characters gets no such command.
 Right-click a result or use Shift+F10
 to inspect it. Enter launches the selected result. F2 in the details
 view toggles a favourite for the current launcher connection. The Sumi
@@ -369,40 +386,55 @@ launcher scans one directory page per session PATH root with a shared
 limit of 128 candidate names and 250 ms. Results can be incomplete.
 Use Tab to enter a command directly for review.
 
-In an authenticated Suzuri shell, `app permissions` shows remembered
-decisions in `allowed` and `denied` and currently active grants in `live`.
-A dash means no scopes in that column. For example, after remembering
-both requested permissions, the test application has this row while running.
+In a Suzuri window, `security apps` shows what each app may do. `allowed`
+and `denied` list the answers that Sumi remembers. `live` lists what a
+running app can do now. A dash means nothing. For example, after
+remembering both requested permissions, the test application has this row
+while running.
 
 ```text
 home Glaze.app allowed=geometry,desktop denied=- live=geometry,desktop
 ```
 
-`app reset Glaze geometry` clears the geometry decision and revokes that
-scope on the running installation. Its desktop grant stays in effect.
-Reset accepts one of `geometry`, `desktop` or `overlay`. Fude refuses
-a reset if the list is incomplete or a name matches multiple installations.
-After changing a manifest, run `app refresh` and review permissions again.
+Save your work in an app before you reset its permissions. The desktop ends
+an app if a permission cannot be taken back in time.
+`security apps reset Glaze geometry` forgets the answer for `geometry` and
+takes that permission from the running app. Its `desktop` permission stays.
+Name `geometry`, `desktop` or `overlay`, or none of them to reset all three.
+An app that is replaced or changed loses all its answers and has to ask
+again. See
+[See and take back what apps may do](users/applications/app-permissions.md).
 
-To open an existing UTF-8 file from Suzuri, use `app open Edit notes.txt`
-with an unambiguous installation. The app must accept the file's type, or
-plain text for a type that is a kind of text. Edit receives a read-only
-connection to that file and shows it under its own name. The command
-prints nothing if the file opened, and says why if it did not. Save
-creates a copy in Edit's private storage. The Open panel browses private
-folders. Super+O in the main window requests a protected file selection
-in `~/documents`.
+To open an existing file from Suzuri, type `open notes.txt`. Sumi picks the
+app by the type of the file, or asks if several fit. To name the app
+yourself, use `open -a Edit notes.txt`. The app must accept the file's type,
+or plain text for a type that is a kind of text. A file of an unknown type
+can go to any app that you name, if that app opens files at all. The command
+prints nothing if the file opened, and says why if it did not. A script is
+opened as text and never run.
+
+Edit gets the file itself, but can only read it, and shows it under its own
+name. Save does not change that file. It creates a copy in Edit's private
+storage. The Open panel browses private folders. Super+O in the main window
+requests a protected file selection in `~/documents`.
+
+`open`, `tell` and `security apps` work only when you type them in a Suzuri
+window. They do not work on a text console, in a script or with `sudo`. See
+[Open files and start apps](users/applications/open-files.md) and
+[Control a running app](users/applications/control-apps.md).
+
+### Move your files out of Edit
 
 An application built before files arrived with their names cannot open
-them this way. This includes a copy of Edit installed from an older build,
-since rebuilding leaves installed apps alone. If it is running, `app open`
-says that it was built with an older SDK, and it keeps its unsaved text.
-If it is not running, it ends at once and `app open` says that it ended
+them with `open`. This includes a copy of Edit installed from an older
+build, since rebuilding leaves installed apps alone. If it is running,
+`open` says that it was built for an older Sumi, and it keeps its unsaved
+text. If it is not running, it ends at once and `open` says that it ended
 before it took the file. Super+O does nothing.
 
-To open files with it, replace it with a bundle built with the current SDK.
-For Edit, that is the one in `/sys/share/applications`. Installing the same
-old bundle again does not help.
+To open files with it, replace it once with a bundle built with the current
+SDK. For Edit, that is the one in `/sys/share/applications`. Installing the
+same old bundle again does not help.
 
 **Export your files before you replace the application.** Files saved
 inside an application are in its private storage, which belongs to one
@@ -411,43 +443,64 @@ empty storage. After that, no command reaches the files of the old one.
 For the copy in `/applications`, this is true for every account. Everybody
 who saved files in it must export them before anybody removes it.
 
-For Edit, do this in the old copy:
+If you replaced Edit already and its old window is still open, do not quit
+it. See [If the app was still open](users/applications/install-apps.md#if-the-app-was-still-open).
 
-1. Run `mkdir ~/documents` in Suzuri if that directory is missing. Export
-   fails without it, and nothing else creates it.
-2. In Edit, open one private file. Press Ctrl+Shift+S in the main window,
-   type a short printable ASCII name without a leading dot, then press
-   Super+S and approve. Use a different name for each file, since an export
-   can replace a file with the same name. Edit reports
-   `Copy saved in ~/documents/NAME` when it worked.
-3. Repeat step 2 for each private file and each tab with unsaved changes.
-   Edit saves and exports up to 96 KiB per file.
-4. Quit Edit. If it asks about a tab with unsaved changes, choose **Discard**
-   only if you have exported that tab. Otherwise choose **Cancel** and export
-   it first. **Save** would write to the old private storage.
-5. Run `ls ~/documents` and check that every file is there.
+For Edit, do this in the old copy, in each account:
+
+1. Run `ls ~/documents` in Suzuri. If the directory is missing, run
+   `mkdir ~/documents`. Export fails without it. Otherwise note the names
+   that are listed. An export can replace a file with the same name, so use
+   only names that are not in the list.
+2. In Edit, open one private file. Look in the folders of the Open panel
+   too, since private files can be in folders.
+3. Press Ctrl+Shift+S in the main window, type a short printable ASCII name
+   without a leading dot, then press Super+S and approve. Use a different
+   name for each file. Edit reports `Copy saved in ~/documents/NAME` when it
+   worked. If it reports `Copy unconfirmed`, look in `~/documents` first.
+4. Close the tab once its file is exported. Edit holds eight tabs, so you
+   need the room for the next file. If it asks about unsaved changes, choose
+   **Discard** only if you have exported that tab. Otherwise choose
+   **Cancel** and export it first. **Save** would write to the old private
+   storage.
+5. Repeat steps 2 to 4 for each private file and each tab with unsaved
+   changes. Edit saves and exports up to 96 KiB per file.
+6. Run `ls ~/documents` and check that every file is there.
+7. Quit Edit. If it asks about unsaved changes, answer as in step 4.
 
 If a file is missing or cannot be exported, stop here and keep the old
 installation. You can still open its private files in it. For another
 application, use its own way to export files.
 
-Only then replace the copy in `~/applications`:
+Only then replace the copy. `rm` does not ask and cannot be undone, so check
+the path. Do not leave out `rm -r`. Without it, `cp` puts the new files
+between the old ones. The new copy has to ask again for any permission that
+you gave the old one. Edit also loses its place among the favourites in the
+Sumi menu. To put the new copy back, right-click it in the launcher and
+press F2.
+
+Type the three lines as one command, with Enter after each `&&`. If `ls` does
+not find the new copy, nothing is removed. If `cp` fails, put right what the
+message says and run the `cp` line again. The new copy in `/sys` stays there.
+
+For the copy in `~/applications`:
 
 ```sh
-app remove --home Edit
-app install /sys/share/applications/Edit.app
+ls -d /sys/share/applications/Edit.app &&
+rm -r ~/applications/Edit.app &&
+cp -r /sys/share/applications/Edit.app ~/applications
 ```
 
-Or, once every account has its files, the copy in `/applications`:
+For the copy in `/applications`, once every account has its files and has
+quit Edit:
 
 ```sh
-sudo fude -c 'app remove --system Edit'
-sudo fude -c 'app install --system /sys/share/applications/Edit.app'
-app refresh
+ls -d /sys/share/applications/Edit.app &&
+sudo rm -r /applications/Edit.app &&
+sudo cp -r /sys/share/applications/Edit.app /applications
 ```
 
-`app open` always needs the name of the app. `open notes.txt` chooses the
-app by the type of the file. `open --help` lists what else it can do.
+### Read a desktop log
 
 Use `cargo xtask desktop-report LOG` to summarise a desktop serial log.
 Frame timings cover client read and conversion, then submission to the
@@ -461,7 +514,7 @@ See the [editor guide](../apps/Edit/README.md) for keys and test commands.
 
 Suzuri is an ordinary Rust application in a **Sumi App Bundle**.
 The broker opens `/boot/applications/Suzuri.app` in its private view.
-Fude in a terminal cannot browse `/boot`. Use the `app` commands below.
+Fude in a terminal cannot browse `/boot`. Use the commands below.
 The system-wide [bundle directory](hierarchy.md) `/applications` is mounted.
 The broker still pins the boot copy of Suzuri as the trusted bootstrap terminal.
 See [its manifest](../user-std/suzuri/Suzuri.app/app.toml),
@@ -470,12 +523,13 @@ See [its manifest](../user-std/suzuri/Suzuri.app/app.toml),
 The latter is an acceptance fixture. New applications can use a
 delegate or drive the same dispatcher with an explicit loop.
 
-From Fude in Suzuri, list the running app and inspect its grants.
+From Fude in Suzuri, list the running apps, see what apps may do, and open
+another terminal.
 
 ```sh
-app list --running
-app permissions
-app run Suzuri
+tell
+security apps
+open Suzuri
 ```
 
 The 8 GiB graphical login profile admits five ordinary applications

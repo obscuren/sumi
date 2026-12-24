@@ -1,6 +1,8 @@
 //! Disposable image only. Fude creates two incomplete bundles around a
-//! burst of changes. Report progress through their existing diagnostic
-//! field so that omitting the probe cannot yield a passing guest run.
+//! burst of changes. Report progress in `~/watch-probe`, which the script
+//! waits for, so that omitting the probe cannot yield a passing guest run.
+//! It also makes `~/bundles-read` once it finds `ReadSince.app`. The script
+//! adds that folder to learn that all bundles were read after a change.
 use super::{Dirty, follow, guest::reopen};
 use std::cell::{Cell, RefCell};
 use sumi_bundle::catalogue::{Location, Origin};
@@ -21,18 +23,23 @@ impl Probe {
         &mut self,
         view: Handle,
         path: &str,
-        invalid: &mut [(Location, &'static str)],
+        invalid: &[(Location, &'static str)],
         until: u64,
     ) {
         let home = |at: &Location, name: &str| at.origin == Origin::Home && at.directory == name;
-        let done = invalid.iter().any(|(at, _)| home(at, "WatchDone.app"));
-        let Some((_, reason)) = invalid
-            .iter_mut()
-            .find(|(at, _)| home(at, "WatchProbe.app"))
-        else {
+        let found = |name| invalid.iter().any(|(at, _)| home(at, name));
+        // The reports are beside the watched folder, so that they are no change in it.
+        let beside = |name| std::path::Path::new(path).with_file_name(name);
+        // `check` runs after the bundles of the same listing were registered.
+        if found("ReadSince.app") {
+            let _ = std::fs::File::create_new(beside("bundles-read"));
+        }
+        let done = found("WatchDone.app");
+        if !found("WatchProbe.app") {
             *self = Self::Idle;
             return;
-        };
+        }
+        let before = std::mem::discriminant(self);
         // Leave this stream unread while the regular worker keeps running.
         *self = match (std::mem::take(self), done) {
             (Self::Idle, false) => Watch::open(view, path, until).map_or(Self::Failed, Self::Armed),
@@ -46,11 +53,18 @@ impl Probe {
             (Self::Idle, true) => Self::Failed,
             (state, _) => state,
         };
-        *reason = match self {
+        if std::mem::discriminant(self) == before {
+            return;
+        }
+        let state = match self {
             Self::Armed(_) => "WatchArmed",
             Self::Recovered => "WatchRecovered",
             _ => "WatchFailed",
         };
+        // Whole, as the script can read it at any time.
+        let new = beside("watch-probe.new");
+        let _ =
+            std::fs::write(&new, state).and_then(|()| std::fs::rename(new, beside("watch-probe")));
     }
 }
 

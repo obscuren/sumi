@@ -249,7 +249,7 @@ impl Driver {
         &mut self,
         book: &mut appd::programs::Book,
         serial: u64,
-        launcher: Option<&Stamp>,
+        launcher: &Stamp,
     ) -> Result<Vec<u8>, Code> {
         let until = deadline_after(STARTUP);
         if self.desktop.is_some() {
@@ -340,17 +340,15 @@ impl Driver {
             self.watches.probe.check(
                 self.view,
                 &applications_path(Origin::Home)?,
-                &mut invalid,
+                &invalid,
                 until,
             );
         }
         let mut items = book.publish(rows, invalid).map_err(|_| Code::Failed)?;
-        if let Some(who) = launcher
-            && self.desktop.is_some()
-        {
+        if self.desktop.is_some() {
             commands(
                 self.view,
-                who,
+                launcher,
                 &mut items,
                 until.min(deadline_after(250_000_000)),
             );
@@ -367,7 +365,7 @@ impl Driver {
         h: Handle,
         book: &mut appd::programs::Book,
         serial: u64,
-        launcher: Option<&Stamp>,
+        launcher: &Stamp,
     ) -> Result<(), Error> {
         match self.refresh(book, serial, launcher) {
             Ok(packet) => channel_write(h, &packet, &[]),

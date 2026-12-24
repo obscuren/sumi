@@ -65,7 +65,6 @@ fn typed_messages_are_exact_and_bind_document_counts() {
         ),
         (LIVE, Body::Result(Value::Document)),
         (LIVE, Body::Result(Value::Unit)),
-        (NONE, Body::Cancel(3)),
     ] {
         let mut b = [0; MAX];
         let msg = Message {
@@ -123,7 +122,6 @@ fn invalid_exports_and_guessed_targets_fail_closed() {
                 call: call(),
             },
         ),
-        (3, NONE, Body::Cancel(3)),
     ] {
         assert!(
             Message {

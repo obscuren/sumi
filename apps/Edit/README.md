@@ -53,7 +53,8 @@ a tab to act on that document without selecting it. Closing other tabs
 checks for unsaved changes.
 
 The Open and Save panels operate in the installation's private storage.
-In Suzuri, `app open Edit notes.txt` opens one external file. An external
+In Suzuri, `open notes.txt` opens an external file in the app for its type, and
+`open -a Edit notes.txt` opens it in Edit. Edit can only read that file. An external
 selection can contain up to 8 MiB of UTF-8 text. Files over 96 KiB open read-only because the
 current atomic save operation accepts up to 96 KiB. Its path and siblings
 stay with the caller. Save asks for a private destination. Reopening the

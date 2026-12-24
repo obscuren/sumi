@@ -1,5 +1,5 @@
-//! Three senders reach this code, each with its stamp checked first: the private
-//! session issuer, Fude in a Suzuri window, and `security` (`appd::tool`).
+//! Two senders reach this code, each with its stamp checked first: the private
+//! session issuer and `security` (`appd::tool`).
 //! A reset names an installation and its code. A place in the list is no
 //! authority for it.
 use super::*;

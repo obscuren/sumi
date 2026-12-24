@@ -1,7 +1,7 @@
-//! Opening a file, or starting an app, for `open` and for `app open`. A worker
-//! looks at the file first. Everything is then decided here, in one go, so the
-//! screen, the caller and the apps cannot change in between. The guest's half
-//! is in `driver/open.rs`.
+//! Opening a file, or starting an app, for `open`. A worker looks at the file
+//! first. Everything is then decided here, in one go, so the screen, the caller
+//! and the apps cannot change in between. The guest's half is in
+//! `driver/open.rs`.
 use crate::{
     Outcome,
     choices::Choices,

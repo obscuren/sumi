@@ -11,6 +11,8 @@ pub struct Launcher {
     pub(crate) drafting: bool,
     explicit: bool,
     stale: bool,
+    /// Open, and still without the list that was asked for then.
+    pub(crate) reading: bool,
     details: Option<u64>,
     // Broker keys live for one launcher connection. A reinstall gets a
     // fresh key even if all the displayed metadata remains unchanged.
@@ -47,15 +49,20 @@ impl Launcher {
         let item = self.eligible()?;
         let name = item.directory.strip_suffix(".app")?;
         if name.is_empty()
-            || name.starts_with('-')
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
         {
             return None;
         }
-        let origin = if item.home { "--home" } else { "--system" };
-        let line = format!("app run {origin} '{name}'");
+        // The shell expands the tilde only outside quotes.
+        let folder = if item.home {
+            "~/applications"
+        } else {
+            "/applications"
+        };
+        let quote = if name.contains(' ') { "'" } else { "" };
+        let line = format!("open {folder}/{quote}{name}.app{quote}");
         valid_draft(&line).then_some(Message::Terminal(serial, Some(line)))
     }
     /// Never resolve a context target by title, even during a rescan.
@@ -115,7 +122,10 @@ impl Launcher {
     }
     fn filter(&mut self) {
         self.details = None;
-        if self.drafting {
+        self.selected = 0;
+        self.explicit = false;
+        self.stale = false;
+        if self.drafting || self.reading {
             self.matches.clear();
             return;
         }
@@ -151,9 +161,6 @@ impl Launcher {
                 p.directory.clone(),
             )
         });
-        self.selected = 0;
-        self.explicit = false;
-        self.stale = false;
     }
     pub fn toggle_mode(&mut self) {
         if self.terminal {
@@ -192,6 +199,20 @@ impl Launcher {
         self.drafting = false;
         self.query.clear();
         self.filter();
+    }
+    /// Start afresh, without the rows of the old list. They come with
+    /// [`Self::listed`]. Text typed until then picks from the new ones.
+    #[cfg(any(test, target_os = "sumi"))]
+    pub(crate) fn open(&mut self) {
+        self.reading = true;
+        self.reset();
+    }
+    /// The last [`Self::refresh`] had the list that this opening asked for.
+    #[cfg(any(test, target_os = "sumi"))]
+    pub(crate) fn listed(&mut self) {
+        if std::mem::take(&mut self.reading) {
+            self.filter();
+        }
     }
     /// The broker drops publications while invalidating the old book.
     /// Even an unchanged empty list needs publication after a new scan.

@@ -59,6 +59,7 @@ Only build projects you trust. Build scripts execute on your host.
 | Follow a real editor from its views to document commands | [Sumi Edit](../../apps/Edit/README.md) |
 | Understand which paths a program can see | [Sumi's file hierarchy](../hierarchy.md) |
 | Package an app | Inspect `app.toml`, choose a unique application ID and follow the [bundle instructions](../desktop.md#build-a-rust-application-from-the-host). |
+| Open files in your app or define a file type | [Open files in your app](applications/file-types.md) |
 | Share a development API across applications | [Frameworks](frameworks/README.md) |
 | Connect, listen or look up a host name | [Use the network with std::net](networking/std-net.md) |
 | Make a secure connection, as for `https` | [Connect over TLS](networking/std-net.md#connect-over-tls) |

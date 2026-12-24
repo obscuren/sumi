@@ -438,6 +438,8 @@ impl Launcher {
                 Rect::new(12, Self::FIRST, w - 24, 30),
                 if self.drafting {
                     "Review and press Enter in Suzuri to run."
+                } else if self.reading {
+                    "Looking for programs"
                 } else {
                     "No matching programs"
                 },

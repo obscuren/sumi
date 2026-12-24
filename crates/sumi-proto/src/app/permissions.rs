@@ -68,9 +68,10 @@ impl<'a> Place<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation<'a> {
     /// Asks for the first app after this place, which is that of the last app seen, and none
-    /// at first. The answer is a `Record`, or `Stale` if there is none. An app that stays
-    /// where it is from the first request to the last is found, whatever else is added or
-    /// removed.
+    /// at first. The answer is a `Record`, or `Stale` if there is none. Only apps that the
+    /// desktop knows are found: a bundle that was just copied, or is broken, may be missing. One
+    /// that stays where it is from the first request to the last is found, whatever else is
+    /// added or removed.
     List(Option<Place<'a>>),
     /// Forgets the decisions about these rights and ends the live ones. It names the
     /// installation and never a place, so it cannot reach an app that came there later.

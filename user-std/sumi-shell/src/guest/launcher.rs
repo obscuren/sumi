@@ -157,7 +157,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                         ready = false;
                         dirty = true;
                         scan = true;
-                        model.reset();
+                        model.open();
                     }
                     ACCEPT | ACCEPT_TERMINAL => {
                         if showing
@@ -245,14 +245,20 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                         return Err(BAD_MESSAGE);
                     }
                     app.opened();
-                    if showing && focus.is_some() && !dirty && !scan && link.outstanding.is_none() {
-                        if !ready {
-                            match w.set_text_input(true) {
-                                Ok(()) => ready = true,
-                                Err(sumi_proto::UNAVAILABLE) => continue,
-                                Err(s) => return Err(s),
-                            }
+                    if !showing || focus.is_none() {
+                        continue;
+                    }
+                    // Text counts from the first frame, also before the list
+                    // is there. Without a frame it has no focus to get any.
+                    if !ready {
+                        match w.set_text_input(true) {
+                            Ok(()) => (),
+                            Err(sumi_proto::UNAVAILABLE) => continue,
+                            Err(s) => return Err(s),
                         }
+                    }
+                    if !dirty && !scan && link.outstanding.is_none() {
+                        ready = true;
                         report(if filtered {
                             LaunchEvent::Filtered
                         } else {
@@ -304,16 +310,14 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
             && pending.is_none()
             && config.is_some()
             && extent != Some(model.height())
-            && !scan
-            && link.outstanding.is_none()
+            && (model.reading || !scan && link.outstanding.is_none())
         {
             w.role(OVERLAY, FIT_HEIGHT, model.height())?;
             extent = Some(model.height());
         }
         if showing
             && dirty
-            && !scan
-            && link.outstanding.is_none()
+            && (model.reading || !scan && link.outstanding.is_none())
             && pending.is_none()
             && let Some(serial) = config
             && w.prepare_single(serial)?
@@ -377,6 +381,10 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
                     }
                     Update::Answer(a) => report(LaunchEvent::Result(a))?,
                     Update::Listed => (),
+                }
+                // One that was asked for before the opening does not count.
+                if !scan && link.outstanding.is_none() {
+                    model.listed();
                 }
                 if !bound {
                     w.hotkey(SPACE, mods::SUPER, BEGIN)?;

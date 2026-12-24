@@ -155,7 +155,6 @@ impl Driver {
     /// Runs before the deliveries, so that an app that runs already gets its file
     /// in the same step.
     pub(super) fn advance_all(&mut self) {
-        self.advance_shells();
         self.advance_tools();
         for (serial, work) in std::mem::take(&mut self.openings.issued) {
             let allowed = self.may_open();

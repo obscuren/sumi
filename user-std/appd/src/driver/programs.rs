@@ -37,7 +37,6 @@ impl Launcher {
 }
 impl Driver {
     pub(super) fn invalidate_programs(&mut self) {
-        self.invalidate_shell_books();
         if let Some(d) = &mut self.desktop {
             d.clear_pins(false);
         }
@@ -130,7 +129,7 @@ impl Driver {
         match selection {
             Ok(Selection::Scan) => {
                 l.invalidated = false;
-                self.list_programs(raw(&l.h), &mut l.book, serial, Some(&stamp))?;
+                self.list_programs(raw(&l.h), &mut l.book, serial, &stamp)?;
             }
             Ok(Selection::Ordinary(choice)) => {
                 let ticket = {

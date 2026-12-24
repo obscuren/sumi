@@ -431,7 +431,7 @@ pub(crate) fn check_machine(
         Within(6),
         launcher_face(&launcher, large),
         Type("suz"),
-        Pause(300),
+        Pause(900),
         Monitor("sendkey ret"),
         // A repaint of the first Suzuri has the same size. Wait for
         // both mappings before accepting a terminal frame.
@@ -778,7 +778,7 @@ pub(crate) fn check_machine(
             text: "processes.list  for guest: refused (policy)",
         },
         Pause(330),
-        Type("app list --running && app permissions && app run Suzuri\n"),
+        Type("tell && security apps && open -a Suzuri\n"),
         Expect {
             tag: "windowd",
             text: "client frame 1 pid",

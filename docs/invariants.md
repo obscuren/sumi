@@ -1031,11 +1031,13 @@ copy pool bounds simultaneous candidates while retaining the last image.
 **D7f. A bundle name alone conveys no launch or file authority.**
 The isolated Phase 9.5 broker launches a frozen static executable in a
 separate stamped job. A remembered right binds user, installation, code
-and scope. Ordinary applications receive no issuer endpoint. Only an
-explicitly authorised Fude instance, or `open`, `tell` or `security`
-when it started and connected them, can issue user actions. Such a
-program has a connection of its own. The broker checks every message on
-it: the sender is the process that Fude offered, in Fude's application
+and scope. Ordinary applications receive no issuer endpoint. In a
+desktop session, a command in a terminal can issue user actions only
+through `open`, `tell` or `security`. The Fude that the broker started in
+a Suzuri window can do nothing there itself but offer a connection to a
+process that it started. Anything else on its channel closes that channel.
+Each of the three programs has a connection of its own. The broker checks
+every message on it: the sender is the process that Fude offered, in Fude's application
 and under its user, and it runs the sealed system's own copy of that
 program (its image tag, K1 V13-3). `open` can only start apps and open
 files, `tell` only list running apps and their actions, send them
@@ -1053,9 +1055,13 @@ number but does not run yet, so that list can miss it. If `tell` ends
 before the app has its request, the broker takes that back. The list of
 permissions is read by place in the same way: each request names the last
 folder and bundle seen, so an app that stays where it is from the first
-request to the last is in it. A reset names the installation and its code
-and never a place. If the app was replaced since it was listed, nothing is
-reset. A reset forgets the remembered decision, and before the broker
+request to the last is in it. It holds the apps that the desktop knows. A
+bundle that was only just copied, or that is broken, can be missing. A
+reset names the installation and its code and never a place. If the
+desktop has read the folders since the app was replaced, nothing is reset.
+Before that, the reset forgets the answer for the old copy and never
+touches the new one. A decision that cannot be stored takes these rights
+from every app until the next login. A reset forgets the remembered decision, and before the broker
 answers it takes the right from the running app, or ends the app if that
 fails. The connection ends with the process or with Fude, and when it
 breaks these rules. It may also end when the screen is unlocked. One Fude
@@ -1069,7 +1075,7 @@ uncertain operation is replayed.
 *Checked by* the two desktop boots and reboots, the issuer and unbound
 Fude jobs, the typed action and permission tests and the Kura restart boot.
 The connections of the three programs are checked by the tests in
-`appd::tool`, by `appd`'s `an_action_for_a_running_app_never_starts_one`,
+`appd::tool`, such as `the_shell_can_only_offer_a_process`, by `appd`'s `an_action_for_a_running_app_never_starts_one`,
 `a_request_for_a_running_app_reaches_exactly_that_copy`,
 `a_request_for_a_running_app_can_be_taken_back_until_it_is_delivered`,
 `an_instance_number_finds_its_own_copy`,
@@ -1079,7 +1085,10 @@ The connections of the three programs are checked by the tests in
 `a_place_that_does_not_come_later_ends_the_connection` and
 `a_reset_names_the_installation_that_was_listed` in
 `sumi-apps`, and by Fude's
-`offers_the_desktop_to_three_programs_only`. No boot covers them yet.
+`offers_the_desktop_to_three_programs_only`. The disposable desktop boot
+also has Fude start `tell` with and without its channel, and applies
+`appd::tool`'s rules to its request: the offered process is permitted, and
+an offer of another process is not.
 Installed and dynamically linked bundles remain gated by storage integration.
 
 **D7g. A client draws only inside its current buffer and clip.**

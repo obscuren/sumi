@@ -49,6 +49,12 @@ impl Client {
     pub fn take() -> Option<Self> {
         startup::take(HANDLE).map(|h| Self(Talk::new(Channel(h))))
     }
+    /// For `appd`'s disposable boot, whose test issuer has had requests on this channel already.
+    /// `serial` is that of the last one.
+    #[doc(hidden)]
+    pub fn after(channel: OwnedHandle, serial: u64) -> Self {
+        Self(Talk::after(Channel(channel), serial))
+    }
     /// Open `file` in an app. An error means that nothing was asked. Later requests
     /// can still work, unless it is `NotConnected`: this connection cannot be used any
     /// more, because `appd` closed it or an answer was not clear. Without a clear
@@ -93,7 +99,8 @@ impl Client {
         self.0.quit(app)
     }
 
-    /// Every installed app with its rights, also one that has none.
+    /// Every app that the desktop knows, with its rights, also one that has none. An app that was
+    /// just copied may not be there yet, and one whose bundle is broken neither.
     pub fn rights(&mut self) -> io::Result<Vec<Rights>> {
         self.0.rights()
     }

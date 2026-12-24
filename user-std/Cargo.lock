@@ -52,6 +52,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "sumi-abi",
+ "sumi-apps",
  "sumi-bundle",
  "sumi-config",
  "sumi-exchange",

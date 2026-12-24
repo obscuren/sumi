@@ -120,21 +120,6 @@ impl Driver {
         match body {
             Body::List(last) => self.list_running(self.issuer, serial, last),
             Body::Describe(index) => self.describe(self.issuer, serial, target, index),
-            Body::Cancel(original) => {
-                let id = self
-                    .pending
-                    .iter()
-                    .find(|(_, v)| v.0 == original)
-                    .map(|(id, _)| *id);
-                if let Some(id) = id
-                    && self.actions.calls.contains_key(&id)
-                    && self.broker.cancel(id)
-                {
-                    self.answer(serial, 0, Code::Cancelled)
-                } else {
-                    self.answer(serial, 0, Code::Stale)
-                }
-            }
             Body::Send { directory, call } => {
                 let ticket = match self.start_action(serial, target, directory, call, doc, true) {
                     Ok(t) => t,
@@ -147,10 +132,11 @@ impl Driver {
             _ => Err(Error::Invalid),
         }
     }
-    /// Both issuer routes use Caller::User. Keep the reply on the originating
-    /// channel, even when two shells have the same local request serial.
-    /// `starts` is whether the app may be started for it. If not, the action goes
-    /// to the copy that runs, and the answer is `Stale` if none does.
+    /// The test issuer and `tell` both use Caller::User. Keep the reply on the
+    /// originating channel, even when two have the same local request serial.
+    /// `starts` is whether the app may be started for it. Only the test issuer may.
+    /// The action of `tell` goes to the copy that runs, and the answer is `Stale` if
+    /// none does.
     pub(super) fn start_action(
         &mut self,
         serial: u64,

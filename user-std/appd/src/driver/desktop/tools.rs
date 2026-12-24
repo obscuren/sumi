@@ -1,5 +1,5 @@
 //! The connections of `open`, `tell` and `security`. The shell that starts one
-//! offers its process on the command channel (`commands.rs`). `appd::tool`
+//! offers its process on its channel (`commands.rs`). `appd::tool`
 //! decides who gets access and to what. A connection never outlives its process
 //! or its shell.
 use super::*;
@@ -56,7 +56,7 @@ impl Driver {
         }
         let port = raw(&self.port);
         let program = Program {
-            line: Line::new(channel, false),
+            line: Line::new(channel),
             process,
         };
         let Some(key) = desktop.tools.add(terminal, shell, offered, program) else {

@@ -19,7 +19,10 @@ fn command_entry_is_explicit_and_never_uses_an_application_label() {
     l.terminal = true;
     assert_eq!(
         l.terminal_selection(1),
-        Some(Message::Terminal(1, Some("app run --system 'Text'".into())))
+        Some(Message::Terminal(
+            1,
+            Some("open /applications/Text.app".into())
+        ))
     );
     l.toggle_mode();
     assert!(l.selection(2).is_none());
@@ -46,6 +49,54 @@ fn command_entry_is_explicit_and_never_uses_an_application_label() {
         Menu::open(&b, Target::Start).unwrap().choose(&b),
         Some(Action::Terminal)
     );
+}
+#[test]
+fn a_draft_names_the_bundle_by_its_path() {
+    use sumi_exchange::program::{Message, Program};
+    let draft = |home, directory: &str| {
+        let mut l = Launcher::default();
+        l.terminal = true;
+        l.refresh(vec![Program {
+            id: 1,
+            title: "echo surprise".into(),
+            bundle: "org.text".into(),
+            directory: directory.into(),
+            home,
+            problem: String::new(),
+            available: true,
+        }]);
+        match l.terminal_selection(1) {
+            Some(Message::Terminal(1, Some(line))) => Some(line),
+            other => {
+                assert_eq!(other, None);
+                None
+            }
+        }
+    };
+    for (home, directory, line) in [
+        (false, "Edit.app", "open /applications/Edit.app"),
+        (true, "Edit.app", "open ~/applications/Edit.app"),
+        // The shell only expands the tilde outside the quotes.
+        (true, "My App.app", "open ~/applications/'My App.app'"),
+        (false, "My App.app", "open /applications/'My App.app'"),
+        (false, "-r.app", "open /applications/-r.app"),
+    ] {
+        assert_eq!(draft(home, directory).as_deref(), Some(line));
+    }
+    // Nothing that a shell could read as more than one plain name.
+    for directory in [
+        ".app",
+        "it's.app",
+        "$HOME.app",
+        "a;b.app",
+        "a\nb.app",
+        "a*.app",
+        "~.app",
+        "\u{e9}.app",
+        "Text",
+    ] {
+        assert_eq!(draft(true, directory), None, "{directory}");
+    }
 }
 use sumi_proto::window::desktop::*;
 #[test]
@@ -421,6 +472,50 @@ fn clock_and_paint_use_real_time_and_only_the_given_strip() {
         pixels[1280],
         sumi_gfx::Color::rgb(sumi_gfx::appearance::Theme::SYSTEM.light).premultiplied()
     );
+}
+
+#[test]
+fn text_typed_before_the_list_picks_from_the_list_that_comes() {
+    use sumi_exchange::program::Program;
+    let app = |id, title: &str, available| Program {
+        id,
+        title: title.into(),
+        directory: format!("{title}.app"),
+        bundle: format!("org.{title}"),
+        home: true,
+        problem: String::new(),
+        available,
+    };
+    let half = || vec![app(1, "Glaze", true), app(2, "Paper", false)];
+    let whole = || vec![app(1, "Glaze", true), app(3, "Paper", true)];
+    let mut l = Launcher::default();
+    l.refresh(half());
+    assert_eq!(l.chosen(), Some(1));
+
+    // No old row is shown or can be started, whatever is typed.
+    l.open();
+    assert_eq!((l.chosen(), l.visible().count()), (None, 0));
+    l.insert("pap");
+    l.toggle_details();
+    l.step(1);
+    assert_eq!((l.chosen(), l.visible().count()), (None, 0));
+    let mut pixels = vec![0; (Launcher::WIDTH * Launcher::HEIGHT) as usize];
+    l.paint(&mut pixels, &mut Default::default(), &Default::default())
+        .unwrap();
+
+    // A list that was asked for before the opening may still come first.
+    l.refresh(half());
+    assert_eq!((l.chosen(), l.visible().count()), (None, 0));
+    l.insert("er");
+    l.refresh(whole());
+    l.listed();
+    assert_eq!((l.query.as_str(), l.chosen()), ("paper", Some(3)));
+
+    // Without text the first app is chosen, also if it has a new key.
+    l.open();
+    l.refresh(vec![app(4, "Glaze", true), app(3, "Paper", true)]);
+    l.listed();
+    assert_eq!(l.chosen(), Some(4));
 }
 
 #[test]

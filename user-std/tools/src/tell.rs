@@ -11,7 +11,9 @@
 use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 
-use sumi_apps::{Method, Refused, ResultCode, Running, Target, Type, UNCLEAR, Value};
+use sumi_apps::{
+    Method, Origin, Place, Refused, ResultCode, Running, Target, Type, UNCLEAR, Value,
+};
 use sumi_args::{Parsed, safe};
 
 use crate::desktop::{Voice, bundle, path_of};
@@ -134,12 +136,7 @@ pub fn run(
             }
         }
         Err(Failure { why, rows }) => {
-            if word.is_empty() {
-                say.failed = true;
-                say.line(&format!("tell: {why}"));
-            } else {
-                say.fail(&word, &why);
-            }
+            say.fail(&word, &why);
             for row in rows {
                 say.line(&row);
             }
@@ -165,7 +162,7 @@ impl<T: Into<String>> From<T> for Failure {
 /// The lines for standard output.
 fn told(args: &Args, desk: &mut dyn Desk) -> Result<Vec<String>, Failure> {
     let app = match &args.app {
-        Some(name) => Some(bundle(name).ok_or("No app can have this name. Nothing was sent")?),
+        Some(name) => Some(bundle(name).map_err(|why| format!("{why}. Nothing was sent"))?),
         None => None,
     };
     let all = desk.running().map_err(|e| undone(&e))?;
@@ -212,6 +209,11 @@ fn name(r: &Running) -> &str {
     let directory = &r.place.directory;
     directory.strip_suffix(".app").unwrap_or(directory)
 }
+/// Whether it is the system's own terminal. `appd` gives that an address in `/applications`, and
+/// takes no other app from there, but its bundle is a part of the system and not in the folder.
+fn terminal(place: &Place) -> bool {
+    place.origin == Origin::System && place.directory == "Suzuri.app"
+}
 /// One line for each app, by name. Those whose name is not enough also have their number, and
 /// the path to tell them apart.
 fn rows(all: &[Running]) -> Vec<String> {
@@ -221,7 +223,10 @@ fn rows(all: &[Running]) -> Vec<String> {
         let mut row = name(r).to_owned();
         let same = |o: &&Running| o.place.directory == r.place.directory;
         if all.iter().filter(same).count() > 1 {
-            row += &format!(", number {}, {}", r.instance, path_of(&r.place));
+            row += &format!(", number {}", r.instance);
+            if !terminal(&r.place) {
+                row += &format!(", {}", path_of(&r.place));
+            }
         }
         if r.background {
             row += ", background";

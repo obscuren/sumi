@@ -415,6 +415,7 @@ impl ApplicationOpen {
         use sumi_proto::app::{Intent, control::Open};
         let mut body = bytes.strip_prefix(Self::PREFIX).ok_or(Error::Invalid)?;
         let epoch = u64::from_le_bytes(read(&mut body)?);
+        // The handle for the answer belongs to the message around it.
         let q = Open::decode(body, 0).map_err(|_| Error::Invalid)?;
         if epoch == 0 || q.target != 0 || q.intent != Intent::Launch {
             return Err(Error::Invalid);
