@@ -12,7 +12,7 @@ mod state;
 mod tables;
 mod view;
 pub use menu::{Menu, MenuKey, MenuRow};
-pub use runtime::{App, Background, CloseReply, Export, WindowRequest};
+pub use runtime::{App, Background, CloseReply, Export, Reader, WindowRequest};
 pub use state::{Binding, State};
 use std::{
     cell::Cell,

@@ -27,6 +27,8 @@ enum Say {
     Gone,
     /// It asks for a description, with this serial.
     Describe(u64),
+    /// It answers a [`Reader`].
+    Read(wire::Message),
     Else(Event),
 }
 /// Refuses what `sumi::clipboard` refuses.
@@ -89,9 +91,10 @@ impl Desktop for Desk {
         }
     }
     fn message(&mut self) -> sumi::clipboard::Result<wire::Message> {
-        match self.say {
+        match &self.say {
             Some(Say::Gone) => Err(sumi::clipboard::Error::Unavailable),
-            Some(Say::Describe(serial)) => Ok(wire::Message::Describe(serial, 4, 0)),
+            Some(Say::Describe(serial)) => Ok(wire::Message::Describe(*serial, 4, 0)),
+            Some(Say::Read(answer)) => Ok(answer.clone()),
             // What it says of the clipboard is in `say`.
             _ => Ok(wire::Message::Cancelled),
         }
@@ -107,7 +110,7 @@ impl Desktop for Desk {
         let yes = match self.say.take().expect("nothing was said") {
             Say::Yes => true,
             Say::No => false,
-            Say::Gone | Say::Describe(_) => panic!("not about the clipboard"),
+            Say::Gone | Say::Describe(_) | Say::Read(_) => panic!("not about the clipboard"),
             Say::Else(event) => {
                 if let (Event::Dropped(_), Some((text, moving, taken))) =
                     (&event, &mut self.dropped)
@@ -2024,4 +2027,108 @@ fn a_request_for_a_description_does_not_touch_a_drag() {
         assert_eq!(r.told(), ["drag", "motion", "release"]);
         assert_eq!(r.log.take(), ["moved"]);
     }
+}
+/// The app reads a window, a paste is under way, and the desktop asks what is in the app's own window.
+/// All three share a channel.
+#[test]
+fn a_reader_a_paste_and_a_description_leave_each_other_alone() {
+    use super::super::describing::{Asked, Describing, Shown, Target};
+    use sumi_exchange::semantics::{Assembler, Node, Role, Snapshot, Surface};
+    use wire::Message::{Describe, Described, Read, ReadPart};
+    let mut r = Rig::new();
+    let (reader, asked, found) = (
+        Reader::default(),
+        RefCell::new(Vec::new()),
+        Rc::new(Cell::new(0)),
+    );
+    let turns = |now| {
+        let send = |m: &wire::Message| {
+            asked.borrow_mut().push(m.clone());
+            true
+        };
+        for _ in 0..3 {
+            let desktop = reading::Desktop {
+                session: 1,
+                send: &send,
+                unread: &|| false,
+            };
+            reader.turn(now, Some(desktop))
+        }
+    };
+    let hears = |r: &mut Rig, answer: &wire::Message| {
+        r.desk().say = Some(Say::Read(answer.clone()));
+        let message = r.clip.receive(&mut r.scene, false, r.now);
+        assert_eq!(message.as_ref(), Some(answer));
+        reader.receive(message.unwrap());
+        turns(r.now)
+    };
+    let own = Surface {
+        session: 1,
+        generation: 1,
+        window: 4,
+    };
+    // It is read in two parts at least, and what the app says of itself is kept meanwhile.
+    let mut other = Snapshot::new(Surface { window: 9, ..own }, 1);
+    other.nodes = vec![Node::new(1, None, Role::Group)];
+    other.nodes.extend((2..90).map(|id| Node {
+        label: "x".repeat(1_000),
+        ..Node::new(id, Some(1), Role::Row)
+    }));
+    let parts = other.parts().unwrap();
+    assert_eq!(parts.len(), 2);
+    let mut describing = Describing::default();
+    let mut describe = |r: &mut Rig| {
+        r.desk().say = Some(Say::Describe(1));
+        let message = r.clip.receive(&mut r.scene, false, r.now);
+        // The same serial as that of the reader's own request.
+        assert_eq!(message, Some(Describe(1, 4, 0)));
+        reader.receive(message.unwrap());
+        let shown = Shown {
+            size: Some((300, HIGH, 1)),
+            visible: true,
+        };
+        let (window, serial, part) = (4, 1, 0);
+        let own_window = Target::new(&mut r.scene, 1, (1, 4), shown);
+        let question = Asked {
+            serial,
+            window,
+            part,
+        };
+        let answer = describing.answer(question, [own_window], false, r.now);
+        let Described(1, part) = answer else {
+            panic!("{answer:?}")
+        };
+        let own = Assembler::new(own).push(&part).unwrap().unwrap();
+        own.nodes.into_iter().find_map(|n| n.value).unwrap()
+    };
+
+    let row = WindowRow {
+        window: 9,
+        generation: 1,
+        ..WindowRow::default()
+    };
+    let out = found.clone();
+    reader.read(&row, move |window| out.set(window.unwrap().nodes.len()));
+    turns(r.now);
+    r.letters("a");
+    r.desktop(PASTE);
+    r.letters("b");
+    let (keys, waits_until) = (r.asked(), r.clip.deadline());
+    hears(&mut r, &ReadPart(1, parts[0].clone()));
+    assert_eq!(describe(&mut r), "a");
+    // Neither runs what waits for the paste.
+    r.turns();
+    assert_eq!(r.text(), "a");
+    assert!(r.clip.holds());
+    assert_eq!((r.asked(), r.clip.deadline()), (keys, waits_until));
+    // Nor does the paste end the reading.
+    let until = reader.deadline(false);
+    r.say(Say::Yes);
+    assert_eq!(r.text(), "asumib");
+    assert_eq!((found.get(), reader.deadline(false)), (0, until));
+    assert_eq!(describe(&mut r), "asumib");
+    hears(&mut r, &ReadPart(1, parts[1].clone()));
+    assert_eq!(found.get(), 89);
+    assert_eq!(*asked.borrow(), [Read(1, 9, 0), Read(1, 9, 1)]);
+    assert!(r.nothing_waits());
 }

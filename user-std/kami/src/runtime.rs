@@ -1,5 +1,7 @@
 mod background;
 pub use background::Background;
+mod reading;
+pub use reading::Reader;
 #[cfg(test)]
 mod batches;
 #[cfg(any(test, target_os = "sumi"))]
@@ -146,6 +148,7 @@ pub struct App {
     closing: Closing,
     observer: Option<Observer>,
     window: Option<(String, Scene)>,
+    reader: Reader,
 }
 impl App {
     pub fn new(name: impl Into<String>) -> Self {
@@ -161,6 +164,7 @@ impl App {
             exports: Exports::default(),
             document: None,
             window: None,
+            reader: Reader::default(),
         }
     }
     /// Observe lifecycle events on the UI thread before Kami applies
@@ -337,7 +341,13 @@ impl App {
                 self.size,
                 self.closing,
                 self.document,
-                (self.exports, self.extra, self.export, self.background),
+                (
+                    self.exports,
+                    self.extra,
+                    self.export,
+                    self.background,
+                    self.reader,
+                ),
             )
         }
         #[cfg(not(target_os = "sumi"))]
@@ -907,6 +917,7 @@ mod guest {
     use sumi_proto::window::{Gesture, OrderedInput};
     use sumi_rt::{
         Handle, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, clock_get, deadline_after, wait_async,
+        wait_one,
     };
     use sumi_window::{Event as Wire, Window};
 
@@ -1001,6 +1012,7 @@ mod guest {
         clipboard: Clipboard<sumi::clipboard::Clipboard>,
         session: u64,
         pub(super) describing: Describing,
+        pub(super) reader: Reader,
         move_support: bool,
     }
 
@@ -1111,11 +1123,27 @@ mod guest {
                 let _ = desktop.send_reading(&answer);
             }
         }
+        /// What this app wants to know of other windows.
+        pub(super) fn read(&self) {
+            let desktop = self.clipboard.desktop.as_ref();
+            let send = |m: &Message| desktop.is_some_and(|d| d.send_reading(m).is_ok());
+            let unread = || desktop.is_some_and(|d| wait_one(d.handle(), SIG_READABLE, 0).is_ok());
+            let desktop = desktop.is_some().then_some(reading::Desktop {
+                session: self.session,
+                send: &send,
+                unread: &unread,
+            });
+            self.reader.turn(clock_get(), desktop)
+        }
         /// The earliest time at which something is to be done even if nothing arrives.
-        fn deadline(&self) -> u64 {
+        fn deadline(&self, ending: bool) -> u64 {
             let roots = self.roots.values().map(|r| r.surface.wake_at());
             roots
-                .chain([self.clipboard.deadline(), self.describing.deadline()])
+                .chain([
+                    self.clipboard.deadline(),
+                    self.describing.deadline(),
+                    self.reader.deadline(ending),
+                ])
                 .fold(WAIT_FOREVER, u64::min)
         }
         /// What came from the window. Input and its proofs can have to wait, and so can the wish
@@ -1280,7 +1308,7 @@ mod guest {
                 w.arm(self.port(), WINDOW)?;
                 self.window_armed = true;
             }
-            let until = w.wake_at().min(self.deadline());
+            let until = w.wake_at().min(self.deadline(app.prepared()));
             let Some(key) = self.events.wait(until)? else {
                 return Ok(None);
             };
@@ -1331,6 +1359,8 @@ mod guest {
                         };
                         let main = Target::new(scene, self.session, w.identity(), shown);
                         self.describe(asked, main, ending)
+                    } else if let Some(message) = message {
+                        self.reader.receive(message)
                     }
                     self.arm_clipboard()
                 }
@@ -1452,6 +1482,7 @@ mod guest {
                         ),
                         session,
                         describing: Describing::default(),
+                        reader: Reader::default(),
                     };
                     if let Some(desktop) = &broker.clipboard.desktop {
                         // Without it nobody asks, and all else works.
@@ -1505,6 +1536,7 @@ fn run(
         Option<Extra>,
         Option<ExportHandler>,
         Option<background::Prepare>,
+        Reader,
     ),
 ) -> Result<()> {
     use sumi::lifecycle::{Dispatcher, Event};
@@ -1513,6 +1545,7 @@ fn run(
     let (mut broker, mut win, launch) = guest::start(title, size, document, services.0)?;
     if let Some(b) = broker.as_mut() {
         b.export = services.2;
+        b.reader = services.4.clone();
     }
     let mut direct = if broker.is_none() && services.3.is_some() {
         Some(background::Events::new()?)
@@ -1549,6 +1582,7 @@ fn run(
                     }
                     closing = Closing::default();
                     scene.close();
+                    services.4.close();
                     let window = win.take().ok_or(Error::NoWindow)?;
                     retire_window(
                         window,
@@ -1559,6 +1593,7 @@ fn run(
                 }
                 Event::DesktopLost => {
                     scene.close();
+                    services.4.close();
                     return Err(Error::NoWindow);
                 }
                 _ => (),
@@ -1566,6 +1601,12 @@ fn run(
         }
         if app.ended() {
             return Ok(());
+        }
+        if !app.prepared() {
+            match &broker {
+                Some(broker) => broker.read(),
+                None => services.4.turn(0, None),
+            }
         }
         // Prepared sessions stay frozen until cancellation or exit.
         if !app.prepared()
@@ -1616,7 +1657,12 @@ fn run(
                 Err(error) => Err(error),
             }
         } else {
+            let told = services.4.deadline(app.prepared()) == 0;
             let Some(event) = direct_event(&mut app, || {
+                if told {
+                    // The app is told something first, and nothing else would end the wait.
+                    return Ok(w.poll()?);
+                }
                 let Some(events) = &mut direct else {
                     return w.wait().map(Some).map_err(Error::from);
                 };
