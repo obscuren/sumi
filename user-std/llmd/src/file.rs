@@ -6,8 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use llmd::models::{FILE_MAX, List};
-
+use crate::models::{FILE_MAX, List};
 use crate::questions::Listed;
 
 /// `/etc/models.toml`, or a file like it.
@@ -85,9 +84,8 @@ fn parse(bytes: &[u8]) -> Result<List, String> {
 mod tests {
     use std::time::Duration;
 
-    use llmd::models::Found;
-
     use super::*;
+    use crate::models::Found;
 
     const MAC: &str = "[model.mac]\nkind = \"chat-completions\"\naddress = \"https://a.test/v1\"\n\
                        model = \"m\"\nplace = \"My Mac\"\n";

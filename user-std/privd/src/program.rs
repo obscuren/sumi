@@ -406,18 +406,6 @@ impl Shared {
         })
     }
 
-    /// The names in the directory `dir` of `privd`'s view (none if it cannot be read).
-    fn names_in(&self, dir: &str) -> Vec<String> {
-        let Ok((conn, _)) = ns::open(self.view, dir, 0, deadline_after(CALL_NS)) else {
-            return Vec::new();
-        };
-        let names = ns::read_dir(conn, deadline_after(CALL_NS))
-            .map(|entries| entries.into_iter().map(|(name, _)| name).collect())
-            .unwrap_or_default();
-        close(&[conn]);
-        names
-    }
-
     /// A view for a root program (phase 7.6 Task 1; spec §5.1 item 2, ruling 76-D1): derived
     /// from `privd`'s own with the session keep list ([`session_view::KEEP`], those bound
     /// now), paid by a quota of `privd`'s own job ([`VIEW_QUOTA_PAGES`]); with a `READ`
@@ -430,7 +418,17 @@ impl Shared {
         let mut tries = 2;
         loop {
             tries -= 1;
-            let (mut keep, _) = session_view::keeps(|dir| self.names_in(dir));
+            let bound = ns::names_in(self.view, "/svc", deadline_after(CALL_NS));
+            // The program then starts without the services that may be missing.
+            let bound = bound.unwrap_or_else(|s| {
+                let why = StatusName(s);
+                self.say(
+                    LOG_WARN,
+                    format_args!("a root program's view: cannot look up what is bound: {why}"),
+                );
+                Vec::new()
+            });
+            let (mut keep, _) = session_view::keeps(|_| bound.clone());
             keep.extend_from_slice(session_view::ROOT_EXTRA);
             let quota = quota_create(VIEW_QUOTA_PAGES).map_err(|e| format!("quota: {e:?}"))?;
             let token = handle_duplicate(quota, rights::READ).map_err(|e| {

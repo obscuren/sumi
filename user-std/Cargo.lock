@@ -534,13 +534,9 @@ name = "llmfake"
 version = "0.1.0"
 dependencies = [
  "llmd",
- "rustls",
  "serde_json",
- "sumi-abi",
  "sumi-ai",
- "sumi-http",
  "sumi-proto",
- "sumi-tls",
  "tools",
 ]
 

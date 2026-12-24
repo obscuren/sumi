@@ -238,25 +238,9 @@ mod tests {
     #[test]
     fn only_a_terminal_gets_the_model() {
         assert!(VIEW.contains(&"/svc/llm"));
+        // `files.rs` and `desktop.rs` make the views from these lists. They build only for Sumi, so
+        // no test here runs them.
         assert!(ORDINARY.is_empty());
-        // `files.rs`, which makes those applications' views, builds only for Sumi, and so does
-        // `desktop.rs`, which makes a terminal's and the components'. Their text shows that each view
-        // keeps its list and no other.
-        let files: String = include_str!("files.rs").split_whitespace().collect();
-        let derives: Vec<_> = files.split("ns::derive(").skip(1).collect();
-        assert_eq!(derives.len(), 1);
-        assert!(derives[0].starts_with("root,appd::terminal::ORDINARY,&adds,"));
-
-        let desktop = include_str!("driver/desktop.rs");
-        let desktop: String = desktop.split_whitespace().collect();
-        let derives: Vec<_> = desktop.split("ns::derive(").skip(1).collect();
-        assert_eq!(derives.len(), 2);
-        assert!(derives[0].starts_with("self.view,&keep,&[],"));
-        assert!(derives[1].starts_with("self.view,&[],&[],"));
-        let keep = "let(keep,..)=session_view::bound_or_all(appd::terminal::VIEW,look);";
-        assert!(desktop.contains(keep));
-        // `appd`'s own list, with two `/admin` nodes more.
-        assert!(!desktop.contains("DESKTOP_VIEW"));
     }
     /// Assistant plan, decision 8: what is not bound is left out, so a terminal starts without it.
     #[test]

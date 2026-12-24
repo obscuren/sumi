@@ -195,14 +195,11 @@ fn unwritten(_: Status) -> Error {
 mod platform {
     use std::time::Duration;
 
-    use sumi_proto::llm::{PATH, PIECE_MAX};
-    use sumi_proto::{HEADER_LEN, NOT_FOUND, Status, from_error};
+    use sumi_proto::llm::{PATH, REPLY_MAX};
+    use sumi_proto::{NOT_FOUND, Status, from_error};
     use sumi_rt::{Handle, WAIT_FOREVER, deadline_after, handle_close, ns};
 
     use super::{LIMIT, Link, Reply};
-
-    /// The longest reply: a piece full of text, after its kind and the length of the text.
-    const REPLY_MAX: usize = HEADER_LEN + 3 + PIECE_MAX;
 
     pub struct Connection(Handle);
 
@@ -337,7 +334,7 @@ mod tests {
     }
 
     fn piece(piece: &wire::Piece) -> Vec<u8> {
-        let mut reply = vec![0; HEADER_LEN + 3 + wire::PIECE_MAX];
+        let mut reply = vec![0; wire::REPLY_MAX];
         let n = piece.encode(&mut reply).unwrap();
         reply.truncate(n);
         reply

@@ -123,6 +123,9 @@ fn a_post_is_logged_with_its_path() {
         };
         let url = Url::parse("https://127.0.0.1:8443/v1/chat/completions").unwrap();
         let result = sumi_http::post(&mut client, &url, &question, &mut Vec::new());
+        // Up to the server's own end. A connection that is closed with something unread is broken off,
+        // and the server may not hear of that: it would wait for as long as it does for any client.
+        let _ = client.read_to_end(&mut Vec::new());
         drop(client);
         let log = serving.join().unwrap();
         assert!(

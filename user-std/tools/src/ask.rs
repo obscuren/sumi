@@ -107,8 +107,14 @@ pub fn run(
     };
     let place = model.place.to_string();
     let (name, place) = (one_line(&model.name), one_line(&place));
+    // In a loop that reads a file, `ask` takes the rest of it, which the person may not expect.
+    let more = match question.piped {
+        n if n == 0 || options.words.is_empty() => String::new(),
+        1 => ", with 1 byte of piped text".into(),
+        n => format!(", with {n} bytes of piped text"),
+    };
     // A person who throws it away, with `2>/dev/null`, is no failure to write.
-    if writeln!(said, "ask: asking {name} on {place}")
+    if writeln!(said, "ask: asking {name} on {place}{more}")
         .and_then(|()| said.flush())
         .is_err()
     {
@@ -147,6 +153,8 @@ struct Question {
     text: String,
     /// Its length as it was read, before what is no text was replaced.
     bytes: usize,
+    /// How much of that was piped.
+    piped: usize,
 }
 
 /// The words, an empty line, then what was piped; or the one of them that there is. It reads no
@@ -167,6 +175,7 @@ fn question(words: &str, piped: Option<&mut dyn Read>) -> io::Result<Question> {
     Ok(Question {
         text: [words, between, &piped].concat(),
         bytes: words.len() + between.len() + bytes.len(),
+        piped: bytes.len(),
     })
 }
 

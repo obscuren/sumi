@@ -125,6 +125,27 @@ fn asks_with_words_and_piped_text() {
     );
 }
 
+/// In a loop such as `while read q; do ask "$q"; done < file`, the first `ask` reads the rest of the
+/// file. So the line says that there is more than the words, and how much.
+#[test]
+fn says_that_piped_text_goes_with_the_words() {
+    for (piped, more) in [
+        (&b"the log\n"[..], ", with 8 bytes of piped text"),
+        // As they were read, not as text.
+        (b"\xff\xff", ", with 2 bytes of piped text"),
+        (b"\n", ", with 1 byte of piped text"),
+        (b"", ""),
+    ] {
+        let fake = mac().answers(vec![END]);
+        let said = ask(&fake, &named("small"), Some(piped)).2;
+        assert_eq!(said, format!("ask: asking small on this computer{more}\n"));
+    }
+    // Without words it is the question.
+    let fake = mac().answers(vec![END]);
+    let said = ask(&fake, &words(""), Some(b"why")).2;
+    assert_eq!(said, "ask: asking mac on another computer (My Mac)\n");
+}
+
 #[test]
 fn says_where_before_it_asks() {
     let fake = mac().answers(vec![text("yes"), END]).answers(vec![END]);
@@ -354,7 +375,7 @@ fn the_line_is_from_after_the_input_was_read() {
     assert_eq!(code, 0);
     assert_eq!(
         String::from_utf8(said).unwrap(),
-        "ask: asking mac on another computer (Elsewhere)\n"
+        "ask: asking mac on another computer (Elsewhere), with 10 bytes of piped text\n"
     );
 }
 

@@ -6,8 +6,8 @@
 //! **The server is not trusted.** What it sends is read a line or a buffer at a time, and a
 //! line has a limit, so nothing it claims reserves memory or makes a read longer. Only the body
 //! has no limit: it goes to the output as it comes. Text of the server's that is meant for the
-//! person passes through [`plain`] or [`plain_words`], and a [`Url`], also one from a `Location`,
-//! holds only visible ASCII, so it can neither add lines to a request nor drive a terminal.
+//! person passes through [`plain`], and a [`Url`], also one from a `Location`, holds only visible
+//! ASCII, so it can neither add lines to a request nor drive a terminal.
 //!
 //! How an answer is read where the standard (RFC 9112) leaves a choice:
 //! - Contradictions are refused, not resolved: a `Transfer-Encoding` beside a
@@ -233,19 +233,6 @@ fn plain(text: &str) -> String {
     }
     let start = text.chars().take(SHOWN_MAX - 3).map(show);
     start.chain("...".chars()).collect()
-}
-
-/// The server's words, [`plain`], but a long text is cut between two of them, and one word that is
-/// too long is left out. So a caller that looks for a name in them finds all of it or nothing, and
-/// never shows its start.
-fn plain_words(text: &str) -> String {
-    if text.chars().nth(SHOWN_MAX).is_none() {
-        return plain(text);
-    }
-    // One character more than fits, which may be the space behind the last word.
-    let start: String = text.chars().take(SHOWN_MAX - 2).collect();
-    let whole = start.rsplit_once(' ').map_or("", |(whole, _)| whole);
-    format!("{}...", plain(whole.trim_end()))
 }
 
 // Answers.
@@ -528,7 +515,7 @@ pub struct Post<'a> {
 /// # Errors
 ///
 /// As [`get`]'s, but the words do not say where the server is, neither its URL nor its address:
-/// the caller may have a name of its own for it, and not every reader may know more.
+/// the caller may have a name of its own for it.
 pub fn post<S: Read + Write>(
     s: &mut S,
     url: &Url,
@@ -573,8 +560,8 @@ impl Fault {
 }
 
 /// Sends `request` for `url` on `s`, and reads the answer: the rest of [`get`], [`get_as`] and
-/// [`post`]. Where the request did not go out whole, only a refusal is taken for its answer.
-/// Without one the fault is that of the sending.
+/// [`post`]. Where the request did not go out whole, only a refusal is taken for its answer. Without
+/// one the fault is TLS's if it has one, and else that of the sending.
 fn ask<S: Read + Write>(
     s: &mut S,
     url: &Url,
@@ -593,8 +580,13 @@ fn ask<S: Read + Write>(
 
     let mut from = BufReader::with_capacity(BUFFER, ReadOn(s));
     let head = read_head(&mut from);
+    // The server's own reason, a refusal or an alert of TLS, says more than how the sending failed.
+    let told = match &head {
+        Ok(head) => !(200..300).contains(&head.status),
+        Err(stop) => matches!(stop, Stop::Tls(_)),
+    };
     if let Some(e) = unsent
-        && !matches!(&head, Ok(head) if !(200..300).contains(&head.status))
+        && !told
     {
         return Err(failed(e.into()));
     }
@@ -685,7 +677,7 @@ fn read_one_head(from: &mut impl BufRead, left: &mut usize) -> Result<Head, Stop
         };
         if name.eq_ignore_ascii_case("Content-Length") {
             let Some(bytes) = whole::<u64>(&value) else {
-                return broken(format!("a bad Content-Length: {}", plain_words(&value)));
+                return broken(format!("a bad Content-Length: {}", plain(&value)));
             };
             once(&mut length, bytes, "Content-Length")?;
         } else if name.eq_ignore_ascii_case("Location") {
@@ -695,7 +687,7 @@ fn read_one_head(from: &mut impl BufRead, left: &mut usize) -> Result<Head, Stop
                 return broken("more than one Transfer-Encoding header");
             }
             if !value.eq_ignore_ascii_case("chunked") {
-                let coding = plain_words(&value);
+                let coding = plain(&value);
                 return broken(format!("Transfer-Encoding {coding} is not supported"));
             }
             chunked = true;
@@ -726,14 +718,14 @@ fn once<T: PartialEq>(kept: &mut Option<T>, value: T, name: &str) -> Result<(), 
     Ok(())
 }
 
-/// `HTTP/1.1 200 OK`: the status, and the reason made plain ([`plain_words`]).
+/// `HTTP/1.1 200 OK`: the status, and the reason made plain ([`plain`]).
 fn parse_status(line: &[u8]) -> Option<(u16, String)> {
     let line = String::from_utf8_lossy(line);
     let (minor, rest) = line.strip_prefix("HTTP/1.")?.split_once(' ')?;
     whole::<u8>(minor)?;
     let (status, reason) = rest.split_once(' ').unwrap_or((rest, ""));
     let status = whole(status).filter(|s| status.len() == 3 && *s >= 100)?;
-    Some((status, plain_words(reason.trim_end())))
+    Some((status, plain(reason.trim_end())))
 }
 
 /// `Name: value`, without the space around the value. One that goes on on a second line, as
@@ -1216,19 +1208,19 @@ mod tests {
     }
 
     /// A server that takes `room` bytes, and then each write fails with `kind`.
-    struct Choked<'a> {
-        server: Server<'a>,
+    struct Choked<S> {
+        server: S,
         room: usize,
         kind: ErrorKind,
     }
 
-    impl Read for Choked<'_> {
+    impl<S: Read> Read for Choked<S> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             self.server.read(buf)
         }
     }
 
-    impl Write for Choked<'_> {
+    impl<S: Write> Write for Choked<S> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             let n = bytes.len().min(self.room);
             self.room -= n;
@@ -1299,6 +1291,24 @@ mod tests {
         }
     }
 
+    /// A server that wants the client's certificate says so when the handshake is over, and closes
+    /// the connection. That is the reason, and not that the question then broke off.
+    #[test]
+    fn a_failed_write_after_an_alert_is_the_alerts() {
+        let alert = rustls::AlertDescription::CertificateRequired;
+        let mut s = Choked {
+            server: Broken(b"", rustls::Error::AlertReceived(alert)),
+            room: 100,
+            kind: ErrorKind::BrokenPipe,
+        };
+        assert_eq!(
+            super::post(&mut s, &web(), &QUESTION, &mut Vec::new()),
+            Err(Failure::Failed(
+                "the secure connection failed: received fatal alert: CertificateRequired".into()
+            ))
+        );
+    }
+
     /// The first failure is told once, as it was. Nothing reaches the socket after it, also when
     /// it would take it again, as that would leave a gap; but it is still read.
     #[test]
@@ -1346,7 +1356,7 @@ mod tests {
         assert_eq!(s.socket.0, [2]);
     }
 
-    /// The caller knows the server by a name of its own, and may not tell where it is.
+    /// The caller knows the server by a name of its own, and says that.
     #[test]
     fn a_failed_post_does_not_say_where() {
         const HEAD: &str = "HTTP/1.1 200 OK\r\n";
@@ -2029,46 +2039,12 @@ mod tests {
             refused(b"HTTP/1.1 200 OK\r\nContent-Length: \x1b[2J\r\n\r\n"),
             "a bad Content-Length: ?[2J"
         );
-    }
-
-    /// A caller that may not tell the server's name looks for it in these texts, and would not find
-    /// the start of it.
-    #[test]
-    fn server_text_is_cut_between_words() {
-        // 190 characters.
-        let start = "a ".repeat(95);
         for (text, shown) in [
-            (
-                format!("{start}localhost is not here"),
-                format!("{}...", start.trim_end()),
-            ),
-            // The word ends where the room does, or one character later.
-            (
-                format!("{start}1234567 and more"),
-                format!("{start}1234567..."),
-            ),
-            (
-                format!("{start}12345678 and more"),
-                format!("{}...", start.trim_end()),
-            ),
-            (format!("a{}b", " ".repeat(300)), "a...".into()),
-            ("localhost".repeat(500), "...".into()),
-            // Nothing is cut: 200 characters, and a text with dots of its own.
-            (format!("{start}1234567890"), format!("{start}1234567890")),
-            ("Loading model...".into(), "Loading model...".into()),
+            ("a".repeat(200), "a".repeat(200)),
+            ("a".repeat(201), format!("{}...", "a".repeat(197))),
         ] {
             let (response, _) = got(format!("HTTP/1.1 404 {text}\r\n\r\n").as_bytes());
             assert_eq!(response.unwrap().reason, shown);
-            let with =
-                |name| refused(format!("HTTP/1.1 200 OK\r\n{name}: {text}\r\n\r\n").as_bytes());
-            assert_eq!(
-                with("Content-Length"),
-                format!("a bad Content-Length: {shown}")
-            );
-            assert_eq!(
-                with("Transfer-Encoding"),
-                format!("Transfer-Encoding {shown} is not supported")
-            );
         }
     }
 

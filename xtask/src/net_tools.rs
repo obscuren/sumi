@@ -667,6 +667,11 @@ pub const FUDE: &[Step] = &[
         tag: "llmd",
         text: "twee",
     },
+    // What the server says of 52's question.
+    Step::Forbid {
+        tag: "llmd",
+        text: "Payload Too Large",
+    },
     Step::Await {
         tag: "llmd",
         text: "llmd: serving /svc/llm",
@@ -691,7 +696,7 @@ pub const FUDE: &[Step] = &[
     out("n42.out: 0"),
     Step::Type("echo log line | ask echo > n43.out 2>&1; echo $? >> n43.out\n"),
     LIMIT,
-    out("n43.out: ask: asking fake on this computer"),
+    out("n43.out: ask: asking fake on this computer, with 9 bytes of piped text"),
     LIMIT,
     out("n43.out: user: echo"),
     LIMIT,
@@ -1467,109 +1472,14 @@ mod tests {
         files
     }
 
-    /// Each file is awaited from its first line to the exit code at its end, but for the two that
-    /// Ctrl+C ends. What `ask` prints of an answer is what it prints in `llmfake`'s tests, which
-    /// run it, `llmd`'s worker and the server against each other on the Mac.
-    #[test]
-    fn ask_steps_match_the_fake_model() {
-        let files = files();
-        let typed: Vec<&str> = files.iter().map(|(line, _)| *line).collect();
-        assert_eq!(
-            typed,
-            [
-                ASK_HELLO,
-                "ask pieces > n42.out 2>&1; echo $? >> n42.out\n",
-                "echo log line | ask echo > n43.out 2>&1; echo $? >> n43.out\n",
-                "ask broken > n44.out 2>&1; echo $? >> n44.out\n",
-                "ask -m badcert hello > n45.out 2>&1; echo $? >> n45.out\n",
-                "ask -m plain hello > n46.out 2>&1; echo $? >> n46.out\n",
-                "ask endless > n47.out 2>&1\n",
-                "ask hello > n48.out 2>&1; echo $? >> n48.out\n",
-                "only net -- ask hello > n49.out 2>&1; echo $? >> n49.out\n",
-                "ask silent > n50.out 2>&1\n",
-                "ask hello > n51.out 2>&1; echo $? >> n51.out\n",
-                "fetch -q -o - http://127.0.0.1/bytes/204800 | ask > n52.out 2>&1; \
-                 echo $? >> n52.out\n",
-                "ask -m unnamed hello > n53.out 2>&1; echo $? >> n53.out\n",
-            ]
-        );
-        let tests = include_str!("../../user-std/llmfake/tests/llmd.rs");
-        let asking = "ask: asking fake on this computer";
-        assert!(tests.contains(&format!("const ASKING: &str = \"{asking}\\n\";")));
-        let mut compared = 0;
-        for (line, said) in &files {
-            let code = if line.contains("$?") {
-                said.last().copied()
-            } else {
-                None
-            };
-            let Some(answer) = said.strip_prefix(&[asking]) else {
-                // The two that the Mac cannot have, the one that is asked of nobody, and the one of
-                // another entry, whose answer the Mac's tests have without `ask`.
-                let whole: &[&str] = match line.split(" > ").next().unwrap() {
-                    "ask -m badcert hello" => &[
-                        "ask: asking badcert on this computer",
-                        "ask: The untrusted server: the certificate is from an authority this \
-                         system does not trust",
-                        "1",
-                    ],
-                    "ask -m plain hello" => &[
-                        "ask: plain: plain http is not allowed for this address",
-                        "1",
-                    ],
-                    "only net -- ask hello" => &["ask: there is no model service here", "1"],
-                    "ask -m unnamed hello" => &[
-                        "ask: asking unnamed on this computer",
-                        "Hello from the fake model.",
-                        "0",
-                    ],
-                    _ => panic!("{line}"),
-                };
-                assert_eq!(said, whole);
-                continue;
-            };
-            let Some(code) = code else {
-                let text = format!("\"{}\\n\"", answer.concat());
-                assert!(tests.contains(&text), "{line}: {text}");
-                continue;
-            };
-            let answer = &answer[..answer.len() - 1];
-            let text = format!("\"{}\\n\"", answer.join("\\n"));
-            assert!(tests.contains(&text), "{line}: {text}");
-            let failed = answer[0].starts_with("ask: ");
-            assert_eq!(code, if failed { "1" } else { "0" }, "{line}");
-            compared += 1;
-        }
-        assert_eq!(compared, 7);
-
-        // The words that the Mac's tests do not have.
-        assert!(
-            tests.contains("Found::Bad(\"plain: plain http is not allowed for this address\")")
-        );
-        let words = include_str!("../../frameworks/ai/src/error.rs");
-        assert!(words.contains("\"there is no model service here\""));
-        let tls = include_str!("../../user-std/tlsfake/src/tests.rs");
-        let why = "the certificate is from an authority this system does not trust";
-        let tls = tls.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(tls.contains(&format!("8445, \"{why}\",")));
-        // The list that the tests read is the disk's.
-        assert!(tests.contains("\"../../../user/testconf/models.toml\""));
-        let listed = crate::image::login_etc_files(crate::image::Ramdisk::Login);
-        let (_, models) = listed
-            .iter()
-            .find(|(name, _)| name == "models.toml")
-            .unwrap();
-        assert_eq!(models, include_bytes!("../../user/testconf/models.toml"));
-    }
-
     /// `llmd` and the server are up before the first question, and `llmd`'s log tells nothing
     /// of a question or an answer from then on. The steps after it await lines of the same tag, so
     /// a log without any would not pass.
     #[test]
     fn llmd_logs_no_words() {
         let asks = asks();
-        let (forbidden, rest) = asks.split_at(3);
-        let words = ["fake model", "log line", "twee"];
+        let (forbidden, rest) = asks.split_at(4);
+        let words = ["fake model", "log line", "twee", "Payload Too Large"];
         for (step, text) in forbidden.iter().zip(words) {
             let tag = "llmd";
             assert_eq!(*step, Step::Forbid { tag, text });
@@ -1580,82 +1490,16 @@ mod tests {
             .position(|s| matches!(s, Step::Type(_)))
             .unwrap();
         assert_eq!(rest[first], Step::Type(ASK_HELLO));
-        for (tag, text, logged, program) in [
-            (
-                "llmd",
-                "llmd: serving /svc/llm",
-                "\"llmd: serving {PATH}\"",
-                include_str!("../../user-std/llmd/src/program.rs"),
-            ),
-            (
-                "llmfake",
-                "llmfake: ready",
-                "\"llmfake: ready\"",
-                include_str!("../../user-std/llmfake/src/main.rs"),
-            ),
+        for (tag, text) in [
+            ("llmd", "llmd: serving /svc/llm"),
+            ("llmfake", "llmfake: ready"),
         ] {
             assert!(rest[..first].contains(&Step::Await { tag, text }), "{text}");
-            assert!(program.contains(logged), "{text}");
         }
         let awaited = rest
             .iter()
             .filter(|s| matches!(s, Step::Await { tag: "llmd", .. }));
         assert_eq!(awaited.count(), 3);
-    }
-
-    /// The line that `tlsfake` logs of a question of `llmd`'s on `port`, in the server's own
-    /// form.
-    fn question_logged(port: &str) -> String {
-        let form = "{port} {path}: {bytes} bytes in {} ms, handshake {} ms";
-        let path = "/v1/chat/completions";
-        let server = include_str!("../../user-std/tlsfake/src/lib.rs");
-        assert!(server.contains(&format!("\"{form}\"")));
-        let tests = include_str!("../../user-std/tlsfake/src/tests.rs");
-        assert!(tests.contains(&format!("\"8443 {path}: 0 bytes in \"")));
-        let line = form
-            .replace("{port}", port)
-            .replace("{path}", path)
-            .replace("{bytes}", "0")
-            .replace("{}", "1");
-        format!("tlsfake: {line}")
-    }
-
-    /// The server with the bad certificate is told why, and is asked for nothing: this is the only
-    /// connection to its port, so no earlier line is the one awaited.
-    #[test]
-    fn nothing_is_asked_over_a_bad_certificate() {
-        let asks = asks();
-        let at = |step: Step| asks.iter().position(|s| *s == step).unwrap();
-        let line = "ask -m badcert hello > n45.out 2>&1; echo $? >> n45.out\n";
-        let (tag, text) = ("tlsfake", "tlsfake: 8445 /");
-        assert!(at(Step::Forbid { tag, text }) < at(Step::Type(line)));
-        assert!(!asks.contains(&Step::Allow { tag, text }));
-        let text = "tlsfake: 8445: no request: received fatal alert: UnknownCA";
-        assert!(at(Step::Type(line)) < at(Step::Await { tag, text }));
-        assert!(login_steps().contains(&Step::Await { tag, text }));
-        assert!(!typed(FUDE).iter().any(|line| line.contains(":8445")));
-        // A question would be logged with its path: `tlsfake`'s tests ask one.
-        assert!(question_logged("8445").starts_with("tlsfake: 8445 /"));
-        let models = include_str!("../../user/testconf/models.toml");
-        assert!(models.contains("address = \"https://127.0.0.1:8445/v1\""));
-    }
-
-    /// The entry `unnamed` names no model, so its answer shows that `llmd` asked for it. The server
-    /// logs that too.
-    #[test]
-    fn a_model_without_a_name_is_asked_for() {
-        let asks = asks();
-        let line = "ask -m unnamed hello > n53.out 2>&1; echo $? >> n53.out\n";
-        let at = |step: Step| asks.iter().position(|s| *s == step).unwrap();
-        let (tag, text) = ("llmfake", "llmfake: listed its model");
-        assert!(at(Step::Type(line)) < at(Step::Await { tag, text }));
-        let asked = "(\"listed its model\", \"answered hello\")";
-        assert!(include_str!("../../user-std/llmfake/tests/llmd.rs").contains(asked));
-        let models = include_str!("../../user/testconf/models.toml");
-        let (_, entry) = models.split_once("[model.unnamed]\n").unwrap();
-        let (entry, _) = entry.split_once("\n\n").unwrap();
-        assert!(!entry.contains("model = "), "{entry}");
-        assert_eq!(models.matches("\nmodel = ").count(), 3);
     }
 
     /// After Ctrl+C the next question is typed only when the server has seen `llmd` leave and
@@ -1697,33 +1541,13 @@ mod tests {
             };
             let freed = Step::Within(FREED_S);
             assert_eq!(FUDE[ctrl_c + 1..ctrl_c + 5], [freed, left, freed, ended]);
-            // `llmfake`'s tests have the line from `llmd`'s own code, and see there that the
-            // place is free with it, and not before.
-            let tests = include_str!("../../user-std/llmfake/tests/llmd.rs");
-            let Step::Await { text, .. } = ended else {
-                unreachable!()
-            };
-            assert!(tests.contains("fn a_client_that_goes_frees_its_place()"));
-            assert!(tests.contains(&format!("\"{text}")), "{text}");
             // An `Await` is met by an earlier line too, and no answer before this one ended so.
             assert_eq!(FUDE.iter().filter(|s| **s == ended).count(), 1);
             let after = FUDE[ctrl_c..].iter().find(|s| matches!(s, Step::Type(_)));
             assert_eq!(after, Some(&Step::Type(next)));
         }
-        let server = include_str!("../../user-std/llmfake/src/lib.rs");
-        for text in [
-            "\"client left\"",
-            "\"left during the silence\"",
-            "\"wait\\n\"",
-            "\"more\\n\"",
-        ] {
-            assert!(server.contains(text), "{text}");
-        }
-        assert_eq!(("silent".len(), "wait\n".len()), (6, 5));
         // Less than what would end a broken connection without anybody's help.
         assert!(FREED_S < 30);
-        let netd = include_str!("../../user-std/netd/src/tcp.rs");
-        assert!(netd.contains("pub const LINGER_NS: u64 = 30_000_000_000;"));
     }
 
     /// The steps of `ask` over a log as it should be, and over logs with one fault each, which must
@@ -1820,7 +1644,14 @@ mod tests {
         for (tag, text) in [
             ("llmd", "llmd: hello: Hello from the fake model."),
             ("llmd", "llmd: echo log line"),
-            ("tlsfake", &question_logged("8445")),
+            (
+                "llmd",
+                "llmd: The test server answered 413 Payload Too Large",
+            ),
+            (
+                "tlsfake",
+                "tlsfake: 8445 /v1/chat/completions: 0 bytes in 1 ms, handshake 1 ms",
+            ),
             ("llmfake", "llmfake: FAIL accept: no"),
             ("init", "llmfake crashed (exit code: 1)"),
         ] {

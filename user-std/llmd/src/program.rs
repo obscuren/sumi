@@ -8,7 +8,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::Instant;
 
+use llmd::file::ModelsFile;
 use llmd::pipe::{Pipe, queue_again};
+use llmd::questions::{Act, Questions, Work, failed};
+use llmd::worker;
 use sumi_proto::llm::{PATH, Piece};
 use sumi_proto::{NOT_FOUND, Status, UNSUPPORTED, dir, kind};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
@@ -17,10 +20,6 @@ use sumi_rt::{
     deadline_after, debug_format, debug_write, handle_close, port_create, port_queue, port_wait,
     timer_create, timer_set, wait_async,
 };
-
-use crate::file::ModelsFile;
-use crate::questions::{Act, Questions, Work, failed};
-use crate::worker;
 
 /// The timer: the next time an answer has waited too long.
 const KEY_TIMER: u64 = 1;

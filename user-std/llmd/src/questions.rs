@@ -26,16 +26,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use llmd::models::{Entry, Found, List};
-use llmd::pipe::{Pipe, Put};
-use llmd::slots::{SlotId, Slots, Waiting};
 use sumi_abi::Error;
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::llm::{
-    ASK, Ask, LIST, List as ListModels, MODELS_MAX, Models, NAME_MAX, NEXT, Next, PIECE_MAX,
-    PLACE_MAX, Piece, QUESTION_MAX, Role, TURN, TURNS_MAX, Turn, WHY_MAX,
+    ASK, Ask, LIST, List as ListModels, Models, NEXT, Next, Piece, QUESTION_MAX, REPLY_MAX, Role,
+    TURN, TURNS_MAX, Turn,
 };
 use sumi_proto::{BUSY, NOT_FOUND, OK, Status, UNSUPPORTED, from_error};
+
+use crate::models::{Entry, Found, List};
+use crate::pipe::{Pipe, Put};
+use crate::slots::{SlotId, Slots, Waiting};
+use crate::why;
 
 /// How long a client waits for the next piece before the server is given up. Each piece starts it
 /// again, and it holds for the first piece too, whatever the worker is doing: finding the server,
@@ -55,11 +57,6 @@ pub const CONNECTIONS_TOTAL: usize = 64;
 
 /// A request that the order does not allow, or past a limit that waiting does not clear.
 const INVALID: Status = from_error(Error::Invalid);
-/// The longest reply. A `Models` is shorter: its entries have two texts, a length for each and two
-/// flags.
-const REPLY_MAX: usize = HEADER_LEN + 3 + PIECE_MAX;
-const _: () = assert!(1 + MODELS_MAX * (4 + NAME_MAX + PLACE_MAX) < PIECE_MAX);
-const _: () = assert!(WHY_MAX < PIECE_MAX);
 
 /// The administrator's list, or why the file cannot be read as a whole.
 pub type Listed = Rc<Result<List, String>>;
@@ -152,7 +149,6 @@ struct Running {
     slot: SlotId,
     pipe: Arc<Pipe>,
     model: String,
-    place: String,
     /// The bytes of the question.
     asked: usize,
     told: Arc<AtomicUsize>,
@@ -331,7 +327,6 @@ impl Questions {
                         slot,
                         pipe: pipe.clone(),
                         model: entry.name.clone(),
-                        place: entry.place.clone(),
                         asked: bytes,
                         told: told.clone(),
                         began: now,
@@ -408,23 +403,28 @@ impl Questions {
         vec![piece(conn, txid, &next)]
     }
 
-    /// The worker of `conn` has ended, or could not start. `last` is the answer's last piece, or
-    /// none if the worker did not get that far. After a cancel both are possible, and neither is
-    /// told; otherwise none means that something in `llmd` went wrong.
+    /// The worker of `conn` has ended, or could not start. `last` is the answer's last piece. After a
+    /// cancel there may be none, and one that there is is told to nobody.
     pub fn ended(&mut self, conn: u64, last: Option<Piece>, now: Instant) -> Vec<Act> {
         let Some(running) = self.running.remove(&conn) else {
             return Vec::new();
         };
         self.slots.end(running.slot);
-        let last =
-            last.unwrap_or_else(|| failed(&format!("{}: asking it went wrong", running.place)));
-        let result = match &last {
+        let result = match last {
             _ if running.silent => "failed",
-            // The pipe takes a last piece at once, and refuses it after a cancel.
-            _ if running.pipe.put(last.clone()) == Put::Refused => "cancelled",
-            Piece::End { cut_short: false } => "whole",
-            Piece::End { cut_short: true } => "cut short",
-            _ => "failed",
+            None => "cancelled",
+            Some(last) => {
+                let result = match last {
+                    Piece::End { cut_short: false } => "whole",
+                    Piece::End { cut_short: true } => "cut short",
+                    _ => "failed",
+                };
+                // The pipe takes a last piece at once, and refuses it after a cancel.
+                match running.pipe.put(last) {
+                    Put::Refused => "cancelled",
+                    _ => result,
+                }
+            }
         };
         let mut acts = vec![running.line(result, now)];
         acts.extend(self.told(conn, now));
@@ -509,9 +509,9 @@ fn models(listed: &Result<List, String>) -> Models {
     Models { models }
 }
 
-/// `why` as a last piece, cut to what fits in one.
-pub fn failed(why: &str) -> Piece {
-    Piece::Failed(why[..why.floor_char_boundary(WHY_MAX)].into())
+/// `text`, in which a server's words may be, as a last piece ([`why`]).
+pub fn failed(text: &str) -> Piece {
+    Piece::Failed(why(text))
 }
 
 fn minutes(time: Duration) -> String {
@@ -546,11 +546,13 @@ fn bare(conn: u64, header: &Header, status: Status) -> Act {
 
 #[cfg(test)]
 mod tests {
-    use llmd::slots::{ANSWERS_TOTAL, WAITING_PER_USER};
     use sumi_proto::BAD_MESSAGE;
-    use sumi_proto::llm::{ANSWER_MAX, Model, TURN_TEXT_MAX};
+    use sumi_proto::llm::{
+        ANSWER_MAX, MODELS_MAX, Model, NAME_MAX, PLACE_MAX, TURN_TEXT_MAX, WHY_MAX,
+    };
 
     use super::*;
+    use crate::slots::{ANSWERS_TOTAL, WAITING_PER_USER};
 
     const LISTED: &str = r#"
 default = "mac"
@@ -1094,25 +1096,19 @@ place = "Afar"
 
     #[test]
     fn the_log_tells_how_an_answer_ended() {
-        for (last, piece, result) in [
-            (Some(END), END, "whole"),
-            (
-                Some(Piece::End { cut_short: true }),
-                Piece::End { cut_short: true },
-                "cut short",
-            ),
-            (Some(failed("SECRET")), failed("SECRET"), "failed"),
-            // A worker that did not come to an end.
-            (None, failed("My Mac: asking it went wrong"), "failed"),
+        for (last, result) in [
+            (END, "whole"),
+            (Piece::End { cut_short: true }, "cut short"),
+            (failed("SECRET"), "failed"),
         ] {
             let mut s = Service::with_turns(&[1]);
             s.ask(1, "");
-            s.end(0, last);
+            s.end(0, Some(last.clone()));
             assert_eq!(
                 s.log,
                 [format!("llmd: mac: 2 bytes, 0 bytes, 0 s, {result}")]
             );
-            assert_eq!(s.next(1), Some(Ok(piece)));
+            assert_eq!(s.next(1), Some(Ok(last)));
             over(&mut s, 1);
             s.holds_nothing(&[1]);
         }

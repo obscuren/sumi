@@ -1,10 +1,10 @@
 //! A worker: the thread that puts one question to a model's server, and reads the answer into the
 //! [`Pipe`]. It may wait at every step, which the service's loop may not.
 //!
-//! **What a client is told.** A client knows a model by its place, and not where that is. So what
-//! went wrong is told as `cannot reach My Mac: Connection refused`: with the place, in our own words
-//! or the server's, and never with a host's name or address. The words of `sumi_http`'s `connect`
-//! have both, so [`Sockets`] keeps words of its own. **Nothing here logs.**
+//! **What a client is told.** A client knows a model by its place. So what went wrong is told as
+//! `cannot reach My Mac: Connection refused`: with the place, in our own words or the server's. The
+//! words of `sumi_http`'s `connect` start with the URL instead, so [`Sockets`] keeps words of its own.
+//! **Nothing here logs.**
 
 use std::io;
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
@@ -13,15 +13,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use llmd::chat::{self, ModelList, Reader};
-use llmd::models::Entry;
-use llmd::pipe::{Pipe, Put};
-use llmd::why_without;
 use rustls::ClientConfig;
 use sumi_http::connect::{self, Connection, Network};
 use sumi_http::{Failure, Post, Response, Secure, Url};
 use sumi_proto::llm::Piece;
 
+use crate::chat::{self, ModelList, Reader};
+use crate::models::Entry;
+use crate::pipe::{Pipe, Put};
 use crate::questions::{SILENCE, Work, failed};
 
 /// How long one address may take to connect, and then each wait of the TLS handshake. Finding the
@@ -32,32 +31,14 @@ const CONNECT: Duration = Duration::from_secs(10);
 const AGENT: &str = concat!("sumi-llmd/", env!("CARGO_PKG_VERSION"));
 
 /// Does `work`. `wake` tells the loop that the pipe has a piece, and must not lose that. `ended` is
-/// called once, at the end, with the answer's last piece, also if this panics: none then. After a
-/// cancel there may be one or none, and it is for nobody. The connection is closed by then.
+/// called once, at the end, with the answer's last piece. After a cancel there may be one or none,
+/// and it is for nobody. The connection is closed by then.
 pub fn run(work: Work, wake: impl Fn(), ended: impl FnOnce(Option<Piece>)) {
-    let mut end = End {
-        pipe: work.pipe.clone(),
-        last: None,
-        ended: Some(ended),
-    };
-    end.last = answer(work, &wake);
-}
-
-/// The end of a worker, however it comes.
-struct End<F: FnOnce(Option<Piece>)> {
-    pipe: Arc<Pipe>,
-    last: Option<Piece>,
-    ended: Option<F>,
-}
-
-impl<F: FnOnce(Option<Piece>)> Drop for End<F> {
-    fn drop(&mut self) {
-        // It has a clone of the socket, which keeps the connection open.
-        drop(self.pipe.take_break());
-        if let Some(ended) = self.ended.take() {
-            ended(self.last.take());
-        }
-    }
+    let pipe = work.pipe.clone();
+    let last = answer(work, &wake);
+    // It has a clone of the socket, which keeps the connection open.
+    drop(pipe.take_break());
+    ended(last);
 }
 
 /// Asks, and puts the answer in the pipe up to its last piece, which it returns. After a cancel that
@@ -109,8 +90,7 @@ fn answer(work: Work, wake: &impl Fn()) -> Option<Piece> {
             wake();
         }
         put != Put::Refused
-    })
-    .hiding(&entry.address.host().label());
+    });
     let post = Post {
         agent: AGENT,
         content_type: "application/json",
@@ -144,6 +124,8 @@ fn reach<'a>(
     if let Err(e) = network.connected() {
         return Err(Some(went_wrong(network.entry, &connect::why(&e))));
     }
+    // A cancel comes a moment before the helper breaks the connection. A question that is sent in
+    // between would still reach the server.
     if network.pipe.cancelled() {
         return Err(None);
     }
@@ -183,19 +165,13 @@ fn only_model(network: &mut Sockets) -> Result<String, Option<Piece>> {
 
 /// The last piece when the server gives no answer but another status.
 fn refused(entry: &Entry, response: &Response) -> Piece {
-    let reason = fit_to_read(&response.reason, entry);
-    let told = format!("{} answered {} {reason}", entry.place, response.status);
-    failed(told.trim_end())
+    let Response { status, reason, .. } = response;
+    failed(&format!("{} answered {status} {reason}", entry.place))
 }
 
 /// The last piece when something failed: `why`, which may be a server's words.
 fn went_wrong(entry: &Entry, why: &str) -> Piece {
-    failed(&format!("{}: {}", entry.place, fit_to_read(why, entry)))
-}
-
-/// `words`, which may be a server's, without anything that tells where `entry` is.
-fn fit_to_read(words: &str, entry: &Entry) -> String {
-    why_without(words, &entry.address.host().label())
+    failed(&format!("{}: {why}", entry.place))
 }
 
 /// The network, for one answer. It looks for a cancel before and after every step.
@@ -230,7 +206,6 @@ impl<'a> Sockets<'a> {
     }
 
     fn cannot_reach(&mut self, why: &str) {
-        let why = fit_to_read(why, self.entry);
         self.why = format!("cannot reach {}: {why}", self.entry.place);
     }
 
@@ -299,7 +274,7 @@ impl Network for Sockets<'_> {
     fn secure(&mut self, stream: TcpStream, host: &str) -> Result<Self::Secure, String> {
         let trusted = self.trusted.clone().ok_or("nobody is trusted")?;
         sumi_http::secure(stream, trusted, host).inspect_err(|why| {
-            self.why = format!("{}: {}", self.entry.place, fit_to_read(why, self.entry));
+            self.why = format!("{}: {why}", self.entry.place);
         })
     }
 }
@@ -308,18 +283,18 @@ impl Network for Sockets<'_> {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{Receiver, channel};
     use std::thread;
+    use std::time::Instant;
 
-    use llmd::models::{Found, List};
     use sumi_proto::llm::{Role, WHY_MAX};
 
     use super::*;
+    use crate::models::{Found, List};
 
     /// Long enough for any machine: only a failure takes it.
-    const LONG: Duration = Duration::from_secs(60);
+    const LONG: Duration = Duration::from_secs(10);
     const OK: &str = "HTTP/1.1 200 OK\r\n\r\n";
 
     fn work(address: &str) -> Work {
@@ -356,8 +331,9 @@ mod tests {
     }
 
     /// A server that sends each connection the next of `answers`, and then waits for the other end.
-    /// What it was sent comes when the other end has closed, and before that no other connection is
-    /// served. The listener is for [`asked_no_more`].
+    /// With `Connection: close` in an answer it ends its own side first. What it was sent comes when
+    /// the other end has closed, and before that no other connection is served. The listener is for
+    /// [`asked_no_more`].
     fn servers(answers: &[&str]) -> (String, Receiver<String>, TcpListener) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let more = listener.try_clone().unwrap();
@@ -382,6 +358,9 @@ mod tests {
                     }
                 }
                 let _ = client.write_all(answer.as_bytes());
+                if answer.contains("Connection: close\r\n") {
+                    let _ = client.shutdown(Shutdown::Write);
+                }
                 // The end, or an error if the other end left with something unread.
                 while client.read(&mut buf).is_ok_and(|n| n > 0) {}
                 let _ = closed.send(String::from_utf8(sent).unwrap());
@@ -396,11 +375,30 @@ mod tests {
         assert!(listener.accept().is_err());
     }
 
-    /// Runs `work` here; its last piece.
+    /// Runs `work`; what comes is its last piece. It has a thread of its own, since one that waits for
+    /// a server's answer in vain would hold the test for minutes.
+    fn started(work: Work) -> Receiver<Option<Piece>> {
+        let (ended, end) = channel();
+        thread::spawn(move || run(work, || {}, |last| drop(ended.send(last))));
+        end
+    }
+
+    /// The last piece of `work`.
     fn last(work: Work) -> Option<Piece> {
-        let mut told = None;
-        run(work, || {}, |last| told = Some(last));
-        told.expect("a worker tells its end")
+        let end = started(work).recv_timeout(LONG);
+        end.expect("a worker tells its end")
+    }
+
+    /// How to break the worker's connection, once it has one.
+    fn connected(pipe: &Pipe) -> Box<dyn FnOnce() + Send> {
+        let until = Instant::now() + LONG;
+        loop {
+            if let Some(breaks) = pipe.take_break() {
+                return breaks;
+            }
+            assert!(Instant::now() < until, "it does not connect");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// What a client is told when a server answers with `answer`.
@@ -456,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_names_the_place_only() {
+    fn a_failure_names_the_place() {
         for (answer, why) in [
             (
                 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
@@ -469,11 +467,11 @@ mod tests {
             // A question goes to no other server.
             (
                 "HTTP/1.1 302 See LOCALHOST\r\nLocation: http://127.0.0.1:1/\r\n\r\n",
-                "My Mac answered 302 See (address)",
+                "My Mac answered 302 See LOCALHOST",
             ),
             (
                 "HTTP/1.1 200 OK\r\n\r\ndata: {\"error\":{\"message\":\"no m on localhost at 127.0.0.1\"}}\n\n",
-                "My Mac: no m on (address) at (address)",
+                "My Mac: no m on localhost at 127.0.0.1",
             ),
             (
                 "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ndata: 1",
@@ -482,15 +480,9 @@ mod tests {
         ] {
             assert_eq!(told(answer), why);
         }
-        // A name at the place where `sumi_http` cuts a long reason.
-        let long = format!("HTTP/1.1 404 {}\r\n\r\n", "localhost ".repeat(100));
-        assert!(told(&long).len() <= WHY_MAX);
-        assert!(!told(&long).contains("localho"), "{}", told(&long));
-        // What a short one ends in is the server's.
-        assert_eq!(
-            told("HTTP/1.1 503 Loading model...\r\n\r\n"),
-            "My Mac answered 503 Loading model..."
-        );
+        // The place takes room before a long one.
+        let long = format!("{OK}data: {{\"error\":\"{}\"}}\n\n", "a".repeat(WHY_MAX));
+        assert_eq!(told(&long), format!("My Mac: {}", "a".repeat(WHY_MAX - 8)));
     }
 
     const LIST: &str = "HTTP/1.1 200 OK\r\n\r\n{\"object\":\"list\",\"data\":\
@@ -506,31 +498,37 @@ mod tests {
         asked_no_more(&listener);
     }
 
-    /// The list has all of its length, or the end of the connection as its end.
+    /// The list ends where its length says, or with the connection.
     #[test]
     fn a_model_without_a_name_is_the_servers_only_one() {
         let (head, list) = LIST.split_once("\r\n\r\n").unwrap();
-        let sized = format!("{head}\r\nContent-Length: {}\r\n\r\n{list}", list.len());
-        let (address, got, listener) = servers(&[&sized, &format!("{OK}data: [DONE]\n\n")]);
-        assert_eq!(
-            last(unnamed(&address)),
-            Some(Piece::End { cut_short: false })
-        );
-        let asked = got.recv_timeout(LONG).unwrap();
-        let host = address.strip_prefix("http://").unwrap();
-        let host = host.strip_suffix("/v1").unwrap();
-        // All of it: there is no word of the question in it.
-        assert_eq!(
-            asked,
-            format!(
-                "GET /v1/models HTTP/1.1\r\nHost: {host}\r\nUser-Agent: sumi-llmd/0.1.0\r\n\
-                 Accept: application/json\r\nConnection: close\r\n\r\n"
-            )
-        );
-        let sent = got.recv_timeout(LONG).unwrap();
-        assert!(sent.starts_with("POST /v1/chat/completions "), "{sent}");
-        assert!(sent.contains(r#""model":"/models/Q 3""#), "{sent}");
-        asked_no_more(&listener);
+        for end in [
+            format!("Content-Length: {}", list.len()),
+            "Connection: close".into(),
+        ] {
+            let list = format!("{head}\r\n{end}\r\n\r\n{list}");
+            let (address, got, listener) = servers(&[&list, &format!("{OK}data: [DONE]\n\n")]);
+            assert_eq!(
+                last(unnamed(&address)),
+                Some(Piece::End { cut_short: false }),
+                "{end}"
+            );
+            let asked = got.recv_timeout(LONG).unwrap();
+            let host = address.strip_prefix("http://").unwrap();
+            let host = host.strip_suffix("/v1").unwrap();
+            // All of it: there is no word of the question in it.
+            assert_eq!(
+                asked,
+                format!(
+                    "GET /v1/models HTTP/1.1\r\nHost: {host}\r\nUser-Agent: sumi-llmd/0.1.0\r\n\
+                     Accept: application/json\r\nConnection: close\r\n\r\n"
+                )
+            );
+            let sent = got.recv_timeout(LONG).unwrap();
+            assert!(sent.starts_with("POST /v1/chat/completions "), "{sent}");
+            assert!(sent.contains(r#""model":"/models/Q 3""#), "{sent}");
+            asked_no_more(&listener);
+        }
     }
 
     /// Whatever the server says in place of one model, it does not get the question.
@@ -558,7 +556,7 @@ mod tests {
             ),
             (
                 "HTTP/1.1 404 No localhost\r\nContent-Length: 0\r\n\r\n".into(),
-                "My Mac: asked for its models, it answered 404 No (address)",
+                "My Mac: asked for its models, it answered 404 No localhost",
             ),
             (
                 "HTTP/1.1 307 Go\r\nLocation: /models\r\nContent-Length: 0\r\n\r\n".into(),
@@ -566,7 +564,7 @@ mod tests {
             ),
             (
                 "HTTP/1.1 200 OK\r\nContent-Length: localhost\r\n\r\n".into(),
-                "My Mac: asked for its models: a bad Content-Length: (address)",
+                "My Mac: asked for its models: a bad Content-Length: localhost",
             ),
         ] {
             let (address, got, listener) = servers(&[&answer]);
@@ -575,19 +573,6 @@ mod tests {
             assert!(asked.starts_with("GET /v1/models "), "{asked}");
             asked_no_more(&listener);
         }
-    }
-
-    /// The place takes room before a server's words, so what is left of a name that was cut first is
-    /// no word that could still be found.
-    #[test]
-    fn an_errors_words_are_told_without_the_start_of_the_host() {
-        let start = "a ".repeat(508);
-        let (address, _got) = server(&format!("{OK}data: {{\"error\":\"{start}localhost\"}}\n\n"));
-        let mut work = work(&address);
-        work.entry.place = "P".into();
-        let told = format!("P: {start}(addr");
-        assert_eq!(told.len(), WHY_MAX);
-        assert_eq!(last(work), Some(Piece::Failed(told)));
     }
 
     #[test]
@@ -622,20 +607,6 @@ mod tests {
     }
 
     #[test]
-    fn a_host_is_found_as_a_word() {
-        let mut entry = work("http://localhost/v1").entry;
-        entry.address = sumi_http::Url::parse("https://GPU/v1").unwrap();
-        for (words, shown) in [
-            ("gpu", "(address)"),
-            ("no Gpu, no 'GPU'.", "no (address), no '(address)'."),
-            ("é gpu.corp", "é (address).corp"),
-            ("gpus my-gpu gpu_0", "gpus my-gpu gpu_0"),
-        ] {
-            assert_eq!(fit_to_read(words, &entry), shown);
-        }
-    }
-
-    #[test]
     fn a_cancelled_answer_is_not_asked() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -654,14 +625,8 @@ mod tests {
         let (address, got) = server("");
         let work = work(&address);
         let pipe = work.pipe.clone();
-        let (ended, end) = channel();
-        thread::spawn(move || run(work, || {}, |_| ended.send(()).unwrap()));
-        let breaks = loop {
-            if let Some(breaks) = pipe.take_break() {
-                break breaks;
-            }
-            thread::yield_now();
-        };
+        let end = started(work);
+        let breaks = connected(&pipe);
         assert!(end.try_recv().is_err());
         pipe.cancel();
         breaks();
@@ -677,14 +642,8 @@ mod tests {
             let (address, got, listener) = servers(&[answer]);
             let work = unnamed(&address);
             let pipe = work.pipe.clone();
-            let (ended, end) = channel();
-            thread::spawn(move || run(work, || {}, |_| ended.send(()).unwrap()));
-            let breaks = loop {
-                if let Some(breaks) = pipe.take_break() {
-                    break breaks;
-                }
-                thread::yield_now();
-            };
+            let end = started(work);
+            let breaks = connected(&pipe);
             // Time for the list to be read. Without it the test only shows less.
             thread::sleep(Duration::from_millis(50));
             assert!(end.try_recv().is_err());
@@ -695,25 +654,5 @@ mod tests {
             assert!(asked.starts_with("GET /v1/models "), "{asked}");
             asked_no_more(&listener);
         }
-    }
-
-    /// On Sumi a panic ends the whole program, and `init` starts it again. Where it does not, the
-    /// slot must still come free, and the connection be closed.
-    #[test]
-    fn a_worker_that_panics_tells_its_end() {
-        let (address, got) = server(&format!(
-            "{OK}data: {{\"choices\":[{{\"delta\":{{\"content\":\"a\"}}}}]}}\n\n"
-        ));
-        let work = work(&address);
-        let pipe = work.pipe.clone();
-        let mut ends = Vec::new();
-        let panics = || panic!("for the test");
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            run(work, panics, |last| ends.push(last));
-        }));
-        assert!(result.is_err());
-        assert_eq!(ends, [None]);
-        assert!(pipe.take_break().is_none());
-        got.recv_timeout(LONG).unwrap();
     }
 }

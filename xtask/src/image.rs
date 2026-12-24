@@ -534,7 +534,8 @@ pub fn login_hosts() -> String {
 }
 
 /// The login test disk's `/etc/models.toml`: `llmfake` as the default, a server whose certificate
-/// nobody trusts, and an address that is refused. `llmfake`'s tests read the same file.
+/// nobody trusts, an address that is refused, and `llmfake` again as `unnamed`, which names no
+/// model. `llmfake`'s tests read the same file.
 const LOGIN_MODELS: &[u8] = include_bytes!("../../user/testconf/models.toml");
 
 /// The `/etc` files a new disk of a `which` image gets besides the accounts and

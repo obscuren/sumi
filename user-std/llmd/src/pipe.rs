@@ -166,8 +166,8 @@ impl Pipe {
         self.state().cancelled
     }
 
-    /// Keeps how to break the connection, of which an answer has one at a time. If the answer was cancelled
-    /// already, breaks it at once.
+    /// Keeps how to break the connection, of which an answer has one at a time. If the answer was
+    /// cancelled already, breaks it at once.
     pub fn connected(&self, breaks: Box<dyn FnOnce() + Send>) {
         let mut state = self.state();
         if state.cancelled {
@@ -186,8 +186,7 @@ impl Pipe {
         self.state().breaks.take()
     }
 
-    /// The state, also after a thread panicked with the lock: no change to it is made in steps that
-    /// a panic could leave half done.
+    /// The state. On Sumi a panic ends the whole program, so no thread finds the lock poisoned.
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -617,25 +616,5 @@ mod tests {
             }
         });
         assert_eq!(came, (sent.concat(), Piece::End { cut_short: false }));
-    }
-
-    #[test]
-    fn a_panic_with_the_lock_does_not_spread() {
-        let pipe = Pipe::default();
-        assert_eq!(pipe.put(text("a")), Put::Wake);
-        let result = thread::scope(|s| {
-            s.spawn(|| {
-                let _held = pipe.state.lock().unwrap();
-                panic!("this test's own");
-            })
-            .join()
-        });
-        assert!(result.is_err() && pipe.state.is_poisoned());
-        assert_eq!(pipe.put(text("b")), Put::Waits);
-        assert_eq!(pipe.take(), Some(text("ab")));
-        assert!(!pipe.cancelled());
-        pipe.connected(Box::new(|| {}));
-        pipe.cancel();
-        assert!(pipe.take_break().is_some());
     }
 }

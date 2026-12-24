@@ -15,19 +15,13 @@ use std::time::{Duration, Instant};
 
 use llmd::models::{Found, List};
 use llmd::pipe::Pipe;
-use questions::{Act, Listed, Questions, Work};
+use llmd::questions::{Act, Listed, Questions, Work};
+use llmd::worker;
 use sumi_ai::fake::Fake;
 use sumi_proto::header::{Header, set_txid};
 use sumi_proto::llm::{Ask, Piece, Role, Turn};
 use sumi_proto::{BUSY, OK, Status};
 use tools::ask::Options;
-
-// Files of `llmd`'s program, which has no library for them. Their own tests run here once more.
-#[allow(dead_code)]
-#[path = "../../llmd/src/questions.rs"]
-mod questions;
-#[path = "../../llmd/src/worker.rs"]
-mod worker;
 
 /// Long enough for any machine: only a failure takes it.
 const LONG: Duration = Duration::from_secs(60);
@@ -156,7 +150,11 @@ fn the_files_of_the_boot() {
         ),
     ] {
         let (got, exit, line) = ask(words, piped);
-        assert_eq!(got, format!("{ASKING}{file}"));
+        let asking = match piped {
+            Some(_) => "ask: asking fake on this computer, with 9 bytes of piped text\n",
+            None => ASKING,
+        };
+        assert_eq!(got, format!("{asking}{file}"));
         assert_eq!((exit, line.as_str()), (code, log), "{words}");
     }
 }

@@ -6,8 +6,8 @@ license.workspace = true
 publish = false
 
 # The model service (assistant design §4.1): holds the connection to a language model for programs
-# that may not, and serves `/svc/llm`. What it decides (the administrator's list of models, the
-# form of a question and its answer, the limits) is a library with no system calls, host-tested.
+# that may not, and serves `/svc/llm`. All but the program around it (`program.rs`) is
+# a library, tested on the host.
 
 [lib]
 path = "src/lib.rs"
@@ -15,6 +15,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "llmd"
 path = "src/main.rs"
+test = false
 bench = false
 
 [lints.rust]

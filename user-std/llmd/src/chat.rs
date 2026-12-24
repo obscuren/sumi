@@ -16,7 +16,7 @@ use std::mem;
 use serde_json::{Value, json};
 use sumi_proto::llm::{ANSWER_MAX, PIECE_MAX, Piece, Role};
 
-use crate::why_without;
+use crate::why;
 
 /// The most tokens a model is asked to make, thinking included.
 pub const TOKENS_MAX: u32 = 8192;
@@ -29,6 +29,8 @@ pub const LIST_MAX: usize = 256 * 1024;
 /// The longest name of a model that is taken from such a list, in bytes: room for the path of a
 /// file. It goes into the question, and `llmd` may have only so much memory.
 const ID_MAX: usize = 4096;
+/// Why there is no whole answer when the body has ended.
+const EARLY: &str = "the answer ended early";
 /// Why a list that is not read to its end names no model, for the person who asks.
 pub const LIST_TOO_LONG: &str = "the server's list of its models is too long, so model in \
                                  /etc/models.toml has to name one";
@@ -127,8 +129,6 @@ impl Write for ModelList {
 /// word. [`Reader::finish`] tells which.
 pub struct Reader<F: FnMut(Piece) -> bool> {
     give: F,
-    /// The server's name, which its words must not tell. Empty if nobody said.
-    host: String,
     /// The last piece was given.
     over: bool,
     /// How many bytes were written here.
@@ -147,7 +147,6 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
     pub fn new(give: F) -> Self {
         Reader {
             give,
-            host: String::new(),
             over: false,
             came: 0,
             told: 0,
@@ -157,25 +156,17 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
         }
     }
 
-    /// Takes the server's name out of its words, as [`why_without`] does.
-    #[must_use]
-    pub fn hiding(mut self, host: &str) -> Self {
-        self.host = host.into();
-        self
-    }
-
-    /// For when all of the body has come: gives the last piece if none was given, which is `Failed`
-    /// unless the body ended within the stream's last event.
+    /// For when all of the body has come: gives what the last event holds, and the last piece if none
+    /// was given. That is `Failed` unless the last event ends the answer.
     pub fn finish(mut self) {
-        // The last word may lack its line end, or the blank line after it.
+        // The last event may lack its line end, or the blank line after it. One that is not whole
+        // cannot be read, and then the answer has ended early.
         let line = mem::take(&mut self.line);
         if !line.is_empty() {
             self.end_line(&line);
         }
-        if self.data.trim_ascii() == DONE {
-            self.end(false);
-        }
-        self.fail("the answer ended early");
+        self.end_event(EARLY);
+        self.fail(EARLY);
     }
 
     /// Takes a line, or a part of one, with its line end if that has come.
@@ -198,8 +189,12 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
             line = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line);
         }
         if line.is_empty() {
-            let data = mem::take(&mut self.data);
-            return self.event(data.trim_ascii());
+            return self.end_event("the server's answer cannot be read");
+        }
+        if line.starts_with(b":") {
+            // Some servers send nothing else while the model reads a long question. As much as
+            // thinking, it says that they are at work.
+            return self.give(Piece::Thinking);
         }
         let mut parts = line.splitn(2, |&b| b == b':');
         if parts.next() != Some(b"data") {
@@ -214,8 +209,10 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
         self.data.push(b'\n');
     }
 
-    /// Reads an event's `data`.
-    fn event(&mut self, data: &[u8]) {
+    /// Reads the event whose data has come, and gives up with `unreadable` if it is no JSON object.
+    fn end_event(&mut self, unreadable: &str) {
+        let data = mem::take(&mut self.data);
+        let data = data.trim_ascii();
         if data.is_empty() {
             return;
         }
@@ -226,14 +223,14 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
             return self.fail("the server sent an event with too many parts");
         }
         let Ok(event @ Value::Object(_)) = serde_json::from_slice(data) else {
-            return self.fail("the server's answer cannot be read");
+            return self.fail(unreadable);
         };
         // What is missing, or of another type, reads as null here and as no text below. Some servers
         // send `false` or null with every event that has no error.
         let error = &event["error"];
         if !error.is_null() && *error != false {
             let told = error.as_str().unwrap_or(words(&error["message"]));
-            let told = why_without(told, &self.host);
+            let told = why(told);
             return self.fail(if told.is_empty() {
                 "the server reported an error"
             } else {
@@ -250,7 +247,10 @@ impl<F: FnMut(Piece) -> bool> Reader<F> {
         // The answer ends here. `[DONE]`, and what a server may send before it, is not needed.
         match words(&choice["finish_reason"]) {
             "" => {}
-            reason => self.end(matches!(reason, "length" | "content_filter")),
+            reason => self.end(matches!(
+                reason,
+                "length" | "content_filter" | "error" | "abort"
+            )),
         }
     }
 
@@ -486,7 +486,14 @@ mod tests {
 
     #[test]
     fn an_answer_in_any_pieces() {
-        let expected = (vec![Piece::Thinking, text("Zo "), text("é"), END], false);
+        let expected = [
+            Piece::Thinking,
+            Piece::Thinking,
+            text("Zo "),
+            text("é"),
+            END,
+        ];
+        let expected = (expected.to_vec(), false);
         for stream in [STREAM.to_string(), STREAM.replace('\n', "\r\n")] {
             let bytes = stream.as_bytes();
             for at in 0..=bytes.len() {
@@ -501,9 +508,9 @@ mod tests {
     fn a_stream_may_be_written_in_other_ways() {
         let one = |event: &str| [event, "\n\ndata: [DONE]\n\n"].concat();
         for event in [
-            // Without the space, with other fields, with a comment within.
+            // Without the space, and with other fields.
             "data:{\"choices\":[{\"delta\":{\"content\":\"a\"}}]}",
-            "event: message\nid: 5\n:\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\nretry: 1",
+            "event: message\nid: 5\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\nretry: 1",
             // In several lines, which are one text with line ends.
             "data: {\"choices\":\ndata: [{\"delta\":\ndata\ndata:{\"content\":\"a\"}}]}",
             // Of more than one choice the first counts.
@@ -563,13 +570,36 @@ mod tests {
         );
     }
 
+    /// A comment is all that comes from some servers while the model reads a long question. It is not
+    /// told what it says, and it may stand within an event.
     #[test]
-    fn length_means_cut_short() {
+    fn a_comment_is_a_sign_of_life() {
+        let event = said("a");
+        let (one, two) = event.split_at(event.len() - 1);
+        for (stream, told) in [
+            (
+                format!(": keep-alive\n\n{event}"),
+                [Piece::Thinking, text("a")],
+            ),
+            (format!(":\r\n{event}"), [Piece::Thinking, text("a")]),
+            (format!("{one}: 1\n{two}"), [Piece::Thinking, text("a")]),
+            (format!("{event}: 1\n"), [text("a"), Piece::Thinking]),
+        ] {
+            let mut came = pieces(&format!("{stream}data: [DONE]\n\n"));
+            assert_eq!(came.pop(), Some(END), "{stream}");
+            assert_eq!(came, told, "{stream}");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_whole_is_cut_short() {
         for (reason, end) in [
             ("stop", END),
             ("tool_calls", END),
             ("length", CUT_SHORT),
             ("content_filter", CUT_SHORT),
+            ("error", CUT_SHORT),
+            ("abort", CUT_SHORT),
         ] {
             let event = json!({"choices": [{"delta": {}, "finish_reason": reason}]});
             let finish = format!("{}data: {event}\n\n", said("a"));
@@ -599,10 +629,7 @@ mod tests {
         for (error, told) in [
             (json!("no memory"), "no memory"),
             (json!({"message": "no memory", "code": 5}), "no memory"),
-            (
-                json!("no\n\u{1b}memory at 10.0.2.2"),
-                "no memory at (address)",
-            ),
+            (json!("no\n\u{1b}memory"), "no memory"),
             (json!({"message": long}), &long[..WHY_MAX]),
             (json!(""), "the server reported an error"),
             (json!({"code": 5}), "the server reported an error"),
@@ -619,23 +646,6 @@ mod tests {
         }
     }
 
-    /// The whole of an error's words is looked at for the server's name, not only what is told.
-    #[test]
-    fn an_error_does_not_name_the_host() {
-        let start = "a ".repeat((WHY_MAX - 4) / 2);
-        let event = json!({"error": format!("{start}localhost")});
-        let mut came = Vec::new();
-        let mut reader = Reader::new(|piece| {
-            came.push(piece);
-            true
-        })
-        .hiding("localhost");
-        let event = format!("data: {event}\n\n");
-        assert!(reader.write(event.as_bytes()).is_err());
-        reader.finish();
-        assert_eq!(came, [failed(&format!("{start}(add"))]);
-    }
-
     #[test]
     fn an_end_without_an_end_is_a_failure() {
         let early = || failed("the answer ended early");
@@ -646,13 +656,34 @@ mod tests {
         for at in [whole, whole + 1, whole + 30] {
             assert_eq!(
                 pieces(&STREAM[..at]),
-                [Piece::Thinking, text("Zo "), early()]
+                [Piece::Thinking, Piece::Thinking, text("Zo "), early()]
             );
+        }
+        // Whole events, which do not say that the answer has ended.
+        for event in [said("a"), said("a").trim_end().into()] {
+            assert_eq!(pieces(&event), [text("a"), early()]);
         }
         // An answer that is no event stream.
         let plain = r#"{"choices":[{"message":{"content":"a"}}]}"#;
         assert_eq!(pieces(plain), [early()]);
         assert_eq!(pieces(&format!("{plain}\n\n")), [early()]);
+    }
+
+    /// The last event may lack the blank line, or its line end too.
+    #[test]
+    fn a_last_event_counts_where_the_body_ends() {
+        let last = r#"data: {"choices":[{"delta":{"content":"b"},"finish_reason":"length"}]}"#;
+        for end in ["", "\n", "\r\n"] {
+            assert_eq!(
+                pieces(&format!("{}{last}{end}", said("a"))),
+                [text("a"), text("b"), CUT_SHORT]
+            );
+        }
+        let last = r#"data: {"error":"no memory"}"#;
+        assert_eq!(
+            pieces(&format!("{}{last}", said("a"))),
+            [text("a"), failed("no memory")]
+        );
     }
 
     #[test]
@@ -689,7 +720,10 @@ mod tests {
         );
         let longest = format!(":{}\n", "a".repeat(LINE_MAX - 2));
         assert_eq!(longest.len(), LINE_MAX);
-        assert_eq!(read([longest.as_bytes(), b"data: [DONE]\n\n"]).0, [END]);
+        assert_eq!(
+            read([longest.as_bytes(), b"data: [DONE]\n\n"]).0,
+            [Piece::Thinking, END]
+        );
         assert_eq!(read([format!("a{longest}").as_bytes()]), refused);
         // It is refused before its end has come, however it comes.
         let endless = vec![b'a'; LINE_MAX + 1];
@@ -743,12 +777,12 @@ mod tests {
             }
             writes.push(LAST);
             assert_eq!(writes.iter().map(|w| w.len()).sum::<usize>(), bytes);
-            read(writes).0
+            read(writes).0.pop()
         };
-        assert_eq!(read_all(STREAM_MAX), [END]);
+        assert_eq!(read_all(STREAM_MAX), Some(END));
         assert_eq!(
             read_all(STREAM_MAX + 1),
-            [failed("the server sent too much")]
+            Some(failed("the server sent too much"))
         );
     }
 
@@ -932,7 +966,7 @@ mod tests {
                 .count();
             reader.finish();
             assert_eq!(events, STREAM_MAX / event.len());
-            assert!(thoughts == 0 || thoughts == events);
+            assert_eq!(thoughts, events);
             assert_eq!(last, [failed("the server sent too much")]);
         }
     }
@@ -1010,7 +1044,13 @@ mod tests {
             }
             (result, came)
         };
-        let whole = [Piece::Thinking, text("Zo "), text("é"), END];
+        let whole = [
+            Piece::Thinking,
+            Piece::Thinking,
+            text("Zo "),
+            text("é"),
+            END,
+        ];
         let without_done = STREAM.strip_suffix("data: [DONE]\n\n").unwrap();
         let only_done = format!("{}data: [DONE]\n\n", said("a"));
         for (stream, listens, told) in [

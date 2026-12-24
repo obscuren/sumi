@@ -75,7 +75,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::header::{Body, Header, Reader, Writer, codec, empty_message};
+use crate::header::{Body, HEADER_LEN, Header, Reader, Writer, codec, empty_message};
 use crate::{BAD_MESSAGE, Status};
 
 /// The path a client opens through its view.
@@ -108,6 +108,13 @@ pub const ANSWER_MAX: usize = 256 * 1024;
 pub const PIECE_MAX: usize = 16 * 1024;
 /// The most text in a [`Piece::Failed`], in bytes.
 pub const WHY_MAX: usize = 1024;
+/// The longest reply, in bytes: a [`Piece::Text`] that is full, after its kind and the length of
+/// its text.
+pub const REPLY_MAX: usize = HEADER_LEN + 3 + PIECE_MAX;
+// The other replies are shorter. A model in a `Models` has two texts, a length for each, and two
+// flags.
+const _: () = assert!(1 + MODELS_MAX * (4 + NAME_MAX + PLACE_MAX) < PIECE_MAX);
+const _: () = assert!(WHY_MAX < PIECE_MAX);
 
 /// Whether `c` cannot be seen, or only sets the direction of the text around it. Neither may be in
 /// what a person reads to know whom they ask, or why that failed: the service sends none in a
