@@ -103,6 +103,14 @@ Open items from part A (the kernel's wall clock) and part B (TLS) and their revi
   (`user-std/appd/src/guest.rs`), so nobody can read it yet.
 - **In a Kami app a Return or a click on a button behind a lost paste still goes on**, so it can send a form
   without the text. Suzuri leaves such keys out (D7s).
+- **Three rare gaps in what Suzuri does behind a lost paste** (D7s). None was seen in use.
+  - Nine or more clipboard presses in one batch: `windowd` cuts no further then, so a Return in the same
+    batch as the last paste goes on before its text. The window must not have read for a while.
+  - Escape and Super+V in one batch during a drag: the paste is dropped with the drag and not taken for
+    lost, so a Return behind it goes on. Read in the code, not seen.
+  - A new focus while the keys of a second paste are still down: `leave` (`user-std/suzuri/src/requests.rs`)
+    drops its proof and not its press, so Suzuri takes it for lost only at the next key, and leaves that one
+    out too.
 - **Closed: a click into selected text and Super+V or Super+C right after it could lose the paste or the
   copy in Suzuri.** The refusal of the drag looked like the answer to them. Suzuri asks with `DragCopy` now,
   whose refusal has a number (`DragCancelled`).

@@ -842,8 +842,8 @@ struct Held {
     on: bool,
 }
 /// Presses, changes and releases at random, against a model that knows only the rule. A click acts if
-/// the line is the same one, with the same state if it is a box, has been there ever since the press and is in view, and if the pointer
-/// is on it, or where it was with nothing else to press there now.
+/// the line is the same one, with the same state if it is a box, has been there ever since the press
+/// and is in view, and if the pointer is on it, or where it was with nothing else to press there now.
 #[test]
 fn a_click_acts_by_the_rule_whatever_changes() {
     const LOW: u32 = 200;

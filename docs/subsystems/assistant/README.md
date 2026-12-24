@@ -1,7 +1,8 @@
 # Kokoro, the assistant
 
 Kokoro is Sumi's assistant. `ask` is its command for the terminal. Today `ask` is all
-there is of Kokoro. Its own window comes in a later round.
+that you can use of Kokoro. The library behind its window, `user-std/kokoro`, decides what
+goes to a model and is there already, but no program uses it yet.
 
 This subsystem holds `ask` and what it needs to put a question to a language model.
 Other programs of this repository can use the same parts. Sumi runs no model of its own. A

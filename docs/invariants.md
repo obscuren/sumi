@@ -1464,8 +1464,9 @@ picture can come between the press and the release. A click in a list, and
 the menu of the right button, are for the row that the person saw at that
 point when the button went down. If that row is gone, no row is chosen and
 no menu opens. The same goes for a click if the pointer is released neither
-where the row was at the press nor on the row, and for the menu if the
-pointer moved more than 4 pixels or left the list. If the desktop dropped a
+where the row was at the press nor on the row, or if it is not on the list any
+more, and for the menu if the pointer moved more than 4 pixels or left the
+list. If the desktop dropped a
 picture that may have been on screen, a click is for a row only where that
 picture and the one before show the same one. In a table a
 plain press selects the row at once, and on one of several selected rows it
@@ -1821,7 +1822,11 @@ always, also after the 64 keys were too many. So a Ctrl+C can be lost, for as lo
 as a wait lasts, and the next one works. What an earlier paste brought and the keys
 between the two go on in their order. A copy that fails takes no key with it. The
 mouse goes on, as the terminal tells no program of it. A program that has borrowed
-the screen meanwhile gets nothing from behind the paste, the mouse neither.
+the screen meanwhile gets nothing from behind the paste, the mouse neither. Three
+rare gaps are open: a key behind the last of nine or more clipboard presses in one
+batch, or behind a paste in the batch that ends a drag with Escape, still goes on, and
+after a new focus one later key can be left out. See the [follow-ups of
+phase 12](superpowers/plans/2026-12-23-sumi-phase12-followups.md).
 
 A text that comes after the wait is refused. Closing the window does not wait. A
 terminal that is closed, or that loses its connection to the clipboard, ends with

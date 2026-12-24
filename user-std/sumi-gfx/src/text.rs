@@ -534,7 +534,8 @@ fn is_space(c: char) -> bool {
 /// - between two Chinese, Japanese or Korean letters, but not before a sign that closes something or
 ///   after one that opens something;
 /// - in a web address or a path after `/`, `?`, `&`, `=`, `.` or a hyphen, but only if all of it has no
-///   room on a line of its own. Any word with such a sign inside counts as one.
+///   room on a line of its own. Any word with one of the first five signs inside counts as one, but a
+///   point between two digits, as in `3.14`, is none of them.
 ///
 /// A word that is wider than a whole line and has no such place breaks between two letters. So does
 /// what would be longer than [`MAX_LINE`]. A line has at least one letter, also if not even that fits,

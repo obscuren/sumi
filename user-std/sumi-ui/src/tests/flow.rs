@@ -438,7 +438,8 @@ fn a_letter_that_is_longer_than_a_line_is_cut_at_the_limit() {
     );
 }
 /// A bar takes width, so more is below the edge. It must not come and go by itself, and it is there
-/// exactly if something is out of view. That holds as a text in less width is never lower.
+/// exactly if something is out of view. None of these texts is lower in less width, as one with an
+/// address can be.
 #[test]
 fn a_bar_is_there_exactly_if_something_does_not_fit() {
     let dice = &mut Dice(0xbad5eed);

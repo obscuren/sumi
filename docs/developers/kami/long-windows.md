@@ -161,8 +161,8 @@ If the person should see the new text come, let the area [follow its end](#follo
   something, such as `「`. A minus sign stays with its number, and an option such as `--boots` in one
   piece. A line break in the text ends a line too.
 - **A web address or a path** gets a line of its own if it has room there. A longer one goes on in the
-  next line after `/`, `?`, `&`, `=`, `.` or a hyphen. Kami takes any word with such a sign inside for
-  one, so `and/or` too.
+  next line after `/`, `?`, `&`, `=`, `.` or a hyphen. Kami takes any word with one of the first five
+  signs inside for one, so `and/or` too. A point between two digits, as in `3.14`, does not count.
 - **Any other word** is broken inside only if it is wider than a whole line.
 - **In a `Row`** a `Paragraph` takes the width that the others leave, without `.grow(...)`, and so does a
   `Column` that holds one. **Below something wider**, such as a long `Text`, it still keeps to the
@@ -283,8 +283,11 @@ You need no code for any of this.
 | **Tab** | Goes to the area itself, if it has a bar, and then to what is in it |
 | **Left**, **Right**, **Home**, **End** with the focus on the line of a split | Move the line |
 
-Two more cases in which a click on a row selects nothing:
+Three more cases in which a click on a row selects nothing:
 
+- The list has moved away from under the pointer, as in an area that [follows its
+  end](#follow-the-end) while more comes. A row counts also where it was, but the pointer has to be on
+  the list still.
 - Only the size of the window changed between the press and the release. That cancels any click.
 - The desktop dropped a picture, as it can when the window gets another size. Until the next one
   is on the screen, Kami does not know which of the two the person sees. So a click counts only

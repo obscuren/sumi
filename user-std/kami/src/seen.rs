@@ -104,8 +104,8 @@ pub(crate) struct Look {
 ///
 /// The tree has a `Press` with a place and an on or off too, for how it looks and for whoever uses it
 /// without Kami. But the tree knows no commands, menus, columns or states of the app, and a `Press` is
-/// over as soon as the focus moves, as by Tab. This one goes on then, and the release finds nothing
-/// in the tree to press.
+/// over as soon as the person moves the focus, as by Tab. This one goes on then, and the release finds
+/// nothing in the tree to press.
 pub(crate) struct Down {
     pub on: Element,
     pub at: (i32, i32),

@@ -223,7 +223,7 @@ line is as wide in the picture as it was when it was broken
 | --- | --- | --- |
 | `Word` | Between two Chinese, Japanese or Korean letters, but not before a closing sign or after an opening one | As at a space: the line can end there |
 | `Hyphen` | After a hyphen between two letters or digits. Not after a minus sign, as in `-5` or `1e-5`, and not after the first hyphens of `--boots` | The line can end there, unless the word is an address |
-| `Address` | After `/`, `?`, `&`, `=` or `.` inside a word | The word is taken for an address or a path. The line can end there or at a hyphen, but only if all of the word has no room on a line of its own |
+| `Address` | After `/`, `?`, `&`, `=` or `.` inside a word. Not after a point between two digits, as in `3.14` | The word is taken for an address or a path. The line can end there or at a hyphen, but only if all of the word has no room on a line of its own |
 | `Closed` | Anywhere else | The line ends there only if a word is wider than a line and has no better place. So does a line of more than 8,192 bytes |
 
 If a word does not fit, the last good place in it that does is taken. If there is none, the whole word
