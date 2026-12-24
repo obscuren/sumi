@@ -233,11 +233,12 @@ impl Desk {
         }
         (!route.actions.is_empty()).then_some((id, route))
     }
-    /// The client of this surface is gone, at `now`. If the person closed it
-    /// with the keyboard, and it went for that, the keys from now on wait for
-    /// the window that gets the focus.
-    pub fn retire_surface(&mut self, id: u64, why: Gone, now: u64) {
-        self.check_closing(now);
+    /// The client of this surface was let go at `at`, a moment ago. If the
+    /// person closed it with the keyboard, and it went for that, the keys from
+    /// then on wait for the window that gets the focus. None of them can have
+    /// reached the old one, as nothing is sent to a client that was let go.
+    pub fn retire_surface(&mut self, id: u64, why: Gone, at: u64) {
+        self.check_closing(at);
         let closed = self.controls.closing.take_if(|c| c.id == id);
         self.remove_surface(id);
         let Some(closed) = closed.filter(|_| why != Gone::Lost) else {
@@ -251,7 +252,7 @@ impl Desk {
         let hidden = self.front().filter(|&id| !self.shown_to_user(id));
         self.controls.keep_for(hidden, closed.at);
         if let Some(kept) = &mut self.controls.kept {
-            kept.from = now;
+            kept.from = at;
         }
     }
     /// A close is over after its time, or when its window loses the focus.

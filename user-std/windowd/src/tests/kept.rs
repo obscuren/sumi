@@ -1864,17 +1864,22 @@ fn the_hub_tells_why_a_surface_goes() {
     holds(
         &part(hub, "fn retire(", "\n    fn "),
         &[
-            "if let Some(aux) = client.child.as_ref() { self.erase.push((aux.id, aux.gone())); }",
-            "self.erase.push((s.binding.launch, client.gone()));",
+            // The time comes first: who reads the line may type at once.
+            "if let Some(client) = s.client.take() {",
+            "let at = sumi_rt::clock_get();",
+            "if let Some(aux) = client.child.as_ref() { self.erase.push((aux.id, aux.gone(), at)); }",
+            "self.erase.push((s.binding.launch, client.gone(), at));",
+            "debug_format(",
         ],
     );
     holds(
         &part(hub, "fn apply(", "\n    pub fn "),
-        &["f(child).is_err() { self.erase.push((child.id, child.gone())); c.child = None;"],
+        &["f(child).is_err() { let at = sumi_rt::clock_get(); \
+           self.erase.push((child.id, child.gone(), at)); c.child = None;"],
     );
     holds(
         &part(hub, "pub fn step(", "\n    fn "),
-        &["desk.retire_surface(id, why, sumi_rt::clock_get());"],
+        &["for (id, why, at) in self.erase.drain(..) { desk.retire_surface(id, why, at); }"],
     );
     let client = include_str!("../client.rs");
     holds(
@@ -1922,4 +1927,42 @@ fn a_window_closed_before_it_is_seen_gets_no_waiting_keys() {
             nothing_waits(&mut d, &l);
         }
     }
+}
+
+#[test]
+fn keys_from_the_moment_the_window_goes_wait() {
+    // The hub takes the client out at GOES, and says so in the log. It tells
+    // the desk at TOLD, after the turns of the other clients. Whoever saw the line
+    // types in between.
+    const GOES: u64 = T + 5;
+    const TOLD: u64 = T + 9;
+    for why in [Destroyed, Dismissed] {
+        let (mut d, l) = desk();
+        ask_to_close(&mut d, &l, OLD);
+        d.retire_surface(OLD, why, GOES);
+        for (t, key) in [(GOES, 8), (GOES + 2, 27), (TOLD, 12)] {
+            assert_eq!(keys_of(d.seat_input(&l, &at(1, t, &tap(key)))), []);
+        }
+        assert!(d.take_kept(TOLD).is_none());
+        present(&mut d, &l);
+        let got = keys_of(d.take_kept(TOLD));
+        let want = [8, 27, 12].map(|key| [(NEW, key, 1), (NEW, key, 0)]);
+        assert_eq!(got, want.concat());
+
+        // Before it, they were for the window that is gone.
+        let (mut d, l) = desk();
+        ask_to_close(&mut d, &l, OLD);
+        d.retire_surface(OLD, why, GOES);
+        assert_eq!(keys_of(d.seat_input(&l, &at(1, GOES - 1, &tap(8)))), []);
+        nothing_waits(&mut d, &l);
+    }
+    // It went in time, so the close counts, also if the desk is told late. The
+    // wait still ends two seconds after the close key.
+    let (mut d, l) = desk();
+    ask_to_close(&mut d, &l, OLD);
+    d.retire_surface(OLD, Destroyed, T + LIMIT - 1);
+    assert_eq!(d.kept_deadline(), T + LIMIT);
+    present(&mut d, &l);
+    assert!(d.take_kept(T + LIMIT + 1).is_none());
+    assert_eq!(d.kept_deadline(), u64::MAX);
 }

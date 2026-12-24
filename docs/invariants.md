@@ -1033,20 +1033,23 @@ later keys wait for its own answer. The 65th key drops all of them. So do a
 refused switch, the end of the switcher before it answered, the loss of the
 window or of its focus, and a new seat epoch.
 
-The same rules hold after the person closed the window in front with the
-keyboard: with Close or Detach in the window menu, or Escape in a popup. Only keys
-pressed after that window is gone wait, for the window that then has the focus.
-While it is there, it gets its keys as before. The close counts for 2 seconds from
-its key, and those are also the 2 seconds of the wait. While the window is still
+The same rules hold after the person closed the window in front with the keyboard:
+with Close or Detach in the window menu, or Escape in a popup. Only keys pressed
+after that window is gone wait, for the window that then has the focus. It is gone
+from the moment windowd lets its client go, before the log says so. If the client
+goes because it does not read its messages, the next keys can still be lost. While
+it is there, it gets its keys as before. The close counts for 2 seconds from its
+key, and those are also the 2 seconds of the wait. While the window is still
 there, the next press of a key or a button ends the close, as do the loss of the
-focus, the start of the launcher and a new seat epoch. So a program that asks first,
-or that refuses and goes later, leaves the next window nothing. The window must go
-because its program gives it back, or because windowd detaches it. If the program
-crashes, only exits, breaks a rule or is ended, the next window gets no keys, also
-right after the close key. The same holds for a window that goes by itself, or that
-was closed with the pointer or by another program. One case `windowd` cannot tell
-from a close: a program that ignores the close, and then gives its window back for
-another reason within the 2 seconds, with no press in between.
+focus, the start of the launcher and a new seat epoch. So a program that asks
+first, or that refuses and goes later, leaves the next window nothing. The window
+must go because its program gives it back, or because windowd detaches it. If the
+program crashes, only exits, breaks a rule or is ended, the next window gets no
+keys, also right after the close key. The same holds for a window that goes by
+itself, or that was closed with the pointer or by another program. One case
+`windowd` cannot tell from a close: a program that ignores the close, and then
+gives its window back for another reason within the 2 seconds, with no press in
+between.
 
 A window that no frame has shown does not hear of Close or Detach. But they end the
 wait: after two closes in a row, or a switch and a close, no waiting key goes to a
@@ -1089,6 +1092,7 @@ answer cannot hold the keyboard.
 `keys_for_the_closing_window_never_reach_the_next_one`,
 `a_crash_right_after_the_close_key_is_no_close`,
 `a_dialog_and_its_window_each_go_for_their_own_reason`,
+`keys_from_the_moment_the_window_goes_wait`,
 `the_hub_tells_why_a_surface_goes` (it reads the text of files that are built only
 for Sumi), `a_window_closed_before_it_is_seen_gets_no_waiting_keys`,
 `a_window_that_goes_by_itself_leaves_no_keys_for_the_next_one`,
