@@ -703,9 +703,14 @@ record each one.
   The limit is 3,584 frames now. With it `desk-hd` passed twice and `desk` once on x86 with the code
   of `e751a628`. With the code of `674ab333` `desk-hd` passed on x86 and aarch64, and `desk` on x86.
   All this was on the same day. When the test programs grow too large again, the boot does not start:
-  building the image ends with `the tray of the desktop test boots may not start`, the pages of each
-  program, and the limit. If the growth is intended, raise the limit of `appd` in
+  building the image ends with one of two refusals, which give the pages and the limit. If the
+  growth is intended, raise the limit that the refusal names. `the tray of the desktop test boots
+  may not start` means the limit of `appd` in
   [`desktop-clients.conf`](../../../user/testconf/desktop-clients.conf), where the rule stands.
+  `the panel and the tray of the desktop test boots may not start` comes when `gallery` has more
+  than 910 pages. It means the 1,024 frames of their own jobs, in
+  [`editor.rs`](../../../user-std/appd/src/fixture/editor.rs). A higher limit of `appd` does not help
+  there.
 - **The admin box without its backdrop.** `graphical-hd` (aarch64) failed with
   `admin box: bare desk behind the dialog`, after `dispd` logged
   `dialog backdrop: no memory, desk shown`. `desk-hd` logged that line too and

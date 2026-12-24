@@ -54,10 +54,16 @@ exported I2 action needs a separate manifest and live registration.
 ## 4. Accessibility and transfers
 
 A semantic snapshot identifies its session, surface generation and revision.
-Publish only visible nodes, roles, labels, safe values, clipped bounds,
-focus, state, relationships and supported actions within fixed limits.
+Publish roles, labels, safe values, clipped bounds, focus, state,
+relationships and supported actions within fixed limits. What is scrolled
+out of sight comes last and without bounds, and its texts are only counted.
+What the app itself hides is left out.
 No trusted surface or secret value enters the result. Consumers resynchronise
-on a missed revision. The broker binds inspection and invocation separately
+on a missed revision. Scrolling and sorting do not raise the revision, and a
+focus move does only if it changes what is selected. With an equal revision
+the content is the same, but what of it is given, its places, the order of
+rows and the focus can differ. The newer snapshot replaces the older one
+whole. The broker binds inspection and invocation separately
 to a caller and target. Invocation carries a synthetic origin. Never derive
 raw input authority from either permission. Reject stale, disabled or
 out-of-scope targets again at the receiver.

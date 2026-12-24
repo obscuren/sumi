@@ -129,14 +129,51 @@ This prints the text as it comes. A real program filters it first
    does. Never run an answer as a command. A text that you put in a question can steer the
    answer: some models read signs in it, such as `<|im_end|>`, as the end of the turn. `sumi-ai`
    does not change them.
-3. **Read on another thread if you have a window.** Reading a piece waits, for minutes
-   if the model thinks. An `Answer` can be sent to another thread.
-4. **Let the person stop it.** Keep a clone of the `Stop` for the button and call `stop()`.
-   A read that waits in another thread ends with `Error::Stopped`, and the question is
-   cancelled. Dropping the `Answer` cancels too. A command needs nothing for it: **Ctrl+C**
-   ends the program, and that closes the connection. `Stop` cannot end one wait: `ask` first
-   opens the program's view, and that takes as long as `nsd` needs. When `stop()` returns, nothing
-   more of the question is sent.
+3. **Ask and read on another thread if you have a window.** Reading a piece waits, for
+   minutes if the model thinks. `ask` can wait too, up to 10 seconds for each message if the
+   service hangs. An `Answer` can also be sent to another thread.
+4. **Let the person stop it.** A command needs nothing for it: **Ctrl+C** ends the
+   program, and that closes the connection. Dropping the `Answer` cancels too. A window
+   needs a `Stop`.
+
+## Stop an answer
+
+Make a new `Stop` for each question, and keep a clone for the button:
+
+```rust
+use std::thread;
+
+use sumi_ai::fake::Fake;
+use sumi_ai::{Conversation, Error, Models, Piece, Stop, To};
+
+#[test]
+fn the_button_ends_a_read_that_waits() {
+    // A model that says one word and then nothing more.
+    let models = Fake::new().answers_then_waits(vec![Ok(Piece::Text("Well,".into()))]);
+    let mut conversation = Conversation::default();
+    conversation.user("Why is the sky blue?");
+
+    let stop = Stop::new();
+    let button = stop.clone();
+    let reader = thread::spawn(move || {
+        let answer = models.ask(To::Default, &conversation, &stop)?;
+        answer.map(|piece| piece.map(drop)).collect::<sumi_ai::Result<()>>()
+    });
+    button.stop();
+    assert_eq!(reader.join().unwrap(), Err(Error::Stopped));
+}
+```
+
+- The connection closes at once, whether a thread waits or not, and that cancels the
+  question. The thread that asks or reads gets `Error::Stopped`.
+- When `stop` returns, nothing more of the question is sent. What was already sent cannot be
+  taken back.
+- `stop` does not wait for the other thread. A piece that came at the same moment can still
+  be given.
+- One wait it cannot end: `ask` first opens the program's view, and that takes as long as
+  `nsd` needs.
+- After the end of an answer `stop` does nothing. A `Stop` stays stopped, so do not use it
+  for the next question: that one would not be sent.
 
 ## Keep a conversation
 
@@ -234,7 +271,8 @@ fn it_asks_twice() {
 
 Two things that the service does come only from your script. `Fake` has no limit on answers
 under way, and it does not compare the place of `To::Announced` with its models. Use
-`answers(vec![Err(Error::Busy)])` or `Err(Error::PlaceChanged)`.
+`answers(vec![Err(Error::Busy)])` or `Err(Error::PlaceChanged)`. A script also answers for a
+model that is not in its list. `UnknownModel` and `NoModel` come only when no script is left.
 
 ## Related
 

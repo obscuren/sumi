@@ -245,6 +245,18 @@ bullet per grapheme. Resolve the key with `Scene::id` and pass the
 resulting control ID to `Scene::take_secret` to take the value and clear
 the field. Keep the returned value out of logs and clipboard data.
 
+Put what may not fit in a `Scroll`, or rows of text in a `FileTree`. `Split::at`
+keeps the place of a divider in your app. See
+[Scroll, and show thousands of elements](developers/kami/long-windows.md).
+
+The elements say what they are and hold when a reader asks for a
+description of the window. Add what they cannot know with `.describe(...)`,
+`.required(true)`, `.busy(true)`, `.thing(...)` and, for a `Drawing`,
+`.shows(...)`. On the root view, `.subject(...)` says what is selected and
+`.open_thing(...)` what is open. Keep a part to the app with `.private()`.
+Nothing on the desktop reads a description yet. See
+[Describe your window](developers/kami/describing-your-window.md).
+
 Field values use JetBrains Mono. Labels use IBM Plex Sans. The simple
 text renderer falls back to IBM Plex Sans Arabic and a bitmap subset
 of GNU Unifont for kana, basic Han characters and Hangul syllables.
@@ -272,6 +284,12 @@ prints `42`. Use `str=21` when an action expects text. A scalar string
 result can contain up to 4096 UTF-8 bytes. If delivery is uncertain,
 check what happened before repeating the command. Use the lower-level
 activation API for actions carrying document handles.
+
+To describe a command to an assistant or a screen reader, explain it with
+`Spec::explain`, name its arguments with `Spec::argument` and give it the
+name of the action with `Spec::exported`. Export the method first. This
+gives nobody the right to call it. See
+[Describe a command](developers/kami/describing-your-window.md#describe-a-command).
 
 For a file open, declare accepted types under `[files]` and register
 `App::on_document`. The [Edit implementation](../apps/Edit/src/main.rs)

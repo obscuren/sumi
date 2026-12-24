@@ -1,0 +1,61 @@
+# Kami, the UI framework
+
+Kami is what a Rust app on Sumi builds its window with. The app says what the window should
+show. Kami measures it, lays it out, draws it, and handles the keys and the pointer. In
+[Sumi names](../../names.md) it is called Kami UI, because Kami alone also names the
+windowing system.
+
+Three crates share the work:
+
+- **`kami`** is what an app imports. It has the views, such as `Column`, `Button` and
+  `Scroll`, the state they show, commands, menus, and the app's loop.
+- **`sumi-ui`** holds the elements of one window as a tree. It does the layout, the drawing,
+  the focus, scroll bars and dividers, and collects a description. Kami builds the tree from
+  the views.
+- **`sumi-exchange`** has the format of a description, its limits, and the text that a
+  reader gets. An app reaches it as `kami::semantics`.
+
+These pages cover two parts:
+
+- **Large windows.** There is no limit on the number of elements any more. Kami measures
+  only what is new, and an area can scroll.
+- **Descriptions.** A window can say what is in it, what is selected and what the app can
+  do. It is meant for an assistant or a screen reader. The elements do most of it without
+  help from the app.
+
+**Not there yet.** Nothing on the desktop reads a description so far. Only tests ask for
+one. The way from an app to a reader, and Kokoro as the first reader, are later steps of the
+same plan. Popup menus are not described. A page about a first window is still to come.
+Until then, start with the [Developer
+Library](../../developers/README.md#open-your-first-project).
+
+## Reading paths
+
+Start with the page for your role.
+
+<!-- sumi:topics:start -->
+
+- developers · [Describe your window to an assistant or a screen reader](../../developers/kami/describing-your-window.md) (current)
+- developers · [Scroll, and show thousands of elements](../../developers/kami/long-windows.md) (current)
+- internals · [Layout and measuring: only what changed](../../internals/kami/layout-and-measuring.md) (current)
+- internals · [How a window describes itself](../../internals/kami/describing-windows.md) (current)
+- reference · [Limits of a window description](../../reference/kami/description-limits.md) (current)
+- reference · [The text of a window description](../../reference/kami/description-text.md) (current)
+
+<!-- sumi:topics:end -->
+
+## Contracts and evidence
+
+[Invariant D7h](../../invariants.md) says what an editor or a window may tell another
+program. The limits are constants in `user-std/sumi-exchange/src/semantics.rs` and
+`semantics/parts.rs`.
+
+Decisions are in the [design of Kami's
+elements](../../superpowers/specs/2026-12-23-kami-elements-design.md) and in the [plan of
+round 2](../../superpowers/plans/2026-12-23-assistant-round2-elements.md), milestones A and
+B. The [assistant design](../../superpowers/specs/2026-12-23-assistant-design.md) says what
+the descriptions are for.
+
+The host tests are in `user-std/kami/tests/views.rs`, `user-std/kami/src/describe/tests.rs`,
+`user-std/sumi-ui/src/tests.rs`, and beside the format in
+`user-std/sumi-exchange/src/semantics/`.

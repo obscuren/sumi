@@ -1,0 +1,19 @@
+[subsystem]
+id = "kami"
+name = "Kami, the UI framework"
+description = "Windows of Rust apps: views, layout, scrolling, and how a window describes itself"
+
+[documentation]
+users = []
+developers = ["first-window", "describing-your-window", "long-windows"]
+administration = []
+internals = ["layout-and-measuring", "describing-windows"]
+contributing = []
+engineering = []
+reference = ["description-limits", "description-text"]
+
+[exclusions]
+users = "People meet Kami only in apps, and each app has its own pages. Revisit when keys and scrolling get a page for the whole desktop."
+administration = "Kami has nothing to set up or manage. Revisit if a setting for all windows is added."
+contributing = "The design, the plan and invariant D7h hold the rules for a change. Revisit with the next change of the format."
+engineering = "The one measurement so far is an example program that the internals page explains. Revisit with the first checks of the elements in a guest."

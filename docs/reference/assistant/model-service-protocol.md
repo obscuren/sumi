@@ -40,7 +40,7 @@ A client sends one request and waits for its reply before the next. A connection
 one question:
 
 1. `Turn`, for each turn of the conversation, oldest first.
-2. `Ask`, which names a model.
+2. `Ask`, which names a model, and can say where the person was told that it runs.
 3. `Next`, once for each piece of the answer, until `End` or `Failed`.
 
 `List` can come between any two requests and changes nothing. Closing the connection
@@ -95,11 +95,14 @@ twice.
 what is wrong with the file as a whole or with its default, or that an entry has a name
 that is not allowed, or that there are more entries than fit. Only the weightiest is told. If
 the default is an entry that cannot be used, the trouble says only that, with its name, as the
-reason stands with the entry. If the entry has no room in the list, the trouble is the reason.
-A name that is not allowed is not repeated.
+reason stands with the entry. If the entry has no room in the list, or a name that is not allowed,
+the trouble is the reason. A name that is not allowed is not repeated.
 
 If the file cannot be read, both lists are empty and the trouble says why. If it is
 missing, all three parts are empty.
+
+The longest list has 34,933 bytes with its header (`LIST_MAX`), more than the longest piece. So
+a client needs room for `REPLY_MAX`.
 
 ## Turn
 

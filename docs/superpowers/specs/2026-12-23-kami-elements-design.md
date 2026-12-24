@@ -81,9 +81,9 @@ the test app shows the same with orders.
 is this, what is selected, what can I do. Kami answers them once. Nothing in the interface mentions AI, and an
 app that uses Kami's elements gets most of it without extra work. [proposed]
 
-**What is missing today**
+**What was missing before step 1** (on 23 December 2026)
 
-| Question | Today |
+| Question | Then |
 |---|---|
 | What is it? | Ten roles, such as button, list and canvas. No table, row, tree or image. A drawing of the app's own is a canvas with at most a label. |
 | What state is it in? | Enabled and focused. Not selected, checked, expanded, busy or sorted, and not "row 40 of 900". |
@@ -98,8 +98,8 @@ app that uses Kami's elements gets most of it without extra work. [proposed]
 2. **Things, not only labels.** An app can say what an item stands for: a kind ("file"), a type
    (`application/pdf`), a name, and a key that means something only to that app. Kami passes them on and does
    not know what a file is. A key is not a path and gives no access.
-3. **A subject for each window.** The answer to "this": the selected items, the selected text, or else the open
-   document or folder. Selected table rows come with their cells, also when they are scrolled out of sight, up to a
+3. **A subject for each window.** The answer to "this": the selected items or the selected text. The open
+   document or folder is given beside it, also when something is selected. Selected table rows come with their cells, also when they are scrolled out of sight, up to a
    limit. Beyond that it gives the total and says it is cut short. Kami's selection behaviour keeps it up to date. It carries the window's identity
    and a revision that counts content, selection and commands, but not positions, scrolling or marks, so a later request about a selection that has changed is refused, not applied to
    something else.
@@ -128,7 +128,9 @@ Commands  open      shows     Open with the app for its type
   needs access that the user hands over, by the same means as dragging a file to another app (Files, step 6).
 - **Seeing is not doing.** Reading a description and running a command stay two separate rights.
 - **Secrets stay out**, as today: a password field gives no value, no length and no sign of change. An app can mark any
-  part of a window private, and then only its role is given.
+  part of a window private, and then only its role is given. (As built, a reader can tell a little more: that the
+  part is there, between which elements, and by the scrolling around it where the focus is. See D7h in
+  [the invariants](../../invariants.md).)
 - **Text from outside is marked as data.** File names, document text and app-supplied names are marked as content,
   apart from Kami's own fields. A file called "delete everything" must not read like a command.
 - **The declared effect is a claim by the app.** It is there to inform a preview. Whoever runs a command for someone

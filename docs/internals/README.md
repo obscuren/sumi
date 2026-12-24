@@ -36,6 +36,12 @@ the existing VirtIO GPU design and its integration evidence.
    (rules NET12 to NET14): what `sumi-tls` reads, when it refuses, and how it looks
    for a blocked key.
 
+## Kami
+
+1. [Follow one letter through a window of 5,000 elements](kami/layout-and-measuring.md).
+2. [See how a window describes itself](kami/describing-windows.md), and how a private part stays
+   out of it.
+
 ## Language models
 
 [Follow a question through `llmd`, and a cancel back](assistant/llmd.md).

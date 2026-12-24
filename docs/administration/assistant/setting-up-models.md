@@ -159,8 +159,9 @@ answer them, and `ask` shows no difference. So on a computer that several people
 not use such an address. Use `https`, also for a server on this computer: its certificate
 shows that it is the right one. Starting the server with the machine is not enough,
 because its port is free whenever it stops. For `https` the server needs a certificate for
-the name in `address`, usually from [an authority that you
-add](../networking/trusted-authorities.md#add-an-authority).
+the host in `address`, usually from [an authority that you
+add](../networking/trusted-authorities.md#add-an-authority). If that is a number such as
+`127.0.0.1`, the certificate must list that IP address.
 
 For any other address, also one in your own network, `plain_http = true` does not help.
 `ask` then says `plain http is not allowed for this address`. Use `https`.
@@ -243,8 +244,8 @@ without a question it connects to no server. The server sees the network address
 computer.
 
 **If you change `address`, change `place` too.** Then `llmd` refuses a question from
-anyone who was told the old place. If only `address` changes, nobody is told. `llmd`
-compares `place`, and whether the address is this computer. It does not compare the rest
+anyone who was told the old place. If only `address` changes, and it stays on this
+computer or stays on another, nobody is told. `llmd` compares `place`, and whether the address is this computer. It does not compare the rest
 of the address.
 
 If the address is `localhost` or in `127.0.0.0/8`, `llmd` sends nothing off the computer. But a

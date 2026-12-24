@@ -190,7 +190,7 @@ text as data helps, but does not protect. The protection is in what Kokoro can d
 5. The call carries the window, the revision and the target, which today's calls lack. `appd` requires proof from
    `windowd` of a fresh click in Kokoro's window, made for this purpose. The app checks the revision once more when it
    runs the command. This revision counts only content, selection and commands. Marks, previews, position, size and scrolling do not change it;
-   otherwise showing the preview would already cancel the action. Today's revision does count positions, so Kami needs a second one. If the selection or window has changed, nothing happens, and Kokoro offers a new preview.
+   otherwise showing the preview would already cancel the action. Kami's revision counts just that. If the selection or window has changed, nothing happens, and Kokoro offers a new preview.
    - If the app supports it, the window shows the new value next to the old one before anything changes. Apps without
      this show only the slip.
 6. **For a command that deletes or sends something out**, Sumi itself asks once more, in its trusted prompt. `windowd` can

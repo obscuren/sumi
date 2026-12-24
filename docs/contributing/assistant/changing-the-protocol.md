@@ -55,7 +55,7 @@ the crate. The second sends `Turn`, `Ask` and `Next` through `Questions`, the pa
 | [`chat.rs`](../../../user-std/llmd/src/chat.rs) | The request to a server, and reading its stream |
 | [`worker.rs`](../../../user-std/llmd/src/worker.rs), [`pipe.rs`](../../../user-std/llmd/src/pipe.rs) | One connection to a server, and its pieces |
 | [`service.rs`](../../../frameworks/ai/src/service.rs) in `sumi-ai` | The client |
-| [`fake.rs`](../../../frameworks/ai/src/fake.rs) | The stand-in. It refuses what can be known without a service. `Busy`, and `PlaceChanged` for a model that has moved, come only from its script. |
+| [`fake.rs`](../../../frameworks/ai/src/fake.rs) | The stand-in. It refuses what can be known without a service, such as a question that is too long. While it has a script it also answers for a model that it does not list: `UnknownModel` and `NoModel` come only when none is left. `Busy`, and `PlaceChanged` for a model that has moved, come only from a script. |
 | [`ask.rs`](../../../user-std/tools/src/ask.rs) | What a person is told, and when |
 | [`llmfake`](../../../user-std/llmfake/src/lib.rs) | The server of the guest checks |
 

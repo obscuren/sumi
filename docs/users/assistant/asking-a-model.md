@@ -176,7 +176,8 @@ keep the line you typed in its history, as with every command.
   administrator wrote.
 - **What.** Your words, and the text you piped in. Sumi adds no files, no earlier
   questions and not your account's name. But the shell can put the name in your words:
-  `$HOME`, in double quotes or without quotes, becomes the path of your home. The other
+  `$HOME`, in double quotes or without quotes, becomes the path of your home, and so does
+  a `~` without quotes. The other
   computer can see the network address that you connect from, as any server can.
 - **On the way.** A question to another computer goes over `https`, so nobody in between
   can read it. There is one exception. If Sumi runs in a virtual machine, an

@@ -1,0 +1,227 @@
+---
+title: Limits of a window description
+description: Every limit of a description, what happens beyond it, and what may be said of a hidden element.
+audience: reference
+subsystem: kami
+topic: description-limits
+status: current
+verified_at: "c0140ef693179624005a161b16f3418c61967342"
+order: 10
+sources:
+  - user-std/sumi-exchange/src/semantics.rs
+  - user-std/sumi-exchange/src/semantics/parts.rs
+  - user-std/sumi-exchange/src/association.rs
+  - user-std/sumi-ui/src/semantics.rs
+  - user-std/sumi-ui/src/command.rs
+  - user-std/kami/src/describe.rs
+---
+
+# Limits of a window description
+
+A description is a `Snapshot` of `sumi_exchange::semantics`, which an app sees as
+`kami::semantics`. It has the elements of one window, the open thing, what is selected, and
+the commands that the app exports. [The text of a window description](description-text.md)
+shows how it is printed.
+
+Nothing on the desktop reads one so far. Only tests ask for a description.
+
+Two functions deal with the limits:
+
+- **`Snapshot::fit`** runs in the app. It cuts what is too much, and sets `cut_short`. Kami
+  always calls it.
+- **`Snapshot::check`** changes nothing. It refuses a snapshot that breaks one rule, as a
+  whole. It runs in the app before anything is written, and in the reader after everything
+  is read.
+
+A length is in bytes of UTF-8. A text is cut at the start of a character, so it can end up
+to 3 bytes earlier.
+
+## Texts
+
+| Text | Limit | Beyond it |
+| --- | --- | --- |
+| Label of an element or a row | 1024 bytes | The end is cut |
+| Value, such as the text of a field | 4096 bytes | The end is cut |
+| Description of an element | 256 bytes | The end is cut |
+| One cell of a row | 1024 bytes | The end is cut |
+| Name of a thing | 256 bytes | The end is cut |
+| Kind of a thing | 1 to 32 bytes of `a-z`, `0-9`, `.`, `_`, `-` | The whole thing is left out |
+| Media type of a thing | 128 bytes, `type/subtype` in small letters, digits, `.`, `+`, `-`, `_`; or empty | The media type is left out |
+| Column of a selected item | 64 bytes | The end is cut |
+| Label of a command | 256 bytes | `Spec::new` refuses it |
+| Sentence of a command | 1 to 256 bytes | `Spec::explain` refuses it |
+| Name of an exported action | 1 to 63 bytes of `a-z`, `0-9`, `.`, `_`, `-` | `Spec::exported` refuses it |
+| Name of an argument | 1 to 32 bytes | `Spec::argument` refuses it |
+
+The four refusals are `Reject::Invalid`. A label, a sentence or an argument name with a
+control character is refused too.
+
+Kami itself allows less for some of these. A label of a view has at most 1024 bytes, a row
+of a list 256, and a field 4096.
+
+**Keys.** A row, a drawn part and a selected item also have a `key`: the number that the app
+gave it, of 64 bits. It is given whole, and nothing in it is cut or hidden. [The printed
+text](description-text.md) does not show it. An element has none.
+
+What is cut from the texts of an element is counted in its `more`. What is cut from the
+selected things or from a command is not counted. For all of them `cut_short` is set.
+
+## Numbers
+
+| What | Limit | Beyond it |
+| --- | --- | --- |
+| Elements, rows and drawn parts together | 4096 | Those at the end are left out |
+| Levels, each in the one before | 64 | `Tree::add` refuses it, so no window has more |
+| Parts of a drawing | 256 | The first 256 are given |
+| Selected items | 64 | The first 64 are given. `total` has the true number |
+| Cells of an element or a selected item | 16 | The first 16 are given |
+| Exported commands | 64 | The first 64 are given. `more_commands` counts the others |
+| Arguments of a command | 8 | `Spec::argument` refuses the ninth |
+| Size of a window | 16384 × 16384 | The window itself cannot be larger |
+
+What is on screen comes first in the list of elements. So what is out of sight is left out
+before anything that a person can see.
+
+Of a list only the rows in view are given, with the number of all rows. That is no cut.
+
+## Room for what is selected and for the commands
+
+These two limits count a text as it is printed, because some characters get longer there.
+`<` takes 1 byte in the app and 6 as `\u{3c}`.
+
+| What | Limit |
+| --- | --- |
+| The open thing and what is selected, together | 14 KiB |
+| All commands | 8 KiB |
+
+A text counts as what is printed between its quotes, and 18 bytes. The open thing, each
+selected item, a selected text and each command count another 64 bytes each.
+
+- **Too many items.** The first one keeps its thing and loses cells from the end until it
+  fits. Then items are given in order until one does not fit.
+- **A selected text that is too long.** Its end is cut. `total` has the true length.
+- **Too many commands.** They are given in the order in which the app registered them, until
+  one does not fit. The others are counted.
+
+## The whole
+
+A description travels in parts:
+
+| What | Limit |
+| --- | --- |
+| One part | 48 KiB |
+| Parts of a description | 32 |
+| All parts together | 1 MiB |
+
+If the elements do not fit, those at the end are left out. The receiver (`Assembler`) takes
+the parts of one description in order. A part that is missing, doubled, out of order, of
+another window or of another revision drops the whole set.
+
+Today's message for a description (`Publish`) carries exactly one part. One that needs more
+cannot be sent yet, and is `TooLarge`.
+
+## When it says `cut_short`
+
+`cut_short` is set if anything is missing that could have been told:
+
+- a text, an item, a cell, a command, a drawn part or an element was cut or left out;
+- a thing had a wrong kind or media type;
+- a text is out of sight, so only its length is given.
+
+So most windows that scroll are cut short. It is **not** set for rows of a list that are out
+of view, or for anything private. That something private is kept back is never told that
+way.
+
+## What is hidden
+
+Of these two nothing else is ever in a description. Both sides check it.
+
+| | Private part | Password field |
+| --- | --- | --- |
+| That it is there | yes | yes |
+| Its exact role. A private tab counts as a `Button` | yes | yes |
+| In and between which elements it stands | yes | yes |
+| Label | no | yes |
+| Place on the screen | no | yes |
+| Required | no | yes |
+| Disabled, focused | no | yes |
+| Its text, or how long it is | no | no |
+| Description and thing | no | no |
+| What is in it | no | (nothing can be) |
+
+How many private parts an element has can be seen, as each has its own line. A selection in
+one of the two is never given. What is around a private part can still [tell something of
+it](../../internals/kami/describing-windows.md#what-a-private-part-still-tells). For example,
+`position` of a `Scroll` counts the pixels of what is private in it too, so about how large
+that is can be worked out.
+
+## Elements out of sight
+
+An element that is scrolled out of view, or has no size, has no `bounds`. Only these are
+counted and not given, in `more`: the content of a `Text`, the value of a field, and the
+values in a drawing. Rows of a list that are out of view are not given, only the number of all
+rows, in `rows`.
+
+All else is given, within the limits: labels, descriptions, things, states, the value of a
+progress, the word of a status, and what the subject names. An element of which any part is
+in view gives all of its text, within the limits.
+
+## Roles
+
+| Role | Comes from | A reader may ask for |
+| --- | --- | --- |
+| `Group` | `Column`, `Row`, `MenuBar` | nothing |
+| `Dialog` | `Dialog` | nothing |
+| `Text` | `Text::new`, `Text::status` | nothing |
+| `Button` | `Button`, a menu in a `MenuBar` | focus, press |
+| `Field` | `TextEditor` | focus |
+| `Secret` | `Password` | focus |
+| `List` | `FileTree` | focus |
+| `Canvas` | `Drawing` | press, if it has a label |
+| `Item` | A row of a list, a part of a drawing | select, but Kami never offers it |
+| `Checkbox`, `Choice` | `Checkbox`, `Radio` | focus, press |
+| `Progress` | `Progress` | nothing |
+| `Scroll`, `Split` | `Scroll`, `Split` | focus, if there is something to scroll or divide |
+| `Tab` | `Tab` | focus, press |
+| `Menu` | Not from a Kami window today, as popup menus are not described | focus |
+| `Table`, `Row`, `Header`, `Tree`, `TreeRow`, `Image`, `Status`, `Code` | No Kami element yet | |
+
+The last column is what the format allows for an element that is enabled. `actions` in the
+element says what Kami offers. On the desktop no reader can ask for any of it yet.
+
+## The revision
+
+`revision` starts at 1 and goes up if the content differs from the description before. With
+an equal revision the content is the same. But what of it is given, its places, the order of
+rows and the focus can differ. So the newer snapshot always replaces the older one whole.
+[How a window describes itself](../../internals/kami/describing-windows.md#the-revision)
+says what counts.
+
+Four changes do not raise it yet: another role of a private part, another place of it among
+the elements around it, another order of a drawing's parts, and another order of the items
+that the app names as selected.
+
+## Errors
+
+`check`, `parts` and `Assembler::push` give one of these:
+
+| Error | Meaning |
+| --- | --- |
+| `TooLarge` | A length or a number is over its limit |
+| `Invalid` | Another rule is broken. For example an element comes before the one it is in, two elements have the focus, two commands have one name, a hidden element says more than it may, or something is missing without `cut_short` |
+| `Stale` | Only from `Assembler::push`: the part is of another window or revision |
+
+`Scene::describe` gives Kami's errors:
+
+| Error | Meaning |
+| --- | --- |
+| `Error::NoWindow` | The scene has no size yet, or is closed |
+| `Error::Control(Invalid)` | The `Surface` has a 0 in it, or the numbers for elements are used up. That is after about four billion. The window works on |
+
+Any other error is one of `Scene::update`, which runs first.
+
+## Related pages
+
+- [The text of a window description](description-text.md)
+- [Describe your window](../../developers/kami/describing-your-window.md), for the author of
+  an app

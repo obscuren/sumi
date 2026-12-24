@@ -128,7 +128,7 @@ Moved to the [Kami elements design](2026-12-23-kami-elements-design.md), §4. It
 ## 6. Saying what is on screen
 
 Moved to the [Kami elements design](2026-12-23-kami-elements-design.md), §5. For Files it means: an item is a file or a
-folder with its type and name, the subject is the selection or else the open folder, and the commands that change
+folder with its type and name, the subject is the selection, the open folder is given beside it, and the commands that change
 files say so and say whether they can be undone. Jobs (step 5) report what was done, what failed and what can be
 undone. Handing over access to exactly the selected files comes with step 6.
 

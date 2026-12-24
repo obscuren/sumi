@@ -34,7 +34,7 @@ ask -l
 | Option | Meaning |
 | --- | --- |
 | `-m NAME` | Ask the model `NAME`, not the default |
-| `-l` | List the models and ask nothing. It takes no words and no `-m`. |
+| `-l` | List the models, and why others cannot be used. Ask nothing. It takes no words and no `-m`. |
 | `--help` | Print the options and exit 0 |
 
 The first word ends the options: in `ask what does ls -l do`, `-l` is part of the
@@ -90,7 +90,15 @@ small  this computer
 old: plain http is not allowed for this address
 ```
 
-Nothing is printed if the file is missing or lists nothing.
+If the default is an entry that cannot be used, that is two lines:
+
+```text
+bad: plain http is not allowed for this address
+the default model, bad, cannot be used
+```
+
+If the file cannot be read, its reason is the only line. Nothing is printed if the file is
+missing or lists nothing.
 
 **Characters.** Control characters are taken out of everything that is printed, as are
 characters that cannot be seen or that change the direction of text

@@ -303,7 +303,7 @@ workers.
   makes new ones.
 - **The file is wrong.** One wrong entry leaves the others. If the file cannot be read
   as a whole, there are no models at all. The list from before is not used, because an
-  administrator may just have taken a server out. The reply to `Models` has the reasons for
+  administrator may just have taken a server out. The reply to `List` has the reasons for
   both (`models` in `questions.rs`).
 
 ## What the server may not do

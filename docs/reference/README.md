@@ -42,6 +42,11 @@ check its scope and status before relying on it.
 - [The `/svc/net` protocol](networking/net-service-protocol.md)
 - [The `/svc/dns` protocol](networking/dns-service-protocol.md)
 
+## Window descriptions
+
+- [Limits](kami/description-limits.md): texts, numbers, roles, and what may be said of a hidden element
+- [The text form](kami/description-text.md), line by line
+
 ## Language models
 
 - [`ask`](assistant/ask-command.md)

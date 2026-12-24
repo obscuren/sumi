@@ -1047,8 +1047,8 @@ surface that is withdrawn, such as the launcher, is not given to the window
 behind it.
 
 *Why* — keys typed for one window can be a password. Those that waited reach the
-window that the person chose, or none. The late answer described above is a known
-exception: the keys that wait then can reach the window of the older choice. After
+window that the person chose, or none. An answer that is taken for the next
+choice, as described above, is a known exception: the keys that wait then can reach the window of the older choice. After
 the wait, keys go to the window in front again, so that a switcher that does not
 answer cannot hold the keyboard.
 
@@ -1103,7 +1103,71 @@ edits never publish values, lengths or revisions in the semantic tree.
 Inspection and invocation are independent rights. The protected picker
 controls publication even for an authorised Save invocation.
 
-*Checked by* the `sumi-ui`, `sumi-exchange` and `appd` tests and the
+A Kami window describes itself only when asked. Of a part that an app
+marks private these are published: that it is there, its exact role, such
+as a password field or a checkbox (a tab counts as a button), and in and
+between which elements it stands. So the private parts can be counted. Not
+published are its label, its place on the screen, its focus, its content,
+and a change of these.
+Of a password field these are published: its label, place, focus, and
+whether it is required or disabled. That is a list of what is allowed, and
+the sender and the reader both refuse a description that says anything
+else of the two, or that is over a limit. The numbers of the elements do
+not count what is in a private part, and do not tell whether it is still
+the same one.
+
+What is around a private part still shows signs of it. These are known:
+
+- Its size. What is around it moves when it grows, as on the screen. The
+  length of a scroll area around it is published and includes it, so about
+  how many lines it has can be worked out.
+- The scrolling. Every scroll area around it moves to show what has the
+  focus or is typed in it. The position of the area and the places of the
+  elements around are published. This holds for a password field too.
+- The focus. If it was on an element that is told and is now on none, it
+  is probably in a private part.
+- Shared state. An element outside that shares its state with a private
+  one, such as a radio button of the same group, changes with it, and that
+  raises the revision.
+
+Of what is scrolled out of sight the content of a text, the text of a
+field and the values in a drawing are replaced by their length. Of the
+rows of a list only their number is given, and those that are the subject.
+The rest is given, within the limits.
+
+The elements say what they are and hold. The app adds what things stand
+for, what is open, what is selected and what its exported commands do. If
+it does not say what is selected, Kami takes the list or the field that
+last had the focus: the later one, or if nothing is selected in it, the
+other one. A focus on a button or on something hidden does not count. A
+selection in a private part or a password field is never the subject,
+also if the app names it. A subject whose element is not given is allowed
+only in a description that is cut short.
+
+The revision counts content, the order of elements, the selection with
+its place in a field, and the commands. It does not count places on the
+screen, sizes, scrolling or the order of rows. A focus move raises it only
+if it changes what "this" is. Nothing in a private part raises it by
+itself, only that such a part comes or goes, and one exception: a private
+part that gains or loses an element with the key by which the app names
+its selection. The revision comes from a sum with random keys of that window,
+so whoever chooses a text cannot hold it still. With an equal revision the
+content is the same, but what of it is given, its places, the order of
+rows and the focus can differ. The newer description replaces the older
+one whole.
+
+Four changes do not raise the revision yet: another role of a private
+part, another place of it among the elements around it, another order of a
+drawing's parts, and another order of the items that the app names as
+selected.
+
+All text in a description is from outside and is no instruction. What a
+command is said to do is a claim of the app, and no permission may rest on
+it. Reading a description gives no right to run a command. Nothing on the
+live desktop reads one yet. See
+[how a window describes itself](internals/kami/describing-windows.md).
+
+*Checked by* the `sumi-ui`, `sumi-exchange`, `kami` and `appd` tests and the
 editor and reader jobs in both desktop boots. The temporary issuer
 tests text within one editor and a cross-job semantic action. Persistent
 assistive grants, cross-application offers, primary selection and drag
@@ -3899,7 +3963,8 @@ and never an address. `llmd` looks at the file at each question and reads it aga
 size or the time of its last change is another one, so a server that an administrator took
 out gets no further question. If the file cannot be read as a whole, no model can be asked,
 and what it listed before is not used. An entry with a mistake cannot be asked and leaves the
-others alone. A redirect is not followed: it is a failure, since it could name a server that
+others alone. Whoever asks for the list is told why, in words that quote nothing of the file but
+a name that is allowed. A redirect is not followed: it is a failure, since it could name a server that
 is not in the file. A name in an address is looked up, and any address that `dnsd` gives for
 it is used. For `https` the server must then prove the name (NET12). This is a rule of
 `llmd`'s own, and not of `netd`'s: a program with `/svc/net` can still connect anywhere,
@@ -3914,6 +3979,10 @@ An entry can leave out what the server calls its model. Then `llmd` first asks t
 server for its list, under the same rules and with no word of the question. The question is
 sent only if the list names exactly one model.
 
+`ask` tells the person the model and its place before it sends a question, and sends both along.
+If the line cannot be written, or the list does not have the model, no word of the person's
+leaves `ask`.
+
 *Why* — people send their questions, logs and files to a model. Only an administrator
 decides whom they can reach through the service. And a person who read "this computer" must not
 have asked another one.
@@ -3925,11 +3994,15 @@ take each status but 2xx as a failure.
 *Checked by* — host tests (llmd) `questions_go_below_the_address`,
 `one_bad_entry_leaves_the_others`, `the_file_is_read_when_it_has_changed`,
 `a_file_that_cannot_be_read_has_a_reason`, `a_model_that_cannot_be_asked`,
+`a_name_that_is_none_is_not_repeated`, `the_weightiest_trouble_is_told`,
 `the_question_is_sent`, `a_failure_names_the_place` and
 `without_one_model_nothing_is_asked` (one of the answers in each is a redirect), and
 `a_model_without_a_name_is_the_servers_only_one`. For the place:
 `a_changed_place_is_refused_before_anything_is_sent`,
-`a_model_on_this_computer_is_announced_by_its_name` and, for the guest, `asktest place` in `FUDE`.
+`a_model_on_this_computer_is_announced_by_its_name`; (sumi-ai)
+`an_announced_model_carries_its_place`; (tools, `ask`) `ask_passes_the_place_it_announced`,
+`a_changed_place_sends_nothing_and_says_so`, `a_question_whose_line_cannot_be_said_stays_here`,
+`a_question_for_a_model_not_listed_stays_here`; and, for the guest, `asktest place` in `FUDE`.
 *Status* — **tested** on the host. The guest boots asked the servers in the file by their names,
 also one whose model `llmd` had to look up. After an administrator had changed the place, a
 program that knew the old one was refused, and its question did not reach the server.
@@ -3988,7 +4061,8 @@ was opened.
 *Checked by* — host tests `llmd_is_configured` and
 `the_desktop_view_is_a_sessions_and_two_nodes_more` (sumi-config), `only_a_terminal_gets_the_model`
 and `desktop_terminal_view_keeps_the_network` (appd), `two_answers_a_user_and_four_in_all`,
-`one_place_stays_for_others` and `questions_being_sent_are_counted` (llmd). For the guest: `only net -- ask hello` in `FUDE`, and two
+`one_place_stays_for_others`, `stopping_again_and_again_leaves_a_place_for_others` and
+`questions_being_sent_are_counted` (llmd). For the guest: `only net -- ask hello` in `FUDE`, and two
 answers of one user with a third refused (`n55.out` to `n59.out`).
 *Status* — **tested** on the host for the lists of paths and the shares. That `appd` makes a
 terminal's view and those of other applications from these lists is **untested** on the host:
@@ -4003,7 +4077,9 @@ does not reach it is **untested** in a guest.
 seconds, and `whole`, `cut short`, `cancelled` or `failed`. It also logs why the file of models
 cannot be read, which quotes nothing of the file, and troubles of its own.
 What a server says about a failure goes to the client that asked, and to nobody else. `sumi-ai`
-logs nothing, and `ask` only prints. `llmd` stores no conversation: it drops a question when it is answered or ended.
+logs nothing, and `ask` only prints. No error that `sumi-ai` makes itself quotes a word of the
+conversation. `Failed` can have a server's words. `llmd` stores no conversation: it drops a
+question when it is answered or ended.
 
 *Why* — the log is kept, and is read by others than the person who asked.
 *Where* — `Running::line` in `user-std/llmd/src/questions.rs`; every `debug_write` and
@@ -4015,7 +4091,8 @@ for a failure with words of a server's). For the guest: four forbidden texts of 
 `FUDE`, pinned by `llmd_logs_no_words` (xtask).
 *Status* — **tested** on the host for the line of an answer, and in the guest boots, whose log had
 none of the four texts. That no other line of `program.rs` has such words, and that
-nothing prints one or panics with one: **convention**.
+nothing prints one or panics with one: **convention**. That no error of `sumi-ai` quotes the
+conversation: **convention**.
 
 **AI5. Login and the desktop never wait for `llmd`.** A session's view, and the desktop's,
 keep `/svc/llm` only if it is bound when the view is made. If it is not, the session starts
