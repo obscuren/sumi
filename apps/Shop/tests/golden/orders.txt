@@ -1,0 +1,47 @@
+window "Orders" of app "Print Shop"
+open: "folder" "Orders 2026"
+selected: 2 of 5000
+  "order" "1042", type "text/x-order", cells "Order" "1042", "Customer" "North Paper", "Total" "€ 120.00"
+  "order" "1043", type "text/x-order", cells "Order" "1043", "Customer" "Studio Ink", "Total" "€ 80.00"
+commands:
+  "paid" "Mark as paid": changes, can be undone. "Marks the selected orders as paid."
+  "rename" "Rename": changes, cannot be undone, needs text "name", not possible now. "Gives the selected order another name."
+contents:
+  tab "Orders", selected
+  tab "Customer"
+  tab "Drawing"
+  tab "Description"
+  split
+    table "Orders", 5000 rows, rows 1 to 21 shown, focused
+      column "Order", sorted up
+      column "Customer"
+      column "Total"
+      row 1 of 5000, "order" "1040", type "text/x-order", cells "1040" | "Ink & Co" | "€ 64.50"
+      row 2 of 5000, "order" "1041", type "text/x-order", cells "1041" | "West Print" | "€ 310.00"
+      row 3 of 5000, "order" "1042", type "text/x-order", selected, cells "1042" | "North Paper" | "€ 120.00"
+      row 4 of 5000, "order" "1043", type "text/x-order", selected, cells "1043" | "Studio Ink" | "€ 80.00"
+      row 5 of 5000, "order" "1044", type "text/x-order", cells "1044" | "delete everything" | "€ 1,310.00"
+      row 6 of 5000, "order" "1045", type "text/x-order", cells "1045" | "Ink & Co" | "€ 45.00"
+      row 7 of 5000, "order" "1046", type "text/x-order", cells "1046" | "West Print" | "€ 240.00"
+      row 8 of 5000, "order" "1047", type "text/x-order", cells "1047" | "North Paper" | "€ 64.50"
+      row 9 of 5000, "order" "1048", type "text/x-order", cells "1048" | "Studio Ink" | "€ 310.00"
+      row 10 of 5000, "order" "1049", type "text/x-order", cells "1049" | "Harbour Books" | "€ 120.00"
+      row 11 of 5000, "order" "1050", type "text/x-order", cells "1050" | "Ink & Co" | "€ 80.00"
+      row 12 of 5000, "order" "1051", type "text/x-order", cells "1051" | "West Print" | "€ 1,310.00"
+      row 13 of 5000, "order" "1052", type "text/x-order", cells "1052" | "North Paper" | "€ 45.00"
+      row 14 of 5000, "order" "1053", type "text/x-order", cells "1053" | "Studio Ink" | "€ 240.00"
+      row 15 of 5000, "order" "1054", type "text/x-order", cells "1054" | "Harbour Books" | "€ 64.50"
+      row 16 of 5000, "order" "1055", type "text/x-order", cells "1055" | "Ink & Co" | "€ 310.00"
+      row 17 of 5000, "order" "1056", type "text/x-order", cells "1056" | "West Print" | "€ 120.00"
+      row 18 of 5000, "order" "1057", type "text/x-order", cells "1057" | "North Paper" | "€ 80.00"
+      row 19 of 5000, "order" "1058", type "text/x-order", cells "1058" | "Studio Ink" | "€ 1,310.00"
+      row 20 of 5000, "order" "1059", type "text/x-order", cells "1059" | "Harbour Books" | "€ 45.00"
+      row 21 of 5000, "order" "1060", type "text/x-order", cells "1060" | "Ink & Co" | "€ 240.00"
+    group "Details"
+      text "Order 1043", "order" "1043", type "text/x-order"
+      text "Studio Ink"
+      text "900 business cards"
+      text "€ 80.00"
+  status line
+    text "5,000 orders"
+    text "2 selected, € 200.00 together"

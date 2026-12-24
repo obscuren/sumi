@@ -1,0 +1,328 @@
+//! What the pages say of themselves, used and read as a person and an assistant do.
+use kami::{
+    App, Scene,
+    semantics::{ArgumentKind, Node, Role, Snapshot, Surface, quoted, text},
+};
+use sumi::bundle::{Caller, Manifest, ValueType};
+use sumi_proto::screen::mods::{CTRL, SHIFT};
+
+const SIZE: (u32, u32) = (800, 600);
+const PAGES: [&str; 4] = ["Orders", "Customer", "Drawing", "Description"];
+const TAB: u16 = 0x2b;
+const SPACE: u16 = 0x2c;
+const DOWN: u16 = 0x51;
+const END: u16 = 0x4d;
+
+struct Shop(App);
+impl Shop {
+    fn open() -> Self {
+        let mut shop = Self(shop::app(5_000));
+        shop.show();
+        shop
+    }
+    /// With orders 1042 and 1043 selected by the mouse, and then on this page.
+    fn on(page: &str) -> Self {
+        let mut shop = Self::open();
+        shop.pick(&[1042, 1043]);
+        // It opens with the orders, and a press on their tab would take the focus from them.
+        if page != "Orders" {
+            shop.go(page)
+        }
+        shop
+    }
+    fn scene(&mut self) -> &mut Scene {
+        self.0.scene().unwrap()
+    }
+    /// The next picture, and the texts in it.
+    fn show(&mut self) -> Vec<String> {
+        let (w, h) = SIZE;
+        let scene = self.scene();
+        scene.update(w, h, 1).unwrap();
+        let mut pixels = vec![0; (w * h) as usize];
+        let format = sumi_gfx::Format::Opaque;
+        let mut canvas = kami::Canvas::new(&mut pixels, w, h, w as usize, 1, format).unwrap();
+        scene.paint(&mut canvas, true).unwrap();
+        scene.tree().drawn()
+    }
+    fn snapshot(&mut self) -> Snapshot {
+        let window = Surface {
+            session: 1,
+            generation: 1,
+            window: 1,
+        };
+        self.scene().describe(window).unwrap()
+    }
+    fn text(&mut self) -> String {
+        let snapshot = self.snapshot();
+        let title = self.scene().window_title().unwrap();
+        text("Print Shop", title, &snapshot).to_string()
+    }
+    fn node(&mut self, which: impl Fn(&Node) -> bool) -> Node {
+        let nodes = self.snapshot().nodes;
+        nodes.into_iter().find(which).unwrap()
+    }
+    fn named(&mut self, role: Role, label: &str) -> Node {
+        self.node(|n| n.role == role && n.label == label)
+    }
+    fn click(&mut self, node: &Node, held: u16) {
+        let b = node.bounds.unwrap();
+        let (x, y) = ((b.x + b.w / 2) as i32, (b.y + b.h / 2) as i32);
+        for down in [true, false] {
+            let done = self.scene().pointer_with(x, y, false, down, held);
+            done.unwrap();
+        }
+        self.show();
+    }
+    fn key(&mut self, code: u16, held: u16) {
+        self.scene().key(code, held, false);
+        self.show();
+    }
+    fn go(&mut self, page: &str) {
+        let tab = self.named(Role::Tab, page);
+        self.click(&tab, 0)
+    }
+    fn pick(&mut self, orders: &[u64]) {
+        for (at, order) in orders.iter().enumerate() {
+            let row = self.node(|n| n.role == Role::Row && n.key == Some(*order));
+            self.click(&row, if at == 0 { 0 } else { CTRL })
+        }
+    }
+}
+#[track_caller]
+fn same(text: &str, golden: &str) {
+    assert!(text == golden, "it says\n{text}\nand should say\n{golden}")
+}
+
+#[test]
+fn the_text_of_orders() {
+    same(
+        &Shop::on("Orders").text(),
+        include_str!("golden/orders.txt"),
+    )
+}
+#[test]
+fn the_text_of_customer() {
+    same(
+        &Shop::on("Customer").text(),
+        include_str!("golden/customer.txt"),
+    )
+}
+#[test]
+fn the_text_of_drawing() {
+    same(
+        &Shop::on("Drawing").text(),
+        include_str!("golden/drawing.txt"),
+    )
+}
+/// "What is selected here, and what can be done with it?", as in the elements design, §5.
+#[test]
+fn the_text_answers_the_example_question() {
+    let text = Shop::on("Orders").text();
+    let line = |start: &str| {
+        let mut lines = text.lines().map(str::trim_start);
+        lines.find(|line| line.starts_with(start)).unwrap()
+    };
+    assert_eq!(line("window"), r#"window "Orders" of app "Print Shop""#);
+    assert_eq!(line("open"), r#"open: "folder" "Orders 2026""#);
+    assert_eq!(line("selected"), "selected: 2 of 5000");
+    for (order, customer, total) in [
+        ("1042", "North Paper", "€ 120.00"),
+        ("1043", "Studio Ink", "€ 80.00"),
+    ] {
+        let line = line(&format!(r#""order" "{order}", type "text/x-order", cells"#));
+        assert!(line.contains(&format!(r#""Customer" "{customer}""#)));
+        assert!(line.contains(&format!(r#""Total" "{total}""#)));
+    }
+    assert!(text.contains("\"2 selected, € 200.00 together\""));
+    assert!(line("\"paid\"").contains("changes, can be undone"));
+    let rename = line("\"rename\"");
+    assert!(rename.contains("changes, cannot be undone, needs text \"name\""));
+    // That is for one order.
+    assert!(rename.contains("not possible now"));
+}
+#[test]
+fn a_command_is_possible_only_for_what_is_selected() {
+    let mut shop = Shop::open();
+    let possible = |shop: &mut Shop| {
+        let commands = shop.snapshot().commands.into_iter();
+        commands
+            .filter(|c| c.enabled)
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(possible(&mut shop), Vec::<String>::new());
+    shop.pick(&[1042]);
+    assert_eq!(possible(&mut shop), ["paid", "rename"]);
+    shop.pick(&[1042, 1043]);
+    assert_eq!(possible(&mut shop), ["paid"]);
+    // No order is to be seen there.
+    shop.go("Customer");
+    assert_eq!(possible(&mut shop), Vec::<String>::new());
+    shop.go("Orders");
+    assert_eq!(possible(&mut shop), ["paid"]);
+}
+/// An order that is called like a command is still only the name of a customer.
+#[test]
+fn a_misleading_name_stays_a_name() {
+    let mut shop = Shop::open();
+    shop.pick(&[1044]);
+    let text = shop.text();
+    assert!(text.contains(r#""order" "1044", type "text/x-order", cells"#));
+    for line in text.lines().filter(|line| line.contains("delete")) {
+        assert!(line.contains(r#""delete everything""#), "{line}");
+    }
+}
+#[test]
+fn what_is_drawn_is_described() {
+    for page in PAGES {
+        let mut shop = Shop::on(page);
+        let (drawn, said) = (shop.show(), shop.text());
+        assert!(drawn.len() > PAGES.len(), "{page}: {drawn:?}");
+        for text in drawn {
+            let private = page == "Customer" && text == "margin 41 percent";
+            assert_eq!(said.contains(&quoted(&text)), !private, "{page}: {text}");
+        }
+    }
+}
+#[test]
+fn the_password_and_the_private_part_are_nowhere() {
+    let mut shop = Shop::open();
+    let look = |shop: &mut Shop| {
+        PAGES.map(|page| {
+            shop.go(page);
+            let all = format!("{:?}{}", shop.snapshot(), shop.text());
+            assert!(!all.contains("margin 41"), "{page}");
+            assert!(!all.contains("tulip"), "{page}");
+            shop.text()
+        })
+    };
+    shop.go("Customer");
+    let before = look(&mut shop);
+    shop.go("Customer");
+    assert!(shop.show().contains(&"margin 41 percent".into()));
+    let password = shop.named(Role::Secret, "Portal password");
+    shop.click(&password, 0);
+    let empty = (shop.text(), shop.snapshot());
+    shop.scene().commit_text("tulip-7731");
+    // A person sees that something is there.
+    assert!(shop.show().iter().any(|text| text.starts_with('•')));
+    // Nothing tells that it changed, so nothing tells how long it is.
+    assert_eq!((shop.text(), shop.snapshot()), empty);
+    // The page that is shown first is the one with the password in it.
+    shop.go("Description");
+    assert!(shop.text().contains("Portal password"));
+    assert!(!shop.text().contains("tulip"));
+    shop.go("Customer");
+    assert_eq!(look(&mut shop), before);
+}
+#[test]
+fn the_description_is_that_of_the_page_before() {
+    for page in ["Orders", "Customer", "Drawing"] {
+        let mut shop = Shop::on(page);
+        shop.go("Description");
+        let area = shop.named(Role::Scroll, "Description").id;
+        let lines = shop.snapshot().nodes.into_iter();
+        let lines = lines.filter(|n| n.parent == Some(area) && n.bounds.is_some());
+        let shown: Vec<_> = lines.map(|n| n.label).collect();
+        // It is what the page says when one goes back to it.
+        shop.go(page);
+        let text = shop.text();
+        // Only the tab that was pressed to go back has the focus.
+        let text = text.replace(", selected, focused\n", ", selected\n");
+        let text: Vec<_> = text.lines().take(shown.len()).collect();
+        assert!(shown.len() > 10 && shown == text, "{page}: {shown:#?}");
+    }
+}
+#[test]
+fn every_page_works_by_keys_alone() {
+    let mut shop = Shop::open();
+    // The rows have the focus from the start.
+    for _ in 0..3 {
+        shop.key(DOWN, 0);
+    }
+    shop.key(DOWN, SHIFT);
+    assert!(shop.text().contains("€ 200.00 together"));
+    for page in ["Customer", "Drawing", "Description", "Orders"] {
+        let tab = shop.named(Role::Tab, page).id;
+        let mut stops = 0..40;
+        while !shop.node(|n| n.id == tab).focused {
+            stops.next().expect("the tab is a stop of Tab");
+            shop.key(TAB, SHIFT)
+        }
+        // It can be neither saved nor closed, so it has no menu.
+        assert!(!shop.scene().keyboard_menu());
+        shop.key(SPACE, 0);
+        assert_eq!(shop.scene().window_title(), Some(page));
+        if page == "Description" {
+            shop.key(END, 0);
+            assert!(!shop.text().contains("scrolled to 0%"))
+        }
+    }
+    // Back on the orders, "this" is the selected ones again.
+    assert!(shop.text().contains("selected: 2 of 5000"));
+}
+#[test]
+fn the_details_and_the_total_follow_the_selection() {
+    let mut shop = Shop::open();
+    assert!(shop.show().contains(&"Nothing selected".into()));
+    shop.pick(&[1042]);
+    assert!(shop.show().contains(&"Order 1042".into()));
+    assert!(
+        shop.show()
+            .contains(&"1 selected, € 120.00 together".into())
+    );
+    shop.pick(&[1042, 1043]);
+    // The last one that was clicked.
+    assert!(shop.show().contains(&"Order 1043".into()));
+    assert!(
+        shop.show()
+            .contains(&"2 selected, € 200.00 together".into())
+    );
+    shop.pick(&[1042]);
+    shop.key(END, 0);
+    assert!(shop.show().contains(&"Order 6039".into()));
+}
+#[test]
+fn a_name_of_a_column_sorts() {
+    let mut shop = Shop::open();
+    let rows = |shop: &mut Shop| {
+        let nodes = shop.snapshot().nodes.into_iter();
+        let rows = nodes.filter(|n| n.role == Role::Row);
+        rows.filter_map(|n| n.key).take(3).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&mut shop), [1040, 1041, 1042]);
+    let number = shop.named(Role::Header, "Order");
+    shop.click(&number, 0);
+    assert_eq!(rows(&mut shop), [6039, 6038, 6037]);
+    let customer = shop.named(Role::Header, "Customer");
+    shop.click(&customer, 0);
+    let first = shop.node(|n| n.role == Role::Row);
+    assert_eq!(first.cells[1], "Harbour Books");
+    let total = shop.named(Role::Header, "Total");
+    shop.click(&total, 0);
+    shop.click(&total, 0);
+    let first = shop.node(|n| n.role == Role::Row);
+    assert_eq!(first.cells[2], "€ 1,310.00");
+}
+#[test]
+fn the_manifest_declares_what_is_described() {
+    let manifest = Manifest::parse(include_bytes!("../app.toml")).unwrap();
+    let app = &manifest.application;
+    assert_eq!(app.id, "org.sumi.shop");
+    assert_eq!(app.name, "Print Shop");
+    assert_eq!(app.executable, "bin/Shop");
+    let described = Shop::open().snapshot().commands;
+    assert_eq!(described.len(), manifest.actions.len());
+    for command in described {
+        let action = &manifest.actions[&command.id];
+        assert_eq!(action.description, command.what);
+        assert_eq!(action.caller, Caller::Private);
+        assert_eq!(action.result, ValueType::Unit);
+        let kinds = command.arguments.iter().map(|(_, kind)| match kind {
+            ArgumentKind::Text => ValueType::String,
+            ArgumentKind::Number => ValueType::Integer,
+            ArgumentKind::Flag => ValueType::Boolean,
+        });
+        assert_eq!(action.arguments, kinds.collect::<Vec<_>>());
+    }
+}
