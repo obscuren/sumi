@@ -469,6 +469,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kokoro"
+version = "0.1.0"
+dependencies = [
+ "kami",
+ "sumi-ai",
+ "sumi-proto",
+]
+
+[[package]]
 name = "kurafsd"
 version = "0.1.0"
 dependencies = [

@@ -55,6 +55,19 @@ struct Asked {
     conversation: Conversation,
 }
 
+/// The same words as in `model`, but another server behind them, as after the administrator changed
+/// its address: the two are not equal. A program has to show the person a model again that it gets
+/// in place of an equal looking one, and this is for the test of that. [`Service`](crate::Service)
+/// refuses it as [`To::Announced`] with [`Error::PlaceChanged`].
+#[must_use]
+pub fn another_server(model: &Model) -> Model {
+    Model {
+        // The service's marks are hashes, so the next number is no other one of its marks.
+        mark: model.mark.wrapping_add(1),
+        ..model.clone()
+    }
+}
+
 impl Fake {
     /// One model, "fake", on this computer. It is the default.
     #[must_use]
@@ -484,6 +497,18 @@ mod tests {
             );
             assert_eq!(after, None);
         }
+    }
+
+    #[test]
+    fn another_server_has_the_same_words() {
+        let model = Model::new("mac", Place::Another("My Mac".into()), true);
+        let other = another_server(&model);
+        assert_ne!(other, model);
+        assert_eq!(
+            (&other.name, &other.place, other.default),
+            (&model.name, &model.place, model.default)
+        );
+        assert_ne!(another_server(&other), other);
     }
 
     #[test]

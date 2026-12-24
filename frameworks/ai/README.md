@@ -107,7 +107,7 @@ Things to know:
 | `conversation.rs` | The turns, their limits, `shorten` |
 | `context.rs` | `Context`: windows as text for a question. `RULES`: how a model is to read it |
 | `service.rs` | `Service`: the client of `/svc/llm` |
-| `fake.rs` | `Fake`: answers from a script |
+| `fake.rs` | `Fake`: answers from a script; `another_server`: a model that only looks the same |
 | `error.rs` | `Error`, in words for a person |
 
 `Service` makes a new connection for each call. A question is sent as turns, a long one in parts, and
