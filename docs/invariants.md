@@ -1882,8 +1882,19 @@ it was asked for. Then the input goes on, but behind a paste that got no text Su
 leaves the keys out, and Kami leaves out what could act on them, see below.
 
 A copy takes the text that is selected when its keys are handled, also if it
-can only be sent later. A drag that had to wait tells the desktop once that
-there was motion, not once for each batch.
+can only be sent later.
+
+*In Suzuri* a program can write at any time. A copy or a drag takes only the text
+that the person selected, and never another text that is at its place by now. So
+output that leaves the selected text as it is keeps the selection. It moves with
+its lines, also into the history, and turning the wheel does not end it. If the
+text changes or is gone, the selection ends. A text of more than 32 KiB cannot be
+copied, and any output ends that selection. The mouse selects only in rows that
+are still as the last picture shows them. If one of them has changed, a movement
+does nothing until the next picture, and a release leaves the selection as it is.
+
+A drag that had to wait tells the desktop once that there was motion, not once for
+each batch.
 
 `windowd` cuts a batch of input after each such press. If a window has not read
 for so long that there is no room for one of the parts, neither that part nor
@@ -1910,14 +1921,16 @@ typed without a pause would be put behind it.
 If the press of a key was left out, so are its repeats, however late they come,
 until the key is pressed anew or the window has a new focus. Many keyboards begin
 to repeat about 500 ms after the press, so a held Return would run the line
-otherwise. Each repeat that is left out counts as a key.
+otherwise. Each repeat that is left out counts as a key, but not behind a new paste
+that has not been lost, nor after a Ctrl+C that went on. Nobody types blind there.
 
 A Ctrl+C is left out as well: some programs take it for a command, such as "send".
 But it counts only for the other keys and not for the next Ctrl+C. So whoever
 presses it again and again gets through 500 ms after the loss or after the last
-other key. A Ctrl+C that goes on ends all this, as the line is gone then. A new
-paste in this time works at once, and what is typed behind it waits for its text
-as always. If it is lost too, all this begins again.
+other key. A key that never stops holds back Ctrl+C too; more than half a second in
+another window ends it. A Ctrl+C that goes on ends all this, as the line is gone
+then. A new paste in this time works at once, and what is typed behind it waits for
+its text as always. If it is lost too, all this begins again.
 
 Only a copy goes on from behind a lost paste, as it types nothing. It takes what
 is selected at its turn, and keys that are left out do not end a selection. It
@@ -2024,7 +2037,8 @@ Return for the next prompt. In an app a Return would send a form without the
 text.
 *Where:* `parts` user-std/windowd/src/keyboard.rs; `Hold`
 user-std/sumi-window/src/hold.rs; `Requests` user-std/suzuri/src/requests.rs,
-`Drag` drag.rs, `Outbox` outbox.rs and `Clipboard::drain` client.rs beside it;
+`Drag` drag.rs, `Outbox` outbox.rs, `Clipboard::drain` client.rs and the selection of
+`Pane` lib.rs beside it, whose place is in user-std/sumi-term/src/screen/select.rs;
 `Outbox::takes_input` user-std/windowd/src/outbox.rs; in Kami `Clipboard`
 user-std/kami/src/runtime/clipboard.rs, and `Responder`, `TextOwner`,
 `Scene::own_edit`, `Scene::keep_accent`, `Scene::dispatch`, `Lost` and
@@ -2033,7 +2047,9 @@ user-std/kami/src/runtime/clipboard.rs, and `Responder`, `TextOwner`,
 beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
 `unaccented` crates/sumi-proto/src/window.rs. See
 [rows and clicks](internals/kami/rows-and-clicks.md#input-that-waits-for-the-clipboard).
-*Checked by:* in `suzuri` `return_after_a_paste_comes_after_a_slow_text`,
+*Checked by:* in `suzuri` `tests/selection.rs`, with
+`a_copy_is_always_what_is_shown_as_selected` for any output and any use of the mouse,
+`return_after_a_paste_comes_after_a_slow_text`,
 `what_was_typed_behind_a_lost_paste_is_left_out_whatever_the_reason`,
 `a_text_that_came_goes_on_up_to_the_paste_that_was_lost`,
 `a_key_is_left_out_up_to_the_moment_of_the_loss`,
@@ -2048,6 +2064,7 @@ beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
 `a_movement_or_a_modifier_is_no_press`,
 `a_return_that_was_pressed_blind_runs_nothing`,
 `a_held_key_is_left_out_until_it_is_let_go`,
+`a_held_key_holds_nothing_back_when_the_line_is_right`,
 `a_paste_or_a_copy_right_after_a_lost_paste_works_at_once`,
 `a_quick_return_runs_the_line_with_its_text`,
 `a_borrower_of_the_screen_gets_no_press_that_was_blind`,
@@ -2436,7 +2453,8 @@ The console terminal (`sumi-term`) is built on `alacritty_terminal`. Its source 
 *Why:* a tag or branch can move under us, and a trimmed copy with no list of what was cut cannot be updated or trusted; without the pin and the patch list nobody can tell what code runs on every console, or redo the patches after an update.
 *Where:* `third_party/alacritty_terminal/` and `third_party/alacritty_terminal/SUMI.md`, pinned at upstream `94e7c88` (tag `alacritty_terminal_v0.26.0`, 2026-04-06).
 Patch 12 (7c's final fix wave) bounds what a program's output can make it hold: at most 2 combining marks a cell, no hyperlinks or underline colours stored (the renderer draws neither; revisit when it does), a title stack 8 deep, 64 spare rows, and a shrunk history's rows freed; D12 relies on it.
-*Checked by:* nothing automatic yet; its own 81 tests (80 unit and 1 doc; 82 with `--features serde`; `cargo +1.98 test --offline` in that directory) check the kept code, patch 12's three among them (`sumi_zerowidth_capped`, `sumi_no_hyperlink_or_underline_colour`, `sumi_title_stack_shallow`); upstream's 45 reference tests are not vendored (46 MB) and are rerun from upstream's `tests/` as `SUMI.md` says (124 passed with `--features serde`); a later check could compare the tree against the pinned upstream commit plus the listed patches. **convention**
+Patch 14 keeps a selection with its text when lines move or something beside it is erased; D7s relies on it.
+*Checked by:* nothing automatic yet; its own 83 tests (82 unit and 1 doc; 84 with `--features serde`; `cargo +1.98 test --offline` in that directory) check the kept code, patch 12's three among them (`sumi_zerowidth_capped`, `sumi_no_hyperlink_or_underline_colour`, `sumi_title_stack_shallow`) and patch 14's two (`sumi_selection_in_history_keeps_its_text`, `sumi_selection_stays_beside_what_is_cleared`); upstream's 45 reference tests are not vendored (46 MB) and are rerun from upstream's `tests/` as `SUMI.md` says (124 passed with `--features serde`); a later check could compare the tree against the pinned upstream commit plus the listed patches. **convention**
 
 **T5. musl is pinned to one release; its only changes are `syscall_arch.h`, the files in `third_party/musl/sumi/` and one marked edit of `src/time/__tz.c` (a summer name with no change rules gets `M3.2.0,M11.1.0`; phase 7.6 Task 3 fix round 1), listed in `SUMI.md`; no object of musl, in `libc.a` or in `libc.so`, issues `syscall` itself, and `libc.so` leaves nothing to be bound outside itself but the symbols of musl's `dynamic.list`.**
 C programs on Sumi use musl (consoles spec §18.2), vendored in `third_party/musl/` from one release tag (`v1.2.6`, commit `9fa28ec`), not a moving branch: the commit that added it (`03c197f`) holds the release unchanged, and every Sumi change came after it. That folder's git tree id is the tag's own, `327fcb21f2dab7b27c3c8b11f74c04fe13883526`, so `git rev-parse 03c197f:third_party/musl` is the one-line check (`git -C <musl clone> rev-parse 'v1.2.6^{tree}'` gives the same). A provenance file next to it gives the upstream URL, the tag and commit, how xtask builds it, how to check the folder against the release, how to update, and every change with its reason. The changes are exactly three kinds (the third is one marked edit of `src/time/__tz.c`, in `do_tzset`: a summer name with no `,start,end` gets `M3.2.0,M11.1.0`, as glibc does; phase 7.6 Task 3 fix round 1, checked by the `fude-tools` boot's z7; it has no system call): `arch/x86_64/syscall_arch.h`, whose `__syscall0`…`__syscall6` call `__sumi_syscall(n, a, b, c, d, e, f)` (defined by `sumi-posix`) instead of the `syscall` instruction; and six C files in `third_party/musl/sumi/` (`thread/__set_thread_area.c`, `thread/clone.c`, `thread/__unmapself.c`, `thread/syscall_cp.c`, `signal/restore.c`, `process/vfork.c`), each replacing upstream's x86_64 assembly of the same name, which issued `syscall` itself, by a call through the hook. (`sumi/c.ld`, the C programs' linker script, is Sumi's own file beside them and changes nothing of musl's: P4. Since phase 7.5b Task 4 it makes a static-pie, with the section order of `user.ld` and `user-std.ld` and no `PHDRS`; static C programs (since phase 7.7 Task 9 only `chello-static` and Doom; B16) are linked `-static -pie --no-dynamic-linker -z text -z pack-relative-relocs`, and every C source, musl's own and the programs', is compiled with `-fPIE -fstack-clash-protection`: a function with a large frame probes each page of it in turn, so it cannot jump the guard page below a stack that fills in on touch. Changing musl's flags rebuilds it, by its stamp.) xtask builds it (`cargo xtask musl`, and every `cargo xtask test`) with the Mac's clang into `target/musl/` (`include/`, `lib/libc.a`), choosing the sources as musl's `Makefile` does with `sumi/` over both, and checks the archive: no object issues `syscall`, `sysenter` or `int $0x80`, so every way into the kernel from musl goes through `__sumi_syscall` (a C program's own objects are not scanned: a follow-up), which speaks Linux's numbers in user space only (the kernel is not bent for C, spec §18.3). Updating is a deliberate commit that replaces the folder with the new tag, redoes the changes and re-runs the check. **The shared library (phase 7.7 Task 6).** The same build makes musl a second time for dynamic programs (B16), still changing no file of musl's: `target/musl/obj-pic/` holds every source of `libc.a` again and musl's run-time linker `ldso/dynlink.c`, 1 350 objects, compiled with `-fPIC` in place of `-fPIE`; `ldso/dlstart.c`, musl's first linker stage, is not built (`sumi-posix`'s `_dlstart` is the entry). `target/musl/lib/libc.so` is those objects and `sumi-posix` built for it (the feature `dso`, position-independent, in `target/user-c-dso`), linked `-shared -e _dlstart --dynamic-list=dynamic.list --exclude-libs=ALL -z text -z relro -z now -z pack-relative-relocs --gc-sections --no-undefined --strip-all -soname=libc.so` (stripped of its static symbol table, 800 176 bytes; the dynamic symbols stay); one object is compiled and checked but not linked in, `src/complex/cpowl.c`, whose `__mulxc3` nothing Sumi builds defines (in a shared file, bound whole at start, the one missing symbol would stop every dynamic program; `--no-undefined`, as musl's own `configure` asks, makes any other a failed build). The start files `lib/{Scrt1.o,crt1.o,crti.o,crtn.o}` are musl's `crt/` built as its `Makefile` builds them. **The check is restated for both builds, and for the start files:** `no_raw_syscalls` runs over the members of `libc.a`, over the objects of `obj-pic/` (the objects as they are before the link with `sumi-posix`: they stay on disk, and the check reads them after `libc.so` is linked, since `musl::build` links and `musl::check` follows it) and, since the 7.7 fix wave, over the four start files, which are linked into every C program and are in neither build; it fails for any of the three unless it disassembled every object of it. **When it runs:** in every `cargo xtask test` before the kernel's tests, in `cargo xtask musl`, and (since the fix wave: before it `cargo xtask build`, `run` and `test --boots` made images from a library nothing had checked) whenever an image that holds the C library is made (`image::c_library`), which prints the same two lines. `libc.so` as a file does hold `syscall` instructions: those of `sumi-posix` inside it, the one place that may (P4). **`libc_so_binds_inside`:** xtask reads `libc.so`'s dynamic section itself (no tool: the toolchain has no `llvm-readelf`) and fails the build unless every relocation that is not relative names a symbol of `dynamic.list`, the file needs no other library (`DT_NEEDED`) and has no relocation in a read-only segment (`DT_TEXTREL`). It also fails if it found no relocation against a symbol or no relative one, plain or packed (the 7.7 fix wave: a reader that missed both tables would otherwise have found nothing wrong and passed). As built: 22 such relocations (16 `R_X86_64_GLOB_DAT`, 6 `R_X86_64_JUMP_SLOT`), all of the list; the relative ones are packed (`DT_RELR`, 26 words). **musl's names win over `sumi-posix`'s (phase 7.8 Task 11).** `compiler_builtins` inside `sumi-posix` defines 84 of musl's math functions (`sqrt`, `floor`, `sin`, …) weak and hidden; linked first, those hid musl's own, and `libc.so` exported none of them (a dynamic `-lm` program failed, `unresolved reference to 'sqrt'`). `musl::build` now lists every name both sides define (`shadowed`, written to `target/musl/posix-shadowed.txt`), makes them local in a copy of the library (`llvm-objcopy --localize-symbols`, `libsumi_posix_so.a`) and links that; `musl::check` asks `libc.so` to export every listed name.

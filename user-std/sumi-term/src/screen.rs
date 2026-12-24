@@ -21,6 +21,8 @@ use sumi_style::Rgb;
 
 use crate::theme;
 
+mod select;
+
 pub use alacritty_terminal::term::cell::Flags;
 pub use alacritty_terminal::vte::ansi::CursorShape;
 

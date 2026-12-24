@@ -1,7 +1,7 @@
 //! A terminal in raw mode, and a scripted desktop that answers when a test
 //! says so. `Rig` does with the input what the client does.
 use super::*;
-use crate::{Pane, Shortcut, drag::Drag, outbox::Outbox};
+use crate::{Pane, Shortcut, drag::Drag, outbox::Outbox, tests::picture};
 use consoled::{
     history::Bounded,
     jobs::{Jobs, Out},
@@ -200,6 +200,8 @@ impl Rig {
         self.at(events, (20, 20));
     }
     fn at(&mut self, events: &[(u16, u16, i32, u16)], at: (i32, i32)) {
+        // The person has seen what is there.
+        picture(&mut self.pane, &mut self.term);
         let events: Vec<_> = events
             .iter()
             .map(|&(kind, code, value, mods)| LocalInput {
@@ -316,8 +318,9 @@ impl Rig {
         assert_eq!(self.pane.selected(&self.term).as_deref(), Some(word));
     }
     fn mark(&mut self) {
-        self.pane.start(&self.term, (10, 10));
-        self.pane.extend(&self.term, (35, 10), true);
+        picture(&mut self.pane, &mut self.term);
+        self.pane.start(&mut self.term, (10, 10));
+        self.pane.extend(&mut self.term, (35, 10), true);
     }
     /// In the selection.
     fn button(&mut self, value: i32) {
@@ -1718,6 +1721,34 @@ fn a_held_key_is_left_out_until_it_is_let_go() {
     r.press(ENTER, 0);
     assert_eq!(r.typed, "a\r");
 }
+/// The person sees the text, or the empty line, so what comes behind it is not blind.
+#[test]
+fn a_held_key_holds_nothing_back_when_the_line_is_right() {
+    let held = [(KEY, 5, 2, 0)];
+    let mut r = refused(&[]);
+    r.now += 10 * MS;
+    r.window(&[(KEY, 5, 1, 0)]);
+    r.paste();
+    assert!(r.answer(Some("sumi")));
+    r.window(&held);
+    r.press(ENTER, 0);
+    // It is left out itself all the same.
+    r.window(&held);
+    assert_eq!(r.typed, "asumi\r");
+    // Pressed behind a paste that is lost too, it counts again.
+    r.paste();
+    r.answer(None);
+    r.now += LOOK_NS;
+    r.window(&held);
+    r.press(ENTER, 0);
+    assert_eq!(r.typed, "asumi\r");
+    // A Ctrl+C that got through.
+    r.now += LOOK_NS;
+    r.press(6, CTRL);
+    r.window(&held);
+    r.press(ENTER, 0);
+    assert_eq!(r.typed, "asumi\r\u{3}\r");
+}
 #[test]
 fn a_paste_or_a_copy_right_after_a_lost_paste_works_at_once() {
     for middle in [false, true] {
@@ -1782,8 +1813,11 @@ fn a_borrower_of_the_screen_gets_no_press_that_was_blind() {
 /// They get no proof, so the one that comes is still for the key before them.
 #[test]
 fn a_movement_or_a_modifier_is_no_press() {
-    let scroll = (MOTION, SCROLL, 1, 0);
-    for after in [scroll, (MOTION, 0, 1, 0), (KEY, 0xe1, 1, SUPER)] {
+    for after in [
+        (MOTION, SCROLL, 1, 0),
+        (MOTION, 0, 1, 0),
+        (KEY, 0xe1, 1, SUPER),
+    ] {
         let mut r = Rig::new();
         r.window(&[(KEY, V, 1, SUPER), after]);
         r.press(ENTER, 0);
@@ -1800,13 +1834,8 @@ fn a_movement_or_a_modifier_is_no_press() {
         r.window(&[(KEY, 6, 1, SUPER), after]);
         r.answer(None);
         assert_eq!(r.action, None, "{after:?}: the proof was left out");
-        if after != scroll {
-            assert_eq!(r.purposes(), [Purpose::Paste, Purpose::Copy], "{after:?}");
-            assert_eq!(r.proposed.as_deref(), Some("sumi"));
-        } else {
-            // It ends the selection, as it always does.
-            assert_eq!(r.purposes(), [Purpose::Paste]);
-        }
+        assert_eq!(r.purposes(), [Purpose::Paste, Purpose::Copy], "{after:?}");
+        assert_eq!(r.proposed.as_deref(), Some("sumi"));
     }
 }
 #[test]

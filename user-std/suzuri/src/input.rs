@@ -44,7 +44,7 @@ impl Pane {
                     (BUTTON, 1, 0) if shortcut == Some(Shortcut::Drag) => shortcut = None,
                     (BUTTON, 1, 0) if self.dragging => {
                         self.extend(term, p, true);
-                        if self.selection.is_some_and(|(a, b)| a != b) {
+                        if self.selection.is_some() && term.selects_more() {
                             shortcut = Some(Shortcut::Select);
                         }
                     }

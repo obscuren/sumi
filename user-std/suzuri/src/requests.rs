@@ -212,7 +212,9 @@ impl Requests {
             let on_its_way = e.time_ns <= self.lost;
             let blind = e.time_ns < until && types(e) && (lent || !is_paste(e));
             let stays = harmless || !on_its_way && !blind && !repeat;
-            if !stays && types(e) {
+            // The repeats of a key go on behind a paste that came, and nobody types blind there.
+            let counts = !repeat || self.blind != 0;
+            if !stays && types(e) && counts {
                 let until = e.time_ns.saturating_add(LOOK_NS);
                 self.blind = self.blind.max(until);
                 if !is_interrupt(e) {
