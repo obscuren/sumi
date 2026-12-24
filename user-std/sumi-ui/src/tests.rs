@@ -1,5 +1,6 @@
-use super::*;
+use super::{layout::clip, *};
 use sumi_gfx::appearance::Appearance;
+mod scrolling;
 #[test]
 fn edit_clusters_and_repair_boundaries() {
     let mut t = tree();
@@ -839,6 +840,35 @@ fn a_disabled_button_is_not_hit_and_a_radio_leaves_a_checkbox() {
     assert_eq!(t.checked(3), Some(true));
 }
 
+#[test]
+fn a_password_is_never_kept_as_a_text() {
+    let s = Appearance::new(1).snapshot();
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    t.add(1, Node::new(2, Kind::Secret).label("Password"))
+        .unwrap();
+    t.focus(2).unwrap();
+    for edit in [
+        Edit::Insert("private"),
+        Edit::Preedit("test"),
+        Edit::Insert("more"),
+        Edit::Move(Direction::Left, true),
+        Edit::SelectAll,
+    ] {
+        t.edit(edit).unwrap();
+        t.layout(301, 160, 1, &s).unwrap();
+        paint(&t, &s, 1, true);
+        t.place_caret(2, 30, true, &s).unwrap();
+        let texts = t.texts.borrow();
+        let known = texts.known_texts().concat();
+        let bullets = |text: &str| !text.is_empty() && text.chars().all(|c| c == '•');
+        assert!(known.iter().any(|text| bullets(text)));
+        for text in known.iter().chain(&texts.drawn) {
+            let other = ["Password", "M"].contains(&&**text);
+            assert!(other || bullets(text), "{text}");
+        }
+    }
+}
+
 /// Numbers that are the same in every run.
 struct Dice(u64);
 impl Dice {
@@ -967,6 +997,7 @@ fn forgetful(t: &Tree) -> Tree {
             parent: n.parent,
             children: n.children.clone(),
             scroll: n.scroll,
+            loose: n.loose,
             field: n.field.clone(),
             rows: n.rows.iter().map(|(k, l)| (*k, (&**l).into())).collect(),
             chosen: n.chosen,
@@ -976,6 +1007,7 @@ fn forgetful(t: &Tree) -> Tree {
         new.nodes.insert(id, node);
     }
     new.focus = t.focus;
+    new.drag = t.drag;
     new.modal = t.modal;
     new
 }
@@ -985,7 +1017,7 @@ fn act(t: &mut Tree, dice: &mut Dice) {
     let id = dice.one(&ids);
     let (x, y) = (dice.below(301) as i32, dice.below(160) as i32);
     // Most of these refuse most elements, which is as good a case.
-    match dice.below(16) {
+    match dice.below(24) {
         0 | 1 => drop(t.scroll(id, dice.below(200) as i32 - 100)),
         2 => drop(t.show(id, dice.below(2) == 0)),
         3 => drop(t.enable(id, dice.below(2) == 0)),
@@ -1002,6 +1034,28 @@ fn act(t: &mut Tree, dice: &mut Dice) {
         12 => drop(t.split(id, dice.below(1_001) as u16)),
         13 => drop(t.remove(id)),
         14 => drop(t.edit(Edit::Move(Direction::Left, dice.below(2) == 0))),
+        15 | 16 => {
+            let lists = |n: &&Node| n.last_first_row() > 0 && n.clip != EMPTY;
+            let list = t.nodes.values().find(lists).map(|n| (n.clip.x, n.clip.y));
+            let (x, y) = list.filter(|_| dice.below(2) == 0).unwrap_or((x, y));
+            t.wheel(x, y, dice.below(9) as i32 - 4);
+        }
+        17 | 18 => {
+            // Hold a bar or a divider, and maybe go on with it after some layouts.
+            let bars: Vec<Rect> = t.nodes.values().map(|n| clip(n.clip, n.bar)).collect();
+            if let Some(r) = bars.into_iter().find(|r| *r != EMPTY) {
+                t.press(r.x, r.y + dice.below(r.h as usize) as i32)
+            }
+            t.drag(x, y);
+        }
+        19 => t.drag(x, y),
+        20 => t.reveal(id),
+        21 => drop(t.step(dice.one(&[Step::Lines(1), Step::Pages(1), Step::Home, Step::End]))),
+        22 => drop(t.step_split(if dice.below(2) == 0 {
+            Direction::Left
+        } else {
+            Direction::Right
+        })),
         _ => drop(t.highlight(id, &[1, 3])),
     }
 }
@@ -1015,15 +1069,18 @@ fn what_is_kept_never_shows_something_old() {
     let mut window = part(1, Kind::Column, "", vec![]);
     let mut t = window.build();
     let mut kept = 0;
+    let mut dropped = false;
+    let mut moved = [0; 3];
     for step in 0..3_000 {
         // Now and then another window, so that all shapes come by.
         if step % 100 == 0 {
             let parts = (0..4).map(|_| Part::random(dice, &mut next, 3)).collect();
             window = part(1, dice.one(&[Kind::Column, Kind::Scroll]), "", parts);
+            dropped = false;
         }
-        let what = dice.below(8);
+        let what = if step % 100 == 0 { 0 } else { dice.below(9) };
         let mut fresh = match what {
-            0..4 => {
+            0..=3 => {
                 for _ in 0..=dice.below(3) {
                     window.change(dice, &mut next)
                 }
@@ -1032,8 +1089,22 @@ fn what_is_kept_never_shows_something_old() {
                 t = window.rebuild(&mut t);
                 fresh
             }
-            4..7 => {
-                act(&mut t, dice);
+            4..=6 => {
+                for _ in 0..=dice.below(3) {
+                    act(&mut t, dice)
+                }
+                t.needs_layout = true;
+                forgetful(&t)
+            }
+            // The next window is refused, sometimes after a layout, and the old one goes on.
+            8 => {
+                let mut next_window = window.clone();
+                next_window.change(dice, &mut next);
+                let mut refused = next_window.rebuild(&mut t);
+                if dice.below(2) == 0 {
+                    refused.layout(w, h, scale, &env).unwrap()
+                }
+                dropped = true;
                 t.needs_layout = true;
                 forgetful(&t)
             }
@@ -1065,6 +1136,7 @@ fn what_is_kept_never_shows_something_old() {
             let f = &fresh.nodes[id];
             assert!(n.preferred == f.preferred, "step {step}");
             assert_eq!(n.scroll, f.scroll, "step {step}");
+            assert_eq!((n.bar, n.overflow), (f.bar, f.overflow), "step {step}");
             assert_eq!(n.line_height, f.line_height, "step {step}");
         }
         assert!(
@@ -1086,8 +1158,21 @@ fn what_is_kept_never_shows_something_old() {
             }
             known
         };
-        assert_eq!(known(&t), known(&fresh), "step {step}");
+        let (known, expected) = (known(&t), known(&fresh));
+        if dropped {
+            // What the refused window took along is missing until it is needed.
+            for (known, expected) in known.iter().zip(&expected) {
+                assert!(known.iter().all(|t| expected.contains(t)), "step {step}")
+            }
+        } else {
+            assert_eq!(known, expected, "step {step}");
+        }
+        assert_eq!(t.focused(), fresh.focused(), "step {step}");
+        moved[0] += u32::from(t.nodes.values().any(|n| n.loose));
+        moved[1] += u32::from(t.nodes.values().any(|n| n.overflow > 0 && n.scroll > 0));
+        moved[2] += u32::from(t.dragging().is_some());
     }
     // The comparison is worth something only if much was kept.
     assert!(kept > 10_000, "{kept}");
+    assert!(moved.iter().all(|&steps| steps > 30), "{moved:?}");
 }

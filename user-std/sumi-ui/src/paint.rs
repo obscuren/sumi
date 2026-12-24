@@ -11,16 +11,16 @@ impl Node {
     pub(super) fn first_row(&self) -> usize {
         self.scroll as usize
     }
+    /// Bring the chosen row into view. Without one the rows stay, as long as the last one allows.
     pub(super) fn reveal_row(&mut self) {
-        let selected = self
-            .rows
-            .iter()
-            .position(|p| Some(p.0) == self.chosen)
-            .unwrap_or(0);
+        let Some(selected) = self.rows.iter().position(|p| Some(p.0) == self.chosen) else {
+            self.scroll = self.scroll.min(self.last_first_row());
+            return;
+        };
         let visible = (self.rect.h / self.line_height).max(1) as usize;
         self.scroll = self
             .first_row()
-            .min(self.rows.len().saturating_sub(visible))
+            .min(self.last_first_row() as usize)
             .clamp((selected + 1).saturating_sub(visible), selected) as u32;
     }
 }
@@ -70,8 +70,10 @@ impl Tree {
             at.map_or(0, |i| (i + 1) % len)
         };
         n.chosen = Some(n.rows[next].0);
+        n.loose = false;
         n.reveal_row();
         self.mark(self.nodes[&id].clip);
+        self.reveal(id);
         self.chosen(id)
     }
     /// List what can be seen, in drawing order. Nothing can be inside an element that cannot.
@@ -304,14 +306,39 @@ impl Tree {
                         c.outline(r, dark)
                     }
                     Kind::Canvas => custom(id, r, c),
+                    Kind::Scroll if n.has_bar() => {
+                        c.fill(n.bar, rgb(theme.pressed));
+                        c.bevel(n.bar, dark, light);
+                        let handle = n.handle();
+                        let held = self.dragging() == Some(id);
+                        c.fill(handle, rgb(if held { theme.pressed } else { theme.face }));
+                        c.bevel(handle, light, dark)
+                    }
+                    Kind::Split(_) if n.has_bar() => {
+                        let held = self.dragging() == Some(id);
+                        c.fill(n.bar, rgb(if held { theme.pressed } else { theme.face }));
+                        c.bevel(n.bar, light, dark);
+                        // It is too narrow for a frame.
+                        if focused {
+                            c.fill(n.bar, rgb(theme.outline))
+                        }
+                    }
                     Kind::Dialog => c.bevel(r, light, dark),
                     _ => {}
                 }
-                if focused {
+                if focused && !n.has_bar() {
                     c.outline(r, rgb(theme.outline))
                 }
                 Ok(())
             })?;
+        }
+        // The frame of an area goes on top of what is in it.
+        if active
+            && let Some(id) = self.focus
+            && let n = &self.nodes[&id]
+            && n.kind == Kind::Scroll
+        {
+            c.outline(self.frame(id), rgb(theme.outline))
         }
         self.texts.borrow_mut().end_paint();
         Ok(())

@@ -5,6 +5,7 @@ mod drag;
 #[cfg(test)]
 mod menu_input;
 use super::*;
+use sumi_ui::Step;
 
 type Observer = Box<dyn FnMut(&sumi::lifecycle::Event<()>)>;
 
@@ -340,11 +341,38 @@ impl Scene {
             }
             return;
         }
-        match code {
-            0x2b => {
+        // Several keys may come before the next picture.
+        if self.place().is_err() {
+            return;
+        }
+        let focus = self.focused().map(|id| (id, self.controls.views[&id].kind));
+        match (code, focus) {
+            (0x2b, _) => {
                 self.tree.traverse(shift);
             }
-            0x28 | 0x2c if !repeat => {
+            (0x50 | 0x4f | 0x4a | 0x4d, Some((id, Kind::Split(_)))) => {
+                self.tree.step_split(match code {
+                    0x50 => Direction::Left,
+                    0x4f => Direction::Right,
+                    0x4a => Direction::Home,
+                    _ => Direction::End,
+                });
+                self.store_share(id)
+            }
+            (0x4b, _) => drop(self.tree.step(Step::Pages(-1))),
+            (0x4e, _) => drop(self.tree.step(Step::Pages(1))),
+            // Fields, lists and menus have a use of their own for the others.
+            (0x4a | 0x4d | 0x51 | 0x52, Some((_, kind)))
+                if !matches!(kind, Kind::Field | Kind::Secret | Kind::List | Kind::Menu) =>
+            {
+                self.tree.step(match code {
+                    0x4a => Step::Home,
+                    0x4d => Step::End,
+                    0x51 => Step::Lines(1),
+                    _ => Step::Lines(-1),
+                });
+            }
+            (0x28 | 0x2c, _) if !repeat => {
                 if self
                     .focused()
                     .is_some_and(|id| self.controls.views[&id].kind == Kind::MenuItem)
@@ -357,7 +385,7 @@ impl Scene {
                     action()
                 }
             }
-            0x52 | 0x51 => {
+            (0x52 | 0x51, _) => {
                 if let Some(id) = self.focused()
                     && let Some(row) = self.tree.choose(code == 0x52)
                     && let Some(selection) = &self.controls.views[&id].selected
@@ -1706,7 +1734,9 @@ impl Scene {
         events: Vec<sumi_proto::window::LocalInput>,
         edits: Vec<sumi_proto::window::Edit>,
     ) -> Result<()> {
-        use sumi_proto::window::{BUTTON, COMMIT_TEXT, KEY, MOTION, PREEDIT};
+        use sumi_proto::window::{BUTTON, COMMIT_TEXT, KEY, MOTION, PREEDIT, SCROLL};
+        // As in the terminal.
+        const WHEEL_LINES: i32 = 3;
         let mut edits = edits.into_iter().peekable();
         for (i, e) in events.into_iter().enumerate() {
             if let Some(edit) = edits.next_if(|edit| usize::from(edit.index) == i) {
@@ -1737,7 +1767,10 @@ impl Scene {
             match (e.kind, e.position) {
                 (KEY, _) if e.value > 0 => self.key(e.code, e.mods, e.value != 1),
                 (BUTTON, Some((x, y))) if matches!(e.code, 1 | 2) => {
-                    self.pointer(x, y, e.code == 2, e.value != 0)?
+                    self.pointer_with(x, y, e.code == 2, e.value != 0, e.mods)?
+                }
+                (MOTION, Some((x, y))) if e.code == SCROLL => {
+                    self.wheel(x, y, e.value.saturating_mul(WHEEL_LINES))?
                 }
                 (MOTION, Some((x, y))) => self.motion(x, y),
                 _ => (),
@@ -1779,6 +1812,57 @@ fn batched_text_precedes_the_next_control_key() {
     });
     scene.dispatch_input(events.into(), edits.into()).unwrap();
     assert_eq!(&*text.borrow(), "y|z");
+}
+
+#[test]
+fn the_wheel_reaches_the_scene() {
+    use sumi_proto::window::{BUTTON, LocalInput, MOTION, SCROLL};
+    let clicked = Rc::new(Cell::new(None));
+    let last = clicked.clone();
+    let mut scene = Scene::new(move |_| {
+        let row = |i: u64| {
+            let last = last.clone();
+            Button::new(format!("Row {i}"), move || last.set(Some(i))).key(i)
+        };
+        Scroll::new((1..=50).map(row).collect::<Vec<_>>()).key(100)
+    });
+    scene.update(300, 200, 1).unwrap();
+    let event = |kind, code, value| LocalInput {
+        time_ns: 1,
+        kind,
+        code,
+        value,
+        mods: 0,
+        position: Some((20, 100)),
+    };
+    let wheel = |value| event(MOTION, SCROLL, value);
+    let y = |scene: &Scene| {
+        let first = scene.id(1).unwrap();
+        -scene.tree.local_point(first, 0, 0).unwrap().1
+    };
+    // One turn is three lines, and a line is a text with the space after it.
+    scene.dispatch_input(vec![wheel(1)], vec![]).unwrap();
+    assert!(scene.update(300, 200, 1).unwrap());
+    let turn = y(&scene);
+    assert!((-75..-45).contains(&turn), "{turn}");
+    // Turns and a click may come at once, and the click means the row that is there by then.
+    let press = [event(BUTTON, 1, 1), event(BUTTON, 1, 0)];
+    let events = [wheel(1), wheel(2)].into_iter().chain(press);
+    scene.dispatch_input(events.collect(), vec![]).unwrap();
+    scene.update(300, 200, 1).unwrap();
+    assert_eq!(y(&scene), 4 * turn);
+    let row = clicked.get().unwrap();
+    let r = scene.tree.bounds(scene.id(row).unwrap()).unwrap();
+    assert!((r.y..r.y + r.h as i32).contains(&100), "{row} at {r:?}");
+    // Up, and at the top there is nothing to draw again.
+    scene.dispatch_input(vec![wheel(-9)], vec![]).unwrap();
+    assert!(scene.update(300, 200, 1).unwrap());
+    assert_eq!(y(&scene), 0);
+    scene.dispatch_input(vec![wheel(-1)], vec![]).unwrap();
+    assert!(!scene.update(300, 200, 1).unwrap());
+    scene.dispatch_input(vec![wheel(i32::MAX)], vec![]).unwrap();
+    scene.update(300, 200, 1).unwrap();
+    assert!(scene.tree.bounds(scene.id(50).unwrap()).unwrap().h > 0);
 }
 
 // Match windowd's last gesture-producing press. A repeat alone invalidates

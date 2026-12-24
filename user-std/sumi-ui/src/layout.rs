@@ -1,4 +1,4 @@
-use super::{texts::Style, *};
+use super::{scrollbar::BAR, texts::Style, *};
 use sumi_gfx::text::Face;
 
 /// Everything outside the tree that sizes and places follow from.
@@ -8,7 +8,13 @@ pub(super) struct Basis {
     gap: u32,
     rtl: bool,
 }
-fn clip(parent: Rect, r: Rect) -> Rect {
+impl Basis {
+    /// A line of text with the space to the next one.
+    fn line(&self) -> u32 {
+        self.style.line_height() + self.gap
+    }
+}
+pub(super) fn clip(parent: Rect, r: Rect) -> Rect {
     let end = |at: i32, size: u32| i64::from(at) + i64::from(size);
     let (x, y) = (r.x.max(parent.x), r.y.max(parent.y));
     let right = end(r.x, r.w).min(end(parent.x, parent.w)) - i64::from(x);
@@ -51,16 +57,22 @@ fn total(items: &[u32], gap: u32) -> u32 {
         .iter()
         .fold(gaps, |sum, &item| sum.saturating_add(item))
 }
-struct Tracks {
+pub(super) struct Tracks {
     /// The visible children, with their place among all.
     ids: Vec<(usize, Id)>,
-    cols: Vec<u32>,
+    pub(super) cols: Vec<u32>,
     rows: Vec<u32>,
     cx: Vec<u32>,
     cy: Vec<u32>,
 }
 impl Tree {
-    fn tracks(&self, id: Id) -> Tracks {
+    pub(super) fn line(&self) -> u32 {
+        self.basis.map_or(1, |basis| basis.line())
+    }
+    pub(super) fn rtl(&self) -> bool {
+        self.basis.is_some_and(|basis| basis.rtl)
+    }
+    pub(super) fn tracks(&self, id: Id) -> Tracks {
         let n = &self.nodes[&id];
         let children = n.children.iter().map(|i| &self.nodes[i]).enumerate();
         let shown: Vec<_> = children.filter(|(_, child)| child.visible).collect();
@@ -172,6 +184,8 @@ impl Tree {
         self.needs_layout = false;
         // Geometry changes invalidate a press, not an active composition.
         self.pressed = None;
+        // An area that shows all it has takes no focus.
+        self.focus = self.focus.filter(|id| self.nodes[id].focusable());
         Ok(())
     }
     /// Clear the places in a hidden branch.
@@ -183,6 +197,8 @@ impl Tree {
         n.state = State::Hidden;
         n.rect = EMPTY;
         n.clip = EMPTY;
+        n.bar = EMPTY;
+        n.overflow = 0;
         for i in 0..n.children.len() {
             self.hide(self.nodes[&id].children[i])
         }
@@ -207,13 +223,19 @@ impl Tree {
         if n.state == State::Placed && n.rect == r && n.clip == area {
             return seen;
         }
-        self.arranged += 1;
+        self.arranged = self.arranged.saturating_add(1);
         n.state = State::Placed;
         n.rect = r;
         n.clip = area;
         n.in_view = 0..0;
+        n.bar = EMPTY;
+        n.overflow = 0;
         if matches!(n.kind, Kind::Menu | Kind::List) {
-            n.reveal_row()
+            if n.loose {
+                n.scroll = n.scroll.min(n.last_first_row())
+            } else {
+                n.reveal_row()
+            }
         }
         let kind = n.kind;
         if !kind.container() {
@@ -233,6 +255,18 @@ impl Tree {
         if tracks.ids.is_empty() {
             return seen;
         }
+        let content = total(&tracks.rows, gap);
+        // The bar of a scroll area, and the room it leaves.
+        let (mut bar, mut r) = (EMPTY, r);
+        if kind == Kind::Scroll && content > r.h {
+            let w = BAR.min(r.w);
+            let left = i64::from(r.x);
+            let right = place(left + i64::from(r.w) - i64::from(w));
+            bar = Rect::new(if rtl { r.x } else { right }, r.y, w, r.h);
+            r.x = if rtl { place(left + i64::from(w)) } else { r.x };
+            r.w -= w;
+        }
+        let area = clip(area, r);
         if let Kind::Split(share) = kind
             && cols == 2
         {
@@ -241,6 +275,12 @@ impl Tree {
                 .min(avail.saturating_sub(tracks.cols[1]))
                 .max(tracks.cols[0]);
             tracks.cols[0] = first;
+            let x = if rtl {
+                i64::from(r.x) + i64::from(avail) - i64::from(first)
+            } else {
+                i64::from(r.x) + i64::from(first)
+            };
+            bar = Rect::new(place(x), r.y, gap.min(r.w), r.h);
             tracks.cols[1] = tracks.cols[1].max(avail.saturating_sub(first));
         } else {
             if cols == 1 {
@@ -253,7 +293,11 @@ impl Tree {
         }
         distribute(&mut tracks.rows, &tracks.cy, r.h, gap);
         let n = self.nodes.get_mut(&id).unwrap();
-        n.scroll = n.scroll.min(total(&tracks.rows, gap).saturating_sub(r.h));
+        n.bar = bar;
+        if kind == Kind::Scroll {
+            n.overflow = content.saturating_sub(r.h);
+            n.scroll = n.scroll.min(n.overflow)
+        }
         let mut y = i64::from(r.y) - i64::from(n.scroll);
         let mut in_view: Option<Range<usize>> = None;
         for (row, children) in tracks.ids.chunks(cols).enumerate() {

@@ -109,6 +109,7 @@ pub struct View {
     pub(crate) rows: Vec<(Id, String)>,
     pub(crate) selected: Option<Binding<Vec<Id>>>,
     pub(crate) tab: Option<Id>,
+    pub(crate) share: Option<Binding<u16>>,
 }
 impl View {
     /// On the root view, update the window caption. Omitting this modifier
@@ -156,6 +157,7 @@ impl View {
             rows: vec![],
             selected: None,
             tab: None,
+            share: None,
         }
     }
     pub fn default_button(mut self, value: bool) -> Self {
@@ -409,6 +411,17 @@ container!(Column, Kind::Column);
 container!(Row, Kind::Row);
 container!(Scroll, Kind::Scroll);
 container!(Split, Kind::Split(500));
+impl Split {
+    /// As `new`, but the app keeps how the room is divided, in thousandths for the first part.
+    /// It changes while the divider is dragged, and setting it moves the divider.
+    /// `new` starts with halves, and remembers where the divider was dragged to.
+    pub fn at(children: impl Children, share: Binding<u16>) -> View {
+        // The kind stays the same for each share, as the elements are matched by it.
+        let mut v = Self::new(children);
+        v.share = Some(share);
+        v
+    }
+}
 container!(Dialog, Kind::Dialog);
 pub struct Text;
 pub struct TextEditor;

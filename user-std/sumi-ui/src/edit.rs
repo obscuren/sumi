@@ -1,5 +1,5 @@
 use super::*;
-use std::ops::Range;
+use std::{mem::discriminant, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 const LIMIT: usize = 4096;
 pub enum Direction {
@@ -212,6 +212,7 @@ impl Tree {
         }
         n.field.apply(e)?;
         self.mark(self.nodes[&id].clip);
+        self.reveal(id);
         Ok(())
     }
 }
@@ -220,9 +221,18 @@ impl Tree {
     /// Transfer only compatible state to a fresh validated tree. The owner
     /// allocates monotonically increasing IDs across all revisions.
     pub fn retain_controls(&mut self, old: &Self) {
+        let mut drag = None;
         for (&id, n) in &mut self.nodes {
-            if let Some(prev) = old.nodes.get(&id).filter(|p| p.kind == n.kind) {
+            // A split with another share is still the same one.
+            let alike = |p: &&Node| discriminant(&p.kind) == discriminant(&n.kind);
+            if let Some(prev) = old.nodes.get(&id).filter(alike) {
                 n.scroll = prev.scroll;
+                n.loose = prev.loose;
+                // The next layout sets it. Until then it tells whether this takes the focus.
+                n.bar = prev.bar;
+                if old.dragging() == Some(id) {
+                    drag = old.drag
+                }
                 n.chosen = prev.chosen.filter(|k| n.rows.iter().any(|r| r.0 == *k));
                 if n.field.text == prev.field.text {
                     n.field = prev.field.clone();
@@ -235,6 +245,7 @@ impl Tree {
         self.focus = old
             .focus
             .filter(|id| self.active(*id) && self.nodes[id].focusable());
+        self.drag = drag.filter(|drag| self.active(drag.id));
     }
     /// Reconcile a keyed password control within the same document. No
     /// value is exposed to the general binding, history or clipboard APIs.

@@ -18,6 +18,11 @@ impl Style {
             scale,
         }
     }
+    /// Every text of a face is equally high.
+    pub fn line_height(self) -> u32 {
+        text::layout("M", Face::Ui, self.ui, self.scale)
+            .map_or(0, |line| line.height().div_ceil(self.scale.into()))
+    }
 }
 #[derive(Default)]
 struct Known {
@@ -35,7 +40,7 @@ pub(super) struct Texts {
     style: Style,
     ui: Known,
     mono: Known,
-    drawn: Vec<Rc<str>>,
+    pub(super) drawn: Vec<Rc<str>>,
     measured: u32,
 }
 impl Texts {
@@ -81,7 +86,7 @@ impl Texts {
             h: line.height(),
         };
         known.sizes.insert(text.clone(), size);
-        self.measured += 1;
+        self.measured = self.measured.saturating_add(1);
         Ok(size)
     }
     /// Forget the sizes of texts that no element and no line holds any more.
@@ -120,7 +125,7 @@ impl Texts {
             (key.unwrap_or_else(|| text.into()), Rc::new(line))
         };
         known.lines.insert(key, line.clone());
-        self.measured += u32::from(new);
+        self.measured = self.measured.saturating_add(new.into());
         Ok(line)
     }
     /// As `line`, for a text that is drawn and not only measured.
@@ -135,12 +140,15 @@ impl Texts {
     }
 }
 impl Tree {
-    /// Take over what `old` knows, before the first layout. An element with the same content
-    /// keeps its size, and also its place if that comes out the same. `old` stays usable, in case
-    /// this tree cannot be laid out. It only has to measure texts again.
+    /// Take over what `old` knows. An element with the same content keeps its size, and also its
+    /// place if that comes out the same. `old` stays usable, in case this tree cannot be laid out.
+    /// It only has to measure texts again.
+    ///
+    /// This comes after `retain_controls`, which brings the scroll positions that are compared
+    /// here, and before the first layout. The other way round, old places would stay.
     pub fn adopt(&mut self, old: &mut Tree) {
         self.texts = mem::take(&mut old.texts);
-        self.arranged += mem::take(&mut old.arranged);
+        self.arranged = self.arranged.saturating_add(mem::take(&mut old.arranged));
         self.basis = old.basis;
         let mut changed = Vec::new();
         for (&id, n) in &mut self.nodes {
@@ -152,6 +160,8 @@ impl Tree {
                     n.rect = prev.rect;
                     n.clip = prev.clip;
                     n.in_view = prev.in_view.clone();
+                    n.bar = prev.bar;
+                    n.overflow = prev.overflow;
                     // The texts are equal, and the old ones are the copies that are kept.
                     mem::swap(&mut n.label, &mut prev.label);
                     mem::swap(&mut n.rows, &mut prev.rows);

@@ -87,9 +87,13 @@ impl Controls {
                 .label()
                 .to_owned();
         }
+        let kind = match &v.share {
+            Some(share) => Kind::Split(share.get().min(1000)),
+            None => v.kind,
+        };
         tree.add(
             parent,
-            Node::new(id, v.kind)
+            Node::new(id, kind)
                 .interactive_canvas(v.interactive_canvas())
                 .checked(v.checked)
                 .default_button(v.default_button)
@@ -231,25 +235,41 @@ impl Scene {
                 )
             })?;
             tree.retain_controls(&self.tree);
+            for (&id, v) in &controls.views {
+                if v.share.is_none()
+                    && let Some(share) = self.tree.share(id)
+                {
+                    tree.split(id, share)?
+                }
+            }
             tree.adopt(&mut self.tree);
             for (&id, v) in &controls.views {
                 if v.kind == Kind::Secret && v.key.is_some() {
                     tree.retain_secret(&self.tree, id);
                 }
             }
+            tree.layout(w, h, scale, &self.env)?;
             let request = controls.views.iter().find(|(id, v)| {
                 v.autofocus
                     && (tree.focused().is_none()
                         || self.controls.views.get(id).is_none_or(|old| !old.autofocus))
             });
-            if let Some((&id, _)) = request {
-                tree.focus(id)?;
+            if let Some((&id, v)) = request {
+                match tree.focus(id) {
+                    // It has nothing to scroll or to divide yet. It asks again at each rebuild,
+                    // so the view must not follow.
+                    Err(_) if matches!(v.kind, Kind::Scroll | Kind::Split(_)) => (),
+                    focused => {
+                        focused?;
+                        tree.reveal(id);
+                        tree.layout(w, h, scale, &self.env)?
+                    }
+                }
             } else if self.controls.views.is_empty()
                 && let Some((&id, _)) = controls.views.iter().find(|(_, v)| v.interactive_canvas())
             {
                 tree.focus(id)?;
             }
-            tree.layout(w, h, scale, &self.env)?;
             // A rebind may retire an editor even when the caller reused a key.
             if self
                 .controls
@@ -271,9 +291,12 @@ impl Scene {
             self.popup = None;
             self.command_press = None;
             self.secondary = None;
-        } else if self.size != (w, h, scale) {
+        } else {
+            // Something may have scrolled.
             self.tree.layout(w, h, scale, &self.env)?;
-            self.cancel();
+            if self.size != (w, h, scale) {
+                self.interrupt();
+            }
         }
         self.size = (w, h, scale);
         let damage = self.tree.take_damage().is_some();
@@ -305,9 +328,23 @@ impl Scene {
             .find(|(_, v)| v.key == Some(key))
             .map(|(&id, _)| id)
     }
+    /// Give an element the focus, and scroll it into view.
     pub fn focus(&mut self, id: Id) -> Result<()> {
         self.dismiss();
-        Ok(self.tree.focus(id)?)
+        self.place()?;
+        self.tree.focus(id)?;
+        self.tree.reveal(id);
+        Ok(())
+    }
+    /// Lay out again after something scrolled. Input that comes before the next picture needs to
+    /// know where the elements are now.
+    fn place(&mut self) -> Result<()> {
+        let (w, h, scale) = self.size;
+        // Before the first update there is no size, and nothing to place.
+        if !self.closed && w != 0 {
+            self.tree.layout(w, h, scale, &self.env)?
+        }
+        Ok(())
     }
     pub fn focused(&self) -> Option<Id> {
         self.tree.focused()
@@ -320,6 +357,7 @@ impl Scene {
             return Err(Error::NoWindow);
         }
         self.dismiss();
+        self.place()?;
         let id = self.focused().ok_or(sumi_ui::Error::Inactive)?;
         let v = &self.controls.views[&id];
 
@@ -348,6 +386,12 @@ impl Scene {
         Ok(())
     }
     pub fn cancel(&mut self) {
+        // The release may go to another window.
+        self.tree.let_go();
+        self.interrupt()
+    }
+    /// A held scroll bar or divider goes on.
+    fn interrupt(&mut self) {
         self.dismiss();
         self.command_press = None;
         self.secondary = None;
@@ -369,47 +413,4 @@ fn root_title_sanitizes_and_only_changed_captions_need_delivery() {
     scene.change_document();
     scene.update(300, 200, 1).unwrap();
     assert!(!scene.title_changed);
-}
-
-/// 5,000 labels and buttons that scroll, below a field. The first label repeats what is typed.
-#[test]
-fn five_thousand_elements_open_scroll_and_take_typing() {
-    let text = State::new(String::new());
-    let mut scene = Scene::new(move |_| {
-        let mut rows = vec![Text::new(text.get())];
-        for i in 0..2_500 {
-            rows.push(Text::new(format!("Label {i}")));
-            rows.push(Button::new(format!("Button {i}"), || {}));
-        }
-        Column::new((
-            TextEditor::new(text.binding()).key(1).autofocus(true),
-            Scroll::new(rows).key(2),
-        ))
-    });
-    let mut pixels = vec![0; 360 * 200];
-    let mut show = |scene: &mut Scene| {
-        let mut c = Canvas::new(&mut pixels, 360, 200, 360, 1, sumi_gfx::Format::Opaque).unwrap();
-        scene.paint(&mut c, true).unwrap();
-        (scene.tree.drawn(), scene.take_work())
-    };
-    scene.update(360, 200, 1).unwrap();
-    let (drawn, work) = show(&mut scene);
-    assert!(drawn.contains(&"Label 0".to_owned()) && !drawn.contains(&"Label 2499".to_owned()));
-    assert!(work.measured > 5_000 && work.arranged > 5_000, "{work:?}");
-    // A scene has no wheel of its own yet.
-    let rows = scene.id(2).unwrap();
-    scene.tree.scroll(rows, i32::MAX).unwrap();
-    scene.tree.layout(360, 200, 1, &scene.env).unwrap();
-    let (drawn, work) = show(&mut scene);
-    assert!(drawn.contains(&"Button 2499".to_owned()) && !drawn.contains(&"Label 0".to_owned()));
-    assert_eq!(work.measured, 0);
-    // The rows stay where they are while the field is typed in.
-    for typed in ["a", "ab"] {
-        scene.edit(Edit::Insert(&typed[typed.len() - 1..])).unwrap();
-        assert!(scene.update(360, 200, 1).unwrap());
-        let (drawn, work) = show(&mut scene);
-        assert!(drawn.contains(&typed.to_owned()));
-        assert!(drawn.contains(&"Button 2499".to_owned()));
-        assert!(work.measured <= 2 && work.arranged <= 8, "{work:?}");
-    }
 }

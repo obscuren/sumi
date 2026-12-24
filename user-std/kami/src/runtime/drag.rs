@@ -56,6 +56,10 @@ pub(super) struct Source {
 }
 impl Source {
     pub(super) fn press(scene: &Scene, x: i32, y: i32) -> Option<Self> {
+        // The scene gives such a press to the bar or divider, and the text stays.
+        if scene.tree.on_bar(x, y) {
+            return None;
+        }
         let id = scene.tree.hit(x, y)?;
         let target = Target::new(scene, id)?;
         let view = &scene.controls.views[&id];
@@ -140,6 +144,38 @@ fn removal_is_bound_to_the_same_movable_range_and_window() {
     assert_eq!(rev.get(), 2);
     Source::press(&scene, 45, 10).unwrap().moved(&mut scene);
     assert_eq!(rev.get(), 0);
+}
+
+#[test]
+fn a_press_that_takes_a_divider_starts_no_text_drag() {
+    let removed = Rc::new(Cell::new(0));
+    let count = removed.clone();
+    let mut scene = Scene::new(move |_| {
+        let count = count.clone();
+        Split::new((
+            Text::new("list"),
+            Drawing::new("source", |_, _| {}).key(1).on_text_drag(
+                |_, _| DragText::new(1, "x".into(), DragOperation::Move, false),
+                move |_| count.set(count.get() + 1),
+            ),
+        ))
+    });
+    scene.update(150, 90, 1).unwrap();
+    let id = scene.id(1).unwrap();
+    scene.focus(id).unwrap();
+    let r = scene.tree.bounds(id).unwrap();
+    // The runtime asks for a text drag before the scene gets the press.
+    for x in r.x..r.x + r.w as i32 {
+        let source = Source::press(&scene, x, 10);
+        scene.pointer(x, 10, false, true).unwrap();
+        assert_eq!(source.is_none(), scene.tree.dragging().is_some(), "{x}");
+        assert_eq!(source.is_none(), x < r.x + 4, "{x}");
+        scene.pointer(x, 10, false, false).unwrap();
+        if x == r.x + 4 {
+            source.unwrap().moved(&mut scene);
+        }
+    }
+    assert_eq!(removed.get(), 1);
 }
 
 #[test]

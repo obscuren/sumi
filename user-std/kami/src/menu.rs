@@ -535,6 +535,7 @@ impl Scene {
             return false;
         }
         self.tree.reset();
+        self.tree.let_go();
         self.command_press = None;
         self.secondary = None;
         self.popup = Some(Popup {
@@ -549,6 +550,9 @@ impl Scene {
         true
     }
     pub fn keyboard_menu(&mut self) -> bool {
+        if self.place().is_err() {
+            return false;
+        }
         let Some(id) = self.focused() else {
             return false;
         };
@@ -667,17 +671,66 @@ impl Scene {
 }
 impl Scene {
     pub fn motion(&mut self, x: i32, y: i32) {
+        if let Some(id) = self.tree.dragging() {
+            if self.place().is_ok() {
+                self.tree.drag(x, y);
+                self.store_share(id)
+            }
+            return;
+        }
         if let Some((_, a, b)) = self.secondary
             && (a.abs_diff(x) > 4 || b.abs_diff(y) > 4)
         {
             self.secondary = None
         }
     }
+    /// Tell the app how its split is divided now.
+    pub(super) fn store_share(&self, id: Id) {
+        if let Some(share) = self.controls.views.get(&id).and_then(|v| v.share.as_ref())
+            && let Some(now) = self.tree.share(id)
+        {
+            share.set(now)
+        }
+    }
+    /// Turn the wheel at a point, down for positive lines. The innermost element there that can
+    /// still move takes it.
+    pub fn wheel(&mut self, x: i32, y: i32, lines: i32) -> Result<()> {
+        // An open menu has the pointer.
+        if self.closed || self.popup.is_some() {
+            return Ok(());
+        }
+        self.place()?;
+        self.tree.wheel(x, y, lines);
+        Ok(())
+    }
     pub fn pointer(&mut self, x: i32, y: i32, secondary: bool, down: bool) -> Result<()> {
+        self.pointer_with(x, y, secondary, down, 0)
+    }
+    /// A button went down or up. `mods` are the modifier keys held meanwhile, for elements where
+    /// a click with one of them means something else. None has such a click yet.
+    pub fn pointer_with(
+        &mut self,
+        x: i32,
+        y: i32,
+        secondary: bool,
+        down: bool,
+        _mods: u16,
+    ) -> Result<()> {
         if self.closed {
             return Ok(());
         }
+        if down && !secondary {
+            // If a bar is still held, its release was lost.
+            self.tree.let_go();
+        }
         self.motion(x, y);
+        if self.tree.dragging().is_some() {
+            if !secondary {
+                self.tree.release(x, y);
+            }
+            return Ok(());
+        }
+        self.place()?;
         if let Some(p) = &mut self.popup {
             let hit = p.hit(x, y);
             if down && hit.is_none() {
@@ -771,6 +824,9 @@ impl Scene {
         } else if down {
             self.secondary = None;
             self.command_press = None;
+            if self.tree.press_bar(x, y) {
+                return Ok(());
+            }
             if let Some(button) = self.tree.hit(x, y)
                 && let Some(view) = self.controls.views.get(&button)
                 && (view.bar || view.toolbar.is_some())

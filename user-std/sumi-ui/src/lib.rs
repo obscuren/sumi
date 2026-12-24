@@ -12,9 +12,11 @@ pub mod command;
 mod edit;
 mod layout;
 mod paint;
+mod scrollbar;
 pub mod semantics;
 mod texts;
 pub use edit::{Direction, Edit};
+pub use scrollbar::Step;
 #[cfg(test)]
 mod tests;
 pub type Id = u64;
@@ -154,6 +156,12 @@ pub struct Node {
     chosen: Option<Id>,
     highlighted: Option<BTreeSet<Id>>,
     line_height: u32,
+    /// The scroll bar of an area or the divider of a split, if there is one.
+    bar: Rect,
+    /// How much of a scroll area's content does not fit, which is how far it can scroll.
+    overflow: u32,
+    /// The wheel moved the rows of this list, so they do not follow the chosen one.
+    loose: bool,
 }
 const EMPTY: Rect = Rect::new(0, 0, 0, 0);
 impl Node {
@@ -185,6 +193,9 @@ impl Node {
             chosen: None,
             highlighted: None,
             line_height: 1,
+            bar: EMPTY,
+            overflow: 0,
+            loose: false,
         }
     }
     /// Opt a custom-painted input control into keyboard focus and traversal.
@@ -193,7 +204,11 @@ impl Node {
         self
     }
     fn focusable(&self) -> bool {
-        self.interactive_canvas || self.kind.focusable()
+        self.interactive_canvas || self.kind.focusable() || self.has_bar()
+    }
+    /// Only a scroll area with more than fits and a split with two parts have one.
+    fn has_bar(&self) -> bool {
+        self.bar.w > 0 && self.bar.h > 0
     }
     pub fn label(mut self, text: &str) -> Self {
         self.label = text.into();
@@ -235,6 +250,7 @@ impl Node {
             && self.padding == old.padding
             && self.grow == old.grow
             && self.scroll == old.scroll
+            && self.loose == old.loose
             && self.chosen == old.chosen
             && self.children == old.children
             && self.label == old.label
@@ -265,6 +281,8 @@ pub struct Tree {
     used: BTreeSet<Id>,
     focus: Option<Id>,
     pressed: Option<Id>,
+    /// Not in `pressed`, which a layout clears.
+    drag: Option<scrollbar::Drag>,
     modal: Option<Id>,
     dirty: Option<Rect>,
     viewport: Rect,
@@ -296,6 +314,7 @@ impl Tree {
             used: BTreeSet::from([root]),
             focus: None,
             pressed: None,
+            drag: None,
             modal: None,
             dirty: None,
             viewport: EMPTY,
@@ -409,6 +428,9 @@ impl Tree {
             if self.focus == Some(i) {
                 self.focus = None
             }
+            if self.dragging() == Some(i) {
+                self.drag = None
+            }
         }
         self.invalidate(p);
         Ok(())
@@ -438,6 +460,9 @@ impl Tree {
         if self.focus.is_some_and(|id| !self.active(id)) {
             self.focus = None
         }
+        if self.dragging().is_some_and(|id| !self.active(id)) {
+            self.drag = None
+        }
         self.pressed = None;
     }
     pub fn show(&mut self, id: Id, visible: bool) -> Result<(), Error> {
@@ -449,7 +474,7 @@ impl Tree {
     pub fn enable(&mut self, id: Id, enabled: bool) -> Result<(), Error> {
         self.nodes.get_mut(&id).ok_or(Error::Identity)?.enabled = enabled;
         self.reconcile();
-        self.mark(self.nodes[&id].clip);
+        self.mark(self.frame(id));
         Ok(())
     }
     pub fn modal(&mut self, dialog: Option<Id>) -> Result<(), Error> {
@@ -474,15 +499,20 @@ impl Tree {
             self.reset();
         }
         if let Some(old) = self.focus.replace(id) {
-            self.mark(self.nodes[&old].clip)
+            self.mark(self.frame(old))
         }
-        self.mark(self.nodes[&id].clip);
+        self.mark(self.frame(id));
         Ok(())
     }
+    /// Move the focus to the next element that takes it, and scroll that into view.
     pub fn traverse(&mut self, back: bool) -> Option<Id> {
         let top = self.modal.unwrap_or(self.root);
         let mut next = None;
         let mut cursor = self.focus;
+        // A scroll area or split comes before what is in it.
+        if !back && let Some(id) = cursor {
+            next = self.stop(&self.nodes[&id].children, back)
+        }
         // Look beside the focus, then beside each group around it.
         while next.is_none()
             && let Some(id) = cursor.filter(|id| *id != top)
@@ -492,6 +522,7 @@ impl Tree {
             let at = group.iter().position(|i| *i == id)?;
             next = if back {
                 self.stop(&group[..at], back)
+                    .or(self.nodes[&parent].focusable().then_some(parent))
             } else {
                 self.stop(&group[at + 1..], back)
             };
@@ -499,18 +530,20 @@ impl Tree {
         }
         let id = next.or_else(|| self.stop(&[top], back))?;
         self.focus(id).ok()?;
+        self.reveal(id);
         Some(id)
     }
     /// The first element in these branches, or the last if `back`, that takes the focus.
     fn stop(&self, ids: &[Id], back: bool) -> Option<Id> {
         let find = |&id: &Id| {
             let n = self.visit(id);
+            let own = n.focusable().then_some(id);
             if !n.enabled || !n.visible {
                 None
-            } else if n.focusable() {
-                Some(id)
+            } else if back {
+                self.stop(&n.children, back).or(own)
             } else {
-                self.stop(&n.children, back)
+                own.or_else(|| self.stop(&n.children, back))
             }
         };
         if back {
@@ -520,6 +553,10 @@ impl Tree {
         }
     }
     pub fn hit(&self, x: i32, y: i32) -> Option<Id> {
+        self.under(x, y).filter(|id| self.active(*id))
+    }
+    /// The innermost element at a point, also if it is disabled.
+    fn under(&self, x: i32, y: i32) -> Option<Id> {
         if self.needs_layout {
             return None;
         }
@@ -529,24 +566,34 @@ impl Tree {
         while let Some(&child) = self.nodes[&id].shown().iter().rev().find(|i| holds(i)) {
             id = child
         }
-        self.active(id).then_some(id)
+        Some(id)
     }
     pub fn press(&mut self, x: i32, y: i32) {
+        if self.press_bar(x, y) {
+            return;
+        }
         self.reset();
-        if let Some(id) = self.hit(x, y)
-            && self.focus(id).is_ok()
-        {
+        let Some(mut id) = self.hit(x, y) else { return };
+        if !self.nodes[&id].focusable() {
+            // A click on a text in a scroll area is for the area.
+            let mut around = std::iter::successors(Some(id), |id| self.nodes[id].parent);
+            let area = |i: &Id| self.nodes[i].kind == Kind::Scroll && self.nodes[i].has_bar();
+            id = around.find(area).unwrap_or(id)
+        }
+        if self.focus(id).is_ok() {
             self.pressed = Some(id);
             let n = self.nodes.get_mut(&id).unwrap();
             if matches!(n.kind, Kind::Menu | Kind::List) {
                 let row = (y - n.rect.y) as usize / n.line_height as usize + n.first_row();
                 n.chosen = n.rows.get(row).map(|p| p.0);
+                n.loose = false;
                 // The next layout moves the row into view if it was cut off.
                 self.stale(id)
             }
         }
     }
     pub fn release(&mut self, x: i32, y: i32) -> Option<Id> {
+        self.let_go();
         let old = self.pressed?;
         self.reset();
         if self.hit(x, y) != Some(old) {
