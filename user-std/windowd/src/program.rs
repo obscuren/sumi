@@ -299,6 +299,9 @@ fn run(
     }
     wait_async(active.end, SIG_PEER_CLOSED | SIG_READABLE, port, SEAT)?;
     loop {
+        for note in desk.drag_notes() {
+            let _ = debug_format(log, format_args!("{note}"));
+        }
         let Attachment {
             ref layout,
             count,
@@ -340,6 +343,7 @@ fn run(
                 until
             },
         );
+        desk.drag_clock(sumi_rt::clock_get());
         #[cfg(feature = "desktop-tests")]
         diagnostics.wake();
         match wake {

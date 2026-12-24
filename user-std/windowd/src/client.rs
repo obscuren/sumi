@@ -437,12 +437,13 @@ impl Client {
     ) -> Result<(), Status> {
         use sumi_proto::window::admission::Purpose;
         let s = self.live.as_mut().ok_or(sumi_proto::UNAVAILABLE)?;
-        if matches!(q.purpose, Purpose::Hover | Purpose::Drop | Purpose::Deliver)
-            && s.mapped
-            && !s.lost
-            && !desk.suspended
-        {
-            return desk.drag_target(s.state.id, q, clock_get());
+        if matches!(q.purpose, Purpose::Hover | Purpose::Drop | Purpose::Deliver) {
+            let now = clock_get();
+            if s.mapped && !s.lost && !desk.suspended {
+                return desk.drag_target(s.state.id, q, now);
+            }
+            desk.drag_refused(s.state.id, q, now);
+            return Err(sumi_proto::UNAVAILABLE);
         }
         if !s.focused || !s.mapped || s.lost || desk.suspended || !desk.focused(s.state.id) {
             return Err(sumi_proto::UNAVAILABLE);

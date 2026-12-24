@@ -61,6 +61,8 @@ pub fn mapping_len(layout: &AttachedDesktop) -> Option<u64> {
 pub struct Desk {
     grab: Grab,
     drag: Option<drag::Drag>,
+    drag_notes: Vec<drag::Note>,
+    drag_now: u64,
     pointer: pointer::Pointer,
     plane: plane::Plane,
     held: [u64; 4],
@@ -99,7 +101,7 @@ impl Desk {
             && self.presented.is_some_and(|s| s.layers.top().is_none())
     }
     pub fn reset_grab(&mut self) {
-        self.drag = None;
+        self.stop_drag();
         self.end_pick();
         self.pointer.reset();
         self.held = [0; 4];
@@ -173,7 +175,7 @@ impl Desk {
     }
     pub fn remove_surface(&mut self, id: u64) {
         if self.drag.is_some_and(|d| d.owns(id)) {
-            self.drag = None;
+            self.stop_drag();
         }
         if self.front() == Some(id) {
             self.reset_grab();
@@ -395,7 +397,7 @@ impl Desk {
                 self.grab = Grab::None;
                 if pressed && self.focused(*id) {
                     route.actions.push(Action::Focus(true));
-                    self.drag = None;
+                    self.stop_drag();
                     // Not a full reset: the bar may hold a press of its own.
                     self.pointer.mode = sumi_proto::window::FREE_POINTER;
                 }
@@ -427,11 +429,13 @@ impl Desk {
             if let Some(drag) = &mut self.drag {
                 match (e.kind, e.code, e.value) {
                     (BUTTON, 1, 0) if matches!(self.grab, Grab::Client(1)) => {
-                        if !drag.release(scene, e.time_ns) {
+                        if !drag.release(scene, e.time_ns, &mut self.drag_notes) {
                             self.drag = None;
                         }
                     }
-                    (BUTTON, _, _) | (sumi_proto::input::KEY, _, 1) => self.drag = None,
+                    (BUTTON, _, _) | (sumi_proto::input::KEY, _, 1) => {
+                        drag::stop(&mut self.drag, self.drag_now, &mut self.drag_notes)
+                    }
                     _ => {}
                 }
             }

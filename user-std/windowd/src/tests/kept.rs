@@ -1191,6 +1191,7 @@ enum Late {
 }
 #[test]
 fn a_late_frame_over_its_source_ends_a_drag_without_a_drop() {
+    use crate::drag::Note;
     use sumi_proto::window::admission::{Evidence, Purpose};
     let q = |purpose, epoch| Evidence {
         purpose,
@@ -1246,6 +1247,12 @@ fn a_late_frame_over_its_source_ends_a_drag_without_a_drop() {
         };
         assert_eq!(resets(&ended), [NEW], "{when:?}");
         assert_eq!(heard(&ended), 1, "{when:?}");
+        let logged = d.drag_notes();
+        if when == Late::BeforeMotion {
+            assert_eq!(logged, [], "no drop");
+        } else {
+            assert_eq!(logged, [Note::Released(true), Note::Stopped(0)], "{when:?}");
+        }
         // Not at once, and not when a frame shows the source again.
         for now in [10, T + LIMIT - 1] {
             assert!(

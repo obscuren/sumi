@@ -1,8 +1,10 @@
 use super::*;
 use crate::{
+    drag::Note,
     interaction::{Action, Routing},
     state::{Geometry, Image},
 };
+use sumi_proto::window::admission::{Evidence, Purpose};
 pub(super) fn mapped() -> (Desk, AttachedDesktop) {
     map_with_policy(false)
 }
@@ -50,7 +52,6 @@ const DOWN: (u16, u16, i32) = (BUTTON, 1, 1);
 const UP: (u16, u16, i32) = (BUTTON, 1, 0);
 #[test]
 fn drag_needs_a_live_source_grab_and_a_release_over_the_same_visible_target() {
-    use sumi_proto::window::admission::{Evidence, Purpose};
     for stop in 0..10 {
         let (mut d, l) = mapped();
         let mut g = Geometry::new((1024, 690), 160, 120).unwrap();
@@ -147,6 +148,246 @@ fn drag_needs_a_live_source_grab_and_a_release_over_the_same_visible_target() {
         );
         assert!(d.drag_target(11, q(Purpose::Deliver), 17).is_err());
     }
+}
+
+const MS: u64 = 1_000_000;
+/// The desktop's question for a drag from 9, whose press was the fourth.
+fn asks(purpose: Purpose) -> Evidence {
+    Evidence {
+        purpose,
+        epoch: 88,
+        serial: 4,
+    }
+}
+fn show(d: &mut Desk, l: &AttachedDesktop, surface: u64, x: u32) {
+    let mut geometry = Geometry::new((1024, 690), 160, 120).unwrap();
+    (geometry.content.x, geometry.content.y) = (x, 290);
+    let image = Image {
+        surface,
+        commit: 1,
+        geometry,
+    };
+    d.publish(l, image, "Title", vec![0; 160 * 120]).unwrap();
+}
+/// A drag over 11 or over 9 itself. The button is down.
+fn dragging(over: bool) -> (Desk, AttachedDesktop) {
+    dragging_since(9, over)
+}
+fn dragging_since(began: u64, over: bool) -> (Desk, AttachedDesktop) {
+    let (mut d, l) = mapped();
+    show(&mut d, &l, 11, 750);
+    assert!(d.raise(9));
+    let to = [
+        (REL, 0, -2000),
+        (REL, 1, -2000),
+        (REL, 0, 512),
+        (REL, 1, 345),
+    ];
+    run(&mut d, &l, &to);
+    run(&mut d, &l, &[DOWN]);
+    let press = Evidence {
+        purpose: Purpose::Drag,
+        epoch: 1,
+        serial: 4,
+    };
+    d.drag_start(9, 88, press, began).unwrap();
+    if over {
+        run(&mut d, &l, &[(REL, 0, 290)]);
+        d.drag_target(11, asks(Purpose::Hover), 11).unwrap();
+    }
+    // Nothing to say as long as the button is down.
+    assert_eq!(d.drag_notes(), []);
+    (d, l)
+}
+/// The same, dropped on 11 at 7 ns.
+fn dropped() -> (Desk, AttachedDesktop) {
+    let (mut d, l) = dragging(true);
+    run(&mut d, &l, &[UP]);
+    assert_eq!(d.drag_notes(), [Note::Released(true)]);
+    (d, l)
+}
+/// At `ms` after the release.
+fn ask(d: &mut Desk, id: u64, purpose: Purpose, ms: u64) -> bool {
+    let now = 7 + ms * MS;
+    d.drag_clock(now);
+    d.drag_target(id, asks(purpose), now).is_ok()
+}
+const KEY_DOWN: (u16, u16, i32) = (sumi_proto::input::KEY, 4, 1);
+
+#[test]
+fn a_drop_that_is_asked_for_in_time_is_logged_as_allowed_and_no_more() {
+    let (mut d, l) = dropped();
+    // appd asks each client in turn. Only the window of the drop counts.
+    assert!(!ask(&mut d, 9, Purpose::Drop, 399));
+    assert!(!ask(&mut d, 12, Purpose::Drop, 399));
+    assert_eq!(d.drag_notes(), []);
+    assert!(ask(&mut d, 11, Purpose::Drop, 400));
+    assert!(!ask(&mut d, 9, Purpose::Deliver, 401));
+    assert!(ask(&mut d, 11, Purpose::Deliver, 650));
+    assert_eq!(d.drag_notes(), [Note::Asked(400), Note::Allowed(650)]);
+    // It is over.
+    assert!(!ask(&mut d, 11, Purpose::Deliver, 651));
+    run(&mut d, &l, &[KEY_DOWN]);
+    d.drag_clock(9000 * MS);
+    d.reset_grab();
+    assert_eq!(d.drag_notes(), []);
+    // Not over a window that takes it.
+    let (mut d, l) = dragging(false);
+    run(&mut d, &l, &[UP]);
+    run(&mut d, &l, &[KEY_DOWN]);
+    assert_eq!(d.drag_notes(), [Note::Released(false)]);
+}
+
+#[test]
+fn a_drop_out_of_time_does_not_blame_what_comes_later() {
+    type Next = fn(&mut Desk, &AttachedDesktop);
+    let key: Next = |d, l| drop(run(d, l, &[KEY_DOWN]));
+    let click: Next = |d, l| drop(run(d, l, &[DOWN]));
+    let window: Next = |d, _| d.remove_surface(11);
+    let seat: Next = |d, _| d.state(state(2, false)).unwrap();
+    let nothing: Next = |_, _| ();
+    for next in [key, click, window, seat, nothing] {
+        // appd gave up after its question, and somebody types a minute later.
+        let (mut d, l) = dropped();
+        assert!(ask(&mut d, 11, Purpose::Drop, 300));
+        d.drag_clock(7 + 1999 * MS);
+        assert_eq!(d.drag_notes(), [Note::Asked(300)]);
+        d.drag_clock(7 + 60_000 * MS);
+        next(&mut d, &l);
+        assert!(!ask(&mut d, 11, Purpose::Deliver, 60_001));
+        assert_eq!(d.drag_notes(), [Note::Expired(60_000)]);
+    }
+    // The question itself comes too late, the first one or the second one, also
+    // if the time runs out between the wakeup and the answer.
+    for second in [false, true] {
+        for clock in [0, 2100] {
+            let (mut d, l) = dropped();
+            let mut purpose = Purpose::Drop;
+            if second {
+                assert!(ask(&mut d, 11, purpose, 1900));
+                assert_eq!(d.drag_notes(), [Note::Asked(1900)]);
+                purpose = Purpose::Deliver;
+            }
+            d.drag_clock(7 + clock * MS);
+            let late = d.drag_target(11, asks(purpose), 7 + 2100 * MS);
+            assert!(late.is_err());
+            run(&mut d, &l, &[KEY_DOWN]);
+            assert_eq!(d.drag_notes(), [Note::Expired(2100)]);
+        }
+    }
+}
+
+#[test]
+fn a_refused_drop_is_logged_once_and_only_for_its_own_window() {
+    for second in [false, true] {
+        let (mut d, l) = dropped();
+        let purpose = if second {
+            assert!(ask(&mut d, 11, Purpose::Drop, 100));
+            assert_eq!(d.drag_notes(), [Note::Asked(100)]);
+            Purpose::Deliver
+        } else {
+            Purpose::Drop
+        };
+        // A new window has the focus now. That does not end the drag.
+        show(&mut d, &l, 12, 100);
+        assert!(d.focused(12) && d.drag.is_some());
+        assert!(!ask(&mut d, 9, purpose, 299));
+        assert!(!ask(&mut d, 12, purpose, 299));
+        let other = Evidence {
+            serial: 5,
+            ..asks(purpose)
+        };
+        assert!(d.drag_target(11, other, 8).is_err());
+        d.drag_refused(11, asks(Purpose::Hover), 8);
+        assert_eq!(d.drag_notes(), []);
+        assert!(!ask(&mut d, 11, purpose, 300));
+        assert!(!ask(&mut d, 11, purpose, 301));
+        run(&mut d, &l, &[KEY_DOWN]);
+        assert_eq!(d.drag_notes(), [Note::Refused(300)]);
+    }
+    // While the button is down nothing is refused in the log.
+    let (mut d, _) = dragging(true);
+    assert!(!ask(&mut d, 11, Purpose::Drop, 1));
+    d.drag_refused(11, asks(Purpose::Drop), 12);
+    assert_eq!(d.drag_notes(), []);
+}
+
+#[test]
+fn what_stops_a_drop_in_time_is_logged_whichever_it_is() {
+    type Stop = fn(&mut Desk, &AttachedDesktop);
+    let stops: [(&str, Stop); 7] = [
+        ("key", |d, l| drop(run(d, l, &[KEY_DOWN]))),
+        ("click", |d, l| drop(run(d, l, &[DOWN]))),
+        ("source", |d, _| d.remove_surface(9)),
+        ("target", |d, _| d.remove_surface(11)),
+        ("raise", |d, _| assert!(d.raise(11))),
+        ("seat", |d, _| d.state(state(2, false)).unwrap()),
+        ("drag", |d, _| {
+            // Not without a click, which ends the one before. It would be told.
+            d.grab = Grab::Client(1);
+            let press = Evidence {
+                epoch: 1,
+                ..asks(Purpose::Drag)
+            };
+            d.drag_start(9, 88, press, 8).unwrap();
+        }),
+    ];
+    for (name, stop) in stops {
+        let (mut d, l) = dropped();
+        d.drag_clock(7 + 1200 * MS);
+        stop(&mut d, &l);
+        assert_eq!(d.drag_notes(), [Note::Stopped(1200)], "{name}");
+        // The same while the button is down is no drop.
+        let (mut d, l) = dragging(true);
+        d.drag_clock(7 + 1200 * MS);
+        stop(&mut d, &l);
+        assert_eq!(d.drag_notes(), [], "{name}");
+    }
+}
+
+#[test]
+fn a_button_held_too_long_is_not_logged_as_beside_a_window() {
+    for (at, expected) in [
+        (35_000 * MS - 1, Note::Released(true)),
+        (35_000 * MS, Note::Late(30_000)),
+    ] {
+        let (mut d, l) = dragging_since(5_000 * MS, true);
+        d.drag_clock(at);
+        assert_eq!(d.drag_notes(), []);
+        let mut up = batch(1, &[UP]);
+        up.input.events[0].time_ns = at;
+        d.input(&l, &up);
+        assert_eq!(d.drag_notes(), [expected]);
+        assert_eq!(d.drag.is_some(), expected == Note::Released(true));
+    }
+}
+
+#[test]
+fn the_lines_of_a_drop_are_fixed_words_and_numbers() {
+    let lines = [
+        Note::Released(true),
+        Note::Released(false),
+        Note::Late(1),
+        Note::Asked(2),
+        Note::Allowed(3),
+        Note::Refused(4),
+        Note::Expired(5),
+        Note::Stopped(6),
+    ]
+    .map(|n| n.to_string());
+    assert_eq!(
+        lines,
+        [
+            "drop: released over a window",
+            "drop: released where no window takes it",
+            "drop: released too late, 1 ms after the drag began",
+            "drop: the desktop asked which window gets it, seen after 2 ms",
+            "drop: windowd allowed the text after 3 ms",
+            "drop: windowd refused the text after 4 ms",
+            "drop: out of time, seen after 5 ms",
+            "drop: not allowed yet after 6 ms, then a key, a click or a change of the windows",
+        ]
+    );
 }
 
 #[test]
