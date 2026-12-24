@@ -17,6 +17,7 @@ sources:
   - user-std/sumi-ui/src/tests.rs
   - user-std/sumi-ui/src/tests/scrolling.rs
   - user-std/kami/src/lib.rs
+  - user-std/kami/src/menu.rs
   - user-std/kami/src/view.rs
   - user-std/kami/tests/views.rs
   - user-std/kami/examples/keypress.rs
@@ -169,6 +170,18 @@ One limit is left for the shape of the tree: 64 levels (`MAX_DEPTH`). Measuring,
 and painting call themselves for each level, and a deeper tree could use up the stack. One
 level is a column that Kami puts around everything, so an app has 63.
 
+### Texts from outside
+
+A label, or a row of a list, can be the name of a file or of a customer, and hold anything.
+`one_line` in `texts.rs` makes a text of it that can be drawn on one line, when the element gets
+it. Control characters and marks for the direction of text become `�`. Of more than 1,024 bytes
+the end is left out, with `…` in its place. Measuring, painting and describing all use that text.
+
+A list that may grow asks for the width of its longest row, but for no more than four times the
+height of a line. Then it gets its share of what is left. Otherwise one long name would push away
+what is beside the list (`a_long_row_takes_no_room_from_what_is_beside_its_list`). A list with
+`.grow(0)` asks for its longest row.
+
 ### Scrolling
 
 Scrolling changes no size. So only places are worked out again, which is a few additions for
@@ -182,10 +195,11 @@ rows are in view.
 The bar takes its room from the area only if the content does not fit. Whether it does is
 known only after the children are measured, so `arrange` decides it.
 
-`Scene` also does a layout before each key and each press. Several can come before the next
-picture. So the places in the tree can be newer than what the person sees. The next
-chapter says [which row a click is for](rows-and-clicks.md) then, and how a table reads its
-rows.
+Several keys and clicks can come before the next picture. Before each of them `Scene::renew` does
+an update: all of Figure 2 if a state changed, and otherwise the layout. Only typing in a field
+goes on without one. So the places in the tree can be newer than what the person sees. The next
+chapter says [what a click is for](rows-and-clicks.md#several-inputs-before-the-next-picture)
+then, and how a table reads its rows.
 
 ## A worked example
 
@@ -216,10 +230,10 @@ press costs now.
 
 ## Failure
 
-- **A text that cannot be shown.** A label over 1024 bytes or with a control character is
-  refused when the tree is built. `update` returns the error, the old tree stays, and
-  `App::run` ends with it. Kami does not cut the text itself: the app would not learn that
-  its window shows something else.
+- **An error in the views.** Two children with the same key, two rows with the same id, too many
+  levels, or a state with a text that a field cannot hold: `update` returns an error, the old
+  tree stays, and `App::run` ends with it. A window beside the main one is only closed. A label
+  or the text of a row never does this (`a_text_from_outside_never_ends_the_app`).
 - **A window with no room.** An element that gets no room has an empty place. It is not
   drawn and cannot be pressed.
 - **A forgotten comparison.** If somebody adds a field to `Node` that layout reads, and not
@@ -237,6 +251,7 @@ press costs now.
 | Another font size or scale measures all again | `Texts::style`, `Basis` | `a_new_theme_or_scale_measures_again` |
 | Texts that are gone take no memory | `Texts::prune` | `texts_that_went_away_are_dropped` |
 | What is out of view is not looked at for a press or a picture | `in_view` | `many_children_of_one_area_are_not_looked_at` |
+| A label or a row from outside can always be shown | `one_line` | `every_text_on_one_line_can_be_shown`, `a_text_from_outside_never_ends_the_app` |
 | A password is not kept as a text | `Field::display` | `a_password_is_never_kept_as_a_text` |
 
 It does not guarantee a time. An app can build its views as slowly as it likes.

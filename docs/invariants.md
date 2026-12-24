@@ -1368,6 +1368,8 @@ The cursor plane is the VirtIO default since graphics Stage 1.5.5: the build add
 *Checked by:* host tests `cursor_is_explicit_and_never_uses_frame_or_handle_credit`, `invalid_or_old_updates_never_acquire_the_plane`, `upload_failure_waits_for_hide_before_software_fallback`, `loss_invalidates_queued_issued_and_blocked_credits_exactly_once`, `one_post_requires_a_current_selection_and_retires_as_one_operation`, `only_a_matching_upload_refusal_proves_a_hidden_pointer`, `loss_before_a_queued_console_switch_blocks_both_key_and_click`, `failed_pointer_publish_suppresses_input_until_output_withdrawal`, `legacy_watch_and_inactive_seats_never_offer_a_pointer`, `only_the_known_stale_reply_returns_pointer_credit_across_a_switch`, `a_copied_v4_image_requires_software_before_the_first_pointer`, `each_credit_can_progress_while_the_other_is_busy`, `failed_combined_offer_never_retries_an_irrevocable_frame_as_a_move`, `cursor_plane_follows_virtio_unless_software`, `machine_profiles`; the `SUMI_GRAPHICS_STRESS=cursor` and `cursor-fallback` boots on x86 TCG, ARM TCG and ARM HVF (host VNC observer for shape and colour, QEMU device trace for position, hide and zero transfers between two moves). **tested**
 
 **D7l. A click on a row is for the row that was on screen at the press, or for nothing.**
+This holds for the rows of a list. A weaker rule holds for buttons and
+other elements, see below.
 The rows of a window can change before the new picture is on screen, and a
 picture can come between the press and the release. A click in a list, and
 the menu of the right button, are for the row that the person saw at that
@@ -1378,22 +1380,104 @@ pointer moved more than 4 pixels or left the list. If the desktop dropped a
 picture that may have been on screen, a click is for a row only where that
 picture and the one before show the same one. In a table this holds only if
 whoever shows it asks `table_at` before `press` and selects that row at
-once: **convention**, and Kami has no view for a table yet. It does not
-hold for buttons and other elements: they are found by their new place.
+once: **convention**, and Kami has no view for a table yet.
+A button or another element is safe only within one batch. That is the
+input that Kami takes in before it draws again. A press is for the element
+that was at the point before the first input of the batch, wherever it is
+by then, or for nothing if it is gone. Without a key, another element with
+the same place, kind and label counts as the same one. In a later batch a
+press is for what is at the point by then, also while the new picture is
+not on screen yet. That can take long if there is no memory for the
+picture.
 *Why:* a person must not select or open a row that they did not see, as
 what they do next, such as deleting, is for the selected one.
 *Where:* `Tree::row_at`, `picture_ended`, `press_row` and `release_row`
 user-std/sumi-ui/src/pictures.rs; `Tree::table_at` table.rs beside it; in
-Kami `draw` and `picture` user-std/kami/src/runtime/auxiliary.rs, the run
-loop user-std/kami/src/runtime.rs that calls `picture`, and
-`Scene::pointer_with` user-std/kami/src/menu.rs. See
+Kami `draw` user-std/kami/src/runtime/draw.rs and `picture` auxiliary.rs
+beside it, the run loop user-std/kami/src/runtime.rs that calls `picture`,
+`Scene::look`, `there` and `hold` user-std/kami/src/seen.rs, and
+`Scene::button` and `renew` menu.rs beside it. See
 [rows and clicks](internals/kami/rows-and-clicks.md).
 *Checked by:* `a_click_in_a_list_is_for_the_row_on_screen` (`sumi-ui` and
 `kami`), `a_click_counts_if_a_picture_comes_between_press_and_release`,
 `after_a_drop_only_a_row_that_did_not_move_is_sure`,
 `a_click_is_for_nothing_where_the_list_was_not_on_screen` (both),
-`a_click_in_a_table_is_for_the_row_at_the_press`. **tested**; no test runs
+`a_click_in_a_table_is_for_the_row_at_the_press`; in `kami`
+`a_refused_picture_is_not_what_the_person_saw`,
+`a_click_is_for_the_element_that_was_seen`,
+`a_press_on_what_has_gone_does_nothing` and
+`fast_input_does_the_same_as_slow_input`. **tested**; no test runs
 the lines of the run loop that pass on what became of a picture.
+
+**D7n. A window outlives a shortage of memory.**
+If a window grows and there is no memory for a picture of the new size, it
+stays and its program goes on. The last picture stays, with padding beside
+it, until one of the new size comes. The client gives its old buffer back
+first, as there may be room for one only. After a refusal it asks again a
+quarter of a second later, or at once if the size changes again. No key or
+click is needed for that. A picture, a title or a change of the text input
+that is refused for a reason that passes does not end the program either.
+All this holds for Suzuri, C programs, the parts of the shell and Kami
+apps, also for a Kami window beside the main one.
+`windowd` sends `Redraw` when its own reason for refusing a picture is
+gone: the seat is back, the window is no longer covered, there is room for
+its copy, or the client has its role again. A window that was never on
+screen gets it too, as it would not appear otherwise. Each of the two kinds
+of refusal, no memory and no seat, is logged at most once for a launch, so
+that no program can fill the log with it.
+In Kami a refused title does not hold the picture back: that one goes with
+the old title. A picture counts as seen only if `windowd` took it (D7l).
+A program still ends if its connection is broken or if it gets no memory
+for its own data. A Kami app also ends if there is no memory at the start,
+before it has a window, or if the kernel has none to watch the main window
+or the connection to `appd`, or for a message to `appd`. If there is none
+to watch a window beside the main one, only that window closes.
+*Why:* memory can be short for a moment only, and a program that ends takes
+unsaved work with it.
+*Where:* `refused` and `Retry` user-std/sumi-window/src/lib.rs;
+`Window::prepare_count`, `Window::tried` and `Frame::offer` transport.rs
+beside it; user-std/windowd/src/client.rs, render.rs, owed.rs and
+leaving.rs; in Kami `draw` user-std/kami/src/runtime/draw.rs,
+`Surface::pump` auxiliary.rs beside it, and `Broker::wait`, `Broker::pump`
+and `run` user-std/kami/src/runtime.rs.
+*Checked by:* `a_window_outlives_a_shortage_of_memory`,
+`a_broken_connection_still_ends_the_window`,
+`a_retry_wakes_the_program_once_and_never_spins` and
+`a_refused_request_never_holds_a_picture_back` (`sumi-window`);
+`a_refused_buffer_leaves_the_window_as_it_was`,
+`a_shortage_is_said_once_for_each_launch`,
+`a_window_hears_of_the_seat_whether_it_was_on_screen_or_not`,
+`a_redraw_waits_until_a_picture_would_be_taken` and
+`a_refused_copy_waits_for_its_pages` (`windowd`);
+`what_is_refused_for_a_while_neither_ends_the_app_nor_holds_up_the_rest`
+and `an_error_that_does_not_pass_still_ends_the_app` (`kami`). In the
+`terminal-hd` boot a terminal gets no memory for a picture of the whole
+screen, still takes keys, and shows the picture once there is memory. In
+the `terminal` and `terminal-hd` boots a C program opens its window while
+another console is in front. **tested**, with gaps: no boot refuses memory
+to a Kami app yet, and the wait in its run loop has no test. No test
+refuses memory to a C program or to a part of the shell.
+
+**D7o. A title cannot break the frame.**
+A program chooses the title of its window, and `windowd` draws it in the
+frame, which belongs to `windowd`. A title there has at most 128 bytes, no
+control characters and no marks for the direction of text (`title_char`).
+`SetTitle` refuses any other. When a window is created, a longer title is
+refused. Such a character becomes U+FFFD there, and the end is cut if that
+makes the title too long: a refusal would keep the program from starting.
+Kami leaves such characters out and cuts the end before it sends a title.
+*Why:* a title that turns the direction of text or breaks the line could
+make a window look like another one.
+*Where:* `title_char`, `MAX_TITLE_BYTES` and `SetTitle`
+crates/sumi-proto/src/window.rs; `clean` user-std/windowd/src/caption.rs,
+called where client.rs beside it makes a window; `caption`
+user-std/kami/src/view.rs.
+*Checked by:* `a_character_that_breaks_the_caption_is_replaced` and
+`a_title_that_grows_keeps_its_limit` (`windowd`), and
+`a_title_from_outside_does_not_stop_the_app` (`kami`);
+`title_updates_are_negotiated_and_bounded` (`sumi-proto`) refuses such a
+`SetTitle`.
+**tested**.
 
 **D8. Only `logind` sets a screen's mark or user, through its ticket on the marks connection, and `dispd` shows `■ admin` itself while its admin box is up; a console never can.**
 `dispd` decides what a connection may do by how it was opened (N10, as D6): an open of `""` on its `outgoing` (`/svc/display`) is a screen connection, which may attach one screen and send its damage; `SetMark` and `SetUser` there are `AccessDenied` (`from_error(Error::AccessDenied)`, ruling H4). The marks node is a `NODE` open of `marks` on `outgoing`, which only its supervisor can send (N8); `init` binds it at `/admin/display/marks`, and only an open of `""` on it is a marks connection. Any other open is `NOT_FOUND`. On the marks connection `SetMark { ticket, mark }` and `SetUser { ticket, name }` name a screen by its ticket: 16 bytes from `random_get`, new each time a screen attaches and given only to its program in `Attached`; a ticket no attached screen has is `NOT_FOUND`, and a screen's ticket, mark and user end with its connection. The status row shows the mark (`■ login`, `■ admin`) and user of the screen in front, and nothing else sets them. On the desktop screen (F6), while the login gate holds it, `dispd`'s login-screen bar takes the status row's place and shows `■ login` by the same `State::mark` (phase 9.11 K1, V03-1). No view in any shipped or test configuration keeps `/admin/display/marks` but `logind`'s (plan 7d Task 4) and the consoles boot's `termtest`, its stand-in; `privd` does not keep it (plan 7d Task 5, a departure from the brief's view, for least authority): while `dispd`'s admin box (A7) is shown on a screen, `dispd` itself shows `■ admin` there (`screen N mark admin`) and puts the screen's own mark back when the last box closes; a console hands its ticket only to `/admin/login`, with its session (`AttachConsole`). `logind` sets `login` while a console's login dialogue runs, `none` when a session starts, the screen's user to the user logged in (`dispd` logs `screen N user NAME`), and clears the user when the session ends; it sends them on a marks connection it opens without waiting (a pipelined open), so a slow or restarting `dispd` never stalls a dialogue. Departure from the spec (ruling H24): spec §6.2 point 7 asks for a handle that names the screen and that the console can only pass on; the kernel gives no way to tell which object a handle passed back names, so the ticket is bytes. The property holds: a console has no marks connection, so it cannot use its own ticket, and nobody can name another screen without its 128 random bits. A ticket is new at every attach, so after a `dispd` restart the holder's ticket names no screen and the screen's mark is lost until the holder learns the new ticket: since plan 7d Task 4 (ruling K20) a console that attaches again sends `Reticket { console, old, new }` to `/admin/login` (`consoled` logs `new ticket handed to /admin/login`), and `logind` takes the new ticket on any `/admin/login` connection (a reticket comes on a fresh one) only with the console's old ticket, 128 secret bits only that console and `logind` know, then sets the mark and user again (task 4 review M1). Each login dialogue sets the screen's user to none when it starts, so after a `logind` restart the row no longer names the user of a session that is gone (final review M1).

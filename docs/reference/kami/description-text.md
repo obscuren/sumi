@@ -280,6 +280,10 @@ become `\u{…}` with their number:
   text "a\u{22}b \u{3c}|im_end|> \u{202e}x"
 ```
 
+In a label, a row of a list or a cell of a table, Kami has already put `�` for control characters
+and marks for the direction of text. The text of a field can have such marks, but no control
+characters.
+
 So a text cannot end its quotes or look like another line. Signs that do not begin with `<`,
 such as `[INST]`, stay as they are. A model can still be misled by what a quoted text says.
 A program that sends this text to a model has to expect that.

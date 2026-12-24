@@ -43,6 +43,9 @@ been checked with tests on the host. It has not been checked in a guest yet.
 Start with `FileTree` if a row is one text. 5,000 rows are one element there, and at least
 5,000 in a `Scroll`.
 
+Beside something else, a `FileTree` gets its share of the room that is left, however long its
+rows are. What does not fit of a row is cut off. With `.grow(0)` it is as wide as its longest row.
+
 `Scroll::new` stacks its children like a `Column`. It scrolls only up and down. A bar
 appears when the content is higher than the area, and takes 14 pixels of its width. An area
 needs a height that does not come from its content, so put it where it gets the rest of the
@@ -154,20 +157,32 @@ So is a field when somebody types in it. In a list the arrow keys select the row
 below, and only that one.
 
 A view with `.on_key(...)` gets the keys first. Return `false` for those you do not use, so
-that scrolling still works.
+that scrolling still works. Several clicks and keys can come before the next picture. [What a
+click or a key is for](clicks-and-keys.md) says what your handlers get then.
 
 ## Limits that remain
 
 | What | Limit |
 | --- | --- |
 | Views in each other | 63 |
-| A label | 1024 bytes, no control characters |
-| A row of a `FileTree` | 256 bytes, no control characters. Its id is not 0, and no other row has it |
-| The text of a field | 4096 bytes |
+| The id of a row of a `FileTree` | Not 0, and no other row has it |
+| A `.key(...)` | No other child of the same parent has it |
+| The text of a field | 4096 bytes, no control characters |
+| A label, or a row of a `FileTree` | 1024 bytes are shown |
+| The title of the window | 128 bytes |
 
-Beyond one of the first three `Scene::update` returns an error. On the desktop `App::run`
-then returns it too, so your app ends. This matters for texts from outside: a file name can
-be long or have a line break in it. Cut and clean such a text before you show it.
+Beyond one of the first four `Scene::update` returns an error. On the desktop `App::run`
+then returns it too, so your app ends. A window beside the main one is only closed. A field
+refuses such a text if somebody types it. But if your app puts one in the state of a field, that
+is such an error. So check a text from outside first: a line break is enough, and so is a tab.
+
+**A label or a row can have any text**, such as the name of a file. Of a longer one Kami shows
+the beginning with `…`. Control characters and marks for the direction of text show as `�`.
+
+**A title** loses the end if it is longer, and all control characters and marks for the direction
+of text. This goes for `App::window`, `App::additional_window` and `.window_title(...)`. If
+nothing is left of the first one, the name of the app stands there. Other programs of the
+desktop may see a title, so keep private paths and texts out of it.
 
 ## What a large window costs
 
@@ -200,6 +215,7 @@ first. The others work as ever.
 
 ## Related pages
 
+- [What a click or a key is for](clicks-and-keys.md)
 - [Describe your window](describing-your-window.md)
 - [Layout and measuring](../../internals/kami/layout-and-measuring.md)
 - [Which row a click is for](../../internals/kami/rows-and-clicks.md)

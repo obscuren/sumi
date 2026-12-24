@@ -117,7 +117,7 @@ the log. Switch back to F6 to continue.
 | Open a new Suzuri terminal | Super+Enter or Sumi → Terminal |
 | Search installed entries | Super+Space or Sumi → Launch…, type a name, Enter |
 | Review a shell command | Super+Space, Tab, type a draft, Enter. Fude waits for a separate Enter to run it. |
-| Switch windows | Hold Super, press Tab and release Super. What you type right after waits for the new window, for at most 2 seconds. If it takes longer, what waited is lost, and what you type then goes to the window in front. If it is more than 64 keys, all of it is lost. |
+| Switch windows | Hold Super, press Tab and release Super. What you type right after waits for the new window. If it takes longer than 2 seconds or is more than 64 keys, it is lost. Wait until you see the window before you type on: until then, keys can go to the window in front or be lost. |
 | Scroll | Turn the mouse wheel over a terminal, a list or a part of a window that has a scroll bar. In a menu of the panel it moves the choice. The launcher's list does not take the wheel yet: use the arrow keys. |
 | Go to a workspace | Super+1 through Super+4 |
 | Send a window to a workspace | Super+Shift+1 through Super+Shift+4 |
@@ -135,6 +135,12 @@ the log. Switch back to F6 to continue.
 | Link a text console to this desktop | Ctrl+Alt+G, then 1 through 5. Choose 0 to revoke or Escape to cancel. |
 | Lock the desktop | Sumi → Lock or Ctrl+Alt+L |
 | End the desktop session | Sumi → Log out or Ctrl+Alt+Q, then Enter. Escape cancels. |
+
+If a window grows and there is not enough memory for the bigger picture,
+it keeps the old picture, with an empty area beside it. The program goes
+on, and so does what runs in a terminal, but you do not see anything new.
+The picture follows by itself when memory is free again, for example when
+you end a large program in that terminal.
 
 One linked console can launch windows on this desktop. Both logins
 must be yours. Lock and logout revoke the link. Ordinary commands do
@@ -249,6 +255,15 @@ the field. Keep the returned value out of logs and clipboard data.
 Put what may not fit in a `Scroll`, or rows of text in a `FileTree`. `Split::at`
 keeps the place of a divider in your app. See
 [Scroll, and show thousands of elements](developers/kami/long-windows.md).
+
+Check a text before your app puts it in the state of a field. A control
+character, even a tab, or more than 4096 bytes ends the app. See
+[Limits that remain](developers/kami/long-windows.md#limits-that-remain).
+
+Several clicks and keys can come before the next picture. Give a `.key(...)`
+to each row that stands for something and to each prompt, and ask before
+something is lost that cannot be brought back. See
+[What a click or a key is for](developers/kami/clicks-and-keys.md).
 
 The elements say what they are and hold when a reader asks for a
 description of the window. Add what they cannot know with `.describe(...)`,
@@ -575,6 +590,15 @@ measures from just before commit to handling the matching FrameDone
 in guest microseconds. The two resize lines in each pass measure the
 resized frame after painting. These figures exclude input and paint time.
 The terminal walkthrough separately rejects any client frame timing line.
+
+Three other lines of `windowd` say what became of a window. Each comes at
+most once for a launch. In them, `launch 7` is the number of the launch.
+
+| Line | Meaning |
+|---|---|
+| `launch 7 got no memory for a picture of 1912x1138 (2125 pages)` | The window keeps its old picture and asks again. |
+| `launch 7 waits for the seat with its first picture` | The program is ready while another console is in front. |
+| `retired launch 7 (closed its window)` | The program is gone from the desktop. The reason is in brackets, such as `connection closed`, `read no messages` or `no memory for its messages`. |
 
 ## Repeat the checks
 

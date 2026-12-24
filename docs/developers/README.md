@@ -46,6 +46,7 @@ fn main() -> kami::Result<()> {
 
 The closure passed to `window` builds the view. Change the message in `Text::new`
 and check again. Changing the first argument of `window` changes the title instead.
+A title has [at most 128 bytes](kami/long-windows.md#limits-that-remain).
 The host check catches type errors. Seeing the pixels and testing input requires a guest.
 
 When the [desktop prerequisites](../desktop.md) are ready, run `cargo sumi run` from
@@ -57,6 +58,7 @@ Only build projects you trust. Build scripts execute on your host.
 | Goal | Start here |
 | --- | --- |
 | Add controls, commands or clipboard support | [Building a desktop application](../desktop.md#build-a-rust-application-from-the-host) |
+| Handle clicks and keys, or ask before something is lost | [What a click or a key is for](kami/clicks-and-keys.md) |
 | Show thousands of elements, or let something scroll | [Scroll, and show thousands of elements](kami/long-windows.md) |
 | Say what is in a window, for an assistant or a screen reader | [Describe your window](kami/describing-your-window.md) |
 | Follow a real editor from its views to document commands | [Sumi Edit](../../apps/Edit/README.md) |

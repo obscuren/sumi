@@ -53,11 +53,12 @@ to 3 bytes earlier.
 | Name of an exported action | 1 to 63 bytes of `a-z`, `0-9`, `.`, `_`, `-` | `Spec::exported` refuses it |
 | Name of an argument | 1 to 32 bytes | `Spec::argument` refuses it |
 
-The four refusals are `Reject::Invalid`. A label, a sentence or an argument name with a
-control character is refused too.
+The four refusals are `Reject::Invalid`. A label of a command, a sentence or an argument name
+with a control character is refused too.
 
-Kami itself allows less for some of these. A label of a view has at most 1024 bytes, a row
-of a list 256, and a field 4096.
+Kami shows the beginning and `…` of a label or a row over 1024 bytes, and `�` for control
+characters and marks for the direction of text. The description has the same text. So for these
+nothing counts as cut. A field holds at most 4096 bytes.
 
 **Keys.** A row, a drawn part and a selected item also have a `key`: the number that the app
 gave it, of 64 bits. It is given whole, and nothing in it is cut or hidden. [The printed
