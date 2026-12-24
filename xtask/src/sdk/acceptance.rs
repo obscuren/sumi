@@ -1,5 +1,8 @@
 //! Exercise post-assembly application installation on a fresh graphical test disk.
-use crate::{MONITOR_SOCKET, boot_files, guest::Guest, image, kura, qemu, std_toolchain};
+use crate::{
+    MONITOR_SOCKET, boot_files, desktop::launcher_listed, guest::Guest, image, kura, qemu,
+    std_toolchain,
+};
 use std::{fs, path::Path, time::Duration};
 
 mod fault;
@@ -7,20 +10,6 @@ pub(crate) mod open;
 mod policy;
 mod profile;
 use profile::boot_checks;
-
-/// Opens the launcher and waits until it is on screen. Letters that are typed before that go to the
-/// window below, and on a busy host it can take longer than any fixed pause.
-/// The launcher shows its window before it has its list, and keeps letters that come before the
-/// list. Return does nothing until the list is there, so a check waits again before it.
-const LAUNCHER: [qemu::Step<'static>; 4] = [
-    qemu::Step::Monitor("sendkey meta_l-spc"),
-    qemu::Step::Within(20),
-    qemu::Step::Expect {
-        tag: "windowd",
-        text: "size=500x320 serial=1",
-    },
-    qemu::Step::Pause(700),
-];
 
 static ENABLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub(crate) fn enabled() -> bool {
@@ -195,6 +184,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             dir.join(format!("{label}.png")).display()
         )
     };
+    let launcher = dir.join("launcher.ppm");
     let installed = shot("installed");
     let ready = shot("compiled");
     let peak = shot("peak");
@@ -300,7 +290,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Type("sleep 4 && mv incoming Edit.app &\n"),
             Pause(450),
         ]);
-        steps.extend(LAUNCHER);
+        steps.extend(launcher_listed(&launcher, false));
         steps.extend([
             Type("edit"),
             Pause(450),
@@ -663,7 +653,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     "open -a Glaze\n"
                 }));
             } else {
-                steps.extend(LAUNCHER);
+                steps.extend(launcher_listed(&launcher, false));
                 steps.extend([
                     Type(if rust { "sketch" } else { "glaze" }),
                     Pause(900),
@@ -1132,11 +1122,11 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Monitor("sendkey meta_l-c"),
             Pause(600),
         ];
-        relay.extend(LAUNCHER);
+        // This list comes late, as it is the first to read all of a bundle that `cp` filled.
+        relay.extend(launcher_listed(&launcher, false));
         relay.extend([
             Type("paper"),
-            // This list comes late, as it is the first to read all of a bundle that `cp` filled.
-            Pause(2000),
+            Pause(900),
             Monitor(&copied),
             Monitor("sendkey shift-f10"),
             Pause(400),

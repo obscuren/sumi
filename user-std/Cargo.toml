@@ -150,6 +150,15 @@ opt-level = "s"
 codegen-units = 1
 strip = "symbols"
 
+# Every graphical session holds all pages of its own `appd` for as long as it lasts. The login
+# check allows a locked session 2048 frames (xtask/src/desktop/login/soak.rs). At 1920x1200 on
+# x86_64 it took 1976 before `appd` opened files and answered `tell`, and up to 2047 after that.
+# Built for size, `appd` has 377 pages instead of 470.
+[profile.release.package.appd]
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"
+
 # The disposable desktop image carries three clients in this package.
 # Reduce their permanent boot pages while keeping server optimisations.
 [profile.release.package.windowtest]

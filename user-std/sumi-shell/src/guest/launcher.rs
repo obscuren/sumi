@@ -31,10 +31,11 @@ enum Update {
 }
 /// The longest that `appd` takes for a valid answer to `Open`, with room. The
 /// person has 121 s for the permission sheet (`hold` in appd/src/driver/access.rs).
-/// Before the sheet `appd` reads the bundle, after it checks the bundle again and
-/// starts the program, each within `STARTUP` (appd/src/lib.rs). Change these
-/// together: a launcher that gives up earlier ends while the person still reads.
-const ANSWER: u64 = (121 + 3 * 8 + 5) * SECOND;
+/// Before the sheet `appd` reads the bundle. After it `appd` checks the bundle
+/// again, checks the icon and starts the program. Each of these four has `STARTUP`
+/// (appd/src/lib.rs). Change these together: a launcher that gives up earlier ends
+/// while the person still reads.
+const ANSWER: u64 = (121 + 4 * 8 + 5) * SECOND;
 struct Link {
     h: Handle,
     sender: Option<Stamp>,

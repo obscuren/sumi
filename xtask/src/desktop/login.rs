@@ -3,6 +3,12 @@ use super::*;
 mod reopen;
 mod soak;
 
+/// Seconds for a word to show in a terminal, which may have to draw its whole window for it. On a
+/// busy Mac one redraw of half a 1920x1200 screen takes about a second under TCG, and a dropped
+/// word shows with the second one: 1.4 to 6.9 s after the release in nine runs (24 December 2026,
+/// x86_64). A word that never comes, or comes in another place, still fails here.
+const SLOW_REDRAW: u64 = 20;
+
 // Keep the trusted field focused. A pasted byte or a shortcut routed as
 // text breaks the subsequent password check. A leaked launch or edit
 // must also fail the script before the password is submitted.
@@ -211,6 +217,11 @@ pub(crate) fn check_machine(
             size: (1, 1),
         }
     };
+    // The cursor in a terminal whose text starts at `origin`. The top left pixel of a cell tells it
+    // from text: the cursor fills its cell, and no letter reaches that corner.
+    let cursor_at = |origin: (usize, usize), column: usize, row: usize| {
+        ink_at((origin.0 + 8 * column, origin.1 + 19 * row), false)
+    };
     let indicator = qemu::PixelMatch {
         reference: qemu::PixelSource::Solid([184, 67, 46]),
         from: (0, 0),
@@ -226,6 +237,7 @@ pub(crate) fn check_machine(
     };
     let cancel = dir.join("cancel.ppm");
     let dropped = dir.join("dropped.ppm");
+    let cleared = dir.join("cleared.ppm");
     let drag = shot("drag");
     let admin = shot("admin");
     let admin_ppm = dir.join("admin.ppm");
@@ -349,14 +361,9 @@ pub(crate) fn check_machine(
             tag: "windowd",
             text: "launcher shortcuts registered",
         },
-        Monitor("sendkey meta_l-spc"),
-        // Letters that are typed before the launcher is on screen go to the window below.
-        Within(20),
-        Expect {
-            tag: "windowd",
-            text: "size=500x320 serial=1",
-        },
-        Pause(700),
+    ]);
+    steps.extend(launcher_listed(&launcher, large));
+    steps.extend([
         Type("fude"),
         Pause(450),
         Monitor(&path_result),
@@ -438,14 +445,9 @@ pub(crate) fn check_machine(
         Monitor("mouse_button 0"),
         Monitor("sendkey meta_l-c"),
         Pause(300),
-        Monitor("sendkey meta_l-spc"),
-        Within(20),
-        Expect {
-            tag: "windowd",
-            text: "size=500x320 serial=1",
-        },
-        Within(20),
-        launcher_face(&launcher, large),
+    ]);
+    steps.extend(launcher_listed(&launcher, large));
+    steps.extend([
         Type("suz"),
         Pause(900),
         Monitor("sendkey ret"),
@@ -466,7 +468,7 @@ pub(crate) fn check_machine(
         Pause(330),
         Monitor("sendkey ret"),
         Pause(350),
-        Within(4),
+        Within(SLOW_REDRAW),
         Screendump {
             capture: &copied,
             wait_for: Some(word_at((332, 148))),
@@ -484,7 +486,14 @@ pub(crate) fn check_machine(
         Monitor("sendkey meta_l-tab"),
         Pause(440),
         Type("printf '\\033[2J\\033[H'\n"),
-        Pause(380),
+        // Letters that come before the shell is back appear above its prompt, which then stands one
+        // line lower. Wait for the cursor behind `shelltest@sumi ~ $ ` on the first line. Before the
+        // clear, the cursor is further down.
+        Within(SLOW_REDRAW),
+        Screendump {
+            capture: &cleared,
+            wait_for: Some(cursor_at((108, 116), 19, 0)),
+        },
         Type("echo "),
         Monitor("mouse_button 4"),
         Pause(100),
@@ -513,7 +522,11 @@ pub(crate) fn check_machine(
             wait_for: Some(active_title((4, 7))),
         },
         Type("printf '\\033[2J\\033[H'\n"),
-        Pause(360),
+        Within(SLOW_REDRAW),
+        Screendump {
+            capture: &cleared,
+            wait_for: Some(cursor_at((12, 36), 19, 0)),
+        },
         Type("echo "),
         Monitor("sendkey meta_l-tab"),
         Within(6),
@@ -525,7 +538,7 @@ pub(crate) fn check_machine(
         // Keep the software pointer outside the source cells before comparing
         // the complete word. Move back to its selection origin afterwards.
         Monitor("mouse_move -32 0"),
-        Within(4),
+        Within(SLOW_REDRAW),
         Screendump {
             capture: &source,
             wait_for: Some(word_at((140, 148))),
@@ -575,7 +588,7 @@ pub(crate) fn check_machine(
         Monitor("mouse_button 0"),
         // The recipient may submit intervening frames after release.
         // Wait for the eight cells on screen, without replaying input.
-        Within(2),
+        Within(SLOW_REDRAW),
         Screendump {
             capture: &dropped,
             wait_for: Some(word_at((204, 36))),
@@ -790,7 +803,13 @@ pub(crate) fn check_machine(
         Monitor("sendkey ret"),
         Pause(350),
         Monitor(&other),
-        snapshot(&empty),
+        // The empty `echo` has ended when the cursor stands behind the next `guest@sumi ~ $ `, two
+        // lines down. A pasted word would be on the line between.
+        Within(SLOW_REDRAW),
+        Screendump {
+            capture: &empty,
+            wait_for: Some(cursor_at((108, 116), 15, 2)),
+        },
         Type("ps -a\n"),
         Expect {
             tag: "privd",

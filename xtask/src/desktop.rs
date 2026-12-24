@@ -31,16 +31,53 @@ fn check_console_return(steps: &mut Vec<qemu::Step<'_>>) {
     ]);
 }
 
+/// Opens the launcher and waits until it is on screen. Letters that are typed before that go to the
+/// window below, and on a busy host it can take longer than any fixed pause.
+pub(super) const LAUNCHER: [qemu::Step<'static>; 3] = [
+    Monitor("sendkey meta_l-spc"),
+    Within(20),
+    Expect {
+        tag: "windowd",
+        text: "size=500x320 serial=1",
+    },
+];
+
+/// [`LAUNCHER`], and then waits for its list. The launcher shows its window before it has the list
+/// and keeps letters that come before it, but Return before the list closes the launcher and
+/// starts nothing.
+pub(super) fn launcher_listed(capture: &Path, large: bool) -> [qemu::Step<'_>; 6] {
+    let [open, within, window] = LAUNCHER;
+    [
+        open,
+        within,
+        window,
+        Within(20),
+        launcher_pixel(capture, large, LISTED),
+        Pause(700),
+    ]
+}
+
+/// A place in the launcher's right margin that it covers only with two rows or more. Without its
+/// list it has the height of one row (`Launcher::height` in user-std/sumi-shell/src/launcher.rs).
+/// Before anything is typed, the list has at least Suzuri and some commands. No window that a check
+/// has open then reaches that far to the right.
+const LISTED: (usize, usize) = (495, 125);
+
 /// A frame log can precede presentation. Wait for the exposed
 /// top-left face of the variable-height launcher before sending it any input.
 fn launcher_face(capture: &Path, large: bool) -> qemu::Step<'_> {
+    launcher_pixel(capture, large, (4, 4))
+}
+
+/// Waits until the launcher's face shows at `at`, counted from the launcher's top left corner.
+fn launcher_pixel(capture: &Path, large: bool, at: (usize, usize)) -> qemu::Step<'_> {
     let origin = if large { (710, 220) } else { (390, 147) };
     Screendump {
         capture,
         wait_for: Some(qemu::PixelMatch {
             reference: qemu::PixelSource::Solid([0xc9, 0xc8, 0xc3]),
             from: (0, 0),
-            to: (origin.0 + 4, origin.1 + 4),
+            to: (origin.0 + at.0, origin.1 + at.1),
             alternate: None,
             size: (1, 1),
         }),

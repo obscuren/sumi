@@ -2,9 +2,10 @@
 //! letter, the choice between two apps, and what these programs refuse.
 //!
 //! The appd of this check is the real one, without the probes of applications-check.
-use super::{Fixture, LAUNCHER, boot_checks, bundle, policy};
+use super::{Fixture, boot_checks, bundle, policy};
 use crate::{
     MONITOR_SOCKET, boot_files,
+    desktop::LAUNCHER,
     guest::Guest,
     image, kura,
     qemu::{self, Protected, Step, Step::*},
@@ -267,7 +268,7 @@ fn refuse() -> Vec<Step<'static>> {
         Type("mv applications/Sketch.app . && mv Sketch.app applications\n"),
         Pause(700),
     ]);
-    steps.extend(&LAUNCHER[..3]);
+    steps.extend(LAUNCHER);
     steps.extend([
         Type("sketch"),
         Pause(3000),
