@@ -132,7 +132,9 @@ These two limits count a text as it is printed, because some characters get long
 | All commands | 8 KiB |
 
 A text counts as what is printed between its quotes, and 18 bytes. The open thing, each
-selected item, a selected text and each command count another 64 bytes each.
+selected item, a selected text and each command count another 64 bytes each. Characters that
+[the text leaves out](description-text.md#how-a-text-is-quoted) count too, as if they were
+printed as `\u{…}`.
 
 - **Too many items.** The first one keeps its thing and loses cells from the end until it
   fits. Then items are given in order until one does not fit.

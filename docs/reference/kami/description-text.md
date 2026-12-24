@@ -311,18 +311,23 @@ become `\u{…}` with their number:
 
 - `"` and `\`, as they could end or change the quotes;
 - line breaks and all other control characters, and U+2028 and U+2029;
-- characters that cannot be seen or that turn the text around them, listed at
-  `sumi_proto::llm::is_unseen`;
 - `<`, because a model's server reads signs such as `<|im_end|>` in a text as its own.
 
+Characters that cannot be seen or that turn the text around them are left out before that, so
+that no text can speak to a model behind a person's back. They are listed at
+`sumi_proto::llm::is_unseen`. Of the joiners and selectors that emoji and some scripts need, at
+most two in a row stay. Only `quoted` on its own prints the listed ones, as `\u{…}` too.
+
+An app's text `a"b <|im_end|> x` with U+202E before the `x` gives:
+
 ```text
-  text "a\u{22}b \u{3c}|im_end|> \u{202e}x"
+  text "a\u{22}b \u{3c}|im_end|> x"
 ```
 
 In a label, a row of a list or a cell of a table, Kami has already put `�` for control characters
 and marks for the direction of text. What is given of a field or a `Paragraph` is as the app has it. So
-it can have both, and they are printed as above. On the screen they show as `�`, but a line break in a
-`Paragraph` ends the line.
+it can have both. The first are printed and the second left out, as above. On the screen they show as
+`�`, but a line break in a `Paragraph` ends the line.
 
 So a text cannot end its quotes or look like another line. Signs that do not begin with `<`,
 such as `[INST]`, stay as they are. A model can still be misled by what a quoted text says.

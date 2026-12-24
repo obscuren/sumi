@@ -17,6 +17,8 @@ layer = "application"
 [dependencies]
 # The kernel's errors, as the statuses that opening and calling fail with.
 sumi-abi = { workspace = true }
+# What a window says of itself, and that as text.
+sumi-exchange = { workspace = true }
 # The messages of `/svc/llm`, their limits, and `Role`.
 sumi-proto = { workspace = true }
 

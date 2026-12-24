@@ -9,7 +9,7 @@
 use std::io::{self, ErrorKind, Read, Write};
 
 use sumi_ai::{Conversation, Error, Listing, Models, Piece, Stop, To};
-use sumi_proto::llm::is_unseen;
+use sumi_proto::llm::seen;
 
 use crate::specs::ASK;
 
@@ -276,19 +276,15 @@ fn reason(e: &Error) -> String {
     }
 }
 
-/// Whether `c` can drive the terminal, cannot be seen, or changes the direction of text.
-fn hidden(c: char) -> bool {
-    c.is_control() || is_unseen(c)
-}
-
-/// Text of an answer for the terminal: its lines and tabs, and what can be seen. The line and
-/// paragraph separators become newlines.
+/// Text of an answer for the terminal: its lines and tabs, and what can be seen. Nothing in it can
+/// drive the terminal or change the direction of text. The line and paragraph separators become
+/// newlines.
 fn visible(text: &str) -> String {
-    text.chars()
+    seen(text)
         .filter_map(|c| match c {
             '\n' | '\t' => Some(c),
             '\u{2028}' | '\u{2029}' => Some('\n'),
-            _ => (!hidden(c)).then_some(c),
+            _ => (!c.is_control()).then_some(c),
         })
         .collect()
 }

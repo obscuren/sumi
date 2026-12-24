@@ -13,6 +13,8 @@ sources:
   - user-std/tools/Cargo.toml
   - user-std/tools/src/ask.rs
   - user-std/tools/src/bin/ask.rs
+  - user-std/sumi-exchange/src/semantics.rs
+  - user-std/sumi-exchange/src/semantics/text.rs
   - crates/sumi-proto/src/llm.rs
   - crates/sumi-config/src/session_view.rs
   - user-std/appd/src/terminal.rs
@@ -128,7 +130,8 @@ This prints the text as it comes. A real program filters it first
    control characters, as `visible` in [`ask.rs`](../../../user-std/tools/src/ask.rs)
    does. Never run an answer as a command. A text that you put in a question can steer the
    answer: some models read signs in it, such as `<|im_end|>`, as the end of the turn. `sumi-ai`
-   does not change them.
+   does not change them in a text that you give to `user`. For windows, use a
+   [`Context`](#send-windows-along).
 3. **Ask and read on another thread if you have a window.** Reading a piece waits, for
    minutes if the model thinks. `ask` can wait too, up to 10 seconds for each message if the
    service hangs. An `Answer` can also be sent to another thread.
@@ -214,6 +217,54 @@ question.
 
 A conversation can have 256 turns and 256 KiB of text (`Conversation::MAX_BYTES`), the
 instructions included. `shorten` keeps the instructions and the last turn.
+
+## Send windows along
+
+A question can be about what is on the screen. A `Context` makes windows into text for the
+model:
+
+```rust
+use sumi_ai::{Context, Conversation, RULES, Seen};
+use sumi_exchange::semantics::Snapshot;
+
+fn question(orders: &Snapshot, words: &str) -> Conversation {
+    // The most important window first. Of the second one only the names go along.
+    let context = Context::of(&[
+        Seen { app: "Print Shop", title: "Orders", what: Some(orders) },
+        Seen { app: "Edit", title: "notes.txt", what: None },
+    ]);
+    // All that goes along. Show it before you ask.
+    println!("{}", context.text());
+
+    let mut conversation = Conversation::default();
+    conversation.system(RULES);
+    conversation.user(context.question(words));
+    conversation
+}
+```
+
+`Snapshot` is a window's description of itself. Add `sumi-exchange` to your `Cargo.toml` for it.
+`sumi-ai` reads no window: your program needs the right to do that, and most have none.
+
+For the first window, with one row selected, the text begins like this:
+
+```text
+From outside:
+window "Orders" of app "Print Shop"
+selected: 1 of 40
+```
+
+- **The windows have 64 KiB together** (`Context::MAX_BYTES`). If that is not enough, all that is
+  out of sight goes first. Then lines go that are over 1 KiB and over half of the window's room, the
+  longest first, until the rest fits, each with `(a long line left out)` in its place. Then the last
+  lines go. `cut_short()` says that something is missing, and `no_room()` which windows went only as a
+  name. Tell the person.
+- **Give at most eight windows**, as many as the desktop has. More do not go along.
+- **Send `RULES`**, or the model does not know what the marks mean.
+- **What a window shows can try to give the model orders.** Its texts are in quotes, and
+  characters that nobody can see are left out. `<` is written as `\u{3c}`, so a sign such as
+  `<|im_end|>` does not end the turn. Signs that begin with another character, such as `[INST]`, are
+  not covered. A model can still be fooled. Never do what an answer says without asking the person.
 
 ## Handle the errors
 

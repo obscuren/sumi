@@ -172,6 +172,24 @@ pub fn is_unseen(c: char) -> bool {
     )
 }
 
+/// `text` without what [`is_unseen`] names. Of the joiners and the selectors that it leaves out, at
+/// most two in a row stay. Joined emoji need no more, and nobody would see a longer row, while a
+/// model could read words from it.
+pub fn seen(text: &str) -> impl Iterator<Item = char> {
+    let mut row = 0;
+    text.chars().filter(move |&c| {
+        if is_unseen(c) {
+            return false;
+        }
+        row = match c {
+            '\u{200c}' | '\u{200d}' | '\u{fe0e}' | '\u{fe0f}' => row + 1,
+            '\u{180b}'..='\u{180d}' | '\u{180f}' => row + 1,
+            _ => 0,
+        };
+        row <= 2
+    })
+}
+
 empty_message!(
     /// Asks which models there are.
     List = LIST
@@ -469,7 +487,8 @@ mod tests {
     //! Round trips, refusals, the pinned layouts, the largest messages, and 10 000 seeded
     //! random inputs per decoder (the pattern of `dns.rs`).
 
-    use std::string::String;
+    use std::format;
+    use std::string::{String, ToString};
     use std::vec;
     use std::vec::Vec;
 
@@ -611,6 +630,35 @@ mod tests {
         let kept = "\u{200c}\u{200d}\u{fe0e}\u{fe0f}\u{180b}\u{180c}\u{180d}\u{180f}";
         assert!(!kept.chars().any(is_unseen));
         assert!(!"\n\u{1b}\u{85}\u{2028}\u{2029} é".chars().any(is_unseen));
+    }
+
+    #[test]
+    fn what_cannot_be_seen_is_left_out() {
+        let seen = |text: &str| seen(text).collect::<String>();
+        let tags = "\u{e0041}".repeat(50);
+        assert_eq!(seen(&format!("a{tags}b")), "ab");
+        assert_eq!(seen("\u{202e}a\u{200b}\u{ad}b\u{e0155}"), "ab");
+        // Control characters stay: who prints the text knows what to do with them.
+        assert_eq!(seen("a\n\u{1b}\u{2028}"), "a\n\u{1b}\u{2028}");
+        // A flag, a family, a Persian word and a Mongolian one.
+        for whole in [
+            "\u{1f3f3}\u{fe0f}\u{200d}\u{26a7}\u{fe0f}",
+            "\u{1f469}\u{1f3fd}\u{200d}\u{1f467}\u{200d}\u{1f466}",
+            "\u{645}\u{6cc}\u{200c}\u{62e}",
+            "\u{1820}\u{180b}\u{200d}\u{1821}",
+        ] {
+            assert_eq!(seen(whole), whole);
+        }
+        // Of a long row two stay, also if something that goes is in it.
+        let kept = "\u{200c}\u{200d}\u{fe0e}\u{fe0f}\u{180b}\u{180c}\u{180d}\u{180f}";
+        assert_eq!(
+            seen(&format!("a{kept}b{kept}")),
+            "a\u{200c}\u{200d}b\u{200c}\u{200d}"
+        );
+        for c in kept.chars() {
+            let row = c.to_string().repeat(20);
+            assert_eq!(seen(&format!("a{row}{tags}{row}b")), format!("a{c}{c}b"));
+        }
     }
 
     /// Only models that can be asked.

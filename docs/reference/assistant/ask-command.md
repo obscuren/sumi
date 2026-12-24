@@ -102,7 +102,8 @@ missing or lists nothing.
 
 **Characters.** Control characters are taken out of everything that is printed, as are
 characters that cannot be seen or that change the direction of text
-(`sumi_proto::llm::is_unseen`). An answer keeps its newlines and tabs, and U+2028 and
+(`sumi_proto::llm::is_unseen`). Joiners and variation selectors, which some scripts and emoji
+need, stay, but no more than two in a row (`sumi_proto::llm::seen`). An answer keeps its newlines and tabs, and U+2028 and
 U+2029 become newlines.
 
 **What is sent to the model is not changed.** So a text that is piped in can contain signs

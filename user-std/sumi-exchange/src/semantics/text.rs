@@ -7,6 +7,10 @@
 //! A model server may read signs inside of a text as its own, such as the end of a turn. [`quoted`]
 //! takes the `<` out of those that begin with one, like `<|im_end|>`. A server that also reads
 //! other signs, such as `[INST]`, is not covered.
+//!
+//! What a person cannot see is left out ([`sumi_proto::llm::seen`]): an app shows what others wrote,
+//! and words in such characters would speak to the model alone. Joiners and variation selectors stay,
+//! as some scripts need them, but no more than two in a row.
 use super::*;
 use out::Out;
 use std::fmt;
@@ -54,8 +58,10 @@ pub fn text(app: &str, title: &str, s: &Snapshot) -> Text {
 }
 mod out {
     use super::super::quoted;
+    use sumi_proto::llm::seen;
     /// The text so far. A text from an app is never `'static`, so it can get in only through
-    /// `theirs`, which quotes it. Nothing outside of this module can add to it in another way.
+    /// `theirs`, which quotes what can be seen of it. Nothing outside of this module can add to it in
+    /// another way.
     #[derive(Default)]
     pub struct Out(String);
     impl Out {
@@ -68,7 +74,7 @@ mod out {
             self
         }
         pub fn theirs(&mut self, text: &str) -> &mut Self {
-            self.0.push_str(&quoted(text));
+            self.0.push_str(&quoted(&seen(text).collect::<String>()));
             self
         }
         pub fn done(self) -> String {
