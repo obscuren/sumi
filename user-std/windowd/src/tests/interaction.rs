@@ -305,6 +305,18 @@ fn a_refused_drop_is_logged_once_and_only_for_its_own_window() {
         run(&mut d, &l, &[KEY_DOWN]);
         assert_eq!(d.drag_notes(), [Note::Refused(300)]);
     }
+    // The refusal was the last line. If the drop is allowed after all, `Asked`
+    // after it would read like a second drop. Here the window that the text came
+    // from is on top of the other one for a moment.
+    let (mut d, l) = dropped();
+    show(&mut d, &l, 9, 750);
+    assert!(!d.visible(11));
+    assert!(!ask(&mut d, 11, Purpose::Drop, 300));
+    assert_eq!(d.drag_notes(), [Note::Refused(300)]);
+    show(&mut d, &l, 9, 100);
+    assert!(ask(&mut d, 11, Purpose::Drop, 400));
+    assert!(ask(&mut d, 11, Purpose::Deliver, 500));
+    assert_eq!(d.drag_notes(), []);
     // While the button is down nothing is refused in the log.
     let (mut d, _) = dragging(true);
     assert!(!ask(&mut d, 11, Purpose::Drop, 1));

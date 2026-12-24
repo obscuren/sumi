@@ -36,6 +36,7 @@ pub fn caption(label: &str) -> String {
 
 pub mod drag;
 mod input;
+pub mod outbox;
 pub mod pixels;
 pub mod requests;
 pub use input::Shortcut;

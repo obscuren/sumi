@@ -192,6 +192,9 @@ fn clipboard_is_deliberate_and_cannot_inject_escape_or_submit() {
     assert_eq!(action, Some(Shortcut::Paste));
     assert!(out.is_empty());
     assert!(p.paste(&mut t, &mut jobs, "exit\n").is_none());
+    assert!(p.paste(&mut t, &mut jobs, "").is_none());
+    assert!(p.paste(&mut t, &mut jobs, &"a".repeat(4097)).is_none());
+    assert!(p.paste(&mut t, &mut jobs, &"a".repeat(4096)).is_some());
     jobs.set_modes(j, 0, Modes::RAW).unwrap();
     t.feed(b"\x1b[?2004h");
     assert!(p.paste(&mut t, &mut jobs, "\x1b[201~").is_none());

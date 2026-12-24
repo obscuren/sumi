@@ -137,6 +137,10 @@ fn a_batch_ends_with_its_clipboard_press() {
         value: 2,
         ..v.clone()
     };
+    let left = LocalInput {
+        code: 1,
+        ..middle(1)
+    };
     let codes = |events: &[LocalInput]| {
         parts(events.to_vec())
             .iter()
@@ -149,6 +153,14 @@ fn a_batch_ends_with_its_clipboard_press() {
         vec![at(1, 4, 0), v.clone()],
         vec![held.clone(), up.clone(), at(1, 0x19, 0), enter.clone()],
         vec![middle(1)],
+        // Other presses with a purpose: a drag, the file chooser.
+        vec![left.clone(), at(2, 4, 0)],
+        vec![
+            at(1, 0x12, mods::SUPER),
+            at(2, 0x16, mods::SUPER),
+            at(3, 4, 0),
+        ],
+        vec![enter.clone(), at(13, 4, 0)],
     ] {
         assert_eq!(parts(whole.clone()), [whole]);
     }
@@ -229,8 +241,8 @@ fn a_kept_proof_ends_with_its_time_the_focus_and_the_bound() {
     // Not more than eight at a time, the last press among them.
     let mut k = Keyboard::default();
     let all: Vec<_> = (0..20).map(|i| press(&mut k, paste(10 + i))).collect();
-    let good = all.iter().filter(|q| k.exchange(**q, 50 * MS).is_ok());
-    assert_eq!(good.count(), 8);
+    let good = all.iter().map(|q| k.exchange(*q, 50 * MS).is_ok());
+    assert!(good.eq((0..20).map(|i| i >= 12)), "the last eight");
 }
 #[test]
 fn only_clipboard_presses_outlive_the_next_press() {
@@ -254,6 +266,15 @@ fn only_clipboard_presses_outlive_the_next_press() {
         press(&mut k, at(20, 4, 0));
         assert!(k.exchange(q, 30 * MS).is_err(), "{purpose:?}");
     }
+    // Another proof that is used takes none of them with it.
+    let mut k = Keyboard::default();
+    let q = press(&mut k, at(10, 0x19, mods::SUPER));
+    let open = Evidence {
+        purpose: Open,
+        ..press(&mut k, at(20, 0x28, 0))
+    };
+    assert_eq!(k.exchange(open, 30 * MS), Ok(()));
+    assert_eq!(k.exchange(q, 30 * MS), Ok(()));
     // An earlier paste activates nothing and allows no permission.
     let mut k = Keyboard::default();
     let q = press(&mut k, at(10, 0x19, mods::SUPER));

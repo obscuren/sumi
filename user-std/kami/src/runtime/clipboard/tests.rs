@@ -885,6 +885,19 @@ fn a_window_is_closed_after_the_text_that_was_pasted_before() {
     r.focus(false);
     assert_eq!(r.log.take(), ["close"]);
 }
+/// The app may keep the window open, and then its text is the one that it was asked about.
+#[test]
+fn a_text_that_is_later_than_the_wish_to_close_is_for_nobody() {
+    let mut r = Rig::new();
+    r.stays = true;
+    r.desktop(PASTE);
+    r.close();
+    r.now += LIMIT_NS;
+    r.turns();
+    assert_eq!(r.log.borrow().len(), 1, "it was asked");
+    r.say(Say::Yes);
+    assert_eq!(r.text(), "");
+}
 #[test]
 fn a_job_that_ends_meanwhile_is_shown_and_costs_no_text() {
     for cut in [false, true] {

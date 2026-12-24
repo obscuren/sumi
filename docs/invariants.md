@@ -1793,22 +1793,55 @@ whichever it is. (Suzuri has no cut, and Kami no middle click.) Then it goes
 on in its order. One request is under way at a time. The next one waits like
 the keys, and is sent only if its proof (D7h) is still good then.
 
-A wait has an end. It is over after 2 seconds, or when more than 64 keys and
-clicks wait, or more than 1024 events of any kind such as motion. Then the
-input goes on without the text. When the window's focus changes, it goes on
-at once, without the text, and no request that waited is sent. A text is only
-for the focus in which it was asked for.
+A wait has an end. It is over 2 seconds after the press of the request, when
+its proof ends too, or when more than 64 keys and clicks wait, or more than 1024
+events of any kind such as motion. It is over at once when the window's focus
+changes, and no request that waited is sent. A text is only for the focus in which
+it was asked for. Then the input goes on, but in Suzuri without the keys behind a
+paste that got no text, see below.
 
 A copy takes the text that is selected when its keys are handled, also if it
 can only be sent later. A drag that had to wait tells the desktop once that
 there was motion, not once for each batch.
 
-*In Suzuri* the 2 seconds count from when the request has its turn, so the
-wait can last about 4 seconds after several quick pastes. A text that comes
-after the wait is refused. If the desktop refuses a drag while a paste is under
-way, Suzuri takes that for the answer to the paste: its text is refused, and
-the keys go on. Closing the window does not wait. A terminal that is closed, or
-that loses its connection to the clipboard, ends with what waits.
+`windowd` cuts a batch of input after each such press. If a window has not read
+for so long that there is no room for one of the parts, neither that part nor
+anything after it comes, until the window is told with a new focus. That ends a
+wait like any change of the focus.
+
+*In Suzuri* no key goes on from behind a paste that ends without its text,
+whatever the reason: the time, more than 64 keys, a refusal, a new focus, a proof
+that `windowd` did not give or that has ended, or a text that a terminal does not
+take. Such keys were typed for a line that is not there. A Return would run what
+stands on the line without the text, and in a pager or at a question a letter is a
+command too. So letters, Backspace and Ctrl+C are left out as well, and so is a
+copy or a paste among them. All that was pressed until Suzuri learned of the loss
+is left out, also if it was still on its way then. What is pressed later is as
+always, also after the 64 keys were too many. So a Ctrl+C can be lost, for as long
+as a wait lasts, and the next one works. What an earlier paste brought and the keys
+between the two go on in their order. A copy that fails takes no key with it. The
+mouse goes on, as the terminal tells no program of it. A program that has borrowed
+the screen meanwhile gets nothing from behind the paste, the mouse neither.
+
+A text that comes after the wait is refused. Closing the window does not wait. A
+terminal that is closed, or that loses its connection to the clipboard, ends with
+what waits. A desktop that does not read for a while does not end it: what there is
+to tell waits, and goes later in its order. Several motions of a drag that wait are
+told as one. A release or the end of a drag is never left out. While 256 messages
+or more wait, no new drag begins, and a new selection is not offered for a middle
+click. Of the answers to the desktop's own questions at most 4 texts wait. Then it
+gets refusals, and while 256 messages wait no answer, which it takes for a refusal
+after 2 seconds. The refusal or the end of a drag names the press of that drag, so
+it is never taken for the answer to a copy or a paste.
+
+Once Suzuri has said that it is ready for the session to end, nothing that waits
+goes to the shell, whatever happens to the time or the focus. If the session ends,
+it is gone with the terminal, and nothing of it has run. If that is called off, it
+goes on in its order. A text that came meanwhile comes first, also if the focus has
+changed after it came. If none came and the wait is over by then, or the focus
+changed first, the paste is lost and the keys behind it are left out, as after any
+wait. The same goes for a second paste that waited, if its proof has ended. What is
+typed while Suzuri is ready to end is not taken, as in Kami, and a drag ends then.
 
 *In Kami* the 2 seconds count from the press. A text that comes after the wait
 is inserted only if nobody has pressed a key or a button after the request.
@@ -1843,15 +1876,18 @@ changed meanwhile and the window was built anew. Anything else, such as a
 shows the same document.
 
 As long as the window is open, no key or click that waits is dropped, except in
-Kami: those that find a newer `Dialog` at their turn (D7p), and those that wait
-when the app has said that it is ready for the session to end.
+Suzuri the keys behind a paste that got no text, and in Kami those that find a newer
+`Dialog` at their turn (D7p), and those that wait when the app has said that it is
+ready for the session to end. In Kami a Return or a click behind a lost paste goes
+on, so it can send a form without the text.
 *Why:* a Return that overtakes the paste before it runs another command than
 the person typed. A Ctrl+C that overtakes it would leave the text and the
 Return for the next prompt. In an app a Return would send a form without the
 text.
 *Where:* `parts` user-std/windowd/src/keyboard.rs; `Hold`
 user-std/sumi-window/src/hold.rs; `Requests` user-std/suzuri/src/requests.rs,
-`Drag` drag.rs and `Clipboard::drain` client.rs beside it; in Kami `Clipboard`
+`Drag` drag.rs, `Outbox` outbox.rs and `Clipboard::drain` client.rs beside it;
+`Outbox::takes_input` user-std/windowd/src/outbox.rs; in Kami `Clipboard`
 user-std/kami/src/runtime/clipboard.rs, and `Responder`, `TextOwner`,
 `Scene::own_edit`, `Scene::keep_accent`, `Scene::dispatch` and the broker's
 `wait`, `turn` and `event` user-std/kami/src/runtime.rs, and `draw` runtime/draw.rs
@@ -1859,13 +1895,30 @@ beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
 `unaccented` crates/sumi-proto/src/window.rs. See
 [rows and clicks](internals/kami/rows-and-clicks.md#input-that-waits-for-the-clipboard).
 *Checked by:* in `suzuri` `return_after_a_paste_comes_after_a_slow_text`,
-`a_late_text_is_refused_and_the_keys_have_gone_on`,
+`what_was_typed_behind_a_lost_paste_is_left_out_whatever_the_reason`,
+`a_text_that_came_goes_on_up_to_the_paste_that_was_lost`,
+`a_key_is_left_out_up_to_the_moment_of_the_loss`,
+`a_paste_without_a_proof_is_lost_too`,
+`keys_behind_a_copy_go_on_whatever_becomes_of_it`,
+`the_mouse_goes_on_behind_a_lost_paste`,
+`a_borrower_of_the_screen_gets_nothing_from_behind_a_lost_paste`,
+`a_kept_text_that_the_terminal_does_not_take_any_more_is_a_lost_paste`,
+`a_batch_ends_a_drag_with_what_comes_first_in_it`,
+`answers_that_nobody_reads_have_a_bound`, `a_late_text_is_refused`,
 `a_desktop_that_never_answers_holds_no_key_for_good`,
-`past_sixty_four_keys_all_go_on_without_the_text`,
+`past_sixty_four_keys_the_paste_is_lost_and_new_keys_count`,
 `a_request_that_was_given_up_is_never_sent_later`,
-`another_focus_gets_no_text_and_loses_no_key`,
+`another_focus_gets_no_text`,
 `a_copy_that_waits_has_the_text_that_was_chosen`,
-`a_drag_that_waited_does_not_fill_the_channel` and
+`a_wait_ends_with_the_proof_of_its_request`,
+`a_drag_that_waited_does_not_fill_the_channel`,
+`a_desktop_that_does_not_read_does_not_end_the_terminal`,
+`what_does_not_fit_comes_later_in_its_order`,
+`a_refused_drag_is_not_the_answer_to_a_paste_or_a_copy`,
+`a_text_comes_at_the_place_of_its_own_paste_whatever_becomes_of_the_drags`,
+`before_a_log_out_what_waits_stays_and_goes_on_if_that_is_called_off`,
+`a_log_out_that_goes_through_runs_nothing_of_what_waited`,
+`before_a_log_out_a_new_focus_ends_a_request_that_was_not_sent` and
 `a_borrower_of_the_screen_gets_what_waited_in_few_messages`; in `kami`
 `what_is_typed_after_a_paste_comes_after_a_slow_text`,
 `a_cut_is_done_before_what_is_typed_after_it`,
@@ -1888,17 +1941,18 @@ beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
 `a_window_that_was_hidden_gets_no_late_text`,
 `a_request_that_was_given_up_is_never_sent_later`,
 `a_window_is_closed_after_the_text_that_was_pasted_before`,
+`a_text_that_is_later_than_the_wish_to_close_is_for_nobody`,
 `a_wish_to_close_that_waits_does_not_stop_the_end_of_the_session`,
 `an_app_that_is_ready_to_end_gets_no_input`,
 `a_job_that_ends_meanwhile_is_shown_and_costs_no_text`,
 `a_drawing_takes_no_text_after_a_new_window`,
 `nothing_is_asked_without_a_press_of_its_own` and
 `a_slow_desktop_does_the_same_as_a_quick_one`; in `windowd`
-`a_window_without_the_focus_can_only_ask_for_text`; in `sumi-proto`
-`a_letter_is_whole_again_without_its_accent`. **tested**, on the host, with
-gaps: no test refuses a drag while a paste is under way, or has a `Table` take
-a paste. No host test runs the lines of windowd's, Suzuri's and Kami's run loops
-that call these. `cargo xtask editor-check` does, in a boot of its own. In Edit it
+`a_window_without_the_focus_can_only_ask_for_text` and
+`a_client_that_does_not_read_gets_the_start_of_a_cut_batch_and_nothing_after_a_gap`;
+in `sumi-proto` `a_letter_is_whole_again_without_its_accent`. **tested**, on the
+host, with a gap: no test has a `Table` take a paste. No host test runs the lines
+of windowd's, Suzuri's and Kami's run loops that call these. `cargo xtask editor-check` does, in a boot of its own. In Edit it
 sends Super+V and, without a pause, Return and a letter; then two quick Super+V and
 a letter; then Super+V and Ctrl+W. The saved files must have each paste once, before
 what was typed after it, and the question about unsaved changes must still be open.

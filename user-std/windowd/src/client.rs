@@ -1182,9 +1182,8 @@ impl Client {
                     if !s.output.can_input() {
                         s.flush()?;
                     }
-                    if s.lost || !s.output.can_input() {
+                    if !s.output.takes_input(&mut s.lost) {
                         s.reset_edits();
-                        s.lost = true;
                         continue;
                     }
                     if self.component == Some(Component::Panel)

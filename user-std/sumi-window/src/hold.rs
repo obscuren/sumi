@@ -192,15 +192,16 @@ mod tests {
         ] {
             let mut h = Hold::default();
             h.wait(10);
-            for n in 1..=limit {
-                h.push(batch(kind, 1, value));
-                assert_eq!(h.take(11), None, "{n}");
+            let all: Vec<_> = (0..=limit).map(|n| batch(kind, n as u16, value)).collect();
+            for i in &all[..limit] {
+                h.push(i.clone());
+                assert_eq!(h.take(11), None, "{i:?}");
             }
-            h.push(batch(kind, 1, value));
+            h.push(all[limit].clone());
             // One that is not wanted yet ends the wait too.
             assert_eq!(h.take_if(11, |_| false), None);
             assert!(!h.waits());
-            assert_eq!(rest(&mut h).len(), limit + 1);
+            assert_eq!(rest(&mut h), all, "and in the same order");
             // What went on does not count for the next wait.
             h.wait(12);
             h.push(batch(KEY, 4, 1));
