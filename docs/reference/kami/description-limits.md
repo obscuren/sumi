@@ -5,7 +5,7 @@ audience: reference
 subsystem: kami
 topic: description-limits
 status: current
-verified_at: "803417f15ddf7ccb73d9e7659dd00e1f50bc0443"
+verified_at: "acc89746137f848171070e0df2305a2895864cd7"
 order: 10
 sources:
   - user-std/sumi-exchange/src/semantics.rs
