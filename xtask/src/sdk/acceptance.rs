@@ -279,9 +279,10 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
         steps.extend([
             Monitor("mouse_move -88 26"),
             Pause(300),
-            // Start at (198,154), as far into Edit as (166,122) is into Suzuri. Select the temporary
-            // marker through the editor's context menu. A failed command
-            // or lost range leaves the marker in the remounted file.
+            // Start at (198,154), as far into Edit as (166,122) is into
+            // Suzuri. Select the temporary marker through the editor's
+            // context menu. A failed command or lost range leaves the
+            // marker in the remounted file.
             Type("remove me"),
             Pause(500),
             Monitor("mouse_move 110 110"),
@@ -1020,6 +1021,12 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             Monitor("sendkey meta_l-c"),
             Pause(600),
             Monitor("sendkey meta_l-spc"),
+            // Letters typed before the launcher is on screen go to the window
+            // below, here Sketch.
+            Expect {
+                tag: "windowd",
+                text: "size=500x320 serial=1",
+            },
             Pause(700),
             Type("paper"),
             Pause(500),
@@ -1085,7 +1092,8 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                 relay.extend([Monitor("mouse_move 110 0"), Monitor("mouse_move 110 0")]);
             }
             if i == 0 {
-                relay.extend([Monitor("mouse_move 110 0"), Monitor("mouse_move 50 0")]);
+                // Suzuri shows from x=768 on, right of the cascaded Paper.
+                relay.extend([Monitor("mouse_move 110 0"), Monitor("mouse_move 90 0")]);
             }
             if i == 1 {
                 relay.extend([
