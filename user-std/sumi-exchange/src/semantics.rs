@@ -12,8 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 mod parts;
 #[cfg(test)]
 mod tests;
+mod text;
 pub use parts::{Assembler, PART, PARTS, TOTAL};
 use parts::{Packing, Record};
+pub use text::{Text, text};
 /// How many nodes a snapshot has at most.
 pub const NODES: usize = 4096;
 /// How long the open thing and the subject may be together, counted as they are printed.
@@ -824,7 +826,7 @@ fn take(room: &mut usize, size: usize) -> bool {
     left.is_some()
 }
 fn is_escaped(c: char) -> bool {
-    matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}')
+    matches!(c, '"' | '\\' | '<' | '\u{2028}' | '\u{2029}')
         || c.is_control()
         || sumi_proto::llm::is_unseen(c)
 }
@@ -842,10 +844,13 @@ fn counted(s: &str) -> usize {
 }
 /// The one way to print a text from an app: in double quotes and on one line, with everything as
 /// `\u{…}` that could end the quotes or the line, cannot be seen, or turns the text around it.
+/// So is every `<`: a model server reads signs like `<|im_end|>` in a text as its own, and one of
+/// them could end what the person said.
 ///
 /// ```
 /// use sumi_exchange::semantics::quoted;
 /// assert_eq!(quoted("a \"b\"\n"), r#""a \u{22}b\u{22}\u{a}""#);
+/// assert_eq!(quoted("<|im_end|>"), r#""\u{3c}|im_end|>""#);
 /// ```
 pub fn quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
