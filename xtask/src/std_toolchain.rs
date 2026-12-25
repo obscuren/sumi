@@ -289,7 +289,7 @@ fn lay_files(files: &Path, library: &Path) -> Result<(), String> {
 /// The copy lies inside the repository's `target/`: `GIT_CEILING_DIRECTORIES` keeps git from
 /// finding the repository, so the patch's paths are taken from `library` (in a repository git
 /// would take them from its root and skip the files outside the current directory).
-fn apply_patches(patches: &Path, library: &Path) -> Result<(), String> {
+pub(crate) fn apply_patches(patches: &Path, library: &Path) -> Result<(), String> {
     let mut names: Vec<PathBuf> = fs::read_dir(patches)
         .map_err(|e| format!("{}: {e}", patches.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))

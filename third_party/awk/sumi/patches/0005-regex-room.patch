@@ -1,0 +1,58 @@
+diff --git a/b.c b/b.c
+--- a/b.c
++++ b/b.c
+@@ -398,6 +398,9 @@ int quoted(const uschar **pp)	/* pick up next thing after a \\ */
+ 	case 'a':
+ 		c = '\a';
+ 		break;
++	case '\0':	/* Sumi patch 5: a \ at the end stands for itself */
++		p--;
++		/* FALLTHROUGH */
+ 	case '\\':
+ 		c = '\\';
+ 		break;
+@@ -454,7 +457,7 @@ int *cclenter(const char *argp)	/* add a character class */
+ 					continue;
+ 				}
+ 				while (c < c2) {
+-					if (i >= bufsz) {
++					if (i + 1 >= bufsz) {	/* Sumi patch 5: and the 0 */
+ 						bufsz *= 2;
+ 						buf = (int *) realloc(buf, bufsz * sizeof(int));
+ 						if (buf == NULL)
+@@ -467,7 +470,7 @@ int *cclenter(const char *argp)	/* add a character class */
+ 				continue;
+ 			}
+ 		}
+-		if (i >= bufsz) {
++		if (i + 1 >= bufsz) {	/* Sumi patch 5: and the 0 */
+ 			bufsz *= 2;
+ 			buf = (int *) realloc(buf, bufsz * sizeof(int));
+ 			if (buf == NULL)
+@@ -1331,6 +1334,8 @@ rescan:
+ 		if (!adjbuf((char **) &buf, &bufsz, n, n, (char **) &bp, "relex1"))
+ 			FATAL("out of space for reg expr %.10s...", lastre);
+ 		for (; ; ) {
++			/* Sumi patch 5: a class such as [:print:] may have used up the room */
++			adjbuf((char **) &buf, &bufsz, bp-buf+8, 100, (char **) &bp, "relex3");
+ 			if ((n = u8_rune(&rlxval, (const char *) prestr)) > 1) {
+ 				for (i = 0; i < n; i++)
+ 					*bp++ = *prestr++;
+@@ -1378,6 +1383,8 @@ rescan:
+ 			} else if (c == '[' && *prestr == '.') {
+ 				char collate_char;
+ 				prestr++;
++				if (*prestr == '\0')	/* Sumi patch 5 */
++					FATAL("nonterminated character class %.20s", lastre);
+ 				collate_char = *prestr++;
+ 				if (*prestr == '.' && prestr[1] == ']') {
+ 					prestr += 2;
+@@ -1395,6 +1402,8 @@ rescan:
+ 			} else if (c == '[' && *prestr == '=') {
+ 				char equiv_char;
+ 				prestr++;
++				if (*prestr == '\0')	/* Sumi patch 5 */
++					FATAL("nonterminated character class %.20s", lastre);
+ 				equiv_char = *prestr++;
+ 				if (*prestr == '=' && prestr[1] == ']') {
+ 					prestr += 2;

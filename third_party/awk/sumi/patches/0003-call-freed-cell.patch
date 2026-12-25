@@ -1,0 +1,33 @@
+diff --git a/run.c b/run.c
+--- a/run.c
++++ b/run.c
+@@ -229,6 +229,7 @@ Cell *call(Node **a, int n)	/* function call.  very kludgy and fragile */
+ 	static const Cell newcopycell = { OCELL, CCOPY, 0, EMPTY, 0.0, NUM|STR|DONTFREE, NULL, NULL };
+ 	int i, ncall, ndef;
+ 	int freed = 0; /* handles potential double freeing when fcn & param share a tempcell */
++	bool jumps, temp;	/* Sumi patch 3 */
+ 	Node *x;
+ 	Cell *args[NARGS], *oargs[NARGS];	/* BUG: fixed size arrays */
+ 	Cell *y, *z, *fcn;
+@@ -287,6 +288,9 @@ Cell *call(Node **a, int n)	/* function call.  very kludgy and fragile */
+ 	y = execute((Node *)(fcn->sval));	/* execute body */
+ 	DPRINTF("finished exec of %s, frp=%d\n", s, (int) (frp-frame));
+ 
++	/* Sumi patch 3: y may be an element of a local array, which goes below. */
++	jumps = isexit(y) || isnext(y);
++	temp = istemp(y);
+ 	for (i = 0; i < ndef; i++) {
+ 		Cell *t = frp->args[i];
+ 		if (isarr(t)) {
+@@ -312,9 +316,9 @@ Cell *call(Node **a, int n)	/* function call.  very kludgy and fragile */
+ 		}
+ 	}
+ 	tempfree(fcn);
+-	if (isexit(y) || isnext(y))
++	if (jumps)
+ 		return y;
+-	if (freed == 0) {
++	if (freed == 0 && temp) {
+ 		tempfree(y);	/* don't free twice! */
+ 	}
+ 	z = frp->retval;			/* return value */

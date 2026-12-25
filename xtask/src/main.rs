@@ -2,6 +2,7 @@
 
 mod accounts;
 mod arm_boot;
+mod awk;
 mod c;
 mod completions;
 mod desktop;
@@ -7443,6 +7444,9 @@ const FUDE_TOOLS: &[qemu::Step] = &[
 ///   and look before it removes: the script `user/testprogs/files/mv.sh`, which looks at the
 ///   contents on both sides after each case. No service is stopped here: that would need a boot
 ///   of its own.
+/// - **k1**: `awk` (`third_party/awk`): the script `user/testprogs/files/awk.sh`, with the sums a
+///   person would ask for, input that is odd, and the three ways to start a program, which
+///   must say that they cannot.
 ///
 /// t1 to t4 were seen failing with their fix taken out: `-NUM` unknown (t1), `rm -r` stopping at its
 /// first failure (t2), `ramfsd` refusing `SET_TIMES` (t3), `grep` built for bytes (t4). The
@@ -7591,6 +7595,32 @@ const FUDE_PS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "m1.out: cp: files and a folder were copied, and their sources stayed",
+    },
+    // k1: the script says a line for each case here too, and FAILED for the first that went wrong.
+    qemu::Step::Type("fude /sys/share/test/files/awk.sh >k1.out 2>&1\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "k1.out: awk: added up the orders of each customer",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "k1.out: awk: read 5000 rows with commas",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "k1.out: awk: took nothing, a missing file and bytes that are no text",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "k1.out: awk: counted letters, and a point stayed a point",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "k1.out: awk: wrote a file and read it back",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "k1.out: awk: said that it starts no other programs",
     },
 ];
 
@@ -14129,14 +14159,13 @@ mod tests {
         assert_eq!(fude_fail_on(lines), fail_on(FUDE_BOOT_FAIL_ON));
     }
 
-    /// The boot waits for every line that the script says when a case went right, in its order, and
-    /// runs it from where the image has it.
-    #[test]
-    fn fude_ps_waits_for_every_case_of_mv() {
-        let script = include_str!("../../user/testprogs/files/mv.sh");
+    /// `fude-ps` waits for every one of the `cases` lines that `script` says when a case went
+    /// right, in its order, in the file `out`, and runs it from where the image has it.
+    fn waits_for_every_line(script: &str, out: &str, cases: usize) {
+        let start = format!("{out}: ");
         let said = |line: &str| {
             let line = line.strip_prefix("echo '")?.strip_suffix('\'')?;
-            Some(format!("m1.out: {line}"))
+            Some(format!("{start}{line}"))
         };
         let said: Vec<String> = script.lines().filter_map(said).collect();
         let waits: Vec<&str> = FUDE_PS
@@ -14145,16 +14174,16 @@ mod tests {
                 qemu::Step::Expect {
                     tag: "checker",
                     text,
-                } if text.starts_with("m1.out: ") => Some(text),
+                } if text.starts_with(&start) => Some(text),
                 _ => None,
             })
             .collect();
         assert_eq!(waits, said);
-        assert_eq!(said.len(), 9);
+        assert_eq!(said.len(), cases);
         // `checker` cuts what is longer.
         assert!(said.iter().all(|line| line.len() < 128));
         let run = FUDE_PS.iter().find_map(|step| match step {
-            qemu::Step::Type(line) if line.contains("m1.out") => Some(*line),
+            qemu::Step::Type(line) if line.contains(out) => Some(*line),
             _ => None,
         });
         let path = run
@@ -14168,6 +14197,18 @@ mod tests {
         // What the script says of a case that went wrong fails the boot.
         assert!(script.contains("    echo \"FAILED: $1\"\n"));
         assert!(fude_fail_on(FUDE_PS).contains(&("checker", "FAILED")));
+    }
+
+    #[test]
+    fn fude_ps_waits_for_every_case_of_awk() {
+        let script = include_str!("../../user/testprogs/files/awk.sh");
+        waits_for_every_line(script, "k1.out", 6);
+    }
+
+    #[test]
+    fn fude_ps_waits_for_every_case_of_mv() {
+        let script = include_str!("../../user/testprogs/files/mv.sh");
+        waits_for_every_line(script, "m1.out", 9);
         // It fills `/tmp`, which only this program does, and more than it leaves must not fit.
         let filler = include_str!("../../user-std/filler/src/main.rs");
         assert!(filler.contains("const LEAVE: u64 = 64 << 10;"));

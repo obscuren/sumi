@@ -1,0 +1,65 @@
+diff --git a/run.c b/run.c
+--- a/run.c
++++ b/run.c
+@@ -1962,9 +1962,10 @@ Cell *forstat(Node **a, int n)	/* for (a[0]; a[1]; a[2]) a[3] */
+ 
+ Cell *instat(Node **a, int n)	/* for (a[0] in a[1]) a[2] */
+ {
+-	Cell *x, *vp, *arrayp, *cp, *ncp;
++	Cell *x, *vp, *arrayp, *cp;
+ 	Array *tp;
+-	int i;
++	char **names;
++	int i, nnames = 0;
+ 
+ 	vp = execute(a[0]);
+ 	arrayp = execute(a[1]);
+@@ -1973,23 +1974,33 @@ Cell *instat(Node **a, int n)	/* for (a[0] in a[1]) a[2] */
+ 	}
+ 	tp = (Array *) arrayp->sval;
+ 	tempfree(arrayp);
+-	for (i = 0; i < tp->size; i++) {	/* this routine knows too much */
+-		for (cp = tp->tab[i]; cp != NULL; cp = ncp) {
+-			setsval(vp, cp->nval);
+-			ncp = cp->cnext;
+-			x = execute(a[2]);
+-			if (isbreak(x)) {
+-				tempfree(vp);
+-				return True;
+-			}
+-			if (isnext(x) || isexit(x) || isret(x)) {
+-				tempfree(vp);
+-				return(x);
+-			}
+-			tempfree(x);
++	/* Sumi patch 6: the body may delete any element or the whole array, so
++	 * go through a list of the names and leave out what is gone by then. */
++	names = (char **) malloc((tp->nelem + 1) * sizeof(*names));
++	if (names == NULL)
++		FATAL("out of space in for (%s in %s)", vp->nval, arrayp->nval);
++	for (i = 0; i < tp->size; i++)	/* this routine knows too much */
++		for (cp = tp->tab[i]; cp != NULL; cp = cp->cnext)
++			names[nnames++] = tostring(cp->nval);
++	x = True;
++	for (i = 0; i < nnames; i++) {
++		if (lookup(names[i], (Array *) arrayp->sval) == NULL)
++			continue;
++		setsval(vp, names[i]);
++		x = execute(a[2]);
++		if (isbreak(x) || isnext(x) || isexit(x) || isret(x)) {
++			tempfree(vp);
++			if (isbreak(x))
++				x = True;
++			break;
+ 		}
++		tempfree(x);
++		x = True;
+ 	}
+-	return True;
++	for (i = 0; i < nnames; i++)
++		free(names[i]);
++	free(names);
++	return(x);
+ }
+ 
+ static char *nawk_convert(const char *s, int (*fun_c)(int),

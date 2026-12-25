@@ -4,7 +4,7 @@ name = "Fude"
 description = "Sumi's shell, and the commands it dresses up for a terminal"
 
 [documentation]
-users = ["listing-files"]
+users = ["listing-files", "adding-up-columns"]
 developers = []
 administration = []
 internals = []

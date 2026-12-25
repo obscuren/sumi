@@ -18,13 +18,15 @@ Start with the page for your role. Each says which revision it was checked again
 <!-- sumi:topics:start -->
 
 - users · [Change how ls shows your files](../../users/fude/listing-files.md) (current)
+- users · [Add up the columns of a file with awk](../../users/fude/adding-up-columns.md) (current)
 
 <!-- sumi:topics:end -->
 
 ## Contracts and evidence
 
 N12 in [the invariants](../../invariants.md) covers `only`, `always` and shipped
-functions. P3 covers jobs, and N2 what a narrowed program is given.
+functions. P3 covers jobs, and N2 what a narrowed program is given. T13 covers `awk`, which
+is the original one with Sumi's patches ([its SUMI.md](../../../third_party/awk/SUMI.md)).
 
 Approved decisions are in the
 [shell design](../../superpowers/specs/2026-12-06-fude-shell-design.md) and the

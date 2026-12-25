@@ -1,0 +1,53 @@
+diff --git a/run.c b/run.c
+--- a/run.c
++++ b/run.c
+@@ -1078,6 +1078,15 @@ int has_utf8(char *s)	/* return 1 if s contains any utf-8 (2 bytes or more) char
+ 
+ #define	MAXNUMSIZE	50
+ 
++/* Sumi patch 2: room for pad blanks and n bytes at *pp, for a character that is
++ * more than a byte. */
++static void padroom(char **pbuf, int *pbufsize, char **pp, int pad, int n)
++{
++	if (pad > INT_MAX / 2 || n > INT_MAX / 4 || *pp - *pbuf > INT_MAX / 8)
++		FATAL("printf: %d characters wide is too wide", pad);
++	adjbuf(pbuf, pbufsize, 1+pad+n+(*pp-*pbuf), recsize, pp, "format8");
++}
++
+ int format(char **pbuf, int *pbufsize, const char *s, Node *a)	/* printf-like conversions */
+ {
+ 	char *fmt;
+@@ -1247,9 +1256,10 @@ int format(char **pbuf, int *pbufsize, const char *s, Node *a)	/* printf-like co
+ 			if (f[0] == '.') { /* there is a .prec */
+ 				prec = strtol(++f, &f, 10);
+ 			}
+-			if (prec > u8_strlen(t))
++			if (prec < 0 || prec > u8_strlen(t))	/* Sumi patch 2: < 0 */
+ 				prec = u8_strlen(t);
+ 			pad = wid>prec ? wid - prec : 0;  // has to be >= 0
++			padroom(&buf, &bufsize, &p, pad, n);	/* Sumi patch 2 */
+ 			int i, k, n;
+ 			
+ 			if (ljust) { // print prec chars from t, then pad blanks
+@@ -1349,9 +1359,10 @@ int format(char **pbuf, int *pbufsize, const char *s, Node *a)	/* printf-like co
+ 			if (f[0] == '.') { /* there is a .prec */
+ 				prec = strtol(++f, &f, 10);
+ 			}
+-			if (prec > 1)           // %c --> only one character
++			if (prec < 0 || prec > 1)	// %c --> only one character; Sumi patch 2: < 0
+ 				prec = 1;
+ 			pad = wid>prec ? wid - prec : 0;  // has to be >= 0
++			padroom(&buf, &bufsize, &p, pad, n);	/* Sumi patch 2 */
+ 			int i;
+ 
+ 			if (ljust) { // print one char from t, then pad blanks
+@@ -1378,7 +1389,8 @@ int format(char **pbuf, int *pbufsize, const char *s, Node *a)	/* printf-like co
+ 
+ 		tempfree(x);
+ 		p += strlen(p);
+-		s++;
++		if (*s != '\0')	/* Sumi patch 2: the format may end in the middle of a % */
++			s++;
+ 	}
+ 	*p = '\0';
+ 	free(fmt);

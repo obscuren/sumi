@@ -5,3 +5,5 @@
 /third_party/smoltcp/** -text
 /third_party/ring/** -text
 /third_party/vte/** -text
+# As the ones above (invariant T13); its spaces at the ends of lines are upstream's too.
+/third_party/awk/** -text -whitespace

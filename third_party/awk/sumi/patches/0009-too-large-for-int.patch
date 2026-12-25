@@ -1,0 +1,162 @@
+diff --git a/lib.c b/lib.c
+--- a/lib.c
++++ b/lib.c
+@@ -569,9 +569,12 @@ Cell *fieldadr(int n)	/* get nth field *
+ 
+ void growfldtab(int n)	/* make new fields up to at least $n */
+ {
+-	int nf = 2 * nfields;
++	int nf;
+ 	size_t s;
+ 
++	if (n > INT_MAX / 2)	/* Sumi patch 9: twice as many must fit in an int */
++		FATAL("trying to access out of range field %d", n);
++	nf = 2 * nfields;
+ 	if (n > nf)
+ 		nf = n;
+ 	s = (nf+1) * (sizeof (struct Cell *));  /* freebsd: how much do we need? */
+diff --git a/proto.h b/proto.h
+--- a/proto.h
++++ b/proto.h
+@@ -145,7 +145,7 @@ extern	bool	is_valid_number(const char *
+ 				bool *no_trailing, double *result);
+ #define is_number(s, val)	is_valid_number(s, false, NULL, val)
+ 
+-extern	int	adjbuf(char **pb, int *sz, int min, int q, char **pbp, const char *what);
++extern	int	adjbuf(char **pb, int *sz, long min, int q, char **pbp, const char *what);
+ extern	void	run(Node *);
+ extern	Cell	*execute(Node *);
+ extern	Cell	*program(Node **, int);
+diff --git a/run.c b/run.c
+--- a/run.c
++++ b/run.c
+@@ -98,7 +98,7 @@ static Cell	tempcell	={ OCELL, CTEMP, 0,
+ Node	*curnode = NULL;	/* the node being executed, for debugging */
+ 
+ /* buffer memory management */
+-int adjbuf(char **pbuf, int *psiz, int minlen, int quantum, char **pbptr,
++int adjbuf(char **pbuf, int *psiz, long minlen, int quantum, char **pbptr,
+ 	const char *whatrtn)
+ /* pbuf:    address of pointer to buffer being managed
+  * psiz:    address of buffer size variable
+@@ -110,15 +110,18 @@ int adjbuf(char **pbuf, int *psiz, int m
+  * return   0 for realloc failure, !=0 for success
+  */
+ {
++	/* Sumi patch 9: minlen was an int, and a sum past INT_MAX looked small enough. */
++	if (minlen < 0 || minlen > INT_MAX)
++		FATAL("a text of 2 GiB or more is too long in %s", whatrtn ? whatrtn : "awk");
+ 	if (minlen > *psiz) {
+ 		char *tbuf;
+ 		int rminlen = quantum ? minlen % quantum : 0;
+ 		int boff = pbptr ? *pbptr - *pbuf : 0;
+ 		/* round up to next multiple of quantum */
+-		if (rminlen)
++		if (rminlen && minlen + quantum - rminlen <= INT_MAX)
+ 			minlen += quantum - rminlen;
+ 		tbuf = (char *) realloc(*pbuf, minlen);
+-		DPRINTF("adjbuf %s: %d %d (pbuf=%p, tbuf=%p)\n", whatrtn, *psiz, minlen, (void*)*pbuf, (void*)tbuf);
++		DPRINTF("adjbuf %s: %d %ld (pbuf=%p, tbuf=%p)\n", whatrtn, *psiz, minlen, (void*)*pbuf, (void*)tbuf);
+ 		if (tbuf == NULL) {
+ 			if (whatrtn)
+ 				FATAL("out of memory in %s", whatrtn);
+@@ -971,8 +974,8 @@ Cell *indirect(Node **a, int n)	/* $( a[
+ 
+ 	x = execute(a[0]);
+ 	val = getfval(x);	/* freebsd: defend against super large field numbers */
+-	if ((Awkfloat)INT_MAX < val)
+-		FATAL("trying to access out of range field %s", x->nval);
++	if (!(val >= INT_MIN && val <= INT_MAX))	/* Sumi patch 9: and too small, or no number */
++		FATAL("trying to access out of range field %.30g", val);
+ 	m = (int) val;
+ 	tempfree(x);
+ 	x = fieldadr(m);
+@@ -987,6 +990,7 @@ Cell *substr(Node **a, int nnn)		/* subs
+ 	int mb, nb;
+ 	char *s;
+ 	int temp;
++	Awkfloat f;	/* Sumi patch 9: limits are kept before the cast to int */
+ 	Cell *x, *y, *z = NULL;
+ 
+ 	x = execute(a[0]);
+@@ -1005,21 +1009,25 @@ Cell *substr(Node **a, int nnn)		/* subs
+ 		setsval(x, "");
+ 		return(x);
+ 	}
+-	m = (int) getfval(y);
+-	if (m <= 0)
++	f = getfval(y);
++	if (!(f > 1))	/* also when f is no number */
+ 		m = 1;
+-	else if (m > k)
++	else if (f > k)
+ 		m = k;
++	else
++		m = (int) f;
+ 	tempfree(y);
+ 	if (a[2] != NULL) {
+-		n = (int) getfval(z);
++		f = getfval(z);
+ 		tempfree(z);
+ 	} else
+-		n = k - 1;
+-	if (n < 0)
++		f = k - 1;
++	if (!(f > 0))
+ 		n = 0;
+-	else if (n > k - m)
++	else if (f > k - m)
+ 		n = k - m;
++	else
++		n = (int) f;
+ 	/* m is start, n is length from there */
+ 	DPRINTF("substr: m=%d, n=%d, s=%s\n", m, n, s);
+ 	y = gettemp();
+@@ -1091,6 +1099,14 @@ static void padroom(char **pbuf, int *pb
+ 	adjbuf(pbuf, pbufsize, 1+pad+n+(*pp-*pbuf), recsize, pp, "format8");
+ }
+ 
++/* Sumi patch 9: the width f without its sign, if there can be room for it. */
++static int fmtwidth(Awkfloat f)
++{
++	if (!(f > -(INT_MAX / 2) && f < INT_MAX / 2))
++		FATAL("printf: a width of %.30g is out of range", f);
++	return f < 0 ? -(int) f : (int) f;
++}
++
+ int format(char **pbuf, int *pbufsize, const char *s, Node *a)	/* printf-like conversions */
+ {
+ 	char *fmt;
+@@ -1131,9 +1147,7 @@ int format(char **pbuf, int *pbufsize, c
+ 			s += 2;
+ 			continue;
+ 		}
+-		fmtwd = atoi(s+1);
+-		if (fmtwd < 0)
+-			fmtwd = -fmtwd;
++		fmtwd = fmtwidth(strtol(s+1, NULL, 10));	/* Sumi patch 9: was atoi */
+ 		adjbuf(&buf, &bufsize, fmtwd+1+p-buf, recsize, &p, "format2");
+ 		for (t = fmt; (*t++ = *s) != '\0'; s++) {
+ 			if (!adjbuf(&fmt, &fmtsz, MAXNUMSIZE+1+t-fmt, recsize, &t, "format3"))
+@@ -1154,10 +1168,9 @@ int format(char **pbuf, int *pbufsize, c
+ 				}
+ 				x = execute(a);
+ 				a = a->nnext;
++				fmtwd = fmtwidth(getfval(x));	/* Sumi patch 9 */
+ 				snprintf(t - 1, FMTSZ(t - 1),
+-				    "%d", fmtwd=(int) getfval(x));
+-				if (fmtwd < 0)
+-					fmtwd = -fmtwd;
++				    "%d", (int) getfval(x));
+ 				adjbuf(&buf, &bufsize, fmtwd+1+p-buf, recsize, &p, "format");
+ 				t = fmt + strlen(fmt);
+ 				tempfree(x);
+@@ -1630,7 +1643,7 @@ Cell *cat(Node **a, int q)	/* a[0] cat a
+ 
+ 	y = execute(a[1]);
+ 	n2 = strlen(getsval(y));
+-	adjbuf(&s, &ssz, n1 + n2 + 1, recsize, 0, "cat2");
++	adjbuf(&s, &ssz, (long) n1 + n2 + 1, recsize, 0, "cat2");	/* Sumi patch 9: long */
+ 	memcpy(s + n1, y->sval, n2);
+ 	s[n1 + n2] = '\0';
+ 

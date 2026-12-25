@@ -1,0 +1,30 @@
+diff --git a/lex.c b/lex.c
+--- a/lex.c
++++ b/lex.c
+@@ -116,7 +116,7 @@ static int gettok(char **pbuf, int *psz)	/* get next input token */
+ 	*bp++ = c;
+ 	if (isalpha(c) || c == '_') {	/* it's a varname */
+ 		for ( ; (c = input()) != 0; ) {
+-			if (bp-buf >= sz)
++			if (bp-buf + 1 >= sz)	/* Sumi patch 8: and the 0 */
+ 				if (!adjbuf(&buf, &sz, bp-buf+2, 100, &bp, "gettok"))
+ 					FATAL( "out of space for name %.10s...", buf );
+ 			if (isalnum(c) || c == '_')
+@@ -133,7 +133,7 @@ static int gettok(char **pbuf, int *psz)	/* get next input token */
+ 		char *rem;
+ 		/* read input until can't be a number */
+ 		for ( ; (c = input()) != 0; ) {
+-			if (bp-buf >= sz)
++			if (bp-buf + 1 >= sz)	/* Sumi patch 8: and the 0 */
+ 				if (!adjbuf(&buf, &sz, bp-buf+2, 100, &bp, "gettok"))
+ 					FATAL( "out of space for number %.10s...", buf );
+ 			if (isdigit(c) || c == 'e' || c == 'E'
+@@ -375,7 +375,7 @@ int string(void)
+ 	if (buf == NULL && (buf = (char *) malloc(bufsz)) == NULL)
+ 		FATAL("out of space for strings");
+ 	for (bp = buf; (c = input()) != '"'; ) {
+-		if (!adjbuf(&buf, &bufsz, bp-buf+2, 500, &bp, "string"))
++		if (!adjbuf(&buf, &bufsz, bp-buf+8, 500, &bp, "string"))
+ 			FATAL("out of space for string %.10s...", buf);
+ 		switch (c) {
+ 		case '\n':

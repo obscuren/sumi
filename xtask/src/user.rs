@@ -1664,6 +1664,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/kibi", In::Sessions)),
     },
+    // The original awk (`third_party/awk/SUMI.md`), a dynamic C program: wherever Fude is.
+    Program {
+        package: crate::awk::SOURCE,
+        bin: "awk",
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
+        embed: None,
+        place: Some((Where::Sys, "bin/awk", In::Sessions)),
+    },
     // Phase 7.8 Task 8: the build's layout rules (`sumi_elf::layout`) run on Sumi, to check what
     // TCC writes. A login-image program for now: later tasks run it.
     Program {
@@ -1734,7 +1742,7 @@ pub const TEST_SOURCES: &str = "user/c/tcctest";
 /// folder or a file from the repository's root, and its place in the image (`/sys/share/test/…`
 /// on Sumi). The C sources the fude-tcc boots compile, the scripts the fude-net boot runs (phase
 /// 11 milestone 4, Task 12), the authority of `tlsfake`'s certificates (phase 12 part B,
-/// Task 6), and the script with which the fude-ps boot checks `mv` and `cp`.
+/// Task 6), and the scripts with which the fude-ps boot checks `mv`, `cp` and `awk`.
 const TEST_FILES: [(&str, &str); 4] = [
     ("user/testprogs/scripts", "share/test/net"),
     (
@@ -1947,7 +1955,11 @@ fn build_c_programs(
             let Toolchain::C(link) = p.toolchain else {
                 continue;
             };
-            let sources = crate::c::sources(&root.join(p.package))?;
+            let sources = if p.package == crate::awk::SOURCE {
+                crate::awk::sources(root, &root.join(crate::awk::out_dir(guest)))?
+            } else {
+                crate::c::sources(&root.join(p.package))?
+            };
             let mut libs = Vec::new();
             for place in needs(p.bin) {
                 let (_, so) = libraries
@@ -2545,7 +2557,7 @@ mod tests {
         };
         // The network tools' scripts (phase 11 milestone 4, Task 12).
         assert_eq!(names("share/test/net/"), ["fetch.sh", "nc.sh"]);
-        assert_eq!(names("share/test/files/"), ["mv.sh"]);
+        assert_eq!(names("share/test/files/"), ["awk.sh", "mv.sh"]);
         // The authority of `tlsfake`'s certificates (phase 12 part B, Task 6), and no key.
         assert_eq!(names("share/test/tls/"), ["ca.pem"]);
         assert_eq!(
@@ -3063,7 +3075,8 @@ mod tests {
         }
     }
 
-    /// Plan 7.5 Task 2 (ruling 75-L10) and phase 7.5b Task 4: the C programs, `chello` (the
+    /// Plan 7.5 Task 2 (ruling 75-L10) and phase 7.5b Task 4: the C test programs (`awk` is no
+    /// test: [`awk_in_every_image`]), `chello` (the
     /// first, built from `user/c/hello`), `cstack` (`user/c/cstack`) and `cterm` (and, since
     /// phase 7.8, `cwait`), are in the login image only (the fude boots run them), in its system image since phase 7.7. The
     /// dynamic `chello` was in the shipped image too (ruling 77-final-I1) until that image
@@ -3072,7 +3085,7 @@ mod tests {
     fn the_c_programs_are_in_the_login_image() {
         let c: Vec<&Program> = PROGRAMS
             .iter()
-            .filter(|p| matches!(p.toolchain, Toolchain::C(_)))
+            .filter(|p| matches!(p.toolchain, Toolchain::C(_)) && p.bin != "awk")
             .collect();
         let found: Vec<(&str, &str)> = c.iter().map(|p| (p.package, p.bin)).collect();
         assert_eq!(
@@ -3115,8 +3128,8 @@ mod tests {
 
     /// The shipped image carries no example or test program: not the demos `devdemo` and
     /// `cores` nor the `echo` service they talk to (the services boot's ramdisk alone holds
-    /// them, and its configuration starts them), and no C program (`chello`, which ruling
-    /// 77-final-I1 had put there, is in the login image only). It still holds the C library
+    /// them, and its configuration starts them), and no C program but `awk` (`chello`, which
+    /// ruling 77-final-I1 had put there, is in the login image only). It still holds the C library
     /// and the compiler; and every image that holds a dynamic C program holds the C library it
     /// runs on (the kernel's test build, which starts nothing from its image, holds the
     /// shipped image's programs without it).
@@ -3139,7 +3152,7 @@ mod tests {
                 .filter_map(|p| p.in_image(ramdisk))
                 .collect()
         };
-        assert!(c(Ramdisk::Normal).is_empty(), "{:?}", c(Ramdisk::Normal));
+        assert_eq!(c(Ramdisk::Normal), ["bin/awk"]);
         assert!(crate::image::holds_c_library(Ramdisk::Normal, false));
         let dynamic = |ramdisk| -> Vec<&str> {
             PROGRAMS
@@ -3203,7 +3216,7 @@ mod tests {
 
     /// Phase 7.7 Task 9: a C program links dynamic unless it says static. The programs that
     /// say so are listed here, by name; each of the others (`chello`, `cstack`, `cterm`,
-    /// `cgreet`, `cwait`, `cfake`, `cother`, `ccat3`) is dynamic, and so is any C program added later. (Doom, which is no
+    /// `cgreet`, `cwait`, `cfake`, `cother`, `ccat3`, `awk`) is dynamic, and so is any C program added later. (Doom, which is no
     /// entry of [`PROGRAMS`], is static: `doom::LINK`.)
     #[test]
     fn c_programs_are_dynamic_by_default() {
@@ -3227,7 +3240,7 @@ mod tests {
         assert_eq!(
             dynamic,
             [
-                "chello", "cstack", "cterm", "cgreet", "cwait", "cfake", "cother", "ccat3"
+                "chello", "cstack", "cterm", "cgreet", "cwait", "cfake", "cother", "ccat3", "awk"
             ]
         );
         // `cother` is not in `bin/`, so the program names `ls /bin` lists do not hold it.
@@ -3386,5 +3399,19 @@ mod tests {
             assert_eq!(kibi.in_ramdisk(ramdisk), None, "{ramdisk:?}");
         }
         assert_eq!(kibi.in_image(Ramdisk::Normal), Some("bin/kibi"));
+    }
+
+    /// `awk` is `/sys/bin/awk` in every system image that holds Fude, and in no ramdisk.
+    #[test]
+    fn awk_in_every_image() {
+        let awk: Vec<&Program> = PROGRAMS.iter().filter(|p| p.bin == "awk").collect();
+        assert_eq!(awk.len(), 1);
+        let fude = PROGRAMS.iter().find(|p| p.package == "fude").unwrap();
+        for ramdisk in RAMDISKS {
+            let expected = fude.in_image(ramdisk).map(|_| "bin/awk");
+            assert_eq!(awk[0].in_image(ramdisk), expected, "{ramdisk:?}");
+            assert_eq!(awk[0].in_ramdisk(ramdisk), None, "{ramdisk:?}");
+        }
+        assert_eq!(awk[0].in_image(Ramdisk::Normal), Some("bin/awk"));
     }
 }

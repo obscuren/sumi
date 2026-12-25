@@ -2065,11 +2065,16 @@ fn arm_contents(
 /// ([`crate::kibi::syntax_files`], phase 7.6: `/sys/share/kibi/syntax.d/`), Fude's shell
 /// functions ([`crate::functions::files`]: `/sys/share/fude/functions/`) and the certificate
 /// authorities Mozilla trusts, with their licence, which asks for that (phase 12:
-/// `/sys/share/certs/`), and the system's table of file types (`/sys/share/types.toml`).
+/// `/sys/share/certs/`), `awk`'s licence (`/sys/share/awk/`), and the system's table of file
+/// types (`/sys/share/types.toml`).
 fn made_sys_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files = crate::completions::files();
     files.extend(crate::kibi::syntax_files(root)?);
     files.extend(crate::functions::files(root)?);
+    // Its licence asks for the notice in what comes with the program.
+    let notice = root.join(crate::awk::SOURCE).join("LICENSE");
+    let bytes = fs::read(&notice).map_err(|e| format!("cannot read {}: {e}", notice.display()))?;
+    files.push(("share/awk/LICENSE".into(), bytes));
     for name in ["trusted.pem", "LICENSE"] {
         let file = root.join("third_party/mozilla-certs").join(name);
         let bytes = fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
@@ -3754,6 +3759,19 @@ mod tests {
             assert!(ours.data == theirs, "{name}");
             assert_eq!(ours.mode, 0o644, "{name}");
         }
+    }
+
+    /// `awk`'s notice, byte for byte as in `third_party/awk`, is in every image.
+    #[test]
+    fn the_licence_of_awk_is_in_the_image() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = sys_files(&[], &made_sys_files(&root).unwrap(), None).unwrap();
+        let ours = sys_file(&files, "share/awk/LICENSE");
+        let theirs = fs::read(root.join("third_party/awk/LICENSE")).unwrap();
+        assert!(ours.data == theirs && theirs.starts_with(b"/***"));
+        let notice = String::from_utf8(theirs).unwrap();
+        assert!(notice.contains("Lucent Technologies 1997"));
+        assert_eq!(ours.mode, 0o644);
     }
 
     /// Phase 12 part B, Task 6: no data file of an ordinary image has a certificate or the key of

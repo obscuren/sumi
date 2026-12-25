@@ -24,6 +24,8 @@ If someone has already set up Sumi for you, begin with step 2.
 
 [Change how ls shows your files](fude/listing-files.md).
 
+[Add up the columns of a file with awk](fude/adding-up-columns.md).
+
 ## Ask a language model
 
 [Ask a question with `ask`, and know where it goes](assistant/asking-a-model.md). `ask` is the

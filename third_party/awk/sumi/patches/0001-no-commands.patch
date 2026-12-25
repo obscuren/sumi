@@ -1,0 +1,42 @@
+diff --git a/run.c b/run.c
+--- a/run.c
++++ b/run.c
+@@ -43,6 +43,7 @@ THIS SOFTWARE.
+ static void stdinit(void);
+ static void flush_all(void);
+ static char *wide_char_to_byte_str(int rune, size_t *outlen);
++static noreturn void norun(const char *cmd);
+ 
+ #if 1
+ #define tempfree(x)	do { if (istemp(x)) tfree(x); } while (/*CONSTCOND*/0)
+@@ -2102,6 +2103,7 @@ Cell *bltin(Node **a, int n)	/* builtin functions. a[0] is type, a[1] is arg lis
+ 		break;
+ 	case FSYSTEM:
+ 		fflush(stdout);		/* in case something is buffered already */
++		norun(getsval(x));	/* Sumi patch 1 */
+ 		estatus = status = system(getsval(x));
+ 		if (status != -1) {
+ 			if (WIFEXITED(status)) {
+@@ -2247,6 +2249,13 @@ static void stdinit(void)	/* in case stdin, etc., are not constants */
+ 	files[2].mode = GT;
+ }
+ 
++/* Sumi patch 1: Sumi's C library cannot start a program yet, and system() and
++ * popen() would fail without a word. Say so and stop. */
++static noreturn void norun(const char *cmd)
++{
++	FATAL("cannot run \"%s\": awk cannot start other programs on Sumi yet", cmd);
++}
++
+ FILE *openfile(int a, const char *us, bool *pnewflag)
+ {
+ 	const char *s = us;
+@@ -2289,6 +2298,8 @@ FILE *openfile(int a, const char *us, bool *pnewflag)
+ 		if (stat(s, &sbuf) == 0 && S_ISDIR(sbuf.st_mode))
+ 				return NULL;
+ 
++	if (a == '|' || a == LE)	/* Sumi patch 1 */
++		norun(s);
+ 	m = a;
+ 	if (a == GT) {
+ 		fp = fopen(s, "w");

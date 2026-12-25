@@ -1,0 +1,21 @@
+diff --git a/lib.c b/lib.c
+--- a/lib.c
++++ b/lib.c
+@@ -65,7 +65,7 @@ static Cell dollar1 = { OCELL, CFLD, NULL, EMPTY, 0.0, FLD|STR|DONTFREE, NULL, N
+ void recinit(unsigned int n)
+ {
+ 	if ( (record = (char *) malloc(n)) == NULL
+-	  || (fields = (char *) malloc(n+1)) == NULL
++	  || (fields = (char *) malloc(n+2)) == NULL	/* Sumi patch 4: was n+1 */
+ 	  || (fldtab = (Cell **) calloc(nfields+2, sizeof(*fldtab))) == NULL
+ 	  || (fldtab[0] = (Cell *) malloc(sizeof(**fldtab))) == NULL)
+ 		FATAL("out of space for $0 and fields");
+@@ -596,7 +596,7 @@ int refldbld(const char *rec, const char *fs)	/* build fields from reg expr in F
+ 	n = strlen(rec);
+ 	if (n > fieldssize) {
+ 		xfree(fields);
+-		if ((fields = (char *) malloc(n+1)) == NULL)
++		if ((fields = (char *) malloc(n+2)) == NULL)	/* Sumi patch 4: was n+1 */
+ 			FATAL("out of space for fields in refldbld %d", n);
+ 		fieldssize = n;
+ 	}
