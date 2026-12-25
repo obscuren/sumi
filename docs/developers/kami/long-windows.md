@@ -145,12 +145,12 @@ fn more_text_leaves_the_place_as_it_is() {
     // The person scrolls to the end.
     scene.focus(scene.id(1).unwrap()).unwrap();
     scene.key(kami::keys::END, 0, false);
-    let in_view = r#""…Order 1043 is.\u{a}Ink is sold out.\u{a}Paper is there.""#;
-    assert!(said(&mut scene).contains(&format!("{in_view}, 24 bytes more")));
+    let in_view = r#""…Ink is sold out.\u{a}Paper is there.""#;
+    assert!(said(&mut scene).contains(&format!("{in_view}, 39 bytes more")));
     // The next piece arrives.
     answer.update(|text| text.push_str("\nAnd so is glue."));
     scene.update(240, 36, 1).unwrap();
-    assert!(said(&mut scene).contains(&format!("{in_view}, 40 bytes more")));
+    assert!(said(&mut scene).contains(&format!("{in_view}, 55 bytes more")));
 }
 ```
 
@@ -163,14 +163,23 @@ If the person should see the new text come, let the area [follow its end](#follo
 - **A web address or a path** gets a line of its own if it has room there. A longer one goes on in the
   next line after `/`, `?`, `&`, `=`, `.` or a hyphen. Kami takes any word with one of the first five
   signs inside for one, so `and/or` too. A point between two digits, as in `3.14`, does not count.
+- **Only whole lines are shown.** If the last one in view has too little room, its place stays empty until
+  the person scrolls. Only if the area has no whole line in view, as when it is lower than two lines, the
+  parts of lines show.
+- **No line is skipped.** The arrow keys, **Page Down** and the wheel go no further at once than to the first
+  line that was not whole. So in a low area they take smaller steps. Only a drag of the handle can jump
+  over some in a very long text.
 - **Any other word** is broken inside only if it is wider than a whole line.
 - **In a `Row`** a `Paragraph` takes the width that the others leave, without `.grow(...)`, and so does a
   `Column` that holds one. **Below something wider**, such as a long `Text`, it still keeps to the
   width of its container.
 - **The text may come from outside.** Control characters and marks for the direction of text show as
-  `�`, and so does a tab. Of more than 256 KiB the end is left out, with a line `…` in its place.
-- **It is only for reading.** A person cannot select or copy text in it yet. It takes no focus. The
-  `Scroll` around it does, if it has a bar.
+  `�`, and so does a tab, unless the text [has code or is large](text-and-fields.md#show-code-and-lists).
+  Of more than 256 KiB the end is left out, with a line `…` in its place.
+- **Code, lists and larger letters** are for `Paragraph::rich` and `.large()`. See [Show code and
+  lists](text-and-fields.md#show-code-and-lists).
+- **A person can [select and copy](text-and-fields.md) text in it**, but not change it. A click gives it
+  the focus. **Tab** stops at it only if it is longer than its view.
 - **An assistant gets [the lines in view](describing-your-window.md#a-text-that-is-not-all-in-view)**,
   and not the rest. The `.label(...)` is its name for a reader, and is not shown.
 - **Text that is added at the end is cheap.** Only the last lines are worked out again. If the text is
@@ -224,7 +233,8 @@ fn an_answer_follows_until_the_person_scrolls_up() {
     scene.wheel(20, 20, -1).unwrap();
     assert!(!comes(&mut scene));
     assert!(!comes(&mut scene));
-    scene.wheel(20, 20, 100).unwrap();
+    scene.focus(scene.id(1).unwrap()).unwrap();
+    scene.key(kami::keys::END, 0, false);
     assert!(comes(&mut scene));
 }
 ```
@@ -275,13 +285,13 @@ You need no code for any of this.
 
 | Input | What happens |
 | --- | --- |
-| Wheel | Moves what is under the pointer: three lines for one turn, or three rows of a list. If that is at its end, the area around it moves |
+| Wheel | Moves what is under the pointer: three lines for one turn, or fewer in a [low area](#show-a-long-text), or three rows of a list. If that is at its end, the area around it moves |
 | Click on a row of a list | Selects the row that was on the screen there when the button went down, also if the rows change before it comes up. If that row is gone, or you let go somewhere else than on it or where it was, no row is selected |
 | Drag the handle of the bar | Moves the content with it. Pulled beyond the end of the bar, it goes to the very end of the content |
 | Press beside the handle | Moves one page |
 | **Page Up**, **Page Down** | Move the area around the focus by a page, from any element but a table |
 | **Up**, **Down**, **Home**, **End** | Scroll too, unless the focus is in a field, a list or a table |
-| **Tab** | Goes to the area itself, if it has a bar, and then to what is in it |
+| **Tab** | Goes to the area itself, if it has a bar, and then to what is in it. That can be a long `Paragraph` |
 | **Left**, **Right**, **Home**, **End** with the focus on the line of a split | Move the line |
 
 Three more cases in which a click on a row selects nothing:
@@ -391,6 +401,7 @@ first. The others work as ever.
 ## Related pages
 
 - [Show rows in a table](table.md)
+- [Let people select and copy text](text-and-fields.md)
 - [What a click or a key is for](clicks-and-keys.md)
 - [Describe your window](describing-your-window.md)
 - [Do slow work without stopping your window](background-work.md)

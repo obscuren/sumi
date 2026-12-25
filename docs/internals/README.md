@@ -44,10 +44,17 @@ the existing VirtIO GPU design and its integration evidence.
 3. [See how a window describes itself](kami/describing-windows.md), and how a private part stays
    out of it.
 
+## Reading windows
+
+[Follow a question for a window through `appd`](desktop/reading-a-window.md), to the app and back, and see
+where it stops for a program that may not ask, a lock and a description that makes no sense.
+
 ## Files
 
-[See how a folder is read while it changes](files/reading-a-folder.md), and why a row that was
-selected never comes to stand for another file.
+1. [See how a folder is read while it changes](files/reading-a-folder.md), and why a row that was
+   selected never comes to stand for another file.
+2. [Follow a move to another disk step by step](files/changing-files.md), and see where the whole
+   file is after each.
 
 ## Language models
 

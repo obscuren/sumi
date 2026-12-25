@@ -36,11 +36,11 @@ assistant cannot see pixels. It gets a *description* of the window: a text with 
 elements, what is selected and what the app can do. Kami writes most of it without your
 help. This page shows what you add, and how to keep things out of it.
 
-**No program can read the window of another one yet.** Kokoro, the assistant, will be the
-first. Your app can [answer already](#when-your-app-is-asked), but only tests ask for a
-description so far. What you add now is ready for that day, and changes nothing in how the
-window looks or works. `kami` already exports `Reader`, to ask with. Do not use it yet: the desktop
-does not know its messages, and ends an app that sends one.
+**Only Kokoro, the assistant, may read the window of another program**. It came into the
+desktop's image on 25 December 2026. In a guest it has [asked](#when-your-app-is-asked) only the
+terminal for a description so far; a Kami app was asked in tests on the host. What you add changes nothing in how the
+window looks or works. To ask yourself, see [Ask what is in other windows](reading-windows.md). An
+ordinary app gets a refusal.
 
 ## Requirements
 
@@ -119,16 +119,17 @@ A person sees only a part of such a text, and an assistant gets no more than tha
 | A `Text` or `Text::status` of more than 256 bytes | The letters in view |
 | A shorter one | All of it, as soon as any part of it is in view |
 
-Letters and lines are told whole, also if only a part of one is in view. The reader learns how many
-bytes there are besides.
+Letters are told whole, also if only a part of one is in view. A `Paragraph` shows only whole lines, unless
+there is [room for none](long-windows.md#show-a-long-text), so only those are told. The reader learns how many bytes there are besides.
 
 **A `…` in front says that something is missing before.** Without it, what is left could say the
 opposite: "Do not" can stand in the line above "delete the orders". In a line of a `Paragraph` that is
 cut off at a side, a `…` also stands where the letters are missing. For what is missing after the end
 there is only the number of bytes. A reader cannot tell this `…` from one that your app wrote.
 
-- **The rest is not told.** There is one exception: a text that the person selected in a field, if
-  it is [what "this" is](#say-what-this-is). It is told also where it is out of view.
+- **The rest is not told.** There is one exception: a text that the person selected in a field or a
+  `Paragraph`, if it is [what "this" is](#say-what-this-is). They marked it, so it is told also where it is
+  out of view.
 - **If an assistant needs more, say it yourself,** such as with
   [`.describe(...)`](#say-more-about-an-element).
 - A field opens with the caret at the end, so the end is in view first. When the person goes
@@ -172,7 +173,7 @@ What this means for your code:
 - **A large window is sent in several parts.** All of them are of the same moment, also if your window
   changes meanwhile.
 
-Host tests hold this. No app has been asked in a guest yet, as nothing there asks.
+Host tests hold this. Kokoro is the only program that may ask, and in a guest it has asked only the terminal so far.
 `Scene::describe`, which [your tests](#test-what-your-window-says) call, does not look at whether a
 window can be seen.
 
@@ -231,7 +232,8 @@ highest, the lowest, the sum of each month.
 
 "What is selected here?" needs one answer. Without your help it is the selected rows of the
 list or table, or the selected text of the field that last had the focus. If nothing is selected in
-the later one of the two, it is the other. A press on a button changes nothing.
+the later one of the two, it is the other. A press on a button changes nothing. A `Paragraph` in which
+[something is selected](text-and-fields.md) counts as a field here.
 
 If nothing is selected in the list or table that last had the focus, or none had it, the only one
 with selected rows takes its place, as on a page that a person comes back to. A selected text in the
@@ -536,7 +538,9 @@ a window description](../../reference/kami/description-limits.md) has all number
 
 ## Related pages
 
+- [Ask what is in other windows](reading-windows.md)
 - [Show rows in a table](table.md)
+- [Let people select and copy text](text-and-fields.md)
 - [Scroll, and show thousands of elements](long-windows.md)
 - [How a window describes itself](../../internals/kami/describing-windows.md), and [how an app is
   asked](../../internals/kami/describing-windows.md#how-an-app-is-asked)

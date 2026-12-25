@@ -16,6 +16,7 @@ sources:
   - user-std/tools/tests/ask.rs
   - user-std/llmfake/
   - crates/sumi-config/src/tests.rs
+  - user-std/appd/src/system.rs
   - user/conf/services-system.conf
   - user/testconf/models.toml
   - xtask/src/net_tools.rs
@@ -142,6 +143,8 @@ What a failure tells:
 | `llmd_logs_no_words` (xtask) | The `fude-net` boot no longer watches the log for words |
 | `a_failure_names_the_place` | A person is not told which computer failed, or a redirect was followed |
 | `llmd_is_configured` (sumi-config) | The service's view, limits or place in the order changed, or another service got `/svc/llm` |
+| `llmd_can_reach_no_window` (sumi-config) | The program that talks to the models got a way to the desktop |
+| `only_a_terminal_and_kokoro_get_the_model` (appd) | Another application got `/svc/llm` |
 | `the_longest_messages_fit` | A new limit makes a message longer than its buffer |
 
 All of `llmd` but `program.rs` is a library, which these tests use. `program.rs` builds

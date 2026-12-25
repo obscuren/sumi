@@ -1,0 +1,20 @@
+[subsystem]
+id = "desktop"
+name = "Desktop and window management"
+description = "The desktop session: its windows, its programs, and what one program may learn of another"
+
+[documentation]
+users = ["desktop-session"]
+developers = []
+administration = []
+internals = ["window-composition", "reading-a-window"]
+contributing = []
+engineering = []
+reference = []
+
+[exclusions]
+developers = "docs/desktop.md and the pages of Kami are for people who write apps. Revisit when desktop.md is divided into pages."
+administration = "Nothing of the session broker can be set up. Revisit if a setting for it is added."
+contributing = "The invariants D7 to D7u hold the rules for a change. Revisit when a second person changes appd."
+engineering = "The one check in a guest that reads a window, kokoro-check, is described with the assistant (docs/engineering/assistant/model-checks.md). Revisit when a check for the desktop itself gets a page."
+reference = "The messages between a program and appd are private to the system. Revisit if other programs than those of this repository may use them."

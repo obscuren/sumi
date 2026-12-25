@@ -166,8 +166,9 @@ fn it_counts_only_while_the_job_runs() {
 
 Host tests run the work in real threads, with a copy of the loop that has no window. They hold the
 order, the end, the waiting and the close. For `on_tick` a host test holds how long the loop waits
-(`the_loop_waits_as_long_as_the_app_says`). `Background::pieces` and `on_tick` have not run in a guest
-yet. [Sumi Edit](../../../apps/Edit/README.md) uses `Background::new` to open and save.
+(`the_loop_waits_as_long_as_the_app_says`). In a guest `kokoro-check` runs `on_tick`, and
+`Background::pieces` with a single piece, the list of models for Kokoro. Work that hands over several
+pieces has not been shown there yet. [Sumi Edit](../../../apps/Edit/README.md) uses `Background::new` to open and save.
 
 ## Related pages
 

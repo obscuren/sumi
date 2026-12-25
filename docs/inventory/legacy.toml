@@ -31,7 +31,7 @@ reference = ["job-quotas"]
 
 [owners.platform]
 name = "Hardware platforms"
-sources = ["kernel/src/arch/", "docs/arm64.md", "xtask/src/arm_boot.rs"]
+sources = ["kernel/src/arch/", "crates/sumi-calibrate/", "docs/arm64.md", "xtask/src/arm_boot.rs"]
 [owners.platform.documentation]
 engineering = ["architecture-checks"]
 internals = ["interrupt-delivery"]

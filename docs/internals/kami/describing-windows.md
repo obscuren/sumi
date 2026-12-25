@@ -76,12 +76,13 @@ checked description, the format can cut it into messages and put them together, 
 prints it, and an app [answers when it is asked](#how-an-app-is-asked). What this page says of
 tables holds for Kami's `Table`, which is `Kind::Table` in `sumi-ui`.
 
-The way between is missing. `appd`, the session broker, notes which apps can answer, but asks none
-of them. A Kami app has the side that asks too, `Reader`. But `appd` does not know its messages yet,
-and ends an app that sends one. **So no app may use `Reader` yet.** `windowd` can give `appd` a list of the windows
-([D7m](../../invariants.md)), and `appd` does not ask for it either. So no program can read the
-window of another one. Only tests ask for a description so far. `appd` has an older path between two
-programs (`Route` in `exchange.rs`), and only its boot tests use it.
+`appd`, the session broker, is the way between. It notes which apps can answer, takes the questions of a
+reader, asks the app, checks what comes and passes it on. For the list of the windows it asks `windowd`
+([D7m](../../invariants.md)). A Kami app has the side that asks too, `Reader`. **Only Kokoro gets an answer.**
+Any other app gets `Denied`. [How a program reads another window](../desktop/reading-a-window.md) follows a
+question through all of this. In a guest Kokoro has read the terminal's window (`kokoro-check`), and no Kami app
+has been asked for a description yet.
+`appd` has an older path between two programs (`Route` in `exchange.rs`), and only its boot tests use it.
 
 **Suzuri answers too.** The terminal window does not use Kami, so it has a small `Describing` of its own
 (`user-std/suzuri/src/describe.rs`). It gives the same answers at the same moments and uses the same
@@ -229,8 +230,9 @@ by their length: the content of a `Text` or a `Paragraph`, the text of a field, 
 drawing. The rows of a list or a table that are out of view are not given at all, only the
 number of all rows (`rows`). So that such a row is selected is seen only if the subject names
 it. Labels, the names of columns, descriptions, things, states, a progress, the word of a
-status and what the subject names are given, within the limits. So of a field out of sight the
-selected text is given, if it is the subject.
+status and what the subject names are given, within the limits. So of a field or a `Paragraph` out of
+sight the selected text is given, if it is the subject. The person marked it, so they mean it, also after
+they scrolled on.
 
 This goes by element. But an element can be in view and its text only in part. Then only what is in
 view is given, and `more` counts the other bytes:
@@ -251,10 +253,16 @@ Names, such as the label of a button, a row or a cell, are given whole, within t
 
 - **The places are those of the painter.** Both ask the same functions where a text stands:
   `edit::place` and `edit::middle` for a field, `Node::text_x` for a label or a line, and
-  `Node::lines_in_view` for the lines. So the description and the picture cannot differ.
+  `Tree::lines_in_view` for the lines. So the description and the picture cannot differ.
 - **The box counts, not the ink.** A letter is told whole if any part of its box is in view, also if
-  that part is empty. So is a line. A letter without width at the start or the end of a text counts
+  that part is empty. A letter without width at the start or the end of a text counts
   as in view if nothing is cut off there.
+- **A line is there or it is not.** `Tree::lines_in_view` leaves out a line that is only partly in view, for
+  the painter too. Only if no text in the same scroll area has a whole line with letters in view, it gives
+  the lines that are cut (`no_line_is_cut_in_half`). So nobody is told that a view is empty in which a part
+  of a text is.
+- **Styles are not told.** Of a `Paragraph::rich` a reader gets the plain text. The `- ` that is drawn before
+  an item is not in it (`a_rich_text_is_copied_and_told_as_a_plain_one`).
 - **A sign stands for what is missing before.** Under the line "Do not" can stand "delete the
   orders". If the person scrolls one line down, the rest says the opposite. So `…` comes in front if
   the start of the text is missing. In a line of a paragraph that is cut off at a side it stands
@@ -275,9 +283,9 @@ Names, such as the label of a button, a row or a cell, are given whole, within t
 
 What does the person mean by "this"? The app can say so. If it does not, the tree remembers
 which list or table and which field last had the focus, and which of the two later
-(`selected_in`). The later one counts, or if nothing is selected in it, the other. The focus
-itself would be a bad answer: a person selects a row and then goes to a button, or into the
-assistant's own window.
+(`selected_in`). A `Paragraph` in which something is selected counts as a field here. The later one
+counts, or if nothing is selected in it, the other. The focus itself would be a bad answer: a
+person selects a row and then goes to a button, or into the assistant's own window.
 
 If nothing is selected in the list or table that last had the focus, or none had it, the only one
 with something selected takes its place. A selected text in the field goes before it. If there are
@@ -320,7 +328,7 @@ before.
 | A password field | Its label, whether it is required or disabled | Its text, the length, the caret |
 | The subject, from the app | The element, how many are selected, and the items in order, or the text. If it is in a field, also where the selection is | |
 | The subject, from a list or a table | The element and how many are selected. The rows count already | The order of the items, and which 64 of more are given |
-| The subject, from a field | The selected text and where it is | |
+| The subject, from a field or a `Paragraph` | The selected text and where it is | |
 | The strip about a lost copy or paste | That it is there and what it says | Its place |
 | The open thing, the commands | All that is said of them, in order, also of commands that are not given | |
 
@@ -420,7 +428,7 @@ way (`user-std/sumi-exchange/src/wire.rs`):
 | Message | From | Says |
 | --- | --- | --- |
 | `Describes` | The app, once at its start | It answers the next message. `appd` must not send it to a program that has not said this, as an older one does not know it |
-| `Describe(serial, window, part)` | `appd`. **It does not send it yet** | Which part of the description of this window is wanted. Part 0 asks for a new description. The others are of that one, under the same serial |
+| `Describe(serial, window, part)` | `appd`, for [a program that may read windows](../desktop/reading-a-window.md) | Which part of the description of this window is wanted. Part 0 asks for a new description. The others are of that one, under the same serial |
 | `Described(serial, bytes)` | The app | That part. How many there are is in it |
 | `ReadFailed(serial, why)` | The app | There is none |
 
@@ -560,8 +568,8 @@ in the description would change as they do on the screen, and the revision would
 
 **What no test runs** is compiled for Sumi only: that a Kami app says `Describes` at its start, that its
 loop passes a request on and sends the answer, that it wakes up after the two seconds, and that it
-passes on what `windowd` says of its windows. No guest has asked an app yet. The same goes for the loop
-of Suzuri, of which a test reads only the text.
+passes on what `windowd` says of its windows. No guest has asked a Kami app yet. Of the loop of Suzuri a
+test on the host reads only the text, but in a guest it has answered Kokoro (`kokoro-check`).
 
 **A terminal** has its own difficulty: any program can write at any time, so another text can stand
 where the selected one was. Suzuri keeps the text that was selected and compares it before it tells. If
@@ -645,8 +653,8 @@ and `Snapshot::fit` and `check` in `user-std/sumi-exchange/src/semantics.rs`. Wh
 in `user-std/kami/src/runtime/describing.rs`, and which lines and letters are in view in
 `user-std/sumi-ui/src/flow.rs`.
 
-**Evidence.** The host tests of `sumi-exchange`, `sumi-ui` and `kami` named above. There is
-no check in a guest yet that a window of today describes itself to another program.
+**Evidence.** The host tests of `sumi-exchange`, `sumi-ui` and `kami` named above. In a guest
+`kokoro-check` has the terminal describe itself to Kokoro. There is none yet for a window of Kami.
 
 **Further reading.**
 

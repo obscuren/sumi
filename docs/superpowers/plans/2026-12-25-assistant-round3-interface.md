@@ -12,8 +12,8 @@ in the answer, and Kami draws the numbers, in the answer and in the app. All new
 
 **Tech stack:** Rust as in round 2. No new dependency from outside.
 
-**Status, 25 December 2026:** reviewed; the findings, the owner's answers O1 to O3 and the rulings are worked in. Tasks 1, 2a, 4, 5a, 5b and 6 are built, 2b and 7a
-are under way. Line numbers are those of the code before the seventh merge and only help to find a place: go by the names.
+**Status, 25 December 2026:** reviewed; the findings, the owner's answers O1 to O3 and the rulings are worked in. Tasks 1, 2a, 2b, 4, 5a, 5b, 6, 7a and 7b are built, 3 and 8
+are in review. Line numbers are those of the code before the seventh merge and only help to find a place: go by the names.
 
 **Spec:** [assistant design](../specs/2026-12-23-assistant-design.md) §4.2, §4.5 to §4.7, §5 (round 3), §6. [Kami elements design](../specs/2026-12-23-kami-elements-design.md) §5 (pointing), §6 step 3. [Mockup 23](../specs/2026-12-06-desktop-mockups/23-kokoro-points.html).
 
@@ -21,16 +21,16 @@ are under way. Line numbers are those of the code before the seventh merge and o
 
 | Task | Tier | Start |
 |---|---|---|
-| 1. Room at the top | Standard | **now** |
-| 2a. The sheet: role, grant, place in the budget | Full | after 1; its limits for the small machine after the 1 GiB task |
-| 2b. The sheet: keys, lock, prompts | Full | after 2a |
-| 3. The slide and the drag | Standard | after 2b |
-| 4. Names, and reading an answer | Full | **now** |
-| 5a. `ask` shows that it waits | Standard | **now**, dispatched |
-| 5b. `ask -c` | Full | after 5a, same builder |
-| 6. Suzuri describes itself | Full | after 5b (both change `suzuri/src/client.rs`); live only with round 2 Task 18 |
-| 7a. Text: select and copy | Standard | after round 2 Task 24 is on main |
-| 7b. Text: code, lists, looks | Standard | after 7a |
+| 1. Room at the top | Standard | built |
+| 2a. The sheet: role, grant, place in the budget | Full | built |
+| 2b. The sheet: keys, lock, prompts | Full | built |
+| 3. The slide and the drag | Full | in review |
+| 4. Names, and reading an answer | Full | built |
+| 5a. `ask` shows that it waits | Standard | built |
+| 5b. `ask -c` | Full | built |
+| 6. Suzuri describes itself | Full | built; live only with round 2 Task 18 |
+| 7a. Text: select and copy | Full | built |
+| 7b. Text: code, lists, looks | Standard | built |
 | 8. Field with labels, and the page "Conversation" | Standard | after 7b |
 | 9a. Marks on things, and the messages | Full | after 8, 4 and 6 (Suzuri's `client.rs`) |
 | 9b. Marks in text | Standard | after 9a |
@@ -38,7 +38,7 @@ are under way. Line numbers are those of the code before the seventh merge and o
 | 10b. Kokoro's start, failure and fallback | Full | after 10a, 2b, and round 2 Task 25 |
 | 11. Kokoro's window as in the mockup | Standard | after 4, 9b, 10b and round 2 Task 26 |
 | 12. Kokoro as the push-down | Full | after 3 and 11 |
-| 13a. The runner | Full | after 12, with `claude/open-tell-design` on main |
+| 13a. The runner | Full | after 12 |
 | 13b. The old launcher steps back, and all checks | Full | after 13a |
 | 14. Ask Kokoro | Full | after 13b |
 | 15. Pages and close | Full | last, after round 2 Task 27 |
@@ -98,7 +98,7 @@ Rules:
 
 ### Task 1: room at the top
 
-**Start:** now. **Tier:** Standard: no protocol, no permission. The places that are saved must not change, and a test holds that.
+**Built.** **Tier:** Standard: no protocol, no permission. The places that are saved must not change, and a test holds that.
 **Base:** the code from merge 7 on.
 **Files, all in `user-std/windowd/src/`:** `policy.rs` (new `Room`, after `Output`), `spaces.rs` (`Entry` l.25, `Spaces` l.33, `mapped` l.97, `rebuild` l.148, `place` l.238, `remember_normal` l.591, `saved` l.626, `restore_membership` l.656, `cascade` l.690), `spaces/manage.rs` (`SET_RECT` in `manage` l.35, `reflow` l.233), `interaction.rs` (`route` l.66, MOTION l.167), `family.rs` (`attach` l.72), `lib.rs` (`publish_format` l.264), `layers.rs` (`Layer::source`), `client.rs` (l.1529 to 1552), `restore.rs` (`seat` l.67). Tests: `policy/tests.rs`, `restore/tests.rs`, `tests/{spaces,manage,interaction,family}.rs`.
 
@@ -220,7 +220,7 @@ pub fn locked(b: Binding, locked: bool) -> [u8; 53];
 
 ### Task 3: the slide and the drag
 
-**Start:** after 2b. **Tier:** Standard: motion and pointer only; a reviewer who finds a new way to get keys or room asks for Full.
+**Start:** in review. **Tier:** Full, as a drag is a new way to give the sheet the keys.
 **Files:** create `user-std/windowd/src/slide.rs`; modify `user-std/windowd/src/{lib,render,damage,pace,interaction,pointer,spaces,main}.rs`, `xtask/src/desktop.rs` (`frame_samples`, l.132).
 
 **Gives:**
@@ -253,7 +253,7 @@ pub fn position(edge: u32) -> u32;                 // < 34 CLOSED, < 170 RUNNER,
 
 ### Task 4: names in the context, and reading an answer
 
-**Start:** now. **Tier:** Full (what the model gets, and untrusted text from it).
+**Built.** **Tier:** Full (what the model gets, and untrusted text from it).
 **Files:** create `frameworks/ai/src/{names,reply}.rs`; modify `frameworks/ai/src/{lib,context}.rs` (`RULES` l.23, `Context::of` l.133, `Contents` l.254, `on_screen` l.327), `user-std/sumi-exchange/src/semantics.rs` (the new type), `user-std/sumi-exchange/src/semantics/text.rs` (`text`, `item`, `node`) and `text/tests.rs`. Pages: `docs/reference/kami/description-text.md`, `docs/developers/assistant/using-sumi-ai.md`.
 
 **What it is for.** Kokoro will show red numbers in an answer and on the rows it means. For that, each thing in the text for the model gets a short name. The model puts the name behind the thing in its answer, and `read` finds it. Nobody uses this yet: Kokoro changes in Task 11.
@@ -300,7 +300,7 @@ pub fn read(answer: &str, names: &Names, ended: bool) -> Reply;
 
 ### Task 5a: `ask` shows that it waits
 
-**Start:** now. **Tier:** Standard. **Files:** modify `user-std/tools/src/ask.rs` (`run` l.58, `print_answer`), `user-std/tools/src/bin/ask.rs`, `user-std/tools/tests/ask.rs`. Pages: `docs/reference/assistant/ask-command.md`, `docs/users/assistant/asking-a-model.md`.
+**Built.** **Tier:** Standard. **Files:** modify `user-std/tools/src/ask.rs` (`run` l.58, `print_answer`), `user-std/tools/src/bin/ask.rs`, `user-std/tools/tests/ask.rs`. Pages: `docs/reference/assistant/ask-command.md`, `docs/users/assistant/asking-a-model.md`.
 
 **Decisions**
 - **One thread reads the answer, the main thread alone writes.** `run` gets the clock and whether standard error is a terminal as arguments; the main thread waits for the next piece with a limit. So no line can come after it was taken away.
@@ -312,7 +312,7 @@ pub fn read(answer: &str, names: &Names, ended: bool) -> Reply;
 
 ### Task 5b: `ask -c` goes on with its terminal's conversation
 
-**Start:** after 5a. **Tier:** Full (where a conversation is kept). **Files:** as 5a, and `user-std/tools/src/specs.rs` (`ASK`, l.912), `user-std/suzuri/src/client.rs` (l.77), `user-std/logind/src/dialogue.rs` (l.120). `claude/open-tell-design` changes `specs.rs` too.
+**Built.** **Tier:** Full (where a conversation is kept). **Files:** as 5a, and `user-std/tools/src/specs.rs` (`ASK`, l.912), `user-std/suzuri/src/client.rs` (l.77), `user-std/logind/src/dialogue.rs` (l.120).
 
 **Gives:** `ask -c WORDS…`. `SUMI_TERMINAL_ID`: 64 random bits in hex, that Suzuri and `logind` give their shell (`SUMI_TTY_JOB` is used again for a later terminal).
 **Decisions** (the owner said yes, O2)
@@ -342,7 +342,7 @@ One owner for all five; they change `sumi-ui` and `kami`.
 
 ### Task 7a: text that can be selected and copied
 
-**Start:** after round 2 Task 24. **Tier:** Standard. **Files:** modify `user-std/sumi-ui/src/{flow,lib,paint,semantics}.rs`, `user-std/kami/src/{view,lib,menu}.rs` (`Paragraph`, `view.rs` l.1027), `user-std/kami/src/runtime/{pointer_input,clipboard}.rs`. Page: `docs/developers/kami/text-and-fields.md` (new).
+**Start:** built. **Tier:** Full (what a description tells). **Files:** modify `user-std/sumi-ui/src/{flow,lib,paint,semantics}.rs`, `user-std/kami/src/{view,lib,menu}.rs` (`Paragraph`, `view.rs` l.1027), `user-std/kami/src/runtime/{pointer_input,clipboard}.rs`. Page: `docs/developers/kami/text-and-fields.md` (new).
 
 **Gives:** no new call: every `Paragraph` can do it.
 **Decisions.** Drag, double click for a word, Shift+arrows, Super+A, Super+C, and Copy in the menu. A click gives the focus; Tab stops at it only if it is longer than its view. A copy is the text as it is, with line ends only where the text has them. The selection stays while text is added at the end. The clipboard is used as by a field, with the same proof of a press.
@@ -435,7 +435,7 @@ impl View { pub fn on_mark(self, f: impl Fn(u16, Touch) + 'static) -> View }
 ### Task 10a: the right to point
 
 **Start:** after 9a and round 2 Tasks 16 to 18. **Tier:** Full (permissions).
-**Files:** modify `user-std/appd/src/{system,reads}.rs`, `user-std/appd/src/driver/desktop/clients.rs` (`message` l.297), `docs/invariants.md`. Read the files of `appd` again after `open-tell-design`.
+**Files:** modify `user-std/appd/src/{system,reads}.rs`, `user-std/appd/src/driver/desktop/clients.rs` (`message` l.297), `docs/invariants.md`. Read the files of `appd` again: `open` and `tell` changed them.
 
 **Gives:** `Rights { .., points: bool, sheet: bool, programs: bool }`, here only `points` true, for Kokoro alone. `Reads::was_read(&self, reader: Peer, window: u64, generation: u64) -> bool`.
 **Decisions.** `Point` and `Light` pass only from an instance with `points`, only for a window whose description this instance has got in full, with the same generation as now, and not while locked. The list of these windows ends with the instance. Kokoro need not be in front (R8): the answer tells only which of its own numbers have a thing. Bringing the window forward for `Light` with `bring` comes in 10b, with the sheet's place. When the instance ends, `appd` sends every marked app an empty list.
@@ -444,6 +444,8 @@ impl View { pub fn on_mark(self, f: impl Fn(u16, Touch) + 'static) -> View }
 - [ ] **Guest:** with Task 11. **Pages:** a new invariant beside D7m. **Commit** `appd: Kokoro may point`.
 
 ### Task 10b: Kokoro's start, failure and fallback
+
+> **Added 25 December 2026 (seen in a guest):** the launcher takes letters only after its first picture. Those typed between Super+Space and then are lost one by one, and Enter can start another program than the one meant. The rule for the sheet (letters wait until it is shown or given up on) therefore also counts for the launcher, until it takes text. A guest step types a name in one batch with Super+Space on a busy machine.
 
 **Start:** after 10a, 2b and round 2 Task 25. **Tier:** Full (start of the session).
 **Files:** modify `user-std/appd/src/{system,admission}.rs` (`Lease`, l.55 and 143), `user-std/appd/src/driver/desktop.rs` (`serve` l.385, `start_component` l.444, `restart_component` l.557, `login_request` l.587), `driver/{launch,programs}.rs`, `docs/invariants.md`, `xtask/src/desktop/login.rs`.

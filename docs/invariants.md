@@ -4,7 +4,7 @@ See [ARM platform invariants](arm64.md#platform-invariants) for the correspondin
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of 24 December 2026** · Assistant round 2, Kokoro's window (AI6 in section 19): host tests only; it is in no image, and no guest has run it. Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`). The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
+**As of 25 December 2026** · How the clock's rate is found (X12): host tests, and two kernel tests on x86, which passed that day. Assistant round 2, Kokoro's window (AI6 in section 19): host tests, and `kokoro-check` on x86 and aarch64, which passed that day: Kokoro opened from the launcher, read what is in the terminal's window, looked again when it came back to the front, and closed. No question was asked from its window in a guest yet. Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`), and those of `ask -c` on 25 December 2026. The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
 
 **Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. The three host failures recorded on `cecb03fc` were `sumi-config`'s `consoles_fit_the_memory` and `desktop_is_optional_and_only_windowd_keeps_registration` (the K2 panel quota and scripted desktop floor), and xtask's `no_uid_gates` (N10; KuraFS stored record ownership). The housekeeping changes passed these checks and both standard per-architecture suites ([23 December evidence](engineering/networking/guest-network-checks.md#housekeeping-23-december-2026)). `cargo xtask test --all-arch` runs both targets and the additional architecture checks. `cargo xtask test --boots` runs the boots without the host tests. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
@@ -34,7 +34,7 @@ The rules that must always hold for Sumi to be correct and safe, in one place. E
 - **Level**: a thread priority. User threads use 0–31; the kernel's own threads run at 32.
 - **Deferred-work thread**: one kernel thread per core (`deferred`, at level 32) that does the work interrupts used to: it takes due timers off its core's timer queue, fires them, posts interrupt objects, wakes waiters and drops what that took a reference to, with interrupts on and in bounded batches (S13). The tick and device interrupts only look, mark and wake it.
 - **IrqSpinLock**: a spin lock that keeps interrupts off on its core while held. **Mutex**: the kernel's sleeping lock (used for address spaces).
-- **Monotonic clock**: nanoseconds since boot (`clock_get`). It never jumps, so every deadline and timer of the kernel counts on it, and `kurafsd`'s 5 s to a commit (K-C1).
+- **Monotonic clock**: nanoseconds since boot (`clock_get`). It never jumps, so every deadline and timer of the kernel counts on it, and `kurafsd`'s 5 s to a commit (K-C1). X12 says how its rate is found.
 - **Wall clock**: the date and time, as nanoseconds since 1970 (UTC) (`wall_clock_get`). It can be set, so it may jump either way. It dates things, and ages counted in hours or days, such as an automatic version's, are measured on it (X11).
 - **Clock authority**: the one kernel object whose SET_CLOCK right allows setting the wall clock (X11).
 - **Hardware authority**: the one kernel object whose HARDWARE right allows creating interrupt, I/O-port, MMIO and DMA objects.
@@ -369,7 +369,7 @@ Everything is built and charged first; only after the commit (the process handle
 
 **J7. A process ends once, honestly, and releases everything before it reports "exited".**
 The first of exit, user fault, kill, or last thread exiting decides its status, and user code can only produce "exited". All its other threads are then killed; no new thread can start. Only when the last thread is reaped are its handles, address space and job place released, and then `SIG_EXITED` is raised.
-What is back at once, for whoever sees `SIG_EXITED` on a process (or on a thread): everything the process and its threads were charged, but the process object itself (its `Arc`, its name and its exit signal), which lives while a handle to it, or to a thread object that holds it, remains, and goes when the last of those closes. The reaper lets go of each reaped thread before it raises that thread's signal, and of that signal before it raises the process's. Raising needs a reference to the signal (charged to the job), so the reaper takes one only while someone else still holds the object, and an object nobody else holds is dropped unraised (nobody could see it: `ExitSignal::raise_or_drop`); a holder that sees the signal and closes the object before the reaper has let go of its reference waits for it in the object's `Drop` (`ExitSignal::wait_for_raiser`, a few steps at the kernel level), so the close releases the object and its signal before it returns. Log readers are the kernel's, charged to no job (B11), so a notify holding one for a moment holds no charge. What comes soon after, not at once, by design: a port, or an interrupt object, that a deferred-work thread holds while it delivers to it is released when that delivery ends; and the reference to the job that its last heap page held is dropped by the deferred-work thread (`heap::release_jobs`), so `Job::drop` runs a moment later, which changes no usage. Tests of those wait with `ktest::settle_usage`; a test of a process's or thread's own charges asserts at once.
+What is back at once, for whoever sees `SIG_EXITED` on a process (or on a thread): everything the process and its threads were charged, but the process object itself (its `Arc`, its name and its exit signal), which lives while a handle to it, or to a thread object that holds it, remains, and goes when the last of those closes. The reaper lets go of each reaped thread before it raises that thread's signal, and of that signal before it raises the process's. Raising needs a reference to the signal (charged to the job), so the reaper takes one only while someone else still holds the object, and an object nobody else holds is dropped unraised (nobody could see it: `ExitSignal::raise_or_drop`); a holder that sees the signal and closes the object before the reaper has let go of its reference waits for it in the object's `Drop` (`ExitSignal::wait_for_raiser`, a few steps at the kernel level), so the close releases the object and its signal before it returns. Log readers are the kernel's, charged to no job (B11), so a notify holding one for a moment holds no charge. What comes soon after, not at once, by design: a port or an interrupt object that a deferred-work thread holds while it delivers to it, and a timer that it has taken to fire, are released when that delivery ends; and the reference to the job that its last heap page held is dropped by the deferred-work thread (`heap::release_jobs`), so `Job::drop` runs a moment later, which changes no usage. Tests of those wait with `ktest::settle_usage`; a test of a process's or thread's own charges, with no timer firing, asserts at once.
 *Why:* a watcher could otherwise see "exited" while memory is still charged, or a thread run user code after its process's status is set. A supervisor that sees a child exit, closes it and reads `job_usage` must find the job's usage back where it was.
 *Where:* `begin_ending`, `thread_reaped`, `release`, `Drop for Process` kernel/src/user/process.rs; `reap` kernel/src/sched/mod.rs; `Drop for Thread` kernel/src/sched/thread.rs; `ExitSignal::raise_or_drop`, `ExitSignal::wait_for_raiser` kernel/src/object/wait.rs; `LogReader::new` kernel/src/object/log.rs.
 *Checked by:* `exit_and_kill_are_distinguishable`, `create_racing_exit`, `exit_while_sibling_in_syscall`, `exit_releases_everything`, `exit_seen_with_charges_released` (a ktest pause holds the reaper asleep right after it raises a killed process's signal; the test sees `SIG_EXITED`, closes the process and reads the usage at once: 0, where before the fix 8192 bytes, the process's and the thread's exit signals, stayed charged until the reaper woke), `kill_by_handle` (the usage is 0 right after the close; it had polled for it for up to 5 s), `log_readers_capped` (16 readers made inside a process's charging scope charge it nothing). **tested**
@@ -692,12 +692,31 @@ The kernel has one generator: ChaCha20 (RFC 8439's block function) with a 256-bi
 - If the date is set back while the system runs, automatic versions of homes pause until the date passes the latest one (§16, "Time and pressure"). Until it passes the latest time `kurafsd` accepted, checks of the disk and storage notices are recorded without a date too. Before phase 12 a program kept its first reading, so this could only follow a restart.
 - If the date is set ahead, automatic versions count as that much older and can be deleted early. When the date is more than 24 hours past the latest automatic version, also because the machine was off that long, deletion by age first waits until the date has held for an hour.
 - Nothing sets the date a second time today, so a wrong step comes only from a hardware clock that was changed between two starts.
-- The date is only as right as the hardware clock. It is read once, in whole seconds, and nothing corrects it: no command sets the date, and no service asks the network for it.
+- The date is only as right as the hardware clock. It is read once, in whole seconds, and nothing corrects it: no command sets the date, and no service asks the network for it. From then on it runs at the rate of the monotonic clock (X12).
 
 *Why:* a program that had to open the clock's device had no date in a narrow view (`only net`, a desktop application), and a wrong date there makes a secure connection refuse good certificates or accept expired ones. One small program that ends at once is the least that can hold the right to change what every other program believes. The state "no date" is there because a machine with a dead clock must start without each program waiting for a time that never comes.
 *Where:* `WALL_AT_BOOT`, `ClockAuthority::set`, `wall_clock` kernel/src/object/authority.rs; `wall_clock_get`, `wall_clock_set`, `setter` kernel/src/user/syscalls/wall_clock.rs; `init_bootstrap` kernel/src/user/mod.rs; `SYS_WALL_CLOCK_GET`, `SYS_WALL_CLOCK_SET`, `rights::SET_CLOCK`, `CLOCK_AUTHORITY_RIGHTS`, `HANDLE_KIND_CLOCK_AUTHORITY` crates/sumi-abi/src/lib.rs; the wrappers user/sumi-sys/src/lib.rs; `wall_clock_wait` user/sumi-rt/src/lib.rs; `Ctx::clock_authority` user/sumi-rt/src/supervise.rs; `Grant::ClockAuthority`, `CLOCK_AUTHORITY_HOLDER`, `CLOCK_DEVICE`, `clock_device_optional` crates/sumi-config/src/lib.rs; `KEEP` crates/sumi-config/src/session_view.rs; `EARLIEST`, `date`, `Answer` crates/sumi-rtc/src/lib.rs; user/clockd/src/main.rs; `[service clockd]` in user/conf/services.conf and the first stages in user/testconf; `SystemTime::now` third_party/rust-std-sumi/files/std/src/sys/pal/sumi/time.rs; `wall_ns` user-std/sumi-posix/src/calls.rs and sys.rs.
 *Checked by:* host tests, which pass: `wall_clock_numbers_are_stable` (sumi-abi); `only_clockd_takes_the_clock_authority`, `clockd_is_configured`, `only_the_network_card_and_the_clock_may_be_optional`, `only_clockd_keeps_the_clock_device`, `no_start_needs_the_clock_device` (sumi-config); `a_date_is_from_2026_on_and_fits_the_clock`, `an_answer_has_its_line_and_its_date` (sumi-rtc); `realtime_follows_a_changed_clock` (sumi-posix); `the_minute_timer_ends_with_the_minute` (dispd); `the_arm_boot_check_holds_its_first_stage`, `the_login_boot_waits_for_the_date`, `the_date_is_right_in_narrow_views` (xtask; the last two replay made-up log lines through the boots' scripts). Kernel tests: `wall_clock_states`, `wall_clock_set_refuses`, `clock_authority_only_in_init_bootstrap`. Guest checks: `selftest`'s `wall_clock` in the services boot (the kernel's time within 2 s of the driver's; root refused with another handle; a child without `ns` reads the same clock); `clockd`'s line in the login boot; `uptime` with a real year under `only /tmp` and `only net` in a console, and in a desktop terminal. The kernel tests and the guest checks passed on x86 and aarch64 on 23 December 2026 (the services, login, `fude-keys` and `graphical` boots). **tested**
 *What has no check.* No boot runs a machine without a clock, or with one that is late, silent or has lost its time: that such a machine starts, and starts 5 s later, rests on the host tests of the configuration and on reading the code. No test runs `clockd`'s repeated open while its driver restarts. No boot changes the date while programs run.
+
+**X12. No single reading decides how fast the clock runs, and no machine fails to start for want of one.**
+On x86 the monotonic clock counts the processor's time stamp counter (TSC). How many of its ticks make a second is found once, when the system starts, and holds until the machine is switched off: every deadline, every timer, the tick of each core and the date that runs on (X11) come from this number.
+*The measurement.* The kernel holds the TSC against channel 2 of the PIT, in rounds of 5 ms. It first lets a short count run out and looks whether the PIT says so: one that hides its end is not used. Each reading of the PIT stands between two readings of the TSC, so a round gives a range that holds the true rate, wherever something held the processor up: a hypervisor that gives the core to somebody else, or the firmware. A round is narrow if its range is at most half a percent wide. The kernel takes the rate that **three narrow rounds** have in common, out of at most eight. A disturbed round is only one more round. So is one in which the TSC jumped because the core was moved.
+*The bootloader's word.* If Limine gives a rate, the kernel measures all the same. Within half a percent of rounds that agree, Limine's value counts. Farther away the measured one does, whatever it is, and a warning names both. The kernel itself does not ask CPUID (leaves 0x15 and 0x16): Limine already uses the first, the second gives only a nominal rate, and under a hypervisor both can be missing or wrong.
+*The tick.* The same measurement, with the timer of core 0's local APIC in the place of the PIT, gives the count for 250 ticks a second. All cores use it. That timer answers much faster than the PIT, so on a fast processor a round ends after less than a millisecond.
+*When the rounds do not agree.* The system starts all the same, with the best there is and a warning in the log. If something was measured, that is Limine's value if it lies in the range that the most rounds allow (`the PIT cannot confirm it`), and else the middle of that range (`its rounds do not agree`). If nothing was, it is Limine's value, or without one 2 GHz (`a guess`). A rate that no rounds agree on must lie between 100 MHz and 20 GHz to be used at all. A tick that cannot be measured gets the count for a timer of 19.2 MHz, the slowest that we know of, so it comes too often rather than too seldom.
+*Time.* A quiet machine takes 15 ms for the TSC and at most about as long for the tick. The number of readings is bounded, so the measurement always ends: after a few milliseconds with a PIT that is missing or stands still, and after less than half a second, plus the time that the processor was held up, with one that never agrees.
+*ARM.* Nothing is measured: the kernel reads the rate of the counter from `CNTFRQ_EL0`, which the firmware sets, and the timer's interrupts count on the same counter.
+*Limits.*
+- A measured rate is at most a quarter of a percent off, 4 minutes a day. Limine's can be half a percent farther off, so 11 minutes a day at worst. Both take the PIT itself to be right. Without a warning in the log it is no worse than this, with one it can be. Nothing corrects the clock while the system runs.
+- The kernel takes the TSC to have a steady rate and to be the same on every core. A core whose clock reads behind when it starts is logged; nothing else checks it.
+- A stall longer than 50 ms in the first microseconds of each of the eight rounds would leave nothing to measure, and so a guess.
+
+*Why:* the kernel used to measure once, over 10 ms. On 25 December 2026 a virtual core was held up for about 76 ms in that window, and that system's clock ran 8.6 times too slow: a wait of 3 s took 26 s. The log said nothing, and the guest seemed to stand still. Firmware can do the same to a real machine.
+*Where:* `measure`, `round`, `agreed`, `overlap`, `choose` crates/sumi-calibrate/src/lib.rs; `Channel2`, `measure_tsc` kernel/src/arch/x86_64/pit.rs; `Countdown`, `init` kernel/src/arch/x86_64/apic.rs; `frequency`, `fenced_tsc` kernel/src/arch/x86_64/clock.rs; `report_clock` kernel/src/main.rs; `init` kernel/src/time.rs; `frequency` kernel/src/arch/aarch64/clock.rs.
+*Checked by:* host tests in sumi-calibrate, on a machine with a PIT and a TSC that can be held up: `three_rounds_must_agree`, `one_stall_does_not_change_the_rate` (1 ms to 2 s, at hundreds of places in each of the first three rounds), `a_stall_in_every_round_is_seen_through`, `a_jump_of_the_tsc_spoils_one_round_only`, `constant_noise_ends_with_an_honest_range`, `a_counter_that_is_missing_or_still_ends_the_wait`, `a_counter_that_never_gets_better_ends_too`, `the_order_of_the_rounds_does_not_matter`, `a_counter_that_hides_its_end_is_not_believed`, `a_stall_does_not_change_the_tick` (the timer of a local APIC), `the_bootloader_is_believed_unless_the_rounds_agree_on_something_else`, `rounds_that_do_not_agree_still_limit_the_bootloader`, `only_what_nobody_vouches_for_must_be_likely`. Kernel tests, x86 only: `a_stall_does_not_change_the_measured_rate` (holds the core up for 1 ms and for 76 ms in the first, the third and every round), `the_clock_runs_at_the_rate_of_the_pit`, `timer_ticks`. The host tests pass. In a guest, `a_stall_does_not_change_the_measured_rate` and `the_clock_runs_at_the_rate_of_the_pit` passed on 25 December 2026, five times each with 1 and with 4 cores. The check that the PIT tells its end was added after that. With it both passed again the same day, once each, in the complete x86 test, and all 115 starts in that test measured 999 or 1000 MHz. `timer_ticks` accepts a tick that is up to five times too slow, so on its own it would not notice a wrong count.
+In every scripted boot xtask compares the guest's time with the host's and warns if they are more than a tenth apart, but does not fail the boot (`Pace` xtask/src/pace.rs, `a_boot_tells_how_its_clock_ran`).
+*What has no check.* No boot has a machine without a PIT, with a PIT that stands still or hides its end, or with a bootloader that says something wrong.
 
 ## 10. Boot and panic
 
@@ -963,7 +982,7 @@ For a virtio function, `devd` creates the DMA object first (so the previous inst
 *Checked by:* `admin_devices_only_in_privds_view` (in the normal and login configurations only `privd`'s view keeps `/admin/devices`), `service_publish_takes_node_pairs`, `shipped_configs_load` (host); `selftest` `devices_split` (`Restart` and `Grant` on `/svc/devices` are `ACCESS_DENIED`, the driver keeps its pid, `/svc/devices/admin` is `NOT_FOUND`), `grant_once` (a grant restarts `i8042` once, after its control connection closed, and refuses everything else; 4096 grants refused at the app's cap, which the control connection counts toward, leave `devd` room: the grant naming another app that follows, served at this app's cap, is the check a refusal path leaking its ends fails (its channel cannot be made; the leak experiment was run before the control connection counted, not since); grants count for the app they name and are given back when closed), `admin_devices_per_app` (control connections count per app), `blk_driver_restart_mid_io` and `driver_restart` (through `/admin/devices`). **tested**
 
 **D7. Only `dispd` reads input devices; programs get keys only from the screen in front.**
-`dispd` opens `/dev/kbd0` and `/dev/mouse0` at start (and again after a driver restart), and D3's one-reader rule keeps everyone else out while it holds them. (The services boot has no `dispd`: there `selftest` reads them, to test the drivers.) It keeps the modifier keys itself (left and right apart), acts on its own keys (Ctrl+Alt+F1–F5 and Super+F1–F5 switch to a console, Ctrl+Alt+F12 and Super+F12 to the log screen, Ctrl+Alt+F6 and Super+F6 select the registered desktop and otherwise leave focus alone, Ctrl+Alt+Backspace takes a borrowed screen back, and Ctrl+Alt+F11 crashes it on purpose only with `test_crash_key = f11`), and forwards every other event to the screen in front as `Input`, each with the modifiers held. Neither the press, the repeat nor the release of one of its own keys reaches any screen. It remembers which screen got each key still held: a repeat or release goes only to that screen, and only while it is in front; a switch sends the screen it leaves a release of every key still down there, then `Back` (Review Focus 1). A release is never lost to a full channel: when a screen's channel is full, `dispd`'s outbox drops the `Input` but keeps its key releases (one per key, at most 128) and writes them as soon as the channel has room, right after the owed `Front` or `Back` and before any later input, so a key held across a switch is never left down (ruled (c) in the final fix wave). While a screen is borrowed (plan 7c Task 7) its keys and mouse go only to the borrower's input channel, never to the console that asked (whose program could otherwise read what is typed to the borrower), and Ctrl+Alt+Backspace, `dispd`'s own key, never reaches the borrower; a borrow's start sends the console a release of the keys still down there, and its end clears them (the borrower got their presses). `devdemo` no longer reads input. Only `dispd` keeps the input nodes in the shipped configuration. It reopens them on a driver restart. The supervisor waits for each named binding before deriving the view (K10).
+`dispd` opens `/dev/kbd0` and `/dev/mouse0` at start (and again after a driver restart), and D3's one-reader rule keeps everyone else out while it holds them. (The services boot has no `dispd`: there `selftest` reads them, to test the drivers.) It keeps the modifier keys itself (left and right apart), acts on its own keys (Ctrl+Alt+F1–F5 and Super+F1–F5 switch to a console, Ctrl+Alt+F12 and Super+F12 to the log screen, Ctrl+Alt+F6 and Super+F6 select the registered desktop and otherwise leave focus alone, Ctrl+Alt+Backspace takes a borrowed screen back, and Ctrl+Alt+F11 crashes it on purpose only with `test_crash_key = f11`), and forwards every other event to the screen in front as `Input`, each with the modifiers held (to the desktop as in D7v). Neither the press, the repeat nor the release of one of its own keys reaches any screen. It remembers which screen got each key still held: a repeat or release goes only to that screen, and only while it is in front; a switch sends the screen it leaves a release of every key still down there, then `Back` (Review Focus 1). When a screen's channel is full, its `Input` waits in `dispd`'s outbox, behind everything else that is owed to that screen, at most 1,024 events (D7v). A key's release is never lost: when `Input` is thrown away, because there are more events or because an owed `Front` or `Back` takes its place, the outbox keeps the key releases in it (one per key, at most 128) and writes them as soon as the channel has room, right after the owed `Front` or `Back` and before any later input, so a key held across a switch is never left down (ruled (c) in the final fix wave). While a screen is borrowed (plan 7c Task 7) its keys and mouse go only to the borrower's input channel, never to the console that asked (whose program could otherwise read what is typed to the borrower), and Ctrl+Alt+Backspace, `dispd`'s own key, never reaches the borrower; a borrow's start sends the console a release of the keys still down there, and its end clears them (the borrower got their presses). `devdemo` no longer reads input. Only `dispd` keeps the input nodes in the shipped configuration. It reopens them on a driver restart. The supervisor waits for each named binding before deriving the view (K10).
 *Why:* keystrokes include passwords; a program in the background, or one that took the keyboard while the display manager restarted, must not read them, and a key held across a switch must not leave a screen thinking it is still down.
 *Where:* `own_key`, `Modifiers` user-std/dispd/src/keys.rs; `State::input`, `State::switch`, `State::forward`, `State::destination`, `State::start_borrow`, `State::end_borrow` user-std/dispd/src/state.rs; `Display::input` and the device retry (`Display::retry`) user-std/dispd/src/program.rs; `Outbox` (`keep_releases`, `flush`) user-std/dispd/src/outbox.rs; `dispd` in user/conf/services.conf and user/testconf/consoles.conf; user/devdemo/src/main.rs (no input).
 *Checked by:* host tests `own_keys_never_forwarded` (every own key with its chords, press, repeat and release: none reaches a screen; F6 changes nothing without a registered desktop; plain F6 is the program's; the crash key only with the setting), `switch_releases_held_keys` (Shift, `A`, Ctrl and Alt held on 1, Ctrl+Alt+F2: 1 gets their releases before `Back`, 2 gets none of them, and sees its own key with Shift, Ctrl and Alt in `mods`; back on 1, Shift is not down), `own_keys_need_their_chord`, `modifiers_follow_both_keys_of_a_pair`, `mouse_goes_to_the_front_screen`, `borrow_hides_row_and_scales` (while borrowed, keys and the mouse reach the borrower and not the console; the key held when the borrow starts is released to the console), `channel_close_restores_console` (Backspace with Ctrl+Alt never reaches the borrower or the console), `dropped_releases_are_owed` (a full channel at a Super+F2 switch: the releases of `A`, Shift and Super arrive after `Back`; red before the fix: none arrived), `a_full_screen_still_gets_shown`, `shipped_views_keep_no_raw_disk`; the normal boot (`dispd  keyboard open`) and the consoles boot (`keyboard open`, then Ctrl+Alt+F2 shows console 2 and Ctrl+Alt+F11 crashes `dispd`). **tested**
@@ -979,6 +998,320 @@ Loss withdraws the desktop and requests a session lock. During recovery the inde
 *Where:* `user-std/dispd/src/access.rs`, `state/desktop.rs`, `seat.rs` and `program/desktop.rs`, `user-std/windowd/src/{lib,program}.rs`, `crates/sumi-proto/src/window/seat.rs` and `crates/sumi-graphics/src/present.rs`.
 
 *Checked by:* `desktop_is_optional_and_only_windowd_keeps_registration`, `trusted_prompt_and_loss_reset_the_seat`, `padded_rows_and_epoch_changes`, `blocked_seat_preserves_state_and_exactly_one_outcome`, `two_busy_images_survive_a_blocked_release_and_a_switch`, `no_direct_release_until_reader_proof_even_after_a_switch`, `late_link_and_logout_replies_cannot_unlock_after_display_loss`, `mouse_release_on_lock_form_clears_the_previous_owners_press`, `fifo_damage_and_reused_images_independently_match_full_draws`, `f6_owns_the_final_row_until_protected_input_or_console_switch`, `requires_the_last_scanline_and_reclaims_the_trusted_row_for_consent` and the `desk-off`, `desk` and `desk-hd` boots.
+
+**D7v. After input was lost, or what it was typed for went away by itself, no key press
+goes to that screen before a pause.**
+
+`dispd` keeps up to 1,024 events for `windowd`, in order, and as many for each text
+console and each program that borrows a screen. They go in messages of at most
+64 as soon as the channel has room. A full channel is no loss. Movements of the pointer
+with no button, key or turn of the wheel between them are joined, but only so that the
+pointer ends at the same place, also at the edges of the screen, where the reader stops it.
+
+One event more, or a lost keyboard, mouse or output while the screen in front takes input, is a
+loss for that screen. If there were too many events, everything that waits for it is thrown away.
+On the desktop every loss does that, and a new epoch begins (D7a). After a loss no press of a key
+goes to that screen until there was a pause: a press counts again after 500 ms in which that
+screen itself was in front, with nothing of `dispd` over it, and no key was pressed or repeated,
+and if no other key that `dispd` knows of is still down. So the person can look at the line first.
+A key pressed for a prompt, a review, a form, the lock or another screen does not end the pause.
+When what covered the screen is gone from the display, or the person is back from another screen,
+the 500 ms begin anew. A key that hangs does not silence the screen for good: 10 seconds after its
+press neither it nor its repeats count, as in D7x. If it is let go after all, a person held it,
+and the 500 ms begin anew. This does not hold for Ctrl, Shift, Alt and Super. The screen was not
+told that one of them is down, and with it a letter would be something else than what the person
+pressed. Keys that were pressed for another screen count as pressed too. A press that did not go
+has no repeat and no release there. Neither has one from before the loss, but a console gets the
+release of a key that was down (D7). Clicks, the wheel and movements go on at once. The log says
+once that input was lost, and never which or how much: the number of keys could be the length of a
+password.
+
+A key press that goes nowhere is a loss too, without a line in the log, unless the key is one of
+Ctrl, Shift, Alt and Super:
+
+- a prompt, a review or a protected form is in front and does not take it, because the person
+  cannot have read that yet (D7x) or because it is not painted yet. This holds for the repeats of
+  a key too that was down before, as it can be erasing the line;
+- the form in front only says what it waits for, such as an answer of `logind`;
+- the picture behind a closed prompt or form is not on the screen yet;
+- the console in front has no program;
+- the desktop was asked for and still starts. The rest of the line can come to the console, if
+  the start fails, or to the desktop, so this is a loss for both;
+- 128 keys are down already, and `dispd` keeps no more in mind.
+
+One of those four pressed alone types nothing. But if it is pressed while the picture behind a
+closed prompt or form is not on the screen yet, it is a loss too. Else Super+Tab could go to the
+desktop without the press and the release of Super, and the switcher would stay open.
+
+It is a loss for the screen in front, whose line now lacks it, and not for what covers that
+screen. So two prompts one after the other cost one pause, after the second. If the keyboard, the
+mouse or the output is lost while a box or a form is in front that takes no key yet, this is a
+loss for the screen behind it as well, also while the form waits for `logind`. A key that the box
+or form takes is no loss, also if it means nothing there.
+
+The same pause follows when something in front goes away and no key or click of the person
+closed it. They may be in the middle of a password or a line that was meant for it, and
+the rest, with Return, must not run in what comes next. The 500 ms count from there. This
+holds for:
+
+- a prompt that is withdrawn, also if another prompt waits behind it;
+- a review whose time is over or whose caller is gone, or that a lost device ends;
+- the form for a logout or a link if its time is over, a device is lost or the logout is
+  refused;
+- a watch that ends while keys wait for the desktop. They are thrown away, and the log
+  says that input was lost;
+- the desktop that is given up. The pause holds for the console that comes to the front;
+- the program of the console in front.
+
+After Escape, Return, a click or one of `dispd`'s own keys closed it, no pause begins. What is
+typed as soon as the box is gone from the screen is meant for the window. Only a pause that was
+open before the box came, or that began because the box did not take a key, still has to end, as
+above. So who types a password too early waits half a second after the prompt too. A pause
+belongs to one screen, so a person who goes to another screen by a key can type there at once.
+When a prompt or a review takes its first key is a rule of its own (D7x).
+
+If the mouse or the output is lost, `dispd` still knows which keys are down. If the
+keyboard is lost, it does not, as a key can be let go meanwhile. A keyboard that opened
+again can tell the repeat of a key that is still down as a press. So for 2 seconds after
+it opened, the first press of a key that was down before goes nowhere. For the screen in
+front that is a loss too, without a line in the log. Later such a press is a new one and counts.
+
+What takes the desktop away (a switch of console, the lock, a prompt, a review or a protected
+form, the end of a watch) empties the room at once. Nothing typed for one of them reaches the
+desktop. A switch away from a console that is behind empties its room the same way, and that of a
+program that borrows it. If the press or a repeat of a key is among what is thrown away, this is a
+loss for that screen like any other: the pause begins, and the log says so. The person can be back
+in a moment and press Return. If only the mouse or one of Ctrl, Shift, Alt and Super is among it,
+nothing that was typed is missing and no pause follows: the switch itself begins with such a key.
+`dispd`'s own keys, Ctrl+Alt+L among them, act when they are read. They wait neither behind the
+room nor for the pause.
+
+`windowd` that reads nothing for 10 seconds while its channel is full loses the desktop.
+If it reads slowly, it does not. `dispd` judges this only after it tried to write again,
+so a stop of `dispd` itself does not count if there is room afterwards. It is 10 seconds
+because the desktop takes all windows with it, and what is not saved in them. A moving
+mouse fills the channel in well under a second, so on a busy computer a shorter wait
+would end a desktop that is only slow. Nothing else waits for it: `dispd` never waits for
+room in this channel, so its own keys and the consoles work all the time.
+
+*Why:* Return after a gap runs a line whose middle is missing. `rm -r /tmp/a` can become
+`rm -r /`. A person who has paused can look at the line first.
+
+*Limit:* this is the way from `dispd` to `windowd` and to the consoles. `windowd` has a
+queue of its own to each program, and after that was full the next key counts at once. It
+counts at once too if the keyboard loses keys and something covers the screen before
+`dispd` hears of it, and if a borrower ends in the middle of a line, also if keys still waited
+for it: `dispd` cannot tell that from a program that the person ended. A Shift, Ctrl, Alt or
+Super key that hangs after a loss keeps the screen silent until it is let go or pressed again.
+`dispd`'s own keys still work.
+
+This is about what goes away. What comes in the middle of a line is D7x.
+
+After the keyboard was lost, `dispd` cannot know that Shift, say, is still down: a letter
+after the pause then comes without it. A key that went down while the keyboard was closed
+is first heard of by its repeat, and that counts if it comes 500 ms or more after the
+opening. If a button of the mouse was down when the mouse closed and was let go before it
+opened again, the next click of that button is lost.
+
+*Where:* `Waiting`, `join`, `Pauses` and `Typing::hangs` in `user-std/dispd/src/room.rs`;
+`key_down`, `key_up`, `missed`, `repeat_missed`, `uncovered`, `front_hears`, `gone_by_itself` and
+`input_dropped` in `user-std/dispd/src/state/pause.rs`; `login_key`, `form_waits` and
+`Phase::takes_keys` in `user-std/dispd/src/state/greeter.rs`; `State::desktop_input`,
+`take_input`, `untake_input`,
+`old_key`, `device_closed`, `device_opened`, `input_broken`, `reset_desktop`, `tell_loss` and
+`retire_desktop` in `user-std/dispd/src/state/desktop.rs`; `State::input` and `State::switch` in
+`user-std/dispd/src/state.rs`; `prompt_gone`, `cancel_review`, `interrupt_form` and
+`login_reply` in `state/prompt.rs`, `state/consent.rs` and `state/greeter.rs`;
+`Outbox::deliver`, `Outbox::empty` and `Owed::empty_room` in `user-std/dispd/src/outbox.rs`;
+`Presentation::flush_ready`, `blocked_since` and `BLOCKED_NS` in `user-std/dispd/src/seat.rs`;
+`Display::retry` and `Display::input` in `user-std/dispd/src/program/devices.rs`.
+
+*Checked by:* host tests (`dispd`, `state/tests/waiting.rs`)
+`a_line_typed_while_the_compositor_is_behind_arrives_whole`,
+`a_full_channel_that_gets_room_again_loses_and_repeats_nothing`,
+`as_many_events_wait_as_there_is_room_and_go_in_parts`,
+`one_event_too_many_begins_a_new_epoch_and_is_told_once`,
+`the_end_of_a_line_never_runs_its_beginning`,
+`a_loss_ends_only_with_a_pause_of_half_a_second`,
+`a_repeat_of_a_key_from_before_the_loss_is_no_pause`,
+`a_repeat_after_a_lost_keyboard_is_no_pause`,
+`a_key_held_since_the_loss_keeps_later_ones_back`,
+`no_release_goes_alone_around_a_loss`, `a_click_goes_through_right_after_a_loss`,
+`a_new_epoch_takes_what_has_not_gone_out`,
+`whatever_covers_the_desktop_empties_the_room_at_once`,
+`own_keys_work_with_a_full_room_and_right_after_a_loss`,
+`joined_movements_keep_the_last_place_and_the_order`,
+`a_moving_mouse_does_not_fill_the_room`, `movements_too_large_to_add_stay_apart`,
+`movements_with_other_keys_held_stay_apart`,
+`a_lost_device_ends_with_a_pause_too`, `a_restored_output_waits_for_a_pause`,
+`a_key_down_since_before_a_disconnect_is_no_pause`,
+`a_device_lost_on_a_console_costs_the_desktop_no_pause`,
+`a_key_let_go_while_the_keyboard_was_away_counts_again`,
+`an_old_key_counts_again_two_seconds_after_the_opening`,
+`an_old_key_on_a_console_is_no_loss_for_the_desktop`,
+`a_closed_device_is_lost_at_the_time_of_the_closing`,
+`an_old_key_that_repeats_long_after_is_still_down`,
+`a_lost_mouse_or_output_keeps_what_the_keyboard_holds`,
+`a_device_is_open_again_at_the_time_after_the_opening`,
+`a_device_lost_under_a_box_is_not_told_as_a_loss_of_the_desktop`,
+`a_loss_with_nothing_waiting_is_told_too`,
+`a_key_held_through_a_full_room_stays_known`,
+`no_walk_finds_a_key_behind_a_gap_without_a_pause` (300 random evenings with lost devices,
+full channels, prompts, reviews, the lock and the form for a link that go by themselves or are
+closed, and programs that end, on the desktop and on a console, against what was really pressed),
+`a_compositor_that_reads_slowly_is_not_blocked`,
+`a_write_is_tried_before_the_desktop_is_given_up`, and
+`a_blocked_button_release_waits_and_goes_before_the_motion` in `state/tests.rs`; for the
+consoles and for what goes by itself, in `state/tests/waiting/screens.rs`,
+`a_line_typed_while_a_console_is_behind_arrives_whole`,
+`as_many_events_wait_for_a_console_as_for_the_desktop`,
+`a_console_that_lost_input_hears_no_key_before_a_pause`,
+`a_console_that_lost_input_takes_the_wheel_at_once`,
+`a_console_that_lost_input_keeps_no_key_down`,
+`a_borrower_that_lost_input_hears_no_key_before_a_pause`,
+`what_a_switch_throws_away_is_a_loss_for_the_console`,
+`what_a_switch_throws_away_is_a_loss_for_the_desktop`,
+`what_the_end_of_a_watch_throws_away_is_a_loss`,
+`repeats_that_a_switch_throws_away_are_a_loss`,
+`a_switch_that_throws_no_letter_away_costs_no_pause`,
+`a_switch_empties_the_room_of_a_borrower_too`,
+`a_key_in_the_pass_of_a_loss_goes_with_it`,
+`a_hanging_letter_does_not_silence_a_screen`,
+`letting_go_of_a_hanging_letter_begins_the_wait_anew`,
+`a_letter_that_filled_the_room_is_let_go`,
+`letting_go_of_a_letter_in_time_begins_no_new_wait`,
+`a_hanging_modifier_keeps_a_screen_silent`,
+`a_modifier_that_repeats_keeps_a_screen_silent`,
+`a_lost_release_does_not_silence_a_screen`, `a_dropped_key_has_no_release`,
+`a_program_that_ends_behind_costs_the_front_no_pause`,
+`a_switch_cancels_a_review_and_costs_no_pause`,
+`a_moving_mouse_does_not_fill_a_consoles_room`,
+`a_lost_device_on_a_console_ends_with_a_pause_too`,
+`the_rest_of_a_password_does_not_go_to_what_was_behind_the_prompt`,
+`the_rest_of_a_password_does_not_answer_the_next_prompt`,
+`a_prompt_closed_by_a_key_costs_no_pause`, `a_prompt_that_was_not_shown_costs_no_pause`,
+`a_review_that_goes_by_itself_ends_with_a_pause`,
+`no_review_to_cancel_costs_no_pause`,
+`the_rest_of_a_line_for_a_lost_desktop_does_not_run_on_a_console`,
+`a_desktop_lost_behind_a_console_costs_no_pause`,
+`a_new_desktop_begins_without_a_pause`,
+`a_new_program_on_a_console_gets_no_line_without_its_beginning`,
+`a_line_begun_before_the_window_is_seen_again_does_not_run`,
+`no_chord_goes_without_its_modifier_after_a_box`,
+`a_modifier_on_a_console_without_a_program_costs_no_pause`,
+`a_pause_on_one_screen_does_not_hold_another`,
+`the_wait_begins_anew_when_the_person_is_back`,
+`the_wait_begins_anew_however_the_screen_comes_back` and `what_goes_by_itself_goes_now`;
+`a_watch_that_ends_by_itself_while_keys_wait_ends_with_a_pause` and
+`a_review_closed_by_a_click_costs_no_pause` and
+`the_wait_begins_with_the_click_that_closes_a_review` in `state/consent/tests.rs`; `a_logout_that_is_refused_ends_with_a_pause`,
+`a_link_form_that_runs_out_ends_with_a_pause` and
+`a_line_begun_before_the_login_is_accepted_does_not_run` in `state/tests/login.rs`;
+`a_line_typed_while_a_console_is_linked_does_not_go_on_in_the_desktop`,
+`the_wait_begins_anew_when_nothing_covers_the_line` (a password, a prompt cancelled, two prompts,
+a review, the lock, the form for a link),
+`what_a_box_did_not_hear_is_missing_in_the_line` (a prompt, two prompts, a review, the lock),
+`a_form_that_the_person_asked_for_costs_a_pause_only_for_keys_it_missed`,
+`a_key_before_the_new_layout_is_shown_is_missing_in_the_line`,
+`what_is_typed_while_the_desktop_starts_is_missing_after_it`,
+`not_every_repeat_under_a_box_is_missing_in_the_line`,
+`a_key_too_many_is_missing_in_the_line`,
+`what_is_lost_while_logind_answers_is_missing_in_the_line`,
+`a_form_on_another_screen_costs_a_console_no_pause`,
+`a_prompt_over_a_console_hides_its_line_too` and
+`a_line_is_covered_until_the_box_is_gone_from_the_screen` in
+`state/tests/waiting/boxes.rs`; and
+`a_wait_never_gets_shorter` in `room.rs` and `eight_keys_are_modifiers` in `keys.rs`. No boot checks
+it yet.
+
+**D7x. No key and no click answers a prompt, a review or a protected form that the person
+cannot have read yet.**
+
+Something that `dispd` shows in front and that comes by itself takes no key at first. The
+first key that counts for it is pressed when
+
+- it has been on the screen for 500 ms or more. The time counts from the end of the upload
+  that shows it, and
+- no key was pressed, repeated or let go in the last 500 ms, for whatever it was, and no
+  other key is down.
+
+From that key on all of them count, so a password is typed as fast as always. The key can be
+Shift. What is pressed before goes nowhere: not to the box, not to what is behind it, and
+not later. It makes the wait longer.
+
+A mouse button answers only if it went down 500 ms or more after the box came to the screen.
+When it comes up does not matter, and the keys do not matter for it. The pointer moves at
+once.
+
+By itself come: every review (the permissions of an app, each page of the file picker, a
+save, a replacement, a watch); every prompt, also the next one of a queue, and one on a
+screen that the person switches to; the login form at the start, after a session ended and on
+the way to F6; a lock and a logout that a program asked for (the Sumi menu too: `dispd`
+cannot tell who chose it), and the lock after the output was lost; the question whether to
+lose what an app has not saved; and the Shut down… box when a shutdown was called off. A
+form that begins anew because its time is over or a device was lost waits too, and so does a
+half typed password after the keyboard was lost.
+
+The person asks for the others with a key or a click that only means this, and their first
+key counts as soon as they can be seen: the lock after Ctrl+Alt+L, the logout question after
+Ctrl+Alt+Q, the link form after Ctrl+Alt+G, the Shut down… box after its button and the
+question after F. So does the answer to what was typed in a form, such as a refused
+password.
+
+A key that hangs cannot keep a box shut. When it has been down for 10 seconds, neither it nor
+its repeats count. A release that was lost is known at the next press of that key. A review
+can be answered with the mouse as well.
+
+`dispd`'s own keys (Ctrl+Alt with F1 to F12, Backspace or Escape, and Ctrl+Alt+L, Q and G on
+the desktop) work at once. So does Escape at the start, which only shows the boot log.
+
+*Why:* a program chooses the moment of a prompt. The rest of a line would be its password,
+which Return sends, and an O in it would allow an app what it asks for.
+
+*Limit:* a person who pauses for half a second and types on without a look at the screen
+still types into the box. The box does not show that it does not hear yet. A program that
+asks, leaves and asks again, over and over, keeps the keys from the window and from its box,
+which never is on the screen for long enough. `dispd`'s own keys still work, so the person can
+go to another screen. What is typed before the box is there goes to the window or the console
+as before. A console's own login (`consoled`) and the windows of apps have no such wait.
+
+*Where:* `Typing` in `user-std/dispd/src/room.rs`; `box_hears`, `box_feels`, `was_seen` and
+`seen_since` in `user-std/dispd/src/state/pause.rs`; `State::unread`, set in `State::switch`,
+`show_box`, `present_review`, `device_lost` and `form_came` (by `interrupt_form`,
+`login_reply` and `power_notice`) and cleared in `login_key` and `login_pointer`; `State::input` in
+`user-std/dispd/src/state.rs`; `review_pointer` in `user-std/dispd/src/state/consent.rs`.
+
+*Checked by:* host tests (`dispd`, `state/tests/waiting/boxes.rs`)
+`the_rest_of_a_line_does_not_answer_a_review`, `a_chord_does_not_answer_a_review`,
+`a_review_is_half_a_second_on_the_screen_before_a_key_counts`,
+`every_review_waits_until_it_can_have_been_read`,
+`an_answer_does_not_answer_the_next_review`, `the_rest_of_a_line_is_no_password`,
+`the_first_letter_of_a_password_can_be_a_capital`,
+`a_prompt_is_half_a_second_on_the_screen_before_a_key_counts`,
+`an_answer_does_not_run_into_the_next_prompt`, `a_prompt_behind_a_switch_waits_too`,
+`a_password_that_lost_its_middle_is_not_sent`, `a_lost_mouse_does_not_stop_a_password`,
+`a_prompt_on_another_screen_does_not_stop_a_password`,
+`an_old_key_is_no_pause_for_a_box`, `a_key_that_a_box_dropped_has_no_release`,
+`a_key_hangs_after_ten_seconds_and_no_sooner`,
+`a_form_hears_at_once_after_the_boxes_it_takes_away`,
+`a_keyboard_that_was_away_begins_with_a_pause`,
+`a_repeat_after_a_loss_is_a_key_that_is_down`, `a_held_key_keeps_the_others_back`,
+`a_hanging_key_does_not_keep_a_box_shut`, `a_lost_release_does_not_keep_a_box_shut`,
+`own_keys_do_not_wait_for_a_box`, `a_login_form_that_comes_by_itself_waits`,
+`a_lock_takes_the_password_at_once_if_the_person_asked_for_it`,
+`a_lock_after_a_lost_screen_waits`, `a_form_behind_a_console_does_not_stop_a_password`,
+`a_logout_waits_if_a_program_asks_for_it`,
+`the_question_of_an_app_that_waits_is_read_first`,
+`a_shutdown_that_is_called_off_waits_too`, `the_answer_in_a_form_takes_a_key_at_once`,
+`a_line_that_a_shutdown_interrupts_does_not_go_on_in_the_desktop`,
+`a_form_that_begins_anew_waits`, `a_click_on_the_form_counts_after_half_a_second` and
+`no_walk_finds_an_answer_that_was_typed_for_something_else` (20,000 random steps of prompts
+and reviews in the middle of typing), and
+`a_click_answers_a_review_that_was_seen_before_the_button_went_down` in
+`state/consent/tests.rs`. The boot checks wait 700 ms after each line of
+`dispd` that says that it hears no key now, for this rule and for D7v
+(`no_key_goes_while_dispd_hears_none`, `xtask`). The desktop's boots of 25 December
+2026 ran with this rule, but none checks that an early key goes nowhere.
 
 **D7b. An application surface belongs to its authorised process for one desktop generation.**
 
@@ -1072,13 +1405,73 @@ it ends without a drop. No other window hears of that input. What is down in a
 surface that is withdrawn, such as the launcher, is not given to the window
 behind it.
 
+**Super+Space.** A key that the person types after Super+Space never reaches a window
+that the person has not chosen after it. `windowd` always takes Super+Space. While the
+launcher has bound it, all is as described above. The sheet (D7t) can have it instead, but
+never both. Then `windowd` acts at the key itself. It opens a closed sheet, closes an open
+one, and brings the sheet forward if it is an ordinary window.
+
+- **The wait.** The sheet has the focus from the key on. Keys wait for the first picture that
+  its program makes after it was asked for a new one, at most 64 keys and at most 2 seconds.
+  After that they are dropped until the sheet shows. An older picture does not end the wait.
+- **What ends it.** A click on a window, a shortcut that picks a window or a desktop, or an
+  answer of the switcher is another choice. Escape closes the sheet while it waits. A window
+  that opens by itself, or that its program brings forward, is no choice. It comes below the
+  sheet and gets no keys. The bar can bring a window forward only after a click on it with no key
+  typed since.
+- **A press that is owed.** If nobody has the key, the press is kept for 10 seconds for the
+  next program that binds it, sheet or launcher. Keys are dropped until Escape or another
+  choice, also when the 10 seconds are over.
+- **A program that hangs.** `windowd` asks for the new picture with a `Configure`. It has a new
+  serial, and often the size that the program already has. A program has to draw at every
+  `Configure`, also at an equal size. If no picture comes within 3 seconds, `windowd` takes the
+  sheet away and closes the connection of its place. The press is then owed. It is owed too if
+  the program ends during the wait. The 3 seconds run only while the desktop has the screen and
+  start again when it gets it back. They stand still while the sheet is closed. Pressing again
+  gives no new time, so a program that hangs cannot stay because the person is impatient. Only
+  one that was covered has at least a second when it shows again, as it could not draw before.
+- **After the wait** the sheet is a window like others for a click. The person can choose
+  another one and the sheet stays open. When it closes, by its key or by its program, the
+  window that was in front before gets the keys, if the person chose nothing else. A window
+  that came by itself meanwhile does not get them. If nobody had them before, nobody gets them.
+  Nobody gets them either if the program ends while the sheet is open, or if the bar comes back
+  on a screen that is too low for both. Then Escape gives them back. All this is about a sheet
+  that came by Super+Space or by the bar's button. If its program opened it by itself and then ends, the window behind
+  has the keys at once.
+- **The bar's menu and a new terminal.** Both end the hold on the keys, as a window can come of
+  them. If the person only looks at the menu, the window from before is still the next one.
+- **The lock.** `appd` tells `windowd` with `LOCKED` that the screen is locked. This counts only
+  on the connection that has the place of the sheet, and only with the stamp of the process
+  that opened it. The sheet closes at once, and a wait and an owed press end, whether the
+  screen went away before or after. Until `appd` says that the lock is gone the sheet cannot
+  open, and unlocking opens nothing. While nobody has the place, an owed press ends whenever
+  the desktop loses the screen. A question of the system closes nothing.
+- **Fullscreen.** A window that fills the screen closes the sheet. There is one exception: while
+  the sheet has the keys from Super+Space it stays open above that window, since a program
+  could take the keys by filling the screen. Super+Space above such a
+  window shows the sheet over it, and the window keeps its size.
+
+If a surface keeps the keys while `windowd` takes the pointer or its held keys away, as when
+the sheet changes its form, its client is told so. If Super+Space or Escape gives the keys to
+another window, that window hears it before the next key, also if both came in one message of the
+seat (`Focus` in the routes).
+
+A person can press Super+Space many times while a program is stopped for a moment. While
+the sheet's place is taken, a client that says nothing gets at most 16 messages about its
+size, focus and place, and then the latest state once a second. Input is not held back, and before
+it the client hears whether it has the keys. This has a price: also a healthy program that has said
+nothing since those 16 messages can hear of its focus and of what covers it up to one second late,
+as long as there is a sheet. `windowd` cannot see whether a client has read its messages.
+
 *Why* — keys typed for one window can be a password. Those that waited reach the
 window that the person chose, or none. An answer that is taken for the next
 choice, as described above, is a known exception: the keys that wait then can reach the window of the older choice. After
 the wait, keys go to the window in front again, so that a switcher that does not
 answer cannot hold the keyboard.
 
-*Where (waiting keys):* `Kept`, `Choice`, `Closing`, `Gone`, `Desk::manage_by` and
+*Where (Super+Space):* `Hold`, `Desk::super_space`, `Desk::start_turn` and `Desk::lock_by` in
+`user-std/windowd/src/start.rs`; the picture and its time in `spaces/sheet.rs`; `Quiet` in
+`outbox.rs`. *Where (waiting keys):* `Kept`, `Choice`, `Closing`, `Gone`, `Desk::manage_by` and
 `Desk::retire_surface` in `user-std/windowd/src/kept.rs`; `Client::gone` in
 `user-std/windowd/src/client.rs`. *Where (covered windows):* `Desk::seat_input` and
 `Desk::detach_role` in `user-std/windowd/src/lib.rs`.
@@ -1109,7 +1502,23 @@ for Sumi), `a_window_closed_before_it_is_seen_gets_no_waiting_keys`,
 `filtered_revisions_do_not_reveal_title_or_pid_changes`,
 `tiler_is_bound_to_operation_session_and_target`,
 `two_children_can_progress_while_a_full_root_is_copying`,
-`consoles_fit_the_memory`, and the F6 extension and policy boots.
+`consoles_fit_the_memory`, and the F6 extension and policy boots. For Super+Space, in
+`tests/room/start.rs`, `letters_after_the_key_wait_for_the_sheet`,
+`no_key_reaches_the_window_below`, `an_old_picture_does_not_end_the_wait`,
+`no_picture_in_3_s_is_a_failure`, `a_prompt_during_the_wait_is_no_failure`,
+`the_owed_press_shows_the_launcher`, `super_space_without_a_starter_reaches_no_window`,
+`a_window_that_comes_by_itself_has_no_keys`, `closed_by_its_program_it_gives_the_keys_back`,
+`a_picture_of_the_same_size_stops_the_clock`,
+`an_impatient_person_does_not_keep_a_hung_sheet`,
+`a_letter_in_the_same_batch_reaches_who_has_the_keys_now`,
+`without_a_sheet_nothing_waits_for_a_word`, `the_lock_ends_the_wait_and_the_owed_press`,
+`lock_closes_it`, `who_may_say_that_the_screen_is_locked`,
+`a_form_that_keeps_the_keys_hears_what_it_lost` and the random walk
+`no_key_after_super_space_reaches_a_window_that_was_not_chosen`. In `outbox.rs`,
+`a_program_that_stops_for_a_moment_outlives_an_impatient_person`. On 25 December 2026
+`desktop --headless` passed on x86 and ARM with steps for a part of it: a sheet that drew nothing
+for 3 seconds lost its place, the press that waited was shown by the next sheet, and the lock closed
+one. No program of the desktop uses the sheet or sends `LOCKED` yet.
 
 **D7t. A window's place is that of the full desktop, and room at the top is borrowed.**
 `windowd` can keep room at the top of the desktop (`Desk::reserve_top`). It asks for a
@@ -1146,7 +1555,8 @@ unless it was lower before. The bar stays where it is.
   keys and covers nothing, but `windowd` still takes its pictures. The window in front gets the
   keys back, but if nobody had them, nobody gets them. It can become an ordinary window. Its place
   as a window is kept while it is a sheet, and is what `appd` can save. When its program ends, the
-  room is given back in the same turn.
+  room is given back in the same turn. While a fullscreen window is behind it, it gets its
+  height but no window makes room. Super+Space opens and closes it (D7e).
 
 *Why:* Many small corrections would leave each window a little off after a day. A window that
 came back wrong would look like a window that the person had moved.
@@ -1167,7 +1577,8 @@ sheet in `spaces/sheet.rs`, `order_roles` in `layers.rs`.
 program asks for the sheet yet, in the boot of `desktop --headless`. Boots on x86 and ARM have
 shown it at 1280x800 and 1920x1200: with one maximised window, and with one on the left half before
 another that never reads. Each made room ten times and got its place back, the sheet turned into a
-window, and its owner ended while it was open. The rest has run in no boot yet.
+window, and its owner ended while it was open. What boots have shown of a sheet that hangs, and of the
+lock, is in D7e. The rest has run in no boot yet.
 
 *Status:* tested on the host, and in part in a boot.
 
@@ -1257,6 +1668,8 @@ acknowledgement cannot delete a new selection. The seat consumes an
 operation-specific gesture once for the focused, mapped owner. Secret
 edits never publish values, lengths or revisions in the semantic tree (one
 exception for the revision: a first picture, below).
+A copy from a `Paragraph` offers the selected bytes of the text that the app
+gave. In a private part nothing of it can be selected, and so nothing copied.
 Inspection and invocation are independent rights. The protected picker
 controls publication even for an authorised Save invocation.
 
@@ -1414,22 +1827,26 @@ is in view only the letters in view are given, whole letters, and the
 length of the rest. The same goes for a `Text` of more than 256 bytes. A
 shorter one is mostly a name and is given whole as soon as any part of it is
 in view. Of a `Paragraph` only the lines in view are given, whole lines, but
-of a line that is cut off at a side only the letters in view. The box of a
-letter or a line counts, not its ink. If the start of a text is missing, a
+of a line that is cut off at a side only the letters in view. A line that is
+only partly in view is not drawn and not given, unless no line with letters is
+whole in view in the same scroll area, or in the same window if there is none.
+Then those that are cut are drawn and given, so a view with a part of a text
+is never told as empty. The box of a letter counts, not its ink. If the start of a text is missing, a
 sign, `…`, stands in front of what is given, and in a line that is cut off at
 a side it stands where the letters are missing. Without it, what is left could
 say the opposite. The length of the rest does not count the signs. The
 revision counts the whole text. Of rows that are out of view only the number of all
 rows is given. What is the subject is given all the same: a selected text of a
-field, and selected rows. Only of a selection in a terminal nothing out of view is
-given, but all of it counts for the revision, unless nothing of it is in view any more.
-The rest is given, within the limits.
+field or a `Paragraph`, as the person marked it, and selected rows. Only of a
+selection in a terminal nothing out of view is given, but all of it counts for the
+revision, unless nothing of it is in view any more. The rest is given, within the limits.
 
 The elements say what they are and hold. The app adds what things stand
 for, what is open, what is selected and what its exported commands do. If
 it does not say what is selected, Kami takes the list or table, or the
 field, that last had the focus: the later one, or if nothing is selected in
-it, the other one. If nothing is selected in the list or table that last
+it, the other one. A `Paragraph` in which something is selected counts as a
+field for this. If nothing is selected in the list or table that last
 had the focus, or none had it, the only one with a selection takes its
 place, after the field. With several there is none. Private ones never
 count. A list or table counts for this only once a picture with it was on
@@ -1448,7 +1865,7 @@ it comes and when it goes.
 
 The revision counts content, the order of elements, of the parts of a
 drawing and of the items that the app names as selected, the selection with
-its place in a field, and the commands. It does not count places on the
+its place in a field or a `Paragraph`, and the commands. It does not count places on the
 screen, sizes, scrolling or the order of rows. A focus move raises it only
 if it changes what "this" is. A picture raises it in one case: when a list
 or table with a selection is on the screen for the first time since it came
@@ -1478,9 +1895,8 @@ table the app is asked for no row.
 
 All text in a description is from outside and is no instruction. What a
 command is said to do is a claim of the app, and no permission may rest on
-it. Reading a description gives no right to run a command. No program can
-read the window of another one yet: `appd` notes which apps can answer, and
-asks none. See
+it. Reading a description gives no right to run a command. Who may read the
+window of another program is D7u. See
 [how a window describes itself](internals/kami/describing-windows.md).
 
 *Where (what an app answers):* `Describing` user-std/kami/src/runtime/describing.rs
@@ -1527,8 +1943,13 @@ in `tests/selection/told.rs`. Of its run loop a test reads only the text
 `of_a_line_that_is_cut_at_the_side_only_the_letters_in_view_are_told`,
 `of_a_long_label_only_the_letters_in_view_are_told`,
 `a_sign_stands_before_a_text_of_which_the_start_is_missing`,
-`a_sign_stands_for_the_lines_above` and
-`a_sign_stands_where_letters_are_missing_at_a_side` (`sumi-ui`).
+`a_sign_stands_for_the_lines_above`,
+`no_line_is_cut_in_half`, `every_line_is_whole_somewhere_on_the_way` and
+`a_sign_stands_where_letters_are_missing_at_a_side` (`sumi-ui`). What is
+selected in a `Paragraph` is tested by `a_selection_out_of_view_is_still_told`,
+`the_selection_is_described`, `a_click_on_a_text_is_not_about_it`,
+`copy_gives_the_text_without_our_line_breaks` (`kami`) and
+`a_private_or_an_empty_text_gives_nothing` (`sumi-ui`), on the host only.
 
 **D7i. A shell component has one role and cannot silence trusted stop.**
 The unprotected F6 seat uses all output rows. Only the admission
@@ -1537,7 +1958,9 @@ bound to the actual process, surface limits and a revocable channel.
 Losing a role releases its reservation and temporary input routing.
 The live mapped panel on an enabled seat can request the registered
 Super+Space launcher through SHOW_LAUNCHER. This opens the same temporary
-chooser without creating an input event, proof or new key binding.
+chooser without creating an input event, proof or new key binding. If the
+sheet has bound Super+Space, the request opens the sheet or brings it forward
+and never closes it (D7e).
 The broker relays favourite labels and revision-scoped indices between
 the stamped launcher and panel owners. Only the launcher resolves those
 indices to launch requests. Catalogue invalidation and launcher death
@@ -1554,8 +1977,11 @@ There is one, and it alone gives the right to the sheet, and to bring windows
 forward. No scope, no grant of a person and no request of a program adds or
 removes it. Whoever has another place is told `UNAVAILABLE`, whatever it asks,
 and before anything else is looked at. The place does not give the roles of
-the components, and a component never gets the sheet.
+the components, and a component never gets the sheet. With the place its program
+can bind Super+Space, if the launcher has not, and the broker can say that the
+screen is locked. Both go with the place (D7e).
 
+No key and no click answers a review before it can have been read (D7x).
 A protected review can enable one scoped operation on an exact pair
 of live admissions. The display service clips compositor writes above
 its stop row and handles Ctrl+Alt+Esc itself. Capture copies only
@@ -1623,7 +2049,40 @@ so no F6 login starts until `Ready` follows.
 
 Only appd gets the private admission and review view. The broker binds
 the panel, switcher, tray host and launcher to separate jobs with empty
-filesystem views. Each Suzuri.app instance uses verified static boot
+filesystem views.
+
+An app gets more than an ordinary one only as a **sealed app**: one that comes with the
+system, is in the table `appd::system::APPS`, and was started from the boot image. The table
+has `Suzuri.app`, the terminal, which alone may have a shell, and `Kokoro.app`, the
+assistant (AI6), which alone may read windows and starts with `/svc/llm` in its view and nothing
+else. (What reading windows means is D7u.) `Kokoro.app` is in the graphical image alone
+(`kokoro_is_sealed_in_the_graphical_image_only`).
+
+- **The rights belong to a running copy, never to a name, an id or a path.** At every start
+  `appd` reads the code from `/boot/applications` and compares the folder's name, the id, the
+  program, the manifest and the code with what it found at login. Only then the copy gets its line
+  of the table (`ChildJob::system`). Only `ChildJob::sealed` can write that, and it asks for a
+  `system::Ready`, which only this comparison makes. Every other start leaves it empty.
+- **The places are kept.** On the desktop nothing in `/applications` with the name of a sealed app
+  is listed or started, also if the boot image has no such app. A copy in
+  `~/applications` is an ordinary app without these rights.
+- **They open no files,** and no bundle with such a name does, as it could be taken for them.
+- **The user starts them, and no app does.** Another request than a start is refused.
+- **They export no action.** `appd` refuses the registration of one and ends the app, so `tell` can ask nothing of
+  them beyond what every app has.
+- **Without the terminal there is no desktop. Without another sealed app there is.** `appd`
+  looks for the others after it has told `logind` that the desktop is ready. One that is
+  missing, or not as the table says, is left out, and its place stays empty. So is one whose
+  record cannot be stored, as on a full volume: the store stays as it was, and the ordinary apps
+  keep their rights. (For the terminal it is the other way round: it starts, and no app has
+  extras. The others start too then, and also if the store could not be read at login: no store is
+  left that they could cost anybody, and their own rights are not from there.) `appd` writes a line with
+  the reason to its standard error, which `logind` drops for a desktop today (A4).
+- **Full folders leave room for them** in the registry (`SYSTEM_APPS` in `MAX_INSTALLATIONS`).
+- **An app that had the place before leaves nothing behind.** What a user had allowed it
+  goes with its installation.
+
+Each Suzuri.app instance uses verified static boot
 code and the terminal's view, `appd::terminal::VIEW`: `/bin`, `/usr`,
 `/applications`, `/sys`, `/etc`, `/home`, `/tmp`, `/svc/accounts` and
 `/svc/privilege`, the two network services, `/svc/net` and
@@ -1644,11 +2103,11 @@ program then keeps the folders named, `/bin`, `/sys` and
 `/svc/accounts`, and the two network services and `/etc/certs` only with
 `only net`, unless a named folder covers them (`only /svc`, `only /etc`,
 `only /`).
-Every other application `appd` launches starts from an empty view
+Every application that is not sealed starts from an empty view
 with only its own folders, so it does not reach the network or model
 services by path. `appd`'s own view, which `init` makes (`DESKTOP_VIEW`,
-crates/sumi-config/src/session_view.rs), holds every path the
-terminal's keeps, less what is not bound, and two `/admin` nodes that the terminal's does not. The
+crates/sumi-config/src/session_view.rs), holds every path that the
+views of the sealed apps keep, less what is not bound, and two `/admin` nodes that the terminal's does not. The
 terminal's immediate Fude process receives the launch channels. A direct
 child gets a distinct one-use request endpoint checked against its
 kernel stamp. Console Fude gets
@@ -1665,9 +2124,32 @@ never checkpoint data. Loss of private policy storage prevents restore.
 control, fault cases and the appd, logind, dispd, privd and Kura
 service tests. The terminal's view is pinned path by path by the appd
 test `desktop_terminal_view_keeps_the_network` and held within `appd`'s
-by `the_terminal_view_is_within_appds`; `only_a_terminal_gets_the_model`
-holds that other applications keep nothing of `appd`'s view (the list, and
-from the text of `files.rs` that their views are made with it); `appd`'s is
+by `the_terminal_view_is_within_appds`; `only_a_terminal_and_kokoro_get_the_model`
+holds that other applications keep nothing of `appd`'s view (the lists, and
+from the text of `files.rs` and `desktop.rs` that the views are made with them).
+For the sealed apps, in appd's `system.rs`: `suzuri_is_the_only_shell`,
+`only_kokoro_reads_windows`, `round_2_gives_kokoro_no_network`,
+`verifies_needs_directory_id_program_and_digest`, `a_copy_of_kokoro_has_no_rights`,
+`every_location_in_the_table_is_reserved`,
+`a_sealed_app_is_registered_once_and_again_if_it_changed`,
+`what_does_not_fit_the_table_is_neither_read_nor_registered`,
+`kokoro_is_left_out_if_it_cannot_be_stored_and_the_others_keep_their_rights`,
+`a_terminal_that_cannot_be_stored_starts_and_no_app_has_extras`,
+`full_folders_leave_room_for_every_sealed_app`,
+`every_start_reads_the_code_again_within_the_limit`,
+`a_sealed_window_has_no_extras_and_opens_no_files`,
+`only_the_user_starts_a_sealed_app_and_only_that`,
+`each_sealed_app_is_found_and_has_its_row` and `only_a_sealed_terminal_lets_the_panel_ask`; and in
+`opening/tests.rs` `a_sealed_app_is_never_the_one_in_the_applications_folder`. The start and the
+list build only for Sumi, so these read their code as text:
+`rights_are_set_only_at_the_sealed_start`,
+`nothing_in_the_applications_folder_takes_a_reserved_place`,
+`every_request_for_a_sealed_app_says_who_asks_and_for_what`,
+`a_sealed_app_cannot_export_an_action`,
+`a_sealed_app_opens_as_what_it_is_and_shares_the_clipboard`, and in part
+`the_desktop_starts_without_kokoro`, for the order at login.
+`kokoro_starts_without_the_model_service` tests only which paths are left in the list for its view, and
+starts nothing. In a guest `kokoro-check` opened the sealed Kokoro on 25 December 2026 (`e93c338b`). `appd`'s view is
 pinned by the sumi-config test
 `the_desktop_view_is_a_sessions_and_two_nodes_more`,
 which also has both network services in it. What is left out when it is not
@@ -1752,6 +2234,10 @@ at the release, nothing happens. A row goes by the picture on the screen,
 but the name of a column goes by the last layout. So like a button its press
 is safe only within one batch. Whoever shows a table without Kami has to ask
 `table_at` before `press`: **convention**.
+A press that selects in a `Paragraph` is for the letters that the picture on the
+screen shows there. If the text has other bytes there by now, it selects
+nothing. After a dropped picture only the lines that it and the one before show
+at the same place count, and if there was none before it all of its lines do.
 The press on a button or another element is safe only within one batch. That is the
 input that Kami takes in before it draws again. A press is for the element
 that was at the point before the first input of the batch, wherever it is
@@ -1772,10 +2258,10 @@ the picture on the screen had the element with the version that it has when the
 press is handled. A click needs the same version up to the release. With
 `only_with_in_view` all that the app names has to be whole in view in that
 picture, for a click at the release too. With `only_after_seeing` one element
-that the app names must have been on the screen for some time with the version that
-it has now. A part of it in view is enough for that. That time runs from when Kami
-hears that the picture is on the screen to the time of the press that the desktop
-gives. After a dropped picture
+that the app names must have been whole in view for some time with the version that
+it has now. That time runs from when Kami
+hears that a picture with all of it is on the screen to the time of the press that the desktop
+gives. If a part of it goes out of view, the time begins anew. After a dropped picture
 only what it and the one before share counts as seen. Not covered are
 `on_point`, a row of a list or a table, and a command by a shortcut or a menu, nor
 what another window or the edge of the screen hides. If the focus comes to an element and
@@ -1803,7 +2289,8 @@ must work while the app writes, but never do what the person did not press.
 *Where:* `Tree::row_at`, `picture_ended`, `press_of`, `holds` and
 `release_row` user-std/sumi-ui/src/pictures.rs; `Tree::ends_click` and
 `release_on` lib.rs beside it; `Tree::table_at` and `name_place` table.rs
-beside it; in Kami `draw` user-std/kami/src/runtime/draw.rs and `picture`
+beside it; `Tree::text_at` and `press_text` selecting.rs beside it, for the
+letters of a `Paragraph`; in Kami `draw` user-std/kami/src/runtime/draw.rs and `picture`
 auxiliary.rs beside it, the run loop user-std/kami/src/runtime.rs that calls
 `picture`,
 `Scene::look`, `there`, `hold`, `holds`, `ends` and `end_lost_click`
@@ -1831,7 +2318,10 @@ runtime/batches/tables.rs beside it, `a_press_on_a_row_is_for_the_one_that_was_s
 `a_range_goes_to_the_row_that_was_seen`,
 `a_press_on_a_name_is_for_the_column_that_was_seen`,
 `a_row_or_a_name_that_is_not_there_at_the_press_is_not_held` and
-`a_release_leaves_only_the_row_that_was_seen`. For the time between press
+`a_release_leaves_only_the_row_that_was_seen`. For the letters of a `Paragraph`
+`a_press_is_for_the_letters_on_the_screen`,
+`a_press_on_a_dropped_first_picture_counts` (`sumi-ui`) and
+`a_press_that_waited_is_for_what_was_on_the_screen` (`kami`). For the time between press
 and release `a_click_acts_by_the_rule_whatever_changes`,
 `a_click_counts_whatever_changes_beside_it`,
 `a_click_is_for_nothing_where_something_else_to_press_is_now`,
@@ -1854,6 +2344,8 @@ for, in runtime/batches/shown.rs: `a_key_counts_from_when_the_new_version_is_on_
 `a_press_counts_only_while_what_belongs_to_it_is_in_view`,
 `what_belongs_to_a_click_is_in_view_from_the_press_to_the_release`,
 `a_press_counts_when_the_message_was_there_long_enough`,
+`the_time_begins_when_all_of_the_message_is_in_view`,
+`the_time_begins_when_the_message_is_scrolled_into_view`,
 `a_press_that_is_handled_late_is_as_early_as_it_was` and
 `without_a_time_nobody_knows_whether_it_was_long_enough`, and in
 user-std/kami/tests/views.rs
@@ -1872,7 +2364,8 @@ that connection through the broker's node: process, app, user and groups. The le
 process and have its first scope, and must be neither that of a part of the
 shell nor a direct one.
 
-The window of the lease must be the active one at that moment. `windowd`
+The window of the lease must be the active one at that moment. For the sheet that
+holds while it is open and has the keys. `windowd`
 checks this in the same step in which it makes the list, so nothing comes
 between. If it is not in front, or while the desktop is not on the screen, as
 when it is locked, another console is in front or a question of the system is
@@ -1892,9 +2385,8 @@ window can cover it. A title is text from the program, as D7o leaves it.
 The list, `exchange` and the gesture for a permission ask one function whether
 a window is the active one, `Desk::active`.
 
-**Nobody asks yet.** `Lease::windows` in `appd` is there, and nothing calls it. So
-no program gets the title of another one's window this way. The desktop
-observers of D7e are something else.
+`appd` asks with `Lease::windows`, for a program that has the right to read windows and for
+no other (D7u). The desktop observers of D7e are something else.
 
 *Why:* a title can hold the name of a letter or of a customer. A program that
 is not in front, or that the person does not see, must not collect them.
@@ -1917,8 +2409,180 @@ user-std/appd/src/admission.rs.
 `a_consent_gesture_needs_the_active_window_too` (`windowd`; the last two read
 the text of files that are built only for Sumi); `a_listing_decodes_back`,
 `nine_rows_are_refused` and `a_refusal_gives_its_status` (`sumi-proto`).
-**tested**, on the host only: no test runs `Dispatch::list` or
-`Lease::windows`, and no guest has asked for a list.
+**tested**: no host test runs `Dispatch::list` or `Lease::windows`. In `kokoro-check`
+Kokoro got the list, when it opened and each time it came back to the front (D7u).
+
+**D7u. Only a sealed app with `reads_windows` gets the list of the windows, or a description of one, and only while its window is in front.**
+`appd` answers `Windows` and `Read` of a running copy that it started from the boot image and whose line
+in `appd::system::APPS` has `reads_windows` (D7j). That is Kokoro alone. Every other program gets
+`Denied`, whatever is on the screen, and lives on. `appd` asks `ChildJob::system` for that before it
+does anything else for the request, and never a name, an id or a path.
+
+- **In front, each time.** `windowd` says whether the main window of the reader is the active one: when
+  it gives the list (D7m), before an app is asked, and before each part of a description goes out. Another
+  window in front gives `NotNow`, and so do a dialog and a menu of the reader's own. Four refusals
+  come before that question: `Gone` and `NotDescribed`, which no window in front would change, `Busy`, and
+  `NoAnswer` for an app that owes eight answers. So a reader behind another window can learn from them
+  that a window is closed, does not describe itself or does not answer. No app is asked then, and none of
+  these requests counts towards the limit below.
+- **Nothing goes out after a lock, or once the end of the session is prepared.** `appd` forgets what it
+  holds as soon as it handles the message of `logind` for a lock, or its request for a logout or a
+  shutdown. Until the screen is unlocked or the end is called off, each request gets `NotNow`. The two
+  come on different channels:
+  - **A lock** comes on the issuer channel. `windowd` can have said "in front" just before it. So after each
+    answer of `windowd` `appd` looks whether anything waits there, and if so, the answer is `NotNow`.
+  - **A logout or a shutdown** comes on the ending channel, and `appd` does not look there. So a part can
+    still go out while such a request waits to be handled. The screen is not locked then, and the reader
+    is still in front of the person.
+- **The reader never gets the bytes of an app.** `appd` checks the description, and that it is of the
+  window, the copy of the app and the desktop that were asked for. Then it writes the parts anew from what
+  it has read. A record of a kind that it does not know is not in them.
+- **What an app does harms only the answer.** If its parts make no sense the answer is `Bad`, if it is silent
+  for a second `NoAnswer`, and the app goes on. Of its own reasons only `Gone`, `NotDescribed` and
+  `NotNow` go on to the reader. A text of the app can still say anything (D7h).
+- **An app that owes eight answers is not asked again.** Its windows give `NoAnswer` at once, until it
+  answers one of the questions or has gone. A hung app takes nothing from its channel, which holds 64
+  messages. If questions filled it, the first copy or paste after the app wakes would end the app, with
+  all that is not saved: `appd` could not send its reply. One debt is no reason to leave an app out, as an
+  app drops an answer when there is no room or no memory for it. It takes its questions in order, so its
+  next answer settles all older ones. If all eight are lost, the app cannot be read until it is started
+  again.
+- **One description at a time,** for one reader and in memory only. It is kept for at most two seconds after
+  it is whole. Each part goes once and is forgotten then, and the rest after the last part, a refusal, a
+  lock, or the end of either program. A new request of the reader ends its old one. A question to an app
+  has a number that `appd` gives once, so a late answer fits no later question.
+- **Not more than 48 in ten seconds.** After that a request to read is `Busy` before any app is asked. So
+  a reader that asks without end takes about 3 % of an app's time. A list is not counted: no app is asked
+  for it.
+
+Nobody waits for an app: its answer is an event like others. For `windowd` `appd` waits 500 ms at most,
+once for each message. A message that cannot be read as one ends the app's channel to `appd`, as before,
+and the app goes on without a clipboard. The desktop observers of D7e are another way, with a permission
+of their own.
+
+*Why:* what is in the windows of a person is the most private thing on the desktop. It may go only to
+a program whose code came with the system, and only while the person looks at that program.
+
+*Where:* `reads::allowed`, `Reads` and `Outside` user-std/appd/src/reads.rs; `Outside`, `Clients::dispatch`,
+`tell`, `lock`, `stop_reading` and `retire` user-std/appd/src/driver/desktop/clients.rs; `Driver::desktop_event`
+user-std/appd/src/driver/desktop.rs; `Driver::end_request` user-std/appd/src/driver/ending.rs;
+`ChildJob::surfaces` and `windows` user-std/appd/src/guest.rs. See [how a window is
+read](internals/desktop/reading-a-window.md).
+
+*Checked by* the tests of `appd` in reads/tests.rs. The right: `only_a_program_with_the_right_may_ask`,
+`the_right_comes_before_all_that_is_done_for_a_reader`, `a_reader_without_the_right_is_denied`. In front: `a_reader_that_is_not_in_front_gets_nothing`,
+`windowd_is_asked_once_for_what_goes_out`, `no_list_says_why`. The lock: `a_lock_ends_a_read`,
+`the_protected_branch_answers_a_reader`, `a_lock_is_looked_for_after_each_answer_of_windowd`,
+`nothing_goes_out_after_a_lock_that_windowd_did_not_know_of`. A logout and a shutdown:
+`a_logout_or_a_shutdown_ends_a_read_at_once`. What goes on:
+`the_reader_never_gets_the_bytes_of_the_app`, `a_bad_description_is_refused_and_forgotten`,
+`the_apps_own_refusal_reaches_the_reader`, `an_app_that_does_not_describe_is_said_so`,
+`a_list_has_the_names_that_appd_knows`, `a_list_says_of_each_window_what_its_app_is`,
+`a_window_is_asked_of_the_app_that_opened_it`, `the_largest_description_goes_through`. A hung app and a full
+channel: `a_hung_app_gets_eight_questions_and_no_more`,
+`an_app_whose_answers_got_lost_can_be_read_again`, `what_cannot_be_sent_ends_the_read`. What is kept, and for whom:
+`an_app_has_one_second`, `a_description_is_kept_for_two_seconds`, `nothing_is_kept_after_the_last_part`,
+`a_read_ends_when_either_side_leaves`, `a_retired_client_leaves_its_read`,
+`a_new_request_of_the_same_reader_replaces_the_old_one`, `a_second_read_is_busy`,
+`a_late_answer_goes_to_nobody`, `an_answer_that_comes_twice_changes_nothing`,
+`only_the_next_part_of_this_read_is_given`. The limit:
+`a_reader_in_a_loop_begins_48_reads_in_ten_seconds`, `a_person_does_not_reach_the_limit`. The calls to the
+system: `the_driver_asks_what_the_reads_want_to_know`.
+**tested** on the host. `clients.rs`, `desktop.rs`, `ending.rs` and `guest.rs` build only for Sumi, and
+six of these tests read their text. The graphical image has one program with this right, Kokoro. In its first
+boots (`kokoro-check`, 25 December 2026) it opened, asked for the list and got `NotNow`:
+it had the keys before it had a picture, Kami said at once that the app is active, and only a window with a
+picture is in front here. Now an app hears that it is active only once its window is open, whether the keys
+come before the picture or after it (`keys_before_the_first_picture_wait_for_it` and
+`keys_after_the_first_picture_make_the_app_active_once`, sumi-app), and `kokoro-check` reads what Kokoro shows then
+and after it comes back to the front. `appd` gives `windowd` 500 ms (`FRONT_NS`) for each answer, also for "is it in
+front?" before a window is read and before each part goes out. A later answer is `NotNow` too, though all is in
+view. So after a `NotNow` Kokoro looks once more by itself a second later, if it is still in front and no question
+was before that: once for the list and once for a window in each time in front, so three looks at most
+(`a_list_that_is_refused_for_now_is_asked_for_once_more`,
+`a_window_that_is_refused_for_now_is_read_once_more`,
+`the_list_and_the_window_each_have_one_more_look`,
+`no_second_look_takes_away_what_came_of_a_question`,
+`no_second_look_at_a_window_takes_away_what_came_of_a_question`). On 25 December 2026 `kokoro-check` passed on x86
+and aarch64: Kokoro read the terminal's window there, each time at the first look. So no guest has shown a second look.
+
+**D7w. A program that starts has 8 seconds to be ready, and they count only while the desktop is on the screen.**
+`appd` ends a program that has not said that it is ready within `STARTUP`, 8 seconds, and
+frees its place. The time in which the screen is locked, a text console is in front or a
+question of the system is open does not count. `windowd` refuses a picture then, and some
+programs, such as the terminal, are ready only once their window was seen. So such a
+program has its window after the return. Two limits are by the clock alone: that of a log-out
+or a shutdown, and that for a program's first word to `windowd` (both below).
+
+`appd` learns of the lock but not of a switch to a text console. So when the limit is over
+by the clock, it asks `windowd` how long the desktop was on the screen since the program
+got its place for a window. If that was less than 8 seconds, the program gets the rest.
+While the desktop is away, `appd` asks again every 8 seconds. So a program that hangs can go
+on for up to 16 seconds after the return. Apart from the answer to a question, a limit only
+moves to a later time. The limit of a question to the person, 121 seconds, is not touched by
+a lock or a return.
+
+- **The time of a request does not stand still.** Whoever asked, such as `open`, gets an
+  answer when that time is over, or at once at a lock. A program that was started only for
+  a file or an action then goes too. At a lock so does a program that `open` started without
+  a file and still waits for. What was started from the launcher or the panel goes on.
+- **A log-out or a shutdown does not wait for the screen.** While one waits for the
+  programs, the first limit counts: 8 seconds by the clock after the start, or the limit of a
+  question that is still open. A program that is past it ends at once. `logind` gives
+  the programs 2 seconds, and behind the lock nobody can answer for one that needs longer,
+  so a scheduled shutdown would be called off (O3). In the first 8 seconds after a start that
+  can still happen.
+- **If the shutdown is then called off** by something else, such as unsaved work in another
+  app, the program is gone all the same. It was never ready, so nothing in it is lost. A
+  log-out that is refused, as every one is behind the lock, ends nothing.
+- **The first word is by the clock.** `windowd` ends a program that has not said hello
+  within 8 seconds after it got its place (`said no hello in time`), whatever is on the screen.
+  Saying hello does not need the screen, so a program that is too slow for this is too slow on
+  the open desktop too.
+- **The programs that wait are few.** They count among the 32 of a session, and in
+  `windowd` among the places for windows. While the screen is locked nothing new starts.
+  `open` does not work on a text console, but a command line left behind in a terminal can
+  start more while one is in front. When the places are taken, the next start is refused.
+- **A `windowd` that hangs does not hold `appd` up for long.** In one turn of its loop
+  `appd` waits 500 ms at most for `windowd` here, for all programs together. After one wait in
+  vain it asks and tells `windowd` nothing about late programs for 8 seconds, so this takes a
+  sixteenth of the time at most, however many programs start. Meanwhile they go on, and each
+  can become ready. One that ends in this time has `its broker left` in the log and not
+  `no answer in time`. If `windowd` has no such window any more, the clock alone counts.
+
+*Why:* somebody who opens a terminal and locks the screen must find it on the return, and a
+program that hangs must not keep its place for good.
+
+*Where:* `longer` and `Patience` user-std/appd/src/starting.rs; `Session::expire`,
+`Session::tell` and `Session::hold` user-std/appd/src/lib.rs; `Driver::step`
+user-std/appd/src/driver.rs; the clock user-std/windowd/src/seen.rs; `Dispatch::shown`
+user-std/windowd/src/program/hub/scope.rs; the messages
+crates/sumi-proto/src/window/starting.rs.
+
+*Checked by:* `a_program_that_was_starting_at_the_lock_comes_after_it`,
+`a_program_behind_a_text_console_comes_after_it`,
+`ready_counts_behind_the_lock_and_until_the_program_is_ended`,
+`a_program_that_hangs_ends_after_8_seconds`,
+`a_program_that_hangs_behind_the_lock_ends_after_it`,
+`it_has_its_8_seconds_and_no_limit_gets_shorter`,
+`the_limit_of_a_question_stays_as_long_as_it_was`,
+`a_logout_or_a_shutdown_does_not_wait_for_the_screen`,
+`a_shutdown_waits_for_a_program_that_has_only_just_started`,
+`a_shutdown_that_is_called_off_leaves_a_program_its_time_if_it_is_still_there`,
+`a_refused_logout_ends_nothing`,
+`a_question_behind_the_lock_holds_a_shutdown_up_no_longer_than_it_is_open`,
+`many_programs_that_hang_leave_their_places_after_the_return`,
+`a_request_has_its_answer_however_long_the_screen_is_away`,
+`a_file_for_an_app_that_never_comes_has_an_answer`,
+`a_program_that_hangs_is_named_in_the_log`,
+`a_windowd_that_hangs_holds_the_loop_up_for_a_sixteenth_of_the_time`,
+`a_windowd_that_hangs_is_told_of_one_program_only`,
+`a_slow_windowd_ends_no_program_and_a_lost_one_does` and
+`the_driver_asks_windowd_and_tells_it_who_was_late` (`appd`);
+`only_the_time_on_the_screen_counts`, `a_seat_that_is_not_enabled_is_not_on_the_screen` and
+`the_hub_answers_with_the_time_since_the_place_was_taken` (`windowd`);
+`the_time_on_the_screen_decodes_back` (`sumi-proto`). **tested**, on the host only: the
+driver and the hub are held by their text, and no guest has locked the screen during a start.
 
 **D7n. A window outlives a shortage of memory.**
 If a window grows and there is no memory for a picture of the new size, it
@@ -2246,6 +2910,10 @@ to close that waited is dropped when the session asks, as it would stop the
 logout. An app that loses its connection to the clipboard goes on without one,
 and nothing waits any more.
 
+A selection in a `Paragraph` stays while the text up to its end is the same, also
+while more comes behind it, and else it ends. So a copy never takes another text than
+the person selected.
+
 Behind a paste that ends without its text, whatever the reason, a press in a Kami
 window only types. Letters go on, and so do Tab, a copy, a cut or another paste, a
 click into a field or into a `Drawing` that takes text, and there the keys that
@@ -2320,10 +2988,12 @@ waits for, or in Suzuri the cursor. What a press waits for is each element with 
 version and each that another one names to be in view or on the screen for some time
 (D7l). If the whole text has no place that is free, it says the first sentence
 alone. If that has none either, there is no strip in Kami, and in Suzuri it covers
-the cursor. **So one kind of window does not tell the person:** one in which these
-reach both edges, such as a list, a table or a `Drawing` that has the focus and
-fills the window. All of an element that is in view counts, as Kami does not know where the caret of
-a `Drawing` is. The 500 ms begin with the next picture there.
+the cursor. A `Paragraph` with the focus counts like anything else with it. Only if no
+place is free because of that does the strip cover it, as it is only read. **So one
+kind of window does not tell the person:** one in which these reach both edges, such
+as a list, a table or a `Drawing` that has the focus and fills the window. All of an
+element that is in view counts, as Kami does not know where the caret of a `Drawing`
+is. The 500 ms begin with the next picture there.
 
 What is under the strip cannot be seen. So in Kami a press where the picture on the
 screen has it is for nothing below, also if the strip was taken away since. In
@@ -2354,7 +3024,8 @@ user-std/kami/src/runtime/clipboard.rs, and `Responder`, `TextOwner`,
 `Scene::own_edit`, `Scene::keep_accent`, `Scene::dispatch`, `Scene::held_back` and
 `Scene::only_types` runtime/lost.rs beside it, and the broker's
 `wait`, `turn` and `event` user-std/kami/src/runtime.rs, and `draw` runtime/draw.rs
-beside it, which asks for the text; the strip in `Strip`
+beside it, which asks for the text; the selection of a `Paragraph` in
+user-std/sumi-ui/src/selecting.rs; the strip in `Strip`
 user-std/sumi-window/src/strip.rs, `Scene::copy_lost` and `Scene::lay_strip`
 runtime/strip.rs beside it, and `Requests::says` user-std/suzuri/src/requests.rs and
 `Pane::paint_strip` strip.rs beside it; `may_ask` user-std/windowd/src/keyboard.rs;
@@ -2459,6 +3130,9 @@ held back,
 `an_accent_ends_when_the_app_moves_the_focus`,
 `an_accent_that_was_called_off_does_not_come_back`,
 `any_keys_do_the_same_at_any_pace`,
+`a_selection_stays_while_the_text_grows`,
+`a_selection_in_replaced_text_is_gone`,
+`an_area_takes_what_is_pasted_while_its_text_has_the_focus`,
 `a_request_waits_no_longer_than_its_proof_is_good`,
 `past_two_seconds_the_keys_go_on_without_the_text`,
 `past_sixty_four_keys_all_go_on_without_the_text`,
@@ -2487,6 +3161,7 @@ held back,
 `another_window_of_the_app_says_it_too`,
 `it_is_whole_or_loses_its_last_sentence_at_any_size`,
 `it_covers_no_field_with_the_caret_if_there_is_another_place`,
+`it_covers_a_text_with_the_focus_only_without_another_place`,
 `it_leaves_the_open_menu_in_sight`,
 `it_leaves_in_sight_what_a_press_waits_for`,
 `it_may_be_over_an_area_whose_lines_are_out_of_view`,
@@ -2762,7 +3437,7 @@ Starting a process as another user (`SpawnIdentity` in `process_spawn`) needs a 
 *Phase 9.11 K1c amendment (owner decision 11): the one decision not made by a requester's stamp.* The Shut down… or Restart that `dispd`'s own box asks on the power route (O2, A7) has no requester whose stamp, app or session could be tested: it comes before login or from the lock screen, for an administrator who is not the locked user. For that request alone, "decides by the trusted stamp only … never a field of the request" above is replaced by: the route is trusted by its stamp (`privd` hears only `dispd`'s, noted when the route was handed over: `route_ask`), and the person is the administrator whose name was typed into the box's User field, proved by that account's password (`VERIFY`) and admitted by the policy's power line on that account's uid with the groups `accountd` gives it now (`GROUPS_OF`; `Privilege::admits`); the name is never taken as a program's, session's or screen's, and no grant, handle or remembered grant results: `privd` sends the one fixed action itself. An unknown name, a non-administrator and a wrong password get the same `ACCESS_DENIED` after the same 2 s (`REFUSAL_DELAY_NS`, logind's `DELAY_NS`; `accountd`'s dummy hash and rate limit apply as at login), and the refusal's log line names nobody. One such request is decided at a time (the route's own thread).
 
 **A7. The admin box belongs to `dispd`; it survives taking back a borrowed screen and brings the status row back.**
-`dispd` publishes `/admin/display/prompt` (a `NODE` open of `prompt` on its `outgoing`, N8), which only `privd`'s view keeps. `PROMPT { ticket, program, user, action }` there queues a box on the screen whose ticket it names (a zero ticket: the screen in front), at most 16 waiting across all screens together (`BOXES_MAX`; `BUSY` beyond: task 5 review M9). While a box is shown on a screen, `dispd` draws it itself over everything there, the status row included (shown again over a borrowed screen), with `■ admin` (D8); every key to that screen goes to the box (Enter answers, Esc cancels, Backspace erases; no key reaches the console or a borrower) and the mouse goes nowhere: no pointer is drawn on the box and no click answers it. **The box is a framed dialog** (phase 9.11 K1, V13-1, owner's decision 3, mockup 13): a desktop window's frame whose title bar has the seal and `Administrator permission`, a generic program icon, `<program> wants to <action>` with the program and the action in Plex Sans SemiBold, the dim line `Only an administrator can allow this.`, a fixed User field (the account `PROMPT` names), a Password field of dots in JetBrains Mono (decision 10), Cancel and the default Allow (ringed); the buttons only show what Esc and Enter do. While it is up, `dispd` draws a red rim (`SEAL`, 4 px, `dialog::rim`) around the whole output, the row's band included. On a console or a borrowed screen the screen's picture stays visible behind the box; on F6 the backdrop is a frozen copy of the desktop's frame taken at the first F6 paint of the dialog (phase 9.11 K1d, D7j; later than the box's arrival if a console was in front then): `dispd` copies the seat slot it last put on screen (by copy or by direct scanout, `Presentation::shown`, a direct frame the driver presented after the seat was revoked included) once into its own memory (`Frozen::take`), and every later repaint of the whole screen while a dialog stays up on F6 (the next box, the GPU blanked the private image, a returned head, F6 back in front) paints that copy and never reads the compositor's slots again, so nothing the compositor draws after the copy was taken is shown behind it. While a box is up on F6 the status row is at the bottom, or at the top with `console.conf`'s `dialog_row = top` (D8, phase 9.11 K1e), the box centred in the rows clear of it. The copy is freed when no box or consent sheet is left on F6 (`State::desktop_dialog`) or the desktop retires. With no frame presented yet, or no copy to be had (no memory, a failed read), it is the desk colour. `dispd` still presents no frame the compositor sends, and compositor input and presentation stay blocked (D7j). The typed password is held in a `Zeroizing` buffer, shown only as dots, answered once in a `PromptReply` encoded into a zeroized buffer, and never logged. Ctrl+Alt+Backspace still takes a borrowed screen back, and the box stays (`box still shown on N`); a borrower's own picture of a box (the login-admin boot's `fakebox`, drawn with the same `adminbox::draw`) goes with its borrow. When the prompt's connection closes unanswered (`privd` withdrawing a request whose requester left, its own 120 s deadline, or `privd` ending), its box goes at once (`box on N withdrawn` for all three), and the keys typed after it are the screen's again: nothing answers a box that is gone. **The action line wraps** (phase 7.6 Task 2b, ruling 76-T2b-wrap): `<program> wants to <action>` takes up to three rows of 56 characters (`sumi_style::admin_box::wrap`), broken at spaces and after commas; a word is broken only if it alone is longer than a row (the row ends in `…`), and only a line still longer than three rows is cut (its third row ending in `…`). Rows are still counted in characters; the box is as wide as its widest row needs in proportional text, at least 440 px (three rows of the widest letters stay within 1024 px), so on an output at least 1024 px wide a row the shared check lets through is never cut by pixels; on a narrower output the box is clamped to the output's width (`adminbox::frame`) and a wide row can be cut at its edge. The box grows by one 17 px row for each action row past the first, so its other parts (title, scope line, fields, buttons) stay as they were; a one-row action gives the 440 × 229 box. `privd` checks an account change with the same function and never asks with a line that would be cut (A6). `PROMPT` carries the action in at most 672 bytes (`PROMPT_ACTION_MAX`, a two-byte length since ruling 76-T2b-wire: any action the three rows show, in UTF-8), so the wire never refuses what the rows can show.
+`dispd` publishes `/admin/display/prompt` (a `NODE` open of `prompt` on its `outgoing`, N8), which only `privd`'s view keeps. `PROMPT { ticket, program, user, action }` there queues a box on the screen whose ticket it names (a zero ticket: the screen in front), at most 16 waiting across all screens together (`BOXES_MAX`; `BUSY` beyond: task 5 review M9). While a box is shown on a screen, `dispd` draws it itself over everything there, the status row included (shown again over a borrowed screen), with `■ admin` (D8); every key to that screen goes to the box (Enter answers, Esc cancels, Backspace erases; no key reaches the console or a borrower), though none counts before the box can have been read (D7x), and the mouse goes nowhere: no pointer is drawn on the box and no click answers it. **The box is a framed dialog** (phase 9.11 K1, V13-1, owner's decision 3, mockup 13): a desktop window's frame whose title bar has the seal and `Administrator permission`, a generic program icon, `<program> wants to <action>` with the program and the action in Plex Sans SemiBold, the dim line `Only an administrator can allow this.`, a fixed User field (the account `PROMPT` names), a Password field of dots in JetBrains Mono (decision 10), Cancel and the default Allow (ringed); the buttons only show what Esc and Enter do. While it is up, `dispd` draws a red rim (`SEAL`, 4 px, `dialog::rim`) around the whole output, the row's band included. On a console or a borrowed screen the screen's picture stays visible behind the box; on F6 the backdrop is a frozen copy of the desktop's frame taken at the first F6 paint of the dialog (phase 9.11 K1d, D7j; later than the box's arrival if a console was in front then): `dispd` copies the seat slot it last put on screen (by copy or by direct scanout, `Presentation::shown`, a direct frame the driver presented after the seat was revoked included) once into its own memory (`Frozen::take`), and every later repaint of the whole screen while a dialog stays up on F6 (the next box, the GPU blanked the private image, a returned head, F6 back in front) paints that copy and never reads the compositor's slots again, so nothing the compositor draws after the copy was taken is shown behind it. While a box is up on F6 the status row is at the bottom, or at the top with `console.conf`'s `dialog_row = top` (D8, phase 9.11 K1e), the box centred in the rows clear of it. The copy is freed when no box or consent sheet is left on F6 (`State::desktop_dialog`) or the desktop retires. With no frame presented yet, or no copy to be had (no memory, a failed read), it is the desk colour. `dispd` still presents no frame the compositor sends, and compositor input and presentation stay blocked (D7j). The typed password is held in a `Zeroizing` buffer, shown only as dots, answered once in a `PromptReply` encoded into a zeroized buffer, and never logged. Ctrl+Alt+Backspace still takes a borrowed screen back, and the box stays (`box still shown on N`); a borrower's own picture of a box (the login-admin boot's `fakebox`, drawn with the same `adminbox::draw`) goes with its borrow. When the prompt's connection closes unanswered (`privd` withdrawing a request whose requester left, its own 120 s deadline, or `privd` ending), its box goes at once (`box on N withdrawn` for all three), and the keys typed after it are the screen's again: nothing answers a box that is gone. **The action line wraps** (phase 7.6 Task 2b, ruling 76-T2b-wrap): `<program> wants to <action>` takes up to three rows of 56 characters (`sumi_style::admin_box::wrap`), broken at spaces and after commas; a word is broken only if it alone is longer than a row (the row ends in `…`), and only a line still longer than three rows is cut (its third row ending in `…`). Rows are still counted in characters; the box is as wide as its widest row needs in proportional text, at least 440 px (three rows of the widest letters stay within 1024 px), so on an output at least 1024 px wide a row the shared check lets through is never cut by pixels; on a narrower output the box is clamped to the output's width (`adminbox::frame`) and a wide row can be cut at its edge. The box grows by one 17 px row for each action row past the first, so its other parts (title, scope line, fields, buttons) stay as they were; a one-row action gives the 440 × 229 box. `privd` checks an account change with the same function and never asks with a line that would be cut (A6). `PROMPT` carries the action in at most 672 bytes (`PROMPT_ACTION_MAX`, a two-byte length since ruling 76-T2b-wire: any action the three rows show, in UTF-8), so the wire never refuses what the rows can show.
 *Why:* a program could draw a perfect copy of the box on a screen it borrowed; only a box that outlives the borrow and has the row and `■ admin` over it is the system's.
 *Limit:* the rim marks `dispd`'s dialogs only while one is up. A full-screen program (a borrower, or the compositor on F6) could draw a fake rim, with a fake box, while no dialog is up, as it can fake the status row today; the user's checks stay that the real box outlives Ctrl+Alt+Backspace and that the row shows `■ admin`.
 *Where:* `prompt`, `show_box`, `rimmed`, `box_key`, `close_box`, `box_over`, `Password` user-std/dispd/src/state/prompt.rs; `State::input`, `State::take`, `row_hidden` user-std/dispd/src/state.rs; `end_borrow` user-std/dispd/src/state/borrow.rs; `prompt_request`, `draw_box`, `answer` user-std/dispd/src/program/prompt.rs; `Display::clear`, `Display::row`, `Display::rim` user-std/dispd/src/program.rs; `backdrop`, `release_backdrop`, `repaint_dialog`, `finish_frame` user-std/dispd/src/program/desktop.rs; `Presentation::shown`, `retire_scanned` user-std/dispd/src/seat.rs; `rim`, `Frozen`, `Taken` user-std/dispd/src/dialog.rs; `State::desktop_dialog` user-std/dispd/src/state/prompt.rs; user-std/dispd/src/adminbox.rs (`lines`, `size`, `frame`, `fields`, `buttons`, `draw`); `Page` user-std/dispd/src/paint.rs; `wrap`, `fits` crates/sumi-style/src/admin_box.rs; `Prompt`, `PromptReply` crates/sumi-proto/src/screen.rs; `dispd`'s `publish` in user/conf/services.conf and user/testconf/login.conf.
@@ -5138,7 +5813,7 @@ and aarch64, with the code of `e751a628`: part 10 of `FUDE` in `xtask/src/net_to
 `ask` line in `xtask/src/desktop/login.rs`. The place in `Ask`, the reasons in the list and the
 second answer for a user came later that day. The steps `n54.out` to `n63.out` of `FUDE` showed
 them on both, with the code of `f0c657ee`. AI6 is from round 2: Kokoro's window, `user-std/kokoro`,
-which no guest has run.
+which in a guest has read the terminal's window, and was asked nothing (`kokoro-check`).
 
 **AI1. `llmd` connects only to servers in `/etc/models.toml`.** A client names a model,
 and never an address. `llmd` looks at the file at each question and reads it again if its
@@ -5241,11 +5916,13 @@ server with a bad certificate is **tested** on the host for `sumi-tls` (NET12), 
 the guest boots: `badcert` was refused, the server got the alert `UnknownCA` and no question, and
 `plain` was refused.
 
-**AI3. Of what runs for a user, only console sessions, desktop terminals and what `privd`
+**AI3. Of what runs for a user, only console sessions, desktop terminals, Kokoro and what `privd`
 starts as root have `/svc/llm`.** What a shell starts there has it too, unless `only`
-narrows it: `only net` does not give it. No other application that the desktop starts has
-it. Its view starts empty, and it cannot ask for the path. `appd` has the path in its own
-view, only to pass it on to a terminal. Of the services that `init` starts, only `logind` and
+narrows it: `only net` does not give it. Kokoro is the `Kokoro.app` of the boot image and no
+copy of it (D7j), and it has no network besides. No other application that
+the desktop starts has the path. Its view starts empty, and it cannot ask for it. `appd` has the path
+in its own view, only to pass it on to these two. `llmd`, which talks to the models, cannot reach
+the desktop: nothing of `windowd`, `appd` or `dispd` is in its view. Of the services that `init` starts, only `logind` and
 `privd` have it, because they keep `/svc` whole for the views that they make. Whoever has the
 path may ask every model in the file. The user's id decides nothing but the share: two answers
 at a time, three workers with those of cancelled answers, 16 connections, 512 KiB of questions
@@ -5256,18 +5933,21 @@ one for others. What `sudo` starts counts for root, so an administrator can take
 application that can read a person's documents should not be able to send them away because it
 was opened.
 *Where* — `KEEP` and `DESKTOP_VIEW` in `crates/sumi-config/src/session_view.rs`; `VIEW` and
-`ORDINARY` in `user-std/appd/src/terminal.rs`; the views of other applications in
-`user-std/appd/src/files.rs`; `NETWORK` in `fude/src/narrow.rs`; `Llmd::open` in
+`ORDINARY` in `user-std/appd/src/terminal.rs`; `APPS` in `user-std/appd/src/system.rs`; the
+views of the two in `Driver::start_sealed` in `user-std/appd/src/driver/desktop.rs`, and of other
+applications in `user-std/appd/src/files.rs`; `NETWORK` in `fude/src/narrow.rs`; `Llmd::open` in
 `user-std/llmd/src/program.rs`; `Slots` and `Waiting` in `user-std/llmd/src/slots.rs`.
-*Checked by* — host tests `llmd_is_configured` and
-`the_desktop_view_is_a_sessions_and_two_nodes_more` (sumi-config), `only_a_terminal_gets_the_model`
-and `desktop_terminal_view_keeps_the_network` (appd), `two_answers_a_user_and_four_in_all`,
+*Checked by* — host tests `llmd_is_configured`, `llmd_can_reach_no_window` and
+`the_desktop_view_is_a_sessions_and_two_nodes_more` (sumi-config),
+`only_a_terminal_and_kokoro_get_the_model`, `round_2_gives_kokoro_no_network`,
+`a_copy_of_kokoro_has_no_rights` and `desktop_terminal_view_keeps_the_network` (appd), `two_answers_a_user_and_four_in_all`,
 `one_place_stays_for_others`, `stopping_again_and_again_leaves_a_place_for_others` and
 `questions_being_sent_are_counted` (llmd). For the guest: `only net -- ask hello` in `FUDE`, and two
 answers of one user with a third refused (`n55.out` to `n59.out`).
 *Status* — **tested** on the host for the lists of paths and the shares. That `appd` makes a
-terminal's view and those of other applications from these lists is **untested** on the host:
-`files.rs` and `desktop.rs` build only for Sumi. In the guest boots `ask` reached `llmd` from a
+terminal's view, Kokoro's and those of other applications from these lists is only read from the
+text on the host: `files.rs` and `desktop.rs` build only for Sumi. Kokoro with the path is
+**untested** in a guest. In the guest boots `ask` reached `llmd` from a
 console session and from a desktop terminal, and not under `only net`. A user's third answer was
 `BUSY`, and after one of the two had ended the next question was answered. Two
 users at once are **untested** in a guest. That another application
@@ -5312,11 +5992,12 @@ not keep anybody from the computer.
 *Where* — `OPTIONAL`, `bound` and `bound_or_all` in `crates/sumi-config/src/session_view.rs`;
 `Logind::keeps` in `user-std/logind/src/session.rs`; `Shared::root_view` in
 `user-std/privd/src/program.rs`; `desktop_view` in
-`user/init/src/graphical.rs`; `Driver::terminal` in `user-std/appd/src/driver/desktop.rs`;
+`user/init/src/graphical.rs`; `Driver::start_sealed` in `user-std/appd/src/driver/desktop.rs`;
 `[service llmd]` in `user/conf/services-system.conf` (`restart = always`).
 *Checked by* — host tests `a_path_that_is_not_bound_is_left_out`,
-`a_failed_look_up_leaves_no_service_out`, `llmd_is_configured` (sumi-config) and
-`a_terminal_starts_without_the_services_that_are_not_there` (appd).
+`a_failed_look_up_leaves_no_service_out`, `llmd_is_configured` (sumi-config),
+`a_terminal_starts_without_the_services_that_are_not_there` and
+`kokoro_starts_without_the_model_service` (appd).
 *Status* — **tested** on the host for the views. A failed look-up in `logind` or `privd` is
 **untested**. On 24 December 2026 a build without `llmd` was tried once: `fude-net` on x86 and
 aarch64 and the desktop login on x86 passed, and `ask` said that there is no model service. No
@@ -5324,9 +6005,11 @@ boot repeats this. An `llmd` that crashes or hangs is **untested** in a guest.
 
 **AI6. Kokoro sends a question only when the person presses Enter or Ask. With their words goes only what
 the window let them see before that press, and only to the model that it named.** Kokoro is the
-assistant with a window (`user-std/kokoro`). **It is in no image yet, and nothing here runs in Sumi
-today.** It could not see windows either: `MAY_LOOK` in its `main.rs` is `false`, so it asks nobody for them. And AI3 gives an
-application no `/svc/llm`.
+assistant with a window (`user-std/kokoro`). It is in the graphical
+boot image, where `appd` starts it with `/svc/llm` (AI3, D7j) and answers when it asks for the windows
+(D7u). **In a guest it has looked into the terminal's window, and nothing was asked from it so far**
+(`kokoro-check`, 25 December 2026). A copy that somebody installs gets neither, and says "Kokoro may not see
+windows."
 
 Opening Kokoro, a look at the windows, an answer and the time send nothing by themselves. Enter in the
 field, or Enter, Space or a click on **Ask**, counts only if the picture on the screen showed what goes
@@ -5343,11 +6026,29 @@ question runs. One thing needs no picture: words that the person has just put in
 no picture has shown them yet. If Kokoro itself changes the field, as when it gives the words back, that
 has to be on the screen first.
 
-A press agrees to a notice only if that was on the screen for half a second (`TO_READ`) when it came.
+A press agrees to a notice only if that was whole in view for half a second (`TO_READ`) when it came.
 This goes for each notice that says what is new or asks for another Enter, and for one that says that
 the earlier part of the conversation goes to another model. When the notice changes, the time begins
-anew. **Ask** also does nothing in the first half second after it became a button again, as a press can
-still be for **Stop**. Neither time is made longer by a press, and a key that is held asks nothing.
+anew. **The labels need the same half second, also without a notice.** It begins when a label is new or
+says something else, and when they come whole into view. It also begins when something goes along behind
+the same labels that did not go before. After a look "2 selected" can be two others, and "2 window names"
+can be other titles. And as the windows share 64 KiB, a label that goes away can make room for more of
+another window. For this Kokoro compares what goes of each window, whatever the cause. If windows only go
+away, no time begins, as all that is left went along before too. If the labels scroll, the line that says
+how many there are stands for them.
+
+No other window begins a time just by changing, as Kokoro has to look first. It looks when it comes to
+the front, which it also does when the window before it closes, when the person presses something in it,
+and when a model was not where it was said to be, or is not there any more. If the desktop gave no list
+just then, or not what is in a window that goes along (`NotNow`), it looks once more by itself a second
+later. It does so once for the list and once for a window in each time in front, only while it is in front,
+and not after a question: what the notice says of the question stays (D7u). If a label then says something
+else, its half second begins (`a_label_that_changes_by_itself_needs_its_time`). The look after Enter only
+compares. If a clock is another one by then, or the title of a window of which only the name goes, what
+was shown goes, without a new wait.
+
+**Ask** also does nothing in the first half second after it became a button again, as a press can still be
+for **Stop**. None of these times is made longer by a press, and a key that is held asks nothing.
 
 If the keys came to the field or to **Ask** and the person has not put them there, as when **Stop** goes
 away with the end of an answer, the next Enter asks nothing. The window then says "Press Enter again to
@@ -5402,6 +6103,12 @@ code). With what was in view: `enter_and_ask_count_only_for_what_was_drawn`,
 `a_small_window_asks_nothing_and_has_everything_in_one_area`,
 `the_field_is_in_the_window_at_every_size_and_what_has_to_be_seen_before_enter`. The half second:
 `a_press_agrees_only_to_a_notice_that_could_be_read`, `a_notice_that_changes_has_a_time_of_its_own`,
+`a_press_sends_only_labels_that_could_be_read`, `a_new_label_needs_its_time_whatever_else_stands_there`,
+`a_press_waits_for_the_line_that_stands_for_other_labels`,
+`other_contents_behind_the_same_labels_need_the_same_time`,
+`what_a_removal_makes_room_for_needs_the_same_time`, `what_changes_by_itself_holds_nothing_up`,
+`at_every_size_the_labels_are_whole_for_half_a_second_before_a_question`,
+`a_label_that_is_taken_away_holds_nothing_up`, `a_look_that_changes_nothing_holds_nothing_up`,
 `a_second_click_on_ask_or_stop_sends_nothing`. The keys that came by themselves:
 `the_first_enter_after_the_focus_fell_into_the_field_only_says_so`,
 `enter_asks_nothing_where_the_person_has_not_put_the_keys`, `return_that_was_for_stop_does_not_ask`,
@@ -5459,9 +6166,10 @@ question unawares.
 `a_question_that_fails_does_not_spoil_the_last_conversation`,
 `without_the_folder_nothing_is_kept_or_said`;
 (logind) `the_shell_learns_its_job`. For the guest: `n66.out` to `n69.out` in `FUDE`.
-*Status* — **tested** on the host. The guest steps have not run yet. That Suzuri gives each shell a
-number of its own, and a second user in `/tmp`, are **untested**. That nothing of a window gets into
-`ask` holds by the code: it is given none. **convention**.
+*Status* — **tested**, on the host and in `fude-net` on x86_64 and aarch64 on 25 December 2026. That
+Suzuri gives each shell a number of its own, how the waiting line looks on a terminal, and a second
+user in `/tmp`, are **untested**. That nothing of a window gets into `ask` holds by the code: it is
+given none. **convention**.
 
 ## Trust assumptions
 
@@ -5494,6 +6202,7 @@ What the design deliberately does not protect against. Each is a known hole, not
 Rules that hold today only by convention, or that no test checks, and known ways to break a rule's intent. These are the first candidates for an assert, a test, a fuzzer or a design decision. The four holes of the phase 7 design agenda (handle slots that retire, interrupt-context `notify` cost, caps that were not reservations, a driver restart anyone could ask for) were closed by the hardening round (H3, H8; S13, L7, W2, W7, W8; J9–J11, V5, V6; D6, N10); what that round left open is listed here and in docs/superpowers/plans/2026-12-06-sumi-foundations-followups.md ("Phase 7: consoles").
 
 - S1: no per-core reference across a switch. **Convention.**
+- X12: no boot has a machine without a PIT or with rounds that do not agree, so the guessed rate and tick were never seen in use.
 - X11, K-C1: no boot has a clock that is missing, late or silent, none restarts the clock's driver while `clockd` asks, and none changes the date while programs run. `sumi-config` does not refuse `/dev/rtc0` in another node's view; only a test over the repository's configurations does.
 - NET12 to NET14, F1: no program had contacted a real website by 23 December 2026. No boot gives `fetch` a faulty file, takes the date away while it runs, or has a pool too full for the certificate folders. No check covers a service that uses TLS without `/etc` in its view.
 - S7: no lock held across a switch. **Convention.**

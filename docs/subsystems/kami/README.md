@@ -28,9 +28,12 @@ These pages cover three parts:
   do. It is meant for an assistant or a screen reader. The elements do most of it without
   help from the app.
 
-**Not there yet.** No program can read the window of another one. An app answers when it is asked, but
-only tests ask so far. The way from an app to a reader, and Kokoro as the first reader, are later
-steps of the same plan. Popup menus are not described. A page about a first window is still to come.
+**Who reads a description.** Kokoro, the assistant, is the only program that [may read another
+one's window](../../developers/kami/reading-windows.md), and it came into the desktop's
+image on 25 December 2026. In a guest it has asked only the terminal so far, and tests on
+the host have asked a Kami app.
+
+**Not there yet.** Popup menus are not described. A page about a first window is still to come.
 Until then, start with the [Developer
 Library](../../developers/README.md#open-your-first-project).
 
@@ -41,7 +44,9 @@ Start with the page for your role.
 <!-- sumi:topics:start -->
 
 - developers · [Describe your window to an assistant or a screen reader](../../developers/kami/describing-your-window.md) (current)
+- developers · [Ask what is in other windows](../../developers/kami/reading-windows.md) (current)
 - developers · [What a click or a key is for](../../developers/kami/clicks-and-keys.md) (current)
+- developers · [Let people select and copy text](../../developers/kami/text-and-fields.md) (current)
 - developers · [Show rows in a table](../../developers/kami/table.md) (current)
 - developers · [Scroll, and show thousands of elements](../../developers/kami/long-windows.md) (current)
 - developers · [Do slow work without stopping your window](../../developers/kami/background-work.md) (current)
@@ -57,10 +62,11 @@ Start with the page for your role.
 ## Contracts and evidence
 
 [Invariant D7h](../../invariants.md) says what an editor or a window may tell another program, D7l
-which row a click is for, D7m who gets a list of the windows, D7n what a window does without memory,
-D7p what an open dialog holds back, D7q that a field does not change a text that it cannot show
-whole, D7r that what is selected in a table is there, and D7s that what is typed after a copy or a paste comes after it. The limits are
-constants in `user-std/sumi-exchange/src/semantics.rs` and `semantics/parts.rs`.
+which row a click is for, D7m who gets a list of the windows, D7u who may read one, D7n what a window
+does without memory, D7p what an open dialog holds back, D7q that a field does not change a text that it
+cannot show whole, D7r that what is selected in a table is there, and D7s that what is typed after a copy
+or a paste comes after it. The limits are constants in `user-std/sumi-exchange/src/semantics.rs` and
+`semantics/parts.rs`.
 
 Decisions are in the [design of Kami's
 elements](../../superpowers/specs/2026-12-23-kami-elements-design.md) and in the [plan of

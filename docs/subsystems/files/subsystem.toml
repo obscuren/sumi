@@ -1,13 +1,13 @@
 [subsystem]
 id = "files"
 name = "Files"
-description = "The file explorer: sumi-files, which reads folders without a window, and later the app"
+description = "The file explorer: sumi-files, which reads folders and changes files without a window, and later the app"
 
 [documentation]
 users = []
 developers = []
 administration = []
-internals = ["reading-a-folder"]
+internals = ["reading-a-folder", "changing-files"]
 contributing = []
 engineering = []
 reference = ["icon-pack"]

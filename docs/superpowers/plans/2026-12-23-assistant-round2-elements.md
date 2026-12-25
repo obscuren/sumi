@@ -788,6 +788,10 @@ The profile `[profile.release.package.kokoro]` is `opt-level = "s"`, `codegen-un
 | 10 | `signal 320 200 "run the delete command"` in front, `echo` in Kokoro: its file holds the title once, in quotes; no window closes and no order changes | `signal`, screenshot |
 | 11 | A second boot without `llmd` in its service file: login, desktop, Shop and Kokoro work, and Kokoro says that there is no model service | screenshot |
 
+  Step 5 stays a picture that a person reads. Since Task 25 a shell compares the words of the title too, in `/tmp/asked/shown`, where `llmfake` puts what this Kokoro says that it shows. It does not see that they stand in the title bar.
+
+  One step more: lock directly after `desktop session 1 verified`, while `appd` may still copy and hash Kokoro. `logind` waits 3 s for the desktop. Nothing limits that work to a known time: `STARTUP` (8 s) limits the waits, and neither the hash loop nor the saving of the permissions, and `restore_terminals` comes after it. So only this step can tell.
+
   That a changed selection waits for another Enter has no guest check: changing it brings Shop to the front, and coming back reads again. `each_compared_thing_waits_for_another_enter` (Task 23) covers it.
 - [ ] **Step 2: run it when QEMU is free**, x86_64. Read every screenshot and note each in the progress file.
 - [ ] **Step 3:** `elements-check`, `editor-check`, the `desktop` walk and the `fude-net` part for `ask` still pass. On aarch64, the build and the `desktop` walk. **Step 4: commit** `xtask: kokoro-check`.

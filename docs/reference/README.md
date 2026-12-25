@@ -14,6 +14,8 @@ check its scope and status before relying on it.
 - [Rule X11](../invariants.md#9-hardware): the system calls `wall_clock_get` (84)
   and `wall_clock_set` (85), their errors, the clock authority and who holds it.
 - [System call names](../naming-inventory.md) and the grant `clock_authority`.
+- [Rule X12](../invariants.md#9-hardware): how the rate of the clock is found at startup, how exact
+  it is, and what the log says when it is not sure.
 - [`/dev/rtc0`](../hierarchy.md#devices-services-and-administration-not-files), the hardware clock.
 
 ## File recovery

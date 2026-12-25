@@ -342,14 +342,14 @@ goes to somebody whom the person has not read. Three calls on the button prevent
 | --- | --- |
 | `.only_as_shown(version)` | The picture on the screen showed the button with the version that it has now |
 | `.only_with_in_view([key, …])` | Each element with one of these keys was whole in view, and not cut off or scrolled away |
-| `.only_after_seeing(key, time)` | The element with this key had been on the screen for that long, with the version that it has now |
+| `.only_after_seeing(key, time)` | The element with this key had been whole in view for that long, with the version that it has now |
 
 A press is Return, Space or a click on that element. One that does not count does nothing, and
 `.on_key(...)` does not hear of it. All other keys go on, and so does text. So a field can have the
 three calls too, if Return in it sends. For a click the version has to be the same, and all has to be in
 view, up to the release.
 
-Here the button sends only to a name that was on the screen for half a second:
+Here the button sends only to a name that was whole in view for half a second:
 
 ```rust
 use kami::{Canvas, Format, keys, prelude::*};
@@ -393,14 +393,17 @@ fn it_goes_only_to_the_name_that_was_there_long_enough() {
     // The window has room for the button, but not for all of the warning.
     press(&mut scene, 30, 1000, 900);
     assert!(sent.get().is_empty());
-    press(&mut scene, 100, 2000, 0);
+    // Now it has, and the half second begins.
+    press(&mut scene, 100, 2000, 499);
+    assert!(sent.get().is_empty());
+    press(&mut scene, 100, 3000, 0);
     assert_eq!(sent.get(), ["Ada"]);
     // The name changes, and Return comes before the picture, and then too early.
     to.set((2, "Everyone".to_string()));
     scene.key(keys::RETURN, 0, false);
-    press(&mut scene, 100, 3000, 499);
+    press(&mut scene, 100, 4000, 499);
     assert_eq!(sent.get(), ["Ada"]);
-    press(&mut scene, 100, 4000, 0);
+    press(&mut scene, 100, 5000, 0);
     assert_eq!(sent.get(), ["Ada", "Everyone"]);
 }
 ```
@@ -416,9 +419,9 @@ The button needs no version of its own here: it waits for the warning, and that 
   two elements have the same one, both have to be in view, and for long enough.
 - **Kami does not tell the person why nothing happens.** Make sure that all of it has room, or say what to
   do. An element that is higher than the window is never whole in view.
-- **A part of the element is enough for its time to begin.** So use `only_after_seeing` together with
-  `only_with_in_view`. Then the person had all of it in view at the press, but maybe only a part of it
-  before.
+- **The time of an element begins when all of it is in view.** If a part of it is scrolled away or cut off,
+  the time is over, and it begins anew when all of it is back. Use `only_with_in_view` too if the button can
+  be clicked: only that also looks whether all of it is still in view at the release.
 - **A press that comes too early does not make the wait longer.** The time begins when your app hears that
   the picture is on the screen. The desktop says when the press was, so a slow app never makes a wait
   shorter.
@@ -620,6 +623,7 @@ it. Kami shows a strip over the edge of your window: "Nothing was pasted. Press 
   the focus, a dialog, an open menu, or something that [a press waits
   for](#count-a-press-only-for-what-the-person-saw): an element with a version, or one that is named in
   `only_with_in_view` or `only_after_seeing`.
+- It covers a `Paragraph` with the focus only if there is no other place, as that is only read.
 - It stays for two seconds. A click on it takes it away, and does nothing to what is under it. Keys and
   other clicks do their own work and leave it there.
 - It is in the [description of your window](describing-your-window.md#told-without-your-help), also after a paste
@@ -655,6 +659,7 @@ back, or offer an undo.
 ## Related pages
 
 - [Show rows in a table](table.md)
+- [Let people select and copy text](text-and-fields.md)
 - [Scroll, and show thousands of elements](long-windows.md)
 - [Do slow work without stopping your window](background-work.md), so that clicks and keys go on
 - [Which row a click is for](../../internals/kami/rows-and-clicks.md), for how this works

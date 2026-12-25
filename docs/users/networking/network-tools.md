@@ -40,7 +40,8 @@ Looking at the network, testing it and downloading need no permission.
 Changing a setting, or letting other machines connect to you, needs an
 account in the `admin` group and your own password. Sumi asks for it in the
 **admin box**. The system draws this box over the screen itself. It names the
-program and says what the program wants to do. Read that first. Type your
+program and says what the program wants to do. Read that first. If you were still
+typing when the box came, wait half a second: until then no key counts for it. Type your
 password and press **Enter** to allow it, or press **Esc** to stop. The command
 then says `cancelled` and nothing has changed.
 

@@ -147,6 +147,41 @@ on, and so does what runs in a terminal, but you do not see anything new.
 The picture follows by itself when memory is free again, for example when
 you end a large program in that terminal.
 
+If the computer is so busy that the desktop falls behind, what you type and click waits,
+and it arrives in order. The desktop can wait for about 500 keys. The repeats of a key that
+you hold down, clicks and turns of the wheel need some of that room too. If it is full, or
+if the keyboard or mouse stops working for a moment, everything that waited is lost. It is
+lost too if you switch to a console, lock the desktop or are asked something before the
+desktop has caught up. Then no key counts until you have let go of all keys and typed
+nothing for half a second, so that Enter does not run a line with its middle missing. If
+you go to another screen or answer a question meanwhile, the half second begins when you
+can see the line again. A stuck letter key does not matter any more after 10 seconds.
+Clicks count at once. Before you press Enter, look at the line. Ctrl+Alt+L and the keys
+that switch consoles always work at once. A text console that falls behind does the same.
+
+The same half a second counts when something you type into goes away by itself: a password
+prompt that is withdrawn, or a question whose time is over. What you are still typing
+then does not go to the window or console behind it. If you closed it yourself, you can
+type on as soon as the box is gone from the screen. What you type while the desktop still
+starts goes nowhere, and the half second counts after that as well.
+
+It counts too when Sumi asks you something while you type: for a password, for a
+permission, which file to open or save, or whether to log out. **The question takes no key
+until it has been on the screen for half a second and you have let go of all keys and typed
+nothing for half a second.** What you type before that is dropped, so the end of a line
+cannot answer it. After the first key that counts, type as fast as you like. If the first
+letter of your password does not show as a dot, wait a moment and type it again. What you
+typed before may be a part of a line in the window or console behind the question. So if
+you began too early, type nothing for half a second after the question has closed too.
+Click a button no sooner than half a second after the question appears. The login screen
+and a lock from the Sumi menu wait in the same way. After Ctrl+Alt+L, Ctrl+Alt+Q and
+Ctrl+Alt+G you can go on as soon as you see the form.
+
+If the desktop takes in nothing at all for 10 seconds while you type or move the
+mouse, it is closed with all its windows, and what you have not saved is lost.
+You then see a text console. What you type goes there after you have typed nothing for
+half a second. Until then you can switch to a console yourself.
+
 One linked console can launch windows on this desktop. Both logins
 must be yours. Lock and logout revoke the link. Ordinary commands do
 not require a link. If logout is waiting for an application, return
@@ -274,8 +309,10 @@ it higher too. For one line over the whole width put it in a row:
 `Row::new(field.grow(1)).grow(0)`.
 
 Put what may not fit in a `Scroll`, or rows of text in a `FileTree`. A `Text`
-is always one line. A `Paragraph` wraps, so it is for a longer text. `Split::at`
-keeps the place of a divider in your app. See
+is always one line. A `Paragraph` wraps, so it is for a longer text, and people can
+[select and copy](developers/kami/text-and-fields.md) it. `Paragraph::rich` shows code
+and lists in it, and `.large()` gives it larger letters. `Split::at` keeps the place
+of a divider in your app. See
 [Scroll, and show thousands of elements](developers/kami/long-windows.md).
 For rows with columns, sorting or several selected rows use a `Table`, with a
 `StatusBar` below it. See [Show rows in a table](developers/kami/table.md).
@@ -299,7 +336,7 @@ description of the window. Add what they cannot know with `.describe(...)`,
 `.required(true)`, `.busy(true)`, `.thing(...)` and, for a `Drawing`,
 `.shows(...)`. On the root view, `.subject(...)` says what is selected and
 `.open_thing(...)` what is open. Keep a part to the app with `.private()`.
-A Kami app can answer when it is asked, but nothing on the desktop asks yet. See
+A Kami app answers when the desktop asks for a program that may read windows. Only Kokoro may. See
 [Describe your window](developers/kami/describing-your-window.md).
 
 Field values use JetBrains Mono. Labels use IBM Plex Sans. The simple
@@ -733,14 +770,15 @@ in guest microseconds. The two resize lines in each pass measure the
 resized frame after painting. These figures exclude input and paint time.
 The terminal walkthrough separately rejects any client frame timing line.
 
-Three other lines of `windowd` say what became of a window. Each comes at
+Four other lines of `windowd` say what became of a window. The first three come at
 most once for a launch. In them, `launch 7` is the number of the launch.
 
 | Line | Meaning |
 |---|---|
 | `launch 7 got no memory for a picture of 1912x1138 (2125 pages)` | The window keeps its old picture and asks again. |
-| `launch 7 waits for the seat with its first picture` | The program is ready while another console is in front. |
-| `retired launch 7 (closed its window)` | The program is gone from the desktop. The reason is in brackets, such as `connection closed`, `read no messages` or `no memory for its messages`. |
+| `launch 7 waits for the seat with its first picture` | The program is ready while another console is in front or the screen is locked. Its window comes after the return. |
+| `retired launch 7 (closed its window)` | The program is gone from the desktop. The reason is in brackets, such as `connection closed`, `read no messages` or `no memory for its messages`. With `no answer in time` the session's broker ended it: the program was not ready 8 seconds after its start, not counting the time in which the desktop was not on the screen, or it did not answer a request within 8 seconds. At a log-out or a shutdown that time counts too. |
+| `sheet drew nothing for 3 s` | The program of the sheet did not answer Super+Space. It loses its place, and the next one that takes the key gets the press. |
 
 When an app asks for the clipboard after a copy, a cut or a paste, `windowd` writes
 what became of that press, such as `clipboard: paste allowed 12 ms after its press`
@@ -758,7 +796,30 @@ session's broker can take, so an ordinary app that asks is told `UNAVAILABLE`. I
 walkthrough of `cargo xtask desktop --headless` a test program goes through all of it.
 Look for `sheet moved 10 times over 2 windows, places as before` in the output, and at
 the pictures `sheet-*.ppm` beside the disk image. The rules are in
-[invariants](invariants.md) D7i, D7n and D7t.
+[invariants](invariants.md) D7e, D7i, D7n and D7t.
+
+A program with that place can also take Super+Space from the launcher. The key then opens
+and closes the sheet, or brings it forward if it is an ordinary window. What you type right
+after it waits for the sheet, for at most 2 seconds and 64 keys, and goes to no other window.
+Escape or a click on a window ends the wait. If the sheet draws nothing for 3 seconds,
+`windowd` ends its place. Locking the screen closes the sheet.
+
+Such a program must draw a new picture at every `Configure`, also if the size is the same as
+before. Super+Space sends one when it opens the sheet, unless the last one still has no
+answer, and only a picture made after it counts. A program that compares sizes and skips it is
+taken for hung after 3 seconds.
+
+In today's desktop the launcher has the key, and there is no sheet. One thing does happen
+there too. If you press Super+Space while no launcher runs, at login or while it starts again,
+the press is kept for 10 seconds and the launcher opens when it is ready. What you type
+meanwhile goes to no window, until you press Escape or click on a window.
+
+In the walkthrough, `sheet got every letter` says that the letters typed right after the key
+arrived in order. A second test program hangs on purpose: `sheet drew nothing for 3 s` must
+follow, and then `sheet shows the owed press` from the program that takes its place. Its
+`sheet still open after its time` says that it was not taken for hung as well. That program
+then ends with its sheet open, so no window has the keys and no button in the bar is pressed
+(`sheet-full-nobody.ppm`). Escape gives them back to the window behind (`sheet-full-gone.ppm`).
 
 ## Repeat the checks
 
@@ -770,6 +831,7 @@ They use separate disks and never load `conf/accounts.local`.
 |---|---|
 | `cargo xtask applications-check --arch aarch64` | Eight boots at 8 GiB covering installation, exchange, consent, two accounts, catalogue overflow, replacement, policy write failure, a window that gets no memory for a bigger picture (the test app `Full`), and logout under a desktop volume quota. Repeat with `x86_64` |
 | `cargo xtask elements-check` | Print Shop, a test app of Kami, used by keys alone and by mouse alone at 1280x800 and 1920x1200. [How it works and what it shows](engineering/kami/element-checks.md) |
+| `cargo xtask kokoro-check` | Kokoro, the assistant, with a fake model that keeps each question. It opens Kokoro, which reads the terminal's window, also when it comes back to the front, and shows that this asks nothing. No question is typed into Kokoro yet. [The fake model and what the check has](engineering/assistant/model-checks.md#kokoro-check) |
 | `cargo xtask open-check --arch aarch64` | Two boots of one disposable disk. They type the commands of [the install guide](users/applications/install-apps.md) that install and replace an app, for everybody and for the user alone, and the one that removes it for everybody. They also cover `open` with a choice between two apps, an older home, what `open`, `tell` and `security` refuse, and a lock during a permission question. Repeat with `x86_64` |
 | `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |
 | `cargo xtask desktop --terminal --headless` | Terminal internals, shell jobs, borrowing, C and Rust lifecycle traces |

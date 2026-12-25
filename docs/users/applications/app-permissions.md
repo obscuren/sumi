@@ -48,6 +48,11 @@ installation` means that this copy of the app is in `~/applications`.
 | **Allow once (O)** | The app has it until it ends. |
 | **Remember (R)** | The app has it, now and the next time it runs. |
 
+The question takes no answer until you can have read it. If you are typing when it appears,
+stop and let go of all keys. Half a second later, the first key counts. What you type before
+that goes nowhere. A click counts if you press the button half a second or more after the
+question appeared.
+
 **Ctrl+C** does not close the question. Press **Esc**, which is the same as **Cancel**.
 If you lock the screen or go to a text console, the question closes too, and the app
 does not get the permission.
@@ -129,6 +134,8 @@ security apps reset ~/applications/Glaze.app geometry
 Your answer belongs to exactly the app that asked. If you replace or update the
 app, move it or change its program or `app.toml`, Sumi forgets the answer, and the
 app has to ask you again. A copy that is still running loses the permission too.
+Sumi also forgets the answers for an app in `/applications` when an app that comes with Sumi takes
+its name.
 
 Sumi notices this when it next reads the folders with the apps. It does so when you
 open the launcher or start that app. If you only changed a file inside an app,

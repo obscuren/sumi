@@ -33,8 +33,8 @@ A description is a `Snapshot` of `sumi_exchange::semantics`, which an app sees a
 the commands that the app exports. [The text of a window description](description-text.md)
 shows how it is printed.
 
-No program can read the window of another one yet. A Kami app [answers a
-request](#when-an-app-is-asked), but only tests ask for a description so far. Suzuri, the
+A Kami app [answers a request](#when-an-app-is-asked) of `appd`, the desktop's session broker. Of the
+programs only Kokoro, the assistant, may ask `appd` for a window. Suzuri, the
 terminal window, answers too, though it is no Kami app. [What it tells](#a-terminal) is less.
 
 Two functions deal with the limits:
@@ -88,8 +88,12 @@ view. That means not scrolled away or cut off. What is under another window coun
   not given. In a line of a `Paragraph` that is cut off at a side it stands where letters are missing,
   on either side, once in each place. There is none for what is missing after the end. `more` does not
   count the signs, but they take room in the 4096 bytes. Nothing tells a sign from a `…` of the app.
-- What counts is the box of a letter and of the line, and not the ink in it. So a letter or a line is
-  given whole if any part of its box is in view, also if that part is empty.
+- What counts is the box of a letter, and not the ink in it. So a letter is given whole if any part of its
+  box is in view, also if that part is empty.
+- A line of a `Paragraph` is given only if its whole height is in view, as no other is drawn. If no
+  `Paragraph` in the same `Scroll`, or in the window without one, has a whole line with letters in view, the
+  lines that are cut are drawn and given.
+- The styles of a `Paragraph::rich` are not given, and neither is the `- ` that is drawn before an item.
 - An accent that still waits for its letter is not given.
 
 A `Paragraph` shows at most 256 KiB, and then a line `…`. `more` counts what is behind that too. If only
@@ -164,8 +168,8 @@ part. With it a description that needs more is `TooLarge`.
 
 ## When an app is asked
 
-`appd` asks with `Describe`, once for each part. **It does not do so yet.** The app answers with the
-part, or with `ReadFailed` and one of these (`ReadError`):
+`appd` asks with `Describe`, once for each part, and waits one second for all of them. The app answers
+with the part, or with `ReadFailed` and one of these (`ReadError`):
 
 | Error | Meaning |
 | --- | --- |
@@ -176,7 +180,8 @@ part, or with `ReadFailed` and one of these (`ReadError`):
 
 Part 0 makes a new description. The app keeps the other parts for 2 seconds from then, and forgets
 them after the last one, after an error, and when the window is hidden. It keeps one description at
-most. `ReadError` has three more values, `Denied`, `Bad` and `Busy`, which no app answers with.
+most. `ReadError` has three more values, `Denied`, `Bad` and `Busy`, which no app answers with. If one
+does, `appd` makes `NoAnswer` of it.
 
 ## A terminal
 
@@ -244,7 +249,8 @@ values in a drawing. Rows of a list or a table that are out of view are not give
 rows, in `rows`.
 
 All else is given, within the limits: labels, descriptions, things, states, the value of a progress,
-the word of a status, and what the subject names. An element of which any part is in view gives all
+the word of a status, and what the subject names, such as the text that a person selected in a field or a
+`Paragraph`. An element of which any part is in view gives all
 of its text, within the limits. Only a field, a `Paragraph` and a `Text` of more than 256 bytes give
 no more than [what is in view](#texts). They have `bounds` also if only an edge is in view and no
 letter.
@@ -255,7 +261,7 @@ letter.
 | --- | --- | --- |
 | `Group` | `Column`, `Row`, `MenuBar` | nothing |
 | `Dialog` | `Dialog` | nothing |
-| `Text` | `Text::new`, `Text::status`, `Paragraph::new` | nothing |
+| `Text` | `Text::new`, `Text::status`, `Paragraph::new`, `Paragraph::rich` | nothing |
 | `Button` | `Button`, a menu in a `MenuBar` | focus, press |
 | `Field` | `TextEditor` | focus |
 | `Secret` | `Password` | focus |

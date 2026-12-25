@@ -12,18 +12,25 @@ sources:
   - user-std/sumi-ui/src/layout.rs
   - user-std/sumi-ui/src/texts.rs
   - user-std/sumi-ui/src/flow.rs
+  - user-std/sumi-ui/src/rich.rs
   - user-std/sumi-ui/src/paint.rs
   - user-std/sumi-ui/src/scrollbar.rs
+  - user-std/sumi-ui/src/selecting.rs
   - user-std/sumi-ui/src/edit.rs
   - user-std/sumi-ui/src/tests.rs
   - user-std/sumi-ui/src/tests/scrolling.rs
   - user-std/sumi-ui/src/tests/flow.rs
   - user-std/sumi-ui/src/tests/following.rs
   - user-std/sumi-ui/src/tests/looks.rs
+  - user-std/sumi-ui/src/tests/rich.rs
+  - user-std/sumi-ui/src/tests/selecting.rs
+  - user-std/sumi-gfx/src/appearance.rs
   - user-std/sumi-gfx/src/text.rs
   - user-std/sumi-gfx/src/text/breaks.rs
   - user-std/sumi-gfx/src/text/tests.rs
   - user-std/kami/src/lib.rs
+  - user-std/kami/src/runtime/selecting.rs
+  - crates/sumi-style/src/lib.rs
   - user-std/kami/src/menu.rs
   - user-std/kami/src/view.rs
   - user-std/kami/tests/views.rs
@@ -227,6 +234,10 @@ gets all of its place. `arrange` cuts the width only when it places the field. T
 in stays as wide as it was, and so does the place of what is beside it
 (`a_field_is_no_wider_than_a_line_that_is_easy_to_read`, `what_is_beside_a_field_stays_where_it_is`).
 
+**A checkbox or a radio button is hardly higher than its label.** It has one point above and below for the
+line of its focus (`ABOVE_CHOICE` in `layout.rs`), where a button has four. So choices in a column stand
+close together (`choices_in_a_column_stand_close`).
+
 A list that may grow asks for the width of its longest row, but for no more than four times the
 height of a line. Then it gets its share of what is left. Otherwise one long name would push away
 what is beside the list (`a_long_row_takes_no_room_from_what_is_beside_its_list`). A list with
@@ -289,8 +300,76 @@ narrow `�`. The path has room on a line of its own, and all four lines change
 (`a_text_can_come_in_any_pieces`). It is never more: without its last letter such a path has room on one
 line. So after the line where it begins there is at most one more break in it before that letter.
 
-The painter asks `Node::lines_in_view` which lines to draw, and so does [the
-description](describing-windows.md#out-of-sight).
+The text can also change further up. Then the lines before the first other byte stay, less eight: the old
+text and the new one are both taken for one that ended there and grew (`Flow::unchanged`).
+
+**Selecting changes no size.** The places of the letters come from the lines that are there already. A
+move of the pointer or a key looks up the letters of the lines in view, and of the line where the
+selection ends, and draws the picture with other lines marked. The size and the place of the paragraph
+stay (`selecting_costs_no_layout`). Only a drag or a key that scrolls works out places again, as any
+scrolling does.
+
+**Only whole lines are drawn.** Half a line at the edge cannot be read, and looks like a fault. So
+`Tree::lines_in_view` leaves out a line that is only partly in view, and its place stays empty
+(`no_line_is_cut_in_half`). There is one exception: if no text in the same scroll area has a whole line with
+letters in view, nothing would be left, so then the cut lines are drawn. That happens in an area that is
+lower than two lines, or of which the window shows only a strip. The painter asks this function which lines
+to draw, and so do [the description](describing-windows.md#out-of-sight) and whoever looks for a line under
+the pointer.
+
+**Nobody scrolls past a line without seeing it.** A line that is left out at the bottom has to be whole after
+the next step. Its height does not follow from the usual line, as there are large letters and code. So
+`Tree::no_line_passed` looks at the places: a turn of the wheel, an arrow key or a page goes at most so far that
+the first line that was not whole comes to the edge (`every_line_is_whole_somewhere_on_the_way`). This holds
+for each input, however many lines it asks for, in every height that has room for the line. Two inputs that
+come before one picture count as two places, and the first is not seen. Two things follow from it, and there is one exception:
+
+- **An area in another one** that shows too little of itself for a line waits. The area around it moves first
+  (`Tree::is_strip`).
+- **The handle of a bar** touches an end only if the view is there. Otherwise there would be no place beside
+  it to press for the last lines of a long text.
+- **A drag of the handle** is the exception. One pixel of the bar can stand for more than the view has.
+
+### Code and lists
+
+A `Paragraph::rich` has spans, each with a `Style`: `Code`, `Block` or `Item`. An app gets them from
+outside, as when a model writes an answer. So they can be wrong in any way, and the text can come a letter at
+a time. It must stay cheap, and it must never fail.
+
+**From spans to parts.** `Parts::new` in `rich.rs` goes once through the text and the spans together. It
+leaves out what does not fit, and gives two flat lists: *runs*, each with its face and the innermost item
+that it is in, and *items*. Nothing after that knows that spans can lie in each other. A nesting of any depth
+costs no stack, and finding a place is a binary search.
+
+**Two faces in a line.** `Mixed` in `text.rs` sets one line in the font of the window and the mono font. It
+is the same `Pen` as for plain text, which now can take up its other face, and does so at a whole pixel.
+So a line is as wide in the picture as it was when it was broken here too
+(`a_line_in_two_faces_is_as_wide_as_it_was_wrapped`). All lines of such a text have one height and one
+baseline, enough for both faces, also those without code. Nothing moves when the first code of an answer
+comes, and the lines in view are still found by a division.
+
+**Where a line begins.** Each line keeps its indent next to its bytes (`Row` in `flow.rs`). In an item it is
+where the first word stands, so it depends on the width of what is before that word. That is measured once
+for each item, as its lines and those of the items in it can ask for it in turn. It is at most half of
+the width, or a deep list would have no room for its words. Code in a block stands 4 points in from the side
+of its ground, keeps its spaces, and breaks at any letter.
+
+**What is drawn and not in the text.** The sign `- ` and the ground of a block belong to the painter alone.
+A selection, a copy and a description work with bytes of the text, and the sign has none
+(`a_copy_across_styles_is_the_plain_text`). A tab shows as a space in such a text. That changes only
+what is drawn, too.
+
+**Growing with styles.** A new piece of an answer gives a new list of spans. So `Parts::alike` finds the
+first place where the old and the new parts differ. If that is not before the old end, only the last four
+lines are wrapped again, as in a plain text. A span that is still open, and grows with the text, makes no
+difference (`a_growing_text_looks_like_a_new_one`).
+
+In a window for a language that is written from right to left, a line with a block still starts at the left.
+Code goes from left to right in every language, and its spaces say something only at that side.
+
+**Larger letters.** `.large()` takes `Theme::reading_size`, 18 pixels, and a line of 1.55 times that. The
+letters stand in its middle. The size moves with the setting for the size of the letters, and the mono font
+gets as many pixels more.
 
 ### Scrolling
 
@@ -381,6 +460,10 @@ press costs now.
 | A paragraph is as high as its lines, in whatever it stands | `Tree::height`, `Tree::fit_rows` | `it_wraps_in_every_container`, `a_narrower_window_makes_it_higher` |
 | There is a bar exactly if something does not fit | `Tree::arrange` | `a_bar_is_there_exactly_if_something_does_not_fit`, `an_address_makes_no_bar_come_and_go` |
 | More text at the end wraps only the end again | `Flow::new` | `more_text_wraps_only_the_last_line`, `an_answer_that_grows_costs_only_its_end` |
+| A changed style or an earlier change shows as in a new window | `Flow::unchanged`, `Parts::alike` | `a_growing_text_looks_like_a_new_one`, `new_spans_over_the_same_text_are_shown` |
+| No span, true or not, stops the window or hides a letter | `Parts::new` | `every_letter_is_what_its_spans_say`, `spans_that_do_not_fit_are_ignored`, `no_text_takes_long` |
+| No line of a paragraph is cut in half, unless no text around it has a whole one in view | `Tree::lines_in_view` | `no_line_is_cut_in_half` |
+| By keys, the wheel or a press beside the handle nobody passes a line that is never whole, if the view has room for it. Two inputs that come before one picture count as two places, and the first is not seen | `Tree::no_line_passed` | `every_line_is_whole_somewhere_on_the_way`, `every_line_of_mixed_texts_is_whole_somewhere_on_the_way`, `every_line_around_and_in_an_inner_area_is_whole_somewhere_on_the_way` |
 | No letter is cut, and a word is broken only at a good place if there is one | `gap`, `Pen::first_line` | `each_line_fits_and_nothing_is_left_out`, `a_letter_is_never_cut` |
 | An area that follows its end shows it, until the person scrolls up | `Tree::arrange`, `Tree::scroll_to` | `an_area_follows_exactly_while_its_end_is_in_view`, `who_scrolled_up_stays_there_until_the_end_is_in_view` |
 | Between the same two letters a space is equally wide wherever it stands, and never narrower than the font has it | `Pen::step` | `a_space_is_as_wide_as_the_font_has_it_wherever_it_is` |
@@ -389,6 +472,7 @@ press costs now.
 | A text that is known is not measured again | `Texts::size` | `an_equal_tree_measures_nothing`, `a_resize_of_the_window_measures_nothing`, `one_key_measures_only_the_changed_text` |
 | Another font size or scale measures all again | `Texts::style`, `Basis` | `a_new_theme_or_scale_measures_again` |
 | Texts that are gone take no memory | `Texts::prune` | `texts_that_went_away_are_dropped` |
+| Selecting in a paragraph measures and places nothing, unless it scrolls | `Tree::drag_text`, `Tree::select_by` | `selecting_costs_no_layout` |
 | What is out of view is not looked at for a press or a picture | `in_view` | `many_children_of_one_area_are_not_looked_at` |
 | A label or a row from outside can always be shown | `one_line` | `every_text_on_one_line_can_be_shown`, `a_text_from_outside_never_ends_the_app` |
 | A field takes every text, and nobody changes one that it cannot show whole | `Field::apply`, `Field::display`, `Tree::is_cut` | `a_field_takes_every_text_and_changes_none`, `a_field_keeps_what_it_cannot_show`, `the_rest_of_a_cut_text_is_selected_as_one_letter` |
@@ -403,8 +487,9 @@ measured text, and one place for each level around it. A scroll costs one place 
 child of the area, and no text.
 
 A new text in a paragraph costs all of its lines, more text at its end the last four and the new
-ones, and a scroll none. An address that is not at the start of its line is measured once more, but never
-further than one line.
+ones, and a scroll none. Selecting in it costs none either. When its text changes, the bytes up to the
+end of what is selected are compared. An address that is not at the start of its line is measured once
+more, but never further than one line.
 
 **Measured.** The example `keypress` draws a window of 640 × 480 into memory. It also measures
 tables, see [rows and clicks](rows-and-clicks.md#costs), and a long text. It takes 200
@@ -430,15 +515,15 @@ Opening a window did not get faster, as nothing is known yet: about 0.5 ms for 2
 and 15 ms for 5,000.
 
 Measured on 24 December 2026, again as the middle of three. The times are from before Kami had a
-`Paragraph`. The memory and the work are of the code that this page describes, as they do not depend on
+`Paragraph`. The memory (25 December) and the work are of the code that this page describes, as they do not depend on
 what else the Mac does:
 
 | | Median | Most memory | Work |
 | --- | --- | --- | --- |
-| 200 elements, a key press | 146 µs | 851 KiB | 1 text, 0 places |
-| 200 elements, a scroll | 57 µs | 464 KiB | 0 texts, 203 places |
-| 5,000 elements, a key press | 3.27 ms | 20,554 KiB | 2 texts, 4 places |
-| 5,000 elements, a scroll | 0.43 ms | 12,045 KiB | 0 texts, 5,003 places |
+| 200 elements, a key press | 146 µs | 1,016 KiB | 1 text, 0 places |
+| 200 elements, a scroll | 57 µs | 562 KiB | 0 texts, 203 places |
+| 5,000 elements, a key press | 3.27 ms | 24,809 KiB | 2 texts, 4 places |
+| 5,000 elements, a scroll | 0.43 ms | 14,653 KiB | 0 texts, 5,003 places |
 
 A `Paragraph` in a `Scroll`, with a field below it, on the same day as the middle of three. This is from
 before a line could end anywhere but at a space:
@@ -459,6 +544,32 @@ and a load of 22 to 25. So only the comparison counts. A scroll, a key press and
 as before, also with the end in view. A text that was all new took as long as before if it had words or
 no space, about a fifth longer in Chinese, and twice as long if it had only web addresses. The most
 memory was the same within 2 KiB, and 15 KiB more in an area that follows its end.
+
+Selecting in 256 KiB, on 25 December 2026, the best of three medians with a load of 14 to 17. So these
+times and those above cannot be compared:
+
+| | Text with line breaks | One line without any | Lines measured |
+| --- | --- | --- | --- |
+| A move of a drag | 0.30 ms | 0.59 ms | 0 |
+| A drag out of the view | 0.35 ms | 0.51 ms | 0 |
+| **Shift** and **Down** | 0.33 ms | 0.49 ms | 0 |
+| A word more at the end, all selected | 0.36 ms | 0.54 ms | 4 |
+
+A text with code and lists, on the same day, the best of three medians. The load was 15 to 44, so compare
+only within this table. The plain text has its lines at other places and fills more of the window, so its
+picture costs more:
+
+| | Plain, 256 KiB | With code and lists, 4 KiB | With code and lists, 256 KiB | Lines measured |
+| --- | --- | --- | --- | --- |
+| A scroll | 0.52 ms | 0.20 ms | 0.20 ms | 0 |
+| A move of a drag | 0.54 ms | 0.23 ms | 0.21 ms | 0 |
+| A word more at the end | 0.57 ms | 0.25 ms | 0.42 ms | 4 |
+| All of the text new | 7.7 ms | 0.34 ms | 8.7 ms | all |
+| Most memory | 1.2 MiB | 0.1 MiB | 3.0 MiB | |
+
+A word more costs 0.17 ms more in 256 KiB than in 4 KiB. That is going through the text and its 7,300
+spans, and comparing the parts. Plain texts took as long as with the code from before, in turn with it. They
+take 8 bytes more for each line.
 
 - All of it ran on an Apple M5 Max with other programs busy (a load of 6 to 12), as a
   program of the host. **There is no measurement in a guest.**

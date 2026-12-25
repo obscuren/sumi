@@ -267,9 +267,11 @@ All messages are in [the reference of
 
 ## The window of Kokoro
 
-**You cannot use it yet.** Kokoro will have a window on the desktop too. It is built, but no Sumi that you
-can start has it, and it cannot see your windows or ask a model there yet. This section says how it works
-so far. Until it comes, use `ask`.
+Kokoro has a window on the desktop too. **It is new:** in Sumi it was opened, it looked at a
+terminal, and it was closed. No question was asked in it so far. The rest has run in tests on the
+computer of its developers. If something does not work as this section says, use `ask`.
+
+To open it, press **Super+Space**, type `kokoro`, and press **Enter**. Opening it asks nothing.
 
 You type your question in the field at the bottom, and press **Enter** or **Ask**. Nothing is sent before
 that. Above the field stands what you should look at first:
@@ -279,9 +281,23 @@ that. Above the field stands what you should look at first:
   away. **Show** opens the whole text that goes along.
 - **Sometimes a notice**, such as "The window has changed."
 
+**Kokoro looks at your windows only while its own window is in front.** It says so if it cannot see one,
+and why:
+
+| You see | What it means |
+| --- | --- |
+| "Kokoro may not see windows." | This is not the Kokoro that came with Sumi. |
+| "Kokoro cannot look at the windows now." | Sumi was too busy, or Kokoro was not in front. When you have just opened Kokoro or come back to it, it tries once more by itself after a second. If the words stay, choose **Read again**. |
+| "Kokoro cannot see … now" | Nothing of that window is on the screen, or Sumi was too busy, or Kokoro was not in front. Only the name of the window goes along. When you have just opened Kokoro, come back to it or added the window, it tries once more by itself after a second. If the label changes then, look at it before you ask. If the words stay and the window is in view, choose **Read again**. |
+| "Kokoro cannot see inside …" | That program does not say what is in its windows. Its name goes along. |
+| "… did not answer." | The program is busy or stuck. Choose **Read again**. |
+
 **Stop** or **Escape** ends an answer. If none had come yet, your words are in the field again. If you have
 typed something new there by then, your question stays in the conversation instead. What was already sent
 cannot be taken back.
+
+**To copy text from the window,** drag over it, or double-click a word, and press **Super+C**. **Super+A**
+selects all of a text that you have clicked. To type again, click in the field.
 
 **If your question does not go:**
 
@@ -291,13 +307,13 @@ cannot be taken back.
 | The same, and another **Enter** does nothing | You were quicker than half a second. Read the notice, and press again. |
 | "Make the window larger to ask." | The window has no room to show what you should see before you ask. Make it larger. Your words stay in the field. |
 | **Ask** does nothing, and the window says nothing about it | **Ask** has only just come back, after an answer or because the window has room again. It waits half a second, as your click could still be for **Stop**. Click once more. |
-| **Enter** or **Ask** does nothing just when something in the window changes | It counts only once you can see the change. Look at it, and press again. |
+| **Enter** or **Ask** does nothing just when something in the window changes | It counts only once you can see the change. What is new in what goes along has to be there for half a second, also if the labels read the same: **2 selected** can be two others, and if you take a window away, there can be room for more of another. Look at it, and press again. |
 | "3 things go along." instead of all labels | They have no room. Scroll in them to see each one. You can ask all the same. |
 
 ## What was tried
 
-The window of Kokoro has run in tests on the computer of its developers only, and never in Sumi. All that
-follows is about `ask`.
+The window of Kokoro was opened from the launcher and closed again in Sumi on 25 December 2026, on x86 and on
+aarch64, both in QEMU. No question was asked in it. All that follows is about `ask`.
 
 On 24 December 2026 `ask` ran in Fude in Sumi, on x86 and on aarch64, both in QEMU. It
 asked a test server with set answers: whole and broken answers, a piped text, **Ctrl+C**,
@@ -319,4 +335,5 @@ one, on both, and said that there is no default model. On x86 it also ran withou
 service, and said that there is no model service. No run has used `bootlog`
 with `ask`.
 
-`ask -c` and the line that counts the time have only been tried in tests outside Sumi so far.
+`ask -c` and a slow answer were tried in Sumi on 25 December 2026, on both. How the line that
+counts the time looks in a terminal window has not been tried yet.

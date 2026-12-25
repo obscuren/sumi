@@ -21,6 +21,7 @@ sources:
   - crates/sumi-proto/src/llm.rs
   - crates/sumi-config/src/session_view.rs
   - user-std/appd/src/terminal.rs
+  - user-std/appd/src/system.rs
 ---
 
 # Ask a model from a program with sumi-ai
@@ -40,7 +41,7 @@ as an SDK.
   Its examples and tests run everywhere.
 - `/svc/llm` in the program's view. Console sessions, desktop terminals and what
   `sudo` starts have it. **An app opened from the desktop does not**, and cannot ask for
-  it. A service that `init` starts lists it in its `ns` line. Linking the crate gives no
+  it. The desktop makes one exception, for the Kokoro that comes with the system. A service that `init` starts lists it in its `ns` line. Linking the crate gives no
   access.
 - An administrator who [set up a
   model](../../administration/assistant/setting-up-models.md). A program cannot add one.
@@ -300,6 +301,9 @@ selected: 1 of 40
   longest first, until the rest fits, each with `(a long line left out)` in its place. Then the last
   lines go. `cut_short()` says that something is missing, and `no_room()` which windows went only as a
   name. Tell the person.
+- **If a window goes away, the others can get more room.** So more of them can go along than the person has
+  seen. `parts()` gives the text of each window, to compare with what went before. Compare only texts of
+  `Context::of`. `Context::named` gives other names each time, so its parts always differ.
 - **Give at most eight windows**, as many as the desktop has. More do not go along.
 - **Send `RULES`**, or the model does not know what the signs in the text mean.
 - **What a window shows can try to give the model orders.** Its texts are in quotes, and
@@ -411,7 +415,7 @@ marks, and do nothing because of one.
 ## See a window that does all this
 
 Kokoro, the assistant (`user-std/kokoro`), is a whole program with a window that asks through `sumi-ai`. It
-is **private to this repository, and in no image yet**. Read it for how the rules above look in a
+is **private to this repository**, and part of the desktop's boot image. Read it for how the rules above look in a
 window. It is a library, so that host tests can press its keys, and a small `main.rs`:
 
 | In the library | What it does | Tried by |
@@ -429,11 +433,15 @@ window. It is a library, so that host tests can press its keys, and a small `mai
   model has given any sign, `Doing::Thinking` after `Piece::Thinking`, and `Doing::Answering` once there
   is text.
 - **`Kokoro::needs_consent()`** says whether the next Enter agrees to something in the notice, such as
-  another model. The window then lets Enter count only after the notice was on the screen for half a
-  second.
-- **It cannot see windows yet.** `MAY_LOOK` in `main.rs` is `false`, as the desktop ends a program that
-  asks for them and may not. So `Kokoro` gets `ReadError::Denied` and says "Kokoro may not see windows."
-- **It could not ask a model either**, as the desktop gives [no application](#requirements) `/svc/llm`.
+  another model. The window then lets Enter count only after the notice was whole in view for half a
+  second. It waits as long for a label that is new or says something else, and when something goes along
+  behind the same labels that did not before, whatever the notice says.
+- **It asks the desktop for the windows** with [Kami's `Reader`](../kami/reading-windows.md). Only the
+  `Kokoro.app` in the boot image gets an answer. Any other copy gets `ReadError::Denied`, goes on, and
+  says "Kokoro may not see windows."
+- **It can ask a model only as part of the system.** The desktop gives `/svc/llm` to the `Kokoro.app` in
+  the boot image. A copy that you install is an ordinary app and gets
+  [none](#requirements).
 
 What the window promises to the person is [AI6 in the
 invariants](../../invariants.md#19-models-assistant-round-1). The documentation of the crate has an

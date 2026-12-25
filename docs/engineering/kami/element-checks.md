@@ -42,7 +42,8 @@ An app has no log. There are two kinds of proof:
 - **Lines of `windowd`.** They say that a window of a certain size was shown or closed. The
   small program [`signal W H`](../../../xtask/src/sdk/fixtures/signal.rs) shows a window of W by H
   and ends, so a shell can tell the check a result: `[ 'Ink Works' = 'Ink Works' ] && signal 310
-  210`. That is how the check knows which text was copied from a field.
+  210`. That is how the check knows which text was copied from a field. With a title after the two
+  numbers, `signal` stays open.
 
 | Page | By keys | By mouse |
 | --- | --- | --- |
@@ -61,7 +62,8 @@ git status --short
 cargo test --locked --offline -p xtask shop
 ```
 
-**Failure:** any test that fails, or fewer than seven tests run.
+**Failure:** any test that fails, or fewer than eleven tests run. Four of them are of
+[`kokoro-check`](../assistant/model-checks.md#kokoro-check), which uses this desktop too.
 
 `the_steps_of_elements_check_name_real_lines` holds the lines that the steps wait for against
 lines from a boot that passed. `the_mouse_goes_where_the_walk_says` follows the pointer.
@@ -103,6 +105,20 @@ also takes a picture of the whole screen at that moment. The error names that fi
 `elements-PID/`, and the load of the computer with its number of processors. If the load is higher
 than that number, repeat the run when the computer is quiet. The log is what the command printed, so
 save that too.
+
+If a line did not come, the error also names `failed-cores.txt` in `elements-PID/`. It holds what QEMU
+said about each processor core of the guest, twice, one second apart: whether the core ran or waited
+(`HLT=1` on x86), and where. **The registers in it can hold text that somebody typed, a password
+too.** So the file stays in `target/`: do not send it to anybody, and do not keep it with the record of
+the run.
+
+**The guest's clock.** The error says at what rate the guest measured its clock, and how many seconds
+passed in the guest for each second on this computer, between the first line of the log and the last.
+The second number is about 1. A guest whose clock runs too slow seems to stand still, because every
+pause in it takes longer: at 0.12 a pause of 3 s takes 26 s. If the number is more than a tenth away
+from 1, the command prints a warning that begins with `xtask: warning: the guest's clock`, also when
+the check passes. In a boot of less than 5 s only the rate is given. How the kernel finds the rate is
+[rule X12](../../invariants.md#9-hardware).
 
 **Clean up.** The PNG pictures are in `target/sumi/boots/elements-shots-PID/` (on ARM in
 `target/arm-boots/`), 77 for a whole run. Keep them with the record of the run. The disk of the

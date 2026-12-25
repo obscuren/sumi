@@ -350,7 +350,7 @@ boot waits for that line, at most 10 s, before it types the next question. So th
 next answer, shows that a place is not freed late: a user may have a second answer at a time, and
 `n48.out` would come even if the first place were still taken.
 
-The steps for `n64.out` to `n69.out` were written on 25 December 2026 and have not run in a guest yet.
+The steps for `n64.out` to `n69.out` passed on x86_64 and aarch64 on 25 December 2026.
 
 **Not covered in a guest:** a server that resets the connection. In `n52.out` `llmfake` leaves most
 of the question unread, but `netd` sends no reset for that. How `ask: waiting` looks on a terminal,

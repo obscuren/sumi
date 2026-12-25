@@ -9,6 +9,7 @@ verified_at: "f1ef352461e87e769bbb43c74b3ad7729f54df3b"
 order: 15
 sources:
   - user-std/sumi-ui/src/pictures.rs
+  - user-std/sumi-ui/src/selecting.rs
   - user-std/sumi-ui/src/table.rs
   - user-std/sumi-ui/src/paint.rs
   - user-std/sumi-ui/src/scrollbar.rs
@@ -19,6 +20,7 @@ sources:
   - user-std/sumi-ui/src/tests/presses.rs
   - user-std/sumi-ui/src/tests/table.rs
   - user-std/sumi-ui/src/tests/scrolling.rs
+  - user-std/sumi-ui/src/tests/selecting.rs
   - user-std/kami/src/lib.rs
   - user-std/kami/src/menu.rs
   - user-std/kami/src/seen.rs
@@ -47,6 +49,7 @@ sources:
   - user-std/kami/src/runtime/strip.rs
   - user-std/kami/src/runtime/strip/tests.rs
   - user-std/kami/src/runtime/pointer_input.rs
+  - user-std/kami/src/runtime/selecting.rs
   - user-std/kami/tests/rows.rs
   - user-std/kami/tests/tables.rs
   - user-std/kami/tests/views.rs
@@ -119,8 +122,9 @@ of `sumi-ui`, and Kami's `Table` is one. What a press or a key does in it is in 
 
 `Pictures` (`pictures.rs`) holds up to three of them. Each has a map from a list or table to its
 visible rows, with the part of each row that could be seen. It also holds which lists and tables a
-person has seen by then, for [what "this" is](describing-windows.md#the-subject), the version of each
-element that has one, and which elements were whole in view, for [presses that wait for
+person has seen by then, for [what "this" is](describing-windows.md#the-subject), the lines in view of
+each [text that can be selected](#text-that-a-person-selects), the version of each element that has one,
+and which elements were whole in view, for [presses that wait for
 that](#a-press-only-for-what-was-seen).
 
 | Field | Which picture | Set by |
@@ -163,6 +167,33 @@ nothing, until the next picture is shown.
 
 If the very first picture is dropped, there is none before it, and it counts itself for clicks. For
 "this" it adds nothing.
+
+### Text that a person selects
+
+In a `Paragraph` a press is for a letter, and the text can grow or change before the next picture. So a
+picture also keeps the lines that could be seen of it (`Shown::texts`): where each stands, which bytes of
+the text it shows, and what these were (`SeenLine` in `selecting.rs`). `text_at` finds the letter at the
+point in that picture. If the text of now has the same bytes there, the press counts for them. If not, it
+selects nothing. After a dropped picture only the lines count that it and the one before show at the same
+place (`same_texts`).
+
+A selection is two places in the text, and stays as long as the bytes up to its later end are the same
+(`Selected::follow`). So more text behind it leaves it, and any other text ends it.
+
+At the end of a line within a word there is nothing between the two lines, so the end of the one and the
+start of the next are the same place. `Selected::at_end` tells on which of the two the keys go on.
+Otherwise **Shift** and **End** would go one line further with each press.
+
+**If the text with the focus goes,** or all of its letters, the keys go to the area around it if that
+still has its bar. Otherwise they go to what had the focus before the text (`Tree::before_text`): the last
+thing that is no `Paragraph`, also a button. `Tree::focus` notes that, as every way to a text goes through
+it: a click, the menu of the right button, **Tab** and the app. If only the click did, Return could press a
+button that the person has left since.
+
+Whether the area still has a bar shows only at the next layout. So `Tree::retain_controls` gives it the
+focus by its old bar, and `Tree::layout` passes the focus on if the bar is gone, then or later. It does not
+if the person has gone to the area since, as `Tree::focus` forgets `before_text` then. `Scene::behind`
+keeps all three places for a dialog (`Tree::keys`), so the text can also go behind it.
 
 ### A press and its release
 
@@ -241,12 +272,13 @@ key](../../developers/kami/clicks-and-keys.md#give-each-row-a-key).
 | Row of a list | At the release | The row is gone, or the pointer has left the list, or it is neither on the row nor where that was |
 | Row of a table | At the press. One of several selected rows becomes the only one at the release | The row is gone. At the release also if the pointer was more than 4 pixels away, or is not on the table |
 | Field | At the press: the focus and the caret | It is another one, or behind a dialog |
+| `Paragraph` | At the press: the focus, and where a selection starts. It follows the pointer | It is another one, or behind a dialog. If there are other letters by now, it gets the focus and selects nothing. With `.on_point(...)` the app gets the press |
 | Drawing with `.on_point(...)` | At the press | The same |
 | Text to drag out of a drawing (`.on_text_drag(...)`) | The drag begins at the press | A scroll bar or a divider is there, a menu is open or a modifier key is held. It ends if the focus moves |
 | Scroll bar, divider | At the press, and it follows the pointer | It is another one, or not at that point any more |
 | Anything with a menu, by the right button | At the release | It or the row is gone, or the pointer has left it or was more than 4 pixels away |
 
-Texts, pictures and progress bars take no press. Only a scroll area around them gets the focus.
+A `Text`, a picture and a progress bar take no press. Only a scroll area around them gets the focus.
 
 Which row or column it is, `Tree::table_at` says. It uses `row_at`, so it names the row on screen.
 For a name it goes by the layout. Kami asks it before it does anything with the press
@@ -318,7 +350,7 @@ There are three conditions, and `seen.rs` asks for all of them:
 | --- | --- | --- |
 | `only_as_shown(version)` | The version in the picture on the screen (`Tree::saw`) with the one of now | `Scene::as_shown` |
 | `only_with_in_view(keys)` | Whether each of these elements was whole in that picture: its place was not cut (`Tree::saw_whole`) | `Scene::saw_all` |
-| `only_after_seeing(key, time)` | How long that element has been on the screen with the version of now (`Scene::since`) | `Scene::saw_long` |
+| `only_after_seeing(key, time)` | How long that element has been whole in view with the version of now (`Scene::since`) | `Scene::saw_long` |
 
 **For a key** `Scene::key_as_shown` asks at its turn, before `on_key`. If it says no, the key is over.
 **For a click** the press notes the version that was seen, and whether the other two conditions were met
@@ -374,7 +406,8 @@ by that:
   `runtime/drag.rs`).
 - **The focus** that a dialog took is kept in `Scene::behind`, one entry for each dialog that had
   the input. Two that open in the same update get one entry, for the last. When some of them are
-  gone, the focus goes back to what had it before the first of these.
+  gone, the focus goes back to what had it before the first of these. If that was a text that is gone,
+  it goes [where the keys go then](#text-that-a-person-selects).
 - **Files.** `Scene::takes_document` makes the window that is due and says no if that has a dialog.
   The run loop asks it for the main window before it opens the picker for Super+O. A picked file and
   one that the desktop brings both go through `Clipboard::document`. That first lets go on [what
@@ -483,11 +516,12 @@ next window, and it would have to be left out of everything that looks for eleme
 over all else (`Scene::paint_strip`). `Scene::lay_strip` tries four places in turn and takes the first
 that covers neither the element with the focus, nor an open dialog, nor the open menu, nor what [a press
 waits for](#a-press-only-for-what-was-seen): the whole text at the bottom edge, the whole text at the
-top edge, and the same two for the first sentence alone. The next key is for one of these, or agrees to
-it, so the person must see it: a Return can press "Discard". What a press waits for is each element with
-a version, and each that is named in `only_with_in_view` or `only_after_seeing` (`Scene::taken`). Only
-what is in view of them counts. If none is free, there is no strip. The 500 ms begin with the next
-picture all the same.
+top edge, and the same two for the first sentence alone. If none is free and a `Paragraph` has the focus,
+it tries the four again without that one: a long text can fill the window, and is only read. Of all the
+others the person must see each, as the next key is for one of them or agrees to it: a Return can press
+"Discard". What a press waits for is each element with a version, and each that is named in
+`only_with_in_view` or `only_after_seeing` (`Scene::taken`). Only what is in view of them counts. If none
+is free then either, there is no strip. The 500 ms begin with the next picture all the same.
 
 **A click on it** takes it away and finds no element below, as the person cannot see that
 (`Scene::look_at`). What counts is the picture on the screen (`Strip::place`) and not what Kami says by
@@ -766,6 +800,9 @@ The first five are [invariant D7l](../../invariants.md). The others name theirs,
 | A menu of the right button is for that row too, and opens only if it is there and selected | `Scene::hold`, `Scene::button`, `Scene::has_item` | `a_click_in_a_list_is_for_the_row_on_screen` in Kami, `a_menu_opens_only_for_a_row_that_is_still_there_and_selected`, `what_the_app_does_at_a_right_click_can_take_the_row_away` |
 | After a dropped picture only a row that did not move counts | `Tree::picture_ended`, `same` | `after_a_drop_only_a_row_that_did_not_move_is_sure` |
 | A press in a table is for the row that the person saw, or for nothing. Without Kami this is a convention | `Tree::table_at`, `Scene::look`, `Scene::press_row` | `a_click_in_a_table_is_for_the_row_on_screen_too`, `a_press_on_a_row_is_for_the_one_that_was_seen`, `a_range_goes_to_the_row_that_was_seen`, `a_release_leaves_only_the_row_that_was_seen` |
+| A press in a `Paragraph` is for the letters that the person saw there, or for nothing ([D7l](../../invariants.md)) | `Tree::text_at`, `Tree::press_text`, `same_texts` | `a_press_is_for_the_letters_on_the_screen`, `a_press_on_a_dropped_first_picture_counts`, `a_press_that_waited_is_for_what_was_on_the_screen` |
+| What is selected in a `Paragraph` stays the same letters, or goes ([D7s](../../invariants.md)) | `Selected::follow` | `a_selection_follows_its_letters`, `a_selection_in_replaced_text_is_gone` |
+| When a text with the focus goes, the keys are at the area around it if that still has its bar, or else where the person was just before the text | `Tree::focus`, `Tree::retain_controls`, `Tree::layout`, `Tree::give_back` | `the_keys_go_on_when_a_text_with_the_focus_is_gone`, `the_keys_pass_an_area_that_loses_its_bar`, `the_keys_of_anything_but_a_text_go_with_it`, `the_keys_go_back_to_where_the_person_was_last`, `return_presses_nothing_from_before_the_last_thing`, `the_field_has_the_keys_again_when_a_long_text_goes`, `a_dialog_gives_the_keys_back_to_the_field_if_the_text_is_gone` |
 | In one batch a press on the name of a column is for the one that was there before the first input, or for nothing | `Scene::look`, `Scene::hold` | `a_press_on_a_name_is_for_the_column_that_was_seen`, `a_row_or_a_name_that_is_not_there_at_the_press_is_not_held` |
 | What is selected in a table is in the table ([D7r](../../invariants.md)) | `Scene::drop_gone_rows` | `rows_that_go_are_not_selected_any_more`, `rows_that_go_with_a_selected_one_are_not_selected_any_more`, `an_app_that_selects_a_row_that_is_gone_again_and_again_does_not_hang`, `linked_tables_give_the_app_no_row_that_is_gone` |
 | A click on a button, a choice, a tab or the name of a column acts once, whatever changes beside it ([D7l](../../invariants.md)) | `Tree::ends_click`, `Scene::ends`, `Scene::holds` | `a_click_counts_whatever_changes_beside_it`, `a_click_counts_where_it_was_and_where_it_is`, `a_click_counts_after_a_layout_and_in_the_next_tree`, `a_button_with_a_menu_opens_it_where_the_button_is_now` |
@@ -785,7 +822,7 @@ The first five are [invariant D7l](../../invariants.md). The others name theirs,
 | A letter right after a **Tab**, a click or a dialog that opens or closes is for the field that has the focus then ([D7s](../../invariants.md)) | `draw`, `TextOwner` | `letters_right_after_tab_reach_the_field`, `letters_right_after_a_click_reach_the_field`, `letters_go_to_a_dialog_that_opens_and_to_the_field_behind_one_that_closes`, `the_text_mode_is_asked_for_once` |
 | Behind a paste without a text nothing acts until the window has shown that ([D7s](../../invariants.md)) | `Scene::held_back`, `Scene::only_types`, `Clipboard::cancel` | `behind_a_lost_paste_nothing_acts`, `what_is_only_typed_goes_on_behind_a_lost_paste`, `it_ends_when_the_person_has_seen_it`, `a_return_that_was_pressed_blind_sends_nothing`, `a_held_key_that_was_left_out_does_nothing_until_it_is_pressed_anew`, `a_loss_counts_from_its_own_time`, `a_menu_counts_as_it_is_at_the_paste`, `however_the_input_is_cut_the_same_happens`, `a_paste_in_the_middle_of_a_batch_is_lost` |
 | The person is told of a copy or a paste that came to nothing, for two seconds or until a click on that ([D7s](../../invariants.md)) | `Strip` in `sumi-window`, `Scene::copy_lost`, `Scene::tick` | `it_stays_two_seconds_and_goes_with_a_picture_of_its_own`, `no_key_and_no_click_elsewhere_takes_it_away`, `a_click_on_it_takes_it_away_and_does_nothing_else`, `the_loops_wake_up_to_take_it_away`, `both_times_begin_when_it_is_on_the_screen`, `a_copy_that_put_nothing_on_the_clipboard_is_told`, `what_went_through_is_not_called_nothing`, `a_lost_copy_does_not_hide_a_lost_paste`, `another_window_of_the_app_says_it_too` |
-| The strip covers neither what has the focus, a dialog or a menu, nor what a press waits for. A press where it is seen is for nothing below | `Scene::lay_strip`, `Scene::under_strip` | `it_is_whole_or_loses_its_last_sentence_at_any_size`, `it_covers_no_field_with_the_caret_if_there_is_another_place`, `it_leaves_the_open_menu_in_sight`, `it_leaves_the_dialog_and_what_has_the_focus_in_sight`, `it_leaves_in_sight_what_a_press_waits_for`, `it_may_be_over_an_area_whose_lines_are_out_of_view`, `a_press_on_it_is_for_nothing_below`, `a_press_where_it_is_still_seen_is_for_nothing_below`, `a_release_on_it_ends_what_was_pressed_before` |
+| The strip covers neither what has the focus, a dialog or a menu, nor what a press waits for. It covers a `Paragraph` with the focus only if no other place is free. A press where it is seen is for nothing below | `Scene::lay_strip`, `Scene::under_strip` | `it_is_whole_or_loses_its_last_sentence_at_any_size`, `it_covers_no_field_with_the_caret_if_there_is_another_place`, `it_covers_a_text_with_the_focus_only_without_another_place`, `it_leaves_the_open_menu_in_sight`, `it_leaves_the_dialog_and_what_has_the_focus_in_sight`, `it_leaves_in_sight_what_a_press_waits_for`, `it_may_be_over_an_area_whose_lines_are_out_of_view`, `a_press_on_it_is_for_nothing_below`, `a_press_where_it_is_still_seen_is_for_nothing_below`, `a_release_on_it_ends_what_was_pressed_before` |
 | An accent is only for a letter in the same element ([D7s](../../invariants.md)) | `Scene::own_edit`, `Scene::keep_accent` | `an_accent_does_not_come_along_to_another_element`, `an_accent_ends_when_the_app_moves_the_focus`, `an_accent_that_was_called_off_does_not_come_back` |
 | A press that waited is for what was there, and for the rows on the screen, when it came ([D7l](../../invariants.md)) | `Scene::look_at`, `Scene::dispatch_seen`, `Tree::look_at` | `a_click_that_waits_is_for_what_was_seen`, `a_click_that_waits_is_for_the_rows_of_its_moment`, `a_press_that_waited_acts_once_on_the_rows_that_the_app_has_left` |
 | What waited does nothing to a dialog that is newer ([D7p](../../invariants.md)) | `Scene::asks_since` | `a_dialog_that_opens_meanwhile_gets_nothing_that_waited`, `a_dialog_that_a_waiting_key_opens_is_not_answered_by_the_next_one`, `a_dialog_that_was_seen_gets_what_waited` |
@@ -825,7 +862,8 @@ new one.
 `any_keys_do_the_same_at_any_pace` types 300 random sequences of keys in a window with two fields, a
 password, a dialog and a menu, with a picture after each key, with none until the end, and all in one
 batch. The texts have to be the same. The model of `windowd` in these tests makes text only for a window
-that has asked. No guest has shown that a letter right after a **Tab** arrives.
+that has asked. In a guest `elements-check` types a letter right after a **Tab** into three fields, and
+[it arrives](../../engineering/kami/element-checks.md#letters-right-after-tab).
 
 No host test runs the lines of the run loop that pass on `FrameDone` and `Discarded`, or those that
 call `Clipboard` or `Scene::window_focus`. In a guest,
@@ -934,8 +972,9 @@ For a table the same goes for what is selected: a row that is gone is not select
 `Scene::look` in `seen.rs`, `Scene::button` and `Scene::renew` in `menu.rs`, and `tables.rs`, all
 in `user-std/kami/src/`.
 
-**Evidence.** The host tests in `pictures.rs`, `presses.rs`, `table.rs` and `scrolling.rs` of
-`user-std/sumi-ui/src/tests/`, in `pointer_input.rs`, `batches.rs`, `batches/clicks.rs`,
+**Evidence.** The host tests in `pictures.rs`, `presses.rs`, `table.rs`, `scrolling.rs` and
+`selecting.rs` of `user-std/sumi-ui/src/tests/`, in `pointer_input.rs`, `selecting.rs`, `batches.rs`,
+`batches/clicks.rs`,
 `batches/shown.rs`, `batches/tables.rs`, `clipboard/tests.rs`, `clipboard/tests/cuts.rs`,
 `clipboard/tests/lost.rs`, `clipboard/tests/typing.rs`, `clipboard/tests/views.rs` and `draw.rs` of
 `user-std/kami/src/runtime/`, and in `tables.rs` and `views.rs` of `user-std/kami/tests/`.

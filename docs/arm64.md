@@ -93,6 +93,8 @@ TCG and `host` for HVF. The supported core counts are one through four.
   The interrupt table serializes route lookup and teardown. CLEAR, DISCARD
   and SYNC retire a mapping before vector release. A separate range of
   1024 event identifiers per device rotates on rebind.
+- The clock counts `CNTVCT_EL0` at the rate that the firmware left in `CNTFRQ_EL0`. Nothing
+  measures it, unlike on x86 ([X12](invariants.md#9-hardware)).
 - The timer uses PPI 27. A priority mask allows the stop interrupt while
   an IRQ spinlock is held. PSCI handles poweroff and restart. PL011 carries
   the test records. Boot checks require a complete ordered transcript,

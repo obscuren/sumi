@@ -159,7 +159,8 @@ Some details matter:
   A service that is well but takes longer than that is told the same way, and its row says "other"
   until the folder is read again. An app must let a person try to open such a row.
 
-What can go wrong with one entry has three names (`Trouble`):
+What can go wrong with one entry while a folder is read has three names (`Trouble`). The others are
+for [changes](changing-files.md):
 
 | | When | What the list does |
 | --- | --- | --- |
@@ -372,8 +373,7 @@ In step 8 the last answer is in, and the rows are sorted by the new sizes.
 ## What it does not promise
 
 - **The list is late.** Between an answer and the next action anything can happen. Whoever changes a
-  file has to look at it once more, by its identity. That is a matter of the part that will change
-  files.
+  file has to look at it once more, by its identity. [Changing files](changing-files.md) shows how.
 - **Changes hold in the order in which they are told.** To tell one twice does no harm, and one
   about a name that is not there does nothing. But "added, then gone" and "gone, then added" are two
   different stories, and the list cannot know which is right. So one job tells about a folder at

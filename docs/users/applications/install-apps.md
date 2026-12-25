@@ -27,6 +27,7 @@ sources:
   - user-std/sumi/src/clipboard.rs
   - user-std/suzuri/src/input.rs
   - user-std/appd/src/programs.rs
+  - user-std/appd/src/system.rs
   - user-std/appd/src/files.rs
   - user-std/sumi-shell/src/launcher.rs
   - user-std/sumi-shell/src/paint.rs
@@ -49,6 +50,16 @@ to one of two places:
 
 There is nothing else to run. The launcher and `open` find the app by
 themselves. Only install apps that you trust.
+
+**Two names are taken.** `Suzuri.app` and `Kokoro.app` are for apps that come with Sumi.
+In `/applications` an app with such a name does not show up and cannot be started. In
+`~/applications` it can, but it opens no files, and `open` needs its full path, as in
+`open ~/applications/Kokoro.app`. Give your app another name.
+
+If your own app is in `/applications` as `Kokoro.app`, it no longer starts. An administrator can
+give its folder another name, and it then starts as a new app, without the files that were saved
+inside it: they stay on the disk, but nobody can reach them from the app any more. So get the files
+out of such an app before you update to a Sumi that keeps the name.
 
 The examples install an app called Sketch. The name is made up. Use the name of
 your app, and the folder where you have it in place of `~/downloads`.

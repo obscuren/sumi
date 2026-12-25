@@ -1,0 +1,311 @@
+---
+title: How one program reads the window of another
+description: How appd lets Kokoro ask which windows are open and what is in one of them, and where a question stops for a program that may not ask, a lock and an app that sends nonsense.
+audience: internals
+subsystem: desktop
+topic: reading-a-window
+status: current
+verified_at: "0000000000000000000000000000000000000000"
+order: 10
+sources:
+  - user-std/appd/src/reads.rs
+  - user-std/appd/src/reads/tests.rs
+  - user-std/appd/src/system.rs
+  - user-std/appd/src/guest.rs
+  - user-std/appd/src/admission.rs
+  - user-std/appd/src/driver/desktop.rs
+  - user-std/appd/src/driver/desktop/clients.rs
+  - user-std/appd/src/driver/ending.rs
+  - user-std/sumi-exchange/src/wire.rs
+  - user-std/sumi-exchange/src/semantics.rs
+  - user-std/sumi-exchange/src/semantics/parts.rs
+  - user-std/kami/src/runtime/describing.rs
+  - user-std/kami/src/runtime/reading.rs
+  - user-std/windowd/src/observe.rs
+  - crates/sumi-proto/src/window/listing.rs
+---
+
+# How one program reads the window of another
+
+A person has selected two orders in a print shop's app, opens Kokoro, the assistant, and asks "When can
+these be ready?" To help, Kokoro needs to know what "these" are. So a program has to learn what is in
+the window of another one.
+
+That is the most private thing on a desktop. If any program could do it, a game could read
+letters. If the assistant could do it at any time, it could read while nobody looks. And the app
+that is read may be broken, or may try to break the reader. This chapter follows one question from
+Kokoro to the app and back, and shows what each step refuses.
+
+**Prerequisites.** You should know that programs on Sumi send each other messages over channels, and
+that the kernel puts a stamp on each message that says which process sent it. [How a window describes
+itself](../kami/describing-windows.md) shows what a description is and how an app makes it.
+
+**After reading this chapter you should be able to:**
+
+- say who takes part in a read, and what each of them knows;
+- follow a description of several parts, and say who holds it when;
+- say at which points a lock or another window in front ends a read;
+- say why `appd` writes a description anew and does not pass it on;
+- find the code and the tests that hold this.
+
+**What runs today.** Kokoro is in the image of the desktop since 25 December 2026. All of this has run in
+tests on the host. In a guest (`kokoro-check`, on x86 and aarch64) Kokoro has asked for the list and read
+the terminal's window, again after it came back to the front. No guest has read the window of a Kami app yet.
+
+## The problem: three parties without trust
+
+Three programs take part, besides the kernel:
+
+| Program | Knows | Must not be trusted with |
+| --- | --- | --- |
+| The reader, such as Kokoro | What it wants to know | When it may ask, and how often |
+| The app | What is in its window | That its answer has the right form, or comes at all |
+| `windowd` | Which windows there are and which is in front | It is part of the system, but it does not know which program has which rights |
+
+If the reader talked to the app, every app would have to decide who may read it, and most would be wrong.
+So there is a broker between them.
+
+## The model: a broker that decides anew at each step
+
+A broker can go wrong in a way that is easy to miss: it checks a right once, at the start, and then
+goes on for seconds while the world changes. Meanwhile the screen can be locked, another window can come to
+the front, or the app can end.
+
+So here a read is not one long action. It is a row of short ones, each begun by a message. Between
+two of them the broker does other work, and at each one it asks again what may have changed.
+
+What cannot change is asked once, and first: whether this program may read windows at all. A program that
+never may gets the same answer always. It must not learn from the answer whether, for example, the
+screen is locked.
+
+## Sumi's design
+
+### Who may ask
+
+The broker is `appd`, which starts the programs of a desktop. It has a table of the apps that
+come with the system (`APPS` in `system.rs`), and one column of it is `reads_windows`. Only Kokoro has a yes
+there.
+
+The right belongs to a running copy. When `appd` starts an app from the boot image and its code is what the
+table and the login say, the record of the running program (`ChildJob`) keeps the line of the table.
+A copy of Kokoro in the home folder has the same name and the same id, but not that line. When a request
+comes, `appd` knows from the channel which program sent it, compares the kernel's stamp, and takes the
+line from that record:
+
+```rust
+let told = reads.message(peer, child.system(), protected, &m, &out);
+```
+
+The first thing that `message` does for a request is to look at that line.
+
+Without the right the answer is `Denied`, and the program lives on.
+
+### When a reader may ask first
+
+A new window can have the keys (`Focus`) before its first picture. But it is in front only when it has a picture
+too, and until then every question of its program gets `NotNow`.
+
+So the program must not take the first news of the keys for "I am in front". `Dispatcher` in
+`user-std/sumi-app`, which orders the events of every app, passes it over until the window is open. After the
+picture `windowd` sends a snapshot (`Activity`) that says who has the keys then. So an app always gets `DidOpen`
+first, and after that `DidBecomeActive`, whether the keys came before the picture or after it. Kokoro asks at `DidBecomeActive`.
+
+The answer can be `NotNow` all the same, as when `windowd` took more than 500 ms, or when the screen is locked just
+then. This goes for the list and for each window: before a window is read, `appd` asks `windowd` again who is in
+front. So Kokoro can have the list and then hear `NotNow` about a window that is in full view. The answer does not
+say which of the two it was, and Kokoro's words fit both.
+
+Kokoro says so at once. If it is still in front a second later, it looks once more by itself. It does so once for the
+list and once for a window, as the look that gets the list can fail at the window. After that it
+waits for the person, or until it comes to the front again. It does not do this after a question, as the look
+would take away what the window says of that question.
+
+### One read, step by step
+
+Kokoro has got a list and asks for window 40, the print shop's. The description has two parts.
+
+```mermaid
+sequenceDiagram
+    participant K as Kokoro
+    participant A as appd
+    participant W as windowd
+    participant S as Print Shop
+    K->>A: Read(7, 40, part 0)
+    Note over A: may it? is there such a window? does it describe itself?
+    A->>W: is Kokoro in front?
+    W-->>A: yes
+    A->>S: Describe(1, 40, part 0)
+    S-->>A: Described(1, bytes)
+    A->>S: Describe(1, 40, part 1)
+    S-->>A: Described(1, bytes)
+    Note over A: whole: checked and written anew
+    A->>W: is Kokoro in front?
+    W-->>A: yes
+    A->>K: ReadPart(7, first part)
+    K->>A: Read(7, 40, part 1)
+    A->>W: is Kokoro in front?
+    W-->>A: yes
+    A->>K: ReadPart(7, last part)
+    Note over A: nothing is kept
+```
+
+**Figure 1. A description of two parts.** Kokoro gets nothing before `appd` has all of it, and `windowd` is
+asked before an app is asked and before each part goes out.
+
+Between any two arrows `appd` can do something else, such as start another program. Nothing in it
+waits for the print shop. `Reads` in `reads.rs` holds where the read is:
+
+| State | Holds | Ends after |
+| --- | --- | --- |
+| `Asked` | The parts so far, unread but for their form, and which part is next | 1 second from the question to the app, for all parts |
+| `Checked` | The new parts that the reader has not fetched | 2 seconds from when the description was whole |
+
+There is one read or none. If the reader begins another one, the old one is dropped. A second program
+with the right, if there is ever one, gets `Busy` meanwhile.
+
+**Two numbers.** The reader numbers its requests: 7 here. The app gets another number, 1, which `appd`
+counts itself. Suppose the app is slow, Kokoro gives up, and asks again. If both questions had the
+number of the reader, and the reader used one twice, the late answer to the first would be taken for the
+answer to the second. A number that `appd` never uses twice cannot be mixed up.
+
+**Eight open questions.** An app that hangs takes nothing from its channel, and the channel holds 64
+messages. If Kokoro looked again and again, its questions would fill it. The app might then wake, and the
+person paste something: `appd` could not send its reply, and would end the app with all that is not
+saved. So `appd` notes which questions of an app are open. At eight it gives `NoAnswer` for the app's windows
+without asking it again.
+
+Why eight and not one? An app that is well can lose an answer too: it drops it if its channel is full or
+memory is short. With one it could then never be read again. An app takes its questions in order, so an
+answer to one settles all before it. The next read that works makes everything good again.
+
+### Why the description is written anew
+
+`appd` puts the parts together with `Assembler` and gets a `Snapshot`, or an error. It could now send on
+the bytes that it has just checked. It does not. It calls `Snapshot::parts` and sends what that writes.
+
+The difference is small and matters. The format allows records of kinds that a reader does not
+know: from 128 on they are skipped, so that a later version can add something. `appd` skips them without
+looking. If it passed the bytes on, an app could send the reader things that nobody has checked. In what
+is written anew there is only what `appd` has understood.
+
+A description that is wrong in any way is dropped whole, and the reader gets `Bad`. It may have a part
+that is cut off, one that is missing, or parts of two moments. It may also name another window, another
+copy of the app, or another desktop. The app is not ended for it. It may be an app of a later version,
+and it is the person's.
+
+### What a lock does
+
+When the person locks the screen, `logind` tells `appd` and waits for its answer. `appd` then drops the read
+(`Clients::lock`), and only after that it says "locked". While the screen is locked each request gets
+`NotNow`.
+
+One case is left. `windowd` says "in front", and while that answer is on its way the person locks
+the screen. `appd` handles one message at a time, so it would send the part and read the message of
+`logind` afterwards. So after each answer of `windowd` it looks whether anything waits on the channel from
+`logind`. If something does, the answer is `NotNow`. That can be another message than a lock, as
+one that tells of a planned shutdown. Then a read is refused that would have been fine, and the reader
+can ask again.
+
+A logout and a shutdown come on another channel, the ending channel. When `appd` prepares one it drops
+the read at once (`Driver::end_request`), and each request gets `NotNow` until the end is called off. It
+does not look at that channel after an answer of `windowd`. So a part can still go out while such a
+request waits to be handled. That does no harm: the screen is not locked, and the person still has the
+reader before them.
+
+### Which windows there are
+
+The list is simpler. `windowd` makes it, and only if the window of the asker is in front at that moment
+(D7m). `appd` adds what `windowd` does not know: the name of the app from its manifest, whether it can
+describe itself, and the generation, with which the window is read later. A program that somebody has
+started in a terminal opens its window without `appd`. It is called "a program in a terminal", and
+cannot be read.
+
+Nothing of the list is kept. If the reader asks for a window later, `appd` looks for it among the programs
+that run then.
+
+### How often
+
+An app needs time to describe itself: about 6 ms for a window of 5,000 elements. That is taken from the
+time in which it draws and answers the person. A reader that asks without end would make every other app
+slow.
+
+So `appd` asks apps for 48 descriptions in any ten seconds, and answers `Busy` after that. That is
+about 3 % of an app's time. A list has 8 windows at most, so a person who opens the
+assistant and presses Enter four times does not get there, even if all windows are read each time. Requests
+that end before an app is asked do not count.
+
+## What can go wrong
+
+| What happens | The reader gets | What is left |
+| --- | --- | --- |
+| The program may not read windows | `Denied` | Nothing was begun |
+| The window is closed, or its app ends meanwhile | `Gone` | Nothing |
+| The app has never said that it can describe itself | `NotDescribed`, and the app is not asked | Nothing was begun |
+| The app says that its window is hidden | `NotNow` | Nothing |
+| The app is silent, or takes no messages | `NoAnswer`, after a second at most | One open question more. A late answer is dropped |
+| The app owes eight answers | `NoAnswer`, and the app is not asked | Nothing was begun |
+| The app sends nonsense | `Bad` | The app runs on |
+| Another window, or a menu of the reader's own, is in front | `NotNow` | Nothing |
+| The screen is locked, or the session ends | `NotNow` | Nothing |
+| `windowd` does not answer in half a second | `NotNow` | Nothing. `appd` has waited that long |
+| 48 windows were read in the last ten seconds | `Busy` | |
+| The reader ends | | Nothing |
+
+## Invariants
+
+- **D7u** is the rule of this chapter: who may read, when, and what is kept.
+- **D7m** says who gets a list of the windows, and that it is made only for the window in front.
+- **D7j** says how a program becomes a sealed app, and that a copy has none of its rights.
+- **D7h** says what a window tells, and that all of it is a claim of the app.
+
+[All are here](../../invariants.md).
+
+## What it costs, and what was left out
+
+`appd` holds a description of at most 1 MiB, for three seconds at most: as parts, for a moment as a
+`Snapshot`, and then as new parts. Checking and writing it takes time in which `appd` does nothing else,
+most of it at the last part:
+
+| A description | Parts | Longest step | Memory at most | Kept until it is fetched |
+| --- | --- | --- | --- | --- |
+| 200 rows, 12 KiB | 1 | 0.04 ms | 0.1 MB | nothing |
+| 4,000 rows, 231 KiB | 5 | 1 ms | 1.8 MB | 0.3 MB |
+| 4,096 elements, 937 KiB | 20 | 1 ms | 3.4 MB | 1.3 MB |
+
+These are of `reads.rs` alone, on 25 December 2026, in a release build on the Mac of a developer. In Sumi
+nobody has measured it.
+
+Other ways were considered:
+
+- **Pass each part on as it comes.** It needs less memory. But then the reader has a part of a
+  description that turns out to be wrong, and `appd` cannot write anew what it has not read to its end.
+- **Ask `windowd` once for each read.** It saves a question for each part. A description of many parts
+  would then go on for up to two seconds behind another window.
+- **Ask the person each time.** They have opened the assistant and have it before them. A question at each
+  look would soon be answered without reading it. The window shows instead what it has seen, before
+  anything is sent.
+
+Only the reader's main window counts as in front. A reader with several windows could not read from the
+others. Kokoro has one.
+
+## Summary
+
+Kokoro learned what "these" are because it came with the system, was in front, and the print shop
+gave a description of the right form. Take away any of the three, and it gets one word that says why. No
+step waits for an app, and each step asks again what could have changed.
+
+**Implementation.** Start with `Reads::message` in `user-std/appd/src/reads.rs`. All decisions are there.
+What it has to ask the system is the trait `Outside`, which `driver/desktop/clients.rs` fills in with the
+channels and with `windowd`. The other ends are
+`user-std/kami/src/runtime/describing.rs`, where an app answers, and `reading.rs` beside it, where a
+reader asks.
+
+**Evidence.** `user-std/appd/src/reads/tests.rs` runs all of `reads.rs`. What builds only for Sumi has
+no test that runs it: six tests read its text. In a guest `cargo xtask kokoro-check` runs it: Kokoro reads
+the terminal's window. No check in a guest has a refusal, a lock during a read, or a program that sends nonsense.
+
+**Further reading.**
+
+- [How a window describes itself](../kami/describing-windows.md).
+- The [assistant design](../../superpowers/specs/2026-12-23-assistant-design.md), section 4, on what the
+  assistant may see.

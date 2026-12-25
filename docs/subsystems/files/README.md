@@ -4,11 +4,14 @@ Files is Sumi's file explorer: a window in which a person walks through folders,
 later copies, moves and deletes them. It is being built from the bottom up.
 
 **What there is today** is `sumi-files`, a crate without a window. It knows names, places and what
-is in a folder, and hears of what changes in it. It does not depend on [Kami](../kami/README.md), so that a command-line tool can use
-it too. No program uses it yet.
+is in a folder, and hears of what changes in it. It also makes new folders, renames, copies and moves.
+It does not depend on [Kami](../kami/README.md), so that a command-line tool can use it too. `cp` and
+`mv` use one part of it, the copy that shares its bytes. Next to it `sumi-icons` reads the icons of
+files and folders from one file. No program uses that yet.
 
-**Not there yet:** copying, the Trash, and the app. Their places
-in the crate are empty files that say what they are for.
+**Not there yet:** the Trash, and the app. Their places in the crate are empty files that say what
+they are for. On Sumi itself only New folder works to its end: the others wait for a rename that never
+replaces.
 
 Some words recur:
 
@@ -24,6 +27,7 @@ Start with the page for your role.
 <!-- sumi:topics:start -->
 
 - internals · [Reading a folder that changes meanwhile](../../internals/files/reading-a-folder.md) (current)
+- internals · [Changing files without losing one](../../internals/files/changing-files.md) (current)
 - reference · [The icon pack](../../reference/files/icon-pack.md) (current)
 
 <!-- sumi:topics:end -->
@@ -36,5 +40,6 @@ click is for, and D7r that what is selected in a table is there.
 Decisions are in the [design of Files](../../superpowers/specs/2026-12-23-files-app-design.md).
 
 The host tests are beside the code, in `user-std/sumi-files/src/name/tests.rs`, `place/tests.rs`,
-`list/tests.rs`, `list/read/tests.rs`, `list/read/turns/tests.rs` and `watch/tests.rs`. Nothing of it
-has run in a guest yet.
+`list/tests.rs`, `list/read/tests.rs`, `list/read/turns/tests.rs`, `watch/tests.rs` and in
+`list/read/status.rs`. Those for changes are in `disk/tests.rs`, `work/tests.rs` and `work/tests/`,
+and the one for memory is `user-std/sumi-files/tests/memory.rs`. Nothing of it has run in a guest yet.

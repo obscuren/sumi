@@ -16,6 +16,12 @@ sources:
   - frameworks/ai/
   - user/testconf/models.toml
   - user/testconf/login-system.conf
+  - user/testconf/desktop-system.conf
+  - user-std/kokoro/Cargo.toml
+  - user-std/kokoro/src/guest_check.rs
+  - xtask/src/sdk/shop/kokoro.rs
+  - xtask/src/sdk/fixtures/probe.rs
+  - xtask/src/sdk/fixtures/signal.rs
   - xtask/src/net_tools.rs
   - xtask/src/desktop/login.rs
   - xtask/src/kura.rs
@@ -42,7 +48,9 @@ have no way out of the guest.
 ## The fake model
 
 [`llmfake`](../../../user-std/llmfake/src/lib.rs) is a server on 127.0.0.1:8081 with
-the interface of a real one. It answers by the last thing the user said:
+the interface of a real one. It answers by the last thing the user said. Kokoro puts what it read from
+windows before the words of the person, after a line that is exactly `From the user:`. So of a question
+with such a line only what follows the first one counts:
 
 | Question | Answer |
 | --- | --- |
@@ -59,8 +67,13 @@ It lists one model, `fake`, at `/v1/models`, and does not look at the name in a 
 
 It refuses a question of more than 100 KiB with `413 Payload Too Large` before it has
 read it. It logs what it did, and never the text of a question. It is in the login image
-and in the images made from it, and in no image for users
-(`llmfake_is_in_the_login_image_only`).
+and in the images made from it (`llmfake_is_in_the_login_image_only`), and `kokoro-check` puts it on its
+own disk. No image for users has it (`llmfake_probe_and_signal_are_in_no_shipped_image`).
+
+**With `--keep DIR`** it writes each question into a file of its own, `DIR/1`, `DIR/2` and so on, before
+it answers. A file has all messages of the question, each after a line with its role, such as `user:`. It
+replaces no file: if a name is taken, it takes the next. Everybody on that system can read the files, so
+this is for made-up questions only. A question that it cannot keep gets `500` and no answer.
 
 [`asktest`](../../../user-std/llmfake/src/bin/asktest.rs) is in the same images. It is a client
 of `sumi-ai` for two things that `ask` cannot show. `asktest stop` stops a waiting answer from
@@ -93,6 +106,10 @@ cargo test --locked --offline -p xtask net_tools
 
 **Failure:** any test that fails, or a command that runs no test.
 
+`cargo test --locked --offline -p xtask kokoro` has the tests of [`kokoro-check`](#kokoro-check) and of
+Kokoro's place in the images, and `cargo test --locked --offline --manifest-path user-std/Cargo.toml -p
+kokoro` those of Kokoro itself.
+
 The tests of `llmfake` in `tests/llmd.rs` are the widest: `llmd`'s own worker asks
 the server, and the real code of `ask` prints the answer. They expect the same text as the
 guest steps. Up to `n53.out` each has it written out for itself: if you change one, change the
@@ -112,7 +129,7 @@ gives its shell for `ask -c`.
 
 | Boot | What it checks |
 | --- | --- |
-| `fude-net` | `ask` in Fude, with every question of the table above, the entry without `model`, both entries that are refused, **Ctrl+C**, and `only net`. Then the list with a reason, two answers at once and a refused third, `Stop`, and a model that has moved. Since 25 December 2026 also a slow answer and `ask -c`; these steps have not run yet. |
+| `fude-net` | `ask` in Fude, with every question of the table above, the entry without `model`, both entries that are refused, **Ctrl+C**, and `only net`. Then the list with a reason, two answers at once and a refused third, `Stop`, and a model that has moved. Since 25 December 2026 also a slow answer and `ask -c`; these steps passed on x86_64 and aarch64 that day. |
 | `graphical` | `ask hello` in a terminal window of the desktop. That disk has no `models.toml`, so `ask` must say that there is no default model. |
 | Every boot of the login image | `llmd` and `llmfake` start, and login works |
 
@@ -137,6 +154,73 @@ a wrong file or default, `ask` itself at a changed place
 (`asktest` asks there), another server behind the same place, and an `llmd` that ends or hangs in the
 middle. The host tests cover the times, the shares, these messages, the other server and a service
 that goes away.
+
+### `kokoro-check`
+
+`cargo xtask kokoro-check` starts the desktop of
+[`elements-check`](../kami/element-checks.md#guest-boots), with the same disk, accounts, limits and
+memory, on the screen of 1280x800. It adds:
+
+- **`llmfake --keep /tmp/asked`** as a service, and an `/etc/models.toml` with this one model at `The test
+  server`. So `/tmp/asked` shows what Kokoro sent, and that it sent nothing else. `/tmp` is empty at each
+  start.
+- **A Kokoro that looks for the network.** The sealed one of this boot image alone has the feature
+  `guest-check`: once, before its window opens, it tries to connect to `llmfake`. The title says what came
+  of it: `no network service` if the program has no network in its view, which is right, or `connected`,
+  `refused` or `no answer`. xtask refuses to put such a Kokoro into any other image
+  (`the_shipped_kokoro_has_no_guest_check`).
+- **What Kokoro shows, in `/tmp/asked/shown`.** That Kokoro also sends its title, the model, the labels and the
+  notice to `llmfake`, in one line and each time that one of them changes. The message begins with `Kokoro shows: `.
+  `llmfake` adds it to this file and gives it no number, so it is not among the questions. A real question of
+  Kokoro has more than one line and is never taken for this. A sealed app has no other way to tell a check
+  something: it has no log and no file, and it [cannot export an action](../../invariants.md) (D7j).
+- **In `/sys/share/test`:** the same `Kokoro.app` to install in a home folder,
+  [`Probe.app`](../../../xtask/src/sdk/fixtures/probe.rs), an ordinary app that asks for the windows and
+  for one window and shows both answers, Print Shop, and `signal W H TITLE`, a window with any title that
+  stays open.
+
+**Today it has the first steps only:**
+
+1. `llmfake` is ready and was asked nothing.
+2. The shell in the terminal goes to `/tmp`, which changes the title of the terminal. Then it reads the last line
+   of `/tmp/asked/shown` once a second, and Kokoro opens from the launcher in front of it. The shell goes on until
+   that line has `no network service`, the model (`fake on this computer`) and `Suzuri — /tmp, nothing
+   selected`, and not the word `cannot`. Only the terminal itself can say that nothing is selected in it, so
+   Kokoro has looked into the window and does not only know its name. In no line may be "cannot look", as in
+   "Kokoro cannot look at the windows now." Then a window of 330x230 comes and goes.
+3. The terminal comes to the front, and its shell goes to `/sys`. Kokoro comes back to the front, and the shell waits
+   for the same line with the new title. Then a window of 340x240 comes and goes. Kokoro was not in front
+   after the title had changed, so it can show that title only if it has looked again.
+4. Kokoro closes, and still nothing was asked. Then `ask hello` asks, and `/tmp/asked` has one question. So
+   `llmfake` does keep what it gets, and "nothing was asked" says something.
+
+If the shipped Kokoro ran in place of the checked one, there would be no `shown`, and step 2 would not end. The same if
+one of the messages does not arrive: then that Kokoro sends no more of them.
+
+A line with `cannot` before the last one can be right. If another window takes the front while Kokoro reads a
+window, or if `windowd` takes more than 500 ms to say who is in front, Kokoro says "Kokoro cannot see …" until it looks
+again. In the second case it does so by itself after a second, once in each time in front. So the shell sees that
+all is well also if the first try to read a window never works. For this `llmfake` counts in the boot log how
+often Kokoro said it: `kept what Kokoro shows; windows it could not see so far: 1`. **Look for this line also when
+the check passed.** On a slow machine it can be there now and then. If it comes in every boot, and at the same
+place, something is wrong. Kokoro comes to the front four times here, and with the fourth such line the boot
+fails: then most first tries failed, or the machine is too slow. One time in front can give two such lines, if the
+window is refused, then the list, and then the window again. "Cannot look" in step 2 is a fault, or `windowd` took more
+than 500 ms for the list. Kokoro asks for the list once more after a second, so a person would hardly see it, and the
+check fails all the same.
+
+What Kokoro sends comes from the state that the picture is made of, and not from the picture. So look at
+`open.png` too, in `target/sumi/boots/kokoro-shots-PID/small/` (on ARM in `target/arm-boots/`); `first.png` is from
+before step 2 ended. No step uses Probe yet.
+
+**Failure criteria.** Those of `elements-check`, `llmfake: FAIL …`, `llmfake crashed`,
+`windows it could not see so far: 4`, and no window of 330x230 or 340x240: then the shell did not read what it waits for, or it read `cannot look`. The boot ends when the
+step has waited too long, and `first.png` or `terminal-again.png` is the last picture. If the desktop has left Kokoro out, the launcher has no
+row for it and the step after the search ends the boot. No line says why: the log does not get what `appd` writes in a
+session.
+
+Two runs can go side by side if each has a worktree of its own. In one worktree the second waits for the
+first. The guest has no port on the Mac.
 
 ### Login without `llmd`
 
@@ -215,6 +299,7 @@ left.
 | 24 December 2026 | `f0c657ee` | The host tests above without `net_tools`, on aarch64 macOS | All passed: `sumi-proto` 269, `llmd` 114, `llmfake` 23, `ask` 33, `sumi-ai` 60 |
 | 24 December 2026 | The code of `f0c657ee`, before its commit | `fude-net` alone, now with `n54.out` to `n63.out`, on x86 and aarch64 | Passed on both. The last line came 183 s into the guest on x86 and 189 s on aarch64, of 300 s allowed. |
 | 24 December 2026 | The same | The desktop login alone, on x86 | Passed |
+| 25 December 2026 | `4ac46ee4` | Guest boots: the complete `test` on x86, `test --boots` on aarch64 | Passed on both. `fude-net` ran with `n64.out` to `n69.out`: a slow answer and `ask -c`. |
 
 ### The trial with a real model
 
