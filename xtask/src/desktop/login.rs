@@ -2,6 +2,7 @@
 use super::*;
 mod reopen;
 mod soak;
+mod strip;
 
 /// After a paste that brought nothing, a key counts only this many milliseconds later. The desktop can
 /// take 330 to refuse the paste, and then a terminal leaves keys out until none has come for 500. The
@@ -255,6 +256,7 @@ pub(crate) fn check_machine(
     // Super+Escape centres the 202×184 frame menu above the 30px panel.
     // Sample the plain right side of its Window heading (FACE_PRESSED).
     let (mx, my) = if large { (859, 493) } else { (539, 293) };
+    let told = dir.join("nothing-pasted.ppm");
     let empty = dir.join("empty.ppm");
     let hello = shot("hello");
     let clean = dir.join("clean.ppm");
@@ -803,12 +805,24 @@ pub(crate) fn check_machine(
         },
         Pause(390),
         Type("echo "),
-        // This user has nothing on the clipboard. This Return has to count.
+        // This user has nothing on the clipboard, and a strip says so for two seconds or more.
         Monitor("sendkey meta_l-v"),
+        Within(6),
+        Screendump {
+            capture: &told,
+            wait_for: Some(strip::is_there()),
+        },
+        // This Return has to count.
         Pause(LOOK),
         Monitor("sendkey ret"),
         Pause(350),
         Monitor(&other),
+        // How long the strip is there goes by the guest's clock, so this waits for the picture.
+        Within(6),
+        Screendump {
+            capture: &empty,
+            wait_for: Some(strip::is_gone()),
+        },
         // The empty `echo` has ended when the cursor stands behind the next `guest@sumi ~ $ `, two
         // lines down. A pasted word would be on the line between.
         Within(SLOW_REDRAW),
@@ -979,7 +993,9 @@ pub(crate) fn check_machine(
     {
         return Err("previous user pixels on new desktop".into());
     }
-    let bytes = std::fs::read(dir.join("empty.ppm")).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(told).map_err(|e| e.to_string())?;
+    strip::check(&bytes, (w, h)).map_err(|e| format!("strip about the empty clipboard: {e}"))?;
+    let bytes = std::fs::read(empty).map_err(|e| e.to_string())?;
     let (ew, eh, ep) = qemu::ppm(&bytes)?;
     let bg = 3 * (135 * w + 108);
     if (ew, eh) != (w, h)

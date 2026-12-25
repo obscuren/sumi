@@ -222,8 +222,10 @@ requires both the snapped and normal terminal prompts.
 The [authenticated boot](../xtask/src/desktop/login.rs) uses two users.
 It checks a failed login, two simultaneous terminals, text exchange,
 lock and unlock, administration, the five consoles and logout. The
-second user tests an empty clipboard, inspects the running system app,
-launches a second instance and builds Hello. A separately compiled C
+second user pastes from an empty clipboard, and a strip at the bottom of
+the terminal says that nothing was pasted and goes away again. That user
+also inspects the running system app, launches a second instance and
+builds Hello. A separately compiled C
 client deliberately stops on a close request. The script confirms no
 retirement, dismisses its surface, interrupts the foreground command
 and verifies the surviving Fude session with another policy check.
