@@ -150,7 +150,8 @@ fn walk() -> Vec<Act> {
     acts.extend(OPENED.map(|line| Do(Step::Type(line))));
     acts.extend(open(
         place,
-        ("kokoro", "size=640x480 serial=1"),
+        // It has drawn before, closed, so its first picture here has another number.
+        ("kokoro", "size=640x480 serial="),
         "terminal",
         ["field", "launcher"],
     ));
@@ -330,7 +331,7 @@ mod tests {
         let acts = walk();
         let is =
             |act: &Act, line: &str| matches!(act, Do(Step::Expect { text, .. }) if *text == line);
-        let opens = acts.iter().position(|act| is(act, "size=640x480 serial=1"));
+        let opens = acts.iter().position(|act| is(act, "size=640x480 serial="));
         let after = &acts[opens.unwrap()..];
         // The last one goes when Kokoro is closed already.
         let closes = after.iter().position(|act| matches!(act, See("menu", _)));

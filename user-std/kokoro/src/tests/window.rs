@@ -4076,3 +4076,18 @@ fn the_second_look_keeps_the_news_of_another_model() {
     let shown = rig.window.shown();
     assert!(shown.contains(news) && !shown.contains(NOT_NOW), "{shown}");
 }
+
+/// It starts with the desktop, closed at the top of the screen. There it draws once, and waits for the
+/// person without a look at the windows, a question to the model service or a clock.
+#[test]
+fn before_it_is_opened_it_draws_and_does_nothing_else() {
+    let mut rig = Rig::new(Desk::new());
+    for size in [(640, 34), (1280, 34), (1920, 34), (640, 480)] {
+        rig.resize(size.0, size.1);
+        assert!(rig.looks.borrow().is_empty() && rig.window.job().is_none());
+        assert_eq!(rig.window.turn(rig.now), None);
+    }
+    rig.window.event(&Event::DidBecomeActive);
+    rig.run();
+    assert_eq!(rig.window.shown(), Rig::opened().window.shown());
+}

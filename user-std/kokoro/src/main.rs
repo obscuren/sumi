@@ -3,6 +3,8 @@
 
 #[cfg(any(test, feature = "guest-check"))]
 mod guest_check;
+#[cfg(feature = "guest-hang")]
+mod hang;
 
 #[cfg(feature = "guest-check")]
 use std::rc::Rc;
@@ -13,6 +15,8 @@ use kokoro::{Act, Window, view};
 use sumi_ai::Service;
 
 fn main() -> kami::Result<()> {
+    #[cfg(feature = "guest-hang")]
+    hang::hang();
     #[cfg(not(feature = "guest-check"))]
     let title = "Kokoro";
     // In the boot image of `kokoro-check` alone.
@@ -30,8 +34,15 @@ fn main() -> kami::Result<()> {
         window.clone(),
     );
     #[cfg(feature = "guest-check")]
-    let (sends, shows) = (told.clone(), told);
-    app.on_event(move |event| events.event(event))
+    let (sends, shows, fronts) = (told.clone(), told.clone(), told);
+    let hears = move |event: &sumi::lifecycle::Event<()>| {
+        #[cfg(feature = "guest-check")]
+        if matches!(event, sumi::lifecycle::Event::DidBecomeActive) {
+            fronts.in_front();
+        }
+        events.event(event)
+    };
+    app.on_event(hears)
         .on_background(move || {
             let job = work(&jobs);
             #[cfg(feature = "guest-check")]

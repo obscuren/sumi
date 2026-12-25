@@ -21,6 +21,7 @@ pub mod policy;
 pub mod programs;
 pub mod reads;
 pub mod settings;
+pub mod starter;
 pub mod starting;
 pub mod system;
 pub mod terminal;
@@ -121,6 +122,8 @@ pub struct Session<T> {
     live: BTreeMap<Instance, Running<T>>,
     results: BTreeMap<u64, Option<Outcome>>,
     windowd: starting::Patience,
+    /// The one with the place of the sheet. It is none of the apps for their limit.
+    pub sheet: Option<Instance>,
 }
 impl<T> Session<T> {
     pub fn new(generation: u64, user: u32) -> Result<Self, Refusal> {
@@ -137,6 +140,7 @@ impl<T> Session<T> {
             live: BTreeMap::new(),
             results: BTreeMap::new(),
             windowd: Default::default(),
+            sheet: None,
         })
     }
     pub fn running(&self) -> impl Iterator<Item = (Instance, Profile, bool)> + '_ {

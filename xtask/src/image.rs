@@ -1165,16 +1165,31 @@ fn with_checked_kokoro(initrd: &[u8], program: &[u8]) -> Result<Vec<u8>, String>
 
 /// The boot module `initrd` with `data` as its file `path`, which has to be there.
 fn with_file(initrd: &[u8], path: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    changed(initrd, path, Some(data))
+}
+
+/// The same without the folder of Kokoro.
+fn without_kokoro(initrd: &[u8]) -> Result<Vec<u8>, String> {
+    changed(initrd, "applications/Kokoro.app", None)
+}
+
+/// With `data` in the file `path`, or without `path` and all that is in it.
+fn changed(initrd: &[u8], path: &str, data: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut out = Writer::new();
     let mut changed = false;
     for entry in sumi_initrd::Archive::new(initrd).entries() {
         let entry = entry.map_err(|e| format!("{e:?}"))?;
         let at = entry.path();
+        let inside = Path::new(at).starts_with(path);
+        if inside && data.is_none() {
+            changed = true;
+            continue;
+        }
         if matches!(entry.kind, sumi_initrd::EntryKind::Dir) {
             out.add_dir(at)
         } else if at == path {
             changed = true;
-            out.add_file(at, data)
+            out.add_file(at, data.unwrap_or_default())
         } else {
             out.add_file(at, entry.data)
         }
@@ -1474,6 +1489,19 @@ impl Image {
     /// `kokoro-check` boots such an image.
     pub(crate) fn use_checked_kokoro(&mut self, program: &[u8]) -> Result<(), String> {
         self.initrd = with_checked_kokoro(&self.initrd, program)?;
+        Ok(())
+    }
+
+    /// A boot image without Kokoro. Only `starter-check` boots this and the next one.
+    pub(crate) fn leave_kokoro_out(&mut self) -> Result<(), String> {
+        self.initrd = without_kokoro(&self.initrd)?;
+        Ok(())
+    }
+
+    /// `kokoro` never answers, and `appd` leaves it to Kokoro to start programs.
+    pub(crate) fn use_hanging_kokoro(&mut self, kokoro: &[u8], appd: &[u8]) -> Result<(), String> {
+        let changed = with_file(&self.initrd, KOKORO[0], kokoro)?;
+        self.initrd = with_file(&changed, "bin/appd", appd)?;
         Ok(())
     }
 
@@ -2637,6 +2665,21 @@ mod tests {
         );
     }
 
+    /// The images of `starter-check`.
+    #[test]
+    fn a_check_can_boot_without_kokoro_or_with_another() {
+        let shipped = graphical(&a_program(9000, b"")).unwrap();
+        let without = ramdisk_entries(&without_kokoro(&shipped).unwrap());
+        assert!(without.iter().all(|(path, _)| !path.contains("Kokoro")));
+        assert_eq!(without.len(), ramdisk_entries(&shipped).len() - 4);
+        assert!(without_kokoro(&without_kokoro(&shipped).unwrap()).is_err());
+        let other = with_file(&shipped, KOKORO[0], b"another").unwrap();
+        let entries = ramdisk_entries(&other);
+        let its = entries.iter().find(|(path, _)| path == KOKORO[0]);
+        assert_eq!(its.unwrap().1, b"another");
+        assert_eq!(entries.len(), ramdisk_entries(&shipped).len());
+    }
+
     #[test]
     fn kokoro_takes_at_most_6_mib_of_pages() {
         // One page is for its `app.toml`.
@@ -3375,11 +3418,14 @@ mod tests {
             &["src/sdk.rs", "src/sdk/shop.rs"][..],
             &["src/sdk/shop/kokoro.rs"][..],
         );
+        let starter = &["src/desktop/login/starter.rs"][..];
         for (name, own) in [
             (["shop_", "files("], shop),
             (["share/test/", "Shop"], shop),
             (["fixtures/", "probe.rs"], kokoro),
             (["\"--features\", \"guest", "-check\""], kokoro),
+            (["\"guest", "-hang\""], starter),
+            (["\"kokoro", "-starts\""], starter),
         ] {
             let name = name.concat();
             let own: Vec<_> = own.iter().map(|own| xtask.join(own)).collect();

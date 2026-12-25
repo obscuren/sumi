@@ -23,6 +23,11 @@ pub struct Rights {
     pub shell: bool,
     /// Get the list of windows, and what is in one.
     pub reads_windows: bool,
+    /// Start with the desktop, closed, in the sheet at the top of it.
+    pub sheet: bool,
+    /// Start the programs in place of the launcher, as long as it works ([`crate::starter`]). Only for
+    /// the app of the sheet.
+    pub programs: bool,
     /// What its view keeps of `appd`'s own.
     pub view: &'static [&'static str],
 }
@@ -49,6 +54,8 @@ pub static APPS: [SystemApp; SYSTEM_APPS] = [
         rights: Rights {
             shell: true,
             reads_windows: false,
+            sheet: false,
+            programs: false,
             view: crate::terminal::VIEW,
         },
     },
@@ -61,6 +68,9 @@ pub static APPS: [SystemApp; SYSTEM_APPS] = [
         rights: Rights {
             shell: false,
             reads_windows: true,
+            sheet: true,
+            // Not before it can: `cargo xtask starter-check` alone turns it on.
+            programs: cfg!(feature = "kokoro-starts"),
             view: &["/svc/llm"],
         },
     },
@@ -72,6 +82,10 @@ pub fn terminal() -> &'static SystemApp {
 /// The desktop does without each of these if it is missing or not as in the table.
 pub fn others() -> &'static [SystemApp] {
     &APPS[1..]
+}
+/// The app of the sheet at the top of the desktop.
+pub fn sheet() -> Option<&'static SystemApp> {
+    APPS.iter().find(|app| app.rights.sheet)
 }
 
 /// Whether the bundle is as the table says.
@@ -296,7 +310,7 @@ pub fn reserved(at: &Location) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         Owner,
@@ -400,7 +414,7 @@ mod tests {
     /// The code of `appd` that builds only for Sumi, without comments and spaces. The
     /// parts of a path are joined by `/`. What can be decided without Sumi is tested as
     /// it runs. These tests see only that the rest asks for the decisions.
-    fn guest_code() -> BTreeMap<String, String> {
+    pub(crate) fn guest_code() -> BTreeMap<String, String> {
         fn read(dir: &Path, name: &str, found: &mut BTreeMap<String, String>) {
             for file in std::fs::read_dir(dir).unwrap() {
                 let path = file.unwrap().path();
@@ -443,7 +457,7 @@ mod tests {
         vec![(name.into(), 1)]
     }
     /// What is in the brackets after `head`, which is there once.
-    fn body<'a>(code: &'a str, head: &str) -> &'a str {
+    pub(crate) fn body<'a>(code: &'a str, head: &str) -> &'a str {
         assert_eq!(code.matches(head).count(), 1, "{head}");
         let (_, rest) = code.split_once(head).unwrap();
         let (_, rest) = rest.split_once('{').unwrap();
@@ -634,6 +648,29 @@ mod tests {
         // Its manifest agrees with the table.
         let Boot { kokoro, .. } = boot();
         assert!(verifies(reader, &kokoro.0, &kokoro.1));
+    }
+    /// And only the one that comes with the desktop, not one that the person starts.
+    #[test]
+    fn only_kokoro_gets_the_sheet() {
+        let with: Vec<_> = APPS.iter().filter(|app| app.rights.sheet).collect();
+        let [app] = with[..] else { panic!("{with:?}") };
+        assert!(std::ptr::eq(app, kokoro()) && std::ptr::eq(app, sheet().unwrap()));
+        // It is not the one that starts programs before the checks say so.
+        assert_eq!(app.rights.programs, cfg!(feature = "kokoro-starts"));
+        assert!(!terminal().rights.programs);
+        let code = guest_code();
+        let desktop = "driver/desktop/sheet.rs";
+        assert_eq!(places(&code, "Lease::sheet"), once("guest.rs"));
+        assert_eq!(
+            places(&code, "open_window(ready,ticket,true,"),
+            once(desktop)
+        );
+        assert_eq!(places(&code, "SUMI_SHEET"), once("guest.rs"));
+        let guest = &code["guest.rs"];
+        assert!(guest.contains("ifextras.sheet{cmd.env(\"SUMI_SHEET\""));
+        assert_eq!(guest.matches("sheet:").count(), 2);
+        assert!(!code["driver/access.rs"].contains("sheet"));
+        assert_eq!(places(&code, "self.broker.sheet=Some("), once(desktop));
     }
     /// It starts without any network in round 2. That is where it starts, not a rule for
     /// ever (assistant design §4.8).
@@ -950,9 +987,9 @@ mod tests {
             "ready.into_parts()",
             ".system=Some(app)",
             "Some((window_view,EXTRAS))",
-            "Interactive{clipboard:Some(clipboard),..Default::default()}",
+            "Interactive{clipboard:Some(clipboard),sheet,..Default::default()}",
             "ifapp.rights.shell=>",
-            "if!app.rights.shell=>",
+            "if!app.rights.shell&&(app.rights.sheet||!sheet)=>",
         ] {
             assert_eq!(start.matches(part).count(), 1, "{part}");
         }

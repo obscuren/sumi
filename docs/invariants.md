@@ -1520,8 +1520,8 @@ one, and brings the sheet forward if it is an ordinary window.
   gives no new time, so a program that hangs cannot stay because the person is impatient. Only
   one that was covered has at least a second when it shows again, as it could not draw before.
   While something covers the whole sheet, its 3 seconds stand still too. The keys then wait for as
-  long as that lasts, without a limit. No shipped program takes the sheet yet, and this has to
-  change before one does.
+  long as that lasts, without a limit. No shipped program takes Super+Space for the sheet yet, and
+  this has to change before one does.
 - **After the wait** the sheet is a window like others for a click. The person can choose
   another one and the sheet stays open. When it closes, by its key or by its program, the
   window that was in front before gets the keys, if the person chose nothing else. A window
@@ -1701,7 +1701,7 @@ Also `repeat_cannot_cross_a_temporary_desktop_switch`,
 `a_program_that_stops_for_a_moment_outlives_an_impatient_person`. On 25 December 2026
 `desktop --headless` passed on x86 and ARM with steps for a part of it: a sheet that drew nothing
 for 3 seconds lost its place, the press that waited was shown by the next sheet, and the lock closed
-one. No program of the desktop uses the sheet or sends `LOCKED` yet.
+one. `appd` takes the sheet for Kokoro and sends `LOCKED` for it (D7j). That has run in no boot yet.
 
 **D7t. A window's place is that of the full desktop, and room at the top is borrowed.**
 `windowd` can keep room at the top of the desktop (`Desk::reserve_top`). It asks for a
@@ -2219,7 +2219,8 @@ sheet's place is checked by `take_sheet_carries_no_identity` (`sumi-proto`)
 and `only_its_place_gives_the_sheet`, `there_is_one_sheet` and
 `the_sheet_has_its_own_place` (`windowd`). The broker's messages for it are
 built only for Sumi. Boots on x86 and ARM have run `TAKE_SHEET` and `BIND`
-from the test controller. A session broker's, and `SCOPE` for the sheet, have
+from the test controller. `appd` takes the place for Kokoro (D7j), and in its table only that
+app has the right (`only_kokoro_gets_the_sheet`). This, and `SCOPE` for the sheet, have
 run in no boot yet.
 
 **D7j. An F6 login has a separate job, ticket and session broker.**
@@ -2291,7 +2292,7 @@ else. (What reading windows means is D7u.) `Kokoro.app` is in the graphical imag
   is listed or started, also if the boot image has no such app. A copy in
   `~/applications` is an ordinary app without these rights.
 - **They open no files,** and no bundle with such a name does, as it could be taken for them.
-- **The user starts them, and no app does.** Another request than a start is refused.
+- **The user starts them, and no app does.** The desktop itself starts Kokoro too, as told below. Another request than a start is refused.
 - **They export no action.** `appd` refuses the registration of one and ends the app, so `tell` can ask nothing of
   them beyond what every app has.
 - **Without the terminal there is no desktop. Without another sealed app there is.** `appd`
@@ -2302,6 +2303,20 @@ else. (What reading windows means is D7u.) `Kokoro.app` is in the graphical imag
   extras. The others start too then, and also if the store could not be read at login: no store is
   left that they could cost anybody, and their own rights are not from there.) `appd` writes a line with
   the reason to its standard error, which `logind` drops for a desktop today (A4).
+- **Kokoro starts with the desktop, closed, and costs nobody anything.** `appd` starts one copy in
+  the place of the sheet (D7i), after the launcher first has its list. No login waits for it. It draws one
+  picture that nobody sees, and then waits. The launcher starts programs, and as long as it does, `appd` tells `windowd` that the
+  sheet has to stay shut, as for a locked screen. So the edge of the screen does not bring Kokoro down, with one
+  exception: after a crash of the launcher, until the new one has its list, the edge is open for that moment. And
+  the person opens it from the launcher, in a window as before. If it is missing, ends or hangs, only
+  Kokoro is gone. It hangs if it is not ready in 8 seconds, if it does not answer the launcher's first request
+  to open it, or if `windowd` takes the place from it while it still runs. After an end, a new one starts when the person next closes the launcher. After two hangs, or
+  three ends within a minute, none starts by itself in this session. One that nobody has opened is ended at a
+  log-out without a question. Its view is made at that start, so if `/svc/llm` is not bound by then, this Kokoro
+  has no model until it ends and the next one starts.
+- **There is always one that starts programs** (`appd::starter`). The table can give this to Kokoro with the
+  right `programs`, which no shipped image does. Then the launcher starts only when Kokoro ends or hangs, and it goes
+  when a new Kokoro is ready and the launcher is closed.
 - **Full folders leave room for them** in the registry (`SYSTEM_APPS` in `MAX_INSTALLATIONS`).
 - **An app that had the place before leaves nothing behind.** What a user had allowed it
   goes with its installation.
@@ -2372,6 +2387,13 @@ list build only for Sumi, so these read their code as text:
 `a_sealed_app_cannot_export_an_action`,
 `a_sealed_app_opens_as_what_it_is_and_shares_the_clipboard`, and in part
 `the_desktop_starts_without_kokoro`, for the order at login.
+Who starts programs is in `starter/tests.rs`: `login_does_not_wait_for_kokoro`,
+`without_kokoro_the_launcher_starts`, `three_failures_bring_the_launcher_back`,
+`a_kokoro_that_hangs_counts_as_failed`, `the_second_hang_keeps_the_launcher`, `there_is_always_a_starter`,
+`only_a_kokoro_that_was_opened_can_hold_up_a_logout` and `the_lock_is_told`. They run the rule. That `appd` follows
+it is only read from its text. `before_it_is_opened_it_draws_and_does_nothing_else` (kokoro) and the tests of
+`runtime/sheet.rs` (kami) have the closed window. `cargo xtask starter-check` shows it in a guest. On
+25 December 2026 its three boots passed on x86 and aarch64: with Kokoro, without it, and with one that hangs.
 `kokoro_starts_without_the_model_service` tests only which paths are left in the list for its view, and
 starts nothing. In a guest `kokoro-check` opened the sealed Kokoro on 25 December 2026 (`e93c338b`). `appd`'s view is
 pinned by the sumi-config test

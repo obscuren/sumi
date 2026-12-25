@@ -17,6 +17,8 @@ path = "src/main.rs"
 # shows. Only `cargo xtask kokoro-check` builds it so, for its own boot image: xtask refuses to pack such a
 # Kokoro into another.
 guest-check = []
+# It hangs before it has a window. Only `cargo xtask starter-check` builds it so, for its own boot image.
+guest-hang = []
 
 [dependencies]
 # What an app is told of its life, such as that it came to the front.

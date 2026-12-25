@@ -13,6 +13,8 @@ pub(super) trait Screen {
     fn prepare_single(&mut self, serial: u64) -> Result<bool>;
     /// Paints a picture and hands it over.
     fn show(&mut self, paint: impl FnOnce(&mut [u32]) -> Result<()>) -> Result<bool>;
+    /// Moves the sheet, for the program that has its place (sheet.rs).
+    fn sheet(&mut self, position: u32, height: u32) -> Result<bool>;
 }
 
 #[cfg(target_os = "sumi")]
@@ -37,6 +39,10 @@ impl Screen for sumi_window::Window {
         };
         paint(frame.pixels())?;
         Ok(frame.offer()?.is_some())
+    }
+    fn sheet(&mut self, position: u32, height: u32) -> Result<bool> {
+        let r = self.sheet(position, height);
+        Ok(self.tried(r)?)
     }
 }
 
@@ -170,6 +176,9 @@ mod tests {
             paint(&mut self.pixels)?;
             self.pending = self.ask(Ask::Picture)?;
             Ok(self.pending)
+        }
+        fn sheet(&mut self, _: u32, _: u32) -> Result<bool> {
+            unreachable!()
         }
     }
 

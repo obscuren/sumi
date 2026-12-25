@@ -23,6 +23,7 @@ use sumi_rt::{
 mod clients;
 mod commands;
 mod kura;
+mod sheet;
 mod tools;
 use appd::admission::shell::{Event, Listener};
 use sumi_exchange::link::{Link, PREFIX};
@@ -194,21 +195,24 @@ impl Driver {
             .broker
             .admit(to, Intent::Launch, clock_get(), until, None)?;
         if let Some(ready) = ready
-            && self.open_window(ready, ticket, until).is_err()
+            && self.open_window(ready, ticket, false, until).is_err()
         {
             self.broker
                 .reject(ticket.instance, Outcome::Replied(Reply::Failed));
         }
+        self.sheet_opened(ticket.instance);
         Ok(ticket)
     }
     fn open_window(
         &mut self,
         ready: Ready<Program>,
         ticket: Ticket,
+        sheet: bool,
         until: u64,
     ) -> Result<(), Error> {
         let (local, clipboard) = pair()?;
-        let child = self.start_sealed(ready, ticket, With::Window { clipboard }, until)?;
+        let with = With::Window { clipboard, sheet };
+        let child = self.start_sealed(ready, ticket, with, until)?;
         let d = self.desktop.as_mut().ok_or(Error::Invalid)?;
         d.clients
             .attach_application(&child, raw(&self.port), local)?;
@@ -358,6 +362,8 @@ impl Driver {
         }
         if let Some(index) = part_index(key) {
             self.restart_component(index)?;
+        } else if key == sheet::SHEET {
+            self.sheet_event();
         } else if key == POWER {
             // No grant is transferred. A refusal or cancel simply dismisses the box.
             self.desktop.as_mut().unwrap().power = None;
@@ -434,7 +440,9 @@ pub(super) struct Desktop {
     kura: kura::Kura,
     pub(super) panel_tickets: Vec<u64>,
     pub(super) clients: clients::Clients,
-    parts: Vec<Part>,
+    /// In the order of `Component::ALL`. The launcher can be missing.
+    parts: [Option<Part>; 4],
+    sheet: sheet::Sheet,
     failures: [(u64, u8); 4],
     pub(super) locked: bool,
     last: u64,
@@ -493,17 +501,21 @@ pub(crate) fn serve(
         kura: kura::Kura::start(raw(&d.port)),
         panel_tickets: Vec::new(),
         clients: clients::Clients::new(d.generation, d.owner.uid)?,
-        parts: Vec::new(),
+        parts: Default::default(),
+        sheet: sheet::Sheet::new(),
         failures: Default::default(),
         locked: false,
         last: 0,
         controller: None,
     });
-    for c in Component::ALL {
+    for (index, c) in Component::ALL.into_iter().enumerate() {
+        if !d.desktop.as_ref().unwrap().sheet.at_login(c) {
+            continue;
+        }
         let part = d.start_component(c).inspect_err(|_| {
             let _ = send(login, Login::signal(Kind::Refused, c as u64));
         })?;
-        d.desktop.as_mut().unwrap().parts.push(part);
+        d.desktop.as_mut().unwrap().parts[index] = Some(part);
     }
     d.watch_issuer()?;
     send(login, Login::signal(Kind::Ready, 0))?;
@@ -639,6 +651,11 @@ impl Driver {
     pub(super) fn restart_component(&mut self, index: usize) -> Result<(), Error> {
         let desktop = self.desktop.as_mut().ok_or(Error::Invalid)?;
         let c = Component::ALL[index];
+        // This can come from a launcher that `settle_starter` has ended.
+        let ended = |p: &Part| wait_one(Handle(p._child.process()), SIG_EXITED, 0).is_ok();
+        if !desktop.parts[index].as_ref().is_some_and(ended) {
+            return Ok(());
+        }
         let now = clock_get();
         let failures = &mut desktop.failures[index];
         if now.saturating_sub(failures.0) > 60_000_000_000 {
@@ -648,23 +665,28 @@ impl Driver {
             return Err(Error::PeerClosed);
         }
         failures.1 += 1;
-        let old = desktop.parts.remove(index);
-        let _ = old._lease.release(deadline_after(1_000_000_000));
+        self.end_component(c);
+        let part = self.start_component(c)?;
+        self.desktop.as_mut().ok_or(Error::Invalid)?.parts[index] = Some(part);
+        Ok(())
+    }
+    fn end_component(&mut self, c: Component) {
+        let index = c as usize - Component::Panel as usize;
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        if let Some(old) = desktop.parts[index].take() {
+            let _ = old._lease.release(deadline_after(1_000_000_000));
+        }
         if c == Component::Launcher {
             desktop.clear_pins(true);
+            desktop.sheet.rule.launcher_gone();
             self.launcher = None;
             // Keep the ticket for settlement but never send its result to a replacement.
             if let Some((_, serial, _)) = &mut self.program_ticket {
                 *serial = 0;
             }
         }
-        let part = self.start_component(c)?;
-        self.desktop
-            .as_mut()
-            .ok_or(Error::Invalid)?
-            .parts
-            .insert(index, part);
-        Ok(())
     }
     pub(super) fn login_request(&mut self) -> Result<(), Error> {
         let mut b = [0; CAP];
@@ -752,6 +774,7 @@ impl Driver {
         desktop.locked = !desktop.locked;
         let frames = self.broker.lock(desktop.locked);
         desktop.clients.lock(desktop.locked, &self.broker)?;
+        self.tell_sheet();
         self.broadcast(frames);
         self.watch_issuer()?;
         send(
@@ -793,6 +816,9 @@ impl Desktop {
             .map_err(|_| Error::Invalid)?;
         self.notify_panel(self.pins.snapshot());
         Ok(())
+    }
+    pub(super) fn launcher_shown(&mut self, open: bool) {
+        self.sheet.rule.launcher(open);
     }
     pub(super) fn tray_width(&mut self, width: u32) {
         if self.tray_width != width {

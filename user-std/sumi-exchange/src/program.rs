@@ -526,6 +526,8 @@ fn menu_roundtrip_and_bounds() {
         Menu::Pins(1, vec!["Sumi Edit".into()]),
         Menu::Choose(1, 0, false),
         Menu::Tray(160),
+        Menu::Shown(true),
+        Menu::Shown(false),
     ] {
         let bytes = msg.encode().unwrap();
         assert_eq!(Menu::decode(&bytes), Ok(msg));
@@ -553,6 +555,8 @@ pub enum Menu {
     Pins(u64, Vec<String>),
     Choose(u64, u16, bool),
     Tray(u32),
+    /// Whether the launcher is open. It says so first once it has Super+Space, and then at each change.
+    Shown(bool),
 }
 
 impl Menu {
@@ -576,6 +580,7 @@ impl Menu {
                 b.extend(index.to_le_bytes());
                 b.push(u8::from(*remove));
             }
+            Self::Shown(open) => b.extend([3, u8::from(*open)]),
             Self::Tray(width) if *width <= 160 => {
                 b.push(4);
                 b.extend(width.to_le_bytes());
@@ -609,6 +614,7 @@ impl Menu {
                 u16::from_le_bytes(read(&mut b)?),
                 read(&mut b)? == [1],
             ),
+            [3] => Self::Shown(read(&mut b)? == [1]),
             [4] => Self::Tray(u32::from_le_bytes(read(&mut b)?)),
             _ => return Err(Error::Invalid),
         };

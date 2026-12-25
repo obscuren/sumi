@@ -8,6 +8,9 @@ publish = false
 [features]
 application-check = []
 desktop-tests = ["dep:sumi-apps"]
+# Kokoro has the right to start programs, and the launcher only stands in for it. Only
+# `cargo xtask starter-check` builds it so, until Kokoro can do that.
+kokoro-starts = []
 
 [dependencies]
 sumi-gfx = { path = "../sumi-gfx" }

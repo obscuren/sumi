@@ -644,7 +644,7 @@ fn the_driver_asks_windowd_and_tells_it_who_was_late() {
         let now = clock_get(); \
         for i in self.broker.expire(now, shown) { \
         if let Some(c) = self.children.get(&i) { self.broker.tell(now, || c.late(until)) } \
-        self.retire(i); }";
+        self.sheet_hangs(i); self.retire(i); }";
     assert!(driver.contains(step));
     assert_eq!(driver.matches("broker.expire(").count(), 1);
     // What `logind` hears of the programs comes after that.

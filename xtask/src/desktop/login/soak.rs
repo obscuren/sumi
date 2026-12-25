@@ -193,14 +193,15 @@ pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
     steps.push(frame(DRAINED));
     // Cold idle is 1721/1740 pages. Leave room for retained glyphs and
     // broker collections, well below a surviving terminal's footprint.
-    // With Kokoro in the image, x86 with the large window has 1959 here.
+    // Without Kokoro x86 had 1940 here and ARM 1896. The one that waits in its place takes about 1000 more:
+    // 2968 and 2886, the same at both locks.
     steps.extend([
         Monitor("sendkey ctrl-alt-l"),
         ExpectAtMost {
             tag: "logind",
             text: "desktop session 2 at lock uses ",
-            max: 2048,
-            warn: Some(1920),
+            max: 3072,
+            warn: Some(3008),
         },
         Expect {
             tag: "dispd",

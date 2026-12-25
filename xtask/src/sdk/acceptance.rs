@@ -11,10 +11,10 @@ pub(crate) mod open;
 mod paste;
 mod policy;
 mod profile;
-pub(super) use look::limited;
 use look::{
     BACK, FACE, INK, LETTER, RED, RING, SELECTED, behind, front, name, pixel, row, searched, text,
 };
+pub(crate) use look::{close, limited};
 use profile::boot_checks;
 
 static ENABLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -111,7 +111,7 @@ pub(super) fn build(
 
 /// Build the program `name` of `manifest` with these `options` for a check, in a folder of its own that
 /// no image is made from, and return its path.
-pub(super) fn build_with(
+pub(crate) fn build_with(
     root: &Path,
     guest: Guest,
     manifest: &Path,
@@ -133,7 +133,7 @@ pub(super) fn build_with(
 
 /// The checks of every boot, the sign-in of `shelltest` and a first terminal, in front. `capture` is
 /// for the pictures that a step waits for, and `large` is the screen of 1920x1200.
-pub(super) fn signed_in(
+pub(crate) fn signed_in(
     memory: crate::desktop_memory::Memory,
     capture: &Path,
     large: bool,
@@ -170,7 +170,7 @@ pub(super) fn signed_in(
 
 /// Boot the disk in `files` without a window and run `steps` on it. A desktop that ends fails the
 /// boot, and so does a line of `also`.
-pub(super) fn boot(
+pub(crate) fn boot(
     root: &Path,
     files: &qemu::Files,
     steps: &[qemu::Step<'_>],

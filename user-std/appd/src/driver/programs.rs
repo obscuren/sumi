@@ -99,17 +99,17 @@ impl Driver {
             return Err(Error::AccessDenied);
         }
         if buf[..n].starts_with(b"SM01") {
-            let Menu::Pins(rev, names) = Menu::decode(&buf[..n]).map_err(|_| Error::Invalid)?
-            else {
-                return Err(Error::AccessDenied);
-            };
+            let menu = Menu::decode(&buf[..n]).map_err(|_| Error::Invalid)?;
             if !l.route.launcher_owner(Owner::from(&stamp)) {
                 return Err(Error::AccessDenied);
             }
-            if !l.invalidated
-                && let Some(d) = &mut self.desktop
-            {
-                d.publish_pins(rev, names)?;
+            match (menu, &mut self.desktop) {
+                (Menu::Pins(rev, names), Some(d)) if !l.invalidated => {
+                    d.publish_pins(rev, names)?
+                }
+                (Menu::Shown(open), Some(d)) => d.launcher_shown(open),
+                (Menu::Pins(..) | Menu::Shown(_), _) => {}
+                _ => return Err(Error::AccessDenied),
             }
             l.arm(raw(&self.port))?;
             self.launcher = Some(l);
@@ -170,6 +170,8 @@ impl Driver {
             && let Some(result) = self.broker.take(id)
         {
             self.program_ticket = None;
+            let late = matches!(result, Outcome::Expired | Outcome::Uncertain);
+            self.sheet_answers(instance, late);
             if let Some(l) = &self.launcher
                 && (if serial == 0 {
                     Ok(())

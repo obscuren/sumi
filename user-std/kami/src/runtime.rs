@@ -17,6 +17,8 @@ mod draw;
 #[cfg(any(test, target_os = "sumi"))]
 mod lost;
 #[cfg(any(test, target_os = "sumi"))]
+mod sheet;
+#[cfg(any(test, target_os = "sumi"))]
 mod strip;
 #[cfg(any(test, target_os = "sumi"))]
 use sumi_window::hold::is_press;
@@ -1153,6 +1155,7 @@ mod guest {
         pub(super) describing: Describing,
         pub(super) reader: Reader,
         move_support: bool,
+        pub(super) sheet: sheet::Sheet,
     }
 
     struct Root {
@@ -1542,6 +1545,11 @@ mod guest {
                                 if work.intent == Intent::Quit {
                                     self.leave(scene, app)?
                                 }
+                                // The desktop brings it forward after the answer.
+                                if work.intent == Intent::Reopen {
+                                    self.sheet.asked();
+                                    self.sheet.turn(w)?;
+                                }
                                 activate(app, work.intent)
                             };
                             self.connection.complete(work.request, answer)?;
@@ -1613,6 +1621,7 @@ mod guest {
                         session,
                         describing: Describing::default(),
                         reader: Reader::default(),
+                        sheet: sheet::Sheet::new(std::env::var_os("SUMI_SHEET").is_some()),
                     };
                     if let Some(desktop) = &broker.clipboard.desktop {
                         // Without it nobody asks, and all else works.
@@ -1766,7 +1775,15 @@ fn run(
         if let Some(c) = &config
             && !broker.as_ref().is_some_and(|b| b.waiting_document)
         {
-            if let Err(error) = draw::draw(w, &mut scene, c, active, &mut redraw, &mut text) {
+            let may = match &mut broker {
+                Some(b) => b.sheet.turn(w),
+                None => Ok(true),
+            };
+            let drawn = may.and_then(|may| match may {
+                true => draw::draw(w, &mut scene, c, active, &mut redraw, &mut text),
+                false => Ok(()),
+            });
+            if let Err(error) = drawn {
                 // A failed channel write can report PeerClosed before
                 // the next receive marks the window disconnected.
                 let peer_closed = matches!(error, Error::Platform(PEER_CLOSED));
@@ -1837,13 +1854,21 @@ fn run(
                 app.configured(&c);
                 if config.is_none()
                     && let Some(broker) = &mut broker
+                    && broker.sheet.ready_at_once()
                 {
                     broker.register(&app)?;
                 }
                 config = Some(c);
                 redraw = true
             }
-            Ok(Wire::FrameDone(_)) => app.opened(),
+            Ok(Wire::FrameDone(_)) => {
+                app.opened();
+                if let Some(broker) = &mut broker
+                    && broker.sheet.drawn()
+                {
+                    broker.register(&app)?;
+                }
+            }
             Ok(Wire::Redraw | Wire::Discarded(_)) => redraw = true,
             Ok(Wire::Focus(f)) => {
                 active = f.focused;

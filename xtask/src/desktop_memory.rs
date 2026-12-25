@@ -84,7 +84,14 @@ mod tests {
             .split_once("desktop_memory::select(guest)?;")
             .unwrap();
         let (_, list) = before.rsplit_once("matches!(").unwrap();
-        for name in ["applications", "editor", "elements", "kokoro", "open"] {
+        for name in [
+            "applications",
+            "editor",
+            "elements",
+            "kokoro",
+            "open",
+            "starter",
+        ] {
             assert!(list.contains(&format!("\"{name}-check\"")), "{name}");
         }
     }

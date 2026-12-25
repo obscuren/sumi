@@ -19,7 +19,7 @@ use sumi_proto::{
         starting::{self, Shown},
     },
 };
-use sumi_rt::{Error, Handle, call, ns};
+use sumi_rt::{Error, Handle, SIG_PEER_CLOSED, call, ns, wait_async, wait_one};
 
 pub struct Lease {
     connection: OwnedHandle,
@@ -42,7 +42,7 @@ fn request(
     if header.ordinal != op
         || header.status != OK
         || header.flags != 0
-        || endpoint.is_some() != (op == TAKE)
+        || endpoint.is_some() != matches!(op, TAKE | TAKE_SHEET)
         || info.stamp.pid == 0
     {
         return Err(Error::AccessDenied);
@@ -64,9 +64,7 @@ impl Lease {
         until: u64,
     ) -> Result<Self, Error> {
         use std::os::sumi::handle::IntoRawHandle;
-        use sumi_rt::{
-            MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write, wait_one,
-        };
+        use sumi_rt::{MsgInfo, SIG_READABLE, channel_read, channel_write};
         let receive = |h, bytes: &mut [u8], n| -> Result<_, Error> {
             wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, until)?;
             let mut info = MsgInfo::default();
@@ -136,12 +134,19 @@ impl Lease {
     }
 
     pub fn reserve(view: Handle, until: u64) -> Result<(Self, OwnedHandle), Error> {
+        Self::take(view, TAKE, until)
+    }
+    /// The place of the sheet, of which there is one. Its program can still be an ordinary window.
+    pub fn sheet(view: Handle, until: u64) -> Result<(Self, OwnedHandle), Error> {
+        Self::take(view, TAKE_SHEET, until)
+    }
+    fn take(view: Handle, op: u32, until: u64) -> Result<(Self, OwnedHandle), Error> {
         let (conn, node) = ns::open_wait(view, PATH, 0, until).map_err(|_| Error::AccessDenied)?;
         let connection = own(conn);
         if node != kind::SERVICE {
             return Err(Error::Invalid);
         }
-        let (binding, server, endpoint) = request(conn, TAKE, Binding::default(), until)?;
+        let (binding, server, endpoint) = request(conn, op, Binding::default(), until)?;
         if binding.launch == 0 || binding.generation == 0 || binding.pid != 0 || binding.app != 0 {
             return Err(Error::Invalid);
         }
@@ -249,6 +254,18 @@ impl Lease {
     pub fn scope(&self, rights: u16, until: u64) -> Result<(), Error> {
         let mut req = scope(self.binding, rights).map_err(|_| Error::Invalid)?;
         self.update(&mut req, SCOPE, until)
+    }
+    /// Says that the screen is locked, or not any more. Only for the place of the sheet, which stays
+    /// closed while it is.
+    pub fn locked(&self, on: bool, until: u64) -> Result<(), Error> {
+        self.update(&mut locked(self.binding, on), LOCKED, until)
+    }
+    /// `windowd` closes the connection when it takes the place back.
+    pub fn watch(&self, port: Handle, key: u64) -> Result<(), Error> {
+        wait_async(raw(&self.connection), SIG_PEER_CLOSED, port, key)
+    }
+    pub fn lost(&self) -> bool {
+        wait_one(raw(&self.connection), SIG_PEER_CLOSED, 0).is_ok()
     }
     pub fn identity(&self) -> (u64, u64) {
         (self.binding.generation, self.binding.launch)

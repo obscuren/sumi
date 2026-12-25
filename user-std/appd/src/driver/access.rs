@@ -310,6 +310,7 @@ impl Driver {
                 bookmark,
                 previous: bookmark.and_then(|_| placement.and_then(|p| p.document)),
                 placement: placement.map(|p| p.placement),
+                ..Default::default()
             },
         )?;
         child.scratch = Some(scratch);

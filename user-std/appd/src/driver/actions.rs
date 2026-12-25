@@ -41,7 +41,8 @@ fn check_file(f: &OwnedHandle) -> Result<(), Error> {
 impl Driver {
     /// The running app after the one with the number `last`, or `Stale`.
     pub(super) fn list_running(&self, h: Handle, serial: u64, last: u64) -> Result<(), Error> {
-        let copies = self.copies().map(|c| (c.0.serial, c));
+        let copies = self.copies().filter(|c| !self.sheet_waits(c.0));
+        let copies = copies.map(|c| (c.0.serial, c));
         let Some((target, p, ready, entry)) = appd::programs::next(copies, last) else {
             return Self::answer_to(h, serial, 0, Code::Stale);
         };

@@ -15,6 +15,9 @@ const SHOWS: &str = "Kokoro shows: ";
 /// Tells the server of the model what the window shows, each time that this is something else. A sealed
 /// app has no log, no file and no action, only its window and the model service.
 ///
+/// Nothing is told before somebody opens Kokoro: it starts with the desktop, when that server can still
+/// be starting too.
+///
 /// If one message does not arrive, there are no more. So the check cannot pass with one missing.
 #[derive(Default)]
 pub struct Told {
@@ -22,6 +25,7 @@ pub struct Told {
     last: RefCell<String>,
     waiting: RefCell<VecDeque<String>>,
     failed: Cell<bool>,
+    opened: Cell<bool>,
 }
 
 impl Told {
@@ -32,9 +36,13 @@ impl Told {
         }
     }
 
+    pub fn in_front(&self) {
+        self.opened.set(true);
+    }
+
     /// Call this before every picture. Whether something is to be sent.
     pub fn shows(&self, shown: &str) -> bool {
-        if self.failed.get() {
+        if self.failed.get() || !self.opened.get() {
             return false;
         }
         if *self.last.borrow() != shown {
@@ -107,6 +115,8 @@ mod tests {
     #[test]
     fn each_new_thing_that_is_shown_is_told_once_and_in_order() {
         let told = Told::new("Kokoro: no network service");
+        assert!(!told.shows("not open yet") && told.next().is_none());
+        told.in_front();
         assert!(told.shows("a | b"));
         assert!(told.shows("a | b"));
         assert!(told.shows("a | cannot\nsee"));

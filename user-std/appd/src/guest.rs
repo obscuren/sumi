@@ -130,11 +130,13 @@ pub struct Interactive {
     pub previous: Option<[u8; 32]>,
     pub clipboard: Option<OwnedHandle>,
     pub placement: Option<appd::checkpoint::Placement>,
+    /// The place of the sheet, and not one of an ordinary window.
+    pub sheet: bool,
 }
 /// What a sealed app gets besides its view.
 pub enum With {
     Shell(Terminal),
-    Window { clipboard: OwnedHandle },
+    Window { clipboard: OwnedHandle, sheet: bool },
 }
 impl ChildJob {
     /// The sealed app that this was started from, and with it its rights.
@@ -154,9 +156,12 @@ impl ChildJob {
         let (app, program) = ready.into_parts();
         let (terminal, extras) = match with {
             With::Shell(t) if app.rights.shell => (Some(t), Interactive::default()),
-            With::Window { clipboard } if !app.rights.shell => {
+            With::Window { clipboard, sheet }
+                if !app.rights.shell && (app.rights.sheet || !sheet) =>
+            {
                 let extras = Interactive {
                     clipboard: Some(clipboard),
+                    sheet,
                     ..Default::default()
                 };
                 (None, extras)
@@ -318,6 +323,7 @@ impl ChildJob {
             && broker
                 .running()
                 .filter(|(id, _, _)| id.serial <= ticket.instance.serial)
+                .filter(|(id, _, _)| Some(*id) != broker.sheet)
                 .count()
                 > APPLICATIONS
         {
@@ -326,7 +332,12 @@ impl ChildJob {
         let until = sumi_rt::deadline_after(appd::STARTUP);
         let (mut lease, window) = match window_view {
             Some((view, _)) => {
-                let (lease, endpoint) = Lease::reserve(view, until)?;
+                let take = if extras.sheet {
+                    Lease::sheet
+                } else {
+                    Lease::reserve
+                };
+                let (lease, endpoint) = take(view, until)?;
                 (Some(lease), Some(endpoint))
             }
             None => (None, None),
@@ -373,6 +384,9 @@ impl ChildJob {
             if let Some(bytes) = key {
                 cmd.env(name, blake3::Hash::from(bytes).to_hex().as_str());
             }
+        }
+        if extras.sheet {
+            cmd.env("SUMI_SHEET", "1");
         }
         if let Some(end) = extras.clipboard {
             cmd.handle("clipboard", end);
@@ -499,6 +513,15 @@ impl ChildJob {
         }
     }
 
+    /// Whether the program still runs, also a moment after its channels are closed.
+    pub fn alive(&self) -> bool {
+        let soon = sumi_rt::deadline_after(100_000_000);
+        wait_one(Handle(self.child.process()), SIG_EXITED, soon).is_err()
+    }
+    /// The place of its window. Only the lease of the sheet is asked for more than others.
+    pub fn place(&self) -> Result<&Lease, Error> {
+        self._lease.as_ref().ok_or(Error::AccessDenied)
+    }
     pub fn wait_end(&self, until: u64) {
         let _ = wait_one(Handle(self.child.process()), SIG_EXITED, until);
     }

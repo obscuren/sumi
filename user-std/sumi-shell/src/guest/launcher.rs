@@ -140,6 +140,7 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
     let relay = std::env::var("SUMI_PIN_RELAY").as_deref() == Ok("1");
     let mut revision = 0u64;
     let mut snapshot = Vec::new();
+    let mut told = None;
     link.arm(port.0)?;
     link.request(Message::Scan(link.serial.saturating_add(1)))?;
     loop {
@@ -353,6 +354,13 @@ pub fn launcher(startup: Handle, mut report: impl FnMut(LaunchEvent) -> Result<(
             bound = w.tried(r)?;
             if bound {
                 report(LaunchEvent::Ready)?;
+            }
+        }
+        if relay && bound && told != Some(showing) {
+            let packet = sumi_exchange::program::Menu::Shown(showing).encode();
+            // If there is no room for it, the next turn says it.
+            if channel_write(startup, &packet.map_err(|_| BAD_MESSAGE)?, &[]).is_ok() {
+                told = Some(showing);
             }
         }
         if !armed {

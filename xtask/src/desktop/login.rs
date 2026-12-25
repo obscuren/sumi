@@ -2,6 +2,7 @@
 use super::*;
 mod reopen;
 mod soak;
+pub(crate) mod starter;
 mod strip;
 
 /// After a paste that brought nothing, a key counts only this many milliseconds later. The desktop can

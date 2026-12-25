@@ -94,6 +94,10 @@ impl Driver {
     pub(super) fn end_request(&mut self) -> Result<bool, Error> {
         let c = self.ending.as_mut().ok_or(Error::Invalid)?;
         let q = c.receive(raw(&self.port))?;
+        if matches!(q.kind, Kind::Logout | Kind::Shutdown) {
+            self.put_sheet_away();
+        }
+        let c = self.ending.as_mut().ok_or(Error::Invalid)?;
         let refused = Frame::request(q.serial, Kind::Refused, q.attempt);
         let decision = match q.kind {
             Kind::Logout | Kind::Shutdown => {

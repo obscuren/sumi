@@ -166,12 +166,12 @@ memory, on the screen of 1280x800. It adds:
   server`. So `/tmp/asked` shows what Kokoro sent, and that it sent nothing else. `/tmp` is empty at each
   start.
 - **A Kokoro that looks for the network.** The sealed one of this boot image alone has the feature
-  `guest-check`: once, before its window opens, it tries to connect to `llmfake`. The title says what came
+  `guest-check`: once, when it starts with the desktop, it tries to connect to `llmfake`. The title says what came
   of it: `no network service` if the program has no network in its view, which is right, or `connected`,
   `refused` or `no answer`. xtask refuses to put such a Kokoro into any other image
   (`the_shipped_kokoro_has_no_guest_check`).
 - **What Kokoro shows, in `/tmp/asked/shown`.** That Kokoro also sends its title, the model, the labels and the
-  notice to `llmfake`, in one line and each time that one of them changes. The message begins with `Kokoro shows: `.
+  notice to `llmfake`, in one line and each time that one of them changes, from the first time that Kokoro is in front. The message begins with `Kokoro shows: `.
   `llmfake` adds it to this file and gives it no number, so it is not among the questions. A real question of
   Kokoro has more than one line and is never taken for this. A sealed app has no other way to tell a check
   something: it has no log and no file, and it [cannot export an action](../../invariants.md) (D7j).

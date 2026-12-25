@@ -241,6 +241,7 @@ impl Driver {
         if let Some(d) = &mut self.desktop {
             d.clients.retire(i);
         }
+        self.sheet_ended(i);
         self.inbox.retire(i);
         self.tray.retire(i);
         self.actions.exports.remove(&i);
@@ -260,6 +261,7 @@ impl Driver {
             }
             // Session has recorded Expired or Uncertain already. Release
             // the same platform resources as any other departing instance.
+            self.sheet_hangs(i);
             self.retire(i);
         }
         self.advance_all();
@@ -322,6 +324,7 @@ impl Driver {
             if self.sdk_progress()? {
                 return Ok(());
             }
+            self.settle_starter();
             self.report_progress()?;
             if self
                 .access

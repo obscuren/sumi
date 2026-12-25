@@ -89,7 +89,7 @@ pub(super) fn searched<'a>(capture: &'a Path, word: &str) -> Step<'a> {
 ///
 /// The menu is 202x184 and in the middle above the panel, which is 30 high. The point is beside its
 /// heading. For a window at a side of the screen the menu has one row more.
-pub(super) fn close(capture: &Path, size: (usize, usize)) -> [Step<'_>; 5] {
+pub(crate) fn close(capture: &Path, size: (usize, usize)) -> [Step<'_>; 5] {
     menu(capture, size, Monitor("sendkey c"))
 }
 /// Takes the window in front away from its program, as `close` closes it.
@@ -143,7 +143,7 @@ fn waits(step: &Step<'_>) -> bool {
 }
 /// Gives each step that waits a limit, unless it has one. No limit is longer than [`STEP`], so a step
 /// that never comes ends the boot long before the limit of the whole does.
-pub(in crate::sdk) fn limited(steps: Vec<Step<'_>>) -> Vec<Step<'_>> {
+pub(crate) fn limited(steps: Vec<Step<'_>>) -> Vec<Step<'_>> {
     let mut out: Vec<Step<'_>> = Vec::with_capacity(2 * steps.len());
     for step in steps {
         if let Within(limit) = step {
