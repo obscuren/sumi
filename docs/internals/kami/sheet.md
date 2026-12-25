@@ -5,7 +5,7 @@ audience: internals
 subsystem: kami
 topic: sheet
 status: current
-verified_at: "80af26b8fc25e0d0ad1793c860982285e0e414fc"
+verified_at: "b5f11071fffbee8df3134e4118677a569ee3cae5"
 order: 40
 sources:
   - user-std/kami/src/runtime/sheet.rs
