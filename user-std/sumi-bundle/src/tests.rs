@@ -307,8 +307,8 @@ fn essential_unknown_blocks_launch_optional_unknown_stays_unavailable() {
 mod runtime;
 
 #[test]
-fn registry_fits_both_catalogue_roots_and_the_boot_record_at_once() {
-    use crate::installation::Registry;
+fn registry_fits_both_catalogue_roots_and_the_apps_of_the_system_at_once() {
+    use crate::installation::{Registry, SYSTEM_APPS};
     let mut entry = notes();
     let code = CodeSet::verify(&entry, [("bin/notes".into(), elf(1))]).unwrap();
     let mut registry = Registry::new(1, [9; 32]).unwrap();
@@ -316,6 +316,10 @@ fn registry_fits_both_catalogue_roots_and_the_boot_record_at_once() {
     let (boot, _) = registry.install(&entry, &code).unwrap();
     let mut other = Registry::new(2, [9; 32]).unwrap();
     assert_ne!(other.install(&entry, &code).unwrap().0, boot);
+    for i in 1..SYSTEM_APPS {
+        entry.location = Location::new(System, &format!("Boot{i}.app")).unwrap();
+        assert!(registry.install(&entry, &code).unwrap().1.is_none());
+    }
     for origin in [System, Home] {
         for i in 0..MAX_ENTRIES {
             entry.location = Location::new(origin, &format!("App{i}.app")).unwrap();

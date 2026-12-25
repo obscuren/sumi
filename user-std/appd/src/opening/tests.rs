@@ -152,7 +152,8 @@ struct Desktop {
     dir: PathBuf,
     scans: Scans,
     workers: Workers,
-    terminal: Option<Entry>,
+    /// The apps of the system that the boot image has.
+    sealed: Vec<Entry>,
     wake: Sender<()>,
     woken: Receiver<()>,
 }
@@ -161,20 +162,23 @@ impl Drop for Desktop {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
+fn sealed(name: &str) -> Entry {
+    let at = Location::new(System, &format!("{name}.app")).unwrap();
+    Entry::parse(at, manifest(name, "").as_bytes()).unwrap()
+}
 fn desktop() -> Desktop {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("sumi-opening-{}-{n}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let (wake, woken) = channel();
-    let suzuri = Location::new(System, "Suzuri.app").unwrap();
     Desktop {
         dir,
         wake,
         woken,
         scans: Default::default(),
         workers: Default::default(),
-        terminal: Some(Entry::parse(suzuri, manifest("Suzuri", "").as_bytes()).unwrap()),
+        sealed: vec![sealed("Suzuri")],
     }
 }
 const FILE: Request = Request::File {
@@ -252,7 +256,7 @@ impl Desktop {
     fn next(&mut self, o: &Opening<Fake>, now: u64, allowed: bool) -> Next<Fake> {
         let desk = Desk {
             scans: &mut self.scans,
-            terminal: self.terminal.as_ref(),
+            sealed: &self.sealed.iter().collect::<Vec<_>>(),
             dir: &self.dir,
             uid: 7,
         };
@@ -1124,7 +1128,7 @@ fn an_app_in_both_folders_needs_its_folder() {
 #[test]
 fn the_terminal_can_be_started_and_opens_no_file() {
     let mut d = desktop();
-    let terminal = d.terminal.as_ref().unwrap().location.clone();
+    let terminal = d.sealed[0].location.clone();
     let (chosen, f) = started(d.ask(&start("Suzuri.app"), &[]));
     assert!(chosen.at == terminal && f.is_none());
     let q = file("a.txt", Some("Suzuri.app"), None, Keep::No);
@@ -1134,6 +1138,41 @@ fn the_terminal_can_be_started_and_opens_no_file() {
     let fake: Bundle = (Home, "Suzuri.app", "Fake", "");
     let a = d.done(&start("Suzuri.app"), &[fake]);
     assert!(matches!(a, Answer::Ambiguous(_)), "{a:?}");
+}
+#[test]
+fn a_sealed_app_is_never_the_one_in_the_applications_folder() {
+    const TEXT: &str = "[files]\naccepts=[\"text/plain\"]";
+    let there: Bundle = (System, "Kokoro.app", "Fake", TEXT);
+    let mine: Bundle = (Home, "Kokoro.app", "Mine", TEXT);
+    let from = |origin| Request::Start {
+        serial: 1,
+        app: App {
+            origin,
+            directory: "Kokoro.app",
+        },
+    };
+    let mut d = desktop();
+    // The boot image does not have it. Its place stays empty.
+    for list in [&[][..], &[there]] {
+        for origin in [None, Some(Origin::System)] {
+            assert_eq!(d.done(&from(origin), list), Answer::Missing);
+        }
+    }
+    let a = d.done(&from(None), &[there, mine]);
+    assert!(matches!(a, Answer::Ambiguous(_)), "{a:?}");
+    // The boot image has it.
+    d.sealed.push(sealed("Kokoro"));
+    for origin in [None, Some(Origin::System)] {
+        assert_eq!(d.done(&from(origin), &[there]), opened("Kokoro"));
+    }
+    // A copy in the home folder is started if the user says so, and opens no files.
+    assert_eq!(
+        d.done(&from(Some(Origin::Home)), &[there, mine]),
+        opened("Mine")
+    );
+    let a = d.done(&FILE, &[there, mine]);
+    assert!(matches!(a, Answer::Nothing { .. }), "{a:?}");
+    assert_eq!(d.done(&FILE, &[there, mine, EDIT]), opened("Edit"));
 }
 #[test]
 fn nothing_with_the_name_of_the_terminal_is_chosen_for_a_file() {
@@ -1300,5 +1339,56 @@ fn every_end_of_a_request_has_its_answer() {
         ),
     ] {
         assert_eq!(chosen.refused(&why), expected);
+    }
+}
+
+/// The app that gets the file starts, and never says that it is ready. Whoever ran `open` waits for an
+/// answer, also if nobody comes back to the screen.
+#[test]
+fn a_file_for_an_app_that_never_comes_has_an_answer() {
+    use sumi_proto::window::starting::Shown;
+    const HOUR: u64 = 3_600_000_000_000;
+    const QUESTION: u64 = 121_000_000_000;
+    for q in [file("a.txt", None, None, Keep::No), start("Edit.app")] {
+        for asked in [false, true] {
+            for (lock, expected) in [(true, Answer::Refused), (false, Answer::Expired)] {
+                let mut d = desktop();
+                let (chosen, _) = started(d.ask(&q, &[EDIT]));
+                let mut s = Session::new(1, 7).unwrap();
+                let p = Profile {
+                    installation: [1; 32],
+                    multiple: true,
+                    document: true,
+                    background: false,
+                };
+                let to = Destination::Bundle(p, None);
+                let t = s.admit(to, chosen.intent(), 1, STARTUP, ()).unwrap();
+                let mut limit = STARTUP;
+                if asked {
+                    // The person is asked for a permission first.
+                    limit = QUESTION;
+                    s.hold(t, limit).unwrap();
+                }
+                if lock {
+                    assert!(s.lock(true).is_empty())
+                }
+                let away = Shown {
+                    time_ns: 0,
+                    now: false,
+                };
+                let mut now = 1;
+                let outcome = loop {
+                    if let Some(outcome) = s.take(t.id) {
+                        break outcome;
+                    }
+                    let next = s.deadline().unwrap();
+                    assert!(now < next && next < HOUR);
+                    now = next;
+                    s.expire(now, |_| Ok(away));
+                };
+                assert!(now <= limit, "{now}");
+                assert_eq!(chosen.answer(outcome, !lock, &d.dir, 7), expected);
+            }
+        }
     }
 }

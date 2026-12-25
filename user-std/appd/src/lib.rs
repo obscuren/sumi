@@ -19,7 +19,10 @@ pub mod opening;
 pub mod picker;
 pub mod policy;
 pub mod programs;
+pub mod reads;
 pub mod settings;
+pub mod starting;
+pub mod system;
 pub mod terminal;
 pub mod termination;
 pub mod tool;
@@ -27,8 +30,9 @@ pub mod tray;
 use std::collections::{BTreeMap, VecDeque};
 use sumi_bundle::code::Digest;
 use sumi_proto::{
-    Stamp,
+    Stamp, Status,
     app::{Event, Instance, Intent, Packet, Reply},
+    window::starting::Shown,
 };
 
 pub const MAX_PENDING: usize = 32;
@@ -97,6 +101,10 @@ struct Work<T> {
 struct Running<T> {
     profile: Profile,
     owner: Option<Owner>,
+    /// Its first limit, by the clock.
+    first: u64,
+    /// The limit without the time in which the desktop was away. It moves only
+    /// once `first` is over.
     start_by: u64,
     awaiting_first_delivery: bool,
     handlers: Option<u16>,
@@ -112,6 +120,7 @@ pub struct Session<T> {
     seq: u64,
     live: BTreeMap<Instance, Running<T>>,
     results: BTreeMap<u64, Option<Outcome>>,
+    windowd: starting::Patience,
 }
 impl<T> Session<T> {
     pub fn new(generation: u64, user: u32) -> Result<Self, Refusal> {
@@ -127,6 +136,7 @@ impl<T> Session<T> {
             seq: 0,
             live: BTreeMap::new(),
             results: BTreeMap::new(),
+            windowd: Default::default(),
         })
     }
     pub fn running(&self) -> impl Iterator<Item = (Instance, Profile, bool)> + '_ {
@@ -241,6 +251,7 @@ impl<T> Session<T> {
             if self.live.len() >= MAX_RUNNING {
                 return Err(Refusal::Busy);
             }
+            let first = now.saturating_add(STARTUP);
             let i = Instance {
                 session: self.generation,
                 serial: id,
@@ -254,7 +265,8 @@ impl<T> Session<T> {
                     profile,
                     owner: None,
                     awaiting_first_delivery: matches!(intent, Intent::Action | Intent::Documents),
-                    start_by: now.saturating_add(STARTUP),
+                    first,
+                    start_by: first,
                     handlers: None,
                     pending: VecDeque::new(),
                     sent: None,
@@ -316,10 +328,7 @@ impl<T> Session<T> {
         }
         match p.event {
             Event::Ready(mask)
-                if r.handlers.is_none()
-                    && mask & !Intent::ALL == 0
-                    && p.request == 0
-                    && now < r.start_by =>
+                if r.handlers.is_none() && mask & !Intent::ALL == 0 && p.request == 0 =>
             {
                 r.handlers = Some(mask)
             }
@@ -436,6 +445,7 @@ impl<T> Session<T> {
         // The one that started it, or the next in line if that one is gone.
         let w = r.pending.front_mut().ok_or(Refusal::Stale)?;
         w.deadline = until;
+        r.first = until;
         r.start_by = until;
         Ok(())
     }
@@ -454,15 +464,31 @@ impl<T> Session<T> {
         }
     }
     /// Return expired instances to the platform owner to close their jobs.
-    pub fn expire(&mut self, now: u64) -> Vec<Instance> {
+    /// `shown` asks `windowd` about a program that is not ready in time.
+    pub fn expire(
+        &mut self,
+        now: u64,
+        mut shown: impl FnMut(Instance) -> Result<Shown, Status>,
+    ) -> Vec<Instance> {
+        let ending = self.ending.busy();
         let mut dead = Vec::new();
         for (&i, r) in &mut self.live {
-            if r.handlers.is_none() && now >= r.start_by
-                || r.sent.is_some_and(|(_, until)| now >= until)
+            // A log-out or a shutdown waits for every program, and behind the lock
+            // nobody could answer for this one.
+            let limit = if ending { r.first } else { r.start_by };
+            let mut late = r.handlers.is_none() && now >= limit;
+            if late
+                && !ending
+                && let Some(until) = starting::longer(now, self.windowd.ask(now, || shown(i)))
             {
+                r.start_by = until;
+                late = false;
+            }
+            if late || r.sent.is_some_and(|(_, until)| now >= until) {
                 dead.push(i);
                 continue;
             }
+            let before = r.pending.len();
             r.pending.retain(|w| {
                 if w.deadline <= now {
                     self.results.insert(w.id, Some(Outcome::Expired));
@@ -471,11 +497,21 @@ impl<T> Session<T> {
                     true
                 }
             });
+            // The last request that it was started for is over, and it never answered.
+            let expired = r.pending.is_empty() && before != 0;
+            if expired && r.awaiting_first_delivery && r.handlers.is_none() {
+                dead.push(i)
+            }
         }
         for i in &dead {
             self.end(*i, Outcome::Expired)
         }
         dead
+    }
+    /// Tells `windowd` why a program goes, unless `windowd` has just been too slow
+    /// to answer. Then only the line in the log is missing.
+    pub fn tell(&mut self, now: u64, message: impl FnOnce() -> Result<(), Status>) {
+        let _ = self.windowd.ask(now, message);
     }
     pub fn deadline(&self) -> Option<u64> {
         self.live

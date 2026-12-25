@@ -1,8 +1,8 @@
 //! A shell subtree is a special grant. Bind it to a system installation
 //! selected by the login owner, never to a label or a catalogue search.
-use crate::Owner;
+use crate::{Owner, system};
 use sumi_bundle::{
-    catalogue::{Entry, Origin},
+    catalogue::{Entry, Location, Origin},
     installation::Record,
 };
 use sumi_exchange::{Error, Result, program::Message};
@@ -79,18 +79,6 @@ impl Route {
         Ok(request)
     }
 }
-pub fn verifies(entry: &Entry, expected: &Record) -> bool {
-    let m = &entry.manifest;
-    entry.location.origin == Origin::System
-        && entry.location.directory == "Suzuri.app"
-        && m.application.id == "org.sumi.suzuri"
-        && m.application.executable == "bin/suzuri"
-        && !m.lifecycle.single_instance
-        && !m.lifecycle.background
-        && expected.id == m.application.id
-        && expected.manifest == entry.source
-        && m.supported(&[]).is_ok()
-}
 #[cfg(target_os = "sumi")]
 pub fn pin(
     root: sumi_rt::Handle,
@@ -99,11 +87,14 @@ pub fn pin(
     expected: &Record,
     until: u64,
 ) -> sumi_bundle::Result<sumi_bundle::guest::Program> {
-    if !verifies(entry, expected) {
+    let app = system::terminal();
+    if !system::verifies(app, entry, expected) {
         return Err(sumi_bundle::Error::Changed);
     }
-    let code = sumi_bundle::guest::pin_static(root, entry, 4 << 20, until)?;
-    registry.launch_static(&entry.location, expected, code)
+    let code = sumi_bundle::guest::pin_static(root, entry, app.code_limit, until)?;
+    Ok(system::sealed(app, entry, expected, registry, code)?
+        .into_parts()
+        .1)
 }
 #[cfg(target_os = "sumi")]
 pub fn prepare_draft(
@@ -127,12 +118,14 @@ pub fn prepare_draft(
 
 /// The narrow launch connection contains no issuer methods. Resolve keys
 /// against this connection's last complete scan. Only the pinned system
-/// installation can select a shell profile.
+/// installation can select a shell profile, and only a sealed app its own place.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Selection {
     Session(sumi_exchange::program::SessionAction),
     Scan,
     Ordinary(crate::programs::Choice),
+    /// A sealed app that is not the terminal, by its reserved place.
+    Sealed(Location),
     Terminal(Option<String>),
     Shortcut,
 }
@@ -143,16 +136,13 @@ impl<T> crate::Session<T> {
         book: &crate::programs::Book,
         owner: Owner,
         packet: &[u8],
-        terminal: Option<(&Entry, &Record)>,
+        sealed: &[(&Entry, &Record)],
     ) -> Result<(
         u64,
         core::result::Result<Selection, sumi_proto::app::control::ResultCode>,
     )> {
         let request = route.receive(owner, packet)?;
-        Ok((
-            request.serial(),
-            self.program(route, book, request, terminal),
-        ))
+        Ok((request.serial(), self.program(route, book, request, sealed)))
     }
 
     fn program(
@@ -160,7 +150,7 @@ impl<T> crate::Session<T> {
         route: &Route,
         book: &crate::programs::Book,
         request: Message,
-        terminal: Option<(&Entry, &Record)>,
+        sealed: &[(&Entry, &Record)],
     ) -> core::result::Result<Selection, sumi_proto::app::control::ResultCode> {
         use sumi_proto::app::control::ResultCode as Code;
         if self.locked || self.committed() || route.owner.uid != self.user {
@@ -172,33 +162,40 @@ impl<T> crate::Session<T> {
         if route.last != request.serial() || request.serial() == 0 {
             return Err(Code::Stale);
         }
-        let system = terminal.filter(|(e, r)| verifies(e, r));
+        let sealed = || {
+            let app = |e, r| system::APPS.iter().find(|app| system::verifies(app, e, r));
+            sealed
+                .iter()
+                .filter_map(move |&(e, r)| Some((app(e, r)?, e, r)))
+        };
+        let terminal = sealed().any(|(app, ..)| app.rights.shell);
         match request {
             Message::Scan(_) if route.role == Role::Launcher => Ok(Selection::Scan),
             Message::Open(_, id) if route.role == Role::Launcher => {
                 let choice = book.select(id).ok_or(Code::Stale)?;
-                if let Some((e, r)) = system
-                    && choice.location == e.location
-                {
-                    return if choice.matches(e, r.code) {
+                let place = &choice.location;
+                if let Some((app, e, r)) = sealed().find(|(_, e, _)| e.location == *place) {
+                    return if !choice.matches(e, r.code) {
+                        Err(Code::Stale)
+                    } else if app.rights.shell {
                         Ok(Selection::Terminal(None))
                     } else {
-                        Err(Code::Stale)
+                        Ok(Selection::Sealed(place.clone()))
                     };
                 }
-                if choice.location.origin == Origin::System && system.is_none() {
+                if place.origin == Origin::System && !terminal || system::reserved(place) {
                     return Err(Code::Denied);
                 }
                 Ok(Selection::Ordinary(choice.clone()))
             }
-            Message::Session(_, kind) if system.is_some() && route.role == Role::Panel => {
+            Message::Session(_, kind) if terminal && route.role == Role::Panel => {
                 Ok(Selection::Session(kind))
             }
-            Message::Shortcut(_) if system.is_some() && route.role == Role::Panel => {
+            Message::Shortcut(_) if terminal && route.role == Role::Panel => {
                 Ok(Selection::Shortcut)
             }
             Message::Terminal(_, draft)
-                if system.is_some() && (draft.is_none() || route.role == Role::Launcher) =>
+                if terminal && (draft.is_none() || route.role == Role::Launcher) =>
             {
                 Ok(Selection::Terminal(draft))
             }
@@ -210,6 +207,9 @@ impl<T> crate::Session<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn verifies(entry: &Entry, record: &Record) -> bool {
+        system::verifies(system::terminal(), entry, record)
+    }
     /// Ruling R8: the network services, and beside them the model service (assistant design
     /// §4.1), the files and the two services the terminal always had.
     #[test]
@@ -231,16 +231,6 @@ mod tests {
                 "/svc/llm",
             ]
         );
-    }
-    /// The model service costs time and money and gets whatever it is asked, so of what the
-    /// desktop starts only a terminal has it, for `ask`. The other applications and the shell's
-    /// components start from an empty view, and an application's additions do not name it.
-    #[test]
-    fn only_a_terminal_gets_the_model() {
-        assert!(VIEW.contains(&"/svc/llm"));
-        // `files.rs` and `desktop.rs` make the views from these lists. They build only for Sumi, so
-        // no test here runs them.
-        assert!(ORDINARY.is_empty());
     }
     /// Assistant plan, decision 8: what is not bound is left out, so a terminal starts without it.
     #[test]
@@ -277,7 +267,6 @@ mod tests {
     #[test]
     fn label_aliases_stale_keys_and_lock_cannot_open_a_system_shell() {
         use crate::programs::Book;
-        use sumi_bundle::catalogue::Location;
         use sumi_proto::app::control::ResultCode as Code;
         let app = Entry::parse(
             Location::new(Origin::System, "Suzuri.app").unwrap(),
@@ -307,7 +296,7 @@ mod tests {
             let q = route
                 .receive(owner, &Message::Open(n, id).encode().unwrap())
                 .unwrap();
-            s.program(&route, &book, q, Some((&app, r)))
+            s.program(&route, &book, q, &[(&app, r)])
         };
         assert!(matches!(
             select(&session, 1, rows[1].id, &record),
@@ -326,7 +315,6 @@ mod tests {
 
     #[test]
     fn launcher_accepts_an_ordinary_boot_entry_without_terminal_authority() {
-        use sumi_bundle::catalogue::Location;
         let terminal = Entry::parse(
             Location::new(Origin::System, "Suzuri.app").unwrap(),
             include_bytes!("../../suzuri/Suzuri.app/app.toml"),
@@ -361,7 +349,7 @@ mod tests {
                 &book,
                 owner,
                 &Message::Open(1, row.id).encode().unwrap(),
-                Some((&terminal, &r)),
+                &[(&terminal, &r)],
             )
             .unwrap();
         let Selection::Ordinary(choice) = selection.unwrap() else {
@@ -374,7 +362,6 @@ mod tests {
     #[test]
     fn queued_launcher_requests_cannot_follow_replacements_across_a_watch_rescan() {
         use crate::programs::Book;
-        use sumi_bundle::catalogue::Location;
         use sumi_proto::app::control::ResultCode as Code;
 
         let at = Location::new(Origin::Home, "Notes.app").unwrap();
@@ -398,7 +385,7 @@ mod tests {
             let mut deliver = |book: &Book, serial, id| {
                 let packet = Message::Open(serial, id).encode().unwrap();
                 session
-                    .receive_program(&mut route, book, owner, &packet, None)
+                    .receive_program(&mut route, book, owner, &packet, &[])
                     .unwrap()
                     .1
             };
@@ -461,7 +448,6 @@ mod tests {
     }
     #[test]
     fn a_home_copy_or_changed_manifest_cannot_receive_a_shell() {
-        use sumi_bundle::catalogue::Location;
         let mut e = Entry::parse(
             Location::new(Origin::System, "Suzuri.app").unwrap(),
             include_bytes!("../../suzuri/Suzuri.app/app.toml"),

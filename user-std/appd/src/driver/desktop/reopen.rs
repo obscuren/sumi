@@ -50,7 +50,10 @@ impl Driver {
                     continue;
                 };
                 count += 1;
-                if next.record(&d.record, count as u64, p, None).is_err() {
+                if next
+                    .record(d.terminal().record(), count as u64, p, None)
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -118,7 +121,7 @@ impl Driver {
         let Ok(Some(mut snapshot)) = Snapshot::load(&self.access.dir, self.owner.uid) else {
             return;
         };
-        let record = d.record.clone();
+        let record = d.terminal().record().clone();
         let mut pending = Vec::new();
         let limit = slots();
         for role in 1..=limit as u64 {

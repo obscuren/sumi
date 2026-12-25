@@ -4,20 +4,25 @@
 use super::*;
 use appd::admission::shell::{Event, Listener};
 use appd::exchange::{PRESS_NS, Pending};
+use appd::reads::{self, FRONT_NS, Reads, Told};
 use sumi_exchange::{
-    Peer,
+    Error as Unreadable, Peer,
     transfer::{Format, Gesture, Operation, Payload, Session, Slot},
-    wire::{Message as Clip, channel},
+    wire::{Message as Clip, ReadError, channel},
 };
-use sumi_proto::window::admission::Purpose;
+use sumi_proto::{
+    Status,
+    window::{
+        admission::{Evidence, Purpose},
+        listing::Row,
+    },
+};
 
 mod drag;
 struct Client {
     peer: Peer,
     terminal: bool,
     move_support: bool,
-    /// It answers when it is asked what is in one of its windows.
-    describes: bool,
     direct: Option<Listener>,
     exchange: OwnedHandle,
     port: Handle,
@@ -36,6 +41,61 @@ impl Client {
         channel::send(raw(&self.exchange), &m).map_err(|_| Error::PeerClosed)
     }
 }
+/// What a message is to be taken with.
+pub(super) struct Desk<'a> {
+    /// The screen is locked, or the session is about to end.
+    pub protected: bool,
+    /// The name of a running app, from its manifest.
+    pub name: &'a dyn Fn(Instance) -> Option<String>,
+    /// Nothing from `logind` waits that could be a lock.
+    pub calm: &'a dyn Fn() -> bool,
+}
+fn peer(child: &ChildJob) -> Peer {
+    Peer {
+        session: child.instance.session,
+        uid: child.owner.uid,
+        app: child.owner.app,
+        pid: child.owner.pid,
+    }
+}
+/// What `reads` cannot know. All decisions are there, where the tests are.
+struct Outside<'a> {
+    clients: &'a BTreeMap<Instance, Client>,
+    /// The app that sent the message.
+    child: &'a ChildJob,
+    children: &'a BTreeMap<Instance, ChildJob>,
+    desk: &'a Desk<'a>,
+}
+impl reads::Outside for Outside<'_> {
+    fn apps(&self) -> Vec<reads::App> {
+        let app = |(i, child): (&Instance, &ChildJob)| reads::App {
+            peer: peer(child),
+            name: (self.desk.name)(*i),
+            windows: child.surfaces().collect(),
+        };
+        self.children.iter().map(app).collect()
+    }
+    fn windows(&self) -> Result<Vec<Row>, Status> {
+        self.child.windows(deadline_after(FRONT_NS))
+    }
+    fn active(&self, reader: Peer) -> bool {
+        let active = Evidence {
+            purpose: Purpose::Active,
+            epoch: 0,
+            serial: 0,
+        };
+        let its = self.clients.iter().find(|(_, c)| c.peer == reader);
+        let child = its.and_then(|(i, _)| self.children.get(i));
+        let until = deadline_after(FRONT_NS);
+        child.is_some_and(|child| child.exchange(active, until).is_ok())
+    }
+    fn calm(&self) -> bool {
+        (self.desk.calm)()
+    }
+    fn now(&self) -> u64 {
+        clock_get()
+    }
+}
 pub(in crate::driver) struct Clients {
     clients: BTreeMap<Instance, Client>,
     transfers: Session,
@@ -43,6 +103,7 @@ pub(in crate::driver) struct Clients {
     primary: bool,
     selection: Option<(Peer, u64)>,
     pending: Option<Pending>,
+    reads: Reads,
 }
 impl Clients {
     pub(super) fn terminals(&self) -> impl Iterator<Item = Instance> + '_ {
@@ -58,6 +119,7 @@ impl Clients {
             selection: None,
             transfers: Session::new(session, user).map_err(|_| Error::Invalid)?,
             pending: None,
+            reads: Reads::default(),
         })
     }
     pub(super) fn primary(&mut self, enabled: bool) {
@@ -115,17 +177,10 @@ impl Clients {
             return Err(Error::Invalid);
         }
         let base = CLIENTS | (i.serial << 32);
-        let peer = Peer {
-            session: i.session,
-            uid: child.owner.uid,
-            app: child.owner.app,
-            pid: child.owner.pid,
-        };
         let c = Client {
-            peer,
+            peer: peer(child),
             terminal: direct.is_some(),
             move_support: false,
-            describes: false,
             direct,
             exchange,
             port,
@@ -195,12 +250,15 @@ impl Clients {
                 self.selection = None;
             }
             self.transfers.disconnect(c.peer);
+            let told = self.reads.left(c.peer, ReadError::Gone);
+            self.tell(told);
         }
     }
     pub(in crate::driver) fn deadline(&self) -> u64 {
         self.pending
             .map_or(WAIT_FOREVER, |p| p.until)
             .min(self.drag.map_or(WAIT_FOREVER, |d| d.until))
+            .min(self.reads.deadline())
     }
     pub(in crate::driver) fn expire(&mut self) {
         if self.drag.is_some_and(|d| d.until <= clock_get()) {
@@ -210,6 +268,13 @@ impl Clients {
             self.cancel()
         }
         self.transfers.expire(clock_get());
+        let told = self.reads.expire(clock_get());
+        self.tell(told);
+    }
+    /// The screen is locked, or the session ends. What was read is forgotten.
+    pub(in crate::driver) fn stop_reading(&mut self) {
+        let told = self.reads.lock();
+        self.tell(told);
     }
     pub(super) fn lock(&mut self, locked: bool, broker: &Broker) -> Result<(), Error> {
         if locked {
@@ -217,6 +282,7 @@ impl Clients {
             self.cancel();
             self.selection = None;
             self.transfers.suspend();
+            self.stop_reading();
         }
         for (&i, c) in &mut self.clients {
             if let Some(l) = &mut c.direct {
@@ -234,8 +300,9 @@ impl Clients {
         key: u64,
         broker: &Broker,
         children: &BTreeMap<Instance, ChildJob>,
-        protected: bool,
+        desk: Desk<'_>,
     ) -> Option<Instance> {
+        let protected = desk.protected;
         let (&i, c) = self
             .clients
             .iter_mut()
@@ -256,6 +323,12 @@ impl Clients {
         let Ok((stamp, m)) = result else {
             // Ordinary clients may opt out by closing the endpoint.
             if !c.terminal {
+                let peer = c.peer;
+                // Not closed, but nonsense. The app goes on without this channel.
+                if result.is_err_and(|why| why != Unreadable::Unavailable) {
+                    let told = self.reads.left(peer, ReadError::Bad);
+                    self.tell(told);
+                }
                 self.retire(i);
                 return None;
             }
@@ -276,7 +349,24 @@ impl Clients {
         // The same for a description of its windows. It is said once, at the start, so this comes before
         // the branch below: an app that starts while the screen is locked can be read later too.
         if m == Clip::Describes {
-            c.describes = true;
+            self.reads.describes(peer);
+            return None;
+        }
+        let terminal = c.terminal;
+        if protected {
+            self.stop_reading();
+        }
+        // No answer waits for an app, and a program that takes no more messages is not ended here.
+        if reads::concerns(&m) {
+            let out = Outside {
+                clients: &self.clients,
+                child,
+                children,
+                desk: &desk,
+            };
+            let reads = &mut self.reads;
+            let told = reads.message(peer, child.system(), protected, &m, &out);
+            self.tell(told);
             return None;
         }
         if protected {
@@ -289,10 +379,17 @@ impl Clients {
             };
             return self.send(peer, reply).err().map(|_| i);
         }
-        if !c.terminal && matches!(m, Clip::Selected(_)) {
-            return c.send(Clip::Denied).err().map(|_| i);
+        if !terminal && matches!(m, Clip::Selected(_)) {
+            return self.send(peer, Clip::Denied).err().map(|_| i);
         }
         self.message(peer, child, children, m).err().map(|_| i)
+    }
+    fn tell(&mut self, told: Option<Told>) {
+        let clients = &self.clients;
+        self.reads.send(told, |to, m| {
+            let its = clients.values().find(|c| c.peer == to);
+            its.is_some_and(|c| c.send(m).is_ok())
+        })
     }
     fn message(
         &mut self,
@@ -307,7 +404,7 @@ impl Clients {
         let tagged = matches!(m, DragCopy(_) | DragMove(_));
         match m {
             Selected(v) => {
-                let q = sumi_proto::window::admission::Evidence {
+                let q = Evidence {
                     purpose: Purpose::Active,
                     epoch: 0,
                     serial: 0,
@@ -451,7 +548,7 @@ impl Clients {
                 // A slow provider can outlive the receiving window's
                 // focus or lease. Recheck before any bytes leave appd.
                 if !drop {
-                    let active = sumi_proto::window::admission::Evidence {
+                    let active = Evidence {
                         purpose: Purpose::Active,
                         epoch: 0,
                         serial: 0,

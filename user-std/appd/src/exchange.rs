@@ -181,7 +181,7 @@ mod protected_tests {
         let (_, dispatch) = text.split_once("fn dispatch(").unwrap();
         let (early, _) = dispatch.split_once("if protected {").unwrap();
         let (_, known) = early.split_once("appd::exchange::authenticate(").unwrap();
-        let taken = "if m == Clip::Describes { c.describes = true; return None; }";
+        let taken = "if m == Clip::Describes { self.reads.describes(peer); return None; }";
         let words: Vec<_> = known.split_whitespace().collect();
         assert!(words.join(" ").contains(taken));
     }

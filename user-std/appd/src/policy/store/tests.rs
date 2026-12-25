@@ -160,7 +160,10 @@ fn full_store_reclaims_only_absent_records_before_issuing_a_new_generation() {
         r.installation[..8].copy_from_slice(&(index as u64).to_le_bytes());
         r
     };
-    records.push((boot.clone(), record(1)));
+    for app in &crate::system::APPS {
+        let at = Location::new(Origin::System, app.directory).unwrap();
+        records.push((at, record(records.len())));
+    }
     let mut list = Catalogue::default();
     let manifest = include_bytes!("../../../../sumi-bundle/fixtures/Notes.app/app.toml").as_slice();
     for origin in [Origin::System, Origin::Home] {
@@ -193,7 +196,7 @@ fn full_store_reclaims_only_absent_records_before_issuing_a_new_generation() {
     let bytes = encode(&full, &ledger).unwrap();
     let (mut current, ledger) = decode(&bytes, who.user).unwrap();
     assert_eq!(current.entries().count(), MAX_INSTALLATIONS);
-    assert_eq!(removals(&list, &current, &boot), vec![old.clone()]);
+    assert_eq!(removals(&list, &current), vec![old.clone()]);
     let mut policy = Policy::new(who.user, 1, Some(ledger));
     current.remove(old).unwrap();
     assert!(policy.reset(who, None, |l| encode(&current, l).is_ok()));
@@ -210,5 +213,5 @@ fn full_store_reclaims_only_absent_records_before_issuing_a_new_generation() {
     assert!(restored.get(old).is_none());
     assert_ne!(restored.get(&added).unwrap().installation, who.installation);
     assert_eq!(restored.get(&boot), full.get(&boot));
-    assert!(removals(&list, &restored, &boot).is_empty());
+    assert!(removals(&list, &restored).is_empty());
 }

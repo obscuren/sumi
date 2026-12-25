@@ -6,6 +6,7 @@ use crate::{
     Outcome,
     choices::Choices,
     open::{Apps, Candidate, Found, Pick, find, forget, pick, readable, remember},
+    system,
 };
 use std::path::Path;
 use sumi_bundle::{
@@ -80,8 +81,9 @@ pub struct Opening<F> {
 /// What the main loop knows when a worker is done.
 pub struct Desk<'a> {
     pub scans: &'a mut Scans,
-    /// The terminal comes with the system and is in neither folder.
-    pub terminal: Option<&'a Entry>,
+    /// The apps that come with the system and are in neither folder. Only a desktop
+    /// has any.
+    pub sealed: &'a [&'a Entry],
     /// `appd`'s private folder and the user, for the choices.
     pub dir: &'a Path,
     pub uid: u32,
@@ -147,7 +149,7 @@ impl<F> Opening<F> {
     }
     fn decide(&self, look: Look<F>, desk: Desk) -> Result<(Chosen, Option<Named<F>>), Answer> {
         let apps = &*desk.scans.finish(look.apps)?;
-        let named = |app: &(_, String)| locate(apps, desk.terminal, app.0, &app.1);
+        let named = |app: &(_, String)| locate(apps, desk.sealed, app.0, &app.1);
         let (Some(asked), Some(seen)) = (&self.asked.file, look.file) else {
             let app = self.asked.app.as_ref().ok_or(Answer::Refused)?;
             return Ok((Chosen::new(named(app)?, String::new()), None));
@@ -177,12 +179,12 @@ impl<F> Opening<F> {
             forget(&mut choices, &found);
         }
         let wanted = wanted.map(|e| &e.location);
-        // The terminal opens no files, whatever a bundle in its place says that it
-        // accepts. One with its name in the home folder could be taken for it.
-        let files = desk.terminal.map_or_else(
-            || apps.into(),
-            |t| Apps::without(apps, &t.location.directory),
-        );
+        // They open no files, whatever a bundle with such a name says that it accepts.
+        let files = if desk.sealed.is_empty() {
+            apps.into()
+        } else {
+            Apps::without(apps, system::named)
+        };
         let app = match pick(files, &choices, &meant, wanted, ask) {
             Pick::App(app) => app,
             Pick::Ask(list) => {
@@ -332,7 +334,7 @@ fn change(dir: &Path, uid: u32, how: impl FnOnce(&mut Choices)) -> Result<(), St
 /// go to the other folder without a word.
 fn locate<'a>(
     apps: &'a Catalogue,
-    terminal: Option<&'a Entry>,
+    sealed: &[&'a Entry],
     origin: Option<catalogue::Origin>,
     directory: &str,
 ) -> Result<&'a Entry, Answer> {
@@ -344,8 +346,11 @@ fn locate<'a>(
         if origin.is_some_and(|o| o != root) {
             continue;
         }
-        if let Some(terminal) = terminal.filter(|t| t.location == at) {
-            there.push((at, Ok(terminal)));
+        if let Some(app) = sealed.iter().find(|app| app.location == at) {
+            there.push((at, Ok(*app)));
+        } else if !sealed.is_empty() && system::reserved(&at) {
+            // No other one takes its name without a word.
+            there.push((at, Err(Answer::Missing)));
         } else if let Ok(app) = apps.get(&at) {
             there.push((at, usable(app)));
         } else if apps

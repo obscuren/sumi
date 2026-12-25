@@ -104,7 +104,7 @@ pub enum ReadError {
     NotNow,
     /// What the app said is no valid description.
     Bad,
-    /// Another window is being read.
+    /// Another window is being read, or too many were read just before.
     Busy,
 }
 impl ReadError {

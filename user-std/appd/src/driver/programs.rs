@@ -116,6 +116,8 @@ impl Driver {
             return Ok(());
         }
         // A home-only issuer never advertises an installed system terminal.
+        let sealed = self.desktop.iter().flat_map(|d| &d.sealed);
+        let sealed: Vec<_> = sealed.map(|s| (s.entry(), s.record())).collect();
         let (serial, selection) = self
             .broker
             .receive_program(
@@ -123,7 +125,7 @@ impl Driver {
                 &l.book,
                 Owner::from(&stamp),
                 &buf[..n],
-                self.desktop.as_ref().map(|d| (&d.entry, &d.record)),
+                &sealed,
             )
             .map_err(|_| Error::AccessDenied)?;
         match selection {
@@ -148,6 +150,10 @@ impl Driver {
             }
             Ok(Selection::Session(_) | Selection::Shortcut) => l.result(serial, 0, Code::Denied)?,
             Ok(Selection::Terminal(draft)) => match self.open_terminal(draft.as_deref()) {
+                Ok(t) => self.program_ticket = Some((t.id, serial, t.instance.serial)),
+                Err(why) => l.result(serial, 0, why)?,
+            },
+            Ok(Selection::Sealed(at)) => match self.open_sealed(&at, &Default::default()) {
                 Ok(t) => self.program_ticket = Some((t.id, serial, t.instance.serial)),
                 Err(why) => l.result(serial, 0, why)?,
             },

@@ -1,8 +1,9 @@
 //! Mutable roots are opened afresh through the authenticated session view.
-//! Only the reserved terminal ever uses Driver::root on a desktop.
+//! Only the sealed apps ever use Driver::root on a desktop.
 use super::*;
 use appd::opening::Unstarted;
 use appd::policy::{Check, Subject, store};
+use appd::system::reserved;
 use std::{io::Write, rc::Rc};
 use sumi_bundle::{catalogue::Entry, code::CodeSet, guest, guest::Program, installation::Record};
 use sumi_exchange::program::Message as Request;
@@ -110,8 +111,8 @@ impl Driver {
     /// Forget the installations that are gone from a newly read list. Every way
     /// to start an app does this first, before it can issue a new generation.
     pub(super) fn reclaim(&mut self, list: &Catalogue, until: u64) -> Result<(), Code> {
-        if let Some(d) = &self.desktop {
-            let removed = appd::programs::removals(list, &self.registry, &d.entry.location);
+        if self.desktop.is_some() {
+            let removed = appd::programs::removals(list, &self.registry);
             for at in removed {
                 if clock_get() >= until {
                     return Err(Code::Expired);
@@ -147,12 +148,17 @@ impl Driver {
     pub(super) fn icon(&self, entry: &Entry, until: u64) -> Result<(), Unstarted> {
         self.bundle(entry, until, |root| guest::icon(root, entry, until))
     }
+    /// Every start from a folder of apps gets its code here, so none is for the place of
+    /// a sealed app.
     fn bundle<T>(
         &self,
         entry: &Entry,
         until: u64,
         read: impl FnOnce(Handle) -> sumi_bundle::Result<T>,
     ) -> Result<T, Unstarted> {
+        if self.desktop.is_some() && reserved(&entry.location) {
+            return Err(Unstarted::Submit(Code::Denied));
+        }
         let root = self.applications(entry.location.origin, until);
         let root = root.map_err(Unstarted::Submit)?;
         read(root.as_ref().map(raw).unwrap_or(self.root)).map_err(Unstarted::Code)
@@ -268,11 +274,7 @@ impl Driver {
         let mut invalid = Vec::new();
         for origin in [Origin::System, Origin::Home] {
             for e in list.list(origin) {
-                if self
-                    .desktop
-                    .as_ref()
-                    .is_some_and(|d| d.entry.location == e.location)
-                {
+                if self.desktop.is_some() && reserved(&e.location) {
                     continue;
                 }
                 if self.desktop.is_some() && self.access.policy.list().is_none() {
@@ -319,7 +321,7 @@ impl Driver {
             }
             for (name, _) in list.rejected(origin) {
                 if let Ok(at) = Location::new(origin, name)
-                    && self.desktop.as_ref().is_none_or(|d| d.entry.location != at)
+                    && (self.desktop.is_none() || !reserved(&at))
                 {
                     self.unavailable(&at);
                     invalid.push((at, "Check app.toml"));
@@ -330,10 +332,7 @@ impl Driver {
             return Err(Code::Expired);
         }
         if let Some(d) = &self.desktop {
-            rows.insert(
-                0,
-                (&d.entry, Some(d.record.code), Some(d.record.installation)),
-            );
+            rows.splice(0..0, appd::system::rows(&d.sealed));
         }
         #[cfg(feature = "application-check")]
         if self.desktop.is_some() {

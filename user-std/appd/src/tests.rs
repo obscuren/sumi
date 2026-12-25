@@ -27,6 +27,14 @@ fn accept(s: &mut Session<u64>, i: Instance, e: Event, id: u64) -> Result<(), Re
         3,
     )
 }
+/// With the desktop on the screen all the time.
+fn expire<T>(s: &mut Session<T>, now: u64) -> Vec<Instance> {
+    let shown = Shown {
+        time_ns: now,
+        now: true,
+    };
+    s.expire(now, |_| Ok(shown))
+}
 fn ready(s: &mut Session<u64>, i: Instance) {
     s.bind(i, Owner::from(&stamp())).unwrap();
     accept(s, i, Event::Ready(Intent::ALL), 0).unwrap()
@@ -41,7 +49,7 @@ fn protected_review_extends_only_the_launch_deadline() {
     let b = ask(&mut s, Intent::Launch, 1);
     s.hold(a, 2 * STARTUP).unwrap();
     assert_eq!(s.hold(b, 3 * STARTUP), Err(Refusal::Denied));
-    assert!(s.expire(STARTUP + 1).is_empty());
+    assert!(expire(&mut s, STARTUP + 1).is_empty());
     assert_eq!(s.take(b.id), Some(Outcome::Expired));
     assert_eq!(s.deadline(), Some(2 * STARTUP));
     s.reject(a.instance, Outcome::Denied);
@@ -63,7 +71,7 @@ fn waiting_only_on_real_deadlines_does_not_poll_idle_apps() {
     assert_eq!(s.deadline(), Some(7));
     ready(&mut s, t.instance);
     s.next(t.instance, 3).unwrap();
-    assert!(s.expire(7).is_empty());
+    assert!(expire(&mut s, 7).is_empty());
     assert_eq!(s.take(b.id), Some(Outcome::Expired));
     assert_eq!(s.deadline(), Some(STARTUP + 30));
     accept(&mut s, t.instance, Event::Complete(Reply::Handled), t.id).unwrap();
@@ -316,7 +324,7 @@ fn allow_still_works_for_the_caller_that_stays() {
             assert!(s.abandoned_starts().next().is_none());
             // The user takes longer than a caller would wait for a start.
             let now = 3 * STARTUP;
-            assert!(s.expire(now).is_empty());
+            assert!(expire(&mut s, now).is_empty());
             assert_eq!(s.take(stays.id), None);
             s.hold(a, now + STARTUP).unwrap();
             assert_eq!(s.deadline(), Some(now + STARTUP));
@@ -390,7 +398,7 @@ fn late_completion_cannot_answer_for_replacement() {
     ready(&mut s, c.instance);
     assert!(accept(&mut s, a.instance, Event::Complete(Reply::Handled), a.id).is_err());
     assert_eq!(s.next(c.instance, 4).unwrap().1, 3);
-    assert_eq!(s.expire(100), [c.instance]);
+    assert_eq!(expire(&mut s, 100), [c.instance]);
     assert_eq!(s.take(c.id), Some(Outcome::Uncertain));
 }
 #[test]
@@ -414,7 +422,7 @@ fn full_queue_preserves_ownership_lock_cancels_and_timeout_reaps() {
     assert_eq!(s.take(a.id + 1), Some(Outcome::Cancelled));
     assert!(s.lock(false).is_empty());
     let b = ask(&mut s, Intent::Launch, 4);
-    assert_eq!(s.expire(STARTUP + 1), [a.instance]);
+    assert_eq!(expire(&mut s, STARTUP + 1), [a.instance]);
     assert_eq!(s.take(b.id), Some(Outcome::Expired));
 }
 #[test]
@@ -584,7 +592,7 @@ fn shared_admission_respects_lock_targets_and_failed_starts() {
     assert_eq!(s.take(b.id), Some(Outcome::Uncertain));
     assert_eq!(s.take(target.id), Some(Outcome::Lost));
     let failed = start(&mut s).unwrap();
-    assert_eq!(s.expire(STARTUP + 2), vec![failed.instance]);
+    assert_eq!(expire(&mut s, STARTUP + 2), vec![failed.instance]);
     assert_eq!(s.take(failed.id), Some(Outcome::Expired));
     assert!(s.lock(true).is_empty());
     assert_eq!(start(&mut s), Err(Code::Denied));
@@ -879,7 +887,7 @@ fn a_running_old_app_refuses_a_file_and_goes_on() {
     assert_eq!(s.take(reopen.id), Some(Outcome::Replied(Reply::Handled)));
     assert_eq!(s.running().collect::<Vec<_>>(), [(i, profile(), true)]);
     assert!(s.abandoned_starts().next().is_none());
-    assert!(s.expire(STARTUP * 2).is_empty());
+    assert!(expire(&mut s, STARTUP * 2).is_empty());
 }
 
 #[test]

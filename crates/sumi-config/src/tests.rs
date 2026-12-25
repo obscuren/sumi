@@ -4402,6 +4402,34 @@ fn llmd_is_configured() {
     }
 }
 
+/// Assistant design §4.8: the model gets what a person sends it and nothing else. `llmd`, which
+/// talks to it, has no way to the desktop: no path of `windowd`, `appd` or the display is in its
+/// view, and it has no grant.
+#[test]
+fn llmd_can_reach_no_window() {
+    use session_view::DESKTOP_VIEW;
+    for config in [shipped_normal(), shipped_login(), whole(DESKTOP_CONFIG)] {
+        let node = |name: &str| config.nodes.iter().find(|n| n.name == name);
+        let llmd = node("llmd").unwrap();
+        assert_eq!(llmd.ns, ["/boot", "/sys", "/etc", "/svc/net", "/svc/dns"]);
+        assert!(llmd.ns_optional.is_empty() && llmd.grants.is_empty());
+        let served = ["windowd", "appd", "dispd"].into_iter().filter_map(node);
+        let served = served.flat_map(|n| n.publish.iter().map(|(_, path)| path.as_str()));
+        let desktop = DESKTOP_VIEW.iter().copied();
+        let paths: Vec<&str> = desktop
+            .filter(|path| path.starts_with("/admin"))
+            .chain(served)
+            .collect();
+        assert!(paths.contains(&"/admin/window/admission"));
+        assert!(paths.contains(&"/svc/display"));
+        for path in paths {
+            for keep in &llmd.ns {
+                assert!(!inside(path, keep) && !inside(keep, path), "{path}: {keep}");
+            }
+        }
+    }
+}
+
 /// R81 (R85), P11: every shipped and test configuration checks, and the `/dev` keeps are the
 /// stage 4 table: `clockd` the clock (phase 12 part A), `dispd` the keyboard and the mouse,
 /// `kurafsd` the disk, `netd` the network device (phase 11, NET1); only the services boot's

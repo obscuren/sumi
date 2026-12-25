@@ -4,6 +4,7 @@ use super::catalogue::refusal;
 use super::*;
 use appd::checkpoint::{Entry as Saved, Snapshot};
 use appd::opening::{Named, Unstarted};
+use appd::system::{self, Asked, reserved};
 use open::{Chosen, Guest};
 use sumi_bundle::{
     catalogue::Entry,
@@ -22,14 +23,6 @@ pub(super) enum Source<'a> {
     },
 }
 
-pub(super) fn terminal_profile(record: &Record) -> Profile {
-    Profile {
-        installation: record.installation,
-        multiple: true,
-        document: false,
-        background: false,
-    }
-}
 impl Driver {
     /// Every way to an app but two. A file, or a start by `open`, goes through
     /// a worker first (`open.rs`) and then to `submit_chosen`. A request of `tell`
@@ -57,27 +50,17 @@ impl Driver {
             }
             choice.location.clone()
         } else {
-            appd::programs::bare(
-                &catalogue,
-                self.desktop.as_ref().map(|d| &d.entry.location),
-                open.directory,
-            )?
+            appd::programs::bare(&catalogue, self.desktop.is_some(), open.directory)?
         };
-        if let Some(d) = &self.desktop
-            && d.entry.location == at
-        {
-            if matches!(source, Source::Application) {
-                return Err(Code::Denied);
-            }
-            if selected.is_some_and(|choice| !choice.matches(&d.entry, d.record.code)) {
-                return Err(Code::Stale);
-            }
-            // On a desktop only the launcher gets here, and it only starts apps.
+        if self.desktop.is_some() && reserved(&at) {
             // `tell` shows or quits a terminal through `submit_running`.
-            if open.intent != Intent::Launch || open.target != 0 {
-                return Err(Code::Unsupported);
-            }
-            return self.open_terminal(None);
+            let asked = Asked {
+                by_app: matches!(source, Source::Application),
+                choice: selected,
+                other: open.intent != Intent::Launch || open.target != 0,
+                file: transfer.is_some(),
+            };
+            return self.open_sealed(&at, &asked);
         }
         let entry = catalogue.get(&at).map_err(|_| Code::Stale)?;
         if let Source::Action { call, method } = source {
@@ -131,10 +114,9 @@ impl Driver {
     /// All apps that run or are starting, each with what it was started from.
     pub(super) fn copies(&self) -> impl Iterator<Item = (Instance, Profile, bool, &Entry)> {
         self.broker.running().filter_map(|(i, p, ready)| {
-            self.children.get(&i)?;
-            let entry = match &self.desktop {
-                Some(d) if p.installation == d.record.installation => &d.entry,
-                _ => self.access.entries.get(&i)?,
+            let entry = match self.children.get(&i)?.system() {
+                Some(app) => system::find(&self.desktop.as_ref()?.sealed, app)?.entry(),
+                None => self.access.entries.get(&i)?,
             };
             Some((i, p, ready, entry))
         })
@@ -149,15 +131,15 @@ impl Driver {
     ) -> Result<Ticket, Unstarted> {
         self.broker.check_launch().map_err(Unstarted::Submit)?;
         let until = deadline_after(STARTUP);
-        if let Some(d) = &self.desktop
-            && d.entry.location == app.at
-        {
+        if self.desktop.is_some() && reserved(&app.at) {
             // `appd::opening` never chooses it for a file. If it did, the file
             // must not be lost without a word.
-            if file.is_some() {
-                return Err(Unstarted::Submit(Code::Unsupported));
-            }
-            return self.open_terminal(None).map_err(Unstarted::Submit);
+            let asked = Asked {
+                file: file.is_some(),
+                ..Default::default()
+            };
+            let opened = self.open_sealed(&app.at, &asked);
+            return opened.map_err(Unstarted::Submit);
         }
         let list = self.openings.scans.newest();
         let list = list.ok_or(Unstarted::Submit(Code::Stale))?;

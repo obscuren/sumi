@@ -394,6 +394,79 @@ fn inspector_does_not_deactivate_document_app_and_responder_is_local() {
     assert!(!d.activity(&a));
 }
 
+/// The snapshot of a visible window, and whether it has the keys.
+fn seen(serial: u64, key: bool) -> Activity {
+    Activity {
+        generation: L.generation,
+        serial,
+        main: L.window,
+        key: if key { L.window } else { 0 },
+        child: 0,
+        main_visibility: VISIBLE,
+        child_visibility: OFF_DESK,
+    }
+}
+/// What a window gives that opens in front: it is active only once it is open.
+const IN_FRONT: [Event<u32>; 5] = [
+    Event::DidOpen(1),
+    Event::WillBecomeActive,
+    Event::DidBecomeKey(1),
+    Event::DidBecomeActive,
+    Event::VisibilityChanged(1, VISIBLE),
+];
+fn started() -> Dispatcher<u32> {
+    let mut d = Dispatcher::new(L);
+    while d.poll().is_some() {}
+    d
+}
+fn rest(mut d: Dispatcher<u32>) -> Vec<Event<u32>> {
+    std::iter::from_fn(move || d.poll()).collect()
+}
+
+/// `windowd` takes no question from a window without a picture. So keys that come before that do not
+/// make the app active.
+#[test]
+fn keys_before_the_first_picture_wait_for_it() {
+    for picture_first in [true, false] {
+        let mut d = started();
+        d.focus(true);
+        assert_eq!((d.poll(), d.key_window()), (None, None));
+        if picture_first {
+            d.opened();
+        }
+        assert!(d.activity(&seen(1, true)));
+        d.opened();
+        d.focus(true);
+        assert_eq!(rest(d), IN_FRONT);
+    }
+    // Another window came to the front before the picture was there.
+    let mut d = started();
+    d.focus(true);
+    d.opened();
+    assert!(d.activity(&seen(1, false)));
+    d.focus(false);
+    assert_eq!(
+        rest(d),
+        [Event::DidOpen(1), Event::VisibilityChanged(1, VISIBLE)]
+    );
+}
+
+#[test]
+fn keys_after_the_first_picture_make_the_app_active_once() {
+    let mut d = started();
+    d.opened();
+    assert_eq!((d.poll(), d.poll()), (Some(Event::DidOpen(1)), None));
+    d.focus(true);
+    assert!(d.activity(&seen(1, true)));
+    assert_eq!(rest(d), IN_FRONT[1..]);
+    // The snapshot can come before the keys, and with the picture.
+    let mut d = started();
+    assert!(d.activity(&seen(1, true)));
+    d.focus(true);
+    d.opened();
+    assert_eq!(rest(d), IN_FRONT);
+}
+
 #[test]
 fn fullscreen_callback_tracks_configures_once_in_both_paths() {
     for delegate in [true, false] {

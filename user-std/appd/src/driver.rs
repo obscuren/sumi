@@ -22,7 +22,7 @@ mod programs;
 mod tray;
 mod watches;
 use super::guest::*;
-use appd::{Outcome, Profile, Refusal, STARTUP, Ticket, delivery::Transfer};
+use appd::{Outcome, Profile, Refusal, STARTUP, Ticket, delivery::Transfer, reads::FRONT_NS};
 use std::collections::BTreeMap;
 use std::os::sumi::handle::OwnedHandle;
 use sumi_bundle::{
@@ -31,7 +31,7 @@ use sumi_bundle::{
 };
 use sumi_exchange::open::Request;
 use sumi_proto::{
-    Stamp,
+    NOT_FOUND, Stamp,
     app::{
         Instance, Intent, Reply,
         control::{Answer, Open, ResultCode as Code},
@@ -249,10 +249,18 @@ impl Driver {
         self.children.remove(&i);
     }
     fn step(&mut self) -> Result<(), Error> {
-        for expired in self.broker.expire(clock_get()) {
+        // For all of them together, so that a slow `windowd` holds nothing up longer.
+        let until = deadline_after(FRONT_NS);
+        let children = &self.children;
+        let shown = |i| children.get(&i).map_or(Err(NOT_FOUND), |c| c.shown(until));
+        let now = clock_get();
+        for i in self.broker.expire(now, shown) {
+            if let Some(c) = self.children.get(&i) {
+                self.broker.tell(now, || c.late(until))
+            }
             // Session has recorded Expired or Uncertain already. Release
             // the same platform resources as any other departing instance.
-            self.retire(expired);
+            self.retire(i);
         }
         self.advance_all();
         self.check_exports();

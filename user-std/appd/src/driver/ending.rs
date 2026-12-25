@@ -106,7 +106,10 @@ impl Driver {
                     c.send(&refused)?
                 } else {
                     c.request = q.serial;
-                    c.sent = None
+                    c.sent = None;
+                    if let Some(d) = &mut self.desktop {
+                        d.clients.stop_reading()
+                    }
                 }
                 return Ok(false);
             }

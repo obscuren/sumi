@@ -7,9 +7,12 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-/// Both mutable catalogue roots plus the broker's independently pinned
-/// bootstrap record. The broker installs that record before discovery.
-pub const MAX_INSTALLATIONS: usize = 2 * MAX_ENTRIES + 1;
+/// How many apps come with the system and start sealed from the boot image. The table of
+/// the broker (`appd::system::APPS`) has this many.
+pub const SYSTEM_APPS: usize = 2;
+/// Both mutable catalogue roots, and the apps of the system, which are in neither. So full
+/// folders leave room for these.
+pub const MAX_INSTALLATIONS: usize = 2 * MAX_ENTRIES + SYSTEM_APPS;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -18,6 +21,7 @@ pub struct Record {
     pub manifest: Digest,
     pub id: String,
 }
+#[derive(Clone)]
 pub struct Registry {
     user: u32,
     namespace: Digest,

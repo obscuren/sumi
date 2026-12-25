@@ -77,7 +77,9 @@ impl Task {
             "/boot/bin/windowprobe"
         };
         let limits = JobLimits {
-            frames: if component {
+            // The shell's own program gets what `appd` gives it (`start_component`).
+            // The gallery holds the code of every test client, three times as much.
+            frames: if standalone {
                 1024
             } else if graphical {
                 2048
@@ -222,7 +224,7 @@ impl Shell {
                 book,
                 Owner::from(&i.stamp),
                 &b[..i.bytes as usize],
-                Some(system),
+                &[system],
             )
             .map_err(err)?;
         Ok((serial, selection.map_err(err)?))
@@ -265,7 +267,7 @@ pub(super) fn launcher(log: Handle, view: Handle, root: Handle, parent: Handle) 
         for serial in 1u64..=2 {
             let (a, b) = channel_create().map_err(err)?;
             let (report, tx) = (own(a), own(b));
-            let t = Task::launch(view, parent, Some(tx), "launcher")?;
+            let mut t = Task::launch(view, parent, Some(tx), "launcher")?;
             let lease = Lease::component(view, raw(&t.h), t.owner, Component::Launcher, until())
                 .map_err(err)?;
             let endpoint = t.h;
@@ -296,8 +298,20 @@ pub(super) fn launcher(log: Handle, view: Handle, root: Handle, parent: Handle) 
             };
             for &(tag, label) in sequence {
                 loop {
-                    let (stamp, data) =
-                        receive(raw(&report)).map_err(|why| format!("{label} {why}"))?;
+                    let (stamp, data) = receive(raw(&report)).map_err(|why| {
+                        // It has no error output, so its exit status is all it
+                        // leaves: 1 is an error, 101 a panic or no memory.
+                        let _ = wait_one(
+                            Handle(t.child.process()),
+                            SIG_EXITED,
+                            deadline_after(50_000_000),
+                        );
+                        format!(
+                            "{label} {why} pid={} exit={:?}",
+                            owner.pid,
+                            t.child.try_wait()
+                        )
+                    })?;
                     require(Owner::from(&stamp) == owner)?;
                     if data.len() == 1 && (data[0] == 2 || data[0] == 3) && data[0] < tag {
                         continue;
@@ -313,6 +327,11 @@ pub(super) fn launcher(log: Handle, view: Handle, root: Handle, parent: Handle) 
                         require(data == [tag])?;
                     }
                     let _ = debug_write(log, label);
+                    let usage = sumi_rt::job_usage(raw(&t._guard.0)).map_err(err)?;
+                    let _ = debug_format(
+                        log,
+                        format_args!("launcher pid={} frames={}", owner.pid, usage.frames),
+                    );
                     break;
                 }
             }
@@ -326,11 +345,13 @@ pub(super) fn launcher(log: Handle, view: Handle, root: Handle, parent: Handle) 
     });
     let result = crate::driver::serve(raw(&local), root, view, parent);
     drop(local);
+    let result = result.map_err(err);
     worker
         .join()
-        .map_err(|_| "launcher issuer panicked".to_string())??;
-    result.map_err(err)?;
-    Ok(())
+        .map_err(|_| "launcher issuer panicked".to_string())?
+        // The broker's own error can be the reason.
+        .map_err(|why| format!("{why}, broker {result:?}"))?;
+    result
 }
 
 pub(super) fn components(view: Handle, parent: Handle) -> Check<()> {

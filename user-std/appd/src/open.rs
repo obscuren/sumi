@@ -292,9 +292,9 @@ impl<'a> From<&'a Catalogue> for Apps<'a> {
     }
 }
 impl<'a> Apps<'a> {
-    /// All but the bundles with this name, in either folder.
-    pub(crate) fn without(apps: &'a Catalogue, directory: &str) -> Self {
-        let others = readable(apps).filter(|e| e.location.directory != directory);
+    /// All but the bundles with these names, in either folder.
+    pub(crate) fn without(apps: &'a Catalogue, names: fn(&str) -> bool) -> Self {
+        let others = readable(apps).filter(|e| !names(&e.location.directory));
         Self::new(others.collect())
     }
     fn new(list: Vec<&'a Entry>) -> Self {

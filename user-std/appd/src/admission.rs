@@ -16,6 +16,7 @@ use sumi_proto::{
     window::{
         admission::*,
         listing::{self, Row},
+        starting::{self, Shown},
     },
 };
 use sumi_rt::{Error, Handle, call, ns};
@@ -211,6 +212,32 @@ impl Lease {
             return Err(ACCESS_DENIED);
         }
         listing::decode(&bytes[..info.bytes as usize])
+    }
+    /// How long the desktop was on the screen since this lease was reserved.
+    /// Another status is a refusal, or the call itself failed (`TimedOut`,
+    /// `ShouldWait`).
+    pub fn shown(&self, until: u64) -> Result<Shown, Status> {
+        let mut req = self.binding.encode(Header::new(starting::SHOWN));
+        let mut bytes = [0; starting::SIZE];
+        let info = call(
+            raw(&self.connection),
+            &mut req,
+            &[],
+            &mut bytes,
+            &mut [],
+            until,
+        )
+        .map_err(from_error)?;
+        if info.stamp != self.server || info.handles != 0 {
+            return Err(ACCESS_DENIED);
+        }
+        starting::decode(&bytes[..info.bytes as usize])
+    }
+    /// Gives the place back for a program that did not answer in time, so that
+    /// `windowd` can say why it goes.
+    pub fn late(&self, until: u64) -> Result<(), Status> {
+        request(raw(&self.connection), starting::LATE, self.binding, until).map_err(from_error)?;
+        Ok(())
     }
     pub fn restore(&self, p: crate::checkpoint::Placement, until: u64) -> Result<(), Error> {
         use sumi_proto::window::placement::{RESTORE, SIZE};

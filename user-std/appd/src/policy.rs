@@ -3,7 +3,7 @@
 pub mod review;
 pub mod store;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use sumi_bundle::code::Digest;
+use sumi_bundle::{code::Digest, installation::Record};
 use sumi_proto::app::Instance;
 // store persists three independent decisions per registered installation:
 // overlay, desktop, and geometry. Both counts are encoded as u16.
@@ -314,6 +314,28 @@ impl Policy {
             }
         }
         Response::Allowed(p.check.requested)
+    }
+    /// Saves without the choices for `gone`, whose place another app takes. Unlike
+    /// [`Self::reset`] it changes nothing here if that fails. Without a store there is
+    /// nothing to save.
+    pub(crate) fn replace(
+        &mut self,
+        gone: Option<&Record>,
+        save: impl FnOnce(&Ledger) -> bool,
+    ) -> bool {
+        let Some(mut next) = self.choices.clone() else {
+            return true;
+        };
+        if let Some(r) = gone {
+            next.choices
+                .retain(|(s, _), _| (s.installation, s.code) != (r.installation, r.code));
+        }
+        if !save(&next) {
+            return false;
+        }
+        self.reviews.clear();
+        self.choices = Some(next);
+        true
     }
     /// The caller must intersect all live connections before acknowledging
     /// revocation. A failed save disables every extra until storage recovers.

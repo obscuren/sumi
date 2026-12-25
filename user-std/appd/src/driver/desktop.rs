@@ -2,7 +2,10 @@
 //! login channel and app-creation job. Each shell role uses an empty
 //! namespace and a fresh application id, even with one shared ELF.
 use super::*;
-use appd::Owner;
+use appd::{
+    Owner,
+    system::{self, Asked, LeftOut, Opens, Ready, Sealed, SystemApp},
+};
 use std::os::sumi::process::{ChildExt, CommandExt};
 use std::process::{Child, Command, Stdio};
 use sumi_config::session_view;
@@ -33,7 +36,8 @@ const _: () = {
 };
 pub(super) mod reopen;
 use appd::terminal::{Role, Route, Selection};
-use sumi_bundle::{catalogue::Entry, guest::pin_boot, installation::Record};
+use std::io::Write;
+use sumi_bundle::guest::{Program, pin_boot};
 const POWER: u64 = ending::KEY - 11;
 const PANEL: u64 = ending::KEY - 10;
 const CLIENTS: u64 = 1 << 62;
@@ -52,38 +56,38 @@ impl Panel {
         )
     }
 }
-fn system(d: &mut Driver) -> Result<(Entry, Record), Error> {
+/// Looks for the app in the boot image, which is all that `d.root` has.
+fn seal(d: &mut Driver, app: &'static SystemApp) -> std::result::Result<Sealed, LeftOut> {
     let until = deadline_after(STARTUP);
     let mut list = Catalogue::default();
-    list.scan(Origin::System, d.root, until)
-        .map_err(|_| Error::Invalid)?;
-    let loc = Location::new(Origin::System, "Suzuri.app").map_err(|_| Error::Invalid)?;
-    let entry = list.get(&loc).map_err(|_| Error::Invalid)?.clone();
-    let code = pin_boot(d.root, &entry, 4 << 20, until).map_err(|_| Error::AccessDenied)?;
-    if d.registry
-        .get(&loc)
-        .is_none_or(|old| !appd::terminal::verifies(&entry, old) || old.code != code.digest())
-    {
-        d.registry
-            .install(&entry, &code)
-            .map_err(|_| Error::Invalid)?;
-        if let Some(ledger) = d.access.policy.list()
-            && appd::policy::store::save(&d.access.dir, &d.registry, ledger).is_err()
-        {
-            d.access.policy.storage_lost();
-        }
-    }
-    let record = d.registry.get(&loc).ok_or(Error::Invalid)?.clone();
-    if !appd::terminal::verifies(&entry, &record) || code.digest() != record.code {
-        return Err(Error::AccessDenied);
-    }
-    Ok((entry, record))
+    list.scan(Origin::System, d.root, until)?;
+    let entry = list.get(&Location::new(Origin::System, app.directory)?)?;
+    let (root, dir) = (d.root, &d.access.dir);
+    system::seal(
+        app,
+        entry.clone(),
+        &mut d.registry,
+        &mut d.access.policy,
+        |entry, limit| pin_boot(root, entry, limit, until),
+        |registry, ledger| appd::policy::store::save(dir, registry, ledger).is_ok(),
+    )
 }
 /// Restoring a placement can never execute a command or replay a shortcut.
 enum TerminalStart<'a> {
     Shell(Option<&'a str>),
     Restore(appd::checkpoint::Entry),
     Doom,
+}
+
+/// The code of a sealed app for one start.
+fn pinned(
+    app: &Sealed,
+    root: Handle,
+    registry: &Registry,
+    until: u64,
+) -> Result<Ready<Program>, Code> {
+    app.ready(registry, |entry, limit| pin_boot(root, entry, limit, until))
+        .map_err(|_| Code::Stale)
 }
 
 impl Driver {
@@ -125,34 +129,16 @@ impl Driver {
             .map(appd::terminal::prepare_draft)
             .transpose()
             .map_err(|_| Code::Denied)?;
-        let code = pin_boot(self.root, &d.entry, 4 << 20, until).map_err(|_| Code::Stale)?;
-        let image = self
-            .registry
-            .launch_static(&d.entry.location, &d.record, code)
-            .map_err(|_| Code::Stale)?;
+        let suzuri = d.terminal();
+        let ready = pinned(suzuri, self.root, &self.registry, until)?;
         let ticket = self.broker.admit(
-            Destination::Bundle(launch::terminal_profile(&d.record), None),
+            Destination::Bundle(suzuri.profile(), None),
             intent,
             clock_get(),
             until,
             state.map(Transfer::connection),
         )?;
         let launch = || -> Result<(), Error> {
-            let mut tries = 2;
-            let ns = loop {
-                tries -= 1;
-                // What is not bound is left out, and nothing if that cannot be looked up. `appd`
-                // has no log to say either (invariant A4). `init`'s log has only what was so when
-                // it made the view this one comes from.
-                let look = |dir: &str| ns::names_in(self.view, dir, until);
-                let (keep, ..) = session_view::bound_or_all(appd::terminal::VIEW, look);
-                match ns::derive(self.view, &keep, &[], quota_create(64)?, until) {
-                    Ok(view) => break own(view),
-                    // One was unbound since it was looked up.
-                    Err(NOT_FOUND) if tries > 0 => {}
-                    Err(_) => return Err(Error::AccessDenied),
-                }
-            };
             let (issuer, peer) = pair()?;
             let (local, exchange) = pair()?;
             let (control, commands) = pair()?;
@@ -167,18 +153,9 @@ impl Driver {
                 user: env("USER")?,
                 zone: env("TZ")?,
             };
-            let child = ChildJob::spawn(
-                self.parent,
-                image,
-                "/boot/applications/Suzuri.app/bin/suzuri",
-                ns,
-                Some((self.view, 0)),
-                ticket,
-                &mut self.broker,
-                Some(role),
-            )?;
+            let child = self.start_sealed(ready, ticket, With::Shell(role), until)?;
             let port = raw(&self.port);
-            child.watch(port, true)?;
+            let d = self.desktop.as_mut().ok_or(Error::Invalid)?;
             d.clients
                 .attach(&self.broker, &child, self.view, port, issuer, local)?;
             if shortcut.is_none() {
@@ -193,6 +170,78 @@ impl Driver {
                 .reject(ticket.instance, Outcome::Replied(Reply::Failed));
         }
         Ok(ticket)
+    }
+    /// Starts the app of a reserved place, or shows the one that runs if there is only
+    /// one of it.
+    pub(super) fn open_sealed(&mut self, at: &Location, asked: &Asked) -> Result<Ticket, Code> {
+        let d = self.desktop.as_ref().ok_or(Code::Denied)?;
+        let found = system::at(&d.sealed, at);
+        if system::opens(found, asked)? == Opens::Shell {
+            return self.open_terminal(None);
+        }
+        let sealed = found.ok_or(Code::Stale)?;
+        self.broker.check_launch()?;
+        let until = deadline_after(STARTUP);
+        let mut ready = None;
+        let check = || {
+            ready = Some(pinned(sealed, self.root, &self.registry, until)?);
+            Ok(())
+        };
+        let to = self
+            .broker
+            .route(sealed.profile(), None, Intent::Launch, check)?;
+        let ticket = self
+            .broker
+            .admit(to, Intent::Launch, clock_get(), until, None)?;
+        if let Some(ready) = ready
+            && self.open_window(ready, ticket, until).is_err()
+        {
+            self.broker
+                .reject(ticket.instance, Outcome::Replied(Reply::Failed));
+        }
+        Ok(ticket)
+    }
+    fn open_window(
+        &mut self,
+        ready: Ready<Program>,
+        ticket: Ticket,
+        until: u64,
+    ) -> Result<(), Error> {
+        let (local, clipboard) = pair()?;
+        let child = self.start_sealed(ready, ticket, With::Window { clipboard }, until)?;
+        let d = self.desktop.as_mut().ok_or(Error::Invalid)?;
+        d.clients
+            .attach_application(&child, raw(&self.port), local)?;
+        self.children.insert(ticket.instance, child);
+        Ok(())
+    }
+    fn start_sealed(
+        &mut self,
+        ready: Ready<Program>,
+        ticket: Ticket,
+        with: With,
+        until: u64,
+    ) -> Result<ChildJob, Error> {
+        let view = ready.app().rights.view;
+        let mut tries = 2;
+        let ns = loop {
+            tries -= 1;
+            // What is not bound is left out, and nothing if that cannot be looked up. `appd`
+            // has no log to say either (invariant A4). `init`'s log has only what was so when
+            // it made the view this one comes from.
+            let look = |dir: &str| ns::names_in(self.view, dir, until);
+            let (keep, ..) = session_view::bound_or_all(view, look);
+            match ns::derive(self.view, &keep, &[], quota_create(64)?, until) {
+                Ok(view) => break own(view),
+                // One was unbound since it was looked up.
+                Err(NOT_FOUND) if tries > 0 => {}
+                Err(_) => return Err(Error::AccessDenied),
+            }
+        };
+        let (parent, broker) = (self.parent, &mut self.broker);
+        let child = ChildJob::sealed(parent, ready, ns, self.view, ticket, broker, with)?;
+        child.watch(raw(&self.port), true)?;
+        Ok(child)
     }
     fn panel_request(&mut self) -> Result<(), Error> {
         let d = self.desktop.as_mut().ok_or(Error::Invalid)?;
@@ -233,6 +282,7 @@ impl Driver {
         }
         let d = self.desktop.as_mut().ok_or(Error::Invalid)?;
         let panel = d.panel.as_mut().ok_or(Error::PeerClosed)?;
+        let terminal = terminal(&d.sealed);
         let (_, action) = self
             .broker
             .receive_program(
@@ -240,7 +290,7 @@ impl Driver {
                 &Default::default(),
                 Owner::from(&stamp),
                 &buf[..n],
-                Some((&d.entry, &d.record)),
+                &[(terminal.entry(), terminal.record())],
             )
             .map_err(|_| Error::Invalid)?;
         panel.arm(raw(&self.port))?;
@@ -332,12 +382,21 @@ impl Driver {
             }
         } else if (CLIENTS..PANEL).contains(&key) {
             let d = self.desktop.as_mut().unwrap();
-            if let Some(i) = d.clients.dispatch(
-                key,
-                &self.broker,
-                &self.children,
-                d.locked || self.broker.preparing().is_some(),
-            ) {
+            let (sealed, children) = (&d.sealed, &self.children);
+            let entries = &self.access.entries;
+            // `logind` tells of a lock on this channel. What waits there can be one.
+            let issuer = self.issuer;
+            let desk = clients::Desk {
+                protected: d.locked || self.broker.preparing().is_some(),
+                name: &|i| {
+                    let app = children.get(&i)?.system();
+                    let entry = system::started_from(sealed, app, entries.get(&i))?;
+                    Some(entry.manifest.application.name.clone())
+                },
+                calm: &|| matches!(wait_one(issuer, SIG_READABLE, 0), Err(Error::TimedOut)),
+            };
+            let retired = d.clients.dispatch(key, &self.broker, children, desk);
+            if let Some(i) = retired {
                 self.retire(i)
             }
         } else {
@@ -366,8 +425,7 @@ pub(super) struct Desktop {
     tools: appd::tool::Connections<tools::Program>,
     console: Option<(u64, Listener)>,
     attempts: Option<reopen::Attempts>,
-    pub(super) entry: Entry,
-    pub(super) record: Record,
+    pub(super) sealed: Vec<Sealed>,
     pins: appd::terminal::Pins,
     tray_width: u32,
     panel: Option<Panel>,
@@ -413,8 +471,9 @@ pub(crate) fn serve(
     .map_err(|_| Error::AccessDenied)?
     .0);
     let mut d = Driver::new(login, raw(&root), view, parent, Some(control), owner, true)?;
-    let (entry, record) = system(&mut d).inspect_err(|_| {
+    let suzuri = seal(&mut d, system::terminal()).map_err(|_| {
         let _ = send(login, Login::signal(Kind::Refused, 10));
+        Error::AccessDenied
     })?;
     // Only the immutable system program can enable this menu action. A user
     // bundle, a PATH entry and a label supplied by the panel never select code.
@@ -425,8 +484,7 @@ pub(crate) fn serve(
         tools: Default::default(),
         console: None,
         attempts: None,
-        entry,
-        record,
+        sealed: vec![suzuri],
         pins: Default::default(),
         tray_width: 0,
         panel: None,
@@ -452,6 +510,15 @@ pub(crate) fn serve(
     // After `Ready`, which `logind` waits for only so long, and before the first
     // list of apps, which sets the watches.
     super::catalogue::make_applications(view);
+    for app in system::others() {
+        match seal(&mut d, app) {
+            Ok(sealed) => d.desktop.as_mut().unwrap().sealed.push(sealed),
+            // Unlike `eprintln`, this cannot fail if nobody reads the log.
+            Err(why) => {
+                let _ = writeln!(std::io::stderr(), "appd: {}", system::left_out(app, why));
+            }
+        }
+    }
     d.restore_terminals();
     d.run()
 }
@@ -700,7 +767,14 @@ pub(super) fn part_index(key: u64) -> Option<usize> {
     Component::ALL.iter().position(|&c| part_key(c) == key)
 }
 
+fn terminal(sealed: &[Sealed]) -> &Sealed {
+    let found = system::find(sealed, system::terminal());
+    found.expect("`serve` makes no desktop without its terminal")
+}
 impl Desktop {
+    pub(super) fn terminal(&self) -> &Sealed {
+        terminal(&self.sealed)
+    }
     fn notify_panel(&self, m: Menu) {
         if let Some(p) = &self.panel
             && let Ok(b) = m.encode()

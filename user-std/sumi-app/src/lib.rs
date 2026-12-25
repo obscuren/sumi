@@ -54,6 +54,8 @@ pub enum Event<E> {
     ResponderChanged(u64, Option<u64>),
     VisibilityChanged(u64, u8),
     FullscreenChanged(u64, bool),
+    /// A window of the app has the keys, and the desktop has its first picture. So the app may ask for
+    /// what only the window in front may have.
     DidBecomeActive,
     WillResignActive,
     DidResignKey(u64),
@@ -302,8 +304,10 @@ impl<E> Dispatcher<E> {
             self.queue.push_back(DidResignActive);
         }
     }
+    /// Counts only once the window is open. It can have the keys before its first picture, and until
+    /// then `windowd` takes no question from it. After the picture a snapshot says who has the keys.
     pub fn focus(&mut self, key: bool) {
-        if self.phase == Phase::Ready {
+        if self.phase == Phase::Ready && self.opened {
             self.change_key(key.then_some(self.target.window));
         }
     }

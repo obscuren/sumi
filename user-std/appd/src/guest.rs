@@ -1,7 +1,11 @@
 //! An instance owns one killable job and a fresh channel. All partial
 //! spawn paths tear down the job. No program search occurs after review.
 pub(crate) use appd::admission::Lease;
-use appd::{Owner, Session, Ticket, delivery::Transfer};
+use appd::{
+    Owner, Session, Ticket,
+    delivery::Transfer,
+    system::{EXTRAS, Ready, SystemApp},
+};
 use std::os::sumi::{
     handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
     process::{ChildExt, CommandExt},
@@ -10,7 +14,10 @@ use std::process::{Child, Command, Stdio};
 use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits, PROCESS_RUNNING};
 use sumi_bundle::{code::Bound, guest::Program};
 pub(crate) mod runtime;
-use sumi_proto::app::{DOCUMENT_MAX, Instance, Packet, SIZE};
+use sumi_proto::{
+    app::{DOCUMENT_MAX, Instance, Packet, SIZE},
+    window::starting::Shown,
+};
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, channel_create,
     channel_read, channel_write, clock_get, handle_duplicate, job_create, job_kill, job_list,
@@ -101,6 +108,8 @@ pub struct ChildJob {
     pub instance: Instance,
     pub owner: Owner,
     pub scratch: Option<crate::files::Scratch>,
+    /// Only [`ChildJob::sealed`] sets it.
+    system: Option<&'static SystemApp>,
 }
 /// Only a verified system terminal receives a private shell subtree.
 /// The program name and the manifest alone never select this profile.
@@ -122,7 +131,52 @@ pub struct Interactive {
     pub clipboard: Option<OwnedHandle>,
     pub placement: Option<appd::checkpoint::Placement>,
 }
+/// What a sealed app gets besides its view.
+pub enum With {
+    Shell(Terminal),
+    Window { clipboard: OwnedHandle },
+}
 impl ChildJob {
+    /// The sealed app that this was started from, and with it its rights.
+    pub fn system(&self) -> Option<&'static SystemApp> {
+        self.system
+    }
+    /// Every start of a sealed app. Nothing else gives an instance the rights of the table.
+    pub fn sealed(
+        parent: Handle,
+        ready: Ready<Program>,
+        view: OwnedHandle,
+        window_view: Handle,
+        ticket: Ticket,
+        broker: &mut Broker,
+        with: With,
+    ) -> Result<Self, Error> {
+        let (app, program) = ready.into_parts();
+        let (terminal, extras) = match with {
+            With::Shell(t) if app.rights.shell => (Some(t), Interactive::default()),
+            With::Window { clipboard } if !app.rights.shell => {
+                let extras = Interactive {
+                    clipboard: Some(clipboard),
+                    ..Default::default()
+                };
+                (None, extras)
+            }
+            _ => return Err(Error::AccessDenied),
+        };
+        let mut this = Self::spawn_inner(
+            parent,
+            program,
+            &format!("/boot/applications/{}/{}", app.directory, app.executable),
+            view,
+            Some((window_view, EXTRAS)),
+            ticket,
+            broker,
+            terminal,
+            extras,
+        )?;
+        this.system = Some(app);
+        Ok(this)
+    }
     #[cfg(feature = "desktop-tests")]
     pub fn start(
         parent: Handle,
@@ -158,6 +212,35 @@ impl ChildJob {
     pub fn launch_id(&self) -> Option<u64> {
         self._lease.as_ref().map(|l| l.identity().1)
     }
+    /// The generation and the number of the app's first window and of its extra ones.
+    pub fn surfaces(&self) -> impl Iterator<Item = (u64, u64)> {
+        let roots = self.roots.iter().map(|(lease, _)| lease);
+        self._lease.iter().chain(roots).map(Lease::identity)
+    }
+    /// The windows beside this app's, if its first one is in front.
+    pub fn windows(
+        &self,
+        until: u64,
+    ) -> Result<Vec<sumi_proto::window::listing::Row>, sumi_proto::Status> {
+        self._lease
+            .as_ref()
+            .ok_or(sumi_proto::ACCESS_DENIED)?
+            .windows(until)
+    }
+    /// How long the desktop was on the screen since this app got its window's place.
+    pub fn shown(&self, until: u64) -> Result<Shown, sumi_proto::Status> {
+        self._lease
+            .as_ref()
+            .ok_or(sumi_proto::ACCESS_DENIED)?
+            .shown(until)
+    }
+    /// Before the app is ended because it did not answer in time.
+    pub fn late(&self, until: u64) -> Result<(), sumi_proto::Status> {
+        self._lease
+            .as_ref()
+            .ok_or(sumi_proto::ACCESS_DENIED)?
+            .late(until)
+    }
     pub fn exchange(
         &self,
         q: sumi_proto::window::admission::Evidence,
@@ -168,6 +251,8 @@ impl ChildJob {
             .ok_or(Error::AccessDenied)?
             .exchange(q, until)
     }
+    /// Only the checks start a terminal like this, without its rights.
+    #[cfg(feature = "desktop-tests")]
     pub fn spawn(
         parent: Handle,
         program: impl Into<Bound<Program>>,
@@ -371,6 +456,7 @@ impl ChildJob {
             instance: ticket.instance,
             owner,
             scratch: None,
+            system: None,
         };
         broker
             .bind(ticket.instance, owner)

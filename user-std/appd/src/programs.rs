@@ -1,5 +1,6 @@
 //! Connection-local program identities. A rescan preserves a key only
 //! while all identity inputs agree. Invalidated keys cannot name a new app.
+use crate::system::reserved;
 use sumi_bundle::{
     catalogue::{Catalogue, Entry, Location, Origin},
     installation::{Record, Registry},
@@ -27,28 +28,29 @@ pub fn confirmed_absent(list: &Catalogue, at: &Location) -> bool {
 
 /// Collect removals before allocation so adding a bundle and removing
 /// another in one scan also works at the installation limit.
-pub fn removals(list: &Catalogue, registry: &Registry, boot: &Location) -> Vec<Location> {
+pub fn removals(list: &Catalogue, registry: &Registry) -> Vec<Location> {
     registry
         .entries()
-        .filter(|(at, _)| *at != boot && confirmed_absent(list, at))
+        .filter(|(at, _)| !reserved(at) && confirmed_absent(list, at))
         .map(|(at, _)| at.clone())
         .collect()
 }
 
 /// Include incomplete copies in ambiguity checks. A broken home copy
-/// must never silently redirect a bare open to the system installation.
+/// must never silently redirect a bare open to the system installation. Only a
+/// desktop has apps of the system.
 pub fn bare(
     list: &Catalogue,
-    boot: Option<&Location>,
+    desktop: bool,
     name: &str,
 ) -> std::result::Result<Location, sumi_proto::app::control::ResultCode> {
     use sumi_proto::app::control::ResultCode as Code;
     let home = Location::new(Origin::Home, name).map_err(|_| Code::Denied)?;
-    if boot.is_none() {
+    if !desktop {
         return Ok(home);
     }
     let system = Location::new(Origin::System, name).map_err(|_| Code::Denied)?;
-    if boot == Some(&system) || present(list, &system) {
+    if reserved(&system) || present(list, &system) {
         if present(list, &home) {
             return Err(Code::Ambiguous);
         }
@@ -282,26 +284,26 @@ mod tests {
     #[test]
     fn bare_opens_reject_duplicates_including_broken_and_reserved_copies() {
         use sumi_proto::app::control::ResultCode as Code;
-        let boot = Location::new(Origin::System, "Terminal.app").unwrap();
+        let boot = Location::new(Origin::System, "Suzuri.app").unwrap();
         let data = include_bytes!("../../sumi-bundle/fixtures/Notes.app/app.toml").as_slice();
         let mut list = Catalogue::default();
         list.refresh(Origin::System, [Ok(("Notes.app", data))])
             .unwrap();
         list.refresh(Origin::Home, []).unwrap();
-        let resolve = |list: &Catalogue, name| bare(list, Some(&boot), name);
+        let resolve = |list: &Catalogue, name| bare(list, true, name);
         assert_eq!(resolve(&list, "Notes.app").unwrap().origin, Origin::System);
-        assert_eq!(resolve(&list, "Terminal.app").unwrap(), boot);
+        assert_eq!(resolve(&list, "Suzuri.app").unwrap(), boot);
         list.refresh(
             Origin::Home,
             [
                 Ok(("Notes.app", &[][..])),
-                Ok(("Terminal.app", data)),
+                Ok(("Suzuri.app", data)),
                 Ok(("Copy.app", data)),
             ],
         )
         .unwrap();
         assert_eq!(resolve(&list, "Notes.app"), Err(Code::Ambiguous));
-        assert_eq!(resolve(&list, "Terminal.app"), Err(Code::Ambiguous));
+        assert_eq!(resolve(&list, "Suzuri.app"), Err(Code::Ambiguous));
         assert_eq!(resolve(&list, "Copy.app").unwrap().origin, Origin::Home);
         assert_eq!(resolve(&list, "../Copy.app"), Err(Code::Denied));
     }

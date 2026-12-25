@@ -123,9 +123,11 @@ impl Driver {
         let Work::Look(opening) = work else {
             return Ok(work);
         };
+        let sealed = self.desktop.iter().flat_map(|d| &d.sealed);
+        let sealed: Vec<_> = sealed.map(|s| s.entry()).collect();
         let desk = Desk {
             scans: &mut self.openings.scans,
-            terminal: self.desktop.as_ref().map(|d| &d.entry),
+            sealed: &sealed,
             dir: &self.access.dir,
             uid: self.owner.uid,
         };
