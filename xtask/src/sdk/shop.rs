@@ -12,9 +12,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) mod kokoro;
+
 /// Installs Print Shop from a terminal. The only place that knows how an app is installed.
 const INSTALL: &str =
     "cp -r /sys/share/test/Shop.app applications/ && /sys/share/test/signal 310 210\n";
+/// The word for it in the launcher, and what the log says of its window.
+const PRINT_SHOP: (&str, &str) = ("print", "size=800x600 serial=1");
 /// Seconds for the boot and the walk on one screen. The small one took up to 146 s and the large one
 /// up to 167 s on a Mac with other work.
 const LIMIT: u64 = 260;
@@ -140,11 +144,11 @@ fn focus(name: &'static str, element: Point) -> Act {
     See(name, vec![Colour(element, MARK)])
 }
 /// The dot in "Card" once it is chosen. No other page has something dark there.
-const CARD_CHOSEN: Look = Colour((136, 232), INK);
+const CARD_CHOSEN: Look = Colour((136, 224), INK);
 /// The lines below these elements of the page "Customer".
 const NAME: Point = (300, 82);
 const PHONE: Point = (300, 186);
-const PASSWORD: Point = (300, 296);
+const PASSWORD: Point = (300, 284);
 fn click(at: Point) -> [Act; 4] {
     [
         To(at),
@@ -163,9 +167,15 @@ fn drag(from: Point, to: Point) -> [Act; 5] {
     ]
 }
 
-/// Opens Print Shop with the launcher, and fills a large screen with it. The names are those of the
-/// pictures before that: the terminal, and the launcher.
-fn open(place: &Place, terminal: &'static str, launcher: &'static str) -> Vec<Act> {
+/// Opens an app with the launcher, and fills a large screen with it. `app` is what to look for and what
+/// the log says of its window, and the names are those of the pictures before that: the terminal, and
+/// the launcher.
+fn open(
+    place: &Place,
+    (word, opened): (&'static str, &'static str),
+    terminal: &'static str,
+    launcher: &'static str,
+) -> Vec<Act> {
     let mut acts = vec![See(terminal, vec![place.terminal()])];
     acts.extend(desktop::LAUNCHER.map(Do));
     // The launcher is in the middle, and at 11 of 60 parts of the height. Its first row is chosen.
@@ -176,11 +186,11 @@ fn open(place: &Place, terminal: &'static str, launcher: &'static str) -> Vec<Ac
     acts.extend([
         // It asks for letters only after its first picture, and nothing says when it has. Those
         // before that are lost.
-        pause(700),
-        Do(Step::Type("print")),
+        pause(1200),
+        Do(Step::Type(word)),
         See(launcher, vec![Colour(row, DARK)]),
         key("sendkey ret"),
-        log("size=800x600 serial=1"),
+        log(opened),
         pause(300),
     ]);
     if place.screen.is_some() {
@@ -293,8 +303,8 @@ fn by_keys(place: &Place) -> Vec<Act> {
             vec![
                 Colour((300, 45), FACE),
                 Colour((300, 69), PAPER),
-                Colour((12, 206), INK),
-                Colour((63, 232), INK),
+                Colour((12, 203), INK),
+                Colour((63, 223), INK),
                 // The address that is there from the start.
                 Colour((125, 118), INK),
             ],
@@ -310,13 +320,13 @@ fn by_keys(place: &Place) -> Vec<Act> {
     acts.push(See(
         "keys-filled",
         vec![
-            Colour((12, 206), PAPER),
-            Colour((63, 232), PAPER),
+            Colour((12, 203), PAPER),
+            Colour((63, 223), PAPER),
             CARD_CHOSEN,
             // The last digit of the telephone number.
             Colour((102, 177), INK),
             // The last of the ten dots.
-            Colour((85, 283), INK),
+            Colour((85, 271), INK),
         ],
     ));
     // The name goes to the terminal, where a shell compares it. That is the third row there: the line
@@ -501,9 +511,9 @@ fn by_mouse(place: &Place) -> Vec<Act> {
     acts.extend([focus("mouse-name", NAME), Do(Step::Type("Ink Works"))]);
     acts.extend(click((400, 173)));
     acts.extend([focus("mouse-phone", PHONE), Do(Step::Type("020 555 0142"))]);
-    acts.extend(click((90, 203)));
-    acts.extend(click((160, 232)));
-    acts.extend(click((400, 283)));
+    acts.extend(click((90, 200)));
+    acts.extend(click((160, 223)));
+    acts.extend(click((400, 271)));
     acts.extend([
         focus("mouse-password", PASSWORD),
         Do(Step::Type("tulip-7731")),
@@ -546,10 +556,15 @@ fn walk(place: &Place) -> Vec<Act> {
         log("size=310x210 serial=1"),
         log("retired launch"),
     ];
-    acts.extend(open(place, "terminal-first", "launcher-first"));
+    acts.extend(open(place, PRINT_SHOP, "terminal-first", "launcher-first"));
     acts.extend(by_keys(place));
     acts.extend(close(place, "keys-menu"));
-    acts.extend(open(place, "terminal-second", "launcher-second"));
+    acts.extend(open(
+        place,
+        PRINT_SHOP,
+        "terminal-second",
+        "launcher-second",
+    ));
     acts.extend(by_mouse(place));
     acts.extend(close(place, "mouse-menu"));
     // The desktop still opens a window. This is typed at once, on purpose: the window that closed
@@ -658,7 +673,7 @@ fn steps(words: &[Word]) -> Vec<Step<'_>> {
     out
 }
 
-/// `signal W H` as the file `/sys/share/test/signal`.
+/// `signal W H [TITLE]` as the file `/sys/share/test/signal`.
 fn signal(root: &Path, guest: Guest) -> Result<SysFile, String> {
     let dir = root
         .join(boot_parent(guest))
@@ -686,30 +701,71 @@ fn signal_in(root: &Path, guest: Guest, dir: &Path) -> Result<SysFile, String> {
     })
 }
 
-/// Boot a disposable desktop with Print Shop and `signal` in `/sys/share/test`, sign in as
-/// `shelltest` with a terminal in front, and run `steps`. The files `extra` are in `/sys` too, and
-/// `etc` in `/etc`. `seconds` is the limit for the whole boot, and each step that waits has one too.
-pub(crate) fn boot(
+/// What a check adds to the disposable desktop, which has Print Shop and `signal` by itself.
+struct Added {
+    /// For the folders of the check, so that nothing of it meets another one.
+    name: &'static str,
+    /// Files for `/sys`.
+    sys: Vec<SysFile>,
+    /// Files for `/etc`.
+    etc: Vec<(String, Vec<u8>)>,
+    /// Makes the services of the second stage from those of the image.
+    services: fn(&str) -> Result<String, String>,
+    /// Kokoro with the feature `guest-check`, for the place of the sealed one.
+    kokoro: Option<Vec<u8>>,
+    /// Lines that end the boot, besides those of each boot.
+    fail_on: &'static [(&'static str, &'static str)],
+}
+
+/// The second stage's services among the files of `/sys`.
+const SERVICES: &str = "etc/services.conf";
+
+/// The files of `/sys` for a disk: those of the image, with what the check adds.
+fn sys_with(
+    image: &[SysFile],
+    more: Vec<SysFile>,
+    services: fn(&str) -> Result<String, String>,
+) -> Result<Vec<SysFile>, String> {
+    if let Some(file) = more.iter().find(|f| image.iter().any(|s| s.path == f.path)) {
+        return Err(format!("the image has {} by itself", file.path));
+    }
+    let mut sys = image.to_vec();
+    let file = sys
+        .iter_mut()
+        .find(|f| f.path == SERVICES)
+        .ok_or_else(|| format!("the image has no {SERVICES}"))?;
+    let text = std::str::from_utf8(&file.data).map_err(|e| format!("{SERVICES}: {e}"))?;
+    file.data = services(text)?.into_bytes();
+    sys.extend(more);
+    Ok(sys)
+}
+
+/// Boot a disposable desktop with Print Shop and `signal` in `/sys/share/test` and with what `added`
+/// says, sign in as `shelltest` with a terminal in front, and run `steps`. `seconds` is the limit for
+/// the whole boot, and each step that waits has one too.
+fn boot(
     root: &Path,
     guest: Guest,
     screen: Option<(u32, u32)>,
-    mut extra: Vec<SysFile>,
-    etc: Vec<(String, Vec<u8>)>,
+    added: Added,
     steps: &[Step<'_>],
     seconds: u64,
 ) -> Result<(), String> {
+    let mut more = added.sys;
     for mut file in super::shop_files(root, guest)? {
         file.path.insert_str(0, "share/test/");
-        extra.push(file);
+        more.push(file);
     }
-    extra.push(signal(root, guest)?);
-    let image = image::test_image(root, guest, image::Ramdisk::Graphical)?.with_etc_files(etc);
-    let mut sys = image.sys().ok_or("missing test sys volume")?.to_vec();
-    if let Some(file) = extra.iter().find(|f| sys.iter().any(|s| s.path == f.path)) {
-        return Err(format!("the image has {} by itself", file.path));
+    more.push(signal(root, guest)?);
+    let mut image =
+        image::test_image(root, guest, image::Ramdisk::Graphical)?.with_etc_files(added.etc);
+    if let Some(program) = &added.kokoro {
+        image.use_checked_kokoro(program)?;
     }
-    sys.extend(extra);
-    let files = boot_files(root, &format!("elements-{}", std::process::id()), &image)?;
+    let sys = image.sys().ok_or("missing test sys volume")?;
+    let sys = sys_with(sys, more, added.services)?;
+    let name = format!("{}-{}", added.name, std::process::id());
+    let files = boot_files(root, &name, &image)?;
     image::assemble(root, &image, "sumi.boot=graphical", screen, &files)?;
     let disk = root.join(&files.disk);
     kura::sync_sys(&disk, &sys, kura::now_ns())?;
@@ -718,7 +774,7 @@ pub(crate) fn boot(
     script.extend_from_slice(steps);
     let script = acceptance::limited(script);
     let started = std::time::Instant::now();
-    acceptance::boot(root, &files, &script, seconds, &[])?;
+    acceptance::boot(root, &files, &script, seconds, added.fail_on)?;
     println!(
         "xtask: the boot took {:.0} s",
         started.elapsed().as_secs_f32()
@@ -726,17 +782,30 @@ pub(crate) fn boot(
     kura::check_sys_files(&disk, &sys)
 }
 
+/// The folder for the pictures of the check `name` on this screen.
+fn shots(root: &Path, guest: Guest, name: &str, place: &Place) -> Result<PathBuf, String> {
+    let shots = root
+        .join(boot_parent(guest))
+        .join(format!("{name}-shots-{}", std::process::id()))
+        .join(place.name);
+    fs::create_dir_all(&shots).map_err(|e| format!("{}: {e}", shots.display()))?;
+    Ok(shots)
+}
+
 pub(crate) fn check(root: &Path, guest: Guest) -> Result<(), String> {
     for place in [&SMALL, &LARGE] {
-        let shots = root
-            .join(boot_parent(guest))
-            .join(format!("elements-shots-{}", std::process::id()))
-            .join(place.name);
-        fs::create_dir_all(&shots).map_err(|e| format!("{}: {e}", shots.display()))?;
+        let shots = shots(root, guest, "elements", place)?;
         println!("xtask: pictures of Print Shop: {}", shots.display());
         let words = words(place, walk(place), &shots);
-        let (extra, etc) = (Vec::new(), Vec::new());
-        let ran = boot(root, guest, place.screen, extra, etc, &steps(&words), LIMIT);
+        let added = Added {
+            name: "elements",
+            sys: Vec::new(),
+            etc: Vec::new(),
+            services: |text| Ok(text.into()),
+            kokoro: None,
+            fail_on: &[],
+        };
+        let ran = boot(root, guest, place.screen, added, &steps(&words), LIMIT);
         tidy(&words);
         ran?;
         println!("xtask: elements-check: the {} screen passed", place.name);
@@ -761,6 +830,31 @@ mod tests {
     use super::*;
 
     const PLACES: [&Place; 2] = [&SMALL, &LARGE];
+
+    #[test]
+    fn a_check_changes_the_services_and_adds_files_that_are_new() {
+        let file = |path: &str, text: &str| SysFile {
+            path: path.into(),
+            mode: 0o640,
+            data: text.into(),
+        };
+        let image = [file("bin/ls", "ls"), file(SERVICES, "[service a]\n")];
+        let more = || vec![file("share/test/signal", "signal")];
+        let sys = sys_with(&image, more(), |text| Ok(format!("{text}\n[service b]\n"))).unwrap();
+        let seen: Vec<_> = sys.iter().map(|f| (&*f.path, &*f.data, f.mode)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("bin/ls", &b"ls"[..], 0o640),
+                (SERVICES, b"[service a]\n\n[service b]\n", 0o640),
+                ("share/test/signal", b"signal", 0o640),
+            ]
+        );
+        let same = |text: &str| Ok(text.to_owned());
+        assert!(sys_with(&image, vec![file("bin/ls", "")], same).is_err());
+        assert!(sys_with(&image[..1], more(), same).is_err());
+        assert!(sys_with(&image, more(), |_| Err("no".into())).is_err());
+    }
 
     /// The lines that a passing boot writes for the steps, in their order.
     fn lines(place: &Place) -> Vec<String> {

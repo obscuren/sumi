@@ -77,6 +77,18 @@ mod tests {
         assert_eq!(selected(), Memory::Low);
     }
 
+    /// A command that is not in this list gets 1 GiB, and says nothing of it.
+    #[test]
+    fn each_check_of_the_desktop_selects_its_memory() {
+        let (before, _) = include_str!("main.rs")
+            .split_once("desktop_memory::select(guest)?;")
+            .unwrap();
+        let (_, list) = before.rsplit_once("matches!(").unwrap();
+        for name in ["applications", "editor", "elements", "kokoro", "open"] {
+            assert!(list.contains(&format!("\"{name}-check\"")), "{name}");
+        }
+    }
+
     /// A floor is of use only if a machine that lacks an eighth of its memory is under it.
     #[test]
     fn the_least_frames_follow_the_machine() {

@@ -77,6 +77,28 @@ fn bundle(
         .collect())
 }
 
+/// The app `name` with this `main.rs`, as files of `share/test/`.
+pub(super) fn app(
+    root: &Path,
+    guest: Guest,
+    name: &str,
+    main: &str,
+) -> Result<Vec<image::SysFile>, String> {
+    let source = root
+        .join(crate::boot_parent(guest))
+        .join(format!("{name}-{}", std::process::id()));
+    fs::create_dir_all(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+    let fixture = Fixture {
+        name,
+        main,
+        ..Fixture::default()
+    };
+    let built = bundle(root, guest, &source, "share/test", fixture);
+    // Also after a failed build, as with `signal`.
+    fs::remove_dir_all(&source).map_err(|e| format!("{}: {e}", source.display()))?;
+    built
+}
+
 /// Build the program `name` of a Kami project that [`super::create`] made, and return its path.
 pub(super) fn build(
     root: &Path,
@@ -84,10 +106,23 @@ pub(super) fn build(
     project: &Path,
     name: &str,
 ) -> Result<std::path::PathBuf, String> {
+    build_with(root, guest, &project.join("Cargo.toml"), name, &[])
+}
+
+/// Build the program `name` of `manifest` with these `options` for a check, in a folder of its own that
+/// no image is made from, and return its path.
+pub(super) fn build_with(
+    root: &Path,
+    guest: Guest,
+    manifest: &Path,
+    name: &str,
+    options: &[&str],
+) -> Result<std::path::PathBuf, String> {
     let tools = std_toolchain::ensure_for(root, guest)?;
     let out = root.join(crate::boot_parent(guest)).join("sketch-target");
-    let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)?
+    let status = std_toolchain::build_command(root, &tools, manifest, &out)?
         .args(["--bin", name])
+        .args(options)
         .status()
         .map_err(|e| e.to_string())?;
     if !status.success() {

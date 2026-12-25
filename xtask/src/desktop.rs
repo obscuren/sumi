@@ -208,12 +208,15 @@ fn frame_samples(steps: &mut Vec<qemu::Step<'_>>) {
     });
 }
 
-// Shared wall clock for the multi-application walkthroughs. A busy TCG
-// host can take over 120 s to reach logout while the guest is making
-// progress. This is the limit of one boot. The slowest `desk-hd` that
-// passed took 205 s, with its second boot of a few seconds. Per-step,
-// idle, reboot and fault deadlines are independent.
-pub(super) const WALKTHROUGH_TIMEOUT: u64 = 240;
+// The wall-clock limit of one boot of a multi-application walkthrough. It
+// guards against a boot that goes on printing lines but never gets to its
+// end. One that falls silent ends sooner (`qemu::QUIET`), and per-step,
+// reboot and fault deadlines are independent. All of them end the run with
+// the last lines and a picture of the screen. The limit leaves room for a
+// busy Mac: at a load of 30 to 40 `desk-hd` on ARM was not done after 240 s
+// and still made progress. About 15 s of that are the runner's own waits
+// (`qemu::after_line`), and they cannot be shorter.
+pub(super) const WALKTHROUGH_TIMEOUT: u64 = 360;
 pub(super) fn check(
     place: &Place,
     image: &image::Image,

@@ -162,13 +162,13 @@ const TRAY_START_REST: u64 = 320;
 
 /// The frame limit of the jobs of the panel and the tray, each a gallery
 /// (`user-std/appd/src/fixture/editor.rs`), and what such a job holds besides gallery's pages:
-/// the panel had 790 frames with 678 pages of it (x86_64, 1920x1200), and 2 to spare.
-const COMPONENT_FRAMES: u64 = 1024;
-const COMPONENT_REST: u64 = 114;
+/// the panel had 790 frames with 678 pages of it (x86_64, 1920x1200), and 32 to spare, as above.
+const COMPONENT_FRAMES: u64 = 2048;
+const COMPONENT_REST: u64 = 144;
 
 /// Refuses a boot module `initrd` with which the tray of the desktop test boots may not start,
-/// because the frame limit of `appd` in `system`, the second stage's services, or that of the
-/// tray's own job is too small for the programs. The rule is in
+/// because the frame limit of the tray's own job, or that of `appd` in `system`, the second stage's
+/// services, is too small for the programs. The rule for `appd` is in
 /// `user/testconf/desktop-clients.conf`. The sizes come from the image, since every addition to a
 /// library they share makes them grow. Without this the boot would only say "not enough memory".
 pub(super) fn check_tray_start(
@@ -196,6 +196,17 @@ pub(super) fn check_tray_start(
     };
     // Gallery and windowprobe count as files and as programs: the larger of the two.
     let (file, loaded) = sizes("bin/gallery")?;
+    // The panel and the tray first, as a higher limit of `appd` does not give them more. Their job
+    // has no copy of the file.
+    let need = loaded + COMPONENT_REST;
+    if need > COMPONENT_FRAMES {
+        return Err(format!(
+            "the panel and the tray of the desktop test boots may not start: each needs {loaded} \
+             (bin/gallery) + {COMPONENT_REST} = {need} frames, and its job has {COMPONENT_FRAMES}. \
+             Make gallery smaller, or raise the limit in user-std/appd/src/fixture/editor.rs and \
+             COMPONENT_FRAMES in xtask/src/image/desktop.rs"
+        ));
+    }
     let gallery = file.max(loaded);
     let (_, appd) = sizes("bin/appd")?;
     let (file, loaded) = sizes("bin/windowprobe")?;
@@ -207,15 +218,6 @@ pub(super) fn check_tray_start(
              + {appd} (bin/appd) + 3 x {probe} (bin/windowprobe, which runs as Meter) \
              + {TRAY_START_REST} = {need} frames, and appd has {limit}. Make the programs smaller \
              or raise the limit in user/testconf/desktop-clients.conf"
-        ));
-    }
-    // A higher limit of `appd` does not give these jobs more.
-    let need = gallery + COMPONENT_REST;
-    if need > COMPONENT_FRAMES {
-        return Err(format!(
-            "the panel and the tray of the desktop test boots may not start: each needs {gallery} \
-             (bin/gallery) + {COMPONENT_REST} = {need} frames, and its job has {COMPONENT_FRAMES}. \
-             Make gallery smaller or raise the limit in user-std/appd/src/fixture/editor.rs"
         ));
     }
     Ok(())
@@ -395,16 +397,25 @@ mod tests {
                 tray(&bss, 3584, guest).unwrap();
             }
             // With a higher limit of appd, gallery still has to fit in the job of the tray.
-            tray(&sizes(910, 487, 111), 4000, guest).unwrap();
-            let e = tray(&sizes(911, 487, 111), 4000, guest).unwrap_err();
-            for part in [
-                "911 (bin/gallery)",
-                "= 1025",
-                "has 1024",
-                "appd/src/fixture/editor.rs",
-            ] {
-                assert!(e.contains(part), "{part}: {e}");
+            tray(&sizes(1904, 487, 111), 7200, guest).unwrap();
+            for frames in [7200, 3584] {
+                // Of two limits that are too small, the message names the one that a higher limit
+                // of appd leaves as it is.
+                let e = tray(&sizes(1905, 487, 111), frames, guest).unwrap_err();
+                for part in [
+                    "1905 (bin/gallery)",
+                    "= 2049",
+                    "has 2048",
+                    "COMPONENT_FRAMES",
+                    "appd/src/fixture/editor.rs",
+                ] {
+                    assert!(e.contains(part), "{part}: {e}");
+                }
             }
+            // That job holds only what is loaded, and no copy of the file.
+            let mut long = now;
+            long[0] = ("gallery", 2000, 1904);
+            tray(&long, 7200, guest).unwrap();
             for (fits, too_big) in [
                 (sizes(814, 487, 111), sizes(815, 487, 111)),
                 (sizes(701, 828, 111), sizes(701, 829, 111)),
@@ -424,9 +435,9 @@ mod tests {
         }
     }
     #[test]
-    fn the_components_limit_is_that_of_the_launcher_that_starts_them() {
+    fn the_components_limit_is_that_of_the_fixture_that_starts_them() {
         let editor = include_str!("../../../user-std/appd/src/fixture/editor.rs");
-        let limit = format!("frames: if component {{\n                {COMPONENT_FRAMES}\n");
+        let limit = format!("}} else if graphical {{\n                {COMPONENT_FRAMES}\n");
         assert!(editor.contains(&limit));
     }
     #[test]

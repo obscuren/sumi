@@ -193,6 +193,7 @@ pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
     steps.push(frame(DRAINED));
     // Cold idle is 1721/1740 pages. Leave room for retained glyphs and
     // broker collections, well below a surviving terminal's footprint.
+    // With Kokoro in the image, x86 with the large window has 1959 here.
     steps.extend([
         Monitor("sendkey ctrl-alt-l"),
         ExpectAtMost {

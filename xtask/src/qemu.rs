@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::guest::Guest;
 use crate::net::NetProfile;
+use crate::pace::Pace;
 
 /// A linked worktree may share the primary checkout's ignored QEMU installation.
 /// Avoid searching arbitrary ancestors (including for archives and bare repositories).
@@ -1009,6 +1010,31 @@ pub const TYPE_HOLD_MS: u64 = 20;
 /// hold, so that two keys never overlap.
 pub const TYPE_GAP: Duration = Duration::from_millis(50);
 
+/// How long no command goes after a line that says that `dispd` hears no key for 500 ms. Nothing
+/// tells from outside when they are over.
+const KEYS_HEARD: Duration = Duration::from_millis(700);
+
+/// When the next command may go after `line` came at `now`, if it could go at `next` before.
+fn after_line(line: &str, next: Instant, now: Instant) -> Instant {
+    // A box, a sheet or a form is on the screen, and cannot have been read yet (D7x). Or
+    // something was lost or went away, and the screen waits for a pause (D7v). `input lost` is
+    // not here: that comes in the middle of a line, and its rest must not run.
+    const DEAF: [&str; 8] = [
+        "prompt on ",
+        "protected form ",
+        "protected review shown",
+        "GPU recovery verified",
+        "keyboard open again",
+        "mouse open again",
+        " withdrawn",
+        "desktop retired",
+    ];
+    if DEAF.iter().any(|text| matches(line, "dispd", text)) {
+        return next.max(now + KEYS_HEARD);
+    }
+    next
+}
+
 /// How long a `Step::Batch` key is held, in milliseconds. QEMU itself queues the keys that come
 /// meanwhile, so they do not overlap.
 pub const BATCH_HOLD_MS: u64 = 1;
@@ -1116,6 +1142,13 @@ const AFTER_FAILURE: Duration = Duration::from_secs(1);
 /// How long a failed boot check waits for the picture of its screen.
 const LAST_PICTURE: Duration = Duration::from_secs(10);
 
+/// How long a boot check that failed on silence may ask for the states of its cores, the wait
+/// between the two looks included.
+const LAST_CORES: Duration = Duration::from_secs(4);
+
+/// The time between the two looks at the cores.
+const CORES_APART: Duration = Duration::from_secs(1);
+
 /// Where the picture of a failed boot goes: beside the socket of its monitor.
 fn picture_path(monitor: &Path) -> PathBuf {
     monitor.with_file_name("failed.png")
@@ -1123,15 +1156,17 @@ fn picture_path(monitor: &Path) -> PathBuf {
 
 /// Takes a picture of the screen, as the lines do not say what a person would see. A machine that
 /// does not answer, or that has no screen, gives none.
-fn last_picture(connected: Option<Monitor>, monitor: &Path, wait: Duration) -> Option<PathBuf> {
+fn last_picture(
+    connected: &mut Option<Monitor>,
+    monitor: &Path,
+    wait: Duration,
+) -> Option<PathBuf> {
     let deadline = Instant::now() + wait;
-    let mut connected = match connected {
-        Some(monitor) => monitor,
-        None => Monitor::connect_within(monitor, wait).ok()?,
-    };
     let path = picture_path(monitor);
     let command = format!("screendump {} -f png", path.display());
-    connected.command_until(&command, deadline).ok()?;
+    connection(connected, monitor, wait)?
+        .command_until(&command, deadline)
+        .ok()?;
     // After a command without an answer this prompt can be that of the one before. So look for the
     // end of the file.
     loop {
@@ -1143,6 +1178,87 @@ fn last_picture(connected: Option<Monitor>, monitor: &Path, wait: Duration) -> O
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The connection to the monitor, made now if there is none yet.
+fn connection<'a>(
+    connected: &'a mut Option<Monitor>,
+    path: &Path,
+    wait: Duration,
+) -> Option<&'a mut Monitor> {
+    if connected.is_none() {
+        *connected = Some(Monitor::connect_within(path, wait).ok()?);
+    }
+    connected.as_mut()
+}
+
+/// Where the states of the cores of a silent boot go: beside its picture.
+fn cores_path(monitor: &Path) -> PathBuf {
+    monitor.with_file_name("failed-cores.txt")
+}
+
+/// What to ask QEMU about the cores of the machine that `cmd` starts. On x86 the registers say
+/// whether a core halts (`HLT=1`), and its local APIC whether its timer runs and what waits for it.
+/// An ARM core that waits stands at the `wfi` of the idle loop; its timer is not to be had here.
+fn core_questions(cmd: &Command) -> Vec<String> {
+    let mut asked = vec!["info cpus".to_owned(), "info registers -a".to_owned()];
+    let arm = cmd
+        .get_program()
+        .to_string_lossy()
+        .ends_with("qemu-system-aarch64");
+    if !arm {
+        let args: Vec<_> = cmd.get_args().filter_map(|arg| arg.to_str()).collect();
+        let cores = args
+            .windows(2)
+            .find(|pair| pair[0] == "-smp")
+            .and_then(|pair| pair[1].parse().ok())
+            .unwrap_or(1);
+        asked.extend((0..cores).map(|core| format!("info lapic {core}")));
+    }
+    asked
+}
+
+/// Asks for the states of the cores twice, `apart` from each other: a core that goes on differs, one
+/// that spins or halts stands still. All of it takes no longer than `wait`. The file holds what came
+/// until then and says what did not. It can hold what programs had in registers, so the
+/// console gets its name only.
+fn last_cores(
+    connected: &mut Option<Monitor>,
+    monitor: &Path,
+    questions: &[String],
+    apart: Duration,
+    wait: Duration,
+) -> Option<PathBuf> {
+    let start = Instant::now();
+    let deadline = start + wait;
+    let qemu = connection(connected, monitor, wait)?;
+    let mut text = String::new();
+    'looks: for look in 0..2 {
+        if look > 0 {
+            // After the first look, however long that took.
+            let left = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(apart.min(left));
+        }
+        for question in questions {
+            let at = start.elapsed().as_millis();
+            text.push_str(&format!("== {question} (after {at} ms)\n"));
+            // An answer that comes late to an earlier command is not taken for this one's.
+            match qemu.lines_until(question, deadline) {
+                Ok(answer) => {
+                    let answer = answer.rsplit_once(question).map_or("", |(_, a)| a);
+                    text.push_str(&answer.replace('\r', ""));
+                    text.push('\n');
+                }
+                Err(_) => {
+                    text.push_str("no answer from QEMU\n");
+                    break 'looks;
+                }
+            }
+        }
+    }
+    let path = cores_path(monitor);
+    std::fs::write(&path, text).ok()?;
+    Some(path)
 }
 
 /// How busy this computer is: its load in the last minute and its processors. A boot that fails on
@@ -1656,8 +1772,10 @@ impl<'a> Script<'a> {
 /// `NotWithin` step early, if an `ExpectAtMost` number is too large, if QEMU prints nothing
 /// for too long ([`QUIET`]), or after `timeout` (even while lines keep coming); the error names
 /// the steps it was waiting for and quotes the last 40 lines, and with a monitor it names a picture
-/// of the screen (`failed.png` beside the socket). It says how busy this computer was too. QEMU is
-/// killed when done.
+/// of the screen (`failed.png` beside the socket). If the reason is a line that did not come, it
+/// names the states of the cores too (`failed-cores.txt`, [`last_cores`]). It says how fast the
+/// guest's clock ran ([`Pace`]) and how busy this computer was too. A clock that ran far too slow
+/// or too fast gives a warning, also if the boot passes. QEMU is killed when done.
 pub fn run_until(
     cmd: Command,
     script: &[Step],
@@ -1784,8 +1902,8 @@ fn run_script(
     quiet: Quiet,
 ) -> Result<(), String> {
     if let Some(path) = monitor {
-        // The picture too: one of an earlier boot must not be taken for this one's.
-        for path in [path, &picture_path(path)] {
+        // The picture and the cores too: those of an earlier boot must not be taken for this one's.
+        for path in [path, &picture_path(path), &cores_path(path)] {
             match std::fs::remove_file(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1823,7 +1941,10 @@ fn run_script(
     }
     let echo = console.clone();
     let reader = std::thread::spawn(move || {
+        // Here, as the loop below takes a line late while it waits for the monitor.
+        let mut pace = Pace::default();
         for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
+            let at = Instant::now();
             let line = String::from_utf8_lossy(&line).trim_end().to_owned();
             if (crate::gpu::checking() && line.contains("scanout bench"))
                 || (line.contains("windowd")
@@ -1837,10 +1958,13 @@ fn run_script(
                 crate::gpu::sample(pid, &line);
             }
             echo.line(&line);
-            if tx.send(strip_ansi(&line)).is_err() {
+            let line = strip_ansi(&line);
+            pace.hear(&line, at);
+            if tx.send(line).is_err() {
                 break;
             }
         }
+        pace
     });
     let started = Instant::now();
     let deadline = started + timeout;
@@ -1862,6 +1986,8 @@ fn run_script(
     // A `NotWithin` step's bound: (not before, its seconds, the step it bounds).
     let mut not_within: Option<(Instant, u64, usize)> = None;
     let mut part = None;
+    // Whether the boot fails because a line did not come.
+    let mut silent = false;
     let result = 'watch: loop {
         if let Some(name) = script.take_part() {
             part = Some(name);
@@ -2000,6 +2126,7 @@ fn run_script(
         // says nothing for too long fails the boot long before it.
         let now = Instant::now();
         if now >= deadline {
+            silent = true;
             break Err(format!("timed out after {}s", timeout.as_secs()));
         }
         let quiet_until = match heard {
@@ -2007,6 +2134,7 @@ fn run_script(
             Some(at) => at.max(last_sent) + quiet.between,
         };
         if now >= quiet_until {
+            silent = true;
             break Err(match heard {
                 None => format!(
                     "QEMU printed nothing within {}s of its start",
@@ -2022,6 +2150,7 @@ fn run_script(
             Ok(line) => line,
             Err(mpsc::RecvTimeoutError::Timeout) => match within {
                 Some((at, secs, step)) if at < deadline && Instant::now() >= at => {
+                    silent = true;
                     break Err(format!("step {} not within {secs}s", step + 1));
                 }
                 // The deadline or the silence: told at the top of the loop.
@@ -2029,7 +2158,9 @@ fn run_script(
             },
             Err(mpsc::RecvTimeoutError::Disconnected) => break Err("QEMU exited".into()),
         };
-        heard = Some(Instant::now());
+        let now = Instant::now();
+        heard = Some(now);
+        next_send = after_line(&line, next_send, now);
         let progress = script.feed(&line);
         for warning in script.take_warnings() {
             console.line(&format!("xtask: warning: {warning}"));
@@ -2048,13 +2179,23 @@ fn run_script(
     let load = result.is_err().then(host_load).flatten();
     let picture = match monitor {
         Some(monitor) if result.is_err() && matches!(child.try_wait(), Ok(None)) => {
-            last_picture(connected, monitor, LAST_PICTURE)
+            last_picture(&mut connected, monitor, LAST_PICTURE)
+        }
+        _ => None,
+    };
+    let cores = match monitor {
+        Some(monitor) if silent && matches!(child.try_wait(), Ok(None)) => {
+            let questions = core_questions(&cmd);
+            last_cores(&mut connected, monitor, &questions, CORES_APART, LAST_CORES)
         }
         _ => None,
     };
     // Killed, so that its stdout closes and the reader ends.
     drop(child);
-    let _ = reader.join();
+    let pace = reader.join().unwrap_or_default();
+    if let Some(warning) = pace.warning() {
+        console.line(&format!("xtask: warning: {warning}"));
+    }
     if let Some(path) = monitor {
         let _ = std::fs::remove_file(path);
     }
@@ -2067,9 +2208,13 @@ fn run_script(
         let picture = picture
             .map(|path| format!("; the screen then: {}", path.display()))
             .unwrap_or_default();
+        let cores = cores
+            .map(|path| format!("; its cores then: {}", path.display()))
+            .unwrap_or_default();
+        let clock = pace.told().map(|c| format!("; {c}")).unwrap_or_default();
         let load = load.map(|load| format!("; {load}")).unwrap_or_default();
         format!(
-            "{part}{why}, waiting for {}{picture}{load}; the last {} lines:\n{}",
+            "{part}{why}, waiting for {}{picture}{cores}{clock}{load}; the last {} lines:\n{}",
             script.waiting_for(),
             quoted.len(),
             quoted.join("\n")
@@ -2337,6 +2482,9 @@ mod tests {
     }
 
     /// A monitor that answers each command with a prompt, after `answer` did what it asks for.
+    /// What it says about the cores: registers can hold a password that somebody typed.
+    const REGISTERS: &str = "RAX=typed-password";
+
     fn fake_monitor(path: &Path, answer: impl Fn(&str) + Send + 'static) {
         use std::io::Write;
         let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
@@ -2346,7 +2494,11 @@ mod tests {
             let lines = BufReader::new(stream.try_clone().unwrap()).lines();
             for line in lines.map_while(Result::ok) {
                 answer(&line);
-                let _ = stream.write_all(format!("{line}\r\n{MONITOR_PROMPT}").as_bytes());
+                let said = match line.strip_prefix("info ") {
+                    Some(_) => format!("{REGISTERS}\r\n"),
+                    None => String::new(),
+                };
+                let _ = stream.write_all(format!("{line}\r\n{said}{MONITOR_PROMPT}").as_bytes());
             }
         });
     }
@@ -2359,6 +2511,8 @@ mod tests {
         let socket = dir.join("monitor");
         let picture = dir.join("failed.png");
         std::fs::write(&picture, "of an earlier boot").unwrap();
+        let cores = dir.join("failed-cores.txt");
+        std::fs::write(&cores, "of an earlier boot").unwrap();
         let ready = dir.join("ready");
         // The run removes an old socket before it starts the machine.
         let (at, start) = (socket.clone(), ready.clone());
@@ -2367,9 +2521,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             fake_monitor(&at, |line| {
-                let path = line.strip_prefix("screendump ").unwrap();
-                let path = path.strip_suffix(" -f png").unwrap();
-                std::fs::write(path, b"pixels IEND\xae\x42\x60\x82").unwrap();
+                // The other questions are about the cores.
+                if let Some(path) = line.strip_prefix("screendump ") {
+                    let path = path.strip_suffix(" -f png").unwrap();
+                    std::fs::write(path, b"pixels IEND\xae\x42\x60\x82").unwrap();
+                }
             });
         });
         let run = |script: &str| {
@@ -2395,12 +2551,15 @@ mod tests {
         let why = run("touch \"$0\"; echo a line; exec sleep 60");
         monitor.join().unwrap();
         let named = format!(
-            "; the screen then: {}; this computer had",
-            picture.display()
+            "; the screen then: {}; its cores then: {}; this computer had",
+            picture.display(),
+            cores.display()
         );
         assert!(why.contains(&named), "{why}");
         assert!(why.starts_with("step 2 not within 1s"), "{why}");
         assert!(std::fs::read(&picture).unwrap().starts_with(b"pixels"));
+        let states = std::fs::read_to_string(&cores).unwrap();
+        assert_eq!(states.matches("== info registers -a (").count(), 2);
 
         // A machine that has ended has no screen, and nobody waits for one. The old picture is not
         // its own.
@@ -2408,7 +2567,207 @@ mod tests {
         let why = run("echo a line");
         assert!(start.elapsed() < LAST_PICTURE / 2);
         assert!(!why.contains("the screen then"), "{why}");
-        assert!(!picture.exists());
+        assert!(!why.contains("its cores then"), "{why}");
+        assert!(!picture.exists() && !cores.exists());
+    }
+
+    /// A boot whose clock runs far too slow: said when it fails, and a warning when it passes.
+    #[test]
+    fn a_boot_tells_how_its_clock_ran() {
+        let shell = "echo '  0.010  time     TSC 8631 MHz (PIT calibration)   ok'; sleep 5.5; \
+                     echo '  0.700  init     up'; exec sleep 60";
+        let boot = |wanted: &'static str| {
+            let console = Console::kept();
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(shell);
+            let steps = [
+                Step::Within(7),
+                Step::Expect {
+                    tag: "init",
+                    text: wanted,
+                },
+            ];
+            let timeout = Duration::from_secs(20);
+            let result = run_until(cmd, &steps, &[], false, timeout, None, &console);
+            (result, console.take())
+        };
+        let ((good, passed), (bad, failed)) = std::thread::scope(|scope| {
+            let good = scope.spawn(|| boot("up"));
+            let bad = boot("never");
+            (good.join().unwrap(), bad)
+        });
+        let told = "the guest's clock: TSC 8631 MHz (PIT calibration), ran 0.1";
+        assert_eq!(good, Ok(()));
+        for text in [passed, failed] {
+            assert_eq!(text.matches("xtask: warning: ").count(), 1, "{text}");
+            assert!(text.contains(&format!("xtask: warning: {told}")), "{text}");
+        }
+        let why = bad.unwrap_err();
+        assert!(why.contains(&format!("; {told}")), "{why}");
+        assert!(why.starts_with("step 2 not within 7s"), "{why}");
+    }
+
+    /// The limits of a run: for its line (`None`: no `Within` step), for all of it, and for a
+    /// silence between two lines, in seconds.
+    type Limits = (Option<u64>, u64, u64);
+
+    /// A run of `shell` to a line `wanted`, with a monitor that answers everything: what came of
+    /// it, and what was kept about the cores. The console and the error never hold any of that.
+    fn asked_for_cores(
+        name: &str,
+        shell: &str,
+        (within, timeout, between): Limits,
+        wanted: &str,
+    ) -> (Result<(), String>, Option<String>) {
+        let dir = std::env::temp_dir().join(format!("sumi-{name}-{}", std::process::id()));
+        let _gone = TempDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let (socket, ready) = (dir.join("monitor"), dir.join("ready"));
+        let (at, start) = (socket.clone(), ready.clone());
+        let monitor = std::thread::spawn(move || {
+            while !start.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            fake_monitor(&at, |line| {
+                if let Some(path) = line.strip_prefix("screendump ") {
+                    let path = path.strip_suffix(" -f png").unwrap();
+                    std::fs::write(path, b"IEND\xae\x42\x60\x82").unwrap();
+                }
+            });
+        });
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(shell).arg(&ready);
+        let mut steps: Vec<Step> = within.map(Step::Within).into_iter().collect();
+        steps.push(Step::Expect {
+            tag: "init",
+            text: wanted,
+        });
+        let console = Console::kept();
+        let result = run_watched(
+            cmd,
+            &steps,
+            &[("init", "crashed")],
+            false,
+            Duration::from_secs(timeout),
+            Some(&socket),
+            &console,
+            Quiet {
+                first: Duration::from_secs(20),
+                between: Duration::from_secs(between),
+            },
+        );
+        let kept = std::fs::read_to_string(cores_path(&socket)).ok();
+        monitor.join().unwrap();
+        let printed = console.take();
+        assert!(!printed.contains(REGISTERS), "{printed}");
+        if let Err(why) = &result {
+            assert!(!why.contains(REGISTERS), "{why}");
+        }
+        (result, kept)
+    }
+
+    #[test]
+    fn only_silence_asks_for_the_cores() {
+        let shell = "echo '  1.000  init     up'; touch \"$0\"; exec sleep 60";
+        for (name, limits, reason) in [
+            ("silent", (Some(1), 20, 20), "step 2 not within 1s"),
+            ("deadline", (None, 1, 20), "timed out after 1s"),
+            ("quiet", (None, 20, 1), "no serial line for 1s"),
+        ] {
+            let (result, kept) = asked_for_cores(name, shell, limits, "never");
+            let why = result.unwrap_err();
+            assert!(why.starts_with(reason), "{why}");
+            assert!(why.contains("its cores then"), "{why}");
+            assert!(kept.unwrap().contains(REGISTERS));
+        }
+        let limits = (Some(15), 20, 20);
+        let shell = "touch \"$0\"; sleep 0.3; echo '  1.000  init     up'; exec sleep 60";
+        let good = asked_for_cores("good", shell, limits, "up");
+        assert_eq!(good, (Ok(()), None));
+        // A line that says what is wrong is no silence.
+        let shell = "touch \"$0\"; sleep 0.3; echo '  1.000  init     nsd crashed'; exec sleep 60";
+        let (result, kept) = asked_for_cores("crashed", shell, limits, "never");
+        let why = result.unwrap_err();
+        assert!(why.contains("the screen then") && !why.contains("its cores then"));
+        assert_eq!(kept, None);
+    }
+
+    #[test]
+    fn the_questions_about_the_cores_fit_the_machine() {
+        let files = Files::shared();
+        let x86 = headless_command(Path::new("/test"), &files, 2);
+        assert_eq!(
+            core_questions(&x86),
+            [
+                "info cpus",
+                "info registers -a",
+                "info lapic 0",
+                "info lapic 1"
+            ]
+        );
+        let arm = Files {
+            guest: Guest::Arm,
+            ..files
+        };
+        let arm = headless_command(Path::new("/test"), &arm, 2);
+        assert_eq!(core_questions(&arm), ["info cpus", "info registers -a"]);
+    }
+
+    /// Two looks with their answers, but without the echoes. The time between them does not shrink if
+    /// QEMU is slow to answer.
+    #[test]
+    fn the_cores_are_looked_at_twice() {
+        let dir = std::env::temp_dir().join(format!("sumi-cores-{}", std::process::id()));
+        let _gone = TempDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("monitor");
+        let slow = Duration::from_millis(250);
+        fake_monitor(&socket, move |_| std::thread::sleep(slow));
+        let apart = Duration::from_millis(300);
+        let questions = ["info cpus".to_owned(), "info lapic 0".to_owned()];
+        let path = last_cores(&mut None, &socket, &questions, apart, LAST_CORES).unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        let lines: Vec<_> = text.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(lines.len(), 8, "{text}");
+        let mut asked = Vec::new();
+        for (pair, question) in lines.chunks(2).zip(questions.iter().cycle()) {
+            let at = pair[0].strip_prefix(&format!("== {question} (after "));
+            let at = at.and_then(|at| at.strip_suffix(" ms)")).expect(&text);
+            asked.push(Duration::from_millis(at.parse().unwrap()));
+            assert_eq!(pair[1], REGISTERS, "{text}");
+        }
+        // The answer to the last question of the first look, then the pause. Both ends are cut to
+        // whole milliseconds.
+        let between = asked[2] - asked[1] + Duration::from_millis(1);
+        assert!(between >= slow + apart, "{text}");
+    }
+
+    /// A QEMU that stops to answer costs no more than the wait, and the file says so.
+    #[test]
+    fn a_monitor_that_hangs_ends_the_look_at_the_cores() {
+        let dir = std::env::temp_dir().join(format!("sumi-stuck-{}", std::process::id()));
+        let _gone = TempDir(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("monitor");
+        fake_monitor(&socket, |line| {
+            if line != "info cpus" {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let start = Instant::now();
+        let questions = ["info cpus".to_owned(), "info registers -a".to_owned()];
+        let wait = Duration::from_millis(500);
+        let path = last_cores(&mut None, &socket, &questions, CORES_APART, wait).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.ends_with("no answer from QEMU\n"), "{text}");
+        assert_eq!(text.matches("== ").count(), 2, "{text}");
+        // One that is not there at all gives no file.
+        let gone = dir.join("no-monitor");
+        assert_eq!(
+            last_cores(&mut None, &gone, &questions, Duration::ZERO, wait),
+            None
+        );
     }
 
     #[test]
@@ -2422,7 +2781,7 @@ mod tests {
             std::fs::write(half, "half of a pict").unwrap();
         });
         assert_eq!(
-            last_picture(None, &socket, Duration::from_millis(300)),
+            last_picture(&mut None, &socket, Duration::from_millis(300)),
             None
         );
     }
@@ -3401,6 +3760,53 @@ mod tests {
         s.sent();
         assert_eq!(s.monitor_commands(), None);
         assert_eq!(s.progress(), Progress::Done);
+    }
+
+    /// A person reads first too, and `dispd` hears nothing before.
+    #[test]
+    fn no_key_goes_while_dispd_hears_none() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(9);
+        for shown in [
+            "  9.120  dispd     prompt on 2",
+            "  9.120  dispd     protected form Entry",
+            "  9.120  dispd     protected review shown",
+            "  9.120  dispd     GPU recovery verified",
+            "  9.120  dispd     keyboard open again",
+            "  9.120  dispd     mouse open again",
+            "  9.120  dispd     box on 2 withdrawn",
+            "  9.120  dispd     desktop retired",
+        ] {
+            assert!(after_line(shown, now, now) >= now + Duration::from_millis(600));
+            assert_eq!(after_line(shown, later, now), later);
+        }
+        for other in [
+            "  9.120  appd      protected review Deny",
+            "  9.120  dispd     box still shown on 2",
+            "  9.120  dispd     front 2 matches its buffer",
+            "  9.120  dispd     screen 2 input lost",
+            "  9.120  privd     run-as-root devctl for test: withdrawn (the requester left)",
+        ] {
+            assert_eq!(after_line(other, now, now), now);
+        }
+        // The words are `dispd`'s own.
+        let program = include_str!("../../user-std/dispd/src/program.rs");
+        let devices = include_str!("../../user-std/dispd/src/program/devices.rs");
+        let desktop = include_str!("../../user-std/dispd/src/program/desktop.rs");
+        let prompt = include_str!("../../user-std/dispd/src/state/prompt.rs");
+        for (source, said) in [
+            (program, "format_args!(\"prompt on {}\""),
+            (program, "format_args!(\"protected form {phase:?}\""),
+            (program, "format_args!(\"protected review shown\""),
+            (program, "debug_write(self.log, \"GPU recovery verified\""),
+            (program, "\"keyboard\""),
+            (program, "\"mouse\""),
+            (devices, "format_args!(\"{name} open again\""),
+            (prompt, "format!(\"box on {n} withdrawn\""),
+            (desktop, "format_args!(\"desktop retired\""),
+        ] {
+            assert!(source.contains(said), "{said}");
+        }
     }
 
     /// Phase 7.6 (kibi): a `Pause` step is met when it is reached and gives its time, which

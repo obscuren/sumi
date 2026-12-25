@@ -1032,15 +1032,24 @@ fn ramdisk_for(
     }
     let mut files: Vec<(&str, PathBuf)> = programs.to_vec();
     if which == Ramdisk::Graphical {
-        let (path, _) = files
-            .iter_mut()
-            .find(|(path, _)| *path == "bin/suzuri")
-            .ok_or("graphical image needs Suzuri")?;
-        *path = "applications/Suzuri.app/bin/suzuri";
-        files.push((
-            "applications/Suzuri.app/app.toml",
-            root.join("user-std/suzuri/Suzuri.app/app.toml"),
-        ));
+        for (program, [to, manifest], source) in [
+            (
+                "bin/suzuri",
+                [
+                    "applications/Suzuri.app/bin/suzuri",
+                    "applications/Suzuri.app/app.toml",
+                ],
+                "user-std/suzuri/Suzuri.app/app.toml",
+            ),
+            ("bin/kokoro", KOKORO, "user-std/kokoro/Kokoro.app/app.toml"),
+        ] {
+            let (path, _) = files
+                .iter_mut()
+                .find(|(path, _)| *path == program)
+                .ok_or_else(|| format!("the graphical image needs {program}"))?;
+            *path = to;
+            files.push((manifest, root.join(source)));
+        }
     }
     files.extend(config_files(which, local).into_iter().map(|(path, src)| {
         let src = if guest == crate::guest::Guest::Arm && path == "etc/drivers.conf" {
@@ -1102,6 +1111,80 @@ fn ramdisk_for(
     let mut bytes = w.finish();
     bytes.resize(bytes.len().next_multiple_of(PAGE), 0);
     check_no_accounts(&bytes).map_err(|e| format!("the {which:?} ramdisk: {e}"))?;
+    if which == Ramdisk::Graphical {
+        check_kokoro(&bytes, false)?;
+    }
+    Ok(bytes)
+}
+
+/// Kokoro in the boot module of the graphical image, where `appd` looks for it
+/// (`user-std/appd/src/system.rs`).
+const KOKORO: [&str; 2] = [
+    "applications/Kokoro.app/bin/kokoro",
+    "applications/Kokoro.app/app.toml",
+];
+/// The most pages that `Kokoro.app` may take there: 6 MiB. `appd` reads no more of its program.
+const KOKORO_PAGES: usize = 1536;
+/// What only a Kokoro with the feature `guest-check` holds (`user-std/kokoro/src/guest_check.rs`).
+const GUEST_CHECK: &[u8] = b"no network service";
+
+/// Refuses a graphical boot module whose Kokoro is too large, or does not have the feature
+/// `guest-check` as `check` says: no image but that of `kokoro-check` may have it.
+fn check_kokoro(initrd: &[u8], check: bool) -> Result<(), String> {
+    let archive = sumi_initrd::Archive::new(initrd);
+    let mut pages = 0;
+    for path in KOKORO {
+        let file = archive
+            .find(path)
+            .ok_or_else(|| format!("the graphical image needs {path}"))?;
+        pages += file.len().div_ceil(PAGE);
+    }
+    if pages > KOKORO_PAGES {
+        return Err(format!(
+            "Kokoro.app has {pages} pages, and may have {KOKORO_PAGES} in the boot module"
+        ));
+    }
+    let program = archive.find(KOKORO[0]).unwrap_or_default();
+    let has = program.windows(GUEST_CHECK.len()).any(|w| w == GUEST_CHECK);
+    match (has, check) {
+        (true, false) => {
+            Err("a Kokoro with the feature guest-check is for kokoro-check alone".into())
+        }
+        (false, true) => Err("kokoro-check needs a Kokoro with the feature guest-check".into()),
+        _ => Ok(()),
+    }
+}
+
+/// The graphical boot module `initrd` with `program`, a Kokoro with the feature `guest-check`, in
+/// place of its own.
+fn with_checked_kokoro(initrd: &[u8], program: &[u8]) -> Result<Vec<u8>, String> {
+    let changed = with_file(initrd, KOKORO[0], program)?;
+    check_kokoro(&changed, true)?;
+    Ok(changed)
+}
+
+/// The boot module `initrd` with `data` as its file `path`, which has to be there.
+fn with_file(initrd: &[u8], path: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Writer::new();
+    let mut changed = false;
+    for entry in sumi_initrd::Archive::new(initrd).entries() {
+        let entry = entry.map_err(|e| format!("{e:?}"))?;
+        let at = entry.path();
+        if matches!(entry.kind, sumi_initrd::EntryKind::Dir) {
+            out.add_dir(at)
+        } else if at == path {
+            changed = true;
+            out.add_file(at, data)
+        } else {
+            out.add_file(at, entry.data)
+        }
+        .map_err(|e| format!("{at}: {e:?}"))?;
+    }
+    if !changed {
+        return Err(format!("no {path} in the test ramdisk"));
+    }
+    let mut bytes = out.finish();
+    bytes.resize(bytes.len().next_multiple_of(PAGE), 0);
     Ok(bytes)
 }
 
@@ -1383,27 +1466,14 @@ impl Image {
     pub(crate) fn use_shipped_policy(&mut self, root: &Path) -> Result<(), String> {
         let shipped = root.join("user/conf/policy.conf");
         let shipped = std::fs::read(&shipped).map_err(|e| format!("{}: {e}", shipped.display()))?;
-        let mut out = Writer::new();
-        let mut changed = false;
-        for entry in sumi_initrd::Archive::new(&self.initrd).entries() {
-            let entry = entry.map_err(|e| format!("{e:?}"))?;
-            let path = entry.path();
-            if path == "etc/policy.conf" {
-                changed = true;
-                out.add_file(path, &shipped)
-            } else if matches!(entry.kind, sumi_initrd::EntryKind::Dir) {
-                out.add_dir(path)
-            } else {
-                out.add_file(path, entry.data)
-            }
-            .map_err(|e| format!("{path}: {e:?}"))?;
-        }
-        if !changed {
-            return Err("no policy.conf in the test ramdisk".into());
-        }
-        self.initrd = out.finish();
-        self.initrd
-            .resize(self.initrd.len().next_multiple_of(PAGE), 0);
+        self.initrd = with_file(&self.initrd, "etc/policy.conf", &shipped)?;
+        Ok(())
+    }
+
+    /// Put `program`, a Kokoro with the feature `guest-check`, in place of the shipped one. Only
+    /// `kokoro-check` boots such an image.
+    pub(crate) fn use_checked_kokoro(&mut self, program: &[u8]) -> Result<(), String> {
+        self.initrd = with_checked_kokoro(&self.initrd, program)?;
         Ok(())
     }
 
@@ -2519,6 +2589,96 @@ mod tests {
         }
     }
 
+    /// The graphical boot module with a made Suzuri, and `program` as Kokoro. A made program passes the
+    /// checks of x86_64 alone. What is packed is the same for both.
+    fn graphical(program: &[u8]) -> Result<Vec<u8>, String> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dir = tempfile::tempdir().unwrap();
+        let (suzuri, kokoro) = (dir.path().join("suzuri"), dir.path().join("kokoro"));
+        fs::write(&suzuri, crate::pie::testing::static_pie()).unwrap();
+        fs::write(&kokoro, program).unwrap();
+        let programs = [("bin/suzuri", suzuri), ("bin/kokoro", kokoro)];
+        ramdisk(&root, &programs, Ramdisk::Graphical, false, &[])
+    }
+
+    /// A program of `bytes` bytes that ends with `text`.
+    fn a_program(bytes: usize, text: &[u8]) -> Vec<u8> {
+        let mut elf = crate::pie::testing::static_pie();
+        assert!(elf.len() + text.len() <= bytes);
+        elf.resize(bytes - text.len(), 0);
+        elf.extend(text);
+        elf
+    }
+
+    /// `appd` starts it from its place in the table of sealed apps, and nowhere else.
+    #[test]
+    fn the_graphical_image_has_kokoro_where_appd_looks() {
+        let table = include_str!("../../user-std/appd/src/system.rs");
+        for part in ["Kokoro.app", "org.sumi.kokoro", "bin/kokoro", "6 << 20"] {
+            assert!(table.contains(part), "{part}");
+        }
+        assert_eq!(KOKORO_PAGES * PAGE, 6 << 20);
+        let program = a_program(9000, b"");
+        let entries = ramdisk_entries(&graphical(&program).unwrap());
+        let its: Vec<_> = entries
+            .iter()
+            .filter(|(path, _)| path.to_lowercase().contains("kokoro"))
+            .map(|(path, _)| path.as_str())
+            .collect();
+        assert_eq!(its.len(), 4, "{its:?}");
+        for path in KOKORO {
+            assert!(its.contains(&path), "{path}: {its:?}");
+        }
+        let data = |at: &str| &entries.iter().find(|(path, _)| path == at).unwrap().1;
+        assert_eq!(*data(KOKORO[0]), program);
+        assert_eq!(
+            data(KOKORO[1]),
+            include_bytes!("../../user-std/kokoro/Kokoro.app/app.toml")
+        );
+    }
+
+    #[test]
+    fn kokoro_takes_at_most_6_mib_of_pages() {
+        // One page is for its `app.toml`.
+        graphical(&a_program(1535 * PAGE, b"")).unwrap();
+        let e = graphical(&a_program(1535 * PAGE + 1, b"")).unwrap_err();
+        for part in ["Kokoro.app", "1537 pages", "1536"] {
+            assert!(e.contains(part), "{part}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_shipped_kokoro_has_no_guest_check() {
+        let source = include_str!("../../user-std/kokoro/src/guest_check.rs");
+        let text = format!("=> \"{}\"", std::str::from_utf8(GUEST_CHECK).unwrap());
+        assert!(source.contains(&text));
+        let manifest = include_str!("../../user-std/kokoro/Cargo.toml");
+        assert!(manifest.contains("\nguest-check = []\n") && !manifest.contains("default ="));
+
+        let checked = a_program(9000, b"Kokoro: no network service.");
+        let e = graphical(&checked).unwrap_err();
+        assert!(e.contains("guest-check"), "{e}");
+        // The words of `std` are in each program that can use the network.
+        let std = b"the network service is not running /svc/net is not in its view";
+        let shipped = graphical(&a_program(9000, std)).unwrap();
+
+        // The check puts its own Kokoro into its image, and changes nothing else there.
+        let changed = with_checked_kokoro(&shipped, &checked).unwrap();
+        assert_eq!(changed.len() % PAGE, 0);
+        let (before, after) = (ramdisk_entries(&shipped), ramdisk_entries(&changed));
+        assert_eq!(before.len(), after.len());
+        for ((path, old), (same, new)) in before.iter().zip(&after) {
+            assert_eq!(path, same);
+            let wanted = if path == KOKORO[0] { &checked } else { old };
+            assert_eq!(new, wanted, "{path}");
+        }
+        // It may be no larger, and the shipped one is of no use there.
+        let large = a_program(1536 * PAGE, b"no network service");
+        assert!(with_checked_kokoro(&shipped, &large).is_err());
+        assert!(with_checked_kokoro(&shipped, &a_program(9000, std)).is_err());
+        assert!(with_checked_kokoro(&archive_of(&[("a", b"b")]), &checked).is_err());
+    }
+
     /// KuraFS 6M-2: [`check_no_accounts`] refuses each kind of account content in a boot
     /// module, and [`ramdisk_for`] refuses to pack one: an account file, anything under
     /// `private/` (the folder alone too), a password hash in any file.
@@ -3192,8 +3352,9 @@ mod tests {
         }
     }
 
-    /// Print Shop is for `elements-check` alone, which puts it on a disk of its own. Nothing that
-    /// makes an image builds it.
+    /// Print Shop, Probe and a Kokoro with the feature `guest-check` are for `elements-check` and
+    /// `kokoro-check` alone, which put them on disks of their own. Nothing that makes an image builds
+    /// one.
     #[test]
     fn the_shop_is_in_no_shipped_image() {
         fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -3210,14 +3371,26 @@ mod tests {
         let mut files = Vec::new();
         sources(&xtask.join("src"), &mut files);
         // In two parts, so that this file does not name them itself.
-        for name in [["shop_", "files("], ["share/test/", "Shop"]] {
+        let (shop, kokoro) = (
+            &["src/sdk.rs", "src/sdk/shop.rs"][..],
+            &["src/sdk/shop/kokoro.rs"][..],
+        );
+        for (name, own) in [
+            (["shop_", "files("], shop),
+            (["share/test/", "Shop"], shop),
+            (["fixtures/", "probe.rs"], kokoro),
+            (["\"--features\", \"guest", "-check\""], kokoro),
+        ] {
             let name = name.concat();
+            let own: Vec<_> = own.iter().map(|own| xtask.join(own)).collect();
+            let mut found = 0;
             for path in &files {
                 if fs::read_to_string(path).unwrap().contains(&name) {
-                    let own = ["src/sdk.rs", "src/sdk/shop.rs"].map(|own| xtask.join(own));
                     assert!(own.contains(path), "{} has {name}", path.display());
+                    found += 1;
                 }
             }
+            assert!(found > 0, "{name}");
         }
         for guest in [crate::guest::Guest::Arm, crate::guest::Guest::X86] {
             let mut sys = Vec::new();

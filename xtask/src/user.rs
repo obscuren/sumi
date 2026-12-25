@@ -29,6 +29,8 @@ enum In {
     Borrower,
     Terminal,
     Shell,
+    /// Only the graphical one's: the assistant.
+    Assistant,
     /// The ramdisks people log in to: the shipped one, the login boot's and the Doom boot's
     /// (plan 7e: Fude).
     Sessions,
@@ -72,6 +74,7 @@ impl In {
             In::Graphical => matches!(ramdisk, Ramdisk::Desktop | Ramdisk::Graphical | Ramdisk::Terminal),
             In::Terminal => ramdisk == Ramdisk::Terminal,
             In::Shell => matches!(ramdisk, Ramdisk::Terminal | Ramdisk::Graphical),
+            In::Assistant => ramdisk == Ramdisk::Graphical,
             In::Desktop => ramdisk == Ramdisk::Desktop,
             In::Services => ramdisk == Ramdisk::Services,
             In::Consoles => ramdisk == Ramdisk::Consoles,
@@ -306,6 +309,14 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         place: Some((Where::Boot, "bin/suzuri", In::Shell)),
+    },
+    // Sealed in the boot module as `applications/Kokoro.app`, as Suzuri is: it may read windows.
+    Program {
+        package: "kokoro",
+        bin: "kokoro",
+        toolchain: Toolchain::Std,
+        embed: None,
+        place: Some((Where::Boot, "bin/kokoro", In::Assistant)),
     },
     Program {
         package: "windowtest",
@@ -2350,10 +2361,32 @@ mod tests {
 
     /// Print Shop and `signal` are test programs of `elements-check`, which builds them itself.
     #[test]
-    fn the_shop_is_in_no_shipped_image() {
+    fn llmfake_probe_and_signal_are_in_no_shipped_image() {
         for program in PROGRAMS.iter().chain([&INPUT, &GPU]) {
             let bin = program.bin;
-            assert!(!["Shop", "signal"].contains(&bin), "{bin}");
+            // Their checks put them on their own disks.
+            assert!(!["Shop", "Probe", "signal"].contains(&bin), "{bin}");
+            if program.package == "llmfake" {
+                for shipped in [Ramdisk::Normal, Ramdisk::Graphical] {
+                    assert_eq!(program.in_image(shipped), None, "{bin} in {shipped:?}");
+                    assert_eq!(program.in_ramdisk(shipped), None, "{bin} in {shipped:?}");
+                }
+            }
+        }
+    }
+
+    /// The desktop starts it by its name in the boot image ([`image`](crate::image) packs it as
+    /// `applications/Kokoro.app`), so no other build has it, and no disk.
+    #[test]
+    fn kokoro_is_sealed_in_the_graphical_image_only() {
+        for ramdisk in RAMDISKS {
+            let here = ramdisk == Ramdisk::Graphical;
+            assert_eq!(
+                boot_bin_names(ramdisk).contains(&"kokoro"),
+                here,
+                "{ramdisk:?}"
+            );
+            assert!(!bin_names(ramdisk).contains(&"kokoro"), "{ramdisk:?}");
         }
     }
 
@@ -2663,10 +2696,11 @@ mod tests {
     #[test]
     fn no_session_program_in_the_ramdisk() {
         // The programs no `.conf` names that a service or `init` starts by path.
-        const HELPERS: [&str; 13] = [
+        const HELPERS: [&str; 14] = [
             "windowhello",
             "sumi-shell",
             "suzuri",
+            "kokoro",
             "init",
             "supervisor",
             "nsd",

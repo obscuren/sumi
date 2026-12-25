@@ -21,6 +21,7 @@ mod kura_boot;
 mod musl;
 mod net;
 mod net_tools;
+mod pace;
 mod pie;
 mod qemu;
 mod runner;
@@ -38,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask docs <check|coverage [subsystem]|missing|stale|affected --base REV|generate|build>\n       cargo xtask [--gpu auto|virtio|bochs|vga] [--arch aarch64|x86_64] [run]\n       cargo xtask test --all-arch [--jobs <n>]\n       cargo xtask gpu-check [--gpu auto|virtio|bochs|vga] [--large]\n       cargo xtask hvf-check\n       cargo xtask services-boot [--arch aarch64|x86_64]\n       cargo xtask kura-boot CASE [--arch x86_64|aarch64]   (one disposable guest check)\n       cargo xtask kura-exchange\n       cargo xtask desktop-report LOG\n       cargo xtask boot-check --arch aarch64 [--cores 1..4] [--cpu max|cortex-a72|host]\n       cargo xtask <applications-check|editor-check|elements-check|open-check|std-check|bare-check|fude-check|kibi-check> [--arch x86_64|aarch64]\n       cargo xtask [--arch x86_64|aarch64] <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--recovery [--install-media]] [--console] [--large] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh] [--first-boot] [--run [--console] [--seed-accounts]]   (128 MiB development image, or --run for a 512 MiB staging image with console setup and Edit. --console omits Edit. --seed-accounts imports local development users instead of setup. --first-boot requires a new disk with setup. Only --fresh replaces an existing Kura image.)\n       cargo xtask kura-qualify <list|preflight|run|resume|report>   (explicit KuraFS evidence cases)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
+const USAGE: &str = "usage: cargo xtask docs <check|coverage [subsystem]|missing|stale|affected --base REV|generate|build>\n       cargo xtask [--gpu auto|virtio|bochs|vga] [--arch aarch64|x86_64] [run]\n       cargo xtask test --all-arch [--jobs <n>]\n       cargo xtask gpu-check [--gpu auto|virtio|bochs|vga] [--large]\n       cargo xtask hvf-check\n       cargo xtask services-boot [--arch aarch64|x86_64]\n       cargo xtask kura-boot CASE [--arch x86_64|aarch64]   (one disposable guest check)\n       cargo xtask kura-exchange\n       cargo xtask desktop-report LOG\n       cargo xtask boot-check --arch aarch64 [--cores 1..4] [--cpu max|cortex-a72|host]\n       cargo xtask <applications-check|editor-check|elements-check|kokoro-check|open-check|std-check|bare-check|fude-check|kibi-check> [--arch x86_64|aarch64]\n       cargo xtask [--arch x86_64|aarch64] <build|test|shutdown-boot|desktop-power|desktop-pressure> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask run [--recovery [--install-media]] [--console] [--large] [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask desktop [--headless] [--large] [--control] [--faults] [--terminal] [--login] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles, login, desktop, fude and Kura boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask kibi-check   (kibi, the text editor, built for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask tcc   (TCC for Sumi and for the Mac: target/tcc, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (desktop and console Doom boots, when configured)\n       cargo xtask kura-image [--fresh] [--first-boot] [--run [--console] [--seed-accounts]]   (128 MiB development image, or --run for a 512 MiB staging image with console setup and Edit. --console omits Edit. --seed-accounts imports local development users instead of setup. --first-boot requires a new disk with setup. Only --fresh replaces an existing Kura image.)\n       cargo xtask kura-qualify <list|preflight|run|resume|report>   (explicit KuraFS evidence cases)\n       cargo xtask kura-check [PATH]   (check a Kura disk, default target/sumi/kura.img; exit 1 if not clean)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -173,13 +174,13 @@ fn run() -> Result<ExitCode, String> {
     };
     if matches!(
         cmd.as_str(),
-        "desktop" | "applications-check" | "editor-check" | "elements-check" | "open-check"
+        "desktop" | "applications-check" | "editor-check" | "elements-check" | "kokoro-check" | "open-check"
     ) {
         desktop_memory::select(guest)?;
     }
     if matches!(
         cmd.as_str(),
-        "applications-check" | "editor-check" | "elements-check" | "open-check" | "bare-check" | "std-check" | "fude-check" | "kibi-check"
+        "applications-check" | "editor-check" | "elements-check" | "kokoro-check" | "open-check" | "bare-check" | "std-check" | "fude-check" | "kibi-check"
     ) {
         if args.next().is_some() {
             return Err(USAGE.into());
@@ -192,6 +193,7 @@ fn run() -> Result<ExitCode, String> {
         match cmd.as_str() {
             "applications-check" | "editor-check" => sdk::acceptance::check(&root, guest, cmd == "editor-check")?,
             "elements-check" => sdk::shop::check(&root, guest)?,
+            "kokoro-check" => sdk::shop::kokoro::check(&root, guest)?,
             "open-check" => sdk::acceptance::open::check(&root, guest)?,
             "bare-check" => user::check_bare(&root, guest)?,
             "fude-check" => std_toolchain::fude_check(&root, guest)?,
@@ -4204,6 +4206,11 @@ const LOGIN_ADMIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "logind",
         text: "password idle on 5",
+    },
+    // The line comes before the prompt is back: a letter typed in between is dropped.
+    qemu::Step::Expect {
+        tag: "console5",
+        text: "job 1 echo on",
     },
     qemu::Step::Type("x\n"),
     qemu::Step::Type("y\n"),
@@ -12524,6 +12531,30 @@ mod tests {
             assert!(admin.contains(&want), "{want:?}");
             assert!(!login.contains(&want), "{want:?}");
         }
+        // The name is typed only once the prompt has its echo back.
+        let back = LOGIN_ADMIN_BOOT
+            .iter()
+            .position(|s| {
+                matches!(
+                    s,
+                    qemu::Step::Expect {
+                        tag: "console5",
+                        text: "job 1 echo on"
+                    }
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            LOGIN_ADMIN_BOOT[back - 1..=back + 1],
+            [
+                qemu::Step::Expect {
+                    text: "password idle on 5",
+                    ..
+                },
+                _,
+                qemu::Step::Type("x\n")
+            ]
+        ));
         // One i8042 restart for `test` (the first case's); `grant2`'s are `rtc`'s.
         let i8042 = (
             "privd",
