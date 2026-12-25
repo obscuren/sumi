@@ -363,10 +363,14 @@ impl Asks {
     }
     /// A picture is painted, and then it comes on the screen at this time, or is dropped.
     fn shows(&mut self, at: Option<u64>) {
-        self.scene.update(300, 200, 1).unwrap();
-        let mut pixels = vec![0; 300 * 200];
+        self.shows_in(200, at)
+    }
+    /// The same in a window that is so high.
+    fn shows_in(&mut self, high: u32, at: Option<u64>) {
+        self.scene.update(300, high, 1).unwrap();
+        let mut pixels = vec![0; 300 * high as usize];
         let format = sumi_gfx::Format::Opaque;
-        let mut canvas = Canvas::new(&mut pixels, 300, 200, 300, 1, format).unwrap();
+        let mut canvas = Canvas::new(&mut pixels, 300, high, 300, 1, format).unwrap();
         self.scene.paint(&mut canvas, true).unwrap();
         self.scene.picture_sent();
         let now = at.unwrap_or_default() * 1_000_000;
@@ -432,6 +436,61 @@ fn a_press_counts_when_the_message_was_there_long_enough() {
     a.said.set(Some(4));
     a.shows(Some(20_000));
     assert_eq!((a.counts(20_499), a.counts(20_500)), (0, 3));
+}
+/// Of a message that is cut off nobody has read the end.
+#[test]
+fn the_time_begins_when_all_of_the_message_is_in_view() {
+    let mut a = Asks::new();
+    a.shows(Some(0));
+    let r = a.scene.tree.bounds(a.scene.id(NAME).unwrap()).unwrap();
+    let whole = r.y as u32 + r.h;
+    // One pixel is missing for as long as one likes.
+    a.shows_in(whole - 1, Some(1000));
+    assert_eq!(a.counts(9000), 0);
+    a.shows_in(whole, Some(10_000));
+    assert_eq!((a.counts(10_499), a.counts(10_500)), (0, 3));
+    // It is cut off for a moment, and then all of it is back.
+    a.shows_in(whole - 1, Some(11_000));
+    assert_eq!(a.counts(11_100), 0);
+    a.shows_in(whole, Some(11_200));
+    assert_eq!((a.counts(11_699), a.counts(11_700)), (0, 3));
+    // A picture that is dropped may have shown it cut off.
+    a.shows_in(whole - 1, None);
+    assert_eq!(a.counts(12_000), 0);
+    // Another size is no reason to wait as long as all of it stays in view.
+    a.shows_in(whole, Some(13_000));
+    a.shows_in(200, Some(13_300));
+    assert_eq!((a.counts(13_499), a.counts(13_500)), (0, 3));
+}
+/// It is scrolled in and out, without anything new from the app.
+#[test]
+fn the_time_begins_when_the_message_is_scrolled_into_view() {
+    let log = Log::default();
+    let sent = log.clone();
+    let mut a = Asks::new();
+    a.scene = Scene::new(move |_| {
+        let log = sent.clone();
+        let ask = Button::new("Ask", move || log.borrow_mut().push("click".into()));
+        let mut all: Vec<_> = (0..40).map(|_| Text::new("more")).collect();
+        all.push(Text::new("Again?").key(NAME).only_as_shown(1));
+        Column::new((
+            ask.key(ASK)
+                .autofocus(true)
+                .only_after_seeing(NAME, Duration::from_millis(500)),
+            Scroll::new(Column::new(all).grow(0)),
+        ))
+    });
+    a.log = log;
+    a.shows(Some(1000));
+    assert_eq!(a.counts(9000), 0);
+    a.scene.wheel(20, 100, 1000).unwrap();
+    a.shows(Some(10_000));
+    assert_eq!((a.counts(10_499), a.counts(10_500)), (0, 3));
+    a.scene.wheel(20, 100, -1000).unwrap();
+    a.shows(Some(11_000));
+    a.scene.wheel(20, 100, 1000).unwrap();
+    a.shows(Some(11_100));
+    assert_eq!((a.counts(11_599), a.counts(11_600)), (0, 3));
 }
 /// The app was busy, or the input had to wait for the clipboard.
 #[test]

@@ -22,11 +22,13 @@ use sumi_window::hold::is_press;
 mod menu_input;
 #[cfg(test)]
 mod pointer_input;
+#[cfg(test)]
+mod selecting;
 mod ticking;
 #[cfg(any(test, target_os = "sumi"))]
 mod views;
 use super::*;
-use sumi_ui::{Step, semantics::ArgumentKind};
+use sumi_ui::{Step, Toward, semantics::ArgumentKind};
 
 type Observer = Box<dyn FnMut(&sumi::lifecycle::Event<()>)>;
 
@@ -109,7 +111,7 @@ impl TextOwner {
     pub(crate) fn of(scene: &Scene) -> Self {
         if scene.popup.is_some() {
             Self::Menu
-        } else if let Some(id) = scene.focused()
+        } else if let Some(id) = scene.taker(takes_text)
             && let view = &scene.controls.views[&id]
             && takes_text(view)
         {
@@ -416,7 +418,8 @@ impl Scene {
         if self.renew_to_type(|v| v.text_handler.is_some()).is_err() {
             return false;
         }
-        let Some(view) = self.focused().and_then(|id| self.controls.views.get(&id)) else {
+        let taker = self.taker(|v| v.text_handler.is_some());
+        let Some(view) = taker.and_then(|id| self.controls.views.get(&id)) else {
             return false;
         };
         if view.readonly {
@@ -427,6 +430,32 @@ impl Scene {
             handler(text)
         } else {
             self.edit(Edit::Insert(text)).is_ok()
+        }
+    }
+    /// The keys that select in a paragraph. The arrows alone still scroll. Returns whether it was one.
+    fn text_key(&mut self, code: u16, modifiers: u16) -> bool {
+        use keys::*;
+        let Some(id) = self.focused().filter(|id| self.tree.is_selectable(*id)) else {
+            return false;
+        };
+        if (code, modifiers) == (A, SUPER) {
+            return self.tree.select_text(id);
+        }
+        let to = match code {
+            LEFT => Toward::Left,
+            RIGHT => Toward::Right,
+            UP => Toward::Up,
+            DOWN => Toward::Down,
+            HOME => Toward::Home,
+            END => Toward::End,
+            PAGE_UP => Toward::PageUp,
+            PAGE_DOWN => Toward::PageDown,
+            _ => return false,
+        };
+        match modifiers {
+            SHIFT => self.tree.select_by(to, true),
+            0 if matches!(code, LEFT | RIGHT) => self.tree.select_by(to, false),
+            _ => false,
         }
     }
     pub fn key(&mut self, code: u16, modifiers: u16, repeat: bool) {
@@ -485,7 +514,8 @@ impl Scene {
             return;
         }
         let mut here = true;
-        if let Some(id) = self.focused()
+        let before = self.focused();
+        if let Some(id) = self.taker(|v| v.key_handler.is_some())
             && let Some(handler) = &self.controls.views[&id].key_handler
         {
             let on = self.element(id);
@@ -499,7 +529,7 @@ impl Scene {
                 if self.renew().is_err() {
                     return;
                 }
-                here = self.focused() == Some(id)
+                here = self.focused() == before
                     && on.is_some_and(|on| {
                         // Return must not press the next button, which has moved up.
                         let pressed = self.controls.views[&id].click.is_some();
@@ -509,6 +539,9 @@ impl Scene {
         }
         // Ctrl with an arrow is no shortcut there.
         if here && self.table_key(code, modifiers, repeat) {
+            return;
+        }
+        if here && self.text_key(code, modifiers) {
             return;
         }
         if ctrl {
@@ -828,6 +861,8 @@ impl Scene {
 #[cfg(any(test, target_os = "sumi"))]
 struct Responder {
     id: Id,
+    /// What had the focus. That can be a text in the area `id`.
+    focus: Option<Id>,
     // A rebuild can replace handlers while preserving key and focus. A drawing
     // can show another document then, and nothing says so.
     bindings: Rc<Cell<bool>>,
@@ -844,13 +879,24 @@ struct Responder {
 #[cfg(any(test, target_os = "sumi"))]
 impl Responder {
     fn new(scene: &Scene, paste: bool, cut: bool) -> Option<Self> {
-        let id = scene.focused()?;
+        let id = scene.taker(|v| {
+            if paste {
+                v.text_handler.is_some() || v.rich_handler.is_some()
+            } else {
+                v.kind != Kind::Paragraph && v.clipboard.is_some()
+            }
+        });
+        let focus = scene.focused();
+        // What a person has selected in a text goes before what is around it.
+        let text = focus.filter(|id| !paste && !cut && scene.selection(*id).is_some());
+        let id = text.or(id)?;
         let view = scene.controls.views.get(&id)?;
         if scene.closed
             || scene.popup.is_some()
             || scene.dirty.get()
             || ((paste || cut) && view.readonly)
             || (cut && view.field.is_some() && !scene.may_cut(id))
+            || (cut && view.kind == Kind::Paragraph && view.clipboard.is_none())
         {
             return None;
         }
@@ -867,6 +913,7 @@ impl Responder {
         };
         Some(Self {
             id,
+            focus,
             generation: scene.work(),
             bindings: scene.dirty.clone(),
             field: view.field.is_some(),
@@ -881,7 +928,7 @@ impl Responder {
             && !scene.dirty.get()
             && scene.popup.is_none()
             && (self.field || Rc::ptr_eq(&self.bindings, &scene.dirty))
-            && scene.focused() == Some(self.id)
+            && scene.focused() == self.focus
             && Arc::ptr_eq(&self.generation.0, &scene.generation)
     }
     fn cut(&self, scene: &mut Scene) {
@@ -1171,7 +1218,8 @@ mod guest {
             let windows = std::iter::once(main).chain(more);
             let answer = self.describing.answer(asked, windows, ending, clock_get());
             if let Some(desktop) = &self.clipboard.desktop {
-                // If there is no room for it, the desktop hears nothing for a second and gives up.
+                // If there is no room for it, the desktop hears nothing for a second and gives up. After
+                // eight such questions in a row it would not ask this app again.
                 let _ = desktop.send_reading(&answer);
             }
         }

@@ -61,6 +61,8 @@ pub(crate) struct DragActions {
     pub remove: Box<dyn Fn(u64)>,
 }
 type DropText = Box<dyn Fn(&str, DragOperation) -> bool>;
+/// Which bytes of a text are what, see [`Rich`].
+type Spans = Rc<[(Range<usize>, Style)]>;
 type RichHandler = Box<dyn Fn(&[u8]) -> bool>;
 
 // Executed only by the Sumi event loop and the host dispatcher tests.
@@ -102,6 +104,9 @@ pub struct View {
     pub(crate) label: String,
     /// What a paragraph shows.
     pub(crate) text: Option<Rc<str>>,
+    /// What parts of it are, if the app said that.
+    pub(crate) spans: Option<Spans>,
+    pub(crate) large: bool,
     pub(crate) key: Option<Id>,
     /// The key is the only one in the window, see [`key_in_window`](Self::key_in_window).
     pub(crate) once: bool,
@@ -170,6 +175,8 @@ impl View {
             window_title: None,
             label: String::new(),
             text: None,
+            spans: None,
+            large: false,
             key: None,
             once: false,
             padding: 0,
@@ -256,6 +263,13 @@ impl View {
     }
     pub fn grow(mut self, n: u8) -> Self {
         self.grow = n;
+        self
+    }
+    /// Show a [`Paragraph`] in larger letters with more room between its lines, for a text that is there
+    /// to be read, such as an answer or an article. Who asked for larger letters in the settings gets
+    /// them larger here too. It does nothing for other views.
+    pub fn large(mut self) -> Self {
+        self.large = true;
         self
     }
     /// Keep the end of a [`Scroll`] in view while more comes there, as in a conversation or a log. It
@@ -452,7 +466,7 @@ impl View {
         self
     }
     /// Return, Space and a click on this element only count if the element with this
-    /// [key](Self::key) had been on the screen for this `time` when they were pressed. Use it for a
+    /// [key](Self::key) had been whole in view for this `time` when they were pressed. Use it for a
     /// message that a press would agree to, so that the second click of a double click does not agree
     /// to something that came between the two. A press that comes too early does nothing, and also
     /// calls no [`on_key`](Self::on_key). It does not make the wait longer.
@@ -466,7 +480,9 @@ impl View {
     /// It does not stop [`on_point`](Self::on_point), a click on a row of a list or a table, or a
     /// command that comes from a shortcut or a menu.
     ///
-    /// The time begins when the app hears from the desktop that the picture is on the screen. When
+    /// The time begins when the app hears from the desktop that a picture with all of the element is on
+    /// the screen. While a part of it is scrolled away or cut off, there is no time, and it begins
+    /// anew when all of it is back. So an element that is higher than its place never counts. When
     /// something was pressed the desktop says, so it does not matter how late the app gets to that. A
     /// busy app hears of its pictures late, and the person waits longer, never less. Where there is no
     /// desktop, as in a test, say the time with
@@ -1026,6 +1042,18 @@ container!(
 );
 pub struct Text;
 pub struct Paragraph;
+/// A text in which some parts are more than words, see [`Paragraph::rich`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Rich {
+    pub text: Rc<str>,
+    /// Which bytes of the text are what. They are sorted by where they begin, and one can lie in another:
+    /// if two begin at the same byte, the one that holds the other comes first.
+    ///
+    /// The text and these can come from anywhere. A range that does not fit is left out, and nothing
+    /// happens to the others: one that goes beyond the text or cuts a character, that begins before the
+    /// one in front of it, or that has only a part in common with one before it.
+    pub spans: Rc<[(Range<usize>, Style)]>,
+}
 pub struct TextEditor;
 pub struct Button;
 pub struct Drawing;
@@ -1088,9 +1116,68 @@ impl Paragraph {
     /// ));
     /// # Ok::<(), kami::Error>(())
     /// ```
+    ///
+    /// **A person can select the text and copy it**, and the app does nothing for that: they drag, click
+    /// twice for a word, or hold Shift and use the arrows. Super+A selects all, and Super+C copies. The
+    /// copy is the text as the app gave it, so without the ends of lines that are only there because
+    /// the window is narrow. A click gives it the focus. Tab stops at it only if it is longer than its
+    /// view. The selection stays while more text comes at the end, and is gone if what is before its
+    /// end changes. Nothing in a [`private`](View::private) part can be selected, and nothing in a text
+    /// with [`on_point`](View::on_point), as its app gets the presses.
+    ///
+    /// ```
+    /// use kami::{keys, prelude::*};
+    ///
+    /// let address = State::new(String::from("North Paper, Quay 12"));
+    /// let shown = address.clone();
+    /// let mut scene = Scene::new(move |_| Paragraph::new(shown.get()).key(1));
+    /// scene.update(100, 100, 1)?;
+    /// let id = scene.id(1).unwrap();
+    /// scene.focus(id)?;
+    /// for _ in 0..11 {
+    ///     scene.key(keys::RIGHT, keys::SHIFT, false);
+    /// }
+    /// assert_eq!(scene.selection(id), Some("North Paper"));
+    /// address.update(|text| text.push_str("\nOpen until six"));
+    /// scene.update(100, 100, 1)?;
+    /// assert_eq!(scene.selection(id), Some("North Paper"));
+    /// # Ok::<(), kami::Error>(())
+    /// ```
     pub fn new(text: impl Into<Rc<str>>) -> View {
         let mut v = View::new(Kind::Paragraph);
         v.text = Some(text.into());
+        v
+    }
+    /// A text in which some parts are code or items of a list, see [`Style`]. In all else it is as one
+    /// from [`new`](Self::new): it wraps, scrolls, can be selected and copied, and may grow. A copy and a
+    /// description of the window have the plain text.
+    ///
+    /// ```
+    /// use kami::prelude::*;
+    ///
+    /// let text = "To see all files:\nls -a\nIt lists\nhidden ones\nfolders";
+    /// let part = |words: &str, style| {
+    ///     let start = text.find(words).unwrap();
+    ///     (start..start + words.len(), style)
+    /// };
+    /// let spans = [
+    ///     part("ls -a", Style::Block),
+    ///     part("hidden ones", Style::Item),
+    ///     part("folders", Style::Item),
+    /// ];
+    /// let help = Rich { text: text.into(), spans: spans.into() };
+    /// let mut scene = Scene::new(move |_| Paragraph::rich(help.clone()).key(1));
+    /// scene.update(300, 200, 1)?;
+    /// let id = scene.id(1).unwrap();
+    /// scene.focus(id)?;
+    /// scene.key(kami::keys::A, kami::keys::SUPER, false);
+    /// // The signs of the list are drawn, and are not in the text.
+    /// assert_eq!(scene.selection(id), Some(text));
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn rich(text: Rich) -> View {
+        let mut v = Paragraph::new(text.text);
+        v.spans = Some(text.spans);
         v
     }
 }

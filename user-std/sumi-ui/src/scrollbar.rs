@@ -12,7 +12,8 @@ const DIVIDER_REACH: u32 = 4;
 /// Between the frame of the focus and the texts in a scroll area.
 const SPACE: u32 = 2;
 
-/// How far a key moves a view. Down is positive.
+/// How far a key moves a view. Down is positive. Lines and pages go less far where a line of a
+/// [`Paragraph`](Kind::Paragraph) would pass that was never whole in view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Lines(i32),
@@ -33,7 +34,13 @@ impl Node {
         let (room, all) = (u64::from(self.bar.h), u64::from(self.overflow));
         let size = room * room / (room + all).max(1);
         let size = size.max(MIN_HANDLE.into()).min(room);
-        let down = ((room - size) * u64::from(self.scroll).min(all) + all / 2) / all.max(1);
+        let (travel, scroll) = (room - size, u64::from(self.scroll).min(all));
+        let mut down = (travel * scroll + all / 2) / all.max(1);
+        // It is at an end only with the view there. So there is a place beside it to press as long as
+        // the view can go on, if the bar has room for that.
+        if scroll > 0 && scroll < all && travel > 1 {
+            down = down.clamp(1, travel - 1)
+        }
         let y = self.bar.y.saturating_add(down as i32);
         Rect::new(self.bar.x, y, self.bar.w, size as u32)
     }
@@ -68,11 +75,34 @@ impl Node {
         (top, end)
     }
 }
+/// How far it is until the next line of a text that is not whole in view is at the edge where the view
+/// comes from. The text starts at `top` and is so `high`, and only its lines `within` can be seen.
+fn next_line(
+    (top, line, high): (i64, i64, i64),
+    within: (i64, i64),
+    view: (i64, i64),
+    down: bool,
+) -> Option<i64> {
+    if line == 0 || line > view.1 - view.0 {
+        return None;
+    }
+    let first = (within.0.max(top) - top + line - 1).div_euclid(line);
+    let end = (within.1.min(top + high) - top).div_euclid(line);
+    if down {
+        let next = first.max((view.1 - top).div_euclid(line));
+        (next < end).then(|| top + next * line - view.0)
+    } else {
+        // It ends where the one after it begins, and that one is the first with its top in view.
+        let after = end.min((view.0 - top + line - 1).div_euclid(line));
+        (after > first).then(|| view.1 - (top + after * line))
+    }
+}
 fn span(r: Rect) -> (i64, i64) {
     (r.y.into(), i64::from(r.y) + i64::from(r.h))
 }
 impl Tree {
-    /// Turn the wheel at a point. The innermost element there that can still move takes it all.
+    /// Turn the wheel at a point. The innermost element there that can still move takes it all, and
+    /// goes as far as with [`Step::Lines`].
     /// Returns whether one did.
     pub fn wheel(&mut self, x: i32, y: i32, lines: i32) -> bool {
         self.drag.is_none()
@@ -93,14 +123,53 @@ impl Tree {
         from.is_some_and(|id| self.move_around(id, by))
     }
     fn move_around(&mut self, id: Id, by: Step) -> bool {
-        let mut cursor = Some(id);
-        while let Some(i) = cursor {
-            if self.move_view(i, by) {
-                return true;
+        // Its lines would pass unseen in an area that only shows a strip of itself. So first the one
+        // around it brings it into view, if that can move.
+        for strips in [false, true] {
+            let mut cursor = Some(id);
+            while let Some(i) = cursor {
+                if (strips || !self.is_strip(i)) && self.move_view(i, by) {
+                    return true;
+                }
+                cursor = self.nodes[&i].parent
             }
-            cursor = self.nodes[&i].parent
         }
         false
+    }
+    /// Whether an area has room for each line of its texts, but shows too little of itself for one.
+    fn is_strip(&self, id: Id) -> bool {
+        let n = &self.nodes[&id];
+        if n.kind != Kind::Scroll || n.clip.h == n.rect.h {
+            return false;
+        }
+        let texts = self.texts_in(id).into_iter();
+        let lines = texts.map(|(id, _)| self.nodes[&id].line_height);
+        lines
+            .filter(|line| *line <= n.rect.h)
+            .any(|line| line > n.clip.h)
+    }
+    /// The paragraphs in an area, each with the heights between which its lines can come into view. An
+    /// area in this one shows only what is in its own view.
+    fn texts_in(&self, id: Id) -> Vec<(Id, (i64, i64))> {
+        let mut inside = vec![(id, (i64::MIN, i64::MAX))];
+        let mut texts = Vec::new();
+        while let Some((at, within)) = inside.pop() {
+            let n = &self.nodes[&at];
+            let within = match n.kind {
+                Kind::Paragraph => {
+                    texts.push((at, within));
+                    continue;
+                }
+                Kind::Scroll if at != id => {
+                    let (top, end) = span(n.rect);
+                    (within.0.max(top), within.1.min(end))
+                }
+                _ => within,
+            };
+            let shown = n.children.iter().filter(|id| self.nodes[id].visible);
+            inside.extend(shown.map(|id| (*id, within)))
+        }
+        texts
     }
     fn move_view(&mut self, id: Id, by: Step) -> bool {
         if !self.active(id) {
@@ -119,14 +188,39 @@ impl Tree {
         }
         // A line of the page before stays, to read on from.
         let page = view.saturating_sub(line).max(line);
-        let far = |count: i32, size: u32| i64::from(count) * i64::from(size);
+        let far = |count: i32, size: u32| {
+            let far = i64::from(count) * i64::from(size);
+            i64::from(n.scroll) + self.no_line_passed(id, far)
+        };
         let to = match by {
-            Step::Lines(count) => i64::from(n.scroll) + far(count, line),
-            Step::Pages(count) => i64::from(n.scroll) + far(count, page),
+            // What is out of view itself would move where nobody sees it.
+            Step::Lines(_) | Step::Pages(_) if n.clip == EMPTY => return false,
+            Step::Lines(count) => far(count, line),
+            Step::Pages(count) => far(count, page),
             Step::Home => 0,
             Step::End => last.into(),
         };
         self.scroll_to(id, to.clamp(0, last.into()) as u32)
+    }
+    /// How far a scroll area may move at once, if it should go so far. No line of a text may pass that is
+    /// not whole in view before or after it. So the first one that is not whole comes to the edge at most.
+    /// A line that is higher than the view does not count.
+    fn no_line_passed(&self, id: Id, far: i64) -> i64 {
+        let n = &self.nodes[&id];
+        if n.kind != Kind::Scroll || far == 0 {
+            return far;
+        }
+        // The places are those of the last layout, and it can have moved since.
+        let moved = i64::from(n.scroll) - i64::from(n.placed);
+        let (top, end) = span(n.clip);
+        let view = (top + moved, end + moved);
+        let mut most = far.abs();
+        for (id, within) in self.texts_in(id) {
+            let n = &self.nodes[&id];
+            let place = (n.rect.y.into(), n.line_height.into(), n.rect.h.into());
+            most = most.min(next_line(place, within, view, far > 0).unwrap_or(most))
+        }
+        most.max(1) * far.signum()
     }
     fn scroll_to(&mut self, id: Id, to: u32) -> bool {
         let n = self.nodes.get_mut(&id).unwrap();
@@ -152,6 +246,9 @@ impl Tree {
     pub(super) fn frame(&self, id: Id) -> Rect {
         let n = &self.nodes[&id];
         let mut frame = n.clip;
+        if n.kind == Kind::Paragraph && frame != EMPTY {
+            return self.text_frame(id);
+        }
         if n.kind != Kind::Scroll || !n.has_bar() || frame == EMPTY {
             return frame;
         }
@@ -164,6 +261,25 @@ impl Tree {
             let n = &self.nodes[&i];
             if n.kind == Kind::Scroll {
                 frame = layout::clip(n.clip, frame)
+            }
+            around = n.parent
+        }
+        layout::clip(self.viewport, frame)
+    }
+    /// The frame of a text is outside of it on all sides, as there is nothing between its letters and its
+    /// edge. In a scroll area that is only so at the sides.
+    fn text_frame(&self, id: Id) -> Rect {
+        let wider = |r: Rect, x: u32, y: u32| {
+            let (left, top) = (r.x.saturating_sub(x as i32), r.y.saturating_sub(y as i32));
+            Rect::new(left, top, r.w + 2 * x, r.h + 2 * y)
+        };
+        let n = &self.nodes[&id];
+        let mut frame = wider(n.clip, SPACE, SPACE);
+        let mut around = n.parent;
+        while let Some(i) = around {
+            let n = &self.nodes[&i];
+            if n.kind == Kind::Scroll {
+                frame = layout::clip(wider(n.clip, SPACE, 0), frame)
             }
             around = n.parent
         }
@@ -327,18 +443,27 @@ impl Tree {
     /// of a table its lead or the name that has the focus. Before a layout nothing has a place yet,
     /// and nothing happens.
     pub fn reveal(&mut self, id: Id) {
-        self.bring_into_view(id, false)
+        if self.active(id) {
+            self.bring_into_view(id, self.wanted(id), false)
+        }
     }
     /// The same for an element that was in view before everything got another place. An area that
     /// follows its end stays there, as more is to come.
     pub fn keep_revealed(&mut self, id: Id) {
-        self.bring_into_view(id, true)
+        if self.active(id) {
+            self.bring_into_view(id, self.wanted(id), true)
+        }
     }
-    fn bring_into_view(&mut self, id: Id, follows: bool) {
+    /// The same for what is between two heights in this element.
+    pub(super) fn bring_into_view(
+        &mut self,
+        id: Id,
+        (mut top, mut end): (i64, i64),
+        follows: bool,
+    ) {
         if self.needs_layout || !self.active(id) {
             return;
         }
-        let (mut top, mut end) = self.wanted(id);
         let mut cursor = self.nodes[&id].parent;
         while let Some(i) = cursor {
             let n = &self.nodes[&i];

@@ -629,8 +629,8 @@ impl Tree {
     /// The revision goes up if the content differs from the last description that `names` was used
     /// for: texts, states, things, rows, the order of elements, of the parts of a drawing and of the
     /// items that the app selected, the open thing, the subject or the commands. The rows of a table
-    /// count by their [`Version`](super::table::Version). Of a selected text in a field it also
-    /// counts where in the field that is. It stays for places on the screen, sizes, scrolling and
+    /// count by their [`Version`](super::table::Version). Of a selected text in a field or a
+    /// paragraph it also counts where that is. It stays for places on the screen, sizes, scrolling and
     /// the order of rows, also of the selected ones, and for all that is in a private part. That
     /// such a part comes, goes or moves among the others counts. A focus move counts only if it
     /// changes the subject. There is one exception: the first time that a list or table with a

@@ -292,13 +292,18 @@ impl Tree {
         let n = self.nodes.get(&id);
         n.is_some_and(|n| n.kind == Kind::Field && n.field.cut().is_some())
     }
+    /// What is selected in a field or a paragraph.
     pub fn selection(&self, id: Id) -> Option<&str> {
-        Some(&self.value(id)?[self.selected_range(id)?])
+        let text = self.value(id).or(self.nodes.get(&id)?.text.as_deref())?;
+        text.get(self.selected_range(id)?)
     }
-    /// Where in a field the selection is, in bytes. None if nothing is selected.
+    /// Where in a field or a paragraph the selection is, in bytes. None if nothing is selected.
     pub(crate) fn selected_range(&self, id: Id) -> Option<Range<usize>> {
-        self.value(id)?;
-        let r = self.nodes[&id].field.range();
+        let n = self.nodes.get(&id)?;
+        let r = match n.kind {
+            Kind::Field => n.field.range(),
+            _ => n.selected?.range(),
+        };
         (!r.is_empty()).then_some(r)
     }
     /// Consuming access reserved for the owning application.
@@ -360,17 +365,35 @@ impl Tree {
                 if n.field.text == prev.field.text {
                     n.field = prev.field.clone();
                 }
+                if let (Some(new), Some(old), Some(selected)) = (&n.text, &prev.text, prev.selected)
+                {
+                    n.selected = selected.follow(old, new)
+                }
             }
+        }
+        let selected = self.nodes.iter().filter(|(_, n)| n.selected.is_some());
+        let lost: Vec<Id> = selected
+            .map(|(id, _)| *id)
+            .filter(|id| !self.is_selectable(*id))
+            .collect();
+        for id in lost {
+            self.nodes.get_mut(&id).unwrap().selected = None
         }
         self.modal = old
             .modal
             .filter(|id| self.nodes.get(id).is_some_and(|n| n.kind == Kind::Dialog));
-        self.focus = old
-            .focus
-            .filter(|id| self.active(*id) && self.nodes[id].focusable());
+        // An area has its old bar until the next layout, which sees whether it still takes the keys.
+        let keys = old.keys();
+        self.focus = self.first_of(keys);
+        self.before_text = self.focus.and(keys.before_text);
         self.column = old.column;
         self.pictures = old.pictures.clone();
         self.pressed = old.pressed.filter(|press| self.holds(press));
+        let goes_on = |id: Id| self.active(id) && self.nodes[&id].selected.is_some();
+        self.marking = old
+            .marking
+            .clone()
+            .filter(|_| old.marking().is_some_and(goes_on));
         (self.last_list, self.last_field) = (old.last_list, old.last_field);
         self.field_later = old.field_later;
         self.remember_focus();

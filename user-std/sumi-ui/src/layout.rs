@@ -3,6 +3,8 @@ use sumi_gfx::text::Face;
 
 /// How far the label of a checkbox or a radio button is from the start of its place.
 pub(super) const MARKED: u32 = 18;
+/// How far its frame is from the label, above and below.
+pub(super) const ABOVE_CHOICE: u32 = 1;
 
 /// How many letters a field shows at most, also in a wide window. Longer lines are hard to read. An app
 /// that wants all of the room for one says so with `grow`.
@@ -218,11 +220,12 @@ impl Tree {
                 size.h = size.h.max(self.line() + gap)
             }
         }
-        let line = self.basis.map_or(0, |basis| basis.style.line_height());
+        let style = self.basis.map(|basis| basis.style);
         let texts = self.texts.get_mut();
         let n = self.nodes.get_mut(&id).unwrap();
         n.wraps = wraps;
         if n.kind == Kind::Paragraph {
+            let line = style.map_or(0, |style| style.line_of(n.look()));
             // None of its text is measured yet, so nobody else would hear of a wrong size.
             if line == 0 {
                 return Err(Error::Text);
@@ -240,14 +243,14 @@ impl Tree {
             let l = texts.size(face, &mut n.label)?;
             let w = l.w.div_ceil(scale);
             let h = l.h.div_ceil(scale);
-            let padding = if n.kind == Kind::Label { 0 } else { gap };
-            let extra = if matches!(n.kind, Kind::Checkbox | Kind::Radio) {
-                MARKED
-            } else {
-                0
+            // How much is above and below the letters. Choices stand close, as they belong together.
+            let (extra, padding, above) = match n.kind {
+                Kind::Label => (0, 0, 0),
+                Kind::Checkbox | Kind::Radio => (MARKED, gap, ABOVE_CHOICE),
+                _ => (0, gap, gap),
             };
             size.w = size.w.max(w + extra + 4 * padding).min(MAX_SIZE);
-            size.h = size.h.max(h + 2 * padding).min(MAX_SIZE);
+            size.h = size.h.max(h + 2 * above).min(MAX_SIZE);
             if matches!(n.kind, Kind::Menu | Kind::List) {
                 // Every text of a face is equally high.
                 n.line_height = h + 2 * gap;
@@ -319,8 +322,13 @@ impl Tree {
         self.mark(viewport);
         self.snapshot = tag;
         self.needs_layout = false;
-        // An area that shows all it has takes no focus.
-        self.focus = self.focus.filter(|id| self.nodes[id].focusable());
+        // An area that shows all it has takes no focus. If it had the keys from a text that is gone,
+        // they go to what had them before the text.
+        if self.focus.is_some_and(|id| !self.takes_focus(id)) {
+            let before = self.before_text.take();
+            self.focus = before.filter(|id| self.can_have(*id));
+            self.remember_focus()
+        }
         Ok(())
     }
     /// Clear the places in a hidden branch.
@@ -460,6 +468,7 @@ impl Tree {
                 n.scroll = n.overflow
             }
             n.at_end = n.scroll == n.overflow;
+            n.placed = n.scroll;
             // The handle got shorter, or went up. The hand goes on from where it is now, or its next
             // little move would take the view away from its place.
             if let (Some(old), Some(drag)) = (handle.filter(|_| n.has_bar()), &mut self.drag) {

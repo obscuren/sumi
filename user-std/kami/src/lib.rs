@@ -17,6 +17,7 @@ pub use state::{Binding, State};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -26,12 +27,12 @@ pub use sumi_gfx::{Canvas, Color, Format, Rect, appearance::Snapshot as Environm
 use sumi_gfx::{appearance::Appearance, text::Text as Fonts};
 pub use sumi_ui::table::Column as TableColumn;
 pub use sumi_ui::{
-    Direction, Edit, Id, Status,
+    Direction, Edit, Id, Status, Style,
     command::{Command, Reject, Schema, Shortcut, Spec},
     semantics,
     semantics::{Drawn, Effect, Item, Thing},
 };
-use sumi_ui::{Kind, Node, Tree};
+use sumi_ui::{Keys, Kind, Node, Tree};
 pub use view::*;
 /// What an app gives a [`Table`], and what it gets back.
 pub mod table {
@@ -41,8 +42,9 @@ use table::{Picked, Rows, Sort};
 pub mod prelude {
     pub use crate::{
         App, Binding, Button, Checkbox, Column, Command, Dialog, Direction, DocumentApp, Drawing,
-        Edit, FileTree, Menu, MenuBar, MenuKey, Paragraph, Password, Progress, Radio, Row, Scene,
-        Scroll, Split, State, Status, StatusBar, Tab, Table, TableColumn, Text, TextEditor, View,
+        Edit, FileTree, Menu, MenuBar, MenuKey, Paragraph, Password, Progress, Radio, Rich, Row,
+        Scene, Scroll, Split, State, Status, StatusBar, Style, Tab, Table, TableColumn, Text,
+        TextEditor, View,
     };
 }
 #[derive(Debug)]
@@ -119,12 +121,17 @@ impl Controls {
         };
         let mut node = Node::new(id, kind);
         if let Some(text) = &v.text {
-            node = node.text(text.clone())
+            node = node.text(text.clone()).large(v.large)
+        }
+        if let Some(spans) = &v.spans {
+            node = node.spans(spans.clone())
         }
         tree.add(
             parent,
             node.interactive_canvas(v.interactive_canvas())
                 .private(v.private)
+                // The app takes the presses on it.
+                .selects(v.point_handler.is_none())
                 .checked(v.checked)
                 .group(v.group)
                 .default_button(v.default_button)
@@ -165,6 +172,28 @@ impl Controls {
         }
         self.views.insert(id, v);
         Ok(())
+    }
+    /// A text that can be selected has a menu to copy it. If the app has a menu around it, that one
+    /// stays the only one.
+    fn give_menus(&mut self, tree: &Tree) {
+        let around = |id: &Id| std::iter::successors(tree.parent(*id), |id| tree.parent(*id));
+        let has_menu = |id: Id| self.views.get(&id).is_some_and(|v| v.menu.is_some());
+        let without = |(id, v): &(&Id, &View)| {
+            v.kind == Kind::Paragraph
+                && v.menu.is_none()
+                && v.context_point.is_none()
+                && tree.is_selectable(**id)
+                && !around(id).any(has_menu)
+        };
+        let texts: Vec<Id> = self
+            .views
+            .iter()
+            .filter(without)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in texts {
+            self.views.get_mut(&id).unwrap().menu = Some(Menu::default().reading())
+        }
     }
     /// The element with [`autofocus`](View::autofocus) that gets the focus now: if nothing has it, or
     /// if this one is `new`.
@@ -221,10 +250,12 @@ pub struct Scene {
     /// What the first mouse button went down on, and the second one.
     held: Option<seen::Down>,
     held_second: Option<seen::Down>,
+    /// Where and when the last press on a text was, for a double click.
+    pressed_text: Option<(Id, (i32, i32), u64)>,
     /// A click on what has the focus has just changed what the window shows. The next update is the one
     /// that shows what became of it, and then this is over.
     clicked: bool,
-    /// Of each element with a version that is on the screen: this version, and since when, in
+    /// Of each element with a version that is whole in view: this version, and since when, in
     /// nanoseconds.
     since: BTreeMap<Id, (u64, u64)>,
     /// When the input was made that is handled now.
@@ -232,7 +263,7 @@ pub struct Scene {
     /// See [`set_time`](Self::set_time).
     time: Option<u64>,
     /// The dialogs that are open, and what had the focus before each of them.
-    behind: Vec<(Id, Option<Id>)>,
+    behind: Vec<(Id, Keys)>,
     /// The window that is due only follows text that was typed in a field. The field has that text
     /// already, see [`renew_to_type`](Self::renew_to_type).
     typed: bool,
@@ -278,6 +309,7 @@ impl Scene {
             other_letters: false,
             held: None,
             held_second: None,
+            pressed_text: None,
             clicked: false,
             since: BTreeMap::new(),
             pressed: None,
@@ -410,6 +442,7 @@ impl Scene {
                     root,
                 )
             })?;
+            controls.give_menus(&tree);
             tree.retain_controls(&self.tree);
             for (&id, _) in controls.views.iter().filter(|(_, v)| v.table.is_some()) {
                 tables::show_picked(&mut tree, &self.tree, id)
@@ -532,25 +565,25 @@ impl Scene {
     }
     /// Open the dialog of a new window, if there is one, and give the focus back to what had it
     /// before a dialog that is gone. Returns what `behind` is then.
-    fn open_dialog(&self, tree: &mut Tree, controls: &Controls) -> Result<Vec<(Id, Option<Id>)>> {
+    fn open_dialog(&self, tree: &mut Tree, controls: &Controls) -> Result<Vec<(Id, Keys)>> {
         let mut behind = self.behind.clone();
         let open = behind
             .iter()
             .position(|(id, _)| Some(*id) == controls.dialog);
-        let still = |(id, _): &&(Id, Option<Id>)| controls.views.contains_key(id);
+        let still = |(id, _): &&(Id, Keys)| controls.views.contains_key(id);
         let stay = open.map_or_else(|| behind.iter().take_while(still).count(), |at| at + 1);
         // What had the focus before the first of those that are gone.
-        let gone = behind.get(stay).map(|(_, focus)| *focus);
+        let gone = behind.get(stay).map(|(_, keys)| *keys);
         behind.truncate(stay);
         if let Some(id) = controls.dialog
             && open.is_none()
         {
-            behind.push((id, gone.unwrap_or(self.tree.focused())))
+            behind.push((id, gone.unwrap_or(self.tree.keys())))
         }
         tree.modal(controls.dialog)?;
-        if let Some(Some(id)) = gone {
-            // It may be gone, behind this dialog, or something now that does not take the focus.
-            let _ = tree.focus(id);
+        // It may be gone, behind this dialog, or something now that does not take the focus.
+        if let Some(keys) = gone {
+            tree.give_back(keys)
         }
         Ok(behind)
     }
@@ -621,6 +654,19 @@ impl Scene {
     pub fn focused(&self) -> Option<Id> {
         self.tree.focused()
     }
+    /// Who gets what a person types or does with keys: what has the focus, or if that is a text
+    /// without a use for it, the area around it that would have the focus if nobody could select in
+    /// a text.
+    fn taker(&self, takes: impl Fn(&View) -> bool) -> Option<Id> {
+        let id = self.focused()?;
+        let views = &self.controls.views;
+        if views[&id].kind != Kind::Paragraph || takes(&views[&id]) {
+            return Some(id);
+        }
+        let area = self.tree.area_around(id);
+        Some(area.filter(|id| takes(&views[id])).unwrap_or(id))
+    }
+    /// What is selected in a [`TextEditor`] or a [`Paragraph`].
     pub fn selection(&self, id: Id) -> Option<&str> {
         self.tree.selection(id)
     }

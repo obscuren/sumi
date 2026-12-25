@@ -64,6 +64,8 @@ fn it_is_whole_or_loses_its_last_sentence_at_any_size() {
                     lines == text(says) || lines == first(says),
                     "{what}: {lines}"
                 );
+                // With all the room there is, nothing is left out.
+                assert!(w < 1600 || lines == text(says), "{what}: {lines}");
                 let high = laid.lines.len() as u32 * laid.line_height;
                 assert!(high <= laid.place.h && laid.place.h < h, "{what}");
                 for line in laid.lines {
@@ -151,6 +153,88 @@ fn it_covers_no_field_with_the_caret_if_there_is_another_place() {
     assert!(scene.lay_strip().is_none() && says(&scene, Nothing::Pasted));
     // It comes when there is one, for the rest of its time.
     assert_eq!(scene.wake_at(), 1 + TELL_NS);
+}
+/// A text with the focus is only read. So it is covered if there is no other place, and only then.
+#[test]
+fn it_covers_a_text_with_the_focus_only_without_another_place() {
+    use std::time::Duration;
+    let words = || Paragraph::new("Order 1042 is not paid. ".repeat(400)).key(1);
+    let line = || Text::new("Goes to a program on this computer.").key(3);
+    let ask = || {
+        let waits = Duration::from_millis(500);
+        Button::new("Ask", || {}).only_after_seeing(3, waits)
+    };
+    type Build = Box<dyn Fn() -> View>;
+    let menu = |m: Menu| (0..5).fold(m, |m, _| m.command(Command::Save));
+    // What the window is like, where the second button opens a menu, and where the strip is.
+    let windows: [(&str, Build, Option<i32>, Option<bool>); 7] = [
+        (
+            "the top is free",
+            Box::new(move || Column::new((field(), Scroll::new(words()).grow(1)))),
+            None,
+            Some(true),
+        ),
+        (
+            "the bottom is free",
+            Box::new(move || Column::new((Scroll::new(words()).grow(1), field()))),
+            None,
+            Some(false),
+        ),
+        (
+            "the text is all there is",
+            Box::new(move || Scroll::new(words())),
+            None,
+            Some(false),
+        ),
+        (
+            "a press waits for the top",
+            Box::new(move || Column::new((line(), ask(), Scroll::new(words()).grow(1)))),
+            None,
+            Some(false),
+        ),
+        (
+            "a press waits for the bottom",
+            Box::new(move || Column::new((Scroll::new(words()).grow(1), ask(), line()))),
+            None,
+            Some(true),
+        ),
+        (
+            "a menu is at the top",
+            Box::new(move || Scroll::new(words().context_menu(menu))),
+            Some(20),
+            Some(false),
+        ),
+        (
+            "a dialog is all there is",
+            Box::new(move || {
+                let all = Dialog::new(Scroll::new(words()).grow(1)).key(9).grow(1);
+                Column::new(all).padding(0)
+            }),
+            None,
+            None,
+        ),
+    ];
+    for (what, build, menu, top) in windows {
+        let mut scene = Scene::new(move |_| build());
+        picture(&mut scene, (320, 240, 1));
+        let text = scene.id(1).unwrap();
+        scene.focus(text).unwrap();
+        if let Some(y) = menu {
+            for down in [1, 0] {
+                receive(&mut scene, vec![event(BUTTON, 2, down, (20, y))]);
+            }
+            assert!(scene.popup.is_some(), "{what}");
+        }
+        lose(&mut scene, Nothing::Copied);
+        picture(&mut scene, (320, 240, 1));
+        assert_eq!(scene.focused(), Some(text), "{what}");
+        let strip = place(&scene);
+        let at_top = (strip != NOTHING).then_some(strip.y == 0);
+        assert_eq!(at_top, top, "{what}");
+        if let Some(menu) = &scene.popup {
+            assert!(!crosses(menu.geometry(), strip), "{what}")
+        }
+    }
 }
 #[test]
 fn it_leaves_the_open_menu_in_sight() {

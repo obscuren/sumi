@@ -60,8 +60,8 @@ impl Scene {
     }
     /// The places where the strip would be in the way: what has the focus, as the next key is for that,
     /// the open dialog, the open menu, and all that a press on something here waits for. The person reads
-    /// that before they press.
-    fn taken(&self) -> Vec<Rect> {
+    /// that before they press. A paragraph with the focus is only read too, so it can be left out.
+    fn taken(&self, paragraph: bool) -> Vec<Rect> {
         let views = &self.controls.views;
         let mut keys = BTreeSet::<Id>::new();
         for v in views.values() {
@@ -70,7 +70,9 @@ impl Scene {
         let read = views
             .iter()
             .filter(|(_, v)| v.version.is_some() || v.key.is_some_and(|key| keys.contains(&key)));
-        let elements = [self.focused(), self.controls.dialog].into_iter().flatten();
+        let counts = |id: &Id| paragraph || views[id].kind != Kind::Paragraph;
+        let focused = self.focused().filter(counts);
+        let elements = [focused, self.controls.dialog].into_iter().flatten();
         let elements = elements.chain(read.map(|(id, _)| *id));
         let elements = elements.filter_map(|id| self.tree.bounds(id));
         let menu = self.popup.as_ref().map(|menu| menu.geometry());
@@ -93,7 +95,6 @@ impl Scene {
             Some(lines.map(|line| text[line].trim_end()).collect())
         };
         let (whole, first) = (lines(text(says))?, lines(first(says))?);
-        let taken = self.taken();
         let mut places = Vec::new();
         for lines in [whole, first] {
             let high = (lines.len() as u32 * line_height + pad).min(h);
@@ -101,8 +102,12 @@ impl Scene {
                 places.push((Rect::new(0, y as i32, w, high), lines.clone()))
             }
         }
-        let free = |place: Rect| !taken.iter().any(|r| crosses(place, *r));
-        let (place, lines) = places.into_iter().find(|(place, _)| free(*place))?;
+        // A long text can fill the window. The person has to be told all the same.
+        let (place, lines) = [true, false].into_iter().find_map(|paragraph| {
+            let taken = self.taken(paragraph);
+            let free = |place: Rect| !taken.iter().any(|r| crosses(place, *r));
+            places.iter().find(|(place, _)| free(*place)).cloned()
+        })?;
         Some(Laid {
             place,
             lines,

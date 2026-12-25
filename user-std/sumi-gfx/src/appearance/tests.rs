@@ -21,6 +21,11 @@ fn replacing_a_snapshot_is_atomic() {
         .unwrap();
     assert!(changes.locale && changes.layout && changes.paint);
     assert_eq!(a.snapshot().theme.ui_size, 14);
+    // Letters to read go with them.
+    assert_eq!(
+        (old.theme.reading_size, a.snapshot().theme.reading_size),
+        (18, 19)
+    );
     assert_eq!(old.theme.ui_size, 13);
     let changes = a.update(1, 3, "locale=nl-NL\nfont=14").unwrap();
     assert!(changes.paint && !changes.layout && !changes.locale);

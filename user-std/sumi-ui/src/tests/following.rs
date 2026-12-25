@@ -107,6 +107,12 @@ fn who_scrolled_up_stays_there_until_the_end_is_in_view() {
         t.press(bar.x + 3, y);
         t.release(bar.x + 3, y);
     }
+    // However much is wanted, no line of the text is passed over.
+    fn to_end(t: &mut Tree, act: fn(&mut Tree) -> bool) {
+        while act(t) {
+            t.layout(301, 160, 1, &english()).unwrap()
+        }
+    }
     fn pages_down(t: &mut Tree) {
         for _ in 0..9 {
             beside(t, true);
@@ -116,20 +122,19 @@ fn who_scrolled_up_stays_there_until_the_end_is_in_view() {
     let ways: [(Act, Act); 7] = [
         (
             |t| _ = t.wheel(20, 100, -1),
-            |t| {
-                while t.wheel(20, 100, 1) {
-                    t.layout(301, 160, 1, &english()).unwrap()
-                }
-            },
+            |t| to_end(t, |t| t.wheel(20, 100, 1)),
         ),
-        (|t| _ = t.wheel(20, 100, -90), |t| _ = t.wheel(20, 100, 900)),
+        (
+            |t| _ = t.wheel(20, 100, -90),
+            |t| to_end(t, |t| t.wheel(20, 100, 900)),
+        ),
         (
             |t| _ = t.step(Step::Lines(-1)),
-            |t| _ = t.step(Step::Pages(9)),
+            |t| to_end(t, |t| t.step(Step::Pages(9))),
         ),
         (
             |t| _ = t.step(Step::Pages(-1)),
-            |t| _ = t.step(Step::Lines(900)),
+            |t| to_end(t, |t| t.step(Step::Lines(900))),
         ),
         (|t| _ = t.step(Step::Home), |t| _ = t.step(Step::End)),
         (|t| drag(t, -20), |t| drag(t, 200)),
@@ -263,18 +268,19 @@ fn a_held_bar_can_go_and_come_back() {
     t.layout(301, 160, 1, &s).unwrap();
     assert!(t.dragging().is_some() && is_at_end(&t));
 }
-/// One pixel of the bar stands for many lines of a long text. So the handle can be at the end of the
-/// bar while the text is not at its own.
+/// One pixel of the bar stands for many lines of a long text. So the handle is next to the end of the bar
+/// until the text is at its own.
 #[test]
 fn the_bar_reaches_the_very_end() {
     let s = english();
     let window = window(&WORDS.repeat(9_000));
     let mut t = window.build();
     t.layout(301, 160, 1, &s).unwrap();
-    let handle = t.nodes[&AREA].handle();
+    let end = t.nodes[&AREA].handle();
     t.wheel(20, 100, -1);
     t.layout(301, 160, 1, &s).unwrap();
-    assert_eq!(t.nodes[&AREA].handle(), handle);
+    let handle = t.nodes[&AREA].handle();
+    assert_eq!((handle.y, handle.h), (end.y - 1, end.h));
     let (x, y) = (handle.x + 3, handle.y + 5);
     t.press(x, y);
     t.drag(x + 9, y);
@@ -288,6 +294,7 @@ fn the_bar_reaches_the_very_end() {
     t.scroll(AREA, 10).unwrap();
     t.layout(301, 160, 1, &s).unwrap();
     let handle = t.nodes[&AREA].handle();
+    assert_eq!(handle.y, t.nodes[&AREA].bar.y + 1);
     t.press(x, handle.y + 5);
     t.drag(x, handle.y + 4);
     assert_eq!(down(&t).0, 0);

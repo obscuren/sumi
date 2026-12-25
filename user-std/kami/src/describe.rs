@@ -29,9 +29,9 @@ pub enum Selected {
         total: u64,
         items: Vec<Item>,
     },
-    /// `total` counts all bytes of the selected text. If `key` is that of a field, the revision
-    /// also counts where in the field the selection is, so that the same word at another place is
-    /// not taken for this one. Of a text that the app draws itself nobody knows that.
+    /// `total` counts all bytes of the selected text. If `key` is that of a field or a
+    /// [`Paragraph`], the revision also counts where in it the selection is, so that the same word
+    /// at another place is not taken for this one. Of a text that the app draws itself nobody knows that.
     Text { key: Id, total: u64, text: String },
 }
 /// For readers of the window, such as a screen reader. None of it changes how an element looks or
@@ -206,7 +206,9 @@ impl View {
     /// Without this, or if it gives `None`, it is the selected rows of a list or a table, or the
     /// selected text of the field that last had the focus: of the two the one that had the focus
     /// later, or if nothing is selected in that, the other one. So who types in a field for searching
-    /// keeps the selected rows, and pressing a button changes nothing of that.
+    /// keeps the selected rows, and pressing a button changes nothing of that. A [`Paragraph`] in
+    /// which something is selected counts as a field here. Of both the selected text is told also
+    /// where it is out of view, as the person marked it.
     ///
     /// If nothing is selected in the list or table that last had the focus, or none had it, the
     /// only one that has something selected takes its place, as on a page that a person comes back
@@ -317,7 +319,7 @@ impl Scene {
     ///
     /// The revision goes up if the content differs from the last description: texts, states,
     /// things, rows, the order of elements, of the parts of a drawing and of the items that
-    /// [`View::subject`] gives, what is open or selected and where in a field that is, or the
+    /// [`View::subject`] gives, what is open or selected and where in a text that is, or the
     /// commands. It stays the same for scrolling, other sizes and the order of rows. A focus move
     /// raises it only if something else is selected then, see [`View::subject`]. Nothing in a
     /// password field raises it. Nothing in a private part raises it, only that such a part comes,

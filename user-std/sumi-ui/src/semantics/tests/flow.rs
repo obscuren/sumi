@@ -41,7 +41,7 @@ fn the_text_out_of_sight_is_counted_not_given() {
     let text = lines.join("\n");
     let size = (150, 90);
     let high = window(&text, size).nodes[&3].line_height;
-    for down in [0, 1, 7, high - 5, high, 100, 24 * high, 25 * high + 6] {
+    for down in [0, 1, 7, high - 5, high, 100, 24 * high, 24 * high + 6] {
         let window = |text: &str| {
             let mut t = window(text, size);
             scroll(&mut t, size, down);
@@ -251,8 +251,9 @@ fn a_sign_stands_for_the_lines_above() {
     let size = (150, 2 * high);
     for (down, told) in [
         (0, "Do not\ndelete"),
-        // Of the first line one row is in view.
-        (high - 1, "Do not\ndelete\nthe orders"),
+        // Of the first and the third line only a part is in view, and neither is drawn.
+        (high - 1, "…delete"),
+        (1, "…delete"),
         (high, "…delete\nthe orders"),
         (3 * high, "…of May"),
     ] {

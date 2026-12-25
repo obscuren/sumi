@@ -1,12 +1,14 @@
 //! What one key press and one step of a scroll cost in a window of 200 labels and buttons with
 //! a field, and in one of 5,000 where a label repeats what is typed. After that, what it costs to
-//! move, to select and to scroll in a table of 5,000 rows and in one of 50,000, and the same for a
-//! text of 4 KiB and one of 256 KiB that wrap. It draws into memory, so it needs no desktop:
+//! move, to select and to scroll in a table of 5,000 rows and in one of 50,000, and to scroll, to
+//! select and to add in a text of 4 KiB and one of 256 KiB that wrap, plain and with code and lists. It
+//! draws into memory, so it needs no desktop:
 //! `cargo run --release --manifest-path user-std/Cargo.toml -p kami --example keypress`
-use kami::{Canvas, prelude::*, table::*};
+use kami::{Canvas, Style, keys, prelude::*, table::*};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     hint::black_box,
+    ops::Range,
     rc::Rc,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
     time::{Duration, Instant},
@@ -254,12 +256,14 @@ fn table(pixels: &mut [u32], rows: u64) {
 }
 
 type Act = fn(&mut Scene, &State<Rc<str>>, usize);
-/// A text that scrolls, above a field.
-fn reading(pixels: &mut [u32], what: &str, text: &str) {
+fn more(_: &mut Scene, text: &State<Rc<str>>, _: usize) {
+    text.set((text.get().to_string() + " more").into())
+}
+/// A text that scrolls, above a field. If it has spans, it is one with code and lists.
+fn reading(pixels: &mut [u32], what: &str, text: &str, spans: &[(Range<usize>, Style)]) {
     println!("A text of {} KiB, {what}", text.len() / 1024);
     let used = USED.load(Relaxed);
-    let more: Act = |_, text, _| text.set((text.get().to_string() + " more").into());
-    let steps: [(&str, Act); 5] = [
+    let steps: [(&str, Act); 9] = [
         ("a scroll", |scene, _, _| scene.wheel(20, 20, 1).unwrap()),
         ("a key press beside it", |scene, _, i| {
             if i % 40 == 0 {
@@ -269,6 +273,31 @@ fn reading(pixels: &mut [u32], what: &str, text: &str) {
         }),
         ("a word more", more),
         ("a word more, with the end in view", more),
+        ("a drag", |scene, _, i| {
+            if i == 0 {
+                scene.pointer(20, 20, false, true).unwrap()
+            }
+            scene.motion(20 + (i * 7 % 600) as i32, 30 + (i * 13 % 300) as i32)
+        }),
+        ("a drag out of the view", |scene, _, i| {
+            if i == 0 {
+                scene.pointer(20, 20, false, true).unwrap()
+            }
+            scene.motion(20 + i as i32, HEIGHT as i32 + 20)
+        }),
+        ("a key that selects a line", |scene, _, i| {
+            if i == 0 {
+                scene.focus(scene.id(1).unwrap()).unwrap()
+            }
+            scene.key(keys::DOWN, mods::SHIFT, false)
+        }),
+        ("a word more, with all selected", |scene, text, i| {
+            if i == 0 {
+                scene.focus(scene.id(1).unwrap()).unwrap();
+                scene.key(keys::A, mods::SUPER, false);
+            }
+            more(scene, text, i)
+        }),
         ("all of it anew", |_, text, i| {
             // Another start, so nothing of the lines can stay.
             let old = text.get();
@@ -282,9 +311,24 @@ fn reading(pixels: &mut [u32], what: &str, text: &str) {
         let text = State::new(Rc::from(&text[..end]));
         let (shown, question) = (text.clone(), State::new(String::new()));
         let at_end = step.ends_with("in view");
+        let spans: Vec<_> = spans
+            .iter()
+            .filter(|(r, _)| r.end <= end)
+            .cloned()
+            .collect();
         let mut scene = Scene::new(move |_| {
+            let text = shown.get();
+            // Who reads an answer has a list that grows, and gives a new copy of it each time.
+            let shown = if spans.is_empty() {
+                Paragraph::new(text)
+            } else {
+                Paragraph::rich(Rich {
+                    text,
+                    spans: spans.as_slice().into(),
+                })
+            };
             Column::new((
-                Scroll::new(Paragraph::new(shown.get())).follow_end(at_end),
+                Scroll::new(shown.key(1)).follow_end(at_end),
                 TextEditor::new(question.binding()).autofocus(true),
             ))
         });
@@ -322,7 +366,23 @@ fn main() {
             ("of characters that show as \u{fffd}", "\u{1}".to_owned()),
         ] {
             let text = "a".to_owned() + &part.repeat(kib * 1024 / part.len());
-            reading(&mut pixels, what, &text)
+            reading(&mut pixels, what, &text, &[])
         }
+        let part = "Run ls -l and look at these orders, of which none is paid:\n1042 from North \
+                    Paper\n1043 from Studio Ink\nfor order in open {\n    remind(order);\n}\n";
+        let (mut text, mut spans) = (String::new(), Vec::new());
+        while text.len() < kib * 1024 {
+            for (words, style) in [
+                ("ls -l", Style::Code),
+                ("1042 from North Paper", Style::Item),
+                ("1043 from Studio Ink", Style::Item),
+                ("for order in open {\n    remind(order);\n}", Style::Block),
+            ] {
+                let start = text.len() + part.find(words).unwrap();
+                spans.push((start..start + words.len(), style))
+            }
+            text += part
+        }
+        reading(&mut pixels, "with code and lists", &text, &spans)
     }
 }

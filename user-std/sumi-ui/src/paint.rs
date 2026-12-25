@@ -2,7 +2,7 @@ use super::{table::into_view, texts::Style, *};
 use sumi_gfx::{
     Canvas, Color,
     appearance::Theme,
-    text::{Face, Text},
+    text::{Face, Line, Text},
 };
 impl Node {
     /// The children that can be seen, and maybe some between them that cannot.
@@ -270,7 +270,7 @@ impl Tree {
                         )?;
                         // As much as it asks for, wherever it stands. A click counts in all of `r`.
                         frame.w = r.w.min(w + layout::MARKED + 4 * gap as u32);
-                        frame.h = r.h.min(height + 2 * gap as u32);
+                        frame.h = r.h.min(height + 2 * layout::ABOVE_CHOICE);
                         frame.x += s.locale.leading(r.w, frame.w, 0) as i32;
                         frame.y += (r.h - frame.h) as i32 / 2
                     }
@@ -280,12 +280,61 @@ impl Tree {
                     }
                     Kind::Paragraph => {
                         let flow = self.flow(id, r.w);
-                        for at in n.lines_in_view(flow.len()) {
-                            let line = self.texts.borrow_mut().draw_wrapped(&flow.line(at))?;
-                            let x = n.text_x(line.width().div_ceil(scale.into()), s.locale.rtl());
-                            let down = at as i64 * i64::from(n.line_height);
+                        let high = n.line_height;
+                        let lower = Style::new(s, scale).above(flow.look, high);
+                        for at in self.lines_in_view(id, &flow) {
+                            let line = self.texts.borrow_mut().draw_line(&flow, at)?;
+                            let wide = line.width().div_ceil(scale.into());
+                            let (x, rtl) = n.line_x(&flow, at, wide, s.locale.rtl());
+                            let down = at as i64 * i64::from(high);
                             let y = layout::place(i64::from(r.y) + down);
-                            text.draw(c, (x, y), &line, ink).map_err(|_| Error::Text)?
+                            let across = self.across(&flow, at, &line);
+                            for (from, to) in self.grounds(&flow, at, &line) {
+                                // Such a line is set from the left.
+                                let from = x + from.unwrap_or(0) - flow::INSIDE as i32;
+                                let from = from.max(r.x);
+                                let to = to.map_or(r.x + r.w as i32, |to| x + to);
+                                let wide = (to - from).max(0) as u32;
+                                c.fill(Rect::new(from, y, wide, high), rgb(theme.paper))
+                            }
+                            let (marked, caret) = self.marked(id, &flow, at, &line);
+                            if !marked.is_empty() {
+                                let (from, wide) = (marked.start as i32, marked.len() as u32);
+                                let color = if focused {
+                                    theme.inactive
+                                } else {
+                                    theme.pressed
+                                };
+                                c.fill(Rect::new(x + from, y, wide, n.line_height), rgb(color))
+                            }
+                            let y_text = y + lower as i32;
+                            let mut draw = |c: &mut Canvas<'_>, x, line: &Line| {
+                                let drawn = text.draw(c, (x, y_text), line, ink);
+                                drawn.map_err(|_| Error::Text)
+                            };
+                            draw(c, x, &line)?;
+                            if let Some((before, away)) = flow.sign(at) {
+                                let sign = flow::SIGN.into();
+                                let sign = self.texts.borrow_mut().draw_mixed(
+                                    flow.look,
+                                    sign,
+                                    Vec::new(),
+                                )?;
+                                // Its space is between it and the words, on whichever side they are.
+                                let x = if rtl {
+                                    let dash = sign.prefix_width(1).div_ceil(scale.into());
+                                    x + wide as i32 + away as i32 - dash as i32
+                                } else {
+                                    x + across(before) - away as i32
+                                };
+                                draw(c, x, &sign)?
+                            }
+                            // A key moves it, so a person has to see where it is.
+                            if let Some(caret) = caret.filter(|_| focused) {
+                                let last = r.x + r.w.saturating_sub(1) as i32;
+                                let x = (x + caret as i32).min(last);
+                                c.fill(Rect::new(x, y, 1, n.line_height), ink)
+                            }
                         }
                     }
                     Kind::Button if n.tab == Some(true) => {
@@ -405,6 +454,7 @@ impl Tree {
                 }
                 let whole = match n.kind {
                     Kind::Table => self.focused_column().is_none(),
+                    Kind::Paragraph => false,
                     _ => !n.has_bar(),
                 };
                 if focused && whole {
@@ -413,11 +463,11 @@ impl Tree {
                 Ok(())
             })?;
         }
-        // The frame of an area goes on top of what is in it.
+        // The frame of an area goes on top of what is in it, and that of a text is outside of it.
         if active
             && let Some(id) = self.focus
             && let n = &self.nodes[&id]
-            && n.kind == Kind::Scroll
+            && matches!(n.kind, Kind::Scroll | Kind::Paragraph)
         {
             c.outline(self.frame(id), rgb(theme.outline))
         }

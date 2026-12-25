@@ -23,6 +23,9 @@ pub struct Theme {
     pub pressed: Rgb,
     pub ui_size: u8,
     pub mono_size: u8,
+    /// Letters for a text that is read and not only looked at, such as an answer. It goes with
+    /// `ui_size`: who wants larger letters gets them here too.
+    pub reading_size: u8,
     pub spacing: u8,
 }
 impl Default for Theme {
@@ -47,6 +50,7 @@ impl Theme {
         pressed: style::FACE_PRESSED,
         ui_size: style::FONT_UI_PX as u8,
         mono_size: style::FONT_MONO_PX as u8,
+        reading_size: style::FONT_READING_PX as u8,
         spacing: style::SPACING_PX as u8,
     };
 }
@@ -215,7 +219,10 @@ impl Appearance {
                         .parse()
                         .ok()
                         .filter(|n| (10..=18).contains(n))
-                        .ok_or(Error::Invalid)?
+                        .ok_or(Error::Invalid)?;
+                    let system = Theme::SYSTEM;
+                    next.theme.reading_size =
+                        next.theme.ui_size + (system.reading_size - system.ui_size)
                 }
                 "mono" => {
                     next.theme.mono_size = v

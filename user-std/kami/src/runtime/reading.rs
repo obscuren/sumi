@@ -41,11 +41,9 @@ pub(super) struct Desktop<'a> {
 /// Asks the desktop which windows are open, and what is in one of them. Get it from
 /// [`App::reader`]. Its clones are the same reader, for the UI thread only.
 ///
-/// **Do not use it yet.** The desktop of today does not know these requests, and ends an app that
-/// sends one. What follows is how it will be.
-///
-/// **The desktop decides who may read.** An ordinary app gets [`ReadError::Denied`], and so does a
-/// program that the desktop did not start, such as one from a shell.
+/// **The desktop decides who may read.** An ordinary app gets [`ReadError::Denied`] and lives on, and
+/// so does a program that the desktop did not start, such as one from a shell. Of the programs of
+/// Sumi only the assistant may read. There is no permission that an app could ask for.
 ///
 /// The callback gets the answer on the UI thread, after the call and never within it. That takes 3
 /// seconds at most, also if the request had to wait for others. It takes longer only while the app
@@ -63,7 +61,8 @@ pub(super) struct Desktop<'a> {
 /// - `NotNow`: "I can't see that window now." It is hidden, the screen is locked, or your own window
 ///   is not in front. A dialog or a menu of your own window is enough for that.
 /// - `Bad`: "That app gave a description that makes no sense."
-/// - `Busy`: "I am still looking at another window."
+/// - `Busy`: "I have looked at too many windows. Try again in a moment." The desktop reads 48 in ten
+///   seconds at most.
 ///
 /// ```
 /// use kami::{ReadError, prelude::*};

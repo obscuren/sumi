@@ -9,8 +9,11 @@ type Row = (Rect, Id);
 type Rows = BTreeMap<Id, Vec<Row>>;
 /// The version of each element that has one and could be seen.
 type Versions = BTreeMap<Id, u64>;
+/// The lines of each paragraph that could be seen, if something can be selected in it.
+type Texts = BTreeMap<Id, Rc<selecting::SeenText>>;
 struct Shown {
     rows: Rows,
+    texts: Texts,
     versions: Versions,
     /// The elements that could be seen to their edges.
     whole: BTreeSet<Id>,
@@ -38,6 +41,11 @@ fn same(a: &Rows, b: &Rows) -> Rows {
 fn same_versions(a: &Versions, b: &Versions) -> Versions {
     let both = a.iter().filter(|(id, version)| b.get(id) == Some(version));
     both.map(|(id, version)| (*id, *version)).collect()
+}
+/// The lines that two pictures show at the same place.
+fn same_texts(a: &Texts, b: &Texts) -> Texts {
+    let both = |(id, a): (&Id, &Rc<selecting::SeenText>)| Some((*id, a.both(b.get(id)?).into()));
+    a.iter().filter_map(both).collect()
 }
 /// A press on an element, from then to the release. Rows, places and pictures can change meanwhile.
 #[derive(Clone, Copy)]
@@ -107,6 +115,10 @@ impl Tree {
         let whole = |id: &&Id| self.nodes.get(id).is_some_and(|n| n.rect == n.clip);
         *self.pictures.painted.borrow_mut() = Some(Rc::new(Shown {
             rows,
+            texts: seen
+                .iter()
+                .filter_map(|id| Some((*id, self.text_seen(*id)?)))
+                .collect(),
             versions,
             whole: seen.iter().filter(whole).copied().collect(),
             lists,
@@ -137,12 +149,14 @@ impl Tree {
             _ if shown => sent,
             Some(before) => Rc::new(Shown {
                 rows: same(&before.rows, &sent.rows),
+                texts: same_texts(&before.texts, &sent.texts),
                 versions: same_versions(&before.versions, &sent.versions),
                 whole: before.whole.intersection(&sent.whole).copied().collect(),
                 lists: before.lists.clone(),
             }),
             None => Rc::new(Shown {
                 rows: sent.rows.clone(),
+                texts: sent.texts.clone(),
                 // It may never have come on screen, and then nobody saw any.
                 versions: Versions::new(),
                 whole: BTreeSet::new(),
@@ -156,6 +170,7 @@ impl Tree {
             let painted = self.pictures.painted.borrow().clone()?;
             Some(Rc::new(Shown {
                 rows: painted.rows.clone(),
+                texts: painted.texts.clone(),
                 versions: Versions::new(),
                 whole: BTreeSet::new(),
                 lists: painted.lists.clone(),
@@ -196,6 +211,19 @@ impl Tree {
     /// due, or where a dropped picture and the one before differ.
     pub fn row_at(&self, id: Id, x: i32, y: i32) -> Option<Id> {
         self.row_under(id, x, y).map(|row| row.1)
+    }
+    /// The lines of a paragraph in the picture that clicks are for, or before the first picture those
+    /// that would be there.
+    pub(super) fn text_shown(&self, id: Id) -> Option<Rc<selecting::SeenText>> {
+        if self.needs_layout || !self.is_selectable(id) {
+            return None;
+        }
+        let painted = self.pictures.painted.borrow();
+        let Pictures { then, shown, .. } = &self.pictures;
+        match then.as_ref().or(shown.as_ref()).or(painted.as_ref()) {
+            Some(picture) => picture.texts.get(&id).cloned(),
+            None => self.text_seen(id),
+        }
     }
     fn row_under(&self, id: Id, x: i32, y: i32) -> Option<Row> {
         if self.needs_layout {

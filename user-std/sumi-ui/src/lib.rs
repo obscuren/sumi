@@ -14,13 +14,17 @@ mod flow;
 mod layout;
 mod paint;
 mod pictures;
+mod rich;
 mod scrollbar;
+mod selecting;
 pub mod semantics;
 pub mod table;
 mod texts;
 pub use edit::{Direction, Edit};
 pub use pictures::OnScreen;
+pub use rich::Style;
 pub use scrollbar::Step;
+pub use selecting::{Letter, Toward};
 pub use texts::one_line;
 #[cfg(test)]
 mod tests;
@@ -147,6 +151,10 @@ pub struct Node {
     label: Rc<str>,
     /// What a paragraph shows, unchanged.
     text: Option<Rc<str>>,
+    /// What parts of it are, if it was told, see [`Style`].
+    spans: Option<rich::Spans>,
+    /// In large letters.
+    large: bool,
     min: Size,
     padding: u16,
     checked: bool,
@@ -160,6 +168,7 @@ pub struct Node {
     enabled: bool,
     interactive_canvas: bool,
     private: bool,
+    selects: bool,
     visible: bool,
     parent: Option<Id>,
     children: Vec<Id>,
@@ -171,11 +180,15 @@ pub struct Node {
     preferred: Size,
     /// How far the view is down: in rows for a list or menu, and in pixels for the others.
     scroll: u32,
+    /// How far an area was down when what is in it got its places.
+    placed: u32,
     /// The end of this area stays in view when more comes, as long as nobody scrolls up.
     follow_end: bool,
     /// The end of this area is in view. So it is in a new one, before anything has a place.
     at_end: bool,
     field: edit::Field,
+    /// In a paragraph. None if nobody has pressed there yet.
+    selected: Option<selecting::Selected>,
     rows: Vec<(Id, Rc<str>)>,
     chosen: Option<Id>,
     highlighted: Option<BTreeSet<Id>>,
@@ -200,6 +213,8 @@ impl Node {
             kind,
             label: Rc::default(),
             text: None,
+            spans: None,
+            large: false,
             min: Size::default(),
             padding: 0,
             checked: false,
@@ -213,6 +228,7 @@ impl Node {
             enabled: true,
             interactive_canvas: false,
             private: false,
+            selects: true,
             visible: true,
             parent: None,
             children: Vec::new(),
@@ -222,9 +238,11 @@ impl Node {
             state: State::Stale,
             preferred: Size::default(),
             scroll: 0,
+            placed: 0,
             follow_end: false,
             at_end: true,
             field: edit::Field::default(),
+            selected: None,
             rows: Vec::new(),
             chosen: None,
             highlighted: None,
@@ -247,6 +265,14 @@ impl Node {
         self.private = yes;
         self
     }
+    /// Whether a person can select the text of a paragraph. They can, unless the app takes the presses
+    /// on it.
+    pub fn selects(mut self, yes: bool) -> Self {
+        self.selects = yes;
+        self
+    }
+    /// A paragraph takes the focus too, if something can be selected in it. That depends on what is
+    /// around it, so ask [`Tree::takes_focus`].
     fn focusable(&self) -> bool {
         self.interactive_canvas || self.kind.focusable() || self.has_bar()
     }
@@ -264,6 +290,27 @@ impl Node {
     /// place.
     pub fn text(mut self, text: Rc<str>) -> Self {
         self.text = Some(text);
+        self
+    }
+    /// Which bytes of the text of a [`Paragraph`](Kind::Paragraph) are code or an item of a list. They
+    /// are sorted by where they begin, and can lie in each other: if two begin at the same byte, the one
+    /// that holds the other comes first. One that does not fit is left out: it goes beyond the text or
+    /// cuts a character, it begins before the one in front of it, or it begins in another one and ends
+    /// behind that. See also [`Style::Item`].
+    pub fn spans(mut self, spans: Rc<[(Range<usize>, Style)]>) -> Self {
+        self.spans = Some(spans);
+        self
+    }
+    pub(crate) fn look(&self) -> texts::Look {
+        texts::Look {
+            mixed: self.spans.is_some() || self.large,
+            large: self.large,
+        }
+    }
+    /// A paragraph in the letters for reading, see
+    /// [`Theme::reading_size`](sumi_gfx::appearance::Theme::reading_size).
+    pub fn large(mut self, yes: bool) -> Self {
+        self.large = yes;
         self
     }
     pub fn min(mut self, w: u32, h: u32) -> Self {
@@ -335,6 +382,8 @@ impl Node {
             && self.children == old.children
             && self.label == old.label
             && self.text == old.text
+            && self.spans == old.spans
+            && self.large == old.large
             && self.rows == old.rows
             && match (&self.table, &old.table) {
                 (Some(new), Some(old)) => new.same(old),
@@ -366,14 +415,20 @@ pub struct Tree {
     /// If a table has the focus, the column whose name has it. Without one the rows have it. Ask
     /// [`focused_column`](Self::focused_column), as the columns can be other ones by now.
     column: Option<Id>,
-    /// The list or table and the field that last had the focus and were not private then. What is
-    /// selected there stays "this" while the person goes to a button. If something is selected in
-    /// several lists they decide, see [`selected_in`](Self::selected_in).
+    /// The list or table and the field that last had the focus and were not private then. A paragraph
+    /// counts as a field if something is selected in it. What is selected there stays "this" while the
+    /// person goes to a button. If something is selected in several lists they decide, see
+    /// [`selected_in`](Self::selected_in).
     last_list: Option<Id>,
     last_field: Option<Id>,
     /// Which of the two had it later.
     field_later: bool,
     pressed: Option<pictures::Press>,
+    /// The paragraph in which the held button selects.
+    marking: Option<selecting::Marking>,
+    /// What had the focus before a paragraph took it. If that one goes, the keys go back there. It is
+    /// kept until something else gets the focus than a paragraph or what has it from one that is gone.
+    before_text: Option<Id>,
     drag: Option<scrollbar::Drag>,
     modal: Option<Id>,
     dirty: Option<Rect>,
@@ -389,6 +444,14 @@ pub struct Tree {
     #[cfg(test)]
     visited: std::cell::Cell<usize>,
     _owner: PhantomData<Rc<()>>,
+}
+/// Where the keys go, and where to if that is gone, see [`Tree::keys`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Keys {
+    focus: Option<Id>,
+    /// The one with a bar around a paragraph that has the focus.
+    area: Option<Id>,
+    before_text: Option<Id>,
 }
 fn contains(r: Rect, x: i32, y: i32) -> bool {
     ((i64::from(x) - i64::from(r.x)) as u64) < u64::from(r.w)
@@ -412,6 +475,8 @@ impl Tree {
             last_field: None,
             field_later: false,
             pressed: None,
+            marking: None,
+            before_text: None,
             drag: None,
             modal: None,
             dirty: None,
@@ -528,12 +593,15 @@ impl Tree {
                 self.modal = None
             }
             if self.focus == Some(i) {
-                self.focus = None
+                (self.focus, self.before_text) = (None, None)
             }
             if self.dragging() == Some(i) {
                 self.drag = None
             }
             self.pressed.take_if(|press| press.on == i);
+            if self.marking() == Some(i) {
+                self.marking = None
+            }
         }
         self.invalidate(p);
         Ok(())
@@ -562,7 +630,7 @@ impl Tree {
             self.modal = None
         }
         if self.focus.is_some_and(|id| !self.active(id)) {
-            self.focus = None
+            (self.focus, self.before_text) = (None, None)
         }
         if self.dragging().is_some_and(|id| !self.active(id)) {
             self.drag = None
@@ -606,11 +674,17 @@ impl Tree {
         self.nodes.get(&id)?.parent
     }
     pub fn focus(&mut self, id: Id) -> Result<(), Error> {
-        if !self.active(id) || !self.nodes[&id].focusable() {
+        if !self.can_have(id) {
             return Err(Error::Inactive);
         }
         if self.focus != Some(id) {
             self.reset();
+        }
+        let text = |id: Id| self.nodes[&id].kind == Kind::Paragraph;
+        if !text(id) {
+            self.before_text = None
+        } else if self.before_text.is_none() && !self.focus.is_some_and(text) {
+            self.before_text = self.focus
         }
         if let Some(old) = self.focus.replace(id) {
             self.mark(self.frame(old))
@@ -619,6 +693,36 @@ impl Tree {
         self.remember_focus();
         self.mark(self.frame(id));
         Ok(())
+    }
+    /// Where the keys go now, to [give them back](Self::give_back) in a later tree.
+    pub fn keys(&self) -> Keys {
+        let text = |id: &Id| self.nodes[id].kind == Kind::Paragraph;
+        Keys {
+            focus: self.focus,
+            area: self
+                .focus
+                .filter(text)
+                .and_then(|text| self.area_around(text)),
+            before_text: self.before_text,
+        }
+    }
+    /// Give the focus to what had it then. If that was a paragraph that is gone, it goes to the area
+    /// with a bar around it, or else to what had it before the paragraph. If nothing of these takes it,
+    /// it stays where it is.
+    pub fn give_back(&mut self, keys: Keys) {
+        if let Some(id) = self.first_of(keys)
+            && self.focus(id).is_ok()
+        {
+            self.before_text = keys.before_text
+        }
+    }
+    /// Which of these takes the focus now.
+    fn first_of(&self, keys: Keys) -> Option<Id> {
+        let all = [keys.focus, keys.area, keys.before_text];
+        all.into_iter().flatten().find(|id| self.can_have(*id))
+    }
+    fn can_have(&self, id: Id) -> bool {
+        self.active(id) && self.takes_focus(id)
     }
     /// As [`focus`](Self::focus), if it is the app that wants this. A press on a button or a choice
     /// goes on then, as the person has not let go of it.
@@ -631,13 +735,16 @@ impl Tree {
     /// That the focus went to a private part is nobody's business, so the last one stays.
     fn remember_focus(&mut self) {
         let Some(id) = self.focus else { return };
-        let mut around = std::iter::successors(Some(id), |id| self.nodes[id].parent);
-        if around.any(|id| self.nodes[&id].private) {
+        if self.in_private(id) {
             return;
         }
         match self.nodes[&id].kind {
             Kind::List | Kind::Table => (self.last_list, self.field_later) = (Some(id), false),
             Kind::Field => (self.last_field, self.field_later) = (Some(id), true),
+            // A click on a text that selects nothing is not about that text.
+            Kind::Paragraph if self.selected_range(id).is_some() => {
+                (self.last_field, self.field_later) = (Some(id), true)
+            }
             _ => {}
         }
     }
@@ -687,13 +794,13 @@ impl Tree {
     fn stop(&self, ids: &[Id], back: bool) -> Option<Id> {
         let find = |&id: &Id| {
             let n = self.visit(id);
-            let own = n.focusable().then_some(id);
+            let own = || self.is_stop(id).then_some(id);
             if !n.enabled || !n.visible {
                 None
             } else if back {
-                self.stop(&n.children, back).or(own)
+                self.stop(&n.children, back).or_else(own)
             } else {
-                own.or_else(|| self.stop(&n.children, back))
+                own().or_else(|| self.stop(&n.children, back))
             }
         };
         if back {
@@ -736,11 +843,9 @@ impl Tree {
         if !self.active(id) {
             return;
         }
-        if !self.nodes[&id].focusable() {
-            // A click on a text in a scroll area is for the area.
-            let mut around = std::iter::successors(Some(id), |id| self.nodes[id].parent);
-            let area = |i: &Id| self.nodes[i].kind == Kind::Scroll && self.nodes[i].has_bar();
-            id = around.find(area).unwrap_or(id)
+        if !self.takes_focus(id) {
+            // A click on another text in a scroll area is for the area.
+            id = self.area_around(id).unwrap_or(id)
         }
         if self.focus(id).is_ok() {
             self.pressed = Some(self.press_of(id, x, y))
@@ -771,6 +876,7 @@ impl Tree {
     /// The button goes up over the element that a person saw at a point.
     pub fn release_on(&mut self, on: Option<Id>, x: i32, y: i32) -> Option<Id> {
         self.let_go();
+        self.marking = None;
         let press = self.pressed?;
         self.reset();
         match press.kind {
@@ -816,6 +922,7 @@ impl Tree {
     }
     /// End a press without a release, as when the element stands for something else now.
     pub fn unpress(&mut self) {
+        self.marking = None;
         if let Some(press) = self.pressed.take() {
             self.mark(self.nodes[&press.on].clip)
         }

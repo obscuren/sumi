@@ -1117,7 +1117,9 @@ fn an_answer_that_grows_costs_only_its_end() -> kami::Result<()> {
             assert_eq!((&now[..5], high(&scene)), (&drawn[..5], place));
             assert!((1..=5).contains(&work.measured), "{work:?}");
         }
-        scene.wheel(100, 50, i32::MAX)?;
+        // The wheel would show it line by line.
+        scene.focus(scene.id(2).unwrap())?;
+        scene.key(kami::keys::END, 0, false);
         let (drawn, _) = show(&mut scene, 1)?;
         assert!(drawn.contains(&"The end".to_owned()), "{drawn:?}");
     }

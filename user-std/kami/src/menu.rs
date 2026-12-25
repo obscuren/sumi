@@ -61,6 +61,10 @@ impl Menu {
             .separator()
             .command(SelectAll)
     }
+    /// For a text that nobody can change.
+    pub(crate) fn reading(self) -> Self {
+        self.command(Command::Copy).command(Command::SelectAll)
+    }
     pub fn command(self, c: Command) -> Self {
         self.checked(c, false)
     }
@@ -311,6 +315,29 @@ struct Router<'a> {
     item: Option<Id>,
     chosen: Option<(Id, Command)>,
 }
+impl Router<'_> {
+    /// Whether a text takes this command itself. If it cannot, or if the app selects all in what is
+    /// around it, the command goes on to that.
+    fn reads(&self, id: Id, command: &Command) -> bool {
+        let tree = &self.scene.tree;
+        let views = &self.scene.controls.views;
+        if views[&id].kind != Kind::Paragraph {
+            return false;
+        }
+        let takes = |id: Id| {
+            let view = views.get(&id);
+            view.is_some_and(|v| v.actions.iter().any(|a| &a.command == command))
+        };
+        match command {
+            Command::Copy => tree.selection(id).is_some(),
+            Command::SelectAll => {
+                let mut around = std::iter::successors(tree.parent(id), |id| tree.parent(*id));
+                tree.is_selectable(id) && !around.any(takes)
+            }
+            _ => false,
+        }
+    }
+}
 impl Handler for Router<'_> {
     fn validate(&self, target: Target, command: &Command, _: &Argument) -> cmd::State {
         use Command::*;
@@ -345,6 +372,8 @@ impl Handler for Router<'_> {
                 }
                 _ => false,
             }
+        } else if own.is_none() && self.reads(id, command) {
+            true
         } else if let Some(a) = own {
             // The one asked before can have taken the item away.
             (self.item.is_none() || !s.dirty.get()) && (a.enabled)(self.item)
@@ -534,8 +563,12 @@ impl Scene {
             }
         }
         let Some(a) = v.actions.iter().find(|a| a.command == command) else {
-            // A table selects its rows itself, if the app does not.
-            let done = command == SelectAll && self.select_all(id);
+            if v.kind == Kind::Paragraph && command == Copy {
+                self.clipboard = self.selection(id).ok_or(Reject::Disabled)?.to_owned();
+                return Ok(());
+            }
+            // A table selects its rows itself, if the app does not, and so does a text.
+            let done = command == SelectAll && (self.tree.select_text(id) || self.select_all(id));
             return done.then_some(()).ok_or(Reject::Unsupported);
         };
         (a.invoke)(item);
@@ -701,7 +734,7 @@ impl Scene {
         if self.renew().is_err() {
             return false;
         }
-        let Some(id) = self.focused() else {
+        let Some(id) = self.taker(|v| v.menu.is_some()) else {
             return false;
         };
         let Some(r) = self.tree.bounds(id) else {
@@ -839,13 +872,38 @@ impl Scene {
             }
             return;
         }
+        if let Some(id) = self.tree.marking() {
+            if self.renew().is_err() {
+                return;
+            }
+            let held = self.held.as_ref().filter(|held| self.there(&held.on));
+            if held.is_some_and(|held| held.on.id == id) {
+                self.tree.drag_text(x, y)
+            } else {
+                self.tree.unpress()
+            }
+        }
         let far = |held: &mut seen::Down| held.at.0.abs_diff(x) > 4 || held.at.1.abs_diff(y) > 4;
         self.held_second.take_if(far);
         if let Some(held) = &mut self.held
             && far(held)
         {
-            held.one = false
+            held.one = false;
+            self.pressed_text = None
         }
+    }
+    /// Whether this press on a text follows one at the same place so soon that it is for the word there.
+    /// A third one is a first one again. Without a time each is one of its own.
+    fn is_double_click(&mut self, id: Id, at: (i32, i32)) -> bool {
+        const SOON: u64 = 500_000_000;
+        let now = self.pressed.or(self.time);
+        let last = self.pressed_text.take().zip(now);
+        let twice = last.is_some_and(|((on, (x, y), time), now)| {
+            let near = x.abs_diff(at.0) <= 4 && y.abs_diff(at.1) <= 4;
+            on == id && near && now.checked_sub(time).is_some_and(|since| since <= SOON)
+        });
+        self.pressed_text = now.filter(|_| !twice).map(|now| (id, at, now));
+        twice
     }
     /// Tell the app how its split is divided now.
     pub(super) fn store_share(&self, id: Id) {
@@ -856,7 +914,8 @@ impl Scene {
         }
     }
     /// Turn the wheel at a point, down for positive lines. The innermost element there that can
-    /// still move takes it.
+    /// still move takes it. In an area with a `Paragraph` no line passes that is never whole in view, so
+    /// it can go less far than that.
     pub fn wheel(&mut self, x: i32, y: i32, lines: i32) -> Result<()> {
         // An open menu has the pointer.
         if self.closed || self.popup.is_some() {
@@ -930,8 +989,9 @@ impl Scene {
         }
         let (x, y) = seen.at;
         if down && !secondary {
-            // If a bar is still held, its release was lost.
+            // If a bar is still held, its release was lost, and so if a text still is.
             self.tree.let_go();
+            self.tree.unpress();
         }
         self.motion(x, y);
         if self.tree.dragging().is_some() {
@@ -1015,6 +1075,9 @@ impl Scene {
             if v.field.is_some() {
                 seen.caret(&mut self.tree, id, true, &self.env)?
             }
+            if let Some(on) = seen.letter.as_ref().filter(|_| self.tree.is_selectable(id)) {
+                self.tree.menu_on_text(id, on)?
+            }
             if let Some(b) = &v.selected {
                 // Keys go on from this row too.
                 let Some(row) = held.row.filter(|row| self.tree.choose_row(id, *row)) else {
@@ -1091,6 +1154,10 @@ impl Scene {
             }
             if matches!(view.kind, Kind::Field | Kind::Secret) {
                 seen.caret(&mut self.tree, id, false, &self.env)?
+            }
+            if let Some(on) = &seen.letter {
+                let twice = self.is_double_click(id, seen.at);
+                self.tree.press_text(id, on, mods & keys::SHIFT != 0, twice)
             }
             if let Some(held) = &self.held
                 && let Some(InTable::Row(row)) = held.spot

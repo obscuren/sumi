@@ -938,6 +938,28 @@ fn a_job_that_ends_meanwhile_is_shown_and_costs_no_text() {
         assert_eq!(r.text(), if cut { "a" } else { "sumia" });
     }
 }
+/// An area that takes text gets it also while a text in it has the focus, as after a click there.
+#[test]
+fn an_area_takes_what_is_pasted_while_its_text_has_the_focus() {
+    let text = State::new(String::new());
+    let out = text.clone();
+    let mut r = Rig::new();
+    r.scene = Scene::new(move |_| {
+        let out = out.clone();
+        let page = Paragraph::new("Order 1042\n".repeat(60)).key(1);
+        let area = Scroll::new(page).key(2);
+        area.on_text(move |s| out.set(out.get() + s))
+    });
+    r.focus(true);
+    r.turns();
+    let page = r.scene.id(1).unwrap();
+    r.scene.focus(page).unwrap();
+    r.desktop(PASTE);
+    r.letters("a");
+    r.say(Say::Yes);
+    assert_eq!(text.get(), "sumia");
+    assert_eq!(r.scene.focused(), Some(page));
+}
 /// Nothing tells whether a drawing still shows the same document in the new window.
 #[test]
 fn a_drawing_takes_no_text_after_a_new_window() {

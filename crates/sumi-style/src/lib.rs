@@ -96,6 +96,10 @@ pub const ANSI: [Rgb; 16] = [
 pub const FONT_MONO_PX: f32 = 14.0;
 /// `font_ui` size: titles, menus, buttons, labels (IBM Plex Sans).
 pub const FONT_UI_PX: f32 = 13.0;
+/// Size of `font_ui` for a text to read, such as an answer of the assistant (mockup 23).
+pub const FONT_READING_PX: f32 = 18.0;
+/// How high its lines are, in sizes of its letters.
+pub const READING_LINE_HEIGHT: f32 = 1.55;
 
 // --- Metrics, in pixels -------------------------------------------------------------------------
 

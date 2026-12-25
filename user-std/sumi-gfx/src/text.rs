@@ -161,6 +161,24 @@ impl Line {
     pub fn missing(&self) -> usize {
         self.missing
     }
+    /// How wide so many bytes of it are.
+    pub fn prefix_width(&self, bytes: usize) -> u32 {
+        let end = self.ends.iter().find(|end| end.0 >= bytes);
+        end.map_or(self.width(), |end| end.1)
+    }
+    /// How wide it is up to each of these places, which are bytes in rising order. This goes through the
+    /// line only once.
+    pub fn widths(&self, places: impl IntoIterator<Item = usize>) -> impl Iterator<Item = u32> {
+        let mut ends = self.ends.iter().peekable();
+        places.into_iter().map(move |bytes| {
+            while ends.next_if(|end| end.0 < bytes).is_some() {}
+            match ends.peek() {
+                _ if bytes == 0 => 0,
+                Some(end) => end.1,
+                None => self.width(),
+            }
+        })
+    }
     /// UTF-8 byte length of the longest complete prefix that fits.
     pub fn prefix(&self, width: u32) -> usize {
         self.ends
@@ -201,32 +219,20 @@ fn accent(cluster: &str) -> Option<char> {
 type Known = (char, Source, u16, f32);
 /// How many of them `wrap` remembers.
 const LATELY: usize = 1024;
-/// Where the next letter goes. `layout` and `wrap` both write with it, so that they agree on how wide
-/// a text is.
-struct Pen {
+/// One face in one size.
+struct Hand {
     face: Face,
-    resources: Resources,
     size: f32,
     px: u8,
     /// How wide each letter of the fixed face is.
     cell: f32,
     cjk: u8,
-    at: f32,
-    /// Where the last letter ends as it is drawn, which is from a whole pixel on. Its own place can be
-    /// half a pixel before or after that.
-    drawn: f32,
-    previous: Option<(Source, u16)>,
-    /// The glyphs of one letter, here so that not each letter needs memory of its own.
-    run: Vec<(Source, u16)>,
     /// What `wrap` looked up lately, as to ask the fonts for each letter again takes much longer. A
     /// place is taken by the last one that belongs there, so this never grows.
     lately: Vec<Option<Known>>,
-    /// How many bytes `first_line` went through.
-    #[cfg(test)]
-    read: usize,
 }
-impl Pen {
-    fn new(face: Face, size: u8, scale: u8, resources: Resources) -> Result<Self, Error> {
+impl Hand {
+    fn new(face: Face, size: u8, scale: u8) -> Result<Self, Error> {
         if !(8..=40).contains(&size) {
             return Err(Error::Size);
         }
@@ -239,16 +245,76 @@ impl Pen {
         let cell = cell.round().max(1.0);
         Ok(Self {
             face,
-            resources,
             size,
             px,
             cell,
             cjk: if face == Face::Mono { cell as u8 } else { px },
+            lately: Vec::new(),
+        })
+    }
+}
+/// How a part of a text is set that is in two faces, see [`Mixed`].
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Set {
+    /// In [`Face::Ui`].
+    #[default]
+    Text,
+    /// In [`Face::Mono`]. Its lines end where those of a text do.
+    Code,
+    /// In [`Face::Mono`]. A line in it ends at the last letter that has room, and a space is a letter as
+    /// any other. Before and after it a line can end, too.
+    Block,
+}
+/// From which byte on a text is set how, sorted by the bytes. Before the first one it is a text.
+pub type Sets = [(usize, Set)];
+/// Goes through a text and the way it is set.
+struct Reading<'a> {
+    sets: &'a Sets,
+    /// How many of them begin at the last letter or before it.
+    begun: usize,
+}
+impl<'a> Reading<'a> {
+    fn new(sets: &'a Sets) -> Self {
+        Self { sets, begun: 0 }
+    }
+    fn at(&mut self, place: usize) -> Set {
+        let begins = |at: usize| self.sets.get(at).is_some_and(|set| set.0 <= place);
+        let here = (self.begun == 0 || begins(self.begun - 1)) && !begins(self.begun);
+        if !here {
+            self.begun = self.sets.partition_point(|set| set.0 <= place)
+        }
+        let last = self.begun.checked_sub(1);
+        last.map_or(Set::Text, |last| self.sets[last].1)
+    }
+}
+/// Where the next letter goes. `layout` and `wrap` both write with it, so that they agree on how wide
+/// a text is.
+struct Pen {
+    hand: Hand,
+    /// The other face of a text in two.
+    other: Option<Hand>,
+    resources: Resources,
+    at: f32,
+    /// Where the last letter ends as it is drawn, which is from a whole pixel on. Its own place can be
+    /// half a pixel before or after that.
+    drawn: f32,
+    previous: Option<(Source, u16)>,
+    /// The glyphs of one letter, here so that not each letter needs memory of its own.
+    run: Vec<(Source, u16)>,
+    /// How many bytes `first_line` went through.
+    #[cfg(test)]
+    read: usize,
+}
+impl Pen {
+    fn new(face: Face, size: u8, scale: u8, resources: Resources) -> Result<Self, Error> {
+        Ok(Self {
+            hand: Hand::new(face, size, scale)?,
+            other: None,
+            resources,
             at: 0.0,
             drawn: 0.0,
             previous: None,
             run: Vec::new(),
-            lately: Vec::new(),
             #[cfg(test)]
             read: 0,
         })
@@ -258,6 +324,17 @@ impl Pen {
         self.at = 0.0;
         self.drawn = 0.0;
         self.previous = None
+    }
+    /// Take the face for what comes next. A face starts at a whole pixel, and never over the letter
+    /// before it.
+    fn take(&mut self, set: Set) {
+        let Some(other) = &mut self.other else { return };
+        if (self.hand.face == Face::Mono) == (set == Set::Text) {
+            std::mem::swap(&mut self.hand, other);
+            self.at = self.at.max(self.drawn).ceil();
+            self.drawn = self.at;
+            self.previous = None
+        }
     }
     /// Go on by a letter that is `advance` wide.
     ///
@@ -275,29 +352,37 @@ impl Pen {
     }
     /// As `letter`, but only to go on.
     fn skip(&mut self, letter: &str) -> Result<(), Error> {
-        if self.face == Face::Mono {
-            self.at += self.cell;
+        if self.hand.face == Face::Mono {
+            self.at += self.hand.cell;
             return Ok(());
         }
         let mut chars = letter.chars();
         let (Some(c), None) = (chars.next(), chars.next()) else {
             return self.letter(letter, |_, _, _, _, _| ()).map(drop);
         };
-        self.lately.resize(LATELY, None);
-        let place = &mut self.lately[c as usize % LATELY];
+        let resources = self.resources;
+        let Hand {
+            face,
+            size,
+            cjk,
+            ref mut lately,
+            ..
+        } = self.hand;
+        lately.resize(LATELY, None);
+        let place = &mut lately[c as usize % LATELY];
         let (source, index, advance) = match *place {
             Some((known, source, index, advance)) if known == c => (source, index, advance),
             _ => {
-                let glyph = |c| self.face.resolve(c, self.resources, self.cjk);
+                let glyph = |c| face.resolve(c, resources, cjk);
                 let (source, index) = match glyph(c)? {
                     Some(glyph) => glyph,
-                    None => glyph('\u{fffd}')?.unwrap_or((Source::Primary(self.face), 0)),
+                    None => glyph('\u{fffd}')?.unwrap_or((Source::Primary(face), 0)),
                 };
                 let advance = match source {
                     Source::Cjk { width } => width.into(),
                     _ => {
-                        let font = source.font(self.resources)?;
-                        font.metrics_indexed(index, self.size).advance_width
+                        let font = source.font(resources)?;
+                        font.metrics_indexed(index, size).advance_width
                     }
                 };
                 *place = Some((c, source, index, advance));
@@ -307,8 +392,8 @@ impl Pen {
         let last = self.previous.take();
         if !matches!(source, Source::Cjk { .. }) {
             if let Some((_, last)) = last.filter(|(font, _)| *font == source) {
-                let kern = source.font(self.resources)?;
-                let kern = kern.horizontal_kern_indexed(last, index, self.size);
+                let kern = source.font(resources)?;
+                let kern = kern.horizontal_kern_indexed(last, index, size);
                 self.at += kern.unwrap_or(0.0)
             }
             self.previous = Some((source, index))
@@ -323,7 +408,7 @@ impl Pen {
         cluster: &str,
         mut glyph: impl FnMut(Source, u16, u8, font::Metrics, f32),
     ) -> Result<bool, Error> {
-        let (face, resources, size) = (self.face, self.resources, self.size);
+        let (face, resources, size) = (self.hand.face, self.resources, self.hand.size);
         let mut known = true;
         let mut run = std::mem::take(&mut self.run);
         run.clear();
@@ -332,13 +417,13 @@ impl Pen {
             .map(|c| &*c.encode_utf8(&mut bytes))
             .unwrap_or(cluster);
         for c in display.chars() {
-            if let Some(pair) = face.resolve(c, resources, self.cjk)? {
+            if let Some(pair) = face.resolve(c, resources, self.hand.cjk)? {
                 run.push(pair)
             } else {
                 // Draw a single visible replacement per unsupported cluster.
                 run.clear();
                 run.push(
-                    face.resolve('\u{fffd}', resources, self.cjk)?
+                    face.resolve('\u{fffd}', resources, self.hand.cjk)?
                         .unwrap_or((Source::Primary(face), 0)),
                 );
                 known = false;
@@ -352,12 +437,12 @@ impl Pen {
                 (
                     font::Metrics {
                         xmin: 0,
-                        ymin: -i32::from(self.px / 8),
+                        ymin: -i32::from(self.hand.px / 8),
                         width: usize::from(width),
-                        height: usize::from(self.px),
+                        height: usize::from(self.hand.px),
                         advance_width: f32::from(width),
                     },
-                    self.px,
+                    self.hand.px,
                 )
             } else {
                 let font = f.font(resources)?;
@@ -369,16 +454,16 @@ impl Pen {
                 }
                 self.previous = Some((f, index));
                 let mut m = font.metrics_indexed(index, size);
-                let mut px = self.px;
+                let mut px = self.hand.px;
                 if f == Source::Arabic && face == Face::Mono {
                     // Outward rounding of bearings may add an extra pixel.
-                    while m.width > self.cell as usize && px > 1 {
-                        px = (f32::from(px) * self.cell / m.width as f32)
+                    while m.width > self.hand.cell as usize && px > 1 {
+                        px = (f32::from(px) * self.hand.cell / m.width as f32)
                             .floor()
                             .max(1.0) as u8;
                         m = font.metrics_indexed(index, f32::from(px));
                     }
-                    m.xmin = (self.cell as i32 - m.width as i32) / 2;
+                    m.xmin = (self.hand.cell as i32 - m.width as i32) / 2;
                 }
                 (m, px)
             };
@@ -389,7 +474,7 @@ impl Pen {
             }
         }
         if face == Face::Mono {
-            self.at = start + self.cell
+            self.at = start + self.hand.cell
         }
         self.run = run;
         Ok(known)
@@ -398,8 +483,15 @@ impl Pen {
     fn width(&self) -> u32 {
         self.at.ceil() as u32
     }
-    /// How many bytes of a text without a line break go on its first line, see [`wrap`].
-    fn first_line(&mut self, text: &str, width: u32) -> Result<usize, Error> {
+    /// How many bytes of a text without a line break go on its first line, see [`wrap`]. The text starts
+    /// at `from` in what the sets count.
+    fn first_line(
+        &mut self,
+        text: &str,
+        from: usize,
+        sets: &mut Reading<'_>,
+        width: u32,
+    ) -> Result<usize, Error> {
         self.restart();
         let all = text;
         // One letter can be as long as the text, and its end does not matter beyond a line. So much is
@@ -411,13 +503,23 @@ impl Pen {
         // The letter before this one.
         let mut last = "";
         let mut after_space = false;
+        let mut block = false;
         for (at, letter) in text.grapheme_indices(true) {
             #[cfg(test)]
             {
                 self.read += letter.len()
             }
-            let space = letter.chars().all(is_space);
-            if !space && at > 0 {
+            if letter.starts_with(char::is_control) {
+                return Err(Error::Control);
+            }
+            let set = sets.at(from + at);
+            self.take(set);
+            let was_block = std::mem::replace(&mut block, set == Set::Block);
+            if block || was_block {
+                word = at
+            }
+            let space = !block && letter.chars().all(is_space);
+            if !space && at > 0 && !block {
                 let gap = if after_space {
                     Gap::Word
                 } else {
@@ -442,7 +544,8 @@ impl Pen {
                     return Ok(at);
                 }
                 // The first word is too wide for a line of its own, as this is one.
-                let broken = inside > word && (word == 0 || !self.is_whole(&all[word..], width)?);
+                let broken = inside > word
+                    && (word == 0 || !self.is_whole(&all[word..], from + word, sets, width)?);
                 let end = if broken { inside } else { word };
                 return Ok(if end > 0 { end } else { at });
             }
@@ -451,7 +554,13 @@ impl Pen {
     }
     /// Whether the word at the start of this text is an address and has room on a line of its own.
     /// Any other word may break at a hyphen also if it has room there.
-    fn is_whole(&mut self, text: &str, width: u32) -> Result<bool, Error> {
+    fn is_whole(
+        &mut self,
+        text: &str,
+        from: usize,
+        sets: &mut Reading<'_>,
+        width: u32,
+    ) -> Result<bool, Error> {
         self.restart();
         let mut address = false;
         let mut last = "";
@@ -460,7 +569,8 @@ impl Pen {
             {
                 self.read += letter.len()
             }
-            if letter.chars().all(is_space) {
+            let set = sets.at(from + at);
+            if set == Set::Block || letter.chars().all(is_space) {
                 break;
             }
             if at > 0 {
@@ -474,6 +584,7 @@ impl Pen {
             if at + letter.len() > MAX_LINE {
                 return Ok(false);
             }
+            self.take(set);
             self.skip(letter)?;
             if self.width() > width {
                 return Ok(false);
@@ -496,7 +607,18 @@ fn layout_run(
     if text.chars().any(char::is_control) {
         return Err(Error::Control);
     }
-    let (baseline, height) = face.font()?.line(pen.size);
+    let (baseline, height) = face.font()?.line(pen.hand.size);
+    set_line(text, &mut pen, &[], (baseline, height), scale)
+}
+fn set_line(
+    text: &str,
+    pen: &mut Pen,
+    sets: &Sets,
+    (baseline, height): (u32, u32),
+    scale: u8,
+) -> Result<Line, Error> {
+    let resources = pen.resources;
+    let mut sets = Reading::new(sets);
     let mut line = Line {
         resources,
         scale,
@@ -509,6 +631,7 @@ fn layout_run(
     };
     let mut bounds: Option<super::Bounds> = None;
     for (offset, cluster) in text.grapheme_indices(true) {
+        pen.take(sets.at(offset));
         let known = pen.letter(cluster, |face, index, px, m, at| {
             if m.width != 0 && m.height != 0 {
                 let x = at.round() as i32 + m.xmin;
@@ -591,7 +714,7 @@ pub fn wrap(
         }
         let mut at = 0;
         loop {
-            let end = at + pen.first_line(&line[at..], width)?;
+            let end = at + pen.first_line(&line[at..], 0, &mut Reading::new(&[]), width)?;
             lines.push(start + at..start + end);
             at = end;
             if at == line.len() {
@@ -604,6 +727,74 @@ pub fn wrap(
         lines.push(0..0)
     }
     Ok(lines)
+}
+/// Sets a text in two faces, [`Face::Ui`] and [`Face::Mono`], line by line.
+///
+/// All its lines are equally high and have their letters on the same line, whether or not both faces are
+/// in them.
+///
+/// ```
+/// use sumi_gfx::text::{Mixed, Set};
+/// let mut mixed = Mixed::new(13, 14, 1)?;
+/// let text = "Type ls -l /home";
+/// // From byte 5 on it is code, and that can be broken at any letter.
+/// let sets = [(5, Set::Block)];
+/// let end = mixed.first_line(text, 0, &sets, 70)?;
+/// assert_eq!(&text[..end], "Type ls -");
+/// assert_eq!(mixed.layout(&text[..end], &sets)?.height(), mixed.height());
+/// # Ok::<(), sumi_gfx::text::Error>(())
+/// ```
+pub struct Mixed {
+    pen: Pen,
+    baseline: u32,
+    height: u32,
+    scale: u8,
+}
+impl Mixed {
+    /// With the sizes of both faces.
+    pub fn new(ui: u8, mono: u8, scale: u8) -> Result<Self, Error> {
+        let mut pen = Pen::new(Face::Ui, ui, scale, Some(&FALLBACK))?;
+        let mono = Hand::new(Face::Mono, mono, scale)?;
+        let (baseline, height) = Face::Ui.font()?.line(pen.hand.size);
+        let (other, high) = Face::Mono.font()?.line(mono.size);
+        pen.other = Some(mono);
+        let below = (height - baseline).max(high - other);
+        let baseline = baseline.max(other);
+        Ok(Self {
+            pen,
+            baseline,
+            height: baseline + below,
+            scale,
+        })
+    }
+    /// How high each line is, in pixels of the screen.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    /// How many bytes of a text go on its first line, by the rules of [`wrap`] and [`Set`]. The text has
+    /// no line break, and starts at `from` in what the sets count.
+    pub fn first_line(
+        &mut self,
+        text: &str,
+        from: usize,
+        sets: &Sets,
+        width: u32,
+    ) -> Result<usize, Error> {
+        let sets = &mut Reading::new(sets);
+        self.pen.first_line(text, from, sets, width)
+    }
+    /// A line of a text. The sets count from its start.
+    pub fn layout(&mut self, text: &str, sets: &Sets) -> Result<Line, Error> {
+        if text.len() > MAX_LINE {
+            return Err(Error::TooLong);
+        }
+        if text.chars().any(char::is_control) {
+            return Err(Error::Control);
+        }
+        self.pen.restart();
+        let high = (self.baseline, self.height);
+        set_line(text, &mut self.pen, sets, high, self.scale)
+    }
 }
 /// FIFO mask cache. A line holds neither cached data nor raster pointers.
 #[derive(Default)]

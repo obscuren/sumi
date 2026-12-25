@@ -73,6 +73,8 @@ pub(crate) struct Seen {
     pub within: (i32, i32),
     /// In a table, the row or the column there.
     pub spot: Option<InTable>,
+    /// In a paragraph, the letter there.
+    pub letter: Option<sumi_ui::Letter>,
     /// Where the button, the choice or the name of a column is that the point is on.
     place: Option<Rect>,
     /// Whose scroll bar or divider is there. A press is for that, then.
@@ -88,6 +90,7 @@ impl Seen {
             on: None,
             within: (0, 0),
             spot: None,
+            letter: None,
             place: None,
             bar: None,
         }
@@ -182,7 +185,8 @@ impl Scene {
             .iter()
             .filter(|(_, v)| v.version.is_some());
         let since = ids.filter_map(|(id, _)| {
-            let version = self.tree.saw(*id)?;
+            // Nobody has read what is cut off.
+            let version = self.tree.saw(*id).filter(|_| self.tree.saw_whole(*id))?;
             let before = old.get(id).filter(|its| its.0 == version);
             Some((*id, (version, before.map(|its| its.1).or(at)?)))
         });
@@ -237,6 +241,7 @@ impl Scene {
                 .and_then(|id| self.tree.local_point(id, x, y))
                 .unwrap_or_default(),
             spot: on.and_then(|id| self.tree.table_at(id, x, y)),
+            letter: on.and_then(|id| self.tree.text_at(id, x, y)),
             on: on.and_then(element),
             bar: self.tree.bar_at(x, y).and_then(element),
         }

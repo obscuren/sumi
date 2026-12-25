@@ -127,6 +127,32 @@ fn the_whole_ring_of_a_radio_button_is_seen() {
         }
     })
 }
+/// They belong together, and none is a button.
+#[test]
+fn choices_in_a_column_stand_close() {
+    every_look(|s, scale| {
+        let mut t = Tree::new(1, Kind::Column).unwrap();
+        let kinds = [
+            Kind::Checkbox,
+            Kind::Radio,
+            Kind::Checkbox,
+            Kind::Button,
+            Kind::Button,
+        ];
+        for (id, kind) in (2..).zip(kinds) {
+            t.add(1, Node::new(id, kind).label("Name")).unwrap()
+        }
+        t.layout(500, 400, scale, s).unwrap();
+        let step = |id| t.bounds(id + 1).unwrap().y - t.bounds(id).unwrap().y;
+        let line = t.basis.unwrap().style.line_height();
+        for id in [2, 3] {
+            assert_eq!(step(id) as u32, line + 2 + u32::from(s.theme.spacing));
+            assert!(step(id) < step(5));
+            // The box has room, too.
+            assert!(t.bounds(id).unwrap().h >= 14)
+        }
+    });
+}
 #[test]
 fn the_frame_of_the_focus_is_tight_around_a_box_and_its_label() {
     every_look(|s, scale| {

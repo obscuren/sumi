@@ -115,13 +115,13 @@ fn only_visible_lines_are_drawn() {
     let mut t = window(&text);
     let start = shown(&mut t, (300, 160), 1, &s);
     let line = t.nodes[&TEXT].line_height;
-    assert_eq!(start.len(), 160usize.div_ceil(line as usize));
+    assert_eq!(start.len(), 160 / line as usize);
     assert!(text.starts_with(&start.join(" ")));
     t.take_work();
-    // Of the first and the last line only a part is in view.
+    // Of the first and the last line only a part is in view, and that is not drawn.
     t.scroll(2, 1_000 * line as i32 + 1).unwrap();
     let middle = shown(&mut t, (300, line * 5), 1, &s);
-    assert_eq!(middle.len(), 6);
+    assert_eq!(middle.len(), 4);
     assert!(text.contains(&middle.join(" ")));
     t.scroll(2, 1 << 30).unwrap();
     let end = shown(&mut t, (300, 160), 1, &s);

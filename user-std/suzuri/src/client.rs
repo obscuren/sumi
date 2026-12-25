@@ -307,7 +307,8 @@ impl Clipboard {
         Ok(None)
     }
     /// Says something about the window. If there is no room for it, the desktop hears nothing and
-    /// gives up. It must not wait here: until it is read the window can be hidden.
+    /// gives up, and after eight such questions in a row it would not ask this app again. It must not
+    /// wait here: until it is read the window can be hidden.
     fn say(&self, m: &Message) {
         let _ = channel::send(raw(&self.channel), m);
     }

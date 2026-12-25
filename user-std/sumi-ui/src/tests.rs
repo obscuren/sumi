@@ -5,8 +5,11 @@ mod following;
 mod looks;
 mod pictures;
 mod presses;
+mod rich;
 mod scrolling;
+mod selecting;
 mod table;
+mod walk;
 #[test]
 fn edit_clusters_and_repair_boundaries() {
     let mut t = tree();
@@ -682,6 +685,8 @@ struct Part {
     padding: u16,
     grow: u8,
     follow_end: bool,
+    /// Of a paragraph: whether it is large, and what parts it has.
+    look: usize,
     shown: bool,
     rows: Vec<(Id, String)>,
     parts: Vec<Part>,
@@ -695,6 +700,7 @@ fn part(id: Id, kind: Kind, label: &str, parts: Vec<Part>) -> Part {
         padding: 0,
         grow: 0,
         follow_end: false,
+        look: 0,
         shown: true,
         rows: Vec::new(),
         parts,
@@ -717,7 +723,17 @@ impl Part {
             .follow_end(self.follow_end);
         let node = match self.kind {
             // Of some lines.
-            Kind::Paragraph => node.text([&*self.label; 9].join(" ").into()),
+            Kind::Paragraph => {
+                let node = node.text([&*self.label; 9].join(" ").into());
+                let node = node.large(self.look % 2 == 1);
+                match self.look / 2 {
+                    0 => node,
+                    1 => node.spans([].into()),
+                    2 => node.spans([(0..3, Style::Code)].into()),
+                    3 => node.spans([(0..3, Style::Item)].into()),
+                    _ => node.spans([(0..9, Style::Item), (0..5, Style::Block)].into()),
+                }
+            }
             _ => node,
         };
         t.add(parent, node).unwrap();
@@ -1216,6 +1232,7 @@ impl Part {
             7 => p.change_rows(dice),
             8 if p.kind.container() => p.regroup(dice),
             8 => p.kind = dice.one(&LEAVES),
+            12 if p.kind == Kind::Paragraph => p.look = dice.below(10),
             12 => p.follow_end = !p.follow_end,
             9 if !p.full() => p.parts.push(Part::random(dice, next, 2)),
             // Take one out, and maybe put it back elsewhere.
@@ -1239,6 +1256,8 @@ fn forgetful(t: &Tree) -> Tree {
         let node = Node {
             label: (&*n.label).into(),
             text: n.text.as_deref().map(Rc::from),
+            spans: n.spans.as_deref().map(Rc::from),
+            large: n.large,
             min: n.min,
             padding: n.padding,
             checked: n.checked,
@@ -1467,6 +1486,8 @@ fn what_is_kept_never_shows_something_old() {
         } else {
             assert_eq!(known, expected, "step {step}");
         }
+        let mixed = |t: &Tree| t.texts.borrow().known_mixed();
+        assert_eq!(mixed(&t), mixed(&fresh), "step {step}");
         assert_eq!(t.focused(), fresh.focused(), "step {step}");
         moved[0] += u32::from(t.nodes.values().any(|n| n.loose));
         moved[1] += u32::from(t.nodes.values().any(|n| n.overflow > 0 && n.scroll > 0));

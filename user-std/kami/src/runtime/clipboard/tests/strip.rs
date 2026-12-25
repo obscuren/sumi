@@ -297,3 +297,40 @@ fn the_loops_wake_up_to_take_it_away() {
         assert_eq!(text.matches(line).count(), 1, "{line}")
     }
 }
+/// A text to read is copied in the same way as that of a field, and never cut.
+#[test]
+fn a_selected_text_goes_to_the_desktop_with_a_proof() {
+    let text = "Order 1042 is not paid. ".repeat(3_000);
+    let whole = text.clone();
+    let mut r = Rig::with(move |_| Some(Scroll::new(Paragraph::new(&*whole).key(7)).grow(9)));
+    let id = r.scene.id(7).unwrap();
+    let at = r.scene.tree.bounds(id).unwrap();
+    r.click((at.x + 2, at.y + 5));
+    assert_eq!(r.scene.focused(), Some(id));
+    // Nothing is selected.
+    r.desktop(COPY);
+    assert_eq!((r.said(), r.asked()), (Some(Copied), vec![]));
+    for _ in 0..5 {
+        r.key(crate::keys::RIGHT, mods::SHIFT)
+    }
+    r.desktop(COPY);
+    assert_eq!(r.asked(), [COPY]);
+    r.say(Say::Yes);
+    assert_eq!((r.said(), &*r.desk().board), (None, "Order"));
+    // Neither a cut nor a paste asks for anything, and the text stays.
+    r.desktop(CUT);
+    assert_eq!((r.said(), r.asked()), (Some(Copied), vec![COPY]));
+    r.desktop(PASTE);
+    assert_eq!((r.said(), r.asked()), (Some(Pasted), vec![COPY]));
+    assert_eq!(r.scene.selection(id), Some("Order"));
+    // More than the desktop takes. The person hears of it, though the text fills the window.
+    r.after(TELL_NS);
+    assert_eq!(r.said(), None);
+    r.key(crate::keys::A, mods::SUPER);
+    assert_eq!(r.scene.selection(id), Some(&*text));
+    r.desktop(COPY);
+    r.say(Say::No);
+    assert_eq!(r.said(), Some(Copied));
+    assert_eq!(&*r.desk().board, "Order");
+    assert!(r.scene.lay_strip().is_some());
+}

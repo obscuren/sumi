@@ -1,7 +1,7 @@
 //! What is known about the texts of a window, so that a change costs only the texts that are new.
 use super::*;
 use std::{borrow::Cow, mem};
-use sumi_gfx::text::{self, Face, Line};
+use sumi_gfx::text::{self, Face, Line, Mixed, Set};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// How many bytes of a text on one line are used.
@@ -48,13 +48,24 @@ pub fn one_line(text: &str) -> Cow<'_, str> {
 pub(super) struct Style {
     pub(super) ui: u8,
     mono: u8,
+    /// Letters for reading.
+    reading: u8,
     pub(super) scale: u8,
+}
+/// How a paragraph looks. By default it is a plain text in the usual size.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct Look {
+    /// It is set in two faces, so a part of it can be code. A line is high enough for both, whether or not
+    /// there is any, so that nothing moves when the first code of an answer comes.
+    pub(super) mixed: bool,
+    pub(super) large: bool,
 }
 impl Style {
     pub fn new(s: &Snapshot, scale: u8) -> Self {
         Self {
             ui: s.theme.ui_size,
             mono: s.theme.mono_size,
+            reading: s.theme.reading_size,
             scale,
         }
     }
@@ -62,6 +73,41 @@ impl Style {
     pub fn line_height(self) -> u32 {
         text::layout("M", Face::Ui, self.ui, self.scale)
             .map_or(0, |line| line.height().div_ceil(self.scale.into()))
+    }
+    pub fn mixed(self, look: Look) -> Result<Mixed, text::Error> {
+        let (ui, mono) = if look.large {
+            // Code keeps its size next to words.
+            let more = self.reading.saturating_sub(self.ui);
+            (self.reading, self.mono.saturating_add(more).min(40))
+        } else {
+            (self.ui, self.mono)
+        };
+        Mixed::new(ui, mono, self.scale)
+    }
+    /// How high the letters of a paragraph are, in points. 0 if they can have no such size.
+    fn letters_of(self, look: Look) -> u32 {
+        let mixed = self.mixed(look);
+        mixed.map_or(0, |mixed| mixed.height().div_ceil(self.scale.into()))
+    }
+    /// How high a line of a paragraph is, in points.
+    pub fn line_of(self, look: Look) -> u32 {
+        if look == Look::default() {
+            return self.line_height();
+        }
+        let letters = self.letters_of(look);
+        if !look.large || letters == 0 {
+            return letters;
+        }
+        let high = f32::from(self.reading) * sumi_style::READING_LINE_HEIGHT;
+        letters.max(high.round() as u32)
+    }
+    /// How much of a line that is so high is above its letters.
+    pub fn above(self, look: Look, high: u32) -> u32 {
+        if look.large {
+            high.saturating_sub(self.letters_of(look)) / 2
+        } else {
+            0
+        }
     }
     /// The width of so many letters in a field, where each is equally wide.
     pub fn letters(self, count: u32) -> u32 {
@@ -80,11 +126,16 @@ struct Known {
     /// The lines of the paint before, while painting.
     before: BTreeMap<Rc<str>, Rc<Line>>,
 }
+/// A line in two faces: whether it is large, the text and how that is set.
+pub(super) type Key = (bool, Rc<str>, Vec<(usize, Set)>);
 #[derive(Default)]
 pub(super) struct Texts {
     style: Style,
     ui: Known,
     mono: Known,
+    /// The lines in two faces that the last paint used, and while painting those of the one before.
+    mixed: BTreeMap<Key, Rc<Line>>,
+    mixed_before: BTreeMap<Key, Rc<Line>>,
     /// The lines of each paragraph, the width that was asked for last at the end. A text beside a
     /// scroll bar is wrapped in two widths, see `arrange`.
     flows: BTreeMap<Id, Vec<Rc<flow::Flow>>>,
@@ -125,6 +176,12 @@ impl Texts {
             mono.lines.keys().cloned().collect(),
         ]
     }
+    /// The lines in two faces that are kept, also those of the paint before.
+    #[cfg(test)]
+    pub fn known_mixed(&self) -> Vec<Key> {
+        let kept = self.mixed.keys().chain(self.mixed_before.keys());
+        kept.cloned().collect()
+    }
     /// The size of an element's text, in pixels of the screen. The element gets the kept copy.
     pub fn size(&mut self, face: Face, text: &mut Rc<str>) -> Result<Size, Error> {
         let scale = self.style.scale;
@@ -150,16 +207,28 @@ impl Texts {
     }
     /// The lines of this paragraph in this width, in points. If its text only got longer, just the
     /// end of it is wrapped.
-    pub fn flow(&mut self, id: Id, text: &Rc<str>, width: u32) -> Rc<flow::Flow> {
+    pub fn flow(
+        &mut self,
+        id: Id,
+        (text, spans): (&Rc<str>, Option<&rich::Spans>),
+        look: Look,
+        width: u32,
+    ) -> Rc<flow::Flow> {
         let width = width * u32::from(self.style.scale);
         let kept = self.flows.entry(id).or_default();
+        kept.retain(|flow| flow.look == look);
         let known = kept.iter().position(|flow| flow.width == width);
         let before = known.map(|at| kept.remove(at));
-        if let Some(flow) = before.as_ref().filter(|flow| flow.is_of(text)) {
+        if let Some(flow) = before.as_ref().filter(|flow| flow.is_of(text, spans)) {
             kept.push(flow.clone());
             return flow.clone();
         }
-        let (flow, new) = flow::Flow::new(text.clone(), width, self.style, before);
+        let (flow, new) = flow::Flow::new(
+            (text.clone(), spans.cloned()),
+            width,
+            (self.style, look),
+            before,
+        );
         self.measured = self.measured.saturating_add(new as u32);
         let flow = Rc::new(flow);
         if kept.len() > 1 {
@@ -178,11 +247,13 @@ impl Texts {
         for known in [&mut self.ui, &mut self.mono] {
             known.before = mem::take(&mut known.lines)
         }
+        self.mixed_before = mem::take(&mut self.mixed)
     }
     pub fn end_paint(&mut self) {
         for known in [&mut self.ui, &mut self.mono] {
             known.before.clear()
         }
+        self.mixed_before.clear();
         self.prune()
     }
     /// A text as this paint needs it.
@@ -250,10 +321,53 @@ impl Texts {
         Ok(line)
     }
     /// As `draw`, for a line of a paragraph, which was measured when it was wrapped.
-    pub fn draw_wrapped(&mut self, text: &str) -> Result<Rc<Line>, Error> {
-        let (line, _) = self.laid_out(Face::Ui, text)?;
-        self.note(Face::Ui, text);
+    pub fn draw_line(&mut self, flow: &flow::Flow, at: usize) -> Result<Rc<Line>, Error> {
+        let text = flow.line(at);
+        if flow.look == Look::default() {
+            let (line, _) = self.laid_out(Face::Ui, &text)?;
+            self.note(Face::Ui, &text);
+            return Ok(line);
+        }
+        self.draw_mixed(flow.look, text, flow.sets(at))
+    }
+    pub fn draw_mixed(
+        &mut self,
+        look: Look,
+        text: String,
+        sets: Vec<(usize, Set)>,
+    ) -> Result<Rc<Line>, Error> {
+        let key = (look.large, text.into(), sets);
+        let (key, line) = match self.mixed.get_key_value(&key) {
+            Some((key, line)) => (key.clone(), line.clone()),
+            None => match self.mixed_before.remove_entry(&key) {
+                Some(kept) => kept,
+                None => {
+                    let line = self.set_mixed(look, &key.1, &key.2)?;
+                    (key, line)
+                }
+            },
+        };
+        self.drawn.push(key.1.clone());
+        self.mixed.insert(key, line.clone());
         Ok(line)
+    }
+    fn set_mixed(&self, look: Look, text: &str, sets: &[(usize, Set)]) -> Result<Rc<Line>, Error> {
+        let mixed = self.style.mixed(look);
+        let line = mixed.and_then(|mut mixed| mixed.layout(text, sets));
+        line.map(Rc::new).map_err(|_| Error::Text)
+    }
+    /// As `look`, for a line of a paragraph.
+    pub fn look_line(&mut self, flow: &flow::Flow, at: usize) -> Result<Rc<Line>, Error> {
+        let text = flow.line(at);
+        if flow.look == Look::default() {
+            return self.look(Face::Ui, &text);
+        }
+        let key = (flow.look.large, text.into(), flow.sets(at));
+        if let Some(line) = self.mixed.get(&key) {
+            return Ok(line.clone());
+        }
+        self.measured = self.measured.saturating_add(1);
+        self.set_mixed(flow.look, &key.1, &key.2)
     }
     fn note(&mut self, face: Face, text: &str) {
         let (known, _) = self.known(face);
@@ -287,12 +401,14 @@ impl Tree {
                     n.in_view = prev.in_view.clone();
                     n.bar = prev.bar;
                     n.overflow = prev.overflow;
+                    n.placed = prev.placed;
                     if let (Some(t), Some(old)) = (&mut n.table, &prev.table) {
                         t.places = old.places.clone()
                     }
                     // The texts are equal, and the old ones are the copies that are kept.
                     mem::swap(&mut n.label, &mut prev.label);
                     mem::swap(&mut n.text, &mut prev.text);
+                    mem::swap(&mut n.spans, &mut prev.spans);
                     mem::swap(&mut n.rows, &mut prev.rows);
                 }
                 _ => changed.push(id),

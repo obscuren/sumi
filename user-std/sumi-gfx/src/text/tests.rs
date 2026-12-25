@@ -487,7 +487,10 @@ fn wrap_and_layout_take_a_text_for_equally_wide() {
         for face in [Face::Ui, Face::Title, Face::Mono] {
             let mut pen = Pen::new(face, 17, 1, Some(&FALLBACK)).unwrap();
             for _ in 0..2 {
-                assert_eq!(pen.first_line(text, u32::MAX), Ok(text.len()));
+                assert_eq!(
+                    pen.first_line(text, 0, &mut Reading::new(&[]), u32::MAX),
+                    Ok(text.len())
+                );
                 assert_eq!(pen.width(), layout(text, face, 17, 1).unwrap().width());
             }
         }
@@ -568,7 +571,9 @@ fn a_letter_longer_than_a_line_is_not_read_to_its_end() {
         let mut pen = Pen::new(Face::Ui, 13, 1, Some(&FALLBACK)).unwrap();
         let mut at = 0;
         while at < text.len() {
-            at += pen.first_line(&text[at..], 100).unwrap()
+            at += pen
+                .first_line(&text[at..], 0, &mut Reading::new(&[]), 100)
+                .unwrap()
         }
         assert!(pen.read < 2 * text.len(), "{} of {}", pen.read, text.len());
     }
@@ -683,5 +688,245 @@ fn a_text_with_spaces_goes_as_far_as_its_letters_do() {
         );
         let ends: Vec<u32> = line.ends.iter().map(|end| end.1).collect();
         assert!(ends.is_sorted_by(|a, b| a < b), "{text:?}: {ends:?}");
+    }
+}
+/// The lines of a text without a line break, in two faces.
+fn wrap_mixed(mixed: &mut Mixed, text: &str, sets: &Sets, width: u32) -> Vec<Range<usize>> {
+    let (mut lines, mut at) = (Vec::new(), 0);
+    while at < text.len() {
+        let end = at + mixed.first_line(&text[at..], at, sets, width).unwrap();
+        assert!(end > at && text.is_char_boundary(end));
+        lines.push(at..end);
+        at = end
+    }
+    lines
+}
+/// Texts on one line, each with some parts that are code.
+fn with_code() -> Vec<(String, Vec<(usize, Set)>)> {
+    let mut dice = 7u64;
+    let mut below = |n: usize| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        (dice % n as u64) as usize
+    };
+    let parts = [
+        "a",
+        " ",
+        "  ",
+        "WA",
+        "two-three ",
+        "/usr/a.b",
+        "é",
+        "e\u{301}",
+        "漢字",
+        "س",
+        "\u{fdfd}",
+        "\u{1ab0}",
+        "x_long_word_",
+        "3.14",
+    ];
+    let mut text = || {
+        let text: String = (0..below(24)).map(|_| parts[below(parts.len())]).collect();
+        let mut sets: Vec<_> = (0..below(7))
+            .map(|_| {
+                let at = text.floor_char_boundary(below(text.len() + 1));
+                (at, [Set::Text, Set::Code, Set::Block][below(3)])
+            })
+            .collect();
+        sets.sort();
+        sets.dedup_by_key(|set| set.0);
+        (text, sets)
+    };
+    (0..300).map(|_| text()).collect()
+}
+#[test]
+fn a_line_in_two_faces_is_as_wide_as_it_was_wrapped() {
+    for (text, sets) in with_code() {
+        for scale in [1, 2] {
+            let mut mixed = Mixed::new(13, 14, scale).unwrap();
+            for width in [0, 30, 90, 400] {
+                for line in wrap_mixed(&mut mixed, &text, &sets, width) {
+                    let part = &text[line.clone()];
+                    // As the line has it, which begins somewhere in the text.
+                    let mut of_line = vec![(0, Reading::new(&sets).at(line.start))];
+                    let more = sets.iter().filter(|set| set.0 > line.start);
+                    of_line.extend(more.map(|set| (set.0 - line.start, set.1)));
+                    let drawn = mixed.layout(part, &of_line).unwrap();
+                    assert!(
+                        drawn.ends.is_sorted_by_key(|end| end.1),
+                        "{text:?} {sets:?}"
+                    );
+                    assert_eq!((drawn.height(), drawn.scale), (mixed.height(), scale));
+                    let words = part.trim_end_matches(' ');
+                    let wide = drawn.prefix_width(words.len());
+                    let one = words.graphemes(true).count() <= 1;
+                    assert!(one || wide <= width, "{text:?} {sets:?} {part:?}");
+                }
+            }
+        }
+    }
+}
+/// As `more_text_changes_only_the_open_lines`.
+#[test]
+fn more_text_in_two_faces_changes_only_the_open_lines() {
+    let mut mixed = Mixed::new(13, 14, 1).unwrap();
+    for (text, sets) in with_code() {
+        for width in [0, 30, 55, 90] {
+            let all = wrap_mixed(&mut mixed, &text, &sets, width);
+            for (cut, _) in text.char_indices() {
+                let lines = wrap_mixed(&mut mixed, &text[..cut], &sets, width);
+                let stay = lines.len().saturating_sub(OPEN_LINES);
+                assert_eq!(lines[..stay], all[..stay], "{text:?} {sets:?} at {cut}")
+            }
+        }
+    }
+}
+#[test]
+fn without_code_a_text_in_two_faces_is_set_as_any_other() {
+    let mut mixed = Mixed::new(13, 14, 1).unwrap();
+    for text in texts().iter().flat_map(|text| text.lines()) {
+        for width in [30, 90] {
+            let lines = wrap_mixed(&mut mixed, text, &[], width);
+            let mut usual = wrap(text, Face::Ui, 13, 1, width).unwrap();
+            usual.retain(|line| !line.is_empty());
+            assert_eq!(lines, usual)
+        }
+        let line = mixed.layout(text, &[]).unwrap();
+        assert_eq!(line.ends, layout(text, Face::Ui, 13, 1).unwrap().ends)
+    }
+}
+/// Next to each other the letters of both faces stand on one line, and no code touches a word.
+#[test]
+fn code_stands_on_the_line_of_the_words() {
+    for scale in [1, 2] {
+        let mut mixed = Mixed::new(13, 14, scale).unwrap();
+        let line = mixed
+            .layout("HHH", &[(1, Set::Code), (2, Set::Text)])
+            .unwrap();
+        let ends = |g: &Glyph| (g.y + g.h as i32, g.key.face);
+        let [first, code, last] = [0, 1, 2].map(|at| ends(&line.glyphs[at]));
+        assert_eq!((first.0, last), (code.0, first));
+        assert_ne!(first.1, code.1);
+        for (at, next) in [(0, 1), (1, 2)] {
+            let g = &line.glyphs[at];
+            assert!(g.x + (g.w as i32) < line.glyphs[next].x)
+        }
+        // The place of the line does not depend on what is in it.
+        let words = mixed.layout("HHH", &[]).unwrap();
+        assert_eq!(
+            (words.baseline(), words.height()),
+            (line.baseline(), line.height())
+        );
+        assert_eq!(ends(&words.glyphs[0]), first);
+    }
+}
+/// Else the same words would look a little different behind each other code, and code behind each word.
+#[test]
+fn letters_of_another_face_look_the_same_wherever_they_begin() {
+    for scale in [1, 2] {
+        let mut mixed = Mixed::new(13, 14, scale).unwrap();
+        let places = |line: &Line, from: usize| -> Vec<_> {
+            let glyphs = &line.glyphs[from..];
+            glyphs.iter().map(|g| (g.x - glyphs[0].x, g.y)).collect()
+        };
+        for (first, then) in [(Set::Text, Set::Code), (Set::Code, Set::Text)] {
+            let text = "illustrations";
+            let alone = mixed.layout(text, &[(0, then)]).unwrap();
+            for word in ["i", "ii", "iii", "to", "for", "words", "Wave"] {
+                // What is before that is in the other face, too.
+                let before = "in".to_owned() + word;
+                let sets = [(0, then), (2, first), (before.len(), then)];
+                let line = mixed.layout(&(before.clone() + text), &sets).unwrap();
+                assert_eq!(places(&line, before.len()), places(&alone, 0), "{word}")
+            }
+        }
+    }
+}
+/// So wide that it just fits, a text is on one line, and in less it is not. That holds wherever the face
+/// changes: no letter goes nearer to one that is before the code, and a space takes its room.
+#[test]
+fn a_line_is_full_at_its_own_width() {
+    for scale in [1, 2] {
+        let mut mixed = Mixed::new(13, 14, scale).unwrap();
+        for (text, code) in [
+            ("AVAVAViAVAVAV", 6..7),
+            ("ToToToiToToTo", 6..7),
+            ("AVAV___ AVAV", 4..7),
+            ("words___ words", 5..8),
+        ] {
+            let sets = [(code.start, Set::Code), (code.end, Set::Text)];
+            let line = mixed.layout(text, &sets).unwrap();
+            assert!(line.ends.is_sorted_by_key(|end| end.1), "{text}");
+            // What is behind the code is as wide as alone.
+            let alone = |mixed: &mut Mixed, text| mixed.layout(text, &[]).unwrap().width();
+            let behind = line.width() - line.prefix_width(code.end);
+            assert_eq!(behind, alone(&mut mixed, &text[code.end..]), "{text}");
+            let wide = line.width();
+            assert_eq!(mixed.first_line(text, 0, &sets, wide), Ok(text.len()));
+            assert!(mixed.first_line(text, 0, &sets, wide - 1).unwrap() < text.len())
+        }
+    }
+}
+/// An address that has room on a line of its own is not broken. How wide it is depends on its faces, and
+/// behind it a block can begin on the next line.
+#[test]
+fn an_address_with_code_breaks_only_if_it_is_wider_than_a_line() {
+    let mut mixed = Mixed::new(13, 14, 1).unwrap();
+    let address = "usr/iii/illi/usr/illi";
+    let text = format!("x {address}code_and_more");
+    let end = 2 + address.len();
+    for first in [Set::Text, Set::Code] {
+        for then in [Set::Text, Set::Code] {
+            let sets = [(2, first), (14, then), (end, Set::Block)];
+            let its = [(0, first), (12, then)];
+            let wide = mixed.layout(address, &its).unwrap().width();
+            for width in wide - 20..wide + 9 {
+                let line = mixed.first_line(&text, 0, &sets, width).unwrap();
+                assert_eq!(
+                    line == 2,
+                    width >= wide,
+                    "{first:?} {then:?} {width} {wide}"
+                )
+            }
+        }
+    }
+}
+/// As `prefix_width`, but nothing is as wide as nothing.
+#[test]
+fn the_widths_of_many_places_are_those_of_each() {
+    for (text, sets) in with_code() {
+        let line = Mixed::new(13, 14, 2).unwrap().layout(&text, &sets).unwrap();
+        let places = (0..text.len() + 3).flat_map(|at| [at, at]);
+        let each = |at| if at == 0 { 0 } else { line.prefix_width(at) };
+        let widths: Vec<_> = line.widths(places.clone()).collect();
+        assert_eq!(widths, places.map(each).collect::<Vec<_>>())
+    }
+}
+#[test]
+fn a_line_can_end_behind_a_block() {
+    let mut mixed = Mixed::new(13, 14, 1).unwrap();
+    let sets = [(0, Set::Block), (4, Set::Text)];
+    let wide = |mixed: &mut Mixed, text| mixed.layout(text, &sets).unwrap().width();
+    let (block, all) = (wide(&mut mixed, "code"), wide(&mut mixed, "codewords"));
+    for width in block..all {
+        assert_eq!(mixed.first_line("codewords", 0, &sets, width), Ok(4))
+    }
+    assert_eq!(mixed.first_line("codewords", 0, &sets, all), Ok(9))
+}
+/// Whichever of the two is larger.
+#[test]
+fn a_line_has_room_for_both_faces() {
+    for (ui, mono) in [(13, 14), (10, 24), (24, 10)] {
+        let mixed = Mixed::new(ui, mono, 1).unwrap();
+        for (face, size) in [(Face::Ui, ui), (Face::Mono, mono)] {
+            let own = layout("g", face, size, 1).unwrap();
+            let below = |all: u32, baseline: u32| all - baseline;
+            assert!(mixed.baseline >= own.baseline());
+            assert!(
+                below(mixed.height, mixed.baseline) >= below(own.height(), own.baseline()),
+                "{ui} {mono}"
+            )
+        }
     }
 }
