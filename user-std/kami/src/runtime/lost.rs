@@ -3,33 +3,27 @@
 //! nothing until the person has had time (`LOOK_NS`) to see that the text is missing. What is only typed
 //! goes on: it stays in the field, and the person sees it there.
 //!
-//! That time begins with a picture and not with the loss. Nothing else tells the person, and on a slow
-//! machine a picture can take a while. Keys have the time of their press, by the same clock, so this also
-//! finds those that were still on their way. More keys do not make it longer, as in Suzuri: here nothing
-//! that was typed is missing, so no line is cut in the middle.
+//! That time begins with a picture and not with the loss. It has the [`strip`] that says so,
+//! if there is a place for that. Nothing else tells the person, and on a slow machine a picture can take a
+//! while. Keys have the time of their press, by the same clock, so this also finds those that were still on
+//! their way. More keys do not make it longer, as in Suzuri: here nothing that was typed is missing, so no
+//! line is cut in the middle.
 use super::{
-    clipboard::{COPY, CUT, PASTE},
+    clipboard::{COPY, CUT, PASTE, copies},
     *,
 };
 use crate::keys::*;
 use sumi_proto::window::{BUTTON, KEY, LocalInput};
-use sumi_window::hold::LOOK_NS;
+use sumi_window::{
+    hold::LOOK_NS,
+    strip::{Nothing, Seen},
+};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) enum Lost {
-    #[default]
-    No,
-    /// No picture has been sent since. One that is on its way is older.
-    Unseen,
-    Sent,
-    /// Since this time the person can see it.
-    Shown(u64),
-}
 impl Scene {
     /// A paste has ended without its text.
     pub(super) fn paste_lost(&mut self) {
-        self.lost = Lost::Unseen;
-        self.redraw = true
+        self.lost = Some(Seen::Due);
+        self.strip.say(Nothing::Pasted, true)
     }
     /// What came to a window without a queue, which is any but the main one, and the main one of an app that
     /// no desktop started. `prepared`: the app is ready to end and takes nothing.
@@ -52,33 +46,40 @@ impl Scene {
             if e.kind == KEY && !self.out.contains(&e.code) {
                 self.out.push(e.code)
             }
-            if (e.kind, e.code, e.mods) == (KEY, PASTE, SUPER) && self.popup.is_none() {
+            if self.popup.is_some() {
+                continue;
+            }
+            if (e.kind, e.code, e.mods) == (KEY, PASTE, SUPER) {
                 self.paste_lost()
+            } else if copies(e) {
+                self.copy_lost(e.time_ns)
             }
         }
     }
     pub(super) fn picture_sent(&mut self) {
         self.tree.picture_sent();
-        if self.lost == Lost::Unseen {
-            self.lost = Lost::Sent
+        if let Some(lost) = &mut self.lost {
+            lost.sent()
         }
+        let place = self.lay_strip().map(|laid| laid.place);
+        self.strip.sent(place)
     }
-    /// The picture that was sent is on screen, or it was dropped. Then another one follows.
     pub(super) fn picture_ended(&mut self, shown: bool, now: u64) {
         self.tree.picture_ended(shown);
-        if self.lost == Lost::Sent {
-            self.lost = if shown {
-                Lost::Shown(now)
-            } else {
-                Lost::Unseen
-            }
+        if let Some(lost) = &mut self.lost {
+            lost.ended(shown, now)
         }
+        self.strip.ended(shown, now)
     }
     pub(super) fn is_behind(&self, e: &LocalInput) -> bool {
+        self.held_back(e.time_ns)
+    }
+    /// Whether most keys of this time do nothing.
+    pub(super) fn held_back(&self, time: u64) -> bool {
         match self.lost {
-            Lost::No => false,
-            Lost::Unseen | Lost::Sent => true,
-            Lost::Shown(at) => e.time_ns < at.saturating_add(LOOK_NS),
+            None => false,
+            Some(Seen::Shown(at)) => time < at.saturating_add(LOOK_NS),
+            Some(_) => true,
         }
     }
     /// Whether a press without a text of its own goes on there: what belongs to typing, and a copy, cut

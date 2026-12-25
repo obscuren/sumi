@@ -203,7 +203,10 @@ pub struct Scene {
     #[cfg(any(test, target_os = "sumi"))]
     accent: Option<runtime::TextOwner>,
     #[cfg(any(test, target_os = "sumi"))]
-    lost: runtime::Lost,
+    /// The last paste that got no text, and whether the person can know.
+    lost: Option<sumi_window::strip::Seen>,
+    #[cfg(any(test, target_os = "sumi"))]
+    strip: sumi_window::strip::Strip<Rect>,
     /// The keys whose press was left out: behind a lost paste, or when the app was ready to end. Their
     /// repeats are left out too, however late they come, until the key is pressed anew or the window has a
     /// new focus.
@@ -242,7 +245,9 @@ impl Scene {
             #[cfg(any(test, target_os = "sumi"))]
             accent: None,
             #[cfg(any(test, target_os = "sumi"))]
-            lost: Default::default(),
+            lost: None,
+            #[cfg(any(test, target_os = "sumi"))]
+            strip: Default::default(),
             #[cfg(any(test, target_os = "sumi"))]
             out: Vec::new(),
         }
@@ -419,6 +424,10 @@ impl Scene {
         #[cfg(any(test, target_os = "sumi"))]
         self.keep_accent(runtime::TextOwner::of(self));
         let damage = self.tree.take_damage().is_some();
+        #[cfg(any(test, target_os = "sumi"))]
+        {
+            self.redraw |= self.strip.changed()
+        }
         Ok(std::mem::take(&mut self.redraw) || rebuild || damage)
     }
     /// Open the dialog of a new window, if there is one, and give the focus back to what had it
@@ -455,6 +464,8 @@ impl Scene {
         if let Some(menu) = &self.popup {
             menu.paint(c, &mut self.fonts, &self.env)?
         }
+        #[cfg(any(test, target_os = "sumi"))]
+        self.paint_strip(c)?;
         Ok(())
     }
     /// What measuring and laying out took since the last call.

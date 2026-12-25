@@ -36,17 +36,21 @@ sources:
   - user-std/kami/src/runtime/clipboard/tests.rs
   - user-std/kami/src/runtime/clipboard/tests/cuts.rs
   - user-std/kami/src/runtime/clipboard/tests/lost.rs
+  - user-std/kami/src/runtime/clipboard/tests/strip.rs
   - user-std/kami/src/runtime/clipboard/tests/typing.rs
   - user-std/kami/src/runtime/clipboard/tests/views.rs
   - user-std/kami/src/runtime/views.rs
   - user-std/kami/src/runtime/drag.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/lost.rs
+  - user-std/kami/src/runtime/strip.rs
+  - user-std/kami/src/runtime/strip/tests.rs
   - user-std/kami/src/runtime/pointer_input.rs
   - user-std/kami/tests/rows.rs
   - user-std/kami/tests/tables.rs
   - user-std/kami/examples/keypress.rs
   - user-std/sumi-window/src/hold.rs
+  - user-std/sumi-window/src/strip.rs
   - user-std/windowd/src/keyboard.rs
   - crates/sumi-proto/src/window.rs
 ---
@@ -347,7 +351,7 @@ The desktop decides in the end (`Keyboard::issue` and `Keyboard::exchange` of `w
 it accepts only a plain Return, and Super+O if the document picker has not used its proof.
 
 A press that did nothing has a proof too, and the desktop would accept it. That is one behind a lost
-paste (see `Lost` below), one from before a dialog that opened while it waited, or one that came when
+paste (see `Scene::lost` below), one from before a dialog that opened while it waited, or one that came when
 the app was ready to end. One that `Clipboard::leave` let go on at once is treated the same. So
 `Clipboard` remembers such a press (`blind`), and gives `Left::Blind` when its proof comes. `Views` then
 forgets the proof. Otherwise the release of a button that was pressed before the paste, or a turn of the
@@ -386,28 +390,56 @@ when it has its turn (`Clipboard::turn`). A Return that waited is such a press.
 **If the text does not come, a Return must not send the form without it.** So behind a lost paste a
 press can only type (`Scene::only_types` in `runtime/lost.rs`). Letters go on, and Tab, the keys that
 move or delete in a field, a click into a field, a copy, a cut and another paste. A `Drawing` that takes
-text counts as a field here. All else does nothing. `Lost` says how far "behind" goes:
+text counts as a field here. All else does nothing. `Scene::lost` says how far "behind" goes:
 
 | State | What it means | What is behind the paste |
 | --- | --- | --- |
-| `No` | No paste was lost | Nothing |
-| `Unseen` | The paste is lost, and no picture was sent since. One that is on its way is older | Every press |
+| `None` | No paste was lost | Nothing |
+| `Due` | The paste is lost, and no picture was sent since. One that is on its way is older | Every press |
 | `Sent` | A picture without the text was sent | Every press |
 | `Shown(time)` | It came on the screen then | What was pressed up to 500 ms after that time (`LOOK_NS`) |
 
-`Scene::paste_lost` starts this and asks for a picture, so that there is one also if nothing else has
-changed. If the desktop drops the picture, the state is `Unseen` again.
+`Scene::paste_lost` starts this and puts up the strip, see below. So there is a picture also if nothing
+else has changed, and the half second begins when the person can read what happened. If the desktop
+drops the picture, the state is `Due` again.
 
 **A held key goes the way of its press.** Many keyboards begin to repeat about 500 ms after the press, just
-when `Lost` ends. So `Scene` keeps the keys whose press was left out (`out`), and leaves out their
+when that ends. So `Scene` keeps the keys whose press was left out (`out`), and leaves out their
 repeats until the key is pressed anew or the window has a new focus. The keys that were pressed while the
 app was ready to end are kept there too (`Scene::not_taken`), also if no paste was lost.
 
 **A loss must be noticed when it happens.** If it were first noticed at the next press, the person would
-press Return long after a paste that did nothing, and it would be left out as "unseen". So
+press Return long after a paste that did nothing, and it would be left out as unseen. So
 `Clipboard::deadline` wakes the loop when the wait for the text or for the proof ends. `Clipboard::next`
 then gives `Turn::Lost`, which does nothing. But the loop makes a picture after each turn, and would go
 to sleep without one otherwise.
+
+**The strip says it.** It has two texts: "Nothing was pasted. Press Super+V again." and "Nothing was
+copied.", the second also for a cut. What Kami shares with the terminal is in
+`user-std/sumi-window/src/strip.rs`: which of the two is said, for how long, and which picture has it.
+`Strip` has the states of the table above, so its time counts from the picture that first shows it.
+`Scene::tick` takes it away 2 seconds after that (`TELL_NS`), and the loop wakes up for it (`wake_at`).
+Every new loss begins this anew, with a picture of its own. **Keys do not take it away.** Somebody who
+types on has not read it by that, and a reader could see in the description when a key was pressed.
+`runtime/strip.rs` finds the place and paints it.
+
+The strip is no element of the tree. An element would move others, the app could take it away in its
+next window, and it would have to be left out of everything that looks for elements. It is painted last,
+over all else (`Scene::paint_strip`). `Scene::lay_strip` tries four places in turn and takes the first
+that covers neither the element with the focus, nor an open dialog, nor the open menu: the whole text at
+the bottom edge, the whole text at the top edge, and the same two for the first sentence alone. The next
+key is for one of these, so the person must see it: a Return can press "Discard". If none is free, there
+is no strip. The 500 ms begin with the next picture all the same.
+
+**A click on it** takes it away and finds no element below, as the person cannot see that
+(`Scene::look_at`). What counts is the picture on the screen (`Strip::place`) and not what Kami says by
+then. Otherwise the second click of a double click would press what is under the strip, and so would a
+click just after its 2 seconds.
+
+A copy is told as lost if the desktop refuses it, cannot be asked, or if the copy is given up while it
+waits for the one before it. Two cases are not told. A copy that nobody answers may have worked. A cut
+that came back too late has its text on the clipboard, so "Nothing was copied." would be wrong. A lost
+copy does not replace what is said of a paste as long as that one holds keys back.
 
 **Why a picture and not the moment of the loss?** Nothing else tells the person. On a slow machine a
 picture can take most of a second, and a Return in that time was pressed without knowing. **Why 500 ms
@@ -674,7 +706,9 @@ The first five are [invariant D7l](../../invariants.md). The others name theirs,
 | Fast input does the same as slow input | `Scene::renew`, `Scene::button` | `fast_input_does_the_same_as_slow_input` |
 | What comes after a copy, a cut or a paste is handled after the answer or the end of the wait, in its order ([D7s](../../invariants.md)) | `Clipboard`, `Hold` | `what_is_typed_after_a_paste_comes_after_a_slow_text`, `a_cut_is_done_before_what_is_typed_after_it`, `a_slow_desktop_does_the_same_as_a_quick_one` |
 | A letter right after a **Tab**, a click or a dialog that opens or closes is for the field that has the focus then ([D7s](../../invariants.md)) | `draw`, `TextOwner` | `letters_right_after_tab_reach_the_field`, `letters_right_after_a_click_reach_the_field`, `letters_go_to_a_dialog_that_opens_and_to_the_field_behind_one_that_closes`, `the_text_mode_is_asked_for_once` |
-| Behind a paste without a text nothing acts until the window has shown that ([D7s](../../invariants.md)) | `Lost`, `Scene::only_types`, `Clipboard::cancel` | `behind_a_lost_paste_nothing_acts`, `what_is_only_typed_goes_on_behind_a_lost_paste`, `it_ends_when_the_person_has_seen_it`, `a_return_that_was_pressed_blind_sends_nothing`, `a_held_key_that_was_left_out_does_nothing_until_it_is_pressed_anew`, `a_loss_counts_from_its_own_time`, `a_menu_counts_as_it_is_at_the_paste`, `however_the_input_is_cut_the_same_happens`, `a_paste_in_the_middle_of_a_batch_is_lost` |
+| Behind a paste without a text nothing acts until the window has shown that ([D7s](../../invariants.md)) | `Scene::held_back`, `Scene::only_types`, `Clipboard::cancel` | `behind_a_lost_paste_nothing_acts`, `what_is_only_typed_goes_on_behind_a_lost_paste`, `it_ends_when_the_person_has_seen_it`, `a_return_that_was_pressed_blind_sends_nothing`, `a_held_key_that_was_left_out_does_nothing_until_it_is_pressed_anew`, `a_loss_counts_from_its_own_time`, `a_menu_counts_as_it_is_at_the_paste`, `however_the_input_is_cut_the_same_happens`, `a_paste_in_the_middle_of_a_batch_is_lost` |
+| The person is told of a copy or a paste that came to nothing, for two seconds or until a click on that ([D7s](../../invariants.md)) | `Strip` in `sumi-window`, `Scene::copy_lost`, `Scene::tick` | `it_stays_two_seconds_and_goes_with_a_picture_of_its_own`, `no_key_and_no_click_elsewhere_takes_it_away`, `a_click_on_it_takes_it_away_and_does_nothing_else`, `the_loops_wake_up_to_take_it_away`, `both_times_begin_when_it_is_on_the_screen`, `a_copy_that_put_nothing_on_the_clipboard_is_told`, `what_went_through_is_not_called_nothing`, `a_lost_copy_does_not_hide_a_lost_paste`, `another_window_of_the_app_says_it_too` |
+| The strip covers neither what has the focus nor a dialog or a menu, and a press where it is seen is for nothing below | `Scene::lay_strip`, `Scene::under_strip` | `it_is_whole_or_loses_its_last_sentence_at_any_size`, `it_covers_no_field_with_the_caret_if_there_is_another_place`, `it_leaves_the_open_menu_in_sight`, `it_leaves_the_dialog_and_what_has_the_focus_in_sight`, `a_press_on_it_is_for_nothing_below`, `a_press_where_it_is_still_seen_is_for_nothing_below`, `a_release_on_it_ends_what_was_pressed_before` |
 | An accent is only for a letter in the same element ([D7s](../../invariants.md)) | `Scene::own_edit`, `Scene::keep_accent` | `an_accent_does_not_come_along_to_another_element`, `an_accent_ends_when_the_app_moves_the_focus`, `an_accent_that_was_called_off_does_not_come_back` |
 | A press that waited is for what was there, and for the rows on the screen, when it came ([D7l](../../invariants.md)) | `Scene::look_at`, `Scene::dispatch_seen`, `Tree::look_at` | `a_click_that_waits_is_for_what_was_seen`, `a_click_that_waits_is_for_the_rows_of_its_moment`, `a_press_that_waited_acts_once_on_the_rows_that_the_app_has_left` |
 | What waited does nothing to a dialog that is newer ([D7p](../../invariants.md)) | `Scene::asks_since` | `a_dialog_that_opens_meanwhile_gets_nothing_that_waited`, `a_dialog_that_a_waiting_key_opens_is_not_answered_by_the_next_one`, `a_dialog_that_was_seen_gets_what_waited` |

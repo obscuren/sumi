@@ -17,6 +17,7 @@
 //!
 //! When a bound of `Hold` is reached the request can still be answered: its text
 //! is refused, and the next request waits for that answer before it is sent.
+use crate::strip::Says;
 use std::collections::VecDeque;
 use sumi_proto::{
     screen::{
@@ -28,7 +29,10 @@ use sumi_proto::{
         admission::{Evidence, Purpose},
     },
 };
-use sumi_window::hold::{Held, Hold, Input, LIMIT_NS, LOOK_NS, is_press};
+use sumi_window::{
+    hold::{Held, Hold, Input, LIMIT_NS, LOOK_NS, is_press},
+    strip::{Nothing, Strip},
+};
 
 /// Super+Backspace takes the screen back from a program that has borrowed it.
 pub fn takes_back(events: &[LocalInput]) -> bool {
@@ -48,6 +52,11 @@ fn is_paste(e: &LocalInput) -> bool {
 }
 fn is_interrupt(e: &LocalInput) -> bool {
     (e.kind, e.code, e.mods) == (KEY, 6, CTRL)
+}
+/// Whether a copy among these has no proof, as that is for a press behind it.
+pub fn loses_copy(events: &[LocalInput]) -> bool {
+    let copy = events.iter().position(is_copy);
+    copy.is_some_and(|i| events[i + 1..].iter().any(is_press))
 }
 /// Leaves some events out. A letter stays with its own key.
 pub fn keep(
@@ -130,7 +139,10 @@ impl Held for Waits {
 #[derive(Default)]
 struct NotTaken {
     epoch: u64,
+    copy: bool,
     paste: bool,
+    /// Something was typed behind that paste.
+    typed: bool,
     keys: Vec<u16>,
 }
 /// How the terminal is when something comes from its window.
@@ -154,6 +166,8 @@ pub struct Requests {
     asked: bool,
     /// It is a paste, and its text is still wanted.
     paste: bool,
+    /// It is a copy.
+    copy: bool,
     /// Pressed while the answer to an older request was still due, and until
     /// when the desktop believes that press.
     queued: Option<(Request, u64)>,
@@ -184,6 +198,10 @@ pub struct Requests {
     out: Vec<u16>,
     epoch: u64,
     news: bool,
+    /// What the person is told of all this.
+    pub strip: Strip,
+    /// Something was left out behind the paste that this tells of.
+    left_out: bool,
 }
 impl Requests {
     /// All input of the window comes in here. With text edits a batch is an event of
@@ -255,7 +273,13 @@ impl Requests {
             missed.keys.clear()
         }
         for e in b.events.iter().filter(|e| is_press(e)) {
-            missed.paste |= is_paste(e) && (e.kind == KEY || primary);
+            if is_paste(e) {
+                missed.paste |= e.kind == KEY || primary
+            } else if is_copy(e) {
+                missed.copy = true
+            } else {
+                missed.typed |= missed.paste && e.kind == KEY
+            }
             if e.kind == KEY && !missed.keys.contains(&e.code) {
                 missed.keys.push(e.code)
             }
@@ -264,10 +288,16 @@ impl Requests {
     /// The end was called off, and what waited before it has gone on.
     fn miss(&mut self, now: u64) {
         let missed = self.not_taken.pop_front().unwrap_or_default();
+        if missed.copy {
+            self.nothing_copied(now)
+        }
         if missed.paste {
             self.focus(missed.epoch);
             self.out.extend(missed.keys);
-            self.lost(now)
+            self.lost(now);
+            if missed.typed {
+                self.tell_left_out()
+            }
         }
     }
     /// Takes out what was typed behind a lost paste. A copy goes on: it types
@@ -278,6 +308,7 @@ impl Requests {
     /// so there only the keys that end the loan go on.
     fn leave_out(&mut self, b: &mut OrderedInput, lent: bool) {
         self.focus(b.epoch);
+        let mut typed = false;
         keep(&mut b.events, &mut b.edits, |_, e| {
             let repeat = e.kind == KEY && e.value == 2 && self.out.contains(&e.code);
             if e.kind == KEY && e.value == 1 {
@@ -299,6 +330,7 @@ impl Requests {
             // The repeats of a key go on behind a paste that came, and nobody types blind there.
             let counts = !repeat || self.blind != 0;
             if !stays && types(e) && counts {
+                typed |= e.kind == KEY && !is_paste(e);
                 let until = e.time_ns.saturating_add(LOOK_NS);
                 self.blind = self.blind.max(until);
                 if !is_interrupt(e) {
@@ -316,7 +348,10 @@ impl Requests {
                 self.proof = stays && (!on_its_way || is_copy(e))
             }
             stays
-        })
+        });
+        if typed {
+            self.tell_left_out()
+        }
     }
     /// The next input for a program that has borrowed the screen. Its channel is
     /// short and a wait can have collected a lot, so batches go together as far
@@ -350,11 +385,13 @@ impl Requests {
         self.input.deadline()
     }
     fn abandon(&mut self, now: u64) {
-        if self.paste || self.queued.as_ref().is_some_and(|(r, _)| r.is_paste()) {
+        let queued = self.queued.take().map(|(r, _)| r.is_paste());
+        if queued == Some(false) {
+            self.nothing_copied(now)
+        }
+        if std::mem::take(&mut self.paste) || queued == Some(true) {
             self.lost(now)
         }
-        self.paste = false;
-        self.queued = None;
         self.input.go_on();
     }
     /// The person pressed the keys of a request. What to send, if it can go now.
@@ -376,6 +413,8 @@ impl Requests {
         if now >= expires {
             if r.is_paste() {
                 self.lost(now)
+            } else {
+                self.nothing_copied(now)
             }
             return None;
         }
@@ -393,14 +432,65 @@ impl Requests {
         }
         self.asked = true;
         self.paste = r.is_paste();
+        self.copy = !r.is_paste();
         Some(r)
     }
     /// An answer came, whichever it is. Says whether a text is still wanted. Call
-    /// `lost` if there is none then.
+    /// `took` then.
     pub fn answered(&mut self) -> bool {
         self.asked = false;
+        self.copy = false;
         self.input.go_on();
         std::mem::take(&mut self.paste)
+    }
+    /// The desktop has a copy.
+    pub fn copied(&mut self) {
+        self.answered();
+        self.strip.went_through(Nothing::Copied)
+    }
+    /// The answer is no.
+    pub fn refused(&mut self, now: u64) {
+        let copy = self.copy;
+        if self.answered() {
+            self.lost(now)
+        } else if copy {
+            self.nothing_copied(now)
+        }
+    }
+    /// The text of a paste came. Says whether the terminal took it.
+    pub fn took(&mut self, taken: bool, now: u64) {
+        if taken {
+            self.strip.went_through(Nothing::Pasted)
+        } else {
+            self.lost(now)
+        }
+    }
+    /// The keys of a copy were handled, and nothing comes of it.
+    pub fn nothing_copied(&mut self, now: u64) {
+        self.strip.say(Nothing::Copied, now < self.blind)
+    }
+    /// The words for the strip.
+    pub fn says(&self) -> Option<Says> {
+        Some(match self.strip.says()? {
+            Nothing::Copied => Says::Copied,
+            Nothing::Pasted if self.left_out => Says::LeftOut,
+            Nothing::Pasted => Says::Pasted,
+        })
+    }
+    /// Once for each time that the strip is there. It comes with that sentence then, or
+    /// begins anew with it.
+    fn tell_left_out(&mut self) {
+        if !self.left_out && self.strip.says() == Some(Nothing::Pasted) {
+            self.left_out = true;
+            self.strip.say(Nothing::Pasted, true)
+        }
+    }
+    /// When the strip goes away. Call `tick` then, also if nothing else happens.
+    pub fn strip_ends(&self) -> u64 {
+        self.strip.ends(self.blind)
+    }
+    pub fn tick(&mut self, now: u64) {
+        self.strip.tick(now, self.blind)
     }
     /// A paste has ended without its text. What was typed until now is left out,
     /// and what is typed before anybody can have seen that.
@@ -409,6 +499,8 @@ impl Requests {
         self.blind = now.saturating_add(LOOK_NS);
         self.interrupt = self.blind;
         self.news = true;
+        self.left_out &= self.strip.says() == Some(Nothing::Pasted);
+        self.strip.say(Nothing::Pasted, true)
     }
     /// The keys of a paste or a middle click were handled. `windowd` sends the
     /// proof right behind them. If something else comes, it gave none.

@@ -53,7 +53,11 @@ pub struct Whole {
     /// field decides, as [`Tree::selected_in`] says.
     pub subject: Option<Subject>,
     pub commands: Vec<CommandNote>,
+    /// What the framework says over the window, such as that a paste did not work, and where. It is a
+    /// warning and no element. It is told as long as the root of the tree is not private.
+    pub over: Option<(String, sumi_gfx::Rect)>,
 }
+const WARNING: &str = "warning";
 /// How many parts of one drawing are given, so that it leaves room for the rest of the window.
 const DRAWN: usize = 256;
 /// How many selected rows are given, which is as many as a description takes.
@@ -193,6 +197,9 @@ impl Content {
             }
             Subject::Text { node, text, total } => self.add(("text", node, total, text, place)),
         }
+    }
+    fn over(&mut self, says: &str) {
+        self.add(("over", says))
     }
     fn open_and_commands(&mut self, open: &Option<Thing>, commands: &[CommandNote]) {
         self.add(("open", words(open)));
@@ -446,7 +453,7 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
                 if let Kind::Status(status) = n.kind {
                     let word = match status {
                         Status::Ok => "ok",
-                        Status::Warn => "warning",
+                        Status::Warn => WARNING,
                         Status::Error => "error",
                     };
                     node.value = Some(word.into())
@@ -644,13 +651,14 @@ impl Tree {
         if self.needs_layout {
             return Err(Error::Stale);
         }
-        let (nodes, mut content, cut) = self.nodes(names, about)?;
+        let (mut nodes, mut content, cut) = self.nodes(names, about)?;
         // If all of it is private, so is what the app says of it.
         let private = self.nodes[&self.root].private;
         let Whole {
             open,
             subject,
             commands,
+            over,
         } = if private {
             Whole::default()
         } else {
@@ -679,6 +687,15 @@ impl Tree {
         let place = place.and_then(|id| self.selected_range(id));
         content.subject(&subject, own, place);
         content.open_and_commands(&open, &commands);
+        if let Some((says, place)) = over {
+            content.over(&says);
+            let mut node = Node::new(within(1, u32::MAX as usize - 1), Some(1), Role::Text);
+            node.bounds = bounds(place);
+            node.label = says;
+            node.value = Some(WARNING.into());
+            // Right behind the window itself, so that it stays if there is too much.
+            nodes.insert(nodes.len().min(1), node)
+        }
         let mut snapshot = Snapshot {
             nodes,
             open,
@@ -1927,6 +1944,7 @@ mod tests {
             open: Some(folder.clone()),
             subject,
             commands,
+            over: None,
         };
         let steps = [
             (1, Whole::default()),

@@ -164,7 +164,7 @@ impl Popup {
             .first
             .clamp((l.cursor + 1).saturating_sub(capacity), l.cursor);
     }
-    fn geometry(&self) -> Rect {
+    pub(crate) fn geometry(&self) -> Rect {
         let (w, h) = self.viewport;
         let width = w.min(220);
         let height = h.min(self.level().items.len() as u32 * ROW);

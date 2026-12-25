@@ -46,7 +46,10 @@ impl Surface {
     /// When to pump again even if nothing arrives. Synchronous surface requests can queue
     /// events inside Window, so after exhausting a batch that is at once.
     pub(super) fn wake_at(&self) -> u64 {
-        if self.more { 0 } else { self.window.wake_at() }
+        if self.more {
+            return 0;
+        }
+        self.window.wake_at().min(self.scene.wake_at())
     }
 
     pub(super) fn pump(
@@ -58,6 +61,7 @@ impl Surface {
             self.scene.cancel();
         }
         self.prepared = prepared;
+        self.scene.tick(clock_get());
         for _ in 0..16 {
             if let Some(c) = &self.config {
                 draw(

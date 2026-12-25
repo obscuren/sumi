@@ -354,7 +354,11 @@ impl Scene {
             }
             about
         };
-        let whole = |names: &Names| self.whole(names, &wrong);
+        let whole = |names: &Names| Whole {
+            #[cfg(any(test, target_os = "sumi"))]
+            over: self.strip_told(),
+            ..self.whole(names, &wrong)
+        };
         let described = self.tree.describe(&mut names, surface, about, whole);
         self.names = names;
         if let Err(e) = &described {
@@ -405,6 +409,7 @@ impl Scene {
             open,
             subject,
             commands: self.notes(names, element),
+            over: None,
         }
     }
     /// The element with this key, if there is one of it and it may be told.

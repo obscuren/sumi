@@ -19,6 +19,8 @@ sources:
   - user-std/kami/src/runtime/describing/tests.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/reading.rs
+  - user-std/kami/src/runtime/strip.rs
+  - user-std/kami/src/runtime/strip/tests.rs
   - user-std/kami/tests/views.rs
   - user-std/sumi-ui/src/semantics.rs
   - user-std/sumi-ui/src/semantics/tests/field.rs
@@ -39,6 +41,7 @@ sources:
   - user-std/sumi/src/clipboard.rs
   - user-std/appd/src/exchange.rs
   - user-std/appd/src/driver/desktop/clients.rs
+  - user-std/sumi-window/src/strip.rs
   - user-std/windowd/src/layers.rs
 ---
 
@@ -181,12 +184,29 @@ Other signs do not come from the stand-in, but from what is around it. These are
   probably in a private part.
 - **Shared state.** An element outside that shares its state with a private one, such as a
   radio button of the same group, changes with it. That raises the revision.
+- **The strip about a lost copy or paste.** It is told also if that was in a private part or a password
+  field, and raises the revision when it comes and goes. It goes early when a later copy or paste of that
+  kind goes through, so a reader learns that this one worked. Its place tells a little of what has the
+  focus, or of a dialog or a menu. At the top edge it says that one of these is near the bottom edge. If
+  it has only the height of its first sentence, they are near both edges. If there is no
+  place for it any more, such as when Tab moves the focus to an element that reaches both edges, it is
+  not told, and that raises the revision too. No key takes it away as such. Nothing of the text is told.
 
 Why not leave out the position? The places of the elements around it move with it, so they
 would tell the same. Without all places a reader could not point at anything. So this stays,
 and an app that cannot accept it marks the outermost `Scroll` around it private. An inner one
 is not enough, as those around it move too. Of a private `Scroll` neither the position, the
 length nor what is in it is given.
+
+### What Kami says over the window
+
+After a copy or a paste that came to nothing [a strip says
+so](rows-and-clicks.md#input-that-waits-for-the-clipboard). It is no element, so the walk does not
+find it. `Scene::describe` gives it in `Whole::over`, and `Tree::describe` adds a text with the
+value `warning` right behind the root. There it stays if the description is cut. Its number is one
+that no element and no private part can have. If the root is private, it is left out like all else.
+It always has all its words, also if there was only room for the first sentence. If there is no room
+at all, it is not told either. A reader cannot tell it from a `Text::status` of the app.
 
 ### Out of sight
 
@@ -287,6 +307,7 @@ before.
 | The subject, from the app | The element, how many are selected, and the items in order, or the text. If it is in a field, also where the selection is | |
 | The subject, from a list or a table | The element and how many are selected. The rows count already | The order of the items, and which 64 of more are given |
 | The subject, from a field | The selected text and where it is | |
+| The strip about a lost copy or paste | That it is there and what it says | Its place |
 | The open thing, the commands | All that is said of them, in order, also of commands that are not given | |
 
 What an element can be asked for (`actions`) does not count either. It follows from what
@@ -520,6 +541,7 @@ in the description would change as they do on the screen, and the revision would
 | A hidden selection is never the subject | `Tree::tells`, `Scene::told` | `a_selection_in_a_private_part_is_no_subject`, `a_subject_that_names_a_hidden_node_is_dropped` |
 | A window works the same with a private part | The mark is read only for descriptions | `a_window_works_the_same_with_a_private_part` |
 | Any window with any mistake is described and keeps its secrets | All of the above | `any_window_with_any_mistake_is_described_and_keeps_its_secrets` |
+| The strip about a lost copy or paste is told, and nothing of the text it was about | `Scene::strip_told`, `Tree::describe` | `a_description_has_it_with_all_of_its_text` |
 | A text cannot look like a line of ours | `Out`, `quoted` | `a_hostile_name_stays_one_quoted_string` |
 
 **What no test runs** is compiled for Sumi only: that a Kami app says `Describes` at its start, that its

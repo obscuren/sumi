@@ -73,7 +73,7 @@ impl Source {
     }
     fn press(scene: &Scene, x: i32, y: i32) -> Option<Self> {
         // The scene gives such a press to the bar or divider, and the text stays.
-        if scene.tree.bar_at(x, y).is_some() {
+        if scene.tree.bar_at(x, y).is_some() || scene.under_strip((x, y)) {
             return None;
         }
         let id = scene.tree.hit(x, y)?;

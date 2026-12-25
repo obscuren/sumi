@@ -21,16 +21,20 @@ sources:
   - user-std/kami/src/runtime/clipboard/tests.rs
   - user-std/kami/src/runtime/clipboard/tests/cuts.rs
   - user-std/kami/src/runtime/clipboard/tests/lost.rs
+  - user-std/kami/src/runtime/clipboard/tests/strip.rs
   - user-std/kami/src/runtime/clipboard/tests/typing.rs
   - user-std/kami/src/runtime/clipboard/tests/views.rs
   - user-std/kami/src/runtime/views.rs
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/drag.rs
   - user-std/kami/src/runtime/lost.rs
+  - user-std/kami/src/runtime/strip.rs
+  - user-std/kami/src/runtime/strip/tests.rs
   - user-std/sumi/src/clipboard.rs
   - user-std/sumi/src/clipboard/drag.rs
   - user-std/sumi-ui/src/lib.rs
   - user-std/sumi-window/src/hold.rs
+  - user-std/sumi-window/src/strip.rs
   - user-std/windowd/src/keyboard.rs
 ---
 
@@ -432,7 +436,19 @@ such as the release of a button that was pressed before the paste.
 - A key press or a click comes to this window.
 - The window gets or loses the focus. Which of its elements has the focus does not matter.
 
-Your app is not told when a copy, cut or paste is lost.
+Your app is not told when a copy, cut or paste is lost. **The person is**, and you need no code for
+it. Kami shows a strip over the edge of your window: "Nothing was pasted. Press Super+V again." or
+"Nothing was copied." You cannot switch it off or change its words.
+
+- It moves nothing in your window. It is at the bottom, or at the top if it would cover the element with
+  the focus, a dialog or an open menu.
+- It stays for two seconds. A click on it takes it away, and does nothing to what is under it. Keys and
+  other clicks do their own work and leave it there.
+- It is in the [description of your window](describing-your-window.md#told-without-your-help), also after a paste
+  into a password field or a private part.
+- If there is no room at either edge, there is no strip, and the person is not told. That is so when the
+  element with the focus reaches both edges, such as a list, a table or a `Drawing` that fills the window.
+  Leave some room beside it, such as for a line that says how many items or words there are.
 
 Two kinds of click do nothing either:
 

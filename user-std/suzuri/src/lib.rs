@@ -44,6 +44,7 @@ mod input;
 pub mod outbox;
 pub mod pixels;
 pub mod requests;
+pub mod strip;
 pub use input::Shortcut;
 
 const FONT: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
@@ -75,6 +76,8 @@ pub struct Pane {
     seen: Vec<u64>,
     /// Where the last picture shows the selection, or where the mouse has put it since.
     place: Option<(usize, usize)>,
+    /// On the strip in the next picture.
+    says: Option<strip::Says>,
 }
 /// The letters of a row, in short. Marks are left out, as the renderer never draws them.
 fn letters(t: &Terminal, row: usize) -> u64 {
@@ -121,6 +124,7 @@ impl Pane {
                 preview: false,
                 dirty: true,
                 cursor: true,
+                says: None,
                 seen: Vec::new(),
                 place: None,
             },

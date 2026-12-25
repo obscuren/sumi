@@ -13,6 +13,7 @@ use sumi_proto::{
 
 mod cuts;
 mod lost;
+mod strip;
 mod typing;
 mod views;
 
@@ -361,6 +362,7 @@ impl Rig {
         self.app_events()
     }
     fn draw(&mut self) {
+        self.scene.tick(self.now);
         if self.late {
             return;
         }
@@ -497,7 +499,7 @@ impl Rig {
             self.leave();
             self.epoch += 1;
             let epoch = focused.then_some(self.epoch);
-            self.clip.focus(epoch, &mut self.scene);
+            self.clip.focus(epoch, &mut self.scene, self.now);
             self.scene.window_focus();
             self.redraw = true;
             self.screen.accent = false;
@@ -2085,6 +2087,8 @@ fn a_slow_desktop_does_the_same_as_a_quick_one() {
         );
         assert_eq!(a, b, "{seed}: {steps:?}");
         let pixels = |r: &mut Rig| {
+            // How long this stays is a matter of time, and the quick one has another clock.
+            r.scene.strip = Default::default();
             let mut pixels = vec![0; 300 * HIGH as usize];
             let format = sumi_gfx::Format::Opaque;
             let mut canvas = Canvas::new(&mut pixels, 300, HIGH, 300, 1, format).unwrap();

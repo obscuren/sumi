@@ -208,6 +208,10 @@ On the screen a status is a colour. In the text the colour is its value:
 
 The words are `ok`, `warning` and `error`.
 
+Kami itself adds a `warning` for about two seconds after a copy or a paste that came to nothing: the text
+`Nothing was pasted. Press Super+V again.` or `Nothing was copied.` It comes first in the window. No
+status of an app is marked otherwise, so an app can say the same.
+
 ### Rows
 
 `rows 40 to 45 shown` goes from the lowest to the highest row that is **given**, on screen

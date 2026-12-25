@@ -135,10 +135,13 @@ impl Rig {
     fn input(&mut self, input: Input) {
         match input {
             Input::Batch(mut b) => {
-                self.action = None;
+                self.unproved();
                 if let Some(lent) = &mut self.lent {
                     lent.push(b.events);
                     return;
+                }
+                if loses_copy(&b.events) {
+                    self.requests.nothing_copied(self.now)
                 }
                 let news = self.drag.input(&mut b.events, &mut b.edits);
                 self.tell(news);
@@ -175,12 +178,17 @@ impl Rig {
                 if purpose == Purpose::Copy {
                     text = self.pane.selected(&self.term);
                     if text.is_none() {
-                        return;
+                        return self.requests.nothing_copied(self.now);
                     }
                 }
                 let r = self.requests.ask(purpose, g, text, self.now);
                 self.request(r);
             }
+        }
+    }
+    fn unproved(&mut self) {
+        if self.action.take() == Some(Shortcut::Copy) {
+            self.requests.nothing_copied(self.now)
         }
     }
     /// The client's loop, once. `desktop` is the same with an answer.
@@ -239,17 +247,16 @@ impl Rig {
                 self.requests.leave(self.now);
                 self.drain();
                 self.focus = epoch;
-                self.action = None;
+                self.unproved();
                 let rest = self.drag.cancel();
                 self.tell(rest)
             }
         }
     }
     fn drain(&mut self) {
-        if let Some(text) = self.requests.kept()
-            && !self.insert(&text)
-        {
-            self.requests.lost(self.now)
+        if let Some(text) = self.requests.kept() {
+            let taken = self.insert(&text);
+            self.requests.took(taken, self.now)
         }
         loop {
             let next = if self.lent.is_some() {
@@ -355,18 +362,16 @@ impl Rig {
                     } else {
                         self.insert(&text)
                     };
-                if wanted && !taken {
-                    self.requests.lost(self.now)
+                if wanted {
+                    self.requests.took(taken, self.now)
                 }
             }
             Message::Offered(_) => {
-                self.requests.answered();
+                self.requests.copied();
                 self.offer = self.proposed.take()
             }
             Message::Denied | Message::Cancelled => {
-                if self.requests.answered() {
-                    self.requests.lost(self.now)
-                }
+                self.requests.refused(self.now);
                 self.proposed = None
             }
             Message::DragCancelled(serial) => self.drag.ended(serial),
@@ -2010,6 +2015,197 @@ fn escape_ends_a_drag_and_takes_nothing_else_with_it() {
     uncut(&mut r, &[(4, 0), (ESCAPE, 0)]);
     assert_eq!(r.typed, "p\u{1b}");
 }
+use crate::strip::Says::{self, Copied, LeftOut, Pasted};
+impl Rig {
+    /// The loop makes a picture, and it comes on the screen at once.
+    fn show(&mut self) -> Option<Says> {
+        self.requests.tick(self.now);
+        let anew = self.requests.strip.changed();
+        self.pane.say(self.requests.says(), anew);
+        if self.pane.needs_frame(&mut self.term) {
+            self.requests.strip.sent(None);
+            self.requests.strip.ended(true, self.now);
+            self.pane.committed()
+        }
+        self.requests.says()
+    }
+}
+// Written out: a person notices if this changes.
+const TELL_NS: u64 = 2_000 * MS;
+#[test]
+fn a_lost_paste_is_told_for_two_seconds_and_as_long_as_keys_are_left_out() {
+    let mut r = Rig::new();
+    r.paste();
+    assert_eq!(r.show(), None);
+    r.answer(None);
+    assert_eq!(r.show(), Some(Pasted));
+    let from = r.now;
+    assert_eq!(r.requests.strip_ends(), from + TELL_NS);
+    // No press takes it away, as in the terminal more is missing than the text.
+    r.now += LOOK_NS;
+    r.press(4, 0);
+    assert_eq!((r.show(), r.typed.as_str()), (Some(Pasted), "a"));
+    r.now = from + TELL_NS - 1;
+    assert_eq!(r.show(), Some(Pasted));
+    r.now += 1;
+    assert_eq!((r.show(), r.requests.strip_ends()), (None, u64::MAX));
+    // Somebody types on and on.
+    r.paste();
+    r.answer(None);
+    r.show();
+    let from = r.now;
+    while r.now < from + 3 * TELL_NS {
+        r.press(4, 0);
+        assert_eq!(r.show(), Some(LeftOut));
+        r.now += LOOK_NS - 1
+    }
+    assert_eq!(r.typed, "a");
+    assert_eq!(r.show(), Some(LeftOut));
+    assert_eq!(r.requests.strip_ends(), r.now + 1);
+    r.now += 1;
+    assert_eq!(r.show(), None);
+    r.press(5, 0);
+    assert_eq!(r.typed, "ab")
+}
+#[test]
+fn the_time_to_read_begins_when_it_is_on_the_screen() {
+    let mut r = Rig::new();
+    r.paste();
+    r.answer(None);
+    for shown in [false, true] {
+        r.now += 5 * TELL_NS;
+        r.requests.tick(r.now);
+        assert_eq!(r.requests.strip_ends(), u64::MAX);
+        r.requests.strip.sent(None);
+        r.requests.strip.ended(shown, r.now)
+    }
+    assert_eq!(r.requests.strip_ends(), r.now + TELL_NS);
+    // A picture without it that was still on its way counts for nothing.
+    let mut r = Rig::new();
+    r.requests.strip.sent(None);
+    r.paste();
+    r.answer(None);
+    r.requests.strip.ended(true, r.now);
+    assert_eq!(r.requests.strip_ends(), u64::MAX);
+}
+#[test]
+fn a_copy_that_the_desktop_has_not_got_is_told() {
+    type Do = fn(&mut Rig);
+    let copies: [(&str, Do); 8] = [
+        ("refused", |r| {
+            r.press(6, SUPER);
+            assert_eq!(r.show(), None);
+            r.answer(None);
+        }),
+        ("refused after the wait", |r| {
+            r.press(6, SUPER);
+            r.now += LIMIT_NS;
+            r.press(4, 0);
+            assert_eq!(r.show(), None);
+            r.answer(None);
+        }),
+        ("nothing is selected", |r| {
+            r.pane.clear();
+            r.press(6, SUPER)
+        }),
+        ("too late", |r| {
+            let old = Gesture {
+                epoch: 1,
+                serial: 9,
+                expires: r.now,
+            };
+            let text = Some("sumi".into());
+            let asked = r.requests.ask(Purpose::Copy, old, text, r.now);
+            assert!(asked.is_none())
+        }),
+        ("given up", |r| {
+            r.press(6, SUPER);
+            r.now += LIMIT_NS;
+            r.press(6, SUPER);
+            assert_eq!(r.show(), None);
+            r.focus()
+        }),
+        ("no proof", |r| {
+            r.push(Input::Batch(OrderedInput {
+                epoch: 1,
+                events: vec![LocalInput {
+                    time_ns: r.now,
+                    kind: KEY,
+                    code: 6,
+                    value: 1,
+                    mods: SUPER,
+                    position: None,
+                }],
+                edits: vec![],
+            }));
+            r.turn();
+            assert_eq!(r.show(), None);
+            r.window(&[(KEY, 6, 0, SUPER)])
+        }),
+        ("no proof, and another focus", |r| {
+            r.action = Some(Shortcut::Copy);
+            r.focus()
+        }),
+        ("another press in its batch", |r| {
+            r.window(&[(KEY, 6, 1, SUPER), (KEY, 7, 1, SUPER)])
+        }),
+    ];
+    for (why, copy) in copies {
+        let mut r = Rig::new();
+        r.select("sumi");
+        copy(&mut r);
+        assert_eq!(r.show(), Some(Copied), "{why}");
+        assert_eq!(r.requests.strip_ends(), r.now + TELL_NS, "{why}");
+        r.now += TELL_NS;
+        assert_eq!(r.show(), None, "{why}")
+    }
+}
+#[test]
+fn what_went_through_is_not_called_nothing() {
+    let mut r = Rig::new();
+    r.select("sumi");
+    r.press(6, SUPER);
+    r.desktop(Message::Offered(1));
+    r.answer(None);
+    assert_eq!(r.show(), None);
+    r.paste();
+    r.answer(Some("one"));
+    assert_eq!(r.show(), None);
+    // A refusal that is for nothing.
+    r.answer(None);
+    assert_eq!(r.show(), None);
+    // The next one goes through.
+    r.paste();
+    r.answer(None);
+    assert_eq!(r.show(), Some(Pasted));
+    r.paste();
+    r.answer(Some("two"));
+    assert_eq!((r.show(), r.typed.as_str()), (None, "onetwo"));
+    r.mark();
+    r.press(6, SUPER);
+    r.answer(None);
+    assert_eq!(r.show(), Some(Copied));
+    r.press(6, SUPER);
+    r.desktop(Message::Offered(1));
+    assert_eq!(r.show(), None);
+    // The refusal of a drag is not that of a copy.
+    r.button(1);
+    r.window(&[(MOTION, 0, 0, 0)]);
+    let drag = r
+        .channel
+        .iter()
+        .rev()
+        .find(|m| matches!(m, Message::DragCopy(_)));
+    let drag = drag.cloned().expect("a drag");
+    r.refuse(&drag);
+    assert_eq!(r.show(), None);
+    // What is said of a paste also tells why keys do nothing.
+    r.paste();
+    r.answer(None);
+    r.pane.clear();
+    r.press(6, SUPER);
+    assert_eq!(r.show(), Some(Pasted));
+}
 /// Nothing is asked for it, and nobody hears that until the end is called off.
 #[test]
 fn a_paste_while_the_terminal_is_ready_to_end_is_lost() {
@@ -2025,9 +2221,10 @@ fn a_paste_while_the_terminal_is_ready_to_end_is_lost() {
         r.window(&[(KEY, 5, 1, 0)]);
         r.now += LIMIT_NS;
         r.turn();
-        assert!(!r.requests.news());
+        assert_eq!((r.requests.news(), r.show()), (false, None));
         r.freeze(false);
         assert!(r.requests.news(), "{middle}");
+        assert_eq!(r.show(), Some(LeftOut));
         assert_eq!((r.purposes(), r.requests.deadline()), (vec![], u64::MAX));
         r.press(ENTER, 0);
         assert_eq!(r.typed, "a", "{middle}");
@@ -2059,10 +2256,16 @@ fn a_paste_while_the_terminal_is_ready_to_end_is_lost() {
         r.freeze(true);
         press(&mut r);
         r.freeze(false);
-        assert!(!r.requests.news());
+        assert_eq!(r.show(), None);
         r.press(ENTER, 0);
         assert_eq!(r.typed, "\r");
     }
+    let mut r = Rig::new();
+    r.select("sumi");
+    r.freeze(true);
+    r.press(6, SUPER);
+    r.freeze(false);
+    assert_eq!((r.show(), r.sent.len()), (Some(Copied), 0));
 }
 #[test]
 fn what_waited_before_a_log_out_goes_on_up_to_a_paste_that_was_not_taken() {
@@ -2078,7 +2281,7 @@ fn what_waited_before_a_log_out_goes_on_up_to_a_paste_that_was_not_taken() {
         r.freeze(false);
         assert_eq!(r.typed, "onea\r");
         r.press(ENTER, 0);
-        assert_eq!(r.typed, "onea\r");
+        assert_eq!((r.show(), r.typed.as_str()), (Some(LeftOut), "onea\r"));
         // The answer to the first one comes only after a second log-out was called off.
         let mut r = Rig::new();
         r.paste();
@@ -2088,14 +2291,14 @@ fn what_waited_before_a_log_out_goes_on_up_to_a_paste_that_was_not_taken() {
         r.press(4, 0);
         r.freeze(true);
         r.freeze(false);
-        assert!(!r.requests.news());
+        assert_eq!(r.show(), None);
         if lent {
             r.lent = Some(vec![])
         }
         r.now += LOOK_NS;
         r.press(5, 0);
         r.answer(Some("one"));
-        assert_eq!(r.typed, "one");
+        assert_eq!((r.show(), r.typed.as_str()), (Some(LeftOut), "one"));
         if let Some(lent) = &r.lent {
             assert!(lent.iter().flatten().all(|e| !is_press(e)))
         }
@@ -2156,7 +2359,7 @@ fn a_new_focus_does_not_forget_a_paste_from_a_log_out() {
     r.press(5, 0);
     r.press(ENTER, 0);
     r.focus();
-    assert_eq!(r.typed, "");
+    assert_eq!((r.show(), r.typed.as_str()), (Some(LeftOut), ""));
     assert!(r.requests.news());
     // The next log-out has only its own.
     r.now += LIMIT_NS;
@@ -2177,7 +2380,7 @@ fn a_key_that_is_read_before_the_loop_goes_on_is_behind_the_lost_paste() {
     r.now += LOOK_NS;
     r.prepared = false;
     r.press(ENTER, 0);
-    assert_eq!(r.typed, "a");
+    assert_eq!((r.show(), r.typed.as_str()), (Some(LeftOut), "a"));
     // The same for a paste, which waits for nothing then.
     let mut r = Rig::new();
     r.freeze(true);
@@ -2187,7 +2390,7 @@ fn a_key_that_is_read_before_the_loop_goes_on_is_behind_the_lost_paste() {
     r.press(5, 0);
     r.focus();
     r.press(ENTER, 0);
-    assert_eq!(r.typed, "");
+    assert_eq!((r.show(), r.typed.as_str()), (Some(LeftOut), ""));
 }
 /// The terminal is ready to end before its loop has seen that.
 #[test]
@@ -2196,10 +2399,10 @@ fn a_paste_that_is_read_before_the_loop_stops_is_lost_too() {
     r.prepared = true;
     r.paste();
     r.press(5, 0);
-    assert!(!r.requests.news());
+    assert_eq!((r.show(), r.requests.news()), (None, false));
     r.freeze(false);
     r.press(ENTER, 0);
-    assert_eq!(r.typed, "");
+    assert_eq!((r.show(), r.typed.as_str()), (Some(LeftOut), ""));
 }
 /// A key that is held since the log-out does nothing in the focus where it was pressed.
 #[test]
@@ -2219,8 +2422,100 @@ fn a_held_key_from_a_log_out_is_that_of_its_own_focus() {
     r.window(&[(KEY, 5, 2, 0)]);
     assert_eq!(r.typed, "ab");
 }
+/// The same text a second time needs a picture of its own, also without focus.
+#[test]
+fn a_second_loss_is_told_in_a_picture_of_its_own() {
+    let mut r = Rig::new();
+    r.paste();
+    r.answer(None);
+    assert_eq!(r.show(), Some(Pasted));
+    r.now += LOOK_NS;
+    r.paste();
+    r.answer(None);
+    assert_eq!(r.show(), Some(Pasted));
+    assert_eq!(r.requests.strip_ends(), r.now + TELL_NS);
+}
+/// What is said of the paste stays only while keys are held back.
+#[test]
+fn a_copy_that_is_lost_later_takes_the_place_of_the_paste() {
+    for (after, says) in [(LOOK_NS - 2, Pasted), (LOOK_NS, Copied)] {
+        let mut r = Rig::new();
+        r.paste();
+        r.answer(None);
+        r.show();
+        r.now += after;
+        r.press(6, SUPER);
+        assert_eq!(r.show(), Some(says), "{after}");
+    }
+}
+/// The second sentence is there only if it is true, and there is time to read it.
+#[test]
+fn it_tells_of_what_was_typed_only_if_that_was_left_out() {
+    // Behind the paste, and before anybody can know that it is lost.
+    let mut r = Rig::new();
+    r.paste();
+    r.press(4, 0);
+    r.answer(None);
+    assert_eq!(r.show(), Some(LeftOut));
+    // It comes later, while the first one is there.
+    let mut r = Rig::new();
+    r.paste();
+    r.answer(None);
+    assert_eq!(r.show(), Some(Pasted));
+    r.now += LOOK_NS - 2;
+    r.press(4, 0);
+    assert_eq!(r.show(), Some(LeftOut));
+    let ends = r.now + TELL_NS;
+    assert_eq!(r.requests.strip_ends(), ends);
+    r.press(4, 0);
+    r.show();
+    assert_eq!(r.requests.strip_ends(), ends, "only once");
+    // The next lost paste does not make it untrue as long as it is there.
+    r.now += MS;
+    r.paste();
+    r.answer(None);
+    assert_eq!(r.show(), Some(LeftOut));
+    r.now += TELL_NS;
+    assert_eq!(r.show(), None);
+    r.paste();
+    r.answer(None);
+    assert_eq!(r.show(), Some(Pasted));
+    // Nothing here is typed text.
+    let nothing: [fn(&mut Rig); 5] = [
+        |r| r.window(&[(BUTTON, 1, 1, 0)]),
+        |r| r.window(&[(KEY, 0xe1, 1, SUPER)]),
+        |r| r.window(&[(KEY, V, 2, SUPER)]),
+        |r| r.press(6, SUPER),
+        Rig::paste,
+    ];
+    for (i, press) in nothing.into_iter().enumerate() {
+        for frozen in [false, true] {
+            let mut r = Rig::new();
+            if frozen {
+                r.freeze(true);
+                r.press(4, 0)
+            }
+            r.paste();
+            press(&mut r);
+            if frozen {
+                r.freeze(false)
+            } else {
+                r.answer(None);
+            }
+            assert_eq!(r.show(), Some(Pasted), "{i} {frozen}")
+        }
+    }
+    // A program that has borrowed the screen gets no such press either.
+    let mut r = refused(&[]);
+    r.lent = Some(Vec::new());
+    r.window(&[(BUTTON, 1, 1, 0)]);
+    assert_eq!(r.show(), Some(Pasted));
+    r.press(ENTER, 0);
+    assert_eq!(r.show(), Some(LeftOut));
+}
 /// client.rs is only built for Sumi, so this reads it. It takes the steps of `Rig`, each of them once
-/// and in this order. Without one of them something waits for ever or goes too early.
+/// and in this order. Without one of them something waits for ever or goes too early, or the strip
+/// never comes or never goes.
 #[test]
 fn the_loop_takes_the_steps_of_the_rig() {
     let text = include_str!("../client.rs");
@@ -2232,18 +2527,24 @@ fn the_loop_takes_the_steps_of_the_rig() {
          app.prepared(), focus, lent: loans.active(), primary: clip.primary, }; match e {",
         "Event::Focus(f) => {",
         "clip.requests.leave(clock_get()); clip.drain(scale, &mut loans, &mut pane, &mut tty)?; \
-         focus = f.focused.then_some(f.epoch); clip.action = None; clip.cancel_drag()?;",
+         focus = f.focused.then_some(f.epoch); clip.unproved(); clip.cancel_drag()?;",
         "Event::Input(WindowInput { epoch, events }) => { let edits = Vec::new(); let b = \
          OrderedInput { epoch, events, edits, }; clip.requests.window(Input::Batch(b), takes) }",
         "Event::Ordered(b) => clip.requests.window(Input::Batch(b), takes),",
         "Event::Gesture(g) => clip.requests.window(Input::Gesture(g), takes),",
+        "Event::FrameDone(d) => { clip.requests.strip.ended(true, clock_get());",
+        "Event::Discarded(_) => { clip.requests.strip.ended(false, clock_get()); pane.invalidate()",
         "_ => (), } clip.drain(scale, &mut loans, &mut pane, &mut tty)?; }",
         "clip.receive(!loans.active() && ready, &mut pane, &mut tty)?;",
         "clip.drain(scale, &mut loans, &mut pane, &mut tty)?; while let Some(e) = app.poll() {",
         "if clip.requests.freeze(app.prepared()) { clip.drain(scale, &mut loans, &mut pane, &mut \
          tty)?;",
         "clip.cancel_drag()? }",
-        ".min(clip.requests.deadline())",
+        "clip.requests.tick(clock_get()); pane.say(clip.requests.says(), \
+         clip.requests.strip.changed()); if pane.needs_frame(",
+        "pane.paint_strip(&tty.term, lent, frame.pixels())",
+        "loans.submitted(id); clip.requests.strip.sent(None)",
+        ".min(clip.requests.deadline()) .min(clip.requests.strip_ends())",
         "app.session_message(q)",
     ] {
         assert_eq!(text.matches(step).count(), 1, "{step}");

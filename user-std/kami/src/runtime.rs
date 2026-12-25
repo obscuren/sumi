@@ -15,7 +15,7 @@ mod draw;
 #[cfg(any(test, target_os = "sumi"))]
 mod lost;
 #[cfg(any(test, target_os = "sumi"))]
-pub(crate) use lost::Lost;
+mod strip;
 #[cfg(any(test, target_os = "sumi"))]
 use sumi_window::hold::is_press;
 #[cfg(test)]
@@ -1198,13 +1198,14 @@ mod guest {
                 Wire::Focus(f) => {
                     self.views.forget();
                     self.leave(scene, app)?;
-                    self.clipboard.focus(f.focused.then_some(f.epoch), scene)
+                    self.clipboard
+                        .focus(f.focused.then_some(f.epoch), scene, clock_get())
                 }
                 Wire::Activity(a) if a.main_visibility != sumi_proto::window::VISIBLE => {
                     self.views.forget();
                     self.leave(scene, app)?
                 }
-                Wire::Text(_) => self.clipboard.cancel(scene),
+                Wire::Text(_) => self.clipboard.cancel(scene, clock_get()),
                 _ => (),
             }
             Ok(())
@@ -1323,6 +1324,7 @@ mod guest {
                 self.window_armed = true;
             }
             let until = w.wake_at().min(self.deadline(app.prepared()));
+            let until = until.min(scene.wake_at());
             let Some(key) = self.events.wait(until)? else {
                 return Ok(None);
             };
@@ -1373,7 +1375,7 @@ mod guest {
                         self.reader.receive(message)
                     }
                     if !self.arm_clipboard() {
-                        self.clipboard.lost(scene)
+                        self.clipboard.lost(scene, clock_get())
                     }
                 }
                 APPLICATION => {
@@ -1636,6 +1638,7 @@ fn run(
         if let Some(b) = broker.as_mut() {
             b.pump(services.1.as_ref(), app.prepared());
         }
+        scene.tick(sumi_rt::clock_get());
         let w = win.as_mut().ok_or(Error::NoWindow)?;
         if let Some(c) = &config
             && !broker.as_ref().is_some_and(|b| b.waiting_document)
@@ -1681,7 +1684,7 @@ fn run(
                     return Ok(w.poll()?);
                 }
                 let Some(events) = &mut direct else {
-                    return w.wait().map(Some).map_err(Error::from);
+                    return Ok(w.wait_until(scene.wake_at())?);
                 };
                 if let Some(event) = w.poll()? {
                     return Ok(Some(event));
@@ -1690,7 +1693,7 @@ fn run(
                     w.arm(events.port(), 1)?;
                     direct_armed = true;
                 }
-                if events.wait(w.wake_at())?.is_some() {
+                if events.wait(w.wake_at().min(scene.wake_at()))?.is_some() {
                     direct_armed = false;
                 }
                 Ok(None)
@@ -1908,7 +1911,12 @@ impl Scene {
             let (x, y) = e
                 .position
                 .filter(|_| e.kind == sumi_proto::window::BUTTON)?;
-            Some(self.look(x, y))
+            // A release still ends what was pressed.
+            Some(if e.value != 0 && self.under_strip((x, y)) {
+                seen::Seen::nothing((x, y))
+            } else {
+                self.look(x, y)
+            })
         };
         seen::Look {
             seen: events.iter().map(look).collect(),
@@ -1981,6 +1989,9 @@ impl Scene {
         const WHEEL_LINES: i32 = 3;
         let mut edits = edits.into_iter().peekable();
         let mut last_press = LastPress::default();
+        // The last press was a copy or a cut, and its proof can still come.
+        let mut copies = false;
+        let now = events.last().map_or(0, |e| e.time_ns);
         for (i, e) in events.into_iter().enumerate() {
             let edit = edits.next_if(|edit| usize::from(edit.index) == i);
             // A release only ends what was pressed before.
@@ -2002,9 +2013,14 @@ impl Scene {
                     left_out: false,
                     asks: !in_menu && !unproven,
                 };
+                // Its proof is for this press now.
+                if std::mem::take(&mut copies) {
+                    self.copy_lost(e.time_ns)
+                }
                 if unproven && !in_menu {
                     self.paste_lost()
                 }
+                copies = !in_menu && clipboard::copies(&e)
             }
             if e.ends_composition() {
                 self.accent = None
@@ -2017,6 +2033,9 @@ impl Scene {
                 };
                 self.own_edit(owner, edit)
             });
+            if e.kind == BUTTON && press && e.position.is_some_and(|at| self.under_strip(at)) {
+                self.strip_clicked(e.time_ns)
+            }
             if dropped {
                 last_press.left_out |= is_press(&e);
                 continue;
@@ -2073,6 +2092,10 @@ impl Scene {
                 (MOTION, Some((x, y))) => self.motion(x, y),
                 _ => (),
             }
+        }
+        // This window has no clipboard.
+        if copies && proven.is_none() {
+            self.copy_lost(now)
         }
         Ok(last_press)
     }

@@ -6,7 +6,7 @@
 //! A request that input makes waits for the proof of that input's press. Any other request is
 //! dropped: a job that ends must not open a window with a press that was for something else.
 //!
-//! A press that did nothing behind a lost paste (`Lost`) proves nothing here either. The desktop would
+//! A press that did nothing behind a lost paste (`Scene::lost`) proves nothing here either. The desktop would
 //! take its proof, and then something else could open a window with it.
 use super::{
     clipboard::{Left, Turn},

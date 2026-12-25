@@ -210,7 +210,7 @@ fn in_a_window_without_a_clipboard_a_return_behind_a_paste_does_nothing() {
     }
 }
 
-/// Whether the person can know that a paste got no text. This is written without `Lost`.
+/// Whether the person can know that a paste got no text. This is written without `Scene::lost`.
 #[derive(Default)]
 struct Known {
     /// A paste was pressed, and what becomes of it is open.

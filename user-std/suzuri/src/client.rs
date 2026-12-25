@@ -30,7 +30,7 @@ use suzuri::{
     Pane, Shortcut,
     drag::Drag,
     outbox::Outbox,
-    requests::{Request, Requests, Takes},
+    requests::{Request, Requests, Takes, loses_copy},
 };
 mod loan;
 const WINDOW: u64 = 1;
@@ -182,11 +182,20 @@ impl Clipboard {
             }
             Some(Shortcut::Copy) => match p.selected(&tty.term) {
                 Some(text) => self.ask(Purpose::Copy, g, Some(text)),
-                None => Ok(()),
+                None => {
+                    self.requests.nothing_copied(clock_get());
+                    Ok(())
+                }
             },
             Some(Shortcut::Middle) if self.primary => self.ask(Purpose::Primary, g, None),
             Some(Shortcut::Paste) => self.ask(Purpose::Paste, g, None),
             _ => Ok(()),
+        }
+    }
+    /// No proof comes for the last press any more.
+    fn unproved(&mut self) {
+        if self.action.take() == Some(Shortcut::Copy) {
+            self.requests.nothing_copied(clock_get())
         }
     }
     fn ask(&mut self, purpose: Purpose, g: Gesture, text: Option<String>) -> Result<(), Error> {
@@ -247,7 +256,7 @@ impl Clipboard {
                 self.answer(text.map_or(Denied, |s| Data(id, s)), Denied)?
             }
             Offered(_) => {
-                self.requests.answered();
+                self.requests.copied();
                 self.offer = self.proposed.take()
             }
             Insert(id, s) => {
@@ -263,15 +272,13 @@ impl Clipboard {
                     } else {
                         self.insert(&s, p, tty)
                     };
-                if wanted && !taken {
-                    self.requests.lost(clock_get())
+                if wanted {
+                    self.requests.took(taken, clock_get())
                 }
                 self.answer(if taken { Accepted(id) } else { Cancelled }, Cancelled)?
             }
             Cancelled | Denied => {
-                if self.requests.answered() {
-                    self.requests.lost(clock_get())
-                }
+                self.requests.refused(clock_get());
                 self.proposed = None
             }
             _ => return Err(Error::Invalid),
@@ -287,10 +294,9 @@ impl Clipboard {
         pane: &mut Pane,
         tty: &mut Tty,
     ) -> Result<(), Error> {
-        if let Some(text) = self.requests.kept()
-            && !self.insert(&text, pane, tty)
-        {
-            self.requests.lost(clock_get())
+        if let Some(text) = self.requests.kept() {
+            let taken = self.insert(&text, pane, tty);
+            self.requests.took(taken, clock_get())
         }
         loop {
             let now = clock_get();
@@ -322,10 +328,13 @@ impl Clipboard {
             Input::Gesture(g) => return self.gesture(g, pane, tty),
             Input::Batch(b) => (b.events, b.edits),
         };
+        self.unproved();
         if loans.active() {
             loans.input(&events, tty, pane);
-            self.action = None;
             return Ok(());
+        }
+        if loses_copy(&events) {
+            self.requests.nothing_copied(clock_get())
         }
         for k in &mut events {
             if let Some((x, y)) = &mut k.position {
@@ -437,7 +446,7 @@ pub fn run() -> Result<(), Error> {
                     clip.requests.leave(clock_get());
                     clip.drain(scale, &mut loans, &mut pane, &mut tty)?;
                     focus = f.focused.then_some(f.epoch);
-                    clip.action = None;
+                    clip.unproved();
                     clip.cancel_drag()?;
                     pane.preview(false);
                     pane.clear();
@@ -458,13 +467,18 @@ pub fn run() -> Result<(), Error> {
                 Event::Ordered(b) => clip.requests.window(Input::Batch(b), takes),
                 Event::Gesture(g) => clip.requests.window(Input::Gesture(g), takes),
                 Event::FrameDone(d) => {
+                    clip.requests.strip.ended(true, clock_get());
                     loans.shown(d.commit, &mut tty, &mut pane);
                     if !visible {
                         app.opened();
                         visible = true
                     }
                 }
-                Event::Redraw | Event::Discarded(_) => pane.invalidate(),
+                Event::Redraw => pane.invalidate(),
+                Event::Discarded(_) => {
+                    clip.requests.strip.ended(false, clock_get());
+                    pane.invalidate()
+                }
                 Event::Close => app.close(),
                 _ => (),
             }
@@ -550,16 +564,22 @@ pub fn run() -> Result<(), Error> {
             }
             next = deadline_after(BLINK);
         }
+        clip.requests.tick(clock_get());
+        pane.say(clip.requests.says(), clip.requests.strip.changed());
         if pane.needs_frame(&mut tty.term)
             && let Some(serial) = serial
             && win.prepare_single(serial).map_err(bad)?
             && let Some(mut frame) = win.frame()
         {
-            if !loans.draw(frame.pixels(), &pane)? {
+            let lent = loans.draw(frame.pixels(), &pane)?;
+            if !lent {
                 pane.paint(&tty.term, frame.pixels()).map_err(bad)?;
             }
+            pane.paint_strip(&tty.term, lent, frame.pixels())
+                .map_err(bad)?;
             if let Some(id) = frame.offer().map_err(bad)? {
                 loans.submitted(id);
+                clip.requests.strip.sent(None)
             }
             // If the picture was refused, `Redraw` comes when it can go.
             pane.committed();
@@ -582,6 +602,7 @@ pub fn run() -> Result<(), Error> {
             .unwrap_or(next)
             .min(next)
             .min(clip.requests.deadline())
+            .min(clip.requests.strip_ends())
             .min(clip.out.deadline());
         let Some(packet) = win.wait_port(port, until)? else {
             continue;

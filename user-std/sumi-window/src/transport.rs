@@ -992,7 +992,7 @@ impl Window {
             let until = self.retry.bound(deadline);
             match self.receive(None, until) {
                 Ok(_) => (),
-                Err(TIMED_OUT) if until < deadline => (),
+                Err(TIMED_OUT) => (),
                 Err(e) => {
                     self.live = false;
                     return Err(e);
@@ -1016,6 +1016,10 @@ impl Window {
     }
     pub fn poll(&mut self) -> Result<Option<Event>> {
         self.event(0)
+    }
+    /// `None`: the time is up, or a picture can be tried again before that.
+    pub fn wait_until(&mut self, deadline: u64) -> Result<Option<Event>> {
+        self.event(deadline)
     }
     pub fn wait(&mut self) -> Result<Event> {
         loop {

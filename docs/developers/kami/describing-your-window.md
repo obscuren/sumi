@@ -94,6 +94,9 @@ three numbers in `Surface` say which window is meant. In a test any numbers but 
   view is not given.
 - What cannot be used now, because a [`Dialog`](clicks-and-keys.md#ask-in-a-dialog) is open: all
   behind it is `disabled`.
+- That a copy or a paste came to nothing, as long as Kami [says so over your
+  window](clicks-and-keys.md#what-kami-drops). It is a text with the value `warning`. It is there also if
+  that was in a password field or a private part.
 
 So give each field, list, table, drawing, progress and `Paragraph` a `.label(...)`. For a reader the
 text beside a field is just another text. The label of a `Paragraph` is only for a reader, and is not

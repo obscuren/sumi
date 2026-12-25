@@ -78,6 +78,19 @@ pub(crate) struct Seen {
     pub bar: Option<Element>,
 }
 impl Seen {
+    /// Something of Kami's own was there, over whatever the window has at that point.
+    #[cfg(any(test, target_os = "sumi"))]
+    pub fn nothing(at: (i32, i32)) -> Self {
+        Self {
+            at,
+            menu: None,
+            on: None,
+            within: (0, 0),
+            spot: None,
+            place: None,
+            bar: None,
+        }
+    }
     pub fn is_on(&self, element: &Element) -> bool {
         self.on.as_ref().is_some_and(|on| on.id == element.id)
     }

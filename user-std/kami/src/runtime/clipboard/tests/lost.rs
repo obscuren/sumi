@@ -125,7 +125,7 @@ fn a_paste_that_is_never_asked_for_is_lost_too() {
             r.key(RETURN, 0)
         },
         |r| {
-            r.clip.lost(&mut r.scene);
+            r.clip.lost(&mut r.scene, r.now);
             r.desktop(PASTE);
             r.key(RETURN, 0)
         },

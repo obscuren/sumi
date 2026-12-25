@@ -1318,6 +1318,16 @@ What is around a private part still shows signs of it. These are known:
 - Shared state. An element outside that shares its state with a private
   one, such as a radio button of the same group, changes with it, and that
   raises the revision.
+- The strip about a lost copy or paste (D7s). It is told also if that was in a
+  private part or a password field, and which of the two it was. It goes early
+  when a later copy or paste of that kind goes through, and that raises the
+  revision, so a reader learns that this one worked. Nothing of the text is told.
+  Its place is told too, and that tells of what has the focus, also in a private
+  part, or of a dialog or a menu. At the top edge it says that one of these is near
+  the bottom edge. If it is only as high as its first sentence, they are near both
+  edges. If there is no place for the strip any more, such as when Tab moves the
+  focus to an element that reaches both edges, it is not told, and that raises the
+  revision too. No key takes it away as such.
 
 Of what is scrolled out of sight the content of a text, the text of a field
 and the values in a drawing are replaced by their length. Of a field that
@@ -1348,6 +1358,12 @@ does not count. A focus on a button or on something hidden does not count.
 A selection in a private part or a password field is never the subject,
 also if the app names it. A subject whose element is not given is allowed
 only in a description that is cut short.
+
+The strip about a lost copy or paste is told as a text with the value
+"warning", always with all its words, right behind the root. It is Kami's, but a
+reader cannot tell it from a text of the app. It is not told if the root itself is
+private, or if there is no place for it in the window. It raises the revision when
+it comes and when it goes.
 
 The revision counts content, the order of elements, of the parts of a
 drawing and of the items that the app names as selected, the selection with
@@ -2115,6 +2131,46 @@ changed meanwhile and the window was built anew. Anything else, such as a
 `Drawing` or a `Table`, then takes nothing, as nothing says whether it still
 shows the same document.
 
+*The person is told* when a copy, a cut or a paste came to nothing, on a strip over
+the window, in all windows of a Kami app and in Suzuri. It never says why, nor what
+text or which program it was about. In Kami a lost paste says "Nothing was pasted.
+Press Super+V again.", in Suzuri "Nothing was pasted." and, only if something was
+left out, "What you typed right after it was left out." That second sentence can
+come while the first is there. A copy or a cut says "Nothing was copied.", in
+Suzuri also if nothing was selected. Three cases are not told: a copy that the
+desktop never answers, a cut whose text can be on the clipboard although it stays
+in the window, and a copy while keys still do nothing behind a lost paste, as the
+strip gives the reason for that. A copy that is lost later takes the place of what
+is said of the paste.
+
+The strip stays for 2 seconds (`TELL_NS`) from the picture that first shows it. A
+new loss, also of the same kind, and the second sentence in Suzuri begin this anew
+with another picture. Keys do not take it away. It goes at once when a later copy
+or paste of its kind goes through, and in Kami at a click on it. The picture with
+the strip is also the one from which the 500 ms of a lost paste count in Kami. In
+Suzuri the strip stays as long as keys are left out. There the 500 ms count from
+the loss, as above, and not from the strip.
+
+It moves nothing in the window. It is at the bottom edge, or at the top edge if it
+would cover the element with the focus, an open dialog, an open menu, or in Suzuri
+the cursor. If the whole text has no place that is free, it says the first sentence
+alone. If that has none either, there is no strip in Kami, and in Suzuri it covers
+the cursor. **So one kind of window does not tell the person:** one in which these
+reach both edges, such as a list, a table or a `Drawing` that has the focus and
+fills the window. The whole element counts, as Kami does not know where the caret of
+a `Drawing` is. The 500 ms begin with the next picture there.
+
+What is under the strip cannot be seen. So in Kami a press where the picture on the
+screen has it is for nothing below, also if the strip was taken away since. In
+Suzuri a press of the mouse acts below the strip: it begins a selection there, or
+pastes with the middle button, which goes to the program wherever it is pressed.
+
+No app can switch the strip off or write in it. A Kami app draws its own window, so
+it can draw something that looks the same. In Suzuri no program in the terminal sees
+it, and a selection does not take it. It covers the margin around the text too,
+where such a program cannot write. Only one that has borrowed the whole screen can
+draw there, and the strip is over its picture as well.
+
 As long as the window is open, no key or click that waits is dropped, except in
 Suzuri the keys behind a paste that got no text, and in Kami those behind such a paste
 that do not only type, those that find a newer `Dialog` at their turn (D7p), and those
@@ -2129,10 +2185,13 @@ user-std/sumi-window/src/hold.rs; `Requests` user-std/suzuri/src/requests.rs,
 `Pane` lib.rs beside it, whose place is in user-std/sumi-term/src/screen/select.rs;
 `Outbox::takes_input` user-std/windowd/src/outbox.rs; in Kami `Clipboard`
 user-std/kami/src/runtime/clipboard.rs, and `Responder`, `TextOwner`,
-`Scene::own_edit`, `Scene::keep_accent`, `Scene::dispatch`, `Lost` and
+`Scene::own_edit`, `Scene::keep_accent`, `Scene::dispatch`, `Scene::held_back` and
 `Scene::only_types` runtime/lost.rs beside it, and the broker's
 `wait`, `turn` and `event` user-std/kami/src/runtime.rs, and `draw` runtime/draw.rs
-beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
+beside it, which asks for the text; the strip in `Strip`
+user-std/sumi-window/src/strip.rs, `Scene::copy_lost` and `Scene::lay_strip`
+runtime/strip.rs beside it, and `Requests::says` user-std/suzuri/src/requests.rs and
+`Pane::paint_strip` strip.rs beside it; `may_ask` user-std/windowd/src/keyboard.rs;
 `unaccented` crates/sumi-proto/src/window.rs. See
 [rows and clicks](internals/kami/rows-and-clicks.md#input-that-waits-for-the-clipboard).
 *Checked by:* in `suzuri` `tests/selection.rs`, with
@@ -2174,6 +2233,16 @@ beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
 `a_log_out_that_goes_through_runs_nothing_of_what_waited`,
 `before_a_log_out_a_new_focus_ends_a_request_that_was_not_sent`,
 `a_borrower_of_the_screen_gets_what_waited_in_few_messages`,
+`a_lost_paste_is_told_for_two_seconds_and_as_long_as_keys_are_left_out`,
+`the_time_to_read_begins_when_it_is_on_the_screen`,
+`a_copy_that_the_desktop_has_not_got_is_told`,
+`what_went_through_is_not_called_nothing`,
+`it_has_its_whole_text_or_loses_the_last_sentence`,
+`it_reaches_the_edges_of_the_window_where_no_program_can_write`,
+`it_is_not_over_the_cursor`, `it_is_no_text_of_the_terminal`,
+`it_tells_of_what_was_typed_only_if_that_was_left_out`,
+`a_second_loss_is_told_in_a_picture_of_its_own`,
+`a_copy_that_is_lost_later_takes_the_place_of_the_paste`,
 `the_loop_takes_the_steps_of_the_rig`, which only reads the text of the code,
 `a_key_that_is_read_before_the_loop_goes_on_is_behind_the_lost_paste`,
 `a_paste_that_is_read_before_the_loop_stops_is_lost_too`,
@@ -2232,8 +2301,25 @@ beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
 `an_app_that_is_ready_to_end_gets_no_input`,
 `a_job_that_ends_meanwhile_is_shown_and_costs_no_text`,
 `a_drawing_takes_no_text_after_a_new_window`,
-`nothing_is_asked_without_a_press_of_its_own` and
-`a_slow_desktop_does_the_same_as_a_quick_one`; in `windowd`
+`nothing_is_asked_without_a_press_of_its_own`,
+`a_slow_desktop_does_the_same_as_a_quick_one`,
+`it_stays_two_seconds_and_goes_with_a_picture_of_its_own`,
+`no_key_and_no_click_elsewhere_takes_it_away`,
+`a_click_on_it_takes_it_away_and_does_nothing_else`,
+`the_loops_wake_up_to_take_it_away`, which only reads the text of the code,
+`both_times_begin_when_it_is_on_the_screen`,
+`a_copy_that_put_nothing_on_the_clipboard_is_told`,
+`what_went_through_is_not_called_nothing`,
+`a_lost_copy_does_not_hide_a_lost_paste`,
+`another_window_of_the_app_says_it_too`,
+`it_is_whole_or_loses_its_last_sentence_at_any_size`,
+`it_covers_no_field_with_the_caret_if_there_is_another_place`,
+`it_leaves_the_open_menu_in_sight`,
+`it_leaves_the_dialog_and_what_has_the_focus_in_sight`, `no_key_changes_it`,
+`a_press_on_it_is_for_nothing_below`,
+`a_press_where_it_is_still_seen_is_for_nothing_below` and
+`a_release_on_it_ends_what_was_pressed_before`; in `sumi-window` the tests of
+strip.rs; in `windowd`
 `only_a_batch_with_text_goes_with_it`, which reads the text of the client too,
 `a_window_without_the_focus_can_only_ask_for_text` and
 `a_client_that_does_not_read_gets_the_start_of_a_cut_batch_and_nothing_after_a_gap`;
