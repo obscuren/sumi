@@ -1097,10 +1097,10 @@ room in this channel, so its own keys and the consoles work all the time.
 *Why:* Return after a gap runs a line whose middle is missing. `rm -r /tmp/a` can become
 `rm -r /`. A person who has paused can look at the line first.
 
-*Limit:* this is the way from `dispd` to `windowd` and to the consoles. `windowd` has a
-queue of its own to each program, and after that was full the next key counts at once. It
-counts at once too if the keyboard loses keys and something covers the screen before
-`dispd` hears of it, and if a borrower ends in the middle of a line, also if keys still waited
+*Limit:* this is the way from `dispd` to `windowd` and to the consoles. What `windowd`
+itself loses has a pause of its own by the same rule (D7e). The next key counts at once if
+the keyboard loses keys and something covers the screen before `dispd` hears of it, and if a
+borrower ends in the middle of a line, also if keys still waited
 for it: `dispd` cannot tell that from a program that the person ended. A Shift, Ctrl, Alt or
 Super key that hangs after a loss keeps the screen silent until it is let go or pressed again.
 `dispd`'s own keys still work.
@@ -1122,7 +1122,8 @@ opened again, the next click of that button is lost.
 `retire_desktop` in `user-std/dispd/src/state/desktop.rs`; `State::input` and `State::switch` in
 `user-std/dispd/src/state.rs`; `prompt_gone`, `cancel_review`, `interrupt_form` and
 `login_reply` in `state/prompt.rs`, `state/consent.rs` and `state/greeter.rs`;
-`Outbox::deliver`, `Outbox::empty` and `Owed::empty_room` in `user-std/dispd/src/outbox.rs`;
+`Outbox::deliver`, `Outbox::empty`, `Outbox::carry_out` and `Owed::empty_room` in
+`user-std/dispd/src/outbox.rs`;
 `Presentation::flush_ready`, `blocked_since` and `BLOCKED_NS` in `user-std/dispd/src/seat.rs`;
 `Display::retry` and `Display::input` in `user-std/dispd/src/program/devices.rs`.
 
@@ -1354,43 +1355,127 @@ on withdrawal without losing independent geometry access. A granted
 rectangle operation conveys neither close nor termination. One shared
 copy pool bounds simultaneous candidates while retaining the last image.
 
-Keys pressed after the keyboard chose another window wait for that window: at
-most 64, and at most 2 seconds from the choice. They go only to that window,
-once it has the focus and a frame shows it. The person's last choice wins. A
-button press, the start of the launcher or a shortcut that picks a window or a
-desktop drops the waiting keys, and the switcher's answer to the older choice
-is refused. A shortcut that leaves in front the very window the keys wait for
-changes nothing, and neither do shortcuts that pick no window or desktop, those
-of extensions among them. Completing another Super+Tab drops them as well, and
-later keys wait for its own answer. The 65th key drops all of them. So do a
-refused switch, the end of the switcher before it answered, the loss of the
-window or of its focus, and a new seat epoch.
+**Who gets the keys.** They go to another window in three ways.
 
-The same rules hold after the person closed the window in front with the keyboard:
-with Close or Detach in the window menu, or Escape in a popup. Only keys pressed
-after that window is gone wait, for the window that then has the focus. It is gone
-from the moment windowd lets its client go, before the log says so. If the client
-goes because it does not read its messages, the next keys can still be lost. While
-it is there, it gets its keys as before. The close counts for 2 seconds from its
-key, and those are also the 2 seconds of the wait. While the window is still
-there, the next press of a key or a button ends the close, as do the loss of the
-focus, the start of the launcher and a new seat epoch. So a program that asks
-first, or that refuses and goes later, leaves the next window nothing. The window
-must go because its program gives it back, or because windowd detaches it. If the
-program crashes, only exits, breaks a rule or is ended, the next window gets no
-keys, also right after the close key. The same holds for a window that goes by
-itself, or that was closed with the pointer or by another program. One case
-`windowd` cannot tell from a close: a program that ignores the close, and then
-gives its window back for another reason within the 2 seconds, with no press in
-between.
+- **The person chose it:** with the switcher, a shortcut, a click on the bar, the menu of a
+  window, the button in its title, or Super+Space (below). The keys from that moment on wait
+  for this window. After a click on the bar that is the click, and not when the bar acts on it.
+- **It belongs to the program that has the keys already:** its dialog, its menu, or another
+  window of the same process. That program could read the whole line anyway, so no pause follows.
+- **Everything else:** another program opens a window or brings one forward, or the window in
+  front goes. It does not matter why it goes: the person closed it, its program did, or
+  `windowd` took it away. Then the pause (below) begins, counted from the last key. So who has
+  typed nothing for 500 ms notices nothing, and nobody types the end of a line into another
+  program.
+
+A window of another program that opens by itself has the keys from its first frame on. Until
+then the window has them that had them before, as that is the one the person sees. If nobody
+had them, or if the new window is of the same program, they are with it at once, but what is
+typed before its first frame is dropped, and the pause follows. A client hears
+`Focus(true)` only when a frame has shown its window, and before the `FrameDone` of that frame.
+So the first `Focus` always says false, and a client has to draw without waiting for the keys.
+`Activity` names a new window after that `FrameDone`. The launcher and the sheet hear it when
+they come.
+
+If several open by themselves, each one waits for its own first frame, whatever becomes of the
+others. Once a frame shows one that has not gone meanwhile, the keys do not stay with a window
+behind it. If a window closes while its only frame is on its way, that frame still shows it, and
+the window behind has the keys until the next frame. A program can do this again and again.
+
+`Focus` is about one window, and `Activity` about a program. While the next window of the same
+program waits for its first frame, `Focus` says false to the old one, as no key goes there. But
+`Activity` still names the old one until the new one has shown, and the program stays active. If
+the person chose the window of another program and no frame has shown that yet, `Activity` names
+none.
+
+No window that the person did not choose gets a key that was pressed before a frame showed that
+window in front. This also holds if `windowd` is behind and reads the key much later. What
+counts is when the frame was on the screen, and not when `windowd` heard of it. Such a key is
+dropped, and the pause follows.
+
+The launcher comes and goes without a pause only by the person: Super+Space or the bar opens it,
+and Escape, a click beside it or a choice in it closes it. It goes in the same turn. Keys that
+`windowd` reads before that, as it is behind, are dropped, and the pause follows. A launcher that
+goes by itself is a window like any other: its program ends, its 120 seconds are over, or another
+program's window takes the keys, and then it goes too. So is a sheet that has the keys.
+
+What a person starts needs no pause either, from the first frame on: an app from the launcher,
+the terminal of Super+Enter, and what Enter or a click starts in a menu of the bar or a click in
+the tray. From that key or click on nobody has the keys. The line is not for the window that is
+in front meanwhile, and `windowd` does not know which window will be the new one, so it does not
+keep them either. It takes the next window that shows for what was started, also if that is of
+another program. If the person types before that, this is lost, and the pause follows. As soon as
+the person has typed nothing for 500 ms, counted from the start or from the last key, the keys
+are for the window in front again. A click counts from when the button is let go. If the new
+window comes after the person has typed there, it is one that opens by itself. Another choice of
+the person ends all this at once.
+
+`windowd` cannot see what a row of the menu does. If the bar then brings, moves or closes a
+window, the row started nothing, and the keys wait for the window that is in front after that.
+Escape in the menu and a click beside it begin no pause.
+
+**Keys that wait.** At most 64 wait. The switcher has 2 seconds from the choice for its answer.
+Once the window is known, its keys can go nowhere else, and they wait for its picture until 10
+seconds after the choice. They go only to that window, once it has the focus, the frame on the
+screen shows it, and no frame that is still on its way hides it. That one can be older than the
+choice, as after a quick change to an empty desktop and back. The bar has 2 seconds from the
+click. If it does nothing by then, the keys are for the window that had them at the click, if
+the person had seen or chosen it and it still has them, and they wait for its picture like the
+others. The person's last choice wins. A button press, the start of the launcher or a shortcut
+that picks a window or a desktop drops the waiting keys, and the switcher's answer to the older
+choice is refused. A shortcut that leaves in front the very window the keys wait for changes
+nothing, and neither do shortcuts that pick no window or desktop, those of extensions among
+them. Completing another Super+Tab drops them as well, and later keys wait for its own answer.
+The 65th key drops all of them. So do the end of one of these times, a refused switch, the end
+of the switcher before it answered, the loss of the window or of its focus, and a new seat
+epoch. If the switcher answers after its 2 seconds, the keys from then on wait for the window
+again, after a pause. The last of several late answers counts. A key that was pressed within a
+wait and is read after its end is dropped too. It never goes to the window that is in front
+then.
 
 A window that no frame has shown does not hear of Close or Detach. But they end the
 wait: after two closes in a row, or a switch and a close, no waiting key goes to a
 window that the person sent away.
 
-A key that was pressed before the window went, and is read while keys wait, is
-dropped with them. If nothing waits, because the next window is partly in view or
-because the wait is over, such a key can still go to the next window.
+**Lost keys and the pause.** Keys are lost if a wait fails, if nobody has seen the window in
+front, if no window has the keys, if the desktop has shown nothing since a login or an unlock,
+if the launcher was called and does not show yet, if a letter ends the switcher before Super is
+up, if the sheet drops them (below), or if a program does not read its messages or has already
+given its window back. Repeats count too: after a held Backspace that is cut short, Return
+would run a line that is half erased. Shift, Super and the like are no loss when they are
+dropped alone, and neither are movements of the pointer.
+
+After that no press goes to a window, the launcher or the sheet until there was a pause: a
+press counts again if no key was pressed or repeated in the 500 ms before it, if the loss
+itself is as long ago, and if no other key is still down. `windowd` can be behind, so that the
+half second had passed before the keys were lost. Nobody could look at the line then. So Return
+cannot run a line whose beginning is missing.
+
+A pause in which no key was lost is only there for a line that was meant for the window before.
+So the person's own choice ends it at once, as they type for what they chose from then on: the
+switcher, a shortcut that picks a window or a desktop, a click on the bar, in its menu or in the
+tray, Super+Space, Super+Enter, or the hand that opens or closes the sheet (at that moment, not
+when it takes the edge). What a program brings ends no pause, and neither does a click on a
+window. A key that was pressed before the choice and is read after it is dropped, and the pause
+follows.
+
+Shortcuts of `windowd` work meanwhile, and count
+as pressed keys. Clicks go on. The log says `keys dropped` once in each pause, and neither which
+nor how many: that could be the length of a password. What the person's own next choice drops is
+no loss, and neither is what a new seat epoch drops: no pause follows, and no line. This is the
+rule of D7v, but `dispd` and `windowd` each have their own pause.
+
+A program that opens windows all the time cannot keep the keyboard for good, whether they are
+drawn or not. Only the person's keys and their loss make the pause longer. If `windowd` is not
+behind, a key that is pressed 500 ms after the last one, while the window in front is on the
+screen, always arrives. Without
+that window in front, the shortcuts, clicks, the lock and the consoles still work.
+
+*Limits:* who types on after closing a window, or while another one opens, loses what follows
+until the pause. A window that an application opens after a click in it, as a double click on a
+file does, is one that opens by itself. An ordinary key that hangs counts as down for 10 seconds
+from its press. A modifier that hangs counts until it is let go or pressed again: with it down,
+a letter would mean something else. After a loss the windows get no key until then.
 
 The switcher's answers carry no number and are counted. A choice without an
 answer after 2 seconds is forgotten at the next choice. An answer that comes
@@ -1412,8 +1497,12 @@ never both. Then `windowd` acts at the key itself. It opens a closed sheet, clos
 one, and brings the sheet forward if it is an ordinary window.
 
 - **The wait.** The sheet has the focus from the key on. Keys wait for the first picture that
-  its program makes after it was asked for a new one, at most 64 keys and at most 2 seconds.
-  After that they are dropped until the sheet shows. An older picture does not end the wait.
+  its program makes after it was asked for a new one, at most 64 keys. An older picture does
+  not end the wait. The keys have no time limit of their own: they wait until the sheet shows
+  or is given up (below). That time runs from when `windowd` opened the sheet, and not from the
+  key, as `windowd` can read that much later. The 65th key drops all of them, and those that
+  follow until the sheet shows. If the sheet is given up, they are lost. The pause above follows
+  in both cases.
 - **What ends it.** A click on a window, a shortcut that picks a window or a desktop, or an
   answer of the switcher is another choice. Escape closes the sheet while it waits. A window
   that opens by itself, or that its program brings forward, is no choice. It comes below the
@@ -1421,7 +1510,7 @@ one, and brings the sheet forward if it is an ordinary window.
   typed since.
 - **A press that is owed.** If nobody has the key, the press is kept for 10 seconds for the
   next program that binds it, sheet or launcher. Keys are dropped until Escape or another
-  choice, also when the 10 seconds are over.
+  choice, also when the 10 seconds are over. The pause follows here too.
 - **A program that hangs.** `windowd` asks for the new picture with a `Configure`. It has a new
   serial, and often the size that the program already has. A program has to draw at every
   `Configure`, also at an equal size. If no picture comes within 3 seconds, `windowd` takes the
@@ -1430,6 +1519,9 @@ one, and brings the sheet forward if it is an ordinary window.
   start again when it gets it back. They stand still while the sheet is closed. Pressing again
   gives no new time, so a program that hangs cannot stay because the person is impatient. Only
   one that was covered has at least a second when it shows again, as it could not draw before.
+  While something covers the whole sheet, its 3 seconds stand still too. The keys then wait for as
+  long as that lasts, without a limit. No shipped program takes the sheet yet, and this has to
+  change before one does.
 - **After the wait** the sheet is a window like others for a click. The person can choose
   another one and the sheet stays open. When it closes, by its key or by its program, the
   window that was in front before gets the keys, if the person chose nothing else. A window
@@ -1438,6 +1530,17 @@ one, and brings the sheet forward if it is an ordinary window.
   on a screen that is too low for both. Then Escape gives them back. All this is about a sheet
   that came by Super+Space or by the bar's button. If its program opened it by itself and then ends, the window behind
   has the keys at once.
+- **The edge.** Who drags a closed sheet open (D7t) opens it as with Super+Space: it has the
+  keys from the moment it opens, they wait for its picture in the same way, and the window from
+  before gets them back. This is so even if no program has bound the key. A drag alone moves
+  no keys as long as the sheet is not open. An open one keeps them until the hand lets go, also
+  at the very top. If it closes then, that is the same as the key that closes: the keys wait
+  until a frame shows the window from before. Both ways use the same two functions,
+  `person_opens` and `person_closes`. So an open launcher or switcher closes, and an answer of
+  the switcher that is still to come is refused, also if the person called it with the edge
+  in the hand. A mere click on the edge is no choice: an owed press stays owed, and the
+  switcher's answer counts. While the desktop slides, a picture counts as one of the sheet only
+  if a line of the sheet is in it.
 - **The bar's menu and a new terminal.** Both end the hold on the keys, as a window can come of
   them. If the person only looks at the menu, the window from before is still the next one.
 - **The lock.** `appd` tells `windowd` with `LOCKED` that the screen is locked. This counts only
@@ -1464,46 +1567,120 @@ nothing since those 16 messages can hear of its focus and of what covers it up t
 as long as there is a sheet. `windowd` cannot see whether a client has read its messages.
 
 *Why* — keys typed for one window can be a password. Those that waited reach the
-window that the person chose, or none. An answer that is taken for the next
-choice, as described above, is a known exception: the keys that wait then can reach the window of the older choice. After
-the wait, keys go to the window in front again, so that a switcher that does not
-answer cannot hold the keyboard.
+window that the person chose, or none. Those that came too late were not for the
+window that is in front, and what follows them is a line without its beginning. An
+answer that is taken for the next choice, as described above, is a known exception:
+the keys that wait then can reach the window of the older choice. After the wait, keys
+go to the window in front again, so that a switcher that does not answer cannot hold
+the keyboard.
 
 *Where (Super+Space):* `Hold`, `Desk::super_space`, `Desk::start_turn` and `Desk::lock_by` in
 `user-std/windowd/src/start.rs`; the picture and its time in `spaces/sheet.rs`; `Quiet` in
-`outbox.rs`. *Where (waiting keys):* `Kept`, `Choice`, `Closing`, `Gone`, `Desk::manage_by` and
-`Desk::retire_surface` in `user-std/windowd/src/kept.rs`; `Client::gone` in
+`outbox.rs`. *Where (who gets the keys):* `Desk::follow`, `Desk::settle_choice`,
+`Desk::keeps_keys`, `Desk::key_in_family` and `Desk::arrive` in `user-std/windowd/src/owner.rs`;
+`Stack::coming` in `layers.rs`; `Desk::focused` in `lib.rs`; `Live::tell_focus` in `client.rs`.
+*Where (waiting keys):* `Kept`, `Choice`, `Desk::manage_by` and `Desk::click_on_bar` in
+`user-std/windowd/src/kept.rs`; `Pause` in `user-std/windowd/src/pause.rs`; `lost_keys` in
 `user-std/windowd/src/client.rs`. *Where (covered windows):* `Desk::seat_input` and
 `Desk::detach_role` in `user-std/windowd/src/lib.rs`.
 
-*Checked by:* `no_key_crosses_a_lock_an_admin_box_or_a_session`,
+*Checked by:* for who gets the keys, in `tests/kept/late/owner.rs`,
+`a_window_that_opens_and_shows_between_two_keys_gets_nothing_of_the_line`,
+`a_change_long_after_the_last_key_begins_no_pause`,
+`a_window_that_nobody_has_seen_leaves_the_keys_where_they_are`,
+`the_desktop_in_front_picked_again_brings_no_keys_to_an_unseen_window`,
+`a_window_that_has_the_keys_back_at_once_hears_what_it_lost`,
+`a_program_hears_of_its_keys_before_the_first_of_them`,
+`a_window_that_nobody_has_seen_does_not_hear_that_it_has_the_keys`,
+`a_window_that_comes_before_a_refused_switch_is_not_what_was_chosen`,
+`while_a_window_waits_the_person_acts_on_the_one_in_view`,
+`windows_that_nobody_ever_sees_keep_no_key_from_the_person`,
+`a_line_that_began_in_a_window_does_not_end_in_the_next_one`,
+`a_dialog_and_its_own_window_share_a_line`,
+`a_letter_that_ends_the_switcher_does_not_let_the_rest_run`,
+`the_keys_after_a_click_on_the_bar_wait_for_what_the_bar_does`,
+`the_wait_after_a_click_on_the_bar_has_an_end`,
+`a_line_that_is_read_late_is_not_for_a_window_that_came_meanwhile`,
+`a_launcher_that_goes_by_itself_leaves_no_line_to_the_window_behind`,
+`a_dialog_that_nobody_saw_in_front_hands_no_keys_on`,
+`whoever_closes_the_launcher_types_on_at_once`,
+`the_app_of_the_launcher_takes_the_keys_from_its_first_frame_on`,
+`what_enter_starts_in_the_menu_of_the_bar_takes_the_keys_from_its_first_frame_on`,
+`a_new_terminal_takes_the_keys_from_its_first_frame_on`,
+`a_line_typed_after_a_start_is_for_the_new_window_or_for_nobody`,
+`half_a_second_after_a_start_the_keys_are_for_what_is_there`,
+`half_a_second_after_a_row_that_brings_nothing_the_keys_are_for_what_is_there`,
+`a_window_over_a_new_menu_of_the_bar_does_not_get_its_keys`,
+`a_choice_ends_a_pause_in_which_no_key_was_lost`,
+`a_key_from_before_the_choice_does_not_reach_what_was_chosen`,
+`what_a_program_brings_does_not_end_the_pause`,
+`a_choice_after_a_start_has_its_keys`, `escape_in_the_menu_of_the_bar_costs_no_pause`,
+`a_line_typed_after_a_click_that_starts_is_for_the_new_window_or_for_nobody`,
+`a_row_of_the_menu_that_starts_nothing_costs_nothing`,
+`a_click_beside_the_menu_of_the_bar_costs_no_pause`,
+`a_frame_from_before_a_choice_does_not_cost_its_keys`,
+`an_application_stays_active_while_its_own_next_window_is_awaited`,
+`a_click_on_a_window_in_view_gives_it_the_keys_at_once`,
+`no_change_of_windows_leaves_the_keyboard_dead`,
+`a_letter_that_hangs_does_not_silence_the_windows` and `lost_repeats_begin_a_pause`. For
+waiting and lost keys, in `tests/kept/late.rs`,
+`keys_wait_for_a_window_that_is_known_until_it_shows`,
+`a_window_without_a_picture_for_ten_seconds_gets_none_of_the_keys`,
+`an_answer_after_two_seconds_finds_no_keys`,
+`keys_that_are_read_too_late_never_reach_the_window_that_was_left`,
+`a_failed_switch_leaves_no_late_key_to_the_window_in_front`,
+`a_second_switch_that_fails_leaves_no_half_line_to_the_first_window`,
+`a_later_choice_that_is_read_late_has_its_keys`,
+`the_last_of_two_late_answers_says_where_the_keys_go`,
+`a_late_answer_takes_no_key_from_before_it`,
+`a_late_answer_does_not_take_the_end_of_a_line`,
+`a_line_that_lost_its_beginning_is_not_run`,
+`a_pause_from_before_the_loss_does_not_count`,
+`a_line_typed_for_nobody_does_not_end_in_a_window`,
+`a_line_that_begins_before_the_first_frame_is_not_run`, `a_modifier_alone_is_no_loss`,
+`a_program_that_opens_windows_all_the_time_cannot_keep_the_keyboard`,
+`a_window_waits_for_its_own_frame_whatever_becomes_of_a_later_one`,
+`a_program_that_opens_and_closes_windows_leaves_no_keys_behind_the_front`,
+`a_launcher_that_never_comes_leaves_no_keys_behind_the_front`,
+`windows_that_nobody_has_seen_take_no_keys`,
+`text_for_a_launcher_that_does_not_show_yet_is_lost_whole`,
+`keys_wait_for_a_covered_window_that_was_chosen_with_the_mouse`,
+`the_pause_holds_for_repeats_and_for_keys_that_are_down`,
+`another_choice_drops_the_keys_without_a_pause`, `a_shortcut_works_in_the_pause`,
+`a_new_epoch_ends_the_pause_and_the_line_is_still_written`,
+`keys_that_a_client_lost_are_followed_by_a_pause`,
+`the_loop_and_the_client_tell_of_keys` (it reads the text of files that are built only
+for Sumi) and the random walk `no_line_loses_its_middle_whatever_comes_late`, which knows only
+what the person saw and did, starts among it that are slow, fail or are overtaken by the window of
+another program. The tests in `pause.rs`. In a guest,
+`cargo xtask desktop --terminal` types a line right after `exit`: the terminal behind does not
+run it, the log says `keys dropped`, and after a pause the next line runs whole. In
+`tests/kept.rs`,
+`no_key_crosses_a_lock_an_admin_box_or_a_session`,
 `keys_after_super_tab_reach_the_new_window_once_and_in_order`,
+`keys_wait_two_seconds_for_the_answer_and_ten_for_the_picture`,
+`a_bar_that_acts_late_does_not_take_the_keys_of_a_later_choice`,
 `a_click_after_the_choice_takes_the_keys`,
 `text_for_the_launcher_never_reaches_a_window`,
 `an_answer_from_before_a_new_epoch_is_not_for_a_later_choice`,
-`keys_right_after_a_close_by_keyboard_reach_the_window_behind_in_order`,
-`keys_for_the_closing_window_never_reach_the_next_one`,
-`a_crash_right_after_the_close_key_is_no_close`,
-`a_dialog_and_its_window_each_go_for_their_own_reason`,
-`keys_from_the_moment_the_window_goes_wait`,
-`the_hub_tells_why_a_surface_goes` (it reads the text of files that are built only
-for Sumi), `a_window_closed_before_it_is_seen_gets_no_waiting_keys`,
-`a_window_that_goes_by_itself_leaves_no_keys_for_the_next_one`,
-`a_new_epoch_ends_a_close_and_its_keys`,
-`a_close_counts_for_two_seconds_until_the_next_press`,
-`a_close_that_the_window_never_heard_of_does_not_count`,
-`a_close_with_the_pointer_keeps_nothing`,
+`the_keys_after_a_close_wait_for_no_window`,
+`a_close_leaves_the_keys_of_an_open_choice_alone`,
+`a_window_sent_away_before_it_is_seen_gets_no_waiting_keys`,
+`a_window_that_closes_by_itself_leaves_its_neighbour_no_keys`,
+`the_hub_takes_the_time_before_it_tells_of_a_retired_client` (it reads text too),
 `a_late_frame_leaves_no_key_down_in_the_window_it_covers`,
 `a_late_frame_over_its_source_ends_a_drag_without_a_drop`,
-`a_late_frame_frees_the_pointer_of_the_window_it_covers`,
-`the_window_behind_a_closed_launcher_gets_none_of_its_input`,
-`repeat_cannot_cross_a_temporary_desktop_switch`,
+`a_late_frame_frees_the_pointer_of_the_window_it_covers` and
+`the_window_behind_a_closed_launcher_gets_none_of_its_input`. No boot has checked these yet.
+Also `repeat_cannot_cross_a_temporary_desktop_switch`,
 `gesture_rejects_reuse_expiry_repeat_other_connection_and_old_focus`,
 `filtered_revisions_do_not_reveal_title_or_pid_changes`,
 `tiler_is_bound_to_operation_session_and_target`,
 `two_children_can_progress_while_a_full_root_is_copying`,
 `consoles_fit_the_memory`, and the F6 extension and policy boots. For Super+Space, in
 `tests/room/start.rs`, `letters_after_the_key_wait_for_the_sheet`,
+`a_letter_waits_for_the_sheet_however_late_the_press_is_read`,
+`a_sheet_that_waits_for_its_frame_leaves_what_is_down_where_it_is`,
 `no_key_reaches_the_window_below`, `an_old_picture_does_not_end_the_wait`,
 `no_picture_in_3_s_is_a_failure`, `a_prompt_during_the_wait_is_no_failure`,
 `the_owed_press_shows_the_launcher`, `super_space_without_a_starter_reaches_no_window`,
@@ -1513,7 +1690,13 @@ for Sumi), `a_window_closed_before_it_is_seen_gets_no_waiting_keys`,
 `a_letter_in_the_same_batch_reaches_who_has_the_keys_now`,
 `without_a_sheet_nothing_waits_for_a_word`, `the_lock_ends_the_wait_and_the_owed_press`,
 `lock_closes_it`, `who_may_say_that_the_screen_is_locked`,
-`a_form_that_keeps_the_keys_hears_what_it_lost` and the random walk
+`a_form_that_keeps_the_keys_hears_what_it_lost`,
+`after_what_the_sheet_dropped_nothing_counts_before_a_pause`,
+`a_sheet_that_goes_by_itself_leaves_no_line_to_the_window_behind`,
+`super_space_right_after_the_sheet_has_closed_has_its_letters`,
+`keys_after_a_click_on_the_bar_reach_the_sheet_and_the_menu`,
+`the_bar_gives_the_keys_of_the_sheet_no_time_limit`,
+`escape_after_a_choice_without_an_answer` and the random walk
 `no_key_after_super_space_reaches_a_window_that_was_not_chosen`. In `outbox.rs`,
 `a_program_that_stops_for_a_moment_outlives_an_impatient_person`. On 25 December 2026
 `desktop --headless` passed on x86 and ARM with steps for a part of it: a sheet that drew nothing
@@ -1557,13 +1740,36 @@ unless it was lower before. The bar stays where it is.
   as a window is kept while it is a sheet, and is what `appd` can save. When its program ends, the
   room is given back in the same turn. While a fullscreen window is behind it, it gets its
   height but no window makes room. Super+Space opens and closes it (D7e).
+- **The slide is only a view.** When the room of a drawn sheet changes, the desktop slides for
+  0.3 seconds. The places, the keys and the sheet are in their last state from the start, and
+  each program hears of one size, its last. Only what is painted, and where a click lands, goes
+  by the edge as it is shown (`Desk::view`). On the way a window's picture is cut off or has an
+  empty part, and is never stretched. So a slide holds up nothing. The lock, another console, a
+  question of the system, a window that fills the screen and the end of the program each leave
+  the last state at once. A press on a frame ends the slide too, and the pointer goes with the
+  frame. Over a fullscreen window nothing makes room, so a frame that is held already stays in the
+  hand while the sheet slides. A press on a sheet that is on its way out reaches nobody. Behind a
+  question of the system `windowd` cannot paint, so the frozen picture can show a slide that was
+  cut short.
+- **The edge in the hand.** The person can drag the upper edge of the desktop. It is taken in the
+  lowest 14 lines of the open sheet, or in the first 14 lines of the empty desktop if a drawn
+  sheet is closed, and only in 4 lines over a maximised window. Nowhere else, and not while the
+  screen is locked, a menu, the launcher or the switcher is open or a program has the pointer. The
+  view follows the hand. The windows and the sheet get a size at most every 16 ms, and always the
+  last one. Let go above line 34 the sheet closes, above 170 it is the runner, and else it is a
+  conversation of that height. A question of the system or another console lets go where the hand
+  is, so above line 34 it closes the sheet. If the room gets smaller in a drag, because the bar
+  comes back, the edge goes up with it. A program cannot take the edge out of the hand: what it
+  asks for in a drag changes no height. Only the person's drag is no slide, so it works without
+  motion too.
 
 *Why:* Many small corrections would leave each window a little off after a day. A window that
 came back wrong would look like a window that the person had moved.
 
 *Where:* `Room` in `user-std/windowd/src/policy.rs`; `user-std/windowd/src/spaces/room.rs`;
 `reserve_top` and `make_room` in `spaces/manage.rs`; `Grab::route` in `interaction.rs`; the
-sheet in `spaces/sheet.rs`, `order_roles` in `layers.rs`.
+sheet in `spaces/sheet.rs`, `order_roles` in `layers.rs`; the slide and the drag in `slide.rs`,
+and what they show in `spaces/view.rs`.
 
 *Checked by:* windowd's host tests in `tests/room.rs` and `policy/tests.rs`, among them
 `ten_openings_change_nothing`, `a_walk_with_room_ends_like_the_same_walk_without`,
@@ -1572,13 +1778,31 @@ sheet in `spaces/sheet.rs`, `order_roles` in `layers.rs`.
 `without_room_all_is_as_it_was`. For the sheet, in `tests/room/sheet.rs`,
 `it_comes_down_and_the_windows_make_room`, `it_turns_into_a_window_and_back`,
 `a_closed_sheet_never_has_the_keys`, `a_child_that_is_drawn_too_late_waits_or_goes` and
-`the_room_goes_when_the_owner_dies`. The lines in
+`the_room_goes_when_the_owner_dies`. For the slide and the drag, in `tests/room/start/slide.rs`,
+`an_app_gets_one_size_per_slide`, `a_slide_holds_up_nothing`,
+`a_click_during_the_slide_hits_what_is_shown`, `a_drag_ends_at_one_of_three_positions` and
+`damage_covers_every_frame_that_moved`, `a_chooser_keeps_the_edge_from_the_hand`,
+`what_ends_a_drag_at_the_top_closes_the_sheet`, and `every_window_is_where_the_person_left_it`,
+a random walk. Who has the keys on the way is in `whose_the_keys_are_on_the_way`,
+`whose_the_keys_are_after_something_else_on_the_screen` and `a_frame_on_its_way_during_a_slide`.
+`the_hand_ends_what_was_begun_before`, `the_hand_closes_the_launcher`,
+`a_click_on_the_edge_chooses_nothing` and `a_drag_open_and_shut_chooses_nothing` are about what
+the hand ends, and `what_takes_the_edge_from_the_hand_is_no_choice` is about who else can end a
+drag. On 25 December 2026 boots on emulated x86 and ARM ran ten slides and four drags with two
+windows, each at 1280x800 and 1920x1200. The letters that the check types during a
+slide and in a drag reached the sheet in all four. A slide took 4 to 6 frames at 1280x800 and 3 at
+1920x1200 (docs/graphics-validation.md). `a_frame_stays_in_the_hand_while_the_desktop_slides`,
+`a_window_that_makes_no_room_stays_where_it_is` and
+`nothing_is_left_behind_after_slides_and_drags` are about the view and the hand. That the hand
+chooses, and when, is in `the_hand_ends_a_pause_in_which_no_key_was_lost`,
+`letters_right_after_the_hand_are_for_what_it_chose` and
+`a_letter_from_before_the_hand_moved_the_keys_is_for_nobody`. The lines in
 `client.rs` that tell a client are built only for Sumi, and no host test runs them. Only a test
 program asks for the sheet yet, in the boot of `desktop --headless`. Boots on x86 and ARM have
 shown it at 1280x800 and 1920x1200: with one maximised window, and with one on the left half before
 another that never reads. Each made room ten times and got its place back, the sheet turned into a
 window, and its owner ended while it was open. What boots have shown of a sheet that hangs, and of the
-lock, is in D7e. The rest has run in no boot yet.
+lock, is in D7e. Nothing else of this has run in a boot yet.
 
 *Status:* tested on the host, and in part in a boot.
 
@@ -2257,9 +2481,11 @@ keys and text go on. With a version (`only_as_shown`) the press counts only if
 the picture on the screen had the element with the version that it has when the
 press is handled. A click needs the same version up to the release. With
 `only_with_in_view` all that the app names has to be whole in view in that
-picture, for a click at the release too. With `only_after_seeing` one element
-that the app names must have been whole in view for some time with the version that
-it has now. That time runs from when Kami
+picture, for a click at the release too. A label in a field with no letter of its name in
+view does not count. The same is asked of an element whose `on_key` hears a Return or a Space
+for a text in it. On a label these two never reach `on_key` of its field, with any
+modifier. With `only_after_seeing` one element that the app names must have been whole in
+view for some time with the version that it has now. That time runs from when Kami
 hears that a picture with all of it is on the screen to the time of the press that the desktop
 gives. If a part of it goes out of view, the time begins anew. After a dropped picture
 only what it and the one before share counts as seen. Not covered are
@@ -2298,7 +2524,7 @@ user-std/kami/src/seen.rs,
 `Scene::button` and `renew` menu.rs beside it, `Scene::press_row`
 tables.rs beside it, and `Scene::look_at` and `dispatch_seen` in the
 runtime.rs named before, with `Tree::look_at` pictures.rs. For what the app asks for:
-`Scene::as_shown`, `key_as_shown`, `saw_all`, `saw_long`, `seen_at` and
+`Scene::as_shown`, `key_as_shown`, `element_as_shown`, `saw_all`, `saw_long`, `seen_at` and
 `focus_unseen` seen.rs, `Tree::saw` and `saw_whole` pictures.rs, and `Scene::update`
 user-std/kami/src/lib.rs, which tells of the focus. See
 [rows and clicks](internals/kami/rows-and-clicks.md).
@@ -2347,7 +2573,10 @@ for, in runtime/batches/shown.rs: `a_key_counts_from_when_the_new_version_is_on_
 `the_time_begins_when_all_of_the_message_is_in_view`,
 `the_time_begins_when_the_message_is_scrolled_into_view`,
 `a_press_that_is_handled_late_is_as_early_as_it_was` and
-`without_a_time_nobody_knows_whether_it_was_long_enough`, and in
+`without_a_time_nobody_knows_whether_it_was_long_enough`, in runtime/chips.rs
+`no_key_on_a_label_goes_around_what_the_field_waits_for`,
+`an_area_hears_no_key_before_what_it_waits_for_is_seen` and
+`a_label_without_a_letter_stops_the_question`, and in
 user-std/kami/tests/views.rs
 `an_element_hears_of_a_focus_that_the_person_did_not_give_it`,
 `a_tab_to_what_nobody_has_seen_yet_is_unasked`,
@@ -2917,7 +3146,8 @@ the person selected.
 Behind a paste that ends without its text, whatever the reason, a press in a Kami
 window only types. Letters go on, and so do Tab, a copy, a cut or another paste, a
 click into a field or into a `Drawing` that takes text, and there the keys that
-move or delete. They stay where the person sees them. Everything else does
+move or delete. They stay where the person sees them. On a text to read or an area those
+keys do nothing, and its `on_key` hears none. Everything else does
 nothing, as it could send or save the form without the text: Return, Escape, a
 shortcut, Super+S and Super+O, a key on a button or a list, a click on anything
 else, a menu. This ends 500 ms (`LOOK_NS`) after a picture that was made after the
@@ -2956,8 +3186,52 @@ that element, also if it comes back, when a menu opens or closes, when the windo
 is hidden and when the person is asked about closing. So none gets into a password
 from a field beside it.
 
+While a text to read (`Paragraph`), an area (`Scroll`) or a label in a field has the
+focus, a letter, a Space on the first two and a paste are for a field, and the focus
+goes there with them. From a label that is its own field. Otherwise it is the field in
+which the person was last. A dialog has fields of its own, and when it closes it is
+again the one from before the dialog. If that field is gone, it is the password for
+which they still type, or else the one with `autofocus`. It has to be one that the
+person can type in and that is not behind a dialog, or the letter goes nowhere. A
+password takes no paste. If the app has a use of its own for the letter there, it keeps
+it, but not behind a lost paste. A Return on a text or an area gives the focus to that
+field and does nothing else, so it never sends a form in which the person was not.
+
+What is typed for a password does not appear in another field, where it could be read,
+only because the password goes away, and it presses nothing in a dialog that opens over
+it. A person types for a password when they are in it, or on a text from which the
+letters go to it. They leave it with a click or with Tab, on anything that takes the
+focus but a text or an area, or with a Return that the password took. If Kami itself has
+to choose what gets the focus, as when an area has nothing to scroll any more, it
+chooses that password. Until they have left it:
+
+- If the password is gone, letters and all other keys do nothing until no key came for 2 s
+  (`GONE_NS`).
+- If a dialog opens over it, they do nothing until the dialog was on the screen for
+  500 ms (`LOOK_NS`) and no key came for 500 ms. Tab counts only after those 500 ms on
+  the screen, and a click at once.
+- If the app asks for the focus while the password is still there, the keys go to the new
+  element. The first one that comes 500 ms or more after the last one, and after a
+  picture with the new focus, leaves the password for good.
+
+The 2 s begin with the first picture without the password. Each key that does nothing
+begins the time without a key anew. So does Shift or another modifier, but it does not
+leave the password, and if the time was over at its press, the next key counts. A dialog
+that opens after the password is gone also takes keys only after the 2 s, or after 500
+ms if a password in it gets them. A copy goes on, and a paste brings nothing and says
+so. A key that was held since does nothing until it is pressed anew. In an open menu the
+keys are for that. A scene that no desktop shows goes by the time that it is told, and
+without one only the person ends it.
+
+*Not covered:* people who type more slowly than these times. Who types a password with
+pauses of 2 s or more, and looks at the keys, types on into the field that comes after
+it. With pauses of 500 ms or more a key can press a button in a dialog, and by that they
+have left the password, also for what comes after the dialog. If the app asks for the
+focus, letters are read in the new field at any pace.
+
 A text, or the removal after a cut, is only for the element that had the focus
-at the request, and only if it still has it. A field takes it also if a state
+at the request, or for the field that a paste there goes to, and only if the focus is
+still where it was. A field takes it also if a state
 changed meanwhile and the window was built anew. Anything else, such as a
 `Drawing` or a `Table`, then takes nothing, as nothing says whether it still
 shows the same document.
@@ -3006,10 +3280,11 @@ it, and a selection does not take it. It covers the margin around the text too,
 where such a program cannot write. Only one that has borrowed the whole screen can
 draw there, and the strip is over its picture as well.
 
-As long as the window is open, no key or click that waits is dropped, except in
-Suzuri the keys behind a paste that got no text, and in Kami those behind such a paste
-that do not only type, those that find a newer `Dialog` at their turn (D7p), and those
-that wait when the app has said that it is ready for the session to end.
+As long as the window is open, no key or click that waits is dropped, except in Suzuri
+the keys behind a paste that got no text, and in Kami those behind such a paste that do
+not only type, those that find a newer `Dialog` at their turn (D7p), those that were
+typed for a password that is gone, and those that wait when the app has said that it is
+ready for the session to end.
 *Why:* a Return that overtakes the paste before it runs another command than
 the person typed. A Ctrl+C that overtakes it would leave the text and the
 Return for the next prompt. In an app a Return would send a form without the
@@ -3022,8 +3297,11 @@ user-std/sumi-window/src/hold.rs; `Requests` user-std/suzuri/src/requests.rs,
 `Outbox::takes_input` user-std/windowd/src/outbox.rs; in Kami `Clipboard`
 user-std/kami/src/runtime/clipboard.rs, and `Responder`, `TextOwner`,
 `Scene::own_edit`, `Scene::keep_accent`, `Scene::dispatch`, `Scene::held_back` and
-`Scene::only_types` runtime/lost.rs beside it, and the broker's
-`wait`, `turn` and `event` user-std/kami/src/runtime.rs, and `draw` runtime/draw.rs
+`Scene::only_types` runtime/lost.rs beside it, `Scene::field_to_type`,
+`Scene::go_to_type` and `Scene::text_uses` user-std/kami/src/chips.rs, `Hands`
+secrets.rs beside it, `Scene::goes_nowhere` in the lost.rs named
+before, `Tree::last_typed` and `Tree::give_back` user-std/sumi-ui/src/lib.rs, and the
+broker's `wait`, `turn` and `event` user-std/kami/src/runtime.rs, and `draw` runtime/draw.rs
 beside it, which asks for the text; the selection of a `Paragraph` in
 user-std/sumi-ui/src/selecting.rs; the strip in `Strip`
 user-std/sumi-window/src/strip.rs, `Scene::copy_lost` and `Scene::lay_strip`
@@ -3133,6 +3411,50 @@ held back,
 `a_selection_stays_while_the_text_grows`,
 `a_selection_in_replaced_text_is_gone`,
 `an_area_takes_what_is_pasted_while_its_text_has_the_focus`,
+`what_is_pasted_on_a_text_goes_to_the_field`,
+`behind_a_lost_paste_no_label_is_pressed_or_removed`,
+`behind_a_lost_paste_the_app_hears_no_key_of_a_text`, in runtime/chips.rs
+`a_letter_after_a_selection_goes_to_the_field`,
+`a_paste_after_a_selection_goes_to_the_field`,
+`enter_after_a_selection_goes_to_the_field_and_asks_nothing`,
+`typing_goes_back_to_the_field_from_before`,
+`letters_for_a_field_do_not_go_to_another_one`,
+`what_follows_a_password_is_never_shown_elsewhere`,
+`without_a_field_the_keys_stay_with_the_text` and
+`a_letter_that_the_app_uses_does_not_go_to_the_field`, in runtime/secrets.rs
+`after_a_dialog_the_letters_go_where_they_went_before`,
+`what_is_typed_for_a_password_that_goes_comes_nowhere`,
+`a_key_that_was_held_for_a_password_does_nothing_later`,
+`a_password_that_was_left_holds_nothing_back`,
+`nobody_leaves_a_password_by_a_dialog`,
+`a_dialog_over_a_password_takes_no_key_at_first`,
+`each_dialog_over_a_password_begins_the_time_anew`,
+`a_field_that_comes_into_an_open_dialog_gets_no_letters_for_a_password`,
+`a_password_behind_a_dialog_is_not_the_one_they_type_for`,
+`slow_letters_for_a_password_that_is_gone_come_nowhere`,
+`a_return_that_the_password_took_leaves_it`,
+`a_new_password_is_not_the_one_that_took_the_return`,
+`whoever_goes_back_after_the_return_types_for_the_password`,
+`a_return_that_nobody_took_leaves_no_password`,
+`a_return_that_the_password_refuses_does_not_leave_it`,
+`a_dialog_after_a_password_that_is_gone`, `shift_is_a_key_but_ends_nothing`,
+`a_held_key_begins_the_pause_anew_each_time`,
+`if_kami_moves_the_focus_it_goes_to_the_password`,
+`if_the_field_of_the_app_goes_the_letters_go_to_the_password`,
+`what_the_app_asks_for_goes_before_the_password`,
+`whoever_has_seen_a_move_by_the_app_has_left_the_password`,
+`a_click_that_moves_no_focus_leaves_no_password`,
+`a_password_goes_on_after_a_dialog`,
+`a_move_by_the_app_counts_only_while_the_password_is_there`,
+`a_click_or_tab_to_a_list_or_a_button_is_a_choice_too`,
+`whoever_has_looked_up_has_left_the_password`,
+`a_picture_that_nobody_saw_does_not_begin_the_time`,
+`letters_go_to_the_password_if_only_the_text_goes`,
+`from_a_text_letters_go_on_in_another_password`,
+`letters_for_a_password_go_on_in_another_password`,
+`without_a_desktop_the_time_is_the_one_of_the_app` and, for any order of letters, clicks,
+pictures, dialogs and passwords that come and go,
+`every_letter_lands_where_the_person_typed_or_nowhere`,
 `a_request_waits_no_longer_than_its_proof_is_good`,
 `past_two_seconds_the_keys_go_on_without_the_text`,
 `past_sixty_four_keys_all_go_on_without_the_text`,
@@ -3186,8 +3508,7 @@ their order. Nor does it copy or cut in a Kami app and type at once, or paste in
 a text field. It also sends Super+V with an empty clipboard and, without a pause,
 Return and a letter, in the terminal and in Edit; the Return must do nothing. In
 the terminal more Returns follow until the desktop has refused the paste. And it
-types right after Detach, for the window behind, but on a fast guest that passes
-also if `windowd` keeps no keys. The login check, xtask/src/desktop/login.rs, shows the
+types for the window behind a detached one, half a second after Detach as D7e wants. The login check, xtask/src/desktop/login.rs, shows the
 strip on both architectures. It sends Super+V with an empty clipboard in the terminal,
 sees the strip at the bottom edge with ink just where "Nothing was pasted." has
 letters, and sees it go. It reads no letters, so "Nothing was copied." would pass too.
@@ -3246,10 +3567,10 @@ A console draws only between a `Shown` and its next `Damage` (plan 7c Review Foc
 *Checked by:* host tests `damage_with_nothing_changed_is_empty` and `damage_still_names_a_change_at_the_unmoved_cursor` (sumi-term `render`; both red before the fix). No guest check counts a console's draws; the graphics series of 1.5.3 show the effect only through update rates and CPU per completion ([docs/graphics-stage1.md](graphics-stage1.md)). **tested**
 
 **D15. While desktop changes keep coming, `windowd` paints at most about one frame per 60 Hz interval; the first change after a pause is painted at once, and the cursor plane never waits.**
-No display Sumi drives reports its refresh (VirtIO 2D, Bochs and VGA under QEMU all give `refresh=unknown`), so `windowd` keeps a synthetic 60 Hz grid (graphics Stage 1.5.4). A changed scene found within an interval of the last frame's grid point waits for the next point, and the loop sleeps until then; changes made meanwhile fold into that one frame, because a frame always draws the difference between the current scene and the latest submission. The grid continues from its own last point, not from the moment of painting, because the kernel wakes a timed wait only on its 250 Hz tick: restarting from each paint would round every interval up, to about 50 frames a second. A frame painted before its grid point (in an unpaced exercise) starts a new grid, so the next point is never more than one interval ahead. A change found after the next point has passed is painted at once, so a single key press, click or pointer move gains no latency; it keeps the grid if it comes within an interval of that point and starts a new one otherwise. A cursor-plane move is not a frame and is sent while a frame waits. With the software cursor a pointer moved continuously waits at most one interval plus the kernel's 4 ms tick. Exercises on the test seat that measure capacity (`bench`, `mixed`, `pipeline` and the F11 stream) run unpaced; `paced` measures the pace itself.
+No display Sumi drives reports its refresh (VirtIO 2D, Bochs and VGA under QEMU all give `refresh=unknown`), so `windowd` keeps a synthetic 60 Hz grid (graphics Stage 1.5.4). A changed scene found within an interval of the last frame's grid point waits for the next point, and the loop sleeps until then; changes made meanwhile fold into that one frame, because a frame always draws the difference between the current scene and the latest submission. The grid continues from its own last point, not from the moment of painting, because the kernel wakes a timed wait only on its 250 Hz tick: restarting from each paint would round every interval up, to about 50 frames a second. A frame painted before its grid point (in an unpaced exercise) starts a new grid, so the next point is never more than one interval ahead. A change found after the next point has passed is painted at once, so a single key press, click or pointer move gains no latency; it keeps the grid if it comes within an interval of that point and starts a new one otherwise. A cursor-plane move is not a frame and is sent while a frame waits. With the software cursor a pointer moved continuously waits at most one interval plus the kernel's 4 ms tick. A slide of the desktop (D7t) wakes the loop at each point of the grid until its end. Where the edge is depends on the time and not on the number of frames, so a slow machine paints fewer steps in the same 0.3 seconds, and a frame that comes later shows the end. If no slot is free at a point, the loop rests 2 ms at a time (`Pace::step`). Exercises on the test seat that measure capacity (`bench`, `mixed`, `pipeline` and the F11 stream) run unpaced; `paced` measures the pace itself.
 *Why:* a continuous stream (a dragged window, an animating client, a pointer drawn in software) otherwise paints as fast as the device completes, more than 1,600 frames a second with VirtIO on ARM HVF, while a screen shows at most one image per refresh. The rest costs CPU every other program needs and adds nothing anyone can see.
 *Where:* `Pace` user-std/windowd/src/pace.rs; `Desk::changed` user-std/windowd/src/lib.rs; the frame loop (`pace`, `held`) user-std/windowd/src/program.rs; `Diagnostics::paced` user-std/windowd/src/program/checks.rs.
-*Checked by:* host tests in `pace` (the first frame after a pause at once, a frame within an interval held to its end, a late wakeup keeping the grid, a pause starting a new grid, unpaced frames never pushing the grid past one interval (red before its fix: a smoke run's first paced frame after a thousand unpaced ones waited out the mode change's 10 s deadline), no wakeup with nothing held, a held frame keeping its wakeup once its point has passed, no wrap near the clock's end) and `changed_names_the_scenes_a_paint_would_compare_as_new`, `a_cursor_plane_move_is_no_change_for_the_frame_pace`; the guest `paced` exercise (`SUMI_GRAPHICS_STRESS=paced`) requires all 600 changes to be painted at no more than 65 frames a second (`pipeline pace kept`); its measured rate is recorded in [docs/graphics-stage1.md](graphics-stage1.md). **tested**
+*Checked by:* host tests in `pace` (the first frame after a pause at once, a frame within an interval held to its end, a late wakeup keeping the grid, a pause starting a new grid, unpaced frames never pushing the grid past one interval (red before its fix: a smoke run's first paced frame after a thousand unpaced ones waited out the mode change's 10 s deadline), no wakeup with nothing held, a held frame keeping its wakeup once its point has passed, no wrap near the clock's end, a step at each point for what moves and no spinning without a slot) and `changed_names_the_scenes_a_paint_would_compare_as_new`, `a_cursor_plane_move_is_no_change_for_the_frame_pace`; the guest `paced` exercise (`SUMI_GRAPHICS_STRESS=paced`) requires all 600 changes to be painted at no more than 65 frames a second (`pipeline pace kept`); its measured rate is recorded in [docs/graphics-stage1.md](graphics-stage1.md). **tested**
 
 **D16. The startup Shift answer is latched once per boot by `dispd` from the keyboard alone, and only `init` can ask for it.**
 `dispd`, the only keyboard reader (D7), decides once whether Shift was held at startup (KuraFS 6J-3, owner ruling 2026-12-19 Q4). The latch starts with `dispd`. The window is 1.5 s (`SHIFT_WINDOW_NS`) from the keyboard's first successful open; with no open within 3 s (`KEYBOARD_WAIT_NS`) of the start the answer is NoKeyboard, and a keyboard that opens later changes nothing. When the window closes the answer is Held if either Shift had a key-down or an autorepeat with no key-up after it, otherwise NotHeld: pressing and releasing inside the window is not held. An event counts by its own kernel time stamp, so one stamped at or after the close never counts. An `InputReset` or a lost keyboard inside the window forgets every Shift seen down, never guessing toward Held. The first poll at or past the deadline decides, and no later key, attach, reset or loss changes the answer. `dispd`'s own start never waits for the latch: its loop wakes at the deadline and logs `startup key: …` once.
@@ -6120,8 +6441,10 @@ code). With what was in view: `enter_and_ask_count_only_for_what_was_drawn`,
 `hidden_characters_in_the_words_do_not_go`. In any order:
 `any_presses_in_any_window_ask_only_what_was_meant`,
 `whatever_comes_only_what_was_seen_goes_and_nothing_hangs`.
-*Status* — **tested** on the host, with windows and models from a script. In a guest all of it is **untested**:
-the program, its windows from the desktop, and a question to a real model.
+*Status* — **tested** on the host, with windows and models from a script. `cargo xtask kokoro-check` has run
+on emulated x86 and ARM (25 December 2026): there Kokoro opened from the desktop, showed what the terminal
+said of itself, looked again each time that it came to the front, and asked no model by itself. In a guest
+a question asked in its window, and a question to a real model, are **untested**.
 
 **AI7. What `ask` keeps is private, and does not go elsewhere without a word.** For `ask -c` it keeps
 the last conversation of each terminal in `/tmp/ask-ID`, in memory, until the next `ask` there or the

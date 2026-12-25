@@ -189,10 +189,11 @@ always scrolled into view (`Controls::give_focus`).
 If a table lost rows that were selected, all of this happens again, at most 8 times, as the app may
 show what is selected. [Rows that go](rows-and-clicks.md#rows-that-go) says why.
 
-If no state changed, there is no new tree. The layout is still done, as something may have scrolled, and
-it returns at once if nothing did. Two steps of the figure follow it here too. What had the focus stays in
-view if the size or the letters changed. And if nothing has the focus any more, as when an area shows all it
-has and takes none, the element with `autofocus` gets it
+If no state changed, there is no new tree. The layout is still done, as something may have scrolled, and it
+returns at once if nothing did. Two steps of the figure follow it here too. What had the focus stays in view
+if the size or the letters changed. And if nothing has the focus any more, as when an area shows all it has
+and takes none, the element with `autofocus` gets it, or before that [the password for which the person
+types](rows-and-clicks.md#the-text-of-a-key)
 (`what_is_typed_has_a_place_to_go_when_an_area_stops_scrolling`).
 
 After both ways `Scene::update` tells the element that got the focus [if the person has not put it
@@ -233,6 +234,14 @@ stands for all the rest (`Field::stops`). So a selection to the end has the whol
 gets all of its place. `arrange` cuts the width only when it places the field. The column that it stands
 in stays as wide as it was, and so does the place of what is beside it
 (`a_field_is_no_wider_than_a_line_that_is_easy_to_read`, `what_is_beside_a_field_stays_where_it_is`).
+
+**Labels in a field** (`chips.rs`) stand in lines from its start, each as wide as its words, and the text
+comes behind the last one. It gets a line of its own if less than 60 pixels are left there. So where they
+stand follows from the labels and the width alone, and typing moves none (`typing_does_not_move_the_labels`).
+The height follows from the width, as with a `Paragraph`: `Tree::height` asks `Tree::chips_height` in the
+second step. It asks for at most three lines. If a field gets less than its lines need, it has a bar inside
+its edge and scrolls by whole lines. Its end is in view at first, as the text is there. A field without
+labels goes none of these ways (`a_field_without_labels_is_as_ever`).
 
 **A checkbox or a radio button is hardly higher than its label.** It has one point above and below for the
 line of its focus (`ABOVE_CHOICE` in `layout.rs`), where a button has four. So choices in a column stand
@@ -468,6 +477,7 @@ press costs now.
 | An area that follows its end shows it, until the person scrolls up | `Tree::arrange`, `Tree::scroll_to` | `an_area_follows_exactly_while_its_end_is_in_view`, `who_scrolled_up_stays_there_until_the_end_is_in_view` |
 | Between the same two letters a space is equally wide wherever it stands, and never narrower than the font has it | `Pen::step` | `a_space_is_as_wide_as_the_font_has_it_wherever_it_is` |
 | A field without `grow` is no wider than 60 letters, unless it asks for more itself | `Tree::arrange` | `a_field_is_no_wider_than_a_line_that_is_easy_to_read` |
+| Labels in a field lie on nothing, and are in view only as far as the field shows them | `Tree::arrange_chips` | `labels_never_lie_on_each_other`, `twenty_labels_scroll`, `a_label_out_of_view_stops_the_question` |
 | Any text can be shown in lines | `clean_lines` | `control_characters_do_not_close_the_window`, `a_text_over_the_limit_ends_in_a_line_of_dots` |
 | A text that is known is not measured again | `Texts::size` | `an_equal_tree_measures_nothing`, `a_resize_of_the_window_measures_nothing`, `one_key_measures_only_the_changed_text` |
 | Another font size or scale measures all again | `Texts::style`, `Basis` | `a_new_theme_or_scale_measures_again` |

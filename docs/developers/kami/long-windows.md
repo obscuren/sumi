@@ -350,9 +350,10 @@ another way:
   gives it a shorter text, it works again.
 
 What people type or paste does not make a text too long, as the field refuses that. It refuses
-control characters too. But if the field has `.on_text(...)`, your handler gets what is typed or
-pasted, also with a line break in it, and decides itself. If it makes the text too long, the field
-becomes read-only, and only your app can make the text shorter again.
+control characters too, except the line breaks of a paste if the field [makes one line of
+it](text-and-fields.md#take-a-paste-of-several-lines). But if the field has `.on_text(...)`, your
+handler gets what is typed or pasted, also with a line break in it, and decides itself. If it makes
+the text too long, the field becomes read-only, and only your app can make the text shorter again.
 
 **Copy gives the text itself**, not what is shown. The `…` counts as one letter and stands for all
 the rest. So "select all" and Copy give the whole text, with its line breaks. With Super+C the

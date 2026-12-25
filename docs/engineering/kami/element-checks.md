@@ -19,8 +19,8 @@ sources:
 # Use each element of Kami in a guest
 
 `cargo xtask elements-check` installs [Print Shop](../../../apps/Shop/README.md), a test app with
-a table, a splitter, fields, a checkbox, radio buttons, a drawing and a long text. It uses each
-page once by keys alone and once by mouse alone, at 1280x800 and at 1920x1200.
+a table, a splitter, fields, a checkbox, radio buttons, a drawing, long texts and a field with labels.
+It uses each page once by keys alone and once by mouse alone, at 1280x800 and at 1920x1200.
 
 | Level | Shows | Needs |
 | --- | --- | --- |
@@ -45,11 +45,23 @@ An app has no log. There are two kinds of proof:
   210`. That is how the check knows which text was copied from a field. With a title after the two
   numbers, `signal` stays open.
 
+**A press is for the picture on the screen** ([D7l](../../invariants.md)). A click right after a drag of a
+scroll bar is for the row that was at that point before, if Sumi has not shown the end of the drag yet. So
+the walk waits for a picture after the window has opened, after each drag and after the wheel, before the
+next press. It does not wait between clicks that move nothing, such as the two on the name "Total".
+`no_press_is_for_a_picture_that_nobody_waited_for` holds it to that.
+
+**A picture that a later step compares with has to be the last one.** Sumi can show a picture after each
+key. If two keys come before a picture is taken, it has to wait for something that only the second one
+changes. Else the walk by mouse is compared with a window that was only there for a moment. No test finds
+that, so look for it when you change a step.
+
 | Page | By keys | By mouse |
 | --- | --- | --- |
 | Orders | **End** to the last of 5,000 orders, **Home**, two rows with **Shift**, the splitter with the arrows, sort by total and back | Scroll bar to the last order, wheel away and back, two rows with **Ctrl**, drag the splitter, sort by total and back |
-| Customer | Fill in three fields, checkbox, radio button, copy the name into a terminal | Click each element. The letters come from the keyboard. |
+| Customer | Fill in three fields, checkbox, radio button, copy the name into a terminal. **F1** in the password opens a dialog: a **Return** right after it does nothing, and one after a pause presses "OK" | Click each element. The letters come from the keyboard. |
 | Drawing | Open it | Open it, same picture |
+| Conversation | Go through the three questions with the arrows, select two lines of an answer, copy them and paste them without going to the field first, mark the last label with **Backspace** and remove it with the next one, **Return** sends | Click each question, select the same lines by dragging, "Copy" and "Paste" from the menus, the `×` of the last label, "Send" |
 | Description | **End** to the last line on the small screen | Wheel and scroll bar on the small screen |
 
 Each walk ends with **Close** from the window's menu.
@@ -62,7 +74,7 @@ git status --short
 cargo test --locked --offline -p xtask shop
 ```
 
-**Failure:** any test that fails, or fewer than eleven tests run. Four of them are of
+**Failure:** any test that fails, or fewer than twelve tests run. Four of them are of
 [`kokoro-check`](../assistant/model-checks.md#kokoro-check), which uses this desktop too.
 
 `the_steps_of_elements_check_name_real_lines` holds the lines that the steps wait for against
@@ -77,10 +89,11 @@ sources of xtask.
 doctor`](../../../README.md) finds nothing missing. The check makes its own disk with the account
 `shelltest`. It never opens your run disk or `conf/accounts.local`.
 
-**Before the first step,** write down the revision, the architecture, the version of QEMU, whether it
-emulates the processor, and the load of the Mac (`uptime`). The more other work there is, the
-slower the guest: in the [observations](#observations) the large screen needed 142 s at a load of
-10 to 14, and 158 s at 15 to 27. A step can run out of its time for that reason alone.
+**Before the first step,** write down the revision, the architecture, the version of QEMU, whether
+it emulates the processor, and the load of the Mac (`uptime`). The more other work there is, the
+slower the guest: in the [observations](#observations) the large screen needed 142 s at a load of 10
+to 14, and 158 s at 15 to 27, still without the page "Conversation". A step can run out of its time
+for that reason alone.
 
 ```sh
 cargo xtask --arch x86_64 elements-check
@@ -90,11 +103,13 @@ The guest gets 8 GiB (`SUMI_DESKTOP_MEMORY_MIB=1024` gives it 1 GiB). The comman
 directory of the pictures, and `xtask: elements-check: the small screen passed`, then
 the same for the large one.
 
-**Limits.** 260 s for each boot, 30 s for each point or part that a picture is checked for, and 60 s
-for each line of the log that a step waits for. The launcher has 20 s to show, and before the first
-terminal 20 s more for its list. The picture is taken again until it is right. Most of the time of a
-boot is pauses and the gaps between keys and moves of the mouse, about 130 s on the large screen. A
-slow guest does not make those longer.
+**Limits.** 480 s for each boot, which only stop a whole run that hangs on a busy Mac, 30 s for each
+point or part that a picture is checked for, and 60 s for each line of the log that a step waits
+for. The launcher has 20 s to show, and before the first terminal 20 s more for its list. After it
+shows its field the walk waits 1.2 s more before it types, as letters that come before the launcher
+asks for them are lost. The picture is taken again until it is right. Most of the time of a boot is
+pauses and the gaps between keys and moves of the mouse, about 130 s on the large screen before
+there was the page "Conversation". A slow guest does not make those longer.
 
 **Failure criteria.** A picture that does not come in its time, a line that does not come, a `FAIL`
 or a crash in the log, or files in `/sys` that changed. If a step fails, look at the last picture
@@ -121,7 +136,7 @@ the check passes. In a boot of less than 5 s only the rate is given. How the ker
 [rule X12](../../invariants.md#9-hardware).
 
 **Clean up.** The PNG pictures are in `target/sumi/boots/elements-shots-PID/` (on ARM in
-`target/arm-boots/`), 77 for a whole run. Keep them with the record of the run. The disk of the
+`target/arm-boots/`), 123 for a whole run. Keep them with the record of the run. The disk of the
 last boot stays beside them, in `elements-PID/`, also after a run that failed. Remove both. Check
 with `ls target/sumi/boots` (on ARM `ls target/arm-boots`) that no `elements-` is left. `git status`
 does not show them, because Git ignores `target/`.
@@ -187,7 +202,28 @@ page opened, and the pointer was beside the table when the wheel turned. The six
 hand, because it had the last fault too.
 
 The two runs of tree `7f2c0197`, on two architectures, gave the same 81 pictures of the window, but
-for a cursor or the line around a field. A run takes 77 pictures now.
+for a cursor or the line around a field.
+
+**With the page "Conversation" a whole run has passed on both architectures.** All runs above are from
+before it, with 77 to 81 pictures. The ones below were all on 25 December 2026, on working trees with more
+changes than this page. On x86_64 and the small screen at a load of 34, the walk by keys passed. The walk by
+mouse failed in `mouse-last`: the click on the last order came before the picture of the end of the drag,
+and chose the order that was still shown there. That was a fault of the check, and now it waits. On aarch64
+and the small screen at a load of 67 the walk went on to `mouse-copy` and failed there, as no menu opened.
+That was a fault of the check too: it pressed the middle button. In the monitor of QEMU `mouse_button 2` is
+the right one and 4 the middle one, though its help says the opposite. On x86_64 the walk by mouse later
+failed in `mouse-label`. That was the check as well: `keys-label` was taken after **Backspace** and before
+**End**, with the caret still at the start of the field. Now it waits for the caret at the end. The steps of
+the whole walk as it is now were played on the host against the same app, on both sizes of the window,
+without `windowd` and the terminals. There was a picture after each single key and each move. All 252 points
+and comparisons were right there, and no picture that is compared later could be taken too early. On aarch64
+a run then failed in the launcher: the letters came before it asked for them, and **Return** took another
+row. Now it waits for the field. One run on x86_64 came to step 890 and ended at the limit of 320 s, as the
+Mac was busy. So the limit is 480 s now. After that whole runs passed, the large screen in 304 s on aarch64
+and in 362 s on x86_64.
+
+**The dialog over the password** came after all runs above, with the steps `keys-help`, `keys-help-still` and
+`keys-helped`. They passed on x86_64 and aarch64 on 25 December 2026. Their points were read from pictures that the app made on the host, in both sizes.
 
 **Time from an edit to its picture on the screen**, as `windowd` logs it (`edit_to_shown`), in
 milliseconds. The medians are the lowest and the highest of the first four passing runs on x86. These

@@ -698,10 +698,17 @@ record each one.
   the first failure, `before-lock-menu.ppm` shows `command not found: xit`. Alone it passed 7
   times of 8 with phase 12 and 5 of 5 on `5ea70a4f`, without it. In the runs that
   passed, the switch took as long on both. aarch64 passed. `windowd` now keeps keys typed
-  during a switch by keyboard for the new window, for at most 2 seconds
-  ([D7e](../../invariants.md#11-services-phase-6)). The boot keeps its 430 ms, because it now
-  tests this. With this change `graphical-hd` passed on both architectures on 24 December 2026.
-  A lost letter is a new fault.
+  during a switch by keyboard for the new window
+  ([D7e](../../invariants.md#11-services-phase-6)). With this change `graphical-hd` passed on both
+  architectures on 24 December 2026. On 25 December, on a Mac at a load of 46, `exit` was lost
+  again. Most likely the window did not show within 2 seconds after the switch, which was the
+  limit then, so `windowd` dropped the keys. Now they wait up to 10 seconds, and when keys are
+  dropped the log says `keys dropped`. The boot no longer types `exit` after 430 ms. It waits until
+  it sees the window in front, and then until the window is gone. So this step no longer tests that
+  keys wait for the window. What still does is an earlier Super-Tab of the same login: the boot
+  types a command 440 ms after it and then waits for the picture that the command leaves. The times
+  themselves are checked by host tests of `windowd`, among them
+  `keys_wait_two_seconds_for_the_answer_and_ten_for_the_picture`.
 - **`graphical` looked for the end of a drag too early.** On aarch64 it failed on
   24 December 2026 with `cancel drag indicator`. The boot cancels a drag, lets the mouse button go
   and checks that the mark at the drop place is gone. It took its picture 330 ms after the button. On

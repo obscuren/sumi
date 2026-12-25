@@ -177,6 +177,35 @@ performance decisions.
   recorded 101 imports and 303 pins with three resources live. At
   frame 1,024 those three counters were unchanged.
 
+## The slide of the desktop
+
+When the sheet comes, `windowd` moves every window and paints most of the screen for 0.3
+seconds. At 60 frames a second that is 19 frames, and each has 16.7 ms. A slow machine paints
+fewer of them, and the slide takes the same time.
+
+`cargo xtask desktop --headless` slides ten times with two windows at 1280x800, and with
+`--large` at 1920x1200. For each slide `windowd` writes a line
+`slide of … frames in … ms, painted in us: …`. Nothing fails if a frame takes long.
+
+These are the ten slides of each of four boots on 25 December 2026.
+All were emulated (`accel=tcg`).
+
+| Boot | Frames in a slide | Shortest slide | Longest slide | A frame took to paint |
+|---|---|---|---|---|
+| x86, 1280x800 | 4 | 457 ms | 533 ms | 88 to 158 ms |
+| x86, 1920x1200 | 3 | 665 ms | 760 ms | 179 to 281 ms |
+| ARM, 1280x800 | 5 or 6 | 363 ms | 473 ms | 54 to 91 ms |
+| ARM, 1920x1200 | 3 | 490 ms | 506 ms | 133 to 191 ms |
+
+Each frame paints nearly the whole screen again: all that the sheet and the windows cover before
+and after the step, which is one rectangle down to the bar. So the time grows with the screen.
+
+Each boot has five more such lines, for the letter and the drags after that. They have 3 to 6
+frames, and the longest one took 1171 ms (ARM, 1920x1200). In three boots before the last changes
+to the code, with much other work on the Mac, the ten slides had 2 to 4 frames and took up to 850 ms.
+
+No times from a machine that is not emulated are recorded yet.
+
 ## Recovery and shutdown
 
 All 41 isolated ARM HVF VirtIO runs used the 8 GiB profile. In addition

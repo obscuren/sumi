@@ -117,7 +117,7 @@ the log. Switch back to F6 to continue.
 | Open a new Suzuri terminal | Super+Enter or Sumi → Terminal |
 | Search installed entries | Super+Space or Sumi → Launch…, type a name, Enter |
 | Review a shell command | Super+Space, Tab, type a draft, Enter. Fude waits for a separate Enter to run it. |
-| Switch windows | Hold Super, press Tab and release Super. What you type right after waits for the new window. If it takes longer than 2 seconds or is more than 64 keys, it is lost. Wait until you see the window before you type on: until then, keys can go to the window in front or be lost. |
+| Switch windows | Hold Super, press Tab and release Super, or click on the window in the bar. What you type from then on waits for the new window, for up to 10 seconds. On a very busy computer it can be lost, and more than 64 keys are always lost. It is lost too if the desktop needs longer than 2 seconds to find out which window you chose. **After something was lost, nothing you type counts until you have let go of all keys and typed nothing for half a second**, so that Enter does not run half a line. If you see the old window for longer than 2 seconds, wait for the new one before you type on. |
 | Scroll | Turn the mouse wheel over a terminal, a list or a part of a window that has a scroll bar. In a menu of the panel it moves the choice. The launcher's list does not take the wheel yet: use the arrow keys. |
 | Go to a workspace | Super+1 through Super+4 |
 | Send a window to a workspace | Super+Shift+1 through Super+Shift+4 |
@@ -127,8 +127,8 @@ the log. Switch back to F6 to continue.
 | Minimise | Super+M or the line button in the title bar |
 | Window menu | Right-click the title bar or press Super+Esc. Use the arrows and Enter, click a row or press the letter beside it. The menu shows only what you can do with the window now, so its rows vary. A letter always does the same, also if its row is not there. Escape cancels. |
 | Move to the next workspace | Window menu, then W. The last workspace wraps to the first. |
-| Close a window | Super+Esc then C. What you type once it is gone waits for the window behind it. If that window takes longer than 2 seconds after C or you type more than 64 keys, all of it is lost. What you type before that goes to the window that is closing, and what follows can be lost. If the program asks a question first, or you close the window with the mouse, wait until you see the window behind it before you type. |
-| Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. What you type once it is gone waits for the window behind it, as after a close. What you type before that can be lost. |
+| Close a window | Super+Esc then C. **Then type nothing for half a second.** What you type at once does not go to the window behind it, and nothing counts until you have paused. The same holds if you close the window another way, or if it closes by itself. A dialog that closes leaves the keys with the window of the same program, so there you can type on. |
+| Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. Then type nothing for half a second, as after a close. |
 | Select text in a terminal | Drag with the mouse. The selection stays with its text while a program goes on printing, also when you scroll. It also stays when you go to another window, but the single character that a mere click marks does not. It ends when that text changes or is gone, when you type or paste, and when the window gets another number of columns. With another number of rows it stays if all of its text is still there. A text of more than 32 KiB cannot be copied, and its selection ends with any output, when you scroll and with any other size of the window. **What is selected and in view is what a terminal tells the assistant** when you ask about its window, with the title and the folder. So a password or a key that you selected is told too. No other output is told. (The assistant cannot read windows yet.) |
 | Copy or paste a terminal selection | Super+C or Super+V. What you type right after a copy or a paste waits until the desktop has answered, Ctrl+C too. It waits at most until 2 seconds after the copy or paste, and not for more than 64 keys. If the text of a paste is not there by then, it is left out together with everything you typed after it, Ctrl+C too, so that Enter does not run a line without its text. Only Super+C still copies what is selected. **After a paste that did not work, wait half a second before you type on.** Until you have paused that long, what you type is left out too, Ctrl+C too, and so is a key that you still hold down. If you only want to stop, press Ctrl+C again and again until it works. If nothing you type appears, go to another window for a second and come back. A new Super+V works at once. **If a copy or a paste did not work, a strip at the edge of the terminal says so** for two seconds, and as long as what you type is left out. It also says if something you typed was left out. It says "Nothing was copied." too if nothing was selected. Windows of apps have such a strip as well. There a click on it takes it away. |
 | Interrupt a command | Ctrl+C |
@@ -147,17 +147,41 @@ on, and so does what runs in a terminal, but you do not see anything new.
 The picture follows by itself when memory is free again, for example when
 you end a large program in that terminal.
 
-If the computer is so busy that the desktop falls behind, what you type and click waits,
-and it arrives in order. The desktop can wait for about 500 keys. The repeats of a key that
-you hold down, clicks and turns of the wheel need some of that room too. If it is full, or
-if the keyboard or mouse stops working for a moment, everything that waited is lost. It is
-lost too if you switch to a console, lock the desktop or are asked something before the
-desktop has caught up. Then no key counts until you have let go of all keys and typed
-nothing for half a second, so that Enter does not run a line with its middle missing. If
-you go to another screen or answer a question meanwhile, the half second begins when you
-can see the line again. A stuck letter key does not matter any more after 10 seconds.
-Clicks count at once. Before you press Enter, look at the line. Ctrl+Alt+L and the keys
-that switch consoles always work at once. A text console that falls behind does the same.
+If the computer is so busy that the desktop falls behind, what you type and click waits, and
+it arrives in order. The desktop can wait for about 500 keys. The repeats of a key that you
+hold down, clicks and turns of the wheel need some of that room too. If it is full, or if
+the keyboard or mouse stops working for a moment, everything that waited is lost. It is lost
+too if you switch to a console, lock the desktop or are asked something before the desktop
+has caught up. Then no key counts until you have let go of all keys and typed nothing for
+half a second, so that Enter does not run a line with its middle missing. If you go to
+another screen or answer a question meanwhile, the half second begins when you can see the
+line again. A stuck letter key does not matter any more after 10 seconds. Clicks count at
+once. Before you press Enter, look at the line. Ctrl+Alt+L and the keys that switch consoles
+always work at once. The same holds if one program is too busy to take what you type, and
+for a text console that falls behind.
+
+What you type also goes nowhere if no window has the keyboard, or if you have called the
+launcher and it does not show yet. There too, nothing counts before you have typed nothing for
+half a second. So wait until you see a window before you type into it.
+
+A window that opens by itself while you type gets nothing of your line. Until you can see it,
+you type into the window that you see, or into the one behind it if that window has just closed
+and the screen still shows it. After that nothing counts before you have typed nothing for half
+a second. The same holds when a window goes and you type on: the end of a line does not
+run in the next one, also if that window was the launcher and it went by itself. You need not
+wait if you choose what comes next before you type on: with Super+Tab, the bar, Super+Space,
+Super+Enter or another workspace, or by pulling [the sheet](#the-sheet) open or shut. If you
+click in the bar while you type, the last letter before the click can be lost, and then the half
+second counts. A click on a window does not end the half second.
+
+When you start an app from the launcher or in the Sumi menu, or a terminal with Super+Enter,
+you can type as soon as the window shows. What you type before that goes nowhere. Then
+wait half a second before you go on. But if no window has come half a second after your last key or
+click, you type into the window in front again, also if the new one still comes. So wait until you
+see the new window. A click on an icon in the bar can also cost you half a second of typing.
+
+A stuck Shift, Ctrl, Alt or Super key can hold back everything you type after such a loss.
+Press it once and let it go.
 
 The same half a second counts when something you type into goes away by itself: a password
 prompt that is withdrawn, or a question whose time is over. What you are still typing
@@ -307,6 +331,8 @@ A `TextEditor` or a `Password` shows at most 60 letters at once, also in a
 wide window. With `.grow(1)` it takes all of the room. In a `Column` that makes
 it higher too. For one line over the whole width put it in a row:
 `Row::new(field.grow(1)).grow(0)`.
+A `TextEditor` can have [labels in front of its
+text](developers/kami/text-and-fields.md#put-labels-in-a-field) that a person can take away.
 
 Put what may not fit in a `Scroll`, or rows of text in a `FileTree`. A `Text`
 is always one line. A `Paragraph` wraps, so it is for a longer text, and people can
@@ -638,6 +664,12 @@ See [its manifest](../user-std/suzuri/Suzuri.app/app.toml),
 The latter is an acceptance fixture. New applications can use a
 delegate or drive the same dispatcher with an explicit loop.
 
+Draw your window without waiting for the keyboard. The first `Focus` always says that the
+window does not have the keys (in C, `SUMI_BECAME_KEY` has not come yet). It can have them
+only after a frame has shown it. A program that waits for them before it draws waits for ever.
+You can ask for the text of the keys before that. An app that follows `Activity` hears there
+that its window has the keys just after the `FrameDone` of the first frame.
+
 From Fude in Suzuri, list the running apps, see what apps may do, and open
 another terminal.
 
@@ -760,6 +792,11 @@ presentation or resize. The interactive login profile and terminal fixture
 omit it. Errors, timeout reports and protocol timestamps are independent
 of this option.
 
+With `--no-motion` the desktop jumps to its new place instead of sliding there. The isolated
+window walkthrough and the test-account graphical image use it, so their pictures and clicks do
+not depend on the time. The walkthrough switches motion on only for the ten slides that it
+measures.
+
 For a matched sample run `cargo xtask desktop --headless` at the default
 resolution. In the disposable walkthrough the foreground test client
 draws 32 consecutive frames, snaps left, draws 32 more and restores.
@@ -769,6 +806,11 @@ measures from just before commit to handling the matching FrameDone
 in guest microseconds. The two resize lines in each pass measure the
 resized frame after painting. These figures exclude input and paint time.
 The terminal walkthrough separately rejects any client frame timing line.
+
+With `--frame-timings` each slide of the desktop writes one line, such as
+`slide of 12 frames in 301 ms, painted in us: 2100 1900`, with one number for each frame.
+The time counts from the first frame to the end of the last. The numbers are the time
+`windowd` took to paint, without the time that the display needs.
 
 Four other lines of `windowd` say what became of a window. The first three come at
 most once for a launch. In them, `launch 7` is the number of the launch.
@@ -800,19 +842,34 @@ the pictures `sheet-*.ppm` beside the disk image. The rules are in
 
 A program with that place can also take Super+Space from the launcher. The key then opens
 and closes the sheet, or brings it forward if it is an ordinary window. What you type right
-after it waits for the sheet, for at most 2 seconds and 64 keys, and goes to no other window.
-Escape or a click on a window ends the wait. If the sheet draws nothing for 3 seconds,
-`windowd` ends its place. Locking the screen closes the sheet.
+after it waits for the sheet, at most 64 keys, and goes to no other window. If the sheet draws
+nothing for 3 seconds after `windowd` has opened it, `windowd` ends its place. Then, and with a
+65th key, all of it is lost, and nothing counts before a pause of half a second, as after a
+switch of windows. Escape or a click on a window ends the wait. Locking the screen closes the
+sheet.
 
 Such a program must draw a new picture at every `Configure`, also if the size is the same as
 before. Super+Space sends one when it opens the sheet, unless the last one still has no
 answer, and only a picture made after it counts. A program that compares sizes and skips it is
 taken for hung after 3 seconds.
 
+The desktop slides down in 0.3 seconds when the sheet comes, and back when it goes. You can type
+and click meanwhile. The sheet has a handle at its lower edge. Drag it to change the height, or
+to the top to close the sheet. When it is closed you can pull it down by the upper edge of the
+screen: the first 14 lines of the empty desktop, or the first 4 over a maximised window. Let go
+in the upper 33 lines and it closes. Down to line 169 it takes the low height that its program
+last asked for, and further down it stays where you let go. The windows always keep at least 205
+lines above the bar.
+
+A program hears of its new size once, when the slide begins. If it draws slowly, the part of its
+window that it has not drawn yet stays empty in the colour of a window, also for a moment after
+the slide.
+
 In today's desktop the launcher has the key, and there is no sheet. One thing does happen
 there too. If you press Super+Space while no launcher runs, at login or while it starts again,
 the press is kept for 10 seconds and the launcher opens when it is ready. What you type
-meanwhile goes to no window, until you press Escape or click on a window.
+meanwhile goes to no window, until you press Escape or click on a window. Then pause for half
+a second before you type on.
 
 In the walkthrough, `sheet got every letter` says that the letters typed right after the key
 arrived in order. A second test program hangs on purpose: `sheet drew nothing for 3 s` must
@@ -820,6 +877,14 @@ follow, and then `sheet shows the owed press` from the program that takes its pl
 `sheet still open after its time` says that it was not taken for hung as well. That program
 then ends with its sheet open, so no window has the keys and no button in the bar is pressed
 (`sheet-full-nobody.ppm`). Escape gives them back to the window behind (`sheet-full-gone.ppm`).
+
+With two windows behind it the sheet also slides ten times with motion on, and the mouse drags
+the edge to each position. The fixture has memory for two windows, so there are not three at
+1920x1200 either. An F is typed during a slide and another one during a drag. The sheet has to
+get each, and the window in front would tell of it. Look for `sheet slid 10 times`, for the ten
+lines `slide of` before it, for `sheet got the letter of a slide`, `sheet was dragged to its
+runner` and for `sheet was dragged everywhere, places as before`. How long a frame takes is only
+recorded, and fails nothing. See [the times](graphics-validation.md#the-slide-of-the-desktop).
 
 ## Repeat the checks
 

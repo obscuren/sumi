@@ -524,5 +524,6 @@ The example and the tests run on a Mac. On 24 December 2026 programs used `Servi
 x86 and aarch64, with the code of `f0c657ee`: whole and broken answers, the
 reasons in `unusable`, `PlaceChanged`, `Busy` for a third answer, and a `Stop` that ended a
 real wait from another thread. `PlaceChanged` for another server behind the same place has run on the
-host only, and so has all of Kokoro's window. The program for `Stop` and `PlaceChanged` is
+host only, and so has a question from Kokoro's window. That Kokoro opens and reads windows has run on
+x86 and aarch64, on 25 December 2026. The program for `Stop` and `PlaceChanged` is
 [`asktest`](../../../user-std/llmfake/src/bin/asktest.rs).

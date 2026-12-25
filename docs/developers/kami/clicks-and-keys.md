@@ -79,7 +79,8 @@ picture. Kami makes the window anew before each of them, if a state changed. So:
   keep each `State`, and do not make a new one whenever the window is built. A click during which
   that happens is lost.
 - **A key is for what has the focus** when it is its turn, also if that has only just come. So a letter
-  right after **Tab** or a click is in the field that they lead to.
+  right after **Tab** or a click is in the field that they lead to. If a text to read has the focus, a letter
+  [goes back to the field](text-and-fields.md#type-on-after-a-click-on-a-text).
 - **An accent is for the field where it was typed.** Alt+' and then "e" give "é". If the focus leaves
   the field in between, the accent is lost, also if the focus comes back. The next letter is a plain
   "e", in whichever field. The accent is lost too when a menu opens or closes, when the window is
@@ -286,6 +287,10 @@ fn a_double_click_and_return_delete_nothing() {
     }
 }
 ```
+
+If the person is typing a password when it opens, the `Dialog` takes no key at first. See [when a
+dialog opens over a
+password](text-and-fields.md#when-a-password-goes-away-or-a-dialog-opens-over-it).
 
 **What you do yourself:**
 
@@ -534,17 +539,19 @@ and two fast pastes both arrive. Meanwhile your window is still drawn, and backg
   it comes in time. When the app is asked to quit or the session to end, nothing waits: the keys go
   on and the paste is lost.
 - **It has an end.** Kami waits for 2 seconds from the press of Super+C, Super+X or Super+V, and not
-  for more than 64 keys and clicks. Then these go on without the answer, see below for a paste. A text that comes later is
-  inserted only if nobody has pressed a key or a button after the Super+V.
+  for more than 64 keys and clicks. Then these go on without the answer, see below for a paste. A
+  text that comes later is inserted only if nobody has pressed a key or a button after the Super+V.
 
 There are three cases in which **what was pressed is lost**:
 
 - **A paste got no text**, as the desktop refused it or did not answer in time. Then a Return, a
   shortcut or a click on a button does nothing until half a second (500 ms) after your window has
-  shown the field without the text. A key that is still held down then does nothing until it is pressed
-  anew. So no form is sent without the text. Letters, Tab, Backspace and the arrow keys go on in the
-  field, and so does a click into a field. In a `Drawing` with `.on_text(...)` the same keys and clicks
-  go on. The person sees what is missing and pastes again, or presses Return again.
+  shown the field without the text. A key that is still held down then does nothing until it is
+  pressed anew. So no form is sent without the text. Letters, Tab, Backspace and the arrow keys go
+  on in the field, and so does a click into a field. In a `Drawing` with `.on_text(...)` the same
+  keys and clicks go on. On a text to read or an area only Tab goes on, and letters, which go to the
+  field. Your `.on_key(...)` there hears nothing but Tab. The person sees what is missing and pastes
+  again, or presses Return again.
 - **A `Dialog` opens in the meantime.** Keys and clicks that waited do nothing if it is open at their
   turn, neither to the dialog nor to what is behind it. The person had not seen the question. So a
   Return that was meant for a form does not press "Delete it". This holds after a copy, a cut and a
@@ -626,8 +633,8 @@ it. Kami shows a strip over the edge of your window: "Nothing was pasted. Press 
 - It covers a `Paragraph` with the focus only if there is no other place, as that is only read.
 - It stays for two seconds. A click on it takes it away, and does nothing to what is under it. Keys and
   other clicks do their own work and leave it there.
-- It is in the [description of your window](describing-your-window.md#told-without-your-help), also after a paste
-  into a password field or a private part.
+- It is in the [description of your window](describing-your-window.md#told-without-your-help), also
+  after a paste into a password field or a private part.
 - If there is no room at either edge, there is no strip, and the person is not told. That is so, for
   example, when the element with the focus reaches both edges, such as a list, a table or a `Drawing`
   that fills the window. Leave some room beside such an element, for example for a line that says how

@@ -10,7 +10,7 @@ administration = []
 internals = ["reading-a-folder", "changing-files"]
 contributing = []
 engineering = []
-reference = ["icon-pack"]
+reference = ["icon-pack", "trash-format"]
 
 [exclusions]
 users = "There is no app yet. Revisit when Files can be started and shows a folder."

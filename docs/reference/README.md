@@ -38,6 +38,8 @@ check its scope and status before relying on it.
 
 [The icon pack](files/icon-pack.md): the file with the icons of an app, and the list it is made from
 
+[The Trash on the disk](files/trash-format.md): what is in `~/.trash`, and what a good record is
+
 ## Networking
 
 - [`net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`](networking/network-commands.md)

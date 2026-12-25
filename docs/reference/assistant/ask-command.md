@@ -289,4 +289,4 @@ and aarch64 with the code of `f0c657ee`. They include the reason of an
 entry with `-l` and the message that the service is busy. The refusal at a
 changed place was shown there by the test program `asktest`. From `ask` itself, for a change of
 only `address` or `model`, and for the last line of `-l`, it has run on the host only. The line
-`ask: waiting` and `-c` have run on the host only so far; the guest checks have steps for them.
+`ask: waiting` and `-c` were in the guest checks of 25 December 2026, on x86 and aarch64.

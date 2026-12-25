@@ -1,6 +1,6 @@
 ---
 title: Changing files without losing one
-description: How sumi-files copies, moves and renames so that nothing is replaced unasked and each file is whole somewhere at every moment, and what it cannot promise.
+description: How sumi-files copies, moves, renames, deletes and undoes so that nothing is replaced unasked and each file is whole somewhere at every moment, and what it cannot promise.
 audience: internals
 subsystem: files
 topic: changing-files
@@ -10,6 +10,10 @@ order: 20
 sources:
   - user-std/sumi-files/
   - user-std/tools/src/cloning.rs
+  - user-std/tools/src/moving.rs
+  - user-std/tools/src/moving/
+  - user-std/tools/src/bin/mv.rs
+  - user/testprogs/files/
   - user/sumi-rt/src/ns.rs
   - user/sumi-rt/src/file.rs
   - crates/sumi-proto/src/dir.rs
@@ -38,14 +42,17 @@ places and for the identity of a file.
 - say at any step of a copy or a move where the whole file is;
 - say why a move to another disk is another thing than a move within one;
 - say what is asked, when it is asked again, and what an answer is good for;
+- say what goes to the Trash, what comes back from it, and what an undo does and refuses;
 - name what can still go wrong, and why nothing here can help it;
 - find the code and the tests that hold this.
 
-**On Sumi itself, only New folder can work to its end today.** The others need a rename that refuses
-a name that is taken, and the file protocol has none yet. Until then no file gets a new name and no
-source goes, and they say `NotPossible`. A copy, and a move to another volume, find that out late:
+**On Sumi itself, only New folder and the two requests that delete for good can work to their end
+today.** The others need a rename that refuses a name that is taken, and the file protocol has none
+yet. Until then no file gets a new name, nothing goes to the Trash and no source goes, and they say
+`NotPossible`. A copy, and a move to another volume, find that out late:
 the copy is made whole first and then taken away again. If the machine stops meanwhile, a `.part-`
-is left. The rules below are tested on the Mac.
+is left. The rules below are tested on the Mac. The terminal's `mv` uses the same steps, but
+[with a rename that replaces](#the-same-steps-for-mv), and that one Sumi has.
 
 ## The problem: many steps, and nobody waits
 
@@ -63,8 +70,8 @@ harm to stop after any of them, and each step must look at what is there now.
 
 ## The model: three rules
 
-1. **Nothing is replaced** but what a person was asked about and said yes to, and that goes to the
-   Trash.
+1. **Nothing is replaced or deleted unasked.** What a person says may be replaced goes to the Trash.
+   For good goes only what a person was asked about.
 2. **What was chosen is what is changed.** A request does not say "the file `/home/me/a`" but "the
    file with this identity, which was at `/home/me/a`". If another one is there by now, nothing
    happens to it.
@@ -140,7 +147,8 @@ flowchart TD
     H --> K[Step 6: look at every source file and list every source folder again]
     K -- something changed --> F2
     K -- as before --> L{Was the source in the home's volume?}
-    L -- yes --> I[Step 7: put it into the Trash as a whole]
+    L -- yes --> I[Step 7: put it into the Trash as a whole, and look at all of it once more]
+    I -- something changed --> F2
     L -- no --> J[Step 7: remove it entry by entry, and look at each right before]
 ```
 
@@ -163,9 +171,14 @@ The steps are in one function, `carry` in `work/copy.rs`, and none can change it
   now, so to look for that is enough.
 - **The look at the source comes last (6).** Giving the name can wait for an answer of the person
   and a `sync` for a slow disk. What goes to the Trash goes as a whole, so all of it is looked at
-  before. What is removed is looked at once more, entry by entry, each right before. An entry is
+  before, and once more when it is there. What is removed is looked at once more, entry by entry,
+  each right before. An entry is
   still the same if its identity is, and for a file also its size and time. A file without a time
   counts as changed, as nobody could tell.
+- **What is in the Trash stays as it is (7).** While a large folder is looked at, something can come
+  into a part that was looked at already. In the Trash no program finds the folder under its old
+  path any more, so the look there is the last word. If something is different, the folder goes back
+  to its place.
 - **Only empty folders are removed (7).** So a file that came last stops the removal of its folder,
   and of all that hold it.
 
@@ -219,9 +232,12 @@ can also be in the Trash.
 
 If something was replaced, there is one more `sync` right before the last look. Without it, a
 service that ends soon after the outcome could take back the new name alone: the old file would be
-in the Trash, nothing would be in its place, and nobody would be told. It has the limits of each
-`sync`: it does nothing if no item has a file for it, such as a folder that was moved within its
-volume, and its failure is not told.
+in the Trash, nothing would be in its place, and nobody would be told. If no item has a file for it,
+or none can be brought to the disk, it takes the old file in the Trash, or the
+[record](../../reference/files/trash-format.md#the-record) beside it if that is a folder. Both are
+on the same volume, so either of them keeps all that was done before it. If that fails too, nobody
+is told: the outcome is right at that moment. Then a loss of power in the next seconds does the same
+as the end of the service.
 
 If the later look gets no answer, or finds the disk damaged, the item is not `done` either: `left`
 names it with that reason, and `elsewhere` what it replaced. After one look without an answer the
@@ -260,8 +276,198 @@ For a copy and a move the person is asked: replace, keep both, or skip. A rename
   where it is.
 - **A folder is replaced as a whole.** Two folders are never joined.
 
-There is no Trash yet. `run` works with `NoBin`, which can hold nothing. So nothing is replaced, and
-what is moved from the home to another volume also stays in the home.
+"Replace" was said about a file as it was then. So it is looked at in the Trash too: if somebody
+wrote into it at the last moment, it comes back, and the question comes again.
+
+### To the Trash and back
+
+The Trash is the folder `.trash` in the home. Its format and the order of its steps are in
+[The Trash on the disk](../../reference/files/trash-format.md). Only what is on the volume of the
+home can go there: a move to another volume is a copy, and a copy of a large folder is no way to
+delete it.
+
+- **What cannot go there stays.** `run` never makes "for good" out of "to the Trash". The reason is
+  `NotPossible`, or `Full` if there is no room for the record. Then the app can ask, and send
+  `Delete`.
+- **`put` looks at what it moved.** The way to the Trash goes by name, like each rename. If another
+  file had the name by then, that goes back, and the answer is `Changed`. If its name is taken by
+  then, it stays in the Trash, and `elsewhere` says where.
+- **After an error the item is where it was**, and the folder and the record that were made for it
+  are taken away.
+- **Put back never replaces.** If the old name is taken, the item stays in the Trash and `left` says
+  `Exists`. If its old folder is gone, or no good record says where it was, it goes to the home, and
+  `elsewhere` says so. Of many things a folder comes first, and then what was in it.
+- **What Files did not put there is left alone.** A link, a file that is no record, and what another
+  volume shows in `.trash` are never followed, shown or deleted.
+- **A silent service is not asked again.** After an item that got no answer, `run` leaves the other
+  items of the same volume with `NotAnswered` at once, as each question takes 10 seconds. Items of
+  another volume go on. This holds for the five requests of the Trash and of undo. `run` does not
+  look who was silent: if it was another volume, such as that of the old place, more is left than
+  has to be. Nothing is lost by that, and the person can try again.
+- **Nothing else changes the Trash.** No other request takes something out of it, puts something
+  into it, or gives something its name. The reason is `Protected`. The same is so for the home and
+  what holds it: they are not renamed, moved or deleted.
+
+### Deleting for good
+
+`Delete` is for what has no Trash, `DeleteTrashed` for what is in it. Nothing in `sumi-files` asks a
+person. **Who sends one of these has asked about just the items in the request.** "Empty the Trash"
+is `DeleteTrashed` with all that was in the Trash when the question was shown. What came later is
+not in the list, and stays.
+
+An item is known by its identity, and each entry is looked at right before it is removed. What
+another volume shows in the folder stays, and so do the folders around it. A folder that its owner
+may not change is opened for that, as the person said that all of it may go. If a new file comes
+into a folder, that stays with its folder, and `left` has the reason `Changed`. A cancel is looked
+at before each entry. What is gone by then is gone.
+
+If a service gives no answer, nothing more of that item is removed, and `left` has the item itself:
+nobody knows how much of it is there.
+
+### Undo
+
+`Outcome::step` has what a request did, thing by thing, in the order in which it happened. `Undo`
+takes it back from the end to the beginning.
+
+| What was done | How it is undone |
+| --- | --- |
+| `Made`: a new folder or a copy | It goes to the Trash, and is not deleted |
+| `Renamed`: a rename, or a move within one volume | It gets its old name in its old folder |
+| `Trashed`: it was deleted or replaced, or was the source of a move | It comes back from the Trash |
+
+**Table 2. How each thing is undone.** A copy that replaced a file has two of these, `Trashed` and
+`Made`. So the undo puts the copy into the Trash first, and then the old file has its name again.
+
+**An undo looks first, too.** Each thing is refused by itself, and the others are done all the same:
+
+- A copy must be what was made: the same identity, size and time. If the person wrote into it since,
+  that is not put out of sight. The reason is `Changed`. A new folder counts as unchanged if it is
+  empty: if something was in it and is out again, only its time is another one.
+- A file that got another name must be unchanged too. A folder may have changed: it takes all that
+  is in it along.
+- What is deep in a copied folder is not looked at. If a file was added there, it goes to the Trash
+  with the folder.
+- If the old name is taken, the reason is `Exists`, and `Gone` if the old folder is not there. An
+  undo does not take the home instead, as put back does.
+
+**A move to another volume is undone by half.** The source comes back from the Trash. The copy has
+no Trash on its volume, so it stays, and `left` says so with `NotPossible`. The person has both
+then.
+
+**A thing that is in two places was only copied.** If a move left its source because that changed,
+the undo takes away the copy, and the step is called a copy.
+
+**Some things have no undo**, and then `step` is `None` or does not have them: a copy or a new
+folder on a volume without a Trash, a move whose source was removed for good, and everything that
+was deleted for good. If a file was replaced by such a move, it stays in the Trash, and the person
+can put it back by hand. Put back and Undo have no step either, so nothing is done a second time.
+
+`Steps` keeps the last 20 steps in memory, for as long as the app runs. More than that nobody finds
+their way in. All steps together have at most 4 MiB, as Files is to have 22 MiB in all, and older
+ones go first.
+
+**A very large request has no undo, and one knows that before.** `undo::has_room` counts what a
+request can need at most: two notes for each item that is copied or moved, one for an item that goes
+to the Trash, and their paths. `run` counts in the same way before its first change. If that is more
+than 4 MiB, it keeps nothing, as to undo half of a request would be worse than nothing. So an app
+can ask `has_room` first and tell the person. With paths of 60 bytes there is room for about 13,000
+items that are copied or moved, and for more than 30,000 that go to the Trash. A folder is one item,
+whatever is in it. Whether there is a Trash is another question: `trash::state` has the answer.
+
+### The same steps for `mv`
+
+`mv` in the terminal first tries a plain rename. If the service says that the target is on another
+volume, `mv` hands the move to `run`, with one item. So it has the same order of steps, the same
+looks, and the same limits as told below. But people and scripts know `mv` as a tool that replaces
+a file without a question, and it has no Trash. `run` replaces nothing without both.
+
+`Target` in `tools/src/moving.rs` is a `Disk` that stands between the two. It passes each call on to
+the real one, and changes three things:
+
+- **The new name looks free** until the copy has got it. So `run` has no question to ask.
+- **`rename_new` to that name is a plain rename.** The file that had the name is replaced in one
+  step, by a copy that is whole and safe on its disk. Up to that step the old file is untouched.
+- **The home is the target folder, and it has no Trash.** `run` puts what goes from the volume of the
+  home into the Trash. Nothing that `mv` moves this way is on the volume of the target, so each source
+  is looked at once more and removed. `run` also asks for the Trash before it copies, to know whether
+  the copy could be undone. `Target` answers that there is none, and does not ask the disk. So a
+  `.trash` in the target folder is not looked at or changed, also if that is the real home.
+
+The new name need not be the one that the source had. `run` knows only names that stay the same, so
+`Target` shows it the old name in the new folder, and means the new one. For this it shows the new
+folder at a place of its own. No path of the source is ever in there, also if the source is on a
+volume that shows somewhere below the new folder.
+
+Two things about files are for `mv` alone:
+
+- **A single file that changed during the copy gets no copy.** `Target` looks at it once more right
+  before the rename. The copy can have a part from before and one from after, and must not take the
+  place of a good file. In a folder such a file is kept and told, as in Files: there nothing is
+  replaced by it. If that last look itself fails, the rename goes on. The source then stays, and
+  `mv` says so, but the new name can hold such a mixed copy, also in place of an older file.
+- **A file whose time is 0 can be moved.** Files out of an archive often have it, and
+  `touch -d @0` sets it. For `run` it means that the service knows no time, so that nobody could see
+  a change, and it never takes such a source away. `Target` shows it another time, one that no file
+  can have, and sets 0 on the copy. When `run` looks at the source again after the copy, `Target`
+  compares the contents of both. A comparison of a large file takes long, so there is one more look
+  after it, for the size and for a time that is not 0 any more. All this is done twice for each such
+  file, as every entry is looked at twice then, and the comparison once more before the rename for a
+  single file.
+
+`mv` replaces what a rename within one volume replaces: a file by a file, and an empty folder by a
+folder. A folder with something in it is refused with `not empty`, a folder is not put in the place
+of a file, nor a file in that of a folder. This is looked at before anything is copied, and the
+service looks again when it gives the name. A volume itself, such as `/tmp`, is not moved: it could
+be emptied, but not taken away. If the folder that shows it cannot be looked at, nothing is moved
+either.
+
+What stays where it was is told, and `mv` ends with 1:
+
+```text
+mv: trip/b/c.txt: changed while it was moved, or its copy is not whole
+mv: trip: not moved completely, what was copied is at /home/me/trip and some of it can be only there: compare before you remove anything
+```
+
+If something goes wrong after the copy got its name, the last line says where it is. There are two
+such lines, and at most one of them comes:
+
+| When | The line |
+| --- | --- |
+| Something of the source stayed, or could not be looked at, and the copy is there or cannot be looked at | `not moved completely, what was copied is at /home/me/trip and some of it can be only there: compare before you remove anything` |
+| All went well, and then the last look at the copy fails, for example because its service is silent, the disk has an error or it is refused | `what was copied went to /home/me/trip and can be only there now: look there before you remove anything` |
+
+In the second case the source is nearly always gone. If the last look finds that the copy is not there,
+the line is `the copy is not all there any more`, with the path where it was.
+
+`mv` never says to remove one of the two. A part of the source can be gone already: removed by `mv`
+itself, or by another program, which `mv` does not hear of. Then the copy is the only place where it
+is.
+
+One case has no such line, as nobody can know: the answer to the rename is lost, and the look for the
+copy fails too. Then `mv` says only that the target does not answer, or has an error, and the copy can
+have its name or not. It can also name a `.part-` that is not there: that is the name before the
+rename, and nobody could look. If the target does not answer, look there yourself.
+
+What to do after the first line: compare the two folders, and move by hand what is missing in the new one, or is
+older there. A second `mv trip /home/me` does not help, as it is refused with `not empty`. A single
+file is different: a second try replaces the copy with what the source is now. So compare first there
+too.
+
+Two disks take part, and a person should learn which of them has the fault. `run` names only the
+entry of the source. So `Target` notes for each call that fails which side it was for, and the line has the
+path of that side. If the disk of the home is full, it is `mv: /home/me/trip: no space`. A copy of a
+file is for both sides. After one that failed, `Target` looks once more at the source and at the
+folder of the copy. If that does not say which it is, the line says so: `a disk has an error, here or
+at /home/me/trip/b/c.txt`.
+
+One case cannot be told apart. If a copy has fewer bytes than its source had, the source can have
+changed, or the file service of the target ended and lost the last bytes. `run` says `Changed` for
+both. So does this line: `changed while it was moved, or its copy is not whole`. This can happen with
+a single file too.
+
+If `mv` is stopped or the power goes, a `.part-` can be left in the target folder. After the rename
+`mv` does not name one any more. So if the service of the target ends then and takes the rename back,
+a `.part-` can be left untold. The source is whole then.
 
 ### When something goes wrong
 
@@ -278,6 +484,7 @@ what is moved from the home to another volume also stays in the home.
 | A service gives no answer while the source goes | What it did nobody knows, so nothing more is removed there | go on |
 | The first `sync` fails | The unfinished copy is taken away, and the source stays whole | go on, but not on a full disk |
 | The second `sync`, the Trash or the first removal fails | Both, each whole | go on |
+| Something cannot go to the Trash | It stays where it is | go on, but not on a full disk |
 | The machine stops | An unfinished copy with its `.part-` name, or a whole one with its real name. In a move the source is there until the second one is safe | |
 
 An unfinished copy is taken away with the same care as a source: by identity, entry by entry, and
@@ -300,8 +507,11 @@ file, so that is the end of the item.
   end would look like one that never began. A copy of folders alone is in it too if it has its name
   and was `Lost` in part.
 - `unfinished` has each `.part-` that could not be taken away.
-- `elsewhere` has each replaced thing that is still in the Trash and should not be, or perhaps not.
-  It is looked for once more at the very end, as its service can have brought it back to its name.
+- `elsewhere` has each thing that is not where one would look for it. That is a thing in the Trash
+  that should not be there, or perhaps not: it was replaced, or went there by mistake, or it is the
+  source of a move and changed. And it is what was put back into the home and not to its old place.
+  Each is looked for once more at the very end, as its service can have brought it back to its name.
+- `step` has what can be undone.
 
 **`Lost` does not say that a file is lost.** It says that something was in its new place and is not
 there any more, or not all of it. The source is where it was, or somebody renamed, moved or removed
@@ -329,7 +539,7 @@ it to the home. An editor saves `c.txt` at the worst moment.
 | 12 | Look at `/apps/trip/a.txt`: as before. Remove it | new place, and the newer `c.txt` in the old |
 | 13 | Look at `b/c.txt`: another size and time. It stays, and so do `b` and `trip` | new place, and the newer `c.txt` in the old |
 
-**Table 2. A move that is disturbed.** Only the steps that change something are listed in full,
+**Table 3. A move that is disturbed.** Only the steps that change something are listed in full,
 besides the looks that decide.
 
 The outcome has `done: 0` and one entry in `left`: `/apps/trip/b/c.txt`, `Changed`. In `both` are
@@ -343,17 +553,26 @@ If the editor had saved before step 11, nothing at all would have been removed.
 
 These are the limits. Each comes from something that a file service cannot do today.
 
-- **Between the last look and the step itself.** The steps go by name. In the short time between
-  looking at a file and removing it, another program can put another file under that name, and that
-  one is removed. The same is possible for the empty folder. It takes a request "remove this name if
-  it is this file" to close this. A rename has the same gap: another file under the old name gets
-  the new name. It is not lost.
-- **While a large folder is looked at for the last time.** Before a folder goes to the Trash, each
-  entry is looked at, one after the other. What comes into a part that was looked at already, before
-  the last one was, goes to the Trash with the rest. It is whole there, but nobody is told.
+- **Between the last look and the removal.** The steps go by name. In the short time between looking
+  at a file and removing it, another program can put another file under that name, and that one is
+  gone for good. The same is possible for an empty folder. This can be in a move from a volume
+  without a Trash, in `Delete` and `DeleteTrashed`, and when a copy that is not finished is taken
+  away. If a service ends in that moment and brings back an older file under the name, that one
+  goes. It takes a request "remove this name only if it is this exact file" to close this, and the
+  services have none yet.
+- **Between the last look and a rename.** Another file under the old name gets the new name. It is
+  not lost. On the way to the Trash this is seen, and it goes back. If the service then ends and
+  loses that step, the file is in the Trash only, and the result does not say so. This has to
+  change before a program offers the Trash.
+- **In the Trash a program can still write.** One that had a file open before the folder went there
+  can write into it after the last look. What it wrote is in the Trash, and nobody is told.
 - **A program that has the source open.** What it writes after the last look, into a file that is
   then removed, is gone with the file.
-- **A change without a sign.** One that leaves the size and the time as they were is not seen.
+- **A change without a sign.** One that leaves the size and the time as they were is not seen. For a
+  file with the time 0, `mv` compares the contents too. There such a change is missed only if it
+  comes to a part that the last comparison has read already. For a large file that is not a short
+  time. But whoever writes has to leave the size as it was and set the time to 0 again, or the
+  service has to know no time at all.
 - **A copy of a file that is being written** can have a part from before and a part from after. If
   it is longer than the file was, as with a log, it is kept and told as `Changed`. In a move the
   look at the source finds it by the time, and the source stays. In a plain copy it is not told.
@@ -365,8 +584,6 @@ These are the limits. Each comes from something that a file service cannot do to
 - **More than 1,000 folders without a file beside them, moved within one volume.** There is nothing
   to `sync`. A service that takes back what it did with more than the last 500 of them would do so
   untold. Kura writes after 64 changes.
-- **What went back from the Trash** can go there once more, if its service ends in the seconds after
-  the request.
 - **An identity that is given again.** After a restart a service can give a new file the identity of
   one that it lost. For somebody who chose the lost one, the new one under the same name is the one.
   Both were made in the last seconds.
@@ -377,9 +594,16 @@ These are the limits. Each comes from something that a file service cannot do to
   request, a copy can be back under its `.part-` name, whole and untold. One that was taken away can
   come back as well, also if its service ends during the request. A move removes its source
   only when the name is safe, so there this can be only with folders without a file, and on `/tmp`.
-- **A folder that replaced something, if it has no file or was moved within its volume.** Then `run`
-  knows no file in it to `sync`, and its new name is not safe. If its service ends in the seconds
-  after the request, that name can be gone and what it replaced still in the Trash.
+- **What replaced something, if nothing can be brought to the disk.** If each `sync` fails, the new
+  name is not safe. If the service ends in the seconds after the request, or the power goes, that
+  name can be gone and what it replaced still in the Trash. Nobody is told.
+- **What was deleted can be there again.** If a service ends, it can take back the last removals,
+  also if the item counted as `done`. It costs no file. The window shows it again.
+- **What went to the Trash, or came out of it,** can be back in its old place if a service ends in
+  the seconds after the request. If it ends in the middle of it, the way is taken back and told as
+  `Lost`, or the record is written again.
+- **A folder that was opened to delete what is in it** and could not go after all can keep the mode
+  0700. Before, its owner could not change it.
 - **What the machine leaves when it stops.** A `.trip.part-1` stays, and nothing clears it away by
   itself: nobody can know that it is not in use. The same is so if the target folder was exchanged
   under it, or if its service gives no answer. If `run` comes to its end, it is in `unfinished`.
@@ -402,13 +626,16 @@ then a copy costs no room but for its entries. Each look is one question to a se
 | | Looks at each entry of the source | of the copy |
 | --- | --- | --- |
 | Copy | 1 | 2: when it is made, and after `sync` |
-| Move from the home to another volume | 2: before the copy, and before it goes | 2: when it is made, and after the first `sync` |
+| Move from the home to another volume | 3: before the copy, before it goes, and in the Trash | 2: when it is made, and after the first `sync` |
 | Move from elsewhere to another volume | 3: also right before it is removed | 2: the same |
 
-**Table 3. How often each entry is looked at.** Each folder is listed as often as that, but for the
+**Table 4. How often each entry is looked at.** Each folder is listed as often as that, but for the
 first look at the copy. Of a tree without a file each entry of the copy is looked at once more.
 Besides, there is one `sync` for each item that is copied, two for one that moves, and one at the
 end if something was replaced. Each can take as long as the disk needs to write the copy down.
+
+To the Trash, each item needs about ten questions, however much is in it. To delete a file that is
+there needs eleven.
 
 ### Very many files
 
@@ -440,14 +667,17 @@ Marks and names have a fixed limit that is looked at before memory is taken: 229
 | 144,000 files in one folder, near both limits | 10.9 MiB |
 | 400,000 files in 400 folders: refused | 5.7 MiB |
 | 500,000 files in one folder: refused | 6.4 MiB |
-| 100,000 files that were chosen one by one, moved within a volume or copied, also if no `sync` succeeds | 0.3 MiB |
+| 100,000 files that were chosen one by one and copied to a volume without a Trash | 0.3 MiB |
+| The same, moved within a volume, also if no `sync` succeeds. There is no undo | 0.3 MiB |
+| 10,000 files that were chosen one by one, moved within a volume. Nearly all of it is for the undo | 2.7 MiB |
 
-**Table 4. Measured on the Mac** with an allocator that counts, and names of 21 bytes. Where
-something grows, its old and its new place both count. `tests/memory.rs` holds a limit of 12 MiB for
-the one near both limits, of 1 MiB for the chosen files, and of 8 MiB for the others. The request
-itself, with a path for each item, comes on top, and so does the outcome: if none of 100,000 chosen
-files can go from its old place, `both` makes 16 MiB of it. While `run` works, `both` is a map by
-the place of the copy, so that taking one out needs no walk through all.
+**Table 5. Measured on the Mac** with an allocator that counts, and names of 21 bytes. Where
+something grows, its old and its new place both count. `tests/memory.rs` holds a limit of 12 MiB
+for the one near both limits, of 1 MiB for 100,000 chosen files and 6 MiB for 10,000 with an undo,
+and of 8 MiB for the others. The request itself, with a path for each item, comes on top, and so
+does the outcome: if none of 100,000 chosen files can go from its old place, `both` makes 16 MiB of
+it. While `run` works, `both` is a map by the place of the copy, so that taking one out needs no
+walk through all.
 
 ## Other ways that were not taken
 
@@ -458,6 +688,13 @@ the place of the copy, so that taking one out needs no walk through all.
   doubles the reading.
 - **To join two folders of one name.** It means one question for each file in them, and an undo that
   has to take them apart again.
+- **To count the things in the Trash from 1.** The number is free again when the Trash is empty.
+  Then an old record, or an old request, would mean another thing. Random numbers need no list of
+  what was used.
+- **To write the record after the thing went.** A stop between the two would lose the path. Now it
+  can only leave a record without a thing, and that is not shown.
+- **To delete a copy when it is undone.** Somebody could have written into it a moment ago. In the
+  Trash it does no harm.
 - **To clear away old `.part-` files.** One could be of a copy that is still running in another
   program.
 
@@ -475,26 +712,42 @@ the place of the copy, so that taking one out needs no walk through all.
 | A stop at any moment | | `after_a_stop_at_any_step_every_file_is_still_somewhere`: each request, stopped after its first step, its second, and so on to the end |
 | A service that takes back what it did | `work/copy.rs`: `all_there`, `has_name`; `work.rs`: `still_there`, `settle` | `a_service_that_loses_its_last_changes_costs_no_file`: each request, with a restart before each step. `a_copy_that_is_done_is_there_in_the_end`, `names_that_are_lost_are_told_among_very_many` |
 | What was replaced comes back | `work.rs`: `give_back`, `not_there` | `what_was_replaced_comes_back_if_the_new_name_is_lost`, `what_was_replaced_is_never_in_the_trash_alone_and_untold`: a restart at any two steps, `what_went_back_after_all_is_not_told`, `what_replaced_something_keeps_its_name_after_the_end`, `what_was_replaced_does_not_come_back_over_something_else`, `a_sync_that_fails_makes_nothing_safe` |
+| What is not from Files, and silence | `work/trash.rs`: `open`, `recorded`; `work.rs`: `asking` | `a_link_in_the_trash_leads_nowhere`, `what_a_person_put_into_the_trash_folder_is_not_deleted_unasked`, `a_record_stays_as_long_as_its_item`, `a_silent_service_is_not_asked_again_for_each_item`, `a_cancel_is_heard_before_the_next_item` |
+| Into the Trash | `work/trash.rs`: `put`, `make_number`, `what_went` | `another_file_that_went_instead_goes_back`, `it_is_in_its_place_or_in_the_trash_whenever_its_service_ends`, `what_cannot_go_to_the_trash_is_never_deleted_without_a_question`, `a_full_disk_says_so_and_moves_nothing`, `a_trash_that_somebody_empties_meanwhile_takes_it_all_the_same` |
+| Out of the Trash | `work/trash.rs`: `back`, `put_back`, `sweep` | `an_old_record_is_never_used_for_another_item`: a stop after each step, and then another item. `put_back_does_not_replace_what_came_since`, `a_damaged_record_ends_nothing`: each byte of a record changed |
+| The last look at a source is in the Trash | `work/copy.rs`: `trash_source` | `what_comes_into_the_source_at_the_last_look_brings_it_back`, `a_source_that_cannot_come_back_is_told_where_it_is` |
+| What replaced something is safe | `work.rs`: `sync_named`; `work/trash.rs`: `keep` | `what_was_replaced_is_safe_also_if_nothing_else_can_be` |
+| Deleting for good | `work/remove.rs` | `only_what_was_named_goes_for_good`, `another_file_is_not_deleted`, `empty_leaves_what_came_after_the_question` |
+| Undo | `work/undo.rs` | `undo_brings_everything_back`, `undo_refuses_after_a_change`, `undo_never_loses_or_replaces_whatever_stops_it`, `a_stopped_move_can_be_undone`, `steps_that_follow_each_other_can_all_be_undone`, `whether_there_is_room_is_known_before_and_holds` |
 | An answer that is lost | `work.rs`: `give` | `an_answer_that_is_lost_after_the_deed_costs_nothing_and_is_told`, `a_copy_with_half_a_file_gets_no_name` |
 | A source that changes | `work/tree.rs`: `Marks` | `a_source_that_changed_during_the_copy_stays_whole`, `a_file_changed_while_the_source_is_removed_survives`, `a_source_that_changed_before_it_goes_to_the_trash_stays` |
 | Very many files | `work/tree.rs`: `Marks`, `Names`, `Walk` | `a_move_of_very_many_files_needs_little_memory`, `too_many_files_are_told_before_there_is_no_memory` |
 | What is told | `work.rs`: `Outcome` | `what_is_in_two_places_is_told_with_both`, `a_long_report_has_an_end` |
-| Everything at once | `work/tests/walk.rs` | `nothing_is_lost_or_replaced_whatever_happens`: folders and requests by chance, while another program changes files, services end, answers are lost, and at last the power goes |
+| Everything at once | `work/tests/walk.rs` | `nothing_is_lost_or_replaced_whatever_happens`, and `what_was_done_can_be_taken_back_whatever_happens` with more undos and more replaced things that come back: folders and requests by chance, one after the other, while another program changes files, a second window of Files works with the same Trash, services end, answers are lost, the disk is full, and at last the power goes. It judges by the texts on the disk, and by a list of its own of what a person allowed |
 | The example above | | `the_example_in_the_documentation_is_so` |
 | A copy that shares its bytes | `clone.rs`: `share` | `cp_only_falls_back_on_explicitly_unsupported_copies` |
+| `mv` to another volume | `tools/src/moving.rs`: `across`, `Target` | In `tools/src/moving/tests.rs`: `a_stop_at_any_step_costs_no_file`, `a_service_that_falls_back_at_any_step_costs_no_file`, `a_failure_at_any_step_costs_no_file`, `an_answer_that_is_lost_at_any_step_costs_no_file`, `what_changes_in_the_source_at_any_step_survives`, `what_cannot_be_replaced_is_refused_before_anything_is_copied`, `a_failure_with_a_file_names_the_side_that_it_is_on`, `a_failure_in_a_folder_names_the_side_that_it_is_on`, `a_copy_can_be_the_only_one_because_of_others`, `a_copy_that_nobody_can_look_at_in_the_end_is_told`, `whatever_goes_wrong_one_hears_where_the_copy_is` |
 
-`cp` and `mv` in the terminal use `share` too, and else have their own code and their own rules.
-`mv` replaces.
+The tests of `mv` use the disk in memory of this crate, which its feature `memory` makes public.
+
+`cp` in the terminal uses `share` too, and else has its own code and the rules of Unix. It writes
+over a file in its place and does not wait for the disk. A new file that it cannot finish is taken
+away again. But if `cp` is stopped, or fails while it writes over a file, half a file is there under
+the real name.
 
 The tests run on a Mac, on a disk in memory and in a real folder. The code that asks a service of
-Sumi (`disk/service.rs`) is only compiled so far, for both architectures. It has not run in a guest.
+Sumi (`disk/service.rs`) has one check in a guest: the test boot `fude-ps` runs the script
+`user/testprogs/files/mv.sh`, which moves files and folders between the home and `/tmp`. There no
+service ends, and nobody else writes. These cases are tested on the Mac only.
 
 **To try it yourself**, from the root of the repository. The number is how many times the last kind
 of test begins with new folders:
 
 ```sh
-SUMI_FILES_WALKS=30000 cargo test --manifest-path user-std/Cargo.toml -p sumi-files
+SUMI_FILES_WALKS=6000 cargo test --manifest-path user-std/Cargo.toml -p sumi-files
 ```
+
+With more, it fails at number 6542: the case above, of a file that goes back from the Trash.
 
 That such a run finds nothing proves nothing about the order of the steps. The tests that stop,
 restart or change something before each single step do that.

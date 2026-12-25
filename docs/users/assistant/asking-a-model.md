@@ -297,7 +297,8 @@ typed something new there by then, your question stays in the conversation inste
 cannot be taken back.
 
 **To copy text from the window,** drag over it, or double-click a word, and press **Super+C**. **Super+A**
-selects all of a text that you have clicked. To type again, click in the field.
+selects all of a text that you have clicked. To go on with your question, just type: the letters go to the
+field. **Enter** goes back to the field too and sends nothing yet. Press it once more to ask.
 
 **If your question does not go:**
 

@@ -4,14 +4,14 @@ Files is Sumi's file explorer: a window in which a person walks through folders,
 later copies, moves and deletes them. It is being built from the bottom up.
 
 **What there is today** is `sumi-files`, a crate without a window. It knows names, places and what
-is in a folder, and hears of what changes in it. It also makes new folders, renames, copies and moves.
-It does not depend on [Kami](../kami/README.md), so that a command-line tool can use it too. `cp` and
-`mv` use one part of it, the copy that shares its bytes. Next to it `sumi-icons` reads the icons of
-files and folders from one file. No program uses that yet.
+is in a folder, and hears of what changes in it. It also makes new folders, renames, copies and moves,
+puts things into the Trash and back, deletes for good, and can undo what it did.
+It does not depend on [Kami](../kami/README.md), so that a command-line tool can use it too. `mv`
+moves to another volume with it, and `cp` uses one part of it, the copy that shares its bytes. Next
+to it `sumi-icons` reads the icons of files and folders from one file. No program uses that yet.
 
-**Not there yet:** the Trash, and the app. Their places in the crate are empty files that say what
-they are for. On Sumi itself only New folder works to its end: the others wait for a rename that never
-replaces.
+**Not there yet:** the app. On Sumi itself only New folder, deleting for good and the move for `mv`
+work to their end: the others wait for a rename that never replaces.
 
 Some words recur:
 
@@ -29,6 +29,7 @@ Start with the page for your role.
 - internals · [Reading a folder that changes meanwhile](../../internals/files/reading-a-folder.md) (current)
 - internals · [Changing files without losing one](../../internals/files/changing-files.md) (current)
 - reference · [The icon pack](../../reference/files/icon-pack.md) (current)
+- reference · [The Trash on the disk](../../reference/files/trash-format.md) (current)
 
 <!-- sumi:topics:end -->
 

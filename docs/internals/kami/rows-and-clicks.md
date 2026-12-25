@@ -9,6 +9,7 @@ verified_at: "6a477209fa4c9b2d5062a237f1af1520861d3248"
 order: 15
 sources:
   - user-std/sumi-ui/src/pictures.rs
+  - user-std/sumi-ui/src/chips.rs
   - user-std/sumi-ui/src/selecting.rs
   - user-std/sumi-ui/src/table.rs
   - user-std/sumi-ui/src/paint.rs
@@ -16,13 +17,16 @@ sources:
   - user-std/sumi-ui/src/layout.rs
   - user-std/sumi-ui/src/edit.rs
   - user-std/sumi-ui/src/lib.rs
+  - user-std/sumi-ui/src/tests/chips.rs
   - user-std/sumi-ui/src/tests/pictures.rs
   - user-std/sumi-ui/src/tests/presses.rs
   - user-std/sumi-ui/src/tests/table.rs
   - user-std/sumi-ui/src/tests/scrolling.rs
   - user-std/sumi-ui/src/tests/selecting.rs
   - user-std/kami/src/lib.rs
+  - user-std/kami/src/chips.rs
   - user-std/kami/src/menu.rs
+  - user-std/kami/src/secrets.rs
   - user-std/kami/src/seen.rs
   - user-std/kami/src/state.rs
   - user-std/kami/src/tables.rs
@@ -30,6 +34,7 @@ sources:
   - user-std/kami/src/runtime.rs
   - user-std/kami/src/runtime/auxiliary.rs
   - user-std/kami/src/runtime/batches.rs
+  - user-std/kami/src/runtime/chips.rs
   - user-std/kami/src/runtime/batches/clicks.rs
   - user-std/kami/src/runtime/batches/dialogs.rs
   - user-std/kami/src/runtime/batches/linked.rs
@@ -184,11 +189,12 @@ At the end of a line within a word there is nothing between the two lines, so th
 start of the next are the same place. `Selected::at_end` tells on which of the two the keys go on.
 Otherwise **Shift** and **End** would go one line further with each press.
 
-**If the text with the focus goes,** or all of its letters, the keys go to the area around it if that
-still has its bar. Otherwise they go to what had the focus before the text (`Tree::before_text`): the last
-thing that is no `Paragraph`, also a button. `Tree::focus` notes that, as every way to a text goes through
-it: a click, the menu of the right button, **Tab** and the app. If only the click did, Return could press a
-button that the person has left since.
+**If the text with the focus goes,** or all of its letters, the keys go to the area around it if that still
+has its bar. Otherwise they go to what had the focus before the text (`Tree::before_text`): the last thing
+that is no `Paragraph`, also a button. Only if the person types for a password, Kami gives the focus to
+that. `Tree::focus` notes that, as every way to a text goes through it: a click, the menu of the right
+button, **Tab** and the app. If only the click did, Return could press a button that the person has left
+since.
 
 Whether the area still has a bar shows only at the next layout. So `Tree::retain_controls` gives it the
 focus by its old bar, and `Tree::layout` passes the focus on if the bar is gone, then or later. It does not
@@ -271,6 +277,7 @@ key](../../developers/kami/clicks-and-keys.md#give-each-row-a-key).
 | Row of an open menu | At the release | The pointer is not on the row that was pressed. A new window closes the menu |
 | Row of a list | At the release | The row is gone, or the pointer has left the list, or it is neither on the row nor where that was |
 | Row of a table | At the press. One of several selected rows becomes the only one at the release | The row is gone. At the release also if the pointer was more than 4 pixels away, or is not on the table |
+| Label in a field (`Chip`), its `×` | At the release. The press gives the label the focus, and the release on the `×` gives it to the field. The second press of a double click on a `×` does nothing, whatever is there by then, such as the next label (`Scene::is_double_click`) | The same as for a button |
 | Field | At the press: the focus and the caret | It is another one, or behind a dialog |
 | `Paragraph` | At the press: the focus, and where a selection starts. It follows the pointer | It is another one, or behind a dialog. If there are other letters by now, it gets the focus and selects nothing. With `.on_point(...)` the app gets the press |
 | Drawing with `.on_point(...)` | At the press | The same |
@@ -349,10 +356,12 @@ There are three conditions, and `seen.rs` asks for all of them:
 | The app says | What is compared | Asked by |
 | --- | --- | --- |
 | `only_as_shown(version)` | The version in the picture on the screen (`Tree::saw`) with the one of now | `Scene::as_shown` |
-| `only_with_in_view(keys)` | Whether each of these elements was whole in that picture: its place was not cut (`Tree::saw_whole`) | `Scene::saw_all` |
+| `only_with_in_view(keys)` | Whether each of these elements was whole in that picture: its place was not cut, and of a label at least one letter showed (`Tree::saw_whole`) | `Scene::saw_all` |
 | `only_after_seeing(key, time)` | How long that element has been whole in view with the version of now (`Scene::since`) | `Scene::saw_long` |
 
-**For a key** `Scene::key_as_shown` asks at its turn, before `on_key`. If it says no, the key is over.
+**For a key** `Scene::key_as_shown` asks at its turn, before `on_key`. If it says no, the key is over. If
+`on_key` is that of an area around the text with the focus, the area is asked too
+(`Scene::element_as_shown`).
 **For a click** the press notes the version that was seen, and whether the other two conditions were met
 (`Down`). At the release the version of now must be that one, and all must still be in view
 (`Scene::holds`). The time counts at the press only.
@@ -583,6 +592,60 @@ that does not have the input yet (`may_ask`). It still makes text only for the w
 At its turn Kami looks who takes the text (`TextOwner`): a field or something else that takes text, or
 an open menu. If nobody does, the key is handled as the plain key. So a Space that waited still
 presses a button.
+
+**On a text to read it is a field.** A click on a `Paragraph` takes the focus, and so does one on the
+`Scroll` around it. Who has copied something there wants to type on, and the letter should not be lost. So
+`Scene::field_to_type` looks for a field: the one that had the focus last (`Tree::last_typed`), or if that
+is gone, the password for which they still type, or else the one with `autofocus`. From a label in a field
+it is that field. A dialog can have fields too, and they had the focus last when it closes. So `Tree::keys`
+keeps the one from before a dialog, and `Tree::give_back` brings it back. The focus goes there first
+(`Scene::go_to_type`), and then the letter, the accent or the paste. If the app listens to the keys of the
+text or of its area, it is asked before that (`Scene::text_uses`), as it always got these letters. A
+`Responder` for a paste notes both: the field, and what had the focus at the request. If the focus is
+elsewhere when the text comes, nobody gets it.
+
+Return goes to the field too, but does nothing there. It could have been for the text. The next one is for
+the field, and its handler decides.
+
+**What is typed for a password comes nowhere else.** A new layout can move the letters from a password to a
+field in which they can be read, and a Return to a button. `Hands` in `secrets.rs` keeps for which password
+the person types. `Hands::before` looks at that before each layout and `Hands::after` after it, and
+`Hands::chose` hears of a click and of Tab. `Hands::password` tells Kami where the focus goes if it has to
+choose itself (`Controls::next_focus`). If the app asks for the focus, or the password is gone, the focus
+goes elsewhere all the same. So `Scene::goes_nowhere` leaves keys out in `Scene::dispatch`, and
+`Scene::strays` the letters in a scene without a desktop.
+
+| Event | What happens |
+| --- | --- |
+| The person is in a password, or on a text from which the letters go to it | They type for that password |
+| They click on something else that takes the focus, or go there with **Tab** | They have left the password, and all keys go on. A text or an area does not count, nor does a click that leaves the focus where it is, as on a menu bar or, mostly, with the second button |
+| `on_key` of the password takes a **Return** | They have left it, until the next key or until they go into it again. The repeats of that Return do nothing |
+| What had the focus is gone, or takes it no more, and the app asks for nothing. So an area loses its bar when its text gets shorter or the window larger, or a text goes | Kami gives the focus to the password if that is there and not behind a dialog. The letters go on there. The same goes for a letter on a text whose field is gone |
+| The app asks for the focus: an element with `autofocus` is new, or its flag turns on. The password is still there | The keys go to the new element. The first key that comes 500 ms or more after the last one, and after a picture with the new focus, leaves the password for good |
+| The password is gone | Keys go nowhere until none came for 2 s (`GONE_NS`), counted from the first picture without it, or until a click or **Tab** |
+| A dialog opens over the password, or is in front again after another one | Keys go nowhere until the dialog was on the screen for 500 ms (`LOOK_NS`) and no key came for 500 ms, or until a click into it. **Tab** counts only after those 500 ms on the screen |
+| The password goes while keys go nowhere in the dialog, or the dialog opens while they do as it is gone | The same, with 2 s in place of the 500 ms without a key and on the screen. **Tab** counts after 500 ms on the screen also then. If the dialog has a password that gets the letters, it is 500 ms for all |
+| **Shift** or another modifier is pressed, or repeats | It is a key, so the time without one begins anew. But it ends nothing: the password is not left by it. If the time was over at its press, the next key counts, or nobody could begin with a capital letter |
+| The app asks for the focus while keys go nowhere | The time begins anew, with the next picture |
+| The dialog closes | If the password has the letters again, they go on there. If it is gone, or if the app had asked for the focus before, it is as in the row for that |
+| Another password has the letters | Nobody can read them there, so they go on. But a dialog holds them back at first also then, as Return would send it |
+
+"Keys go nowhere" is for all but a copy, a paste, which is told as one that brought nothing, and keys in an
+open menu. A repeat never ends it: a keyboard begins to repeat about 500 ms after the press, which can have
+been for the password. The times count from a picture, as with `Scene::lost` below, because the person
+cannot know before.
+
+**What this does not cover.** It goes by times, and nobody knows what a person thinks. Who types a password
+with pauses of 2 s and more, and looks at the keys, types on into the field that has the focus after it.
+With pauses of 500 ms and more a key can act in a dialog. By that they have left the password, so if the app
+takes the dialog and the password away then, the next letters can be read. If the app asks for the focus all
+keys go to the new element from the start. Only an app that keeps the password in the window until the
+person has sent it prevents that.
+
+**Space on a label in a field presses that label.** So there the text of the key counts as nobody's
+(`Scene::presses_label`), although all other letters go to the field. `Scene::key` gives neither Space nor
+Return on a label to `on_key` of the field, with any modifier: the field can wait for something that the
+person has not seen, and on a label nobody has asked for that.
 
 **An accent belongs to one element.** Alt+' and Alt+`` ` `` are *dead keys*: they show an accent, and
 the next letter gets it. `windowd` puts the two together, but it knows windows and not fields. It
@@ -820,7 +883,12 @@ The first five are [invariant D7l](../../invariants.md). The others name theirs,
 | Fast input does the same as slow input | `Scene::renew`, `Scene::button` | `fast_input_does_the_same_as_slow_input` |
 | What comes after a copy, a cut or a paste is handled after the answer or the end of the wait, in its order ([D7s](../../invariants.md)) | `Clipboard`, `Hold` | `what_is_typed_after_a_paste_comes_after_a_slow_text`, `a_cut_is_done_before_what_is_typed_after_it`, `a_slow_desktop_does_the_same_as_a_quick_one` |
 | A letter right after a **Tab**, a click or a dialog that opens or closes is for the field that has the focus then ([D7s](../../invariants.md)) | `draw`, `TextOwner` | `letters_right_after_tab_reach_the_field`, `letters_right_after_a_click_reach_the_field`, `letters_go_to_a_dialog_that_opens_and_to_the_field_behind_one_that_closes`, `the_text_mode_is_asked_for_once` |
-| Behind a paste without a text nothing acts until the window has shown that ([D7s](../../invariants.md)) | `Scene::held_back`, `Scene::only_types`, `Clipboard::cancel` | `behind_a_lost_paste_nothing_acts`, `what_is_only_typed_goes_on_behind_a_lost_paste`, `it_ends_when_the_person_has_seen_it`, `a_return_that_was_pressed_blind_sends_nothing`, `a_held_key_that_was_left_out_does_nothing_until_it_is_pressed_anew`, `a_loss_counts_from_its_own_time`, `a_menu_counts_as_it_is_at_the_paste`, `however_the_input_is_cut_the_same_happens`, `a_paste_in_the_middle_of_a_batch_is_lost` |
+| A letter, a paste or a Return on a text to read brings the focus back to the field, and the Return does nothing else ([D7s](../../invariants.md)) | `Scene::field_to_type`, `Scene::go_to_type`, `Scene::text_uses` | `a_letter_after_a_selection_goes_to_the_field`, `a_paste_after_a_selection_goes_to_the_field`, `enter_after_a_selection_goes_to_the_field_and_asks_nothing`, `typing_goes_back_to_the_field_from_before`, `without_a_field_the_keys_stay_with_the_text`, `a_letter_that_the_app_uses_does_not_go_to_the_field`, `letters_for_a_field_do_not_go_to_another_one` |
+| Letters for a password come into no other field ([D7s](../../invariants.md)) | `Hands`, `Scene::goes_nowhere` | `what_follows_a_password_is_never_shown_elsewhere`, `what_is_typed_for_a_password_that_goes_comes_nowhere`, `a_key_that_was_held_for_a_password_does_nothing_later`, `a_password_that_was_left_holds_nothing_back`, `nobody_leaves_a_password_by_a_dialog`, `a_dialog_over_a_password_takes_no_key_at_first`, `each_dialog_over_a_password_begins_the_time_anew`, `a_field_that_comes_into_an_open_dialog_gets_no_letters_for_a_password`, `a_password_behind_a_dialog_is_not_the_one_they_type_for`, `slow_letters_for_a_password_that_is_gone_come_nowhere`, `a_dialog_after_a_password_that_is_gone`, `shift_is_a_key_but_ends_nothing`, `a_held_key_begins_the_pause_anew_each_time`, `a_return_that_the_password_took_leaves_it`, `a_new_password_is_not_the_one_that_took_the_return`, `whoever_goes_back_after_the_return_types_for_the_password`, `a_return_that_the_password_refuses_does_not_leave_it`, `if_kami_moves_the_focus_it_goes_to_the_password`, `if_the_field_of_the_app_goes_the_letters_go_to_the_password`, `what_the_app_asks_for_goes_before_the_password`, `whoever_has_seen_a_move_by_the_app_has_left_the_password`, `a_click_that_moves_no_focus_leaves_no_password`, `a_move_by_the_app_counts_only_while_the_password_is_there`, `a_click_or_tab_to_a_list_or_a_button_is_a_choice_too` |
+| Each letter comes into the field in which the person was last, also after a dialog, or nowhere ([D7s](../../invariants.md)) | `Tree::last_typed`, `Tree::give_back` | `after_a_dialog_the_letters_go_where_they_went_before`, `every_letter_lands_where_the_person_typed_or_nowhere` |
+| Return and Space on a label or a text do not go around what the field or the area waits for ([D7l](../../invariants.md)) | `Scene::key`, `Scene::element_as_shown`, `Tree::is_named` | `no_key_on_a_label_goes_around_what_the_field_waits_for`, `an_area_hears_no_key_before_what_it_waits_for_is_seen`, `a_label_without_a_letter_stops_the_question` |
+| No held key removes a label in a field, and none is removed that was not marked before | `Scene::go_to_label`, `Scene::label_key` | `a_held_backspace_does_not_eat_labels`, `backspace_marks_before_it_removes` |
+| Behind a paste without a text nothing acts until the window has shown that ([D7s](../../invariants.md)) | `Scene::held_back`, `Scene::only_types`, `Clipboard::cancel` | `behind_a_lost_paste_no_label_is_pressed_or_removed`, `behind_a_lost_paste_nothing_acts`, `behind_a_lost_paste_the_app_hears_no_key_of_a_text`, `what_is_only_typed_goes_on_behind_a_lost_paste`, `it_ends_when_the_person_has_seen_it`, `a_return_that_was_pressed_blind_sends_nothing`, `a_held_key_that_was_left_out_does_nothing_until_it_is_pressed_anew`, `a_loss_counts_from_its_own_time`, `a_menu_counts_as_it_is_at_the_paste`, `however_the_input_is_cut_the_same_happens`, `a_paste_in_the_middle_of_a_batch_is_lost` |
 | The person is told of a copy or a paste that came to nothing, for two seconds or until a click on that ([D7s](../../invariants.md)) | `Strip` in `sumi-window`, `Scene::copy_lost`, `Scene::tick` | `it_stays_two_seconds_and_goes_with_a_picture_of_its_own`, `no_key_and_no_click_elsewhere_takes_it_away`, `a_click_on_it_takes_it_away_and_does_nothing_else`, `the_loops_wake_up_to_take_it_away`, `both_times_begin_when_it_is_on_the_screen`, `a_copy_that_put_nothing_on_the_clipboard_is_told`, `what_went_through_is_not_called_nothing`, `a_lost_copy_does_not_hide_a_lost_paste`, `another_window_of_the_app_says_it_too` |
 | The strip covers neither what has the focus, a dialog or a menu, nor what a press waits for. It covers a `Paragraph` with the focus only if no other place is free. A press where it is seen is for nothing below | `Scene::lay_strip`, `Scene::under_strip` | `it_is_whole_or_loses_its_last_sentence_at_any_size`, `it_covers_no_field_with_the_caret_if_there_is_another_place`, `it_covers_a_text_with_the_focus_only_without_another_place`, `it_leaves_the_open_menu_in_sight`, `it_leaves_the_dialog_and_what_has_the_focus_in_sight`, `it_leaves_in_sight_what_a_press_waits_for`, `it_may_be_over_an_area_whose_lines_are_out_of_view`, `a_press_on_it_is_for_nothing_below`, `a_press_where_it_is_still_seen_is_for_nothing_below`, `a_release_on_it_ends_what_was_pressed_before` |
 | An accent is only for a letter in the same element ([D7s](../../invariants.md)) | `Scene::own_edit`, `Scene::keep_accent` | `an_accent_does_not_come_along_to_another_element`, `an_accent_ends_when_the_app_moves_the_focus`, `an_accent_that_was_called_off_does_not_come_back` |
@@ -876,8 +944,8 @@ wait; on ARM nobody has tried that. Another part, a paste and then Ctrl+W, passe
 shows only that the question about unsaved changes comes and stays open. `editor-check` also sends
 Super+V with an empty clipboard, and Return and a letter at once, in the terminal and in Edit: the
 Return must do nothing. In the terminal more Returns follow until the desktop has refused the paste.
-And it types right after Detach, for the window behind. On a fast guest that
-passes also if `windowd` keeps no keys. [`elements-check`](../../engineering/kami/element-checks.md)
+And it types for the window behind a detached one, half a second after Detach
+([D7e](../../invariants.md)). [`elements-check`](../../engineering/kami/element-checks.md)
 uses a `Table` in the test app Print Shop by keys and by mouse: it scrolls, sorts and selects two rows.
 
 No step in these boots clicks while rows move or after a dropped picture, checks what several inputs
