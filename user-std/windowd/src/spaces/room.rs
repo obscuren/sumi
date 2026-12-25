@@ -54,7 +54,7 @@ pub(super) fn is_popup(g: &Geometry) -> bool {
         .is_some_and(|r| matches!(r.role, POPUP | TOOLTIP))
 }
 impl Spaces {
-    pub(super) fn position(&self, id: u64) -> Option<usize> {
+    pub(crate) fn position(&self, id: u64) -> Option<usize> {
         self.history.iter().position(|w| w.id == id)
     }
     pub(crate) fn layer(&self, s: &Scene, id: u64) -> Option<Layer> {

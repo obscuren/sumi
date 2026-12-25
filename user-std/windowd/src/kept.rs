@@ -33,7 +33,7 @@ use super::{controls::Controls, *};
 use crate::observe::Grants;
 use sumi_proto::{
     screen::ScreenInput,
-    window::desktop::{ACTIVATE, Manage},
+    window::desktop::{ACTIVATE, Manage, SWITCH},
 };
 
 /// Presses and repeats. Each press can add one release.
@@ -90,6 +90,13 @@ pub(super) struct Kept {
     keys: usize,
 }
 impl Kept {
+    /// For this window, whichever is in front meanwhile.
+    pub(super) fn window(id: u64, now: u64) -> Self {
+        Self::new(Goal::Window(id), now)
+    }
+    pub(super) fn over(&self, now: u64) -> bool {
+        now >= self.until
+    }
     fn new(goal: Goal, now: u64) -> Self {
         Self {
             goal,
@@ -99,6 +106,49 @@ impl Kept {
             held: [0; 4],
             keys: 0,
         }
+    }
+    /// Takes a key, or drops it with those that waited. False: it is for the
+    /// window in front.
+    pub(super) fn push(&mut self, e: &ScreenInput, held: &[u64; 4]) -> bool {
+        let (i, bit) = (e.code as usize / 64, 1u64 << (e.code % 64));
+        let Some(word) = self.held.get_mut(i) else {
+            return true;
+        };
+        let waits = *word & bit != 0;
+        match e.value {
+            0 if waits => {
+                *word &= !bit;
+                self.events.push(*e);
+            }
+            // The window that saw the press gets the release.
+            0 => return held[i] & bit == 0,
+            2 if !waits => (),
+            _ => {
+                // Past the limit nothing is kept until the switch is over:
+                // text with a hole in it is worse than no text.
+                self.keys = self.keys.saturating_add(1);
+                if self.keys > MAX_KEYS {
+                    self.held = [0; 4];
+                    self.events.clear();
+                } else {
+                    *word |= bit;
+                    self.events.push(*e);
+                }
+            }
+        }
+        true
+    }
+    /// All of it, for the window that is on the screen now. Later repeats and
+    /// releases follow their presses.
+    pub(super) fn give(self, held: &mut [u64; 4]) -> Option<Routing> {
+        for (word, kept) in held.iter_mut().zip(self.held) {
+            *word |= kept;
+        }
+        let mut route = Routing::default();
+        for e in &self.events {
+            route.send(e, None);
+        }
+        (!route.actions.is_empty()).then_some(route)
     }
 }
 
@@ -113,6 +163,7 @@ impl Controls {
             overruled: false,
         });
         self.kept = Some(Kept::new(Goal::Answer(owner), now));
+        self.drop_typed();
     }
     /// A shortcut gave the focus to this window, which is not on screen yet.
     /// None ends an earlier wait.
@@ -134,6 +185,11 @@ impl Controls {
         }
         self.kept.take_if(|k| matches!(k.goal, Goal::Answer(_)));
     }
+    /// Whether keys wait for what the switcher says.
+    pub(super) fn awaits_answer(&self) -> bool {
+        let kept = self.kept.as_ref();
+        kept.is_some_and(|k| matches!(k.goal, Goal::Answer(_)))
+    }
     /// The switcher is gone, so it will not answer.
     pub(super) fn abandon_choices(&mut self, id: u64) {
         self.choices.retain(|c| c.owner != id);
@@ -154,33 +210,7 @@ impl Controls {
             self.kept = None;
             return true;
         }
-        let (i, bit) = (e.code as usize / 64, 1u64 << (e.code % 64));
-        let Some(word) = kept.held.get_mut(i) else {
-            return true;
-        };
-        let waits = *word & bit != 0;
-        match e.value {
-            0 if waits => {
-                *word &= !bit;
-                kept.events.push(*e);
-            }
-            // The window that saw the press gets the release.
-            0 => return held[i] & bit == 0,
-            2 if !waits => (),
-            _ => {
-                // Past the limit nothing is kept until the switch is over:
-                // text with a hole in it is worse than no text.
-                kept.keys = kept.keys.saturating_add(1);
-                if kept.keys > MAX_KEYS {
-                    kept.held = [0; 4];
-                    kept.events.clear();
-                } else {
-                    *word |= bit;
-                    kept.events.push(*e);
-                }
-            }
-        }
-        true
+        kept.push(e, held)
     }
     /// An open menu takes the releases, so they are due now.
     pub(super) fn release_kept(&mut self, e: &ScreenInput) {
@@ -211,6 +241,9 @@ impl Desk {
     /// Call this after the clients have heard of a new focus.
     pub fn take_kept(&mut self, now: u64) -> Option<(u64, Routing)> {
         self.check_closing(now);
+        if let Some(typed) = self.take_typed(now) {
+            return Some(typed);
+        }
         let kept = self.controls.kept.as_ref()?;
         let expired = now >= kept.until;
         let window = match kept.goal {
@@ -223,15 +256,7 @@ impl Desk {
         }
         let id = window.filter(|&id| self.shown_to_user(id))?;
         let kept = self.controls.kept.take()?;
-        // Later repeats and releases follow their presses.
-        for (word, kept) in self.held.iter_mut().zip(kept.held) {
-            *word |= kept;
-        }
-        let mut route = Routing::default();
-        for e in &kept.events {
-            route.send(e, None);
-        }
-        (!route.actions.is_empty()).then_some((id, route))
+        Some((id, kept.give(&mut self.held)?))
     }
     /// The client of this surface was let go at `at`, a moment ago. If the
     /// person closed it with the keyboard, and it went for that, the keys from
@@ -240,6 +265,7 @@ impl Desk {
     pub fn retire_surface(&mut self, id: u64, why: Gone, at: u64) {
         self.check_closing(at);
         let closed = self.controls.closing.take_if(|c| c.id == id);
+        self.sheet_gone(id, at);
         self.remove_surface(id);
         let Some(closed) = closed.filter(|_| why != Gone::Lost) else {
             return;
@@ -279,23 +305,30 @@ impl Desk {
         q: &Manage,
         ready: Result<(), Status>,
     ) -> Result<(), Status> {
+        let found = (self.keys(), self.held);
         if q.operation != ACTIVATE {
-            return ready.and_then(|()| self.manage(l, rights, generation, q));
+            ready.and_then(|()| self.manage_now(l, rights, generation, q))?;
+            let chosen = q.operation == SWITCH && self.chosen_by(Some(id), false);
+            self.settle_hold(chosen, found);
+            return Ok(());
         }
         let choices = &mut self.controls.choices;
         let choice = choices.iter().position(|c| c.owner == id);
         let choice = choice.map(|i| choices.remove(i));
         let last = !choices.iter().any(|c| c.owner == id);
-        let before = self.front().filter(|&id| self.focused(id));
-        let held = self.held;
+        let answer = choice.is_some();
         let result = ready.and_then(|()| match choice {
             Some(c) if c.overruled => Err(sumi_proto::UNAVAILABLE),
-            _ => self.manage(l, rights, generation, q),
+            _ => self.manage_now(l, rights, generation, q),
         });
+        if result.is_ok() {
+            let chosen = self.chosen_by(Some(id), answer);
+            self.settle_hold(chosen, found);
+        }
         let front = self.front().filter(|_| result.is_ok());
-        if front.is_some() && front == before {
+        if front.is_some() && front == found.0 {
             // The focus did not move, so no reset releases these keys.
-            self.held = held;
+            self.held = found.1;
         }
         if last && let Some(kept) = self.controls.kept.take_if(|k| k.goal == Goal::Answer(id)) {
             self.controls.kept = front.map(|window| Kept {

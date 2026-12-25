@@ -22,9 +22,10 @@ impl Told {
     pub fn see(&mut self, at: Option<(u32, u32)>) {
         self.due = at.filter(|_| at != self.last);
     }
-    /// The place to tell now. `ready`: the client reads its messages.
-    pub fn take(&mut self, now: u64, ready: bool) -> Option<(u32, u32)> {
-        if !ready || now < self.next {
+    /// The place to tell now. `ready`: the client can have a message. It is only
+    /// asked if there is one.
+    pub fn take(&mut self, now: u64, ready: impl FnOnce() -> bool) -> Option<(u32, u32)> {
+        if self.due.is_none() || now < self.next || !ready() {
             return None;
         }
         self.last = Some(self.due.take()?);
@@ -71,53 +72,58 @@ mod tests {
         let mut told = Told::default();
         told.see(Some((RUNNER, 60)));
         assert_eq!(told.deadline(), Some(0));
-        assert_eq!(told.take(1000, true), Some((RUNNER, 60)));
-        assert_eq!((told.deadline(), told.take(1000, true)), (None, None));
+        assert_eq!(told.take(1000, || true), Some((RUNNER, 60)));
+        assert_eq!((told.deadline(), told.take(1000, || true)), (None, None));
         // A reader that hangs: nothing is sent, and only the newest waits.
         for height in 1..=100 {
             told.see(Some((CONVERSATION, 200 + height)));
-            assert_eq!(told.take(1000 + PACE_NS + u64::from(height), false), None);
+            assert_eq!(
+                told.take(1000 + PACE_NS + u64::from(height), || false),
+                None
+            );
         }
         assert_eq!(told.deadline(), Some(1000 + PACE_NS));
         // It reads again.
         let now = 1000 + 9 * PACE_NS;
-        assert_eq!(told.take(now, true), Some((CONVERSATION, 300)));
-        assert_eq!(told.take(now, true), None);
+        assert_eq!(told.take(now, || true), Some((CONVERSATION, 300)));
+        assert_eq!(told.take(now, || true), None);
         // One that reads hears of a hundred moves in 100 ms six times.
         let mut heard = Vec::new();
         for ms in 1..=100 {
             told.see(Some((CONVERSATION, 300 + ms)));
-            heard.extend(told.take(now + u64::from(ms) * 1_000_000, true));
+            heard.extend(told.take(now + u64::from(ms) * 1_000_000, || true));
         }
         assert_eq!(heard.len(), 6);
         // And of the last one a moment later.
         let at = told.deadline().unwrap();
-        assert_eq!(told.take(at - 1, true), None);
-        assert_eq!(told.take(at, true), Some((CONVERSATION, 400)));
+        assert_eq!(told.take(at - 1, || true), None);
+        assert_eq!(told.take(at, || true), Some((CONVERSATION, 400)));
         assert_eq!(told.deadline(), None);
     }
     #[test]
     fn a_request_is_answered_even_if_nothing_changed() {
         let mut told = Told::default();
         told.see(Some((CLOSED, 0)));
-        assert!(told.take(0, true).is_some());
+        assert!(told.take(0, || true).is_some());
         told.see(Some((CLOSED, 0)));
-        assert_eq!(told.take(PACE_NS, true), None);
+        assert_eq!(told.take(PACE_NS, || true), None);
         told.asked();
         told.see(Some((CLOSED, 0)));
-        assert_eq!(told.take(PACE_NS, true), Some((CLOSED, 0)));
+        assert_eq!(told.take(PACE_NS, || true), Some((CLOSED, 0)));
         // There and back before it was told is no news.
         told.see(Some((RUNNER, 60)));
         told.see(Some((CLOSED, 0)));
         assert_eq!(
-            (told.deadline(), told.take(9 * PACE_NS, true)),
+            (told.deadline(), told.take(9 * PACE_NS, || true)),
             (None, None)
         );
+        // Nobody counts a message that there is not.
+        assert_eq!(told.take(9 * PACE_NS, || panic!()), None);
         // Before its first picture there is nothing to tell.
         told.asked();
         told.see(None);
-        assert_eq!(told.take(9 * PACE_NS, true), None);
+        assert_eq!(told.take(9 * PACE_NS, || true), None);
         told.see(Some((RUNNER, 60)));
-        assert_eq!(told.take(9 * PACE_NS, true), Some((RUNNER, 60)));
+        assert_eq!(told.take(9 * PACE_NS, || true), Some((RUNNER, 60)));
     }
 }

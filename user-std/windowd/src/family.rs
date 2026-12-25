@@ -31,6 +31,10 @@ impl Drop for Reservation {
 pub const ROOT_LIMIT: u64 = 1 << 43;
 pub const PANEL_POPUP_PAGES: u64 = 64;
 const CHILD: u64 = 1 << 60;
+/// The surface that this one belongs to: itself, or what it was made for.
+pub(crate) fn root(id: u64) -> u64 {
+    if id & CHILD == 0 { id } else { root_of(id) }
+}
 /// The surface that this child was made for.
 pub(crate) fn root_of(child: u64) -> u64 {
     (child & !CHILD) >> 16

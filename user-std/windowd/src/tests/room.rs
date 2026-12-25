@@ -22,6 +22,7 @@ use sumi_proto::{
     },
 };
 mod sheet;
+mod start;
 mod turn;
 const BAR: u32 = 30;
 const PANEL_ID: u64 = 1000;

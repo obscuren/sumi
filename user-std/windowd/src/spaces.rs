@@ -50,6 +50,8 @@ pub(super) struct Spaces {
     history: Vec<Entry>,
     consumed: [u64; 4],
     pub room: Room,
+    /// The height of the open sheet. Over a fullscreen window it takes no room.
+    sheet_top: u32,
     /// The room at the top that was asked for. There can be less.
     wish: u32,
     sheet: Option<sheet::Sheet>,
@@ -63,6 +65,11 @@ pub(super) struct Spaces {
     pub dismissed: BTreeSet<u64>,
     /// A command picked a window or a desktop.
     pub picked: bool,
+    /// The same, and some window can have the keys by it. `Desk::keep_hold`
+    /// takes this.
+    pub chose: bool,
+    /// A window went fullscreen. `Desk::reflow` takes this.
+    pub filled: bool,
     /// A menu, or Escape in a popup, sent this surface away.
     pub closed: Option<u64>,
 }
@@ -71,6 +78,7 @@ impl Default for Spaces {
         Self {
             current: 1,
             room: Room::default(),
+            sheet_top: 0,
             wish: 0,
             sheet: None,
             changes: 0,
@@ -81,6 +89,8 @@ impl Default for Spaces {
             history: Vec::new(),
             consumed: [0; 4],
             picked: false,
+            chose: false,
+            filled: false,
             closed: None,
         }
     }
@@ -114,6 +124,34 @@ impl Spaces {
             .iter()
             .find(|e| e.normal.relative.is_some_and(|r| r.parent == id))
             .map(|e| e.id)
+    }
+    /// The modal dialog of this window, or the window.
+    pub(super) fn key_of(&self, id: u64) -> u64 {
+        let modal = |w: &&Entry| {
+            let r = w.normal.relative;
+            r.is_some_and(|r| r.parent == id && r.modal)
+        };
+        self.history.iter().find(modal).map_or(id, |w| w.id)
+    }
+    pub(super) fn is_panel(&self, id: u64) -> bool {
+        self.position(id)
+            .is_some_and(|i| self.history[i].normal.role == sumi_proto::window::desktop::PANEL)
+    }
+    /// Brings a window to the front, with its desktop, also a minimised one.
+    /// Answers with the surface that has the keys then: it, or its modal dialog.
+    pub(super) fn bring(&mut self, s: &mut Scene, id: u64) -> Option<u64> {
+        let desktop = self.history[self.position(id)?].desktop;
+        let key = self.key_of(id);
+        self.current = desktop;
+        for w in &mut self.history {
+            if w.normal.owner(w.id) == id {
+                w.minimized = false
+            }
+        }
+        self.touch(key);
+        self.rebuild(s);
+        s.layers.raise(key);
+        Some(key)
     }
     pub(super) fn root(&self, id: u64) -> u64 {
         self.history
@@ -164,6 +202,7 @@ impl Spaces {
             return Err(sumi_proto::NO_SPACE);
         }
         let g = layer.image.geometry;
+        self.filled |= g.role == 0 && g.mode == FULLSCREEN;
         // Its parent can be out of sight since its client asked for it: the sheet
         // has closed, or the window was minimised.
         let mut hidden = None;
@@ -336,6 +375,7 @@ impl Spaces {
                 w.prior
             } else {
                 w.prior = g.mode;
+                self.filled = true;
                 FULLSCREEN
             }
         } else {
@@ -543,7 +583,9 @@ impl Spaces {
         }
         let captured = matches!(grab, Grab::Client(_));
         *grab = Grab::None;
-        self.picked |= matches!(command, Command::MoveNext | Command::Select(..));
+        let picked = matches!(command, Command::MoveNext | Command::Select(..));
+        self.picked |= picked;
+        self.chose |= picked && (!changes || target.is_some());
         match command {
             Command::MoveNext => {
                 self.move_family(

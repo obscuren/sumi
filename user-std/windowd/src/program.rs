@@ -326,6 +326,7 @@ fn run(
             .min(hub.deadline())
             .min(desk.chooser_deadline())
             .min(desk.kept_deadline())
+            .min(desk.start_deadline())
             .min(desk.pointer_deadline())
             // A held frame keeps its wakeup, even one already due, through
             // packets that end an iteration before the frame decision.
@@ -623,6 +624,18 @@ fn run(
         hub.barrier(false)?;
         if let Some(route) = desk.expire_chooser(sumi_rt::clock_get()) {
             hub.route(vec![route]);
+        }
+        if desk.start_turn(layout, sumi_rt::clock_get()).is_some()
+            && let Some(conn) = hub.sheet()
+        {
+            // Its broker sees the end of the connection, and starts another one.
+            let _ = debug_write(log, "sheet drew nothing for 3 s");
+            let mut dispatch = hub::Dispatch {
+                hub: &mut hub,
+                layout,
+                desk: &mut desk,
+            };
+            server.close(conn, &mut dispatch);
         }
         if let Some(route) = desk.take_launcher_begin() {
             hub.route(vec![route]);

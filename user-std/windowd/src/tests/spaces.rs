@@ -21,6 +21,14 @@ fn reserved_shell_keys_eat_the_matching_release_but_not_ctrl_chords() {
     for key in [0x28, 0x2c] {
         assert!(chord(&mut d, &l, key, false).is_empty());
     }
+    // Nobody has bound Super+Space, so the keys after it are for no window.
+    assert!(
+        d.input(&l, &batch(1, &[(KEY, 6, 1), (KEY, 6, 0)]))
+            .is_empty()
+    );
+    // Escape gives them back, and the window hears so before the next key.
+    let r = d.input(&l, &batch(1, &[(KEY, 0x29, 1)]));
+    assert!(matches!(&r[..], [(_, r)] if matches!(r.actions[..], [Action::Focus(true)])));
     let mut b = batch(1, &[(KEY, 6, 1), (KEY, 6, 2), (KEY, 6, 0)]);
     for e in &mut b.input.events {
         e.mods = mods::CTRL;

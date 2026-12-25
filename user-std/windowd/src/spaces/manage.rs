@@ -12,7 +12,8 @@ impl Desk {
         generation: u64,
         target: u64,
     ) -> Result<(), Status> {
-        self.manage(
+        let found = (self.keys(), self.held);
+        self.manage_now(
             l,
             Grants {
                 operations: (1 << ACTIVATE) | (1 << SWITCH),
@@ -29,10 +30,26 @@ impl Desk {
                 w: 0,
                 h: 0,
             },
-        )
+        )?;
+        let chosen = self.chosen_by(None, false);
+        self.settle_hold(chosen, found);
+        Ok(())
     }
 
+    /// A request that nobody stands behind. `manage_by` knows who asks.
     pub fn manage(
+        &mut self,
+        l: &AttachedDesktop,
+        rights: Grants,
+        generation: u64,
+        q: &Manage,
+    ) -> Result<(), Status> {
+        let found = (self.keys(), self.held);
+        self.manage_now(l, rights, generation, q)?;
+        self.settle_hold(false, found);
+        Ok(())
+    }
+    pub(crate) fn manage_now(
         &mut self,
         l: &AttachedDesktop,
         rights: Grants,
@@ -73,21 +90,8 @@ impl Desk {
                 if desktop != ws.current && !rights.operation(SWITCH, 0) {
                     return Err(UNAVAILABLE);
                 }
-                let key = ws
-                    .history
-                    .iter()
-                    .find(|w| w.normal.relative.is_some_and(|r| r.parent == id && r.modal))
-                    .map_or(id, |w| w.id);
                 self.held = [0; 4];
-                ws.current = desktop;
-                for w in &mut ws.history {
-                    if w.normal.owner(w.id) == id {
-                        w.minimized = false
-                    }
-                }
-                ws.touch(key);
-                ws.rebuild(s);
-                s.layers.raise(key);
+                ws.bring(s, id);
             }
             MOVE_TO => {
                 self.held = [0; 4];
@@ -234,6 +238,8 @@ impl Desk {
         Ok(g)
     }
     pub fn reflow(&mut self, l: &AttachedDesktop) {
+        self.keep_hold();
+        self.clear_for_fullscreen(l);
         let Some(s) = self.scene.as_mut() else { return };
         s.layers.order_roles();
         let bottom = s
@@ -263,7 +269,17 @@ impl Desk {
         if let Some(height) = ws.sheet_height() {
             ws.wish = height;
         }
-        let new = Room::new((l.width, l.height), ws.wish, bottom);
+        let mut new = Room::new((l.width, l.height), ws.wish, bottom);
+        ws.sheet_top = new.top;
+        if ws.sheet_height().is_some()
+            && let Some(s) = &self.scene
+            && s.layers.iter().any(|l| {
+                let g = l.image.geometry;
+                g.role == 0 && g.mode == FULLSCREEN
+            })
+        {
+            new.top = 0;
+        }
         let old = std::mem::replace(&mut ws.room, new);
         if old.top != new.top || new.top != 0 && old.bottom != new.bottom {
             // A drag counts from the place that the window had. The bar alone

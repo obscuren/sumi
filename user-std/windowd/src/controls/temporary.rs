@@ -23,8 +23,20 @@ fn notify(owner: u64, code: u64) -> (u64, Routing) {
 }
 impl Desk {
     /// The issuer's panel may invoke the live Super+Space binding. This
-    /// does not forge a key event, transfer focus or create input proof.
-    pub fn request_launcher(&mut self, now: u64) -> Result<(), Status> {
+    /// does not forge a key event or create input proof. It never closes a sheet.
+    pub fn request_start(&mut self, l: &AttachedDesktop, now: u64) -> Result<(), Status> {
+        let owner = self.controls.starter();
+        if owner.is_none() || owner != self.spaces.sheet_id() {
+            return self.request_launcher(now);
+        }
+        self.can_request()?;
+        if self.controls.locked {
+            return Err(UNAVAILABLE);
+        }
+        self.request_sheet(l, now);
+        Ok(())
+    }
+    fn can_request(&self) -> Result<(), Status> {
         let scene = self.scene.as_ref().ok_or(UNAVAILABLE)?;
         if self.controls.active.is_some()
             || !matches!(self.grab, Grab::None)
@@ -41,6 +53,10 @@ impl Desk {
         {
             return Err(BUSY);
         }
+        Ok(())
+    }
+    pub fn request_launcher(&mut self, now: u64) -> Result<(), Status> {
+        self.can_request()?;
         let Some(&(owner, BEGIN)) = self.controls.chords.get(&(SPACE, mods::SUPER)) else {
             return Err(UNAVAILABLE);
         };
@@ -52,6 +68,8 @@ impl Desk {
             any_window: false,
         });
         self.controls.overrule();
+        self.controls.began = Some(SPACE);
+        self.keep_hold();
         Ok(())
     }
     pub fn take_launcher_begin(&mut self) -> Option<(u64, Routing)> {
@@ -81,6 +99,14 @@ impl Controls {
         self.active = None;
         self.kept = None;
         self.closing = None;
+    }
+    /// The person does something else now.
+    pub(crate) fn cancel_active(&mut self) -> Option<(u64, Routing)> {
+        Some(notify(self.active.take()?.owner, CANCEL))
+    }
+    /// A chooser is open, or the switcher has still to say what was chosen.
+    pub(crate) fn busy(&self) -> bool {
+        self.active.is_some() || self.awaits_answer()
     }
     pub(super) fn drop_owner(&mut self, id: u64) {
         if self.active.is_some_and(|a| a.owner == id) {
@@ -168,6 +194,7 @@ impl Controls {
         };
         if key == SPACE {
             self.overrule();
+            self.began = Some(e.code);
         }
         if e.code == 0x28 {
             out.push(notify(owner, TERMINAL));

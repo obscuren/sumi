@@ -86,6 +86,50 @@ impl<H> Outbox<H> {
         Ok(())
     }
 }
+/// So many messages about its place, its keys and what covers it go to a client
+/// that says nothing meanwhile.
+const MOST: u32 = 16;
+const PAUSE_NS: u64 = 1_000_000_000;
+/// A person can open and close the sheet faster than a program that has stopped
+/// for a moment reads. 64 waiting messages would end it, so after `MOST` of them
+/// only the newest state goes out, once in a second. Whatever the client says
+/// ends that, and input never waits for it.
+#[derive(Default)]
+pub(super) struct Quiet {
+    told: u32,
+    next: u64,
+    shut: bool,
+    held: bool,
+}
+impl Quiet {
+    /// A new turn of the loop. What goes out in one turn goes together.
+    /// `limited`: there is a sheet. Without one nothing changes so often.
+    pub fn turn(&mut self, now: u64, limited: bool) {
+        self.shut = limited && self.told >= MOST && now < self.next;
+        self.held = false;
+        if limited && self.told >= MOST && !self.shut {
+            self.next = now.saturating_add(PAUSE_NS);
+        }
+    }
+    /// Whether such a message goes out now, and then it counts. If not, the
+    /// client is owed what is true when it does.
+    pub fn tell(&mut self) -> bool {
+        self.held |= self.shut;
+        self.told = self.told.saturating_add(1);
+        !self.shut
+    }
+    pub fn heard(&mut self) {
+        *self = Self::default();
+    }
+    /// When to look after this client again. `due` has what goes out by `tell`,
+    /// and `other` waits for nothing. Also what `tell` held back is due.
+    pub fn wake(&self, due: [Option<u64>; 2], other: Option<u64>) -> u64 {
+        let from = if self.shut { self.next } else { 0 };
+        let due = due.into_iter().flatten().map(|at| at.max(from));
+        let held = self.held.then_some(self.next);
+        due.chain(other).chain(held).min().unwrap_or(u64::MAX)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +249,64 @@ mod tests {
         assert!(q.is_empty() && q.can_input() && lost);
         lost = false;
         assert_eq!(input(&mut q, &mut lost, RETRY_NS, true), [0, 1, 2, 3, 4]);
+    }
+    /// Super+Space four times in a second. Each press tells the window in front
+    /// up to three things: another size, whether it has the keys, what covers it.
+    /// 64 waiting messages would end it.
+    #[test]
+    fn a_program_that_stops_for_a_moment_outlives_an_impatient_person() {
+        let none = [None; 2];
+        let walk = |limited, seconds: u64, reads: bool| {
+            let mut quiet = Quiet::default();
+            let (mut waiting, mut told) = (0, None);
+            for turn in 0..seconds * 100 {
+                let now = turn * 10_000_000;
+                let state = turn / 25;
+                quiet.turn(now, limited);
+                if told != Some(state) {
+                    let sent = (0..3).filter(|_| quiet.tell()).count();
+                    // What goes out in one turn goes together.
+                    assert!(matches!(sent, 0 | 3));
+                    waiting += sent;
+                    told = if sent == 3 { Some(state) } else { told };
+                }
+                if reads {
+                    waiting = 0;
+                    quiet.heard();
+                    assert_eq!(told, Some(state));
+                }
+            }
+            (waiting, quiet, told)
+        };
+        let full = sumi_abi::CHANNEL_QUEUE_MAX;
+        assert!(walk(false, 10, false).0 > full);
+        let (waiting, mut quiet, told) = walk(true, 10, false);
+        assert!(waiting <= full * 3 / 4, "{waiting}");
+        // The last change is not lost. It comes when the second is over, and
+        // nothing else by `tell` before that.
+        let at = quiet.wake(none, None);
+        assert!(told != Some(39) && at != u64::MAX);
+        assert_eq!(quiet.wake([Some(0), None], None), at);
+        assert_eq!(quiet.wake([None, Some(at + 5)], None), at);
+        assert_eq!(quiet.wake(none, Some(7)), 7);
+        quiet.turn(at - 1, true);
+        // Nothing is held back in this turn yet, but it is too early.
+        assert_eq!(quiet.wake(none, None), u64::MAX);
+        assert_eq!(quiet.wake([None, Some(3)], None), at);
+        assert!(!quiet.tell());
+        quiet.turn(at, true);
+        assert!(quiet.tell());
+        assert_eq!(quiet.wake(none, None), u64::MAX);
+        assert_eq!(quiet.wake([Some(9), Some(7)], Some(8)), 7);
+        // It is one turn, and the next has to wait again.
+        quiet.turn(at + 1, true);
+        assert!(!quiet.tell());
+        // A word from it, and it hears everything at once.
+        quiet.heard();
+        quiet.turn(at + 2, true);
+        assert!(quiet.tell());
+        // One that reads never waits.
+        assert_eq!(walk(true, 60, true).0, 0);
     }
     #[test]
     fn blocked_or_disconnected_peer_drops_all_unsent_handles() {

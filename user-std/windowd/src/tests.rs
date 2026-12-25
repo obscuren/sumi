@@ -10,6 +10,7 @@ mod observe;
 mod plane;
 mod room;
 mod scanout;
+mod seen;
 mod spaces;
 fn batch(epoch: u64, events: &[(u16, u16, i32)]) -> SeatInput {
     use sumi_proto::screen::{Input, ScreenInput};

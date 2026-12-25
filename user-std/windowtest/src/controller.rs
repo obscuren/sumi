@@ -50,6 +50,28 @@ fn command(conn: Handle, op: u32, b: Binding, handles: &mut [Handle]) -> Result<
     Binding::decode(msg).map_err(|_| Error::Invalid)
 }
 
+fn is_sheet(mode: u32) -> bool {
+    matches!(mode, SHEET | SHEET_HANGS | SHEET_AGAIN)
+}
+/// What `appd` says when the screen is locked, and when it is not any more.
+fn lock(conn: Handle, b: Binding, on: bool) -> Result<(), Error> {
+    let mut msg = locked(b, on);
+    let mut buf = [0; 64];
+    let info = call(
+        conn,
+        &mut msg,
+        &[],
+        &mut buf,
+        &mut [],
+        deadline_after(TIMEOUT),
+    )?;
+    let header = Header::decode(&buf[..info.bytes as usize]).map_err(|_| Error::Invalid)?;
+    if header.ordinal != LOCKED || header.status != OK {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
 fn launch(
     log: Handle,
     view: Handle,
@@ -68,7 +90,7 @@ fn launch(
     wait_async(control, SIG_PEER_CLOSED, port, 2)?;
     let kill = matches!(mode, KILL_READ | KILL_SUBMITTED);
     let mut handle = [Handle(0); 2];
-    let take = if mode == SHEET { TAKE_SHEET } else { TAKE };
+    let take = if is_sheet(mode) { TAKE_SHEET } else { TAKE };
     let reserved = command(leaf, take, base, &mut handle[..if kill { 2 } else { 1 }])?;
     let _barrier = kill.then(|| owned(handle[1]));
     let endpoint = owned(handle[0]);
@@ -194,6 +216,8 @@ fn launch(
         WEDGED => 7,
         WEDGED_BARE => 13,
         SHEET => 14,
+        SHEET_HANGS => 15,
+        SHEET_AGAIN => 16,
         DELEGATE | REMEMBERED => 4,
         SLOW => 5,
         TRANSFER => 2,
@@ -276,6 +300,8 @@ fn launch(
         }
     }
     let mut loss = false;
+    // Its connection is closed, so there is nothing to give back.
+    let mut lost = false;
     if kill {
         let h = handle[1];
         wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline_after(TIMEOUT))?;
@@ -299,6 +325,30 @@ fn launch(
             },
         );
         channel_write(h, &bytes, &[])?;
+    } else if mode == SHEET_HANGS {
+        wait_one(
+            report,
+            SIG_READABLE | SIG_PEER_CLOSED,
+            deadline_after(TIMEOUT),
+        )?;
+        let mut info = MsgInfo::default();
+        channel_read(report, &mut buf, &mut [], &mut info)?;
+        if !binding.matches(&info.stamp)
+            || &buf[..info.bytes as usize] != b"sheet hangs from now on"
+        {
+            return Err(Error::Invalid);
+        }
+        let _ = debug_write(log, "hung sheet has the key");
+        // `windowd` closes this connection, and by that a broker hears of it.
+        if port_wait(port, deadline_after(TIMEOUT))?.key != 2 {
+            return Err(Error::Invalid);
+        }
+        let _ = debug_write(log, "hung sheet lost its place");
+        lost = true;
+        job_kill(job.0)?;
+        if port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
+            return Err(Error::Invalid);
+        }
     } else if matches!(mode, WEDGED | WEDGED_BARE) {
         wait_one(
             report,
@@ -354,8 +404,9 @@ fn launch(
             | PET
             | TILER
             | SHEET
+            | SHEET_AGAIN
     ) {
-        loss = supervise_client(log, report, port, binding, mode, job.0)?;
+        loss = supervise_client(log, report, port, control, binding, mode, job.0)?;
         if loss {
             wait_one(control, SIG_PEER_CLOSED, deadline_after(TIMEOUT))?;
             if !matches!(wait_one(proc, SIG_EXITED, 0), Err(Error::TimedOut)) {
@@ -383,7 +434,7 @@ fn launch(
             }
         }
     }
-    if !loss {
+    if !loss && !lost {
         command(control, EXIT, binding, &mut [])?;
         *previous.lock().unwrap() = Some(binding);
     }
@@ -416,7 +467,7 @@ fn launch(
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
-    if status.success() == (kill || loss || matches!(mode, WEDGED | WEDGED_BARE)) {
+    if status.success() == (kill || loss || lost || matches!(mode, WEDGED | WEDGED_BARE)) {
         let _ = debug_format(
             log,
             format_args!("unexpected exit pid {} status={status:?}", p.pid),
@@ -509,6 +560,8 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
                 | PET
                 | TILER
                 | SHEET
+                | SHEET_HANGS
+                | SHEET_AGAIN
                 | GALLERY
                 | DELEGATE
                 | SLOW
@@ -564,6 +617,7 @@ fn supervise_client(
     log: Handle,
     report: Handle,
     port: Handle,
+    control: Handle,
     binding: Binding,
     mode: u32,
     job: Handle,
@@ -601,7 +655,9 @@ fn supervise_client(
                 if !exited && port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
                     return Err(Error::PeerClosed);
                 }
-                return if close && (worker || matches!(mode, GALLERY | PET | TILER | SHEET)) {
+                return if close
+                    && (worker || is_sheet(mode) || matches!(mode, GALLERY | PET | TILER))
+                {
                     Ok(false)
                 } else {
                     Err(Error::Invalid)
@@ -628,7 +684,11 @@ fn supervise_client(
                 return Ok(true);
             }
             "worker complete" => worker = true,
-            "sheet ended while open" if mode == SHEET => close = true,
+            "sheet ended while open" if is_sheet(mode) => close = true,
+            LOCK_ME if mode == SHEET => {
+                lock(control, binding, true)?;
+                lock(control, binding, false)?;
+            }
             "extension disconnected" if matches!(mode, PET | TILER) => close = true,
             "close allowed last-window quit" => close = true,
             _ => {}

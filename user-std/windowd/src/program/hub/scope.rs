@@ -3,7 +3,10 @@
 use super::*;
 mod placement;
 use sumi_proto::app::consent as rights;
-use sumi_proto::window::listing;
+use sumi_proto::window::{
+    listing,
+    starting::{self, Shown},
+};
 use windowd::observe::{Asker, Grants};
 pub(crate) struct Dispatch<'a> {
     pub layout: &'a AttachedDesktop,
@@ -58,6 +61,30 @@ impl Dispatch<'_> {
             .answer_list(self.hub.brokers.get(&conn), &info.stamp, lease)?;
         let mut reply = Reply::status(&h, OK);
         listing::encode(&h.reply(OK), &rows, &mut reply.bytes)?;
+        Ok(reply)
+    }
+    /// For the broker, which waits for the program of this lease. It says no more
+    /// than the lease would learn from its own pictures.
+    fn shown(&self, conn: u64, h: Header, b: &[u8], info: &MsgInfo) -> Result<Reply, Status> {
+        if h.txid == 0 || h.status != OK || h.flags != 0 || info.handles != 0 {
+            return Err(BAD_MESSAGE);
+        }
+        // Refuses anything but 52 bytes.
+        let binding = Binding::decode(b)?;
+        if self.hub.brokers.get(&conn) != Some(&info.stamp) {
+            return Err(from_error(Error::AccessDenied));
+        }
+        let mut slots = self.hub.slots.iter();
+        let slot = slots
+            .find(|s| s.owner == conn && s.binding == binding && s.client.is_some())
+            .ok_or(NOT_FOUND)?;
+        let seen = &self.hub.seen;
+        let shown = Shown {
+            time_ns: seen.total(sumi_rt::clock_get()).saturating_sub(slot.from),
+            now: seen.now(),
+        };
+        let mut reply = Reply::status(&h, OK);
+        reply.bytes = starting::encode(&h.reply(OK), shown)?.to_vec();
         Ok(reply)
     }
     fn scope(&mut self, conn: u64, h: Header, b: &[u8], info: &MsgInfo) -> Result<(), Status> {
@@ -140,6 +167,7 @@ impl Handler for Dispatch<'_> {
         info: &MsgInfo,
         handles: &[Handle],
     ) -> Option<Reply> {
+        self.hub.look(self.desk);
         if let Ok(h) = Header::decode(b)
             && h.ordinal == sumi_proto::window::admission::APPEARANCE
         {
@@ -173,12 +201,39 @@ impl Handler for Dispatch<'_> {
             });
         }
         if let Ok(h) = Header::decode(b)
+            && h.ordinal == starting::SHOWN
+        {
+            for &end in handles {
+                let _ = handle_close(end);
+            }
+            return (h.txid != 0).then(|| {
+                self.shown(conn, h, b, info)
+                    .unwrap_or_else(|e| Reply::status(&h, e))
+            });
+        }
+        if let Ok(h) = Header::decode(b)
             && matches!(h.ordinal, SCOPE | PROVE | CONFIRM | EXCHANGE)
         {
             for h in handles {
                 let _ = handle_close(*h);
             }
             let status = self.scope(conn, h, b, info).err().unwrap_or(OK);
+            return (h.txid != 0).then(|| Reply::status(&h, status));
+        }
+        if let Ok(h) = Header::decode(b)
+            && h.ordinal == LOCKED
+        {
+            for &end in handles {
+                let _ = handle_close(end);
+            }
+            let place = self.hub.slots.iter().find(|s| s.owner == conn && s.sheet);
+            let broker = self.hub.brokers.get(&conn);
+            #[cfg(feature = "desktop-tests")]
+            let broker = broker.or(self.hub.control.as_ref().map(|(_, stamp)| stamp));
+            let place = place.map(|s| s.binding);
+            let status =
+                self.desk
+                    .lock_by(self.layout, broker, &info.stamp, place, handles.len(), b);
             return (h.txid != 0).then(|| Reply::status(&h, status));
         }
         self.hub.request(conn, b, info, handles)

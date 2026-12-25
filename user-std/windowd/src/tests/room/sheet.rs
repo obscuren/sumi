@@ -11,12 +11,12 @@ use sumi_proto::{
         sheet::{CLOSED, CONVERSATION, LEAST, RUNNER, WINDOW},
     },
 };
-const ID: u64 = 500;
+pub(super) const ID: u64 = 500;
 const TITLE: &str = "The sheet";
 /// Its window, before it has ever been one.
 const FIRST: (u32, u32, u32, u32) = (300, 200, 500, 400);
 
-fn place() -> Grants {
+pub(super) fn place() -> Grants {
     Grants::scoped(0, true)
 }
 fn role(position: u32, height: u32) -> Role {
@@ -29,7 +29,7 @@ fn role(position: u32, height: u32) -> Role {
 }
 impl World {
     /// A program with the place of the sheet and no picture yet.
-    fn owner(&mut self) {
+    pub(super) fn owner(&mut self) {
         let (x, y, w, h) = FIRST;
         self.copies.insert(ID, frame(x, y, w, h));
     }
@@ -42,7 +42,7 @@ impl World {
             saved: None,
         }
     }
-    fn try_go(&mut self, position: u32, height: u32) -> Result<(), Status> {
+    pub(super) fn try_go(&mut self, position: u32, height: u32) -> Result<(), Status> {
         let by = self.asked(ID);
         let q = role(position, height);
         let g = self.d.ask_role(&self.l, place(), 7, &q, by)?;
@@ -50,11 +50,11 @@ impl World {
         self.turn();
         Ok(())
     }
-    fn go(&mut self, position: u32, height: u32) {
+    pub(super) fn go(&mut self, position: u32, height: u32) {
         self.try_go(position, height).unwrap();
     }
     /// A picture as the owner draws it, with the title that it has by now.
-    fn sheet_picture(&mut self, commit: u64) {
+    pub(super) fn sheet_picture(&mut self, commit: u64) {
         let geometry = self.copies[&ID];
         let image = Image {
             surface: ID,
@@ -67,7 +67,7 @@ impl World {
         self.turn();
     }
     /// With a closed sheet that has its first picture.
-    fn with_sheet() -> Self {
+    pub(super) fn with_sheet() -> Self {
         let mut w = Self::new();
         w.owner();
         w.go(CLOSED, 60);
@@ -76,12 +76,13 @@ impl World {
         w
     }
     /// What there is of the other windows.
-    fn others(&self) -> Vec<(u64, Geometry, Option<Saved>)> {
-        let mut all = self.all();
-        all.retain(|(id, ..)| *id != ID);
-        all
+    pub(super) fn others(&self) -> Vec<(u64, Geometry, Option<Saved>)> {
+        let others = self.copies.keys().filter(|id| **id != ID);
+        others
+            .map(|&id| (id, self.geometry(id), self.d.saved(id)))
+            .collect()
     }
-    fn at(&self) -> (u32, u32) {
+    pub(super) fn at(&self) -> (u32, u32) {
         self.d.sheet_at(ID).unwrap()
     }
     /// The layers from the lowest to the highest.
@@ -89,7 +90,7 @@ impl World {
         let s = self.d.scene.as_ref().unwrap();
         s.layers.iter().map(|l| l.image.surface).collect()
     }
-    fn above(&self, upper: u64, lower: u64) -> bool {
+    pub(super) fn above(&self, upper: u64, lower: u64) -> bool {
         let stack = self.stack();
         let at = |id| stack.iter().position(|i| *i == id).unwrap();
         at(upper) > at(lower)
@@ -383,7 +384,7 @@ fn a_height_that_is_too_large_is_cut_and_told() {
     let mut told = crate::sheet::Told::default();
     let mut tell = |w: &World, now| {
         told.see(w.d.sheet_at(ID));
-        told.take(now, true)
+        told.take(now, || true)
     };
     assert_eq!(tell(&w, 0), Some((CLOSED, 0)));
     w.go(CONVERSATION, 5000);

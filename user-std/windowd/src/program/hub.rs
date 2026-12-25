@@ -6,7 +6,7 @@ use super::*;
 pub(super) use scope::Dispatch;
 #[cfg(feature = "desktop-tests")]
 use sumi_proto::window::fixture::*;
-use sumi_proto::window::{admission::*, direct::BIND_DIRECT};
+use sumi_proto::window::{admission::*, direct::BIND_DIRECT, starting};
 use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Stamp, Status, dir, from_error, kind};
 use sumi_rt::{
     Packet,
@@ -23,6 +23,11 @@ impl Drop for Barrier {
     }
 }
 
+#[cfg(feature = "desktop-tests")]
+fn is_sheet(mode: u32) -> bool {
+    matches!(mode, SHEET | SHEET_HANGS | SHEET_AGAIN)
+}
+
 use windowd::budget::Limits;
 struct Slot {
     direct: bool,
@@ -30,6 +35,8 @@ struct Slot {
     sheet: bool,
     component: Option<Component>,
     owner: u64,
+    /// What [`Hub::seen`] said when the place was taken.
+    from: u64,
     #[cfg(feature = "desktop-tests")]
     kill_resize: bool,
     #[cfg(feature = "desktop-tests")]
@@ -80,6 +87,7 @@ pub(super) struct Hub {
     #[cfg(feature = "desktop-tests")]
     requested: Option<u32>,
     slots: Vec<Slot>,
+    seen: windowd::seen::Seen,
     /// What goes, why, and when its client was let go.
     erase: Vec<(u64, windowd::Gone, u64)>,
     cache: windowd::restore::Cache,
@@ -112,6 +120,7 @@ impl Hub {
             #[cfg(feature = "desktop-tests")]
             requested: None,
             slots: Vec::new(),
+            seen: Default::default(),
             erase: Vec::new(),
             cache: Default::default(),
             remembered: Vec::new(),
@@ -231,6 +240,7 @@ impl Hub {
                 sheet: false,
                 component: Some(profile),
                 owner: conn,
+                from: self.seen.total(sumi_rt::clock_get()),
                 binding,
                 scope: None,
                 proof: None,
@@ -306,7 +316,7 @@ impl Hub {
                     0
                 } else {
                     let mode = self.requested.ok_or(NOT_FOUND)?;
-                    if sheet != (mode == SHEET) {
+                    if sheet != is_sheet(mode) {
                         return Err(NOT_FOUND);
                     }
                     mode
@@ -356,7 +366,7 @@ impl Hub {
                     }
                 }
                 #[cfg(feature = "desktop-tests")]
-                if mode == SHEET {
+                if is_sheet(mode) {
                     // It compares the places of the others. A real one has this
                     // right from its person.
                     client.observer.grants =
@@ -383,6 +393,7 @@ impl Hub {
                     sheet,
                     component: None,
                     owner: conn,
+                    from: self.seen.total(sumi_rt::clock_get()),
                     #[cfg(feature = "desktop-tests")]
                     // The resize case has a mapped sibling admitted by this
                     // controller. A concurrent broker reservation at boot
@@ -416,20 +427,12 @@ impl Hub {
                 if direct && broker.is_none() {
                     return Err(NOT_FOUND);
                 }
-                if self.slots.iter().any(|s| s.owner == conn && s.sheet) {
-                    // The program of the sheet has nothing by another's hand.
-                    if direct {
-                        return Err(NOT_FOUND);
-                    }
-                    self.limits
-                        .bind_sheet(self.slots.iter().map(|s| s.binding), b)?;
-                } else {
-                    let live = self
-                        .slots
-                        .iter()
-                        .map(|s| (s.binding, s.component.is_some() || s.sheet, s.direct));
-                    self.limits.bind(live, b, direct)?;
-                }
+                let sheet = self.sheet() == Some(conn);
+                let live = self
+                    .slots
+                    .iter()
+                    .map(|s| (s.binding, s.component.is_some() || s.sheet, s.direct));
+                self.limits.bind_lease(sheet, live, b, direct)?;
                 let s = self
                     .slots
                     .iter_mut()
@@ -465,13 +468,18 @@ impl Hub {
                 s.binding = b;
                 b
             }
-            EXIT => {
+            EXIT | starting::LATE => {
                 let i = self
                     .slots
                     .iter()
                     .position(|s| s.owner == conn && s.binding == b)
                     .ok_or(NOT_FOUND)?;
-                self.forget(i, "ended by its broker");
+                let why = if h.ordinal == EXIT {
+                    "ended by its broker"
+                } else {
+                    "no answer in time"
+                };
+                self.forget(i, why);
                 b
             }
             _ => return Err(NOT_FOUND),
@@ -642,6 +650,8 @@ impl Hub {
             (0x3b, HOLD),
             (0x3c, TRANSFER),
             (0x49, SHEET),
+            (0x4c, SHEET_HANGS),
+            (0x4b, SHEET_AGAIN),
         ]
         .into_iter()
         .find(|&(key, _)| press(key)) else {
@@ -658,12 +668,13 @@ impl Hub {
         if self.occupied()
             && !matches!(
                 mode,
-                LAUNCH | ALPHA | DELEGATE | SLOW | WEDGED | KILL_READ | PET | TILER | SHEET
+                LAUNCH | ALPHA | DELEGATE | SLOW | WEDGED | KILL_READ | PET | TILER
             )
+            && !is_sheet(mode)
         {
             return;
         }
-        let room = if mode == SHEET {
+        let room = if is_sheet(mode) {
             self.limits.sheet(self.slots.iter().any(|s| s.sheet))
         } else {
             self.limits.admit(self.normal())
@@ -742,7 +753,20 @@ impl Hub {
         }
         Ok(())
     }
+    /// The connection that holds the place of the sheet.
+    pub fn sheet(&self) -> Option<u64> {
+        self.slots.iter().find(|s| s.sheet).map(|s| s.owner)
+    }
+    /// Keeps the clock of the time on the screen. The seat and a picture that
+    /// did not arrive can both take the desktop away.
+    pub fn look(&mut self, desk: &Desk) {
+        if self.seen.now() == desk.unseen() {
+            self.seen.set(!desk.unseen(), sumi_rt::clock_get());
+        }
+    }
     pub fn step(&mut self, desk: &mut Desk, layout: &AttachedDesktop, state: &SeatState) {
+        self.look(desk);
+        desk.lease(self.sheet().is_some());
         self.apply(|c| {
             if c.expired() {
                 Err(Error::PeerClosed)

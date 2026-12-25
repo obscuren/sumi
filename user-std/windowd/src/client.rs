@@ -2,7 +2,7 @@
 //! waits. The port loop services at most one candidate strip per turn.
 use crate::buffers::Candidate;
 use crate::interaction::{Action, Routing};
-use crate::outbox::Outbox;
+use crate::outbox::{Outbox, Quiet};
 use crate::state::{Geometry, Image, Phase, Surface};
 use crate::{Desk, Gone};
 use sumi_abi::MSG_MAX_HANDLES;
@@ -83,6 +83,9 @@ struct Live {
     closing: bool,
     dismissed: bool,
     output: Outbox<Owned>,
+    quiet: Quiet,
+    /// It has still to hear whether it has the keys.
+    focus_due: bool,
     input_epoch: u64,
     keyboard: crate::keyboard::Keyboard,
     lost: bool,
@@ -158,6 +161,7 @@ impl Live {
         self.reset_edits();
         self.input_epoch = self.input_epoch.checked_add(1).ok_or(Error::Invalid)?;
         self.lost = false;
+        self.focus_due = false;
         self.keyboard.reset();
         let epoch = self.input_epoch;
         self.event(|b| {
@@ -509,9 +513,7 @@ impl Client {
     ) -> Result<(), Error> {
         self.observer.revoke(remaining);
         let grants = self.observer.grants;
-        if grants.hotkey.is_none() {
-            desk.controls.unbind(self.id);
-        }
+        desk.keep_keys(self.id, grants);
         if !grants.pick || grants.fields & desktop::GEOMETRY == 0 {
             let _ = desk.cancel_pick(self.id);
         }
@@ -581,11 +583,7 @@ impl Client {
             }
             // A client that does not read is not told where the sheet is.
             let told = s.told.deadline().filter(|_| s.output.can_input());
-            return [s.resize_at, told, s.unseen.deadline()]
-                .into_iter()
-                .flatten()
-                .min()
-                .unwrap_or(WAIT_FOREVER);
+            return s.quiet.wake([s.resize_at, told], s.unseen.deadline());
         }
         WAIT_FOREVER
     }
@@ -624,6 +622,8 @@ impl Client {
             closing: false,
             dismissed: false,
             output: Outbox::new(),
+            quiet: Quiet::default(),
+            focus_due: false,
             input_epoch: 0,
             keyboard: Default::default(),
             lost: false,
@@ -839,6 +839,7 @@ impl Client {
             if s.closing {
                 return Err(Error::PeerClosed);
             }
+            s.quiet.heard();
             if matches!(
                 h.ordinal,
                 watch::ReadTile::OP | watch::Perform::OP | watch::PermitCommand::OP
@@ -1003,7 +1004,7 @@ impl Client {
                                 {
                                     return Err(sumi_proto::UNAVAILABLE);
                                 }
-                                desk.request_launcher(sumi_rt::clock_get())?;
+                                desk.request_start(l, sumi_rt::clock_get())?;
                                 return Ok(None);
                             }
                             desk.bind_key(self.id, self.observer.grants, &q)?;
@@ -1214,7 +1215,11 @@ impl Client {
             match action {
                 Action::Focus(on) => {
                     s.focused = on;
-                    s.focus(on)?;
+                    s.focus_due = true;
+                    s.keyboard.reset();
+                    if s.quiet.tell() {
+                        s.focus(on)?;
+                    }
                 }
                 Action::Dismiss => {
                     let _ = sumi_rt::debug_write(self.log, "surface dismissed");
@@ -1239,6 +1244,9 @@ impl Client {
                     if !s.output.takes_input(&mut s.lost) {
                         s.reset_edits();
                         continue;
+                    }
+                    if s.focus_due {
+                        s.focus(s.focused)?;
                     }
                     if self.component == Some(Component::Panel)
                         && events.iter().any(|e| {
@@ -1394,7 +1402,21 @@ impl Client {
         let key = desk.focused(s.state.id);
         if key != s.focused {
             s.focused = key;
+            s.focus_due = true;
+            // Nothing that it was allowed by a key counts any more.
+            s.keyboard.reset();
+        }
+        if s.focus_due && s.quiet.tell() {
             s.focus(seat.enabled && key)?;
+        }
+        if let Some(lost) = desk.take_reset(s.state.id) {
+            if lost.pointer {
+                let mode = FREE_POINTER;
+                s.event(|b| PointerMode { mode }.encode(b))?;
+            }
+            if lost.keys {
+                s.focus(seat.enabled && key)?;
+            }
         }
         // Only the root publishes family activity. Child messages can be
         // read independently without inventing a second app activation.
@@ -1432,14 +1454,15 @@ impl Client {
                 main_visibility: visibility(id),
                 child_visibility: visibility(child),
             };
-            if s.activity.as_ref() != Some(&snapshot) {
+            if s.activity.as_ref() != Some(&snapshot) && s.quiet.tell() {
                 snapshot.serial = snapshot.serial.checked_add(1).ok_or(Error::Invalid)?;
                 s.event(|b| snapshot.encode(b))?;
                 s.activity = Some(snapshot);
             }
         }
         s.told.see(desk.sheet_at(s.state.id));
-        if let Some((position, height)) = s.told.take(clock_get(), s.output.can_input()) {
+        let ready = || s.output.can_input() && s.quiet.tell();
+        if let Some((position, height)) = s.told.take(clock_get(), ready) {
             s.event(|b| {
                 desktop::SheetAt {
                     generation: self.binding.generation,
@@ -1479,6 +1502,7 @@ impl Client {
         let Some(s) = &mut self.live else {
             return Ok(());
         };
+        s.quiet.turn(clock_get(), desk.has_sheet());
         // Withdraw even if the client hangs. An already-submitted
         // buffer keeps its true presentation result. A partially read
         // buffer may never resurrect the dismissed overlay.
@@ -1531,7 +1555,16 @@ impl Client {
                 let _ = sumi_rt::debug_write(self.log, "client pressure reset sent");
             }
         }
-        if s.resize_at.is_some_and(|at| clock_get() >= at) && s.output.can_admit() {
+        // What the sheet has drawn before Super+Space does not count.
+        if let Some(g) = desk.take_wanted(s.state.id) {
+            if !matches!(s.state.pending.map(|p| p.phase), Some(Phase::Submitted(_))) {
+                s.discard(RECONFIGURED)?;
+            }
+            s.configure(g)?;
+            s.resize_at = Some(0);
+        }
+        if s.resize_at.is_some_and(|at| clock_get() >= at) && s.output.can_admit() && s.quiet.tell()
+        {
             s.resize_at = None;
             let r = s.state.geometry.content;
             s.state.serial = s.state.serial.checked_add(1).ok_or(Error::Invalid)?;

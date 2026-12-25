@@ -25,6 +25,8 @@ mod plane;
 mod pointer;
 mod spaces;
 pub use spaces::Asked;
+mod start;
+pub use start::Reset;
 mod watch;
 #[cfg(feature = "desktop-tests")]
 pub mod workload;
@@ -41,6 +43,7 @@ mod outbox;
 #[cfg(any(test, target_os = "sumi"))]
 mod owed;
 mod render;
+pub mod seen;
 pub mod sheet;
 pub mod state;
 use render::Scene;
@@ -81,6 +84,7 @@ pub struct Desk {
     appearance: Option<(u64, u64)>,
     placements: std::collections::BTreeMap<u64, state::Geometry>,
     close_requests: std::collections::BTreeSet<u64>,
+    resets: std::collections::BTreeMap<u64, Reset>,
     owners: std::collections::BTreeMap<u64, observe::Owner>,
     #[cfg(feature = "desktop-tests")]
     pub fixture: Vec<u32>,
@@ -244,6 +248,7 @@ impl Desk {
         self.owners.remove(&id);
         self.placements.remove(&id);
         self.close_requests.remove(&id);
+        self.resets.remove(&id);
         if let Some(s) = &mut self.scene
             && s.layers.remove(id)
             && s.layers.top().is_none()
@@ -332,16 +337,25 @@ impl Desk {
         {
             return Err(BAD_MESSAGE);
         }
+        let back = self.holds_back(image.surface, &g);
+        let keys = self.keys();
         let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
         let empty = scene.layers.top().is_none();
-        if self.spaces.mapped(
+        let new = self.spaces.mapped(
             Layer {
                 image,
                 source: (c.w, c.h),
                 alpha,
             },
             scene,
-        )? {
+        )?;
+        self.spaces.drawn(image.surface, image.commit);
+        if new && back {
+            if let Some(id) = keys {
+                scene.layers.raise(id);
+                self.spaces.touch(id);
+            }
+        } else if new {
             if g.takes_keys() {
                 self.grab = Grab::None;
                 self.pointer.reset();
@@ -393,6 +407,9 @@ impl Desk {
         self.suspended = !state.enabled;
         self.presented = None;
         self.current = Some(state);
+        self.controls.drop_typed();
+        self.spaces.restart_picture();
+        self.hold_on_seat();
         Ok(())
     }
     pub fn accepts(&self, epoch: u64) -> bool {
@@ -458,13 +475,21 @@ impl Desk {
         if !self.accepts(batch.epoch) {
             return routes;
         }
-        let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
         for e in &batch.input.events {
+            let keys = self.keys();
+            self.keep_hold();
             match (e.kind, e.value) {
-                (BUTTON, 1) => self.controls.overrule(),
-                (sumi_proto::input::KEY, 1) => self.controls.closing = None,
+                (BUTTON, 1) => {
+                    self.controls.overrule();
+                    self.controls.clicked = true;
+                }
+                (sumi_proto::input::KEY, 1) => {
+                    self.controls.closing = None;
+                    self.typed_on();
+                }
                 _ => {}
             }
+            let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
             if let Some(drag) = &mut self.drag {
                 match (e.kind, e.code, e.value) {
                     (BUTTON, 1, 0) if matches!(self.grab, Grab::Client(1)) => {
@@ -478,6 +503,17 @@ impl Desk {
                     _ => {}
                 }
             }
+            let done = self.super_space(layout, e, &mut routes) || self.escape_start(layout, e);
+            // A window drops text before it knows that it has the keys.
+            if let Some(id) = self.keys().filter(|&id| keys != Some(id)) {
+                let mut route = Routing::default();
+                route.actions.push(Action::Focus(true));
+                routes.push((id, route));
+            }
+            if done {
+                continue;
+            }
+            let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
             let key = |s: &Scene| {
                 s.layers
                     .top()
@@ -614,7 +650,10 @@ impl Desk {
             }
             // The keyboard chose another window: the keys wait for it, and the
             // window in front only gets the releases of its own presses.
-            if e.kind == sumi_proto::input::KEY && self.controls.keep(e, key(scene), &self.held) {
+            if e.kind == sumi_proto::input::KEY
+                && (self.controls.keep(e, key(scene), &self.held)
+                    || self.controls.hold_key(e, &self.held))
+            {
                 continue;
             }
             // A repeat or release is private to the focus interval that saw
@@ -765,6 +804,7 @@ impl Desk {
                 &mut routes,
             );
         }
+        self.keep_hold();
         routes
     }
 

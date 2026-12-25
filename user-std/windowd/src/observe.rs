@@ -334,7 +334,7 @@ impl Desk {
     }
     /// Another console, the lock screen or a system prompt has the screen, or
     /// the seat has not said yet that the desktop has it.
-    fn unseen(&self) -> bool {
+    pub fn unseen(&self) -> bool {
         self.suspended || self.current.is_none()
     }
     /// The windows of `uid` without the window `but`: the front one first, the

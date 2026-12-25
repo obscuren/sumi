@@ -2,23 +2,33 @@
 //! reads where the other windows are through the same public requests.
 use sumi_proto::{
     BAD_MESSAGE, Status, UNAVAILABLE, from_error,
+    screen::mods,
     window::{
         KEY,
         desktop::{
             BACKGROUND, GEOMETRY, LIST, OVERLAY, PANEL,
+            chooser::{BEGIN, SPACE},
             sheet::{CLOSED, CONVERSATION, RUNNER, WINDOW},
         },
+        fixture::LOCK_ME,
     },
 };
 use sumi_rt::{Handle, channel_write, deadline_after};
 use sumi_window::{Event, Window};
-use windowtest::places::{Place, wrong};
+use windowtest::{
+    drawing::Drawing,
+    places::{Place, wrong},
+};
 type Result<T> = std::result::Result<T, Status>;
 /// The size as a window.
 const SIZE: (u32, u32) = (480, 300);
 const LOW: u32 = 60;
 const HIGH: u32 = 240;
 const ROUNDS: usize = 10;
+/// E, F and G. xtask types them at once with Super+Space.
+const LETTERS: [u16; 3] = [8, 9, 10];
+/// More than the 3 s that `windowd` gives an open sheet for its picture.
+const STAYS: u64 = 3_500_000_000;
 /// xtask looks for this colour, see xtask/src/desktop/sheet.rs.
 const COLOUR: u32 = 0x3b5b8c;
 
@@ -26,25 +36,62 @@ struct Study {
     w: Window,
     /// What `windowd` told last: position and height.
     at: Option<(u32, u32)>,
-    size: (u32, u32),
-    serial: u64,
-    /// The size of the picture on its way, and of the last one that is over.
-    sent: Option<(u32, u32)>,
-    done: (u32, u32),
+    drawing: Drawing,
     places: Option<Vec<Place>>,
-    key: bool,
+    /// The keys that went down in it.
+    typed: Vec<u16>,
 }
 impl Study {
+    fn new(end: Handle) -> Result<Self> {
+        Ok(Self {
+            w: Window::connect(end, "Sheet study", SIZE.0, SIZE.1)?,
+            at: None,
+            drawing: Drawing::default(),
+            places: None,
+            typed: Vec::new(),
+        })
+    }
+    /// Of the picture that was asked for last, once it is there.
+    fn height(&self) -> Option<u32> {
+        self.drawing.settled().map(|size| size.1)
+    }
+    /// The sheet is closed, and its picture is taken. It has the height with which
+    /// the sheet opens. The answer is the serial of that picture.
+    fn close_unseen(&mut self) -> Result<u64> {
+        self.w.sheet(CLOSED, LOW)?;
+        self.until(|s| s.height() == Some(LOW) && s.at == Some((CLOSED, 0)))?;
+        Ok(self.drawing.serial)
+    }
+    /// It came by the key. `windowd` wants another picture than the one that it
+    /// `closed` with, at the same height, and that one was shown.
+    fn opened(&mut self, closed: u64) -> Result<()> {
+        self.until(|s| {
+            let new = s.drawing.serial != closed && s.height() == Some(LOW);
+            new && s.at == Some((RUNNER, LOW))
+        })
+    }
+    fn take_key(&mut self) -> Result<()> {
+        self.typed.clear();
+        self.w.hotkey(SPACE, mods::SUPER, BEGIN)
+    }
+    /// Every letter that was typed with Super+Space, and in order.
+    fn letters(&mut self) -> Result<()> {
+        self.until(|s| s.typed.len() >= LETTERS.len())?;
+        if self.typed != LETTERS || self.at != Some((RUNNER, LOW)) {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(())
+    }
     fn draw(&mut self) -> Result<()> {
-        if self.serial == 0 || self.sent.is_some() || self.done == self.size {
+        if !self.drawing.due() {
             return Ok(());
         }
-        if self.w.prepare_single(self.serial)?
+        if self.w.prepare_single(self.drawing.serial)?
             && let Some(mut frame) = self.w.frame()
         {
             frame.pixels().fill(COLOUR);
             if frame.offer()?.is_some() {
-                self.sent = Some(self.size);
+                self.drawing.sent();
             }
         }
         Ok(())
@@ -61,10 +108,11 @@ impl Study {
                 continue;
             };
             match event {
-                Event::Configure(c) => (self.size, self.serial) = ((c.width, c.height), c.serial),
+                Event::Configure(c) => self.drawing.configured((c.width, c.height), c.serial),
                 Event::Sheet { position, height } => self.at = Some((position, height)),
-                Event::FrameDone(_) => self.done = self.sent.take().ok_or(BAD_MESSAGE)?,
-                Event::Discarded(_) => self.sent = None,
+                Event::FrameDone(_) if self.drawing.shown() => (),
+                Event::FrameDone(_) => return Err(BAD_MESSAGE),
+                Event::Discarded(_) => self.drawing.discarded(),
                 Event::Windows(v) => {
                     let place = |i: &sumi_proto::window::desktop::Item| {
                         [i.id, i.x.into(), i.y.into(), i.w.into(), i.h.into()]
@@ -74,7 +122,8 @@ impl Study {
                     self.places = Some(all);
                 }
                 Event::Input(i) => {
-                    self.key |= i.events.iter().any(|e| (e.kind, e.value) == (KEY, 1))
+                    let down = i.events.iter().filter(|e| (e.kind, e.value) == (KEY, 1));
+                    self.typed.extend(down.map(|e| e.code));
                 }
                 Event::Close => return Err(BAD_MESSAGE),
                 _ => (),
@@ -91,7 +140,7 @@ impl Study {
         }
         // `Configure` comes a little later, and then its picture.
         if open {
-            self.until(|s| s.size.1 == height && s.done == s.size)?;
+            self.until(|s| s.height() == Some(height))?;
         }
         Ok(())
     }
@@ -120,31 +169,26 @@ impl Study {
         say(format!("sheet found that {what}"))?;
         Err(BAD_MESSAGE)
     }
+    /// Lives on for so long.
+    fn stay(&mut self, ns: u64) -> Result<()> {
+        let end = deadline_after(ns);
+        self.until(|_| sumi_rt::clock_get() >= end)
+    }
     fn wait_key(&mut self) -> Result<()> {
-        self.key = false;
-        self.until(|s| s.key)
+        self.typed.clear();
+        self.until(|s| !s.typed.is_empty())
     }
 }
 pub fn run(end: Handle, h: Handle) -> Result<()> {
     let report = |text: &str| channel_write(h, text.as_bytes(), &[]).map_err(from_error);
-    let mut s = Study {
-        w: Window::connect(end, "Sheet study", SIZE.0, SIZE.1)?,
-        at: None,
-        size: (0, 0),
-        serial: 0,
-        sent: None,
-        done: (0, 0),
-        places: None,
-        key: false,
-    };
+    let mut s = Study::new(end)?;
     // The place gives the sheet and no other role.
     for role in [BACKGROUND, OVERLAY, PANEL] {
         if s.w.role(role, 0, 0) != Err(UNAVAILABLE) {
             return Err(BAD_MESSAGE);
         }
     }
-    s.w.sheet(CLOSED, LOW)?;
-    s.until(|s| s.done.1 == LOW && s.at == Some((CLOSED, 0)))?;
+    s.close_unseen()?;
     report("sheet closed, picture taken unseen")?;
     let before = s.places()?;
     for _ in 0..ROUNDS {
@@ -163,12 +207,52 @@ pub fn run(end: Handle, h: Handle) -> Result<()> {
     report("sheet open for its picture")?;
     s.wait_key()?;
     s.go(WINDOW, 0)?;
-    s.until(|s| s.done == SIZE)?;
+    s.until(|s| s.drawing.settled() == Some(SIZE))?;
     s.check(h, &before, None)?;
     report("sheet is a window")?;
     s.wait_key()?;
+    let closed = s.close_unseen()?;
+    s.take_key()?;
+    report("sheet has the key")?;
+    s.opened(closed)?;
+    s.letters()?;
+    s.check(h, &before, Some(LOW))?;
+    report("sheet got every letter")?;
+    report(LOCK_ME)?;
+    s.until(|s| s.at == Some((CLOSED, 0)))?;
+    s.check(h, &before, None)?;
+    report("sheet closed by the lock")?;
     // It ends while it is open, and `windowd` gives the room back.
     s.go(CONVERSATION, HIGH)?;
+    s.w.destroy()?;
+    report("sheet ended while open")
+}
+/// It takes the key and then hangs. The controller ends it.
+pub fn hang(end: Handle, h: Handle) -> Result<()> {
+    let mut s = Study::new(end)?;
+    s.close_unseen()?;
+    s.take_key()?;
+    channel_write(h, b"sheet hangs from now on", &[]).map_err(from_error)?;
+    let blocked = sumi_rt::port_create().map_err(from_error)?;
+    loop {
+        sumi_rt::port_wait(blocked, sumi_rt::WAIT_FOREVER).map_err(from_error)?;
+    }
+}
+/// It comes after the one that hung, and the press is still owed.
+pub fn again(end: Handle, h: Handle) -> Result<()> {
+    let report = |text: &str| channel_write(h, text.as_bytes(), &[]).map_err(from_error);
+    let mut s = Study::new(end)?;
+    let closed = s.close_unseen()?;
+    s.take_key()?;
+    s.opened(closed)?;
+    report("sheet shows the owed press")?;
+    s.stay(STAYS)?;
+    // Whoever is taken for hung would be gone by now.
+    if s.at != Some((RUNNER, LOW)) || !s.typed.is_empty() {
+        return Err(BAD_MESSAGE);
+    }
+    report("sheet still open after its time")?;
+    s.letters()?;
     s.w.destroy()?;
     report("sheet ended while open")
 }

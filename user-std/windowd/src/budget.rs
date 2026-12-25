@@ -2,7 +2,7 @@
 //! Charge three kernel-created channels per client. Each peer can fill
 //! the direction into the creator, including transferred handle metadata.
 //! The reply direction is bounded by the 12-entry outbox and the protocol.
-use sumi_proto::{NO_SPACE, Status};
+use sumi_proto::{NO_SPACE, NOT_FOUND, Status};
 const SEAT: u64 = crate::MAX_PAGES * sumi_proto::window::seat::SLOTS as u64;
 const IMAGE: u64 =
     (sumi_proto::window::MAX_WIDTH as u64 * sumi_proto::window::MAX_HEIGHT as u64 * 4)
@@ -175,9 +175,24 @@ impl Limits {
         }
         self.admit(self.roots - 1)
     }
-    /// `BIND` for the place of the sheet. Its program has no other lease, and
-    /// so it is no app for `bind`.
-    pub fn bind_sheet(
+    /// `BIND`, or `BIND_DIRECT`, for a lease. `sheet`: it is the place of the
+    /// sheet, whose program has nothing by another's hand.
+    pub fn bind_lease(
+        &self,
+        sheet: bool,
+        live: impl Iterator<Item = (Binding, bool, bool)>,
+        target: Binding,
+        direct: bool,
+    ) -> Result<(), Status> {
+        match (sheet, direct) {
+            (false, _) => self.bind(live, target, direct),
+            (true, true) => Err(NOT_FOUND),
+            (true, false) => self.bind_sheet(live.map(|s| s.0), target),
+        }
+    }
+    /// The program of the sheet has no other lease, and so it is no app for
+    /// `bind`.
+    fn bind_sheet(
         &self,
         mut live: impl Iterator<Item = Binding>,
         target: Binding,
@@ -554,13 +569,18 @@ mod tests {
             generation: 1,
         };
         let sheet = binding(99);
+        // As the hub binds the lease of the sheet.
+        let bind = |rows: &[(Binding, bool, bool)], direct| {
+            p.bind_lease(true, rows.iter().copied(), sheet, direct)
+        };
         // Taken before each of the five apps, and after all of them.
         for taken in 0..=p.apps as u64 {
             let mut live: Vec<(Binding, bool, bool)> = vec![];
             for id in 0..=p.apps as u64 {
                 if id == taken {
-                    let rows = live.iter().map(|r| r.0);
-                    assert_eq!(p.bind_sheet(rows, sheet), Ok(()));
+                    assert_eq!(bind(&live, false), Ok(()));
+                    // Nobody else starts its program.
+                    assert_eq!(bind(&live, true), Err(NOT_FOUND));
                     live.push((sheet, true, false));
                 }
                 if id < p.apps as u64 {
@@ -593,14 +613,20 @@ mod tests {
                 let bound = p.bind(rows.iter().copied(), b, direct);
                 assert_eq!(bound, Err(sumi_proto::BUSY));
             }
-            let bound = p.bind_sheet([b].into_iter(), sheet);
-            assert_eq!(bound, Err(sumi_proto::BUSY));
+            assert_eq!(bind(&[(b, false, false)], false), Err(sumi_proto::BUSY));
         }
         // A lease without a program yet stands in nobody's way.
-        assert_eq!(
-            p.bind_sheet([Binding::default()].into_iter(), sheet),
-            Ok(())
-        );
+        assert_eq!(bind(&[Default::default()], false), Ok(()));
+        // Every other lease goes by the rules for windows.
+        let mut rows = vec![(sheet, true, false)];
+        for id in 0..=p.apps as u64 {
+            for direct in [false, true] {
+                let live = || rows.iter().copied();
+                let bound = p.bind(live(), binding(id), direct);
+                assert_eq!(p.bind_lease(false, live(), binding(id), direct), bound);
+            }
+            rows.push((binding(id), false, false));
+        }
     }
     #[test]
     fn no_small_lease_can_be_a_game_or_read_process_identity() {

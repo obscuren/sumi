@@ -32,6 +32,31 @@ pub const EXIT: u32 = 0x1303;
 /// with an empty binding, and `BIND` follows. The right to the sheet comes
 /// from this place alone. No `SCOPE` and no request of a program gives it.
 pub const TAKE_SHEET: u32 = 0x1329;
+/// The screen is locked, or not any more. On the sheet's own connection, after
+/// `BIND`. `windowd` cannot tell a lock from a prompt: the seat says the same of
+/// both. A locked screen has no open sheet.
+pub const LOCKED: u32 = 0x132a;
+pub fn locked(b: Binding, locked: bool) -> [u8; 53] {
+    let mut out = [0; 53];
+    out[..52].copy_from_slice(&b.encode(Header::new(LOCKED)));
+    out[52] = locked.into();
+    out
+}
+pub fn parse_locked(b: &[u8]) -> Result<(Binding, bool), Status> {
+    let (binding, locked) = match b {
+        [binding @ .., n @ 0..=1] if binding.len() == 52 => (binding, *n == 1),
+        _ => return Err(BAD_MESSAGE),
+    };
+    let h = Header::decode(binding)?;
+    if h.ordinal != LOCKED || h.flags != 0 || h.status != 0 || h.txid == 0 {
+        return Err(BAD_MESSAGE);
+    }
+    let binding = Binding::decode(binding)?;
+    if binding.pid == 0 {
+        return Err(BAD_MESSAGE);
+    }
+    Ok((binding, locked))
+}
 /// Sent after BIND, before a client can say Hello. The lease owner
 /// supplies the exact approved operations. Later packets can only narrow.
 pub const SCOPE: u32 = 0x1313;
@@ -253,6 +278,43 @@ mod tests {
             assert_ne!(TAKE_SHEET, op);
         }
         assert_eq!(TAKE_SHEET, 0x1329);
+    }
+    #[test]
+    fn the_lock_is_told_in_one_byte() {
+        let of = Binding {
+            uid: 7,
+            app: 2,
+            pid: 3,
+            generation: 4,
+            launch: 5,
+        };
+        for on in [false, true] {
+            let mut b = locked(of, on);
+            // A request, so its sender gives it a number.
+            assert!(parse_locked(&b).is_err());
+            crate::header::set_txid(&mut b, 9).unwrap();
+            assert_eq!(parse_locked(&b), Ok((of, on)));
+            for n in 0..b.len() {
+                assert!(parse_locked(&b[..n]).is_err());
+            }
+            let long = [&b[..], &[0]].concat();
+            assert!(parse_locked(&long).is_err());
+            for n in [2, 255] {
+                b[52] = n;
+                assert!(parse_locked(&b).is_err());
+            }
+        }
+        // No other message of a broker, and not from a program without a name.
+        let mut h = Header::new(TAKE_SHEET);
+        h.txid = 9;
+        let mut other = [0; 53];
+        other[..52].copy_from_slice(&of.encode(h));
+        assert!(parse_locked(&other).is_err());
+        let mut b = locked(Binding::default(), true);
+        crate::header::set_txid(&mut b, 9).unwrap();
+        assert!(parse_locked(&b).is_err());
+        assert_eq!(LOCKED, 0x132a);
+        assert_eq!(Component::from_op(LOCKED), None);
     }
     #[test]
     fn optional_access_requires_a_gesture_and_one_reply_channel() {

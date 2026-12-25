@@ -229,11 +229,12 @@ message!(SeatShown, 0x844, true, 0, {
 }, v => v.submission != 0 && v.presented == (v.time_ns != 0));
 
 pub mod admission;
-pub mod placement;
 pub mod desktop;
 pub mod direct;
 pub mod fixture;
 pub mod listing;
+pub mod placement;
+pub mod starting;
 
 pub const MAJOR: u16 = 1;
 pub const MINOR: u16 = 0;

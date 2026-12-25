@@ -317,13 +317,15 @@ mod tests {
         screen::login::{CAP, Kind, Message},
     };
 
-    fn chord(s: &mut State, keys: &[u16]) {
+    /// At `second`. What comes by itself takes no key in its first half second.
+    fn chord(s: &mut State, second: u64, keys: &[u16]) {
         let mut keyboard = sumi_input::Keys::new();
+        let at = second * 1_000_000_000;
         for &code in keys {
-            s.input(&keyboard.event(code, true, 10));
+            s.input(&keyboard.event(code, true, at));
         }
         for &code in keys.iter().rev() {
-            s.input(&keyboard.event(code, false, 10));
+            s.input(&keyboard.event(code, false, at));
         }
     }
 
@@ -344,10 +346,10 @@ mod tests {
         s.require_login();
         s.register_desktop().unwrap();
         assert!(s.login_reply(Message::signal(Kind::Ready, 0)).unwrap());
-        chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
+        chord(&mut s, 1, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F6]);
         show_login(&mut s);
         for key in [4, usage::ENTER, 5, usage::ENTER] {
-            chord(&mut s, &[key]);
+            chord(&mut s, 2, &[key]);
         }
         assert!(s.login_message(&mut [0; CAP]).unwrap().is_some());
         let mut accepted = Message::signal(Kind::Accepted, 1);
@@ -384,7 +386,7 @@ mod tests {
                 let mut s = signed_in();
                 s.review_watch(55, request(operation), (8, 16)).unwrap();
                 s.review_view().unwrap().arm(5);
-                chord(&mut s, &[0x12]); // Allow once.
+                chord(&mut s, 3, &[0x12]); // Allow once.
                 let live = s.pending_state().unwrap();
                 assert_eq!(live.watch, Some(request(operation).watch));
                 s.sent_state();
@@ -400,7 +402,7 @@ mod tests {
                 } else {
                     d.synthetic(7, 3, &action, 42).unwrap();
                 }
-                chord(&mut s, &[4]); // Queue ordinary input before the takeover.
+                chord(&mut s, 4, &[4]); // Queue ordinary input before the takeover.
                 match screen {
                     Screen::Login => {
                         assert!(s.login_reply(Message::signal(Kind::Ended, 1)).unwrap());
@@ -408,7 +410,7 @@ mod tests {
                         show_login(&mut s);
                     }
                     Screen::Lock => {
-                        chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x0f]);
+                        chord(&mut s, 5, &[usage::LEFT_CTRL, usage::LEFT_ALT, 0x0f]);
                         let locking = s.pending_state().unwrap();
                         assert!(!locking.enabled && locking.watch.is_none());
                         d.state(locking).unwrap();
@@ -439,7 +441,7 @@ mod tests {
                 let epoch = private.epoch;
                 d.state(private).unwrap();
                 s.sent_state();
-                chord(&mut s, &[5]);
+                chord(&mut s, 6, &[5]);
                 assert!(s.take_input().is_none());
                 for op in [CAPTURE, AUTOMATE] {
                     assert_eq!(s.review_watch(56, request(op), (8, 16)), Err(BUSY));

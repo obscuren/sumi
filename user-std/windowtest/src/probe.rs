@@ -157,7 +157,7 @@ fn run() -> Result<(), sumi_proto::Status> {
     )
     .map_err(from_error)?;
     channel_read(report, &mut gate, &mut [], &mut info).map_err(from_error)?;
-    if !matches!(gate[0], 1..=11 | 13 | 14) {
+    if !matches!(gate[0], 1..=11 | 13..=16) {
         return Err(BAD_MESSAGE);
     }
     channel_write(
@@ -203,8 +203,11 @@ fn run() -> Result<(), sumi_proto::Status> {
     if matches!(gate[0], 10 | 11) {
         return extension::run(basic, report, gate[0] == 10);
     }
-    if gate[0] == 14 {
-        return sheet::run(basic, report);
+    match gate[0] {
+        14 => return sheet::run(basic, report),
+        15 => return sheet::hang(basic, report),
+        16 => return sheet::again(basic, report),
+        _ => (),
     }
     let (w, h) = if gate[0] == 6 { (800, 600) } else { (480, 300) };
     let mut window = if gate[0] == 8 {

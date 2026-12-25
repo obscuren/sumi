@@ -19,6 +19,15 @@ pub(super) struct Controls {
     pub closing: Option<crate::kept::Closing>,
     /// What the switcher has still to answer, oldest first.
     pub choices: Vec<crate::kept::Choice>,
+    /// Super+Space, while it is the person's last choice.
+    pub hold: Option<crate::start::Hold>,
+    /// Since `keep_hold` looked last: a button went down, and the launcher was
+    /// told of this key.
+    pub clicked: bool,
+    pub began: Option<u16>,
+    /// Somebody has the place of the sheet, and has said that the screen is locked.
+    pub leased: bool,
+    pub locked: bool,
 }
 impl Desk {
     pub fn start_pick(&mut self, owner: u64, fields: u8) -> Result<(), Status> {
@@ -65,7 +74,11 @@ impl Desk {
             && q.mods == mods::SUPER
             && rights.role(OVERLAY)
             && matches!(q.action, 0 | chooser::BEGIN);
-        if rights.hotkey != Some(pair) || !(extension || shell) {
+        let sheet = pair == (chooser::SPACE, mods::SUPER)
+            && rights.role(SHEET)
+            && self.spaces.sheet_id() == Some(id)
+            && matches!(q.action, 0 | chooser::BEGIN);
+        if !sheet && (rights.hotkey != Some(pair) || !(extension || shell)) {
             return Err(UNAVAILABLE);
         }
         if self
@@ -84,11 +97,22 @@ impl Desk {
         }
         Ok(())
     }
+    /// A client has fewer rights now. The key of the sheet comes with its place.
+    pub fn keep_keys(&mut self, id: u64, rights: Grants) {
+        if rights.hotkey.is_none() && !rights.role(SHEET) {
+            self.controls.unbind(id);
+        }
+    }
 }
 impl Controls {
     pub fn unbind(&mut self, id: u64) {
         self.drop_owner(id);
         self.chords.retain(|_, (owner, _)| *owner != id);
+    }
+    /// Who has bound Super+Space.
+    pub fn starter(&self) -> Option<u64> {
+        let &(owner, _) = self.chords.get(&(chooser::SPACE, mods::SUPER))?;
+        Some(owner)
     }
     pub fn picking(&self) -> bool {
         self.pick.is_some()
