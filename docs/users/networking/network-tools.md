@@ -5,7 +5,7 @@ audience: users
 subsystem: networking
 topic: network-tools
 status: current
-verified_at: "acc89746137f848171070e0df2305a2895864cd7"
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 order: 10
 sources:
   - user-std/tools/src/specs.rs
@@ -25,6 +25,8 @@ sources:
   - fude/src/builtins.rs
   - fude/src/sumi/launcher.rs
   - crates/sumi-config/src/session_view.rs
+  - user-std/appd/src/terminal.rs
+  - user-std/appd/src/files.rs
   - user/conf/policy.conf
 ---
 
@@ -365,9 +367,10 @@ Some things to know.
   outer one does not give is left out, and you are told. The network stays
   only if both name `net`.
 - `only` works on programs, not on the shell's own commands such as `cd`.
-- **Programs inherit.** Whatever you start from a terminal has the
+- **Programs inherit.** Programs that you run from a terminal have the
   terminal's network. That includes graphical ones such as Doom. Apps
-  that you open from the desktop do not have the network.
+  that you open from the desktop, or with `open`, do not have the network.
+  Of the apps opened that way, only a terminal window has it.
 
 ## Exact options and messages
 

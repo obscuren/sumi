@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 sources:
   - xtask/src/accounts.rs
   - xtask/src/kura/recipe_tests.rs
@@ -318,6 +318,11 @@ system disk and needs space for another system. A failed
 attempt may leave space occupied. It cannot fix an unreadable account
 record or repair a damaged pool. Stop if the default system cannot be
 identified, a trial is unresolved or a copy is still running.
+
+**Use a disk made from this version or a newer one.** An installation disk
+from before Sumi had the `open` command refuses to reinstall once somebody
+has saved a choice of app for a file type. Nothing is changed or lost then,
+and a newer disk works.
 
 1. Shut down the guest and release the export disk. From the worktree
    that owns the existing installation use the appropriate command.

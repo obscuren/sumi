@@ -5,7 +5,7 @@ audience: developers
 subsystem: networking
 topic: sockets
 status: current
-verified_at: "9bc26597434e3c55924149befd5b11d276239032"
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 order: 10
 sources:
   - crates/sumi-net/src/lib.rs
@@ -65,8 +65,8 @@ Use `sumi-net` for:
 - A view that keeps `/svc/net`. Console sessions keep it, and so do desktop
   terminals (ruling R8). A program started there has the network, unless it
   was started with Fude's `only` and without `net`. Apps opened from the
-  desktop do not have it. A service lists it in its `ns` line, for example
-  `ns = /boot /svc/net`.
+  desktop, or with `open`, do not have it. A service lists it in its `ns` line,
+  for example `ns = /boot /svc/net`.
 - Nothing more to connect out, send UDP or listen on loopback. Listening
   where other machines can reach you needs a listen grant, described below.
 

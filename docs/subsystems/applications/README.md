@@ -18,16 +18,17 @@ own in `app.toml`.
 
 ## Reading paths
 
-Start with the page for your role. A draft has been checked against the code, but
-not yet in a running Sumi.
+Start with the page for your role. All pages were checked against the code. Much of
+what the users' pages describe was also tried in test builds of Sumi, but not every
+command and message. The developers' page says at its end what was tried.
 
 <!-- sumi:topics:start -->
 
-- users · [Install, replace or remove an app](../../users/applications/install-apps.md) (draft)
-- users · [Open files and start apps](../../users/applications/open-files.md) (draft)
-- users · [Control a running app](../../users/applications/control-apps.md) (draft)
-- users · [See and take back what apps may do](../../users/applications/app-permissions.md) (draft)
-- developers · [Open files in your app](../../developers/applications/file-types.md) (draft)
+- users · [Install, replace or remove an app](../../users/applications/install-apps.md) (current)
+- users · [Open files and start apps](../../users/applications/open-files.md) (current)
+- users · [Control a running app](../../users/applications/control-apps.md) (current)
+- users · [See and take back what apps may do](../../users/applications/app-permissions.md) (current)
+- developers · [Open files in your app](../../developers/applications/file-types.md) (current)
 
 <!-- sumi:topics:end -->
 

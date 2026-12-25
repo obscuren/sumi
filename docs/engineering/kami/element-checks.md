@@ -5,7 +5,7 @@ audience: engineering
 subsystem: kami
 topic: element-checks
 status: current
-verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 order: 10
 sources:
   - xtask/src/sdk/shop.rs
@@ -94,13 +94,15 @@ terminal 20 s more for its list. The picture is taken again until it is right. M
 boot is pauses and the gaps between keys and moves of the mouse, about 130 s on the large screen. A
 slow guest does not make those longer.
 
-**Failure criteria.** A picture that does not come in its time, a line that does not come, a
-`FAIL` or a crash in the log, or files in `/sys` that changed. If a step fails, look at the last
-picture before you repeat the run: it shows what the window had instead. It is the only `.ppm`
-file left. If QEMU still runs when a step fails, the check also takes a picture of the whole screen
-at that moment. The error names that file, `failed.png` in `elements-PID/`, and the load of the
-computer with its number of processors. If the load is higher than that number, repeat the run when
-the computer is quiet. The log is what the command printed, so save that too.
+**Failure criteria.** A picture that does not come in its time, a line that does not come, a `FAIL`
+or a crash in the log, or files in `/sys` that changed. If a step fails, look at the last picture
+before you repeat the run: it shows what the window had instead. It is the only `.ppm` file left in
+`elements-shots-PID/`. The picture of the launcher before the first terminal is `launcher.ppm` in
+`elements-PID/`, and stays there after every run. If QEMU still runs when a step fails, the check
+also takes a picture of the whole screen at that moment. The error names that file, `failed.png` in
+`elements-PID/`, and the load of the computer with its number of processors. If the load is higher
+than that number, repeat the run when the computer is quiet. The log is what the command printed, so
+save that too.
 
 **Clean up.** The PNG pictures are in `target/sumi/boots/elements-shots-PID/` (on ARM in
 `target/arm-boots/`), 77 for a whole run. Keep them with the record of the run. The disk of the

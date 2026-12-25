@@ -17,7 +17,7 @@ sources:
   - user-std/sumi-ui/Cargo.toml
   - user-std/sumi/Cargo.toml
   - user-std/sumi/src/lib.rs
-verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 ---
 
 # Plan framework tests with Asobi

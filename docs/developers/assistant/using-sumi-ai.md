@@ -5,7 +5,7 @@ audience: developers
 subsystem: assistant
 topic: using-sumi-ai
 status: current
-verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 order: 10
 sources:
   - frameworks/Cargo.toml

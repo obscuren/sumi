@@ -4,7 +4,8 @@ description: Open a file in the right app, choose another app, and change what S
 audience: users
 subsystem: applications
 topic: open-files
-status: draft
+status: current
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 order: 20
 sources:
   - user-std/tools/src/open.rs

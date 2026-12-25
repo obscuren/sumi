@@ -4,7 +4,8 @@ description: Say which files your app opens, define a file type of your own, and
 audience: developers
 subsystem: applications
 topic: file-types
-status: draft
+status: current
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 order: 10
 sources:
   - user-std/sumi-bundle/src/lib.rs
@@ -18,7 +19,12 @@ sources:
   - user-std/kami/src/runtime.rs
   - user-std/sumi/src/document.rs
   - user-std/sumi/src/document/selected.rs
+  - user-std/appd/src/driver/actions.rs
+  - crates/sumi-proto/src/app/action.rs
   - xtask/src/sdk.rs
+  - xtask/src/sdk/acceptance/open.rs
+  - xtask/src/sdk/fixtures/text.rs
+  - xtask/src/sdk/fixtures/peek.rs
 ---
 
 # Open files in your app
@@ -61,7 +67,7 @@ Do this only for a type that Sumi does not know.
 | Key | Meaning |
 | --- | --- |
 | `name` | What people see. Required. |
-| `extensions` | Up to 16 endings of a file name, without the first dot. Each has 1 to 32 lower-case letters, digits or `.` `+` `-` `_`. Capitals in a file name do not matter. |
+| `extensions` | Up to 16 endings of a file name, without the first dot. Each has 1 to 32 lower-case letters, digits or `.` `+` `-` `_`, and does not start or end with a full stop. Capitals in a file name do not matter. |
 | `kind_of` | One more general type. Leave it out if there is none. |
 
 Defining a type does not mean that your app opens it. Put it in `accepts` too, or
@@ -168,4 +174,39 @@ names that app. So always check the contents.
 
 To let people control your app with `tell`, see
 [Register commands and actions](../../desktop.md#register-commands-and-actions).
-Only actions with `caller = "user"` are shown there.
+Give an action `caller = "user"` to show it there. An action with
+`caller = "private"`, or without `caller`, is not shown.
+
+## Evidence and limits of this page
+
+**The example** was built as a new project on a Mac on 25 December 2026, and its
+test passed. The `app.toml` lines above were read with Sumi's own code there, which
+gave `plan.notebook` the new type. Notebook itself has not run on Sumi.
+
+**On the host.** The rules for types and extensions and the two reserved actions
+are checked in `user-std/sumi-bundle/src/types/tests.rs`, among others by
+`a_manifest_refuses_bad_types_and_reserved_actions`,
+`an_app_cannot_take_a_system_type_or_extension` and
+`every_app_for_one_extension_answers`. Which app gets a file is checked in
+`user-std/appd/src/open/tests.rs`, among others by
+`the_nearest_app_wins_without_a_choice`. That a new app takes no files from an app
+that the user chose is checked by `installing_never_overrides_a_choice` in
+`user-std/appd/src/open/tests/installing.rs`.
+
+**In a guest.** `cargo xtask open-check` passed on 25 December 2026, on x86 and
+aarch64. It uses two test apps:
+
+- [`text.rs`](../../../xtask/src/sdk/fixtures/text.rs) is a Kami app that accepts
+  plain text. A file of Rust source started it, and it got the file again while it
+  ran.
+- [`peek.rs`](../../../xtask/src/sdk/fixtures/peek.rs) does not use Kami. It defines
+  a type of its own and got a file with that extension. It could not open the
+  file's folder or a file beside it, and could not change the file.
+
+What `open` and the launcher do when the icon is missing was tried by hand on
+aarch64 on 24 December 2026.
+
+**Not tried in a guest,** among other things: two apps that define the same
+extension, a claim on an extension that Sumi knows already, a file larger than
+8 MiB, several files for an app with `single_instance = false`, an app that returns
+an error from `on_document`, and an app that takes longer than 8 seconds with a file.

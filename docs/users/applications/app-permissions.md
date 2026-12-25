@@ -4,7 +4,8 @@ description: Understand the question an app asks, see your answers, and take one
 audience: users
 subsystem: applications
 topic: app-permissions
-status: draft
+status: current
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 order: 40
 sources:
   - user-std/tools/src/security.rs
@@ -15,6 +16,7 @@ sources:
   - user-std/appd/src/policy.rs
   - user-std/appd/src/driver/inspect.rs
   - user-std/appd/src/driver/catalogue.rs
+  - user-std/appd/src/driver/launch.rs
   - fude/src/desktop.rs
 ---
 
@@ -129,7 +131,7 @@ app, move it or change its program or `app.toml`, Sumi forgets the answer, and t
 app has to ask you again. A copy that is still running loses the permission too.
 
 Sumi notices this when it next reads the folders with the apps. It does so when you
-open the launcher or start an app. If you only changed a file inside an app,
+open the launcher or start that app. If you only changed a file inside an app,
 `security apps` can show the old answers until then.
 
 ## If it does not work

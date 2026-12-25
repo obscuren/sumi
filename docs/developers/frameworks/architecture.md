@@ -6,7 +6,7 @@ subsystem: frameworks
 topic: architecture
 status: current
 order: 10
-verified_at: "acc89746137f848171070e0df2305a2895864cd7"
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 sources:
   - frameworks/Cargo.toml
   - frameworks/ai/Cargo.toml

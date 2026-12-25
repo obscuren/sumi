@@ -8,8 +8,8 @@ writing, which the approval covers. **[added while building]** is a rule written
 approval, which does not cover it: these await the owner's word.
 
 **What is built (25 December 2026).** Parts 1 and 2 (§8), so `open`, `tell` and `security`, are
-built, have run in a guest, and land on main with the branch `claude/open-tell-design`. Of part 3,
-saving back, only two pieces land with it: the storage operation that replaces a file's contents in
+built, have run in a guest, and land on main together. Of part 3,
+saving back, only two pieces land with them: the storage operation that replaces a file's contents in
 KuraFS, and the request for it in `sumi-proto` with its access level. Nothing uses either yet.
 **Still open** in part 3: both file services answering the request, the SDK's document type, and
 saving in Edit. Until then an app cannot change the file that it was opened with.
@@ -315,7 +315,9 @@ another app     ─┘
 - A file that cannot be read is an error with the reason, and nothing starts. [added while building]
 - A file whose service cannot limit the access to it (§6) is refused. [added while building]
 - An app whose manifest names an icon needs it only when a new process would start (§7). An app that
-  runs already still takes files and requests if its icon is gone. [added while building]
+  runs only once at a time, and runs already, still takes files if its icon is gone. An app that may
+  run several times gets a new process for each file, and that needs the icon. `tell` reaches any
+  copy that runs. [added while building]
 - A caller can only pass on access it already has. [proposed]
 - `appd` reads the file away from its main loop and within a deadline, because a caller controls
   what is behind the connection.

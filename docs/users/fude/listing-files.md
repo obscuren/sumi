@@ -5,7 +5,7 @@ audience: users
 subsystem: fude
 topic: listing-files
 status: current
-verified_at: "461c0b692a72fb7d5ca3bdb659723908851fe00f"
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 order: 10
 sources:
   - fude/share/functions/

@@ -4,7 +4,8 @@ description: List the apps that run, see what one can do, and tell it to do it.
 audience: users
 subsystem: applications
 topic: control-apps
-status: draft
+status: current
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 order: 30
 sources:
   - user-std/tools/src/tell.rs

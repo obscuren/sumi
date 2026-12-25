@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 sources:
   - user-std/logind/src/setup/tests.rs
   - user-std/dispd/src/state/tests/login.rs
@@ -224,6 +224,10 @@ chosen apps is called `choices`. It replaced an older table, `handlers`,
 which is still accepted. The traversal limit is 65,536 entries per
 service store. Application file contents stay opaque.
 An unknown service layout fails the check. No migration runs.
+An installation disk made before `choices` existed does not know this
+table. It refuses to reinstall once somebody has saved a choice of app
+for a file type. Nothing is changed or lost, and a disk made from this
+version or a newer one works.
 
 ### Installation media and selection
 

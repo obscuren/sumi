@@ -5,7 +5,7 @@ audience: developers
 subsystem: networking
 topic: std-net
 status: current
-verified_at: "acc89746137f848171070e0df2305a2895864cd7"
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 order: 5
 sources:
   - third_party/rust-std-sumi/SUMI.md
@@ -59,8 +59,8 @@ through its *view*, the part of the file hierarchy it can see.
 - A view that keeps `/svc/net`, and `/svc/dns` for names. Console sessions and
   desktop terminals keep both, so a program started there has the network,
   unless it was started with Fude's `only` and without `net`. Apps opened from
-  the desktop have neither. A service lists them in its `ns` line, for example
-  `ns = /boot /svc/net /svc/dns`.
+  the desktop, or with `open`, have neither. A service lists them in its `ns`
+  line, for example `ns = /boot /svc/net /svc/dns`.
 - Nothing more to connect out, send UDP, or listen on 127.0.0.1. To listen
   where other machines can reach you, your program needs a
   [listen grant](#listen-where-other-machines-can-reach-you).

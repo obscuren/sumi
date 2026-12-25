@@ -4,12 +4,14 @@ description: Copy an app to install it, for yourself or for everybody, and keep 
 audience: users
 subsystem: applications
 topic: install-apps
-status: draft
+status: current
+verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 order: 10
 sources:
   - user-std/tools/src/bin/cp.rs
   - user-std/tools/src/bin/rm.rs
   - user-std/tools/src/bin/mkdir.rs
+  - user-std/tools/src/bin/chmod.rs
   - user-std/tools/src/bin/sudo.rs
   - user-std/privd/src/lib.rs
   - user/conf/policy.conf
@@ -106,8 +108,18 @@ ls -d /applications/Sketch.app
 A program that `sudo` starts cannot read your home folder. So the app goes to
 `/applications` by way of `/tmp`. Every account can put things in `/tmp`. That is why
 you first make a new folder of your own there. No other user can add, replace or remove
-anything in it.
+anything in it. But a file that everybody may write stays open to everybody in the copy.
 
+- **Close the app's files to other users first.** Otherwise somebody else could change
+  a file that everybody may write, in `/tmp` and later in `/applications`. This takes
+  that right away and does no harm if there is no such file:
+
+  ```sh
+  chmod go-w ~/downloads/Sketch.app/* ~/downloads/Sketch.app/*/*
+  ```
+
+  It covers the app's folder and the folders in it. If those hold more folders, add a
+  path with one more `/*`. It leaves out files whose names begin with a full stop.
 - **The name must be new.** If `mkdir` says `exists`, the folder can belong to somebody
   else. Do not use it and do not remove it. Choose another name.
 - **Your folder's name goes in every line.** The commands here use `sketch-install`.
