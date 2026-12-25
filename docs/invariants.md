@@ -1985,7 +1985,8 @@ text changes or is gone, the selection ends. A text of more than 32 KiB cannot b
 copied, and any output or a turn of the wheel ends that selection. The mouse
 selects only in rows that are still as the last picture shows them, and only while
 the selection is still where that picture shows it. If not, a movement does nothing
-until the next picture, and a release leaves the selection as it is. This is about
+until the next picture, and a release leaves the selection as it is. A press begins
+a drag only on what that picture shows as selected. This is about
 the rows in view: if the mouse went down on a row that is out of view by now, all
 rows from there to the view are taken as they are.
 

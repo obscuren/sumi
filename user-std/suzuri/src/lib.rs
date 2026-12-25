@@ -74,7 +74,10 @@ pub struct Pane {
     /// The rows of the last picture. Output comes at any time, and the mouse is on what
     /// the person sees.
     seen: Vec<u64>,
-    /// Where the last picture shows the selection, or where the mouse has put it since.
+    /// Where the last picture shows the selection.
+    shown: Option<(usize, usize)>,
+    /// The same, or where the mouse has put it since. A drag goes on from there, as many
+    /// movements can come before the next picture.
     place: Option<(usize, usize)>,
     /// On the strip in the next picture.
     says: Option<strip::Says>,
@@ -126,6 +129,7 @@ impl Pane {
                 cursor: true,
                 says: None,
                 seen: Vec::new(),
+                shown: None,
                 place: None,
             },
             term,
@@ -186,7 +190,8 @@ impl Pane {
     }
     fn see(&mut self, t: &Terminal) {
         self.seen = (0..t.rows()).map(|row| letters(t, row)).collect();
-        self.place = t.selection()
+        self.shown = self.range(t);
+        self.place = self.shown
     }
     /// Whether the last picture shows these rows as they are now.
     fn as_seen(&self, t: &Terminal, mut rows: RangeInclusive<usize>) -> bool {
@@ -238,8 +243,9 @@ impl Pane {
             return false;
         }
         let (row, col) = self.cell_at(t, p);
-        self.range(t)
-            .is_some_and(|(a, b)| a < b && (a..=b).contains(&(row * t.cols() + col)))
+        let range = self.range(t);
+        range.is_some_and(|(a, b)| a < b && (a..=b).contains(&(row * t.cols() + col)))
+            && range == self.shown
             && self.as_seen(t, row..=row)
     }
     /// The selected cells that are in view.

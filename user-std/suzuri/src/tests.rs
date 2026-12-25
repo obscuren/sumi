@@ -52,6 +52,7 @@ fn drag_matches_selected_cells_and_previews_without_editing() {
     picture(&mut pane, &mut t);
     pane.start(&mut t, (10, 10));
     pane.extend(&mut t, (35, 10), true);
+    picture(&mut pane, &mut t);
     assert!(!pane.in_selection(&t, (-1, 10)));
     assert!(!pane.in_selection(&t, (55, 10)));
     let down = LocalInput {

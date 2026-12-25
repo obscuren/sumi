@@ -306,6 +306,15 @@ fn hiding_the_cursor_and_its_shape() {
     assert_eq!(t.cursor().unwrap().2, CursorShape::Beam);
 }
 
+/// With one column a wide character would end `alacritty_terminal`, or keep it busy for ever.
+#[test]
+fn a_new_screen_has_room_for_a_wide_character() {
+    let mut t = Terminal::new(1, 0, 10);
+    assert_eq!((t.cols(), t.rows()), (2, 1));
+    t.feed("\u{3042}".as_bytes());
+    assert_eq!(t.cell(0, 0).c, '\u{3042}');
+}
+
 #[test]
 fn resize_keeps_the_text_and_clamps() {
     let mut t = fed("hello");

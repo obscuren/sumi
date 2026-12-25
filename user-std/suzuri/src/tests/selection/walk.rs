@@ -134,12 +134,15 @@ struct Walk {
     marked: Option<Marked>,
     /// Where the last picture shows it, or where the mouse has put it since.
     shown: Option<(usize, usize)>,
+    /// Nothing has happened since the last picture.
+    fresh: bool,
     any: u64,
     log: Vec<String>,
     /// How often something was compared that is worth it.
     kept: u32,
     moved: u32,
     waited: u32,
+    dragged: u32,
     ended: u32,
 }
 impl Walk {
@@ -153,11 +156,13 @@ impl Walk {
             m,
             marked: None,
             shown: None,
+            fresh: false,
             any: seed * 2 + 1,
             log: Vec::new(),
             kept: 0,
             moved: 0,
             waited: 0,
+            dragged: 0,
             ended: 0,
         }
     }
@@ -168,6 +173,7 @@ impl Walk {
         (self.any >> 20) as usize % n
     }
     fn output(&mut self) {
+        self.fresh = false;
         let (row, col) = (self.any(ROWS), self.any(COLS));
         let n = 1 + self.any(3);
         let go = format!("\x1b[{};{}H", row + 1, col + 1);
@@ -290,6 +296,7 @@ impl Walk {
         let here = row * COLS + at.1;
         let now = letters(&self.s.t);
         let old = self.s.copy();
+        let fresh = std::mem::take(&mut self.fresh);
         let still = self.view() == self.shown;
         let was = self.s.t.selection();
         let what = self.any(8);
@@ -307,7 +314,10 @@ impl Walk {
             2 if self.marked.as_ref().is_some_and(|s| s.dragging) => (),
             2 => {
                 let drag = self.s.button(1, at) == Some(Shortcut::Drag);
-                assert!(!drag || now[at.0] == self.s.seen[at.0]);
+                let turned = self.s.turned();
+                assert!(!drag || turned.contains(&at) && now[at.0] == self.s.seen[at.0]);
+                assert!(drag || !fresh || turned.len() < 2 || !turned.contains(&at));
+                self.dragged += u32::from(drag);
                 if drag {
                     // It is let go at once.
                     assert_eq!(self.s.button(0, at), None);
@@ -383,6 +393,7 @@ impl Walk {
         if look {
             self.log.push("picture".into());
             self.s.look();
+            self.fresh = true;
             self.shown = self.view()
         }
         let m = &self.m;
@@ -434,7 +445,7 @@ impl Drop for Walk {
 }
 #[test]
 fn a_copy_is_always_what_is_shown_as_selected() {
-    let mut seen = (0, 0, 0, 0);
+    let mut seen = (0, 0, 0, 0, 0);
     for seed in 0..60 {
         let mut w = Walk::new(seed);
         for _ in 0..120 {
@@ -450,7 +461,8 @@ fn a_copy_is_always_what_is_shown_as_selected() {
         seen.1 += w.moved;
         seen.2 += w.ended;
         seen.3 += w.waited;
+        seen.4 += w.dragged;
     }
-    let enough = seen.0 > 1000 && seen.1 > 300 && seen.2 > 50 && seen.3 > 5;
+    let enough = seen.0 > 1000 && seen.1 > 300 && seen.2 > 50 && seen.3 > 5 && seen.4 > 5;
     assert!(enough, "{seen:?}");
 }

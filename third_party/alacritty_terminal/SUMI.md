@@ -208,3 +208,23 @@ Terminal state and every escape sequence (`vte::ansi`), the grid with scrollback
 selection, synchronised output (DEC 2026, in `vte`), bracketed paste, the alternate screen,
 mouse modes, the kitty keyboard protocol's state, damage tracking. Hyperlinks and underline
 colours are parsed but not stored (patch 12).
+
+## What Sumi must not use
+
+Faults of upstream that no patch here changes, as Sumi's code does not reach them. Look at them
+again before a program uses this crate without `sumi-term`, and after an update.
+
+- **Fewer than 2 columns.** A resize to one column goes on for ever and takes memory without bound
+  if there is a wide character: `shrink_columns` (`src/grid/resize.rs`) moves it to the next row
+  again and again. In a terminal made with one column, printing a wide character panics.
+  `sumi-term` makes every terminal at least `MIN_COLS` = 2 wide, new or resized (tests
+  `a_new_screen_has_room_for_a_wide_character`, `resize_keeps_the_text_and_clamps`).
+- **`Term::renderable_content`.** With the cursor in column 0 on the second half of a wide
+  character (the first half can be deleted) `RenderableCursor::new` subtracts 1 from column 0: a panic
+  with overflow checks, else a column far outside the row. `sumi-term` reads the grid itself, and its
+  `cursor` looks at the column first. Only the test of patch 15 uses `renderable_content`.
+- **`Term::selection_to_string`.** `line_to_string` subtracts 1 from column 0 in the same way if the
+  selection begins on such a half. If the selection ends on the free last column before a wide character
+  that is in the next row, it reads the row above instead of the one below: a wrong letter, and in
+  the oldest line a row outside the history, which panics with debug assertions. `sumi-term` has
+  `Terminal::selected_text` instead. Only the crate's own tests use `selection_to_string`.

@@ -394,6 +394,56 @@ fn nobody_selects_more_rows_than_the_picture_shows() {
     assert_eq!(s.copy().as_deref(), Some("y"));
 }
 #[test]
+fn a_press_beside_the_selection_of_the_picture_drags_nothing() {
+    let mut s = Screen::new(12, 5);
+    s.print(&"yes\r\n".repeat(20));
+    s.print("yes");
+    s.drag((3, 0), (4, 1));
+    let shown = s.turned();
+    s.print("\r\nyes\r\nyes");
+    // The selection is in this row by now, but the picture does not show it there.
+    assert!(!shown.contains(&(2, 1)));
+    assert_eq!(s.button(1, (2, 1)), None);
+    assert_eq!(s.copy().as_deref(), Some("e"));
+    s.button(0, (2, 1));
+    // What the next picture shows can be dragged.
+    s.drag((3, 0), (4, 1));
+    s.print("\r\nyes");
+    s.look();
+    assert!(s.turned().contains(&(2, 1)));
+    assert_eq!(s.button(1, (2, 1)), Some(Shortcut::Drag));
+    assert_eq!(s.copy().as_deref(), Some("yes\nye"));
+}
+#[test]
+fn a_press_on_a_selection_before_its_first_picture_drags_nothing() {
+    let select = |s: &mut Screen| {
+        s.button(1, (0, 0));
+        s.motion((2, 2));
+        assert_eq!(s.button(0, (2, 2)), Some(Shortcut::Select));
+        assert_eq!(s.copy().as_deref(), Some("yes\nyes\nyes"));
+    };
+    let mut s = Screen::new(12, 5);
+    s.print("yes\r\nyes\r\nyes");
+    s.look();
+    select(&mut s);
+    assert_eq!(s.turned(), []);
+    assert_eq!(s.button(1, (1, 1)), None);
+    assert_eq!(s.copy().as_deref(), Some("e"));
+    s.button(0, (1, 1));
+    // It was there before, but the last picture shows that it has ended.
+    select(&mut s);
+    s.look();
+    s.p.clear();
+    s.look();
+    assert_eq!(s.turned(), []);
+    select(&mut s);
+    assert_eq!(s.button(1, (1, 1)), None);
+    s.button(0, (1, 1));
+    select(&mut s);
+    s.look();
+    assert_eq!(s.button(1, (1, 1)), Some(Shortcut::Drag));
+}
+#[test]
 fn the_last_movement_of_a_batch_counts() {
     let batch = |s: &mut Screen, all: &[(u16, u16, i32, (usize, usize))]| {
         let events: Vec<_> = all
