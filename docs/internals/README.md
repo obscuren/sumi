@@ -43,6 +43,8 @@ the existing VirtIO GPU design and its integration evidence.
    and keys are for, and how a table of 50,000 rows reads only those on screen.
 3. [See how a window describes itself](kami/describing-windows.md), and how a private part stays
    out of it.
+4. [Follow a program to its place at the top of the desktop](kami/sheet.md), and see when Kami says that its
+   edge stands still.
 
 ## Reading windows
 

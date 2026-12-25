@@ -313,30 +313,14 @@ fn a_prompt_is_no_failure() {
     assert_eq!(l.session.expire(l.now, |_| Err(NOT_FOUND)), [i]);
 }
 
-/// As long as the launcher has the key, the person cannot get at the sheet: not with the key, and not
-/// by the upper edge of the screen.
+/// Nobody gets at the sheet of a locked session, not even by the upper edge of the screen. Otherwise the
+/// person does, also while the launcher starts the programs.
 #[test]
 fn the_lock_is_told() {
-    let mut rule = Handover::new(false);
-    // The press that `windowd` owes a new launcher would not reach it either.
-    assert!(!rule.shut(false) && rule.shut(true));
-    rule.launcher(false);
-    for locked in [false, true] {
-        assert!(rule.shut(locked));
-    }
-    rule.started();
-    rule.ready();
-    assert!(rule.shut(false));
-    rule.launcher_gone();
-    assert!(!rule.shut(false) && rule.shut(true));
-
-    let mut rule = Handover::new(true);
-    rule.started();
-    rule.ready();
-    assert!(rule.shut(true) && !rule.shut(false));
-
-    // Before `logind` hears that the session is locked, or not any more.
     let code = crate::system::tests::guest_code();
+    let tells = crate::system::tests::body(&code["driver/desktop/sheet.rs"], "fntell_sheet(");
+    assert!(tells.contains("letshut=d.locked;") && tells.contains("place.locked(shut,"));
+    // Before `logind` hears that the session is locked, or not any more.
     let desktop = &code["driver/desktop.rs"];
     let request = crate::system::tests::body(desktop, "fnlogin_request(");
     let at = |text| {

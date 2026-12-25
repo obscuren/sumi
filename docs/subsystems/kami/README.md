@@ -53,6 +53,7 @@ Start with the page for your role.
 - internals · [Layout and measuring: only what changed](../../internals/kami/layout-and-measuring.md) (current)
 - internals · [Rows: which are read, which stay, and which one a click is for](../../internals/kami/rows-and-clicks.md) (current)
 - internals · [How a window describes itself](../../internals/kami/describing-windows.md) (current)
+- internals · [The sheet: a program at the top of the desktop](../../internals/kami/sheet.md) (current)
 - engineering · [Use each element of Kami in a guest](../../engineering/kami/element-checks.md) (current)
 - reference · [Limits of a window description](../../reference/kami/description-limits.md) (current)
 - reference · [The text of a window description](../../reference/kami/description-text.md) (current)

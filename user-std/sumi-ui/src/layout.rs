@@ -3,6 +3,8 @@ use sumi_gfx::text::Face;
 
 /// How far the label of a checkbox or a radio button is from the start of its place.
 pub(super) const MARKED: u32 = 18;
+/// Behind the name of a button that opens a menu.
+pub(super) const ARROW: u32 = 16;
 /// How far its frame is from the label, above and below.
 pub(super) const ABOVE_CHOICE: u32 = 1;
 
@@ -256,11 +258,7 @@ impl Tree {
             // Its label is only for a description.
             size = chips::CROSSED
         } else if !n.kind.container() && n.kind != Kind::Canvas {
-            let face = if matches!(n.kind, Kind::Field | Kind::Secret) {
-                Face::Mono
-            } else {
-                Face::Ui
-            };
+            let face = n.face();
             let l = texts.size(face, &mut n.label)?;
             let w = l.w.div_ceil(scale);
             let h = l.h.div_ceil(scale);
@@ -268,13 +266,14 @@ impl Tree {
             let (extra, padding, above) = match n.kind {
                 Kind::Label => (0, 0, 0),
                 Kind::Checkbox | Kind::Radio => (MARKED, gap, ABOVE_CHOICE),
+                Kind::Button if n.arrow => (ARROW, gap, gap),
                 _ => (0, gap, gap),
             };
             size.w = size.w.max(w + extra + 4 * padding).min(MAX_SIZE);
             size.h = size.h.max(h + 2 * above).min(MAX_SIZE);
             if matches!(n.kind, Kind::Menu | Kind::List) {
                 // Every text of a face is equally high.
-                n.line_height = h + 2 * gap;
+                n.line_height = h + 2 * n.above_row(gap);
                 // One that may grow asks for little, and gets what is left. If it asked for its
                 // longest row, a long name would push away what is beside it, also in a split that
                 // a person set. In a column its width is that of the column, or this little one if
@@ -288,7 +287,9 @@ impl Tree {
                     let w = texts.size(face, label)?.w.div_ceil(scale);
                     size.w = size.w.max((w + 4 * gap).min(most))
                 }
-                size.h = size.h.max(n.line_height * n.rows.len().min(8) as u32);
+                // Where the last ones are the ones to see, one is enough in a low place.
+                let most = if n.quiet { 1 } else { 8 };
+                size.h = size.h.max(n.line_height * n.rows.len().min(most) as u32);
             }
             if n.kind == Kind::Table {
                 // Its columns take the room there is, so none is asked for them. One that grows
@@ -503,6 +504,9 @@ impl Tree {
             }
         }
         let mut y = i64::from(r.y) - i64::from(n.scroll);
+        if kind == Kind::Scroll && n.quiet {
+            y += i64::from(r.h.saturating_sub(content))
+        }
         let mut in_view: Option<Range<usize>> = None;
         for (row, children) in tracks.ids.chunks(cols).enumerate() {
             let mut dx = 0i64;

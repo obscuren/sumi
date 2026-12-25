@@ -132,6 +132,8 @@ pub(super) type Key = (bool, Rc<str>, Vec<(usize, Set)>);
 pub(super) struct Texts {
     style: Style,
     ui: Known,
+    /// In bold letters.
+    title: Known,
     mono: Known,
     /// The lines in two faces that the last paint used, and while painting those of the one before.
     mixed: BTreeMap<Key, Rc<Line>>,
@@ -154,10 +156,10 @@ impl Texts {
         }
     }
     fn known(&mut self, face: Face) -> (&mut Known, u8) {
-        if face == Face::Mono {
-            (&mut self.mono, self.style.mono)
-        } else {
-            (&mut self.ui, self.style.ui)
+        match face {
+            Face::Mono => (&mut self.mono, self.style.mono),
+            Face::Title => (&mut self.title, self.style.ui),
+            _ => (&mut self.ui, self.style.ui),
         }
     }
     /// Of how many widths the lines are kept, for each paragraph.
@@ -167,13 +169,15 @@ impl Texts {
     }
     /// The texts with a size and those with a line, for each face.
     #[cfg(test)]
-    pub fn known_texts(&self) -> [Vec<Rc<str>>; 4] {
-        let [ui, mono] = [&self.ui, &self.mono];
+    pub fn known_texts(&self) -> [Vec<Rc<str>>; 6] {
+        let [ui, mono, title] = [&self.ui, &self.mono, &self.title];
         [
             ui.sizes.keys().cloned().collect(),
             ui.lines.keys().cloned().collect(),
             mono.sizes.keys().cloned().collect(),
             mono.lines.keys().cloned().collect(),
+            title.sizes.keys().cloned().collect(),
+            title.lines.keys().cloned().collect(),
         ]
     }
     /// The lines in two faces that are kept, also those of the paint before.
@@ -201,7 +205,7 @@ impl Texts {
     }
     /// Forget the sizes of texts that no element and no line holds any more.
     pub fn prune(&mut self) {
-        for known in [&mut self.ui, &mut self.mono] {
+        for known in [&mut self.ui, &mut self.title, &mut self.mono] {
             known.sizes.retain(|text, _| Rc::strong_count(text) > 1)
         }
     }
@@ -244,13 +248,13 @@ impl Texts {
     pub fn start_paint(&mut self, style: Style) {
         self.style(style);
         self.drawn.clear();
-        for known in [&mut self.ui, &mut self.mono] {
+        for known in [&mut self.ui, &mut self.title, &mut self.mono] {
             known.before = mem::take(&mut known.lines)
         }
         self.mixed_before = mem::take(&mut self.mixed)
     }
     pub fn end_paint(&mut self) {
-        for known in [&mut self.ui, &mut self.mono] {
+        for known in [&mut self.ui, &mut self.title, &mut self.mono] {
             known.before.clear()
         }
         self.mixed_before.clear();
@@ -295,7 +299,12 @@ impl Texts {
     }
     /// A text of the elements as it fits in so many pixels of the screen, with `…` at its end if
     /// something is missing. None if there is no room even for that.
-    pub fn fitting<'a>(&mut self, text: &'a str, room: u32) -> Result<Option<Cow<'a, str>>, Error> {
+    pub fn fitting<'a>(
+        &mut self,
+        face: Face,
+        text: &'a str,
+        room: u32,
+    ) -> Result<Option<Cow<'a, str>>, Error> {
         // A letter takes at least one pixel. So of a long text only its start is looked at, and
         // the glyphs of all of it are not kept.
         let mut start = text;
@@ -303,11 +312,11 @@ impl Texts {
             let mut letters = text.grapheme_indices(true);
             start = &text[..letters.nth(room as usize).map_or(text.len(), |(at, _)| at)]
         }
-        let line = self.line(Face::Ui, start)?;
+        let line = self.line(face, start)?;
         if start.len() == text.len() && line.width() <= room {
             return Ok(Some(text.into()));
         }
-        let dots = self.line(Face::Ui, "…")?.width();
+        let dots = self.line(face, "…")?.width();
         let Some(room) = room.checked_sub(dots) else {
             return Ok(None);
         };

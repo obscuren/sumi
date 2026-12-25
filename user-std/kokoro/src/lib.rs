@@ -85,6 +85,7 @@
 //! Nothing here is logged or kept on a disk, and `Debug` shows no word of a window, a question or an
 //! answer.
 
+mod panel;
 mod shown;
 mod state;
 #[cfg(test)]
@@ -94,6 +95,7 @@ mod view;
 mod window;
 mod work;
 
+pub use panel::commands;
 pub use shown::{Goes, Identity, Part};
 pub use state::{Act, Doing, Kokoro, Other, Ticket, Turn};
 pub use view::view;

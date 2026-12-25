@@ -254,7 +254,7 @@ impl Tree {
         }
         let room = n.chip_text(false).w * u32::from(scale);
         let mut texts = self.texts.borrow_mut();
-        let shown = texts.fitting(&n.label, room);
+        let shown = texts.fitting(Face::Ui, &n.label, room);
         shown.is_ok_and(|shown| shown.is_some_and(|shown| shown != "…" || &*n.label == "…"))
     }
     /// This label, or the one with this `×`.

@@ -796,9 +796,16 @@ fn words(place: &Place, acts: Vec<Act>, shots: &Path) -> Vec<Word> {
     let on_screen = |(x, y): Point| (place.origin.0 + x, place.origin.1 + y);
     // No point is negative, as the whole window is on the screen.
     let point = |(x, y): Point| (x as usize, y as usize);
+    // Only `Corner` makes it known.
+    let mut known = false;
     let mut pointer = (0, 0);
     let mut out = Vec::new();
     for act in acts {
+        known |= matches!(act, Corner);
+        assert!(
+            known || !matches!(act, To(_)),
+            "nothing says where the pointer is"
+        );
         match act {
             Do(step) => out.push(Word::Step(step)),
             Corner => {

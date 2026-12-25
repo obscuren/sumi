@@ -43,7 +43,7 @@ An app has no log. There are two kinds of proof:
   small program [`signal W H`](../../../xtask/src/sdk/fixtures/signal.rs) shows a window of W by H
   and ends, so a shell can tell the check a result: `[ 'Ink Works' = 'Ink Works' ] && signal 310
   210`. That is how the check knows which text was copied from a field. With a title after the two
-  numbers, `signal` stays open.
+  numbers, `signal` stays open. While a sheet is open, the line has a smaller height and `serial=2`.
 
 **A press is for the picture on the screen** ([D7l](../../invariants.md)). A click right after a drag of a
 scroll bar is for the row that was at that point before, if Sumi has not shown the end of the drag yet. So

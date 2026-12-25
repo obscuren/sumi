@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use kami::{App, Background, Reader};
-use kokoro::{Act, Window, view};
+use kokoro::{Act, Window, commands, view};
 use sumi_ai::Service;
 
 fn main() -> kami::Result<()> {
@@ -26,7 +26,7 @@ fn main() -> kami::Result<()> {
     let told = Rc::new(guest_check::Told::new(&title));
     let app = App::new("Kokoro").size(640, 480);
     let reader = app.reader();
-    let window = Window::new(move |window, act| look(&reader, window, act));
+    let window = Window::with_sheet(app.sheet(), move |window, act| look(&reader, window, act));
     let (events, jobs, ticks, drawn) = (
         window.clone(),
         window.clone(),
@@ -42,7 +42,8 @@ fn main() -> kami::Result<()> {
         }
         events.event(event)
     };
-    app.on_event(hears)
+    let app = app
+        .on_event(hears)
         .on_background(move || {
             let job = work(&jobs);
             #[cfg(feature = "guest-check")]
@@ -59,8 +60,10 @@ fn main() -> kami::Result<()> {
             };
             wait
         })
-        .window(title, move |env| view(&drawn, env))
-        .run()
+        .window(title, move |env| view(&drawn, env));
+    let with = |app: App, command| app.command(command);
+    let app = commands().into_iter().try_fold(app, with);
+    app.map_err(|_| kami::Error::Host)?.run()
 }
 
 /// Looks at the windows. The answer comes later, on this thread. The desktop decides whether Kokoro may:

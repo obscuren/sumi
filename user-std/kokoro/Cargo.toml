@@ -30,3 +30,7 @@ kami = { path = "../kami" }
 sumi-ai = { path = "../../frameworks/ai" }
 # Which characters a person cannot see, and how many windows there are at most.
 sumi-proto = { path = "../../crates/sumi-proto" }
+
+[dev-dependencies]
+# The tests move the sheet as the desktop does.
+kami = { path = "../kami", features = ["testing"] }

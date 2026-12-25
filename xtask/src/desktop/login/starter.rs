@@ -41,11 +41,28 @@ fn starts_terminal(capture: &Path) -> Vec<qemu::Step<'_>> {
     ]);
     steps
 }
+/// Kokoro at the top. There is no `models.toml` on this disk, so a line above the field says that there is no
+/// model. One that opens for the first time has 65 lines at first, as it learns of that only then.
+const PANEL: &str = "size=1280x87 serial=";
+/// Kokoro comes down from the top at the launcher's word, and Escape closes it.
+fn opens_kokoro(capture: &Path) -> Vec<qemu::Step<'_>> {
+    let mut steps = launcher_listed(capture, false).to_vec();
+    steps.extend([
+        Type("kokoro"),
+        Pause(900),
+        Monitor("sendkey ret"),
+        told(PANEL),
+        Pause(REST),
+        Monitor("sendkey esc"),
+        Pause(REST),
+    ]);
+    steps
+}
 /// Kokoro is closed until the person opens it, the lock leaves it alone, and it does not hold up a
 /// log-out.
 fn with_kokoro<'a>(capture: &'a Path, processes: &'a str) -> Vec<qemu::Step<'a>> {
     let mut steps = vec![
-        // Nobody sees it, and it was not ended for that.
+        // It is no window, and it was not ended for that.
         Forbid {
             tag: "windowd",
             text: "size=640x480",
@@ -84,28 +101,14 @@ fn with_kokoro<'a>(capture: &'a Path, processes: &'a str) -> Vec<qemu::Step<'a>>
         Pause(REST),
     ];
     steps.extend(starts_terminal(capture));
-    steps.push(Allow {
+    steps.extend(opens_kokoro(capture));
+    // The same one opens again, and no new one. Pictures of a closed one are not in the log.
+    steps.push(Forbid {
         tag: "windowd",
-        text: "size=640x480",
+        text: "size=1280x65 serial=",
     });
-    steps.extend(launcher_listed(capture, false));
+    steps.extend(opens_kokoro(capture));
     steps.extend([
-        // This is how one begins that was started just now.
-        Forbid {
-            tag: "windowd",
-            text: "size=640x480 serial=1",
-        },
-        Type("kokoro"),
-        Pause(900),
-        Monitor("sendkey ret"),
-        told("size=640x480 serial="),
-        Pause(REST),
-    ]);
-    steps.extend(acceptance::close(capture, (1280, 800)));
-    // The next one starts when the launcher closes.
-    steps.extend(opens_launcher(capture));
-    steps.extend([
-        Pause(5000),
         Monitor("sendkey ctrl-alt-q"),
         Expect {
             tag: "dispd",
@@ -213,7 +216,8 @@ mod tests {
     const VERIFIED: &str = "10.5  logind  desktop session 1 verified";
     const PRESENTED: &str = "10.6  windowd  desk presented";
     const LAST: &str = "99.0  init  nothing";
-    const OPENED: &str = "14.0  windowd  client frame 2 pid 25 size=640x480 serial=3";
+    const OPENED: &str = "14.0  windowd  client frame 2 pid 25 size=1280x87 serial=4";
+    const WINDOW: &str = "14.0  windowd  client frame 2 pid 25 size=640x480 serial=3";
 
     /// Every line has to be there.
     fn needs(steps: Vec<qemu::Step<'_>>, lines: &[&str]) {
@@ -247,8 +251,8 @@ mod tests {
             GONE,
             LAUNCHER_FRAME,
             OPENED,
-            GONE,
             LAUNCHER_FRAME,
+            OPENED,
             "20.0  dispd  protected form Confirm",
             "20.5  logind  desktop session 1 logout committed",
             "20.6  logind  desktop session 1 ended, job empty",
@@ -256,12 +260,12 @@ mod tests {
         needs(steps(), &lines);
         let mut steps = steps();
         steps.retain(|step| !matches!(step, Within(_)));
-        // It was on the screen before, it was ended, or it is a new one.
-        assert!(qemu::replay(&steps, &[], &[OPENED]).is_err());
+        // It was a window before, it was ended, or it is a new one.
+        assert!(qemu::replay(&steps, &[], &[WINDOW]).is_err());
         assert!(qemu::replay(&steps, &[], &[HUNG]).is_err());
         assert!(qemu::replay(&steps, &[], &[SILENT]).is_err());
         let mut new = lines;
-        new[9] = "14.0  windowd  client frame 1 pid 25 size=640x480 serial=1";
+        new[11] = "14.0  windowd  client frame 1 pid 40 size=1280x65 serial=3";
         assert!(qemu::replay(&steps, &[], &new).is_err());
     }
 

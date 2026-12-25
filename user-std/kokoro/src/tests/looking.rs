@@ -423,7 +423,10 @@ fn without_a_model_the_reason_is_said() {
     let why = "mac: its address is not one.";
     for (models, notice) in [
         (Err(Error::NoService), "There is no model service here."),
-        (Ok(reasons(None, &[])), "There is no default model."),
+        (
+            Ok(reasons(None, &[])),
+            "There is no default model. An administrator can set one in /etc/models.toml.",
+        ),
         (
             Ok(reasons(
                 Some("the default model, mac, cannot be used."),

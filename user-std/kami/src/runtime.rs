@@ -16,8 +16,8 @@ mod drag;
 mod draw;
 #[cfg(any(test, target_os = "sumi"))]
 mod lost;
-#[cfg(any(test, target_os = "sumi"))]
-mod sheet;
+pub(crate) mod sheet;
+use sheet::Sheet;
 #[cfg(any(test, target_os = "sumi"))]
 mod strip;
 #[cfg(any(test, target_os = "sumi"))]
@@ -176,6 +176,7 @@ pub struct App {
     tick: Option<ticking::Tick>,
     window: Option<(String, Scene)>,
     reader: Reader,
+    sheet: Sheet,
 }
 impl App {
     pub fn new(name: impl Into<String>) -> Self {
@@ -193,7 +194,13 @@ impl App {
             document: None,
             window: None,
             reader: Reader::default(),
+            sheet: Sheet::default(),
         }
+    }
+    /// The place of this app at the top of the desktop, if it has one. See [`Sheet`].
+    #[must_use]
+    pub fn sheet(&self) -> Sheet {
+        self.sheet.clone()
     }
     /// Observe lifecycle events on the UI thread before Kami applies
     /// its default action. A later registration replaces the previous one.
@@ -402,12 +409,13 @@ impl App {
                     self.background,
                     self.reader,
                     self.tick,
+                    self.sheet,
                 ),
             )
         }
         #[cfg(not(target_os = "sumi"))]
         {
-            let _ = (title, scene, self.tick);
+            let _ = (title, scene, self.tick, self.sheet);
             Err(Error::Host)
         }
     }
@@ -1155,7 +1163,7 @@ mod guest {
         pub(super) describing: Describing,
         pub(super) reader: Reader,
         move_support: bool,
-        pub(super) sheet: sheet::Sheet,
+        pub(super) sheet: Sheet,
     }
 
     struct Root {
@@ -1338,6 +1346,8 @@ mod guest {
             let act = |turn| self.clipboard.turn(turn, scene, prepared, clock_get());
             match self.views.turn(turn, prepared, act)? {
                 Left::Nothing | Left::Dragged | Left::Blind => (),
+                // Its place at the top is still there, and the app goes back to it.
+                Left::Close if self.sheet.closes() => (),
                 Left::Close => app.close(),
                 Left::Key(OPEN, g) => {
                     if self.document.is_some()
@@ -1548,7 +1558,7 @@ mod guest {
                                 // The desktop brings it forward after the answer.
                                 if work.intent == Intent::Reopen {
                                     self.sheet.asked();
-                                    self.sheet.turn(w)?;
+                                    self.sheet.turn(w, clock_get())?;
                                 }
                                 activate(app, work.intent)
                             };
@@ -1621,7 +1631,7 @@ mod guest {
                         session,
                         describing: Describing::default(),
                         reader: Reader::default(),
-                        sheet: sheet::Sheet::new(std::env::var_os("SUMI_SHEET").is_some()),
+                        sheet: Sheet::default(),
                     };
                     if let Some(desktop) = &broker.clipboard.desktop {
                         // Without it nobody asks, and all else works.
@@ -1679,6 +1689,7 @@ fn run(
         Option<background::Prepare>,
         Reader,
         Option<ticking::Tick>,
+        Sheet,
     ),
 ) -> Result<()> {
     use sumi::lifecycle::{Dispatcher, Event};
@@ -1691,6 +1702,10 @@ fn run(
             b.views = views::Views::new(extra.request.clone())
         }
         b.reader = services.4.clone();
+        if std::env::var_os("SUMI_SHEET").is_some() {
+            services.6.takes_place()
+        }
+        b.sheet = services.6.clone()
     }
     let waits = services.3.is_some() || services.5.is_some();
     let mut direct = if broker.is_none() && waits {
@@ -1765,20 +1780,20 @@ fn run(
         if let Some(b) = broker.as_mut() {
             b.pump(services.1.as_ref(), app.prepared());
         }
+        let rest = services.6.rest(sumi_rt::clock_get());
         scene.tick(sumi_rt::clock_get());
-        let tick = if app.prepared() {
+        let mut tick = if app.prepared() {
             sumi_rt::WAIT_FOREVER
         } else {
             ticking::turn(&mut services.5, sumi_rt::clock_get())
-        };
+        }
+        .min(rest);
         let w = win.as_mut().ok_or(Error::NoWindow)?;
         if let Some(c) = &config
             && !broker.as_ref().is_some_and(|b| b.waiting_document)
         {
-            let may = match &mut broker {
-                Some(b) => b.sheet.turn(w),
-                None => Ok(true),
-            };
+            let may = services.6.turn(w, sumi_rt::clock_get());
+            tick = tick.min(services.6.wakes());
             let drawn = may.and_then(|may| match may {
                 true => draw::draw(w, &mut scene, c, active, &mut redraw, &mut text),
                 false => Ok(()),
@@ -1854,7 +1869,7 @@ fn run(
                 app.configured(&c);
                 if config.is_none()
                     && let Some(broker) = &mut broker
-                    && broker.sheet.ready_at_once()
+                    && services.6.ready_at_once()
                 {
                     broker.register(&app)?;
                 }
@@ -1864,7 +1879,7 @@ fn run(
             Ok(Wire::FrameDone(_)) => {
                 app.opened();
                 if let Some(broker) = &mut broker
-                    && broker.sheet.drawn()
+                    && services.6.drawn()
                 {
                     broker.register(&app)?;
                 }
@@ -1893,6 +1908,10 @@ fn run(
             }
             Ok(event @ (Wire::Input(_) | Wire::Ordered(_))) => {
                 auxiliary::input(&mut scene, event, app.prepared())?
+            }
+            Ok(Wire::Sheet { position, height }) => {
+                services.6.event(position, height);
+                redraw = true
             }
             Ok(Wire::Close) => app.close(),
             Err(_) => app.lost(),

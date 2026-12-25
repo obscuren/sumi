@@ -1,8 +1,10 @@
 # Kokoro, the assistant
 
-Kokoro is Sumi's assistant. `ask` is its command for the terminal. The program with a
-window, `user-std/kokoro`, starts with the desktop, unseen, and opens from the launcher. It is new there: it has run in host tests, and in
-a guest it has looked into a terminal window. Nobody has asked it something in a guest yet.
+Kokoro is Sumi's assistant. `ask` is its command for the terminal. On the desktop,
+`user-std/kokoro` starts unseen and comes down as a panel from the top of the screen, from the launcher or by the
+upper edge. The panel is new. In a guest it came down as one line, looked into a terminal window, was moved to a window and was
+closed. It was asked a question, closed by its edge, and showed the answer at the next opening (`kokoro-check` on x86 and
+aarch64, 25 December 2026). Not run in a guest yet: a lock while an answer runs.
 
 This subsystem holds `ask` and what it needs to put a question to a language model.
 Other programs of this repository can use the same parts. Sumi runs no model of its own. A

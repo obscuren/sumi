@@ -8,6 +8,10 @@ publish = false
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
 
+[features]
+# An app's own tests play the part of the desktop for its `Sheet`. Only in `[dev-dependencies]`.
+testing = []
+
 [dependencies]
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi = { path = "../sumi" }

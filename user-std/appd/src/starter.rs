@@ -146,13 +146,6 @@ impl Handover {
             self.starter = Starter::Sheet;
         }
     }
-    /// Whether the sheet has to stay shut. The word for it to `windowd` is that the screen is locked.
-    /// It also holds while the launcher starts programs, as the person could pull Kokoro down by the
-    /// edge of the screen. But a new launcher first gets the press that waits for it, and `windowd`
-    /// gives none while the sheet is shut.
-    pub fn shut(&self, locked: bool) -> bool {
-        locked || self.starter == Starter::Launcher && self.launcher.is_some()
-    }
 }
 #[cfg(test)]
 mod tests;

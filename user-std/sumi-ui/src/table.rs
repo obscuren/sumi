@@ -943,7 +943,7 @@ impl Tree {
     ) -> Result<u32, Error> {
         let scale = u32::from(c.scale());
         let mut texts = self.texts.borrow_mut();
-        let Some(words) = texts.fitting(words, room.w * scale)? else {
+        let Some(words) = texts.fitting(Face::Ui, words, room.w * scale)? else {
             return Ok(0);
         };
         let line = texts.draw(Face::Ui, &words)?;

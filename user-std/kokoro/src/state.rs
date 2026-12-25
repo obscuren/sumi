@@ -135,6 +135,11 @@ pub struct Kokoro {
     earlier: Option<Model>,
     /// What happened last.
     said: Vec<String>,
+    /// An answer ran when Kokoro was closed, or nobody could read what came of it. This is why it failed,
+    /// if it did. It is said until the person does something with Kokoro.
+    unseen: Option<Vec<String>>,
+    /// It is closed.
+    away: bool,
     /// Where the last question went, and with it all before it.
     last: Option<Model>,
     /// The last look got no list for now, and it was only to show what there is.
@@ -256,17 +261,19 @@ impl Kokoro {
     /// While an answer runs this does nothing. A question that is still being compared is called off,
     /// and the person has to press Enter again.
     pub fn front(&mut self) -> Vec<Act> {
+        self.away = false;
         if let Step::Asked(_) = self.step {
             return Vec::new();
         }
         if !self.call_off() {
-            self.say([]);
+            self.say(self.unseen.clone().unwrap_or_default());
         }
         self.look(None, self.choice(), true)
     }
 
     /// **Read again**: the same as [`front`](Kokoro::front). What the person took away stays away.
     pub fn again(&mut self) -> Vec<Act> {
+        self.unseen = None;
         self.front()
     }
 
@@ -306,6 +313,7 @@ impl Kokoro {
         // The person has read the notice, and this Enter is the answer to it.
         self.news = News::default();
         self.said.clear();
+        self.unseen = None;
         let question = Question {
             words: self.words.clone(),
             agreed: self.earlier.take(),
@@ -316,6 +324,7 @@ impl Kokoro {
     /// **Stop**. What came of the answer stays. If nothing did, the words are in the field again. A
     /// question that is still being compared is not sent.
     pub fn stop(&mut self) {
+        self.unseen = None;
         match &mut self.step {
             Step::Asked(asked) => {
                 if let Some(turn) = self.turns.last_mut() {
@@ -329,6 +338,35 @@ impl Kokoro {
                 }
             }
             Step::Idle => {}
+        }
+    }
+
+    /// Kokoro went out of sight. An answer goes on, but what has not gone by now does not go any more. The
+    /// words stay in the field, as a person can press Escape by mistake.
+    ///
+    /// What the notice says is over then. Only that the model is another one stays, as with
+    /// [`new_conversation`](Kokoro::new_conversation), until an Enter agrees to it.
+    ///
+    /// `unseen`: what came of the last answer has not been where the person could read it. Then why it
+    /// failed stays for the next opening.
+    pub(crate) fn put_away(&mut self, unseen: bool) {
+        self.unseen = match self.step {
+            Step::Asked(_) => Some(Vec::new()),
+            _ if unseen => self.unseen.take().or_else(|| Some(self.said.clone())),
+            _ => None,
+        };
+        self.away = true;
+        self.call_off();
+        self.say([]);
+        self.news.windows.clear();
+        self.news
+            .place
+            .take_if(|place| matches!(place, NewPlace::There));
+        self.earlier = None;
+        self.open = false;
+        if let Step::Look(look) = &mut self.step {
+            // What it finds is for the next opening.
+            look.opening = true;
         }
     }
 
@@ -381,6 +419,7 @@ impl Kokoro {
         if let Step::Asked(_) = self.step {
             return Vec::new();
         }
+        self.unseen = None;
         if !self.call_off() {
             self.say([]);
         }
@@ -498,7 +537,10 @@ impl Kokoro {
                 } else {
                     self.over([reason(&why)]);
                 }
-                if let Error::PlaceChanged | Error::UnknownModel(_) | Error::NoModel = why {
+                // Closed it cannot look, and the next opening does.
+                if !self.away
+                    && let Error::PlaceChanged | Error::UnknownModel(_) | Error::NoModel = why
+                {
                     return self.look(None, self.choice(), false);
                 }
             }
@@ -832,6 +874,9 @@ impl Kokoro {
     fn over(&mut self, said: impl IntoIterator<Item = String>) {
         self.step = Step::Idle;
         self.say(said);
+        if let Some(unseen) = &mut self.unseen {
+            unseen.clone_from(&self.said);
+        }
         if let Some(turn) = self.turns.pop_if(|turn| turn.answer.is_empty()) {
             if self.words.trim().is_empty() {
                 self.words = turn.question;
@@ -923,6 +968,11 @@ fn reason(why: &Error) -> String {
     match why {
         Error::UnknownModel(model) => sentence(&Error::UnknownModel(text::name(model)).to_string()),
         Error::Failed(why) => because("The model service says", [why.as_str()]),
+        // As `ask` says it. What to do is not for the person, unless they look after this computer.
+        Error::NoModel => sentence(&format!(
+            "{}. An administrator can set one in /etc/models.toml",
+            Error::NoModel
+        )),
         why => sentence(&why.to_string()),
     }
 }

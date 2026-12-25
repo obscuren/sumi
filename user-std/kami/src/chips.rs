@@ -78,10 +78,21 @@ impl View {
         }
         self
     }
-    /// Show a [`TextEditor`] without a box around it, on the ground of a sheet of paper. That is for a
-    /// window that is mostly this field. It does nothing for other views.
+    /// Show this without a box around it. It does nothing for other views than these:
+    ///
+    /// - A [`TextEditor`] is on the ground of a sheet of paper, for a window that is mostly this field, or
+    ///   on the [`ground`](Self::ground) that something around it has.
+    /// - A [`Button`] looks like a text until it is pressed. One with a [menu](Button::menu) has a small arrow
+    ///   behind its name.
+    /// - A [`FileTree`] has its rows at the end of its place, with the last one in view: a list that grows,
+    ///   such as that of the questions so far. A name that has no room ends in `…`. A click picks a row and
+    ///   leaves the keys where they are, as in the field below it. Tab goes to the list.
+    /// - A [`Scroll`] has what it shows at its end, if that is less than its height.
     pub fn quiet(mut self) -> Self {
-        self.quiet = self.kind == Kind::Field;
+        self.quiet = matches!(
+            self.kind,
+            Kind::Field | Kind::Button | Kind::List | Kind::Scroll
+        );
         self
     }
     /// Take a paste of several lines in a [`TextEditor`], as one line. Each run of line breaks, with the

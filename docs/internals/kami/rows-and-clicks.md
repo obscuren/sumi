@@ -166,6 +166,9 @@ For the right button Kami asks `row_at` itself, in `Scene::hold` (`seen.rs`).
 
 `Discarded` says that the desktop dropped a picture. It can still have been on screen: the
 desktop also drops one that it took over just before, as when the window gets another size.
+This always happens to the first picture of a window that opens while a sheet is open: the window
+gets its smaller size in the same turn. `FrameDone` then comes with the next picture, so a program
+must not wait for it without drawing again.
 The message does not say which it was. So `shown` becomes what the dropped picture and the one
 before have in common: the places where both show the same row. Everywhere else a click is for
 nothing, until the next picture is shown.

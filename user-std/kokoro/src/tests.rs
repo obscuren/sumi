@@ -18,6 +18,7 @@ mod any_order;
 mod late;
 mod looking;
 mod news;
+mod panel;
 mod sending;
 mod talking;
 mod window;

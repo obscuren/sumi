@@ -1297,3 +1297,40 @@ fn a_second_start_does_not_move_it() {
     w.d.reopen_bound(&l, 7, ID).unwrap();
     assert!(w.d.focused(ID));
 }
+/// It draws its first picture for the full desktop, as it knows no other size yet. In the same turn it
+/// gets a smaller one, before a frame can be painted. So `Client::configure` drops that picture and
+/// `FrameDone` comes with the next one. A program that draws only once never gets it.
+#[test]
+fn a_new_window_gets_its_smaller_size_before_a_frame_has_its_picture() {
+    // As on the screen of `kokoro-check`, which waits for this size.
+    let first = Geometry::new((1280, 770), 330, 230).unwrap();
+    let new = |open: bool| {
+        let mut w = World::on(1280, 800);
+        w.owner();
+        w.go(CLOSED, 65);
+        w.sheet_picture(1);
+        if open {
+            w.go(RUNNER, 65);
+            w.sheet_picture(2);
+        }
+        w.resizes.clear();
+        let mut g = first;
+        g.policy = true;
+        w.d.cascade(&w.l, &mut g);
+        w.copies.insert(1, g);
+        w.publish(1, g);
+        w.d.reflow(&w.l);
+        w
+    };
+    // What the client hears in the turn of its first picture. Nothing was painted yet.
+    assert_eq!(new(false).d.placement(1), None);
+    let mut w = new(true);
+    let g = w.d.placement(1).unwrap();
+    assert_eq!((g.content.w, g.content.h), (330, 208));
+    assert!(w.d.contribution(1, 1).is_none());
+    // Only once. With the picture for that size nothing changes any more.
+    w.tell(1, g);
+    w.picture(1);
+    assert_eq!(w.d.placement(1), None);
+    assert_eq!(w.resizes, [(1, 330, 208, NORMAL)]);
+}

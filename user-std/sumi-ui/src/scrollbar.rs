@@ -67,7 +67,8 @@ impl Node {
         }
         let row = self.rows.iter().position(|row| Some(row.0) == self.chosen);
         if let Some(down) = row.and_then(|row| row.checked_sub(self.first_row())) {
-            let start = top + down as i64 * i64::from(self.line_height);
+            let above = i64::from(self.above_rows());
+            let start = top + above + down as i64 * i64::from(self.line_height);
             if start < end {
                 return (start, end.min(start + i64::from(self.line_height)));
             }

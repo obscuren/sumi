@@ -441,15 +441,24 @@ fn selected(subject: &Subject) -> String {
     }
 }
 
-/// The app and the window. An app can leave each of them empty.
+/// The app and the window. An app can leave each of them empty. Many a title begins with the app and a dash,
+/// and then it has both.
 pub(crate) fn both_names(row: &WindowRow) -> String {
     let (app, title) = (name(&row.app), name(&row.title));
     match (app.trim(), title.trim()) {
         ("", "") => "A window without a name".into(),
         (app, "") => app.into(),
         ("", title) => title.into(),
+        (app, title) if has_app(title, app) => title.into(),
         (app, title) => format!("{app} – {title}"),
     }
+}
+
+fn has_app(title: &str, app: &str) -> bool {
+    let rest = title.strip_prefix(app).unwrap_or_default();
+    [" — ", " – ", " - "]
+        .iter()
+        .any(|dash| rest.starts_with(dash))
 }
 
 /// Why there is no list of the windows.

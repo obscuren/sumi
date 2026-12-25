@@ -7,7 +7,7 @@ use std::{
     ops::Range,
     rc::Rc,
 };
-use sumi_gfx::{Rect, appearance::Snapshot};
+use sumi_gfx::{Rect, appearance::Snapshot, text::Face};
 mod chips;
 pub mod command;
 mod edit;
@@ -127,6 +127,24 @@ impl Kind {
         )
     }
 }
+/// What is painted behind the elements in a container.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ground {
+    /// That of a [`sheet`](sumi_gfx::appearance::Theme::sheet) over the desktop.
+    Sheet,
+    /// A sunken box on it, for what is typed.
+    Well,
+}
+/// How much a text on one line stands out.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Tone {
+    #[default]
+    Plain,
+    /// It is beside the matter.
+    Dim,
+    /// In bold letters.
+    Strong,
+}
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct Size {
     w: u32,
@@ -179,6 +197,10 @@ pub struct Node {
     private: bool,
     selects: bool,
     quiet: bool,
+    arrow: bool,
+    hint: Rc<str>,
+    ground: Option<Ground>,
+    tone: Tone,
     acts: bool,
     visible: bool,
     parent: Option<Id>,
@@ -243,6 +265,10 @@ impl Node {
             private: false,
             selects: true,
             quiet: false,
+            arrow: false,
+            hint: "".into(),
+            ground: None,
+            tone: Tone::Plain,
             acts: true,
             visible: true,
             parent: None,
@@ -287,10 +313,42 @@ impl Node {
         self.selects = yes;
         self
     }
-    /// A field without a box around it, on the ground of a [`sheet`](sumi_gfx::appearance::Theme::sheet).
+    /// Without a box around it, on the ground of what is around it. A field has that of a
+    /// [`sheet`](sumi_gfx::appearance::Theme::sheet) if nothing around it has [one](Self::ground). A button
+    /// looks like a text until it is pressed. In a list the rows stand at the end of its place, the last
+    /// one is in view until the person goes elsewhere, and a name that has no room ends in `…`. A scroll
+    /// area has what it shows at its end, if that is less than its height.
     pub fn quiet(mut self, yes: bool) -> Self {
         self.quiet = yes;
         self
+    }
+    /// What a field shows as long as nothing is in it.
+    pub fn hint(mut self, text: &str) -> Self {
+        self.hint = one_line(text).into();
+        self
+    }
+    /// A button that opens a menu has a small arrow behind its name.
+    pub fn arrow(mut self, yes: bool) -> Self {
+        self.arrow = yes;
+        self
+    }
+    /// What a container has behind its elements. Give it no padding then, as that would stay outside.
+    pub fn ground(mut self, ground: Option<Ground>) -> Self {
+        self.ground = ground;
+        self
+    }
+    /// For a label or a button.
+    pub fn tone(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
+    }
+    /// The letters of its text.
+    fn face(&self) -> Face {
+        match self.kind {
+            Kind::Field | Kind::Secret => Face::Mono,
+            _ if self.tone == Tone::Strong => Face::Title,
+            _ => Face::Ui,
+        }
     }
     /// Whether a press on a [`Chip`](Kind::Chip) does something, or only gives it the focus.
     pub fn acts(mut self, yes: bool) -> Self {
@@ -410,6 +468,10 @@ impl Node {
             && self.text == old.text
             && self.spans == old.spans
             && self.large == old.large
+            && self.tone == old.tone
+            && self.quiet == old.quiet
+            && (!self.quiet || self.highlighted == old.highlighted)
+            && self.arrow == old.arrow
             && self.rows == old.rows
             && match (&self.table, &old.table) {
                 (Some(new), Some(old)) => new.same(old),
@@ -907,7 +969,11 @@ impl Tree {
             id = self.area_around(id).unwrap_or(id);
             takes = id
         }
-        if self.focus(takes).is_ok() {
+        // The row counts all the same, and what the person types next goes on where it went.
+        let n = &self.nodes[&id];
+        let keeps =
+            n.kind == Kind::List && n.quiet && self.focus.is_some_and(|had| self.can_have(had));
+        if keeps || self.focus(takes).is_ok() {
             self.pressed = Some(self.press_of(id, x, y))
         }
     }

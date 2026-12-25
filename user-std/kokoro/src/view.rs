@@ -1,4 +1,5 @@
-//! How Kokoro looks. From top to bottom: the conversation, **Show** if it is open, **Stop** with what
+//! How Kokoro looks in a window. The [panel](crate::panel) at the top of the desktop has the same parts
+//! in another order. From top to bottom: the conversation, **Show** if it is open, **Stop** with what
 //! the person waits for, the notice, the labels with the buttons, where the question goes, and the
 //! field with **Ask**.
 //!
@@ -61,6 +62,9 @@ const TO_READ: Duration = Duration::from_millis(500);
 /// The window. It is made from what [`Window`] keeps, and asks for nothing.
 #[must_use]
 pub fn view(window: &Window, env: &kami::Environment) -> View {
+    if window.is_panel() {
+        return crate::panel::panel(window, env);
+    }
     let face = window.face();
     let (width, height) = window.size();
     let size = Size {
@@ -92,7 +96,10 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         .max();
     let lines = lines.unwrap_or(1);
     let stop_row = size.button_rows(1).max(lines * (size.line() + size.gap));
+    // It can go to the top of the desktop, by the menu of its name.
+    let who = (window.sheet().has_place()).then(|| crate::panel::who(window));
     let least = 2 * u32::from(EDGE)
+        + size.button_rows(who.iter().len() as u32)
         + size.field()
         + stop_row
         + size.lines(&face.notice)
@@ -173,7 +180,8 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
             _ => (size.lines(say), Some(paragraph(say, window).key(TOO_SMALL))),
         };
         // It is always in view, but not at the cost of the field.
-        let room = 2 * u32::from(EDGE) + size.field() + size.lines(" ") + high <= height;
+        let who_high = size.button_rows(who.iter().len() as u32);
+        let room = who_high + 2 * u32::from(EDGE) + size.field() + size.lines(" ") + high <= height;
         let (inside, below) = if room { (None, doing) } else { (doing, None) };
         let mut page: Vec<View> = inside.into_iter().chain(notice).collect();
         page.push(talk(window, &face));
@@ -194,9 +202,12 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         all.extend(buttons);
         all.extend(to);
     }
-    let seen = (!matches!(fits, Fits::Nothing)).then_some((seen, tells));
-    all.push(input(window, &face, size, seen));
-    Column::new(all).padding(EDGE)
+    let seen = (!matches!(fits, Fits::Nothing)).then_some(Seen { all: seen, tells });
+    all.push(input(window, &face, size, seen, Extra::default()));
+    if let Some(who) = who {
+        all.insert(0, Row::new((who, Text::new("").grow(1))).grow(0));
+    }
+    crate::panel::takes_commands(Column::new(all).padding(EDGE), window)
 }
 
 /// How much of what the person has to see before they ask has room.
@@ -208,11 +219,11 @@ enum Fits {
 }
 
 /// Escape stops, whatever has the focus.
-fn escapes(view: View, window: &Window) -> View {
+pub(crate) fn escapes(view: View, window: &Window) -> View {
     let its = window.clone();
     view.on_key(move |key, _, repeat| {
         if key == ESCAPE && !repeat {
-            its.stop();
+            its.leave();
         }
         key == ESCAPE
     })
@@ -225,12 +236,12 @@ fn button(name: &str, key: u64, window: &Window, act: impl Fn(&Window) + 'static
     escapes(button.key_in_window(key), window)
 }
 
-fn scroll(view: View, key: u64, window: &Window) -> View {
+pub(crate) fn scroll(view: View, key: u64, window: &Window) -> View {
     escapes(Scroll::new(view).key(key), window)
 }
 
 /// A click on a text takes the keys there, as the person can copy it.
-fn paragraph(text: impl Into<std::rc::Rc<str>>, window: &Window) -> View {
+pub(crate) fn paragraph(text: impl Into<std::rc::Rc<str>>, window: &Window) -> View {
     escapes(Paragraph::new(text), window)
 }
 
@@ -276,28 +287,33 @@ fn text(window: &Window, who: &str, its: &Its, key: u64) -> View {
     Row::new((paragraph(who, window), text)).grow(0)
 }
 
-/// What **Show** opens: a box for each other window, to add it in full, and all that goes and is not
-/// in the window anyway.
+/// What **Show** opens: a box for each other window, to add it in full, and all that goes.
 fn going(window: &Window, face: &Face, size: Size) -> View {
     let mut all = boxes(window, face, size);
-    all.extend(if face.going.text.is_empty() {
+    all.extend(goes(window, face));
+    Column::new(all).grow(0).key(PARTS + 8)
+}
+
+/// All that goes and is not in the window anyway.
+pub(crate) fn goes(window: &Window, face: &Face) -> Vec<View> {
+    let mut all = if face.going.text.is_empty() {
         vec![paragraph("Nothing of your windows goes along.", window)]
     } else {
         vec![
             paragraph("This goes along with your question:", window),
             paragraph(face.going.text.clone(), window).key(GOING),
         ]
-    });
+    };
     all.push(paragraph(
         "So do these rules, which are always the same. CODE stands for four signs that the computer \
          chooses at random and does not show, so that no text can know them:",
         window,
     ));
     all.push(paragraph(RULES.text(), window));
-    Column::new(all).grow(0).key(PARTS + 8)
+    all
 }
 
-fn boxes(window: &Window, face: &Face, size: Size) -> Vec<View> {
+pub(crate) fn boxes(window: &Window, face: &Face, size: Size) -> Vec<View> {
     let mut names: Vec<String> = Vec::new();
     let mut boxes = Vec::new();
     for other in &face.others {
@@ -432,13 +448,41 @@ fn shared_rows(window: &Window, face: &Face, size: Size, labels: Wide) -> Vec<Vi
     all.into_iter().map(|row| Row::new(row).grow(0)).collect()
 }
 
+/// What the person has to have seen of the window before a question goes.
+#[derive(Default)]
+pub(crate) struct Seen {
+    /// All of these whole.
+    pub all: Vec<u64>,
+    /// The one that tells which windows go, for long enough.
+    pub tells: u64,
+}
+
+/// What the panel has in the row of the field.
+#[derive(Default)]
+pub(crate) struct Extra {
+    /// They are in the field, and it has no box of its own then.
+    pub labels: Option<Vec<Chip>>,
+    /// Between the field and **Ask**.
+    pub behind: Vec<View>,
+    /// How wide **Ask** is at least.
+    pub ask: u32,
+    /// There is a box around all of it, and a little room between that and **Ask**.
+    pub after: bool,
+}
+
 /// The field and **Ask**. Enter and **Ask** only count for what was on the screen, with all of `seen`
 /// in view, and with the one that tells which windows go for long enough. Without `seen` the window is
 /// too small to ask.
-fn input(window: &Window, face: &Face, size: Size, seen: Option<(Vec<u64>, u64)>) -> View {
+pub(crate) fn input(
+    window: &Window,
+    face: &Face,
+    size: Size,
+    seen: Option<Seen>,
+    extra: Extra,
+) -> View {
     let version = window.version();
     let may = seen.is_some();
-    let (seen, tells) = seen.unwrap_or_default();
+    let Seen { all: seen, tells } = seen.unwrap_or_default();
     let [its, points, second, comes] = [(); 4].map(|()| window.clone());
     let after_reading = |view: View| {
         // Without labels nothing goes that somebody has to read before.
@@ -453,6 +497,7 @@ fn input(window: &Window, face: &Face, size: Size, seen: Option<(Vec<u64>, u64)>
         .label("Question")
         .key(FIELD)
         .grow(1)
+        .paste_as_one_line()
         .autofocus(true)
         .only_as_shown(version)
         .only_with_in_view(seen.iter().copied())
@@ -467,17 +512,35 @@ fn input(window: &Window, face: &Face, size: Size, seen: Option<(Vec<u64>, u64)>
             }
             matches!(key, RETURN | ESCAPE)
         });
-    let field = after_reading(field);
-    let row = |all: Vec<View>, asks: bool| {
+    let mut field = after_reading(field);
+    if window.sheet().at() == At::Closed {
+        // Words can wait here that the person sees no more, and nobody else is told of them.
+        field = field.private();
+    }
+    if let Some(labels) = extra.labels {
+        field = field.chips(labels).quiet().hint("Ask about your windows");
+    }
+    let row = |ask: Option<View>, asks: bool| {
+        let after = extra
+            .after
+            .then(|| Column::new(Vec::new()).least(1, 0).grow(0));
+        let ask = ask.map(|ask| match extra.after {
+            true if asks => ask.least(extra.ask, 0).strong(),
+            true => ask.least(extra.ask, 0),
+            false => ask,
+        });
+        let all = std::iter::once(field).chain(extra.behind);
+        let all = all.chain(ask).chain(after);
+        let all: Vec<_> = all.collect();
         let row = Row::new(all).grow(0).key(PARTS + 10);
         row.only_as_shown(u64::from(asks))
     };
     if !size.ask_fits() {
-        return row(vec![field], false);
+        return row(None, false);
     }
     if face.runs || !may {
         // Kami has no button that is off.
-        return row(vec![field, Text::new("Ask").key(ASK)], false);
+        return row(Some(Text::new("Ask").dim().key(ASK)), false);
     }
     let [its, clicks, comes] = [(); 3].map(|()| window.clone());
     // Until a moment ago Stop was the next one for Tab, and a press can still be meant for that.
@@ -495,17 +558,17 @@ fn input(window: &Window, face: &Face, size: Size, seen: Option<(Vec<u64>, u64)>
             }
             matches!(key, RETURN | SPACE | ESCAPE)
         });
-    row(vec![field, after_reading(ask)], true)
+    row(Some(after_reading(ask)), true)
 }
 
 /// How large the letters are, and how wide the window. A window is made before anything is measured, so
 /// this can only say how wide and how high something is at most.
 #[derive(Clone, Copy)]
-struct Size {
-    text: u32,
-    mono: u32,
-    gap: u32,
-    width: u32,
+pub(crate) struct Size {
+    pub text: u32,
+    pub mono: u32,
+    pub gap: u32,
+    pub width: u32,
 }
 
 impl Size {
@@ -522,18 +585,18 @@ impl Size {
         }
     }
 
-    fn of(self, text: &str) -> u32 {
+    pub fn of(self, text: &str) -> u32 {
         let hundredths = text.chars().map(Size::letter).fold(0, u32::saturating_add);
         hundredths.saturating_mul(self.text).div_ceil(100)
     }
 
     /// With its edge, and the gap to the next one.
-    fn button(self, text: &str) -> u32 {
+    pub fn button(self, text: &str) -> u32 {
         self.of(text) + 5 * self.gap
     }
 
     /// `name` and `end`, and if they have no room in a button of this `width`, the name cut with `…`.
-    fn cut(self, name: &str, end: &str, width: u32) -> String {
+    pub fn cut(self, name: &str, end: &str, width: u32) -> String {
         let whole = format!("{name}{end}");
         if self.button(&whole) <= width {
             return whole;
@@ -562,7 +625,7 @@ impl Size {
 
     /// How high a paragraph is with this text, with the gap to the next element. Without a text there
     /// is none.
-    fn lines(self, text: &str) -> u32 {
+    pub fn lines(self, text: &str) -> u32 {
         if text.is_empty() {
             return 0;
         }

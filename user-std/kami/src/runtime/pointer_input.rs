@@ -234,12 +234,12 @@ fn a_click_in_a_list_is_for_the_row_on_screen() {
     let turn = |scene: &mut Scene| assert!(scene.update(300, 200, 1).is_ok());
     // When the rows change, and when their picture comes: at the press or before the release.
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum At {
+    enum When {
         Before,
         Between,
         After,
     }
-    use At::*;
+    use When::*;
     for (change, picture) in [
         (Before, After),
         (Before, Between),

@@ -11,6 +11,8 @@ pub struct Theme {
     pub paper: Rgb,
     /// The ground of a sheet that comes over the desktop, which is lighter than a window.
     pub sheet: Rgb,
+    /// A box to type in on such a sheet.
+    pub well: Rgb,
     pub ink: Rgb,
     pub face: Rgb,
     pub seal: Rgb,
@@ -39,6 +41,7 @@ impl Theme {
     pub const SYSTEM: Self = Self {
         paper: style::PAPER,
         sheet: style::SHEET,
+        well: style::WELL,
         ink: style::INK,
         face: style::FACE,
         seal: style::SEAL,

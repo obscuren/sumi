@@ -21,10 +21,13 @@ fn main() -> kami::Result<()> {
         .on_event(move |event| {
             // The window is open, but windowd may not have shown the picture yet, and the line comes
             // with that. A window that is gone by then never gets one, so this is longer than a busy
-            // desktop needs.
+            // desktop needs. Another thread waits: while the sheet is open, a new window gets a
+            // smaller size at once, and only the picture for that size has a line.
             if !stays && matches!(event, DidOpen(_)) {
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                std::process::exit(0);
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    std::process::exit(0);
+                });
             }
         })
         .run()

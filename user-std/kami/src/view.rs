@@ -109,6 +109,10 @@ pub struct View {
     pub(crate) large: bool,
     /// Without a box, see [`quiet`](Self::quiet).
     pub(crate) quiet: bool,
+    pub(crate) ground: Option<Ground>,
+    pub(crate) tone: Tone,
+    pub(crate) least: (u32, u32),
+    pub(crate) hint: String,
     /// See [`paste_as_one_line`](Self::paste_as_one_line).
     pub(crate) joins_lines: bool,
     pub(crate) key: Option<Id>,
@@ -185,6 +189,10 @@ impl View {
             spans: None,
             large: false,
             quiet: false,
+            ground: None,
+            tone: Tone::Plain,
+            least: (0, 0),
+            hint: String::new(),
             joins_lines: false,
             key: None,
             once: false,
@@ -268,6 +276,35 @@ impl View {
     }
     pub fn padding(mut self, n: u16) -> Self {
         self.padding = n;
+        self
+    }
+    /// How wide and how high this is at least, in pixels. With [`grow(0)`](Self::grow) in a [`Row`] it is
+    /// a column of this width.
+    pub fn least(mut self, width: u32, height: u32) -> Self {
+        self.least = (width, height);
+        self
+    }
+    /// What a [`TextEditor`] shows in a paler colour as long as nothing is in it: what can be typed there.
+    /// It is no [`label`](Self::label), so give that too.
+    pub fn hint(mut self, text: impl Into<String>) -> Self {
+        self.hint = text.into();
+        self
+    }
+    /// What is behind the elements in a [`Row`] or a [`Column`]. Without it that is the ground of the
+    /// window. A [`padding`](Self::padding) of the same view stays outside of it, so give that to one
+    /// inside.
+    pub fn ground(mut self, ground: Ground) -> Self {
+        self.ground = Some(ground);
+        self
+    }
+    /// A [`Text`] that is beside the matter, in a paler colour.
+    pub fn dim(mut self) -> Self {
+        self.tone = Tone::Dim;
+        self
+    }
+    /// A [`Text`] or a [`Button`] in bold letters.
+    pub fn strong(mut self) -> Self {
+        self.tone = Tone::Strong;
         self
     }
     pub fn grow(mut self, n: u8) -> Self {

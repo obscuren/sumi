@@ -578,6 +578,6 @@ fn asking_for_texts_keeps_nothing_and_does_nothing_for_those_out_of_view() {
         assert!(node(&described(&t), 3).label.starts_with(&n.to_string()));
         assert!(t.take_work().measured <= 1);
     }
-    let [_, lines, _, mono] = t.texts.borrow().known_texts();
+    let [_, lines, _, mono, ..] = t.texts.borrow().known_texts();
     assert_eq!([&lines, &mono], [&known[1], &known[3]]);
 }

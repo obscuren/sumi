@@ -503,7 +503,7 @@ impl Sheet { pub fn at(&self) -> At;  pub fn go(&self, to: At);  pub fn on_moved
 - Closing does not stop an answer; opening again shows it. The conversation stays until New or the end of the session. Field and notice are empty at the next opening. After closing, Kokoro draws the empty runner once, for the next opening; at each opening it draws again, which `windowd` waits for (2b).
 - The window for the first label is the one that had the keys when the sheet opened. Kokoro reads then, and each time it gets the keys back.
 - **Nothing can be asked while the edge moves**: what was in view counts from the first picture after it stands still.
-- The edge is a separator for the keyboard; arrows on it change the position.
+- The edge is a separator for the keyboard; arrows on it change the position. **Put off (coordinator, 25 December 2026):** it touches the keys of `windowd`, so it comes after the change that rebuilds them (`keys-1`). Until then the edge is moved with the mouse only.
 - **Kokoro opens the sheet by itself** only from its own menu and for Ask Kokoro (R11).
 
 - [ ] **Failing tests:** kami: `an_app_without_the_right_stays_a_window`, `a_move_by_the_person_reaches_the_app`. kokoro: `it_opens_only_when_asked_to` (random events), `asking_opens_the_conversation`, `escape_stops_first_and_closes_then`, `escape_never_closes_the_window_form`, `a_running_answer_goes_on_when_closed`, `moving_to_a_window_loses_nothing`, `the_label_is_the_window_that_was_in_front`, `nothing_is_asked_while_the_sheet_moves`, `the_next_opening_starts_empty`, `every_opening_draws_a_new_picture`.

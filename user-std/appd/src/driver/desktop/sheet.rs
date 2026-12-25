@@ -91,11 +91,11 @@ impl Driver {
             Code::Failed
         })
     }
-    /// Says `locked` for the place of the sheet: at the lock, at the unlock, and as long as the launcher
-    /// starts the programs. What `windowd` does not hear in time is said again at the next turn.
+    /// Says `locked` for the place of the sheet: at the lock and at the unlock. The person can pull Kokoro
+    /// down also while the launcher starts the programs. What `windowd` does not hear in time is said again at the next turn.
     pub(super) fn tell_sheet(&mut self) {
         let Some(d) = &mut self.desktop else { return };
-        let shut = d.sheet.rule.shut(d.locked);
+        let shut = d.locked;
         let child = self.broker.sheet.and_then(|i| self.children.get(&i));
         if let Some(Ok(place)) = child.map(ChildJob::place)
             && d.sheet.told != Some(shut)

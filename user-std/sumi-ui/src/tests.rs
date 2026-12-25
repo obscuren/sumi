@@ -1086,6 +1086,38 @@ fn rebuilding_without_painting_forgets_as_well() {
         assert!(t.texts.borrow().known_texts()[0].len() <= 5);
     }
 }
+/// Its rows begin below its top. An area around it has to show the row, and not the empty place.
+#[test]
+fn an_area_shows_the_chosen_row_of_a_quiet_list() {
+    let s = Appearance::new(1).snapshot();
+    let mut t = Tree::new(1, Kind::Scroll).unwrap();
+    t.add(1, Node::new(2, Kind::List).quiet(true).min(100, 500))
+        .unwrap();
+    t.items(2, &[(1, "First"), (2, "Second")]).unwrap();
+    t.layout(300, 200, 1, &s).unwrap();
+    assert_eq!(t.nodes[&2].rect.h, 500);
+    t.focus(2).unwrap();
+    assert!(t.choose_row(2, 1));
+    t.reveal(2);
+    t.layout(300, 200, 1, &s).unwrap();
+    let first = 500 - 2 * t.nodes[&2].line_height as i32;
+    let row = t.nodes[&2].rect.y + first;
+    assert!((0..200).contains(&row), "{row}");
+}
+#[test]
+fn a_bold_text_that_is_gone_is_forgotten() {
+    let s = Appearance::new(1).snapshot();
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    t.add(1, Node::new(2, Kind::Label).tone(Tone::Strong))
+        .unwrap();
+    for i in 0..20 {
+        t.set_label(2, &format!("Text {i}")).unwrap();
+        t.layout(301, 160, 1, &s).unwrap();
+        paint(&t, &s, 1, true);
+        let known = t.texts.borrow().known_texts();
+        assert!((1..=2).contains(&known[4].len()), "{:?}", known[4]);
+    }
+}
 #[test]
 fn a_disabled_button_is_not_hit_and_a_radio_leaves_a_checkbox() {
     let mut t = Tree::new(1, Kind::Row).unwrap();

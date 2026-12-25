@@ -4,7 +4,7 @@ See [ARM platform invariants](arm64.md#platform-invariants) for the correspondin
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of 25 December 2026** · How the clock's rate is found (X12): host tests, and two kernel tests on x86, which passed that day. Assistant round 2, Kokoro's window (AI6 in section 19): host tests, and `kokoro-check` on x86 and aarch64, which passed that day: Kokoro opened from the launcher, read what is in the terminal's window, looked again when it came back to the front, and closed. No question was asked from its window in a guest yet. Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`), and those of `ask -c` on 25 December 2026. The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
+**As of 25 December 2026** · How the clock's rate is found (X12): host tests, and two kernel tests on x86, which passed that day. Assistant round 2, Kokoro's window (AI6 in section 19): host tests, and `kokoro-check` on x86 and aarch64, which passed that day: Kokoro opened from the launcher, read what is in the terminal's window, looked again when it came back to the front, and closed. Then a question to `llmfake` was asked in its panel. Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`), and those of `ask -c` on 25 December 2026. The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
 
 **Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. The three host failures recorded on `cecb03fc` were `sumi-config`'s `consoles_fit_the_memory` and `desktop_is_optional_and_only_windowd_keeps_registration` (the K2 panel quota and scripted desktop floor), and xtask's `no_uid_gates` (N10; KuraFS stored record ownership). The housekeeping changes passed these checks and both standard per-architecture suites ([23 December evidence](engineering/networking/guest-network-checks.md#housekeeping-23-december-2026)). `cargo xtask test --all-arch` runs both targets and the additional architecture checks. `cargo xtask test --boots` runs the boots without the host tests. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
@@ -2305,10 +2305,10 @@ else. (What reading windows means is D7u.) `Kokoro.app` is in the graphical imag
   the reason to its standard error, which `logind` drops for a desktop today (A4).
 - **Kokoro starts with the desktop, closed, and costs nobody anything.** `appd` starts one copy in
   the place of the sheet (D7i), after the launcher first has its list. No login waits for it. It draws one
-  picture that nobody sees, and then waits. The launcher starts programs, and as long as it does, `appd` tells `windowd` that the
-  sheet has to stay shut, as for a locked screen. So the edge of the screen does not bring Kokoro down, with one
-  exception: after a crash of the launcher, until the new one has its list, the edge is open for that moment. And
-  the person opens it from the launcher, in a window as before. If it is missing, ends or hangs, only
+  picture that nobody sees, and then waits. The launcher starts programs. The person opens Kokoro from it, or by the
+  upper edge of the screen, and it comes as a panel at the top. While the screen is locked, `appd` tells `windowd` that the
+  sheet has to stay shut. If the person closes Kokoro's window, it goes back to the top, closed, and does not
+  end. If it is missing, ends or hangs, only
   Kokoro is gone. It hangs if it is not ready in 8 seconds, if it does not answer the launcher's first request
   to open it, or if `windowd` takes the place from it while it still runs. After an end, a new one starts when the person next closes the launcher. After two hangs, or
   three ends within a minute, none starts by itself in this session. One that nobody has opened is ended at a
@@ -6156,7 +6156,7 @@ and aarch64, with the code of `e751a628`: part 10 of `FUDE` in `xtask/src/net_to
 `ask` line in `xtask/src/desktop/login.rs`. The place in `Ask`, the reasons in the list and the
 second answer for a user came later that day. The steps `n54.out` to `n63.out` of `FUDE` showed
 them on both, with the code of `f0c657ee`. AI6 is from round 2: Kokoro's window, `user-std/kokoro`,
-which in a guest has read the terminal's window, and was asked nothing (`kokoro-check`).
+which in a guest has read the terminal's window, and has asked `llmfake` one question (`kokoro-check`).
 
 **AI1. `llmd` connects only to servers in `/etc/models.toml`.** A client names a model,
 and never an address. `llmd` looks at the file at each question and reads it again if its
@@ -6350,7 +6350,7 @@ boot repeats this. An `llmd` that crashes or hangs is **untested** in a guest.
 the window let them see before that press, and only to the model that it named.** Kokoro is the
 assistant with a window (`user-std/kokoro`). It is in the graphical
 boot image, where `appd` starts it with `/svc/llm` (AI3, D7j) and answers when it asks for the windows
-(D7u). **In a guest it has looked into the terminal's window, and nothing was asked from it so far**
+(D7u). **In a guest it has looked into the terminal's window, and asked nothing before the person did**
 (`kokoro-check`, 25 December 2026). A copy that somebody installs gets neither, and says "Kokoro may not see
 windows."
 
@@ -6358,10 +6358,16 @@ Opening Kokoro, a look at the windows, an answer and the time send nothing by th
 field, or Enter, Space or a click on **Ask**, counts only if the picture on the screen showed what goes
 along and where to as it is now, and had all of this whole in view:
 
-- the line that names the model and its place;
+- where the question goes: in the window the line that names the model and its place. In the panel at the top there
+  is only the computer, as "to My Mac" or "to this computer", and the whole line is in what goes along. An
+  administrator chooses the name of another computer. If it has "this" in it, or is too long, the panel has the whole
+  line too;
 - the notice, if there is one;
-- each label of what goes along, or, if they have no room, the line that says how many there are. The
-  labels scroll then.
+- each label of what goes along. If they have no room in the window, the line that says how many there are stands
+  for them, and the labels scroll. In the panel nothing can be asked then, and it says so.
+
+In the panel nothing can be asked while its edge moves, and the half second below begins when the edge
+stands still.
 
 "In view" is within Kokoro's own window. What another window covers, or the edge of the screen, Kokoro
 does not know. If the window has no room for all this, nothing can be asked, and it says so if no
@@ -6507,8 +6513,9 @@ are whose: `every_question_of_kokoro_has_the_line`, `a_conversation_keeps_its_co
 `whatever_comes_only_what_was_seen_goes_and_nothing_hangs`.
 *Status* — **tested** on the host, with windows and models from a script. `cargo xtask kokoro-check` has run
 on emulated x86 and ARM (25 December 2026): there Kokoro opened from the desktop, showed what the terminal
-said of itself, looked again each time that it came to the front, and asked no model by itself. In a guest
-a question asked in its window, and a question to a real model, are **untested**.
+said of itself, looked again each time that it came to the front, and asked no model by itself. Then a question
+in its panel went to `llmfake`, and its answer was there at the next opening. That check does not look at what went
+along. In a guest a question to a real model is **untested**.
 
 **AI7. What `ask` keeps is private, and does not go elsewhere without a word.** For `ask -c` it keeps
 the last conversation of each terminal in `/tmp/ask-ID`, in memory, until the next `ask` there or the

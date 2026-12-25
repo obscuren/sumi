@@ -15,6 +15,7 @@ mod state;
 mod tables;
 mod view;
 pub use menu::{Menu, MenuKey, MenuRow};
+pub use runtime::sheet::{At, Sheet};
 pub use runtime::{App, Background, CloseReply, Export, Pieces, Reader, WindowRequest};
 pub use state::{Binding, State};
 use std::{
@@ -29,9 +30,10 @@ use std::{
 pub use sumi_exchange::wire::{ReadError, WindowRow};
 pub use sumi_gfx::{Canvas, Color, Format, Rect, appearance::Snapshot as Environment};
 use sumi_gfx::{appearance::Appearance, text::Text as Fonts};
+use sumi_ui::Tone;
 pub use sumi_ui::table::Column as TableColumn;
 pub use sumi_ui::{
-    Direction, Edit, Id, Status, Style,
+    Direction, Edit, Ground, Id, Status, Style,
     command::{Command, Reject, Schema, Shortcut, Spec},
     semantics,
     semantics::{Drawn, Effect, Item, Thing},
@@ -45,10 +47,10 @@ pub mod table {
 use table::{Picked, Rows, Sort};
 pub mod prelude {
     pub use crate::{
-        App, Binding, Button, Checkbox, Chip, Column, Command, Dialog, Direction, DocumentApp,
-        Drawing, Edit, FileTree, Menu, MenuBar, MenuKey, Paragraph, Password, Progress, Radio,
-        Rich, Row, Scene, Scroll, Split, State, Status, StatusBar, Style, Tab, Table, TableColumn,
-        Text, TextEditor, View,
+        App, At, Binding, Button, Checkbox, Chip, Column, Command, Dialog, Direction, DocumentApp,
+        Drawing, Edit, FileTree, Ground, Menu, MenuBar, MenuKey, Paragraph, Password, Progress,
+        Radio, Rich, Row, Scene, Scroll, Split, State, Status, StatusBar, Style, Tab, Table,
+        TableColumn, Text, TextEditor, View,
     };
 }
 #[derive(Debug)]
@@ -137,6 +139,11 @@ impl Controls {
                 // The app takes the presses on it.
                 .selects(v.point_handler.is_none())
                 .quiet(v.quiet)
+                .arrow(v.quiet && v.bar)
+                .hint(&v.hint)
+                .ground(v.ground)
+                .tone(v.tone)
+                .min(v.least.0, v.least.1)
                 .acts(v.click.is_some())
                 .checked(v.checked)
                 .group(v.group)

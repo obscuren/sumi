@@ -14,7 +14,7 @@ mod profile;
 use look::{
     BACK, FACE, INK, LETTER, RED, RING, SELECTED, behind, front, name, pixel, row, searched, text,
 };
-pub(crate) use look::{close, limited};
+pub(crate) use look::limited;
 use profile::boot_checks;
 
 static ENABLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();

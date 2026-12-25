@@ -43,7 +43,9 @@ pub const TITLE_INACTIVE_TEXT: Rgb = Rgb(0x55, 0x55, 0x4F);
 pub const PAPER: Rgb = Rgb(0xD8, 0xD7, 0xD2);
 /// A sheet over the desktop, and a field in it that has no box of its own (mockup 23).
 pub const SHEET: Rgb = Rgb(0xE4, 0xE3, 0xDE);
-/// Text on [`FACE`], [`PAPER`] and [`SHEET`].
+/// A box to type in on a [`SHEET`] (mockup 23).
+pub const WELL: Rgb = Rgb(0xF3, 0xF2, 0xEE);
+/// Text on [`FACE`], [`PAPER`], [`SHEET`] and [`WELL`].
 pub const INK: Rgb = Rgb(0x26, 0x26, 0x24);
 /// Secondary text, menu shortcuts, disabled items (on [`FACE`] and [`PAPER`]). Spec #6B6A65,
 /// darkened for contrast.
@@ -173,6 +175,19 @@ mod tests {
             ("ink on face", INK, FACE, 4.5),
             ("ink on paper", INK, PAPER, 4.5),
             ("ink on sheet", INK, SHEET, 4.5),
+            ("ink on well", INK, WELL, 4.5),
+            (
+                "title_inactive_text on sheet",
+                TITLE_INACTIVE_TEXT,
+                SHEET,
+                4.5,
+            ),
+            (
+                "title_inactive_text on well",
+                TITLE_INACTIVE_TEXT,
+                WELL,
+                4.5,
+            ),
             ("ink on face_pressed", INK, FACE_PRESSED, 4.5),
             ("ink_dim on face", INK_DIM, FACE, 4.5),
             ("ink on a marked label", INK, TITLE_INACTIVE, 4.5),

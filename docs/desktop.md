@@ -836,13 +836,21 @@ windows then make room below it, and get their places back when it goes. The pro
 a place of its own, which only the session's broker can take, so an ordinary app that asks
 is told `UNAVAILABLE`. The broker, `appd`, takes it for Kokoro, the assistant.
 
-**You do not see the sheet yet.** Kokoro starts with the desktop and waits, closed, and the
-launcher still starts your programs. Until Kokoro can do that, `appd` keeps the sheet shut. If you
-open Kokoro from the launcher, it comes as a window, as before, only sooner. When you
-close it, it ends, and the next one starts when you next close the launcher. `ps -a` shows
-it from the login on, and asks for your password first. If Kokoro is
+Kokoro starts with the desktop and waits, closed. Open it from the launcher, or pull it down by the
+upper edge of the screen. It comes as one line, and gets higher when you ask something. Escape stops
+an answer, and closes the sheet if none runs. If you have not seen what came of an answer, it opens with that. In the menu of its name, **Move to a window** makes an
+ordinary window of it. When you close that, Kokoro goes back to the top and runs on. `ps -a` shows
+it from the login on, and asks for your password first. [The user
+page](users/assistant/asking-a-model.md#the-window-of-kokoro) says how to use it.
+
+**This is new.** On 25 December 2026 `kokoro-check` passed on x86 and aarch64, in QEMU: it came down as one line, was
+moved to a window, and went back to the top when that was closed. A question was asked in the panel, its edge was dragged up while the
+answer ran, and the next opening showed that answer. `starter-check` passed too. Not run in Sumi yet: a lock while an
+answer runs. The launcher still starts your
+programs, and Super+Space is still for the launcher. If Kokoro is
 missing, ends or hangs, the desktop goes on without it. The rule is in
-[invariants](invariants.md) D7j, and `cargo xtask starter-check` is its check.
+[invariants](invariants.md) D7j, and `cargo xtask starter-check` is its check. [The sheet in
+Kami](internals/kami/sheet.md) has the program's side.
 
 The rest of this section is about what `windowd` can do. In the walkthrough of `cargo xtask desktop --headless` a test program goes through all of it.
 Look for `sheet moved 10 times over 2 windows, places as before` in the output, and at
@@ -864,7 +872,7 @@ taken for hung after 3 seconds.
 
 The desktop slides down in 0.3 seconds when the sheet comes, and back when it goes. You can type
 and click meanwhile. The sheet has a handle at its lower edge. Drag it to change the height, or
-to the top to close the sheet. When it is closed, and `appd` does not keep it shut, you can pull it down by the upper edge of the
+to the top to close the sheet. When it is closed, you can pull it down by the upper edge of the
 screen: the first 14 lines of the empty desktop, or the first 4 over a maximised window. Let go
 in the upper 33 lines and it closes. Down to line 169 it takes the low height that its program
 last asked for, and further down it stays where you let go. The windows always keep at least 205
@@ -874,7 +882,7 @@ A program hears of its new size once, when the slide begins. If it draws slowly,
 window that it has not drawn yet stays empty in the colour of a window, also for a moment after
 the slide.
 
-In today's desktop the launcher has the key, and the sheet stays shut. One thing does happen
+In today's desktop the launcher has the key. One thing does happen
 there too. If you press Super+Space while no launcher runs, at login or while it starts again,
 the press is kept for 10 seconds and the launcher opens when it is ready. What you type
 meanwhile goes to no window, until you press Escape or click on a window. Then pause for half
@@ -905,7 +913,7 @@ They use separate disks and never load `conf/accounts.local`.
 |---|---|
 | `cargo xtask applications-check --arch aarch64` | Eight boots at 8 GiB covering installation, exchange, consent, two accounts, catalogue overflow, replacement, policy write failure, a window that gets no memory for a bigger picture (the test app `Full`), and logout under a desktop volume quota. Repeat with `x86_64` |
 | `cargo xtask elements-check` | Print Shop, a test app of Kami, used by keys alone and by mouse alone at 1280x800 and 1920x1200. [How it works and what it shows](engineering/kami/element-checks.md) |
-| `cargo xtask kokoro-check` | Kokoro, the assistant, with a fake model that keeps each question. It opens Kokoro, which reads the terminal's window, also when it comes back to the front, and shows that this asks nothing. No question is typed into Kokoro yet. [The fake model and what the check has](engineering/assistant/model-checks.md#kokoro-check) |
+| `cargo xtask kokoro-check` | Kokoro, the assistant, with a fake model that keeps each question. It opens Kokoro, which reads the terminal's window, also when it comes back to the front, and shows that this asks nothing. Then it asks a question in the panel, closes the panel while the answer runs, and finds the answer when it opens again. [The fake model and what the check has](engineering/assistant/model-checks.md#kokoro-check) |
 | `cargo xtask starter-check` | Three boots with a login: with Kokoro, which waits closed, opens from the launcher and does not hold up a log-out; without `Kokoro.app`; and with a Kokoro that hangs, in a desktop where it is to start the programs, so that the launcher has to come in its place. The first boot leaves `processes.png` with the output of `ps -a`, which has the memory of Kokoro. All three passed on x86 and aarch64 on 25 December 2026 |
 | `cargo xtask open-check --arch aarch64` | Two boots of one disposable disk. They type the commands of [the install guide](users/applications/install-apps.md) that install and replace an app, for everybody and for the user alone, and the one that removes it for everybody. They also cover `open` with a choice between two apps, an older home, what `open`, `tell` and `security` refuse, and a lock during a permission question. Repeat with `x86_64` |
 | `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |

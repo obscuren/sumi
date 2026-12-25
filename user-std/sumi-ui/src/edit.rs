@@ -355,7 +355,8 @@ impl Tree {
             if let Some(prev) = old.nodes.get(&id).filter(alike) {
                 n.scroll = prev.scroll;
                 n.at_end = prev.at_end;
-                n.loose = prev.loose;
+                // The app picks another row, and that has to come into view.
+                n.loose = prev.loose && (!n.quiet || n.highlighted == prev.highlighted);
                 n.follow_rows(&prev.rows, prev.list_rows_in_view());
                 if let (Some(t), Some(old)) = (&mut n.table, &prev.table) {
                     n.scroll = t.follow(old, n.scroll)

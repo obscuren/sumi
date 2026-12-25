@@ -214,7 +214,10 @@ fn a_question_without_an_answer_gives_the_words_back() {
             vec![Ok(Piece::Thinking)],
             "The model service stopped in the middle.",
         ),
-        (vec![Err(Error::NoModel)], "There is no default model."),
+        (
+            vec![Err(Error::NoModel)],
+            "There is no default model. An administrator can set one in /etc/models.toml.",
+        ),
         (vec![text(" \n"), END], "The model gave no answer."),
         (vec![Ok(Piece::Thinking), CUT_SHORT], NO_ROOM),
         (vec![text(" \n"), CUT_SHORT], NO_ROOM),

@@ -300,30 +300,46 @@ All messages are in [the reference of
 
 ## The window of Kokoro
 
-Kokoro has a window on the desktop too. **It is new:** in Sumi it was opened, it looked at a
-terminal, and it was closed. No question was asked in it so far. The rest has run in tests on the
-computer of its developers. If something does not work as this section says, use `ask`.
+Kokoro is on the desktop too, as a panel at the top of the screen. **It is new.** In Sumi it came down as
+one line, looked at a terminal, was moved to a window and was closed again, on x86 and on aarch64. It was asked a question,
+closed by its edge while the answer ran, and showed that answer when it was opened again. A locked screen while an
+answer runs was tried only in tests on the computer of its developers. If something does not work as this section says, use `ask`.
 
-To open it, press **Super+Space**, type `kokoro`, and press **Enter**. Opening it asks nothing.
+**To open it,** press **Super+Space**, type `kokoro`, and press **Enter**. Or pull it down with the mouse from the
+upper edge of the screen. Your windows move down to make room. Opening it asks nothing.
 
-You type your question in the field at the bottom, and press **Enter** or **Ask**. Nothing is sent before
-that. Above the field stands what you should look at first:
+**To ask,** type your question and press **Enter** or **Ask**. Nothing is sent before that. Look at these first:
 
-- **Where the question goes**, such as `to mac on another computer (My Mac)`.
-- **What goes along**, as labels, such as `Print Shop – Orders, 2 selected ×`. Press a label to take it
-  away. **Show** opens the whole text that goes along. `CODE` in it stands for a secret code.
-- **Sometimes a notice**, such as "The window has changed."
+- **What goes along**, as labels before your words, such as `Print Shop – Orders, 2 selected`. The **×** takes a
+  label away. Press the label itself to see the whole text that goes along, and what else you can add. `CODE` in it
+  stands for a secret code. **Back** closes it.
+- **Where the question goes**, before **Ask**, such as `to My Mac`. `to this computer` means a model
+  server on this one.
+- **Sometimes a notice** above the line, such as "The window has changed."
+
+Then the panel gets higher. Your questions are at the left, and the answer to the one that you choose is beside them.
+A new question shows its own answer. You can drag the lower edge of the panel to change its height. For now that works only with the mouse.
+
+**To close it,** press **Escape**. If an answer is running, the first **Escape** stops it, and the next one closes the
+panel. You can also drag the lower edge to the top. An answer that runs then goes on. When
+you open Kokoro again, the panel comes down to that answer, or says why there is none. If you have seen it all, it
+comes as one line, and gets higher with your next question. Words that you have not sent are still in the field then. They are gone when you log out.
+
+**The menu of the name** `Kokoro` has **New conversation**, **What goes along** and **Move to a window**. In an
+ordinary window the labels, **Show** and where the question goes are above the field, and a press on a label takes it
+away. **Move to the top** in its menu makes a panel of it again. If you close the window, Kokoro goes back to the top,
+closed.
 
 **What stands in a window can steer the answer**, as [a piped text can](#ask-about-a-text). Do not trust
 an answer about a window more than you trust what is in it.
 
-**Kokoro looks at your windows only while its own window is in front.** It says so if it cannot see one,
+**Kokoro looks at your windows only while it is in front itself.** It says so if it cannot see one,
 and why:
 
 | You see | What it means |
 | --- | --- |
 | "Kokoro may not see windows." | This is not the Kokoro that came with Sumi. |
-| "Kokoro cannot look at the windows now." | Sumi was too busy, or Kokoro was not in front. When you have just opened Kokoro or come back to it, it tries once more by itself after a second. If the words stay, choose **Read again**. |
+| "Kokoro cannot look at the windows now." | Sumi was too busy, or Kokoro was not in front. When you have just opened Kokoro or come back to it, it tries once more by itself after a second. If the words stay, choose **Read again**, which you find in what goes along. |
 | "Kokoro cannot see … now" | Nothing of that window is on the screen, or Sumi was too busy, or Kokoro was not in front. Only the name of the window goes along. When you have just opened Kokoro, come back to it or added the window, it tries once more by itself after a second. If the label changes then, look at it before you ask. If the words stay and the window is in view, choose **Read again**. |
 | "Kokoro cannot see inside …" | That program does not say what is in its windows. Its name goes along. |
 | "… did not answer." | The program is busy or stuck. Choose **Read again**. |
@@ -343,15 +359,20 @@ field. **Enter** goes back to the field too and sends nothing yet. Press it once
 | "Press Enter again to ask." | Nothing was sent. Read the notice, the labels and where the question goes. Something may have changed since you looked, or Kokoro was not sure that your **Enter** was meant for the question. If all is right, press **Enter** once more. |
 | The same, and another **Enter** does nothing | You were quicker than half a second. Read the notice, and press again. |
 | "The computer gave no random number. …" | Nothing was sent. Kokoro needs one to mark the text of your windows as not yours. Start Sumi again. If it comes back, tell your administrator. |
-| "Make the window larger to ask." | The window has no room to show what you should see before you ask. Make it larger. Your words stay in the field. |
+| "There is no default model. …" | Kokoro asks only the default model, and none is set. An administrator can [set one](../../administration/assistant/setting-up-models.md). |
+| "Make the window larger to ask.", "Make this higher to ask" | There is no room to show what you should see before you ask. Make the window larger, or drag the lower edge of the panel down. Your words stay in the field. |
+| "There are too many labels to ask. Take some away." | The panel shows three lines of labels, and you have to see each one. Take some away with **×**. |
+| **Enter** does nothing just after the panel has moved | Nothing is asked while the edge moves, and in the half second after that. Press again. |
 | **Ask** does nothing, and the window says nothing about it | **Ask** has only just come back, after an answer or because the window has room again. It waits half a second, as your click could still be for **Stop**. Click once more. |
 | **Enter** or **Ask** does nothing just when something in the window changes | It counts only once you can see the change. What is new in what goes along has to be there for half a second, also if the labels read the same: **2 selected** can be two others, and if you take a window away, there can be room for more of another. Look at it, and press again. |
-| "3 things go along." instead of all labels | They have no room. Scroll in them to see each one. You can ask all the same. |
+| "3 things go along." instead of all labels | Kokoro is a window, and they have no room. Scroll in them to see each one. You can ask all the same. |
 
 ## What was tried
 
-The window of Kokoro was opened from the launcher and closed again in Sumi on 25 December 2026, on x86 and on
-aarch64, both in QEMU. No question was asked in it. All that follows is about `ask`.
+On 25 December 2026 Kokoro was opened from the launcher in Sumi, on x86 and on aarch64, both in QEMU. It came down as
+one line, was moved to a window with its menu, and went back to the top when that window was closed. A question was
+asked in it, to a model made for tests. Its edge was dragged up while the answer ran, and the next opening showed that
+answer. A locked screen while an answer runs was not tried in Sumi yet. All that follows is about `ask`.
 
 On 24 December 2026 `ask` ran in Fude in Sumi, on x86 and on aarch64, both in QEMU. It
 asked a test server with set answers: whole and broken answers, a piped text, **Ctrl+C**,

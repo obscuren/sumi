@@ -23,6 +23,11 @@ struct Inner<T> {
 pub struct State<T>(Rc<Inner<T>>);
 #[derive(Clone)]
 pub struct Binding<T>(pub(crate) State<T>);
+impl<T: Clone + Default> Default for State<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
 impl<T: Clone> State<T> {
     pub fn new(value: T) -> Self {
         Self(Rc::new(Inner {

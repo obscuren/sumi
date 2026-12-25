@@ -184,16 +184,26 @@ memory, on the screen of 1280x800. It adds:
 
 1. `llmfake` is ready and was asked nothing.
 2. The shell in the terminal goes to `/tmp`, which changes the title of the terminal. Then it reads the last line
-   of `/tmp/asked/shown` once a second, and Kokoro opens from the launcher in front of it. The shell goes on until
+   of `/tmp/asked/shown` once a second, and Kokoro opens from the launcher as one line at the top, `size=1280x65`
+   in the log of `windowd`. The picture has to show its ground, its mark and its field. The shell goes on until
    that line has `no network service`, the model (`fake on this computer`) and `Suzuri — /tmp, nothing
    selected`, and not the word `cannot`. Only the terminal itself can say that nothing is selected in it, so
    Kokoro has looked into the window and does not only know its name. In no line may be "cannot look", as in
-   "Kokoro cannot look at the windows now." Then a window of 330x230 comes and goes.
+   "Kokoro cannot look at the windows now." Then a window of 330x230 comes and goes. The
+   log says `size=330x208 serial=2`: below the open sheet each new window gets a smaller size right after its first
+   picture, and that first picture has no line. After that **Move to a window** in the menu of its name, by mouse and keys, makes a window of 640x480 of Kokoro.
 3. The terminal comes to the front, and its shell goes to `/sys`. Kokoro comes back to the front, and the shell waits
    for the same line with the new title. Then a window of 340x240 comes and goes. Kokoro was not in front
    after the title had changed, so it can show that title only if it has looked again.
-4. Kokoro closes, and still nothing was asked. Then `ask hello` asks, and `/tmp/asked` has one question. So
+4. Its window closes, which sends Kokoro back to the top. The terminal is not covered any more, and `windowd` tells of no
+   program that ended. Still nothing was asked. Then `ask hello` asks, and `/tmp/asked` has one question. So
    `llmfake` does keep what it gets, and "nothing was asked" says something.
+5. Kokoro opens again as one line, and `silent` is asked in it. The log has to say
+   `size=1280x222`, the height with room to read. The mouse drags the lower edge up until the panel is closed, while
+   the answer runs. The launcher opens it again, and now it has to come at that height at once. Look at `back.png`:
+   the question `silent` and the answer `wait` have to be there. **Escape** stops the answer, which `llmfake` says with
+   `left during the silence`, and the next one closes the panel. That it is closed shows left of the terminal, where the
+   screen has to be as it was before the panel opened. The shell then opens one more small window.
 
 If the shipped Kokoro ran in place of the checked one, there would be no `shown`, and step 2 would not end. The same if
 one of the messages does not arrive: then that Kokoro sends no more of them.
@@ -204,7 +214,7 @@ again. In the second case it does so by itself after a second, once in each time
 all is well also if the first try to read a window never works. For this `llmfake` counts in the boot log how
 often Kokoro said it: `kept what Kokoro shows; windows it could not see so far: 1`. **Look for this line also when
 the check passed.** On a slow machine it can be there now and then. If it comes in every boot, and at the same
-place, something is wrong. Kokoro comes to the front four times here, and with the fourth such line the boot
+place, something is wrong. Kokoro comes to the front four times before step 5 and twice in it, and with the fourth such line the boot
 fails: then most first tries failed, or the machine is too slow. One time in front can give two such lines, if the
 window is refused, then the list, and then the window again. "Cannot look" in step 2 is a fault, or `windowd` took more
 than 500 ms for the list. Kokoro asks for the list once more after a second, so a person would hardly see it, and the
@@ -215,7 +225,7 @@ What Kokoro sends comes from the state that the picture is made of, and not from
 before step 2 ended. No step uses Probe yet.
 
 **Failure criteria.** Those of `elements-check`, `llmfake: FAIL …`, `llmfake crashed`,
-`windows it could not see so far: 4`, and no window of 330x230 or 340x240: then the shell did not read what it waits for, or it read `cannot look`. The boot ends when the
+`windows it could not see so far: 4`, and no window of 330x208 or 340x240: then the shell did not read what it waits for, or it read `cannot look`. The boot ends when the
 step has waited too long, and `first.png` or `terminal-again.png` is the last picture. If the desktop has left Kokoro out, the launcher has no
 row for it and the step after the search ends the boot. No line says why: the log does not get what `appd` writes in a
 session.
@@ -301,6 +311,7 @@ left.
 | 24 December 2026 | The code of `f0c657ee`, before its commit | `fude-net` alone, now with `n54.out` to `n63.out`, on x86 and aarch64 | Passed on both. The last line came 183 s into the guest on x86 and 189 s on aarch64, of 300 s allowed. |
 | 24 December 2026 | The same | The desktop login alone, on x86 | Passed |
 | 25 December 2026 | `4ac46ee4` | Guest boots: the complete `test` on x86, `test --boots` on aarch64 | Passed on both. `fude-net` ran with `n64.out` to `n69.out`: a slow answer and `ask -c`. |
+| 25 December 2026 | The code of `6a0e8c78`, before its commit | `kokoro-check` on x86 and aarch64, with step 5: a question in the panel, closed by its edge, and opened again | Passed on both. `back.png` shows the question, its answer and the label. |
 
 ### The trial with a real model
 

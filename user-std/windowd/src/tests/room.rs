@@ -59,10 +59,14 @@ fn frame(x: u32, y: u32, w: u32, h: u32) -> Geometry {
 }
 impl World {
     fn empty() -> Self {
+        Self::on(1920, 1080)
+    }
+    /// A desktop of this size with the bar and no window.
+    fn on(width: u32, height: u32) -> Self {
         let l = AttachedDesktop {
-            width: 1920,
-            height: 1080,
-            stride: 1920,
+            width,
+            height,
+            stride: width,
             ..layout()
         };
         let mut d = Desk::default();

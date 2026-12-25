@@ -273,7 +273,7 @@ fn the_loops_wake_up_to_take_it_away() {
     for (text, line) in [
         (
             &main,
-            "scene.tick(sumi_rt::clock_get()); let tick = if app.prepared()",
+            "scene.tick(sumi_rt::clock_get()); let mut tick = if app.prepared()",
         ),
         // The main window of an app that the desktop started.
         (

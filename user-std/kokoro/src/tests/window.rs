@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use kami::keys::{ESCAPE, HOME, MENU, RETURN, SHIFT, SPACE, TAB};
 use kami::prelude::{Button, Row, Text};
-use kami::{Canvas, Format, Rect, Scene};
+use kami::{At, Canvas, Format, Rect, Scene, Sheet};
 use sumi::lifecycle::Event;
 
 use super::any_order::{Dice, change, twin};
@@ -24,11 +24,14 @@ type End = fn(&mut Rig, Ticket);
 
 /// The window with its desktop and a person. What the person does is on the screen at once, but for
 /// the calls that say otherwise.
-struct Rig {
-    window: Window,
-    scene: Scene,
+pub(super) struct Rig {
+    pub window: Window,
+    sheet: Sheet,
+    /// The last picture.
+    pub pixels: Vec<u32>,
+    pub scene: Scene,
     /// Has what the windows and the models are. Its own Kokoro is not used.
-    desk: Desk,
+    pub desk: Desk,
     looks: Rc<RefCell<VecDeque<Act>>>,
     /// Every act of a look so far.
     looked: Vec<String>,
@@ -40,7 +43,7 @@ struct Rig {
 }
 
 /// What the window tells of itself.
-fn nodes(rig: &mut Rig) -> Vec<Node> {
+pub fn nodes(rig: &mut Rig) -> Vec<Node> {
     let window = Surface {
         session: 1,
         generation: 1,
@@ -51,22 +54,137 @@ fn nodes(rig: &mut Rig) -> Vec<Node> {
 
 impl Rig {
     fn new(desk: Desk) -> Rig {
+        Rig::with_sheet(desk, Sheet::default(), (640, 480))
+    }
+
+    /// Kokoro waits at the top of a desktop that is so wide.
+    pub fn panel(desk: Desk, width: u32) -> Rig {
+        Rig::with_sheet(desk, Sheet::without_desktop(), (width, 34))
+    }
+
+    fn with_sheet(desk: Desk, sheet: Sheet, size: (u32, u32)) -> Rig {
         let looks = Rc::<RefCell<VecDeque<Act>>>::default();
         let all = looks.clone();
-        let window = Window::new(move |_, act| all.borrow_mut().push_back(act));
+        let window =
+            Window::with_sheet(sheet.clone(), move |_, act| all.borrow_mut().push_back(act));
         let drawn = window.clone();
+        let mut scene = Scene::new(move |env| view(&drawn, env));
+        for command in crate::commands() {
+            scene.register(command).unwrap();
+        }
         let mut rig = Rig {
             window,
-            scene: Scene::new(move |env| view(&drawn, env)),
+            sheet,
+            pixels: Vec::new(),
+            scene,
             desk,
             looks,
             looked: Vec::new(),
-            size: (640, 480),
+            size,
             now: Instant::now(),
             clock: Duration::ZERO,
         };
-        rig.draw();
+        let (width, height) = rig.size;
+        rig.resize(width, height);
         rig
+    }
+
+    /// The edge moves here, and stands still.
+    pub fn moves(&mut self, at: At) {
+        self.slides(at);
+        self.sheet.stands_still();
+        self.draw();
+    }
+
+    /// The person chooses Kokoro in the launcher, and it comes down. Says where to.
+    pub fn chosen(&mut self) -> Option<At> {
+        self.sheet.is_chosen();
+        let to = self.follows();
+        self.opens();
+        to
+    }
+
+    /// The edge moves here, and is still on its way.
+    pub fn slides(&mut self, at: At) {
+        self.sheet.moves_to(at);
+        let high = match at {
+            At::Closed => 34,
+            At::Runner(high) | At::Conversation(high) => high,
+            At::Window => 480,
+        };
+        self.resize(self.size.0, high);
+    }
+
+    /// It stands still, and there is no picture of that yet.
+    pub fn stands(&mut self) {
+        self.sheet.stands_still();
+    }
+
+    /// The `×` of the first label from this one on.
+    pub fn click_cross(&mut self, from: u64) {
+        self.after(500);
+        let key = (from..).find(|key| self.there(*key)).unwrap();
+        let r = self.place(key);
+        let at = (r.x + r.w as i32 - 12, r.y + r.h as i32 / 2);
+        self.mouse(at, true);
+        self.mouse(at, false);
+        self.draw();
+    }
+
+    /// Does what Kokoro asked of the desktop, and says what that was.
+    pub fn follows(&mut self) -> Option<At> {
+        let to = self.sheet.asked_for();
+        if let Some(to) = to {
+            self.moves(to);
+        }
+        to
+    }
+
+    pub fn at(&self) -> At {
+        self.sheet.at()
+    }
+
+    pub fn asked_for(&self) -> Option<At> {
+        self.sheet.asked_for()
+    }
+
+    /// The height that the runner needs.
+    pub fn high(&self) -> u32 {
+        self.sheet.runner_height()
+    }
+
+    /// A question is on its way.
+    pub fn asks(&self) -> bool {
+        self.window.face().runs
+    }
+
+    /// As [`key`](Rig::key) and [`click`](Rig::click), but at once: Enter in the field, or a click on
+    /// **Ask**.
+    pub fn press_now(&mut self, key: u64) {
+        if key == FIELD {
+            self.scene.key(RETURN, 0, false);
+        } else {
+            let at = self.middle(key);
+            self.mouse(at, true);
+            self.mouse(at, false);
+        }
+        self.draw();
+    }
+
+    pub fn place(&self, key: u64) -> Rect {
+        place(self, key)
+    }
+
+    /// Whether this is there, and nothing of it is cut off.
+    pub fn whole(&self, key: u64) -> bool {
+        let id = self.scene.id(key);
+        id.is_some_and(|id| self.scene.tree().saw_whole(id))
+    }
+
+    /// Kokoro has the keys now, and looks.
+    pub fn opens(&mut self) {
+        self.window.event(&Event::DidBecomeActive);
+        self.run();
     }
 
     /// After Kokoro came to the front and has looked.
@@ -82,7 +200,7 @@ impl Rig {
         rig
     }
 
-    fn resize(&mut self, width: u32, height: u32) {
+    pub fn resize(&mut self, width: u32, height: u32) {
         self.size = (width, height);
         self.window.event(&Event::DidResize {
             serial: 2,
@@ -93,7 +211,7 @@ impl Rig {
     }
 
     /// The next picture, and the texts in it.
-    fn draw(&mut self) -> Vec<String> {
+    pub fn draw(&mut self) -> Vec<String> {
         self.window.turn(self.now);
         // Whatever says so holds the next Enter up until it can be read, and nobody says it twice.
         let face = self.window.face();
@@ -103,18 +221,19 @@ impl Rig {
         let (w, h) = self.size;
         self.scene.set_time(self.clock);
         self.scene.update(w, h, 1).unwrap();
-        let mut pixels = vec![0; (w * h) as usize];
-        let mut canvas = Canvas::new(&mut pixels, w, h, w as usize, 1, Format::Opaque).unwrap();
+        self.pixels = vec![0; (w * h) as usize];
+        let mut canvas =
+            Canvas::new(&mut self.pixels, w, h, w as usize, 1, Format::Opaque).unwrap();
         self.scene.paint(&mut canvas, true).unwrap();
         self.scene.tree().drawn()
     }
 
-    fn sees(&mut self, text: &str) -> bool {
+    pub fn sees(&mut self, text: &str) -> bool {
         self.draw().iter().any(|line| line.contains(text))
     }
 
     /// Answers one act of a look.
-    fn look(&mut self) -> bool {
+    pub fn look(&mut self) -> bool {
         let Some(act) = self.looks.borrow_mut().pop_front() else {
             return false;
         };
@@ -158,45 +277,45 @@ impl Rig {
         }
     }
 
-    fn run(&mut self) {
+    pub fn run(&mut self) {
         self.work();
         self.draw();
     }
 
     /// So much time goes by.
-    fn after(&mut self, ms: u64) {
+    pub fn after(&mut self, ms: u64) {
         self.clock += Duration::from_millis(ms);
         self.scene.set_time(self.clock);
     }
 
     /// Presses a key, and draws.
-    fn key(&mut self, code: u16) {
+    pub fn key(&mut self, code: u16) {
         self.after(500);
         self.scene.key(code, 0, false);
         self.draw();
     }
 
-    fn types(&mut self, words: &str) {
+    pub fn types(&mut self, words: &str) {
         self.scene.commit_text(words);
         self.draw();
     }
 
     /// Asks this, and has the answer.
-    fn ask(&mut self, words: &str) {
+    pub fn ask(&mut self, words: &str) {
         self.types(words);
         self.key(RETURN);
         self.run();
     }
 
     /// As [`ask`](Rig::ask), but the question is only taken by the thread, and has no answer yet.
-    fn ask_only(&mut self, words: &str) -> crate::Job {
+    pub fn ask_only(&mut self, words: &str) -> crate::Job {
         self.types(words);
         self.key(RETURN);
         self.takes()
     }
 
     /// The rest of [`ask_only`](Rig::ask_only), after Enter.
-    fn takes(&mut self) -> crate::Job {
+    pub fn takes(&mut self) -> crate::Job {
         while self.look() {}
         let models = self.window.job().unwrap();
         let ticket = models.ticket();
@@ -211,7 +330,7 @@ impl Rig {
         self.window.job().unwrap()
     }
 
-    fn hears(&mut self, ticket: Ticket, piece: sumi_ai::Result<Piece>) {
+    pub fn hears(&mut self, ticket: Ticket, piece: sumi_ai::Result<Piece>) {
         self.window
             .heard(ticket, Heard(crate::work::What::Piece(piece)));
         self.draw();
@@ -238,7 +357,7 @@ impl Rig {
         its.expect("something else has the focus")
     }
 
-    fn go_to(&mut self, key: u64) {
+    pub fn go_to(&mut self, key: u64) {
         for _ in 0..20 {
             if self.scene.focused() == self.scene.id(key) {
                 return;
@@ -262,7 +381,7 @@ impl Rig {
         panic!("Tab does not get to a box")
     }
 
-    fn there(&self, key: u64) -> bool {
+    pub fn there(&self, key: u64) -> bool {
         self.scene.id(key).is_some()
     }
 
@@ -282,11 +401,11 @@ impl Rig {
         (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2)
     }
 
-    fn mouse(&mut self, at: (i32, i32), down: bool) {
+    pub fn mouse(&mut self, at: (i32, i32), down: bool) {
         self.scene.pointer(at.0, at.1, false, down).unwrap();
     }
 
-    fn click(&mut self, key: u64) {
+    pub fn click(&mut self, key: u64) {
         self.after(500);
         let at = self.middle(key);
         self.mouse(at, true);
@@ -305,15 +424,15 @@ impl Rig {
         self.draw();
     }
 
-    fn field(&self) -> String {
+    pub fn field(&self) -> String {
         self.window.field().get()
     }
 
-    fn asked(&self) -> usize {
+    pub fn asked(&self) -> usize {
         self.desk.fake.asked().len()
     }
 
-    fn labels(&self) -> Vec<String> {
+    pub fn labels(&self) -> Vec<String> {
         let face = self.window.face();
         face.labels.iter().map(|label| label.text.clone()).collect()
     }
@@ -3539,7 +3658,7 @@ fn what_is_shown_is_told_in_one_line() {
     };
     let label = |folder| {
         format!(
-            "mac on another computer (My Mac) | Suzuri – {}, nothing selected × | ",
+            "mac on another computer (My Mac) | {}, nothing selected × | ",
             title(folder)
         )
     };

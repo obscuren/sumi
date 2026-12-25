@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use kami::semantics::Snapshot;
-use kami::{ReadError, State, Unasked, WindowRow};
+use kami::{At, ReadError, Sheet, State, Unasked, WindowRow};
 use sumi::lifecycle::Event;
 use sumi_ai::{Context, Error, Listing, Model, Piece};
 
@@ -23,6 +23,9 @@ use crate::{Act, Doing, Goes, Kokoro, Other, Part, Ticket};
 /// So much is shown of one text. More would take long to lay out, and Kami shows no more.
 const SHOWN: usize = 256 * 1024;
 const SECOND: Duration = Duration::from_secs(1);
+
+/// How high the panel is with room to read, as in the mockup. The person can pull it to another height.
+const READING: u32 = 222;
 
 /// [`AGAIN`] where the notice says that already, so that the window answers each Enter with something.
 const HERE: &str = "The keys are for the question now. Press Enter again to ask.";
@@ -83,7 +86,7 @@ pub(crate) struct Face {
     /// The next Enter agrees to what the notice says.
     pub consent: bool,
     /// Two models can read the same and be different ones.
-    place: Option<Model>,
+    pub place: Option<Model>,
     /// There is something to stop.
     pub runs: bool,
 }
@@ -119,6 +122,13 @@ enum Second {
 struct Inner {
     kokoro: RefCell<Kokoro>,
     look: Look,
+    /// Where the window is, and how high it was when it had room to read.
+    sheet: Sheet,
+    reading: Cell<u32>,
+    /// An answer ran while the person could not see it, and they have not seen since what came of it.
+    unseen: State<bool>,
+    /// The question whose answer is shown, by its number from 1.
+    picked: State<Vec<u64>>,
     /// There is one look or one question at a time, so one is enough.
     next: RefCell<Option<Job>>,
     /// The thread has a question.
@@ -164,11 +174,21 @@ impl Window {
     /// [`windows`](Window::windows) or [`read`](Window::read), at once or later.
     #[must_use]
     pub fn new(look: impl Fn(&Window, Act) + 'static) -> Window {
+        Window::with_sheet(Sheet::default(), look)
+    }
+
+    /// The same, at the top of the desktop if the program has the place there.
+    #[must_use]
+    pub fn with_sheet(sheet: Sheet, look: impl Fn(&Window, Act) + 'static) -> Window {
         let kokoro = Kokoro::default();
         let face = Face::of(&kokoro, None, Vec::new(), "");
-        Window(Rc::new(Inner {
+        let window = Window(Rc::new(Inner {
             kokoro: RefCell::new(kokoro),
             look: Box::new(look),
+            sheet,
+            reading: Cell::new(READING),
+            unseen: State::new(false),
+            picked: State::default(),
             next: RefCell::default(),
             asking: Cell::new(false),
             closed: Cell::new(false),
@@ -189,7 +209,29 @@ impl Window {
             waits: State::new(false),
             seconds: State::new(0),
             size: State::new((640, 480)),
-        }))
+        }));
+        let its = Rc::downgrade(&window.0);
+        window.0.sheet.on_moved(move |at| {
+            if let Some(its) = its.upgrade() {
+                Window(its).moved(at);
+            }
+        });
+        window
+    }
+
+    /// The person or the desktop has moved the edge, or what Kokoro asked for is done.
+    fn moved(&self, at: At) {
+        match at {
+            At::Closed => {
+                let unseen = self.0.unseen.get();
+                self.act(|kokoro| {
+                    kokoro.put_away(unseen);
+                    Vec::new()
+                })
+            }
+            // A height counts when it stands still, in `turn`.
+            At::Conversation(_) | At::Runner(_) | At::Window => {}
+        }
     }
 }
 
@@ -228,6 +270,14 @@ impl Window {
         }
         if self.clicked() {
             self.call(|_| Vec::new());
+        }
+        if !self.0.sheet.moving() {
+            if let At::Conversation(height) = self.0.sheet.at() {
+                self.0.reading.set(height);
+            }
+            if self.0.unseen.get() && self.talks(self.0.face.get().open) {
+                self.0.unseen.set(false);
+            }
         }
         if !matches!(self.0.doing.get(), Doing::Waiting | Doing::Thinking) {
             return self.look_once_more(now);
@@ -329,11 +379,21 @@ impl Window {
 impl Window {
     /// A click on **Ask**.
     pub(crate) fn ask(&self) {
-        self.act(Kokoro::enter);
+        if !self.moves() {
+            self.act(Kokoro::enter);
+        }
+    }
+
+    /// Nobody can read while the edge moves, so nothing is asked.
+    fn moves(&self) -> bool {
+        self.0.sheet.moving() || self.0.sheet.at() == At::Closed
     }
 
     /// Enter in the field or on **Ask**.
     pub(crate) fn enter(&self) {
+        if self.moves() {
+            return;
+        }
         if !self.came_unasked() {
             return self.ask();
         }
@@ -374,9 +434,29 @@ impl Window {
         });
     }
 
+    /// Escape stops what runs. If nothing does, it closes the panel, and in a window it does nothing then.
+    /// Returns whether it closes.
+    fn closes(&self) -> bool {
+        let closes = !self.0.face.get().runs && self.is_panel();
+        if closes {
+            self.0.sheet.go(At::Closed);
+        }
+        closes
+    }
+
+    /// Escape elsewhere than in the field.
+    pub(crate) fn leave(&self) {
+        if !self.closes() {
+            self.stop();
+        }
+    }
+
     /// Escape in the field or on **Ask**. It works from everywhere, so it does not tell that the
     /// person means the field: if the next Enter was going to ask nothing, that stays so.
     pub(crate) fn escape(&self) {
+        if self.closes() {
+            return;
+        }
         let came = self.came_unasked();
         self.stop();
         if came {
@@ -395,9 +475,33 @@ impl Window {
 
     pub(crate) fn new_conversation(&self) {
         self.act(Kokoro::new_conversation);
+        self.0.unseen.set(false);
+    }
+
+    /// **Move to a window**, and back to the top.
+    pub(crate) fn move_out(&self, out: bool) {
+        self.0.sheet.go(match out {
+            true => At::Window,
+            false => At::Conversation(self.0.reading.get()),
+        });
+    }
+
+    /// Whether the answers are where the person can see them, if what goes along is `open` or not.
+    fn talks(&self, open: bool) -> bool {
+        !open && matches!(self.0.sheet.at(), At::Conversation(_) | At::Window)
+    }
+
+    /// More than one line has to be read, so the panel comes down further.
+    fn reads(&self) {
+        if let At::Runner(_) = self.0.sheet.at() {
+            self.move_out(false);
+        }
     }
 
     pub(crate) fn show(&self) {
+        if !self.0.face.get().open {
+            self.reads();
+        }
         self.act(|kokoro| {
             kokoro.show(!kokoro.is_open());
             Vec::new()
@@ -434,7 +538,7 @@ impl Window {
 
     /// Another one whenever the person has to see a new picture before Enter or **Ask** counts.
     pub(crate) fn version(&self) -> u64 {
-        self.0.version.get() + self.0.layouts.get()
+        self.0.version.get() + self.0.layouts.get() + self.0.sheet.rests()
     }
 
     /// The next picture is for this width and height, and these letters.
@@ -446,11 +550,29 @@ impl Window {
     }
 
     pub(crate) fn notices(&self) -> u64 {
-        self.0.notices.get()
+        self.0.notices.get() + self.0.sheet.rests()
     }
 
     pub(crate) fn labels(&self) -> u64 {
-        self.0.labels.get()
+        self.0.labels.get() + self.0.sheet.rests()
+    }
+
+    pub(crate) fn sheet(&self) -> &Sheet {
+        &self.0.sheet
+    }
+
+    /// Whether it is at the top of the desktop, or waits there out of sight.
+    pub(crate) fn is_panel(&self) -> bool {
+        self.0.sheet.at() != At::Window
+    }
+
+    /// How high to open for an answer that the person has not seen.
+    pub(crate) fn unseen(&self) -> Option<u32> {
+        self.0.unseen.get().then(|| self.0.reading.get())
+    }
+
+    pub(crate) fn picked(&self) -> &State<Vec<u64>> {
+        &self.0.picked
     }
 
     /// What the person waits for. It is empty if they do not.
@@ -477,6 +599,11 @@ impl Window {
             (Doing::Waiting | Doing::Thinking, 61..) => ". This takes longer than usual.",
             _ => "",
         }
+    }
+
+    /// Pieces of the answer come.
+    pub(crate) fn answers(&self) -> bool {
+        self.0.doing.get() == Doing::Answering
     }
 
     pub(crate) fn size(&self) -> (u32, u32) {
@@ -591,6 +718,19 @@ impl Window {
         // "2 selected" can be two others now.
         if face.goes_beyond(&old) || face.labels.iter().any(|label| !old.labels.contains(label)) {
             self.0.labels.update(|labels| *labels += 1);
+        }
+        if face.turns.len() != old.turns.len() {
+            // A new question shows its own answer.
+            self.0.picked.set(match face.turns.len() {
+                0 => Vec::new(),
+                many => vec![many as u64],
+            });
+        }
+        if answers(doing) && !self.0.unseen.get() && !self.talks(face.open) {
+            self.0.unseen.set(true);
+        }
+        if face.runs && !old.runs {
+            self.reads();
         }
         let new = face != *old;
         if new {

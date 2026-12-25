@@ -17,8 +17,21 @@ impl Node {
     pub(super) fn rows_in_place(&self) -> impl Iterator<Item = (usize, &(Id, Rc<str>), Rect)> {
         let (r, line) = (self.rect, self.line_height);
         let rows = self.rows.iter().enumerate().skip(self.first_row());
-        rows.zip((0..r.h).step_by(line as usize))
+        rows.zip((self.above_rows()..r.h).step_by(line as usize))
             .map(move |((at, row), down)| (at, row, Rect::new(r.x, r.y + down as i32, r.w, line)))
+    }
+    /// What a list without a box leaves empty above its rows.
+    pub(super) fn above_rows(&self) -> u32 {
+        if !self.quiet {
+            return 0;
+        }
+        let rows = (self.rows.len() - self.first_row().min(self.rows.len())) as u32;
+        let shown = rows.min(self.rect.h / self.line_height);
+        self.rect.h - shown * self.line_height
+    }
+    /// Between the edge of a row and its text.
+    pub(super) fn above_row(&self, gap: u32) -> u32 {
+        if self.quiet { gap + gap / 2 } else { gap }
     }
     pub(super) fn has_row(&self, id: Id) -> bool {
         self.rows.iter().any(|row| row.0 == id)
@@ -48,7 +61,11 @@ impl Node {
     }
     /// Bring the chosen row into view. Without one the rows stay, as long as the last one allows.
     pub(super) fn reveal_row(&mut self) {
-        let Some(selected) = self.rows.iter().position(|p| Some(p.0) == self.chosen) else {
+        let here = |row: &(Id, Rc<str>)| match self.quiet {
+            true => self.is_selected(row.0),
+            false => Some(row.0) == self.chosen,
+        };
+        let Some(selected) = self.rows.iter().position(here) else {
             self.scroll = self.scroll.min(self.last_first_row());
             return;
         };
@@ -181,13 +198,13 @@ impl Tree {
         self.shown(self.root, &mut shown);
         let gap = i32::from(theme.spacing);
         c.fill(self.viewport, rgb(theme.face));
+        let on_ground = |id: Id| {
+            let mut around = std::iter::successors(self.parent(id), |id| self.parent(*id));
+            around.any(|id| self.nodes[&id].ground.is_some())
+        };
         for &id in &shown {
             let n = &self.nodes[&id];
-            let face = if matches!(n.kind, Kind::Field | Kind::Secret) {
-                Face::Mono
-            } else {
-                Face::Ui
-            };
+            let face = n.face();
             // Borrow for each text, as `custom` runs in between.
             let line = |str: &str| self.texts.borrow_mut().line(face, str);
             let width = |str: &str| -> Result<i32, Error> {
@@ -203,6 +220,10 @@ impl Tree {
             } else {
                 theme.inactive_text
             });
+            let ink = match n.tone {
+                Tone::Dim => rgb(theme.inactive_text),
+                _ => ink,
+            };
             let light = rgb(theme.light);
             let dark = rgb(theme.shadow);
             let y = edit::middle(r, height);
@@ -211,6 +232,14 @@ impl Tree {
                     let line = self.texts.borrow_mut().draw(face, label)?;
                     text.draw(c, (x, y), &line, color).map_err(|_| Error::Text)
                 };
+                match n.ground {
+                    Some(Ground::Sheet) => c.fill(r, rgb(theme.sheet)),
+                    Some(Ground::Well) => {
+                        c.fill(r, rgb(theme.well));
+                        c.bevel(r, dark, light)
+                    }
+                    None => {}
+                }
                 match n.kind {
                     Kind::MenuBar => c.fill(Rect::new(r.x, r.y + r.h as i32 - 1, r.w, 1), dark),
                     Kind::StatusBar => c.fill(Rect::new(r.x, r.y, r.w, 1), dark),
@@ -363,7 +392,7 @@ impl Tree {
                             } else {
                                 r
                             };
-                            if n.kind == Kind::Button || down {
+                            if n.kind == Kind::Button && !n.quiet || down {
                                 c.fill(r, rgb(if down { theme.pressed } else { theme.face }));
                                 if down {
                                     c.bevel(r, dark, light)
@@ -371,13 +400,23 @@ impl Tree {
                                     c.bevel(r, light, dark)
                                 }
                             }
-                            x = r.x + r.w.saturating_sub(w) as i32 / 2 + i32::from(down);
+                            let arrow = if n.arrow { layout::ARROW } else { 0 };
+                            x = r.x + r.w.saturating_sub(w + arrow) as i32 / 2 + i32::from(down);
+                            if n.arrow {
+                                let (x, y) = (x + w as i32 + 8, r.y + r.h as i32 / 2 - 1);
+                                for row in 0..4 {
+                                    let wide = 8 - 2 * row as u32;
+                                    c.fill(Rect::new(x + row, y + row, wide, 1), ink)
+                                }
+                            }
                         }
                         draw(c, &n.label, x, y, ink)?
                     }
                     Kind::Field | Kind::Secret => {
                         if n.quiet {
-                            c.fill(r, rgb(theme.sheet))
+                            if !on_ground(id) {
+                                c.fill(r, rgb(theme.sheet))
+                            }
                         } else {
                             c.fill(r, rgb(if enabled { theme.paper } else { theme.face }));
                             c.bevel(r, dark, light)
@@ -414,6 +453,9 @@ impl Tree {
                                 }
                             }
                             let mut offset = 0;
+                            if d.runs().next().is_none() && !n.hint.is_empty() {
+                                draw(c, &n.hint, x + 1, y, rgb(theme.inactive_text))?
+                            }
                             for run in d.runs() {
                                 draw(c, run, x + across(offset)?, y, ink)?;
                                 offset += run.len();
@@ -437,7 +479,7 @@ impl Tree {
                         c.bevel(r, light, dark);
                         let at = n.chip_text(s.locale.rtl());
                         let room = at.w * u32::from(scale);
-                        let label = self.texts.borrow_mut().fitting(&n.label, room)?;
+                        let label = self.texts.borrow_mut().fitting(Face::Ui, &n.label, room)?;
                         if let Some(label) = label {
                             let w = width(&label)? as u32;
                             let x = at.x + s.locale.leading(at.w, w, 0) as i32;
@@ -452,6 +494,27 @@ impl Tree {
                         let (x, y) = (r.x + 5, r.y + 5);
                         for (from, to) in [(0, 7), (7, 0)] {
                             c.line((x, y + from), (x + 7, y + to), rgb(theme.inactive_text))
+                        }
+                    }
+                    Kind::List if n.quiet => {
+                        for (_, (key, label), place) in n.rows_in_place() {
+                            let selected = n.is_selected(*key);
+                            let (face, color) = match selected {
+                                true => (Face::Title, ink),
+                                false => (Face::Ui, rgb(theme.inactive_text)),
+                            };
+                            if selected {
+                                c.fill(place, rgb(theme.face));
+                                frame = place
+                            }
+                            let above = n.above_row(gap as u32) as i32;
+                            let room = r.w.saturating_sub(5 * gap as u32) * u32::from(scale);
+                            let mut texts = self.texts.borrow_mut();
+                            if let Some(label) = texts.fitting(face, label, room)? {
+                                let line = texts.draw(face, &label)?;
+                                let at = (place.x + 5 * gap / 2, place.y + above);
+                                text.draw(c, at, &line, color).map_err(|_| Error::Text)?
+                            }
                         }
                     }
                     Kind::List | Kind::Menu => {

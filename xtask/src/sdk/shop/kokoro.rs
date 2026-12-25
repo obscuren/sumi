@@ -6,8 +6,8 @@
 //! shell reads it there. A sealed app has no other way to say something: it cannot export an action, and
 //! it has no log and no file.
 use super::{
-    Act, Added, Colour, DARK, Do, LIMIT, Look, SMALL, See, acceptance, boot, close, key, log, open,
-    pause, shots, steps, tidy, words,
+    Act, Added, As, Colour, Corner, DARK, Do, LIMIT, Look, SMALL, See, acceptance, boot, click,
+    close, drag, key, keys, log, open, pause, shots, steps, tidy, words,
 };
 use crate::{guest::Guest, image::SysFile, qemu::Step};
 use std::{fs, path::Path};
@@ -56,12 +56,14 @@ const AGAIN: [&str; 2] = [
 /// Nothing was asked. Then `ask` asks, and that is there, so `llmfake` does keep what it is asked.
 const ASKED: &str = "test ! -e /tmp/asked/1 && ask hello && test -e /tmp/asked/1 \
                      && test ! -e /tmp/asked/2 && /sys/share/test/signal 320 220\n";
+/// Typed after Kokoro was asked and closed.
+const AFTER: &str = "/sys/share/test/signal 350 250\n";
 /// Without `llmfake` nothing here proves anything.
 ///
 /// If Kokoro cannot read a window at the first try, it tries again by itself, and the shell sees only that
 /// all is well. So `llmfake` counts those tries in the log. On a slow machine one can fail. But Kokoro comes
-/// to the front four times here. With four such lines most first tries failed, and a machine that is
-/// too slow for that fails too.
+/// to the front four times before anything is asked in it, and twice after. With four such lines most
+/// first tries failed, and a machine that is too slow for that fails too.
 const FAIL_ON: [(&str, &str); 3] = [
     ("llmfake", "llmfake: FAIL "),
     ("init", "llmfake crashed"),
@@ -125,11 +127,27 @@ fn with(kokoro: Vec<u8>, llmfake: Vec<u8>, probe: Vec<SysFile>) -> Added {
 
 /// Milliseconds without a key after a window went. The clock of a guest on a busy host runs at half speed.
 const REST: u64 = 1200;
+/// Kokoro as one line at the top, over the whole width of [`SMALL`].
+const RUNNER: &str = "size=1280x65 serial=";
+/// The same with room to read.
+const TALK: &str = "size=1280x222 serial=";
+/// In the lower edge of that, which the person can drag, and where it is let go so that Kokoro closes.
+const EDGE: (i32, i32) = (640, 216);
+const SHUT: (i32, i32) = (640, 8);
+/// The window of 330x230 from [`OPENED`]. Below the sheet it is lower, which it hears after its first
+/// picture, and `windowd` has no line for that one.
+const SHELL_SAW: &str = "size=330x208 serial=2";
+/// The name in that line, on the screen.
+const NAME: (i32, i32) = (80, 32);
+/// The ground of that line, the box to type in, and Kokoro's mark.
+const SHEET: [u8; 3] = [0xe4, 0xe3, 0xde];
+const WELL: [u8; 3] = [0xf3, 0xf2, 0xee];
+const SEAL: [u8; 3] = [0xb8, 0x43, 0x2e];
 /// In the title of Kokoro in front, between the words and the buttons.
 const TITLE: Look = Colour((428, -12), DARK);
 
 /// From a terminal in front: Kokoro opens and shows that terminal, also when it comes back to the
-/// front, and nobody was asked anything for that.
+/// front, and nobody was asked anything for that. After that it is asked [something](question).
 fn walk() -> Vec<Act> {
     let place = &SMALL;
     let mut acts = vec![
@@ -151,16 +169,34 @@ fn walk() -> Vec<Act> {
     acts.extend(open(
         place,
         // It has drawn before, closed, so its first picture here has another number.
-        ("kokoro", "size=640x480 serial="),
+        ("kokoro", RUNNER),
         "terminal",
         ["field", "launcher"],
     ));
+    // One line at the top of the screen: a side of its ground, the mark, and the box to type in.
+    let at = |point| place.point(point);
+    acts.push(See(
+        "runner",
+        vec![
+            Colour(at((10, 32)), SHEET),
+            Colour(at((32, 32)), SEAL),
+            Colour(at((900, 16)), WELL),
+        ],
+    ));
     acts.extend([
-        See("first", vec![TITLE]),
-        log("size=330x230 serial=1"),
+        log(SHELL_SAW),
         log("retired launch"),
         pause(REST),
+        // Out of its menu, as an ordinary window: the third entry.
+        Corner,
+    ]);
+    acts.extend(click(at(NAME)));
+    acts.push(pause(REST));
+    acts.extend(keys("sendkey down", 2));
+    acts.extend([key("sendkey ret"), log("size=640x480 serial=")]);
+    acts.extend([
         See("open", vec![TITLE]),
+        pause(REST),
         key("sendkey meta_l-tab"),
         See("terminal-again", vec![place.terminal()]),
     ]);
@@ -172,10 +208,70 @@ fn walk() -> Vec<Act> {
         pause(REST),
         See("again", vec![TITLE]),
     ]);
-    acts.extend(close(place, "menu"));
+    // Its window goes back to the top, closed, and the program stays. The log has no picture of a closed
+    // one, but the terminal is not covered any more.
+    let mut closes = close(place, "menu");
+    closes[3] = See("closed", vec![place.terminal()]);
+    acts.push(Do(Step::Forbid {
+        tag: "windowd",
+        text: "retired launch",
+    }));
+    acts.extend(closes);
+    acts.push(Do(Step::Allow {
+        tag: "windowd",
+        text: "retired launch",
+    }));
     acts.extend([
         Do(Step::Type(ASKED)),
         log("size=320x220 serial=1"),
+        log("retired launch"),
+        pause(REST),
+    ]);
+    acts.extend(question());
+    acts
+}
+
+/// The person asks in the panel. `silent` says `wait` and goes on, so an answer runs for sure while Kokoro
+/// is closed by its edge, however slow the machine is. The next opening goes on to that answer.
+fn question() -> Vec<Act> {
+    let place = &SMALL;
+    let at = |point| place.point(point);
+    // No line tells of a closed panel. Left of the terminal the desktop is as it was before.
+    let gone = |name| See(name, vec![As("asked", at((10, 60)), (60, 100))]);
+    let mut acts = open(place, ("kokoro", RUNNER), "asked", ["field-ask", "row-ask"]);
+    acts.extend([
+        // It looks, and the labels have to be there for half a second.
+        pause(2 * REST),
+        Do(Step::Type("silent\n")),
+        log(TALK),
+        pause(REST),
+        See("talk", vec![Colour(at((10, 200)), SHEET)]),
+        Corner,
+    ]);
+    acts.extend(drag(at(EDGE), at(SHUT)));
+    acts.extend([gone("let-go"), pause(REST)]);
+    acts.extend(open(
+        place,
+        ("kokoro", TALK),
+        "shut",
+        ["field-back", "row-back"],
+    ));
+    acts.extend([
+        pause(REST),
+        See("back", vec![Colour(at((10, 200)), SHEET)]),
+        // The first one is for the answer, and the next one closes.
+        key("sendkey esc"),
+        Do(Step::Await {
+            tag: "llmfake",
+            text: "left during the silence",
+        }),
+        pause(REST),
+        key("sendkey esc"),
+        gone("escaped"),
+        // The terminal has the keys again.
+        pause(REST),
+        Do(Step::Type(AFTER)),
+        log("size=350x250 serial=1"),
         log("retired launch"),
     ]);
     acts
@@ -201,6 +297,25 @@ pub(crate) fn check(root: &Path, guest: Guest) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::qemu;
+
+    /// A mouse says only how far it goes. So it begins in the corner, and the click is on the name.
+    #[test]
+    fn the_click_is_on_the_name() {
+        let words = words(&SMALL, walk(), Path::new("/shots"));
+        // Somewhere, as the login leaves it.
+        let (mut at, mut clicks) = ((460, 92), Vec::new());
+        for step in steps(&words) {
+            let Step::Monitor(line) = step else { continue };
+            if let Some(by) = line.strip_prefix("mouse_move ") {
+                let by: Vec<i32> = by.split(' ').map(|by| by.parse().unwrap()).collect();
+                at = ((at.0 + by[0]).clamp(0, 1279), (at.1 + by[1]).clamp(0, 799));
+            }
+            if line == "mouse_button 1" {
+                clicks.push(at);
+            }
+        }
+        assert_eq!(clicks, [NAME, EDGE]);
+    }
 
     #[test]
     fn llmfake_starts_after_ramfsd_on_this_disk_only() {
@@ -238,6 +353,14 @@ mod tests {
                 "llmfake: ready",
             ),
             (
+                include_str!("../../../../user-std/llmfake/src/lib.rs"),
+                "left during the silence, asked ",
+            ),
+            (
+                include_str!("../../../../user-std/kokoro/src/window.rs"),
+                "const READING: u32 = 222;",
+            ),
+            (
                 include_str!("../../../../user-std/kokoro/src/main.rs"),
                 ".size(640, 480)",
             ),
@@ -270,6 +393,9 @@ mod tests {
         ] {
             assert!(source.contains(line), "{line}");
         }
+        // It has to draw again after its first picture, so its own thread must not sleep.
+        let signal = include_str!("../fixtures/signal.rs");
+        assert!(signal.contains("std::thread::spawn(|| {\n                    std::thread::sleep"));
         let words = words(&SMALL, walk(), Path::new("shots"));
         let mut steps = steps(&words);
         steps.retain(|step| !matches!(step, Step::Within(_)));
@@ -284,13 +410,21 @@ mod tests {
             frame("310x210"),
             gone(),
             frame("500x320"),
-            frame("640x480"),
-            frame("330x230"),
+            frame("1280x65"),
+            frame("330x208").replace("serial=1", "serial=2"),
             gone(),
+            frame("640x480"),
             frame("340x240"),
             gone(),
-            gone(),
             frame("320x220"),
+            gone(),
+            frame("500x320"),
+            frame("1280x65"),
+            frame("1280x222"),
+            frame("500x320"),
+            frame("1280x222"),
+            "60.100  llmfake  llmfake: left during the silence, asked 6 bytes".to_string(),
+            frame("350x250"),
             gone(),
         ];
         let all: Vec<_> = lines.iter().map(String::as_str).collect();
@@ -312,7 +446,7 @@ mod tests {
             )
         };
         let mut seldom = lines.to_vec();
-        seldom.splice(5..5, (1..times).map(blind));
+        seldom.splice(6..6, (1..times).map(blind));
         let seldom: Vec<_> = seldom.iter().map(String::as_str).collect();
         assert_eq!(qemu::replay(&steps, &FAIL_ON, &seldom), Ok(true));
         assert!(qemu::replay(&steps, &FAIL_ON, &[&blind(times)]).is_err());
@@ -331,7 +465,7 @@ mod tests {
         let acts = walk();
         let is =
             |act: &Act, line: &str| matches!(act, Do(Step::Expect { text, .. }) if *text == line);
-        let opens = acts.iter().position(|act| is(act, "size=640x480 serial="));
+        let opens = acts.iter().position(|act| is(act, RUNNER));
         let after = &acts[opens.unwrap()..];
         // The last one goes when Kokoro is closed already.
         let closes = after.iter().position(|act| matches!(act, See("menu", _)));
@@ -370,7 +504,21 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let [before, a, b, "kokoro", c, d, ASKED] = typed[..] else {
+        // What is asked in the panel comes after that.
+        let [
+            before,
+            a,
+            b,
+            "kokoro",
+            c,
+            d,
+            ASKED,
+            "kokoro",
+            "silent\n",
+            "kokoro",
+            AFTER,
+        ] = typed[..]
+        else {
             panic!("{typed:?}")
         };
         assert_eq!(([a, b], [c, d]), (OPENED, AGAIN));
@@ -385,8 +533,8 @@ mod tests {
         assert!(OPENED[1].contains("asked/shown") && AGAIN[1].contains("/tmp/asked/shown"));
         assert!(before.contains("test ! -e /tmp/asked/1 && /sys/share/test/signal"));
         assert!(ASKED.starts_with("test ! -e /tmp/asked/1 && ask hello && test -e /tmp/asked/1 "));
-        // The only Return is the launcher's.
+        // One Return is for the launcher each time, and one for the menu of Kokoro.
         let returns = |act: &Act| matches!(act, Do(Step::Monitor("sendkey ret")));
-        assert_eq!(walk().iter().filter(|act| returns(act)).count(), 1);
+        assert_eq!(walk().iter().filter(|act| returns(act)).count(), 4);
     }
 }
