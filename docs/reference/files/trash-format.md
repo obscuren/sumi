@@ -13,7 +13,7 @@ sources:
   - user-std/sumi-files/src/place.rs
   - docs/superpowers/specs/2026-12-23-files-app-design.md
 status: current
-verified_at: "0000000000000000000000000000000000000000"
+verified_at: "176f97e5d36fa6fa13f7e9de0549053630f63bf9"
 ---
 
 # The Trash on the disk
