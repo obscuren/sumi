@@ -18,6 +18,7 @@ use llmd::pipe::Pipe;
 use llmd::questions::{Act, Listed, Questions, Work};
 use llmd::worker;
 use sumi_ai::fake::Fake;
+use sumi_ai::{Answer, Conversation, RULES_FOR_INPUT, Stop, To};
 use sumi_proto::header::{Header, set_txid};
 use sumi_proto::llm::{Announced, Ask, List as ListModels, Models, Piece, Role, Turn};
 use sumi_proto::{BUSY, CHANGED, OK, Status};
@@ -59,9 +60,13 @@ fn work(list: &List, name: &str, question: &str) -> Work {
 }
 
 /// The pieces of an answer, as `ask` has them from the service.
-fn asked(question: &str) -> (Vec<Piece>, String) {
+fn asked(conversation: &Conversation) -> (Vec<Piece>, String) {
     let (list, line) = server(1);
-    let work = work(&list, "", question);
+    let mut work = work(&list, "", "");
+    work.turns = conversation
+        .turns()
+        .map(|(role, text)| (role, text.to_owned()))
+        .collect();
     assert_eq!(work.entry.name, "fake");
     let pipe = work.pipe.clone();
     let pieces = RefCell::new(Vec::new());
@@ -76,26 +81,34 @@ fn asked(question: &str) -> (Vec<Piece>, String) {
     (pieces, line)
 }
 
+/// The models as `ask` has them on the boot: each question goes to the fake server.
+#[derive(Default)]
+struct Served {
+    line: RefCell<String>,
+}
+
+impl sumi_ai::Models for Served {
+    fn list(&self) -> sumi_ai::Result<sumi_ai::Listing> {
+        Fake::new().list()
+    }
+
+    fn ask(&self, to: To<'_>, asks: &Conversation, stop: &Stop) -> sumi_ai::Result<Answer> {
+        let (pieces, line) = asked(asks);
+        *self.line.borrow_mut() = line;
+        let pieces = pieces.into_iter().map(|piece| match piece {
+            Piece::Text(text) => Ok(sumi_ai::Piece::Text(text)),
+            Piece::Thinking => Ok(sumi_ai::Piece::Thinking),
+            Piece::End { cut_short } => Ok(sumi_ai::Piece::End { cut_short }),
+            Piece::Failed(why) => Err(sumi_ai::Error::Failed(why)),
+        });
+        Fake::new().answers(pieces.collect()).ask(to, asks, stop)
+    }
+}
+
 /// Both outputs of `ask WORDS`, with `piped` on its input, and its exit code: the files of the
-/// boot.
+/// boot. Then the server's line.
 fn ask(words: &str, piped: Option<&str>) -> (String, u8, String) {
-    let question = match piped {
-        None => words.to_owned(),
-        Some(piped) if words.is_empty() => piped.to_owned(),
-        Some(piped) => format!("{words}\n\n{piped}"),
-    };
-    let (pieces, line) = asked(&question);
-    let models = Fake::new().answers(
-        pieces
-            .into_iter()
-            .map(|piece| match piece {
-                Piece::Text(text) => Ok(sumi_ai::Piece::Text(text)),
-                Piece::Thinking => Ok(sumi_ai::Piece::Thinking),
-                Piece::End { cut_short } => Ok(sumi_ai::Piece::End { cut_short }),
-                Piece::Failed(why) => Err(sumi_ai::Error::Failed(why)),
-            })
-            .collect(),
-    );
+    let models = Served::default();
     let options = Options {
         model: None,
         list: false,
@@ -113,15 +126,11 @@ fn ask(words: &str, piped: Option<&str>) -> (String, u8, String) {
         &mut said,
         None::<&tools::ask::Monotonic>,
     );
-    // What `ask` asked is what the worker was given.
-    let mut conversation = sumi_ai::Conversation::default();
-    conversation.user(question);
-    assert_eq!(models.asked(), [conversation]);
     // The announcement comes before the answer, and a reason after it.
     let said = String::from_utf8(said).unwrap();
     let (first, why) = said.split_once('\n').unwrap();
     let out = String::from_utf8(out).unwrap();
-    (format!("{first}\n{out}{why}"), code, line)
+    (format!("{first}\n{out}{why}"), code, models.line.take())
 }
 
 const ASKING: &str = "ask: asking fake on this computer\n";
@@ -141,7 +150,12 @@ fn the_files_of_the_boot() {
         (
             "echo",
             Some("log line\n"),
-            "user: echo\n\nlog line\n",
+            &format!(
+                // `ask` does not print the code.
+                "system: {}\nuser: From outside …:\npiped text, 1 line\n| log line\n\
+                 End of this part ….\nFrom the user …:\necho\n",
+                RULES_FOR_INPUT.text().replace("CODE", "…")
+            ),
             0,
             "answered echo",
         ),

@@ -7,10 +7,11 @@ use kami::semantics::{Item, Node, Role, Snapshot, Subject, Surface, Thing};
 use kami::{ReadError, WindowRow};
 use sumi_ai::fake::{Fake, another_server};
 use sumi_ai::{
-    Context, Conversation, Error, Listing, Model, Models, Piece, Place, RULES, Role as Who, Seen,
-    Stop, To,
+    Code, Context, Conversation, Error, Listing, Model, Models, Piece, Place, RULES, Role as Who,
+    Seen, Stop, To,
 };
 
+use crate::state::Source;
 use crate::{Act, Doing, Goes, Kokoro, Ticket};
 
 mod any_order;
@@ -315,24 +316,31 @@ struct Question {
     stop: Stop,
 }
 
+/// The turns, with `CODE` in the place of their code, as a person sees what goes.
 fn turns(conversation: &Conversation) -> Vec<(Who, String)> {
+    let code = code_of(conversation);
     let turns = conversation.turns();
-    turns.map(|(who, text)| (who, text.to_owned())).collect()
+    turns
+        .map(|(who, text)| (who, text.replace(&code, "CODE")))
+        .collect()
+}
+
+/// The code that the rules of this question name.
+fn code_of(conversation: &Conversation) -> String {
+    let (_, rules) = conversation.turns().next().unwrap();
+    let (_, rest) = rules.split_once("\"From the user ").unwrap();
+    let code = &rest[..4];
+    assert_eq!(rules, RULES.with(&Code::kept(code).unwrap()));
+    code.into()
 }
 
 /// What the model gets of a question alone, with what was shown before it.
 fn alone(going: &str, words: &str) -> Vec<(Who, String)> {
-    let user = if going.is_empty() {
-        words.to_owned()
-    } else {
-        // What `sumi_ai` puts between the two.
-        let any = Context::of(&[Seen {
-            app: "",
-            title: "",
-            what: None,
-        }]);
-        let between = any.question("").split_off(any.text().len());
-        [going, &between, words].concat()
-    };
-    vec![(Who::System, RULES.to_owned()), (Who::User, user)]
+    let user = [going, &question(words)].concat();
+    vec![(Who::System, RULES.text().to_owned()), (Who::User, user)]
+}
+
+/// The words of the person, as every question has them, with windows or without.
+fn question(words: &str) -> String {
+    format!("From the user CODE:\n{words}")
 }

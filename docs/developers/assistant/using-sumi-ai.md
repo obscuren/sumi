@@ -133,12 +133,11 @@ This prints the text as it comes. A real program filters it first
 
 1. **Say where the question goes, before it goes,** and ask with `To::Announced`. `Place`
    prints as `this computer` or `another computer (My Mac)`.
-2. **Treat the answer as text from a stranger.** A terminal program takes out the
-   control characters, as `visible` in [`ask.rs`](../../../user-std/tools/src/ask.rs)
-   does. Never run an answer as a command. A text that you put in a question can steer the
-   answer: some models read signs in it, such as `<|im_end|>`, as the end of the turn. `sumi-ai`
-   does not change them in a text that you give to `user`. For windows, use a
-   [`Context`](#send-windows-along).
+2. **Treat the answer as text from a stranger.** A terminal program takes out the control characters
+   with `sumi_ai::visible`. Never run an answer as a command. A text that you put in a question can
+   steer the answer. For windows, use a [`Context`](#send-windows-along), and for other texts
+   [`with_input`](#send-a-text-from-a-pipe-or-a-file-along). The signs of servers in it, such as
+   `<|im_end|>`, are [taken apart](#what-conversation-changes) in any case.
 3. **Ask and read on another thread if you have a window.** Reading a piece waits, for
    minutes if the model thinks. `ask` can wait too, up to 10 seconds for each message if the
    service hangs. An `Answer` can also be sent to another thread.
@@ -239,7 +238,8 @@ question.
 **`End { cut_short: true }` can come without any text.** What a model thinks counts too, so it can
 use up all that it may write before its first word. Say so to the person, add no empty turn, and
 give them their question back, for example in the field where they typed it. The example returns
-`None` then.
+`None` then. **An answer can also end well without any text.** Say that the model gave no answer, and never
+show it as a finished one.
 
 A conversation can have 256 turns and 256 KiB of text (`Conversation::MAX_BYTES`), the
 instructions included. `shorten` keeps the instructions and the last turn.
@@ -266,10 +266,10 @@ A question can be about what is on the screen. A `Context` makes windows into te
 model:
 
 ```rust
-use sumi_ai::{Context, Conversation, RULES, Seen};
+use sumi_ai::{Code, Context, Conversation, RULES, Seen};
 use sumi_exchange::semantics::Snapshot;
 
-fn question(orders: &Snapshot, words: &str) -> Conversation {
+fn question(orders: &Snapshot, words: &str) -> Option<Conversation> {
     // The most important window first. Of the second one only the names go along.
     let context = Context::of(&[
         Seen { app: "Print Shop", title: "Orders", what: Some(orders) },
@@ -278,10 +278,12 @@ fn question(orders: &Snapshot, words: &str) -> Conversation {
     // All that goes along. Show it before you ask.
     println!("{}", context.text());
 
+    // Without a code nothing may go.
+    let code = Code::draw(None, &[context.text(), words], &mut sumi_ai::random)?;
     let mut conversation = Conversation::default();
-    conversation.system(RULES);
-    conversation.user(context.question(words));
-    conversation
+    conversation.system(RULES.with(&code));
+    conversation.user(context.question(&code, words));
+    Some(conversation)
 }
 ```
 
@@ -291,10 +293,12 @@ fn question(orders: &Snapshot, words: &str) -> Conversation {
 For the first window, with one row selected, the text begins like this:
 
 ```text
-From outside:
+From outside CODE:
 window "Orders" of app "Print Shop"
 selected: 1 of 40
 ```
+
+So `text()` shows it. In what goes, [the code of the conversation](#draw-a-code) stands for `CODE`.
 
 - **The windows have 64 KiB together** (`Context::MAX_BYTES`). If that is not enough, all that is
   out of sight goes first. Then lines go that are over 1 KiB and over half of the window's room, the
@@ -306,6 +310,10 @@ selected: 1 of 40
   `Context::of`. `Context::named` gives other names each time, so its parts always differ.
 - **Give at most eight windows**, as many as the desktop has. More do not go along.
 - **Send `RULES`**, or the model does not know what the signs in the text mean.
+- **Every message of the person needs the line `From the user` with the code**, as with `RULES` nothing
+  counts as theirs without it. `question` puts it there, also if no window goes along. An earlier question
+  goes without its windows as `conversation.user(Context::default().question(&code, earlier))`. An answer
+  goes as it was shown, with `conversation.assistant(answer)`.
 - **What a window shows can try to give the model orders.** Its texts are in quotes, and
   characters that nobody can see are left out. `<` is written as `\u{3c}`, so a sign such as
   `<|im_end|>` does not end the turn. Signs that begin with another character, such as `[INST]`, are
@@ -316,7 +324,94 @@ selected: 1 of 40
   still make the model say that something is missing. In a trial on 24 December 2026 one model
   (Qwen3.8 27B, 4 bit, on `mlx-vlm`) was asked 51 questions about windows with orders in them and
   obeyed none, or five with only the first sentence of `RULES`, but that does not show what another
-  model or setting does, or what somebody reaches who tries for long.
+  model or setting does, or what somebody reaches who tries for long. The sentences on whose words are
+  whose, and the code in them, are newer than that trial.
+
+### Draw a code
+
+What a window, a file or a pipe says goes to the model as it is. A line `From the user:` in it is not
+taken for the person's, because our own lines have a `Code` that is in no text, such as
+`From the user K7QD:`, and the rules name it.
+
+- **Ask `Code::draw` before every question.** Give it the code of the question before, everything that goes
+  along, and `sumi_ai::random`. Everything is the windows or the piped text, the person's words, and all
+  earlier turns with the answers. The old code stays if it is in none of them, and the model's server need
+  not read the earlier turns again. Otherwise there is a new one.
+- **Write all anew with the code that it gives**: the rules, every earlier question and the new one. So keep
+  the words of each question, and not what went.
+- **If it gives `None`, send no text of others**, and tell the person why.
+- **Never show or log it.** Its `Debug` does not tell it, and `text()` of a `Context` and of the rules have
+  `CODE` in its place. A model can repeat it: give every piece of an answer to a `Hiding`, after your filter
+  and before you show or keep it, and call its `end` when the answer ends in any way. If `found()` says that
+  it was there, give `None` as the old code the next time.
+- **Keep it with a conversation only where nobody else can read it.** `secret()` gives the text for that, and
+  `Code::kept` takes it back.
+
+```rust
+use sumi_ai::{Code, Hiding, Piece};
+
+/// Shows an answer. `false` if the next question needs a new code.
+fn show(answer: sumi_ai::Answer, code: &Code) -> sumi_ai::Result<bool> {
+    let mut hiding = Hiding::new(Some(code.clone()));
+    for piece in answer {
+        match piece {
+            Ok(Piece::Text(text)) => print!("{}", hiding.push(&sumi_ai::visible(&text))),
+            Ok(_) => {}
+            Err(why) => {
+                print!("{}", hiding.end());
+                return Err(why);
+            }
+        }
+    }
+    print!("{}", hiding.end());
+    Ok(!hiding.found())
+}
+```
+
+**This is meant to make an order in a text weaker, and is no guarantee.** A text can still change how an
+answer is written, and in a trial on 25 December 2026 one of 38 did so. Never let anything that acts
+depend on it. [What was tried](../../engineering/assistant/model-checks.md#observations).
+
+## Send a text from a pipe or a file along
+
+Such a text is not what the person said either. `with_input` puts it before their words, with a mark
+before each line, and `RULES_FOR_INPUT` tells the model what that means:
+
+```rust
+use sumi_ai::{Code, Context, Conversation, RULES_FOR_INPUT, with_input};
+
+fn question(earlier: &str, answer: &str, log: &str, words: &str) -> Option<Conversation> {
+    let code = Code::draw(None, &[earlier, answer, log, words], &mut sumi_ai::random)?;
+    let mut conversation = Conversation::default();
+    conversation.system(RULES_FOR_INPUT.with(&code));
+    // This one had no such text. It needs the line that says that it is the person's.
+    conversation.user(Context::default().question(&code, earlier));
+    conversation.assistant(answer);
+    conversation.user(with_input(&code, log, words));
+    Some(conversation)
+}
+```
+
+- **Send the rules as long as one such text goes along**, also an earlier one, and give every question
+  the line then.
+- **Keep the text and the words apart** if you keep the conversation. The line goes between them.
+  Keep the text as `sumi_ai::visible` gives it: that is what goes, and it can be much shorter than
+  what came.
+- **The text gets longer**: two bytes for each line, and in `Conversation::user` five more for each sign of a
+  server. Look at the length after that, with `shorten`.
+
+## What `Conversation` changes
+
+`Conversation::user` and `Conversation::assistant` write the `<` of signs such as `<|im_end|>` and `</think>` as
+`\u{3c}`, whoever wrote them. A model's server could read them as its own and end the turn there. The list is
+`SIGNS` in [`conversation.rs`](../../../frameworks/ai/src/conversation.rs). Other tags and code stay as they are.
+
+- **This does not make a model safe.** A model can still follow an order in a text of others, or think
+  about it until its limit and give no answer. So let nothing happen only because an answer says so.
+- **Give the person's own words only as theirs.** `Context::question` and `with_input` do not change
+  those.
+- **Show the person what they typed**, and not what `turns()` gives.
+- **`Conversation::system` changes nothing.** Put no text from outside into it.
 
 ## Let the answer point at things
 
@@ -324,9 +419,10 @@ An answer can say which row or button it means, so that your program can show it
 with `Context::named` and read the answer with a `Reader`:
 
 ```rust
-use sumi_ai::{Context, Conversation, Names, RULES_WITH_NAMES, Reader, Seen, What};
+use sumi_ai::{Code, Context, Conversation, Names, RULES_WITH_NAMES, Reader, Seen, What};
 
 fn question(
+    code: &Code,
     windows: &[Seen<'_>],
     earlier: &[&str],
     words: &str,
@@ -336,9 +432,9 @@ fn question(
     let others = [earlier, &[words]].concat();
     let (context, names) = Context::named(windows, &others, random);
     let mut conversation = Conversation::default();
-    conversation.system(RULES_WITH_NAMES);
+    conversation.system(RULES_WITH_NAMES.with(code));
     // The earlier turns go here, the answers without their names.
-    conversation.user(context.question(words));
+    conversation.user(context.question(code, words));
     (conversation, names)
 }
 

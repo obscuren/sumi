@@ -317,7 +317,7 @@ lines. For `n64.out` and `n65.out` the host tests of `llmfake` expect the same a
 | --- | --- | --- |
 | `n41.out` | `hello` | The answer, whole |
 | `n42.out` | `pieces` | `één, twee, drie`, although the server's writes cut letters in two |
-| `n43.out` | `echo`, with a line piped in | The words, an empty line and the piped line reached the server. The first line of the file ends `, with 9 bytes of piped text`. |
+| `n43.out` | `echo`, with a line piped in | The rules, the piped line as `\| log line` between `From outside …:` and `End of this part ….`, and the words after `From the user …:` reached the server. `ask` prints `…` for the code in these lines. The first line of the file ends `, with 9 bytes of piped text`. |
 | `n44.out` | `broken` | An answer that stops within an object is a failure: `the answer ended early` |
 | `n45.out` | `hello` to `badcert`, port 8445 of `tlsfake` | The certificate is refused, `tlsfake` gets the alert `UnknownCA`, and no question |
 | `n46.out` | `hello` to `plain` | Plain `http` is refused for 10.0.2.101 |

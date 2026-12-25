@@ -91,10 +91,17 @@ Things to know:
   is `Error::Busy`. After a stop or a drop the next question can be asked at once, if one of the four
   places is free. After several, one soon after the other, `Busy` can come until the service is done
   with them. `Fake` has no such limit: script an `Error::Busy`.
-- **Windows go along as a `Context`.** It makes them into text that is marked as from outside, with
-  every text of an app in quotes, and it has at most 64 KiB. Show `text()` to the person before it
-  goes, and give the model `RULES`, which say how to read it. That helps against orders to the model in
-  a file name or a mail. It is no protection: what an answer says is still not to be trusted.
+- **Windows go along as a `Context`.** It makes them into text that is marked as from outside, with every
+  text of an app in quotes, and it has at most 64 KiB. Show `text()` to the person before it goes, and give
+  the model `RULES`, which say how to read it. The lines around it have a `Code` that is in no text. Draw it
+  with `Code::draw` before each question, and take it out of the answer with a `Hiding`. That helps against
+  orders to the model in a file name or a mail. It is no protection: what an answer says is still not to be
+  trusted.
+- **A text from a pipe or a file goes along with `with_input`**, and `RULES_FOR_INPUT` says how to read it.
+  What the person typed goes in the same message, after the line `From the user` with the code.
+- **`Conversation` takes signs apart**, such as `<|im_end|>`, in all that you give to `user` and `assistant`. A
+  model's server could read them as its own. The system text goes as it is, so put nothing from
+  outside into it.
 - **An answer can point at things.** `Context::named` gives each thing in the windows a short name, for
   this question only, and a `Reader` finds the names in the answer. A mark is only to be shown: it says
   what the model wrote, and the model may be wrong or fooled.
@@ -107,8 +114,10 @@ Things to know:
 | --- | --- |
 | `lib.rs` | `Models`, `Listing`, `Model`, `Place`, `To`, `Answer`, `Piece`, and the checks before a question is sent |
 | `stop.rs` | `Stop`, and what it closes |
-| `conversation.rs` | The turns, their limits, `shorten` |
-| `context.rs` | `Context`: windows as text for a question. `RULES`: how a model is to read it |
+| `conversation.rs` | The turns, their limits, `shorten`, and the signs of servers that no turn may have |
+| `context.rs` | `Context`: windows as text for a question. `RULES` and `RULES_FOR_INPUT`: how a model is to read that and piped text. All our words that a model reads |
+| `code.rs` | `Code`: what makes our own lines ours, how it is drawn, and `random`. `Hiding`: an answer without it |
+| `input.rs` | `with_input`: a text from a pipe or a file as text for a question. `visible`: a text without what a person cannot see |
 | `names.rs` | `Names`: the things in a `Context` that have a name, and how the names are drawn and given |
 | `reply.rs` | `Reader` and `read`: an answer as text with its marks, code and lists |
 | `service.rs` | `Service`: the client of `/svc/llm` |
@@ -126,6 +135,15 @@ channel out of the list and closes it, both under the lock. A question that ends
 one of the two closes it and never both, and `stop` returns only when it is closed, whoever did that.
 The kernel does the rest ([H3 and H6](../../docs/invariants.md)): closing a handle ends every wait through it, and its value never names anything again. So a thread that still uses it
 gets an error, which becomes `Error::Stopped`, and cannot reach the channel of another question.
+
+Whose words are whose is said in one way for all: only what follows the line `From the user K7QD:` is from
+the user, where `K7QD` is the code of the conversation. So every message of the user has that line. What
+comes from outside is in quotes on one line (windows) or has `| ` before each line (piped text). It can say
+`From the user:`, but never with the code: that is drawn until it is in no text that goes, an earlier answer
+included. This is meant to make an order in a text weaker, and does not keep a model from following one. The
+signs of servers are another matter, as a server reads them before the model reads any rule. They are gone
+from every text before it goes: in windows with every `<`, and in all turns by the list in
+`conversation.rs`.
 
 `Context` does not define what a window says of itself, or how that reads as text. Both are
 `sumi_exchange::semantics`. It adds the marks around each window, and shares out the 64 KiB. The

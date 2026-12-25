@@ -1,5 +1,6 @@
 //! Texts from outside, made fit to be shown among Kokoro's own.
 
+use sumi_ai::visible;
 use sumi_proto::llm::{is_unseen, seen};
 
 /// The most bytes of a name, a title or a place that is shown.
@@ -39,17 +40,6 @@ fn ended(text: &str) -> String {
         "."
     };
     format!("{text}{end}")
-}
-
-/// A text of more than one line, without what a person could not see and what is no text.
-fn visible(text: &str) -> String {
-    // Without control characters first: one between two joiners would hide a long row from `seen`.
-    let text = text.chars().filter_map(|c| match c {
-        '\u{2028}' | '\u{2029}' => Some('\n'),
-        c if c.is_control() && !matches!(c, '\n' | '\t') => None,
-        c => Some(c),
-    });
-    seen(&text.collect::<String>()).collect()
 }
 
 /// The person's own words as they go, and whether anything was taken out of them. Words can be

@@ -176,8 +176,10 @@ fn walk(seed: u64) -> usize {
             let mut all = alone(&going, &words);
             let (_, earlier) = desk.kokoro.turns().split_last().unwrap();
             let earlier = earlier.iter().filter(|turn| turn.goes).flat_map(|turn| {
-                let turn = [(Who::User, &turn.question), (Who::Assistant, &turn.answer)];
-                turn.map(|(who, text)| (who, text.clone()))
+                [
+                    (Who::User, question(&turn.question)),
+                    (Who::Assistant, turn.answer.clone()),
+                ]
             });
             let earlier: Vec<_> = earlier.collect();
             if !earlier.is_empty() && last.as_ref() != Some(&to) {

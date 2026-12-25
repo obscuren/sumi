@@ -9,7 +9,9 @@ use std::result::Result as StdResult;
 
 use kami::semantics::Snapshot;
 use kami::{ReadError, WindowRow};
-use sumi_ai::{Conversation, Error, Listing, Model, Piece, RULES, Stop};
+use sumi_ai::{
+    Code, Context, Conversation, Error, Hiding, Listing, Model, Piece, RULES, Stop, visible,
+};
 
 use crate::shown::{self, Choice, Goes, Identity, Part, Shown, Windows, identity};
 use crate::text::{self, because, sentence};
@@ -22,6 +24,9 @@ const NOTHING_SENT: &str = "Nothing was sent.";
 const NO_ROOM: &str = "The model used up its room before it began to answer. Ask in other words, or \
                        ask for less.";
 const TAKEN_OUT: &str = "Characters that cannot be seen were taken out of your words.";
+
+const NO_CODE: &str = "The computer gave no random number. Without one your words cannot be told from \
+                       the text of the windows.";
 
 /// Belongs to one [`Act`]. Its answer has to come with it, once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +142,10 @@ pub struct Kokoro {
     /// The last look could not read a window for now, and it came after nothing that the person has to
     /// know.
     not_read_now: bool,
+    /// What stands in our lines around the windows. It stays for the whole conversation, unless a text
+    /// or an answer has it. No person sees it.
+    code: Option<Code>,
+    pub(crate) random: Source,
     tickets: u64,
 }
 
@@ -154,6 +163,16 @@ impl fmt::Debug for Kokoro {
         f.debug_struct("Kokoro")
             .field("doing", &self.doing())
             .finish_non_exhaustive()
+    }
+}
+
+/// Where a [`Code`] comes from. Only a test has another one than the system's.
+#[derive(Clone, Copy)]
+pub(crate) struct Source(pub fn() -> Option<[u8; 4]>);
+
+impl Default for Source {
+    fn default() -> Source {
+        Source(sumi_ai::random)
     }
 }
 
@@ -220,6 +239,8 @@ struct Asked {
     ticket: Ticket,
     stop: Stop,
     thinks: bool,
+    /// Takes the code out of the answer.
+    hiding: Hiding,
 }
 
 impl Drop for Asked {
@@ -295,8 +316,13 @@ impl Kokoro {
     /// **Stop**. What came of the answer stays. If nothing did, the words are in the field again. A
     /// question that is still being compared is not sent.
     pub fn stop(&mut self) {
-        match self.step {
-            Step::Asked(_) => self.over([]),
+        match &mut self.step {
+            Step::Asked(asked) => {
+                if let Some(turn) = self.turns.last_mut() {
+                    text::append(&mut turn.answer, &asked.hiding.end());
+                }
+                self.over([]);
+            }
             Step::Look(_) => {
                 if self.call_off() {
                     self.say([NOTHING_SENT.into()]);
@@ -314,6 +340,7 @@ impl Kokoro {
             open: self.open,
             // What still comes for the old one must not fit the new one.
             tickets: self.tickets,
+            random: self.random,
             stood: self.stood.take(),
             news: News {
                 place: self.news.place,
@@ -441,8 +468,17 @@ impl Kokoro {
         if asked.ticket != ticket {
             return Vec::new();
         }
+        let text = match &piece {
+            Ok(Piece::Text(text)) => asked.hiding.push(&visible(text)),
+            Ok(Piece::End { .. }) | Err(_) => asked.hiding.end(),
+            Ok(_) => String::new(),
+        };
+        text::append(&mut turn.answer, &text);
+        if asked.hiding.found() {
+            // It is no secret any more, so the next question gets another one.
+            self.code = None;
+        }
         match piece {
-            Ok(Piece::Text(text)) => text::append(&mut turn.answer, &text),
             // It can think until nothing is left for an answer.
             Ok(Piece::End { cut_short: true }) if turn.answer.is_empty() => {
                 self.over([NO_ROOM.into()]);
@@ -467,7 +503,7 @@ impl Kokoro {
                 }
             }
             Ok(Piece::Thinking) => asked.thinks = true,
-            // A kind of piece that a later version adds.
+            // Its text is there already, or it is a kind of piece that a later version adds.
             Ok(_) => {}
         }
         Vec::new()
@@ -478,7 +514,8 @@ impl Kokoro {
 /// it but the notice.
 impl Kokoro {
     /// The text that goes with the next question, before the words of the field: byte for byte what
-    /// the model gets of the windows. It is empty if nothing of them goes.
+    /// the model gets of the windows, but that `CODE` stands for the code in our own lines. It is empty
+    /// if nothing of them goes.
     #[must_use]
     pub fn going(&self) -> &str {
         self.shown.as_ref().map_or("", |shown| shown.context.text())
@@ -712,13 +749,18 @@ impl Kokoro {
     /// Sends the `typed` words with what is shown.
     fn ask(&mut self, typed: String) -> Vec<Act> {
         let (words, taken_out) = text::own(&typed);
-        let Some((to, question)) = self.shown.as_ref().and_then(|shown| {
+        let Some((to, context)) = self.shown.as_ref().and_then(|shown| {
             let to = shown.model.as_ref().ok()?.clone();
-            Some((to, shown.context.question(&words)))
+            Some((to, &shown.context))
         }) else {
             return Vec::new();
         };
-        let Some((conversation, dropped)) = self.conversation(&question) else {
+        let Some(code) = self.code_for(context, &words) else {
+            self.say([NO_CODE.into(), NOTHING_SENT.into()]);
+            return Vec::new();
+        };
+        let question = context.question(&code, &words);
+        let Some((conversation, dropped)) = self.conversation(&code, &question) else {
             self.say(["That is too long to ask.".into(), NOTHING_SENT.into()]);
             return Vec::new();
         };
@@ -743,7 +785,9 @@ impl Kokoro {
             ticket,
             stop: stop.clone(),
             thinks: false,
+            hiding: Hiding::new(Some(code.clone())),
         });
+        self.code = Some(code);
         vec![Act::Ask {
             ticket,
             to,
@@ -752,16 +796,26 @@ impl Kokoro {
         }]
     }
 
+    /// The code of this conversation, or a new one if a text that goes along has it. `None` if there is
+    /// none to be had.
+    fn code_for(&self, context: &Context, words: &str) -> Option<Code> {
+        let going = self.turns.iter().filter(|turn| turn.goes);
+        let texts = going.flat_map(|turn| [turn.question.as_str(), &turn.answer]);
+        let texts: Vec<_> = texts.chain([context.text(), words]).collect();
+        Code::draw(self.code.as_ref(), &texts, &mut || (self.random.0)())
+    }
+
     /// The earlier questions and answers that go, and then `question`. If that is too long, the
     /// oldest ones do not go, and it says how many. `None` if the question alone is too long.
-    fn conversation(&self, question: &str) -> Option<(Conversation, usize)> {
+    fn conversation(&self, code: &Code, question: &str) -> Option<(Conversation, usize)> {
         let turns: Vec<_> = self.turns.iter().filter(|turn| turn.goes).collect();
         let mut dropped = 0;
         loop {
             let mut conversation = Conversation::default();
-            conversation.system(RULES);
+            conversation.system(RULES.with(code));
             for turn in turns.iter().skip(dropped) {
-                conversation.user(&turn.question);
+                // Its windows do not go again, but to the rules it is the person's only with the line.
+                conversation.user(Context::default().question(code, &turn.question));
                 conversation.assistant(&turn.answer);
             }
             conversation.user(question);

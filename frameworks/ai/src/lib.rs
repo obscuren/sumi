@@ -5,7 +5,9 @@
 //! the models that the administrator set up, through the service `/svc/llm`. [`Fake`](fake::Fake)
 //! answers from a script, so that a program can be tested on any system and without a model.
 //! A [`Context`] has the windows that go along with a question, as text. [`Context::named`] also gives
-//! the things in them short [`Names`], and a [`Reader`] finds those in the answer.
+//! the things in them short [`Names`], and a [`Reader`] finds those in the answer. [`with_input`] does
+//! for a text from a pipe or a file what a [`Context`] does for windows. The lines around such a text
+//! have the [`Code`] of the conversation.
 //!
 //! ```
 //! use sumi_ai::fake::Fake;
@@ -34,10 +36,12 @@
 //! Linking this crate gives no access to a model. A program has it only if `/svc/llm` is in
 //! its view.
 
+mod code;
 mod context;
 mod conversation;
 mod error;
 pub mod fake;
+mod input;
 mod names;
 mod reply;
 mod service;
@@ -48,9 +52,11 @@ use std::iter::FusedIterator;
 
 use sumi_proto::llm::{NAME_MAX, PLACE_MAX};
 
-pub use context::{Context, RULES, RULES_WITH_NAMES, Seen};
+pub use code::{Code, Hiding, random};
+pub use context::{Context, RULES, RULES_FOR_INPUT, RULES_WITH_NAMES, Rules, Seen};
 pub use conversation::Conversation;
 pub use error::{Error, Result};
+pub use input::{visible, with_input};
 pub use names::{Names, Target};
 pub use reply::{Reader, Reply, Span, What, read};
 pub use service::Service;

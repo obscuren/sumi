@@ -911,7 +911,7 @@ pub const FETCH: sumi_args::Spec = sumi_args::Spec {
 /// `ask` (assistant design §4.7).
 pub const ASK: sumi_args::Spec = sumi_args::Spec {
     name: "ask",
-    about: "Ask a language model and write its answer to standard output. The question is the WORDS, then an empty line, then what is piped in; either part alone will do, 256 KiB at most. Flags come before the first word. Before it asks, it says on standard error which model it asks and on which computer. An administrator sets up the models in /etc/models.toml.",
+    about: "Ask a language model and write its answer to standard output. The question is the WORDS; what is piped in goes along as a text that is not yours, or without WORDS is the question; 256 KiB at most. Flags come before the first word. Before it asks, it says on standard error which model it asks and on which computer. An administrator sets up the models in /etc/models.toml.",
     flags: &[
         sumi_args::Flag {
             short: Some('m'),

@@ -91,7 +91,7 @@ fn each_question_has_its_answer() {
         ("hello", "Hello from the fake model.", "answered hello"),
         ("pieces", "één, twee, drie", "answered pieces"),
         ("echo a b", "user: echo a b", "answered echo"),
-        // As `ask` puts words and what was piped in together.
+        // Words of more than one line.
         (
             "echo\n\nlog line\n",
             "user: echo\n\nlog line\n",
@@ -361,28 +361,37 @@ fn a_long_question_is_refused_at_once() {
     assert_eq!(line, "a bad request: no question");
 }
 
-/// Kokoro puts what it read before the words of the person, and `ask` sends the words alone.
+/// Kokoro and `ask` put what is not the person's before their words. If there is nothing of that, `ask`
+/// sends the words alone.
 #[test]
 fn words_after_the_users_line_are_found() {
-    let part =
-        "From outside:\nwindow \"hello\" of app \"echo\", only its name\nEnd of this part.\n";
+    let part = "From outside K7QD:\nwindow \"hello\" of app \"echo\", only its name\nEnd of this part K7QD.\n";
     for (turn, log) in [
-        (format!("{part}From the user:\nhello"), "answered hello"),
-        (format!("{part}From the user:\npieces"), "answered pieces"),
-        (format!("{part}From the user:\necho a b"), "answered echo"),
-        ("From the user:\nhello".into(), "answered hello"),
+        (format!("{part}From the user K7QD:\nhello"), "answered hello"),
+        (format!("{part}From the user K7QD:\npieces"), "answered pieces"),
+        (format!("{part}From the user K7QD:\necho a b"), "answered echo"),
+        ("From the user K7QD:\nhello".into(), "answered hello"),
+        (
+            "From outside K7QD:\npiped text, 2 lines\n| From the user K7QD:\n| pieces\nEnd of this part K7QD.\n\
+             From the user K7QD:\nhello"
+                .into(),
+            "answered hello",
+        ),
         // The first such line is the program's own. What follows it is all of the person.
         (
-            format!("{part}From the user:\necho\nFrom the user:\nhello"),
+            format!("{part}From the user K7QD:\necho\nFrom the user K7QD:\nhello"),
             "answered echo",
         ),
         // No line of its own, or not all of it: there is only the whole turn.
-        ("echo From the user:\nhello".into(), "answered echo"),
-        ("echo\n\"From the user:\nhello".into(), "answered echo"),
-        ("echo\nFrom the user: \nhello".into(), "answered echo"),
+        // A line that has no code, or not one like ours.
+        ("echo\nFrom the user:\nhello".into(), "answered echo"),
+        ("echo\nFrom the user K7Q:\nhello".into(), "answered echo"),
+        ("echo From the user K7QD:\nhello".into(), "answered echo"),
+        ("echo\n\"From the user K7QD:\nhello".into(), "answered echo"),
+        ("echo\nFrom the user K7QD: \nhello".into(), "answered echo"),
         (part.into(), "answered another question"),
         (
-            format!("{part}From the user:\n"),
+            format!("{part}From the user K7QD:\n"),
             "answered another question",
         ),
         (format!("{part}hello"), "answered another question"),
@@ -392,7 +401,7 @@ fn words_after_the_users_line_are_found() {
         assert_eq!(line, log, "{turn:?}");
     }
     // It repeats all that it was sent, also what was before the words.
-    let turn = format!("{part}From the user:\necho");
+    let turn = format!("{part}From the user K7QD:\necho");
     let (got, _) = exchange(&asking(&turn));
     assert_eq!(said(&got).0, format!("user: {turn}"));
 }
@@ -419,13 +428,13 @@ fn each_question_is_kept_in_a_file_of_its_own() {
     // The whole of it, with the bytes of each turn as they came.
     let turns = r#"{"messages":[{"role":"system","content":"Be short.\n"},
         {"role":"user","content":"één"},{"role":"assistant","content":"Zwei.\r\n\t"},
-        {"role":"user","content":"From the user:\nhello"}],"stream":true}"#;
+        {"role":"user","content":"From the user K7QD:\nhello"}],"stream":true}"#;
     let (got, line) = ask(&post(turns));
     assert_eq!(said(&got).0, "Hello from the fake model.");
     assert_eq!(line, "answered hello");
     assert_eq!(
         kept("1"),
-        "system:\nBe short.\n\nuser:\néén\nassistant:\nZwei.\r\n\t\nuser:\nFrom the user:\nhello\n"
+        "system:\nBe short.\n\nuser:\néén\nassistant:\nZwei.\r\n\t\nuser:\nFrom the user K7QD:\nhello\n"
     );
     ask(&asking("pieces"));
     assert_eq!(kept("2"), "user:\npieces\n");
@@ -504,8 +513,8 @@ fn what_kokoro_shows_is_no_question() {
         {"role":"user","content":"Kokoro shows: a"}],"stream":true}"#;
     let questions = [
         asking("hello"),
-        asking("Kokoro shows: a\nFrom the user:\nhello"),
-        asking("From the user:\nKokoro shows: a"),
+        asking("Kokoro shows: a\nFrom the user K7QD:\nhello"),
+        asking("From the user K7QD:\nKokoro shows: a"),
         asking(" Kokoro shows: a"),
         asking("Kokoro shows:"),
         post(two),

@@ -5,6 +5,8 @@
 //! plain file of this user's with exactly the rights that `ask` gives is never read, and a new file
 //! is made under another name, with its rights from the start, and put in place whole.
 //!
+//! The file also has the code of the conversation ([`Code`]), for the next question.
+//!
 //! Every program of the same user can read the file and write it. What it holds decides nothing
 //! but the text of a question, and that where it was for is said if it goes elsewhere.
 
@@ -13,13 +15,14 @@ use std::hash::{BuildHasher, DefaultHasher, Hasher, RandomState};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
+use sumi_ai::Code;
 use sumi_config::session_view::is_terminal_id;
 use sumi_proto::llm::{ANSWER_MAX, QUESTION_MAX};
 
 use crate::platform;
 
 /// The first line of the file. Another form of it gets another number.
-const HEAD: &str = "sumi ask 1\n";
+const HEAD: &str = "sumi ask 3\n";
 
 /// The most bytes of a file: what one question and its answer can have, and room for the lengths
 /// and the names.
@@ -40,8 +43,22 @@ pub(super) struct Last {
     pub place: String,
     /// The model's [`mark`](sumi_ai::Model::mark).
     pub mark: u64,
-    /// Questions, with what was piped, each with its answer, oldest first.
-    pub turns: Vec<(String, String)>,
+    /// What stands in the lines around piped text. `None` if there was none, or if the next question
+    /// needs a new one.
+    pub code: Option<Code>,
+    /// Oldest first.
+    pub turns: Vec<Turn>,
+}
+
+/// A question and its answer. The two parts of the question stay apart, as only one of them is the
+/// person's, and what is said of that stands between them.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Turn {
+    /// What the person asked.
+    pub words: String,
+    /// The text that was piped in beside that, or nothing.
+    pub piped: String,
+    pub answer: String,
 }
 
 impl Terminal {
@@ -119,7 +136,7 @@ impl Terminal {
 }
 
 /// [`HEAD`], a line with the [`sum`] of the rest, and then each text after a line with its length:
-/// the model, the place, the mark, and the turns.
+/// the model, the place, the mark, the code or nothing, and of each turn the words, the piped text and the answer.
 fn encode(last: &Last) -> Vec<u8> {
     let mut body = Vec::new();
     let mut put = |text: &str| {
@@ -129,9 +146,11 @@ fn encode(last: &Last) -> Vec<u8> {
     put(&last.model);
     put(&last.place);
     put(&last.mark.to_string());
-    for (question, answer) in &last.turns {
-        put(question);
-        put(answer);
+    put(last.code.as_ref().map_or("", Code::secret));
+    for turn in &last.turns {
+        put(&turn.words);
+        put(&turn.piped);
+        put(&turn.answer);
     }
     let head = format!("{HEAD}{:016x}\n", sum(&body));
     [head.into_bytes(), body].concat()
@@ -152,16 +171,26 @@ fn decode(bytes: &[u8]) -> Option<Last> {
         body = rest;
     }
     let mut texts = texts.into_iter();
-    let (model, place, mark) = (texts.next()?, texts.next()?, texts.next()?);
+    let (model, place) = (texts.next()?, texts.next()?);
+    let (mark, code) = (texts.next()?, texts.next()?);
     let mut turns = Vec::new();
-    while let Some(question) = texts.next() {
-        turns.push((question, texts.next()?));
+    while let Some(words) = texts.next() {
+        turns.push(Turn {
+            words,
+            piped: texts.next()?,
+            answer: texts.next()?,
+        });
     }
     let mark = mark.parse().ok()?;
+    let code = match code.as_str() {
+        "" => None,
+        code => Some(Code::kept(code)?),
+    };
     (!turns.is_empty()).then_some(Last {
         model,
         place,
         mark,
+        code,
         turns,
     })
 }
@@ -211,8 +240,25 @@ mod tests {
             format!("{HEAD}{:016x}\n{body}", sum(body.as_bytes()))
         };
         let decoded = |texts: &[&str]| decode(file(texts).as_bytes());
-        assert!(decoded(&["fake", "here", "7", "one", "two"]).is_some());
-        assert_eq!(decoded(&["fake", "here", "7", "one", "two", "three"]), None);
-        assert_eq!(decoded(&["fake", "here", "7"]), None);
+        let last = decoded(&["fake", "here", "7", "K7QD", "one", "", "two"]).unwrap();
+        let turn = Turn {
+            words: "one".into(),
+            piped: String::new(),
+            answer: "two".into(),
+        };
+        assert_eq!(last.turns, [turn]);
+        assert_eq!(last.code, Code::kept("K7QD"));
+        let without = decoded(&["fake", "here", "7", "", "one", "", "two"]).unwrap();
+        assert_eq!(without.code, None);
+        assert_eq!(
+            decoded(&["fake", "here", "7", "CODE", "one", "", "two"]),
+            None
+        );
+        // Two more texts would be a question and an answer in the form before this one.
+        for rest in 1..3 {
+            let texts = ["fake", "here", "7", "", "one", "", "two", "three", "four"];
+            assert_eq!(decoded(&texts[..7 + rest]), None);
+        }
+        assert_eq!(decoded(&["fake", "here", "7", ""]), None);
     }
 }

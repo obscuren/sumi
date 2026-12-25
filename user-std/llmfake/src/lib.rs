@@ -20,9 +20,10 @@
 //! A question of more than [`BODY_MAX`] bytes is refused before it has been read, and the
 //! connection closed with the rest of it unread, as servers do that protect themselves.
 //!
-//! Kokoro puts what it read from windows before the words of the person. Those words follow the
-//! first line that is exactly `From the user:`, and only they are looked at. Without such a line,
-//! as from `ask`, it is all of what the user said.
+//! Kokoro puts what it read from windows before the words of the person, and `ask` what was piped in
+//! beside them. Those words follow the first line that is `From the user K7QD:`, with any code, and
+//! only they are looked at. Without such a line, as from `ask` when nothing was piped in, it is all of
+//! what the user said.
 //!
 //! With `--keep DIR` it writes each question into a file of its own, `DIR/1`, `DIR/2` and so on,
 //! whole, before it answers. It never replaces a file. A question that it cannot keep is refused.
@@ -57,13 +58,21 @@ const BEAT: Duration = Duration::from_millis(100);
 /// Between two parts of a letter, so that the client reads them one by one.
 const CUT: Duration = Duration::from_millis(50);
 
-/// The words that Kokoro puts above what the person said. What it read from windows is before it.
-const USER: &str = "From the user:";
+/// The line that Kokoro and `ask` put above what the person said, before its code of four signs and a
+/// colon. What is not theirs is before it.
+const USER: &str = "From the user ";
 /// Before what the Kokoro of `cargo xtask kokoro-check` shows, in a message of this one line.
 const SHOWS: &str = "Kokoro shows: ";
 /// In the notice of Kokoro if a window could not be read for now, and if there is no list for now.
 const UNSEEN: &str = " now, so only its name goes along.";
 const NO_LIST: &str = "Kokoro cannot look at the windows now.";
+
+fn is_users(line: &str) -> bool {
+    let code = line
+        .strip_prefix(USER)
+        .and_then(|rest| rest.strip_suffix(':'));
+    code.is_some_and(|code| code.len() == 4 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
 
 /// The folder where each question is kept, for a check that looks at what was sent.
 pub struct Keep {
@@ -244,14 +253,14 @@ fn shown(messages: &[(String, String)]) -> Option<&str> {
     (role == "user" && !shown.contains('\n')).then_some(shown)
 }
 
-/// The last thing that the user said: what follows the first line [`USER`], and all of it without
-/// such a line.
+/// The last thing that the user said: what follows the first line that [`is_users`], and all of it
+/// without such a line.
 fn asked(messages: &[(String, String)]) -> Option<&str> {
     let mut of_user = messages.iter().filter(|(role, _)| role == "user");
     let (_, turn) = of_user.next_back()?;
     let mut rest = turn.as_str();
     while let Some((line, after)) = rest.split_once('\n') {
-        if line == USER {
+        if is_users(line) {
             return Some(after);
         }
         rest = after;

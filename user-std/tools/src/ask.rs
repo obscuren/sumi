@@ -8,22 +8,32 @@
 //! `ask` was asked and what it printed. `ask` never gets a window, or anything of Kokoro's
 //! conversation: any script can start it.
 //!
+//! What is piped in is not what the person said, so beside their words it goes as a part of its own
+//! ([`sumi_ai::with_input`]), with rules that say so. Without words the piped text is the question. As
+//! long as nothing was piped beside words, the words go alone and without rules.
+//!
+//! The lines around such a part have a [`Code`] that no text has. A conversation keeps its code as long
+//! as no text and no answer has it. It is never printed.
+//!
 //! Everything that comes from outside (the answer, the reasons, the names) is filtered before it
-//! reaches the terminal; what goes to the model is not.
+//! reaches the terminal, and so is piped text before it goes to the model. The words go as they are,
+//! but for the signs that [`sumi_ai::Conversation`] takes apart.
 
 use std::fmt::Display;
 use std::io::{self, ErrorKind, Read, Write};
 
-use sumi_ai::{Conversation, Error, Listing, Model, Models, Piece, Stop, To};
-use sumi_proto::llm::seen;
+use sumi_ai::{
+    Code, Context, Conversation, Error, Hiding, Listing, Model, Models, Piece, RULES_FOR_INPUT,
+    Stop, To, visible, with_input,
+};
 
 use crate::specs::ASK;
 
 mod terminal;
 mod waiting;
 
-use terminal::Last;
 pub use terminal::Terminal;
+use terminal::{Last, Turn};
 use waiting::Waiting;
 pub use waiting::{Clock, Monotonic};
 
@@ -33,6 +43,16 @@ const STAND_IN: &str = "?";
 /// Why there is no answer, if the model was at a limit before its first word.
 const NO_ROOM: &str =
     "the model used up its room before it began to answer; ask in other words, or ask for less";
+
+/// Why there is no answer, if the model ended without a word.
+const NO_ANSWER: &str = "the model gave no answer";
+
+/// Why a question with piped text was not sent.
+const NO_CODE: &str = "the system gave no random number, and without one the piped text cannot be \
+                       marked as not yours; nothing was sent";
+
+/// Gives four random bytes, or nothing if there are none. It is [`sumi_ai::random`].
+type Source = fn() -> Option<[u8; 4]>;
 
 /// What a shell gives a program that wrote to a pipe nobody reads, as `Out` exits.
 const BROKEN_PIPE: u8 = 141;
@@ -81,6 +101,27 @@ pub fn run(
     said: &mut impl Write,
     waiting: Option<&impl Clock>,
 ) -> u8 {
+    let random = sumi_ai::random;
+    run_with(
+        random, options, models, terminal, piped, stdout, said, waiting,
+    )
+}
+
+/// [`run`] with another source of random numbers.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "`run` and the source, for the tests"
+)]
+fn run_with(
+    random: Source,
+    options: &Options,
+    models: &impl Models,
+    terminal: Option<&Terminal>,
+    piped: Option<&mut dyn Read>,
+    stdout: &mut impl Write,
+    said: &mut impl Write,
+    waiting: Option<&impl Clock>,
+) -> u8 {
     if options.list {
         return match models.list() {
             Ok(list) => print_list(&list, stdout, said),
@@ -111,21 +152,14 @@ pub fn run(
             return 1;
         }
     };
-    if question.text.len() > Conversation::MAX_BYTES {
-        let most = Conversation::MAX_BYTES / 1024;
-        // Bytes that are not text grow when they become it.
-        let grew = if question.bytes > Conversation::MAX_BYTES {
-            ""
-        } else {
-            " as text"
-        };
-        say(
-            said,
-            format!("ask: the question is longer than {most} KiB{grew}"),
-        );
-        return 1;
+    if question.bytes > Conversation::MAX_BYTES {
+        return too_long("", said);
     }
-    if question.text.trim().is_empty() {
+    // Bytes that are not text grow when they become it.
+    if question.words.len() + question.piped.len() > Conversation::MAX_BYTES {
+        return too_long(" as text", said);
+    }
+    if question.words.trim().is_empty() {
         say(said, ASK.usage_text("there is nothing to ask"));
         return 2;
     }
@@ -148,14 +182,24 @@ pub fn run(
     let Some(model) = found else {
         return why_not(models, wanted, said);
     };
-    let (conversation, dropped) = match conversation(last.as_ref(), &question.text) {
+    let turns = last.as_ref().map_or(&[][..], |last| &last.turns);
+    let code = match code(last.as_ref(), &question, random) {
+        Ok(code) => code,
+        Err(()) => {
+            say(said, format!("ask: {NO_CODE}"));
+            return 1;
+        }
+    };
+    let (conversation, dropped) = match conversation(turns, &question, code.as_ref()) {
         Ok(made) => made,
+        // It has room as text, but not with the marks of piped text, the rules and `\u{3c}`.
+        Err(Error::TooLong) => return too_long(" in the form in which it is sent", said),
         Err(e) => return failed(&e, said),
     };
     // A person who throws it away, with `2>/dev/null`, is no failure to write.
     if put(
         said,
-        &announcement(model, last.as_ref(), dropped, question.piped),
+        &announcement(model, last.as_ref(), dropped, question.piped_bytes),
     )
     .is_err()
     {
@@ -166,15 +210,22 @@ pub fn run(
     // stops it: Ctrl+C ends the program.
     match models.ask(To::Announced(model), &conversation, &Stop::new()) {
         Ok(answer) => {
-            let (code, answer) = print_answer(answer, stdout, said, waiting);
+            let mut hiding = Hiding::new(code.clone());
+            let (exit, answer) = print_answer(answer, &mut hiding, stdout, said, waiting);
             if let (Some(terminal), Some(answer)) = (terminal, answer) {
                 let mut turns = last.map_or_else(Vec::new, |last| last.turns);
                 turns.drain(..dropped);
-                turns.push((question.text, answer));
+                turns.push(Turn {
+                    words: question.words,
+                    piped: question.piped,
+                    answer,
+                });
                 let last = Last {
                     model: model.name.clone(),
                     place: model.place.to_string(),
                     mark: model.mark(),
+                    // One that the model repeated is no secret any more.
+                    code: code.filter(|_| !hiding.found()),
                     turns,
                 };
                 if let Err(e) = terminal.save(&last) {
@@ -185,7 +236,7 @@ pub fn run(
                     );
                 }
             }
-            code
+            exit
         }
         Err(Error::PlaceChanged) => {
             // The place can read the same as in the line above: another server can stand behind it.
@@ -211,22 +262,69 @@ fn last_of(terminal: Option<&Terminal>) -> Result<Last, String> {
     }
 }
 
-/// The turns of `last` and then `question`, without the oldest turns if that is too long: how many
-/// questions, each with its answer, are left out.
-fn conversation(last: Option<&Last>, question: &str) -> sumi_ai::Result<(Conversation, usize)> {
+/// Says that the question is too long, and `how` that is meant. Nothing was sent.
+fn too_long(how: &str, said: &mut impl Write) -> u8 {
+    let most = Conversation::MAX_BYTES / 1024;
+    say(
+        said,
+        format!("ask: the question is longer than {most} KiB{how}"),
+    );
+    1
+}
+
+/// The code for the lines around piped text, if any goes along: the one of the conversation `last`, or a
+/// new one if some text has that. The error is that none could be drawn.
+fn code(last: Option<&Last>, question: &Question, random: Source) -> Result<Option<Code>, ()> {
     let turns = last.map_or(&[][..], |last| &last.turns);
+    if question.piped.is_empty() && turns.iter().all(|turn| turn.piped.is_empty()) {
+        return Ok(None);
+    }
+    let earlier = turns.iter().flat_map(|t| [&t.words, &t.piped, &t.answer]);
+    let texts = earlier.chain([&question.words, &question.piped]);
+    let texts: Vec<&str> = texts.map(String::as_str).collect();
+    let before = last.and_then(|last| last.code.as_ref());
+    Code::draw(before, &texts, &mut || random())
+        .map(Some)
+        .ok_or(())
+}
+
+/// The earlier `turns` and then `question`, without the oldest turns if that is too long: how many
+/// questions, each with its answer, are left out.
+///
+/// If a text was piped in beside the words of one of them, the rules go along that say what that is.
+/// By these nothing is the person's without the line that says so, and then every question has it, with
+/// this `code`.
+fn conversation(
+    turns: &[Turn],
+    question: &Question,
+    code: Option<&Code>,
+) -> sumi_ai::Result<(Conversation, usize)> {
     let mut dropped = 0;
     loop {
+        let going = &turns[dropped..];
+        let earlier = going.iter().any(|turn| !turn.piped.is_empty());
+        let code = code.filter(|_| earlier || !question.piped.is_empty());
+        let form = |words: &str, piped: &str| match code {
+            None => words.into(),
+            Some(code) if piped.is_empty() => Context::default().question(code, words),
+            Some(code) => with_input(code, piped, words),
+        };
         let mut conversation = Conversation::default();
-        for (question, answer) in turns.iter().skip(dropped) {
-            conversation.user(question);
-            conversation.assistant(answer);
+        if let Some(code) = code {
+            conversation.system(RULES_FOR_INPUT.with(code));
         }
-        conversation.user(question);
-        match conversation.shorten()? {
-            0 => return Ok((conversation, dropped)),
+        for turn in going {
+            conversation.user(form(&turn.words, &turn.piped));
+            conversation.assistant(&turn.answer);
+        }
+        conversation.user(form(&question.words, &question.piped));
+        match conversation.shorten() {
+            Ok(0) => return Ok((conversation, dropped)),
             // An answer without its question would mean nothing.
-            gone => dropped += gone.div_ceil(2),
+            Ok(gone) => dropped += gone.div_ceil(2),
+            // Only an earlier text brings the rules, and without it the question can have room.
+            Err(_) if earlier && question.piped.is_empty() => dropped += 1,
+            Err(why) => return Err(why),
         }
     }
 }
@@ -313,15 +411,18 @@ fn why_not(models: &impl Models, model: Option<&str>, said: &mut impl Write) -> 
 
 /// What is to be asked.
 struct Question {
-    text: String,
-    /// Its length as it was read, before what is no text was replaced.
+    /// What the person asks: their words, or without any the text that was piped in.
+    words: String,
+    /// The text that was piped in beside words, or nothing.
+    piped: String,
+    /// The length of both as they were read, before what is no text was replaced.
     bytes: usize,
-    /// How much of that was piped.
-    piped: usize,
+    /// How much was piped, with words or without.
+    piped_bytes: usize,
 }
 
-/// The words, an empty line, then what was piped; or the one of them that there is. It reads no
-/// more than shows that the question is too long: a pipe may have no end.
+/// The words and what was piped. It reads no more than shows that the question is too long: a pipe
+/// may have no end.
 fn question(words: &str, piped: Option<&mut dyn Read>) -> io::Result<Question> {
     let mut bytes = Vec::new();
     if let Some(piped) = piped {
@@ -329,24 +430,30 @@ fn question(words: &str, piped: Option<&mut dyn Read>) -> io::Result<Question> {
             .take(Conversation::MAX_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
     }
-    let piped = String::from_utf8_lossy(&bytes);
-    let between = if words.is_empty() || piped.is_empty() {
-        ""
+    let read = words.len() + bytes.len();
+    let text = String::from_utf8_lossy(&bytes);
+    let (words, piped) = if words.trim().is_empty() && !text.is_empty() {
+        // `ask < question.txt`. The person has nothing else to say, so this is what they ask.
+        (text.into_owned(), String::new())
     } else {
-        "\n\n"
+        // In the form in which it goes, so what `-c` keeps is what went.
+        (words.into(), visible(&text))
     };
     Ok(Question {
-        text: [words, between, &piped].concat(),
-        bytes: words.len() + between.len() + bytes.len(),
-        piped: bytes.len(),
+        words,
+        piped,
+        bytes: read,
+        piped_bytes: bytes.len(),
     })
 }
 
-/// Writes the answer as it comes. Until there is something to write, `waiting` shows on `said` that
-/// it waits. Returning drops the answer, which stops the model. The exit code, and what was shown if
-/// there is something to go on with: all of an answer, or one that reached a limit.
+/// Writes the answer as it comes, without the code that `hiding` hides. Until there is something to
+/// write, `waiting` shows on `said` that it waits. Returning drops the answer, which stops the
+/// model. The exit code, and what was shown if there is something to go on with: all of an answer,
+/// or one that reached a limit.
 fn print_answer(
     answer: sumi_ai::Answer,
+    hiding: &mut Hiding,
     stdout: &mut impl Write,
     said: &mut impl Write,
     waiting: Option<Waiting<'_, impl Clock>>,
@@ -361,24 +468,26 @@ fn print_answer(
     let mut shown = String::new();
     for piece in first.into_iter().chain(rest.into_iter().flatten()) {
         let broken = piece.is_err();
-        let why = match piece {
-            Ok(Piece::Text(text)) => {
-                let text = visible(&text);
-                if !text.is_empty() {
-                    if let Err(e) = put(stdout, &text) {
-                        return (unwritten(&e, said), None);
-                    }
-                    shown += &text;
-                }
-                continue;
+        let text = match &piece {
+            Ok(Piece::Text(text)) => hiding.push(&visible(text)),
+            Ok(Piece::End { .. }) | Err(_) => hiding.end(),
+            // `Thinking`, and kinds that a later version adds.
+            Ok(_) => continue,
+        };
+        if !text.is_empty() {
+            if let Err(e) = put(stdout, &text) {
+                return (unwritten(&e, said), None);
             }
-            Ok(Piece::End { cut_short: false }) => None,
+            shown += &text;
+        }
+        let why = match piece {
+            Ok(Piece::End { cut_short: false }) if begun(&shown) => None,
+            Ok(Piece::End { cut_short: false }) => Some(NO_ANSWER.into()),
             Ok(Piece::End { cut_short: true }) if begun(&shown) => {
                 Some("the answer was cut short".into())
             }
             Ok(Piece::End { cut_short: true }) => Some(NO_ROOM.into()),
             Err(e) => Some(reason(&e)),
-            // `Thinking`, and kinds that a later version adds.
             Ok(_) => continue,
         };
         if !shown.is_empty()
@@ -452,20 +561,54 @@ fn reason(e: &Error) -> String {
     }
 }
 
-/// Text of an answer for the terminal: its lines and tabs, and what can be seen. Nothing in it can
-/// drive the terminal or change the direction of text. The line and paragraph separators become
-/// newlines.
-fn visible(text: &str) -> String {
-    seen(text)
-        .filter_map(|c| match c {
-            '\n' | '\t' => Some(c),
-            '\u{2028}' | '\u{2029}' => Some('\n'),
-            _ => (!c.is_control()).then_some(c),
-        })
-        .collect()
-}
-
 /// [`visible`] for text that has to stay in its line.
 fn one_line(text: &str) -> String {
     visible(text).replace(['\n', '\t'], " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use sumi_ai::fake::Fake;
+
+    use super::*;
+
+    /// The exit code and what is said, with no random number.
+    fn ask(fake: &Fake, piped: &str) -> (u8, String) {
+        let options = Options {
+            model: None,
+            list: false,
+            go_on: false,
+            words: "why".into(),
+        };
+        let (mut piped, mut said) = (piped.as_bytes(), Vec::new());
+        let none: Option<&Monotonic> = None;
+        let mut out = Vec::new();
+        let code = run_with(
+            || None,
+            &options,
+            fake,
+            None,
+            Some(&mut piped),
+            &mut out,
+            &mut said,
+            none,
+        );
+        (code, String::from_utf8(said).unwrap())
+    }
+
+    #[test]
+    fn without_a_random_number_no_piped_text_goes() {
+        let answer = vec![
+            Ok(Piece::Text("yes".into())),
+            Ok(Piece::End { cut_short: false }),
+        ];
+        let fake = Fake::new().answers(answer);
+        let why = "ask: the system gave no random number, and without one the piped text cannot be \
+                   marked as not yours; nothing was sent\n";
+        assert_eq!(ask(&fake, "the log"), (1, why.into()));
+        assert!(fake.asked().is_empty());
+        // The words alone need none.
+        assert_eq!(ask(&fake, "").0, 0);
+        assert_eq!(fake.asked().len(), 1);
+    }
 }

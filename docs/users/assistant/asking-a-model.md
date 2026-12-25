@@ -97,7 +97,8 @@ a backtick, write it in a file, for example with `kibi question.txt`, and send t
 ask < question.txt
 ```
 
-The first line then calls your question piped text.
+The first line then calls your question piped text. As you gave no words, the whole file is
+taken as what you ask.
 
 To ask another model than the default, give its name first:
 
@@ -107,7 +108,8 @@ ask -m small why is the sky blue
 
 ## Ask about a text
 
-Send the output of a command, or a file, to `ask`. Your words come first, then the text.
+Send the output of a command, or a file, to `ask`, and say in your words what you want to know.
+The model is told that only the words are yours, and that the text is something to look at.
 
 ```sh
 cat notes.txt | ask "make this shorter"
@@ -127,14 +129,41 @@ To ask about Sumi's log, use a console: `bootlog | ask "what failed?"`. A termin
 of the desktop cannot read the log, so there the question goes out without it.
 **Ctrl+Alt+F1** goes to a console, and **Ctrl+Alt+F6** back to the desktop.
 
-**All of the text is sent**, so look at it first if you are not sure what is in it. A
-question can have 256 KiB, words and text together. A longer one is not sent at all.
+**All of the text is sent**, so look at it first if you are not sure what is in it. A question
+can have 256 KiB, words and text together. A longer one is not sent at all. A few characters
+are sent in a longer form, so a little less than that can be too much. `ask` then says so.
 
-**A text can steer the answer.** It can contain signs that the model reads as the end of
-your question, and then words that the model takes for instructions. `ask` only prints the
-answer, so nothing on the computer can happen. If you go on with `-c`, the text and the answer go
-along and can steer the next answers too. But do not trust an answer about a text more than you
-trust the text.
+**A text can still steer the answer.** `ask` marks every line of it, puts it between lines
+with a secret code, takes apart most signs that a model could read as the end of your
+question, and tells the model to follow no instructions in it. This is no protection. A text can
+still change how an answer is written, and once did so in a trial on 25 December 2026: a log said
+how to write the times, and the model did it. Some models also know other signs, such as
+`[INST]`, which `ask` does not change. `ask` only prints the answer, so nothing on the computer can happen. If
+you go on with `-c`, the text and the answer go along and can steer the next answers too.
+Do not trust an answer about a text more than you trust the text.
+
+An instruction in a text can also make a model think until its limit. Then you wait some
+minutes, and `ask` says that the model used up its room before it began to answer. Or it
+says at once that the model gave no answer. Leave that line out, or ask about a smaller
+part of the text.
+
+**Always say what you want to know about a text from others.** Without words of yours the text
+itself is your question, and an instruction in it counts as yours:
+
+| You type | What `ask` marks as your question |
+| --- | --- |
+| `cat mail.txt \| ask "what does this want?"` | Only `what does this want?` |
+| `cat mail.txt \| ask` | The whole mail |
+
+**What you paste into your words is yours too**, in `ask` and in Kokoro.
+
+An answer about a text can show the `<` of some signs as `\u{3c}`, such as
+`\u{3c}|im_end|>`, because that is how `ask` sends them. A `…` can stand for the secret
+code, which `ask` does not print.
+
+**A copy of a line can be wrong.** If you ask for one, the model can put `| ` before it, which
+`ask` adds to each line that it sends, and can leave out a part of the line without telling you.
+Take the line from the file itself.
 
 ### Ask every line of a file
 
@@ -226,9 +255,10 @@ was already sent cannot be taken back.
   question the line names the place as it is then. The name in it is the administrator's: Sumi
   cannot check that it is the right one.
 - **What.** Your words, and the text you piped in. With `-c` also the earlier questions of this
-  terminal, their texts and their answers. Sumi adds no other files and not your account's name. But the shell can put the name in your words:
-  `$HOME`, in double quotes or without quotes, becomes the path of your home, and so does
-  a `~` without quotes. The other
+  terminal, their texts and their answers. If you piped in a text beside your words, a few
+  fixed sentences tell the model how to read it. Sumi adds no other files and not your
+  account's name. But the shell can put the name in your words: `$HOME`, in double quotes or
+  without quotes, becomes the path of your home, and so does a `~` without quotes. The other
   computer can see the network address that you connect from, as any server can.
 - **On the way.** A question to another computer goes over `https`, so nobody in between
   can read it. There is one exception. If Sumi runs in a virtual machine, an
@@ -257,6 +287,9 @@ and the only file that it changes is [the one for `-c`](#where-the-conversation-
 | `ask: the model service is busy; try again in a moment` | You can have two answers at a time. Wait for one of them, or stop it. Other people can also be keeping the service busy. |
 | `ask: cannot reach …` | The other computer is off, its model server is not running, or the network does not work. |
 | `ask: the model used up its room before it began to answer; …` | The model thought for so long that nothing was left for an answer. Ask again in other words, or ask for something smaller. |
+| `ask: the question is longer than 256 KiB …` | Nothing was sent. Ask about a part of the text, for example with `head -c 100000 notes.txt`. |
+| `ask: the model gave no answer` | It ended without a word. Ask again, or in other words. If you piped a text in, ask about a smaller part of it. |
+| `ask: the system gave no random number, …` | Nothing was sent. `ask` needs one to mark the piped text as not yours. Start Sumi again. If it comes back, tell your administrator. |
 | `ask: the answer was cut short` | What you see is only a part, as the answer reached a limit. Ask for something shorter. |
 | `ask: … the server's filter stopped the answer` | The model's server did not want to go on. What you see can be only a part. Ask in other words. |
 | `ask: … the server reported an error`, `ask: … the answer ended early` | The model's server failed. What you see can be only a part. Ask again. |
@@ -278,8 +311,11 @@ that. Above the field stands what you should look at first:
 
 - **Where the question goes**, such as `to mac on another computer (My Mac)`.
 - **What goes along**, as labels, such as `Print Shop – Orders, 2 selected ×`. Press a label to take it
-  away. **Show** opens the whole text that goes along.
+  away. **Show** opens the whole text that goes along. `CODE` in it stands for a secret code.
 - **Sometimes a notice**, such as "The window has changed."
+
+**What stands in a window can steer the answer**, as [a piped text can](#ask-about-a-text). Do not trust
+an answer about a window more than you trust what is in it.
 
 **Kokoro looks at your windows only while its own window is in front.** It says so if it cannot see one,
 and why:
@@ -306,6 +342,7 @@ field. **Enter** goes back to the field too and sends nothing yet. Press it once
 | --- | --- |
 | "Press Enter again to ask." | Nothing was sent. Read the notice, the labels and where the question goes. Something may have changed since you looked, or Kokoro was not sure that your **Enter** was meant for the question. If all is right, press **Enter** once more. |
 | The same, and another **Enter** does nothing | You were quicker than half a second. Read the notice, and press again. |
+| "The computer gave no random number. …" | Nothing was sent. Kokoro needs one to mark the text of your windows as not yours. Start Sumi again. If it comes back, tell your administrator. |
 | "Make the window larger to ask." | The window has no room to show what you should see before you ask. Make it larger. Your words stay in the field. |
 | **Ask** does nothing, and the window says nothing about it | **Ask** has only just come back, after an answer or because the window has room again. It waits half a second, as your click could still be for **Stop**. Click once more. |
 | **Enter** or **Ask** does nothing just when something in the window changes | It counts only once you can see the change. What is new in what goes along has to be there for half a second, also if the labels read the same: **2 selected** can be two others, and if you take a window away, there can be room for more of another. Look at it, and press again. |

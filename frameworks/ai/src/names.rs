@@ -163,16 +163,19 @@ pub(crate) fn row(bytes: &[u8], these: &[u8], most: usize) -> usize {
     bytes.take_while(|b| these.contains(b)).count()
 }
 
+/// Whether a person sees anything of `c`, if it is no control character. They do not see a joiner or
+/// a selector either, though a text can need some.
+pub(crate) fn shows(c: char) -> bool {
+    let joins = matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0e}' | '\u{fe0f}')
+        || matches!(c, '\u{180b}'..='\u{180d}' | '\u{180f}');
+    !is_unseen(c) && !joins
+}
+
 /// All that could be a tag in this text, in small letters. It looks through characters that a person
 /// does not see, and through joiners, as a model may leave them out.
 fn tags(text: &str) -> impl Iterator<Item = [u8; LETTERS]> {
-    let joins = |c| {
-        matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0e}' | '\u{fe0f}')
-            || matches!(c, '\u{180b}'..='\u{180d}' | '\u{180f}')
-    };
-    let seen = move |c: &char| !is_unseen(*c) && !joins(*c);
-    text.match_indices('@').filter_map(move |(at, sign)| {
-        let mut letters = text[at + sign.len()..].chars().filter(seen);
+    text.match_indices('@').filter_map(|(at, sign)| {
+        let mut letters = text[at + sign.len()..].chars().filter(|c| shows(*c));
         let mut tag = [0; LETTERS];
         for letter in &mut tag {
             let next = letters.next().filter(char::is_ascii_alphabetic)?;
@@ -281,5 +284,27 @@ impl Giving {
         }
         self.names.things = standing;
         self.names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shows;
+
+    #[test]
+    fn a_joiner_or_a_selector_does_not_show() {
+        for c in "a é名\t\n\0\u{85}\u{2028}\u{a0}\u{1f600}".chars() {
+            assert!(shows(c), "{c:?}");
+        }
+        for c in "\u{200c}\u{200d}\u{fe0e}\u{fe0f}".chars() {
+            assert!(!shows(c), "{c:?}");
+        }
+        // The selectors of Mongolian, and between them a character that `is_unseen` names.
+        for c in '\u{180b}'..='\u{180f}' {
+            assert!(!shows(c), "{c:?}");
+        }
+        for c in "\u{180a}\u{1810}\u{200b}\u{202e}".chars() {
+            assert_eq!(shows(c), matches!(c, '\u{180a}' | '\u{1810}'), "{c:?}");
+        }
     }
 }

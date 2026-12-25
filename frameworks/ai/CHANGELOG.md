@@ -19,5 +19,13 @@ The first version, for asking a model:
   `RULES_WITH_NAMES`, which tells the model about them. `Context::of` and `RULES` are as before.
 - `Reader` and `read`, which find these names, code and lists in an answer: a `Reply` with `Span`s and
   `Target`s.
+- `with_input` and `RULES_FOR_INPUT`, for a text from a pipe or a file, and `visible`, which leaves out of a text
+  what a person cannot see.
+- `Conversation::user` and `assistant` write the `<` of signs that a server can read as its own as `\u{3c}`.
+- `Code`, in the lines around a text from outside and before the words of the person, so that no text can hold
+  such a line. `Code::draw` with `random`, `Hiding`, which takes it out of an answer, and `Rules`, which
+  `RULES` and the others are now: `Rules::with` writes the code into them.
+- `Context::question` puts the line `From the user` with the code before the words also if no window goes
+  along. With `RULES` nothing is the person's without it.
 - `Stop`, which ends a question from another thread, also while a read waits.
 - `Error`, in words for a person.

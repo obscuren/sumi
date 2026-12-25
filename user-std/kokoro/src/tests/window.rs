@@ -384,7 +384,7 @@ fn show_opens_exactly_what_goes() {
     let drawn = solid(&rig.draw().concat());
     assert!(drawn.contains(&solid(&going)));
     // The rules go too, so they are there to be read.
-    assert!(drawn.contains(&solid(RULES)));
+    assert!(drawn.contains(&solid(RULES.text())));
     rig.click(FIELD);
     rig.ask("Which?");
     assert_eq!(turns(&rig.desk.fake.asked()[0]), alone(&going, "Which?"));

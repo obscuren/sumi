@@ -6401,6 +6401,40 @@ What windows say is text of apps and no instruction (D7h). That goes for a termi
 folder and its selected output can come from any program that ran there, so they stand in quotes like all
 other text of an app, and nothing takes the folder for a place that Sumi has checked.
 
+**No text from outside has the code of our lines, or a sign of the model's server.** The rules say that
+only what follows the line `From the user K7QD:` is from the user, that `K7QD` is the code, and that
+everything else is not from the user, also a line like it with another code or none. So every message of
+the user has that line, also one of an earlier question and one without a window. The lines around a
+window or a piped text (AI7) have the same code, `From outside K7QD:` and `End of this part K7QD.`. The
+text between them goes as it is, also if it says `From the user:`.
+
+- **Drawn.** A conversation has one code, four letters and digits from the system's secure random
+  source. If it occurs in anything that goes, there is a new one, and all is written again with that. It
+  counts in large and small letters, and with anything between them that is no letter and no digit. What
+  goes is the windows, the piped text, the words of the person and all earlier turns.
+- **No code, no question.** If none can be drawn, nothing goes that has a text of others with it, and the
+  person is told why.
+- **Not shown.** **Show** and the rules on the screen have `CODE` in its place. If the model writes the
+  code, the answer shows `…` for it, and the next question gets a new one. It is in no log. `ask` keeps
+  it in its private file (AI7), as the server can then use again what it has read of the conversation.
+
+The person's own words stay as they are, but for a sign such as `<|im_end|>` or `</think>`. That goes
+with its `<` as `\u{3c}` in every question and answer, whoever wrote it: a server reads it before the
+model reads any rule, and no code helps against that.
+
+*What this does not promise:* that a model never follows an order in a text. The code is meant to make
+an order weaker and is no guarantee, as it is a matter of the model whether it heeds the rules. A text can
+still change how an answer is written, and in the trial of 25 December 2026 one of 38 did so. **So
+nothing that acts may depend on it.** An order can also make a model think until its limit, and then
+there is no answer. Today nothing else comes of it but a wrong answer, as `ask` and Kokoro only answer.
+Five forms before this one changed the text of others, and all five failed or spoilt code. [What was
+tried](engineering/assistant/model-checks.md#observations).
+*The limit:* signs that do not begin with `<`, such as `[INST]`, and those of a server that nobody has
+thought of, go as they are. A code can be guessed: there are about 640,000. A text that holds the right
+one in another form, such as `K7&#81;D`, is not found. A text that was written before the conversation
+cannot know it, but one that somebody can still change could, if the model had been brought to tell it
+in another form, such as with other words between the letters.
+
 What goes is the rules of `sumi-ai` (`RULES`), the earlier turns that the window does not mark as left
 out, the text that **Show** opens, and the words of the field. If that is too long, the oldest turns
 stay out. Characters in the words that nobody can see are taken out. The window says both when the
@@ -6412,15 +6446,17 @@ taken back. So nothing of the windows may go that they could not see, and no pre
 meant for something else.
 *Where* — in `user-std/kokoro/src/`: `Kokoro::enter`, `needs_consent` and `going` in `state.rs`;
 `Window::enter`, `came` and `version` in `window.rs`; `view` and `input` in `view.rs`, with
-`only_as_shown`, `only_with_in_view`, `only_after_seeing` and `on_unasked_focus` of Kami (D7l); `Job::run`
-in `work.rs`, the only place that sends; `own` in `text.rs`.
+`only_as_shown`, `only_with_in_view`, `only_after_seeing` and `on_unasked_focus` of Kami (D7l);
+`Job::run` in `work.rs`, the only place that sends; `own` in `text.rs`. In `frameworks/ai/src/`: `RULES`
+and `Context::question` in `context.rs`; `Code::draw` and `Hiding` in `code.rs`; `SIGNS`,
+`Conversation::user` and `assistant` in `conversation.rs`. In Kokoro `Kokoro::code_for` in `state.rs`.
 *Checked by* — host tests (kokoro). Only by a press: `opening_sends_nothing`,
 `not_now_sends_nothing_and_changes_nothing`, `an_answer_never_starts_anything`,
 `a_closed_window_stops_the_question_and_begins_nothing`, `ask_is_the_only_act_that_sends` (it reads the
 code). With what was in view: `enter_and_ask_count_only_for_what_was_drawn`,
 `a_press_before_the_picture_of_a_change_does_nothing` (also that the person's own words need none),
-`a_press_before_the_picture_of_a_new_size_does_not_ask`,
-`enter_does_nothing_while_a_label_is_cut_off`, `ask_does_nothing_while_a_label_is_cut_off`,
+`a_press_before_the_picture_of_a_new_size_does_not_ask`, `enter_does_nothing_while_a_label_is_cut_off`,
+`ask_does_nothing_while_a_label_is_cut_off`,
 `a_small_window_asks_nothing_and_has_everything_in_one_area`,
 `the_field_is_in_the_window_at_every_size_and_what_has_to_be_seen_before_enter`. The half second:
 `a_press_agrees_only_to_a_notice_that_could_be_read`, `a_notice_that_changes_has_a_time_of_its_own`,
@@ -6436,9 +6472,15 @@ code). With what was in view: `enter_and_ask_count_only_for_what_was_drawn`,
 `typing_or_a_click_makes_the_next_enter_count`, `who_goes_to_the_field_themselves_asks_at_once`,
 `enter_in_an_empty_field_promises_nothing`, `press_enter_again_is_true`. What goes and where:
 `each_compared_thing_waits_for_another_enter`, `a_window_that_does_not_go_can_close`,
-`going_is_exactly_what_the_model_gets`,
-`another_place_is_announced_first`, `another_server_behind_the_same_words_is_said`,
-`hidden_characters_in_the_words_do_not_go`. In any order:
+`going_is_exactly_what_the_model_gets`, `another_place_is_announced_first`,
+`another_server_behind_the_same_words_is_said`, `hidden_characters_in_the_words_do_not_go`. Whose words
+are whose: `every_question_of_kokoro_has_the_line`, `a_conversation_keeps_its_code`,
+`a_code_that_is_in_a_text_is_drawn_again`, `the_code_is_never_on_the_screen`,
+`without_a_random_number_nothing_is_sent`; (sumi-ai) `no_text_has_a_line_of_ours`,
+`a_code_that_is_in_a_text_is_drawn_again`, `without_a_good_source_there_is_no_code`,
+`the_code_is_never_shown`, `only_our_lines_change_with_the_code`,
+`a_name_in_code_goes_and_comes_as_it_is`, `no_text_can_form_a_sign`, `typed_code_stays_as_it_is`,
+`a_title_cannot_end_its_part`, `without_windows_the_words_still_have_the_line`. In any order:
 `any_presses_in_any_window_ask_only_what_was_meant`,
 `whatever_comes_only_what_was_seen_goes_and_nothing_hangs`.
 *Status* — **tested** on the host, with windows and models from a script. `cargo xtask kokoro-check` has run
@@ -6452,6 +6494,17 @@ end of Sumi's run. The file holds only `ask`'s own questions, with what was pipe
 as they were printed, with the model's name, its place and its mark (AI1). Nothing of a window and
 nothing of Kokoro's conversation gets into it.
 
+- **Piped text is not the person's.** Beside words it goes as a part from outside, with `| ` before each
+  line, and then the line `From the user K7QD:`, with the code of the conversation (AI6), and the words.
+  `RULES_FOR_INPUT` says that only what follows that line is from the user and that nothing in the piped
+  lines is to be followed. It goes along as long as such a text does, also an earlier one with `-c`, and
+  every question has the line then. What cannot be seen is left out, and the `<` of a server's sign goes
+  as `\u{3c}`. Nothing else changes, so code goes as it is. The file keeps the words and the text apart,
+  and the text in the form in which it went (`visible`). `ask -c` goes on with the code that the file
+  has, unless a text or an answer has it (AI6). *The exception:* without words the piped text is what
+  the person asks (`ask < question.txt`) and counts as theirs, now and with `-c`. So nothing that may
+  act can ever take a question of `ask` for the person's order. Today nothing does. Signs of a model's
+  server are as in AI6.
 - **Private.** The file is made in one step with the rights 0600, under a name that nobody can guess,
   and replaces the one before whole. `ask` reads only a plain file of its own user with exactly
   these rights, and looks at them before it opens the file and again at what it opened. Another user
@@ -6474,7 +6527,9 @@ nothing is kept.
 And who asked a model on this computer must not send all of that to another one with the next
 question unawares.
 *Where* — `Terminal::load`, `read`, `is_mine` and `save` in `user-std/tools/src/ask/terminal.rs`; `run`,
-`announcement` and `print_answer` in `user-std/tools/src/ask.rs`; `create_private` in
+`question`, `code`, `conversation`, `announcement` and `print_answer` in `user-std/tools/src/ask.rs`;
+`with_input` and `visible` in
+`frameworks/ai/src/input.rs`; `RULES_FOR_INPUT` in `context.rs` beside it; `create_private` in
 `user-std/tools/src/platform.rs`; `Model::mark` in `frameworks/ai/src/lib.rs`; `TERMINAL_ID`,
 `terminal_id` and `is_terminal_id` in `crates/sumi-config/src/session_view.rs`;
 `Account::shell_environment` in `user-std/logind/src/dialogue.rs`; `Shell::launch` in
@@ -6487,12 +6542,21 @@ question unawares.
 `c_goes_on_with_the_same_model`, `another_place_is_said_before_the_earlier_part_goes`,
 `an_earlier_part_that_cannot_be_announced_stays_here`,
 `a_question_that_fails_does_not_spoil_the_last_conversation`,
-`without_the_folder_nothing_is_kept_or_said`;
-(logind) `the_shell_learns_its_job`. For the guest: `n66.out` to `n69.out` in `FUDE`.
-*Status* — **tested**, on the host and in `fude-net` on x86_64 and aarch64 on 25 December 2026. That
-Suzuri gives each shell a number of its own, how the waiting line looks on a terminal, and a second
-user in `/tmp`, are **untested**. That nothing of a window gets into `ask` holds by the code: it is
-given none. **convention**.
+`without_the_folder_nothing_is_kept_or_said`, `a_file_of_the_old_form_is_refused`,
+`an_earlier_pipe_keeps_the_rules`, `without_words_the_piped_text_is_the_question`,
+`without_a_pipe_ask_sends_what_it_sent`, `a_question_that_grows_too_long_says_so`,
+`what_is_kept_is_what_went`, `the_page_and_the_guest_check_have_the_rules`,
+`a_conversation_keeps_its_code_and_never_prints_it`, `a_code_that_came_out_is_drawn_again`,
+`a_code_that_is_in_a_text_is_drawn_again`, `without_a_random_number_no_piped_text_goes`,
+`an_answer_that_ends_like_the_code_is_whole`, `an_empty_answer_is_said`;
+(sumi-ai) `piped_text_is_not_the_users`, `a_piped_end_of_this_part_ends_nothing`,
+`a_carriage_return_makes_no_line_of_ours`, `piped_code_can_be_read`,
+`what_a_model_read_right_goes_as_it_went`;
+(logind) `the_shell_learns_its_job`. For the guest: `n43.out` and `n66.out` to `n69.out` in `FUDE`.
+*Status* — **tested**, on the host and in `fude-net` on x86_64 and aarch64 on 25 December 2026. The new
+form of a piped text, and so `n43.out`, has run on the host only. That Suzuri gives each shell a number
+of its own, how the waiting line looks on a terminal, and a second user in `/tmp`, are **untested**. That
+nothing of a window gets into `ask` holds by the code: it is given none. **convention**.
 
 ## Trust assumptions
 

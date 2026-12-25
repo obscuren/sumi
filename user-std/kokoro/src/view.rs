@@ -289,10 +289,11 @@ fn going(window: &Window, face: &Face, size: Size) -> View {
         ]
     });
     all.push(paragraph(
-        "So do these rules, which are always the same:",
+        "So do these rules, which are always the same. CODE stands for four signs that the computer \
+         chooses at random and does not show, so that no text can know them:",
         window,
     ));
-    all.push(paragraph(RULES, window));
+    all.push(paragraph(RULES.text(), window));
     Column::new(all).grow(0).key(PARTS + 8)
 }
 
