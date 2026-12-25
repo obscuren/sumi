@@ -209,7 +209,7 @@ The boots must print these lines, on both architectures:
    `unexpected end of file` in place of the alert means that `fetch` closed the
    connection without giving its reason.
 8. **The network tools** (`fude-net` boot): the lines of the files `n01.out`
-   to `n63.out` in `/tmp`, in the order of `FUDE`. `tlsfake` logs an alert here too,
+   to `n69.out` in `/tmp`, in the order of `FUDE`. `tlsfake` logs an alert here too,
    `CertificateUnknown` for a blocked authority, but the boot does not wait for it.
    The files from `n41.out` on are of [`ask`, and of the programs beside
    it](#the-cases-of-ask).
@@ -295,7 +295,9 @@ on the host only, and only in part. No case makes a `bind` lose its grant, or
 
 `fude-net` ends with questions to `llmfake`
 ([`user-std/llmfake/src/lib.rs`](../../../user-std/llmfake/src/lib.rs)). Up to `n57.out` and in
-`n59.out` a file holds what `ask` printed, both outputs, and then its exit code. `n47.out` and
+`n59.out` a file holds what `ask` printed, both outputs, and then its exit code. `n65.out`,
+`n66.out`, `n67.out` and `n69.out` do too, and `n64.out` has standard output and the exit code.
+`n47.out` and
 `n50.out` have no exit code, because **Ctrl+C** ends `ask` there, and `n55.out`, `n56.out` and
 `n62.out` have none, because their programs run in the background. `n58.out` and `n60.out` are of
 `kill`, and `n63.out` has only the exit code of `sudo tee`. `n61.out` and `n62.out` are of
@@ -307,7 +309,9 @@ these three, only the boot shows what `ask` prints. For `n53.out` they have the 
 `n47.out` and `n50.out` they compare only the first text of the answer, without `ask`. From
 `n54.out` on `ask_steps_say_what_the_programs_say` in `net_tools.rs` compares the steps with the
 sources: all of `n54.out`, the messages in `n57.out`, `n61.out` and `n62.out`, and `llmfake`'s
-lines.
+lines. For `n64.out` and `n65.out` the host tests of `llmfake` expect the same answer, and for
+`n67.out` the same three turns. The other texts of `n65.out` to `n69.out` are in
+`user-std/tools/tests/ask.rs`, and nothing compares them with the steps.
 
 | File | Question | What must hold |
 | --- | --- | --- |
@@ -329,6 +333,12 @@ lines.
 | `n58.out` | `kill` of the first | Within 10 s `llmd` logs `cancelled`, and `llmfake` logs `left during the silence, asked 10 bytes` |
 | `n59.out` | `hello` | The answer, while the second silent one is still open |
 | `n60.out` | `kill` of the second | As `n58.out`, with 12 bytes |
+| `n64.out` | `slow`, whose answer begins after 4 s, with standard error on the terminal | `At last.` |
+| `n65.out` | `slow`, both outputs in the file | The same. From `n64.out` on no file may have `ask: waiting`: it shows on a terminal only. |
+| `n66.out` | `echo one` | `user: echo one` |
+| `n67.out` | `echo two` with `-c` | The first line ends `, with 1 earlier question`, and the server got the first question, its answer and the new question |
+| `n68.out` | None: `ls -l ask-*` and their number | One file, with the rights `-rw-------` |
+| `n69.out` | `more` with `-c` and another `SUMI_TERMINAL_ID` | `ask: there is nothing to go on with in this terminal`, and exit code 1 |
 | `n61.out` | `asktest stop`, then **Enter** twice | After the first **Enter** the answer ends: `cancelled`, 20 bytes, and `asktest: the question was stopped`. The second one ends the program, so what comes before it is not the end of a process. |
 | `n62.out`, `n63.out` | `asktest place` in the background, then `sudo tee /etc/models.toml` with another place for `fake` | `asktest: the model may have changed or moved; nothing was sent`, and no question at `llmfake` |
 
@@ -340,8 +350,12 @@ boot waits for that line, at most 10 s, before it types the next question. So th
 next answer, shows that a place is not freed late: a user may have a second answer at a time, and
 `n48.out` would come even if the first place were still taken.
 
+The steps for `n64.out` to `n69.out` were written on 25 December 2026 and have not run in a guest yet.
+
 **Not covered in a guest:** a server that resets the connection. In `n52.out` `llmfake` leaves most
-of the question unread, but `netd` sends no reset for that.
+of the question unread, but `netd` sends no reset for that. How `ask: waiting` looks on a terminal,
+also after **Ctrl+C**, `ask -c` in a window of Suzuri, and a second user who makes the name of the
+file in `/tmp` first.
 
 ## The driver restart under a transfer (R1)
 

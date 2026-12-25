@@ -24,7 +24,8 @@
 //!   dialogue's job), `job` and `ns` (the session's view), and the start-up environment
 //!   `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH=/bin:/usr/local/bin:/usr/bin`, `TERM=xterm-256color`,
 //!   `COLORTERM=truecolor`, `EDITOR=kibi` (phase 7.6), `TZ` (the `timezone` of
-//!   `/etc/console.conf`, read once at start, `UTC0` if it is no rule: phase 7.6 Task 3) and
+//!   `/etc/console.conf`, read once at start, `UTC0` if it is no rule: phase 7.6 Task 3),
+//!   `SUMI_TERMINAL_ID` (a new random number for each session) and
 //!   `SUMI_TTY_JOB` (the dialogue's job's number, plan 7e ruling
 //!   L12; `Account::shell_environment`), in its home. **No `debug_log`** (invariant A4): nothing in a
 //!   session writes to the system log.
@@ -56,8 +57,8 @@ use sumi_proto::screen::SetUser;
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, channel_create, channel_read,
-    deadline_after, handle_duplicate, job_create, job_info, job_kill, ns, quota_create, spawn,
-    wait_async,
+    deadline_after, handle_duplicate, job_create, job_info, job_kill, ns, quota_create, random_get,
+    spawn, wait_async,
 };
 
 use crate::console::{Console, K_PROBE, K_SHELL, Term};
@@ -275,9 +276,11 @@ impl Logind {
         } else {
             None
         };
+        let mut random = [0; 8];
+        let random = random_get(&mut random).is_ok().then_some(random);
         let spawned = command
             .env_clear()
-            .envs(account.shell_environment(term.job, &self.zone))
+            .envs(account.shell_environment(term.job, &self.zone, random))
             .current_dir(&account.home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

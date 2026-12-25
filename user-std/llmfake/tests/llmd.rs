@@ -99,6 +99,7 @@ fn ask(words: &str, piped: Option<&str>) -> (String, u8, String) {
     let options = Options {
         model: None,
         list: false,
+        go_on: false,
         words: words.into(),
     };
     let mut input = piped.map(str::as_bytes);
@@ -106,9 +107,11 @@ fn ask(words: &str, piped: Option<&str>) -> (String, u8, String) {
     let code = tools::ask::run(
         &options,
         &models,
+        None,
         input.as_mut().map(|input| input as &mut dyn std::io::Read),
         &mut out,
         &mut said,
+        None::<&tools::ask::Monotonic>,
     );
     // What `ask` asked is what the worker was given.
     let mut conversation = sumi_ai::Conversation::default();
@@ -134,6 +137,7 @@ fn the_files_of_the_boot() {
             "answered hello",
         ),
         ("pieces", None, "één, twee, drie\n", 0, "answered pieces"),
+        ("slow", None, "At last.\n", 0, "answered slow"),
         (
             "echo",
             Some("log line\n"),
@@ -157,6 +161,22 @@ fn the_files_of_the_boot() {
         assert_eq!(got, format!("{asking}{file}"));
         assert_eq!((exit, line.as_str()), (code, log), "{words}");
     }
+}
+
+/// What `ask -c` sends arrives as turns, each with whose it is: `n67.out`.
+#[test]
+fn an_earlier_question_goes_along() {
+    let (list, line) = server(1);
+    let mut work = work(&list, "", "echo one");
+    work.turns.extend([
+        (Role::Assistant, "user: echo one".into()),
+        (Role::User, "echo two".into()),
+    ]);
+    let pipe = work.pipe.clone();
+    worker::run(work, || {}, |_| {});
+    let answer = "user: echo one\nassistant: user: echo one\nuser: echo two";
+    assert_eq!(pipe.take(), Some(Piece::Text(answer.into())));
+    assert_eq!(line.recv_timeout(LONG).unwrap(), "answered echo");
 }
 
 /// An entry that does not name its model: the server is asked for it, and then the question.
@@ -368,10 +388,12 @@ fn the_list_is_shown_with_its_reasons() {
     let options = Options {
         model: None,
         list: true,
+        go_on: false,
         words: String::new(),
     };
     let (mut out, mut said) = (Vec::new(), Vec::new());
-    let code = tools::ask::run(&options, &fake, None, &mut out, &mut said);
+    let nowhere = None::<&tools::ask::Monotonic>;
+    let code = tools::ask::run(&options, &fake, None, None, &mut out, &mut said, nowhere);
     assert_eq!((code, said), (0, vec![]));
     assert_eq!(String::from_utf8(out).unwrap(), LIST);
 }

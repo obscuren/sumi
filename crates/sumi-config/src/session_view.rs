@@ -10,12 +10,33 @@
 //! `privd_view_covers_the_session_keep_list`). [`DESKTOP_VIEW`] (phase 11 milestone 4): `init`
 //! derives `appd`'s view with it.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Search installed commands after the sealed system commands. This is the
 /// child's environment. The privilege broker resolves its initial program separately.
 pub const COMMAND_PATH: &str = "/bin:/usr/local/bin:/usr/bin";
+
+/// The variable by which the programs in a terminal know which one it is. `logind` and Suzuri each
+/// give their shell a new [`terminal_id`]. `SUMI_TTY_JOB` is no such number: a later terminal gets
+/// the same one again.
+///
+/// It is no secret and gives no right. It can be missing, and a program can change it.
+pub const TERMINAL_ID: &str = "SUMI_TERMINAL_ID";
+
+/// The value of [`TERMINAL_ID`] for a new terminal, from bytes of the kernel's generator.
+pub fn terminal_id(random: [u8; 8]) -> String {
+    format!("{:016x}", u64::from_be_bytes(random))
+}
+
+/// Whether [`terminal_id`] can have made `value`. Such a value can be part of a file's name.
+pub fn is_terminal_id(value: &str) -> bool {
+    value.len() == 16
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// The paths a session's view keeps. `/sys` and `/bin` are the system image, read-only
 /// (phase 7.7): the libraries a session's programs are linked to, and the image's programs.

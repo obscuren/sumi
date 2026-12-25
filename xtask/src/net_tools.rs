@@ -413,6 +413,9 @@ const BOX: Step<'static> = Step::Expect {
 ///    server refuses before it has read it gets the refusal. A model whose name `llmd` first has to
 ///    ask for answers like any other.
 ///
+///    `ask` shows that it waits on a terminal only. `ask -c` sends the last question of the terminal
+///    and its answer along. The file that has them is private, and another terminal has none.
+///
 ///    `ask -l` has the reason of the entry that cannot be used. Two answers of one user come at once,
 ///    and a third is refused. When one of the two has ended, the next question is answered. `asktest`
 ///    (`user-std/llmfake/src/bin/asktest.rs`) stops an answer in its silence, from another thread.
@@ -896,6 +899,57 @@ pub const FUDE: &[Step] = &[
         tag: "checker",
         text: "n60.out: 0",
     },
+    // The first word takes 4 s, so `ask` shows that it waits. First standard error is the terminal,
+    // then a file, which gets nothing of that.
+    Step::Forbid {
+        tag: "checker",
+        text: "ask: waiting",
+    },
+    Step::Type("ask slow > n64.out; echo $? >> n64.out\n"),
+    LIMIT,
+    out("n64.out: At last."),
+    LIMIT,
+    out("n64.out: 0"),
+    Step::Type("ask slow > n65.out 2>&1; echo $? >> n65.out\n"),
+    LIMIT,
+    out("n65.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n65.out: At last."),
+    LIMIT,
+    out("n65.out: 0"),
+    // `-c` goes on with the last question of this terminal, by the number that `logind` gave it.
+    Step::Type("ask echo one > n66.out 2>&1; echo $? >> n66.out\n"),
+    LIMIT,
+    out("n66.out: ask: asking fake on this computer"),
+    LIMIT,
+    out("n66.out: user: echo one"),
+    LIMIT,
+    out("n66.out: 0"),
+    Step::Type("ask -c echo two > n67.out 2>&1; echo $? >> n67.out\n"),
+    LIMIT,
+    out("n67.out: ask: asking fake on this computer, with 1 earlier question"),
+    LIMIT,
+    out("n67.out: user: echo one"),
+    LIMIT,
+    out("n67.out: assistant: user: echo one"),
+    LIMIT,
+    out("n67.out: user: echo two"),
+    LIMIT,
+    out("n67.out: 0"),
+    // One file, that nobody else can read.
+    Step::Type("ls -l ask-* | cut -c 1-10 > n68.out; ls ask-* | wc -l >> n68.out\n"),
+    LIMIT,
+    out("n68.out: -rw-------"),
+    LIMIT,
+    out("n68.out: 1"),
+    // Another terminal has nothing yet.
+    Step::Type(
+        "SUMI_TERMINAL_ID=0123456789abcdef ask -c more > n69.out 2>&1; echo $? >> n69.out\n",
+    ),
+    LIMIT,
+    out("n69.out: ask: there is nothing to go on with in this terminal"),
+    LIMIT,
+    out("n69.out: 1"),
     // The first Return stops the answer. `asktest` ends at the second, so what is awaited in between
     // is not the end of its process.
     Step::Type("asktest stop > n61.out 2>&1; echo $? >> n61.out\n"),
@@ -1520,7 +1574,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(made.len(), 63);
+        assert_eq!(made.len(), 69);
     }
 
     /// What `fude-net` waits for of narrowed commands is what the tools and Fude say: `ping`
@@ -2052,6 +2106,12 @@ mod tests {
                 "n59.out: Hello from the fake model.",
                 "n59.out: ask: the model service is busy; try again in a moment",
             ),
+            // The earlier question did not go along.
+            (
+                "n67.out: ask: asking fake on this computer, with 1 earlier question",
+                "n67.out: ask: asking fake on this computer",
+            ),
+            ("n68.out: -rw-------", "n68.out: -rw-r--r--"),
             // The stop ended the program's wait, and not the answer.
             (
                 "llmd: fake: 20 bytes, 5 bytes, 3 s, cancelled",
@@ -2089,6 +2149,8 @@ mod tests {
                 "tlsfake",
                 "tlsfake: 8445 /v1/chat/completions: 0 bytes in 1 ms, handshake 1 ms",
             ),
+            // The line that is for a terminal only.
+            ("checker", "n65.out: \r\u{1b}[Kask: waiting, 3 s\r"),
             // The question for the old place came to a server.
             ("llmfake", "llmfake: answered another question"),
             ("llmfake", "llmfake: FAIL accept: no"),

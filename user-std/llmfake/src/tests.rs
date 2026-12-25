@@ -5,7 +5,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::str;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -93,6 +93,16 @@ fn each_question_has_its_answer() {
         assert!(got.ends_with("\n\ndata: [DONE]\n\n"), "{got}");
         assert_eq!(line, log);
     }
+}
+
+#[test]
+fn a_slow_answer_takes_its_time() {
+    let begun = Instant::now();
+    let (got, line) = exchange(&asking("slow"));
+    assert_eq!(said(&got), ("At last.".into(), true));
+    assert_eq!(line, "answered slow");
+    // `ask` says from the third second on that it waits.
+    assert!(begun.elapsed() >= Duration::from_secs(4));
 }
 
 /// What `llmd` asks for an entry that does not name its model.

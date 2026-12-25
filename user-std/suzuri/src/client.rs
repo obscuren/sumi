@@ -13,6 +13,7 @@ use sumi_app::{
     Dispatcher,
     activation::{Connection, Incoming},
 };
+use sumi_config::session_view::{TERMINAL_ID, terminal_id};
 use sumi_exchange::wire::{Message, channel};
 use sumi_proto::{
     app::{Intent, Reply},
@@ -23,7 +24,7 @@ use sumi_proto::{
 };
 use sumi_rt::{
     Error, Handle, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, channel_write, clock_get,
-    deadline_after, handle_duplicate, job_kill, port_create, wait_async,
+    deadline_after, handle_duplicate, job_kill, port_create, random_get, wait_async,
 };
 use sumi_window::{Event, Window, hold::Input};
 use suzuri::{
@@ -90,6 +91,12 @@ impl Shell {
             .handle("fd:1", output)
             .handle("fd:2", error)
             .job(dup()?);
+        let mut random = [0; 8];
+        // Never the number of the terminal that this one may have been started in.
+        match random_get(&mut random) {
+            Ok(()) => cmd.env(TERMINAL_ID, terminal_id(random)),
+            Err(_) => cmd.env_remove(TERMINAL_ID),
+        };
         let session = if program.is_none() {
             cmd.env("SUMI_SUZURI_TITLE", "1").handle("tty", session);
             cmd.handle("job", dup()?);

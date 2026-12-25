@@ -920,6 +920,12 @@ pub const ASK: sumi_args::Spec = sumi_args::Spec {
             about: "ask the model NAME instead of the default",
         },
         sumi_args::Flag {
+            short: Some('c'),
+            long: "",
+            value: None,
+            about: "go on with the last conversation of this terminal, with its model if -m names no other",
+        },
+        sumi_args::Flag {
             short: Some('l'),
             long: "",
             value: None,

@@ -5178,10 +5178,11 @@ does not reach it is **untested** in a guest.
 seconds, and `whole`, `cut short`, `cancelled` or `failed`. It also logs why the file of models
 cannot be read, which quotes nothing of the file, and troubles of its own.
 What a server says about a failure goes to the client that asked, and to nobody else. `sumi-ai`
-logs nothing, and `ask` only prints. No error that `sumi-ai` makes itself quotes a word of the
-conversation. `Failed` can have a server's words. `llmd` stores no conversation: it drops a
-question when it is answered or ended. Kokoro keeps the conversation in memory only. It prints, logs
-and writes nothing, and the `Debug` of its types shows no word of a window, a question or an answer.
+logs nothing. `ask` prints, and what it keeps for `ask -c` is in no log (AI7). No error that
+`sumi-ai` makes itself quotes a word of the conversation. `Failed` can have a server's words. `llmd`
+stores no conversation: it drops a question when it is answered or ended. Kokoro keeps the
+conversation in memory only. It prints, logs and writes nothing, and the `Debug` of its types shows
+no word of a window, a question or an answer.
 
 *Why* — the log is kept, and is read by others than the person who asked.
 *Where* — `Running::line` in `user-std/llmd/src/questions.rs`; every `debug_write` and
@@ -5310,6 +5311,53 @@ code). With what was in view: `enter_and_ask_count_only_for_what_was_drawn`,
 `whatever_comes_only_what_was_seen_goes_and_nothing_hangs`.
 *Status* — **tested** on the host, with windows and models from a script. In a guest all of it is **untested**:
 the program, its windows from the desktop, and a question to a real model.
+
+**AI7. What `ask` keeps is private, and does not go elsewhere without a word.** For `ask -c` it keeps
+the last conversation of each terminal in `/tmp/ask-ID`, in memory, until the next `ask` there or the
+end of Sumi's run. The file holds only `ask`'s own questions, with what was piped in, and the answers
+as they were printed, with the model's name, its place and its mark (AI1). Nothing of a window and
+nothing of Kokoro's conversation gets into it.
+
+- **Private.** The file is made in one step with the rights 0600, under a name that nobody can guess,
+  and replaces the one before whole. `ask` reads only a plain file of its own user with exactly
+  these rights, and looks at them before it opens the file and again at what it opened. Another user
+  can take the name first. Then `-c` does not work in that terminal, but they learn nothing and
+  put no words in. Every program of the same user can read the file and change it.
+- **Said before it goes.** The earlier part goes only with `-c`, and to the model that it was with
+  unless `-m` names another. It never goes to another entry, address or place than before without a
+  line that says so, or that says that it may be so. The line is written before anything is
+  sent, and if it cannot be written, nothing is sent.
+- **The limit.** This is about the entry, its address and its place, not about the model: if an
+  entry names no model and its server loads another one, the mark stays the same and no line
+  comes. Nor does one for what `llmd` cannot see (AI1).
+
+`ID` is `SUMI_TERMINAL_ID`, a random number that `logind` and Suzuri give their shell. It is no
+secret and gives no right. Whatever a shell starts has the same one, so a script's `ask` replaces the
+person's conversation. Without a number, without `/tmp`, or with only something inside `/tmp` in view,
+nothing is kept.
+
+*Why* — people ask about private things and pipe in private texts, and everybody can write in `/tmp`.
+And who asked a model on this computer must not send all of that to another one with the next
+question unawares.
+*Where* — `Terminal::load`, `read`, `is_mine` and `save` in `user-std/tools/src/ask/terminal.rs`; `run`,
+`announcement` and `print_answer` in `user-std/tools/src/ask.rs`; `create_private` in
+`user-std/tools/src/platform.rs`; `Model::mark` in `frameworks/ai/src/lib.rs`; `TERMINAL_ID`,
+`terminal_id` and `is_terminal_id` in `crates/sumi-config/src/session_view.rs`;
+`Account::shell_environment` in `user-std/logind/src/dialogue.rs`; `Shell::launch` in
+`user-std/suzuri/src/client.rs`.
+*Checked by* — host tests (tools, `ask`) `the_file_is_private`,
+`a_file_that_is_not_private_is_not_read`, `an_opened_file_is_looked_at_too`,
+`a_link_is_replaced_and_not_followed`, `two_that_end_at_once_both_keep_theirs`,
+`the_file_is_never_missing_or_half_there`, `a_broken_file_is_no_conversation`,
+`a_terminal_has_a_number_or_none`, `without_the_flag_each_question_stands_alone`,
+`c_goes_on_with_the_same_model`, `another_place_is_said_before_the_earlier_part_goes`,
+`an_earlier_part_that_cannot_be_announced_stays_here`,
+`a_question_that_fails_does_not_spoil_the_last_conversation`,
+`without_the_folder_nothing_is_kept_or_said`;
+(logind) `the_shell_learns_its_job`. For the guest: `n66.out` to `n69.out` in `FUDE`.
+*Status* — **tested** on the host. The guest steps have not run yet. That Suzuri gives each shell a
+number of its own, and a second user in `/tmp`, are **untested**. That nothing of a window gets into
+`ask` holds by the code: it is given none. **convention**.
 
 ## Trust assumptions
 

@@ -8,6 +8,7 @@
 //! - `hello`: `Hello from the fake model.`
 //! - `pieces`: `één, twee, drie`, in writes that cut letters in two ([`cut`]).
 //! - `echo`, alone or with more after it: the messages it was sent, one a line, as `role: text`.
+//! - `slow`: `At last.`, after four seconds without a sign ([`SLOW`]).
 //! - `broken`: half a JSON object, then the end.
 //! - `endless`: the line `more` ten times a second, until the client leaves.
 //! - `silent`, alone or with more after it: the line `wait`, then nothing until the client leaves.
@@ -36,6 +37,8 @@ pub const BODY_MAX: usize = 100 << 10;
 const HEAD_MAX: usize = 4096;
 /// How long a client may keep the server waiting, also for its leaving.
 const CLIENT_WAIT: Duration = Duration::from_secs(30);
+/// Before the first word of `slow`: long enough for `ask` to show on a terminal that it waits.
+const SLOW: Duration = Duration::from_secs(4);
 /// Between two lines of `endless`.
 const BEAT: Duration = Duration::from_millis(100);
 /// Between two parts of a letter, so that the client reads them one by one.
@@ -172,6 +175,10 @@ fn answer(client: &mut TcpStream, messages: &[(String, String)]) -> String {
             whole(client, &["Hello from the fake model."], Duration::ZERO),
         ),
         "pieces" => (question, whole(client, &["één", ", twee", ", drie"], CUT)),
+        "slow" => {
+            thread::sleep(SLOW);
+            (question, whole(client, &["At last."], Duration::ZERO))
+        }
         "broken" => (question, broken(client)),
         "endless" => {
             return match until_left(client, "more\n", BEAT) {

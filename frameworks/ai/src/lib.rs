@@ -109,6 +109,14 @@ impl Model {
             mark: 0,
         }
     }
+
+    /// Stands for the server and the model there, for a program that has to know in a later run
+    /// whether it is still the same: compare it with the one from before, next to the name and the
+    /// place. It is another one after the service was started again too, and tells nothing else.
+    #[must_use]
+    pub fn mark(&self) -> u64 {
+        self.mark
+    }
 }
 
 /// What [`Models::list`] has: everything on the administrator's list, and what is wrong with it.

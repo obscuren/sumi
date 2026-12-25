@@ -302,7 +302,8 @@ The owner wants the integration as tight as it can be. [decided] What that means
   models, settings and wording, and the same line on where a question goes. It works on a console too, where there is no window.
   From round 3 on: [proposed]
   - `ask` can go on with the last conversation of its own terminal session. Without the flag each question stands alone, as now, so that
-    scripts give the same answer every time.
+    scripts give the same answer every time. [decided 2026-12-25: `ask -c`; one file for each terminal in `/tmp`, readable by
+    that person only, and empty after each start]
   - Kokoro's window can take over what was asked in a terminal, when the user picks it there.
   - It never works the other way by itself: `ask` gets no window descriptions and nothing from the window's conversation. Any script can
     start `ask`, and must not be able to read the desktop through it.

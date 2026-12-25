@@ -12,6 +12,7 @@ sources:
   - frameworks/ai/
   - user-std/tools/Cargo.toml
   - user-std/tools/src/ask.rs
+  - user-std/tools/src/ask/
   - user-std/tools/src/bin/ask.rs
   - user-std/kokoro/Cargo.toml
   - user-std/kokoro/src/
@@ -118,8 +119,9 @@ This prints the text as it comes. A real program filters it first
 - **`To`** says which model. `To::Announced(model)` is for a person who was told the place:
   if the model is at another place by now, or another server or model stands behind the same words,
   `ask` gives `PlaceChanged` and no server gets the question. Give it the very `Model` that the
-  person saw, and not one from a newer list: the `Model` knows which server was meant. You cannot
-  see that in it. `To::Default` and `To::Named("mac")` go wherever the model is.
+  person saw, and not one from a newer list: the `Model` knows which server was meant, by its
+  [mark](#keep-a-conversation-for-a-later-run). `To::Default` and
+  `To::Named("mac")` go wherever the model is.
 - **`Stop`** ends the question from any thread. Make a new one for each question.
 - **`Conversation`** has the program's instructions (`system`), what the person said
   (`user`) and what the model answered (`assistant`).
@@ -240,6 +242,22 @@ give them their question back, for example in the field where they typed it. The
 
 A conversation can have 256 turns and 256 KiB of text (`Conversation::MAX_BYTES`), the
 instructions included. `shorten` keeps the instructions and the last turn.
+
+### Keep a conversation for a later run
+
+A program that ends and goes on later, as `ask -c` does, has no `Model` any more. Keep three things
+with the turns, and compare them with the `Model` that you ask then:
+
+- `name` and `place`, in the words that the person was told;
+- `mark()`, a number that stands for the server and the model behind them.
+
+If one of them is another, say so before you send what was said earlier. The mark changes if an
+administrator changes the entry's address or its `model`, and also when `llmd` was started again. So
+say that it *may* be another server. It tells nothing else about the server. If the entry has no
+`model` and the server runs another one now, the mark stays the same.
+
+The turns are private. [`terminal.rs`](../../../user-std/tools/src/ask/terminal.rs) shows how `ask`
+keeps them in `/tmp`, where other users can make files too.
 
 ## Send windows along
 

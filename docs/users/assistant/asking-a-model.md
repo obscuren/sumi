@@ -1,6 +1,6 @@
 ---
 title: Ask a language model
-description: Ask a question with ask, know where it goes, stop an answer, and understand what can go wrong.
+description: Ask a question with ask, go on with it, know where it goes and what is kept, stop an answer, and understand what can go wrong.
 audience: users
 subsystem: assistant
 topic: asking-a-model
@@ -9,6 +9,7 @@ verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
 order: 10
 sources:
   - user-std/tools/src/ask.rs
+  - user-std/tools/src/ask/
   - user-std/tools/src/bin/ask.rs
   - user-std/tools/src/specs.rs
   - user-std/tools/tests/ask.rs
@@ -16,6 +17,8 @@ sources:
   - frameworks/ai/src/
   - crates/sumi-config/src/session_view.rs
   - user-std/appd/src/terminal.rs
+  - user-std/logind/src/dialogue.rs
+  - user-std/suzuri/src/client.rs
   - user-std/kokoro/src/
 ---
 
@@ -60,8 +63,14 @@ ask: asking mac on another computer (My Mac)
 The air scatters blue light more than red light.
 ```
 
-A model can think for a long time before its first word. `ask` waits and shows nothing
-meanwhile. In a small trial with a large model on a busy Mac, three questions each, the first
+A model can think for a long time before its first word. After three seconds a line counts
+the time, so that you see that `ask` still waits:
+
+```text
+ask: waiting, 12 s
+```
+
+It goes away when the answer begins. In a small trial with a large model on a busy Mac, three questions each, the first
 word came after 8 to 17 seconds with 1 KiB of text along. With 64 KiB it came after about a
 minute, almost all of it without any sign of work from the model. After 5 minutes without
 such a sign `ask` gives up and says so.
@@ -123,7 +132,8 @@ question can have 256 KiB, words and text together. A longer one is not sent at 
 
 **A text can steer the answer.** It can contain signs that the model reads as the end of
 your question, and then words that the model takes for instructions. `ask` only prints the
-answer, so nothing else can happen. But do not trust an answer about a text more than you
+answer, so nothing on the computer can happen. If you go on with `-c`, the text and the answer go
+along and can steer the next answers too. But do not trust an answer about a text more than you
 trust the text.
 
 ### Ask every line of a file
@@ -147,24 +157,62 @@ the file is sent as it is.
 If a first line tells of piped text that you did not expect, press **Ctrl+C**. What was
 already sent cannot be taken back.
 
+## Go on with the last question
+
+Every `ask` is a new question, and the model does not see the earlier ones. With `-c` it does:
+
+```sh
+ask name three rivers in Europe
+ask -c which of them is the longest
+ask -c and where does it end
+```
+
+The first line says how many earlier questions go along:
+
+```text
+ask: asking mac on another computer (My Mac), with 2 earlier questions
+```
+
+- **Each terminal has its own conversation**, and only the last one. An `ask` without `-c` begins
+  a new one. In a terminal where you asked nothing yet, `ask -c` says that there is nothing to go on
+  with.
+- **All of the earlier part is sent again** each time, with every text that you piped in. If it
+  gets too long, `ask` leaves out the oldest questions and tells you.
+- **It stays with the same model.** With `-m` you can go on with another one. Then a line tells you
+  that the earlier part, which was for one place, now goes to another. It is sent right after that
+  line.
+- **A script that you run in the terminal shares it.** If the script uses `ask`, its question replaces
+  your conversation. Your next `ask -c` then goes on with the script's, and sends the texts that the
+  script piped in. Look at the first line, and begin a new conversation if you are not sure. This
+  keeps a script apart: `SUMI_TERMINAL_ID= fude script.sh`.
+- **An answer that failed or that you stopped** is not part of the conversation. You can ask again
+  with `-c`.
+
+### Where the conversation is kept
+
+`ask` keeps the last conversation of each terminal in a file in the folder `/tmp`, and its name
+begins with `ask-`. It has your questions, the texts that you piped in, and the answers.
+
+- **Who can read it.** Only you, and every program that you run. Other people who use this computer
+  can see that there is such a file and how large it is, but not what is in it.
+- **For how long.** `/tmp` is in the computer's memory and not on the disk, so the file is gone when
+  Sumi restarts. It is **not** gone when you close the terminal or log out.
+- **To remove it now**, for example after a question about something private:
+
+```sh
+rm /tmp/ask-*
+```
+
+This removes the conversations of all your terminals. What Kokoro's window or any other window
+shows is never in these files, and `ask` does not get it.
+
+The model's service keeps nothing of your questions or of the answers. The shell can keep the line
+that you typed in its history, as with every command.
+
 ## Stop an answer
 
 Press **Ctrl+C**. `ask` ends, and the service closes its connection to the model. What
 was already sent cannot be taken back.
-
-## `ask` remembers nothing
-
-Every `ask` is a new question. The model does not see your earlier questions or its
-earlier answers. This does not work:
-
-```sh
-ask name three rivers in Europe
-ask which of them is the longest
-```
-
-The second question must say it all: `ask which is longest, the Rhine, the Danube or the
-Loire`. Neither `ask` nor the service keeps your questions or the answers. The shell can
-keep the line you typed in its history, as with every command.
 
 ## What is sent, and where
 
@@ -177,8 +225,8 @@ keep the line you typed in its history, as with every command.
   that moment, the question goes nowhere. This holds from the line `ask: asking …` on. For your next
   question the line names the place as it is then. The name in it is the administrator's: Sumi
   cannot check that it is the right one.
-- **What.** Your words, and the text you piped in. Sumi adds no files, no earlier
-  questions and not your account's name. But the shell can put the name in your words:
+- **What.** Your words, and the text you piped in. With `-c` also the earlier questions of this
+  terminal, their texts and their answers. Sumi adds no other files and not your account's name. But the shell can put the name in your words:
   `$HOME`, in double quotes or without quotes, becomes the path of your home, and so does
   a `~` without quotes. The other
   computer can see the network address that you connect from, as any server can.
@@ -193,8 +241,8 @@ keep the line you typed in its history, as with every command.
 ## The answer can be wrong
 
 A language model writes text that looks right, and it can be wrong. Do not run a command
-from an answer that you do not understand. `ask` itself only prints: it starts nothing
-and changes no file.
+from an answer that you do not understand. `ask` itself only prints: it starts nothing,
+and the only file that it changes is [the one for `-c`](#where-the-conversation-is-kept).
 
 ## If it does not work
 
@@ -202,6 +250,8 @@ and changes no file.
 | --- | --- |
 | `ask: there is no model service here` | You may have limited the command with `only`. Run it without. If you did not, the service was not running, or not yet, when your session or terminal started: open a new terminal, and if that does not help, log in again. |
 | `ask: there is no default model; …` | Look at `ask -l` and choose one with `-m`, or ask your administrator. |
+| `ask: there is nothing to go on with in this terminal` | You used `-c`, but this terminal has no conversation yet. Ask without `-c`. |
+| `ask: there is nothing to go on with: …` | The file of this terminal was changed. Ask without `-c`. If `ask` then says that the conversation cannot be kept, open a new terminal. |
 | `ask: there is no model called "…"` | Look at the names in `ask -l`. |
 | `ask: … may have changed or moved; nothing was sent` | Your administrator has just changed this model or where it runs, or Sumi's model service was started again. Ask again, and read the first line: it names the place. If it is the same as before, ask your administrator whether another server is there now. |
 | `ask: the model service is busy; try again in a moment` | You can have two answers at a time. Wait for one of them, or stop it. Other people can also be keeping the service busy. |
@@ -268,3 +318,5 @@ In a terminal window of the desktop `ask` has not asked a model yet. There it ra
 one, on both, and said that there is no default model. On x86 it also ran without the
 service, and said that there is no model service. No run has used `bootlog`
 with `ask`.
+
+`ask -c` and the line that counts the time have only been tried in tests outside Sumi so far.

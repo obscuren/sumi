@@ -41,6 +41,7 @@
 //! from its start until a session starts (Review Focus 3); nothing after that sets it again.
 
 use sumi_accounts::Zeroizing;
+use sumi_config::session_view::{TERMINAL_ID, terminal_id};
 
 /// The first prompt.
 pub const LOGIN_PROMPT: &str = "sumi login: ";
@@ -102,13 +103,16 @@ impl Account {
     /// The start-up environment of the account's shell, in front on the dialogue's job
     /// `tty_job`: who and where it is, its terminal, and that job's number as `SUMI_TTY_JOB`
     /// (plan 7e ruling L12: the shell edits on that job, and puts it in front again after a
-    /// pipeline; Fude takes it out of what its children get).
+    /// pipeline; Fude takes it out of what its children get). `random` makes the number by which
+    /// the session's programs know this terminal ([`TERMINAL_ID`]); without it there is none.
     pub fn shell_environment(
         &self,
         tty_job: u32,
         zone: &sumi_tz::Rule,
+        random: Option<[u8; 8]>,
     ) -> Vec<(&'static str, String)> {
-        vec![
+        let terminal = random.map(|random| (TERMINAL_ID, terminal_id(random)));
+        let mut environment = vec![
             ("HOME", self.home.clone()),
             ("USER", self.name.clone()),
             ("LOGNAME", self.name.clone()),
@@ -121,7 +125,9 @@ impl Account {
             // The system's time zone (phase 7.6 Task 3, spec §5.3): a rule C programs' `localtime`
             // and the tools read; a user may export another.
             ("TZ", zone.to_string()),
-        ]
+        ];
+        environment.extend(terminal);
+        environment
     }
 }
 
@@ -521,7 +527,7 @@ mod tests {
     /// The sealed system wins over both installation directories.
     #[test]
     fn path_starts_with_system_commands() {
-        let env = account().shell_environment(7, &zone());
+        let env = account().shell_environment(7, &zone(), RANDOM);
         let paths: Vec<&str> = env
             .iter()
             .filter(|(name, _)| *name == "PATH")
@@ -534,7 +540,7 @@ mod tests {
     /// (`/sys/bin/kibi`, a command on `PATH`).
     #[test]
     fn session_environment_names_the_editor() {
-        let env = account().shell_environment(7, &zone());
+        let env = account().shell_environment(7, &zone(), RANDOM);
         let editors: Vec<&str> = env
             .iter()
             .filter(|(name, _)| *name == "EDITOR")
@@ -547,7 +553,7 @@ mod tests {
     /// which the shell is in front as (plan 7e ruling L12): Fude edits on that job.
     #[test]
     fn the_shell_learns_its_job() {
-        let env = account().shell_environment(7, &zone());
+        let env = account().shell_environment(7, &zone(), RANDOM);
         let get = |k: &str| {
             env.iter()
                 .find(|(name, _)| *name == k)
@@ -561,8 +567,14 @@ mod tests {
         assert_eq!(get("TERM"), Some("xterm-256color"));
         assert_eq!(get("COLORTERM"), Some("truecolor"));
         assert_eq!(get("EDITOR"), Some("kibi"));
+        assert_eq!(get("SUMI_TERMINAL_ID"), Some("0102030405060708"));
+        assert_eq!(env.len(), 11, "{env:?}");
+        let env = account().shell_environment(7, &zone(), None);
         assert_eq!(env.len(), 10, "{env:?}");
+        assert!(env.iter().all(|(name, _)| *name != "SUMI_TERMINAL_ID"));
     }
+
+    const RANDOM: Option<[u8; 8]> = Some([1, 2, 3, 4, 5, 6, 7, 8]);
 
     fn zone() -> sumi_tz::Rule {
         sumi_tz::Rule::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap()
@@ -572,14 +584,14 @@ mod tests {
     /// has it (a rule `Rule::parse` reads back), and `UTC0` when there is none.
     #[test]
     fn session_environment_sets_tz() {
-        let env = account().shell_environment(7, &zone());
+        let env = account().shell_environment(7, &zone(), RANDOM);
         let tz: Vec<&str> = env
             .iter()
             .filter(|(name, _)| *name == "TZ")
             .map(|(_, v)| v.as_str())
             .collect();
         assert_eq!(tz, ["CET-1CEST,M3.5.0,M10.5.0/3"]);
-        let env = account().shell_environment(7, &sumi_tz::Rule::UTC);
+        let env = account().shell_environment(7, &sumi_tz::Rule::UTC, RANDOM);
         assert!(env.contains(&("TZ", "UTC0".to_string())), "{env:?}");
     }
 

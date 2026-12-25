@@ -11,6 +11,7 @@ sources:
   - user-std/llmfake/
   - user-std/llmd/src/
   - user-std/tools/src/ask.rs
+  - user-std/tools/src/ask/
   - user-std/tools/tests/ask.rs
   - frameworks/ai/
   - user/testconf/models.toml
@@ -48,6 +49,7 @@ the interface of a real one. It answers by the last thing the user said:
 | `hello` | `Hello from the fake model.` |
 | `pieces` | `één, twee, drie`, sent so that letters of two bytes are cut in the middle |
 | `echo`, also with more text | All the messages it got, one on a line, as `role: text` |
+| `slow` | `At last.`, after 4 s, so that `ask` shows that it waits |
 | `broken` | Half of a JSON object, and then the end |
 | `endless` | The line `more`, ten times a second, until the client leaves |
 | `silent`, also with more text | The line `wait`, and then nothing until the client leaves. The log then has the length of the question, which tells several clients apart. |
@@ -83,6 +85,8 @@ cargo test --locked --offline -p sumi-proto
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p llmd
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p llmfake
 cargo test --locked --offline --manifest-path user-std/Cargo.toml -p tools --test ask
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p tools --lib ask::
+cargo test --locked --offline --manifest-path user-std/Cargo.toml -p logind
 cargo test --locked --offline --manifest-path frameworks/Cargo.toml -p sumi-ai
 cargo test --locked --offline -p xtask net_tools
 ```
@@ -96,14 +100,19 @@ other. The lines of `n54.out` are compared with `LIST` in that file, and the mes
 `n57.out`, `n61.out` and `n62.out` with the sources (`ask_steps_say_what_the_programs_say` in
 `net_tools.rs`).
 
+The tests of `ask` have the waiting line, with a clock of their own, and the file of `ask -c`: its
+rights, links, other users' files, damage, and what is said before an earlier part goes elsewhere. The
+number of a terminal is in those of `logind`.
+
 **What they do not show.** `llmd`'s port loop and its threads (`program.rs`), the
-connection in `sumi-ai` (`platform` in `service.rs`), and the views need Sumi.
+connection in `sumi-ai` (`platform` in `service.rs`), and the views need Sumi. So does the number that Suzuri
+gives its shell for `ask -c`.
 
 ## Guest boots
 
 | Boot | What it checks |
 | --- | --- |
-| `fude-net` | `ask` in Fude, with every question of the table above, the entry without `model`, both entries that are refused, **Ctrl+C**, and `only net`. Then the list with a reason, two answers at once and a refused third, `Stop`, and a model that has moved. |
+| `fude-net` | `ask` in Fude, with every question of the table above, the entry without `model`, both entries that are refused, **Ctrl+C**, and `only net`. Then the list with a reason, two answers at once and a refused third, `Stop`, and a model that has moved. Since 25 December 2026 also a slow answer and `ask -c`; these steps have not run yet. |
 | `graphical` | `ask hello` in a terminal window of the desktop. That disk has no `models.toml`, so `ask` must say that there is no default model. |
 | Every boot of the login image | `llmd` and `llmfake` start, and login works |
 
@@ -123,7 +132,8 @@ with the bad certificate.
 
 **Not covered in any boot:** a system without `llmd` ([tried by hand](#login-without-llmd)), a
 server that resets the connection, a server on the internet, the times of 60 s and 300 s, two
-users at once, what `ask -l` says of a wrong file or default, `ask` itself at a changed place
+users at once, how the line `ask: waiting` looks, `ask -c` in a desktop window, what `ask -l` says of
+a wrong file or default, `ask` itself at a changed place
 (`asktest` asks there), another server behind the same place, and an `llmd` that ends or hangs in the
 middle. The host tests cover the times, the shares, these messages, the other server and a service
 that goes away.
@@ -221,7 +231,7 @@ server. The guest's network was open for this, so it is no permanent check.
 
 The server's own log had `Generation cancelled` in the same second, after 383 and 391 tokens. In
 the third question nothing came for most of the 8 to 10 s: the model was thinking, and `ask`
-does not show that. `llmd` logs whole seconds.
+did not show that yet. `llmd` logs whole seconds.
 
 For a run, keep the transcript, the two revisions if x86 and ARM differ, and the times.
 A result holds for its own revision.

@@ -198,11 +198,13 @@ pub struct Me {
 }
 
 #[cfg(not(target_os = "sumi"))]
-pub use host::{Log, every_process, own_processes, reset_modes, run, since_boot};
+pub use host::{Log, columns, every_process, own_processes, reset_modes, run, since_boot};
 #[cfg(target_os = "sumi")]
 use sumi::Accounts;
 #[cfg(target_os = "sumi")]
-pub use sumi::{Log, every_process, own_processes, reset_modes, run, since_boot, wait_forwarding};
+pub use sumi::{
+    Log, columns, every_process, own_processes, reset_modes, run, since_boot, wait_forwarding,
+};
 
 /// Why `ps -a` lists nothing: the line to say after `ps: `, and the exit status (2 refused:
 /// the policy, a wrong password, the box cancelled; 3 anything else).
@@ -279,6 +281,11 @@ mod host {
     /// The time since boot: not read on the Mac.
     #[must_use]
     pub fn since_boot() -> Option<Duration> {
+        None
+    }
+
+    /// The terminal's columns: nothing here needs the Mac's.
+    pub fn columns() -> Option<usize> {
         None
     }
 
@@ -535,6 +542,12 @@ mod sumi {
     #[must_use]
     pub fn since_boot() -> Option<Duration> {
         Some(Duration::from_nanos(sumi_rt::clock_get()))
+    }
+
+    /// The columns of this program's terminal, if it has one that tells them.
+    pub fn columns() -> Option<usize> {
+        let size = std::os::sumi::terminal::current()?.size().ok()?;
+        Some(usize::from(size.cols))
     }
 
     /// Puts the job connection (`tty`) back to cooked modes (`SET_MODES`: lines, with echo,

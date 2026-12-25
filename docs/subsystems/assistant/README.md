@@ -14,9 +14,10 @@ model runs on a server, and an administrator says which servers may be asked.
 - **`sumi-ai`** is the framework that Kokoro and `ask` share. It has the client
   of `/svc/llm`, and a stand-in for tests. It is private to this repository.
 - **`ask`** is Kokoro's command line tool. It asks one question and prints the answer. It
-  sees only the words and what is piped in, does nothing on the computer, and remembers
-  nothing between questions. So a piped text that steers the model can change the answer, and
-  nothing else.
+  sees only the words and what is piped in, and does nothing on the computer. For `ask -c` it keeps
+  [the last conversation of each terminal](../../reference/assistant/ask-command.md#the-last-conversation)
+  in a private file in `/tmp`, and sends it along only with `-c`. So a piped text that steers the model
+  can change the answer, and with `-c` the later answers of that conversation, and nothing else.
 - **`llmfake`** is a server with set answers, for checks. **`asktest`** asks it what `ask`
   cannot: it stops an answer from another thread, and asks at a place that has changed. Both are
   only in test images.
