@@ -640,6 +640,7 @@ impl Client {
         &mut self,
         h: Header,
         msg: &[u8],
+        desk: &mut Desk,
         l: &AttachedDesktop,
         seat: &SeatState,
         supplied: Option<(Owned, Owned)>,
@@ -721,6 +722,7 @@ impl Client {
                     self.panel_click_until = 0;
                 }
                 endpoint = Some(child.install(g, req.title, seat)?);
+                desk.child_made(id, req.y);
                 self.sequence = seq;
                 self.child = Some(child);
                 wire(|b| ChildCreated { surface: id }.encode(b))?
@@ -812,13 +814,13 @@ impl Client {
             }
         } else if session {
             let result = if given.is_empty() {
-                self.bootstrap(h, msg, l, seat, None)
+                self.bootstrap(h, msg, desk, l, seat, None)
             } else if given.len() == 2
                 && h.ordinal == CreateChild::OP
                 && self.component == Some(Component::Panel)
             {
                 let partner = given.pop().unwrap();
-                self.bootstrap(h, msg, l, seat, Some((given.pop().unwrap(), partner)))
+                self.bootstrap(h, msg, desk, l, seat, Some((given.pop().unwrap(), partner)))
             } else {
                 Err(BAD_MESSAGE)
             };
@@ -1351,7 +1353,12 @@ impl Client {
         let Some(s) = self.live.as_mut().filter(|s| s.mapped && !s.closing) else {
             return Ok(());
         };
-        if let Some(g) = desk.placements.remove(&self.id) {
+        if desk.take_dismissed(self.id) {
+            let _ = sumi_rt::debug_write(self.log, "surface dismissed");
+            s.dismissed = true;
+            return Err(Error::PeerClosed);
+        }
+        if let Some(g) = desk.placement(self.id) {
             if let Some(profile) = self.component {
                 crate::budget::check(profile, g).map_err(|_| Error::Invalid)?;
             }
@@ -1458,16 +1465,14 @@ impl Client {
                 }
             }
         }
+        let shape = std::mem::take(&mut s.shape).then_some(s.state.geometry);
         if !s.closing && s.mapped {
-            if let Some(g) = desk.placements.remove(&self.id) {
+            if let Some(g) = desk.placement_with(self.id, shape) {
                 s.configure(g)?;
             }
             if desk.close_requests.remove(&self.id) {
                 s.event(|b| CloseRequested {}.encode(b))?;
             }
-        }
-        if std::mem::take(&mut s.shape) && s.mapped {
-            desk.apply_shape(s.state.id, s.state.geometry);
         }
         // A successful retry may unblock an owed reset or redraw. Queue it
         // in this turn, even if the device will send no further input.

@@ -4,15 +4,18 @@
 use super::*;
 use crate::{
     menu::{self, Menu},
-    policy::{Bounds, Output},
+    policy::{Bounds, Output, Room},
     state::Geometry,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use sumi_proto::{
     input::KEY,
     screen::{ScreenInput, mods},
     window::{FULLSCREEN, MAXIMIZED, NORMAL, SNAP_LEFT, SNAP_RIGHT},
 };
 mod manage;
+mod room;
+use room::{bounds, framed, output_of};
 pub(super) enum Command {
     Place(u8),
     FrameMenu,
@@ -27,7 +30,15 @@ struct Entry {
     desktop: u8,
     minimized: bool,
     prior: u8,
+    /// Its place in the full desktop, also while there is room at the top. If
+    /// the person moved it since, `Spaces::settle` brings this up to date.
     normal: Geometry,
+    /// What `windowd` last showed for it, and in which room. Only a layer that
+    /// differs from this was changed by the person.
+    shown: Geometry,
+    room: Room,
+    /// How far an edge of the desktop pushed a dialog up from its place below its window.
+    pushed: i32,
     parked: Option<Layer>,
 }
 pub(super) struct Spaces {
@@ -36,7 +47,17 @@ pub(super) struct Spaces {
     // Least recent at the front. Each surface occurs exactly once.
     history: Vec<Entry>,
     consumed: [u64; 4],
-    bottom: u32,
+    pub room: Room,
+    /// The room at the top that was asked for. There can be less.
+    wish: u32,
+    /// Counts the times that windows had to move for a room.
+    changes: u32,
+    /// Children without a picture: how far below their parent, and at which count.
+    made: BTreeMap<u64, (u32, u32)>,
+    /// Windows with a new place that their client does not know yet.
+    pub moved: BTreeSet<u64>,
+    /// Pop-ups and tooltips that have to go.
+    pub dismissed: BTreeSet<u64>,
     /// A command picked a window or a desktop.
     pub picked: bool,
     /// A menu, or Escape in a popup, sent this surface away.
@@ -46,7 +67,12 @@ impl Default for Spaces {
     fn default() -> Self {
         Self {
             current: 1,
-            bottom: 0,
+            room: Room::default(),
+            wish: 0,
+            changes: 0,
+            made: BTreeMap::new(),
+            moved: BTreeSet::new(),
+            dismissed: BTreeSet::new(),
             count: 4,
             history: Vec::new(),
             consumed: [0; 4],
@@ -93,8 +119,11 @@ impl Spaces {
     }
     pub fn forget(&mut self, id: u64) {
         self.history.retain(|w| w.id != id);
+        self.made.remove(&id);
+        self.moved.remove(&id);
+        self.dismissed.remove(&id);
     }
-    pub fn mapped(&mut self, layer: Layer, scene: &mut Scene) -> Result<bool, Status> {
+    pub fn mapped(&mut self, mut layer: Layer, scene: &mut Scene) -> Result<bool, Status> {
         let id = layer.image.surface;
         if matches!(
             layer.image.geometry.role,
@@ -106,9 +135,19 @@ impl Spaces {
         {
             return Err(sumi_proto::BUSY);
         }
-        if let Some(w) = self.history.iter_mut().find(|w| w.id == id) {
-            if w.parked.is_some() {
-                w.parked = Some(layer);
+        if let Some(i) = self.position(id) {
+            // A picture never moves a window: it can be older than the place.
+            // The renderer cuts it or fills what is left.
+            if let Some(old) = self.layer(scene, id)
+                && layer.image.geometry.role == 0
+            {
+                let g = std::mem::replace(&mut layer.image.geometry, old.image.geometry);
+                if (g.bare, g.mask) != (old.image.geometry.bare, old.image.geometry.mask) {
+                    self.reshape(&mut layer, g);
+                }
+            }
+            if self.history[i].parked.is_some() {
+                self.history[i].parked = Some(layer);
                 return Ok(false);
             }
             return scene.layers.set(layer);
@@ -124,15 +163,24 @@ impl Spaces {
         {
             return Err(BAD_MESSAGE);
         }
-        scene.layers.set(layer)?;
-        self.history.push(Entry {
+        let g = layer.image.geometry;
+        let mut entry = Entry {
             id,
             desktop: self.current,
             minimized: false,
             prior: NORMAL,
-            normal: layer.image.geometry,
+            normal: g,
+            shown: g,
+            // None yet: the next `show` gives it its place in the room.
+            room: Room::default(),
+            pushed: 0,
             parked: None,
-        });
+        };
+        if g.relative.is_some() {
+            self.first_place(&mut entry, &mut layer, scene);
+        }
+        scene.layers.set(layer)?;
+        self.history.push(entry);
         Ok(true)
     }
     pub fn touch(&mut self, id: u64) {
@@ -165,6 +213,7 @@ impl Spaces {
             }
         }
         s.focused = s.layers.top().is_some();
+        self.show(s);
     }
     fn move_family(&mut self, front: Option<u64>, desktop: u8) {
         for w in &mut self.history {
@@ -218,13 +267,13 @@ impl Spaces {
         }
     }
     /// Whether this window can go to another place on this screen.
-    fn places(g: &Geometry, l: &AttachedDesktop) -> bool {
-        g.policy && (168..=1920).contains(&l.width) && (132..=1200).contains(&l.height)
+    fn places(g: &Geometry, (w, h): (u32, u32)) -> bool {
+        g.policy && (168..=1920).contains(&w) && (132..=1200).contains(&h)
     }
     /// The menu of a window, with a row for all that changes something now.
     fn menu(&self, layer: &Layer, l: &AttachedDesktop, anchor: Option<(u32, u32)>) -> Menu {
         let g = &layer.image.geometry;
-        let other = |mode| Self::places(g, l) && g.mode != mode;
+        let other = |mode| Self::places(g, (l.width, l.height)) && g.mode != mode;
         let offered = |key| match key {
             menu::RESTORE => other(NORMAL),
             menu::MAXIMISE => other(MAXIMIZED),
@@ -233,20 +282,21 @@ impl Spaces {
             _ => true,
         };
         let id = layer.image.surface;
-        Menu::new(id, l, self.bottom, anchor, offered)
+        Menu::new(id, l, self.room.bottom, anchor, offered)
     }
     fn place(&mut self, layer: &mut Layer, l: &AttachedDesktop, mode: u8) -> Option<Geometry> {
-        let g = &mut layer.image.geometry;
-        if !Self::places(g, l) || (matches!(mode, SNAP_LEFT | SNAP_RIGHT) && l.width < 336) {
+        let g = layer.image.geometry;
+        let output = (l.width, l.height);
+        if !Self::places(&g, output) || (matches!(mode, SNAP_LEFT | SNAP_RIGHT) && l.width < 336) {
             return None;
         }
-        let w = self
-            .history
-            .iter_mut()
-            .find(|w| w.id == layer.image.surface)?;
-        if g.mode == NORMAL {
-            w.normal = *g;
-        }
+        let room = Room {
+            output,
+            ..self.room
+        };
+        let i = self.position(layer.image.surface)?;
+        self.settle(i, g, None);
+        let w = &mut self.history[i];
         let mode = if mode == FULLSCREEN {
             if g.mode == FULLSCREEN {
                 w.prior
@@ -257,40 +307,18 @@ impl Spaces {
         } else {
             mode
         };
-        let o = Output {
-            id: 1,
-            bounds: Bounds {
-                x: 0,
-                y: 0,
-                w: l.width,
-                h: l.height,
-            },
-            scale: 1,
-            insets: [0, 0, 0, self.bottom],
-        };
-        let n = w.normal.outer();
-        let b = o.place(
-            Bounds {
-                x: n.x as i32,
-                y: n.y as i32,
-                w: n.w,
-                h: n.h,
-            },
-            mode,
-        );
-        let (x, y) = if mode == FULLSCREEN || g.bare {
-            (0, 0)
-        } else {
-            (4, 28)
-        };
-        g.content = sumi_proto::screen::Rect {
-            x: b.x as u32 + x,
-            y: b.y as u32 + y,
-            w: b.w - 2 * x,
-            h: b.h - y - x,
-        };
-        g.mode = mode;
-        Some(*g)
+        if mode == NORMAL {
+            w.normal = framed(
+                g,
+                output_of(room, 0).place(bounds(&w.normal), NORMAL),
+                NORMAL,
+            );
+        }
+        let (g, _) = self.fit(&self.history[i], room, Geometry { mode, ..g }, None);
+        let w = &mut self.history[i];
+        (w.shown, w.room) = (g, room);
+        layer.image.geometry = g;
+        Some(g)
     }
     pub(super) fn consume(&mut self, code: u16) {
         self.consumed[code as usize / 64] |= 1u64 << (code % 64);
@@ -637,8 +665,8 @@ impl Desk {
                 .find(|l| l.image.surface == id)
         })?;
         let g = layer.image.geometry;
-        let n = if g.mode == NORMAL { g } else { e.normal };
-        let r = n.outer();
+        // Never what is shown while there is room at the top.
+        let r = self.spaces.full(e, g, None).outer();
         Some(crate::restore::Saved {
             output: 1,
             normal: Bounds {
@@ -692,7 +720,7 @@ impl Desk {
             return;
         }
         let base = g.outer();
-        let bottom = l.height.saturating_sub(self.spaces.bottom);
+        let bottom = l.height.saturating_sub(self.spaces.room.bottom);
         let y = base.y.min(bottom.saturating_sub(base.h));
         g.content.y = y + 28;
         let Some(scene) = self.scene.as_ref() else {
@@ -704,10 +732,11 @@ impl Desk {
             if nx + base.w > l.width || ny + base.h > bottom {
                 break;
             }
+            // In the numbers of the full desktop, as those of the new window are.
             if !scene.layers.iter().any(|w| {
                 let other = w.image.geometry;
-                let b = other.outer();
-                other.role == 0 && other.relative.is_none() && b.x == nx && b.y == ny
+                let b = self.spaces.full_place(w, l);
+                other.role == 0 && other.relative.is_none() && (b.x, b.y) == (nx as i32, ny as i32)
             }) {
                 g.content.x = nx + 4;
                 g.content.y = ny + 28;

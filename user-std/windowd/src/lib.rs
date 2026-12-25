@@ -166,8 +166,45 @@ impl Desk {
                 .flatten()
                 .find(|l| l.image.surface == id)
         {
-            l.image.geometry = g;
+            self.spaces.reshape(l, g);
+        } else {
+            self.spaces.reshape_parked(id, g);
         }
+    }
+    /// The same as `placement`, after a `shape` that the client was told is
+    /// accepted. The placement replaces the client's copy, so the shape has to
+    /// be in it.
+    pub fn placement_with(
+        &mut self,
+        id: u64,
+        shape: Option<state::Geometry>,
+    ) -> Option<state::Geometry> {
+        if let Some(g) = shape {
+            self.apply_shape(id, g);
+        }
+        self.placement(id)
+    }
+    /// The place that `windowd` gave this window since its client last asked,
+    /// if there is one. The client's copy follows the layer and decides nothing.
+    pub fn placement(&mut self, id: u64) -> Option<state::Geometry> {
+        let asked = self.placements.remove(&id);
+        let moved = self.spaces.moved.remove(&id);
+        if asked.is_none() && !moved {
+            return None;
+        }
+        self.scene
+            .as_ref()
+            .and_then(|s| self.spaces.layer(s, id))
+            .map(|l| l.image.geometry)
+            .or(asked)
+    }
+    /// Whether this pop-up or tooltip has to go, because the windows moved.
+    pub fn take_dismissed(&mut self, id: u64) -> bool {
+        self.spaces.dismissed.remove(&id)
+    }
+    /// A client got the place for a child `below` the content of its parent.
+    pub fn child_made(&mut self, id: u64, below: u32) {
+        self.spaces.child_made(id, below);
     }
     pub fn remove(&mut self) {
         if let Some(id) = self.front() {
@@ -314,7 +351,7 @@ impl Desk {
                 scene.focused = true;
             }
             if empty && g.takes_keys() && g.relative.is_none() && g.role == 0 {
-                let r = image.geometry.outer();
+                let r = self.spaces.coming(image.surface, g).outer();
                 scene.x = r.x + r.w / 2;
                 scene.y = r.y + 12;
             }
@@ -707,13 +744,16 @@ impl Desk {
             if routes.last().is_none_or(|(last, _)| *last != id) {
                 routes.push((id, Routing::default()))
             }
-            if let Some(command) =
-                self.grab
-                    .route(scene, layout, e, &mut routes.last_mut().unwrap().1)
-                && self
-                    .presented
-                    .as_ref()
-                    .is_some_and(|shown| shown.layers.visible(id))
+            if let Some(command) = self.grab.route(
+                scene,
+                layout,
+                self.spaces.room,
+                e,
+                &mut routes.last_mut().unwrap().1,
+            ) && self
+                .presented
+                .as_ref()
+                .is_some_and(|shown| shown.layers.visible(id))
             {
                 self.spaces
                     .apply(scene, layout, command, None, &mut self.grab, &mut routes);

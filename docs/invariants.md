@@ -1111,6 +1111,48 @@ for Sumi), `a_window_closed_before_it_is_seen_gets_no_waiting_keys`,
 `two_children_can_progress_while_a_full_root_is_copying`,
 `consoles_fit_the_memory`, and the F6 extension and policy boots.
 
+**D7t. A window's place is that of the full desktop, and room at the top is borrowed.**
+`windowd` can keep room at the top of the desktop (`Desk::reserve_top`). It asks for a
+height and gets as much of it as leaves the windows 205 pixels above the bar. For that time
+the windows on the desktop in front are shown lower and further down. They are resized, not
+scaled, and keep their left edge and their width. No frame gets lower than 132 pixels,
+unless it was lower before. The bar stays where it is.
+
+- **The place is kept, not calculated back.** Of each window `windowd` keeps the place in the
+  full desktop, what it last showed, and in which room. What is shown is always computed from
+  the place. So rounding never adds up, and a window that nobody touched gets the same numbers
+  back, whatever came in between: another desktop, minimised, maximised or snapped, another
+  height, a restarted bar.
+- **What the person did is kept.** A window that is not where `windowd` showed it was moved or
+  resized. Only the edges that changed are taken over, in proportion. The top of the room is
+  the top of the desktop, and the bar stays the bar. A drag of a window that `windowd` may
+  resize stops at both.
+- **Records do not know the room.** What `appd` saves is the place in the full desktop, and a
+  restored or new window counts as asked for in the full desktop.
+- **Pictures move nothing.** A window's picture can come late and in the old size. It changes
+  the content and the outline, never the place. A tray, a bar and a launcher still get theirs
+  from their own requests.
+- **Dialogs and pop-ups.** A dialog keeps its size and its distance to its window. Pop-ups and
+  tooltips are dismissed when the room changes.
+- **Not in it.** A fullscreen window, a window that `windowd` may not resize, and windows that
+  are minimised or on another desktop. Those last ones get their new size when they come to the
+  front.
+
+*Why:* Many small corrections would leave each window a little off after a day. A window that
+came back wrong would look like a window that the person had moved.
+
+*Where:* `Room` in `user-std/windowd/src/policy.rs`; `user-std/windowd/src/spaces/room.rs`;
+`reserve_top` and `make_room` in `spaces/manage.rs`; `Grab::route` in `interaction.rs`.
+
+*Checked by:* windowd's host tests in `tests/room.rs` and `policy/tests.rs`, among them
+`ten_openings_change_nothing`, `a_walk_with_room_ends_like_the_same_walk_without`,
+`a_walk_with_moves_keeps_what_was_not_touched`, `the_bar_restarts_meanwhile`,
+`a_late_picture_moves_nothing`, `saved_places_are_those_of_the_full_desktop` and
+`without_room_all_is_as_it_was`. The lines in `client.rs` that tell a client are built only
+for Sumi, and no test runs them. Nothing asks for room yet, and no boot has shown it.
+
+*Status:* tested on the host.
+
 **D7f. A bundle name alone conveys no launch or file authority.**
 The isolated Phase 9.5 broker launches a frozen static executable in a
 separate stamped job. A remembered right binds user, installation, code

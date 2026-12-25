@@ -8,6 +8,7 @@ mod listing;
 mod manage;
 mod observe;
 mod plane;
+mod room;
 mod scanout;
 mod spaces;
 fn batch(epoch: u64, events: &[(u16, u16, i32)]) -> SeatInput {
@@ -692,6 +693,7 @@ mod application {
                     commit: u64::from(i + 1),
                     geometry: g,
                 };
+                d.apply_shape(image.surface, image.geometry);
                 d.publish(&l, image, "Frame", vec![0xabc000 + i; 16000])
                     .unwrap();
             }

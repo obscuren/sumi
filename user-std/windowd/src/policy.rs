@@ -82,6 +82,111 @@ impl Output {
         }
     }
 }
+/// Neither a window nor `Room::shrink` makes a frame lower than this.
+const LOWEST: u32 = 132;
+/// What windows do not get of the screen. The bottom belongs to the bar. The
+/// top is lent for a time: windows in it are shown smaller, and a window's own
+/// place stays that of the full desktop. All bounds are those of the frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Room {
+    pub output: (u32, u32),
+    pub top: u32,
+    pub bottom: u32,
+}
+impl Room {
+    /// The desktop never gets lower than this for room at the top.
+    pub const DESKTOP: u32 = 205;
+    /// As much of `wish` as the desktop can spare.
+    pub fn new(output: (u32, u32), wish: u32, bottom: u32) -> Self {
+        let spare = output
+            .1
+            .saturating_sub(bottom)
+            .saturating_sub(Self::DESKTOP);
+        Self {
+            output,
+            top: wish.min(spare),
+            bottom,
+        }
+    }
+    /// The top and the lower edge, if there is room at the top.
+    fn edges(self) -> Option<(i64, i64)> {
+        let end = self.output.1.saturating_sub(self.bottom);
+        (self.top != 0 && self.top < end).then_some((self.top.into(), end.into()))
+    }
+    /// A normal window as it is shown in this room.
+    pub fn shrink(self, full: Bounds) -> Bounds {
+        let Some((top, end)) = self.edges() else {
+            return full;
+        };
+        let left = end - top;
+        let least = full.h.min(LOWEST);
+        let h = divide(i64::from(full.h) * left, end)
+            .max(least.into())
+            .min(left);
+        let y = top + divide(i64::from(full.y) * left, end);
+        Bounds {
+            y: y.min(end - h).max(top) as i32,
+            h: h as u32,
+            ..full
+        }
+    }
+    /// The place in the full desktop of a window that was shown as `shown`
+    /// for `full`, and that the person left at `now`. What they did not touch
+    /// keeps its number.
+    pub fn grow(self, full: Bounds, shown: Bounds, now: Bounds) -> Bounds {
+        let Some((top, end)) = self.edges() else {
+            return now;
+        };
+        let edges = |b: Bounds| (i64::from(b.y), i64::from(b.y) + i64::from(b.h));
+        let ((up, low), (from_up, from_low), (to_up, to_low)) =
+            (edges(now), edges(shown), edges(full));
+        let (y, h) = if now.h == shown.h {
+            // The lowest place stays the lowest, whatever the two heights are.
+            let lowest = (end - i64::from(shown.h), end - i64::from(full.h));
+            (
+                along(up, [(top, 0), (from_up, to_up), lowest]),
+                full.h.into(),
+            )
+        } else {
+            let edge = |at, from, to| along(at, [(top, 0), (from, to), (end, end)]);
+            let (mut a, mut b) = (edge(up, from_up, to_up), edge(low, from_low, to_low));
+            let least = i64::from(now.h.min(LOWEST));
+            if b - a < least {
+                if low == from_low {
+                    a = b - least;
+                } else {
+                    b = a + least;
+                }
+            }
+            (a, b - a)
+        };
+        let h = h.min(end);
+        Bounds {
+            y: y.clamp(0, end - h) as i32,
+            h: h as u32,
+            ..now
+        }
+    }
+}
+/// To the nearest whole number. `by` is above 0.
+fn divide(n: i64, by: i64) -> i64 {
+    (2 * n + by).div_euclid(2 * by)
+}
+/// Straight lines through three points, each `(from, to)`, in the order of `from`.
+fn along(at: i64, [first, middle, last]: [(i64, i64); 3]) -> i64 {
+    if at == middle.0 {
+        return middle.1;
+    }
+    let (a, b, end) = if at < middle.0 {
+        (first, middle, first)
+    } else {
+        (middle, last, last)
+    };
+    if a.0 >= b.0 {
+        return end.1;
+    }
+    a.1 + divide((at - a.0) * (b.1 - a.1), b.0 - a.0)
+}
 #[derive(Debug)]
 pub struct Layout<'a> {
     primary: u64,

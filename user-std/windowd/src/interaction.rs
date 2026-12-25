@@ -1,6 +1,7 @@
 //! Resolve hits at each event's position. A drag remembers the press
 //! geometry, so reversing at a screen edge never changes the grab offset.
 use crate::{
+    policy::Room,
     render::Scene,
     spaces::Command,
     state::{Geometry, Hit},
@@ -67,6 +68,7 @@ impl Grab {
         &mut self,
         scene: &mut Scene,
         layout: &AttachedDesktop,
+        room: Room,
         e: &ScreenInput,
         out: &mut Routing,
     ) -> Option<Command> {
@@ -196,11 +198,20 @@ impl Grab {
                             0
                         })
                     };
+                    // Not into the room at the top. What is there already may stay.
+                    let least_y = (room.top + my).min(r.y);
+                    // Dialogs and windows that keep their own size may lie under the bar.
+                    let bar = if start.policy && start.relative.is_none() {
+                        room.bottom
+                    } else {
+                        0
+                    };
+                    let end = layout.height.saturating_sub(bar + mx);
                     let c = &mut g.content;
                     match part {
                         Hit::Title => {
                             c.x = shift(r.x, x, px, mx, layout.width - r.w - mx);
-                            c.y = shift(r.y, y, py, my, layout.height - r.h - mx);
+                            c.y = shift(r.y, y, py, least_y, end.saturating_sub(r.h).max(least_y));
                         }
                         Hit::Border | Hit::SuperResize => {
                             // Pick axes at press time. Corners extend 12 px along
@@ -214,10 +225,16 @@ impl Grab {
                                 c.w = shift(r.w, x, px, 160, maxw.min(layout.width - r.x - mx));
                             }
                             if !free && py < outer.y + 12 {
-                                c.h = shift(r.h, py, y, 100, maxh.min(r.y + r.h - my));
+                                c.h = shift(r.h, py, y, 100, maxh.min(r.y + r.h - least_y));
                                 c.y = r.y + r.h - c.h;
                             } else if free || py + 12 >= outer.y + outer.h {
-                                c.h = shift(r.h, y, py, 100, maxh.min(layout.height - r.y - mx));
+                                c.h = shift(
+                                    r.h,
+                                    y,
+                                    py,
+                                    100,
+                                    maxh.min(end.saturating_sub(r.y)).max(100),
+                                );
                             }
                         }
                         _ => return None,

@@ -1,7 +1,7 @@
 //! Management operates on session-local window IDs. No operation accepts
 //! a process ID or a job, including a request for polite close.
 use super::*;
-use crate::observe::Grants;
+use crate::{observe::Grants, policy::Room};
 use sumi_proto::{BUSY, UNAVAILABLE, window::desktop::*};
 impl Desk {
     /// Only windowd's private admission connection selects this surface.
@@ -123,11 +123,15 @@ impl Desk {
                     if q.w < 160 + 2 * x
                         || q.h < 100 + x + y
                         || q.x + q.w > l.width
-                        || q.y + q.h > l.height - ws.bottom
+                        || q.y < ws.room.top
+                        || q.y + q.h > l.height - ws.room.bottom
                     {
                         return Err(BAD_MESSAGE);
                     }
-                    g.mode = NORMAL;
+                    // The request changes the place that the window has then.
+                    if g.mode != NORMAL {
+                        g = ws.place(layer, l, NORMAL).ok_or(UNAVAILABLE)?;
+                    }
                     g.content = sumi_proto::screen::Rect {
                         x: q.x + x,
                         y: q.y + y,
@@ -135,7 +139,6 @@ impl Desk {
                         h: q.h - x - y,
                     };
                     layer.image.geometry = g;
-                    ws.history.iter_mut().find(|w| w.id == id).unwrap().normal = g;
                 } else if g.mode != q.value {
                     g = ws.place(layer, l, q.value).ok_or(UNAVAILABLE)?;
                 }
@@ -200,7 +203,7 @@ impl Desk {
                 c.h = l.height;
             }
             PANEL if q.x == 0 && (16..=96).contains(&q.y) && l.height >= 132 + q.y => {
-                if self.spaces.bottom != 0 && g.role != PANEL {
+                if self.spaces.room.bottom != 0 && g.role != PANEL {
                     return Err(BUSY);
                 }
                 c.x = 0;
@@ -238,20 +241,35 @@ impl Desk {
             .iter()
             .find(|w| w.image.geometry.role == PANEL)
             .map_or(0, |w| w.image.geometry.content.h);
-        self.spaces.bottom = bottom;
-        for w in s.layers.slots.iter_mut().flatten() {
-            let g = w.image.geometry;
-            if g.role != 0 || g.relative.is_some() || !g.policy || g.mode == FULLSCREEN {
-                continue;
+        self.make_room(l, bottom);
+    }
+    /// Takes room at the top for something that is no window. The windows get
+    /// a smaller desktop until this is called with 0, and then their own places
+    /// again. Answers with what there is: the desktop keeps `Room::DESKTOP`. It
+    /// can change when the bar comes or goes, see `top`.
+    pub fn reserve_top(&mut self, l: &AttachedDesktop, height: u32) -> u32 {
+        self.spaces.wish = height;
+        self.make_room(l, self.spaces.room.bottom);
+        self.top()
+    }
+    /// The room that is taken at the top.
+    pub fn top(&self) -> u32 {
+        self.spaces.room.top
+    }
+    fn make_room(&mut self, l: &AttachedDesktop, bottom: u32) {
+        let ws = &mut self.spaces;
+        let new = Room::new((l.width, l.height), ws.wish, bottom);
+        let old = std::mem::replace(&mut ws.room, new);
+        if old.top != new.top || new.top != 0 && old.bottom != new.bottom {
+            // A drag counts from the place that the window had. The bar alone
+            // ends none.
+            if matches!(self.grab, Grab::Frame { .. }) {
+                self.grab = Grab::None;
             }
-            if g.mode == NORMAL && g.outer().y + g.outer().h <= l.height - bottom {
-                continue;
-            }
-            if let Some(new) = self.spaces.place(w, l, g.mode)
-                && g != new
-            {
-                self.placements.insert(w.image.surface, new);
-            }
+            ws.dismiss_popups();
+        }
+        if let Some(s) = self.scene.as_mut() {
+            ws.show(s);
         }
     }
 }

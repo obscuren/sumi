@@ -167,6 +167,8 @@ fn show(d: &mut Desk, l: &AttachedDesktop, surface: u64, x: u32) {
         commit: 1,
         geometry,
     };
+    // A picture does not move a window that is there already.
+    d.apply_shape(surface, geometry);
     d.publish(l, image, "Title", vec![0; 160 * 120]).unwrap();
 }
 /// A drag over 11 or over 9 itself. The button is down.

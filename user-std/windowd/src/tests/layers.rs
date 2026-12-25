@@ -182,14 +182,10 @@ fn seeded_stacking_damage_matches_full_with_padding() {
                 );
             }
             _ => {
-                d.publish_format(
-                    &l,
-                    layer(id, tick, (seed >> 4) % 220, (seed >> 16) % 102),
-                    "Test",
-                    vec![seed; 16000],
-                    seed & 0x800 != 0,
-                )
-                .unwrap();
+                let image = layer(id, tick, (seed >> 4) % 220, (seed >> 16) % 102);
+                d.apply_shape(id, image.geometry);
+                d.publish_format(&l, image, "Test", vec![seed; 16000], seed & 0x800 != 0)
+                    .unwrap();
             }
         }
         if let Some(frame) = d.paint(&l, &mut pixels).unwrap() {
@@ -226,6 +222,7 @@ fn adjacent_opaque_windows_can_cover_a_client_together() {
     paint(2, 0);
     paint(3, 168);
     assert!(!d.visible(1));
+    d.apply_shape(3, layer(3, 2, 169, 0).geometry);
     d.publish(&l, layer(3, 2, 169, 0), "slit", vec![0; 16000])
         .unwrap();
     assert!(d.visible(1));
