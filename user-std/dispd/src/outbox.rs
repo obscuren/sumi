@@ -6,11 +6,11 @@
 //! cannot:
 //!
 //! - **`Input` waits**, in order, at most [`crate::room::ROOM`] events for a connection. One
-//!   more, and all that waits is lost: `deliver` returns [`Delivered::Lost`], and the program
-//!   tells the state, which lets no key press go there until there was a pause (D7v). What
-//!   this pass still brings for the connection is from before the state knew, so it goes too.
+//!   more, and all that waits is lost: [`Outbox::carry_out`] tells the state, which lets no key
+//!   press go there until there was a pause (D7v). What this pass still brings for the
+//!   connection is from before the state knew, so it goes too.
 //! - **A `Front` or `Back` that cannot be written empties the room** as well, and
-//!   [`Outbox::empty`] does it for a borrower, whose `Lost` goes another way. If a key was
+//!   [`Action::EmptyRoom`] does it for a borrower, whose `Lost` goes another way. If a key was
 //!   among what is thrown away, this is a loss like the one above: the person may be back in a
 //!   moment, and Return must not run a line without its middle. If not, nothing is missing.
 //! - **But a key's release is never lost** (the final fix wave, ruled (c)). The releases in
@@ -45,7 +45,7 @@ use sumi_proto::input::KEY;
 use sumi_proto::screen::{MAX_INPUTS, ScreenInput};
 
 use crate::room::Waiting;
-use crate::state::{Event, HELD_MAX};
+use crate::state::{Action, Event, HELD_MAX, State};
 
 /// Why a write to a screen failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +59,7 @@ pub enum Unsent {
 
 /// What [`Outbox::deliver`] did with an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Delivered {
+enum Delivered {
     /// Written.
     Sent,
     /// Kept, owed until a retry writes it.
@@ -127,9 +127,28 @@ pub struct Outbox {
 }
 
 impl Outbox {
+    /// Does `action` if it is about what a screen is sent, and tells `state` if that lost input. Any
+    /// other action comes back, for the caller to do.
+    pub fn carry_out(
+        &mut self,
+        state: &mut State,
+        action: Action,
+        send: &mut dyn FnMut(u64, &Event) -> Result<(), Unsent>,
+    ) -> Option<Action> {
+        let (conn, done) = match action {
+            Action::Send { conn, event } => (conn, self.deliver(conn, event, send)),
+            Action::EmptyRoom { conn } => (conn, self.empty(conn)),
+            other => return Some(other),
+        };
+        if done == Delivered::Lost {
+            state.input_dropped(conn);
+        }
+        None
+    }
+
     /// Delivers `event` to `conn` through `send`, or keeps it owed, or drops it (see the
     /// module docs). What `conn` is owed already is written first.
-    pub fn deliver(
+    fn deliver(
         &mut self,
         conn: u64,
         event: Event,
@@ -189,7 +208,7 @@ impl Outbox {
 
     /// The person went away from the screen that `conn` takes `Input` for, and what waits is
     /// thrown away (see the module docs).
-    pub fn empty(&mut self, conn: u64) -> Delivered {
+    fn empty(&mut self, conn: u64) -> Delivered {
         match self.owed.get_mut(&conn) {
             Some(owed) => owed.empty_room(false),
             None => Delivered::Sent,
@@ -275,7 +294,7 @@ fn flush(
 mod tests {
     use super::*;
     use crate::keys::usage;
-    use crate::state::{Action, Config, State};
+    use crate::state::Config;
     use sumi_proto::input::{self, InputEvent};
     use sumi_proto::screen::Rect;
 
@@ -318,20 +337,8 @@ mod tests {
         let mut said = Vec::new();
         out.retry(&mut |c, e| ch.send(c, e));
         for action in s.take() {
-            match action {
-                Action::Send { conn, event } => {
-                    let done = out.deliver(conn, event, &mut |c, e| ch.send(c, e));
-                    if done == Delivered::Lost {
-                        s.input_dropped(conn);
-                    }
-                }
-                Action::EmptyRoom { conn } => {
-                    if out.empty(conn) == Delivered::Lost {
-                        s.input_dropped(conn);
-                    }
-                }
-                Action::Log(line) => said.push(line),
-                _ => {}
+            if let Some(Action::Log(line)) = out.carry_out(s, action, &mut |c, e| ch.send(c, e)) {
+                said.push(line);
             }
         }
         said

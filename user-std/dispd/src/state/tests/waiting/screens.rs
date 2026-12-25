@@ -1,7 +1,7 @@
 //! The rest of a line and Return, after its middle was lost or after what it was typed for
 //! went away: on the text consoles, and in whatever comes to the front.
 use super::*;
-use crate::outbox::{Delivered, Outbox, Unsent};
+use crate::outbox::{Outbox, Unsent};
 
 /// The screens' ends: channels of 64 messages, read only when a test says so. It carries the
 /// state's actions out as the program does.
@@ -25,20 +25,9 @@ impl Screens {
         let queues = &mut self.queues;
         self.out.retry(&mut |c, e| Self::send(queues, c, e));
         for action in s.take() {
-            match action {
-                Action::Send { conn, event } => {
-                    let mut send = |c, e: &Event| Self::send(queues, c, e);
-                    if self.out.deliver(conn, event, &mut send) == Delivered::Lost {
-                        s.input_dropped(conn);
-                    }
-                }
-                Action::EmptyRoom { conn } => {
-                    if self.out.empty(conn) == Delivered::Lost {
-                        s.input_dropped(conn);
-                    }
-                }
-                Action::Log(line) => self.said.push(line),
-                _ => {}
+            let mut send = |c, e: &Event| Self::send(queues, c, e);
+            if let Some(Action::Log(line)) = self.out.carry_out(s, action, &mut send) {
+                self.said.push(line);
             }
         }
     }

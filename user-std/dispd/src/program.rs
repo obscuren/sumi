@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dispd::copy::{self, Image};
-use dispd::outbox::{Delivered, Outbox, Unsent};
+use dispd::outbox::{Outbox, Unsent};
 use dispd::settings;
 use dispd::shift::ShiftLatch;
 use dispd::state::{Action, BorrowIds, Event, Geometry, State};
@@ -598,19 +598,14 @@ impl Display {
         self.outbox
             .retry(&mut |c, e| write_event(server, borrows, &mut buf, c, e));
         for action in self.state.take_for_display(splash) {
+            let borrows = &self.borrows;
+            let mut send = |c, e: &Event| write_event(server, borrows, &mut buf, c, e);
+            let Some(action) = self.outbox.carry_out(&mut self.state, action, &mut send) else {
+                continue;
+            };
             match action {
-                Action::Send { conn, event } => {
-                    let borrows = &self.borrows;
-                    let mut send = |c, e: &Event| write_event(server, borrows, &mut buf, c, e);
-                    if self.outbox.deliver(conn, event, &mut send) == Delivered::Lost {
-                        self.state.input_dropped(conn);
-                    }
-                }
-                Action::EmptyRoom { conn } => {
-                    if self.outbox.empty(conn) == Delivered::Lost {
-                        self.state.input_dropped(conn);
-                    }
-                }
+                // The outbox has done these.
+                Action::Send { .. } | Action::EmptyRoom { .. } => {}
                 Action::Copy { screen, rects } => {
                     if let Some(p) = self.pixels.get(&screen) {
                         copy::copy_rects(self.fb, stride, &p.image(w, h), &rects);
