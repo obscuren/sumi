@@ -232,6 +232,29 @@ fn another_file_under_the_same_name_gets_a_new_key() {
 }
 
 #[test]
+fn an_identity_after_an_answer_without_one_is_another_row() {
+    for why in [Trouble::NotAllowed, Trouble::NotAnswered] {
+        // It may have been another file all the time, and nobody could tell.
+        let mut list = files(&["a", "b"]);
+        let (a, b) = (entry(&list, "a").key, entry(&list, "b").key);
+        list.apply(failed("a", why));
+        assert_eq!(entry(&list, "a").key, a);
+        list.apply(renamed("a", "c"));
+        list.apply(told("c", meta(1, 1, 1)));
+        assert_ne!(entry(&list, "c").key, a);
+        assert!(list.find(a).is_none());
+        // Also if it had this one before: another can have been there in between.
+        let c = entry(&list, "c").key;
+        list.apply(failed("c", why));
+        assert_eq!(entry(&list, "c").key, c);
+        list.apply(names(&[("b", Kind::File), ("c", Kind::File)]));
+        list.apply(told("c", meta(1, 1, 1)));
+        assert_ne!(entry(&list, "c").key, c);
+        assert_eq!(entry(&list, "b").key, b);
+    }
+}
+
+#[test]
 fn an_entry_that_is_told_twice_at_once_is_as_the_last_one_says() {
     let mut list = files(&["a", "b"]);
     list.apply(told("a", meta(1, 1, 1)));

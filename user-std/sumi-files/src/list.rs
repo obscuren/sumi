@@ -124,9 +124,9 @@ pub struct Listing {
 #[derive(Clone, Debug)]
 struct Slot {
     entry: Entry,
-    /// The last identity that was told. It stays when the service then fails to answer, or another
-    /// file could come in unseen.
-    id: Option<Identity>,
+    /// The last answer. `None`: there was none yet. Within it: which file it is, or that nobody
+    /// could tell.
+    told: Option<Option<Identity>>,
     /// Size and time that this is sorted by.
     values: Option<(u64, u64)>,
     /// Whether an answer about size and time is still to come.
@@ -152,7 +152,7 @@ impl Slot {
                 kind,
                 meta: None,
             },
-            id: None,
+            told: None,
             values: None,
             waits: true,
         }
@@ -279,11 +279,12 @@ impl Listing {
             let slot = &mut self.slots[at];
             slot.waits = false;
             slot.entry.meta = told.ok();
-            if let Some(Meta { id, .. }) = slot.entry.meta
-                && id.service != 0
-                && slot.id.replace(id).is_some_and(|before| before != id)
-            {
-                // The row stays where it is, but what was chosen in it is not this file.
+            let id = slot.entry.meta.map(|meta| meta.id);
+            let id = id.filter(|id| id.service != 0);
+            let before = slot.told.replace(id);
+            if id.is_some() && before.is_some_and(|before| before != id) {
+                // The row stays where it is, but what was chosen in it is not this file. If nobody
+                // could tell which file it was, it may have been another one.
                 slot.entry.key = new_key();
                 others = true;
             }
