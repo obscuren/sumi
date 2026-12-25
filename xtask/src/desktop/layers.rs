@@ -19,6 +19,8 @@ pub(super) fn steps<'a>(steps: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 4])
         Monitor(&shots[0]),
         Monitor("sendkey d"),
         desk("application admission full"),
+        // Another program opened a window, so a key counts after a pause (D7e).
+        Pause(login::REST),
         Monitor("sendkey a"),
         desk("client frame 2 pid"),
         Monitor(&shots[1]),
@@ -32,6 +34,7 @@ pub(super) fn steps<'a>(steps: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 4])
         Monitor(&shots[2]),
         Monitor("sendkey f4"),
         app("success=true frames=0 kernel_bytes=0"),
+        Pause(login::REST),
         Monitor("sendkey a"),
         desk("size=360x220 serial="),
         Monitor(&shots[3]),
@@ -62,6 +65,7 @@ pub(super) fn steps<'a>(steps: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 4])
         desk("covered=false"),
         desk("client frame 2 pid"),
         app("success=false frames=0 kernel_bytes=0"),
+        Pause(login::REST),
         Monitor("sendkey a"),
         desk("client frame 3 pid"),
         Monitor("sendkey z"),
@@ -85,6 +89,7 @@ pub(super) fn steps<'a>(steps: &mut Vec<qemu::Step<'a>>, shots: &'a [String; 4])
         desk("covered=false"),
         Monitor("mouse_button 0"),
         desk("client frame 4 pid"),
+        Pause(login::REST),
         Monitor("sendkey a"),
         desk("client frame 5 pid"),
         // From the released resize at (646,458) back to the title.

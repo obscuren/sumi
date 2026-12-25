@@ -221,9 +221,16 @@ pub(crate) fn check(
         },
         Monitor(&second),
         Type("exit\n"),
-        Expect {
+        // Whoever types on after a window has gone runs nothing in the next one (D7e). If a
+        // line did run there, `appd` finds its file.
+        Type(TYPED_ON),
+        Await {
             tag: "appd",
             text: "second Suzuri drained",
+        },
+        Await {
+            tag: "windowd",
+            text: "keys dropped",
         },
         // At HD the tiled terminal completely covers the first one.
         // Its process can drain before the first window becomes visible.
@@ -239,6 +246,7 @@ pub(crate) fn check(
                 size: (64, 19),
             }),
         },
+        Pause(login::REST),
         Type("echo back > /tmp/return\n"),
         Expect {
             tag: "appd",
@@ -256,13 +264,15 @@ pub(crate) fn check(
             tag: "appd",
             text: "terminal routes bound",
         },
-        Pause(300),
+        // A window that goes leaves no key for the next one before a pause (D7e). This is so
+        // after each window that closes here.
+        Pause(login::REST),
         Monitor("sendkey meta_l-ret"),
         Expect {
             tag: "appd",
             text: "shortcut ready",
         },
-        Pause(420),
+        Pause(login::REST),
         Type("./borrowtest view\n"),
         Expect {
             tag: "appd",
@@ -280,7 +290,7 @@ pub(crate) fn check(
             tag: "appd",
             text: "direct child retired",
         },
-        Pause(300),
+        Pause(login::REST),
         Type(
             "tcc -o hello hello.c && tcc -o check check.c && tcc -static -o sc check.c \
              && tcc -o hold hold.c && echo ok > built\n",
@@ -363,7 +373,7 @@ pub(crate) fn check(
             tag: "appd",
             text: "verified hello client",
         },
-        Pause(260),
+        Pause(login::REST),
         Type("./check > cd && echo ok > cdok\n"),
         Expect {
             tag: "appd",
@@ -378,7 +388,7 @@ pub(crate) fn check(
             tag: "appd",
             text: "verified cd client",
         },
-        Pause(260),
+        Pause(login::REST),
         Type("./check loop > cl && echo ok > clok\n"),
         Expect {
             tag: "appd",
@@ -392,7 +402,7 @@ pub(crate) fn check(
             tag: "appd",
             text: "verified cl client",
         },
-        Pause(260),
+        Pause(login::REST),
         Type("./rusthello > rd && echo ok > rdok\n"),
         Expect {
             tag: "appd",
@@ -406,7 +416,7 @@ pub(crate) fn check(
             tag: "appd",
             text: "verified rd client",
         },
-        Pause(260),
+        Pause(login::REST),
         Type("./rusthello loop > rl && echo ok > rlok\n"),
         Expect {
             tag: "appd",
@@ -420,7 +430,7 @@ pub(crate) fn check(
             tag: "appd",
             text: "verified rl client",
         },
-        Pause(300),
+        Pause(login::REST),
         Type("./rusthello kami > kami && echo ok > kamiok\n"),
         Expect {
             tag: "appd",
@@ -440,7 +450,7 @@ pub(crate) fn check(
             tag: "appd",
             text: "verified kami client",
         },
-        Pause(300),
+        Pause(login::REST),
         Type("./sc > static && echo ok > staticok\n"),
         Expect {
             tag: "appd",
@@ -454,13 +464,13 @@ pub(crate) fn check(
             tag: "appd",
             text: "verified static client",
         },
-        Pause(300),
+        Pause(login::REST),
         Type("./check lost > loss || echo ok > lostok\n"),
         Expect {
             tag: "appd",
             text: "C disconnect delivered once",
         },
-        Pause(300),
+        Pause(login::REST),
         Type("exit\n"),
         Expect {
             tag: "appd",
@@ -484,12 +494,13 @@ pub(crate) fn check(
             tag: "appd",
             text: "menu ready",
         },
-        Pause(420),
+        Pause(login::REST),
         Type("exit\n"),
         Expect {
             tag: "appd",
             text: "panel terminal drained",
         },
+        Pause(login::REST),
         Monitor("sendkey meta_l-spc"),
         Within(4),
         launcher_face(&launcher, large),
@@ -500,12 +511,13 @@ pub(crate) fn check(
             tag: "appd",
             text: "catalogue ready",
         },
-        Pause(430),
+        Pause(login::REST),
         Type("exit\n"),
         Expect {
             tag: "appd",
             text: "catalogue terminal drained",
         },
+        Pause(login::REST),
         Monitor("sendkey meta_l-spc"),
         Within(4),
         launcher_face(&launcher, large),
@@ -623,6 +635,10 @@ pub(crate) fn check(
     check_pixels(&pixels, borrower_content)?;
     check_pixels(&resized, tiled)
 }
+
+/// One short line, so that hardly ever half a second passes between two of its keys. That
+/// would count as a pause. It still takes longer to type than the terminal takes to go.
+const TYPED_ON: &str = "echo lost > hole\n";
 
 type Content = (usize, usize, usize, usize);
 

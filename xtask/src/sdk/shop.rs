@@ -4,8 +4,8 @@
 //! the mouse have to be those of the keys.
 use super::acceptance;
 use crate::{
-    boot_files, boot_parent, desktop, desktop_memory, guest::Guest, image, image::SysFile, kura,
-    qemu, qemu::Step,
+    boot_files, boot_parent, desktop, desktop::login::REST, desktop_memory, guest::Guest, image,
+    image::SysFile, kura, qemu, qemu::Step,
 };
 use std::{
     fs,
@@ -19,9 +19,9 @@ const INSTALL: &str =
     "cp -r /sys/share/test/Shop.app applications/ && /sys/share/test/signal 310 210\n";
 /// The word for it in the launcher, and what the log says of its window.
 const PRINT_SHOP: (&str, &str) = ("print", "size=800x600 serial=1");
-/// Seconds for the boot and the walk on one screen. The small one took up to 146 s and the large one
-/// up to 167 s on a Mac with other work.
-const LIMIT: u64 = 260;
+/// Seconds for the boot and the walk on one screen. Each step has its own limit, and this one is only for
+/// the whole run on a busy computer. The large screen took up to 362 s on one.
+const LIMIT: u64 = 480;
 /// Seconds for a picture. The guest's clock can run at half speed on a busy host.
 const PICTURE: u64 = 30;
 
@@ -59,6 +59,8 @@ struct Place {
     /// The scroll bar of the table, and how far four steps of the splitter move it.
     bar: i32,
     moved: i32,
+    /// Where the lines of an answer begin on the page "Conversation".
+    text: i32,
 }
 
 const SMALL: Place = Place {
@@ -69,6 +71,7 @@ const SMALL: Place = Place {
     size: (800, 600),
     bar: 508,
     moved: 84,
+    text: 305,
 };
 /// The window fills the screen.
 const LARGE: Place = Place {
@@ -78,6 +81,7 @@ const LARGE: Place = Place {
     size: (1912, 1138),
     bar: 1231,
     moved: 85,
+    text: 623,
 };
 
 impl Place {
@@ -149,10 +153,22 @@ const CARD_CHOSEN: Look = Colour((136, 224), INK);
 const NAME: Point = (300, 82);
 const PHONE: Point = (300, 186);
 const PASSWORD: Point = (300, 284);
+/// The line around "OK" in the dialog below them, which has the focus. Without the dialog nothing is there.
+const HELP: Point = (300, 339);
 fn click(at: Point) -> [Act; 4] {
     [
         To(at),
         key("mouse_button 1"),
+        pause(60),
+        key("mouse_button 0"),
+    ]
+}
+/// A click with the right button, which opens a menu. The help of QEMU says that this is 4, but there 4
+/// is the middle one.
+fn menu(at: Point) -> [Act; 4] {
+    [
+        To(at),
+        key("mouse_button 2"),
         pause(60),
         key("mouse_button 0"),
     ]
@@ -169,12 +185,12 @@ fn drag(from: Point, to: Point) -> [Act; 5] {
 
 /// Opens an app with the launcher, and fills a large screen with it. `app` is what to look for and what
 /// the log says of its window, and the names are those of the pictures before that: the terminal, and
-/// the launcher.
+/// the launcher when it shows its field and when it shows the app.
 fn open(
     place: &Place,
     (word, opened): (&'static str, &'static str),
     terminal: &'static str,
-    launcher: &'static str,
+    [empty, found]: [&'static str; 2],
 ) -> Vec<Act> {
     let mut acts = vec![See(terminal, vec![place.terminal()])];
     acts.extend(desktop::LAUNCHER.map(Do));
@@ -182,13 +198,15 @@ fn open(
     // It shows before it has its list. Until then it keeps the letters, has no row, and Return only
     // closes it.
     let (width, height) = place.screen.unwrap_or((1280, 800));
-    let row = place.point((width as i32 / 2 - 40, height as i32 * 11 / 60 + 57));
+    let (x, y) = (width as i32 / 2 - 40, height as i32 * 11 / 60);
+    let (field, row) = (place.point((x, y + 23)), place.point((x, y + 57)));
     acts.extend([
         // It asks for letters only after its first picture, and nothing says when it has. Those
         // before that are lost.
+        See(empty, vec![Colour(field, PAPER)]),
         pause(1200),
         Do(Step::Type(word)),
-        See(launcher, vec![Colour(row, DARK)]),
+        See(found, vec![Colour(row, DARK)]),
         key("sendkey ret"),
         log(opened),
         pause(300),
@@ -201,7 +219,9 @@ fn open(
 /// Closes the window with the menu of its frame. The menu is no window of its own, so no line tells
 /// of it, and a letter that comes too early would go to the page. It is 202 by 184 and in the
 /// middle of the screen, above the panel. Beside its heading is nothing but its colour.
-fn close(place: &Place, name: &'static str) -> [Act; 4] {
+///
+/// The next window gets no key before nothing was typed for 500 ms (D7e).
+fn close(place: &Place, name: &'static str) -> [Act; 5] {
     let (width, height) = place.screen.unwrap_or((1280, 800));
     let left = (width as i32 - 202) / 2 - place.origin.0;
     let top = (height as i32 - 30 - 184) / 2 - place.origin.1;
@@ -210,29 +230,32 @@ fn close(place: &Place, name: &'static str) -> [Act; 4] {
         See(name, vec![Colour((left + 120, top + 4), TRACK)]),
         key("sendkey c"),
         log("retired launch"),
+        pause(REST),
+    ]
+}
+
+/// The page "Orders" from its first row on.
+fn first_orders(place: &Place) -> Vec<Look> {
+    let (bar, bottom) = (place.bar, place.bottom());
+    vec![
+        Colour((300, 130), PAPER),
+        // Letters of order 1042, and of what 1040 costs.
+        Colour((98, 101), INK),
+        Colour((bar - 45, 73), INK),
+        Colour((bar, 68), FACE),
+        Colour((bar, bottom - 4), TRACK),
+        // The arrow of the column "Order" points up.
+        Colour((48, 48), INK),
     ]
 }
 
 fn by_keys(place: &Place) -> Vec<Act> {
     let (width, height) = place.size;
     let (bar, bottom) = (place.bar, place.bottom());
-    let mut acts = vec![Corner, To(PARK)];
-    acts.push(See(
-        "keys-open",
-        vec![
-            Colour((300, 130), PAPER),
-            // Letters of order 1042, and of what 1040 costs.
-            Colour((98, 101), INK),
-            Colour((bar - 45, 73), INK),
-            Colour((bar, 68), FACE),
-            Colour((bar, bottom - 4), TRACK),
-            // The arrow of the column "Order" points up.
-            Colour((48, 48), INK),
-        ],
-    ));
-    // Past the four tabs, the splitter and the names of the three columns to the table. The last of
+    let mut acts = vec![Corner, To(PARK), See("keys-open", first_orders(place))];
+    // Past the five tabs, the splitter and the names of the three columns to the table. The last of
     // the 5,000 orders is a key away from there.
-    acts.extend(keys("sendkey tab", 9));
+    acts.extend(keys("sendkey tab", 10));
     acts.extend([
         key("sendkey end"),
         See(
@@ -260,8 +283,8 @@ fn by_keys(place: &Place) -> Vec<Act> {
             ],
         ),
     ]);
-    // Past the four tabs to the splitter, and from there to the column "Total".
-    acts.extend(keys("sendkey tab", 5));
+    // Past the five tabs to the splitter, and from there to the column "Total".
+    acts.extend(keys("sendkey tab", 6));
     acts.extend(keys("sendkey right", 4));
     acts.push(See(
         "keys-split",
@@ -295,7 +318,7 @@ fn by_keys(place: &Place) -> Vec<Act> {
             ],
         ),
     ]);
-    acts.extend(keys("sendkey shift-tab", 4));
+    acts.extend(keys("sendkey shift-tab", 5));
     acts.extend([
         key("sendkey spc"),
         See(
@@ -310,7 +333,7 @@ fn by_keys(place: &Place) -> Vec<Act> {
             ],
         ),
     ]);
-    acts.extend(keys("sendkey tab", 2));
+    acts.extend(keys("sendkey tab", 3));
     acts.extend(at_once(&["tab", "shift-i"], "nk Works"));
     acts.extend(at_once(&["tab", "tab", "0"], "20 555 0142"));
     // The checkbox and "Card".
@@ -329,6 +352,7 @@ fn by_keys(place: &Place) -> Vec<Act> {
             Colour((85, 271), INK),
         ],
     ));
+    acts.extend(help_with_password());
     // The name goes to the terminal, where a shell compares it. That is the third row there: the line
     // that installs takes two, and prints nothing.
     let pasted = |colour| Colour(place.point((298, 164)), colour);
@@ -356,12 +380,13 @@ fn by_keys(place: &Place) -> Vec<Act> {
         key("sendkey ret"),
         log("size=310x210 serial=1"),
         log("retired launch"),
-        pause(600),
+        pause(REST),
         key("sendkey meta_l-tab"),
         See("keys-front-again", vec![CARD_CHOSEN]),
     ]);
     acts.extend([
         // Out of the field to the tab "Drawing".
+        key("sendkey shift-tab"),
         Do(Step::Batch(&["shift-tab", "shift-tab", "spc"])),
         See(
             "keys-drawing",
@@ -377,7 +402,10 @@ fn by_keys(place: &Place) -> Vec<Act> {
             ],
         ),
     ]);
-    acts.extend(keys("sendkey shift-tab", 2));
+    acts.push(Do(Step::Batch(&["tab", "spc"])));
+    acts.extend(conversation_by_keys(place));
+    // From the field past the text, its area, the list and four tabs to the tab "Orders".
+    acts.extend(keys("sendkey shift-tab", 8));
     acts.extend([
         key("sendkey spc"),
         See(
@@ -391,7 +419,7 @@ fn by_keys(place: &Place) -> Vec<Act> {
             ],
         ),
     ]);
-    acts.extend(keys("sendkey tab", 3));
+    acts.extend(keys("sendkey tab", 4));
     acts.push(key("sendkey spc"));
     acts.push(See("keys-description", description(place)));
     if place.scrolls() {
@@ -400,6 +428,152 @@ fn by_keys(place: &Place) -> Vec<Act> {
             See("keys-description-end", description_end(place)),
         ]);
     }
+    acts
+}
+
+/// A dialog with a button opens over the password. The first Return comes at once, as if somebody still
+/// typed the password, and must not press it (D7s). After a pause it does.
+fn help_with_password() -> Vec<Act> {
+    let open = Colour(HELP, MARK);
+    vec![
+        Do(Step::Batch(&["f1", "ret"])),
+        See("keys-help", vec![open]),
+        // The picture can be from before the Return.
+        pause(1500),
+        See("keys-help-still", vec![open]),
+        key("sendkey ret"),
+        See("keys-helped", vec![Colour(HELP, FACE), CARD_CHOSEN]),
+    ]
+}
+
+/// The page "Conversation", with the focus in its field when it opens. Each point is a letter or a
+/// ground that the picture before does not have.
+fn conversation_by_keys(place: &Place) -> Vec<Act> {
+    let (width, height) = place.size;
+    let text = place.text;
+    let mut acts = vec![
+        See(
+            "keys-conversation",
+            vec![
+                Colour((text + 11, 46), INK),
+                // A letter in the first label.
+                Colour((82, height - 84), INK),
+            ],
+        ),
+        // To the list of questions.
+        key("sendkey shift-tab"),
+        key("sendkey down"),
+        See(
+            "keys-code",
+            vec![
+                Colour((text + 19, 82), INK),
+                Colour((text + 300, 100), PAPER),
+            ],
+        ),
+        key("sendkey down"),
+        See(
+            "keys-papers",
+            vec![
+                Colour((text + 14, 156), INK),
+                Colour((width - 13, height - 120), TRACK),
+            ],
+        ),
+        // Past the area to the text in it.
+        key("sendkey tab"),
+        key("sendkey tab"),
+        key("sendkey shift-down"),
+        key("sendkey shift-end"),
+        See(
+            "keys-lines",
+            vec![
+                Colour((text + 2, 60), QUIET),
+                Colour((text + 2, 88), QUIET),
+                Colour((text + 2, 116), FACE),
+            ],
+        ),
+        key("sendkey meta_l-c"),
+        // Nothing says that the text was copied.
+        pause(1500),
+        // The focus is still on the text, and what is pasted goes to the field.
+        key("sendkey meta_l-v"),
+        See(
+            "keys-words",
+            vec![
+                // The line where the next letter goes, at the end of the field.
+                Colour((488, height - 54), INK),
+                Colour((text + 2, 60), TRACK),
+            ],
+        ),
+        // The first press marks the last label, and the second one removes it.
+        key("sendkey home"),
+        key("sendkey backspace"),
+        See("keys-marked", vec![Colour((14, height - 50), QUIET)]),
+        key("sendkey backspace"),
+        key("sendkey end"),
+        See(
+            "keys-label",
+            vec![
+                Colour((14, height - 50), FACE),
+                // Between two labels, where the one that is gone was.
+                Colour((122, height - 50), PAPER),
+                // The line where the next letter goes is at the end again. The picture before
+                // that has it at the start, and the walk with the mouse compares with this one.
+                Colour((488, height - 54), INK),
+            ],
+        ),
+    ];
+    acts.extend([
+        key("sendkey ret"),
+        See(
+            "keys-sent",
+            // The side of a letter in "Sent with 3 labels", where "Nothing was sent." has none.
+            vec![Colour((72, height - 17), [0x37, 0x37, 0x35])],
+        ),
+    ]);
+    acts
+}
+fn conversation_by_mouse(place: &Place) -> Vec<Act> {
+    let (width, height) = place.size;
+    let page = |name| As(name, (0, 35), (width, height - 35));
+    let text = place.text;
+    let mut acts = Vec::from(click((257, 18)));
+    acts.push(See("mouse-conversation", vec![page("keys-conversation")]));
+    acts.extend(click((100, 72)));
+    acts.push(See("mouse-code", vec![page("keys-code")]));
+    acts.extend(click((100, 97)));
+    acts.push(See("mouse-papers", vec![page("keys-papers")]));
+    acts.extend(drag((text + 1, 48), (width - 30, 76)));
+    acts.push(See("mouse-lines", vec![page("keys-lines")]));
+    // Copy is the first row of the menu for a text, and Paste the fifth one of that for a field. That
+    // menu has no room below the pointer, so it ends at the end of the window.
+    acts.extend(menu((text + 21, 48)));
+    let copy = (text + 61, 61);
+    acts.push(See(
+        "mouse-copy",
+        vec![Colour((copy.0 + 100, copy.1), DARK)],
+    ));
+    acts.extend(click(copy));
+    acts.push(See("mouse-copied", vec![page("keys-lines")]));
+    acts.extend(menu((400, height - 54)));
+    let paste = (450, height - 35);
+    acts.push(See(
+        "mouse-paste",
+        vec![Colour((paste.0 + 100, paste.1), DARK)],
+    ));
+    acts.extend(click(paste));
+    acts.push(See("mouse-words", vec![page("keys-words")]));
+    // The cross of the last label.
+    acts.extend(click((238, height - 54)));
+    acts.push(See("mouse-label", vec![page("keys-label")]));
+    // Send has the focus after this, and not the field.
+    acts.extend(click((28, height - 19)));
+    acts.push(See(
+        "mouse-sent",
+        vec![
+            As("keys-sent", (0, 35), (width, height - 109)),
+            As("keys-sent", (60, height - 30), (340, 30)),
+        ],
+    ));
     acts
 }
 
@@ -417,7 +591,7 @@ fn description(place: &Place) -> Vec<Look> {
         ]);
     } else {
         // A letter of the last line.
-        looks.push(Colour((137, 835), INK));
+        looks.push(Colour((137, 852), INK));
     }
     looks
 }
@@ -444,9 +618,18 @@ fn by_mouse(place: &Place) -> Vec<Act> {
         As(name, (left, 40), (width - 6 - left, bottom - 44))
     };
     let status = |name| As(name, (0, height - 34), (width, 34));
-    let mut acts = vec![Corner];
-    // The scroll bar goes to the last of the 5,000 orders, and the wheel goes away and back.
+    let mut acts = vec![Corner, See("mouse-open", first_orders(place))];
+    // The scroll bar goes to the last of the 5,000 orders, and the wheel goes away and back. A click is
+    // for the row in the picture on the screen (D7l), so each drag of the bar is waited for: by all rows
+    // but the last one, which only the keys have chosen.
     acts.extend(drag((bar, 68), (bar, bottom - 4)));
+    acts.push(See(
+        "mouse-end",
+        vec![
+            Colour((bar, bottom - 4), FACE),
+            As("keys-last", (10, 62), (bar - 22, bottom - 90)),
+        ],
+    ));
     acts.extend(click((200, bottom - 12)));
     acts.extend([
         See("mouse-last", vec![whole("keys-last")]),
@@ -468,6 +651,9 @@ fn by_mouse(place: &Place) -> Vec<Act> {
         See("mouse-wheel-back", vec![whole("keys-last")]),
     ]);
     acts.extend(drag((bar, bottom - 8), (bar, 40)));
+    let mut looks = first_orders(place);
+    looks.push(As("keys-open", (10, 62), (bar - 22, bottom - 66)));
+    acts.push(See("mouse-top", looks));
     acts.extend(click((200, 122)));
     acts.extend([
         To((200, 147)),
@@ -521,9 +707,10 @@ fn by_mouse(place: &Place) -> Vec<Act> {
     ]);
     acts.extend(click((175, 18)));
     acts.push(See("mouse-drawing", vec![page("keys-drawing")]));
+    acts.extend(conversation_by_mouse(place));
     acts.extend(click((34, 18)));
     acts.push(See("mouse-again", vec![page("keys-again")]));
-    acts.extend(click((252, 18)));
+    acts.extend(click((349, 18)));
     let mut looks = description(place);
     looks.push(page("keys-description"));
     acts.push(See("mouse-description", looks));
@@ -535,7 +722,8 @@ fn by_mouse(place: &Place) -> Vec<Act> {
             See(
                 "mouse-description-wheel",
                 vec![
-                    Colour((bar, 45), TRACK),
+                    // After the first of the two notches the thumb is still here.
+                    Colour((bar, 100), TRACK),
                     Colour((bar, 340), FACE),
                     Colour((bar, height - 20), TRACK),
                 ],
@@ -556,21 +744,26 @@ fn walk(place: &Place) -> Vec<Act> {
         log("size=310x210 serial=1"),
         log("retired launch"),
     ];
-    acts.extend(open(place, PRINT_SHOP, "terminal-first", "launcher-first"));
+    acts.extend(open(
+        place,
+        PRINT_SHOP,
+        "terminal-first",
+        ["field-first", "launcher-first"],
+    ));
     acts.extend(by_keys(place));
     acts.extend(close(place, "keys-menu"));
     acts.extend(open(
         place,
         PRINT_SHOP,
         "terminal-second",
-        "launcher-second",
+        ["field-second", "launcher-second"],
     ));
     acts.extend(by_mouse(place));
     acts.extend(close(place, "mouse-menu"));
-    // The desktop still opens a window. This is typed at once, on purpose: the window that closed
-    // covered all of the terminal on the large screen, and no picture has shown the terminal yet.
-    // What a person types right after a window closes has to arrive all the same. So never wait here.
+    // The desktop still opens a window. The one that closed covered all of the terminal on the large
+    // screen, and the terminal gets no key before a picture shows it.
     acts.extend([
+        See("terminal-third", vec![place.terminal()]),
         Do(Step::Type("/sys/share/test/signal 320 220\n")),
         log("size=320x220 serial=1"),
         log("retired launch"),
@@ -914,13 +1107,17 @@ mod tests {
             for act in by_keys(place) {
                 let Do(Step::Batch(keys)) = act else { continue };
                 let (last, tabs) = keys.split_last().unwrap();
-                assert!(tabs.iter().all(|key| key.ends_with("tab")), "{keys:?}");
+                let moves = |key: &&str| key.ends_with("tab") || *key == "f1";
+                assert!(tabs.iter().all(moves), "{keys:?}");
                 // The keyboard of a PC holds 16 bytes: three for a key, and as many for Shift.
                 let bytes: usize = keys.iter().map(|key| 3 * key.split('-').count()).sum();
                 assert!(!tabs.is_empty() && bytes <= 16, "{keys:?}");
                 first.push(*last);
             }
-            assert_eq!(first, ["shift-i", "0", "spc", "spc", "t", "spc"]);
+            assert_eq!(
+                first,
+                ["shift-i", "0", "spc", "spc", "t", "ret", "spc", "spc"]
+            );
         }
     }
 
@@ -979,6 +1176,37 @@ mod tests {
         }
     }
 
+    /// A press is for what the picture on the screen has at that point (D7l). So the walk waits for a
+    /// picture after the window has opened, after a drag and after the wheel, before it presses or turns
+    /// again.
+    #[test]
+    fn no_press_is_for_a_picture_that_nobody_waited_for() {
+        for place in PLACES {
+            let (mut down, mut moved) = (false, true);
+            let mut presses = 0;
+            for (at, act) in by_mouse(place).into_iter().enumerate() {
+                match act {
+                    See(..) => moved = false,
+                    Wheel(_) => {
+                        assert!(!moved, "{}, step {at}: the wheel", place.name);
+                        moved = true
+                    }
+                    Do(Step::Monitor("mouse_button 0")) => down = false,
+                    Do(Step::Monitor(button)) if button.starts_with("mouse_button") => {
+                        // 4 is the middle button, for which the Shop has no use.
+                        let known = ["mouse_button 1", "mouse_button 2"].contains(&button);
+                        assert!(known, "{}, step {at}: {button}", place.name);
+                        assert!(!moved, "{}, step {at}: {button}", place.name);
+                        (down, presses) = (true, presses + 1)
+                    }
+                    To(_) if down => moved = true,
+                    _ => (),
+                }
+            }
+            assert!(presses > 20 && !down);
+        }
+    }
+
     /// The mouse is compared with pictures that are there, page by page, and inside of the window.
     #[test]
     fn each_page_is_used_by_keys_and_by_mouse() {
@@ -1001,7 +1229,14 @@ mod tests {
                 assert!(!taken.contains(&name), "{name} twice");
                 taken.push(name);
             }
-            for page in ["last", "customer", "filled", "drawing", "description"] {
+            for page in [
+                "last",
+                "customer",
+                "filled",
+                "drawing",
+                "conversation",
+                "description",
+            ] {
                 for hand in ["keys", "mouse"] {
                     let name = format!("{hand}-{page}");
                     assert!(taken.contains(&name.as_str()), "{} {name}", place.name);

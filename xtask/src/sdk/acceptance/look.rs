@@ -89,15 +89,14 @@ pub(super) fn searched<'a>(capture: &'a Path, word: &str) -> Step<'a> {
 ///
 /// The menu is 202x184 and in the middle above the panel, which is 30 high. The point is beside its
 /// heading. For a window at a side of the screen the menu has one row more.
-pub(super) fn close(capture: &Path, size: (usize, usize)) -> [Step<'_>; 4] {
+pub(super) fn close(capture: &Path, size: (usize, usize)) -> [Step<'_>; 5] {
     menu(capture, size, Monitor("sendkey c"))
 }
-/// Takes the window in front away from its program, as `close` closes it. The key is typed, so the next
-/// one can go as soon as the line is there, and not 200 ms after this one.
-pub(super) fn detach(capture: &Path, size: (usize, usize)) -> [Step<'_>; 4] {
+/// Takes the window in front away from its program, as `close` closes it.
+pub(super) fn detach(capture: &Path, size: (usize, usize)) -> [Step<'_>; 5] {
     menu(capture, size, Type("x"))
 }
-fn menu<'a>(capture: &'a Path, (width, height): (usize, usize), key: Step<'a>) -> [Step<'a>; 4] {
+fn menu<'a>(capture: &'a Path, (width, height): (usize, usize), key: Step<'a>) -> [Step<'a>; 5] {
     let menu = ((width - 202) / 2 + 120, (height - 30 - 184) / 2 + 4);
     [
         Monitor("sendkey meta_l-esc"),
@@ -107,8 +106,11 @@ fn menu<'a>(capture: &'a Path, (width, height): (usize, usize), key: Step<'a>) -
             tag: "windowd",
             text: "retired launch",
         },
+        COUNTS,
     ]
 }
+/// A window of another program came or went.
+pub(super) const COUNTS: Step<'static> = Pause(crate::desktop::login::REST);
 /// The desktop is back after a form or a review of dispd, or after a console. windowd writes this
 /// line for the first picture after it got the screen again, and drops all keys before that.
 pub(super) const BACK: Step<'static> = Expect {

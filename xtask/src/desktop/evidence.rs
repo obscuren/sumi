@@ -73,6 +73,12 @@ pub(super) fn verify(text: &str) -> Result<(), String> {
             require(&format!("commit {id} {extent} lease=1"))?;
             require(&format!("released {id} lease=0"))?;
             require(&format!("presented {id}"))?;
+            if id == 1 {
+                // A new window has the keys once a frame has shown it, and not before.
+                require(&format!(
+                    "activity key={window} main={window} responder=1 starts=1 visible=1"
+                ))?;
+            }
         }
         require("late worker rejected")?;
         require("close allowed last-window quit")?;
@@ -82,6 +88,9 @@ pub(super) fn verify(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn first_keys(pid: u32) -> String {
+        format!("activity key={pid} main={pid} responder=1 starts=1 visible=1")
+    }
     fn example() -> String {
         let mut text = String::new();
         for (pid, mode) in [(27, "loop"), (28, "delegate")] {
@@ -110,6 +119,9 @@ mod tests {
                 add(&format!("commit {id} {size} lease=1"));
                 add(&format!("released {id} lease=0"));
                 add(&format!("presented {id}"));
+                if id == 1 {
+                    add(&first_keys(pid));
+                }
             }
             add("late worker rejected");
             add("close allowed last-window quit");
@@ -132,6 +144,27 @@ mod tests {
             good.replace("main=28", "main=27"),
         ] {
             assert!(verify(&bad).is_err());
+        }
+    }
+    /// Not without a frame, not twice, and not left out.
+    #[test]
+    fn a_new_window_has_the_keys_right_after_its_first_frame() {
+        for pid in [27, 28] {
+            let line = |s: &str| format!("  0.000  windowtest client {pid} {s}\n");
+            let (shown, keys) = (line("presented 1"), line(&first_keys(pid)));
+            let (good, right) = (example(), format!("{shown}{keys}"));
+            assert_eq!(good.matches(&right).count(), 1);
+            let early = line("commit 1 480x300 lease=1");
+            for bad in [
+                good.replace(&right, &shown),
+                good.replace(&right, &format!("{keys}{shown}")),
+                good.replace(&right, &format!("{right}{keys}")),
+                good.replace(&right, &shown)
+                    .replace(&early, &format!("{keys}{early}")),
+            ] {
+                assert_ne!(bad, good);
+                assert!(verify(&bad).is_err(), "{pid}");
+            }
         }
     }
     #[test]

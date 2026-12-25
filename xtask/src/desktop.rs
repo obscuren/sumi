@@ -216,7 +216,9 @@ fn frame_samples(steps: &mut Vec<qemu::Step<'_>>) {
 // busy Mac: at a load of 30 to 40 `desk-hd` on ARM was not done after 240 s
 // and still made progress. About 15 s of that are the runner's own waits
 // (`qemu::after_line`), and they cannot be shorter.
-pub(super) const WALKTHROUGH_TIMEOUT: u64 = 360;
+// Since the walk slides the desktop too, `desk-hd` on ARM needs about 310 s
+// alone, and three boots at once were not done after 360 s.
+pub(super) const WALKTHROUGH_TIMEOUT: u64 = 480;
 pub(super) fn check(
     place: &Place,
     image: &image::Image,
@@ -833,6 +835,8 @@ pub(super) fn check(
                 text: "pressure epoch observed",
             },
             Monitor(&slow_shot),
+            // The full channel can have lost a key, so the next one counts after a pause (D7e).
+            Pause(login::REST),
             Monitor("sendkey a"),
             Expect {
                 tag: "windowd",

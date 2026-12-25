@@ -6,18 +6,19 @@ fn names(base: &str, path: &str) -> bool {
     base == "/" || path == base || path.strip_prefix(base).is_some_and(|s| s.starts_with('/'))
 }
 /// Only test-account login, power and Doom scripts synchronise on
-/// windowd presentation logs. The owner profile must remain silent.
+/// windowd presentation logs. They click at fixed places, so the desktop must not
+/// slide there. The owner profile must remain silent, and slides.
 pub(super) fn scripted_services(text: &str) -> String {
     if text.contains("[service windowd]\nargs = --desktop-capacity") {
         return text.replacen(
             "args = --desktop-capacity",
-            "args = --desktop-capacity --frame-timings",
+            "args = --desktop-capacity --frame-timings --no-motion",
             1,
         );
     }
     text.replacen(
         "[service windowd]",
-        "[service windowd]\nargs = --frame-timings",
+        "[service windowd]\nargs = --frame-timings --no-motion",
         1,
     )
 }
@@ -95,9 +96,16 @@ pub(super) fn check_profile(
             .map(String::as_str)
             .ne(std::iter::once("graphical").chain(capacity))
         || login.grants != [Grant::Job, Grant::App, Grant::IdentityAuthority]
-        || window.args.iter().map(String::as_str).ne(capacity
-            .into_iter()
-            .chain(scripted.then_some("--frame-timings")))
+        || window
+            .args
+            .iter()
+            .map(String::as_str)
+            .ne(capacity.into_iter().chain(
+                scripted
+                    .then_some(["--frame-timings", "--no-motion"])
+                    .into_iter()
+                    .flatten(),
+            ))
         || !window.grants.is_empty()
         || window.desktop != Some(Desktop::Boot)
         || window.ns != ["/admin/display/desktop"]
@@ -254,7 +262,10 @@ mod tests {
         assert!(profile(true, &scripted, &late).is_ok());
         assert!(profile(false, &scripted, &late).is_err());
         assert!(profile(true, &local, &late).is_err());
-        assert!(profile(true, &scripted.replace("--frame-timings", "--other"), &late).is_err());
+        for arg in ["--frame-timings", "--no-motion"] {
+            assert!(profile(true, &scripted.replace(arg, "--other"), &late).is_err());
+            assert!(profile(true, &scripted.replace(arg, ""), &late).is_err());
+        }
     }
     #[test]
     fn only_authenticated_configuration_can_supply_the_private_desktop() {

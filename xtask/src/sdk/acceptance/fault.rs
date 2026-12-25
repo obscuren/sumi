@@ -1,6 +1,6 @@
 //! Fail a real appd publication between boots of applications-check.
 //! The service-only volume stays inaccessible to the guest shell.
-use super::policy;
+use super::{look, policy};
 use crate::{
     guest::Guest,
     kura,
@@ -161,7 +161,7 @@ pub(super) fn check(
             tag: "windowd",
             text: "retired launch",
         },
-        Pause(750),
+        look::COUNTS,
     ]);
     recovered.extend(policy::logout());
     boot(&recovered)?;

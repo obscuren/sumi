@@ -39,7 +39,7 @@ pub(super) fn close() -> [Step<'static>; 6] {
             tag: "windowd",
             text: "retired launch",
         },
-        Pause(750),
+        super::look::COUNTS,
     ]
 }
 

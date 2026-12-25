@@ -125,7 +125,7 @@ pub(super) fn exercise(large: bool) -> Vec<qemu::Step<'static>> {
         frame("size=720x440 serial=1"),
         Pause(460),
     ];
-    let close = [Type("exit\n"), frame("retired launch"), Pause(450)];
+    let close = [Type("exit\n"), frame("retired launch"), Pause(REST)];
     for _ in 0..CYCLES {
         steps.extend(start);
         steps.extend([
@@ -228,7 +228,8 @@ fn overflow(steps: &mut Vec<qemu::Step<'static>>) {
             text: "retired launch",
         },
         Monitor("sendkey meta_l-ret"),
-        Pause(850),
+        // What is typed before the window shows goes nowhere (D7e).
+        Pause(REST),
         // A pause delays the next key but consumes no serial output. Keep
         // both guards open through an edit before allowing the first exit.
         Type("exit"),
@@ -246,7 +247,7 @@ fn overflow(steps: &mut Vec<qemu::Step<'static>>) {
             tag: "windowd",
             text: "retired launch",
         },
-        Pause(450),
+        Pause(REST),
         Allow {
             tag: "windowd",
             text: "client frame 1 pid",

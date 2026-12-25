@@ -207,6 +207,8 @@ pub(super) fn steps<'a>(
         done("surface dismissed"),
         done("covered=false"),
         done("client frame 2 pid"),
+        // The window in front went, so a key counts after a pause (D7e).
+        Pause(login::REST),
         Monitor("sendkey a"),
         done("client frame 3 pid"),
         Expect {

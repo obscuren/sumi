@@ -1733,15 +1733,16 @@ pub const TEST_SOURCES: &str = "user/c/tcctest";
 /// The files that go into the system image as they are, for the tests of the login image: a
 /// folder or a file from the repository's root, and its place in the image (`/sys/share/test/…`
 /// on Sumi). The C sources the fude-tcc boots compile, the scripts the fude-net boot runs (phase
-/// 11 milestone 4, Task 12), and the authority of `tlsfake`'s certificates (phase 12 part B,
-/// Task 6).
-const TEST_FILES: [(&str, &str); 3] = [
+/// 11 milestone 4, Task 12), the authority of `tlsfake`'s certificates (phase 12 part B,
+/// Task 6), and the script with which the fude-ps boot checks `mv` and `cp`.
+const TEST_FILES: [(&str, &str); 4] = [
     ("user/testprogs/scripts", "share/test/net"),
     (
         "user-std/sumi-tls/tests/certs/root-a.pem",
         "share/test/tls/ca.pem",
     ),
     (TEST_SOURCES, "share/test/tcc"),
+    ("user/testprogs/files", "share/test/files"),
 ];
 
 /// The test files the system image of `ramdisk`'s build holds, as `(image path, bytes)`: those
@@ -2544,6 +2545,7 @@ mod tests {
         };
         // The network tools' scripts (phase 11 milestone 4, Task 12).
         assert_eq!(names("share/test/net/"), ["fetch.sh", "nc.sh"]);
+        assert_eq!(names("share/test/files/"), ["mv.sh"]);
         // The authority of `tlsfake`'s certificates (phase 12 part B, Task 6), and no key.
         assert_eq!(names("share/test/tls/"), ["ca.pem"]);
         assert_eq!(
@@ -2572,6 +2574,8 @@ mod tests {
                 "user-std/sumi-tls/tests/certs/root-a.pem".into()
             } else if path.starts_with("share/test/net/") {
                 format!("user/testprogs/scripts/{name}")
+            } else if path.starts_with("share/test/files/") {
+                format!("user/testprogs/files/{name}")
             } else {
                 format!("{TEST_SOURCES}/{name}")
             };

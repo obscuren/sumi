@@ -152,7 +152,7 @@ fn walk() -> Vec<Act> {
         place,
         ("kokoro", "size=640x480 serial=1"),
         "terminal",
-        "launcher",
+        ["field", "launcher"],
     ));
     acts.extend([
         See("first", vec![TITLE]),

@@ -1,4 +1,4 @@
-//! What is typed right after a paste, and right after a window was detached.
+//! What is typed right after a paste, and after a window was detached.
 //!
 //! **With an empty clipboard** the paste brings nothing, and a Return that comes at once would act on
 //! a line or a form without the text. The terminal leaves out all that is pressed within half a
@@ -12,8 +12,8 @@
 //! A paste that is lost, or that comes too late, is in the text of the saved file. No wait depends
 //! on that text: a wrong one gets as far as the disk and is told.
 //!
-//! **After Detach** the terminal behind has the focus, and no picture has shown it yet. What is typed
-//! then waits for that picture.
+//! **After Detach** the terminal behind has the focus. Nobody chose it, so it gets no key before a pause
+//! (D7e). After that all of a line arrives.
 use super::{
     boot, boot_checks, find_saved,
     look::{self, INK, RED, front, limited, name, pixel, text},
@@ -125,6 +125,7 @@ fn steps<'a>(shots: &'a Shots, saves: &'a [String]) -> Vec<Step<'a>> {
         EDIT,
         Part(NOTHING.what),
         text(shot),
+        look::COUNTS,
         Batch(NOTHING.keys),
         letter(shot),
         Pause(LOOK),
@@ -146,14 +147,9 @@ fn steps<'a>(shots: &'a Shots, saves: &'a [String]) -> Vec<Step<'a>> {
     ]);
     steps.extend(look::detach(shot, SCREEN));
     steps.extend([
-        // Typed at once, on purpose: without the first letters it is no command, and nothing gets
-        // red. So wait for no more than the line in the log, as `detach` does. windowd drops a letter
-        // that was pressed before the window went, so they cannot go in one batch with the X. It writes
-        // the line a moment before keys begin to wait, in the same turn, and a letter from here takes
-        // longer than that. If the terminal is on screen before the first letter comes, this passes in a
-        // windowd that keeps no keys too, so only a failure tells something. The red ground also tells
+        // Without its first letters this is no command, and nothing gets red. The red ground also tells
         // later when the text is there.
-        Part("what is typed right after Detach"),
+        Part("what is typed after Detach"),
         Type("printf '\\033[2J\\033[H\\033[41m"),
         Type(COPIED),
         Type("\\033[0m\\n'\n"),
@@ -176,6 +172,7 @@ fn steps<'a>(shots: &'a Shots, saves: &'a [String]) -> Vec<Step<'a>> {
             Type("open -a Edit\n"),
             EDIT,
             text(shot),
+            look::COUNTS,
             Batch(part.keys),
         ]);
         if part.file == "close.txt" {
@@ -232,7 +229,7 @@ pub(super) fn check(root: &Path, files: &qemu::Files) -> Result<(), String> {
     });
     judge(ran, &saved).map_err(|e| {
         format!(
-            "typing right after a paste or Detach: {e}\n{}",
+            "typing after a paste or Detach: {e}\n{}",
             super::pictures(&disk)
         )
     })?;
@@ -307,10 +304,10 @@ fn each_wait_has_a_limit() {
     assert!(waits > 15, "{waits}");
 }
 
-/// Something on the clipboard would hide a paste that is refused wrongly. And a wait after Detach
-/// would hide keys that are lost before the terminal is on screen.
+/// Something on the clipboard would hide a paste that is refused wrongly. And without a pause after
+/// Detach the terminal gets nothing.
 #[test]
-fn nothing_is_copied_too_early_and_nothing_waits_after_detach() {
+fn nothing_is_copied_too_early_and_a_pause_comes_after_detach() {
     let shots = Shots {
         now: "now".into(),
         question: "question".into(),
@@ -331,7 +328,7 @@ fn nothing_is_copied_too_early_and_nothing_waits_after_detach() {
         .unwrap();
     let after = &steps[detach + 1..detach + 5];
     assert!(
-        matches!(after, [Within(_), Expect { .. }, Part(_), Type(_)]),
+        matches!(after, [Within(_), Expect { .. }, look::COUNTS, Part(_)]),
         "{after:?}"
     );
 }

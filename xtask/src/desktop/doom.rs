@@ -70,7 +70,7 @@ pub(crate) fn check(place: &Place) -> Result<String, String> {
             tag: "windowd",
             text: "retired launch",
         },
-        Pause(600),
+        Pause(login::REST),
         Type("doom\n"),
     ]);
     play(&mut steps, &shell_title, &shell_png);

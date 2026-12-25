@@ -153,6 +153,8 @@ pub(crate) fn faults(place: &Place, image: &image::Image, timeout: u64) -> Resul
         // the original stall client still present and the display intact.
         Monitor("sendkey d"),
         desk("client frame 1 pid"),
+        // It opened over the stall client, so a key counts after a pause (D7e).
+        Pause(login::REST),
         Monitor("sendkey n"),
         Monitor("sendkey f4"),
         Expect {

@@ -9,6 +9,10 @@ mod strip;
 /// clock of a guest on a busy host runs at half speed, so that can be 1.7 s here.
 pub(crate) const LOOK: u64 = 1800;
 
+/// After a window of another program came or went, no key counts until none has come for 500
+/// milliseconds (D7e). The clock of a guest on a busy host runs at half speed.
+pub(crate) const REST: u64 = 1200;
+
 /// Seconds for a word to show in a terminal, which may have to draw its whole window for it. On a
 /// busy Mac one redraw of half a 1920x1200 screen takes about a second under TCG, and a dropped
 /// word shows with the second one: 1.4 to 6.9 s after the release in nine runs (24 December 2026,
@@ -194,6 +198,8 @@ pub(crate) fn check_machine(
     let before = dir.join("before.ppm");
     let snapped = dir.join("snapped.ppm");
     let switched = dir.join("switched-drag.ppm");
+    let target = dir.join("switched-target.ppm");
+    let leaving = dir.join("switched-leaving.ppm");
     let source = dir.join("source.ppm");
     let hover = dir.join("hover.ppm");
     let preview = dir.join("preview.ppm");
@@ -415,7 +421,7 @@ pub(crate) fn check_machine(
             tag: "windowd",
             text: "retired launch",
         },
-        Pause(700),
+        Pause(REST),
         Monitor("sendkey meta_l-ret"),
         Expect {
             tag: "windowd",
@@ -600,15 +606,11 @@ pub(crate) fn check_machine(
             capture: &dropped,
             wait_for: Some(word_at((204, 36))),
         },
-        Monitor("sendkey meta_l-tab"),
-        Pause(440),
-        Monitor("sendkey ctrl-c"),
-        Pause(320),
-        Monitor("sendkey meta_l-tab"),
-        Pause(430),
-        Type("exit\n"),
-        Pause(550),
     ]);
+    steps.extend(leave_second(
+        (&target, active_title((4, 7))),
+        (&leaving, active_title((132, 119))),
+    ));
     // Open a third terminal from the panel after the search result has exited.
     steps.extend(std::iter::repeat_n("mouse_move -110 110", 18).map(Monitor));
     steps.extend([
@@ -803,7 +805,7 @@ pub(crate) fn check_machine(
             tag: "windowd",
             text: "size=720x440 serial=1",
         },
-        Pause(390),
+        Pause(REST),
         Type("echo "),
         // This user has nothing on the clipboard, and a strip says so for two seconds or more.
         Monitor("sendkey meta_l-v"),
@@ -847,7 +849,7 @@ pub(crate) fn check_machine(
             tag: "windowd",
             text: "retired launch",
         },
-        Pause(450),
+        Pause(REST),
         Monitor(&listing),
         Type("tcc -o hello /sys/share/examples/hello.c && ./hello\n"),
         Expect {
@@ -863,7 +865,7 @@ pub(crate) fn check_machine(
             tag: "windowd",
             text: "retired launch",
         },
-        Pause(430),
+        Pause(REST),
         // Build a faulty application in the disposable user's home. It
         // maps normally, then wedges inside the first close request.
         Type("echo '#include <sumi/window.h>' > stuck.c\n"),
@@ -901,7 +903,7 @@ pub(crate) fn check_machine(
             tag: "windowd",
             text: "surface dismissed",
         },
-        Pause(420),
+        Pause(REST),
         // Dismissal releases the surface. The shell still owns the
         // foreground process, so interrupt it via the terminal.
         Monitor("sendkey ctrl-c"),
@@ -1089,9 +1091,83 @@ fn all_cells_drawn(word: &[u8]) -> bool {
         })
 }
 
+/// Clears the line of the snapped terminal, and ends the other one. No key goes out before the
+/// window it is for is seen in front: on a busy computer no pause is long enough for a switch. Once
+/// the other one is gone, each frame of its size is the third terminal's.
+fn leave_second<'a>(
+    snapped: (&'a Path, qemu::PixelMatch<'a>),
+    other: (&'a Path, qemu::PixelMatch<'a>),
+) -> [qemu::Step<'a>; 12] {
+    use qemu::Step::*;
+    let seen = |(capture, title)| Screendump {
+        capture,
+        wait_for: Some(title),
+    };
+    [
+        Monitor("sendkey meta_l-tab"),
+        Within(SLOW_REDRAW),
+        seen(snapped),
+        Monitor("sendkey ctrl-c"),
+        Pause(320),
+        Monitor("sendkey meta_l-tab"),
+        Within(SLOW_REDRAW),
+        seen(other),
+        Type("exit\n"),
+        Within(SLOW_REDRAW),
+        Expect {
+            tag: "windowd",
+            text: "retired launch",
+        },
+        Pause(REST),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_third_terminal_is_not_taken_for_the_second() {
+        use qemu::Step::*;
+        let title = qemu::PixelMatch {
+            reference: qemu::PixelSource::Solid([0; 3]),
+            from: (0, 0),
+            to: (0, 0),
+            alternate: None,
+            size: (1, 1),
+        };
+        let path = Path::new("title.ppm");
+        let mut steps = leave_second((path, title), (path, title)).to_vec();
+        // Each switch is seen before the next key.
+        let mut switched = false;
+        for step in &steps {
+            match step {
+                Monitor("sendkey meta_l-tab") => {
+                    assert!(!switched);
+                    switched = true;
+                }
+                Screendump {
+                    wait_for: Some(_), ..
+                } => switched = false,
+                Monitor(_) | Type(_) => assert!(!switched),
+                _ => {}
+            }
+        }
+        steps.retain(|step| !matches!(step, Within(_)));
+        steps.push(Expect {
+            tag: "windowd",
+            text: "size=720x440 serial=1",
+        });
+        let frame = "  1.000 windowd pid 55 size=720x440 serial=1";
+        let gone = "  1.100 windowd retired launch 7 (connection closed)";
+        for (lines, done) in [
+            (&[frame, frame][..], false),
+            (&[frame, gone], false),
+            (&[frame, gone, frame], true),
+        ] {
+            assert_eq!(qemu::replay(&steps, &[], lines), Ok(done), "{lines:?}");
+        }
+    }
 
     #[test]
     fn protected_shortcuts_must_stay_private_until_the_reply() {

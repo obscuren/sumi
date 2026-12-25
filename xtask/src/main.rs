@@ -7438,7 +7438,12 @@ const FUDE_TOOLS: &[qemu::Step] = &[
 ///   holds in every zone).
 /// - **t4**: `grep 'caf.$'` matches `café`: `.` is a character.
 ///
-/// Each was seen failing with its fix taken out: `-NUM` unknown (t1), `rm -r` stopping at its
+/// - **m1**: `mv` and `cp` between the home (Kura) and `/tmp` (`ramfsd`), where `mv` has to copy
+///   and look before it removes: the script `user/testprogs/files/mv.sh`, which looks at the
+///   contents on both sides after each case. No service is stopped here: that would need a boot
+///   of its own.
+///
+/// t1 to t4 were seen failing with their fix taken out: `-NUM` unknown (t1), `rm -r` stopping at its
 /// first failure (t2), `ramfsd` refusing `SET_TIMES` (t3), `grep` built for bytes (t4). The
 /// commands are typed short: this boot's time is the typing (about 55 ms a key).
 const FUDE_PS: &[qemu::Step] = &[
@@ -7546,6 +7551,45 @@ const FUDE_PS: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "t4.out: café",
+    },
+    // m1: the script says a line for each case, and FAILED for one that went wrong, which fails
+    // the boot at once.
+    qemu::Step::Type("fude /sys/share/test/files/mv.sh >m1.out 2>&1\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m1.out: mv: a file went to /tmp and back, with its mode and time",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m1.out: mv: a folder went to /tmp and back",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m1.out: mv: a file replaced another one",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m1.out: mv: a file with the time 0 went to /tmp and back",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m1.out: mv: several went into one folder, and nowhere without one",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m1.out: mv: no folder was replaced or joined",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m1.out: mv: /tmp itself stayed, with all that is in it",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m1.out: mv: a full /tmp cost no file, and with room it went",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m1.out: cp: files and a folder were copied, and their sources stayed",
     },
 ];
 
@@ -14082,6 +14126,51 @@ mod tests {
         let count = pipeline_count();
         fude_boot_types_what_it_can(name, &fude_boot_script(lines, &count));
         assert_eq!(fude_fail_on(lines), fail_on(FUDE_BOOT_FAIL_ON));
+    }
+
+    /// The boot waits for every line that the script says when a case went right, in its order, and
+    /// runs it from where the image has it.
+    #[test]
+    fn fude_ps_waits_for_every_case_of_mv() {
+        let script = include_str!("../../user/testprogs/files/mv.sh");
+        let said = |line: &str| {
+            let line = line.strip_prefix("echo '")?.strip_suffix('\'')?;
+            Some(format!("m1.out: {line}"))
+        };
+        let said: Vec<String> = script.lines().filter_map(said).collect();
+        let waits: Vec<&str> = FUDE_PS
+            .iter()
+            .filter_map(|step| match *step {
+                qemu::Step::Expect {
+                    tag: "checker",
+                    text,
+                } if text.starts_with("m1.out: ") => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(waits, said);
+        assert_eq!(said.len(), 9);
+        // `checker` cuts what is longer.
+        assert!(said.iter().all(|line| line.len() < 128));
+        let run = FUDE_PS.iter().find_map(|step| match step {
+            qemu::Step::Type(line) if line.contains("m1.out") => Some(*line),
+            _ => None,
+        });
+        let path = run
+            .and_then(|line| line.strip_prefix("fude /sys/"))
+            .and_then(|line| line.split(' ').next())
+            .unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = user::test_sources(&root, image::Ramdisk::Login).unwrap();
+        let (_, file) = files.iter().find(|(at, _)| at == path).unwrap();
+        assert_eq!(file, script.as_bytes());
+        // What the script says of a case that went wrong fails the boot.
+        assert!(script.contains("    echo \"FAILED: $1\"\n"));
+        assert!(fude_fail_on(FUDE_PS).contains(&("checker", "FAILED")));
+        // It fills `/tmp`, which only this program does, and more than it leaves must not fit.
+        let filler = include_str!("../../user-std/filler/src/main.rs");
+        assert!(filler.contains("const LEAVE: u64 = 64 << 10;"));
+        assert!(script.contains("while [ ${#big} -lt 131072 ]; do\n"));
     }
 
     /// The steps of `steps` before the first line typed that starts with `start`.
