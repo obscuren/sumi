@@ -90,6 +90,12 @@ impl Place {
         Self::checked(self.0.trim_end_matches('/').to_owned() + "/" + name)
     }
 
+    /// What is at `path` below this, such as `/folder/file`. If it is empty, that is this place.
+    pub(crate) fn below(&self, path: &str) -> Result<Self, BadPlace> {
+        let mut names = path.split('/').filter(|name| !name.is_empty());
+        names.try_fold(self.clone(), |at, name| at.join(name))
+    }
+
     /// The last name. The root has none.
     pub fn name(&self) -> Option<&str> {
         self.parts().next_back()

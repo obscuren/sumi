@@ -18,14 +18,16 @@ fn each_step(
         disk.restarts.set(true);
         let before = disk.all();
         let does = does.clone();
+        // What `prepare` did is no part of it.
+        let begin = disk.calls.borrow().len();
         disk.before(move |disk, call| {
-            if disk.calls.borrow().len() == step {
+            if disk.calls.borrow().len() == begin + step {
                 does(disk, call);
             }
             None
         });
         let outcome = go(&disk, request, &Person::always(answer));
-        let steps = disk.calls.borrow().len();
+        let steps = disk.calls.borrow().len() - begin;
         if steps < step {
             assert!(step > 1);
             return;
@@ -56,7 +58,8 @@ fn a_service_that_loses_its_last_changes_costs_no_file() {
                         .filter(|(path, _)| !is_part(path))
                         .map(|(_, text)| text)
                         .collect();
-                    for (path, text) in before {
+                    let files = || before.iter().filter(|(path, _)| !is_record(path));
+                    for (path, text) in files() {
                         assert!(seen.contains(text), "{at}: {path} is gone\n{now:#?}");
                     }
                     // Nor does it after a loss of power.
@@ -66,7 +69,7 @@ fn a_service_that_loses_its_last_changes_costs_no_file() {
                         .filter(|(path, _)| !is_part(path))
                         .map(|(_, text)| text)
                         .collect();
-                    for (path, text) in before {
+                    for (path, text) in files() {
                         assert!(seen.contains(text), "{at}: {path} is gone with the power");
                     }
                 });
@@ -182,10 +185,8 @@ fn what_is_in_two_places_is_told_with_both() {
     // There is no Trash.
     let disk = Memory::new();
     disk.put("/home/me/x", "text");
-    let request = moving(&disk, &["/home/me/x"], "/tmp");
-    let person = Person::nobody();
-    let cancel = AtomicBool::new(false);
-    let outcome = run(&disk, request, &person, &cancel, &mut |_| {});
+    disk.put(TRASH, "no folder");
+    let outcome = quietly(&disk, moving(&disk, &["/home/me/x"], "/tmp"));
     assert_eq!(outcome.both, [(place("/home/me/x"), place("/tmp/x"))]);
     // Something is missing in the copy.
     let disk = Memory::new();
@@ -267,7 +268,8 @@ fn an_answer_that_is_lost_after_the_deed_costs_nothing_and_is_told() {
         each_step(prepare, answer, deaf, |disk, before, outcome, step| {
             let at = format!("{scene}, no answer to {step}: {outcome:?}");
             let now = disk.all();
-            for text in before.values() {
+            let files = before.iter().filter(|(path, _)| !is_record(path));
+            for (_, text) in files {
                 let mut seen = now.iter().filter(|(path, _)| !is_part(path));
                 assert!(seen.any(|(_, now)| now == text), "{at}");
             }
@@ -281,10 +283,8 @@ fn an_answer_that_is_lost_after_the_deed_costs_nothing_and_is_told() {
             }
             // Under a real name everything is whole.
             for (path, text) in &now {
-                assert!(
-                    is_part(path) || before.values().any(|was| was == text),
-                    "{at}"
-                );
+                let ours = is_part(path) || is_record(path);
+                assert!(ours || before.values().any(|was| was == text), "{at}");
             }
         });
     }
@@ -699,7 +699,7 @@ fn a_cancel_after_the_copy_has_its_name_changes_nothing() {
         None
     });
     let person = Person::nobody();
-    let outcome = run_with(&disk, &Numbers, request, &person, &cancel, &mut |_| {});
+    let outcome = run(&disk, request, &person, &cancel, &mut |_| {});
     assert_eq!((outcome.done, outcome.left), (1, vec![]));
     assert_eq!(disk.meta("/home/me/t"), None);
 }
@@ -767,7 +767,7 @@ fn an_entry_with_a_path_that_is_too_long_is_told() {
 
 #[test]
 fn elsewhere_is_told_if_it_is_there_or_nobody_knows() {
-    let held = place("/home/me/.trash/1/x");
+    let held = place("/home/me/.trash/2/x");
     let scene = |gone: bool, other: bool| {
         let disk = Memory::new();
         disk.put("/apps/x", "new");
@@ -816,7 +816,8 @@ fn a_silent_service_is_asked_once_about_all_that_is_elsewhere() {
         silent.then_some(Trouble::NotAnswered)
     });
     let outcome = go(&disk, request, &Person::always(Replace));
-    let held = [1, 2, 3].map(|n| place(&format!("{TRASH}/{n}/{}", ["x", "y", "z"][n - 1])));
+    let held =
+        [(2, "x"), (3, "y"), (4, "z")].map(|(n, name)| place(&format!("{TRASH}/{n}/{name}")));
     assert_eq!((outcome.done, outcome.elsewhere), (0, held.to_vec()));
     assert_eq!(looks.get(), 1);
 }

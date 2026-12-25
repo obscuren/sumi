@@ -37,6 +37,7 @@ pub enum Call {
     RenameNew(Place, Place),
     Set(Place),
     WriteNew(Place),
+    Read(Place),
     Sync(Place),
     RemoveFile(Place),
     RemoveFolder(Place),
@@ -253,6 +254,14 @@ impl Memory {
         self.stop.set(None);
     }
 
+    /// Does something as another program. Nothing comes between its steps.
+    pub fn alone<T>(&self, does: impl FnOnce(&Memory) -> T) -> T {
+        let before = self.before.borrow_mut().take();
+        let done = does(self);
+        *self.before.borrow_mut() = before;
+        done
+    }
+
     fn step(&self, call: Call) -> Result<(), Trouble> {
         if self
             .stop
@@ -386,6 +395,10 @@ impl Memory {
 
     /// Makes the file `path`, or writes it anew, and the folders above it.
     pub fn put(&self, path: &str, text: &str) {
+        self.put_bytes(path, text.as_bytes());
+    }
+
+    pub fn put_bytes(&self, path: &str, bytes: &[u8]) {
         self.folders(path);
         let at = place(path);
         match self.find(&at, false) {
@@ -393,11 +406,11 @@ impl Memory {
                 self.changes(file.0);
                 let now = self.now();
                 self.with(file, |node| {
-                    node.what = What::File(text.into());
+                    node.what = What::File(bytes.into());
                     node.mtime = now;
                 });
             }
-            Err(_) => self.add(&at, What::File(text.into())),
+            Err(_) => self.add(&at, What::File(bytes.into())),
         }
     }
 
@@ -436,6 +449,13 @@ impl Memory {
         let name = at.name().unwrap().to_owned();
         let old = self.with(folder, |node| node.entries().unwrap().insert(name, id));
         assert_eq!(old, None, "{at:?} is there already");
+        self.touch(folder);
+    }
+
+    /// Something in this folder got a name or lost it.
+    fn touch(&self, folder: (usize, u64)) {
+        let now = self.now();
+        self.with(folder, |node| node.mtime = now);
     }
 
     /// Takes `path` away, with all that is in it.
@@ -445,6 +465,7 @@ impl Memory {
         self.changes(folder.0);
         let name = at.name().unwrap();
         let id = self.with(folder, |node| node.entries().unwrap().remove(name));
+        self.touch(folder);
         let mut gone = vec![id.unwrap()];
         while let Some(id) = gone.pop() {
             let node = self.volumes.borrow_mut()[folder.0].now.nodes.remove(&id);
@@ -466,6 +487,8 @@ impl Memory {
         let to = to.name().unwrap().to_owned();
         let old = self.with(b, |node| node.entries().unwrap().insert(to, id.unwrap()));
         assert_eq!(old, None);
+        self.touch(a);
+        self.touch(b);
     }
 
     pub fn set_mode(&self, path: &str, mode: u16) {
@@ -675,6 +698,9 @@ impl Memory {
     fn do_set(&self, at: &Place, mode: Option<u16>, mtime_ns: Option<u64>) -> Result<(), Trouble> {
         self.step(Call::Set(at.clone()))?;
         let found = self.find(at, true)?;
+        if self.with(found, |node| node.theirs) {
+            return Err(Trouble::NotAllowed);
+        }
         self.needs_room()?;
         self.changes(found.0);
         let now = self.now();
@@ -707,6 +733,16 @@ impl Memory {
         }
         self.make(at, What::File(bytes.into()), 0o600)?;
         self.pay(bytes.len() as u64)
+    }
+
+    fn do_read(&self, at: &Place, most: usize) -> Result<Vec<u8>, Trouble> {
+        self.step(Call::Read(at.clone()))?;
+        let found = self.find(at, true)?;
+        self.with(found, |node| node.may(READ))?;
+        self.with(found, |node| match &node.what {
+            What::File(bytes) if bytes.len() <= most => Ok(bytes.clone()),
+            _ => Err(Trouble::NotPossible),
+        })
     }
 
     fn do_sync(&self, at: &Place) -> Result<(), Trouble> {
@@ -778,7 +814,8 @@ impl Disk for Memory {
         }
         let found = self.find(at, true)?;
         self.with(found, |node| match node.what {
-            What::Folder(_) if node.mode & (READ | SEARCH) != 0 => Ok(()),
+            // One that is closed cannot be opened to ask about it, whoever has it.
+            What::Folder(_) => node.may(READ).or(node.may(SEARCH)),
             _ => node.may(READ),
         })?;
         Ok(self.meta(at.as_str()).unwrap())
@@ -823,6 +860,10 @@ impl Disk for Memory {
 
     fn write_new(&self, at: &Place, bytes: &[u8]) -> Result<(), Trouble> {
         self.answer(self.do_write_new(at, bytes))
+    }
+
+    fn read(&self, at: &Place, most: usize) -> Result<Vec<u8>, Trouble> {
+        self.do_read(at, most)
     }
 
     fn sync(&self, at: &Place) -> Result<(), Trouble> {

@@ -222,6 +222,10 @@ impl Disk for Computed {
         Err(Trouble::NotPossible)
     }
 
+    fn read(&self, _: &Place, _: usize) -> Result<Vec<u8>, Trouble> {
+        Err(Trouble::NotPossible)
+    }
+
     fn sync(&self, _: &Place) -> Result<(), Trouble> {
         Ok(())
     }
@@ -339,6 +343,10 @@ impl Disk for Chosen {
     }
 
     fn write_new(&self, _: &Place, _: &[u8]) -> Result<(), Trouble> {
+        Err(Trouble::NotPossible)
+    }
+
+    fn read(&self, _: &Place, _: usize) -> Result<Vec<u8>, Trouble> {
         Err(Trouble::NotPossible)
     }
 
@@ -465,8 +473,12 @@ fn a_move_of_very_many_files_needs_little_memory() {
         println!(
             "100000 chosen files, moved within a volume: {moves}, no sync: {fails}: {most} bytes"
         );
+        // There is no room to undo so many, so nothing is kept for that.
         assert!(most < MIB, "{most}");
     }
+    let most = run_chosen(10_000, true, false);
+    println!("10000 chosen files, moved within a volume, with an undo: {most} bytes");
+    assert!(most < 6 * MIB, "{most}");
     // Each of them is told, with both its places.
     let begin = Instant::now();
     let most = run_staying(100_000);

@@ -1,5 +1,6 @@
 use super::*;
 use crate::disk::memory::{Call, Memory, place};
+use crate::work::trash::{Trashed, list};
 use Answer::{KeepBoth, Replace, Skip};
 use std::{
     cell::RefCell,
@@ -9,56 +10,15 @@ use std::{
 
 mod back;
 mod order;
+mod remove;
+mod strange;
 mod told;
+mod trash;
 mod twice;
+mod undo;
 mod walk;
 
-/// A Trash as simple as can be, on a disk like any other: each thing goes to a folder with a number.
-pub struct Numbers;
-
 const TRASH: &str = "/home/me/.trash";
-
-impl Bin for Numbers {
-    fn can_hold(&self, disk: &dyn Disk, item: &Item) -> bool {
-        disk.look(disk.home())
-            .is_ok_and(|(_, home)| home.id.service == item.id.service)
-    }
-
-    fn put(&self, disk: &dyn Disk, item: &Item) -> Result<Item, Why> {
-        let trash = place(TRASH);
-        match disk.make_folder(&trash, 0o700) {
-            Ok(()) | Err(Trouble::Exists) => {}
-            Err(trouble) => return Err(trouble.into()),
-        }
-        let mut number = 1;
-        let folder = loop {
-            let folder = trash.join(&number.to_string())?;
-            match disk.make_folder(&folder, 0o700) {
-                Ok(()) => break folder,
-                Err(Trouble::Exists) => number += 1,
-                Err(trouble) => return Err(trouble.into()),
-            }
-        };
-        let at = folder.join(item.place.name().unwrap())?;
-        if let Err(trouble) = disk.rename_new(&item.place, &at) {
-            let _ = disk.remove_folder(&folder);
-            return Err(trouble.into());
-        }
-        Ok(Item {
-            place: at,
-            id: item.id,
-        })
-    }
-
-    fn back(&self, disk: &dyn Disk, held: &Item, to: &Place) -> Result<(), Why> {
-        if disk.look(&held.place)?.1.id != held.id {
-            return Err(Why::Changed);
-        }
-        disk.rename_new(&held.place, to)?;
-        let _ = disk.remove_folder(&held.place.parent().unwrap());
-        Ok(())
-    }
-}
 
 type Answers<'a> = dyn FnMut(&Clash) -> Option<(Answer, bool)> + 'a;
 
@@ -99,7 +59,7 @@ impl Asker for Person<'_> {
 
 fn go(disk: &Memory, request: Request, person: &Person) -> Outcome {
     let cancel = AtomicBool::new(false);
-    run_with(disk, &Numbers, request, person, &cancel, &mut |_| {})
+    run(disk, request, person, &cancel, &mut |_| {})
 }
 
 fn quietly(disk: &Memory, request: Request) -> Outcome {
@@ -132,6 +92,56 @@ fn new_folder(disk: &Memory, at: &str, name: &str) -> Request {
         at: disk.item(at),
         name: name.to_owned(),
     }
+}
+
+fn to_trash(disk: &Memory, items: &[&str]) -> Request {
+    Request::Trash {
+        items: items.iter().map(|path| disk.item(path)).collect(),
+    }
+}
+
+fn delete(disk: &Memory, items: &[&str]) -> Request {
+    Request::Delete {
+        items: items.iter().map(|path| disk.item(path)).collect(),
+    }
+}
+
+fn delete_trashed(items: Vec<InTrash>) -> Request {
+    Request::DeleteTrashed { items }
+}
+
+fn is_removal(call: &Call) -> bool {
+    matches!(call, Call::RemoveFile(_) | Call::RemoveFolder(_))
+}
+
+fn never() -> AtomicBool {
+    AtomicBool::new(false)
+}
+
+/// All that is in the Trash, in the order of the names.
+fn held(disk: &Memory) -> Vec<Trashed> {
+    let mut all = list(disk, &never()).unwrap().items;
+    all.sort_by(|a, b| a.name.cmp(&b.name));
+    all
+}
+
+/// All of it, to be named in a request.
+fn all_held(disk: &Memory) -> Vec<InTrash> {
+    held(disk).iter().map(Trashed::item).collect()
+}
+
+/// Where the only thing in the Trash with this name is.
+fn held_at(disk: &Memory, name: &str) -> String {
+    let all = held(disk);
+    let mut found = all.iter().filter(|one| one.name == name);
+    let one = found.next().unwrap_or_else(|| panic!("no {name}"));
+    assert!(found.next().is_none());
+    format!("{TRASH}/{:x}/{name}", one.id.0)
+}
+
+/// Whether this is what the Trash keeps beside its things.
+fn is_record(path: &str) -> bool {
+    path.starts_with(TRASH) && path.ends_with(".from")
 }
 
 /// A request with the thing at this place.
@@ -248,7 +258,7 @@ fn each_request_does_what_it_says() {
     let outcome = quietly(&disk, moving(&disk, &["/home/me/new/u"], "/tmp/to"));
     assert_eq!((outcome.done, outcome.left), (1, vec![]));
     assert_eq!(below(&disk, "/tmp/to/u"), all);
-    assert_eq!(disk.item("/home/me/.trash/1/u").id, id);
+    assert_eq!(disk.item(&held_at(&disk, "u")).id, id);
     assert_eq!(disk.meta("/home/me/new/u"), None);
 
     // From one without a Trash.
@@ -298,6 +308,7 @@ fn no_change_ever_replaces_a_name() {
                     disk.folder("/home/me/to");
                     disk.folder("/tmp/to");
                     target(&disk, at);
+                    disk.put(TRASH, "no folder");
                     let (id, all) = (disk.item(at).id, below(&disk, at));
                     let text = disk.text(at);
                     let mine = below(&disk, from);
@@ -631,7 +642,62 @@ fn scenes() -> Vec<Scene> {
             },
             Skip,
         ),
+        (
+            "to the Trash",
+            |d| {
+                ready(d);
+                to_trash(d, HOME)
+            },
+            Skip,
+        ),
+        (
+            "put back",
+            |d| {
+                ready(d);
+                quietly(d, to_trash(d, HOME));
+                Request::PutBack { items: all_held(d) }
+            },
+            Skip,
+        ),
+        (
+            "undo a copy over",
+            |d| {
+                taken(d);
+                undo(d, copy(d, HOME, "/home/me/to"))
+            },
+            Skip,
+        ),
+        (
+            "undo a move over",
+            |d| {
+                taken(d);
+                undo(d, moving(d, HOME, "/home/me/to"))
+            },
+            Skip,
+        ),
+        (
+            "undo a move out of the home",
+            |d| {
+                ready(d);
+                undo(d, moving(d, HOME, "/tmp/to"))
+            },
+            Skip,
+        ),
+        (
+            "undo to the Trash",
+            |d| {
+                ready(d);
+                undo(d, to_trash(d, HOME))
+            },
+            Skip,
+        ),
     ]
+}
+
+/// Does this, and gives the request that takes it back.
+fn undo(disk: &Memory, request: Request) -> Request {
+    let step = go(disk, request, &Person::always(Replace)).step.unwrap();
+    Request::Undo { step }
 }
 
 #[test]
@@ -639,10 +705,11 @@ fn after_a_stop_at_any_step_every_file_is_still_somewhere() {
     for (scene, prepare, answer) in scenes() {
         let whole = Memory::new();
         let request = prepare(&whole);
+        let begin = whole.calls.borrow().len();
         go(&whole, request, &Person::always(answer));
         let steps = whole.calls.borrow().len();
-        assert!(steps > 1, "{scene}");
-        for stop in 0..=steps {
+        assert!(steps > begin + 1, "{scene}");
+        for stop in begin..=steps {
             let disk = Memory::new();
             let request = prepare(&disk);
             disk.keep();
@@ -660,9 +727,11 @@ fn after_a_stop_at_any_step_every_file_is_still_somewhere() {
                     .collect();
                 let after = disk.all_after(&lost);
                 let at = format!("{scene}, stopped after {stop} of {steps}, lost {lost:?}");
-                let seen: BTreeMap<_, _> =
-                    after.iter().filter(|(path, _)| !is_part(path)).collect();
-                for (path, text) in &before {
+                let seen: BTreeMap<_, _> = after
+                    .iter()
+                    .filter(|(path, _)| !is_part(path) && !is_record(path))
+                    .collect();
+                for (path, text) in before.iter().filter(|(path, _)| !is_record(path)) {
                     assert!(
                         seen.values().any(|now| *now == text),
                         "{at}: {path} is gone"
@@ -1047,12 +1116,13 @@ fn a_name_that_was_given_without_an_answer_harms_nothing() {
         // One look tells that it was given.
         let done = Outcome {
             done: 1,
+            step: outcome.step.clone(),
             ..Outcome::default()
         };
         assert_eq!(outcome, done);
         assert_eq!(below(&disk, "/home/me/to/t").len(), 9);
         if answer == Replace {
-            assert_eq!(disk.text("/home/me/.trash/1/t").unwrap(), "old");
+            assert_eq!(disk.text("/home/me/.trash/2/t").unwrap(), "old");
         }
     }
 }
@@ -1151,7 +1221,7 @@ fn a_clash_is_asked_again_if_the_target_changed() {
             assert_eq!((outcome.done, person.asked()), (1, times));
             assert_eq!(disk.text("/home/me/x").unwrap(), "mine");
             let kept = (times == 2).then_some("THEIRS");
-            assert_eq!(disk.text("/home/me/.trash/1/x").as_deref(), kept);
+            assert_eq!(disk.text("/home/me/.trash/2/x").as_deref(), kept);
             if let [first, second] = &person.asked.borrow()[..] {
                 assert_ne!(first.target, second.target);
                 assert_eq!(first.source, second.source);
@@ -1216,7 +1286,7 @@ fn replaced_things_are_in_the_trash_and_come_back_if_it_fails() {
         assert_eq!((outcome.done, person.asked()), (1, 1));
         // As a whole: the two are not joined.
         assert_eq!(below(&disk, "/home/me/t").len(), 9);
-        assert!(!old(&disk, "/home/me/t") && old(&disk, "/home/me/.trash/1/t"));
+        assert!(!old(&disk, "/home/me/t") && old(&disk, "/home/me/.trash/2/t"));
     }
     // The old one is away for only a moment: everything else is ready then.
     let disk = ready();
@@ -1275,8 +1345,8 @@ fn replaced_things_are_in_the_trash_and_come_back_if_it_fails() {
     let person = Person::new(|_| Some((answers.next().unwrap(), false)));
     let outcome = go(&disk, copy(&disk, &["/apps/t"], "/home/me"), &person);
     assert_eq!(why(&outcome), [("/apps/t", Why::Skipped)]);
-    assert_eq!(outcome.elsewhere, [place("/home/me/.trash/1/t")]);
-    assert!(old(&disk, "/home/me/.trash/1/t"));
+    assert_eq!(outcome.elsewhere, [place("/home/me/.trash/2/t")]);
+    assert!(old(&disk, "/home/me/.trash/2/t"));
     assert_eq!(disk.text("/home/me/t").unwrap(), "somebody else's");
 }
 
@@ -1461,6 +1531,41 @@ fn what_is_there_already_is_not_moved() {
 }
 
 #[test]
+fn a_name_that_nobody_tells_is_not_free_and_not_another_one() {
+    // Where it is already, and in another folder.
+    for (to, at) in [("/home/me", "/home/me/x"), ("/home/me/to", "/home/me/to/x")] {
+        for step in 1.. {
+            let disk = Memory::new();
+            disk.put("/home/me/x", "text");
+            disk.folder("/home/me/to");
+            let request = moving(&disk, &["/home/me/x"], to);
+            let begin = disk.calls.borrow().len();
+            disk.before(move |disk, _| {
+                (disk.calls.borrow().len() == begin + step).then_some(Trouble::NotAnswered)
+            });
+            let person = Person::always(KeepBoth);
+            let outcome = go(&disk, request, &person);
+            let calls = disk.calls.borrow().len() - begin;
+            disk.quiet();
+            assert_eq!(person.asked(), 0, "{to} {step}");
+            // It is done, or one hears that nobody knows. Then it can have its new place too.
+            let there = |path: &str| disk.text(path).as_deref() == Some("text");
+            if outcome.done == 1 {
+                assert!(there(at) && outcome.left.is_empty(), "{to} {step}");
+            } else {
+                let silent = [("/home/me/x", trouble(Trouble::NotAnswered))];
+                assert_eq!(why(&outcome), silent, "{to} {step}");
+                assert!(there("/home/me/x") || there(at), "{to} {step}");
+            }
+            if calls < step {
+                assert_eq!(outcome.done, 1);
+                break;
+            }
+        }
+    }
+}
+
+#[test]
 fn keep_both_counts_up() {
     let disk = Memory::new();
     disk.put("/home/me/x.txt", "text");
@@ -1595,14 +1700,19 @@ fn a_part_name_fits_a_name_of_255_bytes() {
         );
         assert_eq!(outcome.done, 1);
     }
-    assert!(disk.calls.borrow().iter().all(|call| {
-        match call {
-            Call::CopyFile(_, to) => to
-                .name()
-                .is_some_and(|name| name.len() <= 255 && is_part(name)),
-            _ => true,
-        }
-    }));
+    // The name is cut, and no digit of the number.
+    let calls = disk.calls.borrow();
+    let copies = calls.iter().filter_map(|call| match call {
+        Call::CopyFile(_, to) => to.name(),
+        _ => None,
+    });
+    let numbers = (0..6).map(|n| format!(".part-{:016x}", u64::MAX - 100 + n));
+    let mut count = 0;
+    for (name, number) in copies.zip(numbers) {
+        assert!(name.len() <= 255 && name.ends_with(&number), "{name}");
+        count += 1;
+    }
+    assert_eq!(count, 6);
 }
 
 #[test]
@@ -1844,14 +1954,7 @@ fn cancelled(
         }
         None
     });
-    run_with(
-        disk,
-        &Numbers,
-        request,
-        &Person::nobody(),
-        &cancel,
-        &mut |_| {},
-    )
+    run(disk, request, &Person::nobody(), &cancel, &mut |_| {})
 }
 
 #[test]
@@ -1927,7 +2030,7 @@ fn a_question_can_be_cancelled() {
             cancel.store(true, Ordering::Relaxed);
             Some((KeepBoth, false))
         });
-        let outcome = run_with(&disk, &Numbers, request, &person, &cancel, &mut |_| {});
+        let outcome = run(&disk, request, &person, &cancel, &mut |_| {});
         assert!(outcome.cancelled);
         assert_eq!(disk.all(), before);
     }
@@ -1961,9 +2064,8 @@ fn without_a_trash_what_leaves_the_home_stays_there_too() {
     let disk = Memory::new();
     tree(&disk, "/home/me/t");
     let before = below(&disk, "/home/me/t");
-    let request = moving(&disk, &["/home/me/t"], "/tmp");
-    let cancel = AtomicBool::new(false);
-    let outcome = run(&disk, request, &Person::nobody(), &cancel, &mut |_| {});
+    disk.put(TRASH, "no folder");
+    let outcome = quietly(&disk, moving(&disk, &["/home/me/t"], "/tmp"));
     assert_eq!(
         why(&outcome),
         [("/home/me/t", trouble(Trouble::NotPossible))]
@@ -2066,14 +2168,9 @@ fn the_progress_goes_up_to_all_of_it() {
     let request = copy(&disk, &["/apps/t", "/apps/x"], "/tmp");
     let mut told: Vec<Progress> = Vec::new();
     let cancel = AtomicBool::new(false);
-    run_with(
-        &disk,
-        &Numbers,
-        request,
-        &Person::nobody(),
-        &cancel,
-        &mut |now| told.push(now),
-    );
+    run(&disk, request, &Person::nobody(), &cancel, &mut |now| {
+        told.push(now)
+    });
     assert!(
         told.windows(2)
             .all(|two| two[0].bytes <= two[1].bytes && two[0].done <= two[1].done)
@@ -2215,7 +2312,7 @@ fn a_cancel_between_the_copy_and_its_name_takes_the_copy_away() {
     let stop = cancel.clone();
     after_the_copy(&disk, move |_| stop.store(true, Ordering::Relaxed));
     let person = Person::nobody();
-    let outcome = run_with(&disk, &Numbers, request, &person, &cancel, &mut |_| {});
+    let outcome = run(&disk, request, &person, &cancel, &mut |_| {});
     assert!(outcome.cancelled);
     assert_eq!(why(&outcome), [("/apps/t", CANCELLED)]);
     assert_eq!(disk.all(), before);
@@ -2233,7 +2330,7 @@ fn a_cancel_is_heard_among_folders_without_files() {
     let made = |call: &Call| matches!(call, Call::MakeFolder(_));
     once(&disk, made, move |_| stop.store(true, Ordering::Relaxed));
     let person = Person::nobody();
-    run_with(&disk, &Numbers, request, &person, &cancel, &mut |_| {});
+    run(&disk, request, &person, &cancel, &mut |_| {});
     assert_eq!(
         disk.calls.borrow().iter().filter(|call| made(call)).count(),
         1
@@ -2256,7 +2353,7 @@ fn a_cancel_is_a_cancel_whatever_else_happens() {
         stop.store(true, Ordering::Relaxed);
     });
     let person = Person::nobody();
-    let outcome = run_with(&disk, &Numbers, request, &person, &cancel, &mut |_| {});
+    let outcome = run(&disk, request, &person, &cancel, &mut |_| {});
     assert_eq!(why(&outcome), [("/apps/x", CANCELLED)]);
     assert!(outcome.cancelled);
 }

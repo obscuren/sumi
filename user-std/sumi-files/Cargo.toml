@@ -11,6 +11,10 @@ publish = false
 [dependencies]
 sumi-proto = { path = "../../crates/sumi-proto" }
 
+[features]
+# The disk in memory (`disk::memory`), for the tests of other packages. No program has it.
+memory = []
+
 [target.'cfg(target_os = "sumi")'.dependencies]
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 

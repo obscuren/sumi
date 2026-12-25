@@ -3,7 +3,9 @@ use super::*;
 use crate::disk::memory::{HOME, TMP};
 
 const X: &str = "/home/me/x";
-const HELD: &str = "/home/me/.trash/1/x";
+/// Where it is if one item was copied before. Two of them took two numbers.
+const HELD: &str = "/home/me/.trash/2/x";
+const HELD_LATER: &str = "/home/me/.trash/3/x";
 
 type Make = fn(&Memory, &[&str], &str) -> Request;
 
@@ -418,11 +420,11 @@ fn a_copy_that_comes_back_is_in_two_places_again() {
                 disk.restart(HOME, 1);
             }
             names += usize::from(gives(call));
-            // The first step after it, when its folder in the Trash is gone too.
-            if twice && back == 2 {
-                disk.restart(HOME, 2);
+            // The first step after it, when its record and folder in the Trash are gone too.
+            if twice && back == 3 {
+                disk.restart(HOME, 3);
             }
-            let goes = matches!(call, Call::RenameNew(at, _) if at.as_str() == HELD);
+            let goes = matches!(call, Call::RenameNew(at, _) if at.as_str() == HELD_LATER);
             back += usize::from(goes || back > 0);
             None
         });
@@ -432,13 +434,13 @@ fn a_copy_that_comes_back_is_in_two_places_again() {
             why(&outcome),
             [("/apps/a/x", refused), ("/apps/b/x", Why::Lost)]
         );
-        let at = if twice { HELD } else { X };
+        let at = if twice { HELD_LATER } else { X };
         assert_eq!(disk.text(at).unwrap(), "first");
         let both = (!twice).then(|| (place("/apps/a/x"), place(X)));
         assert_eq!(outcome.both, Vec::from_iter(both));
         assert_eq!(
             outcome.elsewhere,
-            Vec::from_iter(twice.then(|| place(HELD)))
+            Vec::from_iter(twice.then(|| place(HELD_LATER)))
         );
     }
 }
@@ -470,8 +472,8 @@ fn what_went_back_in_between_is_looked_for_until_the_end() {
         safe |= is_sync(call);
         if is_sync(call) && disk.meta(&last).is_some() && !lost {
             lost = true;
-            // The name, the empty folder in the Trash, and that `x` went back.
-            disk.restart(HOME, 3);
+            // The name, the record and the folder in the Trash, and that `x` went back.
+            disk.restart(HOME, 4);
         }
         None
     });
@@ -505,10 +507,10 @@ fn a_copy_that_stays_in_the_trash_is_not_told_in_both() {
         refused.then_some(Trouble::NotAllowed)
     });
     let outcome = go(&disk, request, &Person::always(Replace));
-    assert_eq!(disk.text(HELD).unwrap(), "first");
+    assert_eq!(disk.text(HELD_LATER).unwrap(), "first");
     assert_eq!(
         (outcome.both, outcome.elsewhere),
-        (vec![], vec![place(HELD)])
+        (vec![], vec![place(HELD_LATER)])
     );
 }
 

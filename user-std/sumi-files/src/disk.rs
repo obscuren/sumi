@@ -2,8 +2,9 @@
 //! disk: one that is full, that stops in the middle, or that somebody else changes meanwhile.
 #[cfg(not(target_os = "sumi"))]
 mod host;
-#[cfg(test)]
-pub(crate) mod memory;
+#[cfg(any(test, feature = "memory"))]
+#[allow(clippy::new_without_default)] // Only tests make one.
+pub mod memory;
 #[cfg(target_os = "sumi")]
 mod service;
 
@@ -58,6 +59,9 @@ pub trait Disk {
     fn set(&self, at: &Place, mode: Option<u16>, mtime_ns: Option<u64>) -> Result<(), Trouble>;
     /// A new small file with these bytes. It has its name only when it is whole.
     fn write_new(&self, at: &Place, bytes: &[u8]) -> Result<(), Trouble>;
+    /// What is in the small file `at`. If there are more than `most` bytes in it, the answer is
+    /// [`Trouble::NotPossible`].
+    fn read(&self, at: &Place, most: usize) -> Result<Vec<u8>, Trouble>;
     /// Comes back when this file, and all that was done before on its volume, would be there after
     /// a loss of power.
     fn sync(&self, at: &Place) -> Result<(), Trouble>;

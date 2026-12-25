@@ -177,7 +177,7 @@ impl Slot {
 }
 
 /// Counted up for the whole process, so that a key kept from one folder is for nothing in another.
-fn new_key() -> u64 {
+pub(crate) fn new_key() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, atomic::Ordering::Relaxed)
 }

@@ -9,6 +9,7 @@
 //! - **Each file is whole somewhere at every moment**, under a name that a person can find. So a
 //!   source goes only when its copy is complete, has its name and is safe on its disk.
 pub mod copy;
+mod remove;
 pub mod trash;
 mod tree;
 pub mod undo;
@@ -23,7 +24,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicBool, Ordering},
 };
+use trash::{HomeTrash, InTrash, TrashId};
 use tree::{NAMES, Names};
+use undo::{Done, Notes, Step, What};
 
 /// A file or folder that a person chose: this one, and not whatever is at that place later.
 ///
@@ -41,6 +44,15 @@ pub struct Side {
     pub kind: Kind,
     pub size: u64,
     pub mtime_ns: u64,
+}
+
+impl Side {
+    /// Whether this is the same thing and did not change, wherever it is. No service gives a thing
+    /// another size or time when it gets another name.
+    fn is_still(&self, before: &Side) -> bool {
+        self.item.id == before.item.id
+            && (self.size, self.mtime_ns) == (before.size, before.mtime_ns)
+    }
 }
 
 /// `source` should get the name that `target` has.
@@ -91,6 +103,28 @@ pub enum Request {
         items: Vec<Item>,
         to: Item,
     },
+    /// Into the Trash. What cannot go there stays where it is.
+    Trash {
+        items: Vec<Item>,
+    },
+    /// Away for good, with all that is in them. Who sends this has asked a person about these
+    /// items, as nothing here asks.
+    Delete {
+        items: Vec<Item>,
+    },
+    /// Out of the Trash, to where they were.
+    PutBack {
+        items: Vec<InTrash>,
+    },
+    /// The same as [`Request::Delete`] for things in the Trash. What came there after the question
+    /// is not in the list, and stays.
+    DeleteTrashed {
+        items: Vec<InTrash>,
+    },
+    /// Takes back what a request did, from its end to its beginning.
+    Undo {
+        step: Step,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -109,7 +143,7 @@ pub enum Why {
     /// It is not the one that was chosen, or it changed while it was moved.
     Changed,
     Skipped,
-    /// The home, or a folder that holds it.
+    /// The home, a folder that holds it, or the Trash as a folder.
     Protected,
     /// A folder cannot go into itself.
     IntoItself,
@@ -122,10 +156,6 @@ pub enum Why {
     /// There are more files in it than one step can keep in mind. Nothing of it was changed.
     TooMany,
 }
-
-/// What [`undo`] needs to take a change back. There is none yet.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Step {}
 
 /// What became of a [`Request`].
 ///
@@ -148,11 +178,14 @@ pub struct Outcome {
     pub both: Vec<(Place, Place)>,
     /// Copies that are not whole, have no real name, and could not be taken away.
     pub unfinished: Vec<Place>,
-    /// Where something is now that was replaced and could not go back to its place. Or nobody can say
-    /// whether what replaced it has the name.
+    /// Where something is that is not where one would look for it: what was replaced and could not
+    /// go back to its place, or nobody can say whether what replaced it has the name. The source of a
+    /// move that is in the Trash, though its copy is not all of it. And what was put back from the
+    /// Trash and is in the home, as nobody knows its old folder or that is gone.
     pub elsewhere: Vec<Place>,
     /// The person stopped it. What was not done yet is in `left`.
     pub cancelled: bool,
+    /// What can be undone. `None`: nothing of it can.
     pub step: Option<Step>,
 }
 
@@ -160,28 +193,36 @@ pub struct Outcome {
 trait Bin {
     /// Whether `item` can go there. It says yes only for something on the volume of the home.
     fn can_hold(&self, disk: &dyn Disk, item: &Item) -> bool;
-    /// Puts `item` there and says where it is now. If it fails, also because the Trash cannot hold
-    /// it, `item` is where it was.
-    fn put(&self, disk: &dyn Disk, item: &Item) -> Result<Item, Why>;
-    /// Gives back what [`put`](Bin::put) put there, and nothing else that is at that place by now.
-    /// It fails if `to` is taken.
+    /// Puts `item` there, and says where it is and what it is now. So one can see whether it changed
+    /// between the last look and its way there.
+    ///
+    /// The way there goes by name, so it looks at what it moved. If that is not `item`, it puts it
+    /// back and answers [`Why::Changed`]. If it fails for any reason, also because the Trash cannot
+    /// hold it, everything is where it was, but for what is in [`NotPut::held`].
+    fn put(&self, disk: &dyn Disk, item: &Item) -> Result<Side, NotPut>;
+    /// Gives back what [`put`](Bin::put) put there, if it still is that by its identity. Otherwise
+    /// it answers [`Why::Changed`]. It fails if `to` is taken, and after an error the thing is where
+    /// it was.
     fn back(&self, disk: &dyn Disk, held: &Item, to: &Place) -> Result<(), Why>;
+    /// Comes back when all that was done on the volume before `held` went there, and after, would
+    /// be there after a loss of power.
+    fn keep(&self, disk: &dyn Disk, held: &Item) -> Result<(), Trouble>;
 }
 
-/// There is no Trash yet, so nothing is replaced, and nothing leaves the volume of the home.
-struct NoBin;
+/// Why something did not go to the Trash.
+struct NotPut {
+    why: Why,
+    /// What went there all the same, perhaps: it was not the right one and its name was taken before
+    /// it could go back, or nobody answers.
+    held: Option<Item>,
+}
 
-impl Bin for NoBin {
-    fn can_hold(&self, _: &dyn Disk, _: &Item) -> bool {
-        false
-    }
-
-    fn put(&self, _: &dyn Disk, _: &Item) -> Result<Item, Why> {
-        Err(Trouble::NotPossible.into())
-    }
-
-    fn back(&self, _: &dyn Disk, _: &Item, _: &Place) -> Result<(), Why> {
-        Err(Trouble::NotPossible.into())
+impl<T: Into<Why>> From<T> for NotPut {
+    fn from(why: T) -> Self {
+        Self {
+            why: why.into(),
+            held: None,
+        }
     }
 }
 
@@ -230,11 +271,53 @@ fn is_gone(looked: Result<(), Why>) -> bool {
     matches!(looked, Err(Why::Changed | Why::Trouble(Trouble::Gone)))
 }
 
+/// Does one try after the other to bring to the disk what a volume has, until one succeeds.
+fn one_is_safe(tries: impl Iterator<Item = Result<(), Trouble>>) -> bool {
+    let mut failed = 0;
+    for tried in tries {
+        match tried {
+            Ok(()) => return true,
+            // Somebody took this one away, or closed it.
+            Err(Trouble::Gone | Trouble::NotAllowed) => {}
+            Err(_) => failed += 1,
+        }
+        // It is not this one file, and each next one can take long.
+        if failed == SYNCS {
+            break;
+        }
+    }
+    false
+}
+
+/// Whether nobody knows after this if something was done.
+fn unsure(trouble: Trouble) -> bool {
+    matches!(trouble, Trouble::NotAnswered | Trouble::Damaged)
+}
+
+/// What is at `at` now, and its mode.
+fn side(disk: &dyn Disk, at: &Place) -> Result<(Side, u16), Trouble> {
+    let (kind, meta) = disk.look(at)?;
+    let side = Side {
+        item: Item {
+            place: at.clone(),
+            id: meta.id,
+        },
+        kind,
+        size: meta.size,
+        mtime_ns: meta.mtime_ns,
+    };
+    Ok((side, meta.mode))
+}
+
 fn is_folder(kind: Kind) -> bool {
     matches!(kind, Kind::Folder | Kind::App)
 }
 
 /// Does what `request` says and tells how far it is.
+///
+/// It deletes for good only what [`Request::Delete`] and [`Request::DeleteTrashed`] name, and what
+/// it copied itself: the source of a move from a volume that has no Trash, and a copy that is not
+/// finished.
 ///
 /// When `cancel` gets `true`, the copy that is not finished is taken away and the rest is left. What
 /// is finished stays, and the outcome says so. A move to another volume whose copy has its name is
@@ -246,20 +329,10 @@ pub fn run(
     cancel: &AtomicBool,
     tell: &mut dyn FnMut(Progress),
 ) -> Outcome {
-    run_with(disk, &NoBin, request, asker, cancel, tell)
-}
-
-fn run_with(
-    disk: &dyn Disk,
-    bin: &dyn Bin,
-    request: Request,
-    asker: &dyn Asker,
-    cancel: &AtomicBool,
-    tell: &mut dyn FnMut(Progress),
-) -> Outcome {
+    let what = What::of(&request);
     let mut run = Run {
         disk,
-        bin,
+        bin: &HomeTrash,
         asker,
         cancel,
         tell,
@@ -272,14 +345,28 @@ fn run_with(
         both: BTreeMap::new(),
         elsewhere: Vec::new(),
         number: None,
+        silent: BTreeSet::new(),
+        notes: Notes::of(&request),
+        undoable: None,
     };
+    let own = |item: &Item| item.place.clone();
     match request {
-        Request::NewFolder { at, name } => run.each(vec![at], |run, at| run.new_folder(at, &name)),
-        Request::Rename { item, name } => run.each(vec![item], |run, item| run.rename(item, &name)),
+        Request::NewFolder { at, name } => {
+            run.each(vec![at], own, |run, at| run.new_folder(at, &name))
+        }
+        Request::Rename { item, name } => {
+            run.each(vec![item], own, |run, item| run.rename(item, &name))
+        }
         Request::Copy { items, to } => run.each_numbered(items, |run, item| run.copy(item, &to)),
         Request::Move { items, to } => run.each_numbered(items, |run, item| run.move_to(item, &to)),
+        Request::Trash { items } => run.each(items, own, Run::trash),
+        Request::Delete { items } => run.each(items, own, Run::delete),
+        Request::PutBack { items } => run.put_back(items),
+        Request::DeleteTrashed { items } => run.delete_trashed(items),
+        Request::Undo { step } => run.undo(step),
     }
     run.tell_elsewhere();
+    run.outcome.step = what.and_then(|what| run.notes.step(what));
     run.outcome.both = run
         .both
         .into_iter()
@@ -308,16 +395,25 @@ struct Run<'a> {
     first: usize,
     /// [`Outcome::both`] the other way round, so that a copy that goes is found at once.
     both: BTreeMap<Place, Place>,
-    /// What is in the Trash and should not be, or perhaps not. It can still go back.
+    /// What [`Outcome::elsewhere`] will tell, if it is still there at the end.
     elsewhere: Vec<Item>,
     /// The random number for the next copy, if there is one already.
     number: Option<u64>,
+    /// The volumes that gave no answer, see [`Run::asking`].
+    silent: BTreeSet<u64>,
+    /// What was done, for [`Outcome::step`].
+    notes: Notes,
+    /// Whether what this request makes could go to the Trash, if somebody has asked. All of it is
+    /// made on one volume.
+    undoable: Option<bool>,
 }
 
-/// Something that has its new name: an item, or what was replaced and went back.
+/// Something that has its new name: an item, or what went to the Trash and came back.
 struct Named {
     /// Where the source is or was. `None`: it is no item, and got its own name back.
     item: Option<Place>,
+    /// Which of the items it is, counted from 0.
+    number: usize,
     now: Item,
     /// The name that the copy had for the time being.
     before: Option<Place>,
@@ -325,13 +421,13 @@ struct Named {
     file: Option<Place>,
     /// What had the name before. For what went back, it is that itself.
     held: Option<Held>,
-    /// Where it went in the Trash when a later item replaced it.
-    replaced: Option<Item>,
+    /// Where it went when a later item replaced it, or was the same thing once more.
+    later: Option<Item>,
     /// Whether it counts as done.
     done: bool,
 }
 
-/// What is in the Trash to make room for an item.
+/// What went to the Trash: to make room for an item, or as the source of one.
 struct Held {
     item: Item,
     /// It is the copy of an earlier item, which stayed here in its old place.
@@ -357,13 +453,20 @@ impl Run<'_> {
     ) {
         let number = self.disk.random();
         self.number = number.ok();
-        self.each(items, |run, item| {
+        let own = |item: &Item| item.place.clone();
+        self.each(items, own, |run, item| {
             number?;
             one(run, item)
         });
     }
 
-    fn each(&mut self, items: Vec<Item>, mut one: impl FnMut(&mut Self, &Item) -> Result<(), Why>) {
+    /// Does `one` with each of the `items`. `place` says under which place a person hears of it.
+    fn each<T>(
+        &mut self,
+        items: Vec<T>,
+        place: impl Fn(&T) -> Place,
+        mut one: impl FnMut(&mut Self, &T) -> Result<(), Why>,
+    ) {
         self.progress.items = items.len();
         // The rest is not tried after these two: a full disk would be filled again for each.
         let mut end = None;
@@ -377,7 +480,8 @@ impl Run<'_> {
                 Ok(()) if self.outcome.left.len() == left => self.outcome.done += 1,
                 Ok(()) => {
                     if let Some(named) = self.named.last_mut()
-                        && named.item.as_ref() == Some(&item.place)
+                        && named.item.is_some()
+                        && named.number == self.progress.done
                     {
                         named.done = false;
                     }
@@ -386,7 +490,7 @@ impl Run<'_> {
                     // Nothing was made, so what is missing in it is of no interest.
                     self.outcome.left.truncate(left);
                     self.outcome.more = more;
-                    self.outcome.left.push((item.place, why));
+                    self.outcome.left.push((place(&item), why));
                     if why == CANCELLED || why == FULL {
                         end = Some(why);
                     }
@@ -419,22 +523,15 @@ impl Run<'_> {
     }
 
     /// Brings everything that got its name to the disk. All of it is on one volume, so one file is
-    /// enough. The last one has the best chance to be where it was.
+    /// enough. The last one has the best chance to be where it was. If there is none, or none can be,
+    /// what was replaced is as good: that is on this volume too, and in the Trash it always has a
+    /// file beside it.
     fn sync_named(&self) -> bool {
-        let mut failed = 0;
-        for file in self.named.iter().rev().filter_map(|one| one.file.as_ref()) {
-            match self.disk.sync(file) {
-                Ok(()) => return true,
-                // Somebody took this one away, or closed it.
-                Err(Trouble::Gone | Trouble::NotAllowed) => {}
-                Err(_) => failed += 1,
-            }
-            // It is not this one file, and each next one can take long.
-            if failed == SYNCS {
-                break;
-            }
-        }
-        false
+        let named = self.named.iter().rev();
+        let files = named.clone().filter_map(|one| one.file.as_ref());
+        let held = named.filter_map(|one| one.held.as_ref());
+        one_is_safe(files.map(|file| self.disk.sync(file)))
+            || one_is_safe(held.map(|held| self.bin.keep(self.disk, &held.item)))
     }
 
     /// Looks whether everything that got its name still has it, and says whether that is so. A
@@ -487,10 +584,10 @@ impl Run<'_> {
         }
     }
 
-    /// Looks whether `one` has its name. If a later item replaced it, it can be in the Trash too. That
-    /// comes first: a service that ends can bring it from there to its name, and not the other way.
+    /// Looks whether `one` has its name. If a later item moved it, it can be there too. That comes
+    /// first: a service that ends can bring it from there to its name, and not the other way.
     fn look_for(&self, one: &Named) -> Result<(), Why> {
-        let looked = one.replaced.as_ref().map(|held| self.same(held));
+        let looked = one.later.as_ref().map(|held| self.same(held));
         let looked = match looked.map(|now| now.map_err(copy::lost)) {
             None | Some(Err(Why::Lost)) => self.same(&one.now).map_err(copy::lost),
             Some(looked) => looked,
@@ -515,38 +612,116 @@ impl Run<'_> {
             if why == Why::Lost && one.item.is_some() {
                 self.give_back(held, &one.now.place);
             } else {
-                self.elsewhere.push(held.item);
+                self.stays_held(held);
             }
         }
         if let Some(item) = &one.item {
+            if why == Why::Lost {
+                self.notes.lost(one.number, one.now.id);
+            }
             self.outcome.done -= usize::from(one.done);
             self.outcome.left.push((item.clone(), why));
         }
     }
 
-    /// Gives `held`, which made room for something that does not have the name `at` now, that name
-    /// back. If it cannot be, also because something else has the name, one hears where it is.
-    fn give_back(&mut self, held: Held, at: &Place) {
-        if self.bin.back(self.disk, &held.item, at).is_ok() {
-            // What had this name since is not there.
-            self.both.remove(at);
-            if let Some(item) = &held.copy_of {
-                self.both.insert(at.clone(), item.clone());
-            }
-            self.named.push(Named {
-                item: None,
-                now: Item {
-                    place: at.clone(),
-                    id: held.item.id,
-                },
-                before: None,
-                file: None,
-                held: Some(held),
-                replaced: None,
-                done: false,
-            });
-        } else {
-            self.elsewhere.push(held.item);
+    /// Gives `held` its name `at` back, if nothing has that now. It made room for something that does
+    /// not have the name after all, or it should not have gone. If it cannot go back, one hears where
+    /// it is, and the answer is `false`.
+    fn give_back(&mut self, held: Held, at: &Place) -> bool {
+        if self.bin.back(self.disk, &held.item, at).is_err() {
+            self.stays_held(held);
+            return false;
+        }
+        // What had this name since is not there.
+        self.both.remove(at);
+        if let Some(item) = &held.copy_of {
+            self.both.insert(at.clone(), item.clone());
+        }
+        self.notes.went_back(self.number_of(&held.item));
+        self.named.push(Named {
+            item: None,
+            number: self.progress.done,
+            now: Item {
+                place: at.clone(),
+                id: held.item.id,
+            },
+            before: None,
+            file: None,
+            held: Some(held),
+            later: None,
+            done: false,
+        });
+        true
+    }
+
+    /// `held` is in the Trash and should not be, or nobody knows. One hears of it, and it can be
+    /// undone.
+    fn stays_held(&mut self, held: Held) {
+        self.notes.stays(self.number_of(&held.item));
+        self.elsewhere.push(held.item);
+    }
+
+    fn number_of(&self, held: &Item) -> Option<TrashId> {
+        TrashId::of(self.disk.home(), &held.place)
+    }
+
+    /// `thing` can be an item of this same request that was done before. It went to its place now.
+    fn went_on(&mut self, thing: &Item) {
+        let same = self.named.iter_mut().filter(|one| one.now.id == thing.id);
+        same.for_each(|one| one.later = Some(thing.clone()));
+    }
+
+    /// `item` was given the name of `now` in one step. It has to be looked for later.
+    fn has_new_name(&mut self, item: Place, now: &Side, held: Option<Held>) {
+        self.went_on(&now.item);
+        self.named.push(Named {
+            item: Some(item),
+            number: self.progress.done,
+            file: (now.kind == Kind::File).then(|| now.item.place.clone()),
+            now: now.item.clone(),
+            before: None,
+            held,
+            later: None,
+            done: true,
+        });
+    }
+
+    /// Puts `item` into the Trash. If something else went there and cannot go back, one hears where
+    /// that is.
+    fn put(&mut self, item: &Item) -> Result<Side, Why> {
+        self.bin.put(self.disk, item).map_err(|not| {
+            self.elsewhere.extend(not.held);
+            not.why
+        })
+    }
+
+    /// Notes that `held`, which was at `from`, is in the Trash.
+    fn note_held(&mut self, from: &Place, held: &Item) {
+        if let Some(id) = self.number_of(held) {
+            let (from, what) = (from.clone(), held.id);
+            let item = InTrash { id, what };
+            self.notes
+                .add(self.progress.done, Done::Trashed { from, item });
+        }
+    }
+
+    /// Finds out whether what will be made at `new` in the folder `to` could go to the Trash. That
+    /// comes before anything is made: afterwards every step is one more in which it can be lost.
+    fn can_go_later(&mut self, to: &Item, new: &Place) {
+        if self.undoable.is_none() {
+            // It will be on the volume of its folder.
+            let item = Item {
+                place: new.clone(),
+                id: to.id,
+            };
+            self.undoable = Some(self.bin.can_hold(self.disk, &item));
+        }
+    }
+
+    /// Notes that `now` was made, if it could go to the Trash again.
+    fn note_made(&mut self, now: Side) {
+        if self.undoable == Some(true) {
+            self.notes.add(self.progress.done, Done::Made(now));
         }
     }
 
@@ -561,10 +736,32 @@ impl Run<'_> {
                 false => self.same(&held).map(drop),
             };
             silent |= now == Err(Trouble::NotAnswered.into());
-            if !is_gone(now) {
+            if is_gone(now) {
+                self.notes.went_back(self.number_of(&held));
+            } else {
                 self.outcome.elsewhere.push(held.place);
             }
         }
+    }
+
+    /// Does `ask` for an item of the volume `service`. After one that got no answer the other items
+    /// of its volume are left at once: for each of many one would wait for nothing. That does not
+    /// ask who was silent. It can be another volume, as that of the old place, and then more is left
+    /// than has to be.
+    fn asking<T>(
+        &mut self,
+        service: u64,
+        ask: impl FnOnce(&mut Self) -> Result<T, Why>,
+    ) -> Result<T, Why> {
+        let silent = Trouble::NotAnswered.into();
+        if self.silent.contains(&service) {
+            return Err(silent);
+        }
+        let asked = ask(self);
+        if asked.as_ref().err() == Some(&silent) {
+            self.silent.insert(service);
+        }
+        asked
     }
 
     fn cancelled(&self) -> bool {
@@ -604,17 +801,7 @@ impl Run<'_> {
 
     /// What is at `at` now, and its mode.
     fn side(&self, at: &Place) -> Result<(Side, u16), Trouble> {
-        let (kind, meta) = self.disk.look(at)?;
-        let side = Side {
-            item: Item {
-                place: at.clone(),
-                id: meta.id,
-            },
-            kind,
-            size: meta.size,
-            mtime_ns: meta.mtime_ns,
-        };
-        Ok((side, meta.mode))
+        side(self.disk, at)
     }
 
     /// Looks whether `item` is still the one that was chosen.
@@ -656,24 +843,52 @@ impl Run<'_> {
 
     fn new_folder(&mut self, at: &Item, name: &str) -> Result<(), Why> {
         name::check(name)?;
+        let new = at.place.join(name)?;
+        self.can_get(&new)?;
         self.same_folder(at)?;
-        Ok(self.disk.make_folder(&at.place.join(name)?, NEW_FOLDER)?)
+        self.can_go_later(at, &new);
+        self.disk.make_folder(&new, NEW_FOLDER)?;
+        if let Ok((now, _)) = self.side(&new) {
+            self.note_made(now);
+        }
+        Ok(())
     }
 
     fn rename(&mut self, item: &Item, name: &str) -> Result<(), Why> {
         name::check(name)?;
         self.movable(item)?;
-        self.same(item)?;
+        let (mut now, _) = self.same(item)?;
         if item.place.name() == Some(name) {
             return Ok(());
         }
         let folder = item.place.parent().ok_or(Trouble::NotPossible)?;
-        self.give(item, &folder.join(name)?)
+        let new = folder.join(name)?;
+        self.can_get(&new)?;
+        self.give(item, &new)?;
+        now.item.place = new;
+        self.note_renamed(item, &now);
+        Ok(())
     }
 
-    /// The home and what holds it stay where they are.
+    /// Notes that `item` got another name in one step, and is `now` there.
+    fn note_renamed(&mut self, item: &Item, now: &Side) {
+        let (from, now) = (item.place.clone(), now.clone());
+        self.notes.moved = true;
+        self.notes
+            .add(self.progress.done, Done::Renamed { from, now });
+    }
+
+    /// The home and what holds it stay where they are, and so does the Trash with all that is in it.
     fn movable(&self, item: &Item) -> Result<(), Why> {
-        if item.place.holds(self.disk.home()) {
+        if trash::protects_item(self.disk.home(), &item.place) {
+            return Err(Why::Protected);
+        }
+        Ok(())
+    }
+
+    /// Whether something can get the name `new`: not that of the Trash, and none in it.
+    fn can_get(&self, new: &Place) -> Result<(), Why> {
+        if trash::protects_target(self.disk.home(), new) {
             return Err(Why::Protected);
         }
         Ok(())
@@ -693,6 +908,7 @@ impl Run<'_> {
         let own = source.item.place.name().ok_or(Trouble::NotPossible)?;
         name::check(own)?;
         let at = to.join(own)?;
+        self.can_get(&at)?;
         let free = || Name {
             text: own.to_owned(),
             replaces: None,
@@ -775,15 +991,15 @@ impl Run<'_> {
     }
 
     /// Gives `from`, which is `source` or its finished copy, the name `name` in the folder `to`,
-    /// and says where it is and what is in the Trash for it. If somebody took the name meanwhile, the
-    /// person is asked again.
+    /// and says what it is there and what is in the Trash for it. If somebody took the name meanwhile,
+    /// the person is asked again.
     fn give_name(
         &mut self,
         source: &Side,
         from: &Item,
         to: &Item,
         mut name: Name,
-    ) -> Result<(Place, Option<Held>), Why> {
+    ) -> Result<(Side, Option<Held>), Why> {
         let mut refused = Vec::new();
         for _ in 0..TRIES {
             let at = to.place.join(&name.text)?;
@@ -796,26 +1012,37 @@ impl Run<'_> {
                     name = self.name_in(source, &to.place)?;
                     continue;
                 }
-                let put = self.bin.put(self.disk, &target.item)?;
-                // It can be an item of this same request.
-                for one in &mut self.named {
-                    if one.now.id == put.id {
-                        one.replaced = Some(put.clone());
-                    }
-                }
-                held = Some(Held {
-                    item: put,
+                let put = match self.put(&target.item) {
+                    // Its service took that back, or somebody took it out again.
+                    Err(Why::Lost) => continue,
+                    put => put?,
+                };
+                let old = Held {
+                    item: put.item.clone(),
                     copy_of: self.both.remove(&at),
-                });
+                };
+                self.note_held(&at, &old.item);
+                // Nor was the answer about what somebody wrote into it at the last moment.
+                if !put.is_still(target) {
+                    self.give_back(old, &at);
+                    name = self.name_in(source, &to.place)?;
+                    continue;
+                }
+                self.went_on(&put.item);
+                held = Some(old);
             }
             let named = self
                 .same_folder(to)
                 .and_then(|()| self.same(from))
-                .and_then(|_| self.give(from, &at));
-            let Err(why) = named else {
-                // Somebody took the copy away that had this name.
-                self.both.remove(&at);
-                return Ok((at, held));
+                .and_then(|(now, _)| self.give(from, &at).map(|()| now));
+            let why = match named {
+                Ok(mut now) => {
+                    // Somebody took the copy away that had this name.
+                    self.both.remove(&at);
+                    now.item.place = at;
+                    return Ok((now, held));
+                }
+                Err(why) => why,
             };
             if let Some(held) = held {
                 self.give_back(held, &at);

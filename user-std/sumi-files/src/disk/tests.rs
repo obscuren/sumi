@@ -91,6 +91,12 @@ fn keeps_its_word(disk: &dyn Disk, at: &Place) {
     assert_eq!(disk.rename_new(&folder, &empty), Err(Trouble::Exists));
     assert_eq!(disk.look(&inside).unwrap().1.size, 10);
 
+    // One that is too long is not read in part.
+    assert_eq!(disk.read(&file, 10).unwrap(), b"0123456789");
+    assert_eq!(disk.read(&file, 9), Err(Trouble::NotPossible));
+    assert_eq!(disk.read(&empty, 9), Err(Trouble::NotPossible));
+    assert_eq!(disk.read(&to("nothing"), 9), Err(Trouble::Gone));
+
     // A rename keeps the file, also into another folder.
     let before = id(disk, &file);
     disk.rename_new(&file, &empty.join("moved").unwrap())
@@ -100,6 +106,19 @@ fn keeps_its_word(disk: &dyn Disk, at: &Place) {
     assert_eq!(id(disk, &other), before);
     assert_eq!(disk.look(&file), Err(Trouble::Gone));
     assert_eq!(disk.rename_new(&file, &to("x")), Err(Trouble::Gone));
+
+    // It changes nothing about what gets the name, also not the time of a folder.
+    let state = |at: &Place| {
+        let (_, meta) = disk.look(at).unwrap();
+        (meta.id, meta.size, meta.mtime_ns, meta.mode)
+    };
+    let moved = empty.join("moved").unwrap();
+    for thing in [&other, &folder] {
+        let before = state(thing);
+        disk.rename_new(thing, &moved).unwrap();
+        assert_eq!(state(&moved), before);
+        disk.rename_new(&moved, thing).unwrap();
+    }
 
     // Mode and time together, also if the mode then forbids to open the file.
     disk.set(&other, Some(0o440), Some(1_000_000_000)).unwrap();
@@ -167,6 +186,10 @@ fn the_disk_of_the_mac_keeps_its_word() {
         Err(Trouble::Exists)
     );
     let not = Err(Trouble::NotPossible);
+    std::os::unix::fs::symlink(".", temp.0.join("around")).unwrap();
+    let names = disk.names(&to("around"), &mut |_| true);
+    assert_eq!(names, Err(Trouble::Gone));
+    disk.remove_file(&to("around")).unwrap();
     assert_eq!(copy(&disk, &to("link"), &to("file")), not);
     assert_eq!(disk.set(&to("link"), Some(0o600), None), not);
     disk.remove_file(&to("link")).unwrap();

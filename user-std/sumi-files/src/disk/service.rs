@@ -11,8 +11,8 @@ use crate::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use sumi_proto::{
-    BAD_MESSAGE, BUSY, CANCELLED, HEADER_LEN, Header, OK, Status, UNSUPPORTED,
-    dir::{self, CREATE, DIRECTORY, EXCLUSIVE, Mkdir, SetMode, Unlink, WRITE, publish::Publish},
+    BAD_MESSAGE, BUSY, CANCELLED, HEADER_LEN, Header, NOT_DIR, OK, Status, UNSUPPORTED,
+    dir::{CREATE, DIRECTORY, EXCLUSIVE, Mkdir, SetMode, Unlink, WRITE, publish::Publish},
     file::{READ_MAX, SetTimes, Sync, Write, WriteReply},
     from_error, kind,
 };
@@ -260,6 +260,30 @@ impl Disk for Volumes {
         above(at).and_then(write).map_err(trouble)
     }
 
+    fn read(&self, at: &Place, most: usize) -> Result<Vec<u8>, Trouble> {
+        let read = |(folder, name): (Connection, &str)| {
+            let (file, node) = folder.open(name, 0)?;
+            if node != kind::FILE {
+                return Err(UNSUPPORTED);
+            }
+            let mut bytes = vec![0; most + 1];
+            let mut end = 0;
+            while end < bytes.len() {
+                let until = deadline_after(ANSWER_NS);
+                match file::read(file.0, end as u64, &mut bytes[end..], until)? {
+                    0 => break,
+                    len => end += len,
+                }
+            }
+            if end > most {
+                return Err(UNSUPPORTED);
+            }
+            bytes.truncate(end);
+            Ok(bytes)
+        };
+        above(at).and_then(read).map_err(trouble)
+    }
+
     fn sync(&self, at: &Place) -> Result<(), Trouble> {
         let sync = |(folder, name): (Connection, &str)| {
             open_file(&folder, name)?.ask(0, |b| Sync.encode(b), SYNC_NS)
@@ -279,7 +303,13 @@ impl Disk for Volumes {
 
     fn remove_folder(&self, at: &Place) -> Result<(), Trouble> {
         let remove = |(folder, name): (Connection, &str)| {
-            folder.open(name, dir::DIRECTORY)?;
+            folder
+                .open(name, DIRECTORY)
+                .map_err(|status| match status {
+                    // It is there, and is a file.
+                    NOT_DIR => UNSUPPORTED,
+                    status => status,
+                })?;
             folder.unlink(name)
         };
         above(at).and_then(remove).map_err(trouble)

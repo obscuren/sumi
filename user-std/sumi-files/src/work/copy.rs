@@ -10,7 +10,9 @@
 //! That look is needed because a service can end and begin again. Then it has lost its last changes,
 //! though it said that they were done. `Run::carry` has the order of the steps.
 use super::{
-    CANCELLED, FULL, Item, Named, Run, Side, TRIES, Why, is_folder,
+    CANCELLED, Done, FULL, Held, Item, Named, Run, Side, TRIES, Why, is_folder,
+    remove::Whose,
+    trash::InTrash,
     tree::{Marks, Next, Tally, Walk},
 };
 use crate::{
@@ -66,6 +68,20 @@ struct Copy {
     half: Option<Why>,
     /// Whether everything is in it. What is not is in the outcome.
     whole: bool,
+    /// What became of the source.
+    source_now: Source,
+}
+
+/// Where the source of a copy is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Source {
+    /// In its place, and nothing of it went.
+    Whole,
+    Trashed(InTrash),
+    /// In the Trash, though it changed and should not be there.
+    Elsewhere(InTrash),
+    /// It is gone for good, or a part of it, or nobody knows.
+    Removed,
 }
 
 impl Copy {
@@ -74,9 +90,7 @@ impl Copy {
         let Some(below) = &self.file else {
             return Ok(None);
         };
-        let mut names = below.split('/').filter(|name| !name.is_empty());
-        let file = names.try_fold(self.to.place.clone(), |at, name| at.join(name))?;
-        Ok(Some(file))
+        Ok(Some(self.to.place.below(below)?))
     }
 }
 
@@ -116,27 +130,20 @@ impl Run<'_> {
         self.movable(item)?;
         let (source, mode) = self.source(item, to)?;
         let own = item.place.name().ok_or(Trouble::NotPossible)?;
-        if self
-            .side(&to.place.join(own)?)
-            .is_ok_and(|(now, _)| now.item.id == item.id)
-        {
+        match self.side(&to.place.join(own)?) {
             // It is there already.
-            return Ok(());
+            Ok((now, _)) if now.item.id == item.id => return Ok(()),
+            // Perhaps it is. The person would be asked whether it may replace itself.
+            Err(Trouble::NotAnswered) => return Err(Trouble::NotAnswered.into()),
+            _ => {}
         }
         if item.id.service != to.id.service {
             return self.carry(item, &source, mode, to, true);
         }
         let name = self.name_in(&source, &to.place)?;
-        let (place, held) = self.give_name(&source, item, to, name)?;
-        self.named.push(Named {
-            item: Some(item.place.clone()),
-            file: (source.kind == Kind::File).then(|| place.clone()),
-            now: Item { place, id: item.id },
-            before: None,
-            held,
-            replaced: None,
-            done: true,
-        });
+        let (now, held) = self.give_name(&source, item, to, name)?;
+        self.note_renamed(item, &now);
+        self.has_new_name(item.place.clone(), &now, held);
         Ok(())
     }
 
@@ -151,6 +158,7 @@ impl Run<'_> {
         moves: bool,
     ) -> Result<(), Why> {
         let name = self.name_in(source, &to.place)?;
+        self.can_go_later(to, &to.place.join(&name.text)?);
         let mut copy = self.copy_whole(source, mode, to, moves)?;
         let part = copy.to.place.clone();
         // What is there after `make_safe` stays there, so what is looked for then is whole for good.
@@ -158,10 +166,10 @@ impl Run<'_> {
             .make_safe(&copy)
             .and_then(|()| self.all_there(&copy, true))
             .and_then(|()| self.give_name(source, &copy.to, to, name));
-        let held = match named {
-            Ok((place, held)) => {
-                copy.to.place = place;
-                held
+        let (made, held) = match named {
+            Ok((made, held)) => {
+                copy.to = made.item.clone();
+                (made, held)
             }
             Err(why) => {
                 self.take_back(&copy);
@@ -183,15 +191,19 @@ impl Run<'_> {
             self.make_safe(&copy)
                 .and_then(|()| self.has_name(&copy))
                 .and_then(|()| self.look_again(&mut copy))
-                .and_then(|()| self.put_away(item, &copy))
+                .and_then(|()| self.put_away(item, &mut copy))
         } else {
             self.has_name(&copy)
         };
         if let Err(why) = ended {
             self.leave(item.place.clone(), why);
         }
-        if self.told() != told || moves && !copy.whole {
+        let stays = self.told() != told || moves && !copy.whole;
+        if stays && !matches!(copy.source_now, Source::Elsewhere(_)) {
             self.tell_both(item, &copy.to);
+        }
+        if ended != Err(Why::Lost) {
+            self.note_copy(item, &copy, made, moves);
         }
         if ended == Err(Why::Lost) {
             self.take_unnamed(&copy, part);
@@ -201,15 +213,36 @@ impl Run<'_> {
         } else {
             self.named.push(Named {
                 item: Some(item.place.clone()),
+                number: self.progress.done,
                 file: copy.first_file().ok().flatten(),
                 now: copy.to,
                 before: Some(part),
                 held,
-                replaced: None,
+                later: None,
                 done: true,
             });
         }
         Ok(())
+    }
+
+    /// Notes what was done with `item`, as far as it can be undone.
+    fn note_copy(&mut self, item: &Item, copy: &Copy, made: Side, moves: bool) {
+        match copy.source_now {
+            // The copy stays in any case, but then one has to hear of it.
+            Source::Trashed(held) | Source::Elsewhere(held) => {
+                self.notes.moved = true;
+                self.notes.add(self.progress.done, Done::Made(made));
+                let from = item.place.clone();
+                let done = Done::Trashed { from, item: held };
+                self.notes.add(self.progress.done, done);
+            }
+            // A thing that is in two places was only copied, whatever was asked for.
+            Source::Whole if !moves || self.both.get(&copy.to.place) == Some(&item.place) => {
+                self.note_made(made);
+            }
+            // Without the copy, something would be nowhere but in the Trash.
+            _ => self.notes.no_way_back(self.progress.done),
+        }
     }
 
     fn tell_both(&mut self, item: &Item, copy: &Item) {
@@ -277,6 +310,7 @@ impl Run<'_> {
             only_folders: true,
             half: None,
             whole: true,
+            source_now: Source::Whole,
         };
         if let Err(why) = self.fill(&mut copy, source, mode) {
             self.take_back(&copy);
@@ -560,14 +594,14 @@ impl Run<'_> {
 
     /// Takes a copy away that got no name, but nothing that somebody else put into it.
     fn take_back(&mut self, copy: &Copy) {
-        self.remove(&copy.to.place, &copy.made, true);
+        self.remove(&copy.to.place, &Whose::Copy(&copy.made));
         self.unfinished(copy.to.place.clone(), Some(copy.to.id));
     }
 
     /// The copy had its name, but is not where it was. If the service gave it back the one for the
     /// time being, it is taken away there.
     fn take_unnamed(&mut self, copy: &Copy, part: Place) {
-        self.remove(&part, &copy.made, true);
+        self.remove(&part, &Whose::Copy(&copy.made));
         self.unfinished(part, Some(copy.to.id));
     }
 
@@ -591,13 +625,16 @@ impl Run<'_> {
         let Some(marks) = copy.source.take() else {
             return Ok(());
         };
-        let looked = self.look_through(copy, &marks);
+        let at = copy.from.clone();
+        let looked = self.look_through(copy, &marks, &at);
         copy.source = Some(marks);
         looked
     }
 
-    fn look_through(&mut self, copy: &mut Copy, marks: &Marks) -> Result<(), Why> {
-        let mut walk = Walk::new(copy.from.clone());
+    /// Looks whether what is at `at` is what was copied. It is the source, which can be in the Trash
+    /// already.
+    fn look_through(&mut self, copy: &mut Copy, marks: &Marks, at: &Place) -> Result<(), Why> {
+        let mut walk = Walk::new(at.clone());
         let mut next = Some(Next::<Seen>::Entry);
         while let Some(now) = next {
             let wrong = match now {
@@ -607,7 +644,9 @@ impl Run<'_> {
                     Err(why) if why == Trouble::NotAnswered.into() => return Err(why),
                     Err(why) => Some(why),
                 },
-                Next::TooLong => Some(Why::Changed),
+                Next::TooLong if *at == copy.from => Some(Why::Changed),
+                // The path of the Trash can be longer than that of the source.
+                Next::TooLong => Some(name::Bad::TooLong.into()),
                 Next::End(open) => {
                     // Something that was there is not.
                     let less = !open.note.told && !marks.knows_all(open.id, open.note.known.count);
@@ -615,7 +654,14 @@ impl Run<'_> {
                 }
             };
             if let Some(why) = wrong {
-                self.miss(copy, walk.at.clone(), why);
+                // A person knows it by its old place, to which it goes back.
+                let below = walk
+                    .at
+                    .as_str()
+                    .strip_prefix(at.as_str())
+                    .unwrap_or_default();
+                let at = copy.from.below(below).unwrap_or_else(|_| walk.at.clone());
+                self.miss(copy, at, why);
                 if let Some(folder) = walk.folder() {
                     folder.note.told = true;
                 }
@@ -650,76 +696,6 @@ impl Run<'_> {
             around.note.known.add(state);
         }
         Ok(Some(state))
-    }
-
-    /// Removes what is in `marks` from `root`, and then `root`. Each entry is looked at right
-    /// before. What is not in `marks` stays, and so do the folders that it is in.
-    ///
-    /// `own` is for the copy: its folders can be closed already, and nothing is told.
-    fn remove(&mut self, root: &Place, marks: &Marks, own: bool) {
-        let mut walk = Walk::new(root.clone());
-        let mut next = Some(Next::Entry);
-        while let Some(now) = next {
-            // Whether something in a folder that ends had to stay. That was told already.
-            let mut stays = false;
-            let gone = match now {
-                Next::Entry => self.remove_one(&mut walk, marks, own),
-                Next::TooLong => Err(Why::Changed),
-                Next::End(open) if open.note => {
-                    stays = true;
-                    Ok(())
-                }
-                Next::End(open) => self.remove_folder(&walk.at, open.id),
-            };
-            if let Err(why) = gone {
-                stays = true;
-                if !own {
-                    self.leave(walk.at.clone(), why);
-                }
-                // Every other one would wait for an answer too, or needs the same room.
-                if why == Trouble::NotAnswered.into() || why == FULL {
-                    return;
-                }
-            }
-            if stays && let Some(folder) = walk.folder() {
-                folder.note = true;
-            }
-            next = walk.next();
-        }
-    }
-
-    /// Removes the entry where `walk` is, or goes into it if it is a folder.
-    fn remove_one(&self, walk: &mut Walk<bool>, marks: &Marks, own: bool) -> Result<(), Why> {
-        let (now, mode) = match self.side(&walk.at) {
-            Ok(now) => now,
-            // Somebody else was faster.
-            Err(Trouble::Gone) => return Ok(()),
-            Err(trouble) => return Err(trouble.into()),
-        };
-        if !known(walk, marks, &now) {
-            return Err(Why::Changed);
-        }
-        if !is_folder(now.kind) {
-            return Ok(self.disk.remove_file(&walk.at)?);
-        }
-        if own && mode & OPEN_FOLDER != OPEN_FOLDER {
-            self.disk.set(&walk.at, Some(OPEN_FOLDER), None)?;
-        }
-        walk.enter(self.disk, now.item.id, false)
-    }
-
-    fn remove_folder(&self, at: &Place, id: Identity) -> Result<(), Why> {
-        match self.side(at) {
-            Ok((now, _)) if now.item.id == id => {}
-            Ok(_) => return Err(Why::Changed),
-            Err(Trouble::Gone) => return Ok(()),
-            Err(trouble) => return Err(trouble.into()),
-        }
-        match self.disk.remove_folder(at) {
-            // Something came into it since.
-            Err(Trouble::Exists) => Err(Why::Changed),
-            removed => Ok(removed?),
-        }
     }
 
     /// Waits until the copy would be there after a loss of power, and after a restart of its
@@ -774,27 +750,58 @@ impl Run<'_> {
     }
 
     /// Takes the source away, if it is still what was copied.
-    fn put_away(&mut self, item: &Item, copy: &Copy) -> Result<(), Why> {
-        let Some(source) = copy.source.as_ref().filter(|_| copy.whole) else {
+    fn put_away(&mut self, item: &Item, copy: &mut Copy) -> Result<(), Why> {
+        if !copy.whole {
             return Ok(());
-        };
+        }
         // A link alone could be lost with the power.
         if copy.file.is_none() && !copy.only_folders {
             return Err(Trouble::NotPossible.into());
         }
+        let Some(marks) = copy.source.take() else {
+            return Ok(());
+        };
         // What was in the home can come back from the Trash.
         let (_, home) = self.disk.look(self.disk.home())?;
         if home.id.service == item.id.service {
-            self.bin.put(self.disk, item)?;
-        } else {
-            self.remove(&item.place, source, false);
+            return self.trash_source(item, copy, &marks);
+        }
+        if self.remove(&item.place, &Whose::Source(&marks)).went {
+            copy.source_now = Source::Removed;
         }
         Ok(())
+    }
+
+    /// Puts the source into the Trash. While it was looked at, something can have come into a part
+    /// that was looked at already. In the Trash nobody finds it any more, so what one more look says
+    /// there stays true. If something is different, it goes back.
+    fn trash_source(&mut self, item: &Item, copy: &mut Copy, marks: &Marks) -> Result<(), Why> {
+        let old = match self.put(item) {
+            // It is about the source, and not about the copy.
+            Err(Why::Lost) => return Err(Why::Changed),
+            old => old?.item,
+        };
+        let id = self.number_of(&old).ok_or(Trouble::NotPossible)?;
+        let held = InTrash { id, what: old.id };
+        let told = self.told();
+        let looked = self.look_through(copy, marks, &old.place);
+        if looked.is_ok() && self.told() == told {
+            copy.source_now = Source::Trashed(held);
+            return Ok(());
+        }
+        let old = Held {
+            item: old,
+            copy_of: None,
+        };
+        if !self.give_back(old, &item.place) {
+            copy.source_now = Source::Elsewhere(held);
+        }
+        looked
     }
 }
 
 /// Whether `now`, which is where `walk` is, is in `marks`.
-fn known<T>(walk: &mut Walk<T>, marks: &Marks, now: &Side) -> bool {
+pub(super) fn known<T>(walk: &mut Walk<T>, marks: &Marks, now: &Side) -> bool {
     match walk.folder().map(|open| open.id) {
         Some(folder) => marks.knows(folder, walk.at.name().unwrap_or_default(), now),
         None => marks.knows(NOWHERE, "", now),

@@ -294,7 +294,7 @@ fn a_cancel_after_the_name_changes_nothing_for_folders_alone() {
             None
         });
         let person = Person::nobody();
-        let outcome = run_with(&disk, &Numbers, request, &person, &cancel, &mut |_| {});
+        let outcome = run(&disk, request, &person, &cancel, &mut |_| {});
         assert_eq!((outcome.done, outcome.left), (1, vec![]));
     }
 }
@@ -355,7 +355,7 @@ fn a_cancel_before_the_name_takes_the_copy_away() {
             None
         });
         let person = Person::nobody();
-        let outcome = run_with(&disk, &Numbers, request, &person, &cancel, &mut |_| {});
+        let outcome = run(&disk, request, &person, &cancel, &mut |_| {});
         assert!(outcome.cancelled);
         assert_eq!(why(&outcome), [("/apps/t", CANCELLED)]);
         assert_eq!(disk.all(), before);
@@ -434,7 +434,7 @@ fn an_item_that_the_next_one_replaced_is_not_lost() {
         let outcome = go(&disk, request, &Person::always(Replace));
         assert_eq!((outcome.done, outcome.left), (2, vec![]));
         assert_eq!(disk.text("/home/me/x").unwrap(), "second");
-        assert_eq!(disk.text("/home/me/.trash/1/x").unwrap(), "first");
+        assert_eq!(disk.text(&held_at(&disk, "x")).unwrap(), "first");
     }
     // The first one is still in its old place, and its copy is in the Trash.
     let disk = Memory::new();

@@ -101,6 +101,10 @@ impl Disk for Volumes {
     }
 
     fn names(&self, at: &Place, each: &mut dyn FnMut(&str) -> bool) -> Result<(), Trouble> {
+        // `read_dir` would follow a link.
+        if !matches!(kind(at)?, Kind::Folder | Kind::App) {
+            return Err(Trouble::Gone);
+        }
         for entry in fs::read_dir(path(at)).map_err(trouble)? {
             // A name on Sumi is always a text.
             if let Ok(name) = entry.map_err(trouble)?.file_name().into_string()
@@ -179,6 +183,20 @@ impl Disk for Volumes {
             .and_then(|()| fs::hard_link(&part, path(at)));
         let _ = fs::remove_file(&part);
         done.map_err(trouble)
+    }
+
+    fn read(&self, at: &Place, most: usize) -> Result<Vec<u8>, Trouble> {
+        if kind(at)? != Kind::File {
+            return Err(Trouble::NotPossible);
+        }
+        let mut bytes = Vec::new();
+        let file = File::open(path(at)).map_err(trouble)?;
+        let read = file.take(most as u64 + 1).read_to_end(&mut bytes);
+        read.map_err(trouble)?;
+        if bytes.len() > most {
+            return Err(Trouble::NotPossible);
+        }
+        Ok(bytes)
     }
 
     fn sync(&self, at: &Place) -> Result<(), Trouble> {

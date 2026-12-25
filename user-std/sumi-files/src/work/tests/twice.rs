@@ -123,6 +123,6 @@ fn what_the_second_copy_replaced_is_not_told_for_the_first_one() {
         assert_eq!(why(&outcome), [("/apps/a/t", Why::Lost)]);
         assert_eq!((outcome.done, outcome.elsewhere), (1, vec![]));
         assert!(disk.meta("/home/me/t/two").is_some());
-        assert_eq!(disk.text("/home/me/.trash/1/t").unwrap(), "old");
+        assert_eq!(disk.text(&held_at(&disk, "t")).unwrap(), "old");
     }
 }
