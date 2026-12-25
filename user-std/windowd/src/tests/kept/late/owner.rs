@@ -1,7 +1,7 @@
 use super::*;
 
 /// So many milliseconds after T.
-fn ms(n: u64) -> u64 {
+pub(super) fn ms(n: u64) -> u64 {
     T + n * MS
 }
 /// Another surface of the program of `parent`: its dialog, or its menu.
@@ -24,12 +24,12 @@ pub(super) fn dialog(d: &mut Desk, l: &AttachedDesktop, id: u64, parent: u64) {
     child(d, l, id, parent, sumi_proto::window::DIALOG);
 }
 /// The rest of `exit` and Return after its `e`, from `from` on.
-fn xit(d: &mut Desk, l: &AttachedDesktop, from: u64) -> Vec<(u64, u16)> {
+pub(super) fn xit(d: &mut Desk, l: &AttachedDesktop, from: u64) -> Vec<(u64, u16)> {
     let rest = EXIT[1..].iter().enumerate();
     rest.flat_map(|(i, &code)| key(d, l, ms(from + 50 * i as u64), 0, code))
         .collect()
 }
-fn show_at(d: &mut Desk, l: &AttachedDesktop, at: u64) {
+pub(super) fn show_at(d: &mut Desk, l: &AttachedDesktop, at: u64) {
     d.clock(ms(at));
     present(d, l);
     assert!(d.take_kept(ms(at)).is_none());
@@ -921,7 +921,7 @@ fn what_enter_starts_in_the_menu_of_the_bar_takes_the_keys_from_its_first_frame_
 }
 
 /// A button that goes down and up at these times, where the pointer is.
-fn click(d: &mut Desk, l: &AttachedDesktop, down: u64, up: u64) -> Vec<(u64, Routing)> {
+pub(super) fn click(d: &mut Desk, l: &AttachedDesktop, down: u64, up: u64) -> Vec<(u64, Routing)> {
     let mut all = vec![];
     for (time, value) in [(down, 1), (up, 0)] {
         let mut b = batch(1, &[(BUTTON, 1, value)]);
@@ -932,7 +932,7 @@ fn click(d: &mut Desk, l: &AttachedDesktop, down: u64, up: u64) -> Vec<(u64, Rou
     all
 }
 /// The menu of the bar is open, and the pointer is on a row of it.
-fn in_menu() -> (Desk, AttachedDesktop) {
+pub(super) fn in_menu() -> (Desk, AttachedDesktop) {
     let (mut d, l) = desk();
     bind_launcher(&mut d);
     publish_bar(&mut d, &l);
@@ -940,7 +940,7 @@ fn in_menu() -> (Desk, AttachedDesktop) {
     open_menu(&mut d, &l, 0);
     (d, l)
 }
-fn open_menu(d: &mut Desk, l: &AttachedDesktop, at: u64) {
+pub(super) fn open_menu(d: &mut Desk, l: &AttachedDesktop, at: u64) {
     point(d, 500, l.height - 10);
     click(d, l, at, at + 10);
     child(d, l, 50, BAR, sumi_proto::window::POPUP);
@@ -949,7 +949,7 @@ fn open_menu(d: &mut Desk, l: &AttachedDesktop, at: u64) {
     let menu = layers.top().unwrap().image.geometry.content;
     point(d, menu.x + 5, menu.y + 5);
 }
-fn menu_goes(d: &mut Desk, l: &AttachedDesktop, at: u64) {
+pub(super) fn menu_goes(d: &mut Desk, l: &AttachedDesktop, at: u64) {
     d.clock(ms(at));
     d.remove_surface(50);
     assert!(d.take_kept(ms(at)).is_none());
@@ -1379,8 +1379,8 @@ fn escape_in_the_menu_of_the_bar_costs_no_pause() {
         show_at(&mut d, &l, 20);
         for (i, code) in keys.iter().enumerate() {
             let got = key(&mut d, &l, ms(600 + 10 * i as u64), 0, *code);
-            // For Escape the menu hears that it has to go.
-            assert_eq!(got.len(), usize::from(*code != ESC));
+            // For Escape the menu hears that it has to go. After that it gets no key.
+            assert_eq!(got.len(), usize::from(!keys[..=i].contains(&ESC)));
         }
         d.clock(ms(640));
         d.remove_surface(50);

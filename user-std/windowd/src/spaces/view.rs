@@ -1,6 +1,6 @@
 //! The desktop on its way to another room, for `slide.rs`. Nothing here changes a
 //! window: its layer in the scene is in the last place already.
-use super::{room::is_popup, *};
+use super::{layers::How, room::is_popup, *};
 use sumi_proto::screen::Rect;
 
 impl Spaces {
@@ -60,7 +60,8 @@ impl Spaces {
         if self.open_sheet().is_none() {
             if let Some(mut l) = self.history[i].parked.filter(|_| edge != 0) {
                 l.image.geometry.content = content;
-                s.layers.add_behind(l);
+                // There is a slot: it holds no more layers than there are surfaces.
+                let _ = s.layers.set(l, How::Behind);
             }
             return;
         }

@@ -1355,127 +1355,124 @@ on withdrawal without losing independent geometry access. A granted
 rectangle operation conveys neither close nor termination. One shared
 copy pool bounds simultaneous candidates while retaining the last image.
 
-**Who gets the keys.** They go to another window in three ways.
+**Who gets the keys.** The keys have an owner, or they wait for what the person chose, never without
+an end, or they are for nobody. `Keys` alone decides this, from what was on the screen and what the
+person did. A key counts at the time of its press, however late `windowd` reads it.
 
-- **The person chose it:** with the switcher, a shortcut, a click on the bar, the menu of a
-  window, the button in its title, or Super+Space (below). The keys from that moment on wait
-  for this window. After a click on the bar that is the click, and not when the bar acts on it.
+They go to another window in three ways.
+
+- **The person chose it:** with the switcher, a shortcut, a click on a window or on the bar, the
+  menu of a window, the button in its title, or Super+Space (below). If the window is in view, it
+  has the keys from that key or click on. If not, they wait for it. A key from before the choice
+  that is read after it is dropped, and the pause (below) follows.
 - **It belongs to the program that has the keys already:** its dialog, its menu, or another
   window of the same process. That program could read the whole line anyway, so no pause follows.
 - **Everything else:** another program opens a window or brings one forward, or the window in
-  front goes. It does not matter why it goes: the person closed it, its program did, or
-  `windowd` took it away. Then the pause (below) begins, counted from the last key. So who has
-  typed nothing for 500 ms notices nothing, and nobody types the end of a line into another
-  program.
+  front goes, whoever closed it. Then the pause begins, counted from the last key. So who has typed
+  nothing for 500 ms notices nothing, and nobody types the end of a line into another program.
+
+No window that the person did not choose gets a key that was pressed before a frame showed that
+window in front. If the screen shows the window of another program in front, a key is for nobody,
+also if that window has gone since: what is behind it gets no key before a frame shows that. A
+frame from before a choice does not count for this.
 
 A window of another program that opens by itself has the keys from its first frame on. Until
 then the window has them that had them before, as that is the one the person sees. If nobody
 had them, or if the new window is of the same program, they are with it at once, but what is
-typed before its first frame is dropped, and the pause follows. A client hears
-`Focus(true)` only when a frame has shown its window, and before the `FrameDone` of that frame.
-So the first `Focus` always says false, and a client has to draw without waiting for the keys.
-`Activity` names a new window after that `FrameDone`. The launcher and the sheet hear it when
-they come.
+typed before its first frame is dropped, and the pause follows. If several open by themselves,
+each one waits for its own first frame, whatever becomes of the others.
 
-If several open by themselves, each one waits for its own first frame, whatever becomes of the
-others. Once a frame shows one that has not gone meanwhile, the keys do not stay with a window
-behind it. If a window closes while its only frame is on its way, that frame still shows it, and
-the window behind has the keys until the next frame. A program can do this again and again.
+A client hears `Focus(true)` only when a frame has shown its window, and before the `FrameDone`
+of that frame. So the first `Focus` always says false, and a client has to draw without waiting
+for the keys. `Focus` is about one window, and `Activity` about a program. `Activity` names a new
+window after that `FrameDone`. The launcher and the sheet hear it when they come. While the next
+window of the same program waits for its first frame, `Focus` says false to the old one, but
+`Activity` still names it, and the program stays active. If the person chose the window of another
+program and no frame has shown that yet, `Activity` names none.
 
-`Focus` is about one window, and `Activity` about a program. While the next window of the same
-program waits for its first frame, `Focus` says false to the old one, as no key goes there. But
-`Activity` still names the old one until the new one has shown, and the program stays active. If
-the person chose the window of another program and no frame has shown that yet, `Activity` names
-none.
+**What a person closes.** Escape, a click beside it or a choice in it closes the launcher or a menu
+of the bar. Keys that `windowd` reads before it has gone are dropped, and the pause follows. Who
+types on after that needs no pause: the keys are for the window that was behind it, and not for one
+that a program brings forward meanwhile. A menu can also stay. The bar does not hear of an Escape
+from before the first frame of the menu, and it can hang. After 2 seconds the menu is a window like
+any other again and has the keys. If it goes after that, the person did not do it.
 
-No window that the person did not choose gets a key that was pressed before a frame showed that
-window in front. This also holds if `windowd` is behind and reads the key much later. What
-counts is when the frame was on the screen, and not when `windowd` heard of it. Such a key is
-dropped, and the pause follows.
+A launcher that goes by itself is no choice of the person: its program ends, its 120 seconds are
+over, or another program's window takes the keys. If it never shows, nobody has the keys for those
+120 seconds, or until Escape. A sheet that has the keys and goes by itself is no choice either.
 
-The launcher comes and goes without a pause only by the person: Super+Space or the bar opens it,
-and Escape, a click beside it or a choice in it closes it. It goes in the same turn. Keys that
-`windowd` reads before that, as it is behind, are dropped, and the pause follows. A launcher that
-goes by itself is a window like any other: its program ends, its 120 seconds are over, or another
-program's window takes the keys, and then it goes too. So is a sheet that has the keys.
-
-What a person starts needs no pause either, from the first frame on: an app from the launcher,
+**What a person starts** needs no pause either, from the first frame on: an app from the launcher,
 the terminal of Super+Enter, and what Enter or a click starts in a menu of the bar or a click in
-the tray. From that key or click on nobody has the keys. The line is not for the window that is
-in front meanwhile, and `windowd` does not know which window will be the new one, so it does not
-keep them either. It takes the next window that shows for what was started, also if that is of
-another program. If the person types before that, this is lost, and the pause follows. As soon as
-the person has typed nothing for 500 ms, counted from the start or from the last key, the keys
-are for the window in front again. A click counts from when the button is let go. If the new
-window comes after the person has typed there, it is one that opens by itself. Another choice of
-the person ends all this at once.
+the tray. A click counts from when the button is let go, whatever is typed while it is down. From
+then on nobody has the keys, as `windowd` does not know which window will be the new one. It takes
+the next one that opens or comes forward and shows in front, also if that is of another program.
+What the person types before that is lost, and the pause follows. As soon as they have typed
+nothing for 500 ms, counted from the start or from the last key, the keys are for the window in
+front again, and a window that comes later is one that opens by itself. Another choice ends all
+this at once.
 
 `windowd` cannot see what a row of the menu does. If the bar then brings, moves or closes a
 window, the row started nothing, and the keys wait for the window that is in front after that.
-Escape in the menu and a click beside it begin no pause.
 
-**Keys that wait.** At most 64 wait. The switcher has 2 seconds from the choice for its answer.
-Once the window is known, its keys can go nowhere else, and they wait for its picture until 10
-seconds after the choice. They go only to that window, once it has the focus, the frame on the
-screen shows it, and no frame that is still on its way hides it. That one can be older than the
-choice, as after a quick change to an empty desktop and back. The bar has 2 seconds from the
-click. If it does nothing by then, the keys are for the window that had them at the click, if
-the person had seen or chosen it and it still has them, and they wait for its picture like the
-others. The person's last choice wins. A button press, the start of the launcher or a shortcut
-that picks a window or a desktop drops the waiting keys, and the switcher's answer to the older
-choice is refused. A shortcut that leaves in front the very window the keys wait for changes
-nothing, and neither do shortcuts that pick no window or desktop, those of extensions among
-them. Completing another Super+Tab drops them as well, and later keys wait for its own answer.
-The 65th key drops all of them. So do the end of one of these times, a refused switch, the end
-of the switcher before it answered, the loss of the window or of its focus, and a new seat
-epoch. If the switcher answers after its 2 seconds, the keys from then on wait for the window
+**Keys that wait.** At most 64 wait, and each wait ends at a time that is known from its start.
+
+| They wait for | At most | If that does not come |
+|---|---|---|
+| The switcher's answer | 2 seconds from the choice | They are lost |
+| What the bar does after a click | 2 seconds from the click | They are for the window that had the keys at the click, if it still has them, and wait for its picture |
+| The picture of a window that is known | 10 seconds from the choice | They are lost |
+| The picture of the sheet | 10 seconds from when `windowd` opened it | They are lost. The sheet stays, and its next picture has the keys after the pause |
+
+They go only to that window, once it has the focus, the frame on the screen shows it, and no frame
+that is still on its way hides it. They are lost with the 65th key, a refused switch, the end of
+the switcher before it answered, and the loss of the window or of its focus.
+
+The person's last choice wins. It drops the keys that wait for an older one, and the switcher's
+answer to that is refused. A shortcut that leaves in front the very window the keys wait for
+changes nothing, and neither do shortcuts that pick no window or desktop, those of extensions
+among them. If the switcher answers after its 2 seconds, the keys from then on wait for the window
 again, after a pause. The last of several late answers counts. A key that was pressed within a
-wait and is read after its end is dropped too. It never goes to the window that is in front
-then.
+wait and is read after its end is dropped too.
 
 A window that no frame has shown does not hear of Close or Detach. But they end the
 wait: after two closes in a row, or a switch and a close, no waiting key goes to a
 window that the person sent away.
 
-**Lost keys and the pause.** Keys are lost if a wait fails, if nobody has seen the window in
-front, if no window has the keys, if the desktop has shown nothing since a login or an unlock,
-if the launcher was called and does not show yet, if a letter ends the switcher before Super is
-up, if the sheet drops them (below), or if a program does not read its messages or has already
-given its window back. Repeats count too: after a held Backspace that is cut short, Return
-would run a line that is half erased. Shift, Super and the like are no loss when they are
-dropped alone, and neither are movements of the pointer.
+**Lost keys and the pause.** A key that is for nobody is lost, and so are those of a wait that
+failed. They are lost too if a letter ends the switcher before Super is up, or if a program does
+not read its messages or has already given its window back. Repeats count: after a held Backspace
+that is cut short, Return would run a line that is half erased. Only the repeats of a key that was
+down before the window had the keys are dropped without a loss. Shift, Super and the like are no
+loss when they are dropped alone, and neither are movements of the pointer.
 
 After that no press goes to a window, the launcher or the sheet until there was a pause: a
-press counts again if no key was pressed or repeated in the 500 ms before it, if the loss
-itself is as long ago, and if no other key is still down. `windowd` can be behind, so that the
-half second had passed before the keys were lost. Nobody could look at the line then. So Return
-cannot run a line whose beginning is missing.
+press counts again if no key was pressed or repeated in the 500 ms before it, if `windowd` lost
+the keys as long ago, and if no other key is still down. So the person could look at the line, and
+Return cannot run one whose beginning is missing.
 
 A pause in which no key was lost is only there for a line that was meant for the window before.
-So the person's own choice ends it at once, as they type for what they chose from then on: the
-switcher, a shortcut that picks a window or a desktop, a click on the bar, in its menu or in the
-tray, Super+Space, Super+Enter, or the hand that opens or closes the sheet (at that moment, not
-when it takes the edge). What a program brings ends no pause, and neither does a click on a
-window. A key that was pressed before the choice and is read after it is dropped, and the pause
-follows.
+So the person's own choice or start ends it at once. For the sheet that is the moment when the hand
+opens or closes it, not when it takes the edge. What a program brings ends no pause, and neither
+does a click on a window.
 
-Shortcuts of `windowd` work meanwhile, and count
-as pressed keys. Clicks go on. The log says `keys dropped` once in each pause, and neither which
-nor how many: that could be the length of a password. What the person's own next choice drops is
-no loss, and neither is what a new seat epoch drops: no pause follows, and no line. This is the
-rule of D7v, but `dispd` and `windowd` each have their own pause.
+Shortcuts of `windowd` work meanwhile, and count as pressed keys. Clicks go on. The log
+says `keys dropped` once in each pause, and neither which nor how many: that could be the length of
+a password. What the person's own next choice drops is no loss, and neither is what a new seat
+epoch drops: no pause follows, and no line. This is the rule of D7v, but `dispd` and `windowd` each
+have their own pause.
 
 A program that opens windows all the time cannot keep the keyboard for good, whether they are
 drawn or not. Only the person's keys and their loss make the pause longer. If `windowd` is not
-behind, a key that is pressed 500 ms after the last one, while the window in front is on the
-screen, always arrives. Without
-that window in front, the shortcuts, clicks, the lock and the consoles still work.
+behind, a key that is pressed 500 ms after the last one, while the window with the keys is in front
+on the screen, always arrives. The shortcuts, clicks, the lock and the consoles work in any case.
 
 *Limits:* who types on after closing a window, or while another one opens, loses what follows
 until the pause. A window that an application opens after a click in it, as a double click on a
 file does, is one that opens by itself. An ordinary key that hangs counts as down for 10 seconds
 from its press. A modifier that hangs counts until it is let go or pressed again: with it down,
-a letter would mean something else. After a loss the windows get no key until then.
+a letter would mean something else. After a loss the windows get no key until then. If `windowd`
+reads a choice or a start after a key that was pressed later, that key has gone to the window before. It cannot
+be taken back, so the rest of the line is dropped and the pause follows.
 
 The switcher's answers carry no number and are counted. A choice without an
 answer after 2 seconds is forgotten at the next choice. An answer that comes
@@ -1489,6 +1486,10 @@ reset instead: its keys and buttons are up, its pointer is free, and a drag from
 it ends without a drop. No other window hears of that input. What is down in a
 surface that is withdrawn, such as the launcher, is not given to the window
 behind it.
+One gap is known: if the person closes a menu, and the window behind it goes by itself before
+the screen shows that, the window behind that one has the keys before a frame shows it. What
+is typed on then reaches it, without a pause. `windowd` does not remember yet which window was
+behind the menu.
 
 **Super+Space.** A key that the person types after Super+Space never reaches a window
 that the person has not chosen after it. `windowd` always takes Super+Space. While the
@@ -1497,20 +1498,20 @@ never both. Then `windowd` acts at the key itself. It opens a closed sheet, clos
 one, and brings the sheet forward if it is an ordinary window.
 
 - **The wait.** The sheet has the focus from the key on. Keys wait for the first picture that
-  its program makes after it was asked for a new one, at most 64 keys. An older picture does
-  not end the wait. The keys have no time limit of their own: they wait until the sheet shows
-  or is given up (below). That time runs from when `windowd` opened the sheet, and not from the
-  key, as `windowd` can read that much later. The 65th key drops all of them, and those that
-  follow until the sheet shows. If the sheet is given up, they are lost. The pause above follows
-  in both cases.
+  its program makes after it was asked for a new one, at most 64 keys and 10 seconds. An older
+  picture does not end the wait. The time runs from when `windowd` opened the sheet, and not from
+  the key, as `windowd` can read that much later. With the 65th key or the end of that time all of
+  them are lost, and those that follow until the sheet shows. If the sheet is given up (below),
+  they are lost too. The pause above follows in each case.
 - **What ends it.** A click on a window, a shortcut that picks a window or a desktop, or an
   answer of the switcher is another choice. Escape closes the sheet while it waits. A window
   that opens by itself, or that its program brings forward, is no choice. It comes below the
   sheet and gets no keys. The bar can bring a window forward only after a click on it with no key
   typed since.
 - **A press that is owed.** If nobody has the key, the press is kept for 10 seconds for the
-  next program that binds it, sheet or launcher. Keys are dropped until Escape or another
-  choice, also when the 10 seconds are over. The pause follows here too.
+  next program that binds it, sheet or launcher. Keys are dropped until then, or until Escape or
+  another choice. After the 10 seconds the window in front has the keys again, once there was a
+  pause.
 - **A program that hangs.** `windowd` asks for the new picture with a `Configure`. It has a new
   serial, and often the size that the program already has. A program has to draw at every
   `Configure`, also at an equal size. If no picture comes within 3 seconds, `windowd` takes the
@@ -1519,17 +1520,16 @@ one, and brings the sheet forward if it is an ordinary window.
   start again when it gets it back. They stand still while the sheet is closed. Pressing again
   gives no new time, so a program that hangs cannot stay because the person is impatient. Only
   one that was covered has at least a second when it shows again, as it could not draw before.
-  While something covers the whole sheet, its 3 seconds stand still too. The keys then wait for as
-  long as that lasts, without a limit. No shipped program takes Super+Space for the sheet yet, and
-  this has to change before one does.
+  While something covers the whole sheet, its 3 seconds stand still too, but not the 10 seconds of
+  the keys.
 - **After the wait** the sheet is a window like others for a click. The person can choose
   another one and the sheet stays open. When it closes, by its key or by its program, the
   window that was in front before gets the keys, if the person chose nothing else. A window
   that came by itself meanwhile does not get them. If nobody had them before, nobody gets them.
-  Nobody gets them either if the program ends while the sheet is open, or if the bar comes back
-  on a screen that is too low for both. Then Escape gives them back. All this is about a sheet
-  that came by Super+Space or by the bar's button. If its program opened it by itself and then ends, the window behind
-  has the keys at once.
+  Nobody gets them at first if the program ends while the sheet is open, or if the bar comes back
+  on a screen that is too low for both. Then Escape gives them back, or the 10 seconds of an owed
+  press. All this is about a sheet that came by Super+Space or by the bar's button. If its
+  program opened it by itself and then ends, the window behind has the keys at once.
 - **The edge.** Who drags a closed sheet open (D7t) opens it as with Super+Space: it has the
   keys from the moment it opens, they wait for its picture in the same way, and the window from
   before gets them back. This is so even if no program has bound the key. A drag alone moves
@@ -1576,15 +1576,35 @@ the keyboard.
 
 *Where (Super+Space):* `Hold`, `Desk::super_space`, `Desk::start_turn` and `Desk::lock_by` in
 `user-std/windowd/src/start.rs`; the picture and its time in `spaces/sheet.rs`; `Quiet` in
-`outbox.rs`. *Where (who gets the keys):* `Desk::follow`, `Desk::settle_choice`,
-`Desk::keeps_keys`, `Desk::key_in_family` and `Desk::arrive` in `user-std/windowd/src/owner.rs`;
-`Stack::coming` in `layers.rs`; `Desk::focused` in `lib.rs`; `Live::tell_focus` in `client.rs`.
-*Where (waiting keys):* `Kept`, `Choice`, `Desk::manage_by` and `Desk::click_on_bar` in
-`user-std/windowd/src/kept.rs`; `Pause` in `user-std/windowd/src/pause.rs`; `lost_keys` in
+`outbox.rs`. *Where (who gets the keys, waiting and lost keys):* `Keys` in
+`user-std/windowd/src/keys.rs` decides, with `Sight` as all that it knows of the screen;
+`Desk::sight`, `Desk::arrive`, `Desk::follow`, `Desk::person_did` and `Desk::manage_by` in
+`user-std/windowd/src/kept.rs` tell it what happened; `Stack::set` with `How` and `Stack::coming`
+in `layers.rs`; `Desk::key_in_family` in `family.rs`; `Desk::focused` in `lib.rs`;
+`Live::tell_focus` in `client.rs`; `lost_keys` in
 `user-std/windowd/src/client.rs`. *Where (covered windows):* `Desk::seat_input` and
 `Desk::detach_role` in `user-std/windowd/src/lib.rs`.
 
-*Checked by:* for who gets the keys, in `tests/kept/late/owner.rs`,
+*Checked by:* for `Keys` alone, in `keys/walk.rs`, `every_row_of_five`,
+`every_row_of_five_in_a_menu` and `long_random_rows`. They try all rows of up to five things that
+can happen, out of 16 on the desktop and 14 in a menu of the bar, and longer ones at random, with
+frames that are up to three late, against what a person saw and did. In `tests/kept/late/claims.rs`,
+`a_window_that_went_before_its_frame_leaves_no_keys_behind_it`,
+`shift_during_a_click_on_a_row_does_not_undo_the_start`,
+`a_key_from_before_a_click_is_not_for_the_clicked_window`,
+`a_window_of_the_same_program_that_went_before_its_frame_costs_nothing`,
+`a_key_after_escape_in_the_menu_of_the_bar_is_not_for_the_menu`,
+`a_closed_menu_that_stays_does_not_silence_the_keyboard`,
+`a_window_that_was_there_at_the_start_is_not_what_was_started`,
+`a_refused_frame_makes_no_old_window_new`,
+`a_line_that_began_in_the_menu_does_not_end_in_what_its_row_brings`,
+`a_start_that_is_read_late_does_not_get_the_end_of_a_line`,
+`a_click_from_before_letters_that_waited_does_not_get_the_end_of_their_line`,
+`a_launcher_that_was_closed_unseen_hands_no_keys_on`,
+`a_start_can_bring_a_window_that_was_there`,
+`a_dialog_does_not_end_the_wait_for_the_bar` and
+`a_click_on_a_window_that_came_by_itself_does_not_end_the_pause`. For who gets the keys, in
+`tests/kept/late/owner.rs`,
 `a_window_that_opens_and_shows_between_two_keys_gets_nothing_of_the_line`,
 `a_change_long_after_the_last_key_begins_no_pause`,
 `a_window_that_nobody_has_seen_leaves_the_keys_where_they_are`,
@@ -1652,7 +1672,7 @@ waiting and lost keys, in `tests/kept/late.rs`,
 `the_loop_and_the_client_tell_of_keys` (it reads the text of files that are built only
 for Sumi) and the random walk `no_line_loses_its_middle_whatever_comes_late`, which knows only
 what the person saw and did, starts among it that are slow, fail or are overtaken by the window of
-another program. The tests in `pause.rs`. In a guest,
+another program. For the pause itself, the tests in `keys/line.rs`. In a guest,
 `cargo xtask desktop --terminal` types a line right after `exit`: the terminal behind does not
 run it, the log says `keys dropped`, and after a pause the next line runs whole. In
 `tests/kept.rs`,
@@ -1695,7 +1715,13 @@ Also `repeat_cannot_cross_a_temporary_desktop_switch`,
 `a_sheet_that_goes_by_itself_leaves_no_line_to_the_window_behind`,
 `super_space_right_after_the_sheet_has_closed_has_its_letters`,
 `keys_after_a_click_on_the_bar_reach_the_sheet_and_the_menu`,
-`the_bar_gives_the_keys_of_the_sheet_no_time_limit`,
+`the_bar_leaves_the_keys_of_the_sheet_their_ten_seconds`,
+`letters_for_a_covered_sheet_do_not_wait_for_ever`,
+`a_press_that_nobody_serves_does_not_silence_the_keyboard_for_ever`,
+`a_sheet_that_comes_for_an_owed_press_leaves_the_switcher_its_letters`,
+`the_end_of_an_owed_press_leaves_the_switcher_its_letters`,
+`nothing_waits_for_the_sheet_after_too_many_keys`,
+`the_sheet_that_the_bar_asks_for_does_not_wait_for_the_switcher`,
 `escape_after_a_choice_without_an_answer` and the random walk
 `no_key_after_super_space_reaches_a_window_that_was_not_chosen`. In `outbox.rs`,
 `a_program_that_stops_for_a_moment_outlives_an_impatient_person`. On 25 December 2026

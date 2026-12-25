@@ -132,6 +132,22 @@ pub fn attach(
     }
     Ok((CHILD | (root << 16) | u64::from(seq), aux))
 }
+impl crate::Desk {
+    /// Which window of this family an application may take for the one with the keys: `main`,
+    /// its `child` (0: none), or 0 for neither. `had` is what it was told last. While its
+    /// next window waits for the first frame that stays, as the application is as active as
+    /// before. Only `Focus` says that the old window gets no key meanwhile.
+    pub fn key_in_family(&self, main: u64, child: u64, had: u64) -> u64 {
+        let ours = |id: &u64| *id != 0 && (*id == main || *id == child);
+        match self.keys().filter(ours) {
+            Some(id) if !self.focused(id) => {
+                let had = Some(had).filter(ours);
+                had.filter(|&id| self.on_desktop(id)).unwrap_or(0)
+            }
+            key => key.unwrap_or(0),
+        }
+    }
+}
 impl Geometry {
     pub fn owner(self, id: u64) -> u64 {
         self.relative.map_or(id, |r| r.parent)

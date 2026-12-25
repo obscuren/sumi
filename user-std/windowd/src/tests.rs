@@ -58,7 +58,7 @@ fn settle(d: &mut Desk) {
     let presented = d.presented.take();
     show_all(d);
     d.follow();
-    d.controls.pause = Default::default();
+    d.forget_loss();
     d.presented = presented;
 }
 

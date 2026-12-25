@@ -30,6 +30,8 @@ struct Walk {
     /// Nobody had the key, or the sheet ended in the wait. Until then the press
     /// is for whoever binds it.
     owed: u64,
+    /// Without a sheet: when the window in front has the keys again.
+    until: u64,
     /// Who had the keys before the press, and whether there was any window.
     before: (Option<u64>, bool),
     /// What the sheet had drawn before it had the key.
@@ -76,6 +78,7 @@ impl Walk {
             older: 0,
             shown: false,
             owed: 0,
+            until: 0,
             before: (None, false),
             first: 0,
             accepted: false,
@@ -134,6 +137,12 @@ impl Walk {
     fn chose(&mut self) {
         self.pressed = false;
     }
+    /// A press that brings no sheet is over after a while.
+    fn expire(&mut self, now: u64) {
+        if self.older == u64::MAX && self.enabled && now >= self.until {
+            self.chose();
+        }
+    }
     /// The sheet has closed, and the person chose nothing since the press. That
     /// is no choice either: the keys are where they were before it.
     fn closed(&mut self) {
@@ -167,6 +176,7 @@ impl Walk {
     fn press(&mut self, code: u16, value: i32, mods: u16) {
         // The event has the next millisecond.
         let at = self.s.now + MS;
+        self.expire(at);
         if value == 1 {
             self.bar &= !self.enabled;
             if self.pressed && !self.accepted {
@@ -212,6 +222,7 @@ impl Walk {
         if self.s.w.d.controls.starter().is_none() || self.locked {
             self.older = u64::MAX;
             self.owed = at + 10 * S;
+            self.until = self.owed;
         }
         closes
     }
@@ -410,7 +421,8 @@ impl Walk {
         }
         if self.older != u64::MAX && !self.owner() {
             self.older = u64::MAX;
-            self.owed = if self.shown { 0 } else { self.s.ended + 10 * S };
+            self.until = self.s.ended + 10 * S;
+            self.owed = if self.shown { 0 } else { self.until };
             self.shown = false;
         }
         let d = &self.s.w.d;
@@ -420,10 +432,11 @@ impl Walk {
             self.older = commit.max(self.first);
             self.owed = 0;
         }
+        self.expire(self.s.now);
     }
     fn step(&mut self) {
         if self.forgets {
-            self.s.w.d.controls.pause = Default::default();
+            self.s.w.d.forget_loss();
         }
         let commit = self.s.commit;
         // A shortcut that changes nothing is no choice for `windowd`.

@@ -3,6 +3,7 @@
 //! image and own no input until selected again.
 use super::*;
 use crate::{
+    layers::How,
     menu::{self, Menu},
     policy::{Bounds, Output, Room},
     state::Geometry,
@@ -46,12 +47,15 @@ struct Entry {
     parked: Option<Layer>,
     /// A frame has shown it.
     seen: bool,
+    /// The count of `Spaces::raises` when it last opened or came to the front.
+    raised: u64,
 }
 pub(super) struct Spaces {
     current: u8,
     count: u8,
     // Least recent at the front. Each surface occurs exactly once.
     history: Vec<Entry>,
+    raises: u64,
     consumed: [u64; 4],
     pub room: Room,
     /// The height of the open sheet. Over a fullscreen window it takes no room.
@@ -91,6 +95,7 @@ impl Default for Spaces {
             dismissed: BTreeSet::new(),
             count: 4,
             history: Vec::new(),
+            raises: 0,
             consumed: [0; 4],
             picked: false,
             chose: false,
@@ -170,7 +175,12 @@ impl Spaces {
         self.moved.remove(&id);
         self.dismissed.remove(&id);
     }
-    pub fn mapped(&mut self, mut layer: Layer, scene: &mut Scene) -> Result<bool, Status> {
+    pub fn mapped(
+        &mut self,
+        mut layer: Layer,
+        scene: &mut Scene,
+        how: How,
+    ) -> Result<bool, Status> {
         let id = layer.image.surface;
         if matches!(
             layer.image.geometry.role,
@@ -200,7 +210,7 @@ impl Spaces {
                 self.history[i].parked = Some(layer);
                 return Ok(false);
             }
-            return scene.layers.set(layer);
+            return scene.layers.set(layer, how);
         }
         if self.history.len() >= layers::CAPACITY {
             return Err(sumi_proto::NO_SPACE);
@@ -220,6 +230,7 @@ impl Spaces {
                 hidden = Some((i, parent.desktop, parent.minimized));
             }
         }
+        self.raises += 1;
         let mut entry = Entry {
             id,
             desktop: self.current,
@@ -232,6 +243,7 @@ impl Spaces {
             pushed: 0,
             parked: None,
             seen: false,
+            raised: self.raises,
         };
         if g.relative.is_some() {
             self.first_place(&mut entry, &mut layer, scene);
@@ -253,22 +265,40 @@ impl Spaces {
         // A closed sheet is out of sight from its first picture on.
         let present = self.present(&entry);
         if present {
-            scene.layers.set(layer)?;
+            scene.layers.set(layer, how)?;
         } else {
             entry.parked = Some(layer);
         }
         self.history.push(entry);
         Ok(present)
     }
+    /// This window came to the front, with its child.
     pub fn touch(&mut self, id: u64) {
+        self.raises += 1;
+        let raises = self.raises;
+        self.stay(id, |w| w.raised = raises);
+    }
+    /// It stays in front of one that came by itself.
+    pub fn keep_front(&mut self, id: u64) {
+        self.stay(id, |_| {});
+    }
+    fn stay(&mut self, id: u64, mark: impl Fn(&mut Entry)) {
         let root = self.root(id);
         let child = self.child(root);
         for target in [Some(root), child].into_iter().flatten() {
             if let Some(i) = self.history.iter().position(|w| w.id == target) {
-                let w = self.history.remove(i);
+                let mut w = self.history.remove(i);
+                mark(&mut w);
                 self.history.push(w);
             }
         }
+    }
+    /// When this window last opened or came to the front, counted.
+    pub fn raised(&self, id: u64) -> u64 {
+        self.position(id).map_or(0, |i| self.history[i].raised)
+    }
+    pub fn raises(&self) -> u64 {
+        self.raises
     }
     fn rebuild(&mut self, s: &mut Scene) {
         // Park all first so a cross-desktop switch never needs an extra slot.
@@ -285,13 +315,14 @@ impl Spaces {
         for (w, present) in self.history.iter_mut().zip(present) {
             if present {
                 let layer = w.parked.take().unwrap();
-                let before = s.layers.keys();
+                let how = if coming.contains(&Some(w.id)) {
+                    How::Waits
+                } else {
+                    How::Front
+                };
                 s.layers
-                    .set(layer)
+                    .set(layer, how)
                     .expect("membership bounded by layer capacity");
-                if coming.contains(&Some(w.id)) {
-                    s.layers.wait_behind(before);
-                }
             }
         }
         s.focused = s.layers.top().is_some();

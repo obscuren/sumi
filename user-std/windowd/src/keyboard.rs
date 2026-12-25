@@ -59,7 +59,7 @@ pub fn may_ask(ordinal: u32, front: bool) -> bool {
 }
 /// Whether a line has a hole if a client gets none of these.
 pub fn types(events: &[LocalInput]) -> bool {
-    let types = |e: &LocalInput| crate::pause::types(e.kind, e.code, e.value);
+    let types = |e: &LocalInput| crate::keys::types(e.kind, e.code, e.value);
     events.iter().any(types)
 }
 /// A line for the log about a clipboard proof that the desktop has asked about. It

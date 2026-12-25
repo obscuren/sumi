@@ -1,6 +1,7 @@
 //! Temporary keyboard routing only while a broker-authorised chooser
 //! is active. The server owns cancellation, including after a lost keyup.
 use super::*;
+use crate::keys::Choice;
 use chooser::*;
 
 #[derive(Clone, Copy)]
@@ -68,10 +69,10 @@ impl Desk {
             any_window: false,
         });
         // What waited since the click on the bar is lost: the launcher shows too late.
-        self.controls.fail_bar();
-        self.controls.overrule();
         self.controls.began = Some(SPACE);
         self.keep_hold();
+        let s = self.sight();
+        self.controls.keys.launcher_comes(&s);
         Ok(())
     }
     pub fn take_launcher_begin(&mut self) -> Option<(u64, Routing)> {
@@ -96,59 +97,39 @@ impl Desk {
 }
 impl Controls {
     fn open(&mut self, a: Active) {
-        self.closed.take_if(|id| *id == a.owner);
+        self.keys.called(a.owner);
         self.active = Some(a);
     }
-    /// The person ends it. If it ends in another way, `closed` does not know of it. It
-    /// does not matter for the switcher, which never has the keys.
-    fn close(&mut self) -> Option<Active> {
-        let a = self.active.take()?;
-        self.closed = Some(a.owner);
-        Some(a)
-    }
-    /// Whether the person called this chooser. It can come when it is closed already.
-    pub(crate) fn called(&self, id: u64) -> bool {
-        self.active.is_some_and(|a| a.owner == id) || self.closing(id)
-    }
-    pub(crate) fn closing(&self, id: u64) -> bool {
-        self.closed == Some(id)
-    }
-    /// A key goes down in a menu of the bar, which is `bar`, or a button beside it. Escape
-    /// and such a click close it.
-    pub(crate) fn in_menu(&mut self, bar: u64, closes: bool) {
-        self.closed.take_if(|id| *id == bar);
-        if closes {
-            self.closed = Some(bar);
+    /// The person ends it. The switcher never has the keys, so nobody waits for its end.
+    fn close(&mut self, a: Active) {
+        self.active = None;
+        if a.key == SPACE {
+            let (id, goes) = (a.owner, true);
+            self.did.push(Did::SendAway { id, goes });
         }
-        // The last key or click there started nothing.
-        self.pause.started();
     }
-    /// The bar has asked for something, so what was chosen in its menu starts no program.
-    pub(crate) fn bar_acted(&mut self, bar: u64) {
-        self.fail_bar();
-        self.in_menu(bar, true);
+    pub(crate) fn chooser_id(&self) -> Option<u64> {
+        self.active.map(|a| a.owner)
     }
-    /// A new seat epoch. Keys of the old one die with it. The switcher still
-    /// answers what it was told before, so those choices stay counted.
     pub(crate) fn cancel_chooser(&mut self) {
         self.active = None;
-        self.kept = None;
-        self.failed_at = 0;
-        self.pause.reset();
     }
     /// The person does something else now.
     pub(crate) fn cancel_active(&mut self) -> Option<(u64, Routing)> {
-        Some(notify(self.close()?.owner, CANCEL))
+        Some(notify(self.active.take()?.owner, CANCEL))
+    }
+    fn lose_key(&mut self, e: &ScreenInput) {
+        self.keys.lose_key(e, self.now);
     }
     /// A chooser is open, or the switcher has still to say what was chosen.
     pub(crate) fn busy(&self) -> bool {
-        self.active.is_some() || self.awaits_answer()
+        self.active.is_some() || self.keys.awaits_answer()
     }
     pub(crate) fn drop_owner(&mut self, id: u64) {
         if self.active.is_some_and(|a| a.owner == id) {
             self.active = None;
         }
-        self.abandon_choices(id);
+        self.keys.abandon(id, self.now);
     }
     pub(crate) fn chooser(
         &mut self,
@@ -186,7 +167,7 @@ impl Controls {
             }
             let (action, eat) = match (e.kind, e.code, e.value) {
                 (BUTTON, _, 1) => (CANCEL, true),
-                (KEY, 0x28, 1) if a.key == SPACE && self.pause.waits() => {
+                (KEY, 0x28, 1) if a.key == SPACE && !self.keys.whole() => {
                     // The text before it has a hole.
                     self.lose_key(e);
                     return true;
@@ -220,14 +201,14 @@ impl Controls {
                 _ => return false,
             };
             if action != ADVANCE {
-                self.close();
+                self.close(a);
             }
             if a.key == SPACE && matches!(action, ACCEPT | ACCEPT_TERMINAL) {
-                self.pause.start(e.time_ns, false);
+                self.did.push(Did::Start);
             }
             // Without a window at the start the switcher has no answer.
             if action == ACCEPT && a.key == TAB && a.any_window {
-                self.keep_for_switcher(a.owner, e.time_ns);
+                self.did.push(Did::Choose(Choice::Switcher(a.owner)));
             }
             out.push(notify(a.owner, action));
             return eat;
@@ -246,12 +227,11 @@ impl Controls {
             return false;
         };
         if key == SPACE {
-            self.overrule();
-            self.chosen(e.time_ns);
+            self.did.push(Did::Choose(Choice::Launcher));
             self.began = Some(e.code);
         }
         if e.code == 0x28 {
-            self.pause.start(e.time_ns, false);
+            self.did.push(Did::Start);
             out.push(notify(owner, TERMINAL));
             return true;
         }

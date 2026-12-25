@@ -23,6 +23,16 @@ pub(crate) struct Content {
 pub(crate) type Store = BTreeMap<u64, Content>;
 /// No gaps: the free places are at the end.
 pub(super) type Coming = [Option<u64>; CAPACITY];
+/// Where a new layer goes. One that is there already stays where it is.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum How {
+    /// In front, with the keys.
+    Front,
+    /// In front to be seen. The keys stay until a frame has shown it.
+    Waits,
+    /// Behind the one that has the keys.
+    Behind,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub(crate) struct Stack {
     key: Option<u64>,
@@ -93,24 +103,29 @@ impl Stack {
         let reaches = g.outer().y < sheet.geometry.outer().h;
         u8::from(reaches && parent.is_some_and(|p| p.image.geometry.policy)) * 2
     }
-    pub fn set(&mut self, layer: Layer) -> Result<bool, Status> {
-        let old = self.position(layer.image.surface);
+    pub fn set(&mut self, layer: Layer, how: How) -> Result<bool, Status> {
+        let id = layer.image.surface;
+        let front = self.top().map(|l| l.image.surface);
+        let old = self.position(id);
         let i = old.unwrap_or_else(|| self.iter().count());
         *self.slots.get_mut(i).ok_or(NO_SPACE)? = Some(layer);
         if old.is_none() && layer.image.geometry.takes_keys() {
-            self.key = Some(layer.image.surface);
-            self.coming = Default::default();
+            match how {
+                How::Front => (self.key, self.coming) = (Some(id), Default::default()),
+                How::Waits => {
+                    self.key = front;
+                    if let Some(free) = self.coming.iter_mut().find(|c| c.is_none()) {
+                        *free = Some(id);
+                    }
+                }
+                How::Behind => {
+                    self.key = front;
+                    front.map(|id| self.raise(id));
+                }
+            }
         }
         self.order_roles();
         Ok(old.is_none())
-    }
-    /// A layer that is only to be seen. The one in front stays the one in front.
-    pub fn add_behind(&mut self, layer: Layer) {
-        let front = self.top().map(|l| l.image.surface);
-        // There is a slot: it holds no more layers than there are surfaces.
-        if self.set(layer).is_ok() {
-            self.key = front;
-        }
     }
     pub fn remove(&mut self, id: u64) -> bool {
         let Some(i) = self.position(id) else {
@@ -150,18 +165,6 @@ impl Stack {
         self.coming = Default::default();
         self.order_roles();
         true
-    }
-    /// Who has the keys, and which windows wait.
-    pub fn keys(&self) -> (Option<u64>, Coming) {
-        (self.top().map(|l| l.image.surface), self.coming)
-    }
-    /// The window that `set` has just added waits, too. The keys are as they were before.
-    pub fn wait_behind(&mut self, (key, coming): (Option<u64>, Coming)) {
-        self.coming = coming;
-        if let Some(free) = self.coming.iter_mut().find(|c| c.is_none()) {
-            *free = self.key;
-        }
-        self.key = key;
     }
     /// This window has the keys if it waited. Those that came later still wait.
     pub fn settle(&mut self, id: u64) -> bool {

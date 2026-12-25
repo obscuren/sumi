@@ -778,8 +778,12 @@ impl Evening {
                 // behind the menu. The menu can still be there, and runs no line.
                 let was = view(start.time);
                 let behind = was.front == Some(MENU) && was.all.contains(&id);
+                let started = in_front && was.front != Some(id) && !behind;
+                // Or its dialog came since, and has just gone. That hands the keys back.
+                let dialog = |f: u64| f != id && program(f) == program(id);
+                let dialog = seen.at > start.time && seen.front.is_some_and(dialog);
                 assert!(
-                    in_front && was.front != Some(id) && !behind,
+                    started || dialog && seen.all.contains(&id),
                     "{what}: that was not started"
                 );
             }

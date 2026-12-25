@@ -497,7 +497,7 @@ impl Desk {
                 ws.touch(id);
                 ws.rebuild(s);
                 // If it waits for its first frame, the window in view keeps what is down.
-                if keys.is_some() || s.layers.keys().0 != front {
+                if keys.is_some() || s.layers.top().map(|l| l.image.surface) != front {
                     s.menu = None;
                     self.held = [0; 4];
                     self.grab = Grab::None;

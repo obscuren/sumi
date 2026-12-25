@@ -162,17 +162,20 @@ for a text console that falls behind.
 
 What you type also goes nowhere if no window has the keyboard, or if you have called the
 launcher and it does not show yet. There too, nothing counts before you have typed nothing for
-half a second. So wait until you see a window before you type into it.
+half a second. So wait until you see a window before you type into it. If no launcher comes, press
+Escape. Then you can type into the window in front again. Without that it takes 10 seconds if there
+is no launcher, and 2 minutes if there is one that does not show.
 
 A window that opens by itself while you type gets nothing of your line. Until you can see it,
-you type into the window that you see, or into the one behind it if that window has just closed
-and the screen still shows it. After that nothing counts before you have typed nothing for half
+you type into the window that you see. If that has just closed and the screen still shows it, what
+you type goes nowhere. After that nothing counts before you have typed nothing for half
 a second. The same holds when a window goes and you type on: the end of a line does not
 run in the next one, also if that window was the launcher and it went by itself. You need not
 wait if you choose what comes next before you type on: with Super+Tab, the bar, Super+Space,
 Super+Enter or another workspace, or by pulling [the sheet](#the-sheet) open or shut. If you
-click in the bar while you type, the last letter before the click can be lost, and then the half
-second counts. A click on a window does not end the half second.
+click while you type, the last letter before the click can be lost, and then the half
+second counts. So it does for a letter that you type after Escape while a menu of the bar still
+shows. A click on a window does not end the half second.
 
 When you start an app from the launcher or in the Sumi menu, or a terminal with Super+Enter,
 you can type as soon as the window shows. What you type before that goes nowhere. Then
@@ -862,7 +865,8 @@ and closes the sheet, or brings it forward if it is an ordinary window. What you
 after it waits for the sheet, at most 64 keys, and goes to no other window. If the sheet draws
 nothing for 3 seconds after `windowd` has opened it, `windowd` ends its place. Then, and with a
 65th key, all of it is lost, and nothing counts before a pause of half a second, as after a
-switch of windows. Escape or a click on a window ends the wait. Locking the screen closes the
+switch of windows. What you type is lost too if the sheet does not show for 10 seconds because
+another window covers it, but then it keeps its place. Escape or a click on a window ends the wait. Locking the screen closes the
 sheet.
 
 Such a program must draw a new picture at every `Configure`, also if the size is the same as

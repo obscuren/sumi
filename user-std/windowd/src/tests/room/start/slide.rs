@@ -1106,9 +1106,8 @@ fn nothing_is_left_behind_after_slides_and_drags() {
         assert_eq!(d.view(d.scene.unwrap()), d.scene.unwrap(), "{step}");
         assert!(matches!(d.grab, Grab::None) && d.pointer.capture.is_none());
         assert_eq!((d.held, d.scene.unwrap().buttons), ([0; 4], 0), "{step}");
-        assert!(c.kept.is_none() && c.choices.is_empty(), "{step}");
-        // The time of the last choice. What is pressed after it is for its window.
-        assert!(c.failed_at <= s.now && !c.pause.starting(), "{step}");
+        // What is pressed from now on is for the window with the keys.
+        assert!(c.keys.waiting() == 0 && c.keys.since() <= s.now, "{step}");
     };
     for _ in 0..5 {
         for (position, height) in [(CLOSED, 0), (CONVERSATION, 240)] {
@@ -1171,7 +1170,7 @@ fn the_hand_ends_a_pause_in_which_no_key_was_lost() {
                 s.w.open(20, frame(300, 500, 400, 300));
                 s.turn();
                 s.turn();
-                assert!(s.w.d.controls.pause.waits() && s.w.d.keys() == Some(20));
+                assert!(!s.w.d.controls.keys.whole() && s.w.d.keys() == Some(20));
                 if lost {
                     s.letters(&[C]);
                 }
@@ -1253,7 +1252,7 @@ fn a_letter_from_before_the_hand_moved_the_keys_is_for_nobody() {
             s.button(false);
         }
         let chosen = s.now - MS;
-        assert_eq!(s.w.d.controls.failed_at, chosen);
+        assert_eq!(s.w.d.controls.keys.since(), chosen);
         s.late(A, before + MS);
         s.turn();
         assert_eq!(s.heard(), [], "opens {opens}");
@@ -1352,15 +1351,19 @@ fn an_open_sheet_hears_the_super_that_closes_it() {
 fn only_opening_and_closing_have_the_time_of_a_choice() {
     let mut s = moving();
     s.take_edge();
+    let before = s.w.d.controls.keys.since();
     s.pull(20);
-    assert_eq!(s.w.d.controls.failed_at, 0, "not open yet");
+    assert_eq!(s.w.d.controls.keys.since(), before, "not open yet");
     s.pull(80);
-    let opened = s.w.d.controls.failed_at;
+    let opened = s.w.d.controls.keys.since();
     assert_eq!(opened, s.now - MS);
     s.wait(300);
     s.pull(150);
     s.button(false);
-    assert_eq!((s.at(), s.w.d.controls.failed_at), (CONVERSATION, opened));
+    assert_eq!(
+        (s.at(), s.w.d.controls.keys.since()),
+        (CONVERSATION, opened)
+    );
     // The letter from before the last pull and the release is for the sheet.
     s.late(A, opened + 100 * MS);
     s.turn();
@@ -1467,7 +1470,8 @@ fn a_click_on_the_edge_chooses_nothing() {
     // Nor does it begin the half second again after a click that starts a program.
     let mut s = moving();
     s.pause();
-    s.w.d.controls.pause.start(s.now, false);
+    let sight = s.w.d.sight();
+    s.w.d.controls.keys.start(None, s.now, &sight);
     s.wait(400);
     s.take_edge();
     s.button(false);
@@ -1858,9 +1862,10 @@ fn what_takes_the_edge_from_the_hand_is_no_choice() {
             s.w.d.state(state(s.epoch, true)).unwrap();
             for mut e in batch(s.epoch, &[(KEY, C, 1), (KEY, C, 0)]).input.events {
                 e.time_ns = s.now;
-                s.w.d.controls.pause.key(&e);
+                let sight = s.w.d.sight();
+                let _ = s.w.d.controls.keys.hear(&e, &sight);
             }
-            s.w.d.controls.pause.change();
+            s.w.d.controls.keys.lose(s.now);
             s.turn();
         }),
     ];
@@ -1875,8 +1880,7 @@ fn what_takes_the_edge_from_the_hand_is_no_choice() {
         // The person types, and a pause begins.
         s.letters(&[C]);
         s.got.clear();
-        s.w.d.controls.pause.change();
-        s.w.d.controls.failed_at = 0;
+        s.w.d.controls.keys.lose(s.now);
         s.w.go(CLOSED, 0);
         assert!(s.w.d.pulling() && s.edge() < LEAST);
         end(&mut s);
@@ -1884,7 +1888,7 @@ fn what_takes_the_edge_from_the_hand_is_no_choice() {
         assert_eq!(s.w.at().0, CLOSED, "{name}");
         s.lock(false);
         let c = &s.w.d.controls;
-        assert!(c.pause.waits() && c.failed_at == 0, "{name}");
+        assert!(!c.keys.whole(), "{name}");
         s.letters(&[A]);
         assert_eq!(s.heard(), [], "{name}");
         s.pause();

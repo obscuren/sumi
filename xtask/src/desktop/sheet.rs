@@ -49,8 +49,8 @@ const fn picture(
 }
 /// Only as a window has the sheet a button, the last. The window in front, which
 /// is the last too, stays pressed while the sheet has the keys. If a sheet that
-/// came by Super+Space ends while it is open, nobody has them until Escape, and no
-/// button is pressed. Before the last picture the controller has ended the window
+/// came by Super+Space ends while it is open, nobody has them for ten seconds or until
+/// Escape, and no button is pressed. Before the last picture the controller has ended the window
 /// that never reads.
 const PICTURES: [Picture; 7] = [
     picture("sheet-full", View::Open, 1, Some(0)),

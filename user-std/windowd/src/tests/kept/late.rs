@@ -1,5 +1,6 @@
 use super::*;
 
+mod claims;
 mod owner;
 mod walk;
 

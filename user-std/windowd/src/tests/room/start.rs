@@ -751,7 +751,7 @@ fn after_what_the_sheet_dropped_nothing_counts_before_a_pause() {
     let mut s = opened();
     let end = s.w.d.start_deadline();
     assert!((s.now + 2990 * MS..=s.now + 3 * S).contains(&end));
-    assert_eq!(s.w.d.kept_deadline(), u64::MAX);
+    assert!(s.w.d.kept_deadline() > end + 6 * S);
     s.letters(&[A]);
     s.now = end - 2 * MS;
     s.turn();
@@ -1191,14 +1191,16 @@ fn the_owed_press_shows_the_launcher() {
     s.pause();
     s.letters(&[B]);
     assert_eq!(s.heard(), [(1, B)]);
-    // After ten seconds nobody gets the press. The keys still wait for a choice.
+    // After ten seconds nobody gets the press, and the window in front has the keys.
     let mut s = Stage::bare();
     s.super_space();
     s.wait(10_000);
     s.bind_launcher().unwrap();
     s.turn();
     s.letters(&[A]);
-    assert!(s.told.is_empty() && s.got.is_empty() && s.nobody());
+    assert!(s.told.is_empty() && s.w.d.focused(1));
+    assert_eq!(s.typed(1), [A]);
+    s.got.clear();
     // Pressed again it is the launcher's as always.
     s.super_space();
     assert_eq!(s.told, [(LAUNCHER, BEGIN)]);
@@ -2452,12 +2454,14 @@ fn keys_after_a_click_on_the_bar_reach_the_sheet_and_the_menu() {
     assert_eq!(s.heard(), [(menu, A)]);
 }
 /// The bar brings a window forward, and the sheet keeps the keys. They still wait
-/// as long as the sheet may need.
+/// the ten seconds that the sheet has.
 #[test]
-fn the_bar_gives_the_keys_of_the_sheet_no_time_limit() {
+fn the_bar_leaves_the_keys_of_the_sheet_their_ten_seconds() {
     let mut s = Stage::undrawn();
     s.shows = false;
     s.super_space();
+    let end = s.w.d.kept_deadline();
+    assert!((s.now + 9 * S..=s.now + 10 * S).contains(&end));
     assert_eq!(s.w.d.keys(), None);
     // Its first picture is here, but no frame has shown it.
     s.commit += 1;
@@ -2466,6 +2470,172 @@ fn the_bar_gives_the_keys_of_the_sheet_no_time_limit() {
     s.w.d.scene.as_mut().unwrap().focused = false;
     s.activate(PANEL_ID, 1).unwrap();
     assert_eq!(s.w.d.keys(), Some(ID));
-    assert_eq!(s.w.d.kept_deadline(), u64::MAX);
-    assert!(s.w.d.controls.kept.is_none());
+    assert_eq!(s.w.d.kept_deadline(), end);
+}
+/// A fullscreen window lies over the sheet, so nobody sees what the letters wait for. After
+/// ten seconds they are lost, and the sheet stays.
+#[test]
+fn letters_for_a_covered_sheet_do_not_wait_for_ever() {
+    let mut s = Stage::new();
+    s.draws = false;
+    s.super_space();
+    let opened = s.now;
+    s.shows = false;
+    s.commit += 1;
+    s.w.sheet_picture(s.commit);
+    s.letters(&[A]);
+    let end = s.w.d.kept_deadline();
+    assert!(
+        (opened + 9990 * MS..=opened + 10 * S).contains(&end),
+        "{end}"
+    );
+    s.now = end - 2 * MS;
+    s.turn();
+    assert!(!s.w.d.take_dropped(u64::MAX));
+    s.turn();
+    assert!(s.w.d.take_dropped(u64::MAX));
+    assert!(s.w.d.spaces.open_sheet().is_some());
+    s.shows = true;
+    s.turn();
+    s.turn();
+    s.letters(&[ENTER]);
+    assert_eq!(s.heard(), []);
+    s.pause();
+    s.letters(&[C]);
+    assert_eq!(s.heard(), [(ID, C)]);
+}
+/// Nobody has bound the key, or the program of the sheet has ended. Ten seconds later the
+/// window in front has the keys again, but no line goes on in it.
+#[test]
+fn a_press_that_nobody_serves_does_not_silence_the_keyboard_for_ever() {
+    let ways: [fn() -> Stage; 4] = [
+        || {
+            let mut s = Stage::bare();
+            s.super_space();
+            s
+        },
+        || {
+            let mut s = Stage::new();
+            s.draws = false;
+            s.super_space();
+            s.end();
+            s
+        },
+        || {
+            let mut s = Stage::new();
+            s.super_space();
+            s.turn();
+            s.end();
+            s
+        },
+        // The screen is too low for the sheet.
+        || {
+            let mut s = Stage::new();
+            s.w.l.height = 250;
+            s.super_space();
+            s
+        },
+    ];
+    for way in ways {
+        let mut s = way();
+        s.turn();
+        assert_eq!(s.w.d.keys(), None);
+        let end = s.w.d.kept_deadline();
+        assert!((s.now + 9900 * MS..=s.now + 10 * S).contains(&end));
+        s.letters(&[A]);
+        s.now = end - 2 * MS;
+        s.letters(&[B]);
+        assert_eq!(s.w.d.keys(), s.w.d.front(), "the window from before");
+        s.turn();
+        s.letters(&[ENTER]);
+        assert_eq!(s.heard(), []);
+        s.pause();
+        s.letters(&[C]);
+        assert_eq!(s.heard(), [(1, C)]);
+        if s.w.d.controls.starter().is_none() {
+            // What binds the key now is not for that press.
+            s.bind_launcher().unwrap();
+        }
+        s.turn();
+        assert!(!s.w.d.choosing(LAUNCHER));
+    }
+    // Who had clicked beside the windows gets no window by it.
+    let mut s = Stage::bare();
+    s.w.d.scene.as_mut().unwrap().focused = false;
+    s.super_space();
+    s.now += 11 * S;
+    s.turn();
+    assert_eq!(s.w.d.keys(), None);
+}
+/// While nobody has the key the person chooses a window. Then a program comes that takes the
+/// press. The letters are for the window.
+#[test]
+fn a_sheet_that_comes_for_an_owed_press_leaves_the_switcher_its_letters() {
+    let mut s = Stage::new();
+    s.bind_switcher();
+    s.w.d.unregister_controls(ID);
+    s.super_space();
+    s.event(KEY, TAB, 1, mods::SUPER);
+    s.event(KEY, 0xe3, 0, 0);
+    s.letters(&[A]);
+    s.bind().unwrap();
+    s.turn();
+    s.activate(SWITCHER, 2).unwrap();
+    s.turn();
+    s.turn();
+    assert_eq!(s.heard(), [(2, A)]);
+}
+/// Nobody serves the press, and the person has chosen a window in the switcher meanwhile. The end
+/// of the ten seconds takes nothing from what waits for that.
+#[test]
+fn the_end_of_an_owed_press_leaves_the_switcher_its_letters() {
+    let mut s = Stage::bare();
+    s.bind_switcher();
+    s.super_space();
+    s.now = s.w.d.kept_deadline() - 100 * MS;
+    s.event(KEY, TAB, 1, mods::SUPER);
+    s.event(KEY, 0xe3, 0, 0);
+    s.letters(&[A, B]);
+    s.wait(100);
+    assert!(s.w.d.controls.hold.is_none());
+    s.activate(SWITCHER, 2).unwrap();
+    s.turn();
+    s.turn();
+    assert_eq!(s.heard(), [(2, A), (2, B)]);
+    assert!(!s.w.d.take_dropped(u64::MAX));
+}
+/// The sheet keeps 64 keys. After one more nothing waits for it, also not after a pause.
+#[test]
+fn nothing_waits_for_the_sheet_after_too_many_keys() {
+    let mut s = Stage::new();
+    s.draws = false;
+    s.super_space();
+    s.letters(&[A; 65]);
+    s.pause();
+    s.letters(&[B]);
+    s.commit += 1;
+    s.w.sheet_picture(s.commit);
+    s.turn();
+    s.turn();
+    assert_eq!(s.heard(), []);
+    s.pause();
+    s.letters(&[C]);
+    assert_eq!(s.heard(), [(ID, C)]);
+}
+/// The switcher has still to answer, and then the bar asks for the sheet, which is open. The
+/// letters since then are for the sheet.
+#[test]
+fn the_sheet_that_the_bar_asks_for_does_not_wait_for_the_switcher() {
+    let mut s = Stage::new();
+    s.bind_switcher();
+    s.super_space();
+    s.turn();
+    s.event(KEY, TAB, 1, mods::SUPER);
+    s.event(KEY, 0xe3, 0, 0);
+    assert!(s.w.d.controls.keys.awaits_answer());
+    s.now += MS;
+    s.w.d.request_sheet(&s.w.l, s.now);
+    s.letters(&[A]);
+    s.turn();
+    assert_eq!(s.heard(), [(ID, A)]);
 }
