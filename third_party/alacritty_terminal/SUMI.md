@@ -63,7 +63,8 @@ Source size, `du -sk src`: 428 KiB before, 260 KiB after (39% less; the spec exp
 40%). Rust lines under `src/`: 11 739 before, 7 464 after.
 
 `cargo +1.98 tree --offline` shows `base64`, `bitflags`, `log`, `parking_lot`, `unicode-width`
-and `vte` (which brings `arrayvec`, `cursor-icon`, `memchr`), and for tests `serde_json`.
+and `vte` (`third_party/vte`, patch 16; it brings `arrayvec`, `cursor-icon`, `memchr`), and for
+tests `serde_json`.
 None of `regex-automata`, `polling`, `rustix`, `rustix-openpty`, `signal-hook`, `home`,
 `windows-sys`, `miow`, `piper` is there. `libc` and `smallvec` remain only as `parking_lot_core`'s
 own dependencies (this crate no longer names them). `serde` appears only with `--features serde`.
@@ -84,8 +85,9 @@ stray tag.
 Every change to files here is listed with its reason. Patches 1 and 2 are commit "chore:
 vendor alacritty_terminal 0.26.0 at the pin"; patches 3 to 10 are commit "feat: vendor
 alacritty_terminal, trimmed" (patch 9 says what was never vendored); patch 11 is a later
-commit of 7c's Task 3; patches 12 and 13 are 7c's final fix wave; patches 14 and 15 are of
-December 2026, for the selection in Suzuri and for the view of older lines.
+commit of 7c's Task 3; patches 12 and 13 are 7c's final fix wave; patches 14 to 16 are of
+December 2026, for the selection in Suzuri, for the view of older lines and for letters that were
+lost.
 
 1. `Cargo.toml`: an empty `[workspace]` table at the end. Without it cargo refuses to build a
    package under the root workspace that is not a member. Also adds `Cargo.lock`.
@@ -201,6 +203,10 @@ December 2026, for the selection in Suzuri and for the view of older lines.
       `sumi_view_follows_its_lines`. `consoled`'s `tests/scrolled.rs` and `suzuri`'s
       `src/tests/scrolled.rs` read the view after any output. Upstream's reference tests were
       not rerun for this patch; none of them can depend on a view that has left the history.
+16. `Cargo.toml`: `vte` is the copy in `third_party/vte`, not the registry's, for one fix of upstream's
+    that is not released: vte 0.15.0 lost a character near a letter that was cut between two pieces of
+    output (`third_party/vte/SUMI.md`). Go back to the registry with the first release that has the
+    fix. Tests: `user-std/sumi-term/tests/split.rs` and `user-std/consoled/tests/split.rs`.
 
 ## What stays
 
