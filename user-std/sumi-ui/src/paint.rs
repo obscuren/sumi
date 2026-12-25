@@ -376,12 +376,23 @@ impl Tree {
                         draw(c, &n.label, x, y, ink)?
                     }
                     Kind::Field | Kind::Secret => {
-                        c.fill(r, rgb(if enabled { theme.paper } else { theme.face }));
-                        c.bevel(r, dark, light);
+                        if n.quiet {
+                            c.fill(r, rgb(theme.sheet))
+                        } else {
+                            c.fill(r, rgb(if enabled { theme.paper } else { theme.face }));
+                            c.bevel(r, dark, light)
+                        }
+                        if n.has_bar() {
+                            self.paint_bar(c, n, theme)
+                        }
+                        // Beside the labels, if there are any.
+                        let r = n.text_place();
+                        let y = edit::middle(r, height);
                         let d = n.field.display(n.kind == Kind::Secret);
                         let across = |end| d.across(end, scale, |str| Ok(line(str)?.width()));
                         let cursor = across(d.caret)?;
                         let (inner, x) = edit::place(r, gap, cursor);
+                        let inner = layout::clip(n.text_clip(), inner);
                         c.with_clip(inner, |c| -> Result<(), Error> {
                             let a = across(d.range.start)?;
                             let b = across(d.range.end)?;
@@ -412,6 +423,36 @@ impl Tree {
                             }
                             Ok(())
                         })?
+                    }
+                    Kind::Chip => {
+                        // The one with the focus is what the next key takes away.
+                        let ground = if focused {
+                            theme.inactive
+                        } else if active && self.is_pressed(id) {
+                            theme.pressed
+                        } else {
+                            theme.face
+                        };
+                        c.fill(r, rgb(ground));
+                        c.bevel(r, light, dark);
+                        let at = n.chip_text(s.locale.rtl());
+                        let room = at.w * u32::from(scale);
+                        let label = self.texts.borrow_mut().fitting(&n.label, room)?;
+                        if let Some(label) = label {
+                            let w = width(&label)? as u32;
+                            let x = at.x + s.locale.leading(at.w, w, 0) as i32;
+                            draw(c, &label, x, y, ink)?
+                        }
+                    }
+                    Kind::Remove => {
+                        if active && self.is_pressed(id) {
+                            c.fill(r, rgb(theme.pressed));
+                            c.bevel(r, dark, light)
+                        }
+                        let (x, y) = (r.x + 5, r.y + 5);
+                        for (from, to) in [(0, 7), (7, 0)] {
+                            c.line((x, y + from), (x + 7, y + to), rgb(theme.inactive_text))
+                        }
                     }
                     Kind::List | Kind::Menu => {
                         c.fill(r, rgb(theme.paper));
@@ -455,6 +496,8 @@ impl Tree {
                 let whole = match n.kind {
                     Kind::Table => self.focused_column().is_none(),
                     Kind::Paragraph => false,
+                    // The caret shows where the keys go, or the label that has them.
+                    Kind::Field => !n.quiet,
                     _ => !n.has_bar(),
                 };
                 if focused && whole {
@@ -471,8 +514,8 @@ impl Tree {
         {
             c.outline(self.frame(id), rgb(theme.outline))
         }
+        self.picture_painted(&shown, scale);
         self.texts.borrow_mut().end_paint();
-        self.picture_painted(&shown);
         Ok(())
     }
 }

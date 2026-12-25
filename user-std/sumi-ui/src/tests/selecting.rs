@@ -206,6 +206,9 @@ fn all_of_a_text_that_is_too_long_can_be_selected() {
         t.select_by(Toward::Right, true);
     }
     assert_eq!(selected(&t), text);
+    // The end of the line of the `…` is the end of all.
+    t.select_by(Toward::End, true);
+    assert_eq!(selected(&t), text);
     // By the mouse.
     show(&mut t, (300, 160), 1, &s);
     let last = t.nodes[&TEXT].clip;

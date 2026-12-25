@@ -402,6 +402,7 @@ impl Tree {
                     n.bar = prev.bar;
                     n.overflow = prev.overflow;
                     n.placed = prev.placed;
+                    n.text_place = prev.text_place;
                     if let (Some(t), Some(old)) = (&mut n.table, &prev.table) {
                         t.places = old.places.clone()
                     }

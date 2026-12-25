@@ -295,7 +295,7 @@ fn role(kind: Kind) -> Role {
         Kind::Scroll => Role::Scroll,
         Kind::Dialog => Role::Dialog,
         Kind::Label | Kind::Status(_) | Kind::Paragraph => Role::Text,
-        Kind::Button | Kind::MenuItem => Role::Button,
+        Kind::Button | Kind::MenuItem | Kind::Chip | Kind::Remove => Role::Button,
         Kind::Checkbox => Role::Checkbox,
         Kind::Radio => Role::Choice,
         Kind::Progress => Role::Progress,
@@ -328,6 +328,8 @@ fn given_states(kind: Kind) -> u16 {
         | Kind::Label
         | Kind::Paragraph
         | Kind::Button
+        | Kind::Chip
+        | Kind::Remove
         | Kind::Menu
         | Kind::StatusBar => state::BUSY,
     }
@@ -434,6 +436,8 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
                 Role::Canvas if n.label.is_empty() => 0,
                 // Without anything to scroll or to divide they do not take the focus.
                 Role::Scroll | Role::Split if !n.has_bar() => 0,
+                _ if n.kind == Kind::Remove => PRESS,
+                _ if n.kind == Kind::Chip && !n.acts => FOCUS,
                 _ => role.actions(),
             },
             ..Node::new(self.number(id)?, parent, role)
@@ -516,6 +520,8 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
             | Kind::Grid(_)
             | Kind::Split(_)
             | Kind::Dialog
+            | Kind::Chip
+            | Kind::Remove
             | Kind::StatusBar => {}
         }
         node.description = about.description;

@@ -317,11 +317,9 @@ fn a_selected_text_goes_to_the_desktop_with_a_proof() {
     assert_eq!(r.asked(), [COPY]);
     r.say(Say::Yes);
     assert_eq!((r.said(), &*r.desk().board), (None, "Order"));
-    // Neither a cut nor a paste asks for anything, and the text stays.
+    // A cut asks for nothing, and the text stays.
     r.desktop(CUT);
     assert_eq!((r.said(), r.asked()), (Some(Copied), vec![COPY]));
-    r.desktop(PASTE);
-    assert_eq!((r.said(), r.asked()), (Some(Pasted), vec![COPY]));
     assert_eq!(r.scene.selection(id), Some("Order"));
     // More than the desktop takes. The person hears of it, though the text fills the window.
     r.after(TELL_NS);

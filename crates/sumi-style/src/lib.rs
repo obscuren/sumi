@@ -41,7 +41,9 @@ pub const TITLE_INACTIVE: Rgb = Rgb(0xB3, 0xB2, 0xAD);
 pub const TITLE_INACTIVE_TEXT: Rgb = Rgb(0x55, 0x55, 0x4F);
 /// Content areas: documents, lists, text fields.
 pub const PAPER: Rgb = Rgb(0xD8, 0xD7, 0xD2);
-/// Text on [`FACE`] and [`PAPER`].
+/// A sheet over the desktop, and a field in it that has no box of its own (mockup 23).
+pub const SHEET: Rgb = Rgb(0xE4, 0xE3, 0xDE);
+/// Text on [`FACE`], [`PAPER`] and [`SHEET`].
 pub const INK: Rgb = Rgb(0x26, 0x26, 0x24);
 /// Secondary text, menu shortcuts, disabled items (on [`FACE`] and [`PAPER`]). Spec #6B6A65,
 /// darkened for contrast.
@@ -117,6 +119,12 @@ pub const BAR_BUTTON_HEIGHT_PX: usize = 22;
 pub const MENU_ITEM_HEIGHT_PX: usize = 22;
 /// Base spacing unit; other gaps are multiples of it.
 pub const SPACING_PX: usize = 4;
+/// Height of a field with labels in it, if all has room on one line (mockup 23).
+pub const FIELD_ROW_PX: usize = 38;
+/// Height of a label in a field (mockup 23).
+pub const CHIP_HEIGHT_PX: usize = 26;
+/// Between two labels in a field, beside and below each other (mockup 23).
+pub const CHIP_GAP_PX: usize = 7;
 /// Inner padding of terminal windows.
 pub const TERM_PADDING_PX: usize = 8;
 /// Left and right padding of the full-screen boot log (mockup 02).
@@ -164,8 +172,10 @@ mod tests {
             ("desk_text on desk", DESK_TEXT, DESK, 4.5),
             ("ink on face", INK, FACE, 4.5),
             ("ink on paper", INK, PAPER, 4.5),
+            ("ink on sheet", INK, SHEET, 4.5),
             ("ink on face_pressed", INK, FACE_PRESSED, 4.5),
             ("ink_dim on face", INK_DIM, FACE, 4.5),
+            ("ink on a marked label", INK, TITLE_INACTIVE, 4.5),
             ("ink_dim on paper", INK_DIM, PAPER, 4.5),
             ("title_active_text", TITLE_ACTIVE_TEXT, TITLE_ACTIVE, 4.5),
             (

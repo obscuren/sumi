@@ -172,9 +172,10 @@ impl Scene {
     }
     /// The same for a key that comes now.
     pub(crate) fn key_as_shown(&self) -> bool {
-        self.focused().is_none_or(|id| {
-            self.as_shown(id, self.tree.saw(id)) && self.saw_all(id) && self.saw_long(id)
-        })
+        self.focused().is_none_or(|id| self.element_as_shown(id))
+    }
+    pub(crate) fn element_as_shown(&self, id: Id) -> bool {
+        self.as_shown(id, self.tree.saw(id)) && self.saw_all(id) && self.saw_long(id)
     }
     /// A picture is on the screen `at` this time, or for `None` nobody knows whether it is.
     pub(crate) fn seen_at(&mut self, at: Option<u64>) {
@@ -257,7 +258,9 @@ impl Scene {
     fn click_place(&self, id: Id, x: i32, y: i32) -> Option<Rect> {
         let v = self.controls.views.get(&id)?;
         match (v.kind, self.tree.table_at(id, x, y)) {
-            (Kind::Button | Kind::Checkbox | Kind::Radio, _) => self.tree.bounds(id),
+            (Kind::Button | Kind::Checkbox | Kind::Radio | Kind::Chip | Kind::Remove, _) => {
+                self.tree.bounds(id)
+            }
             (_, Some(InTable::Column(column))) => self.tree.name_place(id, column),
             _ => None,
         }

@@ -1,5 +1,6 @@
 use super::{layout::clip, *};
 use sumi_gfx::appearance::Appearance;
+mod chips;
 mod flow;
 mod following;
 mod looks;
@@ -740,6 +741,17 @@ impl Part {
         if matches!(self.kind, Kind::Field | Kind::Secret) {
             t.set_value(self.id, &self.label).unwrap();
         }
+        // Some have labels in them.
+        let labels = self.rows.iter().filter(|_| self.kind == Kind::Field);
+        for (key, label) in labels.filter(|_| !self.rows.len().is_multiple_of(3)) {
+            let id = 1_000_000 + 1_000 * self.id + key;
+            let chip = Node::new(id, Kind::Chip).label(label);
+            t.add(self.id, chip).unwrap();
+            if key % 4 > 0 {
+                let cross = Node::new(id + 500, Kind::Remove).label("Remove");
+                t.add(id, cross).unwrap()
+            }
+        }
         if matches!(self.kind, Kind::List | Kind::Menu) {
             let rows: Vec<_> = self.rows.iter().map(|(k, l)| (*k, l.as_str())).collect();
             t.items(self.id, &rows).unwrap();
@@ -1378,6 +1390,7 @@ fn what_is_kept_never_shows_something_old() {
     let mut dropped = false;
     let mut moved = [0; 3];
     let mut tables = [0; 3];
+    let mut labels = 0;
     for step in 0..3_000 {
         // Now and then another window, so that all shapes come by.
         if step % 100 == 0 {
@@ -1445,6 +1458,8 @@ fn what_is_kept_never_shows_something_old() {
             assert_eq!(n.scroll, f.scroll, "step {step}");
             assert_eq!((n.bar, n.overflow), (f.bar, f.overflow), "step {step}");
             assert_eq!(n.line_height, f.line_height, "step {step}");
+            assert_eq!(n.text_place(), f.text_place(), "step {step}");
+            labels += u32::from(n.has_chips() && n.scroll > 0 && n.clip != EMPTY);
             if let (Some(t), Some(f)) = (&n.table, &f.table) {
                 let rows = |t: &crate::table::Table| -> Vec<_> {
                     let shown = t.shown.as_ref().unwrap().iter();
@@ -1497,4 +1512,5 @@ fn what_is_kept_never_shows_something_old() {
     assert!(kept > 10_000, "{kept}");
     assert!(moved.iter().all(|&steps| steps > 30), "{moved:?}");
     assert!(tables.iter().all(|&steps| steps > 30), "{tables:?}");
+    assert!(labels > 30, "{labels}");
 }

@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 //! Declarative, UI-thread owned windows for Sumi.
+mod chips;
+pub use chips::Chip;
 pub mod document;
 pub use document::DocumentApp;
 mod describe;
@@ -7,6 +9,7 @@ pub use describe::Selected;
 pub mod keys;
 mod menu;
 mod runtime;
+mod secrets;
 mod seen;
 mod state;
 mod tables;
@@ -15,6 +18,7 @@ pub use menu::{Menu, MenuKey, MenuRow};
 pub use runtime::{App, Background, CloseReply, Export, Pieces, Reader, WindowRequest};
 pub use state::{Binding, State};
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -41,10 +45,10 @@ pub mod table {
 use table::{Picked, Rows, Sort};
 pub mod prelude {
     pub use crate::{
-        App, Binding, Button, Checkbox, Column, Command, Dialog, Direction, DocumentApp, Drawing,
-        Edit, FileTree, Menu, MenuBar, MenuKey, Paragraph, Password, Progress, Radio, Rich, Row,
-        Scene, Scroll, Split, State, Status, StatusBar, Style, Tab, Table, TableColumn, Text,
-        TextEditor, View,
+        App, Binding, Button, Checkbox, Chip, Column, Command, Dialog, Direction, DocumentApp,
+        Drawing, Edit, FileTree, Menu, MenuBar, MenuKey, Paragraph, Password, Progress, Radio,
+        Rich, Row, Scene, Scroll, Split, State, Status, StatusBar, Style, Tab, Table, TableColumn,
+        Text, TextEditor, View,
     };
 }
 #[derive(Debug)]
@@ -132,6 +136,8 @@ impl Controls {
                 .private(v.private)
                 // The app takes the presses on it.
                 .selects(v.point_handler.is_none())
+                .quiet(v.quiet)
+                .acts(v.click.is_some())
                 .checked(v.checked)
                 .group(v.group)
                 .default_button(v.default_button)
@@ -195,13 +201,18 @@ impl Controls {
             self.views.get_mut(&id).unwrap().menu = Some(Menu::default().reading())
         }
     }
-    /// The element with [`autofocus`](View::autofocus) that gets the focus now: if nothing has it, or
-    /// if this one is `new`.
-    fn wants_focus(&self, tree: &Tree, new: impl Fn(Id) -> bool) -> Option<Id> {
-        let wants = |(id, v): &(&Id, &View)| {
-            v.autofocus && tree.active(**id) && (tree.focused().is_none() || new(**id))
-        };
+    /// The first element with [`autofocus`](View::autofocus) that is one of `these`.
+    fn wants_focus(&self, tree: &Tree, these: impl Fn(Id) -> bool) -> Option<Id> {
+        let wants = |(id, v): &(&Id, &View)| v.autofocus && tree.active(**id) && these(**id);
         self.views.iter().find(wants).map(|(id, _)| *id)
+    }
+    /// The element that gets the focus if the app has not asked for it, and what `had` it cannot have it
+    /// any more. None if something else has it that is as good.
+    fn next_focus(&self, tree: &Tree, hands: &secrets::Hands, had: Option<Id>) -> Option<Id> {
+        let now = tree.focused();
+        let password = hands.password(tree).filter(|_| now.is_none() || now != had);
+        let any = || self.wants_focus(tree, |_| now.is_none());
+        password.or_else(any).filter(|id| now != Some(*id))
     }
     /// Returns whether it took the focus.
     fn give_focus(&self, tree: &mut Tree, id: Id) -> Result<bool> {
@@ -219,6 +230,8 @@ impl Controls {
 }
 /// Move this ticket to a worker and deliver it with the result on the UI thread.
 pub struct Work(Arc<()>);
+/// Each dialog that is open, and where the keys went before it.
+type Behind = Vec<(Id, Keys)>;
 pub struct Scene {
     title: Option<String>,
     title_changed: bool,
@@ -250,7 +263,8 @@ pub struct Scene {
     /// What the first mouse button went down on, and the second one.
     held: Option<seen::Down>,
     held_second: Option<seen::Down>,
-    /// Where and when the last press on a text was, for a double click.
+    /// Where and when the last press on a text or on the `×` of a label ([`menu::CROSS`]) was, for a double
+    /// click.
     pressed_text: Option<(Id, (i32, i32), u64)>,
     /// A click on what has the focus has just changed what the window shows. The next update is the one
     /// that shows what became of it, and then this is over.
@@ -263,10 +277,12 @@ pub struct Scene {
     /// See [`set_time`](Self::set_time).
     time: Option<u64>,
     /// The dialogs that are open, and what had the focus before each of them.
-    behind: Vec<(Id, Keys)>,
+    behind: Behind,
     /// The window that is due only follows text that was typed in a field. The field has that text
     /// already, see [`renew_to_type`](Self::renew_to_type).
     typed: bool,
+    /// The password for which the person types. It can be gone, see [`secrets`].
+    hands: secrets::Hands,
     /// Who had the dead key whose letter has not come yet.
     #[cfg(any(test, target_os = "sumi"))]
     accent: Option<runtime::TextOwner>,
@@ -316,6 +332,7 @@ impl Scene {
             time: None,
             behind: Vec::new(),
             typed: false,
+            hands: Default::default(),
             #[cfg(any(test, target_os = "sumi"))]
             accent: None,
             #[cfg(any(test, target_os = "sumi"))]
@@ -419,6 +436,8 @@ impl Scene {
         }
         let rebuild = self.dirty.get();
         let focused = self.tree.focused();
+        self.hands.before(&self.tree, &self.controls);
+        let (mut asked, mut opened) = (None, false);
         // The person can have scrolled since the last layout.
         self.place()?;
         // What has the focus stays in view if it gets another place, but only if it was in view. A
@@ -460,7 +479,9 @@ impl Scene {
                     tree.retain_secret(&self.tree, id);
                 }
             }
-            let behind = self.open_dialog(&mut tree, &controls)?;
+            let (behind, had) = self.open_dialog(&mut tree, &controls)?;
+            let was = |dialog| self.behind.iter().any(|(id, _)| *id == dialog);
+            opened = controls.dialog.is_some_and(|dialog| !was(dialog));
             tree.layout(w, h, scale, &self.env)?;
             if let Some(id) = in_view.filter(|id| tree.focused() == Some(*id))
                 && (other_look || tree.parent(id) != self.tree.parent(id))
@@ -468,13 +489,14 @@ impl Scene {
                 tree.keep_revealed(id);
                 tree.layout(w, h, scale, &self.env)?
             }
-            let request = controls.wants_focus(&tree, |id| {
+            asked = controls.wants_focus(&tree, |id| {
                 self.controls
                     .views
                     .get(&id)
                     .is_none_or(|old| !old.autofocus)
             });
-            if let Some(id) = request {
+            let next = asked.or_else(|| controls.next_focus(&tree, &self.hands, had));
+            if let Some(id) = next {
                 if controls.give_focus(&mut tree, id)? {
                     tree.layout(w, h, scale, &self.env)?
                 }
@@ -523,7 +545,7 @@ impl Scene {
             }
             // An area that shows all it has by now has lost the focus. The keys need a place to go.
             if focused.is_some()
-                && let Some(id) = self.controls.wants_focus(&self.tree, |_| false)
+                && let Some(id) = self.controls.next_focus(&self.tree, &self.hands, focused)
                 && self.controls.give_focus(&mut self.tree, id)?
             {
                 self.tree.layout(w, h, scale, &self.env)?
@@ -533,6 +555,7 @@ impl Scene {
             }
         }
         self.size = (w, h, scale);
+        self.hands.after(&self.tree, &self.controls, asked, opened);
         // The app may have moved the focus.
         #[cfg(any(test, target_os = "sumi"))]
         self.keep_accent(runtime::TextOwner::of(self));
@@ -564,8 +587,8 @@ impl Scene {
         }
     }
     /// Open the dialog of a new window, if there is one, and give the focus back to what had it
-    /// before a dialog that is gone. Returns what `behind` is then.
-    fn open_dialog(&self, tree: &mut Tree, controls: &Controls) -> Result<Vec<(Id, Keys)>> {
+    /// before a dialog that is gone. Returns what `behind` is then, and what should have the focus.
+    fn open_dialog(&self, tree: &mut Tree, controls: &Controls) -> Result<(Behind, Option<Id>)> {
         let mut behind = self.behind.clone();
         let open = behind
             .iter()
@@ -582,10 +605,11 @@ impl Scene {
         }
         tree.modal(controls.dialog)?;
         // It may be gone, behind this dialog, or something now that does not take the focus.
+        let had = gone.map_or(self.tree.focused(), |keys| keys.focused());
         if let Some(keys) = gone {
             tree.give_back(keys)
         }
-        Ok(behind)
+        Ok((behind, had))
     }
     pub fn paint(&mut self, c: &mut Canvas<'_>, active: bool) -> Result<()> {
         self.tree
@@ -599,14 +623,17 @@ impl Scene {
         }
         #[cfg(any(test, target_os = "sumi"))]
         self.paint_strip(c)?;
-        if self.time.is_some() {
-            self.seen_at(self.time)
+        if let Some(now) = self.time {
+            self.seen_at(self.time);
+            self.hands.picture_sent();
+            self.hands.picture_ended(true, now)
         }
         Ok(())
     }
     /// Says what time it is, from any beginning, to a scene that no desktop shows. What is painted from
-    /// now on is on the screen at this time, and what is pressed is pressed then. Only
-    /// [`only_after_seeing`](View::only_after_seeing) needs it. In a window the desktop says it.
+    /// now on is on the screen at this time, and what is pressed is pressed then.
+    /// [`only_after_seeing`](View::only_after_seeing) needs it, and so does what is typed after a
+    /// [`Password`] went away. In a window the desktop says it.
     pub fn set_time(&mut self, now: Duration) {
         self.time = Some(u64::try_from(now.as_nanos()).unwrap_or(u64::MAX))
     }
@@ -624,12 +651,13 @@ impl Scene {
             .find(|(_, v)| v.key == Some(key))
             .map(|(&id, _)| id)
     }
-    /// Give an element the focus, and scroll it into view.
+    /// Give an element the focus, and scroll it into view. It counts as a click of the person there.
     pub fn focus(&mut self, id: Id) -> Result<()> {
         self.renew()?;
         self.dismiss();
         self.tree.focus(id)?;
         self.tree.reveal(id);
+        self.chose(id);
         Ok(())
     }
     /// Lay out again after something scrolled. Input that comes before the next picture needs to
@@ -656,15 +684,16 @@ impl Scene {
     }
     /// Who gets what a person types or does with keys: what has the focus, or if that is a text
     /// without a use for it, the area around it that would have the focus if nobody could select in
-    /// a text.
+    /// a text. For a label it is its field.
     fn taker(&self, takes: impl Fn(&View) -> bool) -> Option<Id> {
         let id = self.focused()?;
         let views = &self.controls.views;
-        if views[&id].kind != Kind::Paragraph || takes(&views[&id]) {
-            return Some(id);
-        }
-        let area = self.tree.area_around(id);
-        Some(area.filter(|id| takes(&views[id])).unwrap_or(id))
+        let around = match views[&id].kind {
+            _ if takes(&views[&id]) => None,
+            Kind::Paragraph => self.tree.area_around(id),
+            _ => self.tree.field_of(id),
+        };
+        Some(around.filter(|id| takes(&views[id])).unwrap_or(id))
     }
     /// What is selected in a [`TextEditor`] or a [`Paragraph`].
     pub fn selection(&self, id: Id) -> Option<&str> {

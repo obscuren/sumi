@@ -100,6 +100,10 @@ impl Field {
     fn range(&self) -> Range<usize> {
         self.anchor.min(self.caret)..self.anchor.max(self.caret)
     }
+    /// Whether the caret is before all of the text, and nothing is selected or composed.
+    pub(super) fn is_at_start(&self) -> bool {
+        self.caret == 0 && self.anchor == 0 && self.composition.is_empty()
+    }
     /// Where the text is cut, if it is too long to be drawn.
     fn cut(&self) -> Option<usize> {
         let left_out = |limit| texts::clean(&*self.text, limit).1 as usize;
@@ -275,10 +279,11 @@ impl Tree {
         let before = texts.look(Face::Mono, &d.text[..d.caret]).ok()?;
         let line = texts.look(Face::Mono, &d.text).ok()?;
         let cursor = before.width();
-        let (inner, x) = place(n.rect, basis.gap as i32, cursor.div_ceil(scale) as i32);
+        let at = n.text_place();
+        let (inner, x) = place(at, basis.gap as i32, cursor.div_ceil(scale) as i32);
         let high = line.height().div_ceil(scale);
-        let y = middle(n.rect, high);
-        let on_screen = layout::clip(n.clip, inner);
+        let y = middle(at, high);
+        let on_screen = layout::clip(n.text_clip(), inner);
         let view = layout::clip(on_screen, Rect::new(on_screen.x, y, on_screen.w, high));
         if view.w == 0 {
             return None;
@@ -396,6 +401,7 @@ impl Tree {
             .filter(|_| old.marking().is_some_and(goes_on));
         (self.last_list, self.last_field) = (old.last_list, old.last_field);
         self.field_later = old.field_later;
+        self.last_typed = old.last_typed;
         self.remember_focus();
         self.drag = drag.filter(|drag| self.active(drag.id));
     }
@@ -435,7 +441,7 @@ impl Tree {
         let gap = s.theme.spacing as i32;
         let scale = self.snapshot?.2;
         let cursor = d.width(d.caret, s, scale).ok()?;
-        Some(place(n.rect, gap, cursor).1.saturating_add(cursor))
+        Some(place(n.text_place(), gap, cursor).1.saturating_add(cursor))
     }
     /// Secondary clicks inside a selection leave the range intact.
     pub fn place_caret(
@@ -451,13 +457,14 @@ impl Tree {
         if !matches!(n.kind, Kind::Field | Kind::Secret) {
             return Err(Error::Invalid);
         }
+        let at = n.text_place();
         let f = &mut n.field;
         f.composition.clear();
         let secret = n.kind == Kind::Secret;
         let d = f.display(secret);
         let width = |end| d.width(end, s, scale);
         let gap = s.theme.spacing as i32;
-        let (_, left) = place(n.rect, gap, width(d.caret)?);
+        let (_, left) = place(at, gap, width(d.caret)?);
         let x = x.saturating_sub(left);
         if keep_selection && x >= width(d.range.start)? && x < width(d.range.end)? {
             return Ok(());

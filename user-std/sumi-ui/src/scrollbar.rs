@@ -180,6 +180,12 @@ impl Tree {
         let (last, view, line) = match n.kind {
             Kind::Scroll => (n.overflow, n.rect.h, self.line()),
             Kind::Table => (n.overflow, n.body().h, n.line_height),
+            // By whole lines of labels.
+            Kind::Field if n.has_chips() => (
+                n.overflow,
+                n.rect.h / n.line_height * n.line_height,
+                n.line_height,
+            ),
             Kind::List | Kind::Menu => (n.last_first_row(), n.list_rows_in_view(), 1),
             _ => return false,
         };
@@ -232,7 +238,7 @@ impl Tree {
         if let Some(t) = &mut n.table {
             t.wanted = None
         }
-        if matches!(n.kind, Kind::Scroll | Kind::Table) {
+        if matches!(n.kind, Kind::Scroll | Kind::Table | Kind::Field) {
             self.invalidate(id)
         } else {
             n.loose = true;
@@ -440,11 +446,15 @@ impl Tree {
         n.clip != EMPTY && (whole || fills)
     }
     /// Scroll the areas around an element so that it can be seen, or of a list its chosen row, or
-    /// of a table its lead or the name that has the focus. Before a layout nothing has a place yet,
-    /// and nothing happens.
+    /// of a table its lead or the name that has the focus. A field with labels shows its text. Before a
+    /// layout nothing has a place yet, and nothing happens.
     pub fn reveal(&mut self, id: Id) {
         if self.active(id) {
-            self.bring_into_view(id, self.wanted(id), false)
+            self.bring_into_view(id, self.wanted(id), false);
+            let n = &self.nodes[&id];
+            if n.has_chips() {
+                self.scroll_to(id, n.overflow);
+            }
         }
     }
     /// The same for an element that was in view before everything got another place. An area that
@@ -471,7 +481,11 @@ impl Tree {
             if n.overflow == 0 {
                 continue;
             }
-            let (first, last) = span(n.rect);
+            let (first, last) = if n.has_chips() {
+                chips::between(n.rect)
+            } else {
+                span(n.rect)
+            };
             let (above, below) = (top - first, end - last);
             // The shortest way. What is larger than the view may stay if it fills it.
             let by = match (above < 0, below > 0) {

@@ -390,6 +390,9 @@ impl Handler for Router<'_> {
         Outcome::Handled
     }
 }
+/// Stands for the `×` of any label in [`Scene::pressed_text`]. No element has this id.
+const CROSS: Id = 0;
+
 impl Scene {
     /// Only [`App::command`] takes a command that is [`exported`](Spec::exported), as a window
     /// alone does not know the methods of its app.
@@ -511,6 +514,20 @@ impl Scene {
             },
         )
     }
+    /// The same, but a paste on a text or a label is for the field to which letters go from there.
+    fn resolve_from(&self, c: &Command, id: Id, item: Option<Id>) -> StdResult<Selection, Reject> {
+        let own = self.resolve(c, id, item);
+        let goes = *c == Command::Paste
+            && self.focused() == Some(id)
+            && own.as_ref().is_err_and(|e| *e == Reject::Unsupported)
+            && !self.is_astray();
+        // A password takes no paste, so the focus stays then.
+        let field = self.field_to_type().filter(|id| {
+            let view = &self.controls.views[id];
+            goes && view.field.is_some()
+        });
+        field.map_or(own, |field| self.resolve(c, field, None))
+    }
     fn execute(&mut self, selection: Selection, item: Option<Id>) -> StdResult<(), Reject> {
         use Command::*;
         if self.closed || self.dirty.get() {
@@ -527,6 +544,9 @@ impl Scene {
             return Err(Reject::Stale);
         }
         let (id, command) = router.chosen.ok_or(Reject::Unsupported)?;
+        if command == Paste && self.field_to_type() == Some(id) {
+            self.go_to_type();
+        }
         let v = &self.controls.views[&id];
         if let Some(b) = &v.field {
             match command {
@@ -540,9 +560,8 @@ impl Scene {
                 }
                 SelectAll => return self.edit(Edit::SelectAll).map_err(|_| Reject::Invalid),
                 Paste => {
-                    return self
-                        .edit(Edit::Insert(&self.clipboard.clone()))
-                        .map_err(|_| Reject::Invalid);
+                    let text = v.pasted(&self.clipboard).into_owned();
+                    return self.edit(Edit::Insert(&text)).map_err(|_| Reject::Invalid);
                 }
                 Undo | Redo => {
                     let h = self.history.get_mut(&id).ok_or(Reject::Disabled)?;
@@ -612,11 +631,20 @@ impl Scene {
     pub fn invoke(&mut self, command: Command) -> StdResult<(), Reject> {
         // The next update gives the same error to the one who can act on it.
         self.renew().map_err(|_| Reject::Stale)?;
+        use Command::*;
+        // Without a time this is the app itself, and nobody types.
+        if command == Paste && self.pressed.or(self.time).is_some() && self.is_astray() {
+            return Err(Reject::Disabled);
+        }
+        // The menu of a field is about its text, and not about a label in it.
+        if matches!(command, Undo | Redo | Cut | Copy | Paste | SelectAll) && self.is_label() {
+            self.go_to_type();
+        }
         // In a dialog that has only a text nothing can have the focus.
-        let id = self.focused().or(self.controls.dialog);
-        let id = id.ok_or(Reject::Unsupported)?;
+        let responder = self.focused().or(self.controls.dialog);
+        let id = responder.ok_or(Reject::Unsupported)?;
         let item = self.current_item(id);
-        let selection = self.resolve(&command, id, item)?;
+        let selection = self.resolve_from(&command, id, item)?;
         self.execute(selection, item)
     }
     pub fn shortcut(&mut self, k: Shortcut) -> StdResult<(), Reject> {
@@ -651,7 +679,7 @@ impl Scene {
                         spec.label().to_owned(),
                         spec.binding(),
                         *checked,
-                        self.resolve(c, id, item).ok(),
+                        self.resolve_from(c, id, item).ok(),
                         vec![],
                     )
                 }
@@ -733,6 +761,9 @@ impl Scene {
     pub fn keyboard_menu(&mut self) -> bool {
         if self.renew().is_err() {
             return false;
+        }
+        if self.is_label() {
+            self.go_to_type();
         }
         let Some(id) = self.taker(|v| v.menu.is_some()) else {
             return false;
@@ -1049,6 +1080,12 @@ impl Scene {
             }
             return Ok(());
         }
+        if down
+            && !secondary
+            && let Some(on) = seen.on.as_ref().filter(|on| self.there(on))
+        {
+            self.chose(on.id)
+        }
         if secondary {
             if down {
                 self.held = None;
@@ -1115,6 +1152,10 @@ impl Scene {
                     return Ok(());
                 }
             }
+            // Most elements only open a menu.
+            if self.focused() == Some(id) {
+                self.chose(id)
+            }
             self.open(id, item, (x, y));
         } else if down {
             self.held_second = None;
@@ -1137,6 +1178,19 @@ impl Scene {
             // commands, like those of a tool bar, are for what has it.
             if self.controls.views[&id].kind == Kind::MenuItem && self.focused().is_none() {
                 self.tree.focus(id)?
+            }
+            // After a click on the `×` of a label something else is under the pointer, such as the next
+            // label. The second press of a double click is not for that.
+            let was_cross = self.pressed_text.is_some_and(|(on, ..)| on == CROSS);
+            if was_cross && self.is_double_click(CROSS, seen.at) {
+                self.tree.reset();
+                return Ok(());
+            }
+            if was_cross {
+                self.pressed_text = None
+            }
+            if self.controls.views[&id].kind == Kind::Remove {
+                self.is_double_click(CROSS, seen.at);
             }
             self.held = self.hold(&seen.on, seen);
             let view = &self.controls.views[&id];
@@ -1191,6 +1245,12 @@ impl Scene {
                 }
             } else {
                 if self.tree.release_on(Some(id), x, y).is_some() {
+                    // The label goes, and the person goes back to the text by that.
+                    if v.kind == Kind::Remove
+                        && let Some(field) = self.tree.field_of(id)
+                    {
+                        self.tree.focus(field)?
+                    }
                     if let Some(action) = &v.click {
                         action();
                         self.clicked = self.dirty.get()

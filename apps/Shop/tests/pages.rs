@@ -1,13 +1,19 @@
 //! What the pages say of themselves, used and read as a person and an assistant do.
 use kami::{
     App, Scene,
-    keys::{CTRL, DOWN, END, SHIFT, SPACE, TAB},
+    keys::{BACKSPACE, CTRL, DOWN, END, F1, LEFT, RETURN, SHIFT, SPACE, TAB},
     semantics::{ArgumentKind, Node, Role, Snapshot, Surface, quoted, text},
 };
 use sumi::bundle::{Caller, Manifest, ValueType};
 
 const SIZE: (u32, u32) = (800, 600);
-const PAGES: [&str; 4] = ["Orders", "Customer", "Drawing", "Description"];
+const PAGES: [&str; 5] = [
+    "Orders",
+    "Customer",
+    "Drawing",
+    "Conversation",
+    "Description",
+];
 
 struct Shop(App);
 impl Shop {
@@ -105,6 +111,13 @@ fn the_text_of_drawing() {
         include_str!("golden/drawing.txt"),
     )
 }
+#[test]
+fn the_text_of_conversation() {
+    same(
+        &Shop::on("Conversation").text(),
+        include_str!("golden/conversation.txt"),
+    )
+}
 /// Its text keeps the same distance from the frame of the page as the elements of the others do.
 #[test]
 fn the_description_has_a_margin() {
@@ -197,7 +210,8 @@ fn what_is_drawn_is_described() {
             let whole = quoted(&text);
             // There one text has many lines.
             let part = &whole[1..whole.len() - 1];
-            let text = if page == "Description" { part } else { &whole };
+            let lines = ["Description", "Conversation"].contains(&page);
+            let text = if lines { part } else { &whole };
             assert_eq!(said.contains(text), !private, "{page}: {text}");
         }
     }
@@ -234,9 +248,29 @@ fn the_password_and_the_private_part_are_nowhere() {
     shop.go("Customer");
     assert_eq!(look(&mut shop), before);
 }
+/// `elements-check` presses the same keys. That the first Return does nothing is only so on a desktop.
+#[test]
+fn f1_in_the_password_opens_a_dialog_and_return_closes_it() {
+    let mut shop = Shop::open();
+    shop.go("Customer");
+    let password = shop.named(Role::Secret, "Portal password");
+    shop.click(&password, 0);
+    let before = shop.text();
+    let open = |shop: &mut Shop| {
+        shop.show()
+            .iter()
+            .any(|text| text.starts_with("The shop has"))
+    };
+    shop.key(F1, 0);
+    assert!(open(&mut shop));
+    assert!(shop.named(Role::Button, "OK").focused);
+    shop.key(RETURN, 0);
+    assert!(!open(&mut shop));
+    assert_eq!(shop.text(), before)
+}
 #[test]
 fn the_description_is_that_of_the_page_before() {
-    for page in ["Orders", "Customer", "Drawing"] {
+    for page in PAGES.into_iter().filter(|page| *page != "Description") {
         let mut shop = Shop::on(page);
         shop.go("Description");
         let area = shop.named(Role::Scroll, "Description").id;
@@ -264,7 +298,15 @@ fn every_page_works_by_keys_alone() {
     shop.key(DOWN, SHIFT);
     assert!(shop.text().contains("€ 200.00 together"));
     // The text of the orders is the one that is too long for Description.
-    for page in ["Customer", "Drawing", "Orders", "Description", "Orders"] {
+    let pages = [
+        "Customer",
+        "Drawing",
+        "Conversation",
+        "Orders",
+        "Description",
+        "Orders",
+    ];
+    for page in pages {
         let tab = shop.named(Role::Tab, page).id;
         let mut stops = 0..40;
         while !shop.node(|n| n.id == tab).focused {
@@ -291,6 +333,99 @@ fn every_page_works_by_keys_alone() {
     }
     // Back on the orders, "this" is the selected ones again.
     assert!(shop.text().contains("selected: 2 of 5000"));
+}
+/// The same with both hands: each text, two lines of it, words in the field, and a label less.
+#[test]
+fn a_conversation_works_by_keys_alone_and_by_mouse_alone() {
+    let selected = |shop: &mut Shop| {
+        let text = shop.text();
+        let lines = text
+            .lines()
+            .skip_while(|line| !line.starts_with("selected"));
+        lines
+            .take_while(|l| !l.starts_with("commands"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let starts = [
+        "Two orders are not paid.",
+        "Go to the folder with the prices",
+        "There are 80 papers",
+    ];
+    let mut keys = Shop::on("Conversation");
+    let list = keys.named(Role::List, "Questions").id;
+    let to = |shop: &mut Shop, id: u64| {
+        let mut stops = 0..20;
+        while !shop.node(|n| n.id == id).focused {
+            stops.next().expect("a stop of Tab");
+            shop.key(TAB, 0)
+        }
+    };
+    to(&mut keys, list);
+    for (at, start) in starts.into_iter().enumerate() {
+        if at > 0 {
+            keys.key(DOWN, 0)
+        }
+        assert!(keys.text().contains(start), "{start}");
+    }
+    // The last one is longer than its area, so Tab stops at the area and at the text.
+    keys.key(TAB, 0);
+    keys.key(TAB, 0);
+    keys.key(DOWN, SHIFT);
+    keys.key(END, SHIFT);
+    let two = selected(&mut keys);
+    assert!(
+        two.contains("There are 80 papers") && two.contains("thick they are"),
+        "{two}"
+    );
+    keys.scene().commit_text("Which is thin?");
+    keys.show();
+    assert!(
+        keys.text()
+            .contains(r#"field "Your question": "Which is thin?", focused"#)
+    );
+    for _ in 0.."Which is thin?".len() {
+        keys.key(LEFT, 0)
+    }
+    keys.key(LEFT, 0);
+    keys.key(RETURN, 0);
+    let pressed = "Studio Ink, address for the invoice goes along.";
+    assert!(keys.show().contains(&pressed.into()));
+    keys.key(BACKSPACE, 0);
+
+    let mut mouse = Shop::on("Conversation");
+    for (question, start) in [
+        "Which orders are not paid?",
+        "How do I print a price list?",
+        "Which papers are there?",
+    ]
+    .into_iter()
+    .zip(starts)
+    {
+        let item = mouse.named(Role::Item, question);
+        mouse.click(&item, 0);
+        assert!(mouse.text().contains(start), "{start}");
+    }
+    let field = mouse.named(Role::Field, "Your question");
+    mouse.click(&field, 0);
+    mouse.scene().commit_text("Which is thin?");
+    let label = mouse.named(Role::Button, "Studio Ink, address for the invoice");
+    mouse.click(&label, 0);
+    assert!(mouse.show().contains(&pressed.into()));
+    let cross = mouse.named(Role::Button, "Remove Studio Ink, address for the invoice");
+    mouse.click(&cross, 0);
+    let without = |shop: &mut Shop| {
+        let text = shop.text();
+        text[text.find("contents:").unwrap()..].to_owned()
+    };
+    // Only by keys something is selected in the text, which is told above that.
+    assert_eq!(without(&mut keys), without(&mut mouse));
+    for mut shop in [keys, mouse] {
+        shop.key(RETURN, 0);
+        let sent = "Sent with 3 labels and 14 letters.";
+        assert!(shop.show().contains(&sent.into()));
+        assert!(!shop.text().contains("Studio Ink, address"));
+    }
 }
 #[test]
 fn the_details_and_the_total_follow_the_selection() {

@@ -371,6 +371,56 @@ fn a_menu_copies_what_is_selected() {
     scene.key(ESCAPE, 0, false);
     assert_eq!(selected(&scene), TEXT);
 }
+/// The second button is pressed right after a drag. On a slow computer its events can come together, or
+/// before the picture with the selection is painted or on the screen. The menu opens all the same.
+#[test]
+fn the_menu_of_a_text_opens_at_any_pace() {
+    let paint = |scene: &mut Scene| {
+        scene.update(300, 200, 1).unwrap();
+        let mut pixels = vec![0; 300 * 200];
+        let format = sumi_gfx::Format::Opaque;
+        let mut canvas = Canvas::new(&mut pixels, 300, 200, 300, 1, format).unwrap();
+        scene.paint(&mut canvas, true).unwrap();
+        scene.picture_sent();
+    };
+    // Between two events: nothing, the end of a batch, and a picture that is on its way to the screen.
+    const PACES: usize = 3;
+    for paces in 0..PACES.pow(5) {
+        let (mut scene, _) = window(TEXT);
+        paint(&mut scene);
+        scene.picture_ended(true, 0);
+        let at = |scene: &Scene, place| letter(scene, 1, TEXT, place);
+        let (from, to, on) = (at(&scene, 4), at(&scene, 20), at(&scene, 10));
+        let events = [
+            button(1, from),
+            moved(to),
+            button(0, to),
+            moved(on),
+            event(BUTTON, 2, 1, on),
+            event(BUTTON, 2, 0, on),
+        ];
+        let mut batch = Vec::new();
+        for (i, e) in events.into_iter().enumerate() {
+            batch.push(e);
+            let pace = paces / PACES.pow(i as u32) % PACES;
+            if i < 5 && pace == 0 {
+                continue;
+            }
+            receive(&mut scene, std::mem::take(&mut batch));
+            if i < 5 && pace > 1 {
+                paint(&mut scene)
+            }
+        }
+        let rows = scene.menu_rows().into_iter();
+        let rows: Vec<_> = rows.map(|row| (row.label, row.enabled)).collect();
+        assert_eq!(
+            rows,
+            [("Copy".into(), true), ("Select All".into(), true)],
+            "{paces}"
+        );
+        assert_eq!(selected(&scene), &TEXT[4..20], "{paces}");
+    }
+}
 /// What an app does with presses and keys goes on as if nobody could select in a text.
 #[test]
 fn the_handlers_of_the_app_go_first() {
@@ -798,8 +848,10 @@ fn the_field_has_the_keys_again_when_a_long_text_goes() {
             // The other size comes in a picture of its own, for which the app makes no new window.
             show_at(&mut scene, high);
             assert_eq!(scene.focused_key(), Some(expected), "{what}");
+            // From the area a letter goes there too.
             scene.commit_text("a");
-            assert_eq!(typed.get(), if expected == 3 { "a" } else { "" }, "{what}");
+            assert_eq!(typed.get(), "a", "{what}");
+            assert_eq!(scene.focused_key(), Some(3), "{what}");
         }
     }
 }

@@ -7,6 +7,7 @@ contents:
   tab "Orders"
   tab "Customer"
   tab "Drawing", selected, focused
+  tab "Conversation"
   tab "Description"
   text "Sold in each week"
   drawing "Sold in each week"

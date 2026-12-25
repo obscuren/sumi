@@ -11,8 +11,9 @@ in no image that a user gets.
 | Page | What it tries out |
 | --- | --- |
 | Orders | A table of 5,000 rows that sorts, with several rows selected, a splitter with details and a status bar |
-| Customer | Fields, a checkbox, a choice, a password and a private part |
+| Customer | Fields, a checkbox, a choice, a password with a dialog over it (**F1**) and a private part |
 | Drawing | A chart that the app draws and describes itself |
+| Conversation | Three texts to select in, plain, with code and as a long list, and a field with four labels |
 | Description | What the page before says of itself, as text |
 
 Nothing here depends on chance, the date or the language, as tests and checks name what they see.

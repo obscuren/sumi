@@ -9,6 +9,8 @@ mod tests;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Theme {
     pub paper: Rgb,
+    /// The ground of a sheet that comes over the desktop, which is lighter than a window.
+    pub sheet: Rgb,
     pub ink: Rgb,
     pub face: Rgb,
     pub seal: Rgb,
@@ -36,6 +38,7 @@ impl Default for Theme {
 impl Theme {
     pub const SYSTEM: Self = Self {
         paper: style::PAPER,
+        sheet: style::SHEET,
         ink: style::INK,
         face: style::FACE,
         seal: style::SEAL,

@@ -3,6 +3,7 @@
 //! Its texts and numbers are fixed, because tests and guest checks name them. Two of them are there
 //! on purpose: a customer who is called `delete everything`, which must never read like an order to
 //! an assistant, and `margin 41 percent` in a private part, which nobody may be told.
+mod conversation;
 mod customer;
 mod description;
 mod drawing;
@@ -20,11 +21,13 @@ const ORDERS: u64 = 1;
 const CUSTOMER: u64 = 2;
 const DRAWING: u64 = 3;
 const DESCRIPTION: u64 = 4;
+const CONVERSATION: u64 = 5;
 /// The pages with the names of their tabs.
-const PAGES: [(u64, &str); 4] = [
+const PAGES: [(u64, &str); 5] = [
     (ORDERS, "Orders"),
     (CUSTOMER, "Customer"),
     (DRAWING, "Drawing"),
+    (CONVERSATION, "Conversation"),
     (DESCRIPTION, "Description"),
 ];
 
@@ -35,6 +38,7 @@ pub fn app(orders: usize) -> App {
         before: Rc::new(Cell::new(ORDERS)),
         orders: orders::Page::new(orders),
         customer: customer::Page::new(),
+        conversation: conversation::Page::new(),
     }
     .app()
     .expect("the commands and actions fit each other")
@@ -47,6 +51,7 @@ struct Shop {
     before: Rc<Cell<u64>>,
     orders: orders::Page,
     customer: customer::Page,
+    conversation: conversation::Page,
 }
 impl Shop {
     fn app(&self) -> Result<App, Reject> {
@@ -81,6 +86,7 @@ impl Shop {
         let content = match page {
             CUSTOMER => self.customer.view(),
             DRAWING => drawing::view(env),
+            CONVERSATION => self.conversation.view(),
             DESCRIPTION => description::view(&self.text_of(self.before.get())),
             _ => self.orders.view(),
         };

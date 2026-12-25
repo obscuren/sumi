@@ -8,6 +8,7 @@ use std::{
     rc::Rc,
 };
 use sumi_gfx::{Rect, appearance::Snapshot};
+mod chips;
 pub mod command;
 mod edit;
 mod flow;
@@ -80,7 +81,14 @@ pub enum Kind {
     /// A text of any length, in lines as wide as its place.
     Paragraph,
     Button,
+    /// One line of text to type in. In front of it can be labels, which are its [`Chip`](Self::Chip)s.
     Field,
+    /// A label in a field, for something that goes along with its text. It is no stop of Tab: the field
+    /// and its labels are one, and the arrows go from the text to them.
+    Chip,
+    /// The `×` in a [`Chip`](Self::Chip) that takes it away. Its label says so in words. It only takes
+    /// presses, and the focus is on the label then.
+    Remove,
     Secret,
     List,
     Menu,
@@ -111,6 +119,7 @@ impl Kind {
                 | Self::Radio
                 | Self::Button
                 | Self::Field
+                | Self::Chip
                 | Self::Secret
                 | Self::List
                 | Self::Menu
@@ -169,6 +178,8 @@ pub struct Node {
     interactive_canvas: bool,
     private: bool,
     selects: bool,
+    quiet: bool,
+    acts: bool,
     visible: bool,
     parent: Option<Id>,
     children: Vec<Id>,
@@ -187,6 +198,8 @@ pub struct Node {
     /// The end of this area is in view. So it is in a new one, before anything has a place.
     at_end: bool,
     field: edit::Field,
+    /// In a field with labels, the line that they leave to the text.
+    text_place: Rect,
     /// In a paragraph. None if nobody has pressed there yet.
     selected: Option<selecting::Selected>,
     rows: Vec<(Id, Rc<str>)>,
@@ -229,6 +242,8 @@ impl Node {
             interactive_canvas: false,
             private: false,
             selects: true,
+            quiet: false,
+            acts: true,
             visible: true,
             parent: None,
             children: Vec::new(),
@@ -242,6 +257,7 @@ impl Node {
             follow_end: false,
             at_end: true,
             field: edit::Field::default(),
+            text_place: EMPTY,
             selected: None,
             rows: Vec::new(),
             chosen: None,
@@ -269,6 +285,16 @@ impl Node {
     /// on it.
     pub fn selects(mut self, yes: bool) -> Self {
         self.selects = yes;
+        self
+    }
+    /// A field without a box around it, on the ground of a [`sheet`](sumi_gfx::appearance::Theme::sheet).
+    pub fn quiet(mut self, yes: bool) -> Self {
+        self.quiet = yes;
+        self
+    }
+    /// Whether a press on a [`Chip`](Kind::Chip) does something, or only gives it the focus.
+    pub fn acts(mut self, yes: bool) -> Self {
+        self.acts = yes;
         self
     }
     /// A paragraph takes the focus too, if something can be selected in it. That depends on what is
@@ -429,6 +455,8 @@ pub struct Tree {
     /// What had the focus before a paragraph took it. If that one goes, the keys go back there. It is
     /// kept until something else gets the focus than a paragraph or what has it from one that is gone.
     before_text: Option<Id>,
+    /// The field that last had the focus, itself or with a label in it. It can be gone by now.
+    last_typed: Option<Id>,
     drag: Option<scrollbar::Drag>,
     modal: Option<Id>,
     dirty: Option<Rect>,
@@ -449,9 +477,17 @@ pub struct Tree {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Keys {
     focus: Option<Id>,
-    /// The one with a bar around a paragraph that has the focus.
+    /// The one with a bar around a paragraph that has the focus, or the field with the label that has
+    /// it.
     area: Option<Id>,
     before_text: Option<Id>,
+    /// A dialog can have fields too, and they go with it.
+    last_typed: Option<Id>,
+}
+impl Keys {
+    pub fn focused(&self) -> Option<Id> {
+        self.focus
+    }
 }
 fn contains(r: Rect, x: i32, y: i32) -> bool {
     ((i64::from(x) - i64::from(r.x)) as u64) < u64::from(r.w)
@@ -477,6 +513,7 @@ impl Tree {
             pressed: None,
             marking: None,
             before_text: None,
+            last_typed: None,
             drag: None,
             modal: None,
             dirty: None,
@@ -498,7 +535,12 @@ impl Tree {
             return Err(Error::Identity);
         }
         let p = self.nodes.get(&parent).ok_or(Error::Parent)?;
-        if !p.kind.container() || matches!(p.kind, Kind::Split(_)) && p.children.len() >= 2 {
+        let fits = match n.kind {
+            Kind::Chip => p.kind == Kind::Field,
+            Kind::Remove => p.kind == Kind::Chip && p.children.is_empty(),
+            _ => p.kind.container(),
+        };
+        if !fits || matches!(p.kind, Kind::Split(_)) && p.children.len() >= 2 {
             return Err(Error::Parent);
         }
         let mut depth = 1;
@@ -669,6 +711,11 @@ impl Tree {
     pub fn focused(&self) -> Option<Id> {
         self.focus
     }
+    /// The [`Field`](Kind::Field) or [`Secret`](Kind::Secret) that last had the focus. After a dialog it is
+    /// the one from before that. It can be gone by now.
+    pub fn last_typed(&self) -> Option<Id> {
+        self.last_typed
+    }
     /// What an element is in, or `None` for the root and for what is not there.
     pub fn parent(&self, id: Id) -> Option<Id> {
         self.nodes.get(&id)?.parent
@@ -699,17 +746,20 @@ impl Tree {
         let text = |id: &Id| self.nodes[id].kind == Kind::Paragraph;
         Keys {
             focus: self.focus,
-            area: self
-                .focus
-                .filter(text)
-                .and_then(|text| self.area_around(text)),
+            area: self.focus.and_then(|id| {
+                let area = || self.area_around(id).filter(|_| text(&id));
+                self.field_of(id).or_else(area)
+            }),
             before_text: self.before_text,
+            last_typed: self.last_typed,
         }
     }
     /// Give the focus to what had it then. If that was a paragraph that is gone, it goes to the area
-    /// with a bar around it, or else to what had it before the paragraph. If nothing of these takes it,
+    /// with a bar around it, or else to what had it before the paragraph. From a label that is gone it
+    /// goes to its field. If nothing of these takes it,
     /// it stays where it is.
     pub fn give_back(&mut self, keys: Keys) {
+        self.last_typed = keys.last_typed;
         if let Some(id) = self.first_of(keys)
             && self.focus(id).is_ok()
         {
@@ -732,9 +782,14 @@ impl Tree {
         self.pressed = press;
         Ok(())
     }
-    /// That the focus went to a private part is nobody's business, so the last one stays.
+    /// For what an assistant is told, a private part is nobody's business, so the last one stays there.
     fn remember_focus(&mut self) {
         let Some(id) = self.focus else { return };
+        let typed = self.field_of(id).unwrap_or(id);
+        let kind = self.nodes[&typed].kind;
+        if matches!(kind, Kind::Field | Kind::Secret) {
+            self.last_typed = Some(typed)
+        }
         if self.in_private(id) {
             return;
         }
@@ -761,7 +816,8 @@ impl Tree {
         }
         let top = self.modal.unwrap_or(self.root);
         let mut next = None;
-        let mut cursor = self.focus;
+        // From a label Tab goes on as from its field.
+        let mut cursor = self.focus.map(|id| self.field_of(id).unwrap_or(id));
         // A scroll area or split comes before what is in it.
         if !back && let Some(id) = cursor {
             next = self.stop(&self.nodes[&id].children, back)
@@ -843,11 +899,15 @@ impl Tree {
         if !self.active(id) {
             return;
         }
-        if !self.takes_focus(id) {
+        let mut takes = id;
+        if self.nodes[&id].kind == Kind::Remove {
+            takes = self.nodes[&id].parent.unwrap_or(id)
+        } else if !self.takes_focus(id) {
             // A click on another text in a scroll area is for the area.
-            id = self.area_around(id).unwrap_or(id)
+            id = self.area_around(id).unwrap_or(id);
+            takes = id
         }
-        if self.focus(id).is_ok() {
+        if self.focus(takes).is_ok() {
             self.pressed = Some(self.press_of(id, x, y))
         }
     }
@@ -866,7 +926,7 @@ impl Tree {
     fn is_free(&self, x: i32, y: i32) -> bool {
         let takes = |id| {
             let n = &self.nodes[&id];
-            n.interactive_canvas || n.kind.focusable()
+            n.interactive_canvas || n.kind.focusable() || n.kind == Kind::Remove
         };
         !self.needs_layout && self.bar_at(x, y).is_none() && !self.under(x, y).is_some_and(takes)
     }
@@ -880,7 +940,12 @@ impl Tree {
         let press = self.pressed?;
         self.reset();
         match press.kind {
-            Kind::Button | Kind::MenuItem | Kind::Checkbox | Kind::Radio => {
+            Kind::Button
+            | Kind::MenuItem
+            | Kind::Checkbox
+            | Kind::Radio
+            | Kind::Chip
+            | Kind::Remove => {
                 let ends = self.ends_click(press.on, on, press.place, x, y);
                 (ends && self.holds(&press)).then(|| self.activate(press.on))?
             }
@@ -900,7 +965,7 @@ impl Tree {
         }
         let n = self.nodes.get(&id)?;
         match n.kind {
-            Kind::Button | Kind::MenuItem => return Some(id),
+            Kind::Button | Kind::MenuItem | Kind::Chip | Kind::Remove => return Some(id),
             Kind::Checkbox => self.nodes.get_mut(&id)?.checked = !n.checked,
             Kind::Radio => {
                 let (group, beside) = (n.group, self.nodes[&n.parent?].children.clone());

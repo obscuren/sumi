@@ -2030,6 +2030,8 @@ fn any_presses_in_any_window_ask_only_what_was_meant() {
                         (face.runs, face.notice.clone())
                     };
                     let words = rig.field();
+                    let role = nodes(&mut rig).iter().find(|n| n.focused).map(|n| n.role);
+                    let reads = role.is_some_and(|role| matches!(role, Role::Text | Role::Scroll));
                     rig.scene.key(RETURN, 0, false);
                     // Undo in the menu is as good as typing.
                     let changed = in_menu && rig.field() != words;
@@ -2062,6 +2064,9 @@ fn any_presses_in_any_window_ask_only_what_was_meant() {
                     // What had it can be gone by this very key.
                     let now = rig.scene.focused();
                     moved = asks(focus) || focus == now || !asks(now);
+                    // From a text Enter only goes to the field, and says so by that.
+                    let there = rig.scene.tree().bounds(focus.unwrap()).is_some();
+                    moved |= reads && there && !in_menu;
                     moved = moved && !in_menu || changed;
                 }
                 6 | 7 => {
@@ -2751,9 +2756,9 @@ fn escape_stops_after_a_click_on_any_text() {
 }
 
 /// Who clicks a text of the conversation wants to copy it. The keys stay there, also when the
-/// conversation has room, so Return asks nothing.
+/// conversation has room. Enter puts them back into the field and asks nothing, and the next one asks.
 #[test]
-fn a_text_of_the_conversation_keeps_the_keys() {
+fn enter_after_a_selection_goes_to_the_field_and_asks_nothing() {
     let mut rig = after_an_answer();
     lay_out(&mut rig, ((320, 330), (13, 13, 4)));
     rig.click(TALK);
@@ -2761,11 +2766,46 @@ fn a_text_of_the_conversation_keeps_the_keys() {
     assert_eq!(rig.scene.focused(), answer);
     lay_out(&mut rig, ((640, 900), (13, 13, 4)));
     assert_eq!(rig.scene.focused(), answer);
-    for _ in 0..3 {
+    rig.after(5000);
+    rig.key(RETURN);
+    assert!(!rig.window.face().runs);
+    assert_eq!(rig.focus(), FIELD);
+    rig.after(5000);
+    rig.key(RETURN);
+    assert!(rig.window.face().runs);
+}
+
+/// The field has to say **Press Enter again to ask.**, and a click on a text does not change that.
+#[test]
+fn a_text_between_two_enters_does_not_ask() {
+    let mut rig = after_an_answer();
+    rig.go_to(LABELS + 1);
+    others_close(&mut rig);
+    rig.draw();
+    assert_eq!(rig.focus(), FIELD);
+    for says in [false, true] {
+        rig.click(TALK);
         rig.after(5000);
         rig.key(RETURN);
         assert!(!rig.window.face().runs);
+        assert_eq!(rig.focus(), FIELD);
+        rig.after(5000);
+        rig.key(RETURN);
+        assert_eq!(rig.window.face().runs, says);
+        assert!(says || rig.sees("Press Enter again to ask."));
     }
+}
+
+#[test]
+fn a_letter_after_a_selection_goes_to_the_field() {
+    let mut rig = after_an_answer();
+    let words = rig.field();
+    rig.click(TALK);
+    assert_eq!(rig.scene.focused(), rig.scene.id(TEXTS + 1));
+    rig.types("x");
+    assert_eq!(rig.focus(), FIELD);
+    assert_eq!(rig.field(), words + "x");
+    assert!(!rig.window.face().runs);
 }
 
 /// The person sees Stop and goes there by Tab, but by the time of the press it is Ask.

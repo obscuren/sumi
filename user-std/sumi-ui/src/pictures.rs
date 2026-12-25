@@ -103,7 +103,7 @@ impl Tree {
         })
     }
     /// Keep what these elements show of their rows.
-    pub(super) fn picture_painted(&self, seen: &[Id]) {
+    pub(super) fn picture_painted(&self, seen: &[Id], scale: u8) {
         let rows = |id: &Id| Some((*id, self.rows_seen(*id)?));
         let rows: Rows = seen.iter().filter_map(rows).collect();
         let before = self.pictures.seen();
@@ -112,7 +112,10 @@ impl Tree {
         let lists = still.chain(rows.keys()).copied().collect();
         let versions = seen.iter().filter_map(|id| Some((*id, self.version(*id)?)));
         let versions = versions.collect();
-        let whole = |id: &&Id| self.nodes.get(id).is_some_and(|n| n.rect == n.clip);
+        let whole = |id: &&Id| {
+            let n = self.nodes.get(id);
+            n.is_some_and(|n| n.rect == n.clip && self.is_named(n, scale))
+        };
         *self.pictures.painted.borrow_mut() = Some(Rc::new(Shown {
             rows,
             texts: seen

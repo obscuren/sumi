@@ -4,6 +4,8 @@ mod reading;
 pub use reading::Reader;
 #[cfg(test)]
 mod batches;
+#[cfg(test)]
+mod chips;
 #[cfg(any(test, target_os = "sumi"))]
 mod clipboard;
 #[cfg(any(test, target_os = "sumi"))]
@@ -22,6 +24,8 @@ use sumi_window::hold::is_press;
 mod menu_input;
 #[cfg(test)]
 mod pointer_input;
+#[cfg(test)]
+mod secrets;
 #[cfg(test)]
 mod selecting;
 mod ticking;
@@ -102,8 +106,7 @@ pub(crate) enum TextOwner {
     Menu,
 }
 
-#[cfg(any(test, target_os = "sumi"))]
-fn takes_text(view: &View) -> bool {
+pub(crate) fn takes_text(view: &View) -> bool {
     matches!(view.kind, Kind::Field | Kind::Secret) || view.text_handler.is_some()
 }
 #[cfg(any(test, target_os = "sumi"))]
@@ -111,6 +114,8 @@ impl TextOwner {
     pub(crate) fn of(scene: &Scene) -> Self {
         if scene.popup.is_some() {
             Self::Menu
+        } else if let Some(field) = scene.field_to_type() {
+            Self::Responder(field)
         } else if let Some(id) = scene.taker(takes_text)
             && let view = &scene.controls.views[&id]
             && takes_text(view)
@@ -418,6 +423,10 @@ impl Scene {
         if self.renew_to_type(|v| v.text_handler.is_some()).is_err() {
             return false;
         }
+        if self.strays(false) {
+            return false;
+        }
+        self.go_to_type();
         let taker = self.taker(|v| v.text_handler.is_some());
         let Some(view) = taker.and_then(|id| self.controls.views.get(&id)) else {
             return false;
@@ -474,7 +483,7 @@ impl Scene {
             _ => None,
         };
         let ready = if edit.is_some() {
-            self.renew_to_type(|v| v.key_handler.is_some())
+            self.renew_to_type(|v| v.key_handler.is_some() || v.kind == Kind::Chip)
         } else {
             self.renew()
         };
@@ -506,6 +515,9 @@ impl Scene {
         if matches!(code, RETURN | SPACE) && !self.key_as_shown() {
             return;
         }
+        if self.label_key(code, modifiers, repeat) {
+            return;
+        }
         // The handler of a table is for its rows. On a name these keys sort, whatever they do there.
         if matches!(code, RETURN | SPACE)
             && self.tree.focused_column().is_some()
@@ -515,12 +527,21 @@ impl Scene {
         }
         let mut here = true;
         let before = self.focused();
-        if let Some(id) = self.taker(|v| v.key_handler.is_some())
+        let presses = matches!(code, RETURN | SPACE);
+        // These two press a label, with any modifier. Its field, which would send, has not been asked.
+        if !(presses && self.is_label())
+            && let Some(id) = self.taker(|v| v.key_handler.is_some())
             && let Some(handler) = &self.controls.views[&id].key_handler
         {
+            if presses && !self.element_as_shown(id) {
+                return;
+            }
             let on = self.element(id);
             if handler(code, modifiers, repeat) {
                 self.redraw = true;
+                if code == RETURN && self.controls.views[&id].kind == Kind::Secret {
+                    self.hands.return_taken(id)
+                }
                 return;
             }
             // It can have changed the window all the same. The key is for the rows that are left then,
@@ -541,7 +562,7 @@ impl Scene {
         if here && self.table_key(code, modifiers, repeat) {
             return;
         }
-        if here && self.text_key(code, modifiers) {
+        if here && (self.text_key(code, modifiers) || self.go_to_label(code, modifiers, repeat)) {
             return;
         }
         if ctrl {
@@ -560,7 +581,8 @@ impl Scene {
         match (code, focus) {
             (TAB, _) => {
                 let from = self.focused_key();
-                if self.tree.traverse(shift).is_some() {
+                if let Some(id) = self.tree.traverse(shift) {
+                    self.chose(id);
                     self.focus_unseen(from)
                 }
             }
@@ -591,6 +613,9 @@ impl Scene {
                     self.keyboard_menu();
                 } else if let Some(action) = &self.controls.views[&id].click {
                     action()
+                } else if code == RETURN && modifiers == 0 {
+                    // It says where the keys go now, and does nothing there yet.
+                    self.go_to_type();
                 }
             }
             (UP | DOWN, _) => {
@@ -861,7 +886,8 @@ impl Scene {
 #[cfg(any(test, target_os = "sumi"))]
 struct Responder {
     id: Id,
-    /// What had the focus. That can be a text in the area `id`.
+    /// What had the focus. That can be a text in the area `id`, or for a paste a label or a text from which
+    /// it goes to the field `id`.
     focus: Option<Id>,
     // A rebuild can replace handlers while preserving key and focus. A drawing
     // can show another document then, and nothing says so.
@@ -886,6 +912,11 @@ impl Responder {
                 v.kind != Kind::Paragraph && v.clipboard.is_some()
             }
         });
+        let rich = |id: &Id| scene.controls.views[id].rich_handler.is_some();
+        let field = scene
+            .field_to_type()
+            .filter(|_| paste && !id.as_ref().is_some_and(rich));
+        let id = field.or(id);
         let focus = scene.focused();
         // What a person has selected in a text goes before what is around it.
         let text = focus.filter(|id| !paste && !cut && scene.selection(*id).is_some());
@@ -894,6 +925,7 @@ impl Responder {
         if scene.closed
             || scene.popup.is_some()
             || scene.dirty.get()
+            || (paste && scene.is_astray())
             || ((paste || cut) && view.readonly)
             || (cut && view.field.is_some() && !scene.may_cut(id))
             || (cut && view.kind == Kind::Paragraph && view.clipboard.is_none())
@@ -972,7 +1004,8 @@ impl Responder {
         if !self.current(scene) || scene.controls.views[&self.id].readonly {
             return false;
         }
-        scene.insert_text(text)
+        let text = scene.controls.views[&self.id].pasted(text);
+        scene.insert_text(&text)
     }
 }
 
@@ -1814,7 +1847,10 @@ fn run(
             Ok(Wire::Redraw | Wire::Discarded(_)) => redraw = true,
             Ok(Wire::Focus(f)) => {
                 active = f.focused;
-                app.focus(active);
+                // `Activity` also knows of the other windows of this application.
+                if !w.tracks_activity() {
+                    app.focus(active)
+                }
                 if !active || f.reset {
                     scene.window_focus()
                 }
@@ -2118,8 +2154,9 @@ impl Scene {
             if e.ends_composition() {
                 self.accent = None
             }
+            let astray = !dropped && press && self.goes_nowhere(&e);
             let edit = edit.and_then(|edit| {
-                let owner = if dropped {
+                let owner = if dropped || astray || self.presses_label(e.code) {
                     TextOwner::Nobody
                 } else {
                     self.text_owner()
@@ -2133,8 +2170,20 @@ impl Scene {
                 last_press.left_out |= is_press(&e);
                 continue;
             }
+            if astray {
+                last_press.left_out |= is_press(&e);
+                self.leave_out(e.code);
+                continue;
+            }
             // Without somebody to take the text it is a key as any other.
             if let Some(edit) = edit {
+                if e.kind == KEY
+                    && e.value > 0
+                    && !behind
+                    && self.text_uses(e.code, e.mods, e.value != 1)
+                {
+                    continue;
+                }
                 // A paired edit owns the physical key, including Escape
                 // cancelling composition. Only committed text searches rows.
                 if self.popup.is_some() {
@@ -2148,6 +2197,9 @@ impl Scene {
                 } else if edit.kind == COMMIT_TEXT {
                     self.commit_text(&edit.text);
                 } else {
+                    if edit.kind == PREEDIT {
+                        self.go_to_type();
+                    }
                     let _ = self.edit(Edit::Preedit(if edit.kind == PREEDIT {
                         &edit.text
                     } else {
@@ -2161,8 +2213,8 @@ impl Scene {
             }
             if left_out_before || behind && !self.only_types(&e, seen[i].as_ref()) {
                 last_press.left_out |= is_press(&e);
-                if e.kind == KEY && !self.out.contains(&e.code) {
-                    self.out.push(e.code)
+                if e.kind == KEY {
+                    self.leave_out(e.code)
                 }
                 if e.kind == BUTTON {
                     // As at any press: what is still held has lost its release.

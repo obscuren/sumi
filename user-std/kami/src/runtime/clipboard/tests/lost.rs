@@ -1,6 +1,6 @@
 //! What becomes of the input behind a paste that got no text.
 use super::*;
-use crate::keys::{BACKSPACE, DELETE, S};
+use crate::keys::{BACKSPACE, DELETE, S, UP};
 use sumi_window::hold::LOOK_NS;
 
 type Do = fn(&mut Rig);
@@ -77,6 +77,75 @@ fn behind_a_lost_paste_nothing_acts() {
             let done = !r.log.take().is_empty() || r.scene.popup.is_some();
             assert!(done || what.starts_with("the menu"), "{what}");
         }
+    }
+}
+/// A label in a field is no text, though the letters after it go into one.
+#[test]
+fn behind_a_lost_paste_no_label_is_pressed_or_removed() {
+    for code in [BACKSPACE, DELETE, SPACE, RETURN] {
+        let log = Log::default();
+        let says = log.clone();
+        let mut r = Rig::with(move |_| {
+            let say = |what: &'static str| -> Option<Rc<dyn Fn()>> {
+                let log = says.clone();
+                Some(Rc::new(move || log.borrow_mut().push(what.into())))
+            };
+            let chip = Chip {
+                key: 8,
+                label: "Order 1042".into(),
+                remove: say("removed"),
+                press: say("pressed"),
+            };
+            let text = State::new(String::new());
+            Some(TextEditor::new(text.binding()).key(7).chips(vec![chip]))
+        });
+        let label = r.scene.id(8).unwrap();
+        r.scene.focus(label).unwrap();
+        r.desktop(PASTE);
+        r.key(code, 0);
+        r.say(Say::No);
+        assert_eq!((r.scene.focused(), log.take()), (Some(label), vec![]));
+        r.now += LOOK_NS;
+        r.key(code, 0);
+        assert_eq!(log.take().len(), 1, "{code}");
+    }
+}
+/// Whoever has clicked on a text presses keys there that the app has a use for.
+#[test]
+fn behind_a_lost_paste_the_app_hears_no_key_of_a_text() {
+    const TEXT: u64 = 7;
+    let log = Log::default();
+    let says = log.clone();
+    let mut r = Rig::with(move |_| {
+        let log = says.clone();
+        let area = Scroll::new(Paragraph::new("One line.\n".repeat(60)).key(TEXT));
+        Some(area.on_key(move |code, _, _| {
+            log.borrow_mut().push(format!("key {code}"));
+            true
+        }))
+    });
+    let text = r.scene.id(TEXT).unwrap();
+    let keys: [Do; 4] = [
+        |r| r.letters("n"),
+        |r| r.key(DELETE, 0),
+        |r| r.key(BACKSPACE, 0),
+        |r| r.key(UP, 0),
+    ];
+    for key in keys {
+        r.scene.focus(text).unwrap();
+        r.desktop(PASTE);
+        // The paste itself, which nobody has lost yet.
+        log.take();
+        key(&mut r);
+        r.say(Say::No);
+        assert_eq!(log.take(), [""; 0]);
+        // Another time, once the person has seen it.
+        r.now += LOOK_NS;
+        r.scene.focus(text).unwrap();
+        key(&mut r);
+        assert_eq!(log.take().len(), 1);
+        r.now += LOOK_NS;
+        r.turns();
     }
 }
 /// With the text all of it is done.

@@ -1,0 +1,29 @@
+window "Conversation" of app "Print Shop"
+selected: 1 of 3
+  cells "Questions" "Which orders are not paid?"
+commands:
+  "paid" "Mark as paid": changes, can be undone, not possible now. "Marks the selected orders as paid."
+  "rename" "Rename": changes, cannot be undone, needs text "name", not possible now. "Gives the selected order another name."
+contents:
+  tab "Orders"
+  tab "Customer"
+  tab "Drawing"
+  tab "Conversation", selected
+  tab "Description"
+  list "Questions", 3 rows, rows 1 to 3 shown
+    item "Which orders are not paid?", 1 of 3, selected
+    item "How do I print a price list?", 2 of 3
+    item "Which papers are there?", 3 of 3
+  scroll area
+    text "Answer": "Two orders are not paid.\u{a}Order 1042 is from North Paper.\u{a}Order 1043 is from Studio Ink.\u{a}Both were sent on 2 June, and the invoices went out by mail on the same day."
+  field "Your question", focused, empty
+    button "Order 1042"
+      button "Remove Order 1042"
+    button "Order 1043"
+      button "Remove Order 1043"
+    button "Prices 2026"
+      button "Remove Prices 2026"
+    button "Studio Ink, address for the invoice"
+      button "Remove Studio Ink, address for the invoice"
+  button "Send"
+  text "Nothing was sent."

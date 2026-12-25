@@ -204,7 +204,8 @@ fn what_is_typed_has_a_place_to_go_when_an_area_stops_scrolling() -> kami::Resul
     });
     scene.update(300, 100, 1)?;
     scene.focus(scene.id(1).unwrap())?;
-    scene.commit_text("a");
+    scene.key(kami::keys::DOWN, 0, false);
+    assert_eq!(scene.focused(), scene.id(1));
     assert_eq!(typed.get(), "");
     // Nothing but the size is new, so the app makes no new window.
     scene.update(300, 600, 1)?;

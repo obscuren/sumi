@@ -10,6 +10,7 @@ contents:
   tab "Orders", selected
   tab "Customer"
   tab "Drawing"
+  tab "Conversation"
   tab "Description"
   split
     table "Orders", 5000 rows, rows 1 to 21 shown, focused

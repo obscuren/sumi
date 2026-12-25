@@ -960,6 +960,31 @@ fn an_area_takes_what_is_pasted_while_its_text_has_the_focus() {
     assert_eq!(text.get(), "sumia");
     assert_eq!(r.scene.focused(), Some(page));
 }
+/// A text that nobody types in gives a paste to the field from before, and what is typed after it. So
+/// does a label in a field.
+#[test]
+fn what_is_pasted_on_a_text_goes_to_the_field() {
+    let mut r = Rig::with(|_| Some(Paragraph::new("Order 1042 is not paid.").key(7)));
+    let at = r.scene.tree.bounds(r.scene.id(7).unwrap()).unwrap();
+    for answer in [Say::Yes, Say::No] {
+        r.click((at.x + 2, at.y + 5));
+        assert_eq!(r.scene.focused(), r.scene.id(7));
+        r.desktop(PASTE);
+        r.letters("a");
+        r.say(answer);
+        assert_eq!(r.scene.focused(), r.scene.id(1));
+    }
+    assert_eq!(r.texts[0].get(), "sumiaa");
+    // Who goes elsewhere meanwhile gets it nowhere.
+    r.click((at.x + 2, at.y + 5));
+    r.desktop(PASTE);
+    r.scene.focus(r.scene.id(2).unwrap()).unwrap();
+    r.say(Say::Yes);
+    assert_eq!(
+        (r.texts[0].get(), r.texts[1].get()),
+        ("sumiaa".into(), String::new())
+    );
+}
 /// Nothing tells whether a drawing still shows the same document in the new window.
 #[test]
 fn a_drawing_takes_no_text_after_a_new_window() {

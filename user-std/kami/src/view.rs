@@ -107,6 +107,10 @@ pub struct View {
     /// What parts of it are, if the app said that.
     pub(crate) spans: Option<Spans>,
     pub(crate) large: bool,
+    /// Without a box, see [`quiet`](Self::quiet).
+    pub(crate) quiet: bool,
+    /// See [`paste_as_one_line`](Self::paste_as_one_line).
+    pub(crate) joins_lines: bool,
     pub(crate) key: Option<Id>,
     /// The key is the only one in the window, see [`key_in_window`](Self::key_in_window).
     pub(crate) once: bool,
@@ -162,6 +166,9 @@ impl View {
         self
     }
 
+    pub(crate) fn of_kind(kind: Kind) -> Self {
+        Self::new(kind)
+    }
     fn new(kind: Kind) -> Self {
         Self {
             kind,
@@ -177,6 +184,8 @@ impl View {
             text: None,
             spans: None,
             large: false,
+            quiet: false,
+            joins_lines: false,
             key: None,
             once: false,
             padding: 0,
@@ -308,8 +317,9 @@ impl View {
     }
     /// Request focus when this control appears or the flag turns on.
     /// Later rebuilds preserve other focused responders. It also gets the focus when nothing else has
-    /// it any more, as when an area had it that shows all it has in a larger window. If Return does
-    /// something here that nobody can take back, see [`on_unasked_focus`](Self::on_unasked_focus).
+    /// it any more, as when an area had it that shows all it has in a larger window. But a
+    /// [`Password`] for which the person types goes before it then. If Return does something here that
+    /// nobody can take back, see [`on_unasked_focus`](Self::on_unasked_focus).
     pub fn autofocus(mut self, enabled: bool) -> Self {
         self.autofocus = enabled;
         self

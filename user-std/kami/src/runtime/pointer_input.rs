@@ -121,7 +121,13 @@ fn window(shape: usize, clicks: &State<u32>) -> Scene {
                 |_, _| DragText::new(1, "x".into(), DragOperation::Move, false),
                 |_| {},
             );
-        let field = TextEditor::new(text.binding());
+        let labels = (0..u64::from(n % 5)).map(|key| Chip {
+            key: 900 + key,
+            label: format!("Label {key}"),
+            remove: (key > 0).then(|| -> Rc<dyn Fn()> { Rc::new(|| {}) }),
+            press: None,
+        });
+        let field = TextEditor::new(text.binding()).chips(labels.collect());
         let rows = (0..12).map(|i| Text::new(format!("Row {i}")).padding(3));
         let area = Scroll::new(rows.collect::<Vec<_>>()).padding(4);
         match shape {
@@ -152,7 +158,7 @@ fn a_pointer_anywhere_never_ends_the_app() {
         let clicks = State::new(0);
         let mut scene = window(shape, &clicks);
         let mut size = (300, 220, 1);
-        for step in 0..3_000 {
+        for step in 0..4_000 {
             if step % 50 == 0 {
                 size = dice.one(&[(300, 220, 1), (301, 500, 2), (90, 60, 1), (1, 1, 1)]);
             }

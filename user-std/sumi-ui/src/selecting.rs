@@ -222,7 +222,8 @@ impl SeenLine {
         let (gap, over) = match u32::try_from(across) {
             Err(_) => (self.at.start, None),
             Ok(x) if self.rest => {
-                let all = if 2 * x < wide {
+                // `x` can be as large as it gets, for the end of a line.
+                let all = if x < wide.div_ceil(2) {
                     self.at.start
                 } else {
                     usize::MAX
@@ -345,14 +346,16 @@ impl Tree {
         let mut around = successors(Some(id), |id| self.nodes[id].parent);
         around.any(|id| self.nodes[&id].private)
     }
-    pub(super) fn takes_focus(&self, id: Id) -> bool {
+    /// Whether an element can have the focus, if it is [active](Self::active).
+    pub fn takes_focus(&self, id: Id) -> bool {
         self.nodes[&id].focusable() || self.is_selectable(id)
     }
-    /// Whether Tab stops here. At a text it does only if that is longer than its view. All of another
-    /// one is there to be read, and a form of many would take too many keys.
+    /// Whether Tab stops here. A label is no stop, as the arrows go to it from its field. At a text it
+    /// does only if that is longer than its view. All of another one is there to be read, and a form of
+    /// many would take too many keys.
     pub(super) fn is_stop(&self, id: Id) -> bool {
         let n = &self.nodes[&id];
-        n.focusable()
+        n.focusable() && n.kind != Kind::Chip
             || n.rect.w > 0 && self.is_selectable(id) && {
                 let lines = self.flow(id, n.rect.w).len() as u64;
                 lines * u64::from(n.line_height) > self.view_around(id).into()

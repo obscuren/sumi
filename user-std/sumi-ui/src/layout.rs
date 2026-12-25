@@ -168,16 +168,28 @@ impl Tree {
             }
         }
     }
-    /// How high a branch wants to be if it gets this width. Only a paragraph makes a difference. That
-    /// can be less than the least height, which `fit_rows` looks after.
+    /// How much of this width an element takes, see [`LETTERS`].
+    fn field_width(&self, n: &Node, w: u32) -> u32 {
+        match &self.basis {
+            Some(basis) if matches!(n.kind, Kind::Field | Kind::Secret) && n.grow == 0 => {
+                w.min(basis.field().max(n.preferred.w))
+            }
+            _ => w,
+        }
+    }
+    /// How high a branch wants to be if it gets this width. Only a paragraph and a
+    /// field with labels make a difference. That can be less than the least height, which `fit_rows`
+    /// looks after.
     fn height(&mut self, id: Id, w: u32, gap: u32) -> u32 {
         let n = &self.nodes[&id];
         if !n.wraps {
             return n.preferred.h;
         }
         let (kind, inset) = (n.kind, 2 * u32::from(n.padding));
-        let w = w.saturating_sub(inset);
-        let high = if kind == Kind::Paragraph {
+        let w = self.field_width(n, w).saturating_sub(inset);
+        let high = if kind == Kind::Field {
+            self.chips_height(id, w)
+        } else if kind == Kind::Paragraph {
             let lines = self.flow(id, w).len() as u32;
             lines.saturating_mul(self.nodes[&id].line_height)
         } else {
@@ -206,7 +218,7 @@ impl Tree {
         } else {
             MAX_SIZE
         };
-        let mut wraps = n.kind == Kind::Paragraph;
+        let mut wraps = n.kind == Kind::Paragraph || n.has_chips();
         if n.kind.container() {
             let t = self.tracks(id);
             // An area is as high as it is, whatever is in it.
@@ -224,6 +236,9 @@ impl Tree {
         let texts = self.texts.get_mut();
         let n = self.nodes.get_mut(&id).unwrap();
         n.wraps = wraps;
+        if n.has_chips() {
+            n.line_height = Node::chip_line(style.map_or(0, Style::line_height))
+        }
         if n.kind == Kind::Paragraph {
             let line = style.map_or(0, |style| style.line_of(n.look()));
             // None of its text is measured yet, so nobody else would hear of a wrong size.
@@ -234,6 +249,12 @@ impl Tree {
             // It takes what is left, as a list that may grow.
             size.w = size.w.max(4 * line);
             size.h = size.h.max(line)
+        } else if n.kind == Kind::Chip {
+            let l = texts.size(Face::Ui, &mut n.label)?;
+            size = n.chip_size(l.w.div_ceil(scale), l.h.div_ceil(scale))
+        } else if n.kind == Kind::Remove {
+            // Its label is only for a description.
+            size = chips::CROSSED
         } else if !n.kind.container() && n.kind != Kind::Canvas {
             let face = if matches!(n.kind, Kind::Field | Kind::Secret) {
                 Face::Mono
@@ -332,7 +353,7 @@ impl Tree {
         Ok(())
     }
     /// Clear the places in a hidden branch.
-    fn hide(&mut self, id: Id) {
+    pub(super) fn hide(&mut self, id: Id) {
         let n = self.nodes.get_mut(&id).unwrap();
         if n.state == State::Hidden {
             return;
@@ -341,6 +362,7 @@ impl Tree {
         n.rect = EMPTY;
         n.clip = EMPTY;
         n.bar = EMPTY;
+        n.text_place = EMPTY;
         n.overflow = 0;
         if let Some(t) = &mut n.table {
             t.places.clear();
@@ -351,7 +373,7 @@ impl Tree {
         }
     }
     /// Place a branch, and return whether any of it can be seen.
-    fn arrange(&mut self, id: Id, r: Rect, parent: Rect, gap: u32, rtl: bool) -> bool {
+    pub(super) fn arrange(&mut self, id: Id, r: Rect, parent: Rect, gap: u32, rtl: bool) -> bool {
         let n = self.nodes.get_mut(&id).unwrap();
         if !n.visible {
             self.hide(id);
@@ -391,6 +413,11 @@ impl Tree {
         }
         let kind = n.kind;
         if !kind.container() {
+            if kind == Kind::Chip {
+                self.arrange_cross(id, gap, rtl)
+            } else if n.has_chips() {
+                self.arrange_chips(id, gap, rtl)
+            }
             return seen;
         }
         let all = n.children.len();
@@ -483,13 +510,7 @@ impl Tree {
             for (col, &(index, child)) in children.iter().enumerate() {
                 let n = &self.nodes[&child];
                 let track = tracks.width(col, n.wraps);
-                let mut w = track;
-                if matches!(n.kind, Kind::Field | Kind::Secret)
-                    && n.grow == 0
-                    && let Some(basis) = &self.basis
-                {
-                    w = w.min(basis.field().max(n.preferred.w))
-                }
+                let w = self.field_width(n, track);
                 let x = if rtl {
                     i64::from(r.x) + i64::from(r.w) - dx - i64::from(w)
                 } else {
