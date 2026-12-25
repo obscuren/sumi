@@ -21,6 +21,8 @@ use sumi_proto::{
         *,
     },
 };
+mod sheet;
+mod turn;
 const BAR: u32 = 30;
 const PANEL_ID: u64 = 1000;
 const DOWN: (u16, u16, i32) = (BUTTON, 1, 1);
@@ -262,6 +264,61 @@ impl World {
     }
 }
 
+/// Its window was minimised, or sent to another desktop, before it was drawn.
+#[test]
+fn a_dialog_that_is_drawn_too_late_waits_for_its_window() {
+    for room in [0, 400] {
+        for away in 0..3 {
+            let mut w = World::new();
+            w.ask(1, ACTIVATE, 0);
+            let first = w.child(1, DIALOG, (50, 150));
+            w.picture(first);
+            let place = w.place(first);
+            w.d.remove_surface(first);
+            w.copies.remove(&first);
+            let dialog = w.child(1, DIALOG, (50, 150));
+            if away == 2 {
+                w.ask(6, ACTIVATE, 0);
+            }
+            match away {
+                0 => w.set(1, MINIMIZED),
+                1 => w.ask(1, MOVE_TO, 2),
+                _ => w.desktop(2),
+            }
+            w.room(room);
+            // For the window in front nothing happens.
+            let front = w.d.front();
+            w.d.pointer.mode = RELATIVE;
+            w.picture(dialog);
+            assert!(!w.d.on_desktop(dialog) && !w.d.focused(dialog));
+            assert_eq!((w.d.front(), w.d.pointer.mode), (front, RELATIVE));
+            w.d.pointer.mode = FREE_POINTER;
+            // Only its window brings it back, not a look at the desktops.
+            w.desktop(2);
+            assert_eq!(w.d.on_desktop(dialog), away == 1);
+            w.desktop(1);
+            assert_eq!(w.d.on_desktop(dialog), away == 2);
+            if away == 2 {
+                // As far back as its window is.
+                let all = |w: &World| -> Vec<u64> {
+                    let s = w.d.scene.as_ref().unwrap();
+                    s.layers.iter().map(|l| l.image.surface).collect()
+                };
+                let at = |id| all(&w).iter().position(|i| *i == id).unwrap();
+                assert_eq!(at(dialog), at(1) + 1);
+                assert!(at(dialog) < at(6));
+            }
+            w.ask(1, ACTIVATE, 0);
+            assert!(w.d.on_desktop(1) && w.d.on_desktop(dialog));
+            assert!(w.geometry(dialog).content.y >= room);
+            w.room(0);
+            assert_eq!(
+                (w.place(dialog), w.copies[&dialog]),
+                (place, w.geometry(dialog))
+            );
+        }
+    }
+}
 /// Places, records and messages after a day at a desktop that has a bar. The
 /// numbers are from a `windowd` that knew no room at the top.
 #[test]

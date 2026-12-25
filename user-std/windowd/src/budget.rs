@@ -14,6 +14,10 @@ const AUX: u64 = (480u64 * 300 * 4).div_ceil(4096);
 const SERVICE_PAGES: u64 = 1372;
 // Additional clipped title masks, up to 1920 x 24 bytes each.
 const EXTRA_TITLE_PAGES: u64 = (1920u64 * 24).div_ceil(4096);
+/// The sheet's image and its title as a window. Kept for it whether it is there
+/// or not, so the windows and apps that fit are as many as without it. Its copies
+/// share the pool of all.
+const SHEET_PAGES: u64 = IMAGE + 2 * EXTRA_TITLE_PAGES;
 const SERVICE_KERNEL: u64 = 4 << 20;
 const CREATOR_PER_ROOT: u64 =
     3 * (sumi_abi::CHANNEL_QUEUE_MAX as u64 * sumi_abi::MSG_MAX_BYTES as u64) + (3 << 20);
@@ -131,7 +135,7 @@ impl Limits {
             per_process: 3,
             transients: TRANSIENTS,
             pages: 27000,
-            kernel: 94 << 20,
+            kernel: 109 << 20,
         }
     }
     pub fn fixture() -> Self {
@@ -141,8 +145,8 @@ impl Limits {
             roots: 2,
             per_process: 1,
             transients: 2,
-            pages: 13570,
-            kernel: 34 << 20,
+            pages: 15844,
+            kernel: 49 << 20,
         }
     }
     /// Account for the measured charge without spending a smaller
@@ -159,8 +163,29 @@ impl Limits {
         self.seat = pages;
         Ok(self)
     }
+    /// Every lease there can be: the windows, the components and the sheet.
     pub fn slots(&self) -> usize {
-        self.roots + Component::ALL.len()
+        self.roots + Component::ALL.len() + 1
+    }
+    /// The one place of the sheet. `admit` keeps its memory free, so it counts
+    /// neither as a window nor as an app.
+    pub fn sheet(&self, taken: bool) -> Result<(), Status> {
+        if taken {
+            return Err(NO_SPACE);
+        }
+        self.admit(self.roots - 1)
+    }
+    /// `BIND` for the place of the sheet. Its program has no other lease, and
+    /// so it is no app for `bind`.
+    pub fn bind_sheet(
+        &self,
+        mut live: impl Iterator<Item = Binding>,
+        target: Binding,
+    ) -> Result<(), Status> {
+        if live.any(|b| b.pid == target.pid || b.app == target.app) {
+            return Err(sumi_proto::BUSY);
+        }
+        Ok(())
     }
 
     /// TAKE charges a root before a process exists. Only BIND can
@@ -176,6 +201,7 @@ impl Limits {
         let mut apps = std::collections::BTreeSet::new();
         let mut siblings = 0;
         let mut shared_with_child = false;
+        // The second one is true for a component and for the sheet.
         for (b, component, is_direct) in live {
             if b.pid == 0 {
                 continue;
@@ -244,8 +270,9 @@ impl Limits {
             + total.min(self.transients as u64) * AUX
             + IMAGE
             + 2 * AUX
+            + SHEET_PAGES
             > self.pages
-            || SERVICE_KERNEL + total * CREATOR_PER_ROOT > self.kernel
+            || SERVICE_KERNEL + (total + 1) * CREATOR_PER_ROOT > self.kernel
         {
             return Err(NO_SPACE);
         }
@@ -300,8 +327,9 @@ mod tests {
     fn provisioned_login_fits_six_roots_and_preserves_every_shell_slot() {
         let p = Limits::desktop();
         assert_eq!((p.apps, p.roots, p.per_process, p.transients), (5, 6, 3, 6));
-        assert_eq!(p.kernel, 94 << 20);
-        assert_eq!(p.kernel, SERVICE_KERNEL + 6 * CREATOR_PER_ROOT);
+        assert_eq!(p.kernel, 109 << 20);
+        // Six roots and the sheet.
+        assert_eq!(p.kernel, SERVICE_KERNEL + 7 * CREATOR_PER_ROOT);
         let mut live = vec![None; 6];
         assert_eq!(p.admit(5), Ok(()));
         assert_eq!(p.admit(6), Err(NO_SPACE));
@@ -309,14 +337,15 @@ mod tests {
             assert_eq!(p.component(live.iter().copied(), profile), Ok(()));
             live.push(Some(profile));
         }
-        assert_eq!(live.len(), p.slots());
-        assert_eq!(crate::layers::CAPACITY, 17);
+        assert_eq!(p.sheet(false), Ok(()));
+        assert_eq!(live.len() + 1, p.slots());
+        assert_eq!(crate::layers::CAPACITY, 18);
         let short = Limits {
             kernel: p.kernel - 1,
             ..p
         };
         assert_eq!(short.admit(5), Err(NO_SPACE));
-        let exact = Limits { pages: 23230, ..p };
+        let exact = Limits { pages: 25504, ..p };
         assert_eq!(exact.admit(5), Ok(()));
         assert_eq!(
             Limits {
@@ -461,7 +490,7 @@ mod tests {
             live.push(Some(c));
             assert_eq!(limits.component(live.iter().copied(), c), Err(NO_SPACE));
         }
-        assert_eq!(live.len(), limits.slots());
+        assert_eq!(live.len() + 1, limits.slots());
         assert_eq!(
             Component::ALL.into_iter().map(pages).sum::<u64>() + crate::family::PANEL_POPUP_PAGES,
             SHELL_PAGES
@@ -482,6 +511,95 @@ mod tests {
         assert_eq!(
             short.component(live.iter().copied(), Component::Panel),
             Err(NO_SPACE)
+        );
+    }
+    #[test]
+    fn there_is_one_sheet() {
+        for p in [Limits::desktop(), Limits::fixture()] {
+            assert_eq!(p.sheet(false), Ok(()));
+            assert_eq!(p.sheet(true), Err(NO_SPACE));
+            assert_eq!(p.with_seat(2000).unwrap().sheet(false), Ok(()));
+        }
+    }
+    #[test]
+    fn the_small_profile_has_a_sheet() {
+        let p = Limits::fixture();
+        assert_eq!((p.pages, p.kernel), (15_844, 49 << 20));
+        // With both windows, their children and all components.
+        assert_eq!(p.admit(1), Ok(()));
+        assert_eq!(p.sheet(false), Ok(()));
+        // What it needs is kept for it, whether it is there or not.
+        for short in [
+            Limits {
+                pages: p.pages - 1,
+                ..p
+            },
+            Limits {
+                kernel: p.kernel - 1,
+                ..p
+            },
+        ] {
+            assert_eq!(short.admit(1), Err(NO_SPACE));
+        }
+        assert_eq!(SHEET_PAGES, 2_274);
+    }
+    #[test]
+    fn the_sheet_has_its_own_place() {
+        let p = Limits::desktop();
+        let binding = |n: u64| Binding {
+            launch: n,
+            pid: n + 10,
+            app: n + 20,
+            uid: 3,
+            generation: 1,
+        };
+        let sheet = binding(99);
+        // Taken before each of the five apps, and after all of them.
+        for taken in 0..=p.apps as u64 {
+            let mut live: Vec<(Binding, bool, bool)> = vec![];
+            for id in 0..=p.apps as u64 {
+                if id == taken {
+                    let rows = live.iter().map(|r| r.0);
+                    assert_eq!(p.bind_sheet(rows, sheet), Ok(()));
+                    live.push((sheet, true, false));
+                }
+                if id < p.apps as u64 {
+                    assert_eq!(p.bind(live.iter().copied(), binding(id), false), Ok(()));
+                    live.push((binding(id), false, false));
+                }
+            }
+            // The sixth window is a second one of the first app.
+            let second = Binding {
+                launch: 50,
+                ..binding(0)
+            };
+            assert_eq!(p.bind(live.iter().copied(), second, false), Ok(()));
+            // No sixth app, with the sheet as without it.
+            let sixth = p.bind(live.iter().copied(), binding(6), false);
+            assert_eq!(sixth, Err(NO_SPACE));
+        }
+        // Its program has nothing else, and nothing of it belongs to another.
+        let rows = [(sheet, true, false)];
+        for b in [
+            Binding { launch: 5, ..sheet },
+            Binding {
+                pid: 5,
+                launch: 5,
+                ..sheet
+            },
+            Binding { app: 5, ..sheet },
+        ] {
+            for direct in [false, true] {
+                let bound = p.bind(rows.iter().copied(), b, direct);
+                assert_eq!(bound, Err(sumi_proto::BUSY));
+            }
+            let bound = p.bind_sheet([b].into_iter(), sheet);
+            assert_eq!(bound, Err(sumi_proto::BUSY));
+        }
+        // A lease without a program yet stands in nobody's way.
+        assert_eq!(
+            p.bind_sheet([Binding::default()].into_iter(), sheet),
+            Ok(())
         );
     }
     #[test]
@@ -521,19 +639,19 @@ mod tests {
         assert_eq!(p.admit(2), Err(NO_SPACE));
         assert_eq!(p.admit(usize::MAX), Err(NO_SPACE));
         let short = Limits {
-            kernel: CREATOR_PER_ROOT * 2 + SERVICE_KERNEL - 1,
+            kernel: CREATOR_PER_ROOT * 3 + SERVICE_KERNEL - 1,
             ..p
         };
         assert_eq!(short.admit(1), Err(NO_SPACE));
         let short = Limits {
-            pages: SEAT + 3 * IMAGE + 4 * AUX + SHELL_PAGES + SERVICE_PAGES - 1,
+            pages: SEAT + 3 * IMAGE + 4 * AUX + SHELL_PAGES + SERVICE_PAGES + SHEET_PAGES - 1,
             ..p
         };
         assert_eq!(short.admit(1), Err(NO_SPACE));
     }
     #[test]
     fn smaller_seat_preserves_both_families_and_replacement_credits() {
-        for (used, needed) in [(2000, 11070), (2250, 11320), (4500, 13570)] {
+        for (used, needed) in [(2000, 13344), (2250, 13594), (4500, 15844)] {
             let limits = Limits::fixture().with_seat(used).unwrap();
             let expanded = Limits::desktop().with_seat(used).unwrap();
             assert_eq!(expanded.admit(5), Ok(()));

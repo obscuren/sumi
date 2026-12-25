@@ -9,6 +9,7 @@ mod graphics;
 mod layers;
 pub(super) mod login;
 mod policy;
+mod sheet;
 pub(super) mod terminal;
 pub(super) use faults::faults;
 use image::Ramdisk;
@@ -348,6 +349,7 @@ pub(super) fn check(
         .each_ref()
         .map(|p| format!("screendump {} -f png", p.with_extension("png").display()));
     let extension_paths = ["perch", "perch-right", "tile"].map(|s| dir.join(format!("{s}.ppm")));
+    let sheet_paths = sheet::paths(&dir);
     let dimensions = if large {
         MEASURE_RESOLUTION
     } else {
@@ -391,6 +393,7 @@ pub(super) fn check(
             .chain(&delegate_paths)
             .chain(&delegate_moves)
             .chain(&layer_paths)
+            .chain(&sheet_paths)
             .chain([&unmapped, &slow])
         {
             if path.exists() {
@@ -885,6 +888,7 @@ pub(super) fn check(
                 text: "gallery panel ready",
             },
         ]);
+        sheet::steps(&mut steps, &sheet_paths, large);
         gallery::steps(
             &mut steps,
             &gallery_shots,
@@ -1794,6 +1798,7 @@ pub(super) fn check(
         layers::check(&layer_paths, dimensions)?;
         policy::check(&policy_paths, dimensions)?;
         extensions::check(&extension_paths, dimensions)?;
+        sheet::check(&sheet_paths, dimensions)?;
         gallery::check(&gallery_paths, dimensions)?;
         for path in &gallery_paths {
             check_bar(&fs::read(path).map_err(|e| e.to_string())?, dimensions)?;
@@ -2019,18 +2024,27 @@ fn check_desk_pixels(
     Ok(())
 }
 
+/// The bar with the button of its first window pressed.
 fn check_bar(bytes: &[u8], expected: image::Resolution) -> Result<(), String> {
+    check_bar_with(bytes, expected, &[(187, 5, [189, 188, 183])])
+}
+/// The parts of the bar that never change, and these pixels in it.
+fn check_bar_with(
+    bytes: &[u8],
+    expected: image::Resolution,
+    more: &[(usize, usize, [u8; 3])],
+) -> Result<(), String> {
     let (w, h, p) = qemu::ppm(bytes)?;
     if (w, h) != (expected.0 as usize, expected.1 as usize) || w < 640 || h < 30 {
         return Err("unexpected bar size".into());
     }
     let at = |x: usize, y: usize| &p[((h - 30 + y) * w + x) * 3..][..3];
-    for (x, y, want) in [
+    let fixed = [
         (0, 29, [201, 200, 195]),
         (26, 21, [184, 67, 46]),
         (81, 7, [38, 38, 36]),
-        (187, 5, [189, 188, 183]),
-    ] {
+    ];
+    for &(x, y, want) in fixed.iter().chain(more) {
         if at(x, y) != want {
             return Err(format!(
                 "bar pixel {x},{y} {:?} expected {want:?}",

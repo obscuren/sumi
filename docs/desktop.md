@@ -747,6 +747,17 @@ program and no text. If a paste brings nothing, this can tell why. But a paste t
 was allowed can still bring nothing, for example if the clipboard is empty, and one
 that the app never asked for has no line.
 
+## The sheet
+
+`windowd` can bring one program down from the top of the desktop as a sheet. The
+windows then make room below it, and get their places back when it goes. Nothing in
+the desktop uses this yet. The program needs a place of its own, which only the
+session's broker can take, so an ordinary app that asks is told `UNAVAILABLE`. In the
+walkthrough of `cargo xtask desktop --headless` a test program goes through all of it.
+Look for `sheet moved 10 times over 2 windows, places as before` in the output, and at
+the pictures `sheet-*.ppm` beside the disk image. The rules are in
+[invariants](invariants.md) D7i, D7n and D7t.
+
 ## Repeat the checks
 
 The scripted `--login --headless` and `cargo xtask test` graphical boots
@@ -760,7 +771,7 @@ They use separate disks and never load `conf/accounts.local`.
 | `cargo xtask open-check --arch aarch64` | Two boots of one disposable disk. They type the commands of [the install guide](users/applications/install-apps.md) that install and replace an app, for everybody and for the user alone, and the one that removes it for everybody. They also cover `open` with a choice between two apps, an older home, what `open`, `tell` and `security` refuse, and a lock during a permission question. Repeat with `x86_64` |
 | `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |
 | `cargo xtask desktop --terminal --headless` | Terminal internals, shell jobs, borrowing, C and Rust lifecycle traces |
-| `cargo xtask desktop --headless` | Window server, isolated apps, widgets, optional permissions and shell replacement |
+| `cargo xtask desktop --headless` | Window server, isolated apps, widgets, the sheet, optional permissions and shell replacement |
 | `cargo xtask desktop --faults --headless` | Supervision, stalled services, loss of display and console recovery |
 | `cargo xtask desktop --control --headless` | Console-only comparison |
 | `cargo xtask doom-boot` | Fude in Suzuri, the menu shortcut and the text console with test accounts |

@@ -339,6 +339,14 @@ impl<H> Surface<H> {
             time_ns: s.time_ns,
         })
     }
+    /// Ends a picture that is in place and that no frame will show.
+    pub fn taken(&mut self, now: u64) -> Option<FrameDone> {
+        let p = self.pending.take_if(|p| p.phase == Phase::Ready)?;
+        Some(FrameDone {
+            commit: p.commit,
+            time_ns: now.max(1),
+        })
+    }
     pub fn discard(&mut self, reason: u8) -> Option<Discarded> {
         let p = self.pending?;
         if p.phase == Phase::Reading {

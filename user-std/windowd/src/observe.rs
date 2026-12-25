@@ -13,13 +13,40 @@ pub struct Grants {
     pub roles: u16,
     pub pick: bool,
     pub hotkey: Option<(u16, u16)>,
+    /// Only the place of the sheet gives this.
+    pub sheet: bool,
 }
 impl Grants {
+    /// What a program may do by the rights that its person gave it, and by its
+    /// place. The place of the sheet also brings windows forward, on any
+    /// desktop. A change of the rights never touches what the place gives.
+    pub fn scoped(mask: u16, sheet: bool) -> Self {
+        use sumi_proto::app::consent as rights;
+        let mut g = Self {
+            sheet,
+            ..Self::default()
+        };
+        if mask & rights::GEOMETRY != 0 {
+            g.fields = GEOMETRY
+        }
+        if mask & rights::OVERLAY != 0 {
+            g.roles |= 1 << OVERLAY
+        }
+        if mask & rights::BACKGROUND != 0 {
+            g.roles |= 1 << BACKGROUND
+        }
+        if sheet {
+            g.operations = 1 << ACTIVATE | 1 << SWITCH;
+        }
+        g
+    }
     pub fn permits(&self, id: u64) -> bool {
         self.target.is_none_or(|t| t == id)
     }
     pub fn role(&self, role: u8) -> bool {
-        (BACKGROUND..=TRAY).contains(&role) && self.roles & (1 << role) != 0
+        // No bit of `roles` stands for the sheet.
+        role == SHEET && self.sheet
+            || (BACKGROUND..=TRAY).contains(&role) && self.roles & (1 << role) != 0
     }
     pub fn operation(&self, op: u8, id: u64) -> bool {
         (ACTIVATE..=CLOSE).contains(&op) && self.operations & (1 << op) != 0 && self.permits(id)
@@ -29,6 +56,7 @@ impl Grants {
         self.operations &= by.operations;
         self.roles &= by.roles;
         self.pick &= by.pick;
+        self.sheet &= by.sheet;
         if self.hotkey != by.hotkey {
             self.hotkey = None
         }

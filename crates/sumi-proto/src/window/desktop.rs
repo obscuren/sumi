@@ -56,6 +56,21 @@ pub const BACKGROUND: u8 = 1;
 pub const OVERLAY: u8 = 2;
 pub const PANEL: u8 = 3;
 pub const TRAY: u8 = 4;
+/// Comes down from the top of the screen while the windows make room. Not a
+/// right that a program can ask for: see `admission::TAKE_SHEET`.
+pub const SHEET: u8 = 5;
+/// Where the sheet is. `Role.x` asks for one of these, at any time, and
+/// `Role.y` is the height wanted; 0 leaves it as it was. While it is closed,
+/// this is the height of the picture for the next time it opens. As `WINDOW`
+/// it is an ordinary window, and `Role.y` does not count.
+pub mod sheet {
+    pub const CLOSED: u32 = 1;
+    pub const RUNNER: u32 = 2;
+    pub const CONVERSATION: u32 = 3;
+    pub const WINDOW: u32 = 4;
+    /// Nobody can ask for less height, but for 0.
+    pub const LEAST: u32 = 34;
+}
 pub const WINDOWS: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -185,7 +200,16 @@ _=>false
 });
 // TRAY anchors x pixels left of the right edge. y clips that many backing
 // columns from the left for both drawing and input (zero keeps the full tray).
-message!(Role,0x121c,false,0,{generation:u64,role:u8,x:u32,y:u32},v=>v.generation!=0&&(BACKGROUND..=TRAY).contains(&v.role));
+message!(Role,0x121c,false,0,{generation:u64,role:u8,x:u32,y:u32},v=>v.generation!=0&&((BACKGROUND..=TRAY).contains(&v.role)||v.role==SHEET&&(sheet::CLOSED..=sheet::WINDOW).contains(&v.x)));
+// Where the sheet is now: after a request of its owner, also one that changed
+// nothing, and after a change by anybody else. Only the newest place is told,
+// so requests that come close together get one between them. There can be less
+// height than was asked for. Closed, and as a window, it has none.
+message!(SheetAt,0x1227,true,0,{generation:u64,position:u32,height:u32},v=>v.generation!=0&&match v.position{
+    sheet::RUNNER|sheet::CONVERSATION=>v.height!=0,
+    sheet::CLOSED|sheet::WINDOW=>v.height==0,
+    _=>false
+});
 message!(Hotkey,0x121d,false,0,{generation:u64,key:u16,mods:u16,action:u64},v=>v.generation!=0&&v.key<256&&v.mods&!mods::ALL==0);
 message!(Shortcut,0x121e,true,0,{generation:u64,action:u64},v=>v.generation!=0&&v.action!=0);
 
@@ -235,6 +259,80 @@ mod tests {
             Workspace { count: 17, ..good },
         ] {
             assert!(invalid.encode(&mut b).is_err());
+        }
+    }
+    fn role(role: u8, x: u32, y: u32) -> Role {
+        Role {
+            generation: 7,
+            role,
+            x,
+            y,
+        }
+    }
+    #[test]
+    fn the_sheet_role_round_trips() {
+        let mut b = [0; 64];
+        for x in [
+            sheet::CLOSED,
+            sheet::RUNNER,
+            sheet::CONVERSATION,
+            sheet::WINDOW,
+        ] {
+            for y in [0, 60, u32::MAX] {
+                let q = role(SHEET, x, y);
+                let n = q.encode(&mut b).unwrap();
+                crate::header::set_txid(&mut b, 9).unwrap();
+                assert_eq!(Role::decode(&b[..n]), Ok(q));
+            }
+        }
+        for (position, height) in [
+            (sheet::CLOSED, 0),
+            (sheet::RUNNER, 60),
+            (sheet::CONVERSATION, 965),
+            (sheet::WINDOW, 0),
+        ] {
+            let at = SheetAt {
+                generation: 7,
+                position,
+                height,
+            };
+            let n = at.encode(&mut b).unwrap();
+            assert_eq!(SheetAt::decode(&b[..n]), Ok(at));
+            for k in 0..n {
+                assert!(SheetAt::decode(&b[..k]).is_err());
+            }
+        }
+    }
+    #[test]
+    fn a_position_that_is_none_is_refused() {
+        let mut b = [0; 64];
+        for x in [0, sheet::WINDOW + 1, u32::MAX] {
+            assert!(role(SHEET, x, 60).encode(&mut b).is_err());
+            // And on the way in, whoever wrote it.
+            let n = role(OVERLAY, x, 60).encode(&mut b).unwrap();
+            crate::header::set_txid(&mut b, 9).unwrap();
+            assert!(Role::decode(&b[..n]).is_ok());
+            b[24] = SHEET;
+            assert_eq!(Role::decode(&b[..n]), Err(BAD_MESSAGE));
+        }
+        assert!(role(SHEET + 1, sheet::RUNNER, 60).encode(&mut b).is_err());
+        // The other roles have places of their own.
+        assert!(role(TRAY, 0, 0).encode(&mut b).is_ok());
+        for (generation, position, height) in [
+            (0, sheet::RUNNER, 60),
+            (7, 0, 0),
+            (7, sheet::WINDOW + 1, 0),
+            (7, sheet::RUNNER, 0),
+            (7, sheet::CONVERSATION, 0),
+            (7, sheet::CLOSED, 60),
+            (7, sheet::WINDOW, 60),
+        ] {
+            let at = SheetAt {
+                generation,
+                position,
+                height,
+            };
+            assert!(at.encode(&mut b).is_err());
         }
     }
     #[test]

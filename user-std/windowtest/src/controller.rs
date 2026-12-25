@@ -16,6 +16,8 @@ use sumi_rt::{
 // Only the deferred-close fault keeps this disposable controller alive
 // across loss of its launch channel. Set before publishing readiness.
 static LOSS_PENDING: AtomicBool = AtomicBool::new(false);
+/// The one that never reads has to live as long as the sheet moves over it.
+static SHEET_RUNS: AtomicBool = AtomicBool::new(false);
 const TIMEOUT: u64 = 8_000_000_000;
 fn owned(h: Handle) -> OwnedHandle {
     // SAFETY: all callers give a fresh handle or move their last reference.
@@ -66,7 +68,8 @@ fn launch(
     wait_async(control, SIG_PEER_CLOSED, port, 2)?;
     let kill = matches!(mode, KILL_READ | KILL_SUBMITTED);
     let mut handle = [Handle(0); 2];
-    let reserved = command(leaf, TAKE, base, &mut handle[..if kill { 2 } else { 1 }])?;
+    let take = if mode == SHEET { TAKE_SHEET } else { TAKE };
+    let reserved = command(leaf, take, base, &mut handle[..if kill { 2 } else { 1 }])?;
     let _barrier = kill.then(|| owned(handle[1]));
     let endpoint = owned(handle[0]);
     // A real first Hello from the wrong process must leave the reservation intact.
@@ -190,6 +193,7 @@ fn launch(
         PRESSURE => 6,
         WEDGED => 7,
         WEDGED_BARE => 13,
+        SHEET => 14,
         DELEGATE | REMEMBERED => 4,
         SLOW => 5,
         TRANSFER => 2,
@@ -320,11 +324,15 @@ fn launch(
         } else {
             3_000_000_000
         };
-        if !matches!(
-            port_wait(port, deadline_after(lifetime)),
-            Err(Error::TimedOut)
-        ) {
-            return Err(Error::Invalid);
+        let mut wait = lifetime;
+        loop {
+            if !matches!(port_wait(port, deadline_after(wait)), Err(Error::TimedOut)) {
+                return Err(Error::Invalid);
+            }
+            if !SHEET_RUNS.load(Ordering::Acquire) {
+                break;
+            }
+            wait = 100_000_000;
         }
         if mode == WEDGED_BARE {
             let _ = debug_write(log, "stopping frameless reader");
@@ -345,6 +353,7 @@ fn launch(
             | REMEMBERED
             | PET
             | TILER
+            | SHEET
     ) {
         loss = supervise_client(log, report, port, binding, mode, job.0)?;
         if loss {
@@ -499,6 +508,7 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
                 | REMEMBERED
                 | PET
                 | TILER
+                | SHEET
                 | GALLERY
                 | DELEGATE
                 | SLOW
@@ -520,6 +530,9 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
         if workers.len() >= 3 {
             return Err(Error::NoMemory);
         }
+        if mode == SHEET {
+            SHEET_RUNS.store(true, Ordering::Release);
+        }
         let prev = previous.clone();
         let worker = std::thread::Builder::new()
             .stack_size(256 * 1024)
@@ -537,6 +550,9 @@ fn run(log: Handle, view: Handle, parent: Handle) -> Result<(), Error> {
                         let _ = debug_format(log, format_args!("controller stopped {e:?}"));
                     }
                     std::process::exit(1);
+                }
+                if mode == SHEET {
+                    SHEET_RUNS.store(false, Ordering::Release);
                 }
             })
             .map_err(|_| Error::NoMemory)?;
@@ -585,7 +601,7 @@ fn supervise_client(
                 if !exited && port_wait(port, deadline_after(TIMEOUT))?.key != 1 {
                     return Err(Error::PeerClosed);
                 }
-                return if close && (worker || matches!(mode, GALLERY | PET | TILER)) {
+                return if close && (worker || matches!(mode, GALLERY | PET | TILER | SHEET)) {
                     Ok(false)
                 } else {
                     Err(Error::Invalid)
@@ -612,6 +628,7 @@ fn supervise_client(
                 return Ok(true);
             }
             "worker complete" => worker = true,
+            "sheet ended while open" if mode == SHEET => close = true,
             "extension disconnected" if matches!(mode, PET | TILER) => close = true,
             "close allowed last-window quit" => close = true,
             _ => {}

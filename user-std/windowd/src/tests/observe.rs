@@ -190,6 +190,7 @@ fn scope_intersection_never_widens_or_substitutes() {
         pick: false,
         target: Some(9),
         hotkey: Some((23, 9)),
+        sheet: false,
     };
     assert!(g.operation(SET_RECT, 9) && g.role(OVERLAY));
     assert!(!g.operation(SET_RECT, 10) && !g.operation(CLOSE, 9));

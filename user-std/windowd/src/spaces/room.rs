@@ -49,7 +49,7 @@ pub(super) fn output_of(room: Room, top: u32) -> Output {
         insets: [0, top, 0, room.bottom],
     }
 }
-fn is_popup(g: &Geometry) -> bool {
+pub(super) fn is_popup(g: &Geometry) -> bool {
     g.relative
         .is_some_and(|r| matches!(r.role, POPUP | TOOLTIP))
 }
@@ -127,7 +127,6 @@ impl Spaces {
         y.into()
     }
     /// The frame that this layer would have without room at the top.
-    #[cfg(any(test, target_os = "sumi"))]
     pub(super) fn full_place(&self, layer: &Layer, l: &AttachedDesktop) -> Bounds {
         let g = layer.image.geometry;
         let Some(i) = self.position(layer.image.surface).filter(|_| g.role == 0) else {
@@ -334,10 +333,32 @@ impl Spaces {
             self.moved.insert(e.id);
         }
     }
-    pub(super) fn dismiss_popups(&mut self) {
-        self.changes = self.changes.wrapping_add(1);
+    /// The windows move, and pop-ups go. Those of the open sheet stay: it does
+    /// not move, only its lower edge does.
+    pub(super) fn dismiss_popups(&mut self, sheet: Option<u64>) {
+        let old = self.changes;
+        self.changes = old.wrapping_add(1);
+        for (&id, (_, seen)) in &mut self.made {
+            if *seen == old && sheet.is_some_and(|sheet| family::root_of(id) == sheet) {
+                *seen = self.changes;
+            }
+        }
         for w in &self.history {
-            if is_popup(&w.normal) {
+            if is_popup(&w.normal) && Some(w.normal.owner(w.id)) != sheet {
+                self.dismissed.insert(w.id);
+            }
+        }
+    }
+    /// This surface gets another form. Its pop-ups go, also one that is asked
+    /// for and not drawn yet.
+    pub(super) fn dismiss_children(&mut self, id: u64) {
+        for (&child, (_, seen)) in &mut self.made {
+            if family::root_of(child) == id {
+                *seen = self.changes.wrapping_sub(1);
+            }
+        }
+        for w in &self.history {
+            if is_popup(&w.normal) && w.normal.owner(w.id) == id {
                 self.dismissed.insert(w.id);
             }
         }

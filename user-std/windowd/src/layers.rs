@@ -7,7 +7,8 @@ use sumi_proto::{NO_SPACE, Status, screen::Rect};
 pub(crate) const CAPACITY: usize = crate::family::ROOTS
     + crate::family::TRANSIENTS
     + sumi_proto::window::admission::Component::ALL.len()
-    + 1;
+    // The panel's pop-up and the sheet.
+    + 2;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Layer {
     pub image: Image,
@@ -48,17 +49,40 @@ impl Stack {
             return;
         }
         let full = self.iter().any(|w| w.image.geometry.mode == FULLSCREEN);
+        let before = *self;
         self.slots
             .sort_by_key(|slot| match slot.map(|l| l.image.geometry.role) {
                 Some(BACKGROUND) => 0,
                 Some(PANEL) if full => 1,
                 Some(TRAY) if full => 2,
-                Some(PANEL) => 4,
-                Some(TRAY) => 5,
-                Some(OVERLAY) => 6,
-                Some(_) => 3,
-                None => 7,
+                Some(PANEL) => 7,
+                Some(TRAY) => 8,
+                Some(OVERLAY) => 9,
+                Some(_) => slot.map_or(3, |l| 3 + before.over_sheet(&l)),
+                None => 10,
             });
+    }
+    /// 0 below the sheet, 1 the sheet, 2 a child of a window that would make
+    /// room but is too high for what is left, 3 a child of the sheet.
+    fn over_sheet(&self, l: &Layer) -> u8 {
+        use sumi_proto::window::desktop::SHEET;
+        let mut layers = self.iter().map(|l| l.image);
+        let Some(sheet) = layers.find(|i| i.geometry.role == SHEET) else {
+            return 0;
+        };
+        let g = l.image.geometry;
+        if l.image.surface == sheet.surface {
+            return 1;
+        }
+        let Some(r) = g.relative else {
+            return 0;
+        };
+        if r.parent == sheet.surface {
+            return 3;
+        }
+        let parent = self.iter().find(|p| p.image.surface == r.parent);
+        let reaches = g.outer().y < sheet.geometry.outer().h;
+        u8::from(reaches && parent.is_some_and(|p| p.image.geometry.policy)) * 2
     }
     pub fn set(&mut self, layer: Layer) -> Result<bool, Status> {
         let old = self.position(layer.image.surface);

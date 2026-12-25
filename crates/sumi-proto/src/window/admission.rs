@@ -28,6 +28,10 @@ pub const PATH: &str = "/admin/window/admission";
 pub const TAKE: u32 = 0x1301;
 pub const BIND: u32 = 0x1302;
 pub const EXIT: u32 = 0x1303;
+/// Like `TAKE`, for the one place of the sheet: on a broker's own connection,
+/// with an empty binding, and `BIND` follows. The right to the sheet comes
+/// from this place alone. No `SCOPE` and no request of a program gives it.
+pub const TAKE_SHEET: u32 = 0x1329;
 /// Sent after BIND, before a client can say Hello. The lease owner
 /// supplies the exact approved operations. Later packets can only narrow.
 pub const SCOPE: u32 = 0x1313;
@@ -214,6 +218,41 @@ mod tests {
             assert!(appearance_request(&b[..53]).is_err());
         }
         assert!(appearance_request(&b[..51]).is_err());
+    }
+    /// The place is all that this asks for. Whose program gets it is said by `BIND`.
+    #[test]
+    fn take_sheet_carries_no_identity() {
+        let mut h = Header::new(TAKE_SHEET);
+        h.txid = 1;
+        let b = Binding::default().encode(h);
+        assert_eq!(b.len(), 52);
+        assert!(b[16..].iter().all(|b| *b == 0));
+        assert_eq!(Binding::decode(&b), Ok(Binding::default()));
+        assert!(!Binding::default().matches(&crate::Stamp::default()));
+        // Not a component, and no other message of a broker.
+        assert_eq!(Component::from_op(TAKE_SHEET), None);
+        use crate::window::{direct, listing, placement};
+        for op in [
+            JOIN,
+            TAKE,
+            BIND,
+            EXIT,
+            SCOPE,
+            PROVE,
+            CONFIRM,
+            EXCHANGE,
+            APPEARANCE,
+            listing::LIST,
+            direct::OFFER,
+            direct::OPEN,
+            direct::BIND_DIRECT,
+            placement::READ,
+            placement::RESTORE,
+            placement::REOPEN,
+        ] {
+            assert_ne!(TAKE_SHEET, op);
+        }
+        assert_eq!(TAKE_SHEET, 0x1329);
     }
     #[test]
     fn optional_access_requires_a_gesture_and_one_reply_channel() {

@@ -362,27 +362,38 @@ fn stop_component((mut t, lease): (Task, Lease)) -> Check<()> {
     lease.release(until()).map_err(err)?;
     Ok(())
 }
-fn expect_panel(log: Handle, t: &mut Task, expected: [u8; 4], msg: &str) -> Check<()> {
-    use sumi_rt::{MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read};
-    let h = raw(&t.h);
-    let deadline = deadline_after(125_000_000_000);
-    loop {
-        wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, deadline).map_err(err)?;
-        let mut info = MsgInfo::default();
-        let mut data = [0; 4];
-        channel_read(h, &mut data, &mut [], &mut info).map_err(|why| {
+/// The next report of the test bar. `None`: it has sent no other yet.
+fn panel_report(t: &mut Task) -> Check<Option<[u8; 4]>> {
+    use sumi_rt::{Error, MsgInfo, channel_read};
+    let mut info = MsgInfo::default();
+    let mut data = [0; 4];
+    match channel_read(raw(&t.h), &mut data, &mut [], &mut info) {
+        Ok(()) => {}
+        Err(Error::ShouldWait) => return Ok(None),
+        Err(why) => {
             let _ = wait_one(
                 Handle(t.child.process()),
                 SIG_EXITED,
                 deadline_after(50_000_000),
             );
-            format!(
-                "receive pid={} {why:?} exit={:?}",
+            return Err(format!(
+                "the test bar ended: pid={} {why:?} exit={:?}",
                 t.owner.pid,
                 t.child.try_wait()
-            )
-        })?;
-        require(info.bytes == 4 && Owner::from(&info.stamp) == t.owner)?;
+            ));
+        }
+    }
+    require(info.bytes == 4 && Owner::from(&info.stamp) == t.owner)?;
+    Ok(Some(data))
+}
+fn expect_panel(log: Handle, t: &mut Task, expected: [u8; 4], msg: &str) -> Check<()> {
+    use sumi_rt::{SIG_PEER_CLOSED, SIG_READABLE};
+    let deadline = deadline_after(125_000_000_000);
+    loop {
+        wait_one(raw(&t.h), SIG_READABLE | SIG_PEER_CLOSED, deadline).map_err(err)?;
+        let Some(data) = panel_report(t)? else {
+            continue;
+        };
         let usage = sumi_rt::job_usage(raw(&t._guard.0)).map_err(err)?;
         let _ = debug_format(
             log,
@@ -400,16 +411,28 @@ fn expect_panel(log: Handle, t: &mut Task, expected: [u8; 4], msg: &str) -> Chec
         }
     }
 }
-pub(super) fn gallery_panel(
-    log: Handle,
-    view: Handle,
-    parent: Handle,
-    wait: impl FnOnce() -> Check<()>,
-) -> Check<()> {
-    let mut panel = start_panel(view, parent)?;
-    expect_panel(log, &mut panel.0, [1, 0, 0, 0], "gallery panel ready")?;
-    wait()?;
-    stop_component(panel)
+/// The bar for the gallery and the sheet. It reports every picture, and it ends
+/// if nobody reads that. So whoever waits while it runs has to `drain` it.
+pub(super) struct Panel(Task, Lease);
+impl Panel {
+    pub fn start(log: Handle, view: Handle, parent: Handle) -> Check<Self> {
+        let (mut task, lease) = start_panel(view, parent)?;
+        expect_panel(log, &mut task, [1, 0, 0, 0], "gallery panel ready")?;
+        Ok(Self(task, lease))
+    }
+    /// One packet in `port` when there is a report or the bar has ended.
+    pub fn watch(&self, port: Handle, key: u64) -> Check<()> {
+        use sumi_rt::{SIG_PEER_CLOSED, SIG_READABLE, wait_async};
+        wait_async(raw(&self.0.h), SIG_READABLE | SIG_PEER_CLOSED, port, key).map_err(err)
+    }
+    /// Reads all reports that are there. An error if the bar has ended.
+    pub fn drain(&mut self) -> Check<()> {
+        while panel_report(&mut self.0)?.is_some() {}
+        Ok(())
+    }
+    pub fn stop(self) -> Check<()> {
+        stop_component((self.0, self.1))
+    }
 }
 
 // The fixture can observe completed frames, never render a client's

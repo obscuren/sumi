@@ -11,11 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use sumi_proto::{
     input::KEY,
     screen::{ScreenInput, mods},
-    window::{FULLSCREEN, MAXIMIZED, NORMAL, SNAP_LEFT, SNAP_RIGHT},
+    window::{FULLSCREEN, MAXIMIZED, NORMAL, SNAP_LEFT, SNAP_RIGHT, desktop::SHEET},
 };
 mod manage;
 mod room;
+mod sheet;
 use room::{bounds, framed, output_of};
+pub use sheet::Asked;
 pub(super) enum Command {
     Place(u8),
     FrameMenu,
@@ -50,6 +52,7 @@ pub(super) struct Spaces {
     pub room: Room,
     /// The room at the top that was asked for. There can be less.
     wish: u32,
+    sheet: Option<sheet::Sheet>,
     /// Counts the times that windows had to move for a room.
     changes: u32,
     /// Children without a picture: how far below their parent, and at which count.
@@ -69,6 +72,7 @@ impl Default for Spaces {
             current: 1,
             room: Room::default(),
             wish: 0,
+            sheet: None,
             changes: 0,
             made: BTreeMap::new(),
             moved: BTreeSet::new(),
@@ -111,13 +115,14 @@ impl Spaces {
             .find(|e| e.normal.relative.is_some_and(|r| r.parent == id))
             .map(|e| e.id)
     }
-    fn root(&self, id: u64) -> u64 {
+    pub(super) fn root(&self, id: u64) -> u64 {
         self.history
             .iter()
             .find(|e| e.id == id)
             .map_or(id, |e| e.normal.owner(id))
     }
     pub fn forget(&mut self, id: u64) {
+        self.forget_sheet(id);
         self.history.retain(|w| w.id != id);
         self.made.remove(&id);
         self.moved.remove(&id);
@@ -139,10 +144,13 @@ impl Spaces {
             // A picture never moves a window: it can be older than the place.
             // The renderer cuts it or fills what is left.
             if let Some(old) = self.layer(scene, id)
-                && layer.image.geometry.role == 0
+                && matches!(layer.image.geometry.role, 0 | SHEET)
             {
                 let g = std::mem::replace(&mut layer.image.geometry, old.image.geometry);
-                if (g.bare, g.mask) != (old.image.geometry.bare, old.image.geometry.mask) {
+                // One that was drawn in another form says nothing about this one.
+                if (g.role, old.image.geometry.role) == (0, 0)
+                    && (g.bare, g.mask) != (old.image.geometry.bare, old.image.geometry.mask)
+                {
                     self.reshape(&mut layer, g);
                 }
             }
@@ -155,15 +163,20 @@ impl Spaces {
         if self.history.len() >= layers::CAPACITY {
             return Err(sumi_proto::NO_SPACE);
         }
-        if let Some(relative) = layer.image.geometry.relative
-            && (self.child(relative.parent).is_some()
-                || !scene.layers.iter().any(|w| {
-                    w.image.surface == relative.parent && w.image.geometry.relative.is_none()
-                }))
-        {
-            return Err(BAD_MESSAGE);
-        }
         let g = layer.image.geometry;
+        // Its parent can be out of sight since its client asked for it: the sheet
+        // has closed, or the window was minimised.
+        let mut hidden = None;
+        if let Some(r) = g.relative {
+            let i = self.position(r.parent).ok_or(BAD_MESSAGE)?;
+            let parent = &self.history[i];
+            if parent.normal.relative.is_some() || self.child(r.parent).is_some() {
+                return Err(BAD_MESSAGE);
+            }
+            if !self.present(parent) {
+                hidden = Some((i, parent.desktop, parent.minimized));
+            }
+        }
         let mut entry = Entry {
             id,
             desktop: self.current,
@@ -178,10 +191,30 @@ impl Spaces {
         };
         if g.relative.is_some() {
             self.first_place(&mut entry, &mut layer, scene);
+        } else if g.role == 0
+            && let Some((place, prior)) = self.first_form(id)
+        {
+            (entry.normal, entry.prior) = (place, prior);
         }
-        scene.layers.set(layer)?;
+        if let Some((i, desktop, minimized)) = hidden {
+            // It waits with its parent. A pop-up would come back at no use.
+            (entry.desktop, entry.minimized) = (desktop, minimized);
+            entry.parked = Some(layer);
+            if room::is_popup(&g) {
+                self.dismissed.insert(id);
+            }
+            self.history.insert(i + 1, entry);
+            return Ok(false);
+        }
+        // A closed sheet is out of sight from its first picture on.
+        let present = self.present(&entry);
+        if present {
+            scene.layers.set(layer)?;
+        } else {
+            entry.parked = Some(layer);
+        }
         self.history.push(entry);
-        Ok(true)
+        Ok(present)
     }
     pub fn touch(&mut self, id: u64) {
         let root = self.root(id);
@@ -204,8 +237,9 @@ impl Spaces {
             w.parked = Some(*layer);
         }
         s.layers = layers::Stack::default();
-        for w in &mut self.history {
-            if (w.normal.role != 0 || w.desktop == self.current) && !w.minimized {
+        let present: Vec<bool> = self.history.iter().map(|w| self.present(w)).collect();
+        for (w, present) in self.history.iter_mut().zip(present) {
+            if present {
                 let layer = w.parked.take().unwrap();
                 s.layers
                     .set(layer)
@@ -268,7 +302,7 @@ impl Spaces {
     }
     /// Whether this window can go to another place on this screen.
     fn places(g: &Geometry, (w, h): (u32, u32)) -> bool {
-        g.policy && (168..=1920).contains(&w) && (132..=1200).contains(&h)
+        g.role == 0 && g.policy && (168..=1920).contains(&w) && (132..=1200).contains(&h)
     }
     /// The menu of a window, with a row for all that changes something now.
     fn menu(&self, layer: &Layer, l: &AttachedDesktop, anchor: Option<(u32, u32)>) -> Menu {
@@ -404,7 +438,9 @@ impl Spaces {
         }
         if e.code == 0x29 && e.mods == mods::SUPER {
             *word |= bit;
-            if let Some(layer) = s.layers.top() {
+            if let Some(layer) = s.layers.top()
+                && !self.in_sheet(layer.image.surface)
+            {
                 let id = layer.image.surface;
                 if matches!(grab, Grab::Client(_)) {
                     out.push((
@@ -500,6 +536,11 @@ impl Spaces {
         let old = key(s);
         // A keyboard menu can target the top layer without giving it focus.
         let target = menu_target.or(old);
+        let changes = !matches!(command, Command::Select(0x2b | 0x4f | 0x50, _))
+            && !matches!(command, Command::Select(0x1e..=0x21, false));
+        if changes && target.is_some_and(|id| self.in_sheet(id)) {
+            return;
+        }
         let captured = matches!(grab, Grab::Client(_));
         *grab = Grab::None;
         self.picked |= matches!(command, Command::MoveNext | Command::Select(..));
@@ -637,7 +678,7 @@ impl Desk {
             .and_then(|s| s.layers.top_mut())
             .ok_or(sumi_proto::UNAVAILABLE)?;
         let g = layer.image.geometry;
-        if !g.policy || g.relative.is_some() {
+        if !g.policy || g.relative.is_some() || g.role != 0 {
             return Err(sumi_proto::UNSUPPORTED);
         }
         if (g.mode == FULLSCREEN) == enabled {
@@ -652,6 +693,9 @@ impl Desk {
 impl Desk {
     /// Only root windows may contribute an automatic geometry record.
     pub fn saved(&self, id: u64) -> Option<crate::restore::Saved> {
+        if let Some(form) = self.spaces.saved_form(id) {
+            return form;
+        }
         let e = self
             .spaces
             .history
@@ -714,7 +758,6 @@ pub(crate) fn chooser_y(launcher: bool, height: u32, buffer: u32, visible: u32) 
 
 impl Desk {
     /// Resolve at first publication so concurrently created roots see one another.
-    #[cfg(any(test, target_os = "sumi"))]
     pub(crate) fn cascade(&self, l: &AttachedDesktop, g: &mut Geometry) {
         if g.role != 0 || g.relative.is_some() || g.mode != NORMAL || g.bare {
             return;

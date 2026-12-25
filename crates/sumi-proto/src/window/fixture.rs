@@ -1,6 +1,6 @@
 //! Private controller messages in the 9.2 desktop boot only.
 
-pub use super::admission::{BIND, Binding, EXIT, TAKE};
+pub use super::admission::{BIND, Binding, EXIT, TAKE, TAKE_SHEET};
 pub const CONNECT: u32 = 0x1300;
 pub const LAUNCH: u32 = 0x1304;
 pub const TRANSFER: u32 = 0x1305;
@@ -19,6 +19,8 @@ pub const PET: u32 = 0x1311;
 pub const TILER: u32 = 0x1312;
 pub const GALLERY: u32 = 0x1313;
 pub const WEDGED_BARE: u32 = 0x131b;
+/// A program with the sheet. The controller takes the place with `TAKE_SHEET`.
+pub const SHEET: u32 = 0x131c;
 pub const CONTROL: &str = "/test/window-control";
 pub const BASIC: &str = "/test/window";
 #[cfg(test)]

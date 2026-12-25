@@ -241,12 +241,14 @@ impl Desk {
             .iter()
             .find(|w| w.image.geometry.role == PANEL)
             .map_or(0, |w| w.image.geometry.content.h);
+        self.squeeze_sheet(l, bottom);
         self.make_room(l, bottom);
     }
     /// Takes room at the top for something that is no window. The windows get
     /// a smaller desktop until this is called with 0, and then their own places
     /// again. Answers with what there is: the desktop keeps `Room::DESKTOP`. It
-    /// can change when the bar comes or goes, see `top`.
+    /// can change when the bar comes or goes, see `top`. A sheet that was drawn
+    /// decides about this room itself.
     pub fn reserve_top(&mut self, l: &AttachedDesktop, height: u32) -> u32 {
         self.spaces.wish = height;
         self.make_room(l, self.spaces.room.bottom);
@@ -256,8 +258,11 @@ impl Desk {
     pub fn top(&self) -> u32 {
         self.spaces.room.top
     }
-    fn make_room(&mut self, l: &AttachedDesktop, bottom: u32) {
+    pub(super) fn make_room(&mut self, l: &AttachedDesktop, bottom: u32) {
         let ws = &mut self.spaces;
+        if let Some(height) = ws.sheet_height() {
+            ws.wish = height;
+        }
         let new = Room::new((l.width, l.height), ws.wish, bottom);
         let old = std::mem::replace(&mut ws.room, new);
         if old.top != new.top || new.top != 0 && old.bottom != new.bottom {
@@ -266,10 +271,11 @@ impl Desk {
             if matches!(self.grab, Grab::Frame { .. }) {
                 self.grab = Grab::None;
             }
-            ws.dismiss_popups();
+            ws.dismiss_popups(ws.open_sheet());
         }
         if let Some(s) = self.scene.as_mut() {
             ws.show(s);
+            ws.fit_sheet(s);
         }
     }
 }

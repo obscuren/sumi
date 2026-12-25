@@ -61,9 +61,9 @@ pub(super) fn check_profile(
         || window.limits.frames != Some(sumi_config::Amount::Exact(budget.window))
         || window.limits.kernel_bytes
             != Some(sumi_config::Amount::Exact(if budget.expanded {
-                94 << 20
+                109 << 20
             } else {
-                34 << 20
+                49 << 20
             }))
         || login.limits.frames != Some(sumi_config::Amount::Exact(65_536 + budget.clients))
     {

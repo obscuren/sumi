@@ -1133,25 +1133,43 @@ unless it was lower before. The bar stays where it is.
   the content and the outline, never the place. A tray, a bar and a launcher still get theirs
   from their own requests.
 - **Dialogs and pop-ups.** A dialog keeps its size and its distance to its window. Pop-ups and
-  tooltips are dismissed when the room changes.
+  tooltips are dismissed when the room changes. If its window or the sheet is out of sight when
+  the first picture of a dialog comes, the dialog waits and comes back with it. A pop-up is
+  dismissed then. Neither is a mistake of its program, which cannot know yet.
 - **Not in it.** A fullscreen window, a window that `windowd` may not resize, and windows that
   are minimised or on another desktop. Those last ones get their new size when they come to the
   front.
+- **The sheet.** Its height decides about the room while it is there. It fills the room from one
+  side of the screen to the other, above all windows. Only a dialog that is too high for what is
+  left lies over it, as do the sheet's own dialogs and pop-ups. Those stay where they are while
+  its height changes, and its pop-ups go when it closes. Closed it is out of the scene: it has no
+  keys and covers nothing, but `windowd` still takes its pictures. The window in front gets the
+  keys back, but if nobody had them, nobody gets them. It can become an ordinary window. Its place
+  as a window is kept while it is a sheet, and is what `appd` can save. When its program ends, the
+  room is given back in the same turn.
 
 *Why:* Many small corrections would leave each window a little off after a day. A window that
 came back wrong would look like a window that the person had moved.
 
 *Where:* `Room` in `user-std/windowd/src/policy.rs`; `user-std/windowd/src/spaces/room.rs`;
-`reserve_top` and `make_room` in `spaces/manage.rs`; `Grab::route` in `interaction.rs`.
+`reserve_top` and `make_room` in `spaces/manage.rs`; `Grab::route` in `interaction.rs`; the
+sheet in `spaces/sheet.rs`, `order_roles` in `layers.rs`.
 
 *Checked by:* windowd's host tests in `tests/room.rs` and `policy/tests.rs`, among them
 `ten_openings_change_nothing`, `a_walk_with_room_ends_like_the_same_walk_without`,
 `a_walk_with_moves_keeps_what_was_not_touched`, `the_bar_restarts_meanwhile`,
 `a_late_picture_moves_nothing`, `saved_places_are_those_of_the_full_desktop` and
-`without_room_all_is_as_it_was`. The lines in `client.rs` that tell a client are built only
-for Sumi, and no test runs them. Nothing asks for room yet, and no boot has shown it.
+`without_room_all_is_as_it_was`. For the sheet, in `tests/room/sheet.rs`,
+`it_comes_down_and_the_windows_make_room`, `it_turns_into_a_window_and_back`,
+`a_closed_sheet_never_has_the_keys`, `a_child_that_is_drawn_too_late_waits_or_goes` and
+`the_room_goes_when_the_owner_dies`. The lines in
+`client.rs` that tell a client are built only for Sumi, and no host test runs them. Only a test
+program asks for the sheet yet, in the boot of `desktop --headless`. Boots on x86 and ARM have
+shown it at 1280x800 and 1920x1200: with one maximised window, and with one on the left half before
+another that never reads. Each made room ten times and got its place back, the sheet turned into a
+window, and its owner ended while it was open. The rest has run in no boot yet.
 
-*Status:* tested on the host.
+*Status:* tested on the host, and in part in a boot.
 
 **D7f. A bundle name alone conveys no launch or file authority.**
 The isolated Phase 9.5 broker launches a frozen static executable in a
@@ -1496,6 +1514,15 @@ to composition and passive input, so an empty tray exposes the panel below.
 The broker retains live tray registrations across host loss. Notice
 replacement invalidates the previous action.
 
+The sheet at the top of the desktop is no such component. Its program is an
+app like others, with its own identity, scope and window. What it has beside
+that is a place in `windowd` that the broker takes for it with `TAKE_SHEET`.
+There is one, and it alone gives the right to the sheet, and to bring windows
+forward. No scope, no grant of a person and no request of a program adds or
+removes it. Whoever has another place is told `UNAVAILABLE`, whatever it asks,
+and before anything else is looked at. The place does not give the roles of
+the components, and a component never gets the sheet.
+
 A protected review can enable one scoped operation on an exact pair
 of live admissions. The display service clips compositor writes above
 its stop row and handles Ctrl+Alt+Esc itself. Capture copies only
@@ -1504,7 +1531,13 @@ opt-in and cannot create input proofs. An epoch change withdraws both.
 
 *Checked by* the seat, client, broker and shell tests and by both
 desktop boots on the isolated image. Those boots use the test issuer
-and do not establish user login or long-lived capture permission.
+and do not establish user login or long-lived capture permission. The
+sheet's place is checked by `take_sheet_carries_no_identity` (`sumi-proto`)
+and `only_its_place_gives_the_sheet`, `there_is_one_sheet` and
+`the_sheet_has_its_own_place` (`windowd`). The broker's messages for it are
+built only for Sumi. Boots on x86 and ARM have run `TAKE_SHEET` and `BIND`
+from the test controller. A session broker's, and `SCOPE` for the sheet, have
+run in no boot yet.
 
 **D7j. An F6 login has a separate job, ticket and session broker.**
 In the authenticated desktop profile dispd owns the credential form and
@@ -1864,6 +1897,17 @@ click is needed for that. A picture, a title or a change of the text input
 that is refused for a reason that passes does not end the program either.
 All this holds for Suzuri, C programs, the parts of the shell and Kami
 apps, also for a Kami window beside the main one.
+The sheet has a place of its own in the limits of `windowd`: 2,274 pages for
+its image and title, and 15 MiB of kernel memory for its program's part. They are
+counted whether it is there or not, in every size of the machine. So all windows
+and apps still fit beside it, and it counts neither as a window nor as an app.
+Its children use the places that all windows share. It shares the pool for
+copies too, 2,532 pages. While the picture of a large window is being copied,
+one of the sheet can be refused, or the other way round. It then waits for its
+`Redraw`, as every window does. The limits reserve nothing in the job above.
+On the machine with 1 GiB that job has 56 MiB of kernel memory. `windowd` may
+use 49 of them, and the reservations at a login are up to 36.4. So other
+programs can still take what `windowd` has not used yet.
 `windowd` sends `Redraw` when its own reason for refusing a picture is
 gone: the seat is back, the window is no longer covered, there is room for
 its copy, or the client has its role again. A window that was never on
@@ -1884,8 +1928,11 @@ unsaved work with it.
 beside it; user-std/windowd/src/client.rs, render.rs, owed.rs and
 leaving.rs; in Kami `draw` user-std/kami/src/runtime/draw.rs,
 `Surface::pump` auxiliary.rs beside it, and `Broker::wait`, `Broker::pump`
-and `run` user-std/kami/src/runtime.rs.
-*Checked by:* `a_window_outlives_a_shortage_of_memory`,
+and `run` user-std/kami/src/runtime.rs; for the sheet `Limits`
+user-std/windowd/src/budget.rs.
+*Checked by:* `the_small_profile_has_a_sheet` and
+`the_sheet_has_its_own_place` (`windowd`);
+`a_window_outlives_a_shortage_of_memory`,
 `a_broken_connection_still_ends_the_window`,
 `a_retry_wakes_the_program_once_and_never_spins` and
 `a_refused_request_never_holds_a_picture_back` (`sumi-window`);

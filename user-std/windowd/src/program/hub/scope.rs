@@ -3,25 +3,12 @@
 use super::*;
 mod placement;
 use sumi_proto::app::consent as rights;
-use sumi_proto::window::{desktop, listing};
-use windowd::observe::Asker;
+use sumi_proto::window::listing;
+use windowd::observe::{Asker, Grants};
 pub(crate) struct Dispatch<'a> {
     pub layout: &'a AttachedDesktop,
     pub hub: &'a mut Hub,
     pub desk: &'a mut Desk,
-}
-fn grant(mask: u16) -> windowd::observe::Grants {
-    let mut g = windowd::observe::Grants::default();
-    if mask & rights::GEOMETRY != 0 {
-        g.fields = desktop::GEOMETRY
-    }
-    if mask & rights::OVERLAY != 0 {
-        g.roles |= 1 << desktop::OVERLAY
-    }
-    if mask & rights::BACKGROUND != 0 {
-        g.roles |= 1 << desktop::BACKGROUND
-    }
-    g
 }
 impl Dispatch<'_> {
     fn set_appearance(&mut self, conn: u64, b: &[u8], info: &MsgInfo) -> Result<(), Status> {
@@ -102,6 +89,8 @@ impl Dispatch<'_> {
         if slot.component.is_some() || slot.direct {
             return Err(from_error(Error::AccessDenied));
         }
+        // What the place gives stays, whatever the rights say.
+        let grant = |mask| Grants::scoped(mask, slot.sheet);
         let c = slot.client.as_mut().ok_or(NOT_FOUND)?;
         if h.ordinal != SCOPE {
             let old = slot.scope.ok_or(NOT_FOUND)?;

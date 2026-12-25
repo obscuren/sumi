@@ -24,6 +24,7 @@ pub mod pace;
 mod plane;
 mod pointer;
 mod spaces;
+pub use spaces::Asked;
 mod watch;
 #[cfg(feature = "desktop-tests")]
 pub mod workload;
@@ -40,12 +41,13 @@ mod outbox;
 #[cfg(any(test, target_os = "sumi"))]
 mod owed;
 mod render;
+pub mod sheet;
 pub mod state;
 use render::Scene;
 use sumi_proto::input::{BUTTON, REL};
 #[cfg(feature = "desktop-tests")]
 use sumi_proto::screen::Rect;
-use sumi_proto::window::{AttachedDesktop, SeatDamage, SeatInput, SeatShown, SeatState};
+use sumi_proto::window::{AttachedDesktop, SeatDamage, SeatInput, SeatShown, SeatState, desktop};
 use sumi_proto::{BAD_MESSAGE, Status};
 
 /// The seat includes every physical scanline. Console geometry is independent.
@@ -318,13 +320,10 @@ impl Desk {
         if c.x < margin
             || c.y < if bare { 0 } else { 28 }
             || !(160..=max_w).contains(&c.w)
-            || !((if matches!(
-                g.role,
-                sumi_proto::window::desktop::PANEL | sumi_proto::window::desktop::TRAY
-            ) {
-                16
-            } else {
-                100
+            || !((match g.role {
+                desktop::PANEL | desktop::TRAY => 16,
+                desktop::SHEET => desktop::sheet::LEAST,
+                _ => 100,
             })..=max_h)
                 .contains(&c.h)
             || u64::from(c.x) + u64::from(c.w + margin) > u64::from(layout.width)

@@ -31,6 +31,10 @@ impl Drop for Reservation {
 pub const ROOT_LIMIT: u64 = 1 << 43;
 pub const PANEL_POPUP_PAGES: u64 = 64;
 const CHILD: u64 = 1 << 60;
+/// The surface that this child was made for.
+pub(crate) fn root_of(child: u64) -> u64 {
+    (child & !CHILD) >> 16
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Relative {
     pub parent: u64,
@@ -88,7 +92,7 @@ pub fn attach(
     let mut check = [0; 256];
     req.encode(&mut check)?;
     let panel = g.role == desktop::PANEL;
-    if g.role != 0
+    if !matches!(g.role, 0 | desktop::SHEET)
         && (!panel
             || req.role != POPUP
             || req.y != 0
@@ -129,6 +133,9 @@ impl Geometry {
         self.relative.map_or(id, |r| r.parent)
     }
     pub fn takes_keys(self) -> bool {
-        self.launcher || self.role == 0 && !self.relative.is_some_and(|r| r.role == TOOLTIP)
+        // A closed sheet is not in the scene.
+        self.launcher
+            || matches!(self.role, 0 | desktop::SHEET)
+                && !self.relative.is_some_and(|r| r.role == TOOLTIP)
     }
 }

@@ -78,6 +78,8 @@ struct Live {
     covered: bool,
     focused: bool,
     resize_at: Option<u64>,
+    told: crate::sheet::Told,
+    unseen: crate::sheet::Unseen,
     closing: bool,
     dismissed: bool,
     output: Outbox<Owned>,
@@ -577,9 +579,13 @@ impl Client {
             if let Some(at) = s.output.deadline() {
                 return at;
             }
-            if let Some(at) = s.resize_at {
-                return at;
-            }
+            // A client that does not read is not told where the sheet is.
+            let told = s.told.deadline().filter(|_| s.output.can_input());
+            return [s.resize_at, told, s.unseen.deadline()]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(WAIT_FOREVER);
         }
         WAIT_FOREVER
     }
@@ -613,6 +619,8 @@ impl Client {
             covered: false,
             focused: g.takes_keys() && !g.launcher,
             resize_at: None,
+            told: Default::default(),
+            unseen: Default::default(),
             closing: false,
             dismissed: false,
             output: Outbox::new(),
@@ -916,28 +924,38 @@ impl Client {
                         .map(|()| (reply(h, OK), None))
                 } else if let Err(e) = ready {
                     Err(e)
-                } else if s.state.pending.is_some()
-                    || s.restore.is_some()
-                    || s.mapped && s.state.geometry.role == 0
-                {
-                    Err(BUSY)
                 } else {
+                    let by = crate::Asked {
+                        id: self.id,
+                        geometry: s.state.geometry,
+                        before: s.initial,
+                        busy: s.state.pending.is_some()
+                            || s.restore.is_some()
+                            || s.mapped && s.state.geometry.role == 0,
+                        saved: s.restore,
+                    };
                     match desktop::Role::decode(msg).and_then(|q| {
-                        desk.role(
-                            l,
-                            self.observer.grants,
-                            self.binding.generation,
-                            &q,
-                            s.state.geometry,
-                        )
-                        .and_then(|g| {
-                            if let Some(profile) = self.component {
-                                crate::budget::check(profile, g)?;
-                            }
-                            Ok(g)
-                        })
+                        let (rights, generation) = (self.observer.grants, self.binding.generation);
+                        let g = desk.ask_role(l, rights, generation, &q, by)?;
+                        if let Some(profile) = self.component {
+                            crate::budget::check(profile, g)?;
+                        }
+                        Ok((q.role, g))
                     }) {
-                        Ok(g) => {
+                        Ok((desktop::SHEET, g)) => {
+                            // `desk` has it all now, and gives a window form its
+                            // state and its place.
+                            (s.restore, s.initial) = (None, None);
+                            s.configure(g)?;
+                            let key = desk.sheet_keys(self.id);
+                            if key != s.focused {
+                                s.focused = key;
+                                s.focus(key)?;
+                            }
+                            s.told.asked();
+                            Ok((reply(h, OK), None))
+                        }
+                        Ok((_, g)) => {
                             s.configure(g)?;
                             if s.focused
                                 && !matches!(
@@ -1086,14 +1104,23 @@ impl Client {
             {
                 Err(sumi_proto::UNAVAILABLE)
             } else if h.ordinal == SetShape::OP
-                && desk.focused(s.state.id)
-                && desk.pointer.mode != FREE_POINTER
+                && (desk.is_sheet(s.state.id)
+                    || desk.focused(s.state.id) && desk.pointer.mode != FREE_POINTER)
             {
                 Err(BUSY)
             } else if given.len() > 1 {
                 Err(BAD_MESSAGE)
             } else {
-                s.request(h, msg, given.pop(), seat, l, self.features)
+                let result = s.request(h, msg, given.pop(), seat, l, self.features);
+                // At once: the next message or a drag is answered with the place
+                // in the layer, and that replaces this copy.
+                if std::mem::take(&mut s.shape)
+                    && s.mapped
+                    && let Some(g) = desk.placement_with(self.id, Some(s.state.geometry))
+                {
+                    s.configure(g)?;
+                }
+                result
             };
             let refused = h.ordinal == RegisterBuffer::OP
                 && result
@@ -1411,7 +1438,18 @@ impl Client {
                 s.activity = Some(snapshot);
             }
         }
-        let hidden = !desk.visible(s.state.id);
+        s.told.see(desk.sheet_at(s.state.id));
+        if let Some((position, height)) = s.told.take(clock_get(), s.output.can_input()) {
+            s.event(|b| {
+                desktop::SheetAt {
+                    generation: self.binding.generation,
+                    position,
+                    height,
+                }
+                .encode(b)
+            })?;
+        }
+        let hidden = desk.hides(s.state.id);
         if hidden != s.covered {
             s.reset_edits();
             s.covered = hidden;
@@ -1465,9 +1503,8 @@ impl Client {
                 }
             }
         }
-        let shape = std::mem::take(&mut s.shape).then_some(s.state.geometry);
         if !s.closing && s.mapped {
-            if let Some(g) = desk.placement_with(self.id, shape) {
+            if let Some(g) = desk.placement(self.id) {
                 s.configure(g)?;
             }
             if desk.close_requests.remove(&self.id) {
@@ -1530,7 +1567,11 @@ impl Client {
                     Ok(true) => {
                         let work = s.work.take().unwrap();
                         let p = s.state.pending.unwrap();
-                        if !s.mapped && s.restore.is_none() && self.initial_offset == (0, 0) {
+                        if !s.mapped
+                            && s.restore.is_none()
+                            && self.initial_offset == (0, 0)
+                            && desk.looks_for_place(s.state.id)
+                        {
                             desk.cascade(layout, &mut s.state.geometry);
                         }
                         let image = Image {
@@ -1572,6 +1613,14 @@ impl Client {
                     }
                 }
             }
+        }
+        let ready = s.state.pending.is_some_and(|p| p.phase == Phase::Ready);
+        let waits = s.mapped && ready && desk.sheet_closed(s.state.id);
+        let now = clock_get();
+        if s.unseen.over(waits, now)
+            && let Some(done) = s.state.taken(now)
+        {
+            s.event(|b| done.encode(b))?;
         }
         s.flush()
     }

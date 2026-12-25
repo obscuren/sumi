@@ -463,6 +463,27 @@ mod application {
         assert!(s.drawable());
     }
     #[test]
+    fn a_picture_that_no_frame_shows_ends_when_it_was_taken() {
+        let mut s = surface();
+        assert_eq!(s.taken(5), None);
+        s.accept(&commit(1), 1, |_| Ok(())).unwrap();
+        // Not while it is read, and not once a frame has it.
+        assert_eq!(s.taken(5), None);
+        s.release().unwrap();
+        assert!(s.pending.is_some());
+        let done = FrameDone {
+            commit: 1,
+            time_ns: 5,
+        };
+        assert_eq!(s.taken(5), Some(done));
+        assert!(s.pending.is_none());
+        s.accept(&commit(2), 1, |_| Ok(())).unwrap();
+        s.release().unwrap();
+        assert!(s.submitted(9, 1));
+        assert_eq!(s.taken(6), None);
+        assert_eq!(s.done(&shown(9)).unwrap().commit, 2);
+    }
+    #[test]
     fn neighbour_presents_during_resize_pressure_and_all_copy_credits_return() {
         use crate::budget::{Copies, Limits};
 

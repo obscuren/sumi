@@ -1,0 +1,174 @@
+//! A program with the place of the sheet. The harness grants the place, and
+//! reads where the other windows are through the same public requests.
+use sumi_proto::{
+    BAD_MESSAGE, Status, UNAVAILABLE, from_error,
+    window::{
+        KEY,
+        desktop::{
+            BACKGROUND, GEOMETRY, LIST, OVERLAY, PANEL,
+            sheet::{CLOSED, CONVERSATION, RUNNER, WINDOW},
+        },
+    },
+};
+use sumi_rt::{Handle, channel_write, deadline_after};
+use sumi_window::{Event, Window};
+use windowtest::places::{Place, wrong};
+type Result<T> = std::result::Result<T, Status>;
+/// The size as a window.
+const SIZE: (u32, u32) = (480, 300);
+const LOW: u32 = 60;
+const HIGH: u32 = 240;
+const ROUNDS: usize = 10;
+/// xtask looks for this colour, see xtask/src/desktop/sheet.rs.
+const COLOUR: u32 = 0x3b5b8c;
+
+struct Study {
+    w: Window,
+    /// What `windowd` told last: position and height.
+    at: Option<(u32, u32)>,
+    size: (u32, u32),
+    serial: u64,
+    /// The size of the picture on its way, and of the last one that is over.
+    sent: Option<(u32, u32)>,
+    done: (u32, u32),
+    places: Option<Vec<Place>>,
+    key: bool,
+}
+impl Study {
+    fn draw(&mut self) -> Result<()> {
+        if self.serial == 0 || self.sent.is_some() || self.done == self.size {
+            return Ok(());
+        }
+        if self.w.prepare_single(self.serial)?
+            && let Some(mut frame) = self.w.frame()
+        {
+            frame.pixels().fill(COLOUR);
+            if frame.offer()?.is_some() {
+                self.sent = Some(self.size);
+            }
+        }
+        Ok(())
+    }
+    /// Lives as a program does, until this is so.
+    fn until(&mut self, so: impl Fn(&Self) -> bool) -> Result<()> {
+        loop {
+            self.draw()?;
+            if so(self) {
+                return Ok(());
+            }
+            // A picture that found no memory is tried again.
+            let Some(event) = self.w.wait_until(deadline_after(100_000_000))? else {
+                continue;
+            };
+            match event {
+                Event::Configure(c) => (self.size, self.serial) = ((c.width, c.height), c.serial),
+                Event::Sheet { position, height } => self.at = Some((position, height)),
+                Event::FrameDone(_) => self.done = self.sent.take().ok_or(BAD_MESSAGE)?,
+                Event::Discarded(_) => self.sent = None,
+                Event::Windows(v) => {
+                    let place = |i: &sumi_proto::window::desktop::Item| {
+                        [i.id, i.x.into(), i.y.into(), i.w.into(), i.h.into()]
+                    };
+                    let mut all: Vec<_> = v.items.iter().map(place).collect();
+                    all.sort();
+                    self.places = Some(all);
+                }
+                Event::Input(i) => {
+                    self.key |= i.events.iter().any(|e| (e.kind, e.value) == (KEY, 1))
+                }
+                Event::Close => return Err(BAD_MESSAGE),
+                _ => (),
+            }
+        }
+    }
+    fn go(&mut self, position: u32, height: u32) -> Result<()> {
+        self.at = None;
+        self.w.sheet(position, height)?;
+        self.until(|s| s.at.is_some())?;
+        let open = matches!(position, RUNNER | CONVERSATION);
+        if self.at != Some((position, if open { height } else { 0 })) {
+            return Err(BAD_MESSAGE);
+        }
+        // `Configure` comes a little later, and then its picture.
+        if open {
+            self.until(|s| s.size.1 == height && s.done == s.size)?;
+        }
+        Ok(())
+    }
+    fn places(&mut self) -> Result<Vec<Place>> {
+        self.places = None;
+        self.w.observe(LIST, GEOMETRY, 0, 0)?;
+        self.until(|s| s.places.is_some())?;
+        // Its own window is not one of the others.
+        let own = self.w.identity().1;
+        let mut all = self.places.take().ok_or(BAD_MESSAGE)?;
+        all.retain(|p| p[0] != own);
+        Ok(all)
+    }
+    /// Says what is wrong with the other windows, with all places before and now.
+    fn check(&mut self, h: Handle, before: &[Place], open: Option<u32>) -> Result<()> {
+        let now = self.places()?;
+        let Some(what) = wrong(before, &now, open) else {
+            return Ok(());
+        };
+        let say = |text: String| channel_write(h, text.as_bytes(), &[]).map_err(from_error);
+        for (when, places) in [("before", before), ("now", &now)] {
+            for [id, x, y, w, h] in places {
+                say(format!("sheet {when}: window {id} at {x},{y} {w}x{h}"))?;
+            }
+        }
+        say(format!("sheet found that {what}"))?;
+        Err(BAD_MESSAGE)
+    }
+    fn wait_key(&mut self) -> Result<()> {
+        self.key = false;
+        self.until(|s| s.key)
+    }
+}
+pub fn run(end: Handle, h: Handle) -> Result<()> {
+    let report = |text: &str| channel_write(h, text.as_bytes(), &[]).map_err(from_error);
+    let mut s = Study {
+        w: Window::connect(end, "Sheet study", SIZE.0, SIZE.1)?,
+        at: None,
+        size: (0, 0),
+        serial: 0,
+        sent: None,
+        done: (0, 0),
+        places: None,
+        key: false,
+    };
+    // The place gives the sheet and no other role.
+    for role in [BACKGROUND, OVERLAY, PANEL] {
+        if s.w.role(role, 0, 0) != Err(UNAVAILABLE) {
+            return Err(BAD_MESSAGE);
+        }
+    }
+    s.w.sheet(CLOSED, LOW)?;
+    s.until(|s| s.done.1 == LOW && s.at == Some((CLOSED, 0)))?;
+    report("sheet closed, picture taken unseen")?;
+    let before = s.places()?;
+    for _ in 0..ROUNDS {
+        for (position, height) in [(RUNNER, LOW), (CONVERSATION, HIGH)] {
+            s.go(position, height)?;
+            s.check(h, &before, Some(height))?;
+        }
+        s.go(CLOSED, 0)?;
+        s.check(h, &before, None)?;
+    }
+    report(&format!(
+        "sheet moved {ROUNDS} times over {} windows, places as before",
+        before.len()
+    ))?;
+    s.go(CONVERSATION, HIGH)?;
+    report("sheet open for its picture")?;
+    s.wait_key()?;
+    s.go(WINDOW, 0)?;
+    s.until(|s| s.done == SIZE)?;
+    s.check(h, &before, None)?;
+    report("sheet is a window")?;
+    s.wait_key()?;
+    // It ends while it is open, and `windowd` gives the room back.
+    s.go(CONVERSATION, HIGH)?;
+    s.w.destroy()?;
+    report("sheet ended while open")
+}

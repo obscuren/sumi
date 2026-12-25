@@ -704,11 +704,11 @@ impl DesktopBudget {
             // overhead, including in the low-memory graphical profile.
             display: (if virtio { 17_920 } else { 16_384 }) + if graphical { 2560 } else { 0 },
             window: if compact {
-                11_320
+                13_594
             } else if expanded {
                 27_000
             } else {
-                13_570
+                15_844
             },
             clients: if expanded {
                 36_352
@@ -717,13 +717,13 @@ impl DesktopBudget {
             } else {
                 // Bound both scripted images by the larger concurrent
                 // client set: windowtest and appd of the desktop image.
-                4_920 + 3_584
+                7_424 + 3_584
             },
         }
     }
 
     fn compact(self) -> bool {
-        self.window == 11_320
+        self.window == 13_594
     }
 
     /// The frames the caps ask of the root job.
@@ -787,12 +787,12 @@ fn desktop_profile(base: &str, which: Ramdisk, budget: DesktopBudget) -> String 
                 "[service windowd]\nargs = --desktop-capacity",
             )
             .replace(
-                "kernel_bytes:34M frames:13570",
-                &format!("kernel_bytes:94M frames:{}", budget.window),
+                "kernel_bytes:49M frames:15844",
+                &format!("kernel_bytes:109M frames:{}", budget.window),
             )
     } else {
         extra.replace(
-            "frames:13570 processes:1",
+            "frames:15844 processes:1",
             &format!("frames:{} processes:1", budget.window),
         )
     };
@@ -2300,16 +2300,16 @@ mod tests {
                         && memory == Memory::Low;
                     let expanded = graphical && memory == Memory::EightGiB;
                     let cap = if small {
-                        11_320
+                        13_594
                     } else if expanded {
                         27_000
                     } else {
-                        13_570
+                        15_844
                     };
                     assert_eq!(frames("windowd"), cap);
                     assert_eq!(
                         node("windowd").limits.kernel_bytes,
-                        Some(Amount::Exact(if expanded { 94 << 20 } else { 34 << 20 }))
+                        Some(Amount::Exact(if expanded { 109 << 20 } else { 49 << 20 }))
                     );
                     assert_eq!(
                         node("windowd")
@@ -2353,8 +2353,10 @@ mod tests {
                                 0
                             }
                     };
-                    assert_eq!(clients, budget.clients);
-                    if which == Ramdisk::Terminal {
+                    if which != Ramdisk::Terminal {
+                        assert_eq!(clients, budget.clients);
+                    } else {
+                        assert!(clients <= budget.clients);
                         // Measured with one terminal over half of an HD screen. There must
                         // be room for the whole screen.
                         let (measured, half, whole) = (7_000, 1_086, 2_250);
@@ -2369,9 +2371,9 @@ mod tests {
                     assert!(total + 16_384 <= budget.floor());
                     if graphical && memory == Memory::Low {
                         let floor = match (guest, gpu) {
-                            (_, false) => 95_818,
-                            (crate::guest::Guest::X86, true) => 95_104,
-                            (crate::guest::Guest::Arm, true) => 97_354,
+                            (_, false) => 98_092,
+                            (crate::guest::Guest::X86, true) => 97_378,
+                            (crate::guest::Guest::Arm, true) => 99_628,
                         };
                         assert_eq!(budget.floor(), floor);
                     }
@@ -2382,10 +2384,10 @@ mod tests {
                     // has. A cap that grows has to raise its bound here too.
                     if memory == Memory::Low {
                         let bound = match (graphical, guest) {
-                            (true, crate::guest::Guest::Arm) => 98_000,
-                            (true, crate::guest::Guest::X86) => 96_000,
-                            (false, crate::guest::Guest::Arm) => 96_000,
-                            (false, crate::guest::Guest::X86) => 94_000,
+                            (true, crate::guest::Guest::Arm) => 100_000,
+                            (true, crate::guest::Guest::X86) => 99_000,
+                            (false, crate::guest::Guest::Arm) => 99_000,
+                            (false, crate::guest::Guest::X86) => 99_000,
                         };
                         assert!(budget.floor() <= bound);
                     }

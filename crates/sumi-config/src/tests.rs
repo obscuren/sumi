@@ -2191,7 +2191,7 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
             if node.name == "windowtest" {
                 assert_eq!(node.ns, ["/boot", "/test/window-control", "/test/window", "/test/review"]);
                 // Shared launcher ceiling across both application jobs and the controller.
-                assert_eq!(exact(node.limits.frames), 4920);
+                assert_eq!(exact(node.limits.frames), 7424);
                 assert_eq!(exact(node.limits.kernel_bytes), 20 << 20);
             } else if node.name == "appd" && text == TERMINAL_CONFIG {
                 // The system image supplies TCC's headers and runtime.
@@ -2233,9 +2233,9 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                 assert_eq!(node.ns, [path]);
                 assert_eq!(node.parent.as_deref(), Some("init"));
                 assert!(node.grants.is_empty());
-                // Include two seat images, both retained families and copy credits.
-                assert_eq!(exact(node.limits.frames), 13_570);
-                assert_eq!(exact(node.limits.kernel_bytes), 34 << 20);
+                // Include two seat images, both retained families, copy credits and the sheet.
+                assert_eq!(exact(node.limits.frames), 15_844);
+                assert_eq!(exact(node.limits.kernel_bytes), 49 << 20);
                 holders += 1;
             } else {
                 for keep in &node.ns {
@@ -3564,11 +3564,11 @@ fn consoles_fit_the_memory() {
     const SUPERVISOR_FRAMES: u64 = 5 * CONSOLE_FRAMES + 2048;
     const OTHERS_MIN: u64 = 16384;
     // xtask's DesktopBudget::floor for the small scripted profiles without
-    // VirtIO GPU: 32,768 console frames, 4,096 devd, 16,384 dispd, 13,570
-    // windowd, 8,504 for the larger client set (desktop), and 16,384 spare.
+    // VirtIO GPU: 32,768 console frames, 4,096 devd, 16,384 dispd, 15,844
+    // windowd, 11,008 for the larger client set (desktop), and 16,384 spare.
     // It is what the caps ask for, well under what the small machine has.
     // The runner checks the generated profiles and the actual boot's floor.
-    const SCRIPTED_DESKTOP_FRAMES: u64 = 91_706;
+    const SCRIPTED_DESKTOP_FRAMES: u64 = 96_484;
     for (name, text) in [
         ("desktop.conf", DESKTOP_CONFIG),
         ("terminal.conf", TERMINAL_CONFIG),

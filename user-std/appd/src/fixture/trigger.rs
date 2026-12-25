@@ -57,18 +57,31 @@ pub(super) fn exercise(
     let port = own(port_create().map_err(err)?);
     let mut server = Server::new(raw(&port), outgoing).map_err(err)?;
     let mut trigger = Trigger::default();
-    let mut next = || -> Result<(), String> {
+    /// Below the keys of the server.
+    const PANEL: u64 = 1;
+    let mut next = |mut panel: Option<&mut editor::Panel>| -> Result<(), String> {
+        if let Some(panel) = &panel {
+            panel.watch(raw(&port), PANEL)?;
+        }
         while !trigger.start {
             let p = port_wait(raw(&port), WAIT_FOREVER).map_err(err)?;
-            server.dispatch(&p, &mut trigger);
+            match &mut panel {
+                Some(panel) if p.key == PANEL => {
+                    panel.drain()?;
+                    panel.watch(raw(&port), PANEL)?;
+                }
+                _ => server.dispatch(&p, &mut trigger),
+            }
         }
         trigger.start = false;
         Ok(())
     };
     // Only the fixture issuer holds panel admission. Start the regular
     // panel for the gallery and release it before the first consent sheet.
-    next()?;
-    editor::gallery_panel(log, view, parent, &mut next)?;
+    next(None)?;
+    let mut panel = editor::Panel::start(log, view, parent)?;
+    next(Some(&mut panel))?;
+    panel.stop()?;
     let mut nonce = [0; 8];
     sumi_rt::random_get(&mut nonce).map_err(err)?;
     let session = u64::from_le_bytes(nonce).max(1);
@@ -77,7 +90,7 @@ pub(super) fn exercise(
         .enumerate()
     {
         if i != 0 {
-            next()?;
+            next(None)?;
         }
         let q = Review {
             token: Token {
@@ -95,5 +108,5 @@ pub(super) fn exercise(
         require(choice == expected)?;
         let _ = debug_format(log, format_args!("protected review {choice:?}"));
     }
-    next()
+    next(None)
 }

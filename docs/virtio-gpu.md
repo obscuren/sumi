@@ -260,24 +260,27 @@ transfers.
 
 The small image, for 1 GiB, keeps a 16,384-page margin for other jobs,
 all five console slots, both client families and the existing copy credits.
-`windowd` reserves 9,070 pages for service, shell, retained pixels and
-candidate copies, plus its verified seat charge. Kernel memory remains
-34 MiB. Six console images and service overhead fit in 16,384 display
+`windowd` reserves 11,344 pages for service, shell, retained pixels and
+candidate copies, plus its verified seat charge. Of these, 2,274 are for the
+sheet that comes down from the top of the desktop. They are kept whether it
+is there or not. Kernel memory is limited to 49 MiB: 4 MiB for the service
+and 15 MiB each for two windows and the sheet. The root job has 56 MiB on
+this machine. Six console images and service overhead fit in 16,384 display
 pages. The VirtIO profile budgets 17,920 including the padded private
 scanout. Graphical login adds 2,560 display pages for a frozen HD
 dialog backdrop and allocator overhead, at both memory sizes. The
-caps of the small graphical image and the margin add up to 95,104
-frames for x86 VirtIO, 97,354 for ARM VirtIO and 95,818 for a linear
+caps of the small graphical image and the margin add up to 97,378
+frames for x86 VirtIO, 99,628 for ARM VirtIO and 98,092 for a linear
 display. The 1 GiB machine has more than twice that. Its boot must
 expose at least 229,376 root job frames. Pixel loans charge the
 borrower's quota.
 
 | Profile | Maximum windowd pages | 1280×800 slots | 1920×1200 slots |
 | --- | ---: | ---: | ---: |
-| Desktop fixture and terminal, either architecture | 13,570 | 2 | 2 |
+| Desktop fixture and terminal, either architecture | 15,844 | 2 | 2 |
 | Graphical login, either architecture at 8 GiB | 27,000 | 2 | 2 |
-| Graphical login, linear display or ARM VirtIO at 1 GiB | 13,570 | 2 | 2 |
-| Graphical login, x86 VirtIO at 1 GiB | 11,320 | 2 | 1 |
+| Graphical login, linear display or ARM VirtIO at 1 GiB | 15,844 | 2 | 2 |
+| Graphical login, x86 VirtIO at 1 GiB | 13,594 | 2 | 1 |
 
 The last profile keeps one HD image alongside the larger authenticated
 session and private DMA surface. Its generated `compact-seat` setting
@@ -302,8 +305,9 @@ memory for RAM and keeps device windows low. The GPU selection stays
 independent of RAM size.
 
 At 8 GiB the graphical session allows five apps, six roots and six
-transients. The 27,000-page limit covers a 23,230-page HD admission
-floor including both images. Kernel memory has a separate 94 MiB limit.
+transients, and the sheet beside them. The 27,000-page limit covers a
+25,504-page HD admission floor including both images. Kernel memory has a
+separate 109 MiB limit, of the 120 MiB that the root job has there.
 The login job's cap rises by 36,352 frames for desktop clients.
 Its reservation stays at 12,648 frames for the service and five console
 starts. The desktop client job has no frame reservation.

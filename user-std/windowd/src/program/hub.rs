@@ -26,6 +26,8 @@ impl Drop for Barrier {
 use windowd::budget::Limits;
 struct Slot {
     direct: bool,
+    /// The one place of the sheet: no window for the limits, and no component.
+    sheet: bool,
     component: Option<Component>,
     owner: u64,
     #[cfg(feature = "desktop-tests")]
@@ -157,8 +159,10 @@ impl Hub {
         self.retire(i, why);
         self.slots.swap_remove(i);
     }
+    /// The windows. The components and the sheet have places of their own.
     fn normal(&self) -> usize {
-        self.slots.iter().filter(|s| s.component.is_none()).count()
+        let windows = |s: &&Slot| s.component.is_none() && !s.sheet;
+        self.slots.iter().filter(windows).count()
     }
     fn component(
         &mut self,
@@ -224,6 +228,7 @@ impl Hub {
             .map_err(from_error)?;
             self.slots.push(Slot {
                 direct: false,
+                sheet: false,
                 component: Some(profile),
                 owner: conn,
                 binding,
@@ -280,7 +285,8 @@ impl Hub {
                 );
                 self.base()
             }
-            TAKE if !self.slots.iter().any(|s| s.owner == conn) => {
+            TAKE | TAKE_SHEET if !self.slots.iter().any(|s| s.owner == conn) => {
+                let sheet = h.ordinal == TAKE_SHEET;
                 #[cfg(feature = "desktop-tests")]
                 if !matches!(self.mode, windowd::mode::Mode::Idle) {
                     return Err(BUSY);
@@ -299,9 +305,17 @@ impl Hub {
                 let mode = if broker.is_some() {
                     0
                 } else {
-                    self.requested.ok_or(NOT_FOUND)?
+                    let mode = self.requested.ok_or(NOT_FOUND)?;
+                    if sheet != (mode == SHEET) {
+                        return Err(NOT_FOUND);
+                    }
+                    mode
                 };
-                self.limits.admit(self.normal())?;
+                if sheet {
+                    self.limits.sheet(self.slots.iter().any(|s| s.sheet))?;
+                } else {
+                    self.limits.admit(self.normal())?;
+                }
                 self.seq = self
                     .seq
                     .checked_add(1)
@@ -322,10 +336,12 @@ impl Hub {
                 } else {
                     None
                 };
-                #[allow(unused_mut)]
                 let (mut client, end) =
                     Client::reserve(self.port, self.log, reservation, self.pool.clone())
                         .map_err(from_error)?;
+                if sheet {
+                    client.observer.grants = windowd::observe::Grants::scoped(0, true);
+                }
                 #[cfg(feature = "desktop-tests")]
                 if let Some(target) = target {
                     use sumi_proto::{screen::mods, window::desktop::*};
@@ -338,6 +354,13 @@ impl Hub {
                         g.operations = 1 << SET_RECT;
                         g.hotkey = Some((23, mods::SUPER | mods::SHIFT));
                     }
+                }
+                #[cfg(feature = "desktop-tests")]
+                if mode == SHEET {
+                    // It compares the places of the others. A real one has this
+                    // right from its person.
+                    client.observer.grants =
+                        windowd::observe::Grants::scoped(sumi_proto::app::consent::GEOMETRY, true);
                 }
                 #[cfg(feature = "desktop-tests")]
                 if mode == ALPHA {
@@ -357,6 +380,7 @@ impl Hub {
                 }
                 self.slots.push(Slot {
                     direct: false,
+                    sheet,
                     component: None,
                     owner: conn,
                     #[cfg(feature = "desktop-tests")]
@@ -392,13 +416,20 @@ impl Hub {
                 if direct && broker.is_none() {
                     return Err(NOT_FOUND);
                 }
-                self.limits.bind(
-                    self.slots
+                if self.slots.iter().any(|s| s.owner == conn && s.sheet) {
+                    // The program of the sheet has nothing by another's hand.
+                    if direct {
+                        return Err(NOT_FOUND);
+                    }
+                    self.limits
+                        .bind_sheet(self.slots.iter().map(|s| s.binding), b)?;
+                } else {
+                    let live = self
+                        .slots
                         .iter()
-                        .map(|s| (s.binding, s.component.is_some(), s.direct)),
-                    b,
-                    direct,
-                )?;
+                        .map(|s| (s.binding, s.component.is_some() || s.sheet, s.direct));
+                    self.limits.bind(live, b, direct)?;
+                }
                 let s = self
                     .slots
                     .iter_mut()
@@ -610,6 +641,7 @@ impl Hub {
             (0x3a, EARLY),
             (0x3b, HOLD),
             (0x3c, TRANSFER),
+            (0x49, SHEET),
         ]
         .into_iter()
         .find(|&(key, _)| press(key)) else {
@@ -626,12 +658,17 @@ impl Hub {
         if self.occupied()
             && !matches!(
                 mode,
-                LAUNCH | ALPHA | DELEGATE | SLOW | WEDGED | KILL_READ | PET | TILER
+                LAUNCH | ALPHA | DELEGATE | SLOW | WEDGED | KILL_READ | PET | TILER | SHEET
             )
         {
             return;
         }
-        if self.limits.admit(self.normal()).is_err() {
+        let room = if mode == SHEET {
+            self.limits.sheet(self.slots.iter().any(|s| s.sheet))
+        } else {
+            self.limits.admit(self.normal())
+        };
+        if room.is_err() {
             let _ = debug_write(self.log, "application admission full");
             return;
         }
@@ -744,7 +781,11 @@ impl Hub {
     }
     fn measure(&mut self, desk: &Desk) {
         let mut now = Usage::default();
-        for slot in self.slots.iter().filter(|s| s.component.is_none()) {
+        for slot in self
+            .slots
+            .iter()
+            .filter(|s| s.component.is_none() && !s.sheet)
+        {
             now.roots += 1;
             now.handles += 1; // issuer connection
             let Some(root) = &slot.client else { continue };

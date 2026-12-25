@@ -96,6 +96,7 @@ impl Grab {
                             out.actions.push(Action::Focus(focus));
                         }
                         let system = focus
+                            && g.role == 0
                             && e.mods == sumi_proto::screen::mods::SUPER
                             && matches!(e.code, 1 | 2);
                         if system {
@@ -225,8 +226,13 @@ impl Grab {
                                 c.w = shift(r.w, x, px, 160, maxw.min(layout.width - r.x - mx));
                             }
                             if !free && py < outer.y + 12 {
-                                c.h = shift(r.h, py, y, 100, maxh.min(r.y + r.h - least_y));
-                                c.y = r.y + r.h - c.h;
+                                // The lower edge stays, but not under a bar that came
+                                // since the press. The bar leaves 132 pixels and the
+                                // room 205, so there are 100 for the content.
+                                let low = (r.y + r.h).min(end);
+                                let h = low.saturating_sub(r.y);
+                                c.h = shift(h, py, y, 100, maxh.min(low - least_y));
+                                c.y = low - c.h;
                             } else if free || py + 12 >= outer.y + outer.h {
                                 c.h = shift(
                                     r.h,

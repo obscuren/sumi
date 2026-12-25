@@ -157,7 +157,7 @@ fn run() -> Result<(), sumi_proto::Status> {
     )
     .map_err(from_error)?;
     channel_read(report, &mut gate, &mut [], &mut info).map_err(from_error)?;
-    if !(1..=11).contains(&gate[0]) && gate[0] != 13 {
+    if !matches!(gate[0], 1..=11 | 13 | 14) {
         return Err(BAD_MESSAGE);
     }
     channel_write(
@@ -202,6 +202,9 @@ fn run() -> Result<(), sumi_proto::Status> {
     channel_write(report, b"private view verified", &[]).map_err(from_error)?;
     if matches!(gate[0], 10 | 11) {
         return extension::run(basic, report, gate[0] == 10);
+    }
+    if gate[0] == 14 {
+        return sheet::run(basic, report);
     }
     let (w, h) = if gate[0] == 6 { (800, 600) } else { (480, 300) };
     let mut window = if gate[0] == 8 {
@@ -274,6 +277,8 @@ mod application;
 mod extension;
 #[cfg(target_os = "sumi")]
 mod pressure;
+#[cfg(target_os = "sumi")]
+mod sheet;
 #[cfg(target_os = "sumi")]
 fn paint(pixels: &mut [u32], (w, h): (u32, u32), alternate: bool) {
     // Packed little-endian XRGB. The one-pixel client edge makes

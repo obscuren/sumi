@@ -58,6 +58,13 @@ pub enum Event {
     Windows(desktop::Windows),
     Workspace(desktop::Workspace),
     Shortcut(desktop::Shortcut),
+    /// Where the sheet is now, one of `desktop::sheet`, and how high. After
+    /// `Window::sheet`, and when somebody else moved it. Only the newest place
+    /// comes: calls close together get one event between them.
+    Sheet {
+        position: u32,
+        height: u32,
+    },
     Configure(Configure),
     Redraw,
     Released(Released),
@@ -435,6 +442,16 @@ impl Window {
                         return Err(BAD_MESSAGE);
                     }
                     Event::Shortcut(v)
+                }
+                desktop::SheetAt::OP if self.desktop_supported() => {
+                    let v = desktop::SheetAt::decode(msg)?;
+                    if v.generation != self.generation {
+                        return Err(BAD_MESSAGE);
+                    }
+                    Event::Sheet {
+                        position: v.position,
+                        height: v.height,
+                    }
                 }
                 TextInput::OP if self.input_supported() => Event::Text(TextInput::decode(msg)?),
                 Gesture::OP if self.input_supported() => Event::Gesture(Gesture::decode(msg)?),
@@ -879,6 +896,12 @@ impl Window {
             y,
         };
         self.desktop_call(|b| q.encode(b))
+    }
+    /// Moves the sheet to one of `desktop::sheet`, for the program that has its
+    /// place. Any other gets `UNAVAILABLE`. A height of 0 keeps the one it had.
+    /// `Event::Sheet` tells what came of it, as there can be less room.
+    pub fn sheet(&mut self, position: u32, height: u32) -> Result<()> {
+        self.role(desktop::SHEET, position, height)
     }
     /// Results and resynchronisation notices arrive as Event::Windows.
     pub fn observe(&mut self, query: u8, fields: u8, x: u32, y: u32) -> Result<()> {
