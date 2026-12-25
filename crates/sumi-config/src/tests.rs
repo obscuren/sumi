@@ -2112,35 +2112,25 @@ fn kurafsd_is_configured() {
     }
 }
 
-/// The root job's pools under QEMU's 512 MiB (the boot logs `root job: 56 MiB kernel heap,
-/// N frames`; N shrinks as the ramdisk grows: 97031 normal, 96682 services, 96848 consoles,
-/// 96641 login at phase 7d's close; 96224 normal, 96671 services, 96837 consoles, 95832 login
-/// with Fude in the normal and login ramdisks, plan 7e Task 2; 95262 normal, 95738 services,
-/// 95903 consoles, 94862 login with the system tools, plan 7e Task 6; 94978 normal, 95519
-/// services, 95687 consoles, 94334 login with the system image as a second boot module, two
-/// pages so far, phase 7.7 Task 1; 94681 normal, 95456 services, 95625 consoles, 93985 login
-/// with the C library and its start files in the image, 10 732 KiB in the login boot, phase
-/// 7.7 Task 6; with the library's headers too it was 93655, and they are left out until
-/// phase 7.8; 94672 normal, 95454 services, 95621 consoles, 93997 login at phase 7.7's
-/// close; 93518 login with the compiler and the headers, phase 7.8 Task 10; 93565 normal,
-/// 95401 services, 95569 consoles, 92820 login with the static set, `libc.a` and Sumi's static
-/// start file, phase 7.8 Task 11; 92687 normal, 91918 login at the shutdown phase's Task 2,
-/// whose kernel file grew by 784 KB, 199 frames, mostly debug information), rounded down. Since phase 7.8 Task 1 the image costs its size once (the
-/// modules are used in place), so N still falls as files move into it: each task that grows the
-/// image reads the login boot's line again (pre-flight amendment A4), and the login boot
-/// fails if N is under this number (`ROOT_FRAMES_FLOOR` in xtask/src/main.rs, kept equal:
-/// xtask's test `the_root_frames_floor_is_the_configs_number` reads the line below). The
-/// Doom boot (the login image with Doom and a WAD added, never shared) has fewer, 92846 at
-/// phase 7.7's close, and checks no floor: this number is not a bound for that boot.
-/// Since the kernel returns the bootloader's memory once boot is done (invariant M16) the root
-/// job has about 13 000 to 15 000 frames more (the x86 login boot 91918 at the shutdown
-/// phase's Task 2; with the reclaim 109174 on x86 with the VirtIO GPU, 109386 on aarch64, and
-/// the x86 normal boot 109256): raised to 109 000, the login N rounded down. Phase 11's
-/// network card driver, `netd` and smoltcp took the login boot to 108174 on x86 and 108485 on
-/// aarch64 (milestone 2's first guest run): lowered to 108 000. Rebased onto main after phase
-/// 9.11 K1, the login boot read 107830 on x86 and 108146 on aarch64 (main's additions to the
-/// image): lowered to 107 000.
-const ROOT_FRAMES: u64 = 107_000;
+/// The root job's frames on QEMU's 1 GiB machine (the boot logs `root job: 56 MiB kernel heap,
+/// N frames`). The reserves of every configuration are checked against half of this number,
+/// though the desktops' boots can have fewer frames (235 466 in the graphical one on x86), and
+/// the caps of the configurations without a desktop against all of it.
+///
+/// N shrinks as the ramdisk and the system image grow. Measured: 237 029 in the normal boot on
+/// x86, the least of the boots without a desktop or Doom; 238 187 in the login boot there and
+/// 238 559 on aarch64. The number is a round thousand that leaves about a thousand frames under
+/// the least, for the images to grow.
+///
+/// The normal boot and the login boot fail if they have fewer (`ROOT_FRAMES_FLOOR` in
+/// xtask/src/main.rs, kept equal: xtask's test `the_root_frames_floor_is_the_configs_number`
+/// reads the line below). Then find out what took the memory. If an image grew and has to, lower
+/// both numbers in the same way and run the tests of sumi-config and xtask: they say whether the
+/// reserves and the caps still fit. If no image grew, the kernel holds more: do not lower them.
+///
+/// The Doom boot (the login image with Doom and a WAD added, never shared) has a floor of its
+/// own: this number is not a bound for that boot.
+const ROOT_FRAMES: u64 = 236_000;
 const DESKTOP_SYSTEM: &str = include_str!("../../../user/testconf/desktop-system.conf");
 const DESKTOP_TEST_SYSTEM: &str = concat!(
     include_str!("../../../user/testconf/desktop-system.conf"),
@@ -2260,6 +2250,7 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
         assert_eq!(holders, usize::from(live));
     }
 }
+/// The root job's kernel heap: the kernel's 64 MiB less its reserve of 8, whatever the machine.
 const ROOT_KERNEL_BYTES: u64 = 56 << 20;
 
 /// The most of the root's pools the reserves may take together (final review I1): the rest is
@@ -2324,7 +2315,7 @@ fn children_of<'a>(node: &Node, config: &'a Config, drivers: &'a Config) -> Vec<
 }
 
 /// The reserves fit (hardening spec §4.3; replaces the caps that had to sum below the root's
-/// pools). At the root, under QEMU's 512 MiB: `nsd`'s reserve (`nsd_reserve()`, from its
+/// pools). At the root, on QEMU's 1 GiB machine: `nsd`'s reserve (`nsd_reserve()`, from its
 /// budgets), `init`'s, every node's exact reserve, every supervisor's and `grants = job`
 /// node's own leaf, and every driver's reserve, all summed (no nesting assumed), fit the
 /// pools with a margin: at most half the frames and 3/4 of the kernel heap (final review I1). And for every node with an exact cap, its own leaf's reserve and its children's
@@ -2443,14 +2434,14 @@ fn reserves_fit_catches_what_does_not() {
     ));
     // Past the pools.
     assert!(!fits(
-        "[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = reserve_frames:90000\n"
+        "[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = reserve_frames:240000\n"
     ));
     // Within the pools, but past the margin (final review I1).
     assert!(fits(
         "[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = reserve_frames:30000\n"
     ));
     assert!(!fits(
-        "[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = reserve_frames:50000\n"
+        "[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = reserve_frames:130000\n"
     ));
     assert!(!fits(
         "[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = reserve_kernel_bytes:40M\n"
@@ -3572,9 +3563,10 @@ fn consoles_fit_the_memory() {
     const LOG_SCREEN_FRAMES: u64 = 7168;
     const SUPERVISOR_FRAMES: u64 = 5 * CONSOLE_FRAMES + 2048;
     const OTHERS_MIN: u64 = 16384;
-    // xtask's DesktopBudget::floor for the 512 MiB scripted profiles without
+    // xtask's DesktopBudget::floor for the small scripted profiles without
     // VirtIO GPU: 32,768 console frames, 4,096 devd, 16,384 dispd, 13,570
     // windowd, 8,504 for the larger client set (desktop), and 16,384 spare.
+    // It is what the caps ask for, well under what the small machine has.
     // The runner checks the generated profiles and the actual boot's floor.
     const SCRIPTED_DESKTOP_FRAMES: u64 = 91_706;
     for (name, text) in [

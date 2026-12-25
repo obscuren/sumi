@@ -220,7 +220,8 @@ For the Doom checks, configure the local game as described in
 `conf/doom.local.example` with the pinned source present. An isolated checkout can also set
 `SUMI_DOOM_CONF` to an existing configuration file. Without these
 inputs the runner reports a skip. The offline Python report needs a
-saved run with its log and metadata.
+saved run with its log and metadata. The small machine has 1 GiB, so its
+free root pages are not those of the 512 MiB runs above.
 
 ~~~sh
 cargo test -p xtask -p sumi-graphics -p sumi-proto -p sumi-virtio -p sumi-config
@@ -228,7 +229,7 @@ cargo test --manifest-path user-std/Cargo.toml --target-dir target/user-std-host
 cargo test --manifest-path user-std/Cargo.toml --target-dir target/user-std-host -p dispd -p windowd --features desktop-tests --lib
 python3 -B -m unittest discover -s xtask/scripts
 CARGO_BUILD_JOBS=3 cargo test -p xtask --test cargo_sumi external_build_bundle_run -- --ignored --exact
-SUMI_DESKTOP_MEMORY_MIB=512 cargo xtask desktop --headless --large --login --timeout 450 --arch x86_64 --gpu virtio
+SUMI_DESKTOP_MEMORY_MIB=1024 cargo xtask desktop --headless --large --login --timeout 450 --arch x86_64 --gpu virtio
 CARGO_BUILD_JOBS=4 cargo xtask test --all-arch --jobs 1
 SUMI_ARM_ACCEL=tcg cargo xtask ktest sumi_kernel::user::loader::tests::shared_load_out_of_memory_sweep --arch aarch64 --cores 4 --repeat 20
 SUMI_ARM_ACCEL=hvf cargo xtask doom-boot --arch aarch64 --gpu virtio

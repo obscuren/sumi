@@ -1317,6 +1317,8 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "random",
         text: "seeded from RD",
     },
+    // The shipped image has the fewest frames of the boots without a desktop or Doom.
+    ROOT_FRAMES_ENOUGH,
     qemu::Step::Expect {
         tag: "initrd",
         text: " files, ",
@@ -3331,57 +3333,36 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
     )
 }
 
-/// The frames the root job has at least in the login boot (its `root job: 56 MiB kernel heap,
-/// N frames` line): `ROOT_FRAMES` in crates/sumi-config/src/tests.rs, which `reserves_fit`
-/// and `consoles_fit_the_memory` check the configured reserves against. The two are the same
-/// number (`the_root_frames_floor_is_the_configs_number` compares them): when the boot
-/// shows fewer (the ramdisk or the system image grew), lower both to N rounded down to a
-/// thousand and run those two tests again.
+/// The frames the root job has at least in the login boot and in the shipped configuration's
+/// (the `root job: 56 MiB kernel heap, N frames` line): `ROOT_FRAMES` in
+/// crates/sumi-config/src/tests.rs, which `reserves_fit` and `consoles_fit_the_memory` check
+/// the configurations against. The two are the same number
+/// (`the_root_frames_floor_is_the_configs_number` compares them); `ROOT_FRAMES`' comment says
+/// how it is chosen and what to do when a boot shows fewer.
 ///
-/// The login image is the largest of the boots that check this floor, and the shipped
-/// configuration's own boot (normal) has more frames than it (94 672 against 93 997 at
-/// phase 7.7's close; 93 565 against 92 820 at phase 7.8 Task 11, when the static set went
-/// into the image and both numbers went from 93 000 to 92 000; 92 687 against 91 918 at the
-/// shutdown phase's Task 2, whose larger kernel file took the login boot under 92 000, and
-/// both went to 91 000). It is not the largest image a test boots: the Doom boot's is the
-/// login image with Doom and the owner's WAD added, its root job has fewer frames than this
-/// number (91 668 at phase 7.8's close, 332 under 92 000; 92 846 at phase 7.7's close), and
-/// that boot checks no floor. The owner's local build with Doom is the shipped image with
-/// the same files added (about 92 400 frames by arithmetic, above the number by about 400),
-/// but no test boots it: nothing says so if it falls under (the follow-ups, phase 7.8's
-/// measurements). Since the kernel returns the bootloader's memory once boot is done
-/// (invariant M16) every boot's root job has about 13 000 to 15 000 frames more (login 109 174
-/// on x86 with the VirtIO GPU, 109 386 on aarch64), and both numbers went up to 109 000, the
-/// login N rounded down to a thousand as for every move before. Phase 11 (the network card
-/// driver, `netd` and smoltcp in the image) took the login boot to 108 174 on x86 and
-/// 108 485 on aarch64, and both numbers went to 108 000. Rebased onto main after phase 9.11
-/// K1 (2026-12-21), the same boot read 107 830 on x86 and 108 146 on aarch64, both about 340
-/// fewer than the readings above, from main's own additions to the image, and both numbers went to 107 000.
-const ROOT_FRAMES_FLOOR: u64 = 107_000;
+/// The desktops' boots have a floor of their own (`image::desktop_floor`), and so has the Doom
+/// boot ([`DOOM_ROOT_FRAMES_FLOOR`]).
+const ROOT_FRAMES_FLOOR: u64 = 236_000;
+
+/// The step of a boot that checks [`ROOT_FRAMES_FLOOR`]. The kernel logs the line before the
+/// ramdisk's.
+const ROOT_FRAMES_ENOUGH: qemu::Step = qemu::Step::ExpectAtLeast {
+    tag: "job",
+    text: "kernel heap,",
+    min: ROOT_FRAMES_FLOOR,
+    warn: None,
+};
 
 /// The frames the root job has at least in the Doom boot (the login image with Doom and the
 /// owner's WAD added; `doom_boot_script`'s first step after the password check, on the same
 /// `root job: 56 MiB kernel heap, N frames` line as [`ROOT_FRAMES_FLOOR`]'s). It is below that
 /// floor on purpose: the Doom files cost the root about 1 150 frames.
 ///
-/// An estimate until the owner runs `cargo xtask doom-boot` once from a checkout with Doom
-/// (phase 7.6 Task 9 had none, so it could not measure the boot): 91 668 frames at phase 7.8's
-/// close, less the drift the same boots show since (the login boot 92 820 then, 92 379 at this
-/// task, 441 fewer; the normal boot 93 565 then, 93 144 now, 421 fewer), 91 668 - 441 = 91 227,
-/// less a margin of about 600 for what a later change to the images costs: 90 627, rounded down
-/// to 90 600. Not the ktest boots' number (88 073), which are other images. If the owner's
-/// measurement is above or far below this, set the floor to it less the same margin.
-///
-/// Raised with [`ROOT_FRAMES_FLOOR`] when the kernel began returning the bootloader's memory
-/// (invariant M16), by the same arithmetic and still unmeasured: the login boot's 109 174
-/// (x86, VirtIO GPU) less the Doom files' 1 152 (92 820 - 91 668 at phase 7.8's close) less the
-/// 600 margin is 107 422, rounded down to 107 400. The ktest boots now have about 108 000.
-/// Lowered with [`ROOT_FRAMES_FLOOR`] by phase 11 (the network card driver, `netd` and smoltcp
-/// in the image), by the same arithmetic and still unmeasured: the login boot's 108 174 (x86)
-/// less 1 152 less 600 is 106 422, rounded down to 106 400. Lowered again with it after the
-/// rebase onto main (phase 9.11 K1): 107 830 (x86) less 1 152 less 600 is 106 078, rounded
-/// down to 106 000.
-const DOOM_ROOT_FRAMES_FLOOR: u64 = 106_000;
+/// An estimate until the owner runs `cargo xtask doom-boot` from a checkout with Doom: the login
+/// boot's 238 187 frames on x86 (measured), less 1 152 for the Doom files, is 237 035. The floor
+/// leaves 2 035 of them for the images to grow. When the boot shows fewer than the floor, do as
+/// `ROOT_FRAMES`' comment says; this number moves alone.
+const DOOM_ROOT_FRAMES_FLOOR: u64 = 235_000;
 
 /// What `checker` logs once it has read the boot module's installation pin with the strict
 /// reader (KuraFS 6M-1b; user-std/checker): the architecture's name follows.
@@ -3427,12 +3408,7 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     },
     // Phase 7.7 pre-flight amendment A4: the root job has at least the frames the reserves
     // are checked against, so a stale number there fails the suite.
-    qemu::Step::ExpectAtLeast {
-        tag: "job",
-        text: "kernel heap,",
-        min: ROOT_FRAMES_FLOOR,
-        warn: None,
-    },
+    ROOT_FRAMES_ENOUGH,
     qemu::Step::Expect {
         tag: "nsd",
         text: "namespace up",
@@ -15159,6 +15135,24 @@ mod tests {
             "ROOT_FRAMES_FLOOR (xtask/src/main.rs) and ROOT_FRAMES ({})",
             path.display()
         );
+    }
+
+    /// Invariant V5: the shipped configuration's boot and the login boot both fail if the root
+    /// job has fewer frames than the configurations are checked against. A step waits for its
+    /// line after the last one's, so this one has to come where the kernel logs it.
+    #[test]
+    fn the_normal_and_login_boots_check_the_root_frames_floor() {
+        for guest in [guest::Guest::X86, guest::Guest::Arm] {
+            for script in [NORMAL_BOOT, LOGIN_BOOT] {
+                let steps = guest_steps(guest, script);
+                let floor = steps.iter().position(|s| *s == ROOT_FRAMES_ENOUGH);
+                let later = steps.iter().position(|s| match s {
+                    qemu::Step::Expect { tag, .. } => ["initrd", "nsd"].contains(tag),
+                    _ => false,
+                });
+                assert!(floor.unwrap() < later.unwrap());
+            }
+        }
     }
 
     /// Invariant N10 (plan 7d Task 5): no code of the system gates on uid 0. Only `privd`

@@ -216,7 +216,7 @@ mod tests {
     });
 
     ktest!(kept_page_is_never_handed_out, {
-        // QEMU's 512 MiB: the default address (64 MiB) is usable RAM, so the kept report is
+        // QEMU's machines: the default address is usable RAM on both, so the kept report is
         // on, and its page is out of the allocator from the start (reserved, never freed).
         let kept = crate::panic_page::kept_page().expect("the kept report is on under QEMU");
         assert_eq!(kept, crate::panic_page::KEEP_DEFAULT);

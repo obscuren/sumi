@@ -258,34 +258,35 @@ transfers.
 
 ### Memory and compatibility
 
-The 512 MiB image keeps a 16,384-page margin for other jobs, all five
-console slots, both client families and the existing copy credits.
+The small image, for 1 GiB, keeps a 16,384-page margin for other jobs,
+all five console slots, both client families and the existing copy credits.
 `windowd` reserves 9,070 pages for service, shell, retained pixels and
 candidate copies, plus its verified seat charge. Kernel memory remains
 34 MiB. Six console images and service overhead fit in 16,384 display
 pages. The VirtIO profile budgets 17,920 including the padded private
 scanout. Graphical login adds 2,560 display pages for a frozen HD
-dialog backdrop and allocator overhead, at both memory sizes. In the
-512 MiB graphical image the resulting minimum root-frame budget is
-95,104 for x86 VirtIO, 97,354 for ARM VirtIO and 95,818 for a linear
-display. These floors retain the 16,384-page margin. Pixel loans charge
-the borrower's quota.
+dialog backdrop and allocator overhead, at both memory sizes. The
+caps of the small graphical image and the margin add up to 95,104
+frames for x86 VirtIO, 97,354 for ARM VirtIO and 95,818 for a linear
+display. The 1 GiB machine has more than twice that. Its boot must
+expose at least 229,376 root job frames. Pixel loans charge the
+borrower's quota.
 
 | Profile | Maximum windowd pages | 1280×800 slots | 1920×1200 slots |
 | --- | ---: | ---: | ---: |
 | Desktop fixture and terminal, either architecture | 13,570 | 2 | 2 |
 | Graphical login, either architecture at 8 GiB | 27,000 | 2 | 2 |
-| Graphical login, linear display or ARM VirtIO at 512 MiB | 13,570 | 2 | 2 |
-| Graphical login, x86 VirtIO at 512 MiB | 11,320 | 2 | 1 |
+| Graphical login, linear display or ARM VirtIO at 1 GiB | 13,570 | 2 | 2 |
+| Graphical login, x86 VirtIO at 1 GiB | 11,320 | 2 | 1 |
 
-The last profile cannot reserve a second HD image alongside the larger
-authenticated session and private DMA surface. Its generated
-`compact-seat` setting rejects a two-image request above 2,250 pages
-before allocation. The login script checks the negotiated pitch, charge
-and count on both initial boot and remount. An output pitch of 2,048
-pixels never pads the shared desktop images.
+The last profile keeps one HD image alongside the larger authenticated
+session and private DMA surface. Its generated `compact-seat` setting
+rejects a two-image request above 2,250 pages before allocation. The
+login script checks the negotiated pitch, charge and count on both
+initial boot and remount. An output pitch of 2,048 pixels never pads the
+shared desktop images.
 
-The 512 MiB x86 terminal fixture checks a 4,500-page HD seat even
+The small x86 terminal fixture checks a 4,500-page HD seat even
 while two Suzuri jobs are live. Limine keeps the boot ELF resident.
 The fixture uses `llvm-objcopy --strip-debug` on a separate kernel
 copy for the ESP. The full executable stays in the build directory
@@ -293,11 +294,12 @@ for debugging. Other images keep their existing boot files. This
 recovers about 2,300 pages without reducing service reserves.
 
 The desktop defaults to 8 GiB on x86 and ARM. The `desktop` command
-accepts `SUMI_DESKTOP_MEMORY_MIB=512` or `SUMI_DESKTOP_MEMORY_MIB=8192`.
+accepts `SUMI_DESKTOP_MEMORY_MIB=1024` or `SUMI_DESKTOP_MEMORY_MIB=8192`.
 A single selection drives the machine size, generated service limits,
-image validation and boot checks. The 8 GiB boot must expose at least
-7 GiB of root job frames. ARM uses high memory for RAM and keeps device
-windows low. The GPU selection stays independent of RAM size.
+image validation and boot checks. Each boot must expose at least seven
+eighths of its machine as root job frames, 7 GiB at 8 GiB. ARM uses high
+memory for RAM and keeps device windows low. The GPU selection stays
+independent of RAM size.
 
 At 8 GiB the graphical session allows five apps, six roots and six
 transients. The 27,000-page limit covers a 23,230-page HD admission
@@ -450,7 +452,7 @@ cargo xtask gpu-check --arch aarch64 --gpu virtio
 SUMI_ARM_ACCEL=hvf cargo xtask gpu-check --arch aarch64 --gpu virtio --large
 cargo xtask desktop --arch x86_64 --gpu virtio --headless --login --timeout 260
 cargo xtask desktop --arch x86_64 --gpu virtio --headless --login --large --timeout 450
-SUMI_DESKTOP_MEMORY_MIB=512 cargo xtask desktop --arch x86_64 --gpu virtio --headless --login --large --timeout 335
+SUMI_DESKTOP_MEMORY_MIB=1024 cargo xtask desktop --arch x86_64 --gpu virtio --headless --login --large --timeout 335
 SUMI_ARM_ACCEL=hvf cargo xtask desktop --arch aarch64 --gpu virtio --headless --login --large --timeout 335
 cargo xtask desktop --arch aarch64 --gpu virtio --headless --timeout 260
 cargo xtask desktop --arch aarch64 --gpu virtio --headless --faults --timeout 260

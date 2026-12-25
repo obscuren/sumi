@@ -726,10 +726,11 @@ impl DesktopBudget {
         self.window == 11_320
     }
 
+    /// The frames the caps ask of the root job.
     fn floor(self) -> u64 {
         // Five console slots, log screen, devd and the other jobs' margin.
         let fixed = 5 * 5120 + 7168 + 4096 + 16_384;
-        (fixed + self.display + self.window + self.clients).max(91_008)
+        fixed + self.display + self.window + self.clients
     }
 }
 
@@ -2239,6 +2240,15 @@ mod tests {
         for memory in [Memory::Low, Memory::EightGiB] {
             check_desktop_caps(memory);
         }
+        // The boots ask for the machine's least frames, which are more than the caps' sum.
+        for guest in [crate::guest::Guest::X86, crate::guest::Guest::Arm] {
+            for graphical in [false, true] {
+                assert_eq!(
+                    desktop_floor(graphical, guest),
+                    Memory::Low.minimum_frames()
+                );
+            }
+        }
     }
 
     fn check_desktop_caps(memory: crate::desktop_memory::Memory) {
@@ -2365,26 +2375,20 @@ mod tests {
                         };
                         assert_eq!(budget.floor(), floor);
                     }
-                    // Bootloader memory reclamation leaves room for the
-                    // graphical backdrop within these low-memory bounds.
-                    // The guest boot checks that the actual root has at
-                    // least the selected profile's floor.
-                    assert!(
-                        budget.floor()
-                            <= if memory == Memory::EightGiB {
-                                7 * 1024 * 1024 * 1024 / 4096
-                            } else if graphical {
-                                if guest == crate::guest::Guest::Arm {
-                                    98_000
-                                } else {
-                                    96_000
-                                }
-                            } else if guest == crate::guest::Guest::Arm {
-                                96_000
-                            } else {
-                                94_000
-                            }
-                    );
+                    // The guest boot checks that the root job has at least
+                    // these frames, so the caps fit the machine.
+                    assert!(budget.floor() <= memory.minimum_frames());
+                    // The small desktop may take much less than its machine
+                    // has. A cap that grows has to raise its bound here too.
+                    if memory == Memory::Low {
+                        let bound = match (graphical, guest) {
+                            (true, crate::guest::Guest::Arm) => 98_000,
+                            (true, crate::guest::Guest::X86) => 96_000,
+                            (false, crate::guest::Guest::Arm) => 96_000,
+                            (false, crate::guest::Guest::X86) => 94_000,
+                        };
+                        assert!(budget.floor() <= bound);
+                    }
                 }
             }
         }

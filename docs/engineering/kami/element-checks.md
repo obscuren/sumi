@@ -84,7 +84,7 @@ slower the guest: in the [observations](#observations) the large screen needed 1
 cargo xtask --arch x86_64 elements-check
 ```
 
-The guest gets 8 GiB (`SUMI_DESKTOP_MEMORY_MIB=512` gives it less). The command prints the
+The guest gets 8 GiB (`SUMI_DESKTOP_MEMORY_MIB=1024` gives it 1 GiB). The command prints the
 directory of the pictures, and `xtask: elements-check: the small screen passed`, then
 the same for the large one.
 

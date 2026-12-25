@@ -66,9 +66,15 @@ fn each_boot_requires_selected_memory_and_display_path() {
     let mut fallback = lines.to_vec();
     fallback.insert(3, " 0.35 dispd using boot display");
     assert!(replay(&high, &[], &fallback).is_err());
-    let low = [" 0.1 job root job: 16 MiB kernel heap, 100000 frames"];
+    let low = [" 0.1 job root job: 56 MiB kernel heap, 235466 frames"];
     assert_eq!(
         replay(&boot_checks(Memory::Low, false), &[], &low),
+        Ok(true)
+    );
+    // Half of the machine is not enough.
+    let half = [" 0.1 job root job: 56 MiB kernel heap, 107123 frames"];
+    assert_ne!(
+        replay(&boot_checks(Memory::Low, false), &[], &half),
         Ok(true)
     );
     assert_ne!(replay(&high, &[], &low), Ok(true));

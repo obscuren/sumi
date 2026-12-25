@@ -613,7 +613,7 @@ open Suzuri
 The 8 GiB graphical login profile admits five ordinary applications
 alongside the shell. Its window budget allows six roots in total. The
 small fixture keeps two families. Use
-`SUMI_DESKTOP_MEMORY_MIB=512 cargo xtask desktop --login --headless`
+`SUMI_DESKTOP_MEMORY_MIB=1024 cargo xtask desktop --login --headless`
 to select the small profile. The last Fude command opens a second
 terminal. Type `exit` there to return
 to the first one. To compile and run a standalone graphical executable,

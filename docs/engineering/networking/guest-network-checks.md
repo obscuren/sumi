@@ -538,7 +538,7 @@ four checks passed, and so did every boot but `graphical-hd`
   8443. It refused 8444 to 8447, each with its own message, and removed the page that
   8448 cut short. Without `--ca-cert` it did not trust 8443. `tlsfake` logged the
   alert of the table above for each. `net sockets -a` listed all six ports. The root job
-  had 107,127 frames on x86, where the boot fails below 107,000, and 107,501 on aarch64.
+  had 107,127 frames on x86 and 107,501 on aarch64, on machines with 512 MiB.
 - **`fude-net`** (aarch64 125.4 s, x86 116.7 s). 8 MiB came whole over `https`, twice. An
   authority was added with `sudo tee` and the page came, also under `only net`.
   Then it was blocked, and the page was refused, also with `--ca-cert` and under

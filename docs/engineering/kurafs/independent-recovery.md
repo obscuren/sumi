@@ -107,8 +107,9 @@ to reproduce the procedures through Stage 7E. The earlier 7B–7D runs
 used the working changes over
 `a5fe897292fd1ae61cf84ea7833d66c99f0ef615` on macOS 27.0.1 arm64,
 rustc 1.98.1 and QEMU 11.1.4. Use TCG, four virtual CPUs, 512 MiB of
-RAM, the supplied firmware and VirtIO storage. For interactive checks
-use the graphical test profile, a VirtIO display and no network.
+RAM as `xtask` sets it at that revision, the supplied firmware and
+VirtIO storage. For interactive checks use the graphical test profile,
+a VirtIO display and no network.
 Unless specified otherwise start each case with a fresh 128 MiB
 disposable boot image. Never attach a run disk or supply owner credentials.
 

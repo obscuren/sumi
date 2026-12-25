@@ -74,7 +74,7 @@ Two tasks at the same time work in two worktrees under `.worktrees/`: a half-don
 
 `Limits::desktop()` in `user-std/windowd/src/budget.rs` allows 5 apps, 6 windows, 3 windows per process and 27,000 pages. Suzuri, the test app and Kokoro
 are 3 apps with 3 windows, so they fit, with room for Edit. Three maximised windows with two buffers each at 1920×1200 take about 13,500 pages.
-That profile needs the 8 GiB memory choice (`xtask/src/desktop_memory.rs`). With 512 MiB the small profile holds, 2 apps and
+That profile needs the 8 GiB memory choice (`xtask/src/desktop_memory.rs`). With 1 GiB the small profile holds, 2 apps and
 2 windows: Suzuri with the test app leaves no place for Kokoro. The guest checks therefore run with 8 GiB. Nobody raises a limit in this round.
 
 ## Global constraints
@@ -764,7 +764,7 @@ The profile `[profile.release.package.kokoro]` is `opt-level = "s"`, `codegen-un
 
 - [ ] **Step 1: failing host tests.** `kokoro_is_sealed_in_the_graphical_image_only`, `kokoro_takes_at_most_6_mib_of_pages`, `the_shipped_kokoro_has_no_guest_check`, `llmfake_probe_and_signal_are_in_no_shipped_image`; llmfake: `words_after_the_users_line_are_found`, `each_question_is_kept_in_a_file_of_its_own`.
 - [ ] **Step 2:** run them (`cargo test -p xtask` with the names, `cargo test --manifest-path user-std/Cargo.toml -p llmfake`); FAIL. **Step 3: implement.** Record the boot module's size before and after.
-- [ ] **Step 4:** PASS. When QEMU is free: one 512 MiB walk, `SUMI_DESKTOP_MEMORY_MIB=512 cargo xtask desktop --headless --login --large`; at least 91,008 frames must be free (`Memory::minimum_frames`), and Kokoro opens. Not enough: stop and report. **Step 5: commit** `kokoro: in the image`.
+- [ ] **Step 4:** PASS. When QEMU is free: one 1 GiB walk, `SUMI_DESKTOP_MEMORY_MIB=1024 cargo xtask desktop --headless --login --large`; at least 229,376 frames must be free (`Memory::minimum_frames`), and Kokoro opens. Not enough: stop and report. **Step 5: commit** `kokoro: in the image`.
 
 ### Task 26: Kokoro's checks in a guest
 

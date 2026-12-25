@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Memory {
+    /// 1 GiB, the machine of every boot that selects no size.
     #[default]
     Low,
     EightGiB,
@@ -28,24 +29,26 @@ impl Memory {
     fn parse(_guest: Guest, choice: Option<&std::ffi::OsStr>) -> Result<Self, String> {
         match choice {
             None => Ok(Self::EightGiB),
-            Some(v) if v == "512" => Ok(Self::Low),
+            Some(v) if v == "1024" => Ok(Self::Low),
             Some(v) if v == "8192" => Ok(Self::EightGiB),
             Some(v) => Err(format!(
-                "invalid SUMI_DESKTOP_MEMORY_MIB {v:?}, expected 512 or 8192"
+                "invalid SUMI_DESKTOP_MEMORY_MIB {v:?}, expected 1024 or 8192"
             )),
         }
     }
 
+    /// The frames the root job has at least, whatever the image: seven eighths
+    /// of the machine. The kernel, its heap and the image take the rest.
     pub(crate) fn minimum_frames(self) -> u64 {
         match self {
-            Self::Low => 91_008,
+            Self::Low => 7 * 128 * 256,
             Self::EightGiB => 7 * 1024 * 256,
         }
     }
 
     pub(crate) fn qemu(self) -> &'static str {
         match self {
-            Self::Low => "512M",
+            Self::Low => "1G",
             Self::EightGiB => "8G",
         }
     }
@@ -60,9 +63,11 @@ mod tests {
         let size =
             |guest, value: &str| Memory::parse(guest, Some(value.as_ref())).map(Memory::qemu);
         for guest in [Guest::X86, Guest::Arm] {
-            assert_eq!(size(guest, "512").unwrap(), "512M");
-            assert!(size(guest, "").is_err());
-            assert!(size(guest, "8193").is_err());
+            assert_eq!(size(guest, "1024").unwrap(), "1G");
+            for refused in ["", "512", "1023", "8193"] {
+                let error = size(guest, refused).unwrap_err();
+                assert!(error.contains("expected 1024 or 8192"), "{error}");
+            }
         }
         assert_eq!(size(Guest::X86, "8192").unwrap(), "8G");
         assert_eq!(size(Guest::Arm, "8192").unwrap(), "8G");
@@ -70,5 +75,16 @@ mod tests {
             assert_eq!(Memory::parse(guest, None).unwrap(), Memory::EightGiB);
         }
         assert_eq!(selected(), Memory::Low);
+    }
+
+    /// A floor is of use only if a machine that lacks an eighth of its memory is under it.
+    #[test]
+    fn the_least_frames_follow_the_machine() {
+        for (memory, frames) in [(Memory::Low, 262_144), (Memory::EightGiB, 2_097_152)] {
+            assert_eq!(memory.minimum_frames(), frames / 8 * 7);
+        }
+        // The boots without a desktop have more frames, so their floors are higher.
+        let low = Memory::Low.minimum_frames();
+        assert!(crate::ROOT_FRAMES_FLOOR > low && crate::DOOM_ROOT_FRAMES_FLOOR > low);
     }
 }

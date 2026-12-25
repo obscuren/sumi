@@ -177,10 +177,8 @@ strip = "symbols"
 
 # The tools (plan 7e Task 5) go into every ramdisk, whose pages the machine holds for good, so
 # they are built small: without symbols, optimised for size, as one unit each (2.3 MB for the
-# sixteen rather than 3.6 MB). The login boot's 512 MiB machine has little more than `ramfsd`'s
-# quarter for `filler` left over: 3.6 MB more ramdisk made `filler` stop at the machine's end
-# rather than its quota, and `stdfs after` find no room. Task 6's tools did so again: the login
-# boot now runs `ramfsd` with a smaller cap (ruling T6-NC1), and `ramfsd` logs the room left.
+# sixteen rather than 3.6 MB). What the ramdisk holds is missing from the root job's frames
+# (`ROOT_FRAMES` in crates/sumi-config/src/tests.rs).
 [profile.release.package.tools]
 opt-level = "z"
 strip = "symbols"

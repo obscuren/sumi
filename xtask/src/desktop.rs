@@ -240,7 +240,7 @@ pub(super) fn check(
         ExpectAtLeast {
             tag: "job",
             text: "kernel heap,",
-            // Same conservative 512 MiB image floor as consoles_fit_the_memory.
+            // The caps in the configuration are checked against this floor too.
             min: image::desktop_floor(false, image.guest),
             warn: None,
         },
