@@ -12,6 +12,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi = { path = "../sumi" }
 sumi-ui = { path = "../sumi-ui" }
+sumi-exchange = { path = "../sumi-exchange" }
 sumi-window = { path = "../sumi-window" }
 sumi-gfx = { path = "../sumi-gfx" }
 

@@ -127,14 +127,19 @@ the log. Switch back to F6 to continue.
 | Minimise | Super+M or the line button in the title bar |
 | Window menu | Right-click the title bar or press Super+Esc. Use the arrows and Enter or click a row. Escape cancels. |
 | Move to the next workspace | Window menu, then W. The last workspace wraps to the first. |
-| Close a window | Super+Esc then C |
-| Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. |
-| Copy or paste a terminal selection | Super+C or Super+V. What you type right after a copy or a paste waits until the desktop has answered, Ctrl+C too. It waits at most 2 seconds for each copy or paste, so about 4 seconds after several quick pastes, and not for more than 64 keys. If the text of a paste is not there by then, it is left out and what you typed goes on without it. |
+| Close a window | Super+Esc then C. What you type once it is gone waits for the window behind it. If that window takes longer than 2 seconds after C or you type more than 64 keys, all of it is lost. What you type before that goes to the window that is closing, and what follows can be lost. If the program asks a question first, or you close the window with the mouse, wait until you see the window behind it before you type. |
+| Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. What you type once it is gone waits for the window behind it, as after a close. What you type before that can be lost. |
+| Select text in a terminal | Drag with the mouse. The selection stays with its text while a program goes on printing, also when you scroll. It ends when that text changes or is gone, when you type or paste, when you go to another window and when the window gets another number of rows or columns. A text of more than 32 KiB cannot be copied. |
+| Copy or paste a terminal selection | Super+C or Super+V. What you type right after a copy or a paste waits until the desktop has answered, Ctrl+C too. It waits at most until 2 seconds after the copy or paste, and not for more than 64 keys. If the text of a paste is not there by then, it is left out together with everything you typed after it, Ctrl+C too, so that Enter does not run a line without its text. Only Super+C still copies what is selected. **After a paste that did not work, wait half a second before you type on.** Until you have paused that long, what you type is left out too, Ctrl+C too, and so is a key that you still hold down. If you only want to stop, press Ctrl+C again and again until it works. If nothing you type appears, go to another window for a second and come back. A new Super+V works at once. |
 | Interrupt a command | Ctrl+C |
 | Reclaim the terminal from a pixel borrower | Super+Backspace |
 | Link a text console to this desktop | Ctrl+Alt+G, then 1 through 5. Choose 0 to revoke or Escape to cancel. |
 | Lock the desktop | Sumi → Lock or Ctrl+Alt+L |
 | End the desktop session | Sumi → Log out or Ctrl+Alt+Q, then Enter. Escape cancels. |
+
+If a paste fails in another app, such as Edit, you can go on typing at once.
+But Return, buttons and most shortcuts do nothing until half a second after the
+window has shown that the text is missing. So nothing is sent without it.
 
 If a window grows and there is not enough memory for the bigger picture,
 it keeps the old picture, with an empty area beside it. The program goes
@@ -263,15 +268,16 @@ bullet per grapheme. Resolve the key with `Scene::id` and pass the
 resulting control ID to `Scene::take_secret` to take the value and clear
 the field. Keep the returned value out of logs and clipboard data.
 
-Put what may not fit in a `Scroll`, or rows of text in a `FileTree`. `Split::at`
+Put what may not fit in a `Scroll`, or rows of text in a `FileTree`. A `Text`
+is always one line. A `Paragraph` wraps, so it is for a longer text. `Split::at`
 keeps the place of a divider in your app. See
 [Scroll, and show thousands of elements](developers/kami/long-windows.md).
 For rows with columns, sorting or several selected rows use a `Table`, with a
 `StatusBar` below it. See [Show rows in a table](developers/kami/table.md).
 
 A field takes every text that your app gives it. It shows `�` for control
-characters. Of more than 4096 bytes it shows the beginning and is
-read-only. See
+characters. Of a text that takes more than 4096 bytes as it is drawn it
+shows the beginning and is read-only. See
 [Limits that remain](developers/kami/long-windows.md#limits-that-remain).
 
 Put a question in a `Dialog`. As long as it is in the window, nothing
@@ -288,7 +294,7 @@ description of the window. Add what they cannot know with `.describe(...)`,
 `.required(true)`, `.busy(true)`, `.thing(...)` and, for a `Drawing`,
 `.shows(...)`. On the root view, `.subject(...)` says what is selected and
 `.open_thing(...)` what is open. Keep a part to the app with `.private()`.
-Nothing on the desktop reads a description yet. See
+A Kami app can answer when it is asked, but nothing on the desktop asks yet. See
 [Describe your window](developers/kami/describing-your-window.md).
 
 Field values use JetBrains Mono. Labels use IBM Plex Sans. The simple
@@ -337,8 +343,10 @@ one that the app was started to open.
 
 ### Exchange text between primary windows
 
-Super+C, Super+X and Super+V use the desktop clipboard. For a custom
-drawing, use `View::on_clipboard` and `View::on_text_checked`. To offer
+Super+C, Super+X and Super+V use the desktop clipboard. What somebody
+types right after them waits for the desktop's answer, and you need
+[no code for that](developers/kami/clicks-and-keys.md#copy-cut-and-paste).
+For a custom drawing, use `View::on_clipboard` and `View::on_text_checked`. To offer
 opaque bytes with a plain fallback, use `View::on_rich_clipboard` and
 `kami::ClipboardSelection::rich`. Accept rich data explicitly with
 `View::on_rich_paste`. Validate the entire untrusted payload before
@@ -727,6 +735,13 @@ most once for a launch. In them, `launch 7` is the number of the launch.
 | `launch 7 waits for the seat with its first picture` | The program is ready while another console is in front. |
 | `retired launch 7 (closed its window)` | The program is gone from the desktop. The reason is in brackets, such as `connection closed`, `read no messages` or `no memory for its messages`. |
 
+When an app asks for the clipboard after a copy, a cut or a paste, `windowd` writes
+what became of that press, such as `clipboard: paste allowed 12 ms after its press`
+or `clipboard: paste refused, its press does not count any more`. The line names no
+program and no text. If a paste brings nothing, this can tell why. But a paste that
+was allowed can still bring nothing, for example if the clipboard is empty, and one
+that the app never asked for has no line.
+
 ## Repeat the checks
 
 The scripted `--login --headless` and `cargo xtask test` graphical boots
@@ -735,7 +750,8 @@ They use separate disks and never load `conf/accounts.local`.
 
 | Command | Scope |
 |---|---|
-| `cargo xtask applications-check --arch aarch64` | Eight boots at 8 GiB covering installation, exchange, consent, two accounts, catalogue overflow, replacement, policy write failure, a window that gets no memory for a bigger picture, and logout under a desktop volume quota. Repeat with `x86_64` |
+| `cargo xtask applications-check --arch aarch64` | Eight boots at 8 GiB covering installation, exchange, consent, two accounts, catalogue overflow, replacement, policy write failure, a window that gets no memory for a bigger picture (the test app `Full`), and logout under a desktop volume quota. Repeat with `x86_64` |
+| `cargo xtask elements-check` | Print Shop, a test app of Kami, used by keys alone and by mouse alone at 1280x800 and 1920x1200. [How it works and what it shows](engineering/kami/element-checks.md) |
 | `cargo xtask open-check --arch aarch64` | Two boots of one disposable disk. They type the commands of [the install guide](users/applications/install-apps.md) that install and replace an app, for everybody and for the user alone, and the one that removes it for everybody. They also cover `open` with a choice between two apps, an older home, what `open`, `tell` and `security` refuse, and a lock during a permission question. Repeat with `x86_64` |
 | `cargo xtask desktop --login --headless` | Authentication, real shell, two users, five text logins, console link, reboot and restore |
 | `cargo xtask desktop --terminal --headless` | Terminal internals, shell jobs, borrowing, C and Rust lifecycle traces |

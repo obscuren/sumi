@@ -273,6 +273,93 @@ fn five_thousand_elements_open_scroll_and_take_typing() -> kami::Result<()> {
     }
     Ok(())
 }
+/// As in a window of the assistant: a question that is typed, and an answer that comes in pieces.
+#[test]
+fn an_answer_that_grows_costs_only_its_end() -> kami::Result<()> {
+    for between in ["", "\n"] {
+        let line = |n| format!("Sentence {n} of this answer is longer than the window. {between}");
+        let answer = State::new((0..2_000).map(line).collect::<String>());
+        let (shown, question) = (answer.clone(), State::new(String::new()));
+        let mut scene = Scene::new(move |_| {
+            Column::new((
+                Scroll::new(Paragraph::new(shown.get()).key(1)).key(2),
+                TextEditor::new(question.binding()).autofocus(true),
+            ))
+        });
+        let (first, work) = show(&mut scene, 1)?;
+        assert!(work.measured > 2_000, "{work:?}");
+        scene.edit(Edit::Insert("a"))?;
+        let (drawn, work) = show(&mut scene, 1)?;
+        assert_eq!(drawn[..5], first[..5]);
+        assert!(work.measured <= 2, "{work:?}");
+        // The person stays where they read.
+        scene.wheel(100, 50, 21)?;
+        let (drawn, work) = show(&mut scene, 1)?;
+        assert_ne!(drawn[..5], first[..5]);
+        assert_eq!(work.measured, 0);
+        let high = |scene: &Scene| {
+            let end = scene.id(1).unwrap();
+            scene.tree().local_point(end, 0, 0).unwrap().1
+        };
+        let place = high(&scene);
+        for piece in ["And", " more", " of", " it.", "\n", "The end"] {
+            answer.update(|text| text.push_str(piece));
+            let (now, work) = show(&mut scene, 1)?;
+            assert_eq!((&now[..5], high(&scene)), (&drawn[..5], place));
+            assert!((1..=5).contains(&work.measured), "{work:?}");
+        }
+        scene.wheel(100, 50, i32::MAX)?;
+        let (drawn, _) = show(&mut scene, 1)?;
+        assert!(drawn.contains(&"The end".to_owned()), "{drawn:?}");
+    }
+    Ok(())
+}
+/// The same with the end in view all the time. It costs no more, and typing beside it moves nothing.
+#[test]
+fn an_answer_is_read_while_it_grows() -> kami::Result<()> {
+    let line = |n| format!("Sentence {n} of this answer.\n");
+    let answer = State::new((0..2_000).map(line).collect::<String>());
+    let (shown, question) = (answer.clone(), State::new(String::new()));
+    let follows = State::new(true);
+    let wish = follows.clone();
+    let mut scene = Scene::new(move |_| {
+        let area = Scroll::new(Paragraph::new(shown.get()));
+        Column::new((
+            area.follow_end(wish.get()).key(2),
+            TextEditor::new(question.binding()).autofocus(true),
+        ))
+    });
+    let last = |drawn: &[String]| -> usize {
+        let numbers = drawn.iter().filter_map(|line| line.split(' ').nth(1));
+        numbers.filter_map(|n| n.parse().ok()).max().unwrap()
+    };
+    let (drawn, _) = show(&mut scene, 1)?;
+    assert_eq!(last(&drawn), 1_999);
+    let more = |n| answer.update(|text| text.push_str(&line(n)));
+    for n in 2_000..2_020 {
+        more(n);
+        scene.edit(Edit::Insert("a"))?;
+        let (drawn, work) = show(&mut scene, 1)?;
+        assert_eq!(last(&drawn), n);
+        assert!(work.measured <= 6, "{work:?}");
+    }
+    // The person reads what is above, also in the round in which more comes.
+    scene.wheel(100, 50, -2)?;
+    more(2_020);
+    let (above, _) = show(&mut scene, 1)?;
+    assert!(last(&above) < 2_019);
+    more(2_021);
+    let (drawn, _) = show(&mut scene, 1)?;
+    assert_eq!(last(&drawn), last(&above));
+    // Back at the end, and then the app does not want it any more.
+    scene.wheel(100, 50, 9)?;
+    more(2_022);
+    assert_eq!(last(&show(&mut scene, 1)?.0), 2_022);
+    follows.set(false);
+    more(2_023);
+    assert_eq!(last(&show(&mut scene, 1)?.0), 2_022);
+    Ok(())
+}
 /// The person sets the line of a split, not the name of a file.
 #[test]
 fn a_long_row_takes_no_room_from_what_is_beside_its_list() {
@@ -2534,6 +2621,103 @@ mod describing {
             assert_eq!(this(&mut scene), shown, "{number}");
         }
     }
+    #[test]
+    fn a_list_that_moves_into_another_container_was_not_seen_yet() {
+        let place = State::new(1);
+        let now = place.clone();
+        let mut scene = window((300, 200), move || {
+            let ink = || FileTree::new(vec![(1, "Ink".into())], State::new(vec![1]).binding());
+            let half = |n| Column::new(Vec::from_iter((now.get() == n).then(|| ink().key(1))));
+            Row::new((half(1).key(2), half(2).key(3)))
+        });
+        let before = describe(&mut scene);
+        assert!(matches!(before.subject, Subject::Items { .. }));
+        place.set(2);
+        let moved = describe(&mut scene);
+        assert_eq!((moved.revision, moved.subject), (2, Subject::Nothing));
+        show_at(&mut scene, (300, 200), 1).unwrap();
+        let after = describe(&mut scene);
+        assert_eq!(after.revision, 3);
+        let nodes = [&before, &after].map(|s| match &s.subject {
+            Subject::Items { node, items, .. } => (*node, items[0].key),
+            other => panic!("{other:?}"),
+        });
+        assert!(nodes[0].0 != nodes[1].0 && nodes[0].1 == nodes[1].1);
+    }
+    /// What happens in a private part or a password can move a list that nobody saw yet into view.
+    /// Then the list is told, once, and no more than that.
+    #[test]
+    fn what_is_private_can_bring_a_list_into_its_first_picture() {
+        const SIZE: (u32, u32) = (300, 200);
+        let list = || {
+            let rows = vec![(1, "Ink".to_owned())];
+            FileTree::new(rows, State::new(vec![1]).binding()).key(1)
+        };
+        // `change` brings it into view with `true`, and out of view with `false`.
+        let check = |scene: &mut Scene, hidden: &str, change: &dyn Fn(&mut Scene, bool)| {
+            let before = describe(scene);
+            assert_eq!(before.subject, Subject::Nothing);
+            change(scene, true);
+            // Not before a person sees it.
+            let now = describe(scene);
+            assert_eq!(
+                (now.revision, now.subject),
+                (before.revision, Subject::Nothing)
+            );
+            for (at, into) in [true, false, true, true].into_iter().enumerate() {
+                if at > 0 {
+                    change(scene, into)
+                }
+                show_at(scene, SIZE, 1).unwrap();
+                let r = scene.tree().bounds(scene.id(1).unwrap()).unwrap();
+                assert_eq!(r.h > 0, into, "{hidden} {at}");
+                let now = describe(scene);
+                assert_eq!(now.revision, before.revision + 1, "{hidden} {at}");
+                let Subject::Items { items, .. } = &now.subject else {
+                    panic!("{hidden} {at}: {:?}", now.subject)
+                };
+                assert_eq!(items[0].key, 1);
+                assert_eq!(now.nodes.len(), before.nodes.len() + usize::from(into));
+                assert!(!format!("{now:?}").contains(hidden));
+                assert!(!contents(scene).contains(hidden))
+            }
+        };
+
+        let notes = State::new(40);
+        let many = notes.clone();
+        let mut scene = window(SIZE, move || {
+            let notes = (0..many.get()).map(|_| Text::new("margin"));
+            Column::new((Column::new(notes.collect::<Vec<_>>()).private(), list()))
+        });
+        check(&mut scene, "margin", &|_, into| {
+            notes.set(if into { 1 } else { 40 })
+        });
+
+        // The list comes when the person has already scrolled away from the password.
+        let loaded = State::new(false);
+        let there = loaded.clone();
+        let mut scene = window(SIZE, move || {
+            let mut all = vec![Password::new(9, "Portal password").key(2)];
+            all.extend(there.get().then(list));
+            all.extend((0..60).map(|_| Text::new("x")));
+            Scroll::new(all).key(3)
+        });
+        let area = |scene: &mut Scene| {
+            let r = scene.tree().bounds(scene.id(3).unwrap()).unwrap();
+            scene.wheel(r.x + 9, r.y + 9, 9_000).unwrap()
+        };
+        scene.focus(scene.id(2).unwrap()).unwrap();
+        area(&mut scene);
+        loaded.set(true);
+        show_at(&mut scene, SIZE, 1).unwrap();
+        check(&mut scene, "swordfish", &|scene, into| {
+            if into {
+                scene.edit(Edit::Insert("swordfish")).unwrap()
+            } else {
+                area(scene)
+            }
+        });
+    }
     /// The person selected a text and then went to a list where nothing is selected.
     #[test]
     fn a_text_goes_before_the_rows_of_a_list_that_had_no_focus() {
@@ -2552,6 +2736,81 @@ mod describing {
             scene.focus(scene.id(key).unwrap()).unwrap();
             let this = describe(&mut scene).subject;
             assert!(matches!(this, Subject::Text { .. }), "{key}")
+        }
+    }
+    /// Seeing a window is not reading all that is in it.
+    #[test]
+    fn a_field_tells_what_the_person_scrolled_to() {
+        let text = "Ink for order 1042, and glue for the one that comes after it";
+        let note = State::new(text.to_owned());
+        let mut scene = window((160, 100), move || {
+            TextEditor::new(note.binding())
+                .label("Note")
+                .autofocus(true)
+        });
+        // It opens with the caret at the end.
+        for (key, start, end) in [
+            (None, false, true),
+            (Some(kami::keys::HOME), true, false),
+            (Some(kami::keys::END), false, true),
+        ] {
+            if let Some(key) = key {
+                scene.key(key, 0, false)
+            }
+            let s = describe(&mut scene);
+            let field = node(&s, "Note");
+            let said = field.value.as_deref().unwrap();
+            // A sign says that something is missing before it.
+            let given = said.strip_prefix('…');
+            assert_eq!(given.is_none(), start);
+            let given = given.unwrap_or(said);
+            assert!(!given.is_empty());
+            assert_eq!(
+                (text.starts_with(given), text.ends_with(given)),
+                (start, end)
+            );
+            assert_eq!(given.len() as u64 + field.more, text.len() as u64);
+            assert_eq!(s.revision, 1);
+            let line = format!(
+                "field \"Note\": \"{said}\", focused, {} bytes more",
+                field.more
+            );
+            assert!(contents(&mut scene).contains(&line), "{line}");
+        }
+    }
+    /// The same for a text that wraps. No reader is told where the lines end on the screen.
+    #[test]
+    fn a_paragraph_tells_the_lines_that_the_person_scrolled_to() {
+        let text: String = (1040..1080)
+            .map(|n| format!("Order {n} is paid.\n"))
+            .collect();
+        let whole = text.clone();
+        let mut scene = window((200, 100), move || {
+            Scroll::new(Paragraph::new(&*whole).label("Answer")).autofocus(true)
+        });
+        for (key, start, end) in [
+            (kami::keys::HOME, true, false),
+            (kami::keys::DOWN, false, false),
+            (kami::keys::END, false, true),
+        ] {
+            scene.key(key, 0, false);
+            let s = describe(&mut scene);
+            let n = node(&s, "Answer");
+            let said = n.value.as_deref().unwrap();
+            assert!((3..9).contains(&said.lines().count()), "{said}");
+            // A sign stands for the lines above.
+            let given = said.strip_prefix('…');
+            assert_eq!(given.is_none(), start);
+            let given = given.unwrap_or(said);
+            assert_eq!(
+                (text.starts_with(given), text.ends_with(given)),
+                (start, end)
+            );
+            assert_eq!(given.len() as u64 + n.more, text.len() as u64);
+            assert_eq!(s.revision, 1);
+            let said = kami::semantics::quoted(said);
+            let line = format!("text \"Answer\": {said}, {} bytes more", n.more);
+            assert!(contents(&mut scene).contains(&line), "{line}");
         }
     }
     /// The name of a row around choices is the question that they answer.

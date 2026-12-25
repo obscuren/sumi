@@ -272,6 +272,14 @@ impl Publisher {
         }
     }
 }
+/// What is told of a text on one line, and how many bytes are missing. A sign says that some are
+/// missing before it, which their number cannot say.
+fn on_a_line(text: &str, seen: Option<Range<usize>>) -> (Option<String>, u64) {
+    let more = text.len() - seen.as_ref().map_or(0, Range::len);
+    let sign = |seen: &Range<usize>| if seen.start > 0 { "…" } else { "" };
+    let told = seen.map(|seen| sign(&seen).to_owned() + &text[seen]);
+    (told, more as u64)
+}
 /// Every kind says here what it is, so none can be added without.
 fn role(kind: Kind) -> Role {
     match kind {
@@ -279,7 +287,7 @@ fn role(kind: Kind) -> Role {
         Kind::Split(_) => Role::Split,
         Kind::Scroll => Role::Scroll,
         Kind::Dialog => Role::Dialog,
-        Kind::Label | Kind::Status(_) => Role::Text,
+        Kind::Label | Kind::Status(_) | Kind::Paragraph => Role::Text,
         Kind::Button | Kind::MenuItem => Role::Button,
         Kind::Checkbox => Role::Checkbox,
         Kind::Radio => Role::Choice,
@@ -311,6 +319,7 @@ fn given_states(kind: Kind) -> u16 {
         | Kind::Scroll
         | Kind::Dialog
         | Kind::Label
+        | Kind::Paragraph
         | Kind::Button
         | Kind::Menu
         | Kind::StatusBar => state::BUSY,
@@ -392,9 +401,11 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
         let n = &tree.nodes[&id];
         let role = role(n.kind);
         let about = (self.about)(id);
+        let text = n.text.as_deref().unwrap_or_default();
         // An app often keeps an empty text for a message that may come.
-        if matches!(n.kind, Kind::Label | Kind::Status(_))
+        if matches!(n.kind, Kind::Label | Kind::Status(_) | Kind::Paragraph)
             && n.label.is_empty()
+            && text.is_empty()
             && about == About::default()
         {
             return Ok(());
@@ -428,8 +439,8 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
                 return Ok(());
             }
             Kind::Label | Kind::Status(_) => {
-                let (label, more) = shown(&node, &n.label);
-                node.label = label.unwrap_or_default();
+                let (given, more) = on_a_line(&n.label, tree.label_in_view(id));
+                node.label = given.unwrap_or_default();
                 node.more = more;
                 // On screen this is a colour.
                 if let Kind::Status(status) = n.kind {
@@ -442,7 +453,10 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
                 }
             }
             Kind::Field => {
-                (node.value, node.more) = shown(&node, tree.value(id).unwrap_or_default())
+                let whole = tree.value(id).unwrap_or_default();
+                // An empty one that is out of sight is not called empty.
+                let given = tree.value_in_view(id).filter(|_| node.bounds.is_some());
+                (node.value, node.more) = on_a_line(whole, given)
             }
             Kind::Progress => node.value = Some(format!("{}%", n.progress)),
             Kind::Checkbox | Kind::Radio => node.states |= when(n.checked, state::CHECKED),
@@ -484,6 +498,11 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
                     inside.extend(table_rows(n, t, &node))
                 }
             }
+            Kind::Paragraph => {
+                let (given, len) = tree.paragraph_in_view(id).unzip();
+                node.more = (text.len() - len.unwrap_or(0)) as u64;
+                node.value = given
+            }
             Kind::MenuBar
             | Kind::Row
             | Kind::Column
@@ -494,7 +513,8 @@ impl<F: Fn(Id) -> About> Collector<'_, F> {
         }
         node.description = about.description;
         node.thing = about.thing;
-        let value = tree.value(id).or(node.value.as_deref());
+        let value = tree.value(id).or(n.text.as_deref());
+        let value = value.or(node.value.as_deref());
         self.content.node(&node, &n.label, value);
         let number = node.id;
         self.nodes.push(node);
@@ -610,7 +630,10 @@ impl Tree {
     /// selection is shown in a picture, it can become the subject, or be one too many for that, see
     /// [`selected_in`](Self::selected_in).
     ///
-    /// What is out of sight comes after what is on screen, and its texts are only counted.
+    /// What is out of sight comes after what is on screen, and its texts are only counted. Of a field,
+    /// a paragraph and a label of more than 256 bytes that is on screen, the letters or lines out of
+    /// view are only counted too. A sign, `…`, stands for those that are missing before the first
+    /// letter that is given, or on either side in a line of a paragraph. It is not counted.
     pub fn describe(
         &self,
         names: &mut Names,
@@ -682,7 +705,8 @@ impl Tree {
     ///
     /// If that is no list or table, the only one with something selected takes its place, of those
     /// that were shown in a picture since they are in the window. If there are several, only the
-    /// focus can tell which one a person means. One that was never shown is not what they mean. Whether it is in view now does not count, or "this" would change by scrolling.
+    /// focus can tell which one a person means. One that was never shown is not what they mean.
+    /// Whether it is in view now does not count, or "this" would change by scrolling.
     pub fn selected_in(&self, names: &Names) -> Option<Id> {
         let selects = |(id, n): &(&Id, &super::Node)| {
             // Of a private table nothing may be asked, so this comes first.
@@ -720,10 +744,12 @@ impl Tree {
             return (Subject::Nothing, false);
         };
         if let Some(text) = self.selection(id) {
+            // No more than this can be told. The revision counts all of the field.
+            let told = &text[..text.floor_char_boundary(SUBJECT)];
             let subject = Subject::Text {
                 node,
                 total: text.len() as u64,
-                text: text.to_owned(),
+                text: told.to_owned(),
             };
             return (subject, false);
         }
@@ -797,6 +823,8 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod field;
+    mod flow;
     mod table;
     use crate::Node as Widget;
     use sumi_exchange::Peer;

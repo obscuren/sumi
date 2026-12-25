@@ -36,4 +36,8 @@ held constant.
 
 [Check asking with the fake model and a real one](assistant/model-checks.md).
 
+## Kami
+
+[Use each element in a guest, with keys and with the mouse](kami/element-checks.md).
+
 [All Sumi documentation](../README.md)

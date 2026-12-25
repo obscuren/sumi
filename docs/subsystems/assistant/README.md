@@ -1,7 +1,8 @@
 # Kokoro, the assistant
 
 Kokoro is Sumi's assistant. `ask` is its command for the terminal. Today `ask` is all
-there is of Kokoro. Its own window comes in a later round.
+that you can use of Kokoro. The library behind its window, `user-std/kokoro`, decides what
+goes to a model and is there already, but no program uses it yet.
 
 This subsystem holds `ask` and what it needs to put a question to a language model.
 Other programs of this repository can use the same parts. Sumi runs no model of its own. A
@@ -24,7 +25,7 @@ The parts so far are round 1 of the [assistant
 design](../../superpowers/specs/2026-12-23-assistant-design.md). These are planned and
 not built: Kokoro's window, keys for paid services, a model on this computer that
 Sumi brings itself, reading windows, and actions that a person approves. An app can
-already [describe its window](../kami/README.md), but nothing asks for it yet. Apps
+already [describe its window](../kami/README.md) when it is asked, but nothing asks yet. Apps
 opened from the desktop have no access to `/svc/llm`, except the terminal.
 
 ## Reading paths

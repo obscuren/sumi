@@ -1,0 +1,78 @@
+//! What was pressed behind a paste that got no text. The person typed it for a field with the text in
+//! it, so a Return, a shortcut or a click on a button would send the form without that text. These do
+//! nothing until the person has had time (`LOOK_NS`) to see that the text is missing. What is only typed
+//! goes on: it stays in the field, and the person sees it there.
+//!
+//! That time begins with a picture and not with the loss. Nothing else tells the person, and on a slow
+//! machine a picture can take a while. Keys have the time of their press, by the same clock, so this also
+//! finds those that were still on their way. More keys do not make it longer, as in Suzuri: here nothing
+//! that was typed is missing, so no line is cut in the middle.
+use super::{
+    clipboard::{COPY, CUT, PASTE},
+    *,
+};
+use crate::keys::*;
+use sumi_proto::window::{BUTTON, KEY, LocalInput};
+use sumi_window::hold::LOOK_NS;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Lost {
+    #[default]
+    No,
+    /// No picture has been sent since. One that is on its way is older.
+    Unseen,
+    Sent,
+    /// Since this time the person can see it.
+    Shown(u64),
+}
+impl Scene {
+    /// A paste has ended without its text.
+    pub(super) fn paste_lost(&mut self) {
+        self.lost = Lost::Unseen;
+        self.redraw = true
+    }
+    pub(super) fn picture_sent(&mut self) {
+        self.tree.picture_sent();
+        if self.lost == Lost::Unseen {
+            self.lost = Lost::Sent
+        }
+    }
+    /// The picture that was sent is on screen, or it was dropped. Then another one follows.
+    pub(super) fn picture_ended(&mut self, shown: bool, now: u64) {
+        self.tree.picture_ended(shown);
+        if self.lost == Lost::Sent {
+            self.lost = if shown {
+                Lost::Shown(now)
+            } else {
+                Lost::Unseen
+            }
+        }
+    }
+    pub(super) fn is_behind(&self, e: &LocalInput) -> bool {
+        match self.lost {
+            Lost::No => false,
+            Lost::Unseen | Lost::Sent => true,
+            Lost::Shown(at) => e.time_ns < at.saturating_add(LOOK_NS),
+        }
+    }
+    /// Whether a press without a text of its own goes on there: what belongs to typing, and a copy, cut
+    /// or paste. Tab does too, or the letters after it would come into the field before. Everything
+    /// else can be an action of the app.
+    pub(super) fn only_types(&mut self, e: &LocalInput, seen: Option<&seen::Seen>) -> bool {
+        match (e.kind, e.code) {
+            (KEY, COPY | CUT | PASTE) if e.mods == SUPER => true,
+            (KEY, TAB) => e.mods & !SHIFT == 0,
+            (KEY, BACKSPACE | DELETE | LEFT | RIGHT | UP | DOWN | HOME | END)
+            | (KEY, PAGE_UP | PAGE_DOWN) => {
+                e.mods & !SHIFT == 0 && matches!(self.text_owner(), TextOwner::Responder(_))
+            }
+            // It moves the caret, and the letters after it belong there.
+            (BUTTON, 1) => {
+                let on = seen.filter(|seen| seen.menu.is_none() && seen.bar.is_none());
+                let view = on.and_then(|seen| self.controls.views.get(&seen.on.as_ref()?.id));
+                self.popup.is_none() && view.is_some_and(|v| takes_text(v) && v.click.is_none())
+            }
+            _ => false,
+        }
+    }
+}

@@ -5,7 +5,7 @@ audience: developers
 subsystem: kami
 topic: table
 status: current
-verified_at: "75329e0e897bcfe811c10faee28133906c89ea5b"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 order: 28
 sources:
   - user-std/kami/src/tables.rs
@@ -32,7 +32,8 @@ Your shop has 5,000 orders. Each has a customer and a total. A person wants to s
 first, select three of them and mark them as paid. This page shows how to do that with `Table`.
 
 You need a [Kami app](../README.md#open-your-first-project) and nothing else. The examples and the
-table itself are tested on the host. No table has been tried on a desktop yet.
+table itself are tested on the host. A [check in a guest](../../engineering/kami/element-checks.md)
+uses a table of 5,000 rows by keys and by mouse.
 
 If a row is one text, a [`FileTree`](long-windows.md#choose-what-scrolls) is less work. If a row
 needs a button or a field in it, use a `Scroll` with a `Row` for each.
@@ -132,10 +133,10 @@ the mouse and the keys. Four things need care:
 - **`picked`** says which rows are selected. Make it once, outside the function that builds the
   window, like every state. See [What is selected](#what-is-selected).
 - **The label.** If it can change while the table is in the window, such as "Orders, 2 selected",
-  give the table a `.key(...)`. Without one, a second click is lost if it comes before Kami has
-  updated the window. And if `.on_point(...)`, your own handler for a press, changes the label, a
-  click on a name does not sort, and a click on one of several selected rows leaves them all
-  selected.
+  give the table a `.key(...)`. Without one, if the first click changes the label, a second one that
+  comes before Kami has updated the window is lost. And if `.on_point(...)`, your own handler for a
+  press, changes the label, a click on a name does not sort, and a click on one of several selected
+  rows leaves them all selected.
 
 **Never change rows that a table has.** Keep them in an `Rc` and change them with `State::update`
 and `Rc::make_mut`, as the next example does. That makes a copy if the table still has the old
@@ -364,8 +365,8 @@ below. From this follows:
 - **In the handler that takes rows away,** after it has done so.
 - **In a second window** that uses the same `picked`, until the window with the table is made again.
 - **In what is not input for the window:** `App::on_background`, both when you prepare a job and
-  when you take its result, `on_export`, `on_event`, `on_close`, `can_close` and exported actions.
-  Kami does not update the window before it calls them. Before `on_document` it updates only the
+  when you take its result and [its pieces](background-work.md), `on_export`, `on_event`, `on_close`,
+  `can_close` and exported actions. Kami does not update the window before it calls them. Before `on_document` it updates only the
   main window.
 
 So take the keys in the handler of the click or the command, and give them to the job.
@@ -625,5 +626,6 @@ Nothing on the desktop reads this so far.
 
 - [What a click or a key is for](clicks-and-keys.md)
 - [Scroll, and show thousands of elements](long-windows.md), for lists and other content
+- [Do slow work without stopping your window](background-work.md), such as reading the rows
 - [Describe your window](describing-your-window.md)
 - [Which row a click is for](../../internals/kami/rows-and-clicks.md), for how this works

@@ -2,9 +2,7 @@
 use kami::prelude::*;
 
 pub fn view(text: &str) -> View {
-    // A `Text` is one line.
-    let lines: Vec<_> = text.lines().map(Text::new).collect();
-    Scroll::new(lines)
+    Scroll::new(Paragraph::new(text))
         .label("Description")
         // So the keys scroll at once.
         .autofocus(true)

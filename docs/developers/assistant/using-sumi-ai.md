@@ -5,7 +5,7 @@ audience: developers
 subsystem: assistant
 topic: using-sumi-ai
 status: current
-verified_at: "f0c657ee54bec05c2a8ba7282ccd625e5d21b836"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 order: 10
 sources:
   - frameworks/Cargo.toml
@@ -13,6 +13,8 @@ sources:
   - user-std/tools/Cargo.toml
   - user-std/tools/src/ask.rs
   - user-std/tools/src/bin/ask.rs
+  - user-std/sumi-exchange/src/semantics.rs
+  - user-std/sumi-exchange/src/semantics/text.rs
   - crates/sumi-proto/src/llm.rs
   - crates/sumi-config/src/session_view.rs
   - user-std/appd/src/terminal.rs
@@ -112,8 +114,10 @@ This prints the text as it comes. A real program filters it first
   with its name and the reason. `trouble` says what is wrong with the list or its default.
   You can show both to the person as they are.
 - **`To`** says which model. `To::Announced(model)` is for a person who was told the place:
-  if the model is at another place by now, `ask` gives `PlaceChanged` and no server gets the
-  question. `To::Default` and `To::Named("mac")` go wherever the model is.
+  if the model is at another place by now, or another server or model stands behind the same words,
+  `ask` gives `PlaceChanged` and no server gets the question. Give it the very `Model` that the
+  person saw, and not one from a newer list: the `Model` knows which server was meant. You cannot
+  see that in it. `To::Default` and `To::Named("mac")` go wherever the model is.
 - **`Stop`** ends the question from any thread. Make a new one for each question.
 - **`Conversation`** has the program's instructions (`system`), what the person said
   (`user`) and what the model answered (`assistant`).
@@ -128,7 +132,8 @@ This prints the text as it comes. A real program filters it first
    control characters, as `visible` in [`ask.rs`](../../../user-std/tools/src/ask.rs)
    does. Never run an answer as a command. A text that you put in a question can steer the
    answer: some models read signs in it, such as `<|im_end|>`, as the end of the turn. `sumi-ai`
-   does not change them.
+   does not change them in a text that you give to `user`. For windows, use a
+   [`Context`](#send-windows-along).
 3. **Ask and read on another thread if you have a window.** Reading a piece waits, for
    minutes if the model thinks. `ask` can wait too, up to 10 seconds for each message if the
    service hangs. An `Answer` can also be sent to another thread.
@@ -178,7 +183,7 @@ fn the_button_ends_a_read_that_waits() {
 ## Keep a conversation
 
 Nobody remembers it for you. The service keeps nothing, so each question carries all
-that was said. Add the answer yourself, and then the next question:
+that was said. Add the question and its answer yourself:
 
 ```rust
 use sumi_ai::{Conversation, Model, Models, Piece, Stop, To};
@@ -187,33 +192,107 @@ fn answer(
     models: &impl Models,
     model: &Model,
     conversation: &mut Conversation,
-) -> sumi_ai::Result<String> {
-    // The oldest turns go if it is too long. Tell the person if any went.
-    let gone = conversation.shorten()?;
+    question: &str,
+) -> sumi_ai::Result<Option<String>> {
+    // A copy, so that a question without an answer leaves nothing behind.
+    let mut asked = conversation.clone();
+    asked.user(question);
+    // The oldest turns go if it is too long. Tell the person if any went. This line is there
+    // too if the question then fails.
+    let gone = asked.shorten()?;
     if gone > 0 {
         println!("The {gone} oldest messages are not sent any more.");
     }
     let mut text = String::new();
+    let mut cut = false;
     // The place that the person was told. All of the conversation goes there.
-    for piece in models.ask(To::Announced(model), conversation, &Stop::new())? {
+    for piece in models.ask(To::Announced(model), &asked, &Stop::new())? {
         match piece? {
             Piece::Text(more) => text.push_str(&more),
-            Piece::End { cut_short: true } => println!("The answer was cut short."),
-            // The end of a whole answer, `Thinking`, and kinds that a later version adds.
+            Piece::End { cut_short } => cut = cut_short,
+            // `Thinking`, and kinds that a later version adds.
             _ => {}
         }
     }
-    conversation.assistant(text.as_str());
-    Ok(text)
+    if text.trim().is_empty() {
+        println!("The model gave no answer. Ask in other words, or ask for less.");
+        return Ok(None);
+    }
+    if cut {
+        println!("The answer was cut short.");
+    }
+    asked.assistant(text.as_str());
+    *conversation = asked;
+    Ok(Some(text))
 }
 ```
 
 This returns the text as the model sent it, so filter it before you show it. If an error
-ends the answer, the text that came is dropped, and the conversation still has the
+ends the answer, the text that came is dropped, and the conversation is as it was before the
 question.
+
+**`End { cut_short: true }` can come without any text.** What a model thinks counts too, so it can
+use up all that it may write before its first word. Say so to the person, add no empty turn, and
+give them their question back, for example in the field where they typed it. The example returns
+`None` then.
 
 A conversation can have 256 turns and 256 KiB of text (`Conversation::MAX_BYTES`), the
 instructions included. `shorten` keeps the instructions and the last turn.
+
+## Send windows along
+
+A question can be about what is on the screen. A `Context` makes windows into text for the
+model:
+
+```rust
+use sumi_ai::{Context, Conversation, RULES, Seen};
+use sumi_exchange::semantics::Snapshot;
+
+fn question(orders: &Snapshot, words: &str) -> Conversation {
+    // The most important window first. Of the second one only the names go along.
+    let context = Context::of(&[
+        Seen { app: "Print Shop", title: "Orders", what: Some(orders) },
+        Seen { app: "Edit", title: "notes.txt", what: None },
+    ]);
+    // All that goes along. Show it before you ask.
+    println!("{}", context.text());
+
+    let mut conversation = Conversation::default();
+    conversation.system(RULES);
+    conversation.user(context.question(words));
+    conversation
+}
+```
+
+`Snapshot` is a window's description of itself. Add `sumi-exchange` to your `Cargo.toml` for it.
+`sumi-ai` reads no window: your program needs the right to do that, and most have none.
+
+For the first window, with one row selected, the text begins like this:
+
+```text
+From outside:
+window "Orders" of app "Print Shop"
+selected: 1 of 40
+```
+
+- **The windows have 64 KiB together** (`Context::MAX_BYTES`). If that is not enough, all that is
+  out of sight goes first. Then lines go that are over 1 KiB and over half of the window's room, the
+  longest first, until the rest fits, each with `(a long line left out)` in its place. Then the last
+  lines go. `cut_short()` says that something is missing, and `no_room()` which windows went only as a
+  name. Tell the person.
+- **Give at most eight windows**, as many as the desktop has. More do not go along.
+- **Send `RULES`**, or the model does not know what the marks mean.
+- **What a window shows can try to give the model orders.** Its texts are in quotes, and
+  characters that nobody can see are left out. `<` is written as `\u{3c}`, so a sign such as
+  `<|im_end|>` does not end the turn. Signs that begin with another character, such as `[INST]`, are
+  not covered. Characters that only look like `"` and `<`, such as U+FF02 and U+FF1C, go as they are,
+  and a server that normalises text to NFKC would turn them into the real ones. A model can still be
+  fooled. Never do what an answer says without asking the person.
+- **`RULES` helps against that, but it is no protection.** A document that contains `(cut short)` can
+  still make the model say that something is missing. In a trial on 24 December 2026 one model
+  (Qwen3.8 27B, 4 bit, on `mlx-vlm`) was asked 51 questions about windows with orders in them and
+  obeyed none, or five with only the first sentence of `RULES`, but that does not show what another
+  model or setting does, or what somebody reaches who tries for long.
 
 ## Handle the errors
 
@@ -225,7 +304,7 @@ call to the service itself went wrong.
 | `NoService` | `/svc/llm` is not in the view, or `llmd` is not running | Go on without a model. It is a normal state: login does not wait for `llmd`. |
 | `NoModel` | You named none and there is no default | Let the person choose from `list`, or name the administrator |
 | `UnknownModel` | No model has this name | The same |
-| `PlaceChanged` | You asked with `To::Announced`, and the model is at another place now. No server got the question. | Get the list again and show the new place before you ask again |
+| `PlaceChanged` | You asked with `To::Announced`, and the model has another place now, or another server or model stands behind the same words. It also comes after `llmd` was started again. No server got the question. | Get the list again, take the model from it, and show its place before you ask again, also if it reads the same |
 | `Busy` | The user has two answers under way over all programs, or four are under way on the computer | Try again in a moment. An `Answer` that you hold counts. After a stop or a drop the next question is taken at once, unless all four places are taken. After several, `Busy` can come until the service is done with them. |
 | `Stopped` | Your program called `stop()` | Keep the text that came |
 | `Empty` | The conversation has no turn. Nothing was sent. | Add a turn with `user` first |
@@ -261,7 +340,7 @@ fn it_asks_twice() {
 | Function | What it does |
 | --- | --- |
 | `Fake::new()` | One model, `fake`, on this computer, which is the default |
-| `with_models(…)` | Other models, for example one on another computer |
+| `with_models(…)` | Other models, for example one on another computer. Make them with `Model::new(name, place, default)`. The real service refuses such a model as `To::Announced`. |
 | `with_unusable(…)`, `with_trouble(…)` | An entry that cannot be asked, and something that is wrong with the list |
 | `answers(…)` | The pieces of the next answer. If the first one is an error other than `Failed` and `Gone`, `ask` itself returns it. |
 | `answers_then_waits(…)` | The same, and then nothing until the question is stopped. For a Stop button. |
@@ -270,7 +349,7 @@ fn it_asks_twice() {
 | `pieces_read()` | How many pieces were read, to see that your program shows each one as it comes |
 
 Two things that the service does come only from your script. `Fake` has no limit on answers
-under way, and it does not compare the place of `To::Announced` with its models. Use
+under way, and it does not compare the model of `To::Announced` with its own. Use
 `answers(vec![Err(Error::Busy)])` or `Err(Error::PlaceChanged)`. A script also answers for a
 model that is not in its list. `UnknownModel` and `NoModel` come only when no script is left.
 
@@ -285,5 +364,6 @@ model that is not in its list. `UnknownModel` and `NoModel` come only when no sc
 The example and the tests run on a Mac. On 24 December 2026 programs used `Service` in Sumi, on
 x86 and aarch64, with the code of `f0c657ee`: whole and broken answers, the
 reasons in `unusable`, `PlaceChanged`, `Busy` for a third answer, and a `Stop` that ended a
-real wait from another thread. The program for `Stop` and `PlaceChanged` is
+real wait from another thread. `PlaceChanged` for another server behind the same place has run on the
+host only. The program for `Stop` and `PlaceChanged` is
 [`asktest`](../../../user-std/llmfake/src/bin/asktest.rs).

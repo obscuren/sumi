@@ -57,7 +57,70 @@ pub enum Message {
     DragCancelled(u64),
     /// Negative response to one broker transfer ticket.
     Refused(u64),
+    /// This endpoint answers `Describe`. Without it the broker never sends one.
+    Describes,
+    /// What is in this window? Serial, the window's id in `windowd`, and which part is wanted. Part 0
+    /// asks for a new description. The others are of that one, under the same serial.
+    Describe(u64, u64, u16),
+    /// The part that was asked for. How many there are is in it.
+    Described(u64, Vec<u8>),
+    /// Which windows are there?
+    Windows(u64),
+    WindowRows(u64, Vec<WindowRow>),
+    /// What is in the window of this row? As `Describe`, with [`WindowRow::window`].
+    Read(u64, u64, u16),
+    ReadPart(u64, Vec<u8>),
+    /// There is no list, or no description. From an app or from the broker.
+    ReadFailed(u64, ReadError),
 }
+/// One window in the list that a reader gets. The title and the name are texts of the app.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WindowRow {
+    /// Names the window when it is read.
+    pub window: u64,
+    pub title: String,
+    pub app: String,
+    pub minimized: bool,
+    /// On the desktop that the person looks at.
+    pub here: bool,
+    /// The app can say what is in it.
+    pub describes: bool,
+    /// Tells the window from others that had its id. 0 if there is nothing to read.
+    pub generation: u64,
+}
+/// Why a window was not read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadError {
+    /// This program may not read windows.
+    Denied = 1,
+    /// The window is closed, or its app is about to end.
+    Gone,
+    /// The app does not say what is in its windows, or cannot for this one.
+    NotDescribed,
+    /// The app did not answer in time, or has this description no more.
+    NoAnswer,
+    /// The screen is locked, a question of the system is open, the reader is not in front, or
+    /// nothing of the window can be seen.
+    NotNow,
+    /// What the app said is no valid description.
+    Bad,
+    /// Another window is being read.
+    Busy,
+}
+impl ReadError {
+    const ALL: [Self; 7] = [
+        Self::Denied,
+        Self::Gone,
+        Self::NotDescribed,
+        Self::NoAnswer,
+        Self::NotNow,
+        Self::Bad,
+        Self::Busy,
+    ];
+}
+/// How many windows a list has at most, and how long a text in it is.
+const ROWS: usize = 8;
+const ROW_TEXT: usize = 128;
 /// The longest text, rich bytes or part of a snapshot in one message.
 const MAX: usize = PART;
 const MAX_WIRE: usize = MAX + 32;
@@ -93,6 +156,42 @@ fn write_bytes(b: &mut Vec<u8>, s: &[u8]) -> Result<()> {
     }
     b.extend((s.len() as u16).to_le_bytes());
     b.extend(s);
+    Ok(())
+}
+fn read_row(b: &mut &[u8]) -> Result<WindowRow> {
+    let window = number(b)?;
+    let mut text = || {
+        let text = read_text(b)?;
+        if text.len() > ROW_TEXT {
+            return Err(Error::TooLarge);
+        }
+        Ok(text)
+    };
+    let (title, app) = (text()?, text()?);
+    let [flags] = get(b)?;
+    if flags > 7 {
+        return Err(Error::Invalid);
+    }
+    Ok(WindowRow {
+        window,
+        title,
+        app,
+        minimized: flags & 1 != 0,
+        here: flags & 2 != 0,
+        describes: flags & 4 != 0,
+        generation: u64::from_le_bytes(get(b)?),
+    })
+}
+fn write_row(b: &mut Vec<u8>, row: &WindowRow) -> Result<()> {
+    if row.window == 0 {
+        return Err(Error::Invalid);
+    }
+    b.extend(row.window.to_le_bytes());
+    for text in [&row.title, &row.app] {
+        write_bytes(b, &text.as_bytes()[..text.floor_char_boundary(ROW_TEXT)])?
+    }
+    b.push(row.minimized as u8 | (row.here as u8) << 1 | (row.describes as u8) << 2);
+    b.extend(row.generation.to_le_bytes());
     Ok(())
 }
 fn request(b: &mut &[u8]) -> Result<Request> {
@@ -177,10 +276,18 @@ impl Message {
             FetchSelection(..) => 42,
             DragCancelled(_) => 43,
             Refused(_) => 44,
+            Describes => 45,
+            Describe(..) => 46,
+            Described(..) => 47,
+            Windows(_) => 48,
+            WindowRows(..) => 49,
+            Read(..) => 50,
+            ReadPart(..) => 51,
+            ReadFailed(..) => 52,
         });
         match self {
             Start(n) | Fetch(n) | FetchRich(n) | Offered(n) | Accepted(n) | Selected(n)
-            | FetchDrag(n) | Published(n) | DragCancelled(n) | Refused(n) => {
+            | FetchDrag(n) | Published(n) | DragCancelled(n) | Refused(n) | Windows(n) => {
                 if *n == 0 {
                     return Err(Error::Invalid);
                 }
@@ -207,12 +314,43 @@ impl Message {
                 }
                 write_request(&mut b, s.request)
             }
-            RichData(n, bytes) | InsertRich(n, bytes) => {
+            RichData(n, bytes)
+            | InsertRich(n, bytes)
+            | Described(n, bytes)
+            | ReadPart(n, bytes) => {
                 if *n == 0 || bytes.is_empty() {
                     return Err(Error::Invalid);
                 }
                 b.extend(n.to_le_bytes());
                 write_bytes(&mut b, bytes)?;
+            }
+            Describe(n, window, part) | Read(n, window, part) => {
+                if *n == 0 || *window == 0 {
+                    return Err(Error::Invalid);
+                }
+                b.extend(n.to_le_bytes());
+                b.extend(window.to_le_bytes());
+                b.extend(part.to_le_bytes());
+            }
+            WindowRows(n, rows) => {
+                if *n == 0 {
+                    return Err(Error::Invalid);
+                }
+                if rows.len() > ROWS {
+                    return Err(Error::TooLarge);
+                }
+                b.extend(n.to_le_bytes());
+                b.push(rows.len() as u8);
+                for row in rows {
+                    write_row(&mut b, row)?
+                }
+            }
+            ReadFailed(n, why) => {
+                if *n == 0 {
+                    return Err(Error::Invalid);
+                }
+                b.extend(n.to_le_bytes());
+                b.push(*why as u8);
             }
             Input(q) | RichInput(q) | MoveInput(q) | DragCopy(q) | DragMove(q) => {
                 b.extend(&q.encode(Binding::default())[52..])
@@ -303,16 +441,17 @@ impl Message {
             29 => FetchDrag(number(&mut b)?),
             30 => DropText(number(&mut b)?, read_text(&mut b)?),
             32 => FetchRich(number(&mut b)?),
-            33 | 34 => {
+            33 | 34 | 47 | 51 => {
                 let id = number(&mut b)?;
                 let bytes = read_bytes(&mut b)?;
                 if bytes.is_empty() {
                     return Err(Error::Invalid);
                 }
-                if tag == 33 {
-                    RichData(id, bytes.into())
-                } else {
-                    InsertRich(id, bytes.into())
+                match tag {
+                    33 => RichData(id, bytes.into()),
+                    34 => InsertRich(id, bytes.into()),
+                    47 => Described(id, bytes.into()),
+                    _ => ReadPart(id, bytes.into()),
                 }
             }
             36 => DropMove(number(&mut b)?, read_text(&mut b)?),
@@ -322,6 +461,32 @@ impl Message {
             42 => FetchSelection(number(&mut b)?, number(&mut b)?),
             43 => DragCancelled(number(&mut b)?),
             44 => Refused(number(&mut b)?),
+            45 => Describes,
+            46 | 50 => {
+                let (id, window) = (number(&mut b)?, number(&mut b)?);
+                let part = u16::from_le_bytes(get(&mut b)?);
+                if tag == 46 {
+                    Describe(id, window, part)
+                } else {
+                    Read(id, window, part)
+                }
+            }
+            48 => Windows(number(&mut b)?),
+            49 => {
+                let id = number(&mut b)?;
+                let [count] = get(&mut b)?;
+                if usize::from(count) > ROWS {
+                    return Err(Error::TooLarge);
+                }
+                let rows = (0..count).map(|_| read_row(&mut b));
+                WindowRows(id, rows.collect::<Result<_>>()?)
+            }
+            52 => {
+                let id = number(&mut b)?;
+                let [why] = get(&mut b)?;
+                let why = ReadError::ALL.into_iter().find(|e| *e as u8 == why);
+                ReadFailed(id, why.ok_or(Error::Invalid)?)
+            }
             _ => return Err(Error::Invalid),
         };
         if !b.is_empty() {
@@ -390,6 +555,142 @@ mod tests {
         s.nodes.truncate(2);
         s.nodes[1].states = state::PRIVATE;
         assert_eq!(Publish(s).encode(), Err(Error::Invalid));
+    }
+    fn row() -> WindowRow {
+        WindowRow {
+            window: 7,
+            title: "Orders – café".into(),
+            app: "Print Shop".into(),
+            minimized: false,
+            here: true,
+            describes: true,
+            generation: 3,
+        }
+    }
+    #[test]
+    fn the_new_messages_decode_back() {
+        let hidden = WindowRow {
+            minimized: true,
+            here: false,
+            describes: false,
+            generation: 0,
+            ..row()
+        };
+        let mut all = vec![
+            (45, Describes),
+            (46, Describe(1, 2, 3)),
+            (47, Described(1, vec![0, 255])),
+            (48, Windows(1)),
+            (49, WindowRows(1, vec![])),
+            (49, WindowRows(1, vec![row(), hidden])),
+            (49, WindowRows(1, vec![row(); 8])),
+            (50, Read(1, 2, u16::MAX)),
+            (51, ReadPart(1, vec![0, 255])),
+        ];
+        // Written out: another program can be built with other numbers.
+        let why = [
+            ReadError::Denied,
+            ReadError::Gone,
+            ReadError::NotDescribed,
+            ReadError::NoAnswer,
+            ReadError::NotNow,
+            ReadError::Bad,
+            ReadError::Busy,
+        ];
+        for (code, why) in why.into_iter().enumerate() {
+            let b = ReadFailed(9, why).encode().unwrap();
+            assert_eq!(b.last(), Some(&(code as u8 + 1)));
+            all.push((52, ReadFailed(9, why)))
+        }
+        for (tag, msg) in all {
+            let mut b = msg.encode().unwrap();
+            assert_eq!(b[4], tag);
+            assert_eq!(Message::decode(&b), Ok(msg));
+            for i in 0..b.len() {
+                assert!(Message::decode(&b[..i]).is_err());
+            }
+            b.push(0);
+            assert!(Message::decode(&b).is_err())
+        }
+        for wrong in [
+            Describe(0, 2, 0),
+            Describe(1, 0, 0),
+            Read(0, 2, 0),
+            Read(1, 0, 0),
+            Described(0, vec![1]),
+            Described(1, vec![]),
+            ReadPart(0, vec![1]),
+            ReadPart(1, vec![]),
+            Windows(0),
+            WindowRows(0, vec![]),
+            WindowRows(1, vec![row(); 9]),
+            WindowRows(1, vec![WindowRow { window: 0, ..row() }]),
+            ReadFailed(0, ReadError::Gone),
+        ] {
+            assert!(wrong.encode().is_err(), "{wrong:?}");
+        }
+        for code in [0, 8, 255] {
+            let mut b = ReadFailed(9, ReadError::Gone).encode().unwrap();
+            *b.last_mut().unwrap() = code;
+            assert_eq!(Message::decode(&b), Err(Error::Invalid));
+        }
+        // No window has the number 0.
+        for (msg, window) in [
+            (Describe(1, 2, 0), 13),
+            (Read(1, 2, 0), 13),
+            (WindowRows(1, vec![row()]), 14),
+        ] {
+            let mut b = msg.encode().unwrap();
+            b[window..window + 8].fill(0);
+            assert_eq!(Message::decode(&b), Err(Error::Invalid), "{msg:?}");
+        }
+        // What nobody here would write.
+        let good = WindowRows(1, vec![row()]).encode().unwrap();
+        let mut b = good.clone();
+        b[13] = 9;
+        assert_eq!(Message::decode(&b), Err(Error::TooLarge));
+        let mut b = good;
+        let flags = b.len() - 9;
+        b[flags] |= 8;
+        assert_eq!(Message::decode(&b), Err(Error::Invalid));
+    }
+    #[test]
+    fn a_long_text_in_a_list_is_cut_at_a_letter() {
+        let long = WindowRow {
+            title: format!("x{}", "é".repeat(100)),
+            app: "a".repeat(129),
+            ..row()
+        };
+        let b = WindowRows(1, vec![long]).encode().unwrap();
+        let cut = WindowRow {
+            title: format!("x{}", "é".repeat(63)),
+            app: "a".repeat(128),
+            ..row()
+        };
+        assert_eq!(Message::decode(&b), Ok(WindowRows(1, vec![cut])));
+        // A sender that does not cut is refused.
+        let mut b = b"SX01\x31".to_vec();
+        b.extend(1u64.to_le_bytes());
+        b.push(1);
+        b.extend(7u64.to_le_bytes());
+        write_bytes(&mut b, &[b'x'; 129]).unwrap();
+        write_bytes(&mut b, b"Shop").unwrap();
+        b.push(0);
+        b.extend(3u64.to_le_bytes());
+        assert_eq!(Message::decode(&b), Err(Error::TooLarge));
+    }
+    #[test]
+    fn a_part_of_48_kib_fits_a_message() {
+        for msg in [
+            Described(u64::MAX, vec![255; 48 * 1024]),
+            ReadPart(u64::MAX, vec![255; 48 * 1024]),
+        ] {
+            let b = msg.encode().unwrap();
+            assert!(b.len() <= MAX_WIRE);
+            assert_eq!(Message::decode(&b), Ok(msg));
+        }
+        let more = vec![0; 48 * 1024 + 1];
+        assert_eq!(Described(1, more).encode(), Err(Error::TooLarge));
     }
     #[test]
     fn strict_frames() {

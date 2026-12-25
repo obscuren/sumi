@@ -3,6 +3,7 @@ pub(crate) mod acceptance;
 mod launch;
 pub(crate) mod measure;
 mod package;
+pub(crate) mod shop;
 use crate::{
     guest::{self, Guest},
     image, lock_dir, lock_esp, std_toolchain, workspace_root,
@@ -18,25 +19,45 @@ pub(crate) fn editor_files(
     guest: Guest,
     slow: bool,
 ) -> Result<Vec<image::SysFile>, String> {
-    let project = root.join("apps/Edit");
-    let tools = std_toolchain::ensure_for(root, guest)?;
-    let out = project.join(if slow { "target/slow-storage" } else { "target" });
-    let mut build = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)?;
     if slow {
-        build.args(["--features", "slow-storage-test"]);
+        let features = ["--features", "slow-storage-test"];
+        app_files(root, guest, "Edit", "target/slow-storage", &features)
+    } else {
+        app_files(root, guest, "Edit", "target", &[])
     }
-    let status = build
-        .args(["--bin", "Edit", "--locked"])
+}
+
+/// Build Print Shop, the test app of `elements-check`, for `guest` and return its bundle files
+/// under `Shop.app/`. No image that a user gets has them.
+pub(crate) fn shop_files(root: &Path, guest: Guest) -> Result<Vec<image::SysFile>, String> {
+    app_files(root, guest, "Shop", "target", &[])
+}
+
+/// Build the app in `apps/NAME`, with its output in `out` there, and return its bundle files under
+/// `NAME.app/`.
+fn app_files(
+    root: &Path,
+    guest: Guest,
+    name: &str,
+    out: &str,
+    options: &[&str],
+) -> Result<Vec<image::SysFile>, String> {
+    let project = root.join("apps").join(name);
+    let tools = std_toolchain::ensure_for(root, guest)?;
+    let out = project.join(out);
+    let status = std_toolchain::build_command(root, &tools, &project.join("Cargo.toml"), &out)?
+        .args(options)
+        .args(["--bin", name, "--locked"])
         .status()
         .map_err(|e| e.to_string())?;
     if !status.success() {
-        return Err(format!("Edit build failed: {status}"));
+        return Err(format!("{name} build failed: {status}"));
     }
-    let binary = out.join(format!("{}-unknown-sumi/release/Edit", guest.name()));
-    Ok(package::collect(&project, "Edit", &binary, guest)?
+    let binary = out.join(format!("{}-unknown-sumi/release/{name}", guest.name()));
+    Ok(package::collect(&project, name, &binary, guest)?
         .into_iter()
         .map(|(path, data)| image::SysFile {
-            path: format!("Edit.app/{path}"),
+            path: format!("{name}.app/{path}"),
             mode: if path.starts_with("bin/") {
                 0o755
             } else {

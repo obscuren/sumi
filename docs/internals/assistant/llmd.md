@@ -5,7 +5,7 @@ audience: internals
 subsystem: assistant
 topic: llmd
 status: current
-verified_at: "4acf9e84d20859b56054ff013da41f804954e4c7"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 order: 10
 sources:
   - user-std/llmd/src/
@@ -151,8 +151,8 @@ sequenceDiagram
     participant S as server
     A->>L: Turn { User, "hello" }
     L-->>A: OK
-    A->>L: Ask { "mac", "My Mac", not here }
-    Note over L: reads the file again if it changed,<br/>compares the place, takes a slot
+    A->>L: Ask { "mac", "My Mac", not here, mark }
+    Note over L: reads the file again if it changed,<br/>compares place and mark, takes a slot
     L-->>A: OK
     L->>W: start (0.0 s)
     A->>L: Next
@@ -182,8 +182,9 @@ number, not as a thread.
    text. `Questions::ask` gets the list of models. `ModelsFile::now` reads the file
    again only if its size or the time of its last change is another one. The model is
    there. `is_at` compares its place with the one in the request, which `ask` has shown to
-   the person. If it were another one, the reply would be `CHANGED`, and the question would
-   be dropped here. It is the same, so `Slots::start` takes a slot, and `ask` gives
+   the person, and its [mark](#the-same-words-and-another-server) with the one that came with
+   the place. If either were another one, the reply would be `CHANGED`, and the question would
+   be dropped here. Both are the same, so `Slots::start` takes a slot, and `ask` gives
    `Act::Start`.
 2. **The reply comes first.** `OK` to `Ask` is sent before the worker starts. It says
    only that the question was taken. What goes wrong later comes as a piece, in words
@@ -206,6 +207,29 @@ number, not as a thread.
    has ended (`Questions::ended`). The slot is freed first, and only then does the
    client learn that the answer is over. So its own answer that is over never makes the
    next question `BUSY`.
+
+### The same words and another server
+
+A person reads `another computer (My Mac)`. An administrator changes only `address` in the file. The
+words are still the same, and the next question would go to a server that the person knows nothing
+of. `llmd` cannot tell the client the address either, as no client may know it.
+
+So `Models` has a *mark* for each model, a number of 64 bits. The client sends it back in `Ask`.
+`Marks::of` in `marks.rs` makes it from all of an `Entry` that decides where a question goes: the
+name, both addresses (`Url`: scheme, host, port, path), and `model`. The place is compared
+by its words. `plain_http` is not in the mark: with `https` it means nothing, and an `http`
+address cannot be used without it.
+
+- **It is a hash with a key.** A client that knew how to compute the mark could try addresses until
+  one fits. The key is `std`'s `RandomState`. `std` fills it from the kernel's generator, and its
+  hash, SipHash, is made for keys that must stay secret. `std` does not promise that hash for ever:
+  whoever moves the toolchain to a `std` with another one has to look here.
+- **Nothing is kept.** The same entry has the same mark, also if the file was written anew or could
+  not be read for a while. The other way would be to count up a number at each change. That tells
+  a client even less, but `llmd` would have to remember every entry that it once gave a number.
+- **A restart changes all marks,** as the key is a new one. A client that listed the models before
+  it gets `CHANGED`, asks for the list again, and shows the same words once more.
+- **0 is no mark.** A client that has only a place sends it, and is refused.
 
 ### A model without a name
 
@@ -293,8 +317,9 @@ workers.
   that nobody uses does not keep a place. The next `Next` gets the reason.
 - **There is no memory for a worker.** The client gets `PLACE: there is no memory to ask
   it`. The service goes on.
-- **The model has moved.** Between the list and the question an administrator can change the
-  file. A client that sent the place along gets `CHANGED`. One that sent none is taken at its
+- **The model has moved, or another server stands behind the same words.** Between the list and the
+  question an administrator can change the file. A client that sent the place along gets `CHANGED`,
+  before a worker starts. One that sent none is taken at its
   word: the question goes where the model is now.
 - **`llmd` ends.** A panic in any thread ends all of it. All connections to clients and
   servers close with it. `ask` says that the service stopped in the middle. `init` starts it again (`restart = always`).
@@ -330,6 +355,8 @@ that is not in it.
 | Rule | Held by | Checked by |
 | --- | --- | --- |
 | [AI1](../../invariants.md#19-models-assistant-round-1): only addresses in the file | `Work` has the entry's addresses and there is no other source; `refused` and `only_model` in `worker.rs` | `the_question_is_sent`, `a_failure_names_the_place`, `without_one_model_nothing_is_asked` |
+| [AI1](../../invariants.md#19-models-assistant-round-1): the server that the person was told of | `is_at` in `questions.rs`, `Marks::of` in `marks.rs` | `a_changed_place_is_refused_before_anything_is_sent`, `another_server_behind_the_same_words_is_refused` |
+| [AI1](../../invariants.md#19-models-assistant-round-1): a client learns no address | `Marks::of` in `marks.rs` | `the_mark_says_nothing_of_the_address` |
 | [AI2](../../invariants.md#19-models-assistant-round-1): no `http` to other computers but 10.0.2.2 | `read_entry` in `models.rs` | `plain_http_is_for_this_machine_and_the_qemu_host` |
 | [AI4](../../invariants.md#19-models-assistant-round-1): no words in the log | `Running::line` in `questions.rs`; `worker.rs` logs nothing | `the_log_tells_how_an_answer_ended` |
 
@@ -381,7 +408,8 @@ worker. Those of `llmfake` run the worker against a server on loopback. `program
 with the port and the threads, has no host test. It ran in the `fude-net` boot on x86 and
 aarch64 on 24 December 2026, with the code of `f0c657ee`: pieces, two cancels with
 **Ctrl+C**, failures, the lines in the log, a changed place,
-the reason of an entry in the list, and two answers of one user with a third refused.
+the reason of an entry in the list, and two answers of one user with a third refused. The marks have
+run on the host only.
 
 **Further reading.**
 

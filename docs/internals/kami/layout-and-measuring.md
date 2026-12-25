@@ -5,17 +5,23 @@ audience: internals
 subsystem: kami
 topic: layout-and-measuring
 status: current
-verified_at: "75329e0e897bcfe811c10faee28133906c89ea5b"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 order: 10
 sources:
   - user-std/sumi-ui/src/lib.rs
   - user-std/sumi-ui/src/layout.rs
   - user-std/sumi-ui/src/texts.rs
+  - user-std/sumi-ui/src/flow.rs
   - user-std/sumi-ui/src/paint.rs
   - user-std/sumi-ui/src/scrollbar.rs
   - user-std/sumi-ui/src/edit.rs
   - user-std/sumi-ui/src/tests.rs
   - user-std/sumi-ui/src/tests/scrolling.rs
+  - user-std/sumi-ui/src/tests/flow.rs
+  - user-std/sumi-ui/src/tests/following.rs
+  - user-std/sumi-gfx/src/text.rs
+  - user-std/sumi-gfx/src/text/breaks.rs
+  - user-std/sumi-gfx/src/text/tests.rs
   - user-std/kami/src/lib.rs
   - user-std/kami/src/menu.rs
   - user-std/kami/src/view.rs
@@ -65,6 +71,10 @@ Layout goes through the tree twice.
 2. **Arrange**, from the root down. The root gets the window. Each element divides its place
    among its children, by the sizes they asked for.
 
+One kind of element does not fit in this. A text that wraps cannot say how high it is before it
+knows how wide it is, and it learns that only on the way down. [Texts that wrap](#texts-that-wrap)
+says how it gets its height.
+
 If an element changes, the size of everything around it may change, and nothing else. So it
 is enough to mark the element and all that it is in as *stale*. Measuring enters only what
 is stale.
@@ -104,7 +114,8 @@ An element is a `Node` in a `Tree` (`user-std/sumi-ui/src/lib.rs`). It has a `St
   not clipped, and for a scroll area how far its content goes beyond it.
 - **In `Texts`** (`texts.rs`), for the window: the size of each text in it, and the drawn
   letters (*glyphs*) of each text that the last picture showed. Letters take much more
-  memory than a size, so they are kept only for what is in view.
+  memory than a size, so they are kept only for what is in view. Of each `Paragraph` it also has
+  where its lines begin and end, for the last two widths.
 
 The element and `Texts` share one copy of each text. So when nobody but `Texts` holds a
 text, no element shows it any more. `prune` drops those after each layout and each picture.
@@ -141,7 +152,7 @@ at a random point would hit.
 ```mermaid
 flowchart TD
     A["build all views from the state"] --> B["make a new tree, with the old ids"]
-    B --> C["retain_controls: focus, scroll positions,<br/>carets, a held handle, a pressed row"]
+    B --> C["retain_controls: focus, scroll positions,<br/>carets, a held handle, a press"]
     C --> T["a row that the app has newly selected<br/>in a table: into view"]
     T --> D["the dragged places of splits"]
     D --> E["adopt: sizes and places"]
@@ -165,9 +176,10 @@ If any step fails, the old tree stays.
 
 ### Large contents
 
-A window has at most 16,384 pixels on each side, and one element without children at most
+A window has at most 16,384 pixels on each side, and one element without children asks for at most
 that size too. What is *in* a scroll area can be far larger: 5,000 rows of 25 pixels are
-125,000. So a container's content may have up to 2³⁰ pixels (`MAX_CONTENT`). Places are
+125,000. So a container's content may have up to 2³⁰ pixels (`MAX_CONTENT`), and so may the lines of
+a `Paragraph`. Places are
 added up in 64 bits and then brought into the range of 32, so that no sum can overflow
 (`huge_contents_do_not_overflow`).
 
@@ -194,6 +206,57 @@ height of a line. Then it gets its share of what is left. Otherwise one long nam
 what is beside the list (`a_long_row_takes_no_room_from_what_is_beside_its_list`). A list with
 `.grow(0)` asks for its longest row.
 
+A `Paragraph` keeps its text whole too (`Node::text`). The same characters show as `�` when a line is
+drawn, but a line break ends the line. Of more than 256 KiB the end is not drawn, and a line `…` stands
+for it (`LIMIT` in `flow.rs`). The text is cut between two letters.
+
+### Texts that wrap
+
+A `Paragraph` is as wide as its place and as high as its lines. `sumi_gfx::text::wrap` finds the
+lines, and goes on from letter to letter by the same code as `layout`, which the painter uses. So a
+line is as wide in the picture as it was when it was broken
+(`wrap_and_layout_take_a_text_for_equally_wide`).
+
+**Where a line ends.** `gap` in `breaks.rs` says what is between two letters without a space:
+
+| Gap | Where | What `wrap` does |
+| --- | --- | --- |
+| `Word` | Between two Chinese, Japanese or Korean letters, but not before a closing sign or after an opening one | As at a space: the line can end there |
+| `Hyphen` | After a hyphen between two letters or digits. Not after a minus sign, as in `-5` or `1e-5`, and not after the first hyphens of `--boots` | The line can end there, unless the word is an address |
+| `Address` | After `/`, `?`, `&`, `=` or `.` inside a word. Not after a point between two digits, as in `3.14` | The word is taken for an address or a path. The line can end there or at a hyphen, but only if all of the word has no room on a line of its own |
+| `Closed` | Anywhere else | The line ends there only if a word is wider than a line and has no better place. So does a line of more than 8,192 bytes |
+
+If a word does not fit, the last good place in it that does is taken. If there is none, the whole word
+goes to the next line. `gap` sees only what stands in the same line. Otherwise a text that grows could
+not go on from the start of a line.
+
+The rule for an address has a price: **in less width a text can have fewer lines.** An address that just
+fits on a line gets one of its own. In a little less width it is broken, and its first part stands behind
+the words before it. [Scrolling](#scrolling) has to allow for that.
+
+**Its height in two steps.** Measuring wraps nothing. It gives a paragraph the height of one line and a
+small width, and marks it and all that holds it (`wraps`). When `arrange` knows the width of a marked
+child, it asks for its height (`Tree::height`), which goes down through marked elements only. For a
+window without a paragraph nothing is different. A `Scroll` does not pass the mark on to what is
+around it, as it is as high as its place, whatever is in it.
+
+**Its width.** Across, a marked element counts as one that may grow. So in a `Row` a paragraph, or a
+column with one, takes what the others leave. In a container with one column it gets the width of the
+container, and not that of the widest child. Otherwise a long `Text` above it would push its lines out
+of the window (`a_wide_text_above_it_does_not_make_it_wider`).
+
+**A text that grows.** An answer comes in pieces, and what stands above its end stays as it is. So if
+the new text begins with the old one, only the last four lines are wrapped again (`OPEN_LINES`). Why
+four? Take a path such as `a/bbbbbb/cc` with one very wide letter at its end, which makes it too long for
+a line of its own. So its first part stands behind the word before it, and `bbbbbb/`, `cc` and the wide
+letter have a line each. Now a mark comes that no font has. It joins the last letter, and both become a
+narrow `�`. The path has room on a line of its own, and all four lines change
+(`a_text_can_come_in_any_pieces`). It is never more: without its last letter such a path has room on one
+line. So after the line where it begins there is at most one more break in it before that letter.
+
+The painter asks `Node::lines_in_view` which lines to draw, and so does [the
+description](describing-windows.md#out-of-sight).
+
 ### Scrolling
 
 Scrolling changes no size. So only places are worked out again, which is a few additions for
@@ -206,6 +269,26 @@ rows are in view.
 
 The bar takes its room from the area only if the content does not fit. Whether it does is
 known only after the children are measured, so `arrange` decides it.
+
+A text that wraps makes this harder: the bar makes the area narrower, and the text gets higher. If a
+layout first tried without a bar, then with one, the answer could depend on where it began. So for an
+area with a paragraph the width *beside* a bar decides. If all fits there, there is no bar. If it does
+not, there is one, and the long text was wrapped only once
+(`a_bar_is_there_exactly_if_something_does_not_fit`). What fits beside a bar nearly always fits without
+one too. Only an address can make it higher there. Then the content keeps the smaller width, and the
+room for a bar stays empty (`an_address_makes_no_bar_come_and_go`).
+
+**An area that follows its end** (`Node::follow_end`) has one more thing to remember: whether its end was
+in view (`at_end`). Whatever moves the view sets it: the wheel, a key, the bar, or an element that is
+scrolled into view. `arrange` reads it. If the end was in view, the area goes to its new end, and
+otherwise it stays. Then it sets `at_end` anew, as the end can also come into view because the window
+got larger or the content shorter. A new area starts with `at_end` set. So its first picture shows the
+end, or the start if all fits. The next tree gets it with the scroll position, and `same` compares it
+(`an_area_follows_exactly_while_its_end_is_in_view`).
+
+While a person holds the handle of such a bar, new content makes the handle shorter and moves it. The
+next small move of the hand would then take the view away. So `arrange` moves the point where the handle
+is held along with it (`a_held_handle_stays_under_the_pointer`).
 
 Several keys and clicks can come before the next picture. Before each of them `Scene::renew` does
 an update: all of Figure 2 if a state changed, and otherwise the layout. Only typing in a field
@@ -259,6 +342,12 @@ press costs now.
 | Rule | Held by | Checked by |
 | --- | --- | --- |
 | A window never shows a size or place from before | `Node::same`, `Tree::stale`, the order in `Scene::update` | `what_is_kept_never_shows_something_old`, `a_moved_branch_is_arranged_again` |
+| A paragraph is as high as its lines, in whatever it stands | `Tree::height`, `Tree::fit_rows` | `it_wraps_in_every_container`, `a_narrower_window_makes_it_higher` |
+| There is a bar exactly if something does not fit | `Tree::arrange` | `a_bar_is_there_exactly_if_something_does_not_fit`, `an_address_makes_no_bar_come_and_go` |
+| More text at the end wraps only the end again | `Flow::new` | `more_text_wraps_only_the_last_line`, `an_answer_that_grows_costs_only_its_end` |
+| No letter is cut, and a word is broken only at a good place if there is one | `gap`, `Pen::first_line` | `each_line_fits_and_nothing_is_left_out`, `a_letter_is_never_cut` |
+| An area that follows its end shows it, until the person scrolls up | `Tree::arrange`, `Tree::scroll_to` | `an_area_follows_exactly_while_its_end_is_in_view`, `who_scrolled_up_stays_there_until_the_end_is_in_view` |
+| Any text can be shown in lines | `clean_lines` | `control_characters_do_not_close_the_window`, `a_text_over_the_limit_ends_in_a_line_of_dots` |
 | A text that is known is not measured again | `Texts::size` | `an_equal_tree_measures_nothing`, `a_resize_of_the_window_measures_nothing`, `one_key_measures_only_the_changed_text` |
 | Another font size or scale measures all again | `Texts::style`, `Basis` | `a_new_theme_or_scale_measures_again` |
 | Texts that are gone take no memory | `Texts::prune` | `texts_that_went_away_are_dropped` |
@@ -275,8 +364,12 @@ It does not guarantee a time. An app can build its views as slowly as it likes.
 measured text, and one place for each level around it. A scroll costs one place for each
 child of the area, and no text.
 
+A new text in a paragraph costs all of its lines, more text at its end the last four and the new
+ones, and a scroll none. An address that is not at the start of its line is measured once more, but never
+further than one line.
+
 **Measured.** The example `keypress` draws a window of 640 × 480 into memory. It also measures
-tables, see [rows and clicks](rows-and-clicks.md#costs). It takes 200
+tables, see [rows and clicks](rows-and-clicks.md#costs), and a long text. It takes 200
 steps, and gives the median, the largest amount of memory in use, and the work of the last
 step. A step is one letter or one line of scrolling, with the update and the picture.
 
@@ -298,20 +391,41 @@ medians.
 Opening a window did not get faster, as nothing is known yet: about 0.5 ms for 200 elements
 and 15 ms for 5,000.
 
-With the code that this page describes, measured on 24 December 2026, again as the middle of
-three:
+Measured on 24 December 2026, again as the middle of three. The times are from before Kami had a
+`Paragraph`. The memory and the work are of the code that this page describes, as they do not depend on
+what else the Mac does:
 
 | | Median | Most memory | Work |
 | --- | --- | --- | --- |
-| 200 elements, a key press | 146 µs | 796 KiB | 1 text, 0 places |
-| 200 elements, a scroll | 57 µs | 433 KiB | 0 texts, 203 places |
-| 5,000 elements, a key press | 3.27 ms | 19,152 KiB | 2 texts, 4 places |
-| 5,000 elements, a scroll | 0.43 ms | 11,216 KiB | 0 texts, 5,003 places |
+| 200 elements, a key press | 146 µs | 851 KiB | 1 text, 0 places |
+| 200 elements, a scroll | 57 µs | 464 KiB | 0 texts, 203 places |
+| 5,000 elements, a key press | 3.27 ms | 20,554 KiB | 2 texts, 4 places |
+| 5,000 elements, a scroll | 0.43 ms | 12,045 KiB | 0 texts, 5,003 places |
 
-- All of it ran on an Apple M5 Max with other programs busy (a load of 6 to 10), as a
+A `Paragraph` in a `Scroll`, with a field below it, on the same day as the middle of three. This is from
+before a line could end anywhere but at a space:
+
+| | 4 KiB of words | 256 KiB of words | 256 KiB without a space | 256 KiB of `�` |
+| --- | --- | --- | --- | --- |
+| A scroll | 0.47 ms | 0.46 ms | 0.56 ms | 0.61 ms |
+| A key press in the field | 0.48 ms | 0.62 ms | 0.67 ms | 0.60 ms |
+| A word more at the end | 0.48 ms | 0.49 ms | 0.70 ms | 0.62 ms |
+| All of the text new | 0.55 ms | 4.5 ms | 4.7 ms | 6.5 ms |
+| Most memory | 0.1 MiB | 1.1 MiB | 1.1 MiB | 2.0 MiB |
+
+The Mac was busy, and the three runs differ by up to three quarters. So small differences in this table
+mean nothing. What it shows is that only a text that is all new depends on its length.
+
+The code that this page describes ran in turn with the one from before, three times each, with 256 KiB
+and a load of 22 to 25. So only the comparison counts. A scroll, a key press and a word more took as long
+as before, also with the end in view. A text that was all new took as long as before if it had words or
+no space, about a fifth longer in Chinese, and twice as long if it had only web addresses. The most
+memory was the same within 2 KiB, and 15 KiB more in an area that follows its end.
+
+- All of it ran on an Apple M5 Max with other programs busy (a load of 6 to 12), as a
   program of the host. **There is no measurement in a guest.**
 - The memory does not include the pixels.
-- `measured` counts texts whose size was not known. The letters of a known text that comes
+- `measured` counts texts whose size was not known, and lines that were wrapped. The letters of a known text that comes
   into view are looked up too, and are not counted.
 - The memory of a key press is high because the old and the new views and trees are there at
   the same time.
@@ -341,7 +455,8 @@ and `Tree::wheel` in `scrollbar.rs`, all in `user-std/sumi-ui/src/`.
 
 **Evidence.** The host tests of `sumi-ui` and `kami`. The tests named above are in
 `user-std/sumi-ui/src/tests.rs`, in the files of `tests/` beside it, and in
-`user-std/kami/tests/views.rs`. Scrolling has not been tried in a guest yet.
+`user-std/kami/tests/views.rs`. A [check in a guest](../../engineering/kami/element-checks.md)
+scrolls a table and a long text by keys, wheel and scroll bar.
 
 **Further reading.**
 

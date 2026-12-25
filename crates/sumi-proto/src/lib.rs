@@ -111,9 +111,10 @@ pub const DAMAGED: Status = -114;
 /// form saying so (KuraFS 6L-3b, `kura system try` and `keep`). Waiting, a scrub or a repair
 /// does not clear it. A manifest that cannot be read is [`DAMAGED`] instead.
 pub const INCOMPATIBLE: Status = -115;
-/// What the client told a person about the thing named is no longer so, and nothing was done: the
-/// model that a question is for has another place now ([`llm::Ask::place`]). Waiting does not
-/// help. The client looks again and shows what it finds before it asks once more.
+/// What the client told a person about the thing named may no longer be so, and nothing was done:
+/// the model that a question is for has another place now ([`llm::Ask::place`]), another server or
+/// model stands behind the same words, or the service was started again and can no longer tell.
+/// Waiting does not help. The client looks again and shows what it finds before it asks once more.
 pub const CHANGED: Status = -116;
 /// The ABI's permission refusal, carried as a bare reply on protected recovery requests.
 pub const ACCESS_DENIED: Status = from_error(Error::AccessDenied);

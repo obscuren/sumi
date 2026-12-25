@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    Gone::{self, *},
     budget,
     interaction::{Action, Routing},
     observe::Grants,
@@ -1348,4 +1349,620 @@ fn the_window_behind_a_closed_launcher_gets_none_of_its_input() {
     assert_eq!(feed(&mut d, &l, &[(12, 1, 0)]), [(SIDE, 12, 1)]);
     d.detach_role(OLD);
     assert_eq!(feed(&mut d, &l, &[(12, 0, 0)]), [(SIDE, 12, 0)]);
+}
+
+/// Super+Escape, then C: the window in front is asked to close.
+const CLOSE: [(u16, i32, u16); 4] = [(0x29, 1, SUPER), (0x29, 0, SUPER), (6, 1, 0), (6, 0, 0)];
+fn ask_to_close(d: &mut Desk, l: &AttachedDesktop, id: u64) {
+    let epoch = d.current.as_ref().unwrap().epoch;
+    let routes = d.seat_input(l, &at(epoch, T, &CLOSE));
+    assert_eq!(closes(&routes), [id]);
+    assert_eq!(keys_of(routes), []);
+}
+fn closes(routes: &[(u64, Routing)]) -> Vec<u64> {
+    let close = |a: &Action| matches!(a, Action::Close);
+    let asked = routes.iter().filter(|(_, r)| r.actions.iter().any(close));
+    asked.map(|(id, _)| *id).collect()
+}
+/// Nothing typed now is given to NEW, not even once it is on screen.
+fn nothing_waits(d: &mut Desk, l: &AttachedDesktop) {
+    assert!(d.focused(NEW) && !d.shown_to_user(NEW));
+    assert_eq!(feed(d, l, &tap(27)), []);
+    assert_eq!(d.kept_deadline(), u64::MAX);
+    present(d, l);
+    assert!(d.take_kept(T).is_none());
+    assert_eq!(feed(d, l, &[(12, 1, 0)]), [(NEW, 12, 1)]);
+}
+
+#[test]
+fn keys_right_after_a_close_by_keyboard_reach_the_window_behind_in_order() {
+    // The row, its letter, and Detach, which takes the window at once.
+    for key in [6, 0x28, 0x1b] {
+        let (mut d, l) = desk();
+        let up = [(0x52, 1, 0), (0x52, 0, 0)];
+        assert_eq!(feed(&mut d, &l, &CLOSE[..2]), []);
+        if key == 0x28 {
+            assert_eq!(feed(&mut d, &l, &up), []);
+        }
+        assert_eq!(feed(&mut d, &l, &tap(key)), []);
+        assert!(d.focused(OLD));
+        let why = if key == 0x1b { Dismissed } else { Destroyed };
+        d.retire_surface(OLD, why, T);
+        assert!(d.focused(NEW));
+        assert_eq!(feed(&mut d, &l, &[(8, 1, 0), (8, 0, 0), (27, 1, 0)]), []);
+        let mut pixels = vec![0; (l.stride * l.height) as usize];
+        let frame = d.paint(&l, &mut pixels).unwrap().unwrap();
+        assert_eq!(feed(&mut d, &l, &[(27, 0, 0), (12, 1, 0)]), []);
+        ack(&mut d, frame, true);
+        assert_eq!(
+            feed(&mut d, &l, &[(12, 0, 0), (23, 1, 0)]),
+            [
+                (NEW, 8, 1),
+                (NEW, 8, 0),
+                (NEW, 27, 1),
+                (NEW, 27, 0),
+                (NEW, 12, 1),
+                (NEW, 12, 0),
+                (NEW, 23, 1)
+            ],
+            "{key:#x}"
+        );
+        assert_eq!(d.kept_deadline(), u64::MAX);
+    }
+}
+
+#[test]
+fn keys_for_the_closing_window_never_reach_the_next_one() {
+    // While it is in front it gets them. They end the wait: the rest of
+    // that text is not for the window behind.
+    let (mut d, l) = desk();
+    ask_to_close(&mut d, &l, OLD);
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), [(OLD, 8, 1)]);
+    d.retire_surface(OLD, Destroyed, T);
+    assert_eq!(feed(&mut d, &l, &[(8, 2, 0), (8, 0, 0)]), []);
+    nothing_waits(&mut d, &l);
+
+    // Pressed before it went, and read after. A frame may have shown the
+    // window behind by then.
+    for shown in [false, true] {
+        let (mut d, l) = desk();
+        ask_to_close(&mut d, &l, OLD);
+        d.retire_surface(OLD, Destroyed, T + 5);
+        if shown {
+            present(&mut d, &l);
+        }
+        let early = at(1, T + 4, &[(8, 1, 0), (8, 0, 0)]);
+        assert_eq!(keys_of(d.seat_input(&l, &early)), []);
+        assert_eq!(d.kept_deadline(), u64::MAX);
+        present(&mut d, &l);
+        assert!(d.take_kept(T + 5).is_none());
+        // From the moment it is gone on they are for the next one.
+        let (mut d, l) = desk();
+        ask_to_close(&mut d, &l, OLD);
+        d.retire_surface(OLD, Destroyed, T + 5);
+        let after = at(1, T + 5, &[(8, 1, 0)]);
+        assert_eq!(keys_of(d.seat_input(&l, &after)), []);
+        present(&mut d, &l);
+        assert_eq!(keys_of(d.take_kept(T + 5)), [(NEW, 8, 1)]);
+    }
+
+    // A key that is down in it over the whole close. Its repeats and its
+    // release are no text, so they do not end the wait.
+    let (mut d, l) = desk();
+    assert_eq!(feed(&mut d, &l, &[(4, 1, 0)]), [(OLD, 4, 1)]);
+    ask_to_close(&mut d, &l, OLD);
+    d.retire_surface(OLD, Destroyed, T + 1);
+    assert_eq!(feed(&mut d, &l, &[(4, 2, 0), (4, 0, 0)]), []);
+    let next = at(1, T + 1, &[(8, 1, 0)]);
+    assert_eq!(keys_of(d.seat_input(&l, &next)), []);
+    present(&mut d, &l);
+    assert_eq!(keys_of(d.take_kept(T + 1)), [(NEW, 8, 1)]);
+}
+
+#[test]
+fn a_window_that_goes_by_itself_leaves_no_keys_for_the_next_one() {
+    let (mut d, l) = desk();
+    d.retire_surface(OLD, Destroyed, T);
+    nothing_waits(&mut d, &l);
+
+    // The close went to another window than the one that goes.
+    let (mut d, l) = desk();
+    ask_to_close(&mut d, &l, OLD);
+    let over = Rect {
+        x: 40,
+        y: 40,
+        w: 820,
+        h: 620,
+    };
+    publish(&mut d, &l, SIDE, over);
+    present(&mut d, &l);
+    d.retire_surface(SIDE, Destroyed, T);
+    assert!(d.focused(OLD));
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), []);
+    assert_eq!(d.kept_deadline(), u64::MAX);
+
+    // It asked "Save?" in a window of its own, and then went by itself.
+    for turn in [false, true] {
+        let (mut d, l) = desk();
+        ask_to_close(&mut d, &l, OLD);
+        publish(&mut d, &l, SIDE, over);
+        if turn {
+            present(&mut d, &l);
+            assert!(d.take_kept(T).is_none());
+        }
+        d.retire_surface(SIDE, Destroyed, T);
+        assert!(d.focused(OLD));
+        d.retire_surface(OLD, Destroyed, T);
+        nothing_waits(&mut d, &l);
+    }
+
+    // Another window had the focus for a while.
+    let (mut d, l) = desk();
+    ask_to_close(&mut d, &l, OLD);
+    publish(&mut d, &l, SIDE, over);
+    assert!(d.take_kept(T).is_none());
+    d.raise(NEW);
+    d.raise(OLD);
+    d.retire_surface(OLD, Destroyed, T);
+    nothing_waits(&mut d, &l);
+
+    // The next window goes too. Nobody chose the one behind it.
+    let (mut d, l) = desk();
+    publish(&mut d, &l, SIDE, over);
+    present(&mut d, &l);
+    ask_to_close(&mut d, &l, SIDE);
+    d.retire_surface(SIDE, Destroyed, T);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    d.retire_surface(OLD, Destroyed, T);
+    nothing_waits(&mut d, &l);
+}
+
+#[test]
+fn a_new_epoch_ends_a_close_and_its_keys() {
+    for gone_before in [false, true] {
+        for blocked in [false, true] {
+            let (mut d, l) = desk();
+            ask_to_close(&mut d, &l, OLD);
+            if gone_before {
+                d.retire_surface(OLD, Destroyed, T);
+                assert_eq!(feed(&mut d, &l, &tap(8)), []);
+                assert_eq!(d.kept_deadline(), T + LIMIT);
+            }
+            let mut epoch = 1;
+            if blocked {
+                epoch += 1;
+                d.state(state(epoch, false)).unwrap();
+                assert!(d.seat_input(&l, &at(epoch, T, &tap(30))).is_empty());
+            }
+            epoch += 1;
+            d.state(state(epoch, true)).unwrap();
+            if !gone_before {
+                d.retire_surface(OLD, Destroyed, T);
+            }
+            assert!(d.seat_input(&l, &at(1, T, &tap(31))).is_empty());
+            nothing_waits(&mut d, &l);
+        }
+    }
+}
+
+#[test]
+fn a_close_counts_for_two_seconds_until_the_next_press() {
+    // One limit for the close and the wait: two seconds from the close key.
+    for (late, kept) in [(0, true), (LIMIT - 1, true), (LIMIT, false)] {
+        // A turn of the server's loop in between changes nothing.
+        for turn in [false, true] {
+            let (mut d, l) = desk();
+            ask_to_close(&mut d, &l, OLD);
+            if turn {
+                assert!(d.take_kept(T + late).is_none());
+            }
+            d.retire_surface(OLD, Destroyed, T + late);
+            let until = if kept { T + LIMIT } else { u64::MAX };
+            assert_eq!(d.kept_deadline(), until, "{late}");
+        }
+    }
+    // Another window that goes in between has nothing to do with it.
+    let (mut d, l) = three();
+    d.raise(OLD);
+    present(&mut d, &l);
+    ask_to_close(&mut d, &l, OLD);
+    d.retire_surface(SIDE, Destroyed, T);
+    assert!(d.focused(OLD));
+    d.retire_surface(OLD, Destroyed, T);
+    assert_eq!(d.kept_deadline(), T + LIMIT);
+    // Then nothing is given out, although the window is on screen.
+    let (mut d, l) = desk();
+    ask_to_close(&mut d, &l, OLD);
+    d.retire_surface(OLD, Destroyed, T);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    present(&mut d, &l);
+    assert!(d.take_kept(T + LIMIT).is_none());
+    assert_eq!(d.kept_deadline(), u64::MAX);
+
+    // The person goes on in the window, or does something else.
+    let ways: [&[(u16, u16, i32, u16)]; 5] = [
+        &[(KEY, 8, 1, 0), (KEY, 8, 0, 0)],
+        &[(BUTTON, 1, 1, 0), (BUTTON, 1, 0, 0)],
+        // The window menu again, and out of it.
+        &[
+            (KEY, 0x29, 1, SUPER),
+            (KEY, 0x29, 0, SUPER),
+            (KEY, 0x29, 1, 0),
+            (KEY, 0x29, 0, 0),
+        ],
+        // To another desktop and back.
+        &[
+            (KEY, 0x1f, 1, SUPER),
+            (KEY, 0x1f, 0, 0),
+            (KEY, 0x1e, 1, SUPER),
+            (KEY, 0x1e, 0, 0),
+        ],
+        &[(KEY, 0x52, 1, SUPER), (KEY, 0x52, 0, 0)],
+    ];
+    for way in ways {
+        let (mut d, l) = desk();
+        ask_to_close(&mut d, &l, OLD);
+        let c = d.scene.unwrap().layers.top().unwrap().image;
+        let c = c.geometry.content;
+        point(&mut d, c.x + 5, c.y + 5);
+        let events: Vec<_> = way.iter().map(|&(k, c, v, _)| (k, c, v)).collect();
+        let mut b = batch(1, &events);
+        for (e, w) in b.input.events.iter_mut().zip(way) {
+            e.mods = w.3;
+        }
+        d.seat_input(&l, &b);
+        assert!(d.focused(OLD), "{way:?}");
+        d.retire_surface(OLD, Destroyed, T);
+        nothing_waits(&mut d, &l);
+    }
+    // The bar starts the launcher, which the person then leaves.
+    let (mut d, l) = desk();
+    bind_launcher(&mut d);
+    ask_to_close(&mut d, &l, OLD);
+    d.request_launcher(T).unwrap();
+    d.expire_chooser(u64::MAX);
+    d.retire_surface(OLD, Destroyed, T);
+    nothing_waits(&mut d, &l);
+}
+
+#[test]
+fn a_close_that_the_window_never_heard_of_does_not_count() {
+    // SIDE has the focus, but no frame has shown it, so Close is dropped.
+    let (mut d, l) = desk();
+    d.raise(NEW);
+    let small = Rect {
+        x: 860,
+        y: 40,
+        w: 160,
+        h: 100,
+    };
+    publish(&mut d, &l, SIDE, small);
+    assert!(d.focused(SIDE) && !d.shown_to_user(SIDE));
+    assert_eq!(closes(&d.seat_input(&l, &at(1, T, &CLOSE))), []);
+    d.retire_surface(SIDE, Destroyed, T);
+    nothing_waits(&mut d, &l);
+}
+
+#[test]
+fn the_keys_after_a_close_have_the_limits_of_a_switch() {
+    // At most 64.
+    for extra in [false, true] {
+        let (mut d, l) = desk();
+        ask_to_close(&mut d, &l, OLD);
+        d.retire_surface(OLD, Destroyed, T);
+        let mut want = Vec::new();
+        for i in 0..64 {
+            assert_eq!(feed(&mut d, &l, &tap(4 + i % 26)), []);
+            want.extend([(NEW, 4 + i % 26, 1), (NEW, 4 + i % 26, 0)]);
+        }
+        if extra {
+            assert_eq!(feed(&mut d, &l, &tap(40)), []);
+            want.clear();
+        }
+        present(&mut d, &l);
+        assert_eq!(keys_of(d.take_kept(T)), want);
+    }
+    // A click, the launcher and another choice drop them.
+    let dropped = |act: &dyn Fn(&mut Desk, &AttachedDesktop)| {
+        let (mut d, l) = desk();
+        bind_launcher(&mut d);
+        ask_to_close(&mut d, &l, OLD);
+        d.retire_surface(OLD, Destroyed, T);
+        assert_eq!(feed(&mut d, &l, &tap(8)), []);
+        assert_eq!(d.kept_deadline(), T + LIMIT);
+        act(&mut d, &l);
+        d.take_kept(T).is_none() && d.kept_deadline() == u64::MAX
+    };
+    assert!(dropped(&|d, l| {
+        d.seat_input(l, &batch(1, &[(BUTTON, 1, 1)]));
+    }));
+    assert!(dropped(&|d, _| d.request_launcher(T).unwrap()));
+    assert!(dropped(&|d, l| {
+        d.seat_input(l, &at(1, T, &[(0x1f, 1, SUPER)]));
+    }));
+    assert!(!dropped(&|_, _| ()));
+}
+
+#[test]
+fn a_close_in_front_of_a_window_in_view_changes_nothing() {
+    // OLD is partly in view behind SIDE, so it takes keys at once.
+    let (mut d, l) = three();
+    ask_to_close(&mut d, &l, SIDE);
+    d.retire_surface(SIDE, Destroyed, T);
+    assert!(d.focused(OLD));
+    assert_eq!(d.kept_deadline(), u64::MAX);
+    assert_eq!(feed(&mut d, &l, &[(8, 1, 0)]), [(OLD, 8, 1)]);
+}
+
+#[test]
+fn a_close_with_the_pointer_keeps_nothing() {
+    // The button in the title bar, and the row of a menu that Super+Escape
+    // opened: the last act was a click.
+    for menu in [false, true] {
+        let (mut d, l) = desk();
+        let (x, y) = if menu {
+            // Escape is still down, and comes up after the click.
+            assert_eq!(feed(&mut d, &l, &CLOSE[..1]), []);
+            let b = d.scene.unwrap().menu.unwrap().bounds;
+            (b.x + 5, b.y + 27 + 6 * 26 + 10)
+        } else {
+            let g = d.scene.unwrap().layers.top().unwrap().image.geometry;
+            let outer = g.outer();
+            let close = (outer.x..outer.x + outer.w)
+                .find(|&x| g.pick(x, outer.y + 14, false) == crate::state::Hit::Close);
+            (close.unwrap() + 2, outer.y + 14)
+        };
+        point(&mut d, x, y);
+        let click = batch(1, &[(BUTTON, 1, 1), (BUTTON, 1, 0)]);
+        assert_eq!(closes(&d.seat_input(&l, &click)), [OLD], "{menu}");
+        assert_eq!(feed(&mut d, &l, &[(0x29, 0, 0)]), []);
+        d.retire_surface(OLD, Destroyed, T);
+        nothing_waits(&mut d, &l);
+    }
+    // The bar asks for it.
+    let (mut d, l) = desk();
+    let rights = Grants {
+        operations: u16::MAX,
+        ..Default::default()
+    };
+    let close = Manage {
+        operation: sumi_proto::window::desktop::CLOSE,
+        ..activate(OLD)
+    };
+    d.manage(&l, rights, 1, &close).unwrap();
+    d.retire_surface(OLD, Destroyed, T);
+    nothing_waits(&mut d, &l);
+}
+
+#[test]
+fn a_close_leaves_the_keys_of_an_open_choice_alone() {
+    // The switcher has not answered yet when the window in front goes.
+    let (mut d, l) = three();
+    choose(&mut d, &l);
+    ask_to_close(&mut d, &l, SIDE);
+    assert_eq!(feed(&mut d, &l, &[]), []);
+    d.retire_surface(SIDE, Destroyed, T);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    answer(&mut d, &l, NEW).unwrap();
+    present(&mut d, &l);
+    assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+
+    // A choice after the close: its answer names the window.
+    let (mut d, l) = desk();
+    ask_to_close(&mut d, &l, OLD);
+    choose(&mut d, &l);
+    d.retire_surface(OLD, Destroyed, T);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    present(&mut d, &l);
+    assert!(d.take_kept(T).is_none());
+    answer(&mut d, &l, NEW).unwrap();
+    assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+}
+
+#[test]
+fn a_close_without_a_window_behind_keeps_nothing() {
+    let (mut d, l) = desk();
+    d.remove_surface(NEW);
+    ask_to_close(&mut d, &l, OLD);
+    d.retire_surface(OLD, Destroyed, T);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    assert_eq!(d.kept_deadline(), u64::MAX);
+}
+
+#[test]
+fn escape_in_a_popup_is_a_close_by_keyboard_too() {
+    let (mut d, l) = desk();
+    d.remove_surface(OLD);
+    let mut geometry = d.scene.unwrap().layers.top().unwrap().image.geometry;
+    // As large as its window, frame included.
+    geometry.content = geometry.outer();
+    geometry.bare = true;
+    geometry.relative = Some(crate::family::Relative {
+        parent: NEW,
+        role: sumi_proto::window::POPUP,
+        modal: false,
+    });
+    let image = Image {
+        surface: SIDE,
+        commit: 1,
+        geometry,
+    };
+    let size = geometry.content.w * geometry.content.h;
+    d.publish(&l, image, "Menu", vec![0; size as usize])
+        .unwrap();
+    present(&mut d, &l);
+    assert!(d.focused(SIDE) && !d.visible(NEW));
+    let routes = d.seat_input(&l, &at(1, T, &tap(0x29)));
+    let [(SIDE, route)] = routes.as_slice() else {
+        panic!("{routes:?}");
+    };
+    assert!(matches!(route.actions.as_slice(), [Action::Dismiss]));
+    d.retire_surface(SIDE, Dismissed, T);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    present(&mut d, &l);
+    assert_eq!(keys_of(d.take_kept(T)), [(NEW, 8, 1), (NEW, 8, 0)]);
+}
+
+#[test]
+fn a_crash_right_after_the_close_key_is_no_close() {
+    // How the connection ended does not matter once Destroy has come.
+    assert_eq!(Gone::of(true, false), Destroyed);
+    assert_eq!(Gone::of(true, true), Destroyed);
+    assert_eq!(Gone::of(false, true), Dismissed);
+    // Without it: a crash, or a program that only exits.
+    assert_eq!(Gone::of(false, false), Lost);
+    for (why, waits) in [(Destroyed, true), (Dismissed, true), (Lost, false)] {
+        for close in [false, true] {
+            let (mut d, l) = desk();
+            if close {
+                ask_to_close(&mut d, &l, OLD);
+            }
+            d.retire_surface(OLD, why, T + 100_000_000);
+            let until = if close && waits { T + LIMIT } else { u64::MAX };
+            assert_eq!(d.kept_deadline(), until, "{why:?} {close}");
+            if until == u64::MAX {
+                nothing_waits(&mut d, &l);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dialog_and_its_window_each_go_for_their_own_reason() {
+    let over = Rect {
+        x: 40,
+        y: 40,
+        w: 820,
+        h: 620,
+    };
+    // The person closes a dialog. Its program gives it back and then crashes.
+    let (mut d, l) = desk();
+    publish(&mut d, &l, SIDE, over);
+    present(&mut d, &l);
+    ask_to_close(&mut d, &l, SIDE);
+    d.retire_surface(SIDE, Destroyed, T);
+    assert_eq!(feed(&mut d, &l, &tap(8)), []);
+    d.retire_surface(OLD, Lost, T);
+    nothing_waits(&mut d, &l);
+    // It crashes with the dialog open.
+    let (mut d, l) = desk();
+    publish(&mut d, &l, SIDE, over);
+    present(&mut d, &l);
+    ask_to_close(&mut d, &l, SIDE);
+    d.retire_surface(SIDE, Lost, T);
+    assert!(d.focused(OLD) && !d.shown_to_user(OLD));
+    assert_eq!(d.kept_deadline(), u64::MAX);
+    d.retire_surface(OLD, Lost, T);
+    nothing_waits(&mut d, &l);
+}
+
+/// The hub and the client are built for Sumi only, so their text is held here.
+#[test]
+fn the_hub_tells_why_a_surface_goes() {
+    use super::listing::{holds, part};
+    let hub = include_str!("../program/hub.rs");
+    holds(
+        &part(hub, "fn retire(", "\n    fn "),
+        &[
+            // The time comes first: who reads the line may type at once.
+            "if let Some(client) = s.client.take() {",
+            "let at = sumi_rt::clock_get();",
+            "if let Some(aux) = client.child.as_ref() { self.erase.push((aux.id, aux.gone(), at)); }",
+            "self.erase.push((s.binding.launch, client.gone(), at));",
+            "debug_format(",
+        ],
+    );
+    holds(
+        &part(hub, "fn apply(", "\n    pub fn "),
+        &["f(child).is_err() { let at = sumi_rt::clock_get(); \
+           self.erase.push((child.id, child.gone(), at)); c.child = None;"],
+    );
+    holds(
+        &part(hub, "pub fn step(", "\n    fn "),
+        &["for (id, why, at) in self.erase.drain(..) { desk.retire_surface(id, why, at); }"],
+    );
+    let client = include_str!("../client.rs");
+    holds(
+        &part(client, "Destroy::OP => {", "\n            }"),
+        &["self.closing = true;"],
+    );
+    holds(
+        &part(client, "Action::Dismiss => {", "\n                }"),
+        &["s.dismissed = true;", "return Err(Error::PeerClosed);"],
+    );
+    holds(
+        &part(client, "pub fn gone(", "\n    }"),
+        &[".map_or(Gone::Lost, |s| Gone::of(s.closing, s.dismissed))"],
+    );
+}
+
+#[test]
+fn a_window_closed_before_it_is_seen_gets_no_waiting_keys() {
+    // Two closes in a row, or a switch and a close. No frame has shown NEW, so
+    // it does not hear of its own, but the person wants no more of it.
+    for key in [6, 0x1b] {
+        for (close, switch) in [(true, false), (false, true), (true, true)] {
+            let (mut d, l) = desk();
+            if close {
+                ask_to_close(&mut d, &l, OLD);
+                d.retire_surface(OLD, Destroyed, T);
+            }
+            if switch {
+                choose(&mut d, &l);
+            }
+            // With both, the switcher has not answered when the menu opens.
+            if switch && !close {
+                answer(&mut d, &l, NEW).unwrap();
+            }
+            assert_eq!(feed(&mut d, &l, &tap(8)), []);
+            assert_eq!(d.kept_deadline(), T + LIMIT);
+            assert_eq!(feed(&mut d, &l, &CLOSE[..2]), []);
+            // Only the choice ends the wait, not the menu.
+            assert_eq!(d.kept_deadline(), T + LIMIT);
+            let routes = d.seat_input(&l, &at(1, T, &tap(key)));
+            assert!(routes.iter().all(|(_, r)| r.actions.is_empty()));
+            if switch && close {
+                answer(&mut d, &l, NEW).unwrap();
+            }
+            nothing_waits(&mut d, &l);
+        }
+    }
+}
+
+#[test]
+fn keys_from_the_moment_the_window_goes_wait() {
+    // The hub takes the client out at GOES, and says so in the log. It tells
+    // the desk at TOLD, after the turns of the other clients. Whoever saw the line
+    // types in between.
+    const GOES: u64 = T + 5;
+    const TOLD: u64 = T + 9;
+    for why in [Destroyed, Dismissed] {
+        let (mut d, l) = desk();
+        ask_to_close(&mut d, &l, OLD);
+        d.retire_surface(OLD, why, GOES);
+        for (t, key) in [(GOES, 8), (GOES + 2, 27), (TOLD, 12)] {
+            assert_eq!(keys_of(d.seat_input(&l, &at(1, t, &tap(key)))), []);
+        }
+        assert!(d.take_kept(TOLD).is_none());
+        present(&mut d, &l);
+        let got = keys_of(d.take_kept(TOLD));
+        let want = [8, 27, 12].map(|key| [(NEW, key, 1), (NEW, key, 0)]);
+        assert_eq!(got, want.concat());
+
+        // Before it, they were for the window that is gone.
+        let (mut d, l) = desk();
+        ask_to_close(&mut d, &l, OLD);
+        d.retire_surface(OLD, why, GOES);
+        assert_eq!(keys_of(d.seat_input(&l, &at(1, GOES - 1, &tap(8)))), []);
+        nothing_waits(&mut d, &l);
+    }
+    // It went in time, so the close counts, also if the desk is told late. The
+    // wait still ends two seconds after the close key.
+    let (mut d, l) = desk();
+    ask_to_close(&mut d, &l, OLD);
+    d.retire_surface(OLD, Destroyed, T + LIMIT - 1);
+    assert_eq!(d.kept_deadline(), T + LIMIT);
+    present(&mut d, &l);
+    assert!(d.take_kept(T + LIMIT + 1).is_none());
+    assert_eq!(d.kept_deadline(), u64::MAX);
 }

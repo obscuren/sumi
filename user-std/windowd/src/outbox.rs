@@ -29,6 +29,13 @@ impl<H> Outbox<H> {
     pub fn can_input(&self) -> bool {
         self.pending.len() < 4
     }
+    /// Whether input still goes to a client. `lost` says that some did not. Then
+    /// none does until the client has a new focus, which tells it so: what comes
+    /// after a gap must not look like the next thing the person did.
+    pub fn takes_input(&self, lost: &mut bool) -> bool {
+        *lost |= !self.can_input();
+        !*lost
+    }
     pub fn can_admit(&self) -> bool {
         self.pending.len() < MAX - 5
     }
@@ -143,6 +150,61 @@ mod tests {
         assert_eq!(q.usage(), (0, 0));
         assert_eq!(q.deadline(), None);
         assert!(q.can_input() && q.can_admit());
+    }
+    /// What the client's loop does with a batch that `parts` has cut. Each part
+    /// is a message and the proof of its press.
+    #[test]
+    fn a_client_that_does_not_read_gets_the_start_of_a_cut_batch_and_nothing_after_a_gap() {
+        use sumi_proto::{screen::mods::SUPER, window::*};
+        let key = |code, mods| LocalInput {
+            time_ns: 1,
+            kind: KEY,
+            code,
+            value: 1,
+            mods,
+            position: None,
+        };
+        let paste = || key(0x19, SUPER);
+        let batch = [paste(), paste(), paste(), paste(), key(0x28, 0)];
+        let input = |q: &mut Outbox<()>, lost: &mut bool, now, open: bool| -> Vec<usize> {
+            let parts = crate::keyboard::parts(batch.to_vec());
+            assert_eq!(parts.len(), 5);
+            let flush = |q: &mut Outbox<()>| {
+                q.flush(
+                    now,
+                    |_, _| if open { Ok(()) } else { Err(Error::ShouldWait) },
+                )
+                .unwrap()
+            };
+            let mut taken = vec![];
+            for i in 0..parts.len() {
+                if !q.can_input() {
+                    flush(q);
+                }
+                if !q.takes_input(lost) {
+                    continue;
+                }
+                taken.push(i);
+                for _ in 0..2 {
+                    q.push(vec![], None).unwrap();
+                    flush(q);
+                }
+            }
+            taken
+        };
+        // Many parts at once are no sign of a client that does not read.
+        let (mut q, mut lost) = (Outbox::new(), false);
+        assert_eq!(input(&mut q, &mut lost, 0, true), [0, 1, 2, 3, 4]);
+        assert!(!lost && q.is_empty());
+        // Its channel is full. The Return must not come without the pastes before it.
+        assert_eq!(input(&mut q, &mut lost, 0, false), [0, 1]);
+        assert!(lost);
+        // Nor what is pressed next, although there is room again. `lost` stays
+        // until the client is told with a new focus.
+        assert_eq!(input(&mut q, &mut lost, RETRY_NS, true), []);
+        assert!(q.is_empty() && q.can_input() && lost);
+        lost = false;
+        assert_eq!(input(&mut q, &mut lost, RETRY_NS, true), [0, 1, 2, 3, 4]);
     }
     #[test]
     fn blocked_or_disconnected_peer_drops_all_unsent_handles() {

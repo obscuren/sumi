@@ -286,6 +286,24 @@ fn a_point_is_a_column_a_row_or_nothing() {
     assert_eq!(t.table_at(2, 20, area), Some(Spot::Column(NAME)));
     assert_eq!(t.table_at(2, 20, area - 1), None);
 }
+/// Where a name is cut off, a click on it can not begin or end.
+#[test]
+fn the_place_of_a_name_is_what_can_be_seen_of_it() {
+    let s = english();
+    let mut t = window(Orders::new(1..=3), Picked::default(), None);
+    for high in [160, 7] {
+        t.layout(301, high, 1, &s).unwrap();
+        let (r, line) = (t.name_place(2, TOTAL).unwrap(), t.nodes[&2].line_height);
+        assert_eq!((r.y, r.h), (0, high.min(line)));
+        assert_eq!(t.table_at(2, r.x, 3), Some(Spot::Column(TOTAL)));
+        assert_eq!(t.table_at(2, r.x - 1, 3), Some(Spot::Column(NAME)))
+    }
+    assert_eq!(t.name_place(2, 9), None);
+    // A row can still be in view then.
+    let line = t.nodes[&2].line_height;
+    t.nodes.get_mut(&2).unwrap().clip = Rect::new(0, line as i32, 301, 9);
+    assert_eq!(t.name_place(2, TOTAL), None)
+}
 #[test]
 fn a_range_follows_the_order_on_screen() {
     let s = english();

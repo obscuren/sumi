@@ -5,7 +5,7 @@ audience: reference
 subsystem: assistant
 topic: ask-command
 status: current
-verified_at: "f0c657ee54bec05c2a8ba7282ccd625e5d21b836"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 order: 10
 sources:
   - user-std/tools/src/ask.rs
@@ -54,7 +54,8 @@ question.
 
 `ask` gets the list of models first, and again after it has read an input. It sends the
 question with the name of the model and the place that the line below gives. If the model
-is at another place by then, `llmd` refuses the question and no server gets it. `ask` does
+is at another place by then, or another server or model stands behind the same place, `llmd` refuses
+the question and no server gets it. `ask` does
 not try again by itself.
 
 ## Output
@@ -102,7 +103,8 @@ missing or lists nothing.
 
 **Characters.** Control characters are taken out of everything that is printed, as are
 characters that cannot be seen or that change the direction of text
-(`sumi_proto::llm::is_unseen`). An answer keeps its newlines and tabs, and U+2028 and
+(`sumi_proto::llm::is_unseen`). Joiners and variation selectors, which some scripts and emoji
+need, stay, but no more than two in a row (`sumi_proto::llm::seen`). An answer keeps its newlines and tabs, and U+2028 and
 U+2029 become newlines.
 
 **What is sent to the model is not changed.** So a text that is piped in can contain signs
@@ -116,7 +118,7 @@ more than mislead its reader.
 | Code | Meaning |
 | --- | --- |
 | 0 | The whole answer was printed, or the list |
-| 1 | It failed, or the answer was cut short |
+| 1 | It failed, or the answer was cut short, also before its first word |
 | 2 | The command line is wrong, or there is nothing to ask |
 | 141 | The reader of standard output went away, for example when the answer is piped to `head -1` |
 
@@ -138,10 +140,11 @@ Each is on standard error. With code 2 the usage follows.
 | `ask: there is no model service here` | The view has no `/svc/llm`, or `llmd` is not running. Under Fude's `only` it is there only if a folder that is named covers it, such as `/svc`. `only net` does not. |
 | `ask: there is no default model; an administrator can set one in /etc/models.toml` | No `-m`, and the file names no default or is not there |
 | `ask: there is no model called "NAME"` | `NAME` is not in the file |
-| `ask: the place of NAME has changed; nothing was sent` | The file names another place for the model than the line before. No server got anything of the question. |
+| `ask: NAME may have changed or moved; nothing was sent` | The file has another `place`, `address` or `model` for it than when `ask` printed the line before, or `llmd` was started again. No server got anything of the question. The place can read the same as before. |
 | `ask: the model service is busy; try again in a moment` | The user has two answers under way, or another [limit of the service](model-service-protocol.md#limits) is reached |
 | `ask: the list of models has just changed; try again` | The model was added while `ask` ran. The question was not sent. |
-| `ask: the answer was cut short` | It reached [a limit](model-service-protocol.md#limits), or the server said that it stopped early or failed (`finish_reason` is `length`, `content_filter`, `error` or `abort`) |
+| `ask: the model used up its room before it began to answer; ask in other words, or ask for less` | The answer ended as in the next row, but before there was any text to see. As a rule the model spent its 8192 tokens on thinking. |
+| `ask: the answer was cut short` | It reached [a limit](model-service-protocol.md#limits), of `llmd` or of the server (`finish_reason` is `length`) |
 | `ask: the model service stopped in the middle` | `llmd` ended |
 | `ask: the model service does not answer` | `llmd` gave no reply to a request within 10 s. This does not hold for the answer itself. |
 | `ask: this program may not use the model service`, `ask: there is no room for another request to the model service`, `ask: the model service sent …`, `ask: the model service did not accept the request (status N)` | The call to `llmd` failed in another way |
@@ -188,9 +191,10 @@ these the question was not sent.
 | --- | --- |
 | `PLACE answered STATUS REASON` | A status that is not 2xx, for example `404 Not Found` or `413 Payload Too Large`. A redirect is such a status: it is not followed. |
 | `PLACE sent nothing for 5 minutes` | No text and no other sign of work. That the model thinks is one, and so is a comment line in the server's stream. |
-| `PLACE: the answer ended early` | The connection closed before the end of the answer |
+| `PLACE: the answer ended early` | The connection closed before the end of the answer, or the server gave it up (`finish_reason` is `abort`) |
+| `PLACE: the server's filter stopped the answer` | The server did not let the model go on (`finish_reason` is `content_filter`) |
 | `PLACE: the server's answer cannot be read` | It is not in the form that is expected |
-| `PLACE: the server reported an error`, or its own words | The server sent an error in place of the answer, or in the middle of it |
+| `PLACE: the server reported an error`, or its own words | The server sent an error in place of the answer or in the middle of it, or `finish_reason` is `error` |
 | `PLACE: the server sent too much`, `PLACE: the server sent a line that is too long`, `PLACE: the server sent an event that is too long`, `PLACE: the server sent an event with too many parts` | A limit of `llmd` on what it reads |
 | `the answer was not read for 5 minutes` | `ask` asked for no more for so long, for example because the program that reads its output waited |
 
@@ -200,6 +204,6 @@ Host tests (`user-std/tools/tests/ask.rs`) check the options, the exit codes and
 own messages. On 24 December 2026 the [guest
 checks](../../engineering/networking/guest-network-checks.md#the-cases-of-ask) passed on x86
 and aarch64 with the code of `f0c657ee`. They include the reason of an
-entry with `-l` and the message that the service is busy. The message about a
-changed place was shown there by the test program `asktest`. From `ask` itself, and for the
-last line of `-l`, it has run on the host only.
+entry with `-l` and the message that the service is busy. The refusal at a
+changed place was shown there by the test program `asktest`. From `ask` itself, for a change of
+only `address` or `model`, and for the last line of `-l`, it has run on the host only.

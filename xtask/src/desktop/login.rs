@@ -3,6 +3,11 @@ use super::*;
 mod reopen;
 mod soak;
 
+/// After a paste that brought nothing, a key counts only this many milliseconds later. The desktop can
+/// take 330 to refuse the paste, and then a terminal leaves keys out until none has come for 500. The
+/// clock of a guest on a busy host runs at half speed, so that can be 1.7 s here.
+pub(crate) const LOOK: u64 = 1800;
+
 /// Seconds for a word to show in a terminal, which may have to draw its whole window for it. On a
 /// busy Mac one redraw of half a 1920x1200 screen takes about a second under TCG, and a dropped
 /// word shows with the second one: 1.4 to 6.9 s after the release in nine runs (24 December 2026,
@@ -798,8 +803,9 @@ pub(crate) fn check_machine(
         },
         Pause(390),
         Type("echo "),
+        // This user has nothing on the clipboard. This Return has to count.
         Monitor("sendkey meta_l-v"),
-        Pause(300),
+        Pause(LOOK),
         Monitor("sendkey ret"),
         Pause(350),
         Monitor(&other),

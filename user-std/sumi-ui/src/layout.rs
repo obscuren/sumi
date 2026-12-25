@@ -4,8 +4,8 @@ use sumi_gfx::text::Face;
 /// Everything outside the tree that sizes and places follow from.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Basis {
-    style: Style,
-    gap: u32,
+    pub(super) style: Style,
+    pub(super) gap: u32,
     rtl: bool,
 }
 impl Basis {
@@ -68,6 +68,26 @@ fn total(items: &[u32], gap: u32) -> u32 {
         .iter()
         .fold(gaps, |sum, &item| sum.saturating_add(item))
 }
+/// Divide the width of a container among its columns.
+fn share_width(kind: Kind, tracks: &mut Tracks, w: u32, gap: u32) {
+    tracks.own = w;
+    if let Kind::Split(share) = kind
+        && tracks.cols.len() == 2
+    {
+        let avail = w.saturating_sub(gap);
+        let first = ((u64::from(avail) * u64::from(share) / 1000) as u32)
+            .min(avail.saturating_sub(tracks.cols[1]))
+            .max(tracks.cols[0]);
+        tracks.cols[0] = first;
+        tracks.cols[1] = tracks.cols[1].max(avail.saturating_sub(first));
+        return;
+    }
+    if tracks.cols.len() == 1 {
+        tracks.cols[0] = tracks.cols[0].max(w)
+    }
+    distribute(&mut tracks.cols, &tracks.cx, w, gap)
+}
+#[derive(Clone)]
 pub(super) struct Tracks {
     /// The visible children, with their place among all.
     ids: Vec<(usize, Id)>,
@@ -75,6 +95,19 @@ pub(super) struct Tracks {
     rows: Vec<u32>,
     cx: Vec<u32>,
     cy: Vec<u32>,
+    /// The width that the columns divide.
+    own: u32,
+}
+impl Tracks {
+    /// How wide a child in this column is. Below a text that is too wide for the window the column
+    /// is as wide as that. A paragraph there keeps to the width there is, as it can wrap.
+    fn width(&self, col: usize, wraps: bool) -> u32 {
+        if wraps && self.cols.len() == 1 {
+            self.own
+        } else {
+            self.cols[col]
+        }
+    }
 }
 impl Tree {
     pub(super) fn line(&self) -> u32 {
@@ -82,6 +115,9 @@ impl Tree {
     }
     pub(super) fn rtl(&self) -> bool {
         self.basis.is_some_and(|basis| basis.rtl)
+    }
+    fn holds_paragraph(&self, tracks: &Tracks) -> bool {
+        tracks.ids.iter().any(|(_, child)| self.nodes[child].wraps)
     }
     pub(super) fn tracks(&self, id: Id) -> Tracks {
         let n = &self.nodes[&id];
@@ -94,15 +130,50 @@ impl Tree {
             rows: vec![0; rows],
             cx: vec![0; cols],
             cy: vec![0; rows],
+            own: 0,
         };
         for (i, (_, child)) in shown.into_iter().enumerate() {
             let (x, y) = (i % cols, i / cols);
             t.cols[x] = t.cols[x].max(child.preferred.w);
             t.rows[y] = t.rows[y].max(child.preferred.h);
-            t.cx[x] = t.cx[x].max(child.grow.into());
+            // A paragraph takes the width there is, also if nobody says so, and so does what holds
+            // one. In height it needs no more than its lines.
+            let across = child.grow.max(child.wraps.into());
+            t.cx[x] = t.cx[x].max(across.into());
             t.cy[y] = t.cy[y].max(child.grow.into());
         }
         t
+    }
+    /// Make the rows as high as what is in them needs to be in these columns.
+    fn fit_rows(&mut self, tracks: &mut Tracks, gap: u32) {
+        let cols = tracks.cols.len();
+        for (i, &(_, child)) in tracks.ids.iter().enumerate() {
+            if self.nodes[&child].wraps {
+                let high = self.height(child, tracks.width(i % cols, true), gap);
+                let row = &mut tracks.rows[i / cols];
+                *row = high.max(*row)
+            }
+        }
+    }
+    /// How high a branch wants to be if it gets this width. Only a paragraph makes a difference. That
+    /// can be less than the least height, which `fit_rows` looks after.
+    fn height(&mut self, id: Id, w: u32, gap: u32) -> u32 {
+        let n = &self.nodes[&id];
+        if !n.wraps {
+            return n.preferred.h;
+        }
+        let (kind, inset) = (n.kind, 2 * u32::from(n.padding));
+        let w = w.saturating_sub(inset);
+        let high = if kind == Kind::Paragraph {
+            let lines = self.flow(id, w).len() as u32;
+            lines.saturating_mul(self.nodes[&id].line_height)
+        } else {
+            let mut tracks = self.tracks(id);
+            share_width(kind, &mut tracks, w, gap);
+            self.fit_rows(&mut tracks, gap);
+            total(&tracks.rows, gap)
+        };
+        high.saturating_add(inset).min(MAX_CONTENT)
     }
     fn measure(&mut self, id: Id, gap: u32, scale: u32) -> Result<(), Error> {
         let n = self.nodes.get_mut(&id).unwrap();
@@ -122,8 +193,11 @@ impl Tree {
         } else {
             MAX_SIZE
         };
+        let mut wraps = n.kind == Kind::Paragraph;
         if n.kind.container() {
             let t = self.tracks(id);
+            // An area is as high as it is, whatever is in it.
+            wraps = n.kind != Kind::Scroll && self.holds_paragraph(&t);
             if n.kind != Kind::Scroll {
                 size.w = size.w.max(total(&t.cols, gap)).min(most);
                 size.h = size.h.max(total(&t.rows, gap)).min(most);
@@ -133,9 +207,20 @@ impl Tree {
                 size.h = size.h.max(self.line() + gap)
             }
         }
+        let line = self.basis.map_or(0, |basis| basis.style.line_height());
         let texts = self.texts.get_mut();
         let n = self.nodes.get_mut(&id).unwrap();
-        if !n.kind.container() && n.kind != Kind::Canvas {
+        n.wraps = wraps;
+        if n.kind == Kind::Paragraph {
+            // None of its text is measured yet, so nobody else would hear of a wrong size.
+            if line == 0 {
+                return Err(Error::Text);
+            }
+            n.line_height = line;
+            // It takes what is left, as a list that may grow.
+            size.w = size.w.max(4 * line);
+            size.h = size.h.max(line)
+        } else if !n.kind.container() && n.kind != Kind::Canvas {
             let face = if matches!(n.kind, Kind::Field | Kind::Secret) {
                 Face::Mono
             } else {
@@ -213,12 +298,16 @@ impl Tree {
         self.viewport = viewport;
         self.arrange(self.root, viewport, viewport, basis.gap, basis.rtl);
         self.read_tables();
+        let nodes = &self.nodes;
+        let stays = |id| {
+            nodes
+                .get(&id)
+                .is_some_and(|n: &Node| n.state != State::Hidden)
+        };
+        self.texts.get_mut().prune_flows(stays);
         self.mark(viewport);
         self.snapshot = tag;
         self.needs_layout = false;
-        // Geometry changes invalidate the press of an element, but not that of a row, which knows
-        // where the row was, and not an active composition.
-        self.pressed = None;
         // An area that shows all it has takes no focus.
         self.focus = self.focus.filter(|id| self.nodes[id].focusable());
         Ok(())
@@ -263,6 +352,8 @@ impl Tree {
             return seen;
         }
         self.arranged = self.arranged.saturating_add(1);
+        let held = self.drag.is_some_and(|drag| drag.id == id) && n.follow_end && n.has_bar();
+        let handle = held.then(|| n.handle().y);
         n.state = State::Placed;
         n.rect = r;
         n.clip = area;
@@ -295,35 +386,51 @@ impl Tree {
             }
         }
         if tracks.ids.is_empty() {
+            self.nodes.get_mut(&id).unwrap().at_end = true;
             return seen;
         }
-        let content = total(&tracks.rows, gap);
+        let wraps = self.holds_paragraph(&tracks);
         // The bar of a scroll area, and the room it leaves.
         let (mut bar, mut r) = (EMPTY, r);
-        if kind == Kind::Scroll && content > r.h {
-            (bar, r) = beside_bar(r, rtl)
+        if kind == Kind::Scroll {
+            let (side, rest) = beside_bar(r, rtl);
+            let mut content = total(&tracks.rows, gap);
+            if wraps && content <= r.h {
+                // The width beside a bar decides, so a long text is wrapped only once.
+                let mut high = |w| {
+                    let mut tracks = tracks.clone();
+                    share_width(kind, &mut tracks, w, gap);
+                    self.fit_rows(&mut tracks, gap);
+                    total(&tracks.rows, gap)
+                };
+                content = high(rest.w);
+                // What fits beside a bar nearly always fits without one too. But an address that has
+                // room for a line of its own only there can make the text higher. Then the room for a
+                // bar stays empty.
+                if content <= r.h && high(r.w) > r.h {
+                    r = rest
+                }
+            }
+            if content > r.h {
+                (bar, r) = (side, rest)
+            }
         }
         let area = clip(area, r);
-        if let Kind::Split(share) = kind
+        share_width(kind, &mut tracks, r.w, gap);
+        if wraps {
+            self.fit_rows(&mut tracks, gap)
+        }
+        let content = total(&tracks.rows, gap);
+        if let Kind::Split(_) = kind
             && cols == 2
         {
-            let avail = r.w.saturating_sub(gap);
-            let first = ((u64::from(avail) * u64::from(share) / 1000) as u32)
-                .min(avail.saturating_sub(tracks.cols[1]))
-                .max(tracks.cols[0]);
-            tracks.cols[0] = first;
+            let first = i64::from(tracks.cols[0]);
             let x = if rtl {
-                i64::from(r.x) + i64::from(avail) - i64::from(first)
+                i64::from(r.x) + i64::from(r.w.saturating_sub(gap)) - first
             } else {
-                i64::from(r.x) + i64::from(first)
+                i64::from(r.x) + first
             };
             bar = Rect::new(place(x), r.y, gap.min(r.w), r.h);
-            tracks.cols[1] = tracks.cols[1].max(avail.saturating_sub(first));
-        } else {
-            if cols == 1 {
-                tracks.cols[0] = tracks.cols[0].max(r.w)
-            }
-            distribute(&mut tracks.cols, &tracks.cx, r.w, gap);
         }
         if tracks.rows.len() == 1
             && matches!(
@@ -338,7 +445,15 @@ impl Tree {
         n.bar = bar;
         if kind == Kind::Scroll {
             n.overflow = content.saturating_sub(r.h);
-            n.scroll = n.scroll.min(n.overflow)
+            if n.scroll > n.overflow || n.follow_end && n.at_end {
+                n.scroll = n.overflow
+            }
+            n.at_end = n.scroll == n.overflow;
+            // The handle got shorter, or went up. The hand goes on from where it is now, or its next
+            // little move would take the view away from its place.
+            if let (Some(old), Some(drag)) = (handle.filter(|_| n.has_bar()), &mut self.drag) {
+                drag.grab = drag.grab.saturating_sub(n.handle().y.saturating_sub(old))
+            }
         }
         let mut y = i64::from(r.y) - i64::from(n.scroll);
         let mut in_view: Option<Range<usize>> = None;
@@ -346,7 +461,7 @@ impl Tree {
             let mut dx = 0i64;
             let h = tracks.rows[row];
             for (col, &(index, child)) in children.iter().enumerate() {
-                let w = tracks.cols[col];
+                let w = tracks.width(col, self.nodes[&child].wraps);
                 let x = if rtl {
                     i64::from(r.x) + i64::from(r.w) - dx - i64::from(w)
                 } else {
@@ -384,6 +499,7 @@ impl Tree {
             return Err(Error::Invalid);
         }
         n.scroll = n.scroll.saturating_add_signed(delta);
+        n.at_end = n.scroll >= n.overflow;
         self.invalidate(id);
         Ok(())
     }

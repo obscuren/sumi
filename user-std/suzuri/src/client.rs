@@ -22,13 +22,14 @@ use sumi_proto::{
     },
 };
 use sumi_rt::{
-    Error, Handle, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, clock_get, deadline_after,
-    handle_duplicate, job_kill, port_create, wait_async,
+    Error, Handle, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, channel_write, clock_get,
+    deadline_after, handle_duplicate, job_kill, port_create, wait_async,
 };
 use sumi_window::{Event, Window, hold::Input};
 use suzuri::{
     Pane, Shortcut,
-    drag::{Drag, Tell},
+    drag::Drag,
+    outbox::Outbox,
     requests::{Request, Requests},
 };
 mod loan;
@@ -126,8 +127,8 @@ struct Clipboard {
     selection: Option<String>,
     proposed: Option<String>,
     requests: Requests,
-    drag: Option<String>,
-    button: Drag,
+    drag: Drag,
+    out: Outbox,
 }
 impl Clipboard {
     fn new(session: u64) -> Result<Self, Error> {
@@ -146,27 +147,38 @@ impl Clipboard {
             selection: None,
             proposed: None,
             requests: Requests::default(),
-            drag: None,
-            button: Drag::default(),
+            drag: Drag::default(),
+            out: Outbox::default(),
         })
     }
-    fn send(&self, m: Message) -> Result<(), Error> {
-        channel::send(raw(&self.channel), &m).map_err(bad)
+    /// Only a channel that is gone is an error. If it is full, this goes later.
+    fn send(&mut self, m: Message) -> Result<(), Error> {
+        self.out.push(m);
+        self.flush()
+    }
+    fn answer(&mut self, m: Message, refusal: Message) -> Result<(), Error> {
+        self.out.answer(m, refusal);
+        self.flush()
+    }
+    fn flush(&mut self) -> Result<(), Error> {
+        let to = raw(&self.channel);
+        self.out.flush(clock_get(), |m| {
+            channel_write(to, &m.encode().map_err(bad)?, &[])
+        })
     }
     fn gesture(&mut self, g: Gesture, p: &Pane, tty: &Tty) -> Result<(), Error> {
         match self.action.take() {
-            Some(Shortcut::Drag) => {
+            Some(Shortcut::Drag) if self.out.has_room() => {
                 let Some(text) = p.selected(&tty.term).filter(|s| !s.is_empty()) else {
                     return Ok(());
                 };
-                self.drag = Some(text);
-                self.button.start();
-                // Only a refusal is answered, so nothing waits for it.
-                self.send(Message::Input(Evidence {
+                let press = Evidence {
                     purpose: Purpose::Drag,
                     epoch: g.epoch,
                     serial: g.serial,
-                }))
+                };
+                let m = self.drag.start(press, text);
+                self.send(m)
             }
             Some(Shortcut::Copy) => match p.selected(&tty.term) {
                 Some(text) => self.ask(Purpose::Copy, g, Some(text)),
@@ -189,79 +201,50 @@ impl Clipboard {
         self.send(Message::Input(r.evidence))
     }
     fn cancel_drag(&mut self) -> Result<(), Error> {
-        self.button.end();
-        if self.drag.take().is_some() {
-            self.send(Message::DragCancel)?
-        }
-        Ok(())
+        let rest = self.drag.cancel();
+        self.tell(rest)
     }
-    fn tell(&mut self, what: impl IntoIterator<Item = Tell>) -> Result<(), Error> {
-        for t in what {
-            match t {
-                // It only says that there was motion, and there will be more, or
-                // the release. So one is left out if the channel is full. If
-                // that is closed, `receive` learns it.
-                Tell::Motion => {
-                    let _ = self.send(Message::DragMotion);
-                }
-                Tell::Release => self.send(Message::DragRelease)?,
-                Tell::Cancel => self.cancel_drag()?,
-            }
-        }
-        Ok(())
+    fn tell(&mut self, what: impl IntoIterator<Item = Message>) -> Result<(), Error> {
+        what.into_iter().try_for_each(|m| self.send(m))
     }
-    fn receive(
-        &mut self,
-        enabled: bool,
-        focus: Option<u64>,
-        p: &mut Pane,
-        tty: &mut Tty,
-    ) -> Result<(), Error> {
+    fn insert(&mut self, text: &str, p: &mut Pane, tty: &mut Tty) -> bool {
+        let out = p.paste(&mut tty.term, &mut tty.jobs, text);
+        out.map(|out| tty.apply(out)).is_some()
+    }
+    /// `mine`: the terminal is up, and no program has borrowed its screen.
+    fn receive(&mut self, mine: bool, p: &mut Pane, tty: &mut Tty) -> Result<(), Error> {
         use Message::*;
+        let enabled = mine && !self.requests.frozen();
         let (_, m) = channel::receive(raw(&self.channel), Some(self.issuer), deadline_after(WAIT))
             .map_err(bad)?;
         match m {
             Preview(on) => p.preview(on && enabled),
-            FetchDrag(id) => {
-                if enabled
-                    && !self.button.held()
-                    && let Some(data) = self.drag.take()
-                {
-                    self.send(Data(id, data))?
+            FetchSelection(serial, id) => {
+                let m = if enabled {
+                    self.drag.fetch(serial, id)
                 } else {
-                    self.send(Denied)?
-                }
+                    Refused(id)
+                };
+                self.answer(m, Refused(id))?
             }
+            DragCancelled(serial) => self.drag.ended(serial),
             DropText(id, text) => {
                 p.preview(false);
-                if enabled && let Some(out) = p.paste(&mut tty.term, &mut tty.jobs, &text) {
-                    tty.apply(out);
-                    self.send(Accepted(id))?
-                } else {
-                    self.send(Cancelled)?
-                }
+                let taken = enabled && self.insert(&text, p, tty);
+                self.answer(if taken { Accepted(id) } else { Cancelled }, Cancelled)?
             }
             Primary(on) => {
                 self.primary = on;
                 self.selection = None
             }
             FetchPrimary(id, v) => {
-                if let Some(text) = self
-                    .selection
-                    .as_ref()
-                    .filter(|_| self.primary && self.version == v)
-                {
-                    self.send(Data(id, text.clone()))?
-                } else {
-                    self.send(Denied)?
-                }
+                let current = self.primary && self.version == v;
+                let text = self.selection.clone().filter(|_| current);
+                self.answer(text.map_or(Denied, |s| Data(id, s)), Denied)?
             }
             Fetch(id) => {
-                if let Some(s) = &self.offer {
-                    self.send(Data(id, s.clone()))?
-                } else {
-                    self.send(Denied)?
-                }
+                let text = self.offer.clone();
+                self.answer(text.map_or(Denied, |s| Data(id, s)), Denied)?
             }
             Offered(_) => {
                 self.requests.answered();
@@ -269,18 +252,26 @@ impl Clipboard {
             }
             Insert(id, s) => {
                 let wanted = self.requests.answered();
-                if enabled
-                    && wanted.is_some_and(|epoch| Some(epoch) == focus)
-                    && let Some(out) = p.paste(&mut tty.term, &mut tty.jobs, &s)
-                {
-                    tty.apply(out);
-                    self.send(Accepted(id))?
-                } else {
-                    self.send(Cancelled)?
+                let taken = wanted
+                    && mine
+                    && if self.requests.frozen() {
+                        let takes = p.takes(&tty.term, &tty.jobs, &s);
+                        if takes {
+                            self.requests.keep(s)
+                        }
+                        takes
+                    } else {
+                        self.insert(&s, p, tty)
+                    };
+                if wanted && !taken {
+                    self.requests.lost(clock_get())
                 }
+                self.answer(if taken { Accepted(id) } else { Cancelled }, Cancelled)?
             }
             Cancelled | Denied => {
-                self.requests.answered();
+                if self.requests.answered() {
+                    self.requests.lost(clock_get())
+                }
                 self.proposed = None
             }
             _ => return Err(Error::Invalid),
@@ -296,6 +287,11 @@ impl Clipboard {
         pane: &mut Pane,
         tty: &mut Tty,
     ) -> Result<(), Error> {
+        if let Some(text) = self.requests.kept()
+            && !self.insert(&text, pane, tty)
+        {
+            self.requests.lost(clock_get())
+        }
         loop {
             let now = clock_get();
             let Some(input) = (if loans.active() {
@@ -307,8 +303,12 @@ impl Clipboard {
             };
             self.input(input, scale, loans, pane, tty)?
         }
-        let rest = self.button.settle();
-        self.tell(rest)
+        if self.requests.news() {
+            eprintln!("Suzuri: a paste got no text, and what was typed behind it is left out")
+        }
+        let rest = self.drag.settle();
+        self.tell(rest)?;
+        self.flush()
     }
     fn input(
         &mut self,
@@ -318,7 +318,7 @@ impl Clipboard {
         pane: &mut Pane,
         tty: &mut Tty,
     ) -> Result<(), Error> {
-        let (mut events, edits) = match input {
+        let (mut events, mut edits) = match input {
             Input::Gesture(g) => return self.gesture(g, pane, tty),
             Input::Batch(b) => (b.events, b.edits),
         };
@@ -333,24 +333,21 @@ impl Clipboard {
                 *y = y.saturating_mul(scale)
             }
         }
-        let cancelling = self.button.held()
-            && events
-                .iter()
-                .any(|e| (e.kind, e.code, e.value) == (KEY, 0x29, 1));
-        let news = self.button.input(&events);
+        let news: Vec<_> = self.drag.input(&mut events, &mut edits).collect();
         self.tell(news)?;
-        if cancelling && edits.is_empty() {
-            return Ok(());
-        }
         let (out, action) = pane.input(&mut tty.term, &mut tty.jobs, &events, &edits);
         tty.apply(out);
         if action == Some(Shortcut::Select)
             && self.primary
+            && self.out.has_room()
             && let Some(s) = pane.selected(&tty.term)
         {
             self.version = self.version.checked_add(1).ok_or(Error::Invalid)?;
             self.selection = Some(s);
             self.send(Message::Selected(self.version))?;
+        }
+        if action == Some(Shortcut::Paste) || (action == Some(Shortcut::Middle) && self.primary) {
+            self.requests.pressed()
         }
         self.action = action;
         Ok(())
@@ -431,7 +428,7 @@ pub fn run() -> Result<(), Error> {
                     if !win.tracks_activity() {
                         app.focus(f.focused)
                     }
-                    clip.requests.leave();
+                    clip.requests.leave(clock_get());
                     clip.drain(scale, &mut loans, &mut pane, &mut tty)?;
                     focus = f.focused.then_some(f.epoch);
                     clip.action = None;
@@ -494,12 +491,7 @@ pub fn run() -> Result<(), Error> {
         }
         if receive {
             receive = false;
-            clip.receive(
-                !loans.active() && !app.prepared() && ready,
-                focus,
-                &mut pane,
-                &mut tty,
-            )?;
+            clip.receive(!loans.active() && ready, &mut pane, &mut tty)?;
             arm(raw(&clip.channel), port, CLIP)?;
         }
         // Also when the answer did not come in time.
@@ -517,6 +509,13 @@ pub fn run() -> Result<(), Error> {
                 sumi_app::Event::WillTerminate => return Ok(()),
                 _ => app.default_action(&e),
             }
+        }
+        // Only here. A log-out that goes through is not `prepared` any more, but
+        // the loop above has returned then, before what waits can go on.
+        if clip.requests.freeze(app.prepared()) {
+            clip.drain(scale, &mut loans, &mut pane, &mut tty)?;
+            // No release is taken while the terminal is ready to end.
+            clip.cancel_drag()?
         }
         connection.flush_votes(&mut app)?;
         if let Some(label) = tty.term.take_title()
@@ -579,7 +578,8 @@ pub fn run() -> Result<(), Error> {
             })
             .unwrap_or(next)
             .min(next)
-            .min(clip.requests.deadline());
+            .min(clip.requests.deadline())
+            .min(clip.out.deadline());
         let Some(packet) = win.wait_port(port, until)? else {
             continue;
         };

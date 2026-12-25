@@ -17,6 +17,7 @@ name = "sumi-ai"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-exchange",
  "sumi-proto",
  "sumi-rt",
 ]
@@ -35,6 +36,14 @@ name = "sumi-elf"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+]
+
+[[package]]
+name = "sumi-exchange"
+version = "0.1.0"
+dependencies = [
+ "sumi-proto",
+ "sumi-rt",
 ]
 
 [[package]]

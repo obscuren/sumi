@@ -6,6 +6,8 @@ use sumi_proto::{BAD_MESSAGE, NO_SPACE, Status, UNAVAILABLE, window::*};
 
 /// How many earlier clipboard presses keep their proof.
 const EARLIER: usize = 7;
+/// How long a press has a proof.
+const LIMIT_NS: u64 = 2_000_000_000;
 
 /// What only this press can prove, if anything.
 fn purpose(e: &LocalInput) -> Option<admission::Purpose> {
@@ -49,6 +51,42 @@ pub fn parts(mut events: Vec<LocalInput>) -> Vec<Vec<LocalInput>> {
     parts.push(events);
     parts
 }
+/// Whether a window may ask for text, for the pointer or to activate another one. `front` is that it
+/// has the input. The first key after that has its text only if the window could ask before. It gets
+/// nothing by asking, as `Keyboard::edits` is for the window with the input.
+pub fn may_ask(ordinal: u32, front: bool) -> bool {
+    front || ordinal == SetTextInput::OP
+}
+/// A line for the log about a clipboard proof that the desktop has asked about. It
+/// names no program and no text. `appd` has no log in a login session, so only
+/// this tells why nothing was copied or pasted. `appd` waits for an answer as
+/// long as a proof can last, so it has heard each one that allows something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Note {
+    purpose: admission::Purpose,
+    /// Milliseconds since the press, if it still had its proof.
+    after: Option<u64>,
+    allowed: bool,
+}
+impl std::fmt::Display for Note {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use admission::Purpose::*;
+        let what = match self.purpose {
+            Copy => "copy",
+            Cut => "cut",
+            Primary => "middle click",
+            _ => "paste",
+        };
+        let how = if self.allowed { "allowed" } else { "refused" };
+        match self.after {
+            Some(ms) => write!(f, "clipboard: {what} {how} {ms} ms after its press"),
+            None => write!(
+                f,
+                "clipboard: {what} {how}, its press does not count any more"
+            ),
+        }
+    }
+}
 #[derive(Default)]
 pub struct Keyboard {
     pub text: bool,
@@ -60,6 +98,8 @@ pub struct Keyboard {
     /// Clipboard presses before the last press, oldest first. Each is still
     /// good for its own purpose, once, until its time is up.
     earlier: VecDeque<(admission::Purpose, Gesture)>,
+    /// The last press that has a line in the log.
+    noted: u64,
 }
 impl Keyboard {
     pub fn reset(&mut self) {
@@ -98,20 +138,7 @@ impl Keyboard {
         let Some(accent) = self.accent.take() else {
             return Some((COMMIT_TEXT, ch.to_string()));
         };
-        let base = "aeiouAEIOU";
-        let mapped = if accent == '´' {
-            "áéíóúÁÉÍÓÚ"
-        } else {
-            "àèìòùÀÈÌÒÙ"
-        };
-        let text = if ch == ' ' {
-            accent.to_string()
-        } else if let Some(i) = base.find(ch) {
-            mapped.chars().nth(i)?.to_string()
-        } else {
-            format!("{accent}{ch}")
-        };
-        Some((COMMIT_TEXT, text))
+        Some((COMMIT_TEXT, accented(accent, ch)))
     }
     pub fn edits(&mut self, events: &[LocalInput]) -> Vec<Edit> {
         if !self.text {
@@ -144,7 +171,7 @@ impl Keyboard {
         else {
             return Ok(None);
         };
-        let expires = e.time_ns.checked_add(2_000_000_000).ok_or(BAD_MESSAGE)?;
+        let expires = e.time_ns.checked_add(LIMIT_NS).ok_or(BAD_MESSAGE)?;
         if now >= expires || e.time_ns > now {
             return Ok(None);
         }
@@ -166,6 +193,38 @@ impl Keyboard {
         self.usage = purpose(e);
         self.ticket = Some(ticket.clone());
         Ok(Some(ticket))
+    }
+    /// When a clipboard press was, as long as its proof is kept. Ask this before
+    /// `exchange`, which uses the proof up.
+    pub fn pressed(&self, q: &admission::Evidence) -> Option<u64> {
+        let last = self.usage.zip(self.ticket.as_ref());
+        let earlier = self.earlier.iter().map(|(purpose, t)| (*purpose, t));
+        let mut kept = earlier.chain(last);
+        let (_, t) =
+            kept.find(|(p, t)| (*p, t.epoch, t.serial) == (q.purpose, q.epoch, q.serial))?;
+        Some(t.expires - LIMIT_NS)
+    }
+    /// What to log of an answer. A program can ask as often as it likes, so of a
+    /// press only the first answer is told, and a permission, which can come after
+    /// a refusal but only once. A press that never was gives nothing. One that was
+    /// for something else, such as a letter, gives a refusal.
+    pub fn note(
+        &mut self,
+        q: &admission::Evidence,
+        pressed: Option<u64>,
+        now: u64,
+        allowed: bool,
+    ) -> Option<Note> {
+        let new = (self.noted + 1..=self.next).contains(&q.serial);
+        if !clipboard(q.purpose) || !(new || allowed) {
+            return None;
+        }
+        self.noted = self.noted.max(q.serial);
+        Some(Note {
+            purpose: q.purpose,
+            after: pressed.map(|at| now.saturating_sub(at) / 1_000_000),
+            allowed,
+        })
     }
     /// A clipboard press outlives the next press here, and only here. The
     /// broker asks in the order of the presses, so the ones before it end.

@@ -37,16 +37,8 @@ fn named(model: &str) -> Options {
 
 fn mac() -> Fake {
     Fake::new().with_models(vec![
-        Model {
-            name: "mac".into(),
-            place: Place::Another("My Mac".into()),
-            default: true,
-        },
-        Model {
-            name: "small".into(),
-            place: Place::ThisComputer("Sumi".into()),
-            default: false,
-        },
+        Model::new("mac", Place::Another("My Mac".into()), true),
+        Model::new("small", Place::ThisComputer("Sumi".into()), false),
     ])
 }
 
@@ -193,9 +185,9 @@ fn a_changed_place_sends_nothing_and_says_so() {
     assert_eq!(
         said,
         "ask: asking mac on another computer (My Mac)\n\
-         ask: the place of mac has changed; nothing was sent\n"
+         ask: mac may have changed or moved; nothing was sent\n"
     );
-    // Not tried again by itself: the person has not seen the new place.
+    // Not tried again by itself: the person has not seen where it goes now.
     assert_eq!(fake.asked().len(), 1);
 }
 
@@ -575,15 +567,44 @@ fn a_cut_answer_is_said() {
     );
 }
 
+/// Thinking counts among what a model may write, so there can be no room left for an answer.
 #[test]
-fn an_answer_that_fails_keeps_what_came() {
-    let fake = Fake::new().answers(vec![text("half"), Err(Error::Gone)]);
-    let (code, out, said) = ask(&fake, &words("hi"), None);
-    assert_eq!((code, out.as_str()), (1, "half\n"));
+fn a_cut_answer_without_text_is_said() {
+    let cut = || Ok(Piece::End { cut_short: true });
+    for (pieces, printed) in [
+        (vec![cut()], ""),
+        (vec![Ok(Piece::Thinking), cut()], ""),
+        (vec![text("\u{200b}"), cut()], ""),
+        (vec![text(" "), text("\n"), cut()], " \n"),
+    ] {
+        let fake = Fake::new().answers(pieces);
+        let (code, out, said) = ask(&fake, &words("hi"), None);
+        assert_eq!((code, out.as_str()), (1, printed));
+        let why = "\nask: the model used up its room before it began to answer; ask in other \
+                   words, or ask for less\n";
+        assert!(said.ends_with(why), "{said}");
+    }
+    // Blanks at the end take nothing back.
+    let fake = Fake::new().answers(vec![text("half"), text("\n"), cut()]);
+    let (_, _, said) = ask(&fake, &words("hi"), None);
     assert!(
-        said.ends_with("\nask: the model service stopped in the middle\n"),
+        said.ends_with("\nask: the answer was cut short\n"),
         "{said}"
     );
+}
+
+#[test]
+fn an_answer_that_fails_keeps_what_came() {
+    let filtered = "My Mac: the server's filter stopped the answer";
+    for (error, why) in [
+        (Error::Gone, "the model service stopped in the middle"),
+        (Error::Failed(filtered.into()), filtered),
+    ] {
+        let fake = Fake::new().answers(vec![text("half"), Err(error)]);
+        let (code, out, said) = ask(&fake, &words("hi"), None);
+        assert_eq!((code, out.as_str()), (1, "half\n"));
+        assert!(said.ends_with(&format!("\nask: {why}\n")), "{said}");
+    }
 }
 
 #[test]
@@ -694,11 +715,7 @@ fn what_cannot_be_seen_is_taken_out_too() {
 #[test]
 fn everything_from_outside_is_filtered_and_kept_to_its_line() {
     let odd = "a\x1b\n\t\u{202e}b";
-    let fake = Fake::new().with_models(vec![Model {
-        name: odd.into(),
-        place: Place::Another(odd.into()),
-        default: true,
-    }]);
+    let fake = Fake::new().with_models(vec![Model::new(odd, Place::Another(odd.into()), true)]);
     let list = Options {
         list: true,
         ..words("")

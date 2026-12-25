@@ -5,7 +5,7 @@ audience: engineering
 subsystem: networking
 topic: guest-network-checks
 status: current
-verified_at: "75329e0e897bcfe811c10faee28133906c89ea5b"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 order: 10
 sources:
   - xtask/src/net.rs
@@ -330,7 +330,7 @@ lines.
 | `n59.out` | `hello` | The answer, while the second silent one is still open |
 | `n60.out` | `kill` of the second | As `n58.out`, with 12 bytes |
 | `n61.out` | `asktest stop`, then **Enter** twice | After the first **Enter** the answer ends: `cancelled`, 20 bytes, and `asktest: the question was stopped`. The second one ends the program, so what comes before it is not the end of a process. |
-| `n62.out`, `n63.out` | `asktest place` in the background, then `sudo tee /etc/models.toml` with another place for `fake` | `asktest: the place of the model has changed; nothing was sent`, and no question at `llmfake` |
+| `n62.out`, `n63.out` | `asktest place` in the background, then `sudo tee /etc/models.toml` with another place for `fake` | `asktest: the model may have changed or moved; nothing was sent`, and no question at `llmfake` |
 
 `n62.out` comes last because it changes the list of the disk. A new step that reads the list has to
 stand before it.

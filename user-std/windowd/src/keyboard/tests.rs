@@ -137,6 +137,10 @@ fn a_batch_ends_with_its_clipboard_press() {
         value: 2,
         ..v.clone()
     };
+    let left = LocalInput {
+        code: 1,
+        ..middle(1)
+    };
     let codes = |events: &[LocalInput]| {
         parts(events.to_vec())
             .iter()
@@ -149,6 +153,14 @@ fn a_batch_ends_with_its_clipboard_press() {
         vec![at(1, 4, 0), v.clone()],
         vec![held.clone(), up.clone(), at(1, 0x19, 0), enter.clone()],
         vec![middle(1)],
+        // Other presses with a purpose: a drag, the file chooser.
+        vec![left.clone(), at(2, 4, 0)],
+        vec![
+            at(1, 0x12, mods::SUPER),
+            at(2, 0x16, mods::SUPER),
+            at(3, 4, 0),
+        ],
+        vec![enter.clone(), at(13, 4, 0)],
     ] {
         assert_eq!(parts(whole.clone()), [whole]);
     }
@@ -229,8 +241,8 @@ fn a_kept_proof_ends_with_its_time_the_focus_and_the_bound() {
     // Not more than eight at a time, the last press among them.
     let mut k = Keyboard::default();
     let all: Vec<_> = (0..20).map(|i| press(&mut k, paste(10 + i))).collect();
-    let good = all.iter().filter(|q| k.exchange(**q, 50 * MS).is_ok());
-    assert_eq!(good.count(), 8);
+    let good = all.iter().map(|q| k.exchange(*q, 50 * MS).is_ok());
+    assert!(good.eq((0..20).map(|i| i >= 12)), "the last eight");
 }
 #[test]
 fn only_clipboard_presses_outlive_the_next_press() {
@@ -254,6 +266,15 @@ fn only_clipboard_presses_outlive_the_next_press() {
         press(&mut k, at(20, 4, 0));
         assert!(k.exchange(q, 30 * MS).is_err(), "{purpose:?}");
     }
+    // Another proof that is used takes none of them with it.
+    let mut k = Keyboard::default();
+    let q = press(&mut k, at(10, 0x19, mods::SUPER));
+    let open = Evidence {
+        purpose: Open,
+        ..press(&mut k, at(20, 0x28, 0))
+    };
+    assert_eq!(k.exchange(open, 30 * MS), Ok(()));
+    assert_eq!(k.exchange(q, 30 * MS), Ok(()));
     // An earlier paste activates nothing and allows no permission.
     let mut k = Keyboard::default();
     let q = press(&mut k, at(10, 0x19, mods::SUPER));
@@ -299,6 +320,19 @@ fn text_is_opt_in_and_never_derived_from_releases_or_shortcuts() {
             }
         ]
     );
+}
+/// The first key can come right after the focus. Only the wish is taken before that.
+#[test]
+fn a_window_without_the_focus_can_only_ask_for_text() {
+    for ordinal in [SetTextInput::OP, SetPointer::OP, Activate::OP] {
+        assert!(may_ask(ordinal, true));
+        assert_eq!(may_ask(ordinal, false), ordinal == SetTextInput::OP);
+    }
+    let mut k = Keyboard::default();
+    k.set_text(true);
+    // As for a new focus.
+    k.reset();
+    assert_eq!(k.edits(&[key(8, 1, 0)])[0].text, "e");
 }
 #[test]
 fn a_dead_key_can_commit_once_cancel_or_be_lost_with_focus() {
@@ -412,5 +446,74 @@ fn responder_changes_end_composition_before_the_next_batched_key() {
             ],
             "{boundary:?}"
         );
+    }
+}
+/// What a program can put into the log is bounded by what the person pressed.
+#[test]
+fn a_clipboard_press_has_one_line_in_the_log() {
+    use admission::{Evidence, Purpose::*};
+    let say = |k: &mut Keyboard, q: Evidence, ms: u64| {
+        let pressed = k.pressed(&q);
+        let allowed = k.exchange(q, ms * MS).is_ok();
+        k.note(&q, pressed, ms * MS, allowed).map(|n| n.to_string())
+    };
+    let line = |text: &str| Some(format!("clipboard: {text}"));
+    // Whichever it is, the last press or an earlier one.
+    for (e, purpose, what) in [
+        (at(10, 6, mods::SUPER), Copy, "copy"),
+        (at(10, 0x1b, mods::SUPER), Cut, "cut"),
+        (at(10, 0x19, mods::SUPER), Paste, "paste"),
+        (middle(10), Primary, "middle click"),
+    ] {
+        for earlier in [false, true] {
+            let mut k = Keyboard::default();
+            let q = Evidence {
+                purpose,
+                ..press(&mut k, e.clone())
+            };
+            if earlier {
+                press(&mut k, at(20, 4, 0));
+            }
+            let allowed = format!("{what} allowed 1312 ms after its press");
+            assert_eq!(say(&mut k, q, 1322), line(&allowed));
+            assert_eq!(say(&mut k, q, 1323), None, "it asks again");
+            // Too late, and then again and again.
+            let mut k = Keyboard::default();
+            let q = Evidence {
+                purpose,
+                ..press(&mut k, e.clone())
+            };
+            if earlier {
+                press(&mut k, at(20, 4, 0));
+            }
+            let refused = format!("{what} refused 2000 ms after its press");
+            assert_eq!(say(&mut k, q, 2010), line(&refused));
+            assert_eq!(say(&mut k, q, 2011), None);
+        }
+    }
+    // The window has lost the focus since, or another program has the serial.
+    let mut k = Keyboard::default();
+    let q = press(&mut k, at(10, 0x19, mods::SUPER));
+    k.reset();
+    let gone = line("paste refused, its press does not count any more");
+    assert_eq!(say(&mut k, q, 20), gone);
+    // There was no such press.
+    for serial in [0, 2, u64::MAX] {
+        assert_eq!(say(&mut k, Evidence { serial, ..q }, 20), None);
+    }
+    // One that is allowed after a refusal is told too, as when the window came back.
+    let mut k = Keyboard::default();
+    let q = press(&mut k, at(10, 0x19, mods::SUPER));
+    let pressed = k.pressed(&q);
+    assert!(k.note(&q, pressed, 20 * MS, false).is_some());
+    assert_eq!(
+        say(&mut k, q, 30),
+        line("paste allowed 20 ms after its press")
+    );
+    // Other questions have none.
+    for purpose in [Active, Drag, Open, SaveAs] {
+        let mut k = Keyboard::default();
+        let q = press(&mut k, at(10, 0x19, mods::SUPER));
+        assert_eq!(say(&mut k, Evidence { purpose, ..q }, 20), None);
     }
 }

@@ -21,8 +21,8 @@ use crate::{
 /// service would give it, and otherwise an answer that is only [`Error::Failed`].
 ///
 /// Two things that the service does come only from a script: it has no limit on how many answers
-/// are held at once ([`Error::Busy`]), and it does not compare the place of
-/// [`To::Announced`] with its models ([`Error::PlaceChanged`]).
+/// are held at once ([`Error::Busy`]), and it does not compare the model of
+/// [`To::Announced`] with its own ([`Error::PlaceChanged`]).
 #[derive(Debug)]
 pub struct Fake {
     listing: Listing,
@@ -55,17 +55,26 @@ struct Asked {
     conversation: Conversation,
 }
 
+/// The same words as in `model`, but another server behind them, as after the administrator changed
+/// its address: the two are not equal. A program has to show the person a model again that it gets
+/// in place of an equal looking one, and this is for the test of that. [`Service`](crate::Service)
+/// refuses it as [`To::Announced`] with [`Error::PlaceChanged`].
+#[must_use]
+pub fn another_server(model: &Model) -> Model {
+    Model {
+        // The service's marks are hashes, so the next number is no other one of its marks.
+        mark: model.mark.wrapping_add(1),
+        ..model.clone()
+    }
+}
+
 impl Fake {
     /// One model, "fake", on this computer. It is the default.
     #[must_use]
     pub fn new() -> Fake {
         Fake {
             listing: Listing {
-                models: vec![Model {
-                    name: "fake".into(),
-                    place: Place::ThisComputer("Sumi".into()),
-                    default: true,
-                }],
+                models: vec![Model::new("fake", Place::ThisComputer("Sumi".into()), true)],
                 ..Listing::default()
             },
             list_fails: None,
@@ -488,6 +497,18 @@ mod tests {
             );
             assert_eq!(after, None);
         }
+    }
+
+    #[test]
+    fn another_server_has_the_same_words() {
+        let model = Model::new("mac", Place::Another("My Mac".into()), true);
+        let other = another_server(&model);
+        assert_ne!(other, model);
+        assert_eq!(
+            (&other.name, &other.place, other.default),
+            (&model.name, &model.place, model.default)
+        );
+        assert_ne!(another_server(&other), other);
     }
 
     #[test]

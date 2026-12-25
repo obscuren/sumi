@@ -5,7 +5,7 @@ audience: administration
 subsystem: networking
 topic: trusted-authorities
 status: current
-verified_at: "4acf9e84d20859b56054ff013da41f804954e4c7"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 order: 40
 sources:
   - user-std/sumi-tls/src/

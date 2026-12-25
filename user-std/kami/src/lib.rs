@@ -12,7 +12,7 @@ mod state;
 mod tables;
 mod view;
 pub use menu::{Menu, MenuKey, MenuRow};
-pub use runtime::{App, Background, CloseReply, Export, WindowRequest};
+pub use runtime::{App, Background, CloseReply, Export, Pieces, Reader, WindowRequest};
 pub use state::{Binding, State};
 use std::{
     cell::Cell,
@@ -20,6 +20,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+pub use sumi_exchange::wire::{ReadError, WindowRow};
 pub use sumi_gfx::{Canvas, Color, Format, Rect, appearance::Snapshot as Environment};
 use sumi_gfx::{appearance::Appearance, text::Text as Fonts};
 pub use sumi_ui::table::Column as TableColumn;
@@ -39,8 +40,8 @@ use table::{Picked, Rows, Sort};
 pub mod prelude {
     pub use crate::{
         App, Binding, Button, Checkbox, Column, Command, Dialog, Direction, DocumentApp, Drawing,
-        Edit, FileTree, Menu, MenuBar, MenuKey, Password, Progress, Radio, Row, Scene, Scroll,
-        Split, State, Status, StatusBar, Tab, Table, TableColumn, Text, TextEditor, View,
+        Edit, FileTree, Menu, MenuBar, MenuKey, Paragraph, Password, Progress, Radio, Row, Scene,
+        Scroll, Split, State, Status, StatusBar, Tab, Table, TableColumn, Text, TextEditor, View,
     };
 }
 #[derive(Debug)]
@@ -113,10 +114,13 @@ impl Controls {
             Some(share) => Kind::Split(share.get().min(1000)),
             None => v.kind,
         };
+        let mut node = Node::new(id, kind);
+        if let Some(text) = &v.text {
+            node = node.text(text.clone())
+        }
         tree.add(
             parent,
-            Node::new(id, kind)
-                .interactive_canvas(v.interactive_canvas())
+            node.interactive_canvas(v.interactive_canvas())
                 .private(v.private)
                 .checked(v.checked)
                 .group(v.group)
@@ -126,6 +130,7 @@ impl Controls {
                 .progress(v.progress)
                 .label(&v.label)
                 .grow(v.grow)
+                .follow_end(v.follow_end)
                 .padding(v.padding),
         )?;
         if let Some(b) = &v.field {
@@ -187,13 +192,22 @@ pub struct Scene {
     popup: Option<menu::Popup>,
     redraw: bool,
     /// What the first mouse button went down on, and the second one.
-    held: Option<seen::Held>,
-    held_second: Option<seen::Held>,
+    held: Option<seen::Down>,
+    held_second: Option<seen::Down>,
     /// The dialogs that are open, and what had the focus before each of them.
     behind: Vec<(Id, Option<Id>)>,
     /// The window that is due only follows text that was typed in a field. The field has that text
     /// already, see [`renew_to_type`](Self::renew_to_type).
     typed: bool,
+    /// Who had the dead key whose letter has not come yet.
+    #[cfg(any(test, target_os = "sumi"))]
+    accent: Option<runtime::TextOwner>,
+    #[cfg(any(test, target_os = "sumi"))]
+    lost: runtime::Lost,
+    /// The keys whose press was left out behind a lost paste. Their repeats are left out too, however late
+    /// they come, until the key is pressed anew or the window has a new focus.
+    #[cfg(any(test, target_os = "sumi"))]
+    out: Vec<u16>,
 }
 impl Scene {
     pub fn new(build: impl Fn(&Environment) -> View + 'static) -> Self {
@@ -224,6 +238,12 @@ impl Scene {
             held_second: None,
             behind: Vec::new(),
             typed: false,
+            #[cfg(any(test, target_os = "sumi"))]
+            accent: None,
+            #[cfg(any(test, target_os = "sumi"))]
+            lost: Default::default(),
+            #[cfg(any(test, target_os = "sumi"))]
+            out: Vec::new(),
         }
     }
     /// Last caption requested by the root view, if any.
@@ -339,7 +359,7 @@ impl Scene {
                         || self.controls.views.get(id).is_none_or(|old| !old.autofocus))
             });
             if let Some((&id, v)) = request {
-                match tree.focus(id) {
+                match tree.move_focus(id) {
                     // It has nothing to scroll or to divide yet. It asks again at each rebuild,
                     // so the view must not follow.
                     Err(_) if matches!(v.kind, Kind::Scroll | Kind::Split(_)) => (),
@@ -385,6 +405,7 @@ impl Scene {
             self.dirty = dirty;
             self.typed = false;
             self.popup = None;
+            self.end_lost_click();
         } else {
             // Something may have scrolled.
             self.tree.layout(w, h, scale, &self.env)?;
@@ -393,6 +414,9 @@ impl Scene {
             }
         }
         self.size = (w, h, scale);
+        // The app may have moved the focus.
+        #[cfg(any(test, target_os = "sumi"))]
+        self.keep_accent(runtime::TextOwner::of(self));
         let damage = self.tree.take_damage().is_some();
         Ok(std::mem::take(&mut self.redraw) || rebuild || damage)
     }
@@ -516,6 +540,8 @@ impl Scene {
     pub fn cancel(&mut self) {
         // The release may go to another window.
         self.tree.let_go();
+        #[cfg(any(test, target_os = "sumi"))]
+        self.keep_accent(runtime::TextOwner::Nobody);
         self.interrupt()
     }
     /// A held scroll bar or divider goes on.

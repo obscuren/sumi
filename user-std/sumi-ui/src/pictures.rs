@@ -13,6 +13,9 @@ struct Shown {
     lists: BTreeSet<Id>,
 }
 type Picture = Rc<Shown>;
+/// The rows that a person saw at some moment, see [`Tree::on_screen`].
+#[derive(Clone, Default)]
+pub struct OnScreen(Option<Picture>);
 /// Where two pictures show the same row.
 fn same(a: &Rows, b: &Rows) -> Rows {
     let rows = |a: &[Row], b: &[Row]| -> Vec<Row> {
@@ -25,12 +28,28 @@ fn same(a: &Rows, b: &Rows) -> Rows {
         .filter_map(|(id, a)| Some((*id, rows(a, b.get(id)?))));
     both.collect()
 }
-/// A press on a row, from then to the release. Rows, places and pictures can change meanwhile.
+/// A press on an element, from then to the release. Rows, places and pictures can change meanwhile.
 #[derive(Clone, Copy)]
 pub(super) struct Press {
-    pub list: Id,
-    /// The row that a person saw there, and where.
-    row: Row,
+    pub on: Id,
+    pub kind: Kind,
+    /// Where the element was, or in a list the row.
+    pub place: Rect,
+    /// In a list, the row that a person saw there.
+    pub row: Option<Id>,
+    /// Whether it was on, see [`Node::is_on`].
+    on_then: Option<bool>,
+}
+impl Node {
+    /// Of a box, or of a button that can look pressed in, whether it is on. A click turns that over.
+    /// A choice or a tab always means the same: this one.
+    fn is_on(&self) -> Option<bool> {
+        match self.kind {
+            Kind::Checkbox => Some(self.checked),
+            Kind::Button if self.tab.is_none() => Some(self.latched),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Default)]
 pub(super) struct Pictures {
@@ -41,6 +60,8 @@ pub(super) struct Pictures {
     /// The one on screen, or after a drop what is on screen for certain. If nobody told what became
     /// of a picture, the painted one counts.
     shown: Option<Picture>,
+    /// The one that was on screen when the input being handled now came. `None` between inputs.
+    then: Option<Picture>,
 }
 impl Pictures {
     /// What a person has seen for certain. One that is on its way may never come on screen.
@@ -105,6 +126,18 @@ impl Tree {
             }),
         })
     }
+    /// What a person sees now. Input that has to wait is for that, see [`look_at`](Self::look_at).
+    pub fn on_screen(&self) -> OnScreen {
+        let shown = self.pictures.shown.clone();
+        OnScreen(shown.or_else(|| self.pictures.painted.borrow().clone()))
+    }
+    /// From here on clicks are for these rows. Handle what was pressed then, and call this with the
+    /// default after that: clicks are for the picture on screen again.
+    ///
+    /// Which lists a person has seen stays as it is.
+    pub fn look_at(&mut self, seen: OnScreen) {
+        self.pictures.then = seen.0
+    }
     /// The id of the row of a list or table that a person sees at this point. That is the one in the
     /// last picture, also if the rows changed or scrolled since, or if the list is elsewhere now.
     /// Before the first picture it is the row that would be there.
@@ -121,7 +154,8 @@ impl Tree {
         let n = self.nodes.get(&id)?;
         let painted = self.pictures.painted.borrow();
         let at = |rows: &Vec<Row>| rows.iter().find(|row| contains(row.0, x, y)).copied();
-        let row = match self.pictures.shown.as_ref().or(painted.as_ref()) {
+        let Pictures { then, shown, .. } = &self.pictures;
+        let row = match then.as_ref().or(shown.as_ref()).or(painted.as_ref()) {
             Some(picture) => at(picture.rows.get(&id)?),
             None => at(&self.rows_seen(id)?),
         }?;
@@ -131,16 +165,41 @@ impl Tree {
         };
         there.then_some(row)
     }
-    /// Remember the row of a list that is pressed. It is not chosen before the release.
-    pub(super) fn press_row(&mut self, list: Id, x: i32, y: i32) {
-        let row = self.row_under(list, x, y);
-        self.pressed_row = row.map(|row| Press { list, row })
+    /// What to remember of a press on this element. The row of a list is not chosen before the
+    /// release.
+    pub(super) fn press_of(&self, id: Id, x: i32, y: i32) -> Press {
+        let n = &self.nodes[&id];
+        let list = matches!(n.kind, Kind::List | Kind::Menu);
+        let row = list.then(|| self.row_under(id, x, y)).flatten();
+        Press {
+            on: id,
+            kind: n.kind,
+            place: row.map_or(n.clip, |row| row.0),
+            row: row.map(|row| row.1),
+            on_then: n.is_on(),
+        }
+    }
+    /// Whether a press can still act: the element is there and takes input, and nobody else has turned
+    /// it on or off. If somebody has, a click would do the opposite of what the person wants.
+    pub(super) fn holds(&self, press: &Press) -> bool {
+        let same = |n: &Node| match press.row {
+            Some(_) => matches!(n.kind, Kind::List | Kind::Menu),
+            None => n.kind == press.kind && n.is_on() == press.on_then,
+        };
+        self.nodes.get(&press.on).is_some_and(same) && self.active(press.on)
+    }
+    /// Whether a box or a button that a click turns over is on. `None` for all others.
+    pub fn is_on(&self, id: Id) -> Option<bool> {
+        self.nodes.get(&id)?.is_on()
+    }
+    pub(super) fn is_pressed(&self, id: Id) -> bool {
+        self.pressed.is_some_and(|press| press.on == id)
     }
     /// Choose the pressed row, if the pointer is still where that was or is on it now.
     pub(super) fn release_row(&mut self, press: Press, x: i32, y: i32) -> Option<Id> {
-        let Press { list, row } = press;
-        let on_it = contains(row.0, x, y) || self.row_at(list, x, y) == Some(row.1);
-        if !on_it || !self.choose_row(list, row.1) {
+        let (list, row) = (press.on, press.row?);
+        let on_it = contains(press.place, x, y) || self.row_at(list, x, y) == Some(row);
+        if !on_it || !self.choose_row(list, row) {
             return None;
         }
         // The next layout brings it into view if it is cut off.

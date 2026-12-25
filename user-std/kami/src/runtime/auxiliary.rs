@@ -2,6 +2,7 @@
 //! Registration and application lifecycle remain with the primary root.
 use super::{draw::draw, *};
 use sumi_proto::window::{Configure, VISIBLE};
+use sumi_rt::clock_get;
 use sumi_window::{Event as Wire, Window};
 
 pub(super) struct Surface {
@@ -9,7 +10,8 @@ pub(super) struct Surface {
     scene: Scene,
     config: Option<Configure>,
     active: bool,
-    text: TextMode,
+    visible: bool,
+    text: bool,
     redraw: bool,
     more: bool,
     prepared: bool,
@@ -22,11 +24,18 @@ impl Surface {
             scene,
             config: None,
             active: false,
-            text: TextMode::Off,
+            visible: false,
+            text: false,
             redraw: false,
             more: false,
             prepared: false,
         }
+    }
+
+    /// For somebody who asks what is in this window.
+    pub(super) fn target(&mut self, session: u64) -> describing::Target<'_> {
+        let shown = describing::Shown::new(self.config.as_ref(), self.visible, self.more);
+        describing::Target::new(&mut self.scene, session, self.window.identity(), shown)
     }
 
     pub(super) fn arm(&self, port: sumi_rt::Handle, key: u64) -> Result<()> {
@@ -40,7 +49,11 @@ impl Surface {
         if self.more { 0 } else { self.window.wake_at() }
     }
 
-    pub(super) fn pump(&mut self, prepared: bool) -> Result<bool> {
+    pub(super) fn pump(
+        &mut self,
+        prepared: bool,
+        describing: &mut describing::Describing,
+    ) -> Result<bool> {
         if prepared && !self.prepared {
             self.scene.cancel();
         }
@@ -60,7 +73,7 @@ impl Surface {
                 self.more = false;
                 return Ok(true);
             };
-            picture(&mut self.scene, &event);
+            picture(&mut self.scene, &event, clock_get());
             match event {
                 Wire::Configure(c) => {
                     self.config = Some(c);
@@ -70,11 +83,17 @@ impl Surface {
                 Wire::Focus(f) => {
                     self.active = f.focused;
                     if !self.active || f.reset {
-                        self.scene.cancel();
+                        self.scene.window_focus();
                     }
                     self.redraw = true;
                 }
-                Wire::Activity(a) if a.main_visibility != VISIBLE => self.scene.cancel(),
+                Wire::Activity(a) => {
+                    self.visible = a.main_visibility == VISIBLE;
+                    if !self.visible {
+                        self.scene.cancel();
+                        describing.hidden(self.window.identity().1)
+                    }
+                }
                 event @ (Wire::Input(_) | Wire::Ordered(_)) if !prepared => {
                     input(&mut self.scene, event)?;
                 }
@@ -97,10 +116,10 @@ impl Surface {
 
 /// A picture came on screen, or the desktop dropped it, and then nobody knows whether it did. The
 /// input before this event was for the picture before.
-pub(super) fn picture(scene: &mut Scene, event: &Wire) {
+pub(super) fn picture(scene: &mut Scene, event: &Wire, now: u64) {
     match event {
-        Wire::FrameDone(_) => scene.tree.picture_ended(true),
-        Wire::Discarded(_) => scene.tree.picture_ended(false),
+        Wire::FrameDone(_) => scene.picture_ended(true, now),
+        Wire::Discarded(_) => scene.picture_ended(false, now),
         _ => (),
     }
 }

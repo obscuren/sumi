@@ -2,6 +2,9 @@ use super::*;
 use consoled::jobs::{Jobs, Out};
 use sumi_proto::{screen::mods, window::*};
 use sumi_term::{discipline::SessionEvent, modes::Modes};
+
+mod scrolled;
+mod selection;
 fn key(code: u16, mods: u16) -> LocalInput {
     LocalInput {
         kind: KEY,
@@ -35,12 +38,20 @@ fn bytes(out: &[Out]) -> Vec<u8> {
         .copied()
         .collect()
 }
+/// The next picture, if there is anything new, without its pixels.
+pub(crate) fn picture(p: &mut Pane, t: &mut Bounded) {
+    if p.needs_frame(t) {
+        p.see(t);
+        p.committed()
+    }
+}
 #[test]
 fn drag_matches_selected_cells_and_previews_without_editing() {
     let (mut pane, mut t, mut jobs, _) = fixture();
     t.feed(b"suminine");
-    pane.start(&t, (10, 10));
-    pane.extend(&t, (35, 10), true);
+    picture(&mut pane, &mut t);
+    pane.start(&mut t, (10, 10));
+    pane.extend(&mut t, (35, 10), true);
     assert!(!pane.in_selection(&t, (-1, 10)));
     assert!(!pane.in_selection(&t, (55, 10)));
     let down = LocalInput {
@@ -140,12 +151,15 @@ fn copy_wide_and_combining_characters_without_concealed_bytes() {
     let first = at(0);
     let last = at(9);
     let second = at(2);
-    p.start(&t, last);
-    p.extend(&t, first, true);
+    picture(&mut p, &mut t);
+    p.start(&mut t, last);
+    p.extend(&mut t, first, true);
     assert_eq!(p.selected(&t).unwrap(), "a\u{301}界      !");
-    p.start(&t, second);
+    p.start(&mut t, second);
     assert_eq!(p.selected(&t).unwrap(), "界");
     p.scroll(&mut t, 3);
+    assert_eq!(p.selected(&t).unwrap(), "界");
+    p.clear();
     assert_eq!(p.selected(&t), None);
 }
 #[test]
@@ -162,6 +176,7 @@ fn scrollback_is_bounded_and_typing_follows_the_prompt() {
 #[test]
 fn primary_needs_a_selection_and_an_unmodified_middle_press() {
     let (mut pane, mut t, mut jobs, _) = fixture();
+    picture(&mut pane, &mut t);
     let button = |code, value, x, mods| LocalInput {
         kind: BUTTON,
         code,
@@ -192,6 +207,9 @@ fn clipboard_is_deliberate_and_cannot_inject_escape_or_submit() {
     assert_eq!(action, Some(Shortcut::Paste));
     assert!(out.is_empty());
     assert!(p.paste(&mut t, &mut jobs, "exit\n").is_none());
+    assert!(p.paste(&mut t, &mut jobs, "").is_none());
+    assert!(p.paste(&mut t, &mut jobs, &"a".repeat(4097)).is_none());
+    assert!(p.paste(&mut t, &mut jobs, &"a".repeat(4096)).is_some());
     jobs.set_modes(j, 0, Modes::RAW).unwrap();
     t.feed(b"\x1b[?2004h");
     assert!(p.paste(&mut t, &mut jobs, "\x1b[201~").is_none());

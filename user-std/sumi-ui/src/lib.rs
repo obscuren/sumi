@@ -10,6 +10,7 @@ use std::{
 use sumi_gfx::{Rect, appearance::Snapshot};
 pub mod command;
 mod edit;
+mod flow;
 mod layout;
 mod paint;
 mod pictures;
@@ -18,6 +19,7 @@ pub mod semantics;
 pub mod table;
 mod texts;
 pub use edit::{Direction, Edit};
+pub use pictures::OnScreen;
 pub use scrollbar::Step;
 pub use texts::one_line;
 #[cfg(test)]
@@ -71,6 +73,8 @@ pub enum Kind {
     Scroll,
     Dialog,
     Label,
+    /// A text of any length, in lines as wide as its place.
+    Paragraph,
     Button,
     Field,
     Secret,
@@ -118,7 +122,8 @@ struct Size {
 /// How much measuring and laying out was done.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Work {
-    /// Texts whose size was not known yet. Drawing the glyphs of a known text is not counted.
+    /// Texts whose size was not known yet, and lines of a paragraph that were not known yet. Drawing
+    /// the glyphs of a known text is not counted.
     pub measured: u32,
     /// Elements that were placed, and not left where they were.
     pub arranged: u32,
@@ -140,6 +145,8 @@ pub struct Node {
     id: Id,
     kind: Kind,
     label: Rc<str>,
+    /// What a paragraph shows, unchanged.
+    text: Option<Rc<str>>,
     min: Size,
     padding: u16,
     checked: bool,
@@ -163,6 +170,10 @@ pub struct Node {
     preferred: Size,
     /// How far the view is down: in rows for a list or menu, and in pixels for the others.
     scroll: u32,
+    /// The end of this area stays in view when more comes, as long as nobody scrolls up.
+    follow_end: bool,
+    /// The end of this area is in view. So it is in a new one, before anything has a place.
+    at_end: bool,
     field: edit::Field,
     rows: Vec<(Id, Rc<str>)>,
     chosen: Option<Id>,
@@ -176,6 +187,9 @@ pub struct Node {
     /// also if the chosen one is out of view.
     loose: bool,
     table: Option<Box<table::Table>>,
+    /// Its height depends on its width, as there is a paragraph in it. So `preferred` has only the
+    /// least height, and `arrange` asks for the right one.
+    wraps: bool,
 }
 const EMPTY: Rect = Rect::new(0, 0, 0, 0);
 impl Node {
@@ -184,6 +198,7 @@ impl Node {
             id,
             kind,
             label: Rc::default(),
+            text: None,
             min: Size::default(),
             padding: 0,
             checked: false,
@@ -205,6 +220,8 @@ impl Node {
             state: State::Stale,
             preferred: Size::default(),
             scroll: 0,
+            follow_end: false,
+            at_end: true,
             field: edit::Field::default(),
             rows: Vec::new(),
             chosen: None,
@@ -214,6 +231,7 @@ impl Node {
             overflow: 0,
             loose: false,
             table: None,
+            wraps: false,
         }
     }
     /// Opt a custom-painted input control into keyboard focus and traversal.
@@ -237,6 +255,13 @@ impl Node {
     /// The text of an element on one line, see [`one_line`].
     pub fn label(mut self, text: &str) -> Self {
         self.label = one_line(text).into();
+        self
+    }
+    /// What a [`Paragraph`](Kind::Paragraph) shows. It can come from anywhere: what cannot be drawn
+    /// shows as in [`one_line`], and of more than 256 KiB the end is left out, with a line `…` in its
+    /// place.
+    pub fn text(mut self, text: Rc<str>) -> Self {
+        self.text = Some(text);
         self
     }
     pub fn min(mut self, w: u32, h: u32) -> Self {
@@ -279,6 +304,12 @@ impl Node {
         self.grow = weight;
         self
     }
+    /// A scroll area starts at its end if not all fits, and stays there when its content or its size
+    /// changes. If the person scrolls up, it stays where it is, until its end is in view again.
+    pub fn follow_end(mut self, yes: bool) -> Self {
+        self.follow_end = yes;
+        self
+    }
     /// Whether this element measures and places the same as `old`, if its children do.
     fn same(&self, old: &Self) -> bool {
         self.kind == old.kind
@@ -287,10 +318,13 @@ impl Node {
             && self.padding == old.padding
             && self.grow == old.grow
             && self.scroll == old.scroll
+            && self.follow_end == old.follow_end
+            && self.at_end == old.at_end
             && self.loose == old.loose
             && self.chosen == old.chosen
             && self.children == old.children
             && self.label == old.label
+            && self.text == old.text
             && self.rows == old.rows
             && match (&self.table, &old.table) {
                 (Some(new), Some(old)) => new.same(old),
@@ -329,9 +363,7 @@ pub struct Tree {
     last_field: Option<Id>,
     /// Which of the two had it later.
     field_later: bool,
-    pressed: Option<Id>,
-    /// These two are not in `pressed`, which a layout clears.
-    pressed_row: Option<pictures::Press>,
+    pressed: Option<pictures::Press>,
     drag: Option<scrollbar::Drag>,
     modal: Option<Id>,
     dirty: Option<Rect>,
@@ -370,7 +402,6 @@ impl Tree {
             last_field: None,
             field_later: false,
             pressed: None,
-            pressed_row: None,
             drag: None,
             modal: None,
             dirty: None,
@@ -429,7 +460,6 @@ impl Tree {
     fn invalidate(&mut self, id: Id) {
         self.stale(id);
         self.needs_layout = true;
-        self.pressed = None;
         self.mark(self.viewport);
     }
     fn mark(&mut self, r: Rect) {
@@ -493,6 +523,7 @@ impl Tree {
             if self.dragging() == Some(i) {
                 self.drag = None
             }
+            self.pressed.take_if(|press| press.on == i);
         }
         self.invalidate(p);
         Ok(())
@@ -526,7 +557,6 @@ impl Tree {
         if self.dragging().is_some_and(|id| !self.active(id)) {
             self.drag = None
         }
-        self.pressed = None;
     }
     pub fn show(&mut self, id: Id, visible: bool) -> Result<(), Error> {
         self.nodes.get_mut(&id).ok_or(Error::Identity)?.visible = visible;
@@ -574,6 +604,14 @@ impl Tree {
         self.column = None;
         self.remember_focus();
         self.mark(self.frame(id));
+        Ok(())
+    }
+    /// As [`focus`](Self::focus), if it is the app that wants this. A press on a button or a choice
+    /// goes on then, as the person has not let go of it.
+    pub fn move_focus(&mut self, id: Id) -> Result<(), Error> {
+        let press = self.pressed.filter(|press| press.row.is_none());
+        self.focus(id)?;
+        self.pressed = press;
         Ok(())
     }
     /// That the focus went to a private part is nobody's business, so the last one stays.
@@ -676,6 +714,9 @@ impl Tree {
         }
     }
     /// Press the element that a person saw at a point. It can be at another place by now.
+    ///
+    /// Until the release the window can change and be laid out anew. The press goes on as long as
+    /// this element is there and stands for the same, and with it how it looks.
     pub fn press_on(&mut self, mut id: Id, x: i32, y: i32) {
         self.reset();
         if !self.active(id) {
@@ -688,11 +729,27 @@ impl Tree {
             id = around.find(area).unwrap_or(id)
         }
         if self.focus(id).is_ok() {
-            self.pressed = Some(id);
-            if matches!(self.nodes[&id].kind, Kind::Menu | Kind::List) {
-                self.press_row(id, x, y)
-            }
+            self.pressed = Some(self.press_of(id, x, y))
         }
+    }
+    /// Whether a button that goes up at a point ends a click on this element, which was at `place`
+    /// when it was pressed. `on` is what the person sees at the point now. That has to be the element.
+    /// If it has moved, the point can also still be in `place`, but only if some of the element is in
+    /// view and nothing else that could be pressed has come there.
+    pub fn ends_click(&self, id: Id, on: Option<Id>, place: Rect, x: i32, y: i32) -> bool {
+        let in_view = |n: &Node| n.clip != EMPTY;
+        on == Some(id)
+            || contains(place, x, y)
+                && self.nodes.get(&id).is_some_and(in_view)
+                && self.is_free(x, y)
+    }
+    /// Whether a press at this point would be for no element. One that is disabled counts as one.
+    fn is_free(&self, x: i32, y: i32) -> bool {
+        let takes = |id| {
+            let n = &self.nodes[&id];
+            n.interactive_canvas || n.kind.focusable()
+        };
+        !self.needs_layout && self.bar_at(x, y).is_none() && !self.under(x, y).is_some_and(takes)
     }
     pub fn release(&mut self, x: i32, y: i32) -> Option<Id> {
         self.release_on(self.hit(x, y), x, y)
@@ -700,16 +757,14 @@ impl Tree {
     /// The button goes up over the element that a person saw at a point.
     pub fn release_on(&mut self, on: Option<Id>, x: i32, y: i32) -> Option<Id> {
         self.let_go();
-        let row = self.pressed_row.take();
-        let old = self.pressed.or(row.as_ref().map(|press| press.list))?;
+        let press = self.pressed?;
         self.reset();
-        if on != Some(old) {
-            return None;
-        }
-        let n = &self.nodes[&old];
-        match n.kind {
-            Kind::Button | Kind::MenuItem | Kind::Checkbox | Kind::Radio => self.activate(old),
-            Kind::List | Kind::Menu => self.release_row(row?, x, y),
+        match press.kind {
+            Kind::Button | Kind::MenuItem | Kind::Checkbox | Kind::Radio => {
+                let ends = self.ends_click(press.on, on, press.place, x, y);
+                (ends && self.holds(&press)).then(|| self.activate(press.on))?
+            }
+            Kind::List | Kind::Menu if on == Some(press.on) => self.release_row(press, x, y),
             _ => None,
         }
     }
@@ -743,9 +798,12 @@ impl Tree {
     }
     pub fn reset(&mut self) {
         self.cancel_preedit();
-        self.pressed_row = None;
-        if let Some(old) = self.pressed.take() {
-            self.mark(self.nodes[&old].clip)
+        self.unpress()
+    }
+    /// End a press without a release, as when the element stands for something else now.
+    pub fn unpress(&mut self) {
+        if let Some(press) = self.pressed.take() {
+            self.mark(self.nodes[&press.on].clip)
         }
     }
 }

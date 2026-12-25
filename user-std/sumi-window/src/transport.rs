@@ -917,7 +917,8 @@ impl Window {
     pub fn input_supported(&self) -> bool {
         self.welcome.features & FEATURE_INPUT != 0
     }
-    /// Enable UTF-8 edits on this surface. Insert only COMMIT_TEXT edits.
+    /// Enable UTF-8 edits on this surface. Insert only COMMIT_TEXT edits. Ask before the first picture
+    /// to have the text of the first key.
     pub fn set_text_input(&mut self, enabled: bool) -> Result<()> {
         if !self.input_supported() {
             return Err(sumi_proto::UNSUPPORTED);

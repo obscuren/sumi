@@ -408,7 +408,7 @@ fn a_press_beside_the_divider_drags_it_without_a_jump() {
                 t.enable(part, enabled).unwrap();
                 t.press(x, 50);
                 assert_eq!(
-                    (t.dragging(), t.pressed, t.focused()),
+                    (t.dragging(), t.pressed.map(|p| p.on), t.focused()),
                     (Some(1), None, None)
                 );
                 t.drag(x, 90);
@@ -424,7 +424,7 @@ fn a_press_beside_the_divider_drags_it_without_a_jump() {
             t.enable(part, true).unwrap();
             // One pixel further out is the element.
             t.press(x + out, 50);
-            assert_eq!((t.dragging(), t.pressed), (None, Some(part)));
+            assert_eq!((t.dragging(), t.pressed.map(|p| p.on)), (None, Some(part)));
             assert_eq!(t.release(x + out, 50), Some(part));
         }
         // A disabled split stays as it is.

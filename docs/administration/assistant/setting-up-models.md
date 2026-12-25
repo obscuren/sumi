@@ -5,7 +5,7 @@ audience: administration
 subsystem: assistant
 topic: setting-up-models
 status: current
-verified_at: "f0c657ee54bec05c2a8ba7282ccd625e5d21b836"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 order: 10
 sources:
   - user-std/llmd/src/models.rs
@@ -243,10 +243,10 @@ not pipe in, `place`, and the names in your file. `llmd` sends nothing on its ow
 without a question it connects to no server. The server sees the network address of this
 computer.
 
-**If you change `address`, change `place` too.** Then `llmd` refuses a question from
-anyone who was told the old place. If only `address` changes, and it stays on this
-computer or stays on another, nobody is told. `llmd` compares `place`, and whether the address is this computer. It does not compare the rest
-of the address.
+**If you change `address` to another computer, change `place` too.** People see only `place`, and
+nothing else tells them that their questions go to another computer now. `llmd` refuses a
+question from anyone who was told where it goes before you changed `place`, `address` or `model`:
+they have to ask again. But then they read the same words as before if `place` is still the same.
 
 If the address is `localhost` or in `127.0.0.0/8`, `llmd` sends nothing off the computer. But a
 server there can be a program that passes the question on. `llmd` cannot know that.
@@ -282,7 +282,7 @@ What was already sent stays with the server.
 | `the default model, NAME, …` | `default` names an entry that is not there or cannot be used. |
 | `NAME: …`, from `ask -l` or after `ask: ` | That entry is wrong, and the others work. [What each message means](../../reference/assistant/models-file.md#messages). |
 | `ask: there is no default model; …` | Set `default`. |
-| `ask: the place of NAME has changed; nothing was sent` | The file changed while somebody asked. They can ask again. |
+| `ask: NAME may have changed or moved; nothing was sent` | The entry changed while somebody asked, or `llmd` was started again. They can ask again. |
 | `ask: cannot reach PLACE: Connection refused` | The server does not run, or it has another port. |
 | `ask: PLACE answered 404 Not Found` | Look at `address`, which often ends in `/v1`, and at the model's name. |
 | `ask: PLACE: the server has several models, …` | [Name one](#when-to-name-the-model) with `model`. |
@@ -307,8 +307,9 @@ and the lines in the log. Without `llmd`, `ask` said on both that there is no mo
 service. Login and the desktop worked without it on x86.
 
 The boots also showed the reason of an entry in `ask -l`, two answers at a time with a
-third one refused, and the refusal when a place has changed. What `ask -l` says of a
-wrong file or a wrong default has run on the host only.
+third one refused, and the refusal when a place has changed. The refusal when only `address` or
+`model` has changed, and what `ask -l` says of a wrong file or a wrong default, have run on the host
+only.
 
 **With a real model.** On the same day the entry `mac` was tried on x86 and aarch64, with
 an `mlx-vlm` server on the Mac that ran QEMU. `llmd` learned the model's name from the

@@ -15,6 +15,8 @@ pub(super) struct Controls {
     chords: std::collections::BTreeMap<(u16, u16), (u64, u64)>,
     /// Keys that wait for the window the keyboard chose.
     pub kept: Option<crate::kept::Kept>,
+    /// The window that the keyboard closed, while that counts.
+    pub closing: Option<crate::kept::Closing>,
     /// What the switcher has still to answer, oldest first.
     pub choices: Vec<crate::kept::Choice>,
 }

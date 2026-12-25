@@ -5,16 +5,23 @@ audience: reference
 subsystem: kami
 topic: description-limits
 status: current
-verified_at: "75329e0e897bcfe811c10faee28133906c89ea5b"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 order: 10
 sources:
   - user-std/sumi-exchange/src/semantics.rs
   - user-std/sumi-exchange/src/semantics/parts.rs
+  - user-std/sumi-exchange/src/wire.rs
   - user-std/sumi-exchange/src/open.rs
   - user-std/sumi-ui/src/semantics.rs
   - user-std/sumi-ui/src/command.rs
   - user-std/sumi-ui/src/edit.rs
+  - user-std/sumi-ui/src/flow.rs
+  - user-std/sumi-ui/src/semantics/tests/field.rs
+  - user-std/sumi-ui/src/semantics/tests/flow.rs
   - user-std/kami/src/describe.rs
+  - user-std/kami/src/runtime/describing.rs
+  - user-std/kami/src/runtime/describing/tests.rs
+  - user-std/appd/src/driver/desktop/clients.rs
 ---
 
 # Limits of a window description
@@ -24,7 +31,8 @@ A description is a `Snapshot` of `sumi_exchange::semantics`, which an app sees a
 the commands that the app exports. [The text of a window description](description-text.md)
 shows how it is printed.
 
-Nothing on the desktop reads one so far. Only tests ask for a description.
+No program can read the window of another one yet. A Kami app [answers a
+request](#when-an-app-is-asked), but only tests ask for a description so far.
 
 Two functions deal with the limits:
 
@@ -42,7 +50,7 @@ to 3 bytes earlier.
 | Text | Limit | Beyond it |
 | --- | --- | --- |
 | Label of an element or a row | 1024 bytes | The end is cut |
-| Value, such as the text of a field | 4096 bytes | The end is cut |
+| Value, such as that of a drawn part. Of a field or a `Paragraph`: what is in view, see below | 4096 bytes | The end is cut |
 | Description of an element | 256 bytes | The end is cut |
 | One cell of a row | 1024 bytes | The end is cut |
 | Name of a thing | 256 bytes | The end is cut |
@@ -62,10 +70,31 @@ characters and marks for the direction of text. The description has the same tex
 nothing counts as cut. A cell of a table over 1024 bytes just loses its end, and `more` of its
 row counts what is missing.
 
-A field holds a text of any length, and the description has it as it is, without `�`. Of one over
-4096 bytes it gives the beginning, and `more` says how many bytes are missing. A field that cannot
-show all of its text is `read only`. That can also be a text of fewer than 4096 bytes, as a control
-character takes three bytes on the screen.
+**Texts in view.** Of a text that can be longer than its place, a description gives only what is in
+view. That means not scrolled away or cut off. What is under another window counts as in view:
+
+| Text | What is given |
+| --- | --- |
+| Of a field, in its value | The letters in view, as they are, without `�` |
+| Of a `Paragraph`, in its value | The lines in view, as they are, without `�`. Of a line that is cut off at a side only the letters in view, and the spaces and the line break after it. Where only Kami broke a line there is no line break |
+| Of a `Text` or a `Text::status` of more than 256 bytes, in its label | The letters in view |
+| Of a shorter one | All of it, if any part of the element is in view |
+
+- `more` says how many bytes there are besides, before and after together.
+- **A sign, `…`, stands for what is missing before.** It is the first letter if the start of the text is
+  not given. In a line of a `Paragraph` that is cut off at a side it stands where letters are missing,
+  on either side, once in each place. There is none for what is missing after the end. `more` does not
+  count the signs, but they take room in the 4096 bytes. Nothing tells a sign from a `…` of the app.
+- What counts is the box of a letter and of the line, and not the ink in it. So a letter or a line is
+  given whole if any part of its box is in view, also if that part is empty.
+- An accent that still waits for its letter is not given.
+
+A `Paragraph` shows at most 256 KiB, and then a line `…`. `more` counts what is behind that too. If only
+this line is in view, the value is `…`.
+
+A field is `read only` if the app says so, or if its text takes more than 4096 bytes as it is
+drawn. A shorter text can reach that too, as each control character takes three bytes on the
+screen.
 
 **Keys.** A row, a drawn part and a selected item also have a `key`: the number that the app
 gave it, of 64 bits. It is given whole, and nothing in it is cut or hidden. [The printed
@@ -103,7 +132,9 @@ These two limits count a text as it is printed, because some characters get long
 | All commands | 8 KiB |
 
 A text counts as what is printed between its quotes, and 18 bytes. The open thing, each
-selected item, a selected text and each command count another 64 bytes each.
+selected item, a selected text and each command count another 64 bytes each. Characters that
+[the text leaves out](description-text.md#how-a-text-is-quoted) count too, as if they were
+printed as `\u{…}`.
 
 - **Too many items.** The first one keeps its thing and loses cells from the end until it
   fits. Then items are given in order until one does not fit.
@@ -125,8 +156,24 @@ If the elements do not fit, those at the end are left out. The receiver (`Assemb
 the parts of one description in order. A part that is missing, doubled, out of order, of
 another window or of another revision drops the whole set.
 
-Today's message for a description (`Publish`) carries exactly one part. One that needs more
-cannot be sent yet, and is `TooLarge`.
+A Kami app hands out one part with each `Described`. The older message `Publish` carries exactly one
+part. With it a description that needs more is `TooLarge`.
+
+## When an app is asked
+
+`appd` asks with `Describe`, once for each part. **It does not do so yet.** The app answers with the
+part, or with `ReadFailed` and one of these (`ReadError`):
+
+| Error | Meaning |
+| --- | --- |
+| `Gone` | The app has no such window, or the window is closed, or the app is ready to end |
+| `NotNow` | Nothing of the window is on the screen: it is minimised, on another desktop or wholly behind others, or the screen is locked or shows a question of the system. Also if the window has no size yet, or still waits for the document that the app was opened with |
+| `NotDescribed` | The window cannot be laid out or described |
+| `NoAnswer` | The app does not have this part, or not any more |
+
+Part 0 makes a new description. The app keeps the other parts for 2 seconds from then, and forgets
+them after the last one, after an error, and when the window is hidden. It keeps one description at
+most. `ReadError` has three more values, `Denied`, `Bad` and `Busy`, which no app answers with.
 
 ## When it says `cut_short`
 
@@ -134,11 +181,12 @@ cannot be sent yet, and is `TooLarge`.
 
 - a text, an item, a cell, a command, a drawn part or an element was cut or left out;
 - a thing had a wrong kind or media type;
-- a text is out of sight, so only its length is given.
+- a text is out of sight, so only its length is given;
+- of a field, a `Paragraph` or a `Text` of more than 256 bytes a part is not in view.
 
-So most windows that scroll are cut short. It is **not** set for rows of a list or a table that are
-out of view, or for anything private. That something private is kept back is never told that
-way.
+So most windows that scroll are cut short, and those with a text that is longer than its place. It
+is **not** set for rows of a list or a table that are out of view, or for anything private. That
+something private is kept back is never told that way.
 
 ## What is hidden
 
@@ -166,13 +214,15 @@ that is can be worked out.
 ## Elements out of sight
 
 An element that is scrolled out of view, or has no size, has no `bounds`. Only these are counted
-and not given, in `more`: the content of a `Text`, the value of a field, and the values in a
-drawing. Rows of a list or a table that are out of view are not given, only the number of all
+and not given, in `more`: the content of a `Text` or a `Paragraph`, the value of a field, and the
+values in a drawing. Rows of a list or a table that are out of view are not given, only the number of all
 rows, in `rows`.
 
-All else is given, within the limits: labels, descriptions, things, states, the value of a
-progress, the word of a status, and what the subject names. An element of which any part is
-in view gives all of its text, within the limits.
+All else is given, within the limits: labels, descriptions, things, states, the value of a progress,
+the word of a status, and what the subject names. An element of which any part is in view gives all
+of its text, within the limits. Only a field, a `Paragraph` and a `Text` of more than 256 bytes give
+no more than [what is in view](#texts). They have `bounds` also if only an edge is in view and no
+letter.
 
 ## Roles
 
@@ -180,7 +230,7 @@ in view gives all of its text, within the limits.
 | --- | --- | --- |
 | `Group` | `Column`, `Row`, `MenuBar` | nothing |
 | `Dialog` | `Dialog` | nothing |
-| `Text` | `Text::new`, `Text::status` | nothing |
+| `Text` | `Text::new`, `Text::status`, `Paragraph::new` | nothing |
 | `Button` | `Button`, a menu in a `MenuBar` | focus, press |
 | `Field` | `TextEditor` | focus |
 | `Secret` | `Password` | focus |
@@ -209,9 +259,9 @@ rows and the focus can differ. So the newer snapshot always replaces the older o
 [How a window describes itself](../../internals/kami/describing-windows.md#the-revision)
 says what counts.
 
-A request names the revision of the description it was made for. Whoever takes a request
-describes the window anew first, and refuses it as `Stale` if the revision is another one.
-`Publisher::receive` in `sumi-ui` does this. Kami's `Scene` takes no request yet.
+A request to do something with an element names the revision of the description it was made for.
+Whoever takes one describes the window anew first, and refuses it as `Stale` if the revision is
+another one. `Publisher::receive` in `sumi-ui` does this. Kami's `Scene` takes no such request yet.
 
 ## Errors
 

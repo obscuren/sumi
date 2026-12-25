@@ -21,9 +21,11 @@ pub enum Error {
     /// [`Answer`](crate::Answer) is still held is among them. Several that were stopped or dropped
     /// shortly before can count too, until the service is done with them.
     Busy,
-    /// The model is not at the place that the person was told
-    /// ([`To::Announced`](crate::To::Announced)). No model got anything of the question. Ask for
-    /// the models again, and show the new place before you ask once more.
+    /// The model may not be the one that the person was told of
+    /// ([`To::Announced`](crate::To::Announced)): it has another place, or another server or model
+    /// stands behind the same words. It also comes after the model service was started again, as
+    /// that can no longer tell. No model got anything of the question. Ask for the models again, and
+    /// show the place before you ask once more, also if it reads the same.
     PlaceChanged,
     /// The program stopped the question, with [`Stop`](crate::Stop).
     Stopped,
@@ -47,7 +49,7 @@ impl fmt::Display for Error {
             Error::UnknownModel(name) => write!(f, "there is no model called \"{name}\""),
             Error::Busy => f.write_str("the model service is busy; try again in a moment"),
             Error::PlaceChanged => {
-                f.write_str("the place of the model has changed; nothing was sent")
+                f.write_str("the model may have changed or moved; nothing was sent")
             }
             Error::Stopped => f.write_str("the question was stopped"),
             Error::Empty => f.write_str("there is no question"),

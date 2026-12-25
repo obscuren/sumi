@@ -1,5 +1,10 @@
 //! Suzuri. One bounded terminal grid per window, with the console's
 //! line discipline, cell renderer and job ownership rules.
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::RangeInclusive,
+};
+
 use consoled::{
     history::Bounded,
     screen::{self, PADDING, RowCells},
@@ -36,6 +41,7 @@ pub fn caption(label: &str) -> String {
 
 pub mod drag;
 mod input;
+pub mod outbox;
 pub mod pixels;
 pub mod requests;
 pub use input::Shortcut;
@@ -57,11 +63,27 @@ pub struct Pane {
     rows: RowCells,
     glyphs: GlyphCache,
     draw: Renderer,
-    selection: Option<(usize, usize)>,
+    /// The text that was selected, or inside it `None` if that is too long to copy.
+    /// `Terminal` knows where it is by now. If another text is there, nothing is selected.
+    selection: Option<Option<String>>,
     dragging: bool,
     preview: bool,
     dirty: bool,
     cursor: bool,
+    /// The rows of the last picture. Output comes at any time, and the mouse is on what
+    /// the person sees.
+    seen: Vec<u64>,
+    /// Where the last picture shows the selection, or where the mouse has put it since.
+    place: Option<(usize, usize)>,
+}
+/// The letters of a row, in short. Marks are left out, as the renderer never draws them.
+fn letters(t: &Terminal, row: usize) -> u64 {
+    let mut hash = DefaultHasher::new();
+    for col in 0..t.cols() {
+        let v = t.cell(row, col);
+        (v.c, v.flags.contains(Flags::HIDDEN)).hash(&mut hash);
+    }
+    hash.finish()
 }
 fn check((w, h): (u32, u32), cell: (u32, u32)) -> Result<(), InvalidSize> {
     if w > MAX_WIDTH || h > MAX_HEIGHT || w < 2 * PADDING + 2 * cell.0 || h < 2 * PADDING + cell.1 {
@@ -99,6 +121,8 @@ impl Pane {
                 preview: false,
                 dirty: true,
                 cursor: true,
+                seen: Vec::new(),
+                place: None,
             },
             term,
         ))
@@ -142,11 +166,10 @@ impl Pane {
         self.dirty |= self.selection.take().is_some();
     }
     pub fn scroll(&mut self, t: &mut Bounded, lines: i32) {
-        self.clear();
         t.scroll_display(lines.clamp(-10000, 10000));
         self.invalidate()
     }
-    fn index(&self, t: &Terminal, (x, y): (i32, i32)) -> usize {
+    fn cell_at(&self, t: &Terminal, (x, y): (i32, i32)) -> (usize, usize) {
         let cell = |v: i32, side: u32, max: usize| {
             ((v.max(0) as u32).saturating_sub(PADDING) / side).min(max as u32 - 1) as usize
         };
@@ -155,22 +178,44 @@ impl Pane {
         if col > 0 && t.cell(row, col).flags.contains(Flags::WIDE_CHAR_SPACER) {
             col -= 1
         }
-        row * t.cols() + col
+        (row, col)
     }
-    pub fn start(&mut self, t: &Terminal, p: (i32, i32)) {
-        let at = self.index(t, p);
-        self.selection = Some((at, at));
-        self.dragging = true;
-        self.invalidate();
+    fn see(&mut self, t: &Terminal) {
+        self.seen = (0..t.rows()).map(|row| letters(t, row)).collect();
+        self.place = t.selection()
     }
-    pub fn extend(&mut self, t: &Terminal, p: (i32, i32), end: bool) {
+    /// Whether the last picture shows these rows as they are now.
+    fn as_seen(&self, t: &Terminal, mut rows: RangeInclusive<usize>) -> bool {
+        rows.all(|row| self.seen.get(row) == Some(&letters(t, row)))
+    }
+    pub fn start(&mut self, t: &mut Bounded, p: (i32, i32)) {
+        self.clear();
+        let (row, col) = self.cell_at(t, p);
+        if self.as_seen(t, row..=row) {
+            t.select(row, col);
+            self.selection = Some(t.selected_text(MAX_COPY));
+            self.place = t.selection();
+            self.dragging = true;
+            self.invalidate();
+        }
+    }
+    pub fn extend(&mut self, t: &mut Bounded, p: (i32, i32), end: bool) {
+        self.look(t);
         if !self.dragging {
             return;
         }
-        let at = self.index(t, p);
-        if let Some((_, last)) = &mut self.selection {
-            self.dirty |= *last != at;
-            *last = at;
+        let (row, col) = self.cell_at(t, p);
+        let before = t.selection();
+        let (first, last) = before.unwrap_or((0, t.rows() * t.cols() - 1));
+        // If not, the next movement counts, and a release leaves it as it is. Rows out of
+        // view are taken as they are. Nobody has seen all that a wheel passes.
+        if before == self.place
+            && self.as_seen(t, row.min(first / t.cols())..=row.max(last / t.cols()))
+        {
+            t.select_to(row, col);
+            self.selection = Some(t.selected_text(MAX_COPY));
+            self.place = t.selection();
+            self.dirty |= self.place != before;
         }
         self.dragging = !end;
     }
@@ -188,64 +233,36 @@ impl Pane {
         {
             return false;
         }
+        let (row, col) = self.cell_at(t, p);
         self.range(t)
-            .is_some_and(|(a, b)| a < b && (a..=b).contains(&self.index(t, p)))
+            .is_some_and(|(a, b)| a < b && (a..=b).contains(&(row * t.cols() + col)))
+            && self.as_seen(t, row..=row)
     }
+    /// The selected cells that are in view.
     fn range(&self, t: &Terminal) -> Option<(usize, usize)> {
-        let (a, b) = self.selection?;
-        let first = a.min(b);
-        let mut last = a.max(b);
-        if last >= t.cols() * t.rows() {
-            return None;
-        }
-        if last % t.cols() + 1 < t.cols()
-            && t.cell(last / t.cols(), last % t.cols())
-                .flags
-                .contains(Flags::WIDE_CHAR)
-        {
-            last += 1
-        }
-        Some((first, last))
+        self.selection.as_ref().and_then(|_| t.selection())
     }
-    /// Copy logical lines. Hidden cells, including their combining marks,
-    /// never enter the clipboard. Decline an oversized offer atomically.
+    /// The text to copy: only what was selected, and only while it is still there.
+    /// Decline an oversized offer atomically.
     pub fn selected(&self, t: &Terminal) -> Option<String> {
-        let (first, last) = self.range(t)?;
-        let mut s = String::new();
-        for i in first..=last {
-            let (row, col) = (i / t.cols(), i % t.cols());
-            let v = t.cell(row, col);
-            if v.flags.contains(Flags::HIDDEN) {
-                s.push(' ')
-            } else if !v
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
-                s.push(v.c);
-                for c in t.zerowidth(row, col) {
-                    s.push(c);
-                    if s.len() > MAX_COPY {
-                        return None;
-                    }
-                }
-            }
-            if i < last && col + 1 == t.cols() && !v.flags.contains(Flags::WRAPLINE) {
-                s.truncate(s.trim_end_matches(' ').len());
-                s.push('\n')
-            }
-            if s.len() > MAX_COPY {
-                return None;
-            }
+        let text = self.selection.clone()?;
+        text.filter(|text| t.selected_text(MAX_COPY).as_ref() == Some(text))
+    }
+    /// Takes notice of output. It ends the selection if another text is there now. Of a
+    /// text that is too long nobody knows, so any output ends that.
+    fn look(&mut self, t: &mut Bounded) {
+        let changed = !t.changes().is_empty();
+        self.dirty |= changed;
+        if let Some(text) = &self.selection
+            && (text.is_none() && changed || *text != t.selected_text(MAX_COPY))
+        {
+            self.clear()
         }
-        Some(s)
     }
     /// Keep damage until a successful commit. Leases rotate and an acquired
     /// buffer can contain an unrelated older frame, so rebuild it completely.
     pub fn needs_frame(&mut self, t: &mut Bounded) -> bool {
-        if !t.changes().is_empty() {
-            self.clear();
-            self.invalidate()
-        }
+        self.look(t);
         self.dirty
     }
     pub fn committed(&mut self) {
@@ -258,6 +275,7 @@ impl Pane {
         {
             return Err(InvalidSize);
         }
+        self.see(t);
         dst.fill(XRGB.pixel(TERM_BG.0, TERM_BG.1, TERM_BG.2));
         let ranges: Vec<_> = (0..t.rows())
             .map(|row| CellRange {

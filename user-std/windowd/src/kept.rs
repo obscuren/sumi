@@ -3,6 +3,15 @@
 //! takes no input before a frame has shown it. A key pressed in between is
 //! meant for the new window, so it waits here for that window.
 //!
+//! The same holds after the person closed the window in front with the
+//! keyboard, for the keys pressed once it is gone. Nobody tells windowd that a
+//! program refuses to close, or asks first. So the close counts for two seconds
+//! from its key, and the wait ends with them. While the window is still there,
+//! the next press of any key or button ends it as well: whoever types on in
+//! that window has not chosen the one behind it. A window that goes by itself
+//! leaves the next one nothing, and neither does a program that ends without
+//! giving its window back, so a crash after the close key is no close.
+//!
 //! The person's last choice wins. A button press, the start of the launcher
 //! or a shortcut that picks a window or a desktop ends the wait: the keys that
 //! waited are dropped, and the switcher's answer to the older choice is
@@ -38,6 +47,32 @@ pub(super) struct Choice {
     /// The person chose something else since.
     overruled: bool,
 }
+/// The person closed this window with the keyboard. It may still be there.
+pub(super) struct Closing {
+    pub id: u64,
+    /// The time of the key.
+    pub at: u64,
+}
+/// Why a surface goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gone {
+    /// Its program gave it back.
+    Destroyed,
+    /// windowd took it away, as the person asked: Detach, or a popup dismissed.
+    Dismissed,
+    /// Its program ended, broke a rule or was ended. The person did not do that,
+    /// even if it comes right after a close key.
+    Lost,
+}
+impl Gone {
+    pub fn of(destroyed: bool, dismissed: bool) -> Self {
+        match (destroyed, dismissed) {
+            (true, _) => Self::Destroyed,
+            (_, true) => Self::Dismissed,
+            _ => Self::Lost,
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq)]
 enum Goal {
     /// The window that this switcher's last answer will name.
@@ -47,6 +82,8 @@ enum Goal {
 pub(super) struct Kept {
     goal: Goal,
     until: u64,
+    /// Older presses were for the window that is gone.
+    from: u64,
     events: Vec<ScreenInput>,
     /// Keys whose press waits here and whose release has not come yet.
     held: [u64; 4],
@@ -57,6 +94,7 @@ impl Kept {
         Self {
             goal,
             until: now.saturating_add(LIMIT_NS),
+            from: 0,
             events: Vec::new(),
             held: [0; 4],
             keys: 0,
@@ -85,6 +123,7 @@ impl Controls {
     /// so that none of them is taken for the answer to a later choice.
     pub(super) fn overrule(&mut self) {
         self.kept = None;
+        self.closing = None;
         self.overrule_choices();
     }
     /// A shortcut picked a window or a desktop. If that left the focus where
@@ -109,6 +148,11 @@ impl Controls {
         if e.time_ns >= kept.until || matches!(kept.goal, Goal::Window(id) if front != Some(id)) {
             self.kept = None;
             return false;
+        }
+        if e.value == 1 && e.time_ns < kept.from {
+            // As if it had come in time: it ends the wait.
+            self.kept = None;
+            return true;
         }
         let (i, bit) = (e.code as usize / 64, 1u64 << (e.code % 64));
         let Some(word) = kept.held.get_mut(i) else {
@@ -166,6 +210,7 @@ impl Desk {
     /// The keys that waited, once their window has the focus and is on screen.
     /// Call this after the clients have heard of a new focus.
     pub fn take_kept(&mut self, now: u64) -> Option<(u64, Routing)> {
+        self.check_closing(now);
         let kept = self.controls.kept.as_ref()?;
         let expired = now >= kept.until;
         let window = match kept.goal {
@@ -188,7 +233,36 @@ impl Desk {
         }
         (!route.actions.is_empty()).then_some((id, route))
     }
-    fn shown_to_user(&self, id: u64) -> bool {
+    /// The client of this surface was let go at `at`, a moment ago. If the
+    /// person closed it with the keyboard, and it went for that, the keys from
+    /// then on wait for the window that gets the focus. None of them can have
+    /// reached the old one, as nothing is sent to a client that was let go.
+    pub fn retire_surface(&mut self, id: u64, why: Gone, at: u64) {
+        self.check_closing(at);
+        let closed = self.controls.closing.take_if(|c| c.id == id);
+        self.remove_surface(id);
+        let Some(closed) = closed.filter(|_| why != Gone::Lost) else {
+            return;
+        };
+        // The switcher's answer names the window, as without the close.
+        let kept = self.controls.kept.as_ref();
+        if kept.is_some_and(|k| matches!(k.goal, Goal::Answer(_))) {
+            return;
+        }
+        let hidden = self.front().filter(|&id| !self.shown_to_user(id));
+        self.controls.keep_for(hidden, closed.at);
+        if let Some(kept) = &mut self.controls.kept {
+            kept.from = at;
+        }
+    }
+    /// A close is over after its time, or when its window loses the focus.
+    fn check_closing(&mut self, now: u64) {
+        let over = |c: &Closing| now >= c.at.saturating_add(LIMIT_NS) || !self.focused(c.id);
+        if self.controls.closing.as_ref().is_some_and(over) {
+            self.controls.closing = None;
+        }
+    }
+    pub(super) fn shown_to_user(&self, id: u64) -> bool {
         self.presented
             .as_ref()
             .is_some_and(|s| s.layers.visible(id))

@@ -186,7 +186,7 @@ impl Tree {
             });
             let light = rgb(theme.light);
             let dark = rgb(theme.shadow);
-            let y = r.y + r.h.saturating_sub(height) as i32 / 2;
+            let y = edit::middle(r, height);
             c.with_clip(n.clip, |c| -> Result<(), Error> {
                 let mut draw = |c: &mut Canvas<'_>, label: &str, x, y, color| {
                     let line = self.texts.borrow_mut().draw(face, label)?;
@@ -212,7 +212,7 @@ impl Tree {
                     Kind::Checkbox | Kind::Radio => {
                         let x = r.x + s.locale.leading(r.w, 14, 0) as i32;
                         let top = r.y + r.h as i32 / 2 - 7;
-                        let paper = rgb(if active && self.pressed == Some(id) {
+                        let paper = rgb(if active && self.is_pressed(id) {
                             theme.pressed
                         } else {
                             theme.paper
@@ -256,7 +256,20 @@ impl Tree {
                             ink,
                         )?
                     }
-                    Kind::Status(status) => draw(c, &n.label, r.x, y, rgb(status.color()))?,
+                    Kind::Status(status) => {
+                        let x = n.text_x(width(&n.label)? as u32, s.locale.rtl());
+                        draw(c, &n.label, x, y, rgb(status.color()))?
+                    }
+                    Kind::Paragraph => {
+                        let flow = self.flow(id, r.w);
+                        for at in n.lines_in_view(flow.len()) {
+                            let line = self.texts.borrow_mut().draw_wrapped(&flow.line(at))?;
+                            let x = n.text_x(line.width().div_ceil(scale.into()), s.locale.rtl());
+                            let down = at as i64 * i64::from(n.line_height);
+                            let y = layout::place(i64::from(r.y) + down);
+                            text.draw(c, (x, y), &line, ink).map_err(|_| Error::Text)?
+                        }
+                    }
                     Kind::Button if n.tab == Some(true) => {
                         let w = width(&n.label)? as u32;
                         c.fill(r, rgb(theme.paper));
@@ -269,9 +282,9 @@ impl Tree {
                     }
                     Kind::Button | Kind::MenuItem | Kind::Label => {
                         let w = width(&n.label)? as u32;
-                        let mut x = r.x + s.locale.leading(r.w, w, 0) as i32;
+                        let mut x = n.text_x(w, s.locale.rtl());
                         if n.kind != Kind::Label {
-                            let down = n.latched || self.pressed == Some(id) && active;
+                            let down = n.latched || self.is_pressed(id) && active;
                             let r = if n.default_button {
                                 c.outline(r, rgb(theme.outline));
                                 Rect::new(
@@ -301,13 +314,7 @@ impl Tree {
                         let d = n.field.display(n.kind == Kind::Secret);
                         let across = |end| d.across(end, scale, |str| Ok(line(str)?.width()));
                         let cursor = across(d.caret)?;
-                        let inner = Rect::new(
-                            r.x + gap,
-                            r.y + 1,
-                            r.w.saturating_sub((gap * 2) as u32),
-                            r.h.saturating_sub(2),
-                        );
-                        let x = inner.x - (cursor + 1 - inner.w as i32).max(0);
+                        let (inner, x) = edit::place(r, gap, cursor);
                         c.with_clip(inner, |c| -> Result<(), Error> {
                             let a = across(d.range.start)?;
                             let b = across(d.range.end)?;

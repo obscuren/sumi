@@ -24,7 +24,8 @@ pub const SUBJECT: usize = 14 * 1024;
 pub const COMMANDS: usize = 8 * 1024;
 const DEPTH: usize = 64;
 const LABEL: usize = 1024;
-const VALUE: usize = 4096;
+/// How long the value of a node is at most, in bytes.
+pub const VALUE: usize = 4096;
 const DESCRIPTION: usize = 256;
 const CELLS: usize = 16;
 const CELL: usize = 1024;

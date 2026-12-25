@@ -32,6 +32,8 @@ use sumi_http::host_port::Target;
 use sumi_proto::llm::{MODELS_MAX, Model, NAME_MAX, PLACE_MAX, Unusable, is_unseen};
 use toml::de::{DeTable, DeValue};
 
+use crate::marks::Marks;
+
 /// The longest file that is read, in bytes.
 pub const FILE_MAX: usize = 64 * 1024;
 
@@ -139,10 +141,10 @@ impl List {
         Ok(list)
     }
 
-    /// The models that can be asked, in the file's order. They always fit in a
+    /// The models that can be asked, in the file's order, with their `marks`. They always fit in a
     /// [`Models`](sumi_proto::llm::Models).
     #[must_use]
-    pub fn models(&self) -> Vec<Model> {
+    pub fn models(&self, marks: &Marks) -> Vec<Model> {
         let default = match &self.default {
             Some(Ok(name)) => Some(name),
             _ => None,
@@ -154,6 +156,7 @@ impl List {
                 place: entry.place.clone(),
                 here: entry.here,
                 default: default == Some(&entry.name),
+                mark: marks.of(entry),
             })
             .collect()
     }
@@ -375,7 +378,7 @@ mod tests {
     /// it.
     fn shown(list: &List) -> Models {
         let models = Models {
-            models: list.models(),
+            models: list.models(&Marks::default()),
             unusable: list.unusable(),
             trouble: list.trouble(),
         };
@@ -418,13 +421,16 @@ plain_http = true
         assert_eq!(list.find("mac"), Found::Good(&mac));
         assert_eq!(list.find(""), Found::Good(&mac));
         assert_eq!(list.find("Mac"), Found::None);
+        let listed = models(&list);
+        let mark = listed[0].mark;
         assert_eq!(
-            models(&list),
+            listed,
             [Model {
                 name: "mac".into(),
                 place: "My Mac".into(),
                 here: false,
                 default: true,
+                mark,
             }]
         );
     }

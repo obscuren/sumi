@@ -1,0 +1,17 @@
+[package]
+name = "kokoro"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Kokoro, the assistant (assistant design §4.2): what it shows, compares and sends. A library without
+# a window, tested on the host.
+
+[dependencies]
+# What a window's list and description are when they come in: `WindowRow`, `ReadError`, `semantics`.
+kami = { path = "../kami" }
+# The question, and the windows in it as text.
+sumi-ai = { path = "../../frameworks/ai" }
+# Which characters a person cannot see, and how many windows there are at most.
+sumi-proto = { path = "../../crates/sumi-proto" }

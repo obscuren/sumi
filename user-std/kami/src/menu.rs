@@ -137,7 +137,7 @@ pub(crate) struct Spot(usize, Hit, String);
 pub(crate) struct Popup {
     levels: Vec<Level>,
     item: Option<Id>,
-    anchor: (i32, i32),
+    pub(crate) anchor: (i32, i32),
     viewport: (u32, u32),
     pressed: Option<(Hit, bool)>,
 }
@@ -839,7 +839,7 @@ impl Scene {
             }
             return;
         }
-        let far = |held: &mut seen::Held| held.at.0.abs_diff(x) > 4 || held.at.1.abs_diff(y) > 4;
+        let far = |held: &mut seen::Down| held.at.0.abs_diff(x) > 4 || held.at.1.abs_diff(y) > 4;
         self.held_second.take_if(far);
         if let Some(held) = &mut self.held
             && far(held)
@@ -1056,6 +1056,8 @@ impl Scene {
         } else if down {
             self.held_second = None;
             self.held = None;
+            // If something still looks pressed, its release was lost.
+            self.tree.unpress();
             if let Some(bar) = &seen.bar {
                 if self.there(bar) && self.tree.bar_at(x, y) == Some(bar.id) {
                     self.tree.press_bar(x, y);
@@ -1101,14 +1103,13 @@ impl Scene {
             }
         } else if let Some(held) = self.held.take() {
             let id = held.on.id;
-            if !seen.is_on(&held.on) || !self.there(&held.on) {
+            if !self.ends(&held, seen) || !self.holds(&held) {
                 self.tree.reset();
                 return Ok(());
             }
             let v = &self.controls.views[&id];
             if v.bar || v.toolbar.is_some() {
-                let Some(responder) = held.responder.filter(|id| self.focused() == Some(*id))
-                else {
+                let Some(responder) = held.responder else {
                     return Ok(());
                 };
                 if let Some(command) = v.toolbar.clone() {
@@ -1127,9 +1128,7 @@ impl Scene {
                     }
                 }
                 match held.spot {
-                    Some(InTable::Column(column)) if seen.spot == held.spot => {
-                        self.sort(id, column)
-                    }
+                    Some(InTable::Column(column)) => self.sort(id, column),
                     Some(InTable::Row(row)) if held.one => self.select_one(id, row),
                     _ => {}
                 }

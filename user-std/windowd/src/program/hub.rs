@@ -78,7 +78,8 @@ pub(super) struct Hub {
     #[cfg(feature = "desktop-tests")]
     requested: Option<u32>,
     slots: Vec<Slot>,
-    erase: Vec<u64>,
+    /// What goes, why, and when its client was let go.
+    erase: Vec<(u64, windowd::Gone, u64)>,
     cache: windowd::restore::Cache,
     remembered: Vec<(u64, windowd::restore::Key)>,
 }
@@ -135,15 +136,17 @@ impl Hub {
             s.barrier = None;
         }
         if let Some(client) = s.client.take() {
+            // Before the line below: whoever reads it may type at once.
+            let at = sumi_rt::clock_get();
             if let Some(aux) = client.child.as_ref() {
-                self.erase.push(aux.id);
+                self.erase.push((aux.id, aux.gone(), at));
             }
             if client.mapped()
                 && let Some(k) = client.identity
             {
                 self.remembered.push((client.id, k));
             }
-            self.erase.push(s.binding.launch);
+            self.erase.push((s.binding.launch, client.gone(), at));
             let _ = debug_format(
                 self.log,
                 format_args!("retired launch {} ({why})", s.binding.launch),
@@ -489,7 +492,8 @@ impl Hub {
                 && let Some(child) = &mut c.child
                 && f(child).is_err()
             {
-                self.erase.push(child.id);
+                let at = sumi_rt::clock_get();
+                self.erase.push((child.id, child.gone(), at));
                 c.child = None;
             }
         }
@@ -717,8 +721,8 @@ impl Hub {
                     self.cache.remember(key, value)
                 }
             }
-            for id in self.erase.drain(..) {
-                desk.remove_surface(id);
+            for (id, why, at) in self.erase.drain(..) {
+                desk.retire_surface(id, why, at);
             }
             let panel = self
                 .slots

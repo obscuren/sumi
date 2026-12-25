@@ -1,11 +1,11 @@
 ---
 title: Scroll, and show thousands of elements
-description: Choose between a list and a scroll area, keep the place while the content changes, and know what a large window costs.
+description: Choose between a list, a scroll area and a long text, keep the place while the content changes, and know what a large window costs.
 audience: developers
 subsystem: kami
 topic: long-windows
 status: current
-verified_at: "75329e0e897bcfe811c10faee28133906c89ea5b"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 order: 30
 sources:
   - user-std/kami/src/view.rs
@@ -20,8 +20,16 @@ sources:
   - user-std/sumi-ui/src/paint.rs
   - user-std/sumi-ui/src/pictures.rs
   - user-std/sumi-ui/src/layout.rs
+  - user-std/sumi-ui/src/texts.rs
+  - user-std/sumi-ui/src/flow.rs
+  - user-std/sumi-ui/src/tests/flow.rs
+  - user-std/sumi-ui/src/tests/following.rs
   - user-std/sumi-ui/src/edit.rs
+  - user-std/sumi-gfx/src/text.rs
+  - user-std/sumi-gfx/src/text/breaks.rs
   - user-std/appd/src/guest.rs
+  - apps/Shop/src/description.rs
+  - xtask/src/sdk/shop.rs
 ---
 
 # Scroll, and show thousands of elements
@@ -32,7 +40,8 @@ helps you choose what, and shows how the place on the screen stays right when th
 changes.
 
 You need a [Kami app](../README.md#open-your-first-project) and nothing else. Scrolling has
-been checked with tests on the host. It has not been checked in a guest yet.
+been checked with tests on the host. A [check in a guest](../../engineering/kami/element-checks.md)
+scrolls a table and a long text.
 
 ## Choose what scrolls
 
@@ -41,9 +50,10 @@ been checked with tests on the host. It has not been checked in a guest yet.
 | Many rows of one line of text, to select from | `FileTree` | One element for all rows. Only the rows in view are drawn |
 | Rows with columns, to sort or to select several | [`Table`](table.md) | One element for all rows. Your app is asked for the rows in view only |
 | Buttons, fields and texts together | `Scroll` | One element for each. All of them are built again at each change |
+| One long text, such as a letter or an answer | [`Paragraph` in a `Scroll`](#show-a-long-text) | One element. Only the lines in view are drawn |
 
 Start with `FileTree` if a row is one text. 5,000 rows are one element there, and at least
-5,000 in a `Scroll`. This page is about these two. A `Table` has [a page of its own](table.md).
+5,000 in a `Scroll`. A `Table` has [a page of its own](table.md). This page is about the others.
 
 Beside something else, a `FileTree` gets its share of the room that is left, however long its
 rows are. What does not fit of a row is cut off. With `.grow(0)` it is as wide as its longest row.
@@ -104,6 +114,124 @@ fn another_folder_opens_at_the_top() {
 gives the place to your app, in thousandths for the first part. So you can store it, or
 start with 300. A split has at most two children.
 
+## Show a long text
+
+A `Text` is always one line. What has no room is cut off. A `Paragraph` goes on in the next line. It
+is as wide as its place and as high as its lines need, so put one that can get long in a `Scroll`:
+
+```rust
+use kami::prelude::*;
+
+fn reading(answer: State<String>) -> Scene {
+    Scene::new(move |_| Scroll::new(Paragraph::new(answer.get()).label("Answer")).key(1))
+}
+```
+
+An answer can come in pieces, such as from [work in a second thread](background-work.md). Add each
+to the state. What is in view stays where it is, also if that is the end, as this test shows:
+
+```rust
+#[test]
+fn more_text_leaves_the_place_as_it_is() {
+    let answer = State::new(String::from(
+        "Order 1042 is not paid.\nOrder 1043 is.\nInk is sold out.\nPaper is there.",
+    ));
+    let mut scene = reading(answer.clone());
+    scene.update(240, 36, 1).unwrap();
+    let said = |scene: &mut Scene| {
+        let window = kami::semantics::Surface { session: 1, generation: 1, window: 1 };
+        kami::semantics::text("Shop", "Orders", &scene.describe(window).unwrap()).contents
+    };
+    // The person scrolls to the end.
+    scene.focus(scene.id(1).unwrap()).unwrap();
+    scene.key(kami::keys::END, 0, false);
+    let in_view = r#""…Order 1043 is.\u{a}Ink is sold out.\u{a}Paper is there.""#;
+    assert!(said(&mut scene).contains(&format!("{in_view}, 24 bytes more")));
+    // The next piece arrives.
+    answer.update(|text| text.push_str("\nAnd so is glue."));
+    scene.update(240, 36, 1).unwrap();
+    assert!(said(&mut scene).contains(&format!("{in_view}, 40 bytes more")));
+}
+```
+
+If the person should see the new text come, let the area [follow its end](#follow-the-end).
+
+- **Lines end** after a space, after the hyphen inside a word, and between Chinese, Japanese and Korean
+  letters. No line starts with a sign that closes something, such as `。`, or ends with one that opens
+  something, such as `「`. A minus sign stays with its number, and an option such as `--boots` in one
+  piece. A line break in the text ends a line too.
+- **A web address or a path** gets a line of its own if it has room there. A longer one goes on in the
+  next line after `/`, `?`, `&`, `=`, `.` or a hyphen. Kami takes any word with one of the first five
+  signs inside for one, so `and/or` too. A point between two digits, as in `3.14`, does not count.
+- **Any other word** is broken inside only if it is wider than a whole line.
+- **In a `Row`** a `Paragraph` takes the width that the others leave, without `.grow(...)`, and so does a
+  `Column` that holds one. **Below something wider**, such as a long `Text`, it still keeps to the
+  width of its container.
+- **The text may come from outside.** Control characters and marks for the direction of text show as
+  `�`, and so does a tab. Of more than 256 KiB the end is left out, with a line `…` in its place.
+- **It is only for reading.** A person cannot select or copy text in it yet. It takes no focus. The
+  `Scroll` around it does, if it has a bar.
+- **An assistant gets [the lines in view](describing-your-window.md#a-text-that-is-not-all-in-view)**,
+  and not the rest. The `.label(...)` is its name for a reader, and is not shown.
+- **Text that is added at the end is cheap.** Only the last lines are worked out again. If the text is
+  long, keep it as an `Rc<str>` in your state. Then it is not copied each time the window is built.
+
+The page Description of the [Print Shop](../../../apps/Shop/README.md) is a `Paragraph` in a `Scroll`.
+[`elements-check`](../../engineering/kami/element-checks.md) scrolls it in a guest.
+
+## Follow the end
+
+In a conversation, or a log, people want to see what comes last. `.follow_end(true)` is for that:
+
+```rust
+use kami::prelude::*;
+
+fn conversation(answer: State<String>) -> Scene {
+    Scene::new(move |_| {
+        let text = Paragraph::new(answer.get()).label("Answer");
+        Scroll::new(text).follow_end(true).key(1)
+    })
+}
+```
+
+- The area first shows its end, or its start if all of it fits.
+- As long as the end is in view, it stays in view: when more comes, when the window gets another size
+  and when you build the window anew.
+- **If the person scrolls up, nothing moves any more.** They can read in peace. As soon as the end is in
+  view again, the area goes on following it, whether they got there by the wheel, the bar or a key.
+
+This test shows it:
+
+```rust
+#[test]
+fn an_answer_follows_until_the_person_scrolls_up() {
+    let answer = State::new(String::from("Order 1040"));
+    let mut scene = conversation(answer.clone());
+    // Another line comes. Returns whether it is in view.
+    let mut next = 1041;
+    let mut comes = |scene: &mut Scene| {
+        answer.update(|text| text.push_str(&format!("\nOrder {next}")));
+        next += 1;
+        scene.update(240, 60, 1).unwrap();
+        let window = kami::semantics::Surface { session: 1, generation: 1, window: 1 };
+        let said = kami::semantics::text("Shop", "Orders", &scene.describe(window).unwrap());
+        said.contents.contains(&format!("Order {}", next - 1))
+    };
+    for _ in 0..20 {
+        assert!(comes(&mut scene));
+    }
+    scene.wheel(20, 20, -1).unwrap();
+    assert!(!comes(&mut scene));
+    assert!(!comes(&mut scene));
+    scene.wheel(20, 20, 100).unwrap();
+    assert!(comes(&mut scene));
+}
+```
+
+It works for a `Scroll` with any content, and does nothing for other views. What is above the new text
+moves up while it comes. So put a button that a person needs meanwhile, such as "Stop", beside the area
+and not in it.
+
 ## Keep the place
 
 Kami matches the new views with the old ones by their place, or by `.key(...)` if they have
@@ -111,9 +239,12 @@ one. An area keeps its position as long as it is the same one.
 
 **In a `Scroll`** the position is a number of pixels, not a row.
 
-- Rows added at the end do not move what is in view. Rows added at the start push it down.
+- Rows added at the end do not move what is in view, unless the area [follows its
+  end](#follow-the-end). Rows added at the start push it down.
 - It stays even if all children are other ones. So give an area with other content another
   key, as above.
+- If the window gets another width, a `Paragraph` has its lines elsewhere. So another line can be at
+  the top then.
 
 **In a `FileTree`** the ids of the rows decide.
 
@@ -133,8 +264,9 @@ menu of a row with the right button. It starts again with the next click on a ro
 - A row that your app selects is highlighted, but not scrolled into view.
 
 If the label of the list can change while it is in the window, give the list a `.key(...)`. Without
-one, a second click is lost if it comes before Kami has updated the window. And if `.on_point(...)`,
-your own handler for a press, changes the label, a click selects nothing.
+one, if the first click changes the label, a second one that comes before Kami has updated the
+window is lost. And if `.on_point(...)`, your own handler for a press, changes the label, a click
+selects nothing.
 
 ## What people can do
 
@@ -144,16 +276,19 @@ You need no code for any of this.
 | --- | --- |
 | Wheel | Moves what is under the pointer: three lines for one turn, or three rows of a list. If that is at its end, the area around it moves |
 | Click on a row of a list | Selects the row that was on the screen there when the button went down, also if the rows change before it comes up. If that row is gone, or you let go somewhere else than on it or where it was, no row is selected |
-| Drag the handle of the bar | Moves the content with it |
+| Drag the handle of the bar | Moves the content with it. Pulled beyond the end of the bar, it goes to the very end of the content |
 | Press beside the handle | Moves one page |
 | **Page Up**, **Page Down** | Move the area around the focus by a page, from any element but a table |
 | **Up**, **Down**, **Home**, **End** | Scroll too, unless the focus is in a field, a list or a table |
 | **Tab** | Goes to the area itself, if it has a bar, and then to what is in it |
 | **Left**, **Right**, **Home**, **End** with the focus on the line of a split | Move the line |
 
-Two more cases in which a click on a row selects nothing:
+Three more cases in which a click on a row selects nothing:
 
-- Only the size of the window changed between the press and the release. That cancels the click.
+- The list has moved away from under the pointer, as in an area that [follows its
+  end](#follow-the-end) while more comes. A row counts also where it was, but the pointer has to be on
+  the list still.
+- Only the size of the window changed between the press and the release. That cancels any click.
 - The desktop dropped a picture, as it can when the window gets another size. Until the next one
   is on the screen, Kami does not know which of the two the person sees. So a click counts only
   where both have the same row.
@@ -178,7 +313,8 @@ click or a key is for](clicks-and-keys.md) says what your handlers get then.
 | The id of a row of a `FileTree` | Not 0, and no other row has it |
 | A `.key(...)` | No other child of the same parent has it |
 | The text of a field | 4096 bytes are shown |
-| A label, or a row of a `FileTree` | 1024 bytes are shown |
+| A label, a `Text`, or a row of a `FileTree` | 1024 bytes are shown |
+| The text of a `Paragraph` | 256 KiB are shown |
 | The title of the window | 128 bytes |
 
 Beyond one of the first three `Scene::update` returns an error. On the desktop `App::run`
@@ -235,7 +371,11 @@ repeat them:
 cargo run --release --manifest-path user-std/Cargo.toml -p kami --example keypress
 ```
 
-**Watch the memory.** The window of 5,000 elements took up to 18.7 MiB during a key press,
+A `Paragraph` with 256 KiB of words in a `Scroll` took 0.5 ms for a scroll, and also for a word more
+at its end, with the drawing. When all of the text was new, it took 4.5 ms. These are from another
+run, while the Mac was busier.
+
+**Watch the memory.** The window of 5,000 elements took up to 20.1 MiB during a key press,
 without its pixels, because the old and the new views are there at the same time. The
 desktop gives an app 22 MiB in all. So a window of 5,000 such views is close to the limit.
 Show fewer at a time, or use a `FileTree` or a `Table`.
@@ -248,6 +388,7 @@ first. The others work as ever.
 - [Show rows in a table](table.md)
 - [What a click or a key is for](clicks-and-keys.md)
 - [Describe your window](describing-your-window.md)
+- [Do slow work without stopping your window](background-work.md)
 - [Layout and measuring](../../internals/kami/layout-and-measuring.md)
 - [Which row a click is for](../../internals/kami/rows-and-clicks.md)
 - [Build a Kami form](../../desktop.md#build-a-kami-form)

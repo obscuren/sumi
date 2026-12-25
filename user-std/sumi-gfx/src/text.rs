@@ -2,6 +2,7 @@
 //! Keep UTF-8 offsets and never truncate inside a grapheme. The current
 //! fonts cover simple runs. This is not a complex-script shaping engine.
 use super::{Canvas, Color, Rect};
+mod breaks;
 mod cjk;
 mod font;
 
@@ -12,7 +13,7 @@ enum Source {
     Cjk { width: u8 },
 }
 
-// Only layout() references the fallback tables. Carry their address through
+// Only layout() and wrap() reference the fallback tables. Carry their address through
 // draw() so primary-only processes can omit both tables at link time.
 struct Fallback {
     arabic: &'static [u8],
@@ -37,9 +38,11 @@ impl Source {
         }
     }
 }
+use breaks::{Gap, gap};
 use font::Font;
 use std::{
     collections::{BTreeMap, VecDeque},
+    ops::Range,
     sync::OnceLock,
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -49,6 +52,10 @@ mod tests;
 pub const MAX_BYTES: usize = 256 * 1024;
 pub const MAX_GLYPHS: usize = 512;
 pub const MAX_LINE: usize = 8192;
+/// If text is added at the end, [`wrap`] can change so many of the last lines, and none before them.
+/// Most take a letter that gets narrower by what is added to it. If it is the last one of an address
+/// that takes four lines, the address can have room on one of its own after that.
+pub const OPEN_LINES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum Face {
@@ -163,11 +170,11 @@ impl Line {
             .map_or(0, |e| e.0)
     }
 }
+static FALLBACK: Fallback = Fallback {
+    arabic: include_bytes!("../../../assets/fonts/IBMPlexSansArabic-Regular.ttf"),
+    cjk: include_bytes!("../../../assets/fonts/cjk.bin"),
+};
 pub fn layout(text: &str, face: Face, size: u8, scale: u8) -> Result<Line, Error> {
-    static FALLBACK: Fallback = Fallback {
-        arabic: include_bytes!("../../../assets/fonts/IBMPlexSansArabic-Regular.ttf"),
-        cjk: include_bytes!("../../../assets/fonts/cjk.bin"),
-    };
     layout_run(text, face, size, scale, Some(&FALLBACK))
 }
 /// Use only the selected face in memory-constrained services. A client
@@ -190,6 +197,272 @@ fn accent(cluster: &str) -> Option<char> {
     }
     forms.chars().nth("aeiouAEIOU".find(base)?)
 }
+/// A character with its glyph, and how far that goes.
+type Known = (char, Source, u16, f32);
+/// How many of them `wrap` remembers.
+const LATELY: usize = 1024;
+/// Where the next letter goes. `layout` and `wrap` both write with it, so that they agree on how wide
+/// a text is.
+struct Pen {
+    face: Face,
+    resources: Resources,
+    size: f32,
+    px: u8,
+    /// How wide each letter of the fixed face is.
+    cell: f32,
+    cjk: u8,
+    at: f32,
+    previous: Option<(Source, u16)>,
+    /// The glyphs of one letter, here so that not each letter needs memory of its own.
+    run: Vec<(Source, u16)>,
+    /// What `wrap` looked up lately, as to ask the fonts for each letter again takes much longer. A
+    /// place is taken by the last one that belongs there, so this never grows.
+    lately: Vec<Option<Known>>,
+    /// How many bytes `first_line` went through.
+    #[cfg(test)]
+    read: usize,
+}
+impl Pen {
+    fn new(face: Face, size: u8, scale: u8, resources: Resources) -> Result<Self, Error> {
+        if !(8..=40).contains(&size) {
+            return Err(Error::Size);
+        }
+        if !(1..=2).contains(&scale) {
+            return Err(Error::Scale);
+        }
+        let px = size * scale;
+        let size = f32::from(px);
+        let cell = face.font()?.metrics('M', size).advance_width;
+        let cell = cell.round().max(1.0);
+        Ok(Self {
+            face,
+            resources,
+            size,
+            px,
+            cell,
+            cjk: if face == Face::Mono { cell as u8 } else { px },
+            at: 0.0,
+            previous: None,
+            run: Vec::new(),
+            lately: Vec::new(),
+            #[cfg(test)]
+            read: 0,
+        })
+    }
+    /// Go to the start of another line.
+    fn restart(&mut self) {
+        self.at = 0.0;
+        self.previous = None
+    }
+    /// As `letter`, but only to go on.
+    fn skip(&mut self, letter: &str) -> Result<(), Error> {
+        if self.face == Face::Mono {
+            self.at += self.cell;
+            return Ok(());
+        }
+        let mut chars = letter.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return self.letter(letter, |_, _, _, _, _| ()).map(drop);
+        };
+        self.lately.resize(LATELY, None);
+        let place = &mut self.lately[c as usize % LATELY];
+        let (source, index, advance) = match *place {
+            Some((known, source, index, advance)) if known == c => (source, index, advance),
+            _ => {
+                let glyph = |c| self.face.resolve(c, self.resources, self.cjk);
+                let (source, index) = match glyph(c)? {
+                    Some(glyph) => glyph,
+                    None => glyph('\u{fffd}')?.unwrap_or((Source::Primary(self.face), 0)),
+                };
+                let advance = match source {
+                    Source::Cjk { width } => width.into(),
+                    _ => {
+                        let font = source.font(self.resources)?;
+                        font.metrics_indexed(index, self.size).advance_width
+                    }
+                };
+                *place = Some((c, source, index, advance));
+                (source, index, advance)
+            }
+        };
+        let last = self.previous.take();
+        if !matches!(source, Source::Cjk { .. }) {
+            if let Some((_, last)) = last.filter(|(font, _)| *font == source) {
+                let kern = source.font(self.resources)?;
+                let kern = kern.horizontal_kern_indexed(last, index, self.size);
+                self.at += kern.unwrap_or(0.0)
+            }
+            self.previous = Some((source, index))
+        }
+        self.at += advance;
+        Ok(())
+    }
+    /// Go on by one letter. `glyph` gets each glyph of it, with its size and where it starts. Returns
+    /// whether there is a glyph for it.
+    fn letter(
+        &mut self,
+        cluster: &str,
+        mut glyph: impl FnMut(Source, u16, u8, font::Metrics, f32),
+    ) -> Result<bool, Error> {
+        let (face, resources, size) = (self.face, self.resources, self.size);
+        let mut known = true;
+        let mut run = std::mem::take(&mut self.run);
+        run.clear();
+        let mut bytes = [0; 4];
+        let display = accent(cluster)
+            .map(|c| &*c.encode_utf8(&mut bytes))
+            .unwrap_or(cluster);
+        for c in display.chars() {
+            if let Some(pair) = face.resolve(c, resources, self.cjk)? {
+                run.push(pair)
+            } else {
+                // Draw a single visible replacement per unsupported cluster.
+                run.clear();
+                run.push(
+                    face.resolve('\u{fffd}', resources, self.cjk)?
+                        .unwrap_or((Source::Primary(face), 0)),
+                );
+                known = false;
+                break;
+            }
+        }
+        let start = self.at;
+        for &(f, index) in &run {
+            let (m, px) = if let Source::Cjk { width } = f {
+                self.previous = None;
+                (
+                    font::Metrics {
+                        xmin: 0,
+                        ymin: -i32::from(self.px / 8),
+                        width: usize::from(width),
+                        height: usize::from(self.px),
+                        advance_width: f32::from(width),
+                    },
+                    self.px,
+                )
+            } else {
+                let font = f.font(resources)?;
+                if face != Face::Mono
+                    && let Some((prev, i)) = self.previous
+                    && prev == f
+                {
+                    self.at += font.horizontal_kern_indexed(i, index, size).unwrap_or(0.0);
+                }
+                self.previous = Some((f, index));
+                let mut m = font.metrics_indexed(index, size);
+                let mut px = self.px;
+                if f == Source::Arabic && face == Face::Mono {
+                    // Outward rounding of bearings may add an extra pixel.
+                    while m.width > self.cell as usize && px > 1 {
+                        px = (f32::from(px) * self.cell / m.width as f32)
+                            .floor()
+                            .max(1.0) as u8;
+                        m = font.metrics_indexed(index, f32::from(px));
+                    }
+                    m.xmin = (self.cell as i32 - m.width as i32) / 2;
+                }
+                (m, px)
+            };
+            let advance = m.advance_width;
+            glyph(f, index, px, m, self.at);
+            if face != Face::Mono {
+                self.at += advance
+            }
+        }
+        if face == Face::Mono {
+            self.at = start + self.cell
+        }
+        self.run = run;
+        Ok(known)
+    }
+    /// How far the text goes so far, in pixels of the screen.
+    fn width(&self) -> u32 {
+        self.at.ceil() as u32
+    }
+    /// How many bytes of a text without a line break go on its first line, see [`wrap`].
+    fn first_line(&mut self, text: &str, width: u32) -> Result<usize, Error> {
+        self.restart();
+        let all = text;
+        // One letter can be as long as the text, and its end does not matter beyond a line. So much is
+        // always more than a line, also if a character is cut there.
+        let text = &text[..text.floor_char_boundary(MAX_LINE + 4)];
+        // Where the last word starts that is not the first, and the last place inside it where it can
+        // be broken.
+        let (mut word, mut inside) = (0, 0);
+        // The letter before this one.
+        let mut last = "";
+        let mut after_space = false;
+        for (at, letter) in text.grapheme_indices(true) {
+            #[cfg(test)]
+            {
+                self.read += letter.len()
+            }
+            let space = letter.chars().all(is_space);
+            if !space && at > 0 {
+                let gap = if after_space {
+                    Gap::Word
+                } else {
+                    gap(&text[..at], last, letter)
+                };
+                match gap {
+                    Gap::Word => word = at,
+                    Gap::Hyphen | Gap::Address => inside = at,
+                    Gap::Closed => (),
+                }
+            }
+            (last, after_space) = (letter, space);
+            let too_long = at + letter.len() > MAX_LINE;
+            if too_long && at == 0 {
+                return Ok(text.floor_char_boundary(MAX_LINE));
+            }
+            if !too_long {
+                self.skip(letter)?;
+            }
+            if too_long || !space && at > 0 && self.width() > width {
+                if space {
+                    return Ok(at);
+                }
+                // The first word is too wide for a line of its own, as this is one.
+                let broken = inside > word && (word == 0 || !self.is_whole(&all[word..], width)?);
+                let end = if broken { inside } else { word };
+                return Ok(if end > 0 { end } else { at });
+            }
+        }
+        Ok(text.len())
+    }
+    /// Whether the word at the start of this text is an address and has room on a line of its own.
+    /// Any other word may break at a hyphen also if it has room there.
+    fn is_whole(&mut self, text: &str, width: u32) -> Result<bool, Error> {
+        self.restart();
+        let mut address = false;
+        let mut last = "";
+        for (at, letter) in text.grapheme_indices(true) {
+            #[cfg(test)]
+            {
+                self.read += letter.len()
+            }
+            if letter.chars().all(is_space) {
+                break;
+            }
+            if at > 0 {
+                match gap(&text[..at], last, letter) {
+                    Gap::Word => break,
+                    Gap::Address => address = true,
+                    Gap::Hyphen | Gap::Closed => (),
+                }
+            }
+            last = letter;
+            if at + letter.len() > MAX_LINE {
+                return Ok(false);
+            }
+            self.skip(letter)?;
+            if self.width() > width {
+                return Ok(false);
+            }
+        }
+        Ok(address)
+    }
+}
 fn layout_run(
     text: &str,
     face: Face,
@@ -200,19 +473,11 @@ fn layout_run(
     if text.len() > MAX_LINE {
         return Err(Error::TooLong);
     }
-    if !(8..=40).contains(&size) {
-        return Err(Error::Size);
-    }
-    if !(1..=2).contains(&scale) {
-        return Err(Error::Scale);
-    }
+    let mut pen = Pen::new(face, size, scale, resources)?;
     if text.chars().any(char::is_control) {
         return Err(Error::Control);
     }
-    let px = size * scale;
-    let size = f32::from(px);
-    let primary = face.font()?;
-    let (baseline, height) = primary.line(size);
+    let (baseline, height) = face.font()?.line(pen.size);
     let mut line = Line {
         resources,
         scale,
@@ -223,87 +488,25 @@ fn layout_run(
         glyphs: Vec::new(),
         ends: Vec::new(),
     };
-    let mut pen = 0.0f32;
-    let mut previous = None;
     let mut bounds: Option<super::Bounds> = None;
-    let cell = primary.metrics('M', size).advance_width.round().max(1.0);
-    let width = if face == Face::Mono { cell as u8 } else { px };
     for (offset, cluster) in text.grapheme_indices(true) {
-        let mut run = Vec::new();
-        let mut bytes = [0; 4];
-        let display = accent(cluster)
-            .map(|c| &*c.encode_utf8(&mut bytes))
-            .unwrap_or(cluster);
-        for c in display.chars() {
-            if let Some(pair) = face.resolve(c, resources, width)? {
-                run.push(pair)
-            } else {
-                // Draw a single visible replacement per unsupported cluster.
-                run.clear();
-                run.push(
-                    face.resolve('\u{fffd}', resources, width)?
-                        .unwrap_or((Source::Primary(face), 0)),
-                );
-                line.missing += 1;
-                break;
-            }
-        }
-        let start = pen;
-        for (f, index) in run {
-            let (m, px) = if let Source::Cjk { width } = f {
-                previous = None;
-                (
-                    font::Metrics {
-                        xmin: 0,
-                        ymin: -i32::from(px / 8),
-                        width: usize::from(width),
-                        height: usize::from(px),
-                        advance_width: f32::from(width),
-                    },
-                    px,
-                )
-            } else {
-                let font = f.font(resources)?;
-                if face != Face::Mono
-                    && let Some((prev, i)) = previous
-                    && prev == f
-                {
-                    pen += font.horizontal_kern_indexed(i, index, size).unwrap_or(0.0);
-                }
-                previous = Some((f, index));
-                let mut m = font.metrics_indexed(index, size);
-                let mut px = px;
-                if f == Source::Arabic && face == Face::Mono {
-                    // Outward rounding of bearings may add an extra pixel.
-                    while m.width > cell as usize && px > 1 {
-                        px = (f32::from(px) * cell / m.width as f32).floor().max(1.0) as u8;
-                        m = font.metrics_indexed(index, f32::from(px));
-                    }
-                    m.xmin = (cell as i32 - m.width as i32) / 2;
-                }
-                (m, px)
-            };
+        let known = pen.letter(cluster, |face, index, px, m, at| {
             if m.width != 0 && m.height != 0 {
-                let x = pen.round() as i32 + m.xmin;
+                let x = at.round() as i32 + m.xmin;
                 let y = baseline as i32 - m.ymin - m.height as i32;
                 let a = Rect::new(x, y, m.width as u32, m.height as u32).physical(1);
                 bounds = Some(bounds.map_or(a, |old| old.union(a)));
                 line.glyphs.push(Glyph {
-                    key: Key { face: f, px, index },
+                    key: Key { face, px, index },
                     x,
                     y,
                     w: m.width,
                     h: m.height,
                 });
             }
-            if face != Face::Mono {
-                pen += m.advance_width
-            }
-        }
-        if face == Face::Mono {
-            pen = start + cell
-        }
-        line.ends.push((offset + cluster.len(), pen.ceil() as u32))
+        })?;
+        line.missing += usize::from(!known);
+        line.ends.push((offset + cluster.len(), pen.width()))
     }
     line.ink = bounds.map(|b| {
         Rect::new(
@@ -314,6 +517,74 @@ fn layout_run(
         )
     });
     Ok(line)
+}
+/// After these a line can end. The spaces that keep two words together are not among them.
+fn is_space(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')
+}
+/// Where each line of a text is, if none may be wider than `width`, in pixels of the screen. There is
+/// at least one. A line break, `\n` or `\r\n`, ends a line and is in none. Any other control character
+/// is an error.
+///
+/// A line that is too wide ends
+///
+/// - after a space. The spaces there belong to it, though they may go beyond the width;
+/// - after a hyphen between two letters or digits. A minus sign stays with its number, and the first
+///   hyphens of an option such as `--boots` with its name;
+/// - between two Chinese, Japanese or Korean letters, but not before a sign that closes something or
+///   after one that opens something;
+/// - in a web address or a path after `/`, `?`, `&`, `=`, `.` or a hyphen, but only if all of it has no
+///   room on a line of its own. Any word with one of the first five signs inside counts as one, but a
+///   point between two digits, as in `3.14`, is none of them.
+///
+/// A word that is wider than a whole line and has no such place breaks between two letters. So does
+/// what would be longer than [`MAX_LINE`]. A line has at least one letter, also if not even that fits,
+/// and a letter is cut only if it alone has more than `MAX_LINE` bytes.
+///
+/// In less width a text can have fewer lines, if an address in it does not get a line of its own any
+/// more.
+///
+/// If text is added at the end, at most the last [`OPEN_LINES`] change.
+///
+/// ```
+/// use sumi_gfx::text::{Face, wrap};
+/// let text = "to be or\nnot to be";
+/// let lines = wrap(text, Face::Mono, 13, 1, 5 * 8)?;
+/// let lines: Vec<_> = lines.into_iter().map(|line| &text[line]).collect();
+/// assert_eq!(lines, ["to be ", "or", "not ", "to be"]);
+/// # Ok::<(), sumi_gfx::text::Error>(())
+/// ```
+pub fn wrap(
+    text: &str,
+    face: Face,
+    size: u8,
+    scale: u8,
+    width: u32,
+) -> Result<Vec<Range<usize>>, Error> {
+    let mut pen = Pen::new(face, size, scale, Some(&FALLBACK))?;
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for source in text.split_inclusive('\n') {
+        let line = source.strip_suffix("\r\n").or(source.strip_suffix('\n'));
+        let line = line.unwrap_or(source);
+        if line.chars().any(char::is_control) {
+            return Err(Error::Control);
+        }
+        let mut at = 0;
+        loop {
+            let end = at + pen.first_line(&line[at..], width)?;
+            lines.push(start + at..start + end);
+            at = end;
+            if at == line.len() {
+                break;
+            }
+        }
+        start += source.len()
+    }
+    if lines.is_empty() {
+        lines.push(0..0)
+    }
+    Ok(lines)
 }
 /// FIFO mask cache. A line holds neither cached data nor raster pointers.
 #[derive(Default)]

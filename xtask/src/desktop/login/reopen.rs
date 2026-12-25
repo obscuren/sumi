@@ -326,7 +326,7 @@ pub(super) fn check(
         steps.extend(soak::account_changes(&sessions, large));
         timeout
     } else {
-        // The limit of this boot. Its steps take 71 to 86 s on a quiet Mac and took up to 116 s on
+        // The limit of this boot. Its steps take about 70 to 90 s on a quiet Mac and took up to 116 s on
         // a busy one, where 105 s ended four boots a moment after their last key (24 December
         // 2026, x86_64 at 1920x1200).
         timeout.min(180)

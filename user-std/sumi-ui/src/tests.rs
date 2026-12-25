@@ -1,6 +1,9 @@
 use super::{layout::clip, *};
 use sumi_gfx::appearance::Appearance;
+mod flow;
+mod following;
 mod pictures;
+mod presses;
 mod scrolling;
 mod table;
 #[test]
@@ -677,6 +680,7 @@ struct Part {
     min: (u32, u32),
     padding: u16,
     grow: u8,
+    follow_end: bool,
     shown: bool,
     rows: Vec<(Id, String)>,
     parts: Vec<Part>,
@@ -689,6 +693,7 @@ fn part(id: Id, kind: Kind, label: &str, parts: Vec<Part>) -> Part {
         min: (0, 0),
         padding: 0,
         grow: 0,
+        follow_end: false,
         shown: true,
         rows: Vec::new(),
         parts,
@@ -707,7 +712,13 @@ impl Part {
             .label(&self.label)
             .min(self.min.0, self.min.1)
             .padding(self.padding)
-            .grow(self.grow);
+            .grow(self.grow)
+            .follow_end(self.follow_end);
+        let node = match self.kind {
+            // Of some lines.
+            Kind::Paragraph => node.text([&*self.label; 9].join(" ").into()),
+            _ => node,
+        };
         t.add(parent, node).unwrap();
         if matches!(self.kind, Kind::Field | Kind::Secret) {
             t.set_value(self.id, &self.label).unwrap();
@@ -1118,8 +1129,10 @@ const GROUPS: [Kind; 9] = [
     Kind::Scroll,
     Kind::Split(400),
 ];
-const LEAVES: [Kind; 13] = [
+const LEAVES: [Kind; 15] = [
     Kind::Table,
+    Kind::Paragraph,
+    Kind::Paragraph,
     Kind::Label,
     Kind::Button,
     Kind::Field,
@@ -1133,7 +1146,16 @@ const LEAVES: [Kind; 13] = [
     Kind::Status(Status::Warn),
     Kind::MenuItem,
 ];
-const WORDS: [&str; 7] = ["", "a", "Open", "Close all", "Ärger", "سلام", "漢字 mixed"];
+const WORDS: [&str; 8] = [
+    "",
+    "a",
+    "Open",
+    "Close all",
+    "Ärger",
+    "سلام",
+    "漢字 mixed",
+    "see /etc/half-open/a.b",
+];
 impl Part {
     /// A splitter has room for two.
     fn full(&self) -> bool {
@@ -1181,7 +1203,7 @@ impl Part {
     }
     /// Change one thing. The whole window is `self`.
     fn change(&mut self, dice: &mut Dice, next: &mut Id) {
-        let what = dice.below(12);
+        let what = dice.below(13);
         let whole = self.id;
         let p = self.any(dice);
         match what {
@@ -1193,6 +1215,7 @@ impl Part {
             7 => p.change_rows(dice),
             8 if p.kind.container() => p.regroup(dice),
             8 => p.kind = dice.one(&LEAVES),
+            12 => p.follow_end = !p.follow_end,
             9 if !p.full() => p.parts.push(Part::random(dice, next, 2)),
             // Take one out, and maybe put it back elsewhere.
             10 | 11 if !p.parts.is_empty() => {
@@ -1214,6 +1237,7 @@ fn forgetful(t: &Tree) -> Tree {
     for (&id, n) in &t.nodes {
         let node = Node {
             label: (&*n.label).into(),
+            text: n.text.as_deref().map(Rc::from),
             min: n.min,
             padding: n.padding,
             checked: n.checked,
@@ -1223,6 +1247,8 @@ fn forgetful(t: &Tree) -> Tree {
             parent: n.parent,
             children: n.children.clone(),
             scroll: n.scroll,
+            follow_end: n.follow_end,
+            at_end: n.at_end,
             loose: n.loose,
             field: n.field.clone(),
             rows: n.rows.iter().map(|(k, l)| (*k, (&**l).into())).collect(),

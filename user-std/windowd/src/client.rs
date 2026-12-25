@@ -1,10 +1,10 @@
 //! One application connection, one dedicated surface channel. No blocking
 //! waits. The port loop services at most one candidate strip per turn.
-use crate::Desk;
 use crate::buffers::Candidate;
 use crate::interaction::{Action, Routing};
 use crate::outbox::Outbox;
 use crate::state::{Geometry, Image, Phase, Surface};
+use crate::{Desk, Gone};
 use sumi_abi::MSG_MAX_HANDLES;
 use sumi_proto::window::admission::{Binding, Component};
 use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, UNSUPPORTED, from_error, header::set_txid};
@@ -79,6 +79,7 @@ struct Live {
     focused: bool,
     resize_at: Option<u64>,
     closing: bool,
+    dismissed: bool,
     output: Outbox<Owned>,
     input_epoch: u64,
     keyboard: crate::keyboard::Keyboard,
@@ -86,6 +87,13 @@ struct Live {
     timing: Option<FrameTiming>,
 }
 impl Live {
+    fn standing(&self) -> crate::observe::Standing {
+        crate::observe::Standing {
+            focused: self.focused,
+            mapped: self.mapped,
+            lost: self.lost,
+        }
+    }
     fn configure(&mut self, g: Geometry) -> Result<(), Error> {
         let old = self.state.geometry.content;
         let r = g.content;
@@ -445,7 +453,7 @@ impl Client {
             desk.drag_refused(s.state.id, q, now);
             return Err(sumi_proto::UNAVAILABLE);
         }
-        if !s.focused || !s.mapped || s.lost || desk.suspended || !desk.focused(s.state.id) {
+        if !desk.active(s.state.id, s.standing()) {
             return Err(sumi_proto::UNAVAILABLE);
         }
         if q.purpose == sumi_proto::window::admission::Purpose::Active {
@@ -458,13 +466,29 @@ impl Client {
         }
         Ok(())
     }
+    /// `exchange`, and a line in the log if it was about the clipboard.
+    pub fn answer(
+        &mut self,
+        desk: &mut Desk,
+        launch: u64,
+        q: sumi_proto::window::admission::Evidence,
+    ) -> Result<(), Status> {
+        let pressed = self.live.as_ref().and_then(|s| s.keyboard.pressed(&q));
+        let answer = self.exchange(desk, launch, q);
+        if let Some(s) = self.live.as_mut()
+            && let Some(note) = s.keyboard.note(&q, pressed, clock_get(), answer.is_ok())
+        {
+            let _ = sumi_rt::debug_format(self.log, format_args!("{note}"));
+        }
+        answer
+    }
     pub fn consume_permission(
         &mut self,
         desk: &Desk,
         q: sumi_proto::app::permissions::Request,
     ) -> Result<(), Status> {
         let s = self.live.as_mut().ok_or(sumi_proto::UNAVAILABLE)?;
-        if !s.focused || !s.mapped || s.lost || desk.suspended || !desk.focused(s.state.id) {
+        if !desk.active(s.state.id, s.standing()) {
             return Err(sumi_proto::UNAVAILABLE);
         }
         s.keyboard.consume(
@@ -518,6 +542,10 @@ impl Client {
         self.saved = Some(saved);
         Ok(())
     }
+    /// None before the client makes its window.
+    pub fn standing(&self) -> Option<crate::observe::Standing> {
+        self.live.as_ref().map(Live::standing)
+    }
     pub fn mapped(&self) -> bool {
         self.live.as_ref().is_some_and(|s| s.mapped)
     }
@@ -525,6 +553,12 @@ impl Client {
     pub fn leaving(&self, e: Error) -> &'static str {
         let closing = self.live.as_ref().is_some_and(|s| s.closing);
         crate::leaving::reason(e, closing, !self.expired())
+    }
+    /// For the window behind it.
+    pub fn gone(&self) -> Gone {
+        self.live
+            .as_ref()
+            .map_or(Gone::Lost, |s| Gone::of(s.closing, s.dismissed))
     }
     pub fn awaiting_hello(&self) -> bool {
         !self.hello && !self.expired()
@@ -580,6 +614,7 @@ impl Client {
             focused: g.takes_keys() && !g.launcher,
             resize_at: None,
             closing: false,
+            dismissed: false,
             output: Outbox::new(),
             input_epoch: 0,
             keyboard: Default::default(),
@@ -988,10 +1023,11 @@ impl Client {
                 } else if !s.output.can_admit() {
                     Err(BUSY)
                 } else if !seat.enabled
-                    || !s.focused
-                    || !s.mapped
                     || s.lost
-                    || !desk.focused(s.state.id)
+                    || !crate::keyboard::may_ask(
+                        h.ordinal,
+                        s.focused && s.mapped && desk.focused(s.state.id),
+                    )
                 {
                     Err(sumi_proto::UNAVAILABLE)
                 } else {
@@ -1153,6 +1189,7 @@ impl Client {
                 }
                 Action::Dismiss => {
                     let _ = sumi_rt::debug_write(self.log, "surface dismissed");
+                    s.dismissed = true;
                     return Err(Error::PeerClosed);
                 }
                 Action::Shortcut(action) => s.event(|b| {
@@ -1170,9 +1207,8 @@ impl Client {
                     if !s.output.can_input() {
                         s.flush()?;
                     }
-                    if s.lost || !s.output.can_input() {
+                    if !s.output.takes_input(&mut s.lost) {
                         s.reset_edits();
-                        s.lost = true;
                         continue;
                     }
                     if self.component == Some(Component::Panel)

@@ -5,7 +5,7 @@ audience: reference
 subsystem: assistant
 topic: models-file
 status: current
-verified_at: "1155e2e629d3a85751d919477a2797e676c55926"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 order: 20
 sources:
   - user-std/llmd/src/models.rs
@@ -108,6 +108,11 @@ computer` and `place`.
 `llmd` looks at the file at each question and each `ask -l`, and reads it again if its
 size or the time of its last change is another one. No restart is needed. An answer
 under way is not changed.
+
+If `place`, `address` or `model` of an entry changes after a person was told where a question
+goes, and before it is sent, `llmd` refuses that question. Only the meaning counts: another order of
+the keys, a comment or a `/` at the end of `address` is no change. Capital letters in the host's name
+are one.
 
 - **No file:** there are no models. This is no error.
 - **The file cannot be read as a whole:** there are no models. `ask -l`, and whoever asks

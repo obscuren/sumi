@@ -4,8 +4,9 @@ A small Kami app that tries out how a window describes itself to an assistant or
 The shop, its orders and its customers are made up.
 
 It is for whoever works on Kami or on Kokoro, the assistant. The host tests here compare what each
-page says with a text that a person has read. Checks in a guest will open the app too. It is in no
-image that a user gets.
+page says with a text that a person has read. [`cargo xtask
+elements-check`](../../docs/engineering/kami/element-checks.md) uses each page in a guest. The app is
+in no image that a user gets.
 
 | Page | What it tries out |
 | --- | --- |

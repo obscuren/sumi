@@ -21,9 +21,9 @@ automatic selection. Select `--gpu bochs`, or `--gpu vga` on x86, for a
 single legacy display.
 
 The QEMU device list is checked before `run`, `gpu-check`, `desktop`,
-`applications-check`, `editor-check`, `open-check`, `desktop-power`,
-`desktop-pressure`, `screenshot` and `cargo sumi run`. Other guest
-launches, such as `test`, start QEMU with the same devices unchecked, so
+`applications-check`, `editor-check`, `elements-check`, `open-check`,
+`desktop-power`, `desktop-pressure`, `screenshot` and `cargo sumi run`.
+Other guest launches, such as `test`, start QEMU with the same devices unchecked, so
 a missing device fails there when QEMU starts. A missing GPU, failed
 bind or unsupported pixel layout at startup is an error. For a runtime
 driver loss, look for `using boot display` and

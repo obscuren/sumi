@@ -100,6 +100,7 @@ name = "kami"
 version = "0.1.0"
 dependencies = [
  "sumi",
+ "sumi-exchange",
  "sumi-gfx",
  "sumi-proto",
  "sumi-rt",

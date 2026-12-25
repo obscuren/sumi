@@ -139,6 +139,13 @@ mod tests {
 }
 pub mod drag;
 
+/// How long to wait when `windowd` is asked about the press of a copy or a paste.
+/// Its proof lasts as long, from the press on, and `windowd` itself refuses an
+/// older one. So nothing is allowed that was not before, and what `windowd` still
+/// allows is never given up here. Nothing else is done meanwhile. A `windowd` that
+/// hangs costs this much for each request, and one that is gone costs nothing.
+pub const PRESS_NS: u64 = 2_000_000_000;
+
 #[derive(Clone, Copy)]
 pub struct Pending {
     pub src: Peer,
@@ -165,6 +172,39 @@ mod protected_tests {
         Peer,
         transfer::{Format, Gesture, Session, Slot},
     };
+
+    /// `clients.rs` is only built for Sumi, so this reads its text. An app says once that it describes
+    /// its windows, right at its start. Any message that nobody knows ends the app.
+    #[test]
+    fn every_client_may_say_that_it_describes_also_while_the_screen_is_locked() {
+        let text = include_str!("driver/desktop/clients.rs");
+        let (_, dispatch) = text.split_once("fn dispatch(").unwrap();
+        let (early, _) = dispatch.split_once("if protected {").unwrap();
+        let (_, known) = early.split_once("appd::exchange::authenticate(").unwrap();
+        let taken = "if m == Clip::Describes { c.describes = true; return None; }";
+        let words: Vec<_> = known.split_whitespace().collect();
+        assert!(words.join(" ").contains(taken));
+    }
+
+    /// Read from the text for the same reason. `windowd` can take a while on a slow machine, and it does
+    /// not answer at all if it hangs. Then the program gets its refusal, and `appd` goes on.
+    #[test]
+    fn windowd_has_as_long_as_the_proof_lasts_and_silence_is_a_refusal() {
+        let text = include_str!("driver/desktop/clients.rs");
+        let words: Vec<_> = text.split_whitespace().collect();
+        let text = words.join(" ");
+        let (_, asks) = text.split_once("fn message(").unwrap();
+        for statement in [
+            "if child.exchange(q, deadline_after(PRESS_NS)).is_err() { return self.send( peer, \
+             if tagged { DragCancelled(q.serial) } else { Denied }, ); }",
+            "if receiver.is_none_or(|job| job.exchange(active, p.until).is_err()) { \
+             self.cancel(); return Ok(()); }",
+        ] {
+            assert!(asks.contains(statement), "{statement}")
+        }
+        assert!(text.contains("until: now.saturating_add(PRESS_NS),"));
+        assert_eq!(super::PRESS_NS, 2_000_000_000, "as in windowd");
+    }
 
     #[test]
     fn lock_revokes_primary_until_a_fresh_selection() {

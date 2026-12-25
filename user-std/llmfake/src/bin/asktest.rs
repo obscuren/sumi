@@ -245,11 +245,9 @@ mod tests {
     impl Models for Moves {
         fn list(&self) -> sumi_ai::Result<Listing> {
             let at = self.looks.replace(self.looks.get() + 1);
-            let models = LISTS[at].iter().map(|place| Model {
-                name: "fake".into(),
-                place: Place::ThisComputer((*place).into()),
-                default: true,
-            });
+            let place = |place: &&str| Place::ThisComputer((*place).into());
+            let models = LISTS[at].iter().map(place);
+            let models = models.map(|place| Model::new("fake", place, true));
             Ok(Listing {
                 models: models.collect(),
                 ..Listing::default()
@@ -283,7 +281,7 @@ mod tests {
             assert_eq!(got, done);
             let all = [
                 "asktest: fake is at The test server",
-                "asktest: the place of the model has changed; nothing was sent",
+                "asktest: the model may have changed or moved; nothing was sent",
             ];
             assert_eq!(printed, all[..lines]);
             let told = Place::ThisComputer("The test server".into());

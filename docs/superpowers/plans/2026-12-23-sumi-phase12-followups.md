@@ -88,12 +88,33 @@ Open items from part A (the kernel's wall clock) and part B (TLS) and their revi
   `detach_role` does not free a pointer that the withdrawn surface had locked; no shell surface is known
   to lock one.
 - **Closed: a paste typed very fast is refused.** Only the last press had a proof, so the next key could
-  take it from a paste. Clipboard presses now keep theirs, and Suzuri holds back what is typed after a
-  paste until the text is there (D7h). Kami does not hold it back yet.
-- **A click into selected text and Super+V right after it can still lose the paste in Suzuri.** The click
-  asks for a drag, whose proof ends at the next press. The refusal of a drag looks like that of a paste,
-  so Suzuri takes the paste for refused: no text comes, and the keys go on. `DragCopy`, whose refusal has
-  a number (`DragCancelled`), would end this. It changes Suzuri's drag.
+  take it from a paste. Clipboard presses now keep theirs, and Suzuri and Kami hold back what is typed
+  after a copy, a cut or a paste until the desktop has answered (D7s).
+- **Super+S, Super+O, a drag or another window right after a paste can still be refused in a Kami app.**
+  Their proof ends at the next press. While a paste waits for its answer they wait too, so there is more
+  time for that next press.
+- **A paste into anything but a field, such as a Kami `Drawing` or `Table`, is lost if a state changes
+  before the answer.** The window is built anew, and nothing tells whether it still shows the same
+  document. A field keeps its paste. A name for the document, given by the app, would end this.
+- **Closed: Suzuri counted the 2 seconds of a wait from the turn of a request.** Several quick pastes could
+  hold the keys of a terminal for about 4 seconds. Now both count from the press.
+- **Nobody is told of a paste that was refused**, neither the app nor the person. What is pressed behind it
+  is left out too, in Suzuri all keys and in Kami what could act (D7s). Suzuri writes a line about that to
+  its error output, but `appd` gives an app none (`user-std/appd/src/guest.rs`), so nobody can read it yet. `windowd` writes to
+  the log if it refuses the press (D7h), but not if the clipboard is empty.
+- **Closed: in a Kami app a Return or a click on a button behind a lost paste sent the form without the
+  text.** Until half a second after the window has shown that the text is missing, what is pressed can only
+  type (D7s).
+- **Closed: three rare gaps in what Suzuri does behind a lost paste** (D7s): nine or more clipboard presses
+  in one batch, Escape and Super+V in one batch during a drag, and a new focus while the keys of a second
+  paste are still down.
+- **Closed: a click into selected text and Super+V or Super+C right after it could lose the paste or the
+  copy in Suzuri.** The refusal of the drag looked like the answer to them. Suzuri asks with `DragCopy` now,
+  whose refusal has a number (`DragCancelled`).
+- **Closed: many clicks on selected text during a paste, or a desktop that did not read during a drag, ended
+  the terminal.** What does not fit into the channel waits (D7s).
+- **What is typed into a terminal that is ready for a log-out is lost if the log-out is called off**, as in a
+  Kami app. What waited before that goes on, but not from behind a paste that gets no text (D7s).
 - **A selection that ends in the same batch as a middle click or Super+V is not offered.** `Pane::input`
   (`user-std/suzuri/src/input.rs`) reports only the last shortcut of a batch, so the desktop does not
   learn of the new primary selection, and a middle click pastes the older one. Read in the code, not

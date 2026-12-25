@@ -5,7 +5,7 @@ audience: developers
 subsystem: kami
 topic: clicks-and-keys
 status: current
-verified_at: "75329e0e897bcfe811c10faee28133906c89ea5b"
+verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
 order: 25
 sources:
   - user-std/kami/src/seen.rs
@@ -15,11 +15,23 @@ sources:
   - user-std/kami/src/view.rs
   - user-std/kami/src/keys.rs
   - user-std/kami/src/runtime/batches.rs
+  - user-std/kami/src/runtime/batches/clicks.rs
   - user-std/kami/src/runtime/batches/dialogs.rs
+  - user-std/kami/src/runtime/clipboard.rs
+  - user-std/kami/src/runtime/clipboard/tests.rs
+  - user-std/kami/src/runtime/clipboard/tests/cuts.rs
+  - user-std/kami/src/runtime/clipboard/tests/lost.rs
+  - user-std/kami/src/runtime/clipboard/tests/typing.rs
+  - user-std/kami/src/runtime/clipboard/tests/views.rs
+  - user-std/kami/src/runtime/views.rs
+  - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/runtime/drag.rs
+  - user-std/kami/src/runtime/lost.rs
   - user-std/sumi/src/clipboard.rs
   - user-std/sumi/src/clipboard/drag.rs
   - user-std/sumi-ui/src/lib.rs
+  - user-std/sumi-window/src/hold.rs
+  - user-std/windowd/src/keyboard.rs
 ---
 
 # What a click or a key is for
@@ -42,16 +54,35 @@ picture. Kami makes the window anew before each of them, if a state changed. So:
 - **A click is for the element that was at that point** before the first of these clicks and keys
   changed anything. If the element moved, it is pressed where it is now. If it is gone, nothing
   happens.
-- **A key is for what has the focus** when it is its turn, also if that has only just come.
+- **A click counts, whatever your app changes while the button is down.** Your app can show each piece of an
+  answer as it comes, and "Stop" still works. The button has to be the same one at the release, in
+  the window and not disabled. If it has moved, the person can let go on it or where it was, unless
+  something else to press is there by then. Without a key, a button of another row with the same name
+  passes for it. So **a button that deletes needs a key**, see [Give each row a
+  key](#give-each-row-a-key). There are two exceptions: the click is lost if the person
+  or the desktop changes only the size of the window meanwhile. And a button for a command or with a
+  menu does nothing if the focus moves, also if your app moves it.
+- **A click never turns back a checkbox** that your app has set while the button was down. The box
+  stays as your app set it. The same goes for a button with `.pressed(...)`, also one for a command,
+  and for the name of a column if your app has changed the order by that column in `.sorted(...)`.
+  If a table has only `.on_sort(...)`, Kami does not know the order, and the click counts.
+- **A click on a checkbox, a radio button or a tab is for one `State`.** If it is bound to another
+  one by the release, such as that of the next order, nothing happens, with or without a key. So
+  keep each `State`, and do not make a new one whenever the window is built. A click during which
+  that happens is lost.
+- **A key is for what has the focus** when it is its turn, also if that has only just come. So a letter
+  right after **Tab** or a click is in the field that they lead to.
+- **An accent is for the field where it was typed.** Alt+' and then "e" give "é". If the focus leaves
+  the field in between, the accent is lost, also if the focus comes back. The next letter is a plain
+  "e", in whichever field. The accent is lost too when a menu opens or closes, when the window is
+  hidden, and when the person is asked about closing it.
+- **What is typed after a copy, cut or paste comes after it.** See [Copy, cut and
+  paste](#copy-cut-and-paste).
 
-Two things work otherwise:
-
-- **Letters while a field opens.** If your app opens another field while somebody types, such as
-  the second box of a code, letters that come before the next picture can still go to the first
-  field. So use one field for the whole code. The same goes for a `Dialog` that opens because of
-  what somebody types.
-- **A paste.** What is typed after Super+V does not wait for the text. If a key or a click comes
-  before it, the paste is lost. See [What Kami drops](#what-kami-drops).
+One thing works otherwise: **letters while a field opens**. If your app opens another field while
+somebody types, such as the second box of a code, letters that come before the next picture can still
+go to the first field. So use one field for the whole code. The same goes for a `Dialog` that opens
+because of what somebody types.
 
 ## Give each row a key
 
@@ -59,9 +90,14 @@ Kami has to know which element is the same one as before. With a `.key(...)` it 
 Without one it goes by the place, the kind and the label. All the "Delete" buttons of a list look
 the same then, and the second click is for the next order.
 
-So give a key to each row or group that stands for something. A key is a number (`u64`), such as
-the id of an order. If your things have only names, give each name a number when you first see
-it, and keep the two together. Do not take the place in the list: it changes.
+The same can happen during one click. Somebody presses "Delete" of order 1042, and before they let
+go that order leaves the list. Order 1043 moves up, with a "Delete" at the same place, and the
+release deletes 1043.
+
+So give a key to each row or group that stands for something, and always to one with a button that
+deletes. A key is a number (`u64`), such as the id of an order. If your things have only names, give
+each name a number when you first see it, and keep the two together. Do not take the place in the
+list: it changes.
 
 **A key does not guard against every double click.** It helps if the second click comes before
 Kami has updated the window. An ordinary double click is often slower. Then the next order is
@@ -114,6 +150,10 @@ Without `.key(number)` this test fails: only order 1044 is left.
 - An element with a key may change its label. A click on it still counts. If "Delete" becomes
   "Really delete?" under the same key, a fast double click confirms at once. So give the button
   that confirms another key.
+- **A button that gets another meaning needs another key.** "Stop (3 s)" may count down to "Stop
+  (2 s)" under one key, and a click that began before counts. If "Stop" becomes "Delete" under the
+  same key while the mouse button is down, the release deletes. Without a key, a button with another
+  name is another one, and that click does nothing.
 - The rows of a `FileTree` have ids for this, see [Keep the place](long-windows.md#keep-the-place),
   and those of a `Table` have [keys](table.md#a-table-that-works).
 
@@ -236,6 +276,10 @@ fn a_double_click_and_return_delete_nothing() {
 
 **What you do yourself:**
 
+- Give it a `.key(...)`, and another one for another question. Without one, it counts as a new
+  dialog if your app adds or removes an element before it in the same parent, such as when
+  background work ends. Then the focus starts anew, and [keys and clicks that
+  waited](#copy-cut-and-paste) are lost.
 - Close it. No key does that, not even Escape. Leave the `Dialog` out of the window.
 - Keep in the state what the question is about, here the number, and not "what is selected". An
   exported action or your own background work can change that while the dialog is open.
@@ -295,19 +339,100 @@ US layout. With another one, such as US Dvorak, that place may give another lett
 with `keys::S` is at the letter O, and the menu still says Ctrl+S. What a person writes comes by
 `.on_text(...)`.
 
+## Copy, cut and paste
+
+**You need no code for this.** The clipboard belongs to the desktop, and its answer takes a moment.
+After Super+C, Super+X or Super+V, Kami keeps back the keys and clicks that follow until the answer
+is there. So "Super+V, Return" sends the pasted text, a letter after Super+X comes after the cut,
+and two fast pastes both arrive. Meanwhile your window is still drawn, and background work goes on.
+
+- **A click that waits** is for what the person saw when it came.
+- **Closing the window waits too.** So `App::can_close` and `App::on_close` find the pasted text, if
+  it comes in time. When the app is asked to quit or the session to end, nothing waits: the keys go
+  on and the paste is lost.
+- **It has an end.** Kami waits for 2 seconds from the press of Super+C, Super+X or Super+V, and not
+  for more than 64 keys and clicks. Then these go on without the answer, see below for a paste. A text that comes later is
+  inserted only if nobody has pressed a key or a button after the Super+V.
+
+There are three cases in which **what was pressed is lost**:
+
+- **A paste got no text**, as the desktop refused it or did not answer in time. Then a Return, a
+  shortcut or a click on a button does nothing until half a second (500 ms) after your window has
+  shown the field without the text. A key that is still held down then does nothing until it is pressed
+  anew. So no form is sent without the text. Letters, Tab, Backspace and the arrow keys go on in the
+  field, and so does a click into a field. In a `Drawing` with `.on_text(...)` the same keys and clicks
+  go on. The person sees what is missing and pastes again, or presses Return again.
+- **A `Dialog` opens in the meantime.** Keys and clicks that waited do nothing if it is open at their
+  turn, neither to the dialog nor to what is behind it. The person had not seen the question. So a
+  Return that was meant for a form does not press "Delete it". This holds after a copy, a cut and a
+  paste.
+- **Your app has agreed that the session ends**, as at a logout. Then its window does not change any
+  more.
+
+This section is about the main window. The other windows of your app do not reach the desktop's
+clipboard. A Super+V there gets no text, so it is a lost paste as above: a Return right behind it
+does nothing. In a field, Ctrl+C, Ctrl+X, Ctrl+V and the same commands in a menu or a tool bar use a
+clipboard of that window alone, which answers at once.
+
 ## What Kami drops
 
-The clipboard belongs to the desktop, and its answer takes a moment. Until then:
+**A copy, cut or paste** (Super+C, Super+X, Super+V) is not done if
 
-| What | Is lost if |
-| --- | --- |
-| A paste (Super+V) | Another key press, a repeat of a held key or a click comes, a state changes and the window is built anew, the focus goes elsewhere, or a menu opens |
-| The removal after a cut (Super+X) | The same. The text then stays in the window. It is on the clipboard too, unless the whole cut was lost (next row) |
-| A copy or a cut as a whole | The focus goes to another window before the desktop has checked the copy or cut. A key press or a click right after it does no harm: a copy succeeds, and of a cut only the removal is lost (row above) |
-| Text that is dropped on the window | A state changes and the window is built anew, a menu opens, a key press or a click comes to this window, or the window gets or loses the focus. Which of its elements has the focus does not matter |
+- the desktop refuses it;
+- a menu is open;
+- the window loses the focus before the desktop has checked it;
+- it still waits for the one before it when its 2 seconds end, or when more than 64 keys and clicks
+  have come after it;
+- it still waits for the one before it when the window is hidden or gets another document, the app
+  is asked to quit, or the session to end.
 
-A copy, cut or paste is also lost if the desktop has not yet answered the one before it. So of two
-fast pastes both can be lost.
+**The text of a paste** is lost if one of these happens before it comes:
+
+- The wait has ended, and somebody has pressed a key or a button after the Super+V.
+- The window loses the focus, is hidden or gets another document.
+- The app is asked to quit, or the session to end.
+- The focus goes to another element, such as in a dialog that opens.
+- In anything but a field, such as a `Drawing` or a `Table`: a state changes and the window is built
+  anew. It can show something else then.
+
+**The removal after a cut** is not done in the same cases, or if something else is selected by then.
+The text then stays in the window, and can be on the clipboard all the same.
+
+**Super+O, Super+S, a drag of text and another window that a click or a key opens** are lost if
+another key or click comes before Kami has asked the desktop. After a copy, cut or paste these wait
+too, so there is more time for that.
+
+**Another window** (`App::additional_window`) opens only for a press in the main window. Call
+`WindowRequest::open` in what the press runs, such as the handler of a button or a command. The
+desktop accepts these presses for it:
+
+- **Return** and the left mouse button, both without Ctrl, Shift, Alt or Super;
+- **Super+O**, unless Kami has opened the document picker with it.
+
+So Space on a button, or any other shortcut, opens no window. A request that no input made, such as
+one from background work that ends, is dropped, also if somebody presses something right after it. One
+press opens at most one window. The request is lost too if one of these happens before Kami has asked
+the desktop:
+
+- Another key or click comes.
+- Somebody closes the window, or it loses the focus or is hidden.
+- The app is ready to end.
+- The press starts a drag.
+- 2 seconds have passed since the press, such as when the mouse button was down for so long.
+
+A press that waits behind a copy, a cut or a paste also opens no window if, while it waits, the window
+gets another document, the app is asked to quit, or the session to end. Nor does one that does nothing
+because it came behind a paste that got no text, see above. Later input opens no window with it either,
+such as the release of a button that was pressed before the paste.
+
+**Text that is dropped on the window** is lost if one of these happens before it comes:
+
+- A state changes and the window is built anew.
+- A menu opens.
+- A key press or a click comes to this window.
+- The window gets or loses the focus. Which of its elements has the focus does not matter.
+
+Your app is not told when a copy, cut or paste is lost.
 
 Two kinds of click do nothing either:
 
@@ -318,11 +443,14 @@ Two kinds of click do nothing either:
 ## Limits
 
 What this page promises about fast clicks holds for those that come together, before Kami updates
-the window. A click that comes later is for the button that is at that point by then:
+the window. A click whose press comes later is for the button that is at that point by then:
 
 - also if the button came there a moment before, as with an ordinary double click;
 - also if the picture that shows it there is still on the way. If there is no memory for the
   picture, this can last longer.
+
+Whether a checkbox or a button is on counts as it is when the press has its turn. If your app has
+just turned it on, and no picture has shown that yet, a click turns it off again.
 
 Only the rows of a `FileTree` or a `Table` go by the picture on the screen. So ask before you
 destroy something that cannot be brought back, or offer an undo.
@@ -331,5 +459,6 @@ destroy something that cannot be brought back, or offer an undo.
 
 - [Show rows in a table](table.md)
 - [Scroll, and show thousands of elements](long-windows.md)
+- [Do slow work without stopping your window](background-work.md), so that clicks and keys go on
 - [Which row a click is for](../../internals/kami/rows-and-clicks.md), for how this works
 - [Build a Kami form](../../desktop.md#build-a-kami-form)

@@ -80,6 +80,7 @@ impl Controls {
     pub(crate) fn cancel_chooser(&mut self) {
         self.active = None;
         self.kept = None;
+        self.closing = None;
     }
     pub(super) fn drop_owner(&mut self, id: u64) {
         if self.active.is_some_and(|a| a.owner == id) {

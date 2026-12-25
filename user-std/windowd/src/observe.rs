@@ -1,7 +1,10 @@
 //! Observers compare only the fields they may see. Revisions and overflow
 //! are per connection so private changes cannot be inferred from gaps.
 use crate::Desk;
-use sumi_proto::{BAD_MESSAGE, NO_SPACE, Status, UNAVAILABLE, window::desktop::*};
+use sumi_proto::{
+    ACCESS_DENIED, BAD_MESSAGE, NO_SPACE, NOT_FOUND, Stamp, Status, UNAVAILABLE,
+    window::{admission::Binding, desktop::*, listing::Row},
+};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Grants {
     pub fields: u8,
@@ -44,6 +47,29 @@ pub struct Owner {
     pub app: u64,
     pub pid: u64,
     pub uid: u32,
+}
+/// What `windowd` holds of a window's client. It can be a little behind the
+/// desk.
+#[derive(Clone, Copy, Debug)]
+pub struct Standing {
+    /// The client was told that it has the focus.
+    pub focused: bool,
+    pub mapped: bool,
+    /// Input for it was dropped, and it has not heard of the reset.
+    pub lost: bool,
+}
+/// The lease that a request for the list of windows names, as the hub holds it.
+#[derive(Clone, Copy, Debug)]
+pub struct Asker {
+    pub binding: Binding,
+    /// Its client has not been retired.
+    pub live: bool,
+    /// None before it makes a window.
+    pub window: Option<Standing>,
+    /// The issuer has set its first scope.
+    pub scoped: bool,
+    pub component: bool,
+    pub direct: bool,
 }
 #[derive(Default)]
 pub struct Observer {
@@ -245,6 +271,75 @@ impl Desk {
                 })
             })
             .collect()
+    }
+    /// Answers `LIST`. The titles go to the session broker alone: `issuer` is
+    /// who opened the admission connection, `from` the kernel's stamp on this
+    /// request. Whose windows they are follows from the lease. Only the active
+    /// window may ask; `UNAVAILABLE` says not now.
+    pub fn answer_list(
+        &self,
+        issuer: Option<&Stamp>,
+        from: &Stamp,
+        lease: Option<Asker>,
+    ) -> Result<Vec<Row>, Status> {
+        if issuer != Some(from) {
+            return Err(ACCESS_DENIED);
+        }
+        let a = lease.ok_or(NOT_FOUND)?;
+        if a.binding.pid == 0 || !a.scoped || a.component || a.direct {
+            return Err(ACCESS_DENIED);
+        }
+        if !a.live {
+            return Err(NOT_FOUND);
+        }
+        // After the refusals for good: who may never ask learns nothing of
+        // what is on the screen.
+        if !a.window.is_some_and(|s| self.active(a.binding.launch, s)) {
+            return Err(UNAVAILABLE);
+        }
+        Ok(self.listing(a.binding.uid, a.binding.launch))
+    }
+    /// Whether the window `id` has the person's attention now. The desk and
+    /// the client must agree, as either can be ahead of the other.
+    pub fn active(&self, id: u64, s: Standing) -> bool {
+        s.focused && s.mapped && !s.lost && !self.unseen() && self.focused(id)
+    }
+    /// Another console, the lock screen or a system prompt has the screen, or
+    /// the seat has not said yet that the desktop has it.
+    fn unseen(&self) -> bool {
+        self.suspended || self.current.is_none()
+    }
+    /// The windows of `uid` without the window `but`: the front one first, the
+    /// minimised ones last. A window whose owner is not known is nobody's.
+    pub fn listing(&self, uid: u32, but: u64) -> Vec<Row> {
+        let Some(scene) = self.scene.as_ref().filter(|_| !self.unseen()) else {
+            return vec![];
+        };
+        // From the bottom up. The parked ones, which come first there, are
+        // minimised or on another desktop.
+        let mut rows: Vec<Row> = self
+            .spaces
+            .rows(scene)
+            .into_iter()
+            .rev()
+            .filter_map(|(layer, desktop, minimized)| {
+                let id = layer.image.surface;
+                let g = layer.image.geometry;
+                if id == but || g.relative.is_some() || g.role != 0 {
+                    return None;
+                }
+                self.owners.get(&id).filter(|o| o.uid == uid)?;
+                Some(Row {
+                    launch: id,
+                    title: self.store.get(&id)?.title.clone(),
+                    minimized,
+                    here: desktop == self.desktop(),
+                })
+            })
+            .collect();
+        rows.sort_by_key(|r| r.minimized);
+        rows.truncate(WINDOWS);
+        rows
     }
     pub fn window_at(&self, x: u32, y: u32) -> Option<u64> {
         if self.suspended {

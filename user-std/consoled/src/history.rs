@@ -199,4 +199,13 @@ impl Bounded {
         self.changed = true;
         self.term.reset_display_offset();
     }
+
+    /// See [`Terminal::select`]. It changes no cell.
+    pub fn select(&mut self, row: usize, col: usize) {
+        self.term.select(row, col);
+    }
+
+    pub fn select_to(&mut self, row: usize, col: usize) {
+        self.term.select_to(row, col);
+    }
 }

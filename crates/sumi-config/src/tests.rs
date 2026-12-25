@@ -2209,7 +2209,9 @@ fn desktop_is_optional_and_only_windowd_keeps_registration() {
                     "/boot", "/bin", "/sys", "/tmp", "/admin/window/admission",
                     "/admin/display/consent",
                 ]);
-                assert_eq!(exact(node.limits.frames), 4920 + 3584);
+                // 8164 for two terminals, one over the whole screen, and room to grow: the sum is in
+                // desktop-terminal.conf.
+                assert_eq!(exact(node.limits.frames), 8164 + 340);
                 assert_eq!(exact(node.limits.kernel_bytes), 28 << 20);
             } else if node.name == "appd" {
                 assert!(live);

@@ -1322,6 +1322,13 @@ impl Image {
         crate::install::write_media(dir, self.guest, which, &self.initrd, files)
     }
 
+    /// Give the disk of a test boot these files in `/etc` too, `(name, bytes)`. No other image has
+    /// them.
+    pub(crate) fn with_etc_files(mut self, files: Vec<(String, Vec<u8>)>) -> Self {
+        self.seed.etc_files.extend(files);
+        self
+    }
+
     /// Extend only the disposable terminal image. The application is never
     /// part of the checkout's system volume or an interactive login image.
     pub(crate) fn sdk_bundle(
@@ -3163,6 +3170,8 @@ mod tests {
             let scripted = desktop_applications(&root, guest, false, &mut sys).unwrap();
             assert!(scripted.is_empty() && sys.is_empty());
             let applications = desktop_applications(&root, guest, true, &mut sys).unwrap();
+            let mut all = applications.iter().chain(&sys);
+            assert!(all.all(|f| f.path.contains("Edit.app/")));
             for (path, mode) in [
                 ("Edit.app/app.toml", 0o644),
                 ("Edit.app/bin/Edit", 0o755),
@@ -3174,6 +3183,41 @@ mod tests {
                 let source = format!("share/applications/{path}");
                 assert!(sys.iter().any(|f| f.path == source && f.data == file.data));
             }
+        }
+    }
+
+    /// Print Shop is for `elements-check` alone, which puts it on a disk of its own. Nothing that
+    /// makes an image builds it.
+    #[test]
+    fn the_shop_is_in_no_shipped_image() {
+        fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let xtask = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        sources(&xtask.join("src"), &mut files);
+        // In two parts, so that this file does not name them itself.
+        for name in [["shop_", "files("], ["share/test/", "Shop"]] {
+            let name = name.concat();
+            for path in &files {
+                if fs::read_to_string(path).unwrap().contains(&name) {
+                    let own = ["src/sdk.rs", "src/sdk/shop.rs"].map(|own| xtask.join(own));
+                    assert!(own.contains(path), "{} has {name}", path.display());
+                }
+            }
+        }
+        for guest in [crate::guest::Guest::Arm, crate::guest::Guest::X86] {
+            let mut sys = Vec::new();
+            let root = xtask.parent().unwrap();
+            let applications = desktop_applications(root, guest, false, &mut sys).unwrap();
+            assert!(applications.is_empty() && sys.is_empty());
         }
     }
 

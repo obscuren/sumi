@@ -82,14 +82,20 @@ pub struct View {
     pub(crate) checked: bool,
     /// For a choice, where the app keeps the answer.
     pub(crate) group: u64,
+    /// Where the app keeps whether a box is ticked, or which choice or tab is the one.
+    pub(crate) ticked: Option<Binding<bool>>,
+    pub(crate) choice: Option<Binding<Id>>,
     pub(crate) default_button: bool,
     pub(crate) latched: bool,
     pub(crate) progress: u8,
     pub(crate) kind: Kind,
     pub(crate) label: String,
+    /// What a paragraph shows.
+    pub(crate) text: Option<Rc<str>>,
     pub(crate) key: Option<Id>,
     pub(crate) padding: u16,
     pub(crate) grow: u8,
+    pub(crate) follow_end: bool,
     pub(crate) children: Vec<View>,
     pub(crate) field: Option<Binding<String>>,
     pub(crate) readonly: bool,
@@ -138,14 +144,18 @@ impl View {
             kind,
             checked: false,
             group: 0,
+            ticked: None,
+            choice: None,
             default_button: false,
             latched: false,
             progress: 0,
             window_title: None,
             label: String::new(),
+            text: None,
             key: None,
             padding: 0,
             grow: 0,
+            follow_end: false,
             children: vec![],
             field: None,
             readonly: false,
@@ -185,6 +195,9 @@ impl View {
     /// or with another name. Give a key to each row that stands for something, such as the id of an
     /// order: without one, a click that comes just after the row went is for the next row, which is
     /// at its place by then.
+    ///
+    /// A button that gets another meaning needs another key. A click on "Stop" that becomes "Delete"
+    /// under one key while the mouse button is down deletes.
     pub fn key(mut self, id: Id) -> Self {
         self.key = Some(id);
         self
@@ -203,6 +216,40 @@ impl View {
     }
     pub fn grow(mut self, n: u8) -> Self {
         self.grow = n;
+        self
+    }
+    /// Keep the end of a [`Scroll`] in view while more comes there, as in a conversation or a log. It
+    /// does nothing for other views.
+    ///
+    /// At first the area shows its end, or its start if all of it fits. If the person scrolls up,
+    /// what they read stays where it is. As soon as the end is in view again, by the wheel, the bar, a
+    /// key or a larger window, the area goes on following it.
+    ///
+    /// ```
+    /// use kami::prelude::*;
+    ///
+    /// let answer = State::new(String::from("Two orders are not paid:"));
+    /// let shown = answer.clone();
+    /// let mut scene = Scene::new(move |_| {
+    ///     let end = Text::new("The end").key(2);
+    ///     Scroll::new((Paragraph::new(shown.get()), end)).follow_end(true).key(1)
+    /// });
+    /// let end_in_view = |scene: &mut Scene| {
+    ///     scene.update(200, 60, 1).unwrap();
+    ///     scene.tree().bounds(scene.id(2).unwrap()).unwrap().h > 0
+    /// };
+    /// for order in 1042..1062 {
+    ///     answer.update(|text| *text += &format!("\nOrder {order}"));
+    ///     assert!(end_in_view(&mut scene));
+    /// }
+    /// // The person reads what is above.
+    /// scene.wheel(20, 20, -3)?;
+    /// answer.update(|text| *text += "\nOrder 1062");
+    /// assert!(!end_in_view(&mut scene));
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn follow_end(mut self, yes: bool) -> Self {
+        self.follow_end = yes;
         self
     }
     /// Request focus when this control appears or the flag turns on.
@@ -626,6 +673,7 @@ impl Checkbox {
     pub fn new(label: impl Into<String>, state: Binding<bool>) -> View {
         let mut v = View::new(Kind::Checkbox).label(label);
         v.checked = state.get();
+        v.ticked = Some(state.clone());
         v.click = Some(Box::new(move || state.set(!state.get())));
         v
     }
@@ -660,6 +708,7 @@ impl Radio {
         let mut v = View::new(Kind::Radio).label(label);
         v.checked = group.get() == choice;
         v.group = group.address();
+        v.choice = Some(group.clone());
         v.click = Some(Box::new(move || group.set(choice)));
         v
     }
@@ -732,6 +781,7 @@ container!(
     Kind::Dialog
 );
 pub struct Text;
+pub struct Paragraph;
 pub struct TextEditor;
 pub struct Button;
 pub struct Drawing;
@@ -739,11 +789,65 @@ pub struct FileTree;
 pub struct Tab;
 #[allow(clippy::new_ret_no_self)]
 impl Text {
+    /// A text on one line with the colour of a status.
     pub fn status(label: impl Into<String>, status: Status) -> View {
         View::new(Kind::Status(status)).label(label)
     }
+    /// A text on one line. What has no room is cut off, so use a [`Paragraph`] for one that may be
+    /// longer.
     pub fn new(text: impl Into<String>) -> View {
         View::new(Kind::Label).label(text)
+    }
+}
+#[allow(clippy::new_ret_no_self)]
+impl Paragraph {
+    /// A text of any length, in lines that are as wide as its place. It is as high as its lines need,
+    /// so put a longer one in a [`Scroll`]. In a [`Row`] it gets the width that the others leave, also
+    /// if it stands in a [`Column`] there. For a few words on one line there is [`Text`].
+    ///
+    /// The lines end at spaces, after the hyphen inside a word, and between Chinese, Japanese and
+    /// Korean letters. A web address or a path stays on one line if it has room there, and else goes on
+    /// in the next one after a sign such as `/`. Any other word is broken only if it is wider than a
+    /// whole line. A line break in the text ends a line too.
+    ///
+    /// The text may come from outside, such as an answer or a file: control characters and marks for
+    /// the direction of text show as `�`, and of more than 256 KiB the end is left out, with a line `…`
+    /// in its place. The [`label`](View::label) is its name for a reader, and is not shown.
+    ///
+    /// If the text gets longer at its end, only its last lines are worked out again. An `Rc<str>`
+    /// that the app keeps is not copied for each window. The `Scroll` can
+    /// [follow the end](View::follow_end).
+    ///
+    /// Whoever reads the window gets the lines that are in view, and how much more there is. Of lines
+    /// that are cut off at a side, as in a row that is too narrow, it is only the letters in view,
+    /// with a sign, `…`, where the others are missing. One also stands in front for the lines above.
+    ///
+    /// ```
+    /// use kami::prelude::*;
+    /// # use kami::semantics::{Surface, text};
+    /// # let window = Surface { session: 1, generation: 1, window: 1 };
+    ///
+    /// let answer = State::new(String::from("Two orders are not paid:\n"));
+    /// let shown = answer.clone();
+    /// let mut scene = Scene::new(move |_| {
+    ///     Scroll::new(Paragraph::new(shown.get()).label("Answer").key(1))
+    /// });
+    /// scene.update(200, 100, 1)?;
+    /// let high = |scene: &Scene| scene.tree().bounds(scene.id(1).unwrap()).unwrap().h;
+    /// let one_line = high(&scene);
+    /// // The rest comes later, and is wider than the window.
+    /// answer.update(|text| text.push_str("1042 from North Paper and 1043 from Studio Ink."));
+    /// scene.update(200, 100, 1)?;
+    /// assert_eq!(high(&scene), 3 * one_line);
+    /// assert!(text("Shop", "Orders", &scene.describe(window)?).contents.contains(
+    ///     r#"text "Answer": "Two orders are not paid:\u{a}1042 from North"#
+    /// ));
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn new(text: impl Into<Rc<str>>) -> View {
+        let mut v = View::new(Kind::Paragraph);
+        v.text = Some(text.into());
+        v
     }
 }
 #[allow(clippy::new_ret_no_self)]
@@ -827,7 +931,9 @@ impl Tab {
     /// ```
     pub fn new(id: Id, title: impl Into<String>, active: Binding<Id>) -> View {
         let open = active.get() == id;
+        let choice = Some(active.clone());
         let mut v = Button::new(title, move || active.set(id));
+        v.choice = choice;
         v.tab = Some(id);
         v.checked = open;
         v.key(id)

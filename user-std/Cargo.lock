@@ -461,11 +461,21 @@ name = "kami"
 version = "0.1.0"
 dependencies = [
  "sumi",
+ "sumi-exchange",
  "sumi-gfx",
  "sumi-proto",
  "sumi-rt",
  "sumi-ui",
  "sumi-window",
+]
+
+[[package]]
+name = "kokoro"
+version = "0.1.0"
+dependencies = [
+ "kami",
+ "sumi-ai",
+ "sumi-proto",
 ]
 
 [[package]]
@@ -976,6 +986,7 @@ name = "sumi-ai"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-exchange",
  "sumi-proto",
  "sumi-rt",
 ]

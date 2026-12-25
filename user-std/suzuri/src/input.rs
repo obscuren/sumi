@@ -17,6 +17,12 @@ pub enum Shortcut {
     Middle,
     Drag,
 }
+fn brackets(t: &Bounded, jobs: &Jobs) -> bool {
+    t.modes().bracketed_paste && !jobs.modes().canonical
+}
+fn moves(e: &LocalInput) -> bool {
+    e.position.is_some() && e.kind == MOTION && e.code != SCROLL
+}
 impl Pane {
     /// One event can yield either a text edit or a control sequence.
     /// Never re-encode a printable key after the compositor translated it.
@@ -37,14 +43,18 @@ impl Pane {
                         shortcut = Some(Shortcut::Drag)
                     }
                     (BUTTON, 1, 1) => self.start(term, p),
+                    // The click is over before its proof comes.
+                    (BUTTON, 1, 0) if shortcut == Some(Shortcut::Drag) => shortcut = None,
                     (BUTTON, 1, 0) if self.dragging => {
                         self.extend(term, p, true);
-                        if self.selection.is_some_and(|(a, b)| a != b) {
+                        if self.selection.is_some() && term.selects_more() {
                             shortcut = Some(Shortcut::Select);
                         }
                     }
                     (BUTTON, 3, 1) if k.mods == 0 => shortcut = Some(Shortcut::Middle),
                     (MOTION, SCROLL, v) => self.scroll(term, v.saturating_mul(-3)),
+                    // Each one reads all rows it selects, and the next one does that again.
+                    (MOTION, _, _) if events.get(i + 1).is_some_and(moves) => (),
                     (MOTION, _, _) => self.extend(term, p, false),
                     _ => (),
                 }
@@ -54,7 +64,8 @@ impl Pane {
                 continue;
             }
             if k.mods & mods::SUPER != 0 {
-                if k.mods == mods::SUPER && k.value == 1 {
+                // The proof is not for a modifier either.
+                if k.mods == mods::SUPER && k.value == 1 && k.code < 0xe0 {
                     shortcut = match k.code {
                         6 => Some(Shortcut::Copy),
                         0x19 => Some(Shortcut::Paste),
@@ -98,17 +109,20 @@ impl Pane {
         }
         (out, shortcut)
     }
+    /// Whether `paste` takes this text as things are now.
+    pub fn takes(&self, t: &Bounded, jobs: &Jobs, text: &str) -> bool {
+        !text.is_empty()
+            && text.len() <= 4096
+            && !text.chars().any(|c| c.is_control() && c != '\n')
+            && (brackets(t, jobs) || !text.contains('\n'))
+    }
     /// Clipboard text never synthesises control keys or executes a second
     /// line at a prompt. Preserve line breaks only in bracketed paste mode.
     pub fn paste(&mut self, t: &mut Bounded, jobs: &mut Jobs, text: &str) -> Option<Vec<Out>> {
-        if text.is_empty() || text.len() > 4096 || text.chars().any(|c| c.is_control() && c != '\n')
-        {
+        if !self.takes(t, jobs, text) {
             return None;
         }
-        let bracket = t.modes().bracketed_paste && !jobs.modes().canonical;
-        if !bracket && text.contains('\n') {
-            return None;
-        }
+        let bracket = brackets(t, jobs);
         self.clear();
         if t.display_offset() != 0 {
             t.reset_display_offset();

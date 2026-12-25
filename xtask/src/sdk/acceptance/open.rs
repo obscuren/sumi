@@ -2,15 +2,15 @@
 //! letter, the choice between two apps, and what these programs refuse.
 //!
 //! The appd of this check is the real one, without the probes of applications-check.
-use super::{Fixture, boot_checks, bundle, policy};
+use super::{Fixture, boot, boot_checks, bundle, limited, policy};
 use crate::{
-    MONITOR_SOCKET, boot_files,
+    boot_files,
     desktop::LAUNCHER,
     guest::Guest,
     image, kura,
-    qemu::{self, Protected, Step, Step::*},
+    qemu::{Protected, Step, Step::*},
 };
-use std::{fs, path::Path, time::Duration};
+use std::{fs, path::Path};
 
 const GUIDE: &str = include_str!("../../../../docs/users/applications/install-apps.md");
 
@@ -346,26 +346,10 @@ pub(crate) fn check(root: &Path, guest: Guest) -> Result<(), String> {
     sys.extend(fixtures(root, guest, &dir)?);
     let disk = root.join(&files.disk);
     kura::sync_sys(&disk, &sys, kura::now_ns())?;
-    let monitor = dir.join(MONITOR_SOCKET);
     for steps in [choose(), refuse()] {
-        let mut cmd = qemu::headless_command(root, &files, qemu::CORES);
-        cmd.arg("-monitor")
-            .arg(format!("unix:{},server,nowait", monitor.display()));
         let mut all = boot_checks(crate::desktop_memory::selected(), crate::gpu::enabled());
         all.extend(steps);
-        qemu::run_until(
-            cmd,
-            &all,
-            &crate::fail_on(&[
-                ("windowd", "desktop stopped"),
-                ("logind", "desktop broker disconnected"),
-                ("init", "appd crashed"),
-            ]),
-            false,
-            Duration::from_secs(240),
-            Some(&monitor),
-            &qemu::Console::live(),
-        )?;
+        boot(root, &files, &limited(all), 240, &[])?;
     }
     kura::check_sys_files(&disk, &sys)
 }

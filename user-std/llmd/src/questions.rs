@@ -38,6 +38,7 @@ use sumi_proto::llm::{
 };
 use sumi_proto::{BUSY, CHANGED, NOT_FOUND, OK, Status, UNSUPPORTED, from_error};
 
+use crate::marks::Marks;
 use crate::models::{Entry, Found, List};
 use crate::pipe::{Pipe, Put};
 use crate::slots::{SlotId, Slots, Waiting};
@@ -181,6 +182,7 @@ pub struct Questions {
     slots: Slots,
     /// By the connection of each.
     running: HashMap<u64, Running>,
+    marks: Marks,
 }
 
 impl Questions {
@@ -226,7 +228,7 @@ impl Questions {
         }
         let done = match header.ordinal {
             LIST => {
-                let reply = ListModels::decode(msg).map(|_| models(&listed()));
+                let reply = ListModels::decode(msg).map(|_| models(&listed(), &self.marks));
                 acts.push(match reply {
                     Ok(models) => reply_with(conn, header.txid, |buf| models.encode(buf)),
                     Err(status) => bare(conn, &header, status),
@@ -321,8 +323,13 @@ impl Questions {
         connection.state = match found {
             Found::None => return Err(NOT_FOUND),
             Found::Bad(why) => State::Failed(why.into()),
-            // Somebody read another place than the one that the question would go to now.
-            Found::Good(entry) if ask.place.is_some_and(|told| !is_at(entry, &told)) => {
+            // Somebody read of another place, or of another server, than the one that the question
+            // would go to now.
+            Found::Good(entry)
+                if ask
+                    .place
+                    .is_some_and(|told| !is_at(entry, self.marks.of(entry), &told)) =>
+            {
                 return Err(CHANGED);
             }
             Found::Good(entry) => {
@@ -517,9 +524,9 @@ impl Questions {
 
 /// What a client is told of the administrator's list. The reasons pass through [`why`], which cuts
 /// them to what a message takes.
-fn models(listed: &Result<List, String>) -> Models {
+fn models(listed: &Result<List, String>, marks: &Marks) -> Models {
     let (models, mut unusable, trouble) = match listed {
-        Ok(list) => (list.models(), list.unusable(), list.trouble()),
+        Ok(list) => (list.models(marks), list.unusable(), list.trouble()),
         // A file that cannot be read lists none.
         Err(why) => (Vec::new(), Vec::new(), Some(why.clone())),
     };
@@ -533,9 +540,10 @@ fn models(listed: &Result<List, String>) -> Models {
     }
 }
 
-/// Whether the model of `entry` is where a person was `told` that it is.
-fn is_at(entry: &Entry, told: &Announced) -> bool {
-    (&told.place, told.here) == (&entry.place, entry.here)
+/// Whether `entry`, whose mark is `mark`, is the model that a person was `told` of: at the same
+/// place, by its words, and with the same server behind it.
+fn is_at(entry: &Entry, mark: u64, told: &Announced) -> bool {
+    (&told.place, told.here, told.mark) == (&entry.place, entry.here, mark)
 }
 
 /// `text`, in which a server's words may be, as a last piece ([`why`]).
@@ -691,10 +699,26 @@ place = "Afar"
             self.send(conn, asking(model, None));
         }
 
-        /// An `Ask` of somebody who was told that the model runs at `place`.
+        /// An `Ask` of somebody who was told that the model runs at `place`. The mark is the one that
+        /// the model has now.
         fn ask_at(&mut self, conn: u64, model: &str, place: &str, here: bool) -> Option<Status> {
+            let mark = match self.listed.as_ref().as_ref().unwrap().find(model) {
+                Found::Good(entry) => self.questions.marks.of(entry),
+                _ => 1,
+            };
             let place = place.into();
-            self.send(conn, asking(model, Some(Announced { place, here })));
+            self.send(conn, asking(model, Some(Announced { place, here, mark })));
+            self.status()
+        }
+
+        /// An `Ask` of somebody who saw `model` in a list.
+        fn ask_as_told(&mut self, conn: u64, model: &Model) -> Option<Status> {
+            let told = Announced {
+                place: model.place.clone(),
+                here: model.here,
+                mark: model.mark,
+            };
+            self.send(conn, asking(&model.name, Some(told)));
             self.status()
         }
 
@@ -840,11 +864,14 @@ place = "Afar"
     fn the_models_are_told_at_any_time() {
         let mut s = Service::new();
         s.questions.open(1, 1).unwrap();
+        let mark = s.list(1)[0].mark;
+        assert_ne!(mark, 0);
         let mac = [Model {
             name: "mac".into(),
             place: "My Mac".into(),
             here: false,
             default: true,
+            mark,
         }];
         assert_eq!(s.list(1), mac);
         // Between a turn's parts, while an answer comes, while a `Next` waits, and at the end.
@@ -1073,6 +1100,172 @@ place = "Afar"
         assert_eq!(s.work.len(), 1);
     }
 
+    /// A list with one model, `m`, whose place never changes.
+    fn one(address: &str, more: &str) -> Listed {
+        Rc::new(List::parse(&format!(
+            "[model.m]\nkind = \"chat-completions\"\naddress = \"{address}\"\nplace = \"Office\"\n{more}"
+        )))
+    }
+
+    /// Asks as somebody who saw the list `before`, when the list is `after`.
+    fn told_before(before: &Listed, after: &Listed) -> (Service, Option<Status>) {
+        let mut s = Service::with_turns(&[1]);
+        s.listed = before.clone();
+        let told = s.list(1).remove(0);
+        s.listed = after.clone();
+        let now = &s.list(1)[0];
+        assert_eq!((&now.place, now.here), (&told.place, told.here));
+        let status = s.ask_as_told(1, &told);
+        (s, status)
+    }
+
+    /// The words that the person read are the same. Only what is behind them is not.
+    #[test]
+    fn another_server_behind_the_same_words_is_refused() {
+        const M: &str = "model = \"m\"";
+        const PLAIN: &str = "model = \"m\"\nplain_http = true";
+        for [before, after] in [
+            // Another host, one more letter in it, another port, another path.
+            [("https://a.test/v1", M), ("https://b.test/v1", M)],
+            [("https://a.test/v1", M), ("https://aa.test/v1", M)],
+            [("https://a.test/v1", M), ("https://a.test:8443/v1", M)],
+            [("https://a.test/v1", M), ("https://a.test/v2", M)],
+            [("https://a.test/v1", M), ("https://a.test", M)],
+            // What is before the border of two parts goes behind it.
+            [("https://a.test:80/v1", M), ("https://a.test:8/0/v1", M)],
+            // The same server without encryption, and another port of this computer.
+            [("https://127.0.0.1:80", M), ("http://127.0.0.1:80", PLAIN)],
+            [
+                ("http://localhost:80", PLAIN),
+                ("http://localhost:81", PLAIN),
+            ],
+            [
+                ("http://localhost:80", PLAIN),
+                ("http://127.0.0.1:80", PLAIN),
+            ],
+            // Another model of the same server, and whichever it has.
+            [
+                ("https://a.test/v1", M),
+                ("https://a.test/v1", "model = \"n\""),
+            ],
+            [("https://a.test/v1", M), ("https://a.test/v1", "")],
+        ] {
+            for [before, after] in [[before, after], [after, before]] {
+                let what = format!("{before:?}, then {after:?}");
+                let [before, after] = [before, after].map(|(address, more)| one(address, more));
+                let (mut s, status) = told_before(&before, &after);
+                assert_eq!(status, Some(CHANGED), "{what}");
+                assert!(s.work.is_empty() && s.log.is_empty(), "{what}");
+                over(&mut s, 1);
+                s.close(1);
+                // Whoever looks again can ask.
+                s.questions.open(1, 1).unwrap();
+                let told = s.list(1).remove(0);
+                assert_eq!(s.turn(1, Role::User, false, "hi"), Some(OK));
+                assert_eq!(s.ask_as_told(1, &told), Some(OK), "{what}");
+                assert_eq!(s.work.len(), 1);
+            }
+        }
+    }
+
+    /// A question to the default has no name, but the person was told of one model, and where it is.
+    #[test]
+    fn the_default_is_the_one_that_was_told() {
+        let listed = |default: &str, address: &str| -> Listed {
+            let entry = |name: &str, address: &str| {
+                format!(
+                    "[model.{name}]\nkind = \"chat-completions\"\naddress = \"{address}\"\n\
+                     place = \"Office\"\nmodel = \"m\"\n"
+                )
+            };
+            let (m, n) = (entry("m", address), entry("n", "https://n.test/v1"));
+            Rc::new(List::parse(&format!("default = \"{default}\"\n{m}{n}")))
+        };
+        for (default, address, status) in [
+            ("m", "https://a.test/v1", OK),
+            // Its address is another one, and then another entry is the default, at the same place.
+            ("m", "https://b.test/v1", CHANGED),
+            ("n", "https://a.test/v1", CHANGED),
+        ] {
+            let mut s = Service::with_turns(&[1]);
+            s.listed = listed("m", "https://a.test/v1");
+            let mut told = s.list(1).remove(0);
+            assert!(told.default);
+            told.name.clear();
+            s.listed = listed(default, address);
+            assert_eq!(s.ask_as_told(1, &told), Some(status), "{default} {address}");
+            assert_eq!(s.work.len(), usize::from(status == OK));
+        }
+    }
+
+    #[test]
+    fn an_entry_that_is_written_anew_is_the_same() {
+        let before = one("https://a.test/v1", "model = \"m\"");
+        let entry = "[model.m]\nplace = \"Office\"\n  model = 'm' # as before\n\
+                     address = \"HTTPS://a.test:443/v1/\"\nkind = \"chat-completions\"\n";
+        let other = "[model.a]\nkind = \"chat-completions\"\naddress = \"https://b.test/v1\"\n\
+                     place = \"Afar\"\n";
+        for after in [
+            entry.to_owned(),
+            format!("default = \"m\"\n{entry}{other}"),
+            // It has no meaning for `https`.
+            format!("{entry}plain_http = true\n"),
+        ] {
+            let after = Rc::new(List::parse(&after));
+            let (s, status) = told_before(&before, &after);
+            assert_eq!(status, Some(OK), "{after:?}");
+            assert_eq!(s.work.len(), 1);
+        }
+
+        // Also if there was no list for a while.
+        let mut s = Service::with_turns(&[1]);
+        let told = s.list(1).remove(0);
+        for gone in [Ok(List::default()), Err("it cannot be read".into())] {
+            s.listed = Rc::new(gone);
+            assert_eq!(s.list(1), []);
+        }
+        s.listed = Rc::new(List::parse(LISTED));
+        assert_eq!(s.ask_as_told(1, &told), Some(OK));
+    }
+
+    #[test]
+    fn a_mark_from_before_a_restart_is_refused() {
+        let told = Service::with_turns(&[1]).list(1).remove(0);
+        let mut s = Service::with_turns(&[1]);
+        assert_eq!(s.ask_as_told(1, &told), Some(CHANGED));
+        assert!(s.work.is_empty() && s.log.is_empty());
+        over(&mut s, 1);
+    }
+
+    #[test]
+    fn a_mark_that_the_model_does_not_have_is_refused() {
+        let both = format!(
+            "{LISTED}[model.other]\nkind = \"chat-completions\"\n\
+             address = \"http://10.0.2.2:8081/v1\"\nmodel = \"m\"\n\
+             place = \"My Mac\"\nplain_http = true\n"
+        );
+        let mut s = with_file(&both);
+        let listed = s.list(1);
+        let (mac, other) = (&listed[0], &listed[1]);
+        // One bit after the other is wrong, then what somebody may try, then a mark that is good for
+        // another model.
+        let mut wrong: Vec<u64> = (0..u64::BITS).map(|bit| mac.mark ^ 1 << bit).collect();
+        wrong.extend([0, 1, u64::MAX, !mac.mark, mac.mark.swap_bytes(), other.mark]);
+        for (conn, mark) in (2..).zip(wrong) {
+            assert_ne!(mark, mac.mark);
+            s.questions.open(conn, 1).unwrap();
+            assert_eq!(s.turn(conn, Role::User, false, "hi"), Some(OK));
+            let told = Model {
+                mark,
+                ..mac.clone()
+            };
+            assert_eq!(s.ask_as_told(conn, &told), Some(CHANGED), "{mark:x}");
+            s.close(conn);
+        }
+        assert!(s.work.is_empty() && s.log.is_empty());
+        assert_eq!(s.ask_as_told(1, mac), Some(OK));
+    }
+
     /// Whoever announced a place still learns that the model is gone, or why it cannot be asked.
     #[test]
     fn a_place_does_not_hide_a_reason() {
@@ -1085,7 +1278,11 @@ place = "Afar"
 
     #[test]
     fn without_a_place_a_question_goes_as_before() {
-        for listed in [LISTED.into(), LISTED.replace("My Mac", "Office")] {
+        for listed in [
+            LISTED.into(),
+            LISTED.replace("My Mac", "Office"),
+            LISTED.replace("8081", "8082"),
+        ] {
             let mut s = with_file(&listed);
             assert_eq!(s.ask(1, "mac"), Some(OK));
             assert_eq!(s.work.len(), 1);

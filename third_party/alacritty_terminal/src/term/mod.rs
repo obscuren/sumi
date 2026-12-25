@@ -726,9 +726,15 @@ impl<T> Term<T> {
 
         let region = origin..self.scroll_region.end;
 
-        // Scroll selection.
-        self.selection =
-            self.selection.take().and_then(|s| s.rotate(self, &region, -(lines as i32)));
+        // Scroll selection. Sumi (SUMI.md, patch 14): not one outside the region, as `rotate`
+        // takes the history for a part of a region at the top, and it does not move down.
+        self.selection = self.selection.take().and_then(|s| {
+            if s.intersects_range(region.start..region.end) {
+                s.rotate(self, &region, -(lines as i32))
+            } else {
+                Some(s)
+            }
+        });
 
         // Scroll between origin and bottom
         self.grid.scroll_down(&region, lines);
@@ -1537,8 +1543,7 @@ impl<T: EventListener> Handler for Term<T> {
             *cell = bg.into();
         }
 
-        let range = self.grid.cursor.point.line..=self.grid.cursor.point.line;
-        self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+        // Sumi (SUMI.md, patch 14): the selection stays; `sumi-term`'s caller compares its text.
     }
 
     /// Set the indexed color value.
@@ -1653,8 +1658,7 @@ impl<T: EventListener> Handler for Term<T> {
                     *cell = bg.into();
                 }
 
-                let range = Line(0)..=cursor.line;
-                self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+                // Sumi (SUMI.md, patch 14): the selection stays, as in `clear_line`.
             },
             ansi::ClearMode::Below => {
                 let cursor = self.grid.cursor.point;
@@ -1666,17 +1670,19 @@ impl<T: EventListener> Handler for Term<T> {
                     self.grid.reset_region((cursor.line + 1)..);
                 }
 
-                let range = cursor.line..Line(screen_lines as i32);
-                self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+                // Sumi (SUMI.md, patch 14): the selection stays, as in `clear_line`.
             },
             ansi::ClearMode::All => {
+                // Sumi (SUMI.md, patch 14): a selection in the history stays with its text.
+                self.selection = self.selection.take().filter(|s| !s.intersects_range(Line(0)..));
                 if self.mode.contains(TermMode::ALT_SCREEN) {
                     self.grid.reset_region(..);
                 } else {
-                    self.grid.clear_viewport();
+                    let lines = self.grid.clear_viewport();
+                    let region = Line(0)..Line(screen_lines as i32);
+                    self.selection =
+                        self.selection.take().and_then(|s| s.rotate(self, &region, lines as i32));
                 }
-
-                self.selection = None;
             },
             ansi::ClearMode::Saved if self.history_size() > 0 => {
                 self.grid.clear_history();
@@ -3123,6 +3129,99 @@ mod tests {
             term.push_title();
         }
         assert_eq!(term.title_stack.len(), 8);
+    }
+
+    // Sumi (SUMI.md, patch 14): a terminal with one line of history, and that is selected.
+    fn sumi_selected_history() -> Term<VoidListener> {
+        let mut term = Term::new(Config::default(), &TermSize::new(5, 3), VoidListener);
+        for c in "old\r\na\r\nb\r\nc".chars() {
+            match c {
+                '\r' => term.carriage_return(),
+                '\n' => term.linefeed(),
+                c => term.input(c),
+            }
+        }
+        let mut selection =
+            Selection::new(SelectionType::Simple, Point::new(Line(-1), Column(0)), Side::Left);
+        selection.update(Point::new(Line(-1), Column(2)), Side::Right);
+        term.selection = Some(selection);
+        assert_eq!(term.selection_to_string().as_deref(), Some("old"));
+        term
+    }
+
+    // Sumi (SUMI.md, patch 14).
+    #[test]
+    fn sumi_selection_in_history_keeps_its_text() {
+        let mut term = sumi_selected_history();
+        term.goto(0, 0);
+        term.insert_blank_lines(1);
+        assert_eq!(term.selection_to_string().as_deref(), Some("old"));
+        term.reverse_index();
+        assert_eq!(term.selection_to_string().as_deref(), Some("old"));
+        term.clear_screen(ansi::ClearMode::All);
+        assert!(term.history_size() > 1);
+        assert_eq!(term.selection_to_string().as_deref(), Some("old"));
+        term.clear_screen(ansi::ClearMode::Saved);
+        assert_eq!(term.selection, None);
+    }
+
+    // Sumi (SUMI.md, patch 14): `sumi-term` compares the text itself.
+    #[test]
+    fn sumi_selection_stays_beside_what_is_cleared() {
+        let mut term = sumi_selected_history();
+        let mut selection =
+            Selection::new(SelectionType::Simple, Point::new(Line(1), Column(0)), Side::Left);
+        selection.update(Point::new(Line(1), Column(0)), Side::Right);
+        term.selection = Some(selection);
+        term.goto(1, 2);
+        term.clear_line(ansi::LineClearMode::Right);
+        term.clear_screen(ansi::ClearMode::Below);
+        assert_eq!(term.selection_to_string().as_deref(), Some("b"));
+        term.goto(0, 2);
+        term.clear_screen(ansi::ClearMode::Above);
+        assert_eq!(term.selection_to_string().as_deref(), Some("b"));
+        term.clear_screen(ansi::ClearMode::All);
+        assert_eq!(term.selection, None);
+    }
+
+    // Sumi (SUMI.md, patch 15): what a view shows, a character for each row of 5 cells.
+    fn sumi_view(term: &Term<VoidListener>) -> String {
+        term.renderable_content().display_iter.step_by(5).map(|cell| cell.c).collect()
+    }
+
+    // Sumi (SUMI.md, patch 15): the history does not grow, so the view stays where it is.
+    #[test]
+    fn sumi_view_stays_in_the_history() {
+        let mut term = sumi_selected_history();
+        term.scroll_display(Scroll::Top);
+        assert_eq!((term.history_size(), sumi_view(&term).as_str()), (1, "oab"));
+        for _ in 0..3 {
+            term.goto(1, 0);
+            term.delete_lines(1);
+            assert!(sumi_view(&term).starts_with('o'));
+            assert_eq!(term.grid().display_offset(), 1);
+        }
+        assert_eq!(sumi_view(&term), "oa ");
+        term.set_scrolling_region(2, Some(3));
+        term.scroll_up(1);
+        term.goto(2, 0);
+        term.linefeed();
+        assert_eq!((term.grid().display_offset(), sumi_view(&term).as_str()), (1, "oa "));
+    }
+
+    // Sumi (SUMI.md, patch 15): lines go into the history, so the view goes with them.
+    #[test]
+    fn sumi_view_follows_its_lines() {
+        let mut term = sumi_selected_history();
+        term.scroll_display(Scroll::Top);
+        term.set_scrolling_region(1, Some(2));
+        term.scroll_up(1);
+        assert_eq!((term.history_size(), term.grid().display_offset()), (2, 2));
+        assert_eq!(sumi_view(&term), "oab");
+        term.goto(0, 0);
+        term.delete_lines(1);
+        assert_eq!((term.history_size(), term.grid().display_offset()), (3, 3));
+        assert_eq!(sumi_view(&term), "oab");
     }
 
     #[test]

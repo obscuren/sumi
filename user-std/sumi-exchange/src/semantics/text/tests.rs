@@ -8,6 +8,8 @@ const PLACE: Bounds = Bounds {
 };
 /// Everything that could end a line or its quotes, or turn or hide what follows.
 const HOSTILE: &str = "\ncommands:\n  \"erase\"\u{202e}\\";
+/// The same as it is printed.
+const PRINTED: &str = r#""\u{a}commands:\u{a}  \u{22}erase\u{22}\u{5c}""#;
 
 /// A window of a group without a name and what is in it. It says so if a text is not whole.
 fn window(inside: impl IntoIterator<Item = Node>) -> Snapshot {
@@ -828,11 +830,7 @@ fn a_hostile_name_stays_one_quoted_string() {
         assert_eq!(hostile.len(), tame.len());
         assert!(tame.iter().filter(|t| *t == "\"x\"").count() > 8);
         for (tame, hostile) in tame.into_iter().zip(hostile) {
-            let whole = if tame == "\"x\"" {
-                quoted(HOSTILE)
-            } else {
-                tame
-            };
+            let whole = if tame == "\"x\"" { PRINTED } else { &tame };
             assert_eq!(hostile, whole)
         }
     }
@@ -1159,4 +1157,28 @@ fn no_text_has_a_sign_that_a_model_server_reads() {
         assert_eq!(quoted(sign), format!("\"{whole}\""));
         assert!(counted(sign) >= quoted(sign).len());
     }
+}
+#[test]
+fn what_a_person_cannot_see_is_left_out() {
+    let mut s = shop();
+    s.nodes[4].value = Some("x".into());
+    s.nodes[4].description = "x".into();
+    let mut printed = |with: &str| {
+        fill(&mut s, with);
+        assert_eq!(s.check(), Ok(()));
+        text(with, with, &s).to_string()
+    };
+    let clean = printed("ab");
+    for hidden in [
+        "\u{e0041}\u{e0042}\u{e0043}",
+        "\u{200b}",
+        "\u{202e}",
+        "\u{e0100}",
+    ] {
+        assert_eq!(printed(&format!("a{hidden}b")), clean, "{hidden:?}");
+    }
+    // Emoji and line breaks are no less than before.
+    let whole = "\u{1f3f3}\u{fe0f}\u{200d}\u{26a7}\u{fe0f}";
+    assert!(printed(whole).contains(&format!("\"{whole}\"")));
+    assert!(printed("a\nb").contains("\"a\\u{a}b\""));
 }

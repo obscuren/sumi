@@ -9,12 +9,16 @@
 use std::io::{self, ErrorKind, Read, Write};
 
 use sumi_ai::{Conversation, Error, Listing, Models, Piece, Stop, To};
-use sumi_proto::llm::is_unseen;
+use sumi_proto::llm::seen;
 
 use crate::specs::ASK;
 
 /// What is asked of a model that the list does not have, only to learn why.
 const STAND_IN: &str = "?";
+
+/// Why there is no answer, if the model was at a limit before its first word.
+const NO_ROOM: &str =
+    "the model used up its room before it began to answer; ask in other words, or ask for less";
 
 /// What a shell gives a program that wrote to a pipe nobody reads, as `Out` exits.
 const BROKEN_PIPE: u8 = 141;
@@ -130,8 +134,9 @@ pub fn run(
     match models.ask(To::Announced(model), &conversation, &Stop::new()) {
         Ok(answer) => print_answer(answer, stdout, &mut say),
         Err(Error::PlaceChanged) => {
+            // The place can read the same as in the line above: another server can stand behind it.
             say(format!(
-                "ask: the place of {name} has changed; nothing was sent"
+                "ask: {name} may have changed or moved; nothing was sent"
             ));
             1
         }
@@ -200,10 +205,14 @@ fn print_answer(
 ) -> u8 {
     // Whether what was written stops in the middle of a line.
     let mut open = false;
+    // Whether there is anything to read. Thinking counts too, so a model can use up all that it may
+    // write without a word of an answer.
+    let mut begun = false;
     for piece in answer {
         let why = match piece {
             Ok(Piece::Text(text)) => {
                 let text = visible(&text);
+                begun |= !text.trim().is_empty();
                 if let Some(last) = text.chars().last() {
                     if let Err(e) = put(stdout, &text) {
                         return unwritten(&e, say);
@@ -212,7 +221,9 @@ fn print_answer(
                 }
                 continue;
             }
-            Ok(Piece::End { cut_short }) => cut_short.then(|| "the answer was cut short".into()),
+            Ok(Piece::End { cut_short: false }) => None,
+            Ok(Piece::End { cut_short: true }) if begun => Some("the answer was cut short".into()),
+            Ok(Piece::End { cut_short: true }) => Some(NO_ROOM.into()),
             Err(e) => Some(reason(&e)),
             // `Thinking`, and kinds that a later version adds.
             Ok(_) => continue,
@@ -276,19 +287,15 @@ fn reason(e: &Error) -> String {
     }
 }
 
-/// Whether `c` can drive the terminal, cannot be seen, or changes the direction of text.
-fn hidden(c: char) -> bool {
-    c.is_control() || is_unseen(c)
-}
-
-/// Text of an answer for the terminal: its lines and tabs, and what can be seen. The line and
-/// paragraph separators become newlines.
+/// Text of an answer for the terminal: its lines and tabs, and what can be seen. Nothing in it can
+/// drive the terminal or change the direction of text. The line and paragraph separators become
+/// newlines.
 fn visible(text: &str) -> String {
-    text.chars()
+    seen(text)
         .filter_map(|c| match c {
             '\n' | '\t' => Some(c),
             '\u{2028}' | '\u{2029}' => Some('\n'),
-            _ => (!hidden(c)).then_some(c),
+            _ => (!c.is_control()).then_some(c),
         })
         .collect()
 }

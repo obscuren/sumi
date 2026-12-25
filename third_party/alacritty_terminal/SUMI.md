@@ -40,10 +40,15 @@ Results:
 | Trimmed, default features | 77 | 0 (needs `serde`) | 1 | 78 |
 | With patch 12 (3 new tests), default features | 80 | 0 | 1 | 81 |
 | With patch 12, `--features serde` | 81 | not rerun | 1 | 82 |
+| With patch 14 (2 new tests), default features | 82 | 0 | 1 | 83 |
+| With patch 14, `--features serde` | 83 | not rerun | 1 | 84 |
+| With patch 15 (2 new tests), default features | 84 | 0 | 1 | 85 |
+| With patch 15, `--features serde` | 85 | not rerun | 1 | 86 |
 
 The 45 reference tests were run on the trimmed crate before `tests/` was dropped from the
 commit. The tree as vendored ran 78 tests by default (77 unit + 1 doc) and 79 with
-`--features serde` (one more unit test needs it); with patch 12, 81 and 82.
+`--features serde` (one more unit test needs it); with patch 12, 81 and 82;
+with patch 14, 83 and 84; with patch 15, 85 and 86.
 
 ### Upstream's reference tests
 
@@ -79,7 +84,8 @@ stray tag.
 Every change to files here is listed with its reason. Patches 1 and 2 are commit "chore:
 vendor alacritty_terminal 0.26.0 at the pin"; patches 3 to 10 are commit "feat: vendor
 alacritty_terminal, trimmed" (patch 9 says what was never vendored); patch 11 is a later
-commit of 7c's Task 3; patches 12 and 13 are 7c's final fix wave.
+commit of 7c's Task 3; patches 12 and 13 are 7c's final fix wave; patches 14 and 15 are of
+December 2026, for the selection in Suzuri and for the view of older lines.
 
 1. `Cargo.toml`: an empty `[workspace]` table at the end. Without it cargo refuses to build a
    package under the root workspace that is not a member. Also adds `Cargo.lock`.
@@ -168,6 +174,33 @@ commit of 7c's Task 3; patches 12 and 13 are 7c's final fix wave.
       hyperlinks are expected to differ now; check them at the next update.
 13. `Cargo.toml`: `readme = "../README.md"` removed. It named upstream's repository README,
     which is not vendored, so it pointed at nothing.
+14. The selection stays with its text (Suzuri: output must not throw away what a person has
+    selected). `sumi-term` uses `Term::selection` only as a place that moves with its lines, and
+    Suzuri compares the text there with the text that was selected (D7s in `docs/invariants.md`).
+    **Nothing here ends a selection for every change of a selected cell**, and upstream did not do
+    that either: it does nothing when a character is written over one.
+    - `src/term/mod.rs` `clear_line`, and `clear_screen` for `Above` and `Below`: they no longer end
+      a selection. Upstream ended it for any part of the same line, also beside what is erased.
+    - `src/term/mod.rs` `scroll_down_relative`: a selection that has no line in the region is not
+      moved. `Selection::rotate` takes the history for a part of a region that begins at the
+      top. That is right for a scroll up, but the history does not move down.
+    - `src/term/mod.rs` `clear_screen` for `All`: a selection that is only in the history moves up
+      with the lines that go there. Upstream ended every selection. `Grid::clear_viewport`
+      (`src/grid/mod.rs`) gives the number of these lines for it.
+    - Tests: `sumi_selection_in_history_keeps_its_text` and
+      `sumi_selection_stays_beside_what_is_cleared`. Upstream's reference tests were not
+      rerun for this patch.
+15. The view of older lines never leaves the history. Upstream moved the view (`display_offset`)
+    up with every scroll up, but the history grows only if the region that scrolls begins at the
+    first row. A program that scrolled lower rows while somebody looked at older lines moved the view
+    beyond the oldest line. The rows it then showed were wrong, and soon the read of a visible row
+    was out of bounds: any program could end Suzuri or a console in that way.
+    - `src/grid/mod.rs` `scroll_up`: the view moves only if `region.start == 0`. All else that
+      changes the history or the view keeps the one within the other.
+    - Tests: `sumi_view_stays_in_the_history` (it panicked before the patch) and
+      `sumi_view_follows_its_lines`. `consoled`'s `tests/scrolled.rs` and `suzuri`'s
+      `src/tests/scrolled.rs` read the view after any output. Upstream's reference tests were
+      not rerun for this patch; none of them can depend on a view that has left the history.
 
 ## What stays
 

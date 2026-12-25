@@ -4,6 +4,7 @@
 //! reads the [`Answer`] piece by piece. A [`Stop`] ends that from another thread. [`Service`] asks
 //! the models that the administrator set up, through the service `/svc/llm`. [`Fake`](fake::Fake)
 //! answers from a script, so that a program can be tested on any system and without a model.
+//! A [`Context`] has the windows that go along with a question, as text.
 //!
 //! ```
 //! use sumi_ai::fake::Fake;
@@ -32,6 +33,7 @@
 //! Linking this crate gives no access to a model. A program has it only if `/svc/llm` is in
 //! its view.
 
+mod context;
 mod conversation;
 mod error;
 pub mod fake;
@@ -43,6 +45,7 @@ use std::iter::FusedIterator;
 
 use sumi_proto::llm::{NAME_MAX, PLACE_MAX};
 
+pub use context::{Context, RULES, Seen};
 pub use conversation::Conversation;
 pub use error::{Error, Result};
 pub use service::Service;
@@ -79,7 +82,9 @@ impl fmt::Display for Place {
     }
 }
 
-/// A model that can be asked.
+/// A model that can be asked. Take it from a [`Listing`], and give the same one to
+/// [`To::Announced`]: it also knows, without telling, which server the list meant. So two that read
+/// the same can be different.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     /// What [`Models::ask`] calls it.
@@ -88,6 +93,22 @@ pub struct Model {
     pub place: Place,
     /// A question that names no model goes to this one. At most one of a list is the default.
     pub default: bool,
+    /// The service's [`mark`](sumi_proto::llm::Model::mark), or 0 if it is not from there.
+    mark: u64,
+}
+
+impl Model {
+    /// One for a [`Fake`](fake::Fake). [`Service`] knows no server for it, and refuses it as
+    /// [`To::Announced`] with [`Error::PlaceChanged`].
+    #[must_use]
+    pub fn new(name: impl Into<String>, place: Place, default: bool) -> Model {
+        Model {
+            name: name.into(),
+            place,
+            default,
+            mark: 0,
+        }
+    }
 }
 
 /// What [`Models::list`] has: everything on the administrator's list, and what is wrong with it.
@@ -111,9 +132,10 @@ pub enum To<'a> {
     Default,
     /// The model with this name, wherever it runs by then.
     Named(&'a str),
-    /// This model, at the place that the person was told. If it is at another one by then, the
-    /// question is refused with [`Error::PlaceChanged`] and goes nowhere. Use this one whenever
-    /// a person saw where the question goes.
+    /// This model, at the place that the person was told. If it is at another one by then, or
+    /// another server or model stands behind the same words, the question is refused with
+    /// [`Error::PlaceChanged`] and goes nowhere. Use this one whenever a person saw where the
+    /// question goes, and with the very [`Model`] that they saw.
     Announced(&'a Model),
 }
 
@@ -304,11 +326,7 @@ mod tests {
         conversation.user("hi");
         assert_eq!(check(To::Default, &conversation), Ok(()));
         assert_eq!(check(To::Named("mac"), &conversation), Ok(()));
-        let model = |name: &str, place: &str| Model {
-            name: name.into(),
-            place: Place::Another(place.into()),
-            default: false,
-        };
+        let model = |name: &str, place: &str| Model::new(name, Place::Another(place.into()), false);
         let mac = model("mac", &"p".repeat(PLACE_MAX));
         assert_eq!(check(To::Announced(&mac), &conversation), Ok(()));
         // An empty name would mean the default in the protocol.

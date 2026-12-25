@@ -268,7 +268,9 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         }
 
         // Update display offset when not pinned to active area.
-        if self.display_offset != 0 {
+        //
+        // Sumi (SUMI.md, patch 15): only if lines go into the history.
+        if self.display_offset != 0 && region.start == 0 {
             self.display_offset = min(self.display_offset + positions, self.max_scroll_limit);
         }
 
@@ -310,7 +312,8 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         }
     }
 
-    pub fn clear_viewport<D>(&mut self)
+    /// Sumi (SUMI.md, patch 14): gives the number of lines that went into the history.
+    pub fn clear_viewport<D>(&mut self) -> usize
     where
         T: ResetDiscriminant<D>,
         D: PartialEq,
@@ -334,6 +337,8 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         for line in (0..(self.lines - positions)).map(Line::from) {
             self.raw[line].reset(&self.cursor.template);
         }
+
+        positions
     }
 
     /// Completely reset the grid state.

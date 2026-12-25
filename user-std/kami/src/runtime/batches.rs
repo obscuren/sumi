@@ -7,6 +7,7 @@ use sumi_proto::{
     window::{BUTTON, COMMIT_TEXT, KEY, LocalInput, MOTION, PREEDIT, SCROLL},
 };
 
+mod clicks;
 mod dialogs;
 mod linked;
 mod tables;
@@ -156,8 +157,8 @@ fn a_click_on_a_tool_bar_button_never_runs_another_command() {
                     receive(&mut scene, batches[1].clone());
                     let ran = log.take();
                     assert!(ran.iter().all(|run| *run == seen), "{what}: {ran:?}");
-                    // A rebuild between the two parts of a click always calls it off.
-                    if stays && (!held || batches[0].len() == 3) {
+                    // Another window between the two parts of a click does not matter.
+                    if stays {
                         assert_eq!(ran, [name], "{what}")
                     }
                 }
@@ -427,6 +428,64 @@ fn the_wheel_moves_what_has_just_come() {
         scene.tree.local_point(*id, 0, 0).unwrap().1
     };
     assert!(first(&scene) > 40)
+}
+/// What is above the end of an area that follows it goes up when more comes. Until the picture of
+/// that is there, a click is for what the person sees.
+#[test]
+fn a_click_is_for_what_was_there_before_an_area_followed_its_end() {
+    let (log, picked) = (Log::default(), State::new(vec![]));
+    let (answer, said) = (State::new("An answer.\n".repeat(20)), log.clone());
+    let (shown, rows) = (answer.clone(), picked.clone());
+    let mut scene = Scene::new(move |_| {
+        let more = shown.clone();
+        let files = (1..=2).map(|i| (i, format!("File {i}"))).collect();
+        let copy = |n: u64| Button::new(format!("Copy {n}"), say(&said, &format!("{n}"))).key(n);
+        let inside = (
+            Paragraph::new(shown.get()),
+            Row::new((copy(11), copy(12))),
+            FileTree::new(files, rows.binding()).grow(0).key(1),
+            // Here more comes, and everything above goes up.
+            Paragraph::new(shown.get()).key(3),
+        );
+        let add = move || more.update(|text| text.push_str("More.\n"));
+        Column::new((
+            Button::new("More", add).key(2),
+            Scroll::new(inside).follow_end(true).key(4),
+        ))
+    });
+    answer.set("One line.\n".into());
+    show(&mut scene);
+    let place = |scene: &Scene| at(scene, 12).1;
+    let area = scene.id(4).unwrap();
+    let mut moved = 0;
+    for _ in 0..12 {
+        // A click that makes more come, and in the same batch one on a button in the area.
+        log.borrow_mut().clear();
+        let (before, there) = (place(&scene), scene.tree.bounds(scene.id(12).unwrap()));
+        let seen = there.unwrap().h > 10;
+        let clicks = [click(at(&scene, 2)), click(at(&scene, 12))].concat();
+        receive(&mut scene, clicks);
+        show(&mut scene);
+        if seen {
+            assert_eq!(*log.borrow(), ["12"]);
+            moved += u32::from(place(&scene) < before)
+        }
+    }
+    assert!(moved > 0 && scene.tree.bounds(area).unwrap().h > 50);
+    // A row goes by the picture, also if the window is newer by then.
+    answer.set("One line.\n".into());
+    let mut moved = 0;
+    for _ in 0..3 {
+        picked.set(vec![]);
+        show(&mut scene);
+        let (x, y) = at(&scene, 1);
+        answer.update(|text| text.push_str("More.\n"));
+        scene.update(300, 200, 1).unwrap();
+        moved += u32::from(at(&scene, 1).1 < y);
+        receive(&mut scene, click((x, y)).to_vec());
+        assert_eq!(picked.get(), [1]);
+    }
+    assert!(moved > 0)
 }
 /// The other button chooses the row first, and that can close the list. What a click changes in the
 /// name of its element does not matter, and a drawing is painted again.
@@ -1575,6 +1634,8 @@ struct Shop {
     by: State<Option<Sort>>,
     /// How often it has made new ones of these.
     renewed: Cell<u32>,
+    /// The rows that the table was last made with.
+    table: RefCell<Vec<Id>>,
     backup: State<bool>,
     at: State<Option<i32>>,
     log: Log,
@@ -1589,6 +1650,7 @@ impl Shop {
             picked: State::new(Picked::default()).into(),
             by: State::new(None),
             renewed: Cell::new(0),
+            table: RefCell::default(),
             backup: State::new(false),
             at: State::new(None),
             log: Log::default(),
@@ -1739,6 +1801,7 @@ impl Shop {
                             sorts: true,
                             ..TableColumn::new(key, name)
                         });
+                        shop.table.replace(rows.clone());
                         let picked = shop.picked.borrow().binding();
                         Table::new(columns.collect(), Rc::new(Numbers(rows)), picked)
                             .sorted(shop.by.binding())
@@ -2018,7 +2081,24 @@ fn fast_input_does_the_same_as_slow_input() {
         let before = if new { Picked::default() } else { before };
         let now = shop.picked.borrow().get();
         let chosen = first && table && now.lead == *row;
-        assert!(now == before || chosen, "{seed}: {now:?} for {label:?}");
+        // A shortcut can make a new table, and a row that is not in it is not selected any more.
+        let there = shop.table.borrow();
+        let still = |key: Option<Id>| key.filter(|key| there.contains(key));
+        let left = Picked {
+            keys: before
+                .keys
+                .iter()
+                .copied()
+                .filter(|key| there.contains(key))
+                .collect(),
+            lead: still(before.lead),
+            anchor: still(before.anchor),
+        };
+        let left = shortcut && now == left;
+        assert!(
+            now == before || left || chosen,
+            "{seed}: {now:?} for {label:?}"
+        );
         let sorted = shop.by.get();
         let named = match seen.spot {
             Some(seen::InTable::Column(name)) => sorted.is_some_and(|by| by.column == name),
