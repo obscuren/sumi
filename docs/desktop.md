@@ -125,7 +125,7 @@ the log. Switch back to F6 to continue.
 | Resize | Drag a frame border or corner. |
 | Toggle fullscreen | Super+Shift+F |
 | Minimise | Super+M or the line button in the title bar |
-| Window menu | Right-click the title bar or press Super+Esc. Use the arrows and Enter or click a row. Escape cancels. |
+| Window menu | Right-click the title bar or press Super+Esc. Use the arrows and Enter, click a row or press the letter beside it. The menu shows only what you can do with the window now, so its rows vary. A letter always does the same, also if its row is not there. Escape cancels. |
 | Move to the next workspace | Window menu, then W. The last workspace wraps to the first. |
 | Close a window | Super+Esc then C. What you type once it is gone waits for the window behind it. If that window takes longer than 2 seconds after C or you type more than 64 keys, all of it is lost. What you type before that goes to the window that is closing, and what follows can be lost. If the program asks a question first, or you close the window with the mouse, wait until you see the window behind it before you type. |
 | Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. What you type once it is gone waits for the window behind it, as after a close. What you type before that can be lost. |
@@ -267,6 +267,11 @@ Use `Password::new(key, label)` with a stable key. The field draws one
 bullet per grapheme. Resolve the key with `Scene::id` and pass the
 resulting control ID to `Scene::take_secret` to take the value and clear
 the field. Keep the returned value out of logs and clipboard data.
+
+A `TextEditor` or a `Password` shows at most 60 letters at once, also in a
+wide window. With `.grow(1)` it takes all of the room. In a `Column` that makes
+it higher too. For one line over the whole width put it in a row:
+`Row::new(field.grow(1)).grow(0)`.
 
 Put what may not fit in a `Scroll`, or rows of text in a `FileTree`. A `Text`
 is always one line. A `Paragraph` wraps, so it is for a longer text. `Split::at`

@@ -301,6 +301,9 @@ fn a_person_marks_the_two_largest_orders_as_paid() {
 - Cells find their column by its key. So you can hide a column, or put it elsewhere, whenever you
   like. The texts, the sorting and the focus stay with it. A cell for a column that is not there
   is not used, and a column without a cell is empty.
+- **The arrow of the sorted column** stands right behind its name. A name never moves when the arrow
+  comes or goes. So with both `end` and `sorts` it always leaves room for the arrow, and ends a little
+  before the numbers below it.
 
 A table has at most 16 columns (`table::COLUMNS`). With more, with the same key twice, or with the
 key 0, `Scene::update` returns an error, and on the desktop your app ends. So do not take the keys
@@ -325,7 +328,8 @@ turns the order.
   `State::new(Some(Sort { column: TOTAL, down: false }))`.
 
 After sorting, the same rows are selected, also those that are out of view now. The row that the
-keys go on from stays in view, if it was. Otherwise the table stays as far down as it was.
+keys go on from stays in view, if it was, [with a row above and below it](#what-people-can-do).
+Otherwise the table stays as far down as it was.
 
 ## What is selected
 
@@ -373,9 +377,10 @@ So take the keys in the handler of the click or the command, and give them to th
 
 **Your app can select rows too.** Set `picked` to
 `Picked { keys: [1044].into(), lead: Some(1044), anchor: None }`, in a handler and not in the
-function that builds the window. The table moves so that the row of `lead` is in view, but only if
-that is another row than before. If the person scrolled away from the same row, the table stays
-where it is. `Picked::default()` selects nothing. A click below the last row does not do that.
+function that builds the window. The table moves so that the row of `lead` is in view, [with a row
+above and below it](#what-people-can-do), but only if that is another row than before. If the person
+scrolled away from the same row, the table stays where it is. `Picked::default()` selects nothing. A
+click below the last row does not do that.
 
 ## Do something with the selected rows
 
@@ -439,6 +444,15 @@ A click selects the row at the press. Only on one of several selected rows it wa
 release, and then only that one stays selected. If the pointer moves more than 4 pixels meanwhile,
 all stay selected. A right click on a selected row does not change from where the keys go on.
 If your app hides the row in answer to the right click, or selects another one instead, no menu opens.
+
+**One row of room.** A row that the keys go to comes into view with the one above and the one below it,
+so that people see where they are. It is the same after sorting and for a row that your app selects.
+There are three exceptions:
+
+- A click moves the table only as far as it must. Otherwise the row would go away from under the
+  pointer, and a second click would be for another one.
+- A table with room for fewer than three rows shows only the row itself.
+- If the table stands in a `Scroll`, that area moves only until the row itself is in view.
 
 **A click is for the row that the person saw,** also if the rows changed since. If that row is
 gone, nothing happens. The name of a column is only as safe [as a

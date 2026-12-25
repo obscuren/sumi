@@ -87,8 +87,8 @@ pub(super) fn searched<'a>(capture: &'a Path, word: &str) -> Step<'a> {
 /// Closes the window in front with the menu of its frame. No line tells of the menu, and a key that
 /// comes before it would go into the window.
 ///
-/// The menu is 202x210 and in the middle above the panel, which is 30 high. The point is beside its
-/// heading.
+/// The menu is 202x184 and in the middle above the panel, which is 30 high. The point is beside its
+/// heading. For a window at a side of the screen the menu has one row more.
 pub(super) fn close(capture: &Path, size: (usize, usize)) -> [Step<'_>; 4] {
     menu(capture, size, Monitor("sendkey c"))
 }
@@ -98,7 +98,7 @@ pub(super) fn detach(capture: &Path, size: (usize, usize)) -> [Step<'_>; 4] {
     menu(capture, size, Type("x"))
 }
 fn menu<'a>(capture: &'a Path, (width, height): (usize, usize), key: Step<'a>) -> [Step<'a>; 4] {
-    let menu = ((width - 202) / 2 + 120, (height - 30 - 210) / 2 + 4);
+    let menu = ((width - 202) / 2 + 120, (height - 30 - 184) / 2 + 4);
     [
         Monitor("sendkey meta_l-esc"),
         pixel(capture, HEADING, menu, None),

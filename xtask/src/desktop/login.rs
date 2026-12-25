@@ -252,9 +252,9 @@ pub(crate) fn check_machine(
     let lock_menu = dir.join("lock-menu.ppm");
     let menu_row = dir.join("lock-menu-row.ppm");
     let after_menu = dir.join("after-lock-menu.ppm");
-    // Super+Escape centres the 202×210 frame menu above the 30px panel.
+    // Super+Escape centres the 202×184 frame menu above the 30px panel.
     // Sample the plain right side of its Window heading (FACE_PRESSED).
-    let (mx, my) = if large { (859, 480) } else { (539, 280) };
+    let (mx, my) = if large { (859, 493) } else { (539, 293) };
     let empty = dir.join("empty.ppm");
     let hello = shot("hello");
     let clean = dir.join("clean.ppm");
@@ -642,7 +642,7 @@ pub(crate) fn check_machine(
                 size: (1, 1),
             }),
         },
-        // Move the highlight to Minimise and wait for TITLE_ACTIVE.
+        // Move the highlight to Maximise and wait for TITLE_ACTIVE.
         Monitor("sendkey down"),
         Within(4),
         Screendump {
@@ -691,7 +691,7 @@ pub(crate) fn check_machine(
                 from: (mx, my),
                 to: (mx, my),
                 alternate: None,
-                size: (202, 210),
+                size: (202, 184),
             }),
         },
         Type("ps -a"),

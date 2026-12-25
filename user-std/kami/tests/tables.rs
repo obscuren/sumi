@@ -314,10 +314,10 @@ fn a_table_works_by_mouse_alone() {
     assert_eq!((shop.sorts.get(), shop.picks()), (3, vec![3]));
 
     let (x, y) = shop.at(Spot::Row(3));
-    // It is the first one on screen, as sorting brought it into view.
+    // It is the second one on screen, as sorting brought it into view.
     shop.scene.wheel(x, y, 3).unwrap();
     shop.show();
-    assert!(!shop.on_screen(5) && shop.on_screen(6));
+    assert!(!shop.on_screen(4) && shop.on_screen(5));
     let r = shop.scene.tree().bounds(shop.table()).unwrap();
     // The bar is at the right, and it is dragged to the end.
     let (x, y) = (r.x + r.w as i32 - 4, shop.at(Spot::Column(CUSTOMER)).1);
@@ -340,6 +340,22 @@ fn a_table_works_by_mouse_alone() {
     few.click(Spot::Row(2), 0);
     few.press((x, y + 3 * line), false, 0);
     assert_eq!(few.picks(), [2]);
+}
+/// The app hears of the selection and builds the window again, which does not move the rows either.
+#[test]
+fn a_second_click_at_the_edge_is_for_the_same_row() {
+    let mut shop = Shop::new(5_000);
+    let (x, y) = shop.at(Spot::Row(1));
+    shop.scene.wheel(x, y, 9).unwrap();
+    shop.show();
+    let last = (10..40).rev().find(|row| shop.on_screen(*row)).unwrap();
+    for row in [10, last] {
+        // The last one can be cut off, and comes into view whole.
+        shop.click(Spot::Row(row), 0);
+        let at = shop.at(Spot::Row(row));
+        shop.press(at, false, 0);
+        assert_eq!((shop.picks(), shop.at(Spot::Row(row))), (vec![row], at));
+    }
 }
 #[test]
 fn sorting_is_the_apps_and_keeps_the_lead_in_view() {

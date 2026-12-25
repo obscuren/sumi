@@ -19,6 +19,7 @@ sources:
   - user-std/sumi-ui/src/tests/scrolling.rs
   - user-std/sumi-ui/src/tests/flow.rs
   - user-std/sumi-ui/src/tests/following.rs
+  - user-std/sumi-ui/src/tests/looks.rs
   - user-std/sumi-gfx/src/text.rs
   - user-std/sumi-gfx/src/text/breaks.rs
   - user-std/sumi-gfx/src/text/tests.rs
@@ -153,7 +154,7 @@ at a random point would hit.
 flowchart TD
     A["build all views from the state"] --> B["make a new tree, with the old ids"]
     B --> C["retain_controls: focus, scroll positions,<br/>carets, a held handle, a press"]
-    C --> T["a row that the app has newly selected<br/>in a table: into view"]
+    C --> T["a row that the app has newly selected<br/>in a table: into view,<br/>with the rows beside it"]
     T --> D["the dragged places of splits"]
     D --> E["adopt: sizes and places"]
     E --> F["retain_secret: typed passwords"]
@@ -201,6 +202,12 @@ A field keeps its text whole (`Field` in `edit.rs`), as what it holds goes back 
 that, the app could get back a text that nobody saw whole. For the caret the `…` is one letter, and
 stands for all the rest (`Field::stops`). So a selection to the end has the whole rest.
 
+**A field is not as wide as a wide window.** Long lines are hard to read, so it shows at most 60 letters
+(`LETTERS` in `layout.rs`), counted in the mono font that it is drawn in. If the app gave it `grow`, it
+gets all of its place. `arrange` cuts the width only when it places the field. The column that it stands
+in stays as wide as it was, and so does the place of what is beside it
+(`a_field_is_no_wider_than_a_line_that_is_easy_to_read`, `what_is_beside_a_field_stays_where_it_is`).
+
 A list that may grow asks for the width of its longest row, but for no more than four times the
 height of a line. Then it gets its share of what is left. Otherwise one long name would push away
 what is beside the list (`a_long_row_takes_no_room_from_what_is_beside_its_list`). A list with
@@ -216,6 +223,14 @@ A `Paragraph` is as wide as its place and as high as its lines. `sumi_gfx::text:
 lines, and goes on from letter to letter by the same code as `layout`, which the painter uses. So a
 line is as wide in the picture as it was when it was broken
 (`wrap_and_layout_take_a_text_for_equally_wide`).
+
+**How wide a space is.** Each letter is drawn at the nearest whole pixel. That can move it by up to half
+a pixel, which hardly shows inside a word. But at the usual size of 13 pixels a space is only about 3
+pixels wide. If the letter before it moves to the right and the one behind it to the left, a third of
+that is gone, and "Order 1043" nearly looks like one word. So behind a space the pen goes on at a whole
+pixel, and never before the space ends as it is drawn (`Pen::step` in `text.rs`). The price is up to one
+pixel more for each space. A space in the mono font is a cell like any other
+(`a_space_is_as_wide_as_the_font_has_it_wherever_it_is`).
 
 **Where a line ends.** `gap` in `breaks.rs` says what is between two letters without a space:
 
@@ -347,6 +362,8 @@ press costs now.
 | More text at the end wraps only the end again | `Flow::new` | `more_text_wraps_only_the_last_line`, `an_answer_that_grows_costs_only_its_end` |
 | No letter is cut, and a word is broken only at a good place if there is one | `gap`, `Pen::first_line` | `each_line_fits_and_nothing_is_left_out`, `a_letter_is_never_cut` |
 | An area that follows its end shows it, until the person scrolls up | `Tree::arrange`, `Tree::scroll_to` | `an_area_follows_exactly_while_its_end_is_in_view`, `who_scrolled_up_stays_there_until_the_end_is_in_view` |
+| Between the same two letters a space is equally wide wherever it stands, and never narrower than the font has it | `Pen::step` | `a_space_is_as_wide_as_the_font_has_it_wherever_it_is` |
+| A field without `grow` is no wider than 60 letters, unless it asks for more itself | `Tree::arrange` | `a_field_is_no_wider_than_a_line_that_is_easy_to_read` |
 | Any text can be shown in lines | `clean_lines` | `control_characters_do_not_close_the_window`, `a_text_over_the_limit_ends_in_a_line_of_dots` |
 | A text that is known is not measured again | `Texts::size` | `an_equal_tree_measures_nothing`, `a_resize_of_the_window_measures_nothing`, `one_key_measures_only_the_changed_text` |
 | Another font size or scale measures all again | `Texts::style`, `Basis` | `a_new_theme_or_scale_measures_again` |

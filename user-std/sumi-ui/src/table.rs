@@ -283,8 +283,8 @@ pub(super) struct Table {
     pub seen: Vec<(usize, Id)>,
     /// How high a line was when the view was last placed.
     pub line: u32,
-    /// The next layout brings this row into view.
-    pub wanted: Option<Id>,
+    /// The next layout brings this row into view, and with `true` also the one beside it.
+    pub wanted: Option<(Id, bool)>,
     /// If the lead went with its row, the place where that was, from 0 before the first row to
     /// `len` after the last. The keys go on from there.
     pub gap: Option<usize>,
@@ -299,6 +299,13 @@ pub(super) fn into_view(scroll: u32, start: u32, size: u32, view: u32) -> u32 {
         start.saturating_add(size).saturating_sub(view).min(start),
         start,
     )
+}
+/// The same for a row of a table that is `line` high. With `beside` it does not stand at the very edge,
+/// as if it were the first or the last one there is, unless the view is too low for that.
+fn row_into_view(scroll: u32, at: usize, line: u32, view: u32, beside: bool) -> u32 {
+    let room = if beside && view >= 3 * line { line } else { 0 };
+    let start = (at as u32 * line).saturating_sub(room);
+    into_view(scroll, start, line + 2 * room, view)
 }
 impl Table {
     /// How many rows can be reached.
@@ -429,7 +436,7 @@ impl Table {
             // The rows go where they belong now. Only the lead is worth following.
             let lead = self.picked.lead;
             let lead = lead.filter(|lead| old.seen.iter().any(|row| row.1 == *lead));
-            self.wanted = self.wanted.or(lead);
+            self.wanted = self.wanted.or(lead.map(|lead| (lead, true)));
             return scroll;
         }
         match stay.first() {
@@ -489,8 +496,10 @@ impl Node {
             self.scroll = scroll.min(self.overflow.into()) as u32
         }
         t.line = line;
-        if let Some(at) = t.wanted.take().and_then(|key| t.find(key)) {
-            self.scroll = into_view(self.scroll, at as u32 * line, line, view.h)
+        if let Some((key, beside)) = t.wanted.take()
+            && let Some(at) = t.find(key)
+        {
+            self.scroll = row_into_view(self.scroll, at, line, view.h, beside)
         }
         self.scroll = self.scroll.min(self.overflow);
         t.shown = None;
@@ -706,6 +715,11 @@ impl Tree {
     ///
     /// A range starts at the anchor, or without one at the lead, and else at the first selected row.
     pub fn pick(&mut self, id: Id, key: Id, how: Pick) -> Option<Picked> {
+        // The view moves only as far as it must. Else the row would go away from under the pointer,
+        // and the second click of two would open the next one.
+        self.pick_row(id, key, how, false)
+    }
+    fn pick_row(&mut self, id: Id, key: Id, how: Pick, beside: bool) -> Option<Picked> {
         let t = self.active_table(id)?;
         let at = t.find(key)?;
         let (mut keys, mut anchor) = (BTreeSet::from([key]), key);
@@ -739,14 +753,14 @@ impl Tree {
             anchor: Some(anchor),
         };
         let picked = t.picked.clone();
-        self.bring(id, at, key);
+        self.bring(id, at, key, beside);
         Some(picked)
     }
     /// Move the lead by so many rows, as with a key, and no further than to the first or the last
     /// one: `isize::MIN` is Home, and `isize::MAX` is End. With [`Pick::Toggle`] the selection
     /// stays as it is. Without a lead it goes from the first selected row, and without that from the
     /// place where the row of the lead was. Without any of them down starts before the first row and
-    /// up after the last.
+    /// up after the last. The rows above and below it come into view as well.
     /// Returns what is selected now, or `None` if there is no row or the table is disabled.
     pub fn move_lead(&mut self, id: Id, by: isize, how: Pick) -> Option<Picked> {
         let t = self.active_table(id)?;
@@ -764,30 +778,30 @@ impl Tree {
         let at = from.saturating_add(by).clamp(0, last) as usize;
         let key = t.rows.key(at);
         if how != Pick::Toggle {
-            return self.pick(id, key, how);
+            return self.pick_row(id, key, how, true);
         }
         t.picked.lead = Some(key);
         t.gap = None;
-        self.bring(id, at, key);
+        self.bring(id, at, key, true);
         self.picked(id)
     }
-    /// Bring a row into view, such as one that the app has selected. This also works before the
-    /// first layout. Returns whether there is such a row.
+    /// Bring a row into view, such as one that the app has selected, with the one above and below it if
+    /// there is room. This also works before the first layout. Returns whether there is such a row.
     pub fn reveal_row(&mut self, id: Id, key: Id) -> bool {
         let table = self.nodes.get(&id).and_then(|n| n.table.as_ref());
         let at = table.and_then(|t| t.find(key));
         if let Some(at) = at {
-            self.bring(id, at, key)
+            self.bring(id, at, key, true)
         }
         at.is_some()
     }
-    fn bring(&mut self, id: Id, at: usize, key: Id) {
+    fn bring(&mut self, id: Id, at: usize, key: Id, beside: bool) {
         let n = self.nodes.get_mut(&id).unwrap();
-        n.table.as_mut().unwrap().wanted = Some(key);
+        n.table.as_mut().unwrap().wanted = Some((key, beside));
         if !self.needs_layout {
             // The areas around it move now, so they have to know where the row will be.
             let (view, line) = (n.body().h, n.line_height);
-            n.scroll = into_view(n.scroll, at as u32 * line, line, view);
+            n.scroll = row_into_view(n.scroll, at, line, view, beside).min(n.overflow);
             self.reveal(id)
         }
         self.invalidate(id)
@@ -851,20 +865,28 @@ impl Tree {
         for (column, &x) in t.columns.iter().zip(&t.places) {
             let cell = n.head_place(x);
             c.bevel(cell, rgb(theme.light), rgb(theme.shadow));
-            let mut room = inner(cell);
-            if let Some(sort) = t.sort.filter(|sort| sort.column == column.key) {
-                // At the other side than the name, so that this stays above the texts.
-                let left = column.end != self.rtl();
-                let (w, all) = (MARK.min(room.w), room);
-                room.w = all.w.saturating_sub(MARK + gap);
-                let x = if left {
-                    room.x += (all.w - room.w) as i32;
-                    all.x
-                } else {
-                    all.x + (all.w - w) as i32
-                };
+            let room = inner(cell);
+            let sort = t.sort.filter(|sort| sort.column == column.key);
+            // What is left beside the arrow. A name never moves when this comes or goes. So one at the
+            // end of its column leaves the room for it always, and starts where the column does if it
+            // is too long for that.
+            let beside = room.w.saturating_sub(MARK + gap);
+            let mut end = column.end;
+            if end && (column.sorts || sort.is_some()) {
+                let name = self.texts.borrow_mut().line(Face::Ui, &column.name)?;
+                end = name.width().div_ceil(c.scale().into()) <= beside
+            }
+            let mut place = room;
+            if sort.is_some() || end && column.sorts {
+                place.w = beside;
+                place.x += s.locale.leading(room.w, beside, 0) as i32
+            }
+            let w = self.draw_cell(c, text, &column.name, place, end, ink)?;
+            if let Some(sort) = sort {
+                let to = if end { beside } else { w } + gap;
+                let x = room.x + s.locale.leading(room.w, MARK, to) as i32;
                 let y = cell.y + n.line_height as i32 / 2 - 2;
-                c.with_clip(Rect::new(x, cell.y, w, cell.h), |c| {
+                c.with_clip(room, |c| {
                     for i in 0..MARK as i32 / 2 + 1 {
                         let down = if sort.down { i } else { MARK as i32 / 2 - i };
                         let row = Rect::new(x + i, y + down, MARK - 2 * i as u32, 1);
@@ -872,7 +894,6 @@ impl Tree {
                     }
                 })
             }
-            self.draw_cell(c, text, &column.name, room, column.end, ink)?;
             if named == Some(column.key) {
                 c.outline(cell, rgb(theme.outline))
             }
@@ -894,7 +915,7 @@ impl Tree {
                 };
                 for ((column, cell), &(x, w)) in t.columns.iter().zip(&row.cells).zip(&t.places) {
                     let room = inner(Rect::new(x, place.y, w, place.h));
-                    self.draw_cell(c, text, cell, room, column.end, ink)?
+                    self.draw_cell(c, text, cell, room, column.end, ink)?;
                 }
                 // The keys start from it, also where it is not selected.
                 if focused && t.picked.lead == Some(row.key) {
@@ -909,7 +930,8 @@ impl Tree {
         c.outline(n.rect, rgb(theme.shadow));
         Ok(())
     }
-    /// Draw a text at the top of `room`, with `…` at its end if it is too long.
+    /// Draw a text at the top of `room`, with `…` at its end if it is too long. Returns how wide it is
+    /// then.
     fn draw_cell(
         &self,
         c: &mut Canvas<'_>,
@@ -918,21 +940,23 @@ impl Tree {
         room: Rect,
         end: bool,
         ink: Color,
-    ) -> Result<(), Error> {
+    ) -> Result<u32, Error> {
         let scale = u32::from(c.scale());
         let mut texts = self.texts.borrow_mut();
         let Some(words) = texts.fitting(words, room.w * scale)? else {
-            return Ok(());
+            return Ok(0);
         };
         let line = texts.draw(Face::Ui, &words)?;
+        let width = line.width().div_ceil(scale);
         let left = if end != self.rtl() {
-            room.w.saturating_sub(line.width().div_ceil(scale))
+            room.w.saturating_sub(width)
         } else {
             0
         };
         let at = (room.x + left as i32, room.y);
         c.with_clip(room, |c| text.draw(c, at, &line, ink))
-            .map_err(|_| Error::Text)
+            .map_err(|_| Error::Text)?;
+        Ok(width)
     }
 }
 impl Node {

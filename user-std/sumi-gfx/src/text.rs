@@ -212,6 +212,9 @@ struct Pen {
     cell: f32,
     cjk: u8,
     at: f32,
+    /// Where the last letter ends as it is drawn, which is from a whole pixel on. Its own place can be
+    /// half a pixel before or after that.
+    drawn: f32,
     previous: Option<(Source, u16)>,
     /// The glyphs of one letter, here so that not each letter needs memory of its own.
     run: Vec<(Source, u16)>,
@@ -242,6 +245,7 @@ impl Pen {
             cell,
             cjk: if face == Face::Mono { cell as u8 } else { px },
             at: 0.0,
+            drawn: 0.0,
             previous: None,
             run: Vec::new(),
             lately: Vec::new(),
@@ -252,7 +256,22 @@ impl Pen {
     /// Go to the start of another line.
     fn restart(&mut self) {
         self.at = 0.0;
+        self.drawn = 0.0;
         self.previous = None
+    }
+    /// Go on by a letter that is `advance` wide.
+    ///
+    /// Behind a space the next word starts at a whole pixel, and never sooner than the space ends. With
+    /// both words drawn at the nearest pixel, a third of the space could be lost between them, as it is
+    /// only three pixels wide at the usual size.
+    fn step(&mut self, letter: &str, advance: f32) {
+        if matches!(letter, " " | "\u{a0}") {
+            self.drawn += advance;
+            self.at = self.drawn.ceil()
+        } else {
+            self.drawn = self.at.round() + advance;
+            self.at += advance
+        }
     }
     /// As `letter`, but only to go on.
     fn skip(&mut self, letter: &str) -> Result<(), Error> {
@@ -294,7 +313,7 @@ impl Pen {
             }
             self.previous = Some((source, index))
         }
-        self.at += advance;
+        self.step(letter, advance);
         Ok(())
     }
     /// Go on by one letter. `glyph` gets each glyph of it, with its size and where it starts. Returns
@@ -366,7 +385,7 @@ impl Pen {
             let advance = m.advance_width;
             glyph(f, index, px, m, self.at);
             if face != Face::Mono {
-                self.at += advance
+                self.step(cluster, advance)
             }
         }
         if face == Face::Mono {

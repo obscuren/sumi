@@ -419,13 +419,13 @@ fn frame_menu_selects_the_clicked_window_and_consumes_pointer_input() {
             .flat_map(|(_, r)| &r.actions)
             .all(|a| matches!(a, Action::Focus(_)))
     );
-    // Close is the last row after the header.
+    // Close is the last row after the header, the sixth of a window at its normal place.
     let click = batch(
         1,
-        &[(REL, 0, 20), (REL, 1, 193), (BUTTON, 1, 1), (BUTTON, 1, 0)],
+        &[(REL, 0, 20), (REL, 1, 167), (BUTTON, 1, 1), (BUTTON, 1, 0)],
     );
     let routes = d.input(&l, &click);
-    assert_eq!(d.pointer(), (x + 20, y + 193));
+    assert_eq!(d.pointer(), (x + 20, y + 167));
     assert!(!d.menu_open());
     assert_eq!(
         routes
@@ -443,6 +443,133 @@ fn frame_menu_selects_the_clicked_window_and_consumes_pointer_input() {
     );
 }
 
+/// A desk with one window in this mode, and its menu open.
+fn with_menu(mode: u8) -> (Desk, AttachedDesktop) {
+    let (mut d, l) = mapped();
+    present_menu_target(&mut d, &l);
+    let (key, shift) = match mode {
+        MAXIMIZED => (0x52, false),
+        FULLSCREEN => (9, true),
+        SNAP_LEFT => (0x50, false),
+        SNAP_RIGHT => (0x4f, false),
+        _ => (0x51, false),
+    };
+    chord(&mut d, &l, key, shift);
+    chord(&mut d, &l, 0x29, false);
+    assert!(d.menu_open());
+    (d, l)
+}
+const MODES: [u8; 5] = [NORMAL, MAXIMIZED, FULLSCREEN, SNAP_LEFT, SNAP_RIGHT];
+/// The window's place, and what it was asked to do.
+fn after(
+    d: &mut Desk,
+    l: &AttachedDesktop,
+    keys: &[u16],
+) -> (Option<crate::state::Geometry>, Option<&'static str>) {
+    let mut asked = None;
+    for key in keys {
+        let routes = d.input(l, &batch(1, &[(KEY, *key, 1), (KEY, *key, 0)]));
+        let mut actions = routes.iter().flat_map(|(_, r)| &r.actions);
+        asked = asked.or(actions.find_map(|a| match a {
+            Action::Close => Some("close"),
+            Action::Dismiss => Some("detach"),
+            _ => None,
+        }));
+    }
+    let scene = d.scene.unwrap();
+    (scene.layers.top().map(|w| w.image.geometry), asked)
+}
+#[test]
+fn each_row_of_the_window_menu_does_something() {
+    for mode in MODES {
+        let (d, _) = with_menu(mode);
+        let rows = d.scene.unwrap().menu.unwrap().bounds.h / 26 - 1;
+        assert!(rows >= 5, "{mode}");
+        for row in 0..rows as usize {
+            let (mut d, l) = with_menu(mode);
+            let before = after(&mut d, &l, &[]);
+            let keys: Vec<u16> = std::iter::repeat_n(0x51, row).chain([0x28]).collect();
+            assert_ne!(after(&mut d, &l, &keys), before, "mode {mode}, row {row}");
+            assert!(!d.menu_open());
+        }
+        // The last one is Close, and Up goes there from the first. So does End.
+        for key in [0x52, 0x4d] {
+            let (mut d, l) = with_menu(mode);
+            assert_eq!(after(&mut d, &l, &[key, 0x28]).1, Some("close"), "{key:#x}");
+        }
+    }
+}
+#[test]
+fn the_window_menu_has_the_rows_that_people_know() {
+    let all = [
+        "Restore",
+        "Minimise",
+        "Maximise",
+        "Fullscreen",
+        "To next workspace",
+        "Detach",
+        "Close",
+    ];
+    for mode in MODES {
+        let (mut d, l) = with_menu(mode);
+        let missing = match mode {
+            NORMAL => "Restore",
+            MAXIMIZED => "Maximise",
+            FULLSCREEN => "Fullscreen",
+            _ => "",
+        };
+        let rows: Vec<_> = all.into_iter().filter(|row| *row != missing).collect();
+        assert_eq!(d.scene.unwrap().menu.unwrap().names(), rows);
+        // There is no other workspace to go to.
+        d.set_desktops(1).unwrap();
+        after(&mut d, &l, &[0x29]);
+        chord(&mut d, &l, 0x29, false);
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|row| !row.contains("next"))
+            .collect();
+        assert_eq!(d.scene.unwrap().menu.unwrap().names(), rows);
+    }
+}
+#[test]
+fn a_window_that_keeps_its_place_is_offered_no_other() {
+    let (mut d, l) = with_menu(NORMAL);
+    after(&mut d, &l, &[0x29]);
+    let layers = &mut d.scene.as_mut().unwrap().layers;
+    layers.top_mut().unwrap().image.geometry.policy = false;
+    chord(&mut d, &l, 0x29, false);
+    let rows = d.scene.unwrap().menu.unwrap().names();
+    assert_eq!(rows, ["Minimise", "To next workspace", "Detach", "Close"]);
+}
+#[test]
+fn a_letter_of_the_window_menu_means_the_same_for_each_window() {
+    for mode in MODES {
+        for (key, wanted) in [
+            (0x15, Some(NORMAL)),
+            (0x10, Some(MAXIMIZED)),
+            // Out of it, if it is there already.
+            (
+                9,
+                Some(if mode == FULLSCREEN {
+                    NORMAL
+                } else {
+                    FULLSCREEN
+                }),
+            ),
+            (0x11, None),
+            (0x1a, None),
+        ] {
+            let (mut d, l) = with_menu(mode);
+            let (window, asked) = after(&mut d, &l, &[key]);
+            assert_eq!(window.map(|g| g.mode), wanted, "{key:#x} in {mode}");
+            assert!(asked.is_none() && !d.menu_open());
+        }
+        for (key, wanted) in [(6, "close"), (0x1b, "detach")] {
+            let (mut d, l) = with_menu(mode);
+            assert_eq!(after(&mut d, &l, &[key]).1, Some(wanted));
+        }
+    }
+}
 #[test]
 fn frame_menu_cancels_drag_outside_click_and_target_loss() {
     let (mut d, l) = mapped();
@@ -508,7 +635,7 @@ fn frame_menu_requires_matching_release_for_close() {
             (BUTTON, 2, 1),
             (BUTTON, 2, 0),
             (REL, 0, 20),
-            (REL, 1, 193),
+            (REL, 1, 167),
             (BUTTON, 1, 1),
         ],
     );

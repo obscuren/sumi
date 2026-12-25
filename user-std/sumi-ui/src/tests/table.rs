@@ -656,10 +656,10 @@ fn an_empty_table_draws_its_header() {
         }
         let header = (t.nodes[&2].line_height * 301) as usize;
         let (x, w) = t.nodes[&2].table.as_ref().unwrap().places[1];
-        // It is at the other side than the name: where a line starts, as the name is at its end.
+        // It is behind the name, which is at the end of the column.
         let marked = (0..header).filter(|i| pictures[0][*i] != pictures[2][*i]);
         let mut places = marked.map(|i| (i % 301) as i32 - x);
-        assert!(places.all(|at| (at < w as i32 / 2) != s.locale.rtl()));
+        assert!(places.all(|at| (at > w as i32 / 2) != s.locale.rtl()));
         for (a, b) in [(0, 1), (0, 2), (1, 2)] {
             let changed = (0..pictures[a].len()).filter(|i| pictures[a][*i] != pictures[b][*i]);
             let changed: Vec<_> = changed.collect();
@@ -933,12 +933,12 @@ fn a_row_is_brought_into_view() {
     assert!(t.reveal_row(2, 299));
     t.layout(301, high, 1, &s).unwrap();
     assert_eq!(t.nodes[&2].scroll, before);
-    // Up it comes to the top, whole.
+    // Up it comes to the top, whole, below the one before it.
     assert!(t.reveal_row(2, 40));
     // The app may give its rows again before the next layout.
     let mut t = rebuilt(&mut t, rows.clone(), Picked::default(), None);
     t.layout(301, high, 1, &s).unwrap();
-    assert_eq!(t.nodes[&2].scroll, 39 * t.nodes[&2].line_height);
+    assert_eq!(t.nodes[&2].scroll, 38 * t.nodes[&2].line_height);
     // The next window can ask for it itself, and a later wish wins.
     let mut next = window(rows.clone(), Picked::default(), None);
     next.viewport = t.viewport;
@@ -977,6 +977,114 @@ fn a_row_is_brought_into_view() {
     t.move_lead(2, 200, Pick::Only).unwrap();
     t.layout(301, 160, 1, &s).unwrap();
     assert!(names(&t, &s).contains(&"Order 200".to_owned()));
+}
+/// Which rows are there: the first and the last in view, by their keys.
+fn ends(t: &Tree, s: &Snapshot) -> (Id, Id) {
+    let names = names(t, s);
+    let key = |name: Option<&String>| name.unwrap()[6..].parse().unwrap();
+    (key(names.first()), key(names.last()))
+}
+#[test]
+fn a_row_that_comes_into_view_does_not_stand_at_the_edge() {
+    let s = english();
+    let rows = Orders::new(1..=100);
+    for (whole, more) in [(3, 0), (8, 0), (8, 7)] {
+        let mut t = window(rows.clone(), Picked::default(), None);
+        fit(&mut t, whole, more, &s);
+        t.focus(2).unwrap();
+        // By keys, one after the other and far.
+        let steps = [
+            vec![1; 30],
+            vec![-1; 30],
+            vec![50, -40, isize::MAX, isize::MIN],
+        ];
+        for by in steps.concat() {
+            let at = t.move_lead(2, by, Pick::Only).unwrap().lead.unwrap();
+            // The areas around are told the place where it will be.
+            let told = t.nodes[&2].scroll;
+            again(&mut t, &s);
+            assert_eq!(t.nodes[&2].scroll, told, "{at}");
+            let n = &t.nodes[&2];
+            let (top, end) = (n.row_place(at as usize - 1).y, n.line_height as i32);
+            let body = n.body();
+            let above = (top - body.y) / end;
+            let below = (body.y + body.h as i32 - top) / end - 1;
+            assert!(above >= 1 || at == 1, "{at}: {above} above");
+            assert!(below >= 1 || at == 100, "{at}: {below} below");
+        }
+        // At the first and the last nothing is left empty.
+        assert_eq!(ends(&t, &s).0, 1);
+        t.move_lead(2, isize::MAX, Pick::Only).unwrap();
+        again(&mut t, &s);
+        assert_eq!(
+            (ends(&t, &s).1, t.nodes[&2].scroll),
+            (100, t.nodes[&2].overflow)
+        );
+    }
+    // The app shows one, and a row that was in view is followed after sorting.
+    let sort = |down| Some(Sort { column: NAME, down });
+    let mut t = window(rows.clone(), picked(&[3], 3, 3), sort(false));
+    fit(&mut t, 8, 0, &s);
+    assert!(t.reveal_row(2, 60));
+    again(&mut t, &s);
+    assert_eq!(ends(&t, &s), (54, 61));
+    assert!(t.reveal_row(2, 1));
+    again(&mut t, &s);
+    let mut t = rebuilt(&mut t, rows.turned(), picked(&[3], 3, 3), sort(true));
+    again(&mut t, &s);
+    assert_eq!(ends(&t, &s), (9, 2));
+}
+/// Else the second click of two would be for another row.
+#[test]
+fn a_click_moves_the_view_only_as_far_as_it_must() {
+    let s = english();
+    let mut t = window(Orders::new(1..=100), Picked::default(), None);
+    fit(&mut t, 8, 0, &s);
+    t.wheel(20, 60, 9);
+    again(&mut t, &s);
+    assert_eq!(ends(&t, &s), (10, 17));
+    for (nth, key) in [(7, 17), (0, 10)] {
+        for _ in 0..2 {
+            assert_eq!(click(&mut t, nth, Pick::Only), picked(&[key], key, key));
+            assert_eq!(ends(&t, &s), (10, 17));
+        }
+    }
+}
+#[test]
+fn a_low_view_shows_its_rows_whole() {
+    let s = english();
+    for lines in 1..=2 {
+        let mut t = window(Orders::new(1..=50), Picked::default(), None);
+        fit(&mut t, lines, 0, &s);
+        for (by, leads) in [
+            (1, (1..=50).collect::<Vec<_>>()),
+            (-1, (1..50).rev().collect()),
+        ] {
+            for lead in leads {
+                t.move_lead(2, by, Pick::Only).unwrap();
+                again(&mut t, &s);
+                assert_eq!(t.nodes[&2].scroll % t.nodes[&2].line_height, 0, "{lead}");
+                assert!(names(&t, &s).contains(&format!("Order {lead}")));
+            }
+        }
+    }
+}
+/// There is no room for the rows beside it, so one that is in view stays where it is.
+#[test]
+fn a_low_view_stays_where_it_is_for_a_row_that_it_shows() {
+    let s = english();
+    for more in [0, 7] {
+        let mut t = window(Orders::new(1..=50), picked(&[20], 20, 20), None);
+        fit(&mut t, 2, more, &s);
+        assert!(t.reveal_row(2, 20));
+        again(&mut t, &s);
+        let scroll = t.nodes[&2].scroll;
+        for by in [-1, 1] {
+            t.move_lead(2, by, Pick::Only).unwrap();
+            again(&mut t, &s);
+            assert_eq!(t.nodes[&2].scroll, scroll, "{by} with {more}");
+        }
+    }
 }
 #[test]
 fn a_low_window_still_shows_the_end_of_a_table() {
@@ -1321,11 +1429,11 @@ fn of_two_rows_with_one_key_the_first_counts() {
             assert_eq!(t.nodes[&2].scroll, scroll, "{changes}");
         }
         t.release(0, 0);
-        // Selecting the last one selects the first, and shows it.
+        // Selecting the last one selects the first, and shows it below the row before it.
         let last = t.move_lead(2, isize::MAX, Pick::Only);
         assert_eq!(last, Some(picked(&[3], 3, 3)));
         next(&mut t);
-        assert_eq!(names(&t, &s)[0], "Order 3");
+        assert_eq!(names(&t, &s)[1], "Order 3");
     }
 }
 #[test]

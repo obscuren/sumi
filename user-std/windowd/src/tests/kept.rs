@@ -1704,7 +1704,8 @@ fn a_close_with_the_pointer_keeps_nothing() {
             // Escape is still down, and comes up after the click.
             assert_eq!(feed(&mut d, &l, &CLOSE[..1]), []);
             let b = d.scene.unwrap().menu.unwrap().bounds;
-            (b.x + 5, b.y + 27 + 6 * 26 + 10)
+            // The last row.
+            (b.x + 5, b.y + b.h - 12)
         } else {
             let g = d.scene.unwrap().layers.top().unwrap().image.geometry;
             let outer = g.outer();

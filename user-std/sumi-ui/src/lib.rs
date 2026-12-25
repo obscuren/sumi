@@ -300,6 +300,8 @@ impl Node {
         self.tab = open;
         self
     }
+    /// Its part of the room that is left. A field without one shows at most 60 letters, however wide its
+    /// place is.
     pub fn grow(mut self, weight: u8) -> Self {
         self.grow = weight;
         self

@@ -177,6 +177,7 @@ If the person should see the new text come, let the area [follow its end](#follo
   long, keep it as an `Rc<str>` in your state. Then it is not copied each time the window is built.
 
 The page Description of the [Print Shop](../../../apps/Shop/README.md) is a `Paragraph` in a `Scroll`.
+Its margin is a `.padding(6)` on the `Paragraph`, so the bar stays at the side of the window.
 [`elements-check`](../../engineering/kami/element-checks.md) scrolls it in a guest.
 
 ## Follow the end

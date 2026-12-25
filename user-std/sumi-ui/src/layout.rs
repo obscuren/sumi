@@ -1,6 +1,13 @@
 use super::{scrollbar::BAR, texts::Style, *};
 use sumi_gfx::text::Face;
 
+/// How far the label of a checkbox or a radio button is from the start of its place.
+pub(super) const MARKED: u32 = 18;
+
+/// How many letters a field shows at most, also in a wide window. Longer lines are hard to read. An app
+/// that wants all of the room for one says so with `grow`.
+const LETTERS: u32 = 60;
+
 /// Everything outside the tree that sizes and places follow from.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Basis {
@@ -12,6 +19,10 @@ impl Basis {
     /// A line of text with the space to the next one.
     fn line(&self) -> u32 {
         self.style.line_height() + self.gap
+    }
+    /// The width of a field with `LETTERS` and the caret behind them.
+    fn field(&self) -> u32 {
+        self.style.letters(LETTERS) + 2 * self.gap + 1
     }
 }
 pub(super) fn clip(parent: Rect, r: Rect) -> Rect {
@@ -231,7 +242,7 @@ impl Tree {
             let h = l.h.div_ceil(scale);
             let padding = if n.kind == Kind::Label { 0 } else { gap };
             let extra = if matches!(n.kind, Kind::Checkbox | Kind::Radio) {
-                18
+                MARKED
             } else {
                 0
             };
@@ -461,7 +472,15 @@ impl Tree {
             let mut dx = 0i64;
             let h = tracks.rows[row];
             for (col, &(index, child)) in children.iter().enumerate() {
-                let w = tracks.width(col, self.nodes[&child].wraps);
+                let n = &self.nodes[&child];
+                let track = tracks.width(col, n.wraps);
+                let mut w = track;
+                if matches!(n.kind, Kind::Field | Kind::Secret)
+                    && n.grow == 0
+                    && let Some(basis) = &self.basis
+                {
+                    w = w.min(basis.field().max(n.preferred.w))
+                }
                 let x = if rtl {
                     i64::from(r.x) + i64::from(r.w) - dx - i64::from(w)
                 } else {
@@ -483,7 +502,7 @@ impl Tree {
                     let first = in_view.map_or(index, |view| view.start);
                     in_view = Some(first..index + 1)
                 }
-                dx += i64::from(w) + i64::from(gap);
+                dx += i64::from(track) + i64::from(gap);
             }
             y += i64::from(h) + i64::from(gap);
         }

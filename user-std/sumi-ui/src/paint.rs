@@ -56,6 +56,24 @@ impl Node {
         self.scroll = into_view(scroll, selected as u32, 1, self.list_rows_in_view())
     }
 }
+/// For each row of a radio button how far its ring starts from the side, and what is inside of it.
+const RING: [(i32, i32); 14] = [
+    (4, 7),
+    (2, 4),
+    (1, 2),
+    (1, 2),
+    (0, 1),
+    (0, 1),
+    (0, 1),
+    (0, 1),
+    (0, 1),
+    (0, 1),
+    (1, 2),
+    (1, 2),
+    (2, 4),
+    (4, 7),
+];
+
 impl Tree {
     /// Set the rows of a list or menu. A row keeps its id as long as it stands for the same
     /// content: a list whose rows all get new ids starts at the top. Otherwise it stays with the
@@ -177,6 +195,7 @@ impl Tree {
             };
             let height = line("M")?.height().div_ceil(scale as u32);
             let r = n.rect;
+            let mut frame = r;
             let enabled = self.active(id);
             let focused = active && self.focus == Some(id);
             let ink = rgb(if enabled {
@@ -226,21 +245,15 @@ impl Tree {
                                 c.line((x + 6, top + 10), (x + 11, top + 3), ink)
                             }
                         } else {
-                            for (i, pad) in [4, 2, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 2, 4]
-                                .into_iter()
-                                .enumerate()
-                            {
-                                let yy = top + i as i32;
-                                c.fill(
-                                    Rect::new(x + pad, yy, (14 - 2 * pad) as u32, 1),
-                                    if i < 7 { dark } else { light },
-                                );
-                                if i > 0 && i < 13 {
-                                    c.fill(
-                                        Rect::new(x + pad + 1, yy, (12 - 2 * pad) as u32, 1),
-                                        paper,
-                                    )
-                                }
+                            // All of the ring is dark. With a light lower half, as the edge of a box
+                            // has it, an empty one would look like half a circle.
+                            for (row, (ring, inside)) in RING.into_iter().enumerate() {
+                                let mut fill = |pad: i32, color| {
+                                    let w = (14 - 2 * pad) as u32;
+                                    c.fill(Rect::new(x + pad, top + row as i32, w, 1), color)
+                                };
+                                fill(ring, rgb(theme.outline));
+                                fill(inside, paper)
                             }
                             if n.checked {
                                 c.fill(Rect::new(x + 4, top + 5, 6, 4), ink);
@@ -251,10 +264,15 @@ impl Tree {
                         draw(
                             c,
                             &n.label,
-                            r.x + s.locale.leading(r.w, w, 18) as i32,
+                            r.x + s.locale.leading(r.w, w, layout::MARKED) as i32,
                             y,
                             ink,
-                        )?
+                        )?;
+                        // As much as it asks for, wherever it stands. A click counts in all of `r`.
+                        frame.w = r.w.min(w + layout::MARKED + 4 * gap as u32);
+                        frame.h = r.h.min(height + 2 * gap as u32);
+                        frame.x += s.locale.leading(r.w, frame.w, 0) as i32;
+                        frame.y += (r.h - frame.h) as i32 / 2
                     }
                     Kind::Status(status) => {
                         let x = n.text_x(width(&n.label)? as u32, s.locale.rtl());
@@ -328,9 +346,9 @@ impl Tree {
                                     c.fill(
                                         Rect::new(x + a, y, (b - a) as u32, height),
                                         rgb(if focused {
-                                            theme.pressed
-                                        } else {
                                             theme.inactive
+                                        } else {
+                                            theme.pressed
                                         }),
                                     )
                                 }
@@ -390,7 +408,7 @@ impl Tree {
                     _ => !n.has_bar(),
                 };
                 if focused && whole {
-                    c.outline(r, rgb(theme.outline))
+                    c.outline(frame, rgb(theme.outline))
                 }
                 Ok(())
             })?;

@@ -105,6 +105,27 @@ fn the_text_of_drawing() {
         include_str!("golden/drawing.txt"),
     )
 }
+/// Its text keeps the same distance from the frame of the page as the elements of the others do.
+#[test]
+fn the_description_has_a_margin() {
+    let mut shop = Shop::on("Description");
+    let area = shop.node(|n| n.label == "Description" && n.role != Role::Tab);
+    let area = area.bounds.unwrap();
+    let area = kami::Rect::new(area.x as i32, area.y as i32, area.w, area.h);
+    let (w, h) = SIZE;
+    let mut pixels = vec![0; (w * h) as usize];
+    let format = kami::Format::Opaque;
+    let mut canvas = kami::Canvas::new(&mut pixels, w, h, w as usize, 1, format).unwrap();
+    // Without the frame of the focus.
+    shop.scene().paint(&mut canvas, false).unwrap();
+    let at = |x: i32, y: i32| pixels[(y * w as i32 + x) as usize];
+    let empty = at(area.x, area.y + 1);
+    let mut across = area.x..area.x + area.w as i32;
+    let text = across.find(|x| (area.y..area.y + 200).any(|y| at(*x, y) != empty));
+    assert!((6..10).contains(&(text.unwrap() - area.x)), "{text:?}");
+    let first = (area.y..area.y + 200).find(|y| (6..60).any(|x| at(area.x + x, *y) != empty));
+    assert!((6..14).contains(&(first.unwrap() - area.y)), "{first:?}");
+}
 /// "What is selected here, and what can be done with it?", as in the elements design, §5.
 #[test]
 fn the_text_answers_the_example_question() {

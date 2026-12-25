@@ -27,7 +27,7 @@ const PAPER: [u8; 3] = [0xd8, 0xd7, 0xd2];
 const INK: [u8; 3] = [0x26, 0x26, 0x24];
 /// A selected row in a table with the focus, and a bar of the chart.
 const DARK: [u8; 3] = [0x4a, 0x4a, 0x47];
-/// A selected row while something else has the focus.
+/// A selected row while something else has the focus, and behind selected text.
 const QUIET: [u8; 3] = [0xb3, 0xb2, 0xad];
 /// The line around the element with the focus.
 const MARK: [u8; 3] = [0x5e, 0x5e, 0x5a];
@@ -35,7 +35,7 @@ const MARK: [u8; 3] = [0x5e, 0x5e, 0x5a];
 const TERMINAL: [u8; 3] = [0x32, 0x33, 0x32];
 const LETTER: [u8; 3] = [0xd3, 0xd2, 0xcd];
 const QUOTED: [u8; 3] = [0x9c, 0xbf, 0x84];
-/// Where a scroll bar is free, and behind selected text.
+/// Where a scroll bar is free.
 const TRACK: [u8; 3] = [0xbd, 0xbc, 0xb7];
 
 /// A point of the window, or a size.
@@ -189,12 +189,12 @@ fn open(place: &Place, terminal: &'static str, launcher: &'static str) -> Vec<Ac
     acts
 }
 /// Closes the window with the menu of its frame. The menu is no window of its own, so no line tells
-/// of it, and a letter that comes too early would go to the page. It is 202 by 210 and in the
+/// of it, and a letter that comes too early would go to the page. It is 202 by 184 and in the
 /// middle of the screen, above the panel. Beside its heading is nothing but its colour.
 fn close(place: &Place, name: &'static str) -> [Act; 4] {
     let (width, height) = place.screen.unwrap_or((1280, 800));
     let left = (width as i32 - 202) / 2 - place.origin.0;
-    let top = (height as i32 - 30 - 210) / 2 - place.origin.1;
+    let top = (height as i32 - 30 - 184) / 2 - place.origin.1;
     [
         key("sendkey meta_l-esc"),
         See(name, vec![Colour((left + 120, top + 4), TRACK)]),
@@ -217,7 +217,7 @@ fn by_keys(place: &Place) -> Vec<Act> {
             Colour((bar, 68), FACE),
             Colour((bar, bottom - 4), TRACK),
             // The arrow of the column "Order" points up.
-            Colour((75, 48), INK),
+            Colour((48, 48), INK),
         ],
     ));
     // Past the four tabs, the splitter and the names of the three columns to the table. The last of
@@ -232,7 +232,7 @@ fn by_keys(place: &Place) -> Vec<Act> {
                 Colour((bar, 68), TRACK),
                 Colour((bar, bottom - 4), FACE),
                 // The first digit of "Order 6039" in the details.
-                Colour((bar + 54, 50), INK),
+                Colour((bar + 55, 50), INK),
             ],
         ),
         key("sendkey home"),
@@ -265,9 +265,11 @@ fn by_keys(place: &Place) -> Vec<Act> {
     acts.push(See(
         "keys-sorted",
         vec![
-            // The largest total comes first, and the order that was chosen last stays in sight.
-            Colour((bar + place.moved - 103, 45), INK),
-            Colour((300, bottom - 12), QUIET),
+            // The largest total comes first, and the order that was chosen last stays in sight, with
+            // a row below it.
+            Colour((bar + place.moved - 18, 45), INK),
+            Colour((300, bottom - 37), QUIET),
+            Colour((300, bottom - 12), PAPER),
         ],
     ));
     acts.extend(keys("sendkey shift-tab", 2));
@@ -276,9 +278,10 @@ fn by_keys(place: &Place) -> Vec<Act> {
         See(
             "keys-back",
             vec![
-                Colour((75, 48), INK),
+                Colour((48, 48), INK),
                 Colour((300, 72), QUIET),
-                Colour((300, 100), PAPER),
+                Colour((300, 97), QUIET),
+                Colour((300, 122), PAPER),
             ],
         ),
     ]);
@@ -325,7 +328,7 @@ fn by_keys(place: &Place) -> Vec<Act> {
         key("sendkey shift-end"),
         See(
             "keys-selected",
-            vec![Colour((12, 62), TRACK), Colour((80, 62), TRACK)],
+            vec![Colour((12, 62), QUIET), Colour((80, 62), QUIET)],
         ),
         key("sendkey meta_l-c"),
         // Nothing says that the text was copied.
@@ -393,8 +396,8 @@ fn by_keys(place: &Place) -> Vec<Act> {
 fn description(place: &Place) -> Vec<Look> {
     // Two letters of the text. An empty page has none, and the other pages have nothing dark there.
     let mut looks = vec![
-        Colour((163, 61), INK),
-        Colour((87, 98), INK),
+        Colour((163, 70), INK),
+        Colour((70, 87), INK),
         Colour((700, 300), FACE),
     ];
     if place.scrolls() {
@@ -404,7 +407,7 @@ fn description(place: &Place) -> Vec<Look> {
         ]);
     } else {
         // A letter of the last line.
-        looks.push(Colour((129, 829), INK));
+        looks.push(Colour((137, 835), INK));
     }
     looks
 }
@@ -413,7 +416,7 @@ fn description_end(place: &Place) -> Vec<Look> {
         Colour((place.size.0 - 12, 60), TRACK),
         Colour((place.size.0 - 12, place.size.1 - 20), FACE),
         // A letter of the last line.
-        Colour((129, place.size.1 - 11), INK),
+        Colour((137, place.size.1 - 17), INK),
     ]
 }
 
@@ -478,9 +481,9 @@ fn by_mouse(place: &Place) -> Vec<Act> {
     acts.push(See(
         "mouse-sorted",
         vec![
-            Colour((table - 103, 45), INK),
-            Colour((300, bottom - 12), DARK),
-            As("keys-sorted", (10, 62), (table - 22, bottom - 88)),
+            Colour((table - 18, 45), INK),
+            Colour((300, bottom - 37), DARK),
+            As("keys-sorted", (10, 62), (table - 22, bottom - 111)),
             details("keys-sorted"),
         ],
     ));
@@ -488,8 +491,8 @@ fn by_mouse(place: &Place) -> Vec<Act> {
     acts.push(See(
         "mouse-back",
         vec![
-            Colour((300, 72), DARK),
-            As("keys-back", (10, 87), (table - 22, bottom - 89)),
+            Colour((300, 97), DARK),
+            As("keys-back", (10, 112), (table - 22, bottom - 114)),
         ],
     ));
     acts.extend(click((102, 18)));

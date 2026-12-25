@@ -72,7 +72,8 @@ The host tests are in `user-std/kami/tests/views.rs` and `tables.rs`,
 `user-std/kami/src/describe/tests.rs`, `user-std/sumi-ui/src/tests.rs`, and beside the format in
 `user-std/sumi-exchange/src/semantics/`. Those for a text that wraps are in
 `user-std/sumi-ui/src/tests/flow.rs`, `user-std/sumi-ui/src/semantics/tests/flow.rs` and
-`user-std/sumi-gfx/src/text/tests.rs`, and those for what an app answers in
+`user-std/sumi-gfx/src/text/tests.rs`, those for how elements look in
+`user-std/sumi-ui/src/tests/looks.rs`, and those for what an app answers in
 `user-std/kami/src/runtime/describing/tests.rs`. Those for rows and clicks are in
 `user-std/sumi-ui/src/tests/pictures.rs`, `user-std/sumi-ui/src/tests/table.rs`,
 `user-std/kami/src/runtime/pointer_input.rs` and `user-std/kami/src/runtime/batches.rs`, and those

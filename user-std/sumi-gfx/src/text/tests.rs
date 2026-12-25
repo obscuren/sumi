@@ -620,3 +620,68 @@ fn a_text_can_come_in_any_pieces() {
     // Fewer would not be enough.
     assert_eq!(most, OPEN_LINES)
 }
+/// The free pixels between the first two words, and how many the font has there.
+fn between(text: &str, face: Face, size: u8, scale: u8) -> (i32, f32) {
+    let line = layout(text, face, size, scale).unwrap();
+    let words: Vec<&str> = text.split([' ', '\u{a0}']).collect();
+    let before = words[0].chars().count() - 1;
+    let (last, next) = (&line.glyphs[before], &line.glyphs[before + 1]);
+    let font = face.font().unwrap();
+    let metrics = |c| font.metrics(c, f32::from(size * scale));
+    let (a, b) = (
+        words[0].chars().last().unwrap(),
+        words[1].chars().next().unwrap(),
+    );
+    let beside = metrics(a).advance_width - (metrics(a).xmin + metrics(a).width as i32) as f32;
+    let space = beside + metrics(' ').advance_width + metrics(b).xmin as f32;
+    (next.x - last.x - last.w as i32, space)
+}
+#[test]
+fn a_space_is_as_wide_as_the_font_has_it_wherever_it_is() {
+    for (size, scale) in (10..=18).flat_map(|size| [(size, 1), (size, 2)]) {
+        for face in [Face::Ui, Face::Title] {
+            for space in [" ", "\u{a0}"] {
+                for next in ["1043", "4", "total"] {
+                    // The same two letters are around the space each time.
+                    let seen = ["r", "Order", "Customer", "number", "or"].map(|word| {
+                        let text = format!("{word}{space}{next}");
+                        let (free, wanted) = between(&text, face, size, scale);
+                        let off = free as f32 - wanted;
+                        assert!(
+                            (-0.01..1.0).contains(&off),
+                            "{text:?} at {size}: {free}, {wanted}"
+                        );
+                        free
+                    });
+                    assert_eq!(seen, [seen[0]; 5], "before {next} at {size}");
+                }
+            }
+        }
+    }
+}
+#[test]
+fn a_text_with_spaces_goes_as_far_as_its_letters_do() {
+    for text in [
+        "Order 1043",
+        "900 business cards",
+        "row 4 of 5000",
+        "a      b",
+        "        a",
+    ] {
+        let line = layout(text, Face::Ui, 13, 1).unwrap();
+        let font = Face::Ui.font().unwrap();
+        let all: f32 = text
+            .chars()
+            .map(|c| font.metrics(c, 13.0).advance_width)
+            .sum();
+        let more = line.width() as f32 - all;
+        // Each word but the first starts at most a pixel later, and half a one for the letter before.
+        let words = text.split_whitespace().count() as f32;
+        assert!(
+            (-0.5..1.0 + 1.5 * words).contains(&more),
+            "{text:?}: {more}"
+        );
+        let ends: Vec<u32> = line.ends.iter().map(|end| end.1).collect();
+        assert!(ends.is_sorted_by(|a, b| a < b), "{text:?}: {ends:?}");
+    }
+}

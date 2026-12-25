@@ -49,7 +49,8 @@ impl Node {
     fn focal(&self) -> (i64, i64) {
         let (top, end) = span(self.rect);
         if let Some(t) = &self.table
-            && let Some(at) = t.wanted.or(t.picked.lead).and_then(|key| t.find(key))
+            && let wanted = t.wanted.map(|(key, _)| key)
+            && let Some(at) = wanted.or(t.picked.lead).and_then(|key| t.find(key))
         {
             let (body, row) = (span(self.body()), span(self.row_place(at)));
             let (start, stop) = (row.0.max(body.0), row.1.min(body.1));

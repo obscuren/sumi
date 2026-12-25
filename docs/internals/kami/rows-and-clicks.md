@@ -531,6 +531,19 @@ nothing moves and the keys go on from the old row. If the app sets another lead,
 that one (`show_picked`). If the app only selects other rows beside it, the person stays where
 they are.
 
+A row at the very edge does not show whether there is another one behind it. So the row comes into view
+as if the rows above and below it belonged to it (`row_into_view`). This is so after a key, after sorting
+and for a row that the app sets. `Table::wanted` keeps this together with the key of the row, as only
+the next layout knows how high the view is. There are three exceptions:
+
+- **A click** moves the view only as far as it must (`Tree::pick`). Take a view that ends with half of
+  row 9. A click on that half brings all of row 9 into view. With a row of room row 10 would be under the
+  pointer then, and the second click of two would be for that one
+  (`a_second_click_at_the_edge_is_for_the_same_row`).
+- **A view lower than three rows** has no room for them.
+- **A scroll area around the table** brings only the row itself into its view, as it asks the table for the
+  place of that one row (`Node::focal`).
+
 ### Rows that go
 
 A person selects five orders and then types in a filter. Two of the five are left on the screen. The
@@ -589,7 +602,7 @@ or a table stays at the top, so that a new first row shows. For the rest the two
 | No row in view is left, but others are | It stays as many rows from the top as before | It stays at one right beside them, or at the first or the last of all. If those are gone too, it starts at the top |
 | None of the old rows is left | It starts at the top | It starts at the top |
 | The rows were sorted | It goes with the first row that was in view | It stays as far down as it was, and only follows the row that keys go on from, if that was in view |
-| The chosen row | Is brought into view, unless the list was left alone, see above | Is not looked at, except after sorting, or when the app chooses another one |
+| The chosen row | Is brought into view, unless the list was left alone, see above | Is not looked at, except after sorting, or when the app chooses another one. Then it comes into view with a row of room |
 
 A list cannot see that it was sorted, as it only gets rows. A table is told by which column.
 
@@ -723,6 +736,7 @@ The first five are [invariant D7l](../../invariants.md). The others name theirs,
 | A key or a press is for the rows that `on_key` or `on_point` has left | `Scene::key`, `Scene::button` | `a_key_is_for_the_rows_that_on_key_has_left`, `a_key_is_for_nothing_if_on_key_takes_the_element_away`, `a_press_is_for_the_rows_that_on_point_has_left` |
 | A picture that the desktop refused does not count | `draw` | `a_refused_picture_is_not_what_the_person_saw` |
 | A table reads only the rows on screen for a picture | `Node::read_rows` | `a_table_asks_only_for_rows_on_screen` |
+| A row that a key, sorting or the app brings into view in a table has the ones above and below it in view too, if there is room for three. A click moves the view only as far as it must | `row_into_view`, `Tree::pick` | `a_row_that_comes_into_view_does_not_stand_at_the_edge`, `a_click_moves_the_view_only_as_far_as_it_must`, `a_low_view_stays_where_it_is_for_a_row_that_it_shows` |
 | The rows in view stay where they are when others come or go above | `Node::follow_rows`, `Table::follow` | `rows_added_or_removed_above_leave_a_list_where_it_is`, `rows_that_come_or_go_beside_the_view_do_not_move_it` |
 
 `fast_input_does_the_same_as_slow_input` gives the same random input to two windows, once in one

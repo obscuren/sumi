@@ -3,6 +3,7 @@
 //! image and own no input until selected again.
 use super::*;
 use crate::{
+    menu::{self, Menu},
     policy::{Bounds, Output},
     state::Geometry,
 };
@@ -216,15 +217,27 @@ impl Spaces {
             _ => {}
         }
     }
+    /// Whether this window can go to another place on this screen.
+    fn places(g: &Geometry, l: &AttachedDesktop) -> bool {
+        g.policy && (168..=1920).contains(&l.width) && (132..=1200).contains(&l.height)
+    }
+    /// The menu of a window, with a row for all that changes something now.
+    fn menu(&self, layer: &Layer, l: &AttachedDesktop, anchor: Option<(u32, u32)>) -> Menu {
+        let g = &layer.image.geometry;
+        let other = |mode| Self::places(g, l) && g.mode != mode;
+        let offered = |key| match key {
+            menu::RESTORE => other(NORMAL),
+            menu::MAXIMISE => other(MAXIMIZED),
+            menu::FULL_SCREEN => other(FULLSCREEN),
+            menu::NEXT_WORKSPACE => self.count > 1,
+            _ => true,
+        };
+        let id = layer.image.surface;
+        Menu::new(id, l, self.bottom, anchor, offered)
+    }
     fn place(&mut self, layer: &mut Layer, l: &AttachedDesktop, mode: u8) -> Option<Geometry> {
         let g = &mut layer.image.geometry;
-        if !g.policy
-            || l.width > 1920
-            || l.height > 1200
-            || l.width < 168
-            || l.height < 132
-            || (matches!(mode, SNAP_LEFT | SNAP_RIGHT) && l.width < 336)
-        {
+        if !Self::places(g, l) || (matches!(mode, SNAP_LEFT | SNAP_RIGHT) && l.width < 336) {
             return None;
         }
         let w = self
@@ -375,7 +388,7 @@ impl Spaces {
                     ));
                 }
                 *grab = Grab::None;
-                s.menu = Some(crate::menu::Menu::new(id, l, self.bottom, None));
+                s.menu = Some(self.menu(layer, l, None));
             }
             return true;
         }
@@ -432,10 +445,10 @@ impl Spaces {
                 return;
             }
             0x11 => Command::MINIMIZE,
-            9 => Command::Place(FULLSCREEN),
-            0x15 => Command::Place(NORMAL),
-            0x10 => Command::Place(MAXIMIZED),
-            0x1a => Command::MoveNext,
+            menu::FULL_SCREEN => Command::Place(FULLSCREEN),
+            menu::RESTORE => Command::Place(NORMAL),
+            menu::MAXIMISE => Command::Place(MAXIMIZED),
+            menu::NEXT_WORKSPACE => Command::MoveNext,
             _ => return,
         };
         self.apply(s, l, command, Some(id), grab, out);
@@ -471,8 +484,10 @@ impl Spaces {
                 self.rebuild(s);
             }
             Command::FrameMenu => {
-                if let Some(id) = target {
-                    s.menu = Some(crate::menu::Menu::new(id, l, self.bottom, Some((s.x, s.y))));
+                if target.is_some()
+                    && let Some(layer) = s.layers.top()
+                {
+                    s.menu = Some(self.menu(layer, l, Some((s.x, s.y))));
                 }
             }
             Command::Place(mode) => {

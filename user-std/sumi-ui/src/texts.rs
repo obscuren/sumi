@@ -63,6 +63,11 @@ impl Style {
         text::layout("M", Face::Ui, self.ui, self.scale)
             .map_or(0, |line| line.height().div_ceil(self.scale.into()))
     }
+    /// The width of so many letters in a field, where each is equally wide.
+    pub fn letters(self, count: u32) -> u32 {
+        text::layout("M", Face::Mono, self.mono, self.scale)
+            .map_or(0, |line| (line.width() * count).div_ceil(self.scale.into()))
+    }
 }
 #[derive(Default)]
 struct Known {
