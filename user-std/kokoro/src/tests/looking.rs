@@ -282,13 +282,13 @@ fn a_window_without_a_description_is_said_so() {
         (ReadError::Denied, "Kokoro may not see windows."),
         (
             ReadError::NotNow,
-            "Kokoro cannot see Print Shop – Orders now, so only its name goes along. When it is in \
-             view, choose Read again to add it.",
+            "Kokoro cannot see Print Shop – Orders now, so only its name goes along. Choose Read again \
+             to try once more.",
         ),
         (
             ReadError::Busy,
-            "Print Shop – Orders could not be read, as another window was being read. Try again in \
-             a moment.",
+            "Print Shop – Orders could not be read, as too much was being read just then. Try again \
+             in a moment.",
         ),
     ] {
         let mut desk = Desk::new();

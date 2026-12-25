@@ -158,6 +158,12 @@ impl Windows {
         self.full().find(unread)
     }
 
+    /// Whether one of those that go in full could not be read for now.
+    pub fn has_unread_now(&self) -> bool {
+        let mut full = self.full();
+        full.any(|row| matches!(self.inside(row), Err(ReadError::NotNow)))
+    }
+
     pub fn find(&self, window: u64) -> Option<Identity> {
         let row = self.rows.iter().find(|row| row.window == window);
         row.map(identity)
@@ -472,12 +478,13 @@ pub(crate) fn not_read(row: &WindowRow, why: ReadError) -> String {
         ReadError::NoAnswer => format!("{app} did not answer."),
         ReadError::Bad => format!("What {app} said about its window makes no sense."),
         ReadError::NotNow => format!(
-            "Kokoro cannot see {} now, so only its name goes along. When it is in view, choose Read \
-             again to add it.",
+            // It is out of view, or `windowd` was too slow.
+            "Kokoro cannot see {} now, so only its name goes along. Choose Read again to try once \
+             more.",
             both_names(row)
         ),
         ReadError::Busy => format!(
-            "{} could not be read, as another window was being read. Try again in a moment.",
+            "{} could not be read, as too much was being read just then. Try again in a moment.",
             both_names(row)
         ),
     }

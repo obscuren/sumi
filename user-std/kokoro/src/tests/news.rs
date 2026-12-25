@@ -86,8 +86,8 @@ fn a_busy_window_does_not_hide_a_new_place() {
     desk.set(1, Err(ReadError::Busy));
     desk.models = Ok(listing(server()));
     desk.ask("Hello");
-    let busy = "Print Shop – Orders could not be read, as another window was being read. Try again \
-                in a moment.";
+    let busy = "Print Shop – Orders could not be read, as too much was being read just then. Try \
+                again in a moment.";
     assert_eq!(desk.kokoro.notice(), format!("{PLACE} {busy} {NOT_SENT}"));
 }
 

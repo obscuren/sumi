@@ -12,6 +12,12 @@ publish = false
 name = "kokoro"
 path = "src/main.rs"
 
+[features]
+# The title says whether Kokoro reaches the network, and the server of the model is told what the window
+# shows. Only `cargo xtask kokoro-check` builds it so, for its own boot image: xtask refuses to pack such a
+# Kokoro into another.
+guest-check = []
+
 [dependencies]
 # What an app is told of its life, such as that it came to the front.
 sumi = { path = "../sumi" }

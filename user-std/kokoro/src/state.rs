@@ -132,7 +132,20 @@ pub struct Kokoro {
     said: Vec<String>,
     /// Where the last question went, and with it all before it.
     last: Option<Model>,
+    /// The last look got no list for now, and it was only to show what there is.
+    no_list_now: bool,
+    /// The last look could not read a window for now, and it came after nothing that the person has to
+    /// know.
+    not_read_now: bool,
     tickets: u64,
+}
+
+/// What the desktop did not give just now, so that another try can help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Missing {
+    List,
+    /// What is in a window that goes along.
+    Window,
 }
 
 impl fmt::Debug for Kokoro {
@@ -240,6 +253,20 @@ impl Kokoro {
     pub fn typed(&mut self, words: &str) {
         if self.words != words {
             self.words = words.into();
+        }
+    }
+
+    /// What another look can bring. It takes no words away that the person has to read: after a question
+    /// it is for them to try again.
+    pub(crate) fn missing(&self) -> Option<Missing> {
+        // They can have taken the window away since.
+        let goes = |shown: &Shown| shown.windows.has_unread_now();
+        if self.no_list_now {
+            Some(Missing::List)
+        } else if self.not_read_now && self.shown.as_ref().is_some_and(goes) {
+            Some(Missing::Window)
+        } else {
+            None
         }
     }
 
@@ -356,7 +383,12 @@ impl Kokoro {
         }
         look.list = None;
         match rows {
-            Err(why @ (ReadError::NotNow | ReadError::Busy)) => self.not_now(shown::no_list(why)),
+            Err(why @ (ReadError::NotNow | ReadError::Busy)) => {
+                // Every other look began after something that the person has to know, or can tell news of
+                // the windows. Another one in its place would lose that.
+                self.no_list_now = why == ReadError::NotNow && look.opening;
+                self.not_now(shown::no_list(why));
+            }
             rows => look.windows.list(rows),
         }
         self.go_on()
@@ -377,7 +409,13 @@ impl Kokoro {
                 let said = said.map(|row| shown::not_read(row, ReadError::Busy));
                 self.not_now(said.unwrap_or_default());
             }
-            inside => look.windows.read(window, inside),
+            inside => {
+                // `appd` says this too if `windowd` was slow, and then the window is in view.
+                if matches!(inside, Err(ReadError::NotNow)) {
+                    self.not_read_now = look.question.is_none() && self.said.is_empty();
+                }
+                look.windows.read(window, inside);
+            }
         }
         self.go_on()
     }
@@ -444,6 +482,12 @@ impl Kokoro {
     #[must_use]
     pub fn going(&self) -> &str {
         self.shown.as_ref().map_or("", |shown| shown.context.text())
+    }
+
+    /// The same text, in one part for each window.
+    pub(crate) fn going_parts(&self) -> impl Iterator<Item = &str> {
+        let shown = self.shown.iter();
+        shown.flat_map(|shown| shown.context.parts())
     }
 
     /// Whether **Show** is open, with [`going`](Kokoro::going) in it.
@@ -568,6 +612,7 @@ impl Kokoro {
         // Nobody has seen what the one before it was to find.
         let opening = opening && !matches!(&self.step, Step::Look(look) if !look.opening);
         let (list, models) = (self.ticket(), self.ticket());
+        (self.no_list_now, self.not_read_now) = (false, false);
         self.step = Step::Look(Box::new(Look {
             question,
             opening,

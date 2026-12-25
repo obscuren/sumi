@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kami::keys::{ESCAPE, MENU, RETURN, SHIFT, SPACE, TAB};
+use kami::keys::{ESCAPE, HOME, MENU, RETURN, SHIFT, SPACE, TAB};
 use kami::prelude::{Button, Row, Text};
 use kami::{Canvas, Format, Rect, Scene};
 use sumi::lifecycle::Event;
@@ -14,8 +14,8 @@ use sumi::lifecycle::Event;
 use super::any_order::{Dice, change, twin};
 use super::*;
 use crate::view::{
-    AGAIN as READ, ASK, BOXES, COUNT, FIELD, GOING, LABELS, NEW, NOTICE, PARTS, SHOW, SMALL, STOP,
-    TALK, TEXTS, TO, TOO_SMALL,
+    AGAIN as READ, ASK, BOXES, COUNT, FIELD, GOING, LABELED, LABELS, NEW, NOTICE, PARTS, SHOW,
+    SMALL, STOP, TALK, TEXTS, TO, TOO_SMALL,
 };
 use crate::{Heard, Window, view};
 
@@ -37,6 +37,16 @@ struct Rig {
     /// Of the desktop. A [`key`](Rig::key) and a [`click`](Rig::click) come after the person has read
     /// what there is, and the others at once.
     clock: Duration,
+}
+
+/// What the window tells of itself.
+fn nodes(rig: &mut Rig) -> Vec<Node> {
+    let window = Surface {
+        session: 1,
+        generation: 1,
+        window: 1,
+    };
+    rig.scene.describe(window).unwrap().nodes
 }
 
 impl Rig {
@@ -242,13 +252,7 @@ impl Rig {
     fn go_to_box(&mut self) {
         for _ in 0..20 {
             let focus = self.scene.focused().unwrap();
-            let window = Surface {
-                session: 1,
-                generation: 1,
-                window: 1,
-            };
-            let all = self.scene.describe(window).unwrap().nodes;
-            let role = all.iter().find(|n| n.focused).map(|n| n.role);
+            let role = nodes(self).iter().find(|n| n.focused).map(|n| n.role);
             if role == Some(Role::Checkbox) {
                 return;
             }
@@ -260,6 +264,13 @@ impl Rig {
 
     fn there(&self, key: u64) -> bool {
         self.scene.id(key).is_some()
+    }
+
+    /// To the beginning of an area that has a bar.
+    fn scroll_to_top(&mut self, area: u64) {
+        let area = self.scene.id(area).unwrap();
+        self.scene.focus(area).unwrap();
+        self.key(HOME)
     }
 
     fn middle(&self, key: u64) -> (i32, i32) {
@@ -278,6 +289,17 @@ impl Rig {
     fn click(&mut self, key: u64) {
         self.after(500);
         let at = self.middle(key);
+        self.mouse(at, true);
+        self.mouse(at, false);
+        self.draw();
+    }
+
+    /// Between a name and what was said. On a text the click would be for that text.
+    fn click_beside_a_text(&mut self) {
+        self.after(500);
+        let answer = self.scene.id(TEXTS + 1).unwrap();
+        let left = self.scene.tree().bounds(answer).unwrap().x;
+        let at = (left - 2, self.middle(TALK).1);
         self.mouse(at, true);
         self.mouse(at, false);
         self.draw();
@@ -725,8 +747,11 @@ fn a_small_window_asks_nothing_and_has_everything_in_one_area() {
         assert!(rig.sees("larger"), "{size:?}");
         // The notice begins where the area does, before the conversation.
         let top = place(&rig, SMALL).y;
-        rig.scene.wheel(20, top + 5, -1000).unwrap();
-        rig.draw();
+        // A turn of the wheel passes no line of a text unseen, so it takes some.
+        for _ in 0..50 {
+            rig.scene.wheel(20, top + 5, -1000).unwrap();
+            rig.draw();
+        }
         let first = [TOO_SMALL, NOTICE].map(|key| place(&rig, key).y);
         assert!(first.contains(&top));
         let mut seen = String::new();
@@ -1007,6 +1032,375 @@ fn another_change_of_the_window_does_not_begin_the_time_anew() {
     }
 }
 
+/// Each of these makes a look that ends without a notice, and other labels than before.
+const LOOKS: [(&str, Change); 3] = [
+    ("the first look", |_| {}),
+    ("another selection", |rig| {
+        rig.desk.set(1, Ok(Inside::orders(&[7])));
+        rig.window.again();
+    }),
+    ("another window in front", |rig| {
+        rig.desk.rows().swap(0, 1);
+        rig.window.again();
+    }),
+];
+
+/// These bring a label while everything else stays as it was, and the reading of it takes time.
+const NEW_LABELS: [(&str, Change); 2] = [
+    ("a notice stands", |rig| {
+        NOTICES[2].1(rig);
+        rig.run();
+        rig.draw();
+        rig.after(3000);
+        assert!(rig.window.face().consent);
+    }),
+    // Nothing goes then that did not go before, but it goes twice.
+    ("another window looks the same", |rig| {
+        let (app, title) = (
+            rig.desk.rows()[0].app.clone(),
+            rig.desk.rows()[0].title.clone(),
+        );
+        let twin = &mut rig.desk.rows()[1];
+        (twin.app, twin.title) = (app, title);
+        for window in [1, 2] {
+            rig.desk.set(window, Ok(Inside::orders(&[7])));
+        }
+        rig.window.again();
+        rig.run();
+        // Without the names no other label changes.
+        let names = rig.window.face().labels.last().unwrap().part;
+        rig.window.remove(names);
+        rig.after(3000);
+    }),
+];
+
+#[test]
+fn a_new_label_needs_its_time_whatever_else_stands_there() {
+    for (what, before) in NEW_LABELS {
+        for (press, presses) in PRESSES {
+            let what = format!("{what}, {press}");
+            let mut rig = Rig::with(vec![vec![text("Two."), END]]);
+            rig.types("Which?");
+            before(&mut rig);
+            let (labels, notice) = (labels_of(&rig), rig.window.face().notice.clone());
+            rig.window.tick(2).unwrap().set(true);
+            rig.window.turn(rig.now);
+            rig.run();
+            rig.draw();
+            let new = labels_of(&rig);
+            let new: Vec<_> = new.iter().filter(|its| !labels.contains(its)).collect();
+            assert!(!new.is_empty(), "{what}");
+            if notice.is_empty() {
+                let text = |its: &(u64, String)| its.1.clone();
+                assert_eq!(new.len(), 1, "{what}");
+                assert_eq!(text(new[0]), text(&labels[0]), "{what}");
+            }
+            assert_eq!(rig.window.face().notice, notice, "{what}");
+            for ms in [0, 1, 498] {
+                rig.after(ms);
+                presses(&mut rig);
+                assert!(!rig.window.face().runs, "{what} {ms}");
+                rig.draw();
+            }
+            rig.after(1);
+            presses(&mut rig);
+            assert!(rig.window.face().runs, "{what}");
+        }
+    }
+}
+
+/// Nothing asks for another Enter here, so the labels alone say what would go.
+#[test]
+fn a_press_sends_only_labels_that_could_be_read() {
+    for (look, looks) in LOOKS {
+        for (press, presses) in PRESSES {
+            for height in [480, 250, 190] {
+                let what = format!("{look}, {press}, {height}");
+                let mut rig = Rig::new(Desk::new().answers(vec![text("Two."), END]));
+                letters(&mut rig, 13, 13, 4);
+                rig.resize(330, height);
+                rig.types("Which?");
+                rig.window.event(&Event::DidBecomeActive);
+                if look != "the first look" {
+                    rig.run();
+                    rig.after(3000);
+                }
+                looks(&mut rig);
+                rig.work();
+                assert!(rig.window.face().notice.is_empty(), "{what}");
+                // The time counts from the picture.
+                rig.after(3000);
+                rig.draw();
+                assert!(!rig.there(TOO_SMALL), "{what}");
+                for ms in [0, 1, 298, 200] {
+                    rig.after(ms);
+                    presses(&mut rig);
+                    assert!(!rig.window.face().runs, "{what} {ms}");
+                    rig.draw();
+                }
+                rig.after(1);
+                presses(&mut rig);
+                assert!(rig.window.face().runs, "{what}");
+            }
+        }
+    }
+}
+
+/// Each of these makes a look with other contents. No label says anything that it did not say before.
+const SAME_LABELS: [(&str, Change); 3] = [
+    ("two other rows", |rig| {
+        rig.desk.set(1, Ok(Inside::orders(&[1050, 1051])));
+    }),
+    ("another title of another window", |rig| {
+        rig.desk.rows()[1].title = "Payroll".into();
+    }),
+    ("two other rows, and the other windows are gone", |rig| {
+        rig.desk.rows().truncate(1);
+        rig.desk.set(1, Ok(Inside::orders(&[1050, 1051])));
+    }),
+];
+
+/// "2 selected" can be two others. **Show** has them, and a press that comes at once cannot mean them.
+#[test]
+fn other_contents_behind_the_same_labels_need_the_same_time() {
+    for (look, looks) in SAME_LABELS {
+        for (press, presses) in PRESSES {
+            let what = format!("{look}, {press}");
+            let mut desk = Desk::new().answers(vec![text("Two."), END]);
+            desk.set(1, Ok(Inside::orders(&[1042, 1043])));
+            let mut rig = Rig::new(desk);
+            rig.window.event(&Event::DidBecomeActive);
+            rig.run();
+            rig.types("Which?");
+            rig.after(3000);
+            let (before, going) = (labels_of(&rig), rig.window.face().going.clone());
+            looks(&mut rig);
+            rig.window.again();
+            rig.run();
+            assert!(labels_of(&rig).iter().all(|its| before.contains(its)));
+            assert!(rig.window.face().going != going, "{what}");
+            assert!(rig.window.face().notice.is_empty(), "{what}");
+            for ms in [0, 1, 498] {
+                rig.after(ms);
+                presses(&mut rig);
+                assert!(!rig.window.face().runs, "{what} {ms}");
+                rig.draw();
+            }
+            rig.after(1);
+            presses(&mut rig);
+            assert!(rig.window.face().runs, "{what}");
+        }
+    }
+}
+
+/// A clock in the window, and a title with a progress in it. Only what the person does makes Kokoro
+/// look, and a press that finds such a change sends what was shown.
+#[test]
+fn what_changes_by_itself_holds_nothing_up() {
+    let mut rig = Rig::with(vec![vec![text("Two."), END]; 5]);
+    rig.after(500);
+    let (going, looked) = (rig.window.face().going.clone(), rig.looked.len());
+    for n in 0..5 {
+        let clock = format!("10:0{n}");
+        rig.desk.set(
+            1,
+            Ok(Inside {
+                clock,
+                ..Inside::orders(&[7])
+            }),
+        );
+        if n == 0 {
+            rig.window.again();
+            rig.run();
+            rig.after(500);
+        }
+        rig.desk.rows()[1].title = format!("{n} %");
+        // Nobody looks because of that, however long it takes.
+        let looks = rig.looked.len();
+        rig.after(5000);
+        rig.run();
+        assert_eq!(rig.looked.len(), looks);
+        rig.types("Which?");
+        rig.scene.key(RETURN, 0, false);
+        rig.run();
+        assert_eq!(rig.asked(), n + 1);
+    }
+    assert!(rig.looked.len() > looked && rig.window.face().going != going);
+}
+
+/// The labels have no room and scroll. The line says no more than how many there are, but what goes is
+/// another window than before.
+#[test]
+fn a_press_waits_for_the_line_that_stands_for_other_labels() {
+    for (press, presses) in PRESSES {
+        let mut desk = Desk::new().answers(vec![text("Two."), END]);
+        desk.set(1, Err(ReadError::NoAnswer));
+        desk.rows().truncate(1);
+        let mut rig = Rig::new(desk);
+        letters(&mut rig, 18, 10, 2);
+        rig.window.event(&Event::DidBecomeActive);
+        rig.run();
+        rig.types("Which?");
+        rig.resize(180, 900);
+        assert!(rig.there(COUNT) && rig.there(ASK), "{press}");
+        rig.after(3000);
+        let before = rig.window.face().labels[0].text.clone();
+        rig.desk.rows()[0].title = "Invoices".into();
+        rig.window.again();
+        rig.run();
+        assert_ne!(rig.window.face().labels[0].text, before);
+        assert!(rig.there(COUNT) && !rig.window.face().consent, "{press}");
+        rig.after(499);
+        presses(&mut rig);
+        assert!(!rig.window.face().runs, "{press}");
+        rig.draw();
+        rig.after(1);
+        presses(&mut rig);
+        assert!(rig.window.face().runs, "{press}");
+    }
+}
+
+/// What the person takes away was read already, and the rest too. So Enter counts with the next picture.
+#[test]
+fn a_label_that_is_taken_away_holds_nothing_up() {
+    let mut rig = Rig::with(vec![vec![text("Two."), END]]);
+    rig.types("Which?");
+    rig.after(500);
+    let part = rig.window.face().labels[0].part;
+    rig.window.remove(part);
+    rig.draw();
+    rig.scene.key(RETURN, 0, false);
+    rig.run();
+    assert_eq!(rig.asked(), 1);
+}
+
+/// Each of these takes away the label of Edit, and no other label is new.
+const REMOVALS: [(&str, Change); 2] = [
+    ("the label", |rig| {
+        let part = rig.window.face().labels[1].part;
+        rig.window.remove(part)
+    }),
+    ("the box", |rig| rig.window.tick(2).unwrap().set(false)),
+];
+
+/// The windows share 64 KiB. What one leaves goes to the other, and nobody has read that yet.
+#[test]
+fn what_a_removal_makes_room_for_needs_the_same_time() {
+    for (removal, removes) in REMOVALS {
+        for (press, presses) in PRESSES {
+            for (long, more) in [(55, true), (3, false)] {
+                let what = format!("{removal}, {press}, {long}");
+                let mut desk = Desk::new().answers(vec![text("Two."), END]);
+                let orders = Inside::orders(&[1042, 1043]);
+                desk.set(1, Ok(Inside { long, ..orders }));
+                desk.set(
+                    2,
+                    Ok(Inside {
+                        long: long / 2 + 1,
+                        ..Inside::new()
+                    }),
+                );
+                let mut rig = Rig::new(desk);
+                rig.window.event(&Event::DidBecomeActive);
+                rig.run();
+                rig.window.tick(2).unwrap().set(true);
+                rig.window.turn(rig.now);
+                rig.run();
+                // Without the names no label says more when the box is cleared.
+                let names = rig.window.face().labels.last().unwrap().part;
+                rig.window.remove(names);
+                rig.types("Which?");
+                rig.after(3000);
+                let before = labels_of(&rig);
+                let shop = |rig: &Rig| rig.window.face().going.text.matches("xxx\"").count();
+                let lines = shop(&rig);
+                assert_eq!(before.len(), 2, "{what}");
+                removes(&mut rig);
+                rig.draw();
+                assert_eq!(labels_of(&rig), before[..1], "{what}");
+                assert!(rig.window.face().notice.is_empty(), "{what}");
+                assert_eq!(shop(&rig) > lines, more, "{what}");
+                if more {
+                    for ms in [0, 1, 498] {
+                        rig.after(ms);
+                        presses(&mut rig);
+                        assert!(!rig.window.face().runs, "{what} {ms}");
+                        rig.draw();
+                    }
+                    rig.after(1);
+                }
+                presses(&mut rig);
+                assert!(rig.window.face().runs, "{what}");
+            }
+        }
+    }
+}
+
+/// The same look again brings the same labels. They have been read.
+#[test]
+fn a_look_that_changes_nothing_holds_nothing_up() {
+    let mut rig = Rig::with(vec![vec![text("Two."), END]]);
+    rig.types("Which?");
+    rig.after(500);
+    rig.window.again();
+    rig.run();
+    rig.scene.key(RETURN, 0, false);
+    rig.run();
+    assert_eq!(rig.asked(), 1);
+}
+
+/// In a window of any size and with letters of any size a question goes only if what tells of its
+/// windows was whole in view for half a second before, also when it was cut off until then.
+#[test]
+fn at_every_size_the_labels_are_whole_for_half_a_second_before_a_question() {
+    let (mut asks, mut counts, mut refuses) = (0, 0, 0);
+    for (ui, mono, spacing) in [(13, 13, 4), (10, 10, 2), (18, 18, 6), (26, 26, 8)] {
+        for full in [false, true] {
+            let mut rig = if full { self::full() } else { Rig::opened() };
+            letters(&mut rig, ui, mono, spacing);
+            rig.types("Which?");
+            for width in [210, 320, 640, 1280] {
+                for height in (100..500).step_by(20).chain([700, 1000]) {
+                    let what = format!("{width} x {height}, {ui}, {full}");
+                    // Nothing has room here, so nothing was seen before the new size.
+                    rig.resize(160, 100);
+                    assert!(rig.there(TOO_SMALL), "{what}");
+                    rig.after(5000);
+                    rig.resize(width, height);
+                    rig.after(499);
+                    rig.scene.key(RETURN, 0, false);
+                    assert!(!rig.window.face().runs, "{what}");
+                    rig.draw();
+                    rig.after(1);
+                    rig.scene.key(RETURN, 0, false);
+                    let runs = rig.window.face().runs;
+                    assert_eq!(runs, !rig.there(TOO_SMALL), "{what}");
+                    if !runs {
+                        refuses += 1;
+                        continue;
+                    }
+                    asks += 1;
+                    if rig.there(COUNT) {
+                        counts += 1;
+                        in_the_window(&rig, COUNT);
+                    } else {
+                        for label in &rig.window.face().labels {
+                            in_the_window(&rig, LABELS + label.key);
+                        }
+                    }
+                    rig.draw();
+                    rig.key(ESCAPE);
+                    rig.run();
+                }
+            }
+        }
+    }
+    assert!(
+        asks > 50 && counts > 5 && refuses > 20,
+        "{asks} {counts} {refuses}"
+    );
+}
+
 /// These tell of what is over. Enter means the question, not them.
 #[test]
 fn a_notice_that_needs_no_enter_does_not_hold_it_up() {
@@ -1069,6 +1463,7 @@ fn a_press_before_the_picture_of_a_change_does_nothing() {
     }
     // The person's own words are no such change, however fast they come.
     let mut rig = Rig::with(vec![vec![text("Two."), END]]);
+    rig.after(500);
     rig.scene.commit_text("Which?");
     rig.scene.key(RETURN, 0, false);
     rig.run();
@@ -1511,15 +1906,30 @@ fn press_enter_again_is_true() {
     }
 }
 
+/// What tells of the labels in the last picture, if all of it is in view. In another layout it can be
+/// another element with the same key, and that has a time of its own.
+fn told_in(rig: &Rig) -> Option<u64> {
+    let id = [COUNT, LABELED]
+        .into_iter()
+        .find_map(|key| rig.scene.id(key))?;
+    rig.scene.tree().saw_whole(id).then_some(id)
+}
+
+fn labels_of(rig: &Rig) -> Vec<(u64, String)> {
+    let face = rig.window.face();
+    let all = face.labels.iter();
+    all.map(|label| (label.key, label.text.clone())).collect()
+}
+
 /// Presses in any order, in windows of any size, while things come and go. Three rules hold always.
 /// Enter never asks when the keys were for something else and came to the field or to **Ask** by
-/// themselves, or by a Tab that was for something else. Enter never agrees to a notice before it was
-/// there for half a second. And Enter where the person can ask does so, or the window says something
-/// new.
+/// themselves, or by a Tab that was for something else. Enter never agrees to a notice, and never sends
+/// a label, before it was there for half a second. And Enter where the person can ask does so, or the
+/// window says something new.
 #[test]
 fn any_presses_in_any_window_ask_only_what_was_meant() {
     let seeds = std::env::var("KOKORO_SEEDS").map_or(200, |seeds| seeds.parse().unwrap());
-    let (mut asked, mut fell, mut said, mut early) = (0, 0, 0, 0);
+    let (mut asked, mut fell, mut said, mut early, mut quick) = (0, 0, 0, 0, 0);
     for seed in 0_u64..seeds {
         let mut dice = Dice(seed);
         let mut rig = Rig::with(vec![vec![text(&"Two. ".repeat(60)), END]; 20]);
@@ -1528,7 +1938,11 @@ fn any_presses_in_any_window_ask_only_what_was_meant() {
         let mut can_ask = true;
         // What the last picture showed, and since when its notice was there.
         let mut drawn = rig.window.version();
-        let mut read = (rig.window.face().notice.clone(), rig.clock);
+        let notice_of = |rig: &Rig| (rig.window.face().notice.clone(), rig.scene.id(NOTICE));
+        let mut read = (notice_of(&rig), rig.clock);
+        // What told of the labels in it, and since when each of them could be read.
+        let mut told = told_in(&rig);
+        let mut labels = (labels_of(&rig), rig.window.labels(), rig.clock);
         // Whether **Ask** was a button in it, and since when.
         let mut button = (true, rig.clock);
         let mut menu = false;
@@ -1604,6 +2018,9 @@ fn any_presses_in_any_window_ask_only_what_was_meant() {
                     // read it.
                     let seen = rig.window.version() == drawn;
                     let long = rig.clock - read.1 >= Duration::from_millis(500);
+                    let half = Duration::from_millis(500);
+                    let none = rig.window.face().labels.is_empty();
+                    let labels_long = none || told.is_some() && rig.clock - labels.2 >= half;
                     // Until then a press can be for Stop.
                     let soon = rig.clock - button.1 < Duration::from_millis(500);
                     let soon = soon && focus == rig.scene.id(ASK);
@@ -1627,9 +2044,14 @@ fn any_presses_in_any_window_ask_only_what_was_meant() {
                         assert!(!begins, "{seed}: {log:?}");
                         early += 1;
                     }
+                    if seen && !ran && !labels_long {
+                        assert!(!begins, "{seed}: {log:?}");
+                        quick += 1;
+                    }
+                    let read_all = labels_long && (long || !agrees);
                     if soon {
                         assert!(!begins && face.notice == notice, "{seed}: {log:?}");
-                    } else if may && !ran && !in_menu && seen && (long || !agrees) {
+                    } else if may && !ran && !in_menu && seen && read_all {
                         assert!(begins || face.notice != notice, "{seed}: {log:?}");
                         said += usize::from(!begins);
                         if !begins && dice.below(2) == 0 {
@@ -1703,10 +2125,20 @@ fn any_presses_in_any_window_ask_only_what_was_meant() {
             if !matches!(act, 8 | 9) || dice.below(2) == 0 {
                 rig.draw();
                 drawn = rig.window.version();
-                let now = rig.window.face().notice.clone();
+                let now = notice_of(&rig);
                 if now != read.0 {
                     read = (now, rig.clock);
                 }
+                let now = told_in(&rig);
+                let texts = labels_of(&rig);
+                let new = texts.iter().any(|label| !labels.0.contains(label));
+                // They can also have changed and come back before this picture.
+                let since = match now == told && !new && labels.1 == rig.window.labels() {
+                    true => labels.2,
+                    false => rig.clock,
+                };
+                labels = (texts, rig.window.labels(), since);
+                told = now;
                 let asks = !rig.window.face().runs && !rig.there(TOO_SMALL) && rig.there(ASK);
                 if asks != button.0 {
                     button = (asks, rig.clock);
@@ -1725,7 +2157,7 @@ fn any_presses_in_any_window_ask_only_what_was_meant() {
             }
         }
     }
-    let met = [asked, fell, said, early];
+    let met = [asked, fell, said, early, quick];
     assert!(met.iter().all(|met| *met as u64 > seeds / 10), "{met:?}");
 }
 
@@ -1886,7 +2318,7 @@ fn clicks_then_the_conversation(key: u64) -> Rig {
     lay_out(&mut rig, ((320, 330), (13, 13, 4)));
     rig.click(key);
     rig.run();
-    rig.click(TALK);
+    rig.click_beside_a_text();
     assert_eq!(rig.focus(), TALK);
     lay_out(&mut rig, ((640, 900), (13, 13, 4)));
     rig
@@ -2016,19 +2448,19 @@ const WAYS: [Way; 29] = [
         },
     ),
     (
-        "Read again by a click, then a text in the conversation",
+        "Read again by a click, then one in the conversation",
         || clicks_then_the_conversation(READ),
     ),
-    ("Show by a click, then a text in the conversation", || {
+    ("Show by a click, then one in the conversation", || {
         clicks_then_the_conversation(SHOW)
     }),
-    ("Stop by a click, then a text in the conversation", || {
+    ("Stop by a click, then one in the conversation", || {
         let mut rig = after_an_answer();
         lay_out(&mut rig, ((320, 330), (13, 13, 4)));
         rig.key(RETURN);
         rig.takes();
         rig.click(STOP);
-        rig.click(TALK);
+        rig.click_beside_a_text();
         assert_eq!(rig.focus(), TALK);
         lay_out(&mut rig, ((640, 900), (13, 13, 4)));
         rig
@@ -2227,6 +2659,113 @@ fn enter_asks_nothing_where_the_person_has_not_put_the_keys() {
         assert!(rig.asked() <= asked + 1, "{what}");
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Each text in the window, where a press goes to it, with what it says.
+fn texts_in_view(rig: &mut Rig) -> Vec<(u64, String, (i32, i32))> {
+    let texts = nodes(rig).into_iter().filter(|n| n.role == Role::Text);
+    let texts = texts.filter_map(|n| {
+        let at = n.bounds.filter(|its| its.w > 0 && its.h > 0)?;
+        let says = n.value.unwrap_or(n.label);
+        Some((n.id, says, (at.x as i32 + 1, (at.y + at.h / 2) as i32)))
+    });
+    texts.collect()
+}
+
+/// A click on a text takes the keys there, as the person can copy it. What the page says of Escape and
+/// Tab stays true, also where the conversation has no bar and so takes no key itself.
+#[test]
+fn escape_stops_after_a_click_on_any_text() {
+    let mut clicked = String::new();
+    let looks: [(&str, Change); 7] = [
+        ("as it opens", |_| {}),
+        ("a notice", |rig| rig.click(READ)),
+        ("all of Show", |rig| {
+            rig.resize(700, 2000);
+            rig.click(SHOW);
+        }),
+        ("Show without a label", |rig| {
+            rig.resize(700, 2000);
+            rig.click(LABELS + 1);
+            rig.click(LABELS);
+            rig.click(SHOW);
+        }),
+        ("the labels counted", |rig| {
+            lay_out(rig, ((160, 900), (18, 10, 2)))
+        }),
+        ("a small window", |rig| rig.resize(320, 180)),
+        ("large letters", |rig| {
+            lay_out(rig, ((230, 700), (24, 24, 8)))
+        }),
+    ];
+    for (what, look) in looks {
+        for answers in [false, true] {
+            let mut at = 0;
+            loop {
+                let mut rig = Rig::with(vec![vec![text("Two."), END]; 2]);
+                let job = rig.ask_only("Which?");
+                if answers {
+                    rig.hears(job.ticket(), text("Three."));
+                }
+                look(&mut rig);
+                assert!(rig.window.face().runs, "{what}");
+                let Some((id, says, point)) = texts_in_view(&mut rig).get(at).cloned() else {
+                    break;
+                };
+                at += 1;
+                rig.after(500);
+                rig.mouse(point, true);
+                rig.mouse(point, false);
+                rig.draw();
+                if nodes(&mut rig).iter().any(|n| n.id == id && n.focused) {
+                    clicked += &format!("{says}\n");
+                }
+                rig.key(ESCAPE);
+                assert!(!rig.window.face().runs, "{what}: {says}");
+                rig.key(TAB);
+                let on = nodes(&mut rig).into_iter().find(|n| n.focused);
+                assert_ne!(on.expect("nothing has the focus").id, id, "{what}: {says}");
+            }
+        }
+    }
+    let all = [
+        "You",
+        "Which?",
+        "Kokoro",
+        "Three.",
+        "Waiting for the model",
+        "Kokoro is answering.",
+        "can be read again when",
+        "things go along.",
+        "to mac",
+        "Another window can be added",
+        "This goes along with your question:",
+        "Print Shop",
+        "Nothing of your windows goes along.",
+        "So do these rules",
+        "You are Kokoro",
+    ];
+    for says in all {
+        assert!(clicked.contains(says), "no click on {says}");
+    }
+}
+
+/// Who clicks a text of the conversation wants to copy it. The keys stay there, also when the
+/// conversation has room, so Return asks nothing.
+#[test]
+fn a_text_of_the_conversation_keeps_the_keys() {
+    let mut rig = after_an_answer();
+    lay_out(&mut rig, ((320, 330), (13, 13, 4)));
+    rig.click(TALK);
+    let answer = rig.scene.id(TEXTS + 1);
+    assert_eq!(rig.scene.focused(), answer);
+    lay_out(&mut rig, ((640, 900), (13, 13, 4)));
+    assert_eq!(rig.scene.focused(), answer);
+    for _ in 0..3 {
+        rig.after(5000);
+        rig.key(RETURN);
+        assert!(!rig.window.face().runs);
+    }
 }
 
 /// The person sees Stop and goes there by Tab, but by the time of the press it is Ask.
@@ -2527,9 +3066,7 @@ fn what_no_longer_goes_along_is_said_in_words() {
     assert!(!goes[0] && goes[2], "{goes:?}");
     let shown = face.turns[0].answer.text.len();
     assert!(shown <= 256 * 1024 && shown > 255 * 1024);
-    // To the beginning.
-    let at = rig.middle(TALK);
-    rig.scene.wheel(at.0, at.1, -1_000_000).unwrap();
+    rig.scroll_to_top(TALK);
     assert!(rig.sees("This part no longer goes along:"));
     assert!(rig.sees("First"));
 }
@@ -2543,8 +3080,7 @@ fn an_answer_stays_in_view_and_the_buttons_too() {
     }
     assert!(rig.sees("line 199") && !rig.sees("line 100"));
     all_in_view(&mut rig);
-    let at = rig.middle(TALK);
-    rig.scene.wheel(at.0, at.1, -1_000).unwrap();
+    rig.scroll_to_top(TALK);
     rig.hears(job.ticket(), text("line 200\n"));
     assert!(rig.sees("line 0") && !rig.sees("line 200"));
     all_in_view(&mut rig);
@@ -2879,20 +3415,36 @@ fn ask_is_the_only_act_that_sends() {
     assert!(window[act..].contains("work: Work::Ask {"));
     // One thread, for one job after the other.
     assert_eq!((count("Background::pieces("), count("thread::")), (1, 0));
+    // The Kokoro of `kokoro-check` sends what it shows too, and only that one.
+    let lines: Vec<_> = main.lines().collect();
+    let checks = |line: &&[&str]| line[1].contains("guest_check");
+    let found = lines.windows(2).filter(checks);
+    let found: Vec<_> = found.map(|line| line[0].trim()).collect();
+    let [module, others @ ..] = &found[..] else {
+        panic!("no guest_check")
+    };
+    assert_eq!(*module, "#[cfg(any(test, feature = \"guest-check\"))]");
+    assert!(others.len() >= 3);
+    assert!(
+        others
+            .iter()
+            .all(|cfg| *cfg == "#[cfg(feature = \"guest-check\")]")
+    );
 }
 
-/// The desktop ends a program that asks for the windows and may not. When it lets Kokoro ask, only
-/// `MAY_LOOK` changes, and this.
+/// The desktop answers, and Kokoro makes no answer of its own.
 #[test]
-fn nobody_asks_for_the_windows_yet() {
+fn only_the_desktop_says_what_the_windows_are() {
     let main = code(MAIN);
-    assert!(main.contains("const MAY_LOOK: bool = false;"));
-    for act in ["Act::ListWindows(ticket)", "Act::Read(ticket, _)"] {
-        let denied = main.find(&format!("{act} if !MAY_LOOK")).unwrap();
-        assert!(denied < main.find("reader.windows(").unwrap());
-        assert!(denied < main.find("reader.read(").unwrap());
+    for act in [
+        "Act::ListWindows(ticket) => reader.windows(move |rows| window.windows(ticket, rows)),",
+        "Act::Read(ticket, row) => reader.read(&row, move |inside| window.read(ticket, inside)),",
+    ] {
+        assert_eq!(main.matches(act).count(), 1, "{act}");
     }
-    assert_eq!(main.matches("ReadError::Denied").count(), 2);
+    assert!(!main.contains("ReadError") && !main.contains("Err("));
+    let all = SOURCES.map(code).concat();
+    assert_eq!(all.matches("reader.").count(), 2);
 }
 
 /// The log, a panic and a `Debug` output are for others than the person.
@@ -2927,4 +3479,560 @@ fn the_manifest_is_right() {
         ("org.sumi.kokoro", "Kokoro", "bin/kokoro")
     );
     assert!(manifest.lifecycle.single_instance);
+}
+
+/// `kokoro-check` reads this in a guest, after the title of the window. It looks for the model, the title
+/// of the terminal and `cannot`, in this order.
+#[test]
+fn what_is_shown_is_told_in_one_line() {
+    let mut desk = Desk::new();
+    let title = |folder: &str| format!("Suzuri — {folder}");
+    desk.rows = Ok(vec![row(3, "Suzuri", &title("~"))]);
+    desk.set(3, Ok(Inside::new()));
+    let mut rig = Rig::new(desk);
+    assert_eq!(rig.window.shown(), " | ");
+    let mut comes = |change: fn(&mut Desk)| {
+        change(&mut rig.desk);
+        rig.window.event(&Event::DidBecomeActive);
+        rig.run();
+        rig.window.shown()
+    };
+    let label = |folder| {
+        format!(
+            "mac on another computer (My Mac) | Suzuri – {}, nothing selected × | ",
+            title(folder)
+        )
+    };
+    assert_eq!(comes(|_| ()), label("~"));
+    let moved = comes(|desk| desk.rows()[0].title = "Suzuri — /tmp".into());
+    assert_eq!(moved, label("/tmp"));
+    // The words stand beside the labels, or in their place.
+    let refused = comes(|desk| desk.rows = Err(ReadError::NotNow));
+    assert!(
+        refused.ends_with("Kokoro cannot look at the windows now."),
+        "{refused}"
+    );
+    let looked = ["ListWindows", "Read", "ListWindows", "Read", "ListWindows"];
+    assert_eq!(rig.looked, looked);
+}
+
+const NOT_NOW: &str = "Kokoro cannot look at the windows now.";
+const LIST: &str = "ListWindows";
+
+/// So much time goes by, and the loop comes round once. It says when it wants to come back.
+fn waits(rig: &mut Rig, ms: u64) -> Option<Duration> {
+    rig.now += Duration::from_millis(ms);
+    let again = rig.window.turn(rig.now);
+    rig.run();
+    again
+}
+
+/// Kokoro came to the front, and this is why there is no list.
+fn comes(why: ReadError) -> Rig {
+    let mut desk = Desk::new();
+    desk.rows = Err(why);
+    let mut rig = Rig::new(desk);
+    rig.window.event(&Event::DidBecomeActive);
+    // The clock starts with the first turn after the answer.
+    rig.run();
+    rig
+}
+
+/// `windowd` can be slow, and then there is no list just now. So Kokoro asks once more after a second.
+#[test]
+fn a_list_that_is_refused_for_now_is_asked_for_once_more() {
+    // The words are there at once. The loop is told when to come back.
+    let mut rig = comes(ReadError::NotNow);
+    assert!(rig.sees(NOT_NOW));
+    assert_eq!(waits(&mut rig, 400), Some(Duration::from_millis(600)));
+    assert_eq!(rig.looked, [LIST]);
+    // Now there is a list, and the words go.
+    rig.desk.rows = Desk::new().rows;
+    waits(&mut rig, 600);
+    assert!(!rig.sees(NOT_NOW));
+    assert_eq!(rig.looked[..3], [LIST, LIST, "Read"]);
+    let all = rig.looked.len();
+    assert_eq!(waits(&mut rig, 5000), None);
+    assert_eq!(rig.looked.len(), all);
+
+    // It is refused again: the words stay, and nothing more is asked until the next time in front.
+    let mut rig = comes(ReadError::NotNow);
+    for _ in 0..9 {
+        waits(&mut rig, 1000);
+    }
+    assert!(rig.sees(NOT_NOW));
+    assert_eq!(rig.looked, [LIST; 2]);
+    rig.window.again();
+    rig.run();
+    assert_eq!(waits(&mut rig, 5000), None);
+    assert_eq!(rig.looked, [LIST; 3]);
+    rig.window.event(&Event::DidBecomeActive);
+    rig.run();
+    waits(&mut rig, 1000);
+    assert_eq!(rig.looked, [LIST; 5]);
+
+    // Another reason does not change in a second.
+    for why in [ReadError::Denied, ReadError::Busy, ReadError::NoAnswer] {
+        let mut rig = comes(why);
+        assert_eq!(waits(&mut rig, 5000), None);
+        assert_eq!(rig.looked, [LIST], "{why:?}");
+    }
+
+    // Not from behind another window.
+    let mut rig = comes(ReadError::NotNow);
+    rig.window.event(&Event::DidResignActive);
+    assert_eq!(waits(&mut rig, 5000), None);
+    assert_eq!(rig.looked, [LIST]);
+
+    // Enter has looked before the second is over, and there is a list again.
+    let mut rig = comes(ReadError::NotNow);
+    rig.desk.rows = Desk::new().rows;
+    rig.ask("Which?");
+    let all = rig.looked.len();
+    assert_eq!(waits(&mut rig, 5000), None);
+    assert_eq!(rig.looked.len(), all);
+
+    // After Enter the notice says that nothing was sent. That is for the person to read.
+    let mut rig = comes(ReadError::NotNow);
+    rig.ask("Which?");
+    let sent = rig.window.shown();
+    assert!(sent.contains(NOT_NOW), "{sent}");
+    assert_eq!(waits(&mut rig, 5000), None);
+    assert_eq!(rig.looked, [LIST; 2]);
+    assert_eq!(rig.window.shown(), sent);
+}
+
+/// The second begins with the last answer.
+#[test]
+fn the_time_until_the_second_look_begins_anew() {
+    // There is a list before it is over. Later in the same time in front there is none again.
+    let mut rig = comes(ReadError::NotNow);
+    let rows = std::mem::replace(&mut rig.desk.rows, Desk::new().rows);
+    waits(&mut rig, 500);
+    rig.window.again();
+    rig.run();
+    assert!(!rig.sees(NOT_NOW));
+    assert_eq!(waits(&mut rig, 5000), None);
+    rig.desk.rows = rows;
+    rig.window.again();
+    rig.run();
+    let all = rig.looked.len();
+    assert_eq!(waits(&mut rig, 400), Some(Duration::from_millis(600)));
+    assert_eq!(rig.looked.len(), all);
+    waits(&mut rig, 600);
+    assert_eq!(rig.looked.len(), all + 1);
+    assert_eq!(waits(&mut rig, 5000), None);
+    assert_eq!(rig.looked.len(), all + 1);
+
+    // The person was faster, and there is none.
+    let mut rig = comes(ReadError::NotNow);
+    waits(&mut rig, 900);
+    rig.window.again();
+    rig.run();
+    assert_eq!(waits(&mut rig, 900), Some(Duration::from_millis(100)));
+    assert_eq!(rig.looked, [LIST; 2]);
+
+    // Behind another window and in front again, all within the first second.
+    let mut rig = comes(ReadError::NotNow);
+    waits(&mut rig, 300);
+    rig.window.event(&Event::DidResignActive);
+    assert_eq!(waits(&mut rig, 300), None);
+    rig.window.event(&Event::DidBecomeActive);
+    rig.run();
+    assert_eq!(waits(&mut rig, 900), Some(Duration::from_millis(100)));
+    assert_eq!(rig.looked, [LIST; 2]);
+    waits(&mut rig, 100);
+    assert_eq!(rig.looked, [LIST; 3]);
+    assert_eq!(waits(&mut rig, 5000), None);
+    assert_eq!(rig.looked, [LIST; 3]);
+}
+
+/// The model service can take longer than the second.
+#[test]
+fn the_second_look_waits_for_the_end_of_the_first() {
+    let mut desk = Desk::new();
+    desk.rows = Err(ReadError::NotNow);
+    let mut rig = Rig::new(desk);
+    rig.window.event(&Event::DidBecomeActive);
+    // The list is refused, and nobody has asked for the models yet.
+    while rig.look() {}
+    rig.draw();
+    for _ in 0..3 {
+        rig.now += Duration::from_secs(1);
+        rig.draw();
+        assert!(rig.looks.borrow().is_empty());
+    }
+    assert_eq!(rig.looked, [LIST]);
+    // The models come, and in the same turn the second look is due.
+    rig.run();
+    assert_eq!(rig.looks.borrow().len(), 1);
+    rig.run();
+    assert_eq!(rig.looked, [LIST; 2]);
+    assert_eq!(waits(&mut rig, 5000), None);
+    assert_eq!(rig.looked, [LIST; 2]);
+}
+
+/// What came of a question is not taken away by a look that the person did not ask for.
+#[test]
+fn no_second_look_takes_away_what_came_of_a_question() {
+    let stays = |rig: &mut Rig, said: &str| {
+        let shown = rig.window.shown();
+        assert!(shown.contains(said) && shown.contains(NOT_NOW), "{shown}");
+        let all = rig.looked.len();
+        assert_eq!(waits(rig, 5000), None);
+        assert_eq!((rig.window.shown(), rig.looked.len()), (shown, all));
+    };
+    // The question went, and there is no such model any more. The look after that has no list.
+    for (why, said) in [
+        (Error::UnknownModel("mac".into()), "mac"),
+        (Error::NoModel, "model"),
+    ] {
+        let mut rig = Rig::opened();
+        let before = rig.window.shown();
+        assert!(!before.contains(NOT_NOW));
+        let ticket = rig.ask_only("Which?").ticket();
+        rig.desk.rows = Err(ReadError::NotNow);
+        rig.hears(ticket, Err(why));
+        rig.window.done(ticket);
+        rig.run();
+        let notice = rig.window.face().notice.clone();
+        // More is there than the words about the list.
+        let own = notice.replace(NOT_NOW, "");
+        assert!(own.contains(said), "{notice}");
+        stays(&mut rig, own.trim());
+    }
+    // Stop, before the comparison was over.
+    let compares = || {
+        let mut rig = Rig::opened();
+        rig.types("Which?");
+        rig.key(RETURN);
+        rig.desk.rows = Err(ReadError::NotNow);
+        rig
+    };
+    let mut rig = compares();
+    rig.window.stop();
+    rig.run();
+    stays(&mut rig, "Nothing was sent.");
+    // Kokoro was behind another window and is in front again, before it was over.
+    let mut rig = compares();
+    rig.window.event(&Event::DidBecomeActive);
+    rig.run();
+    stays(&mut rig, crate::state::AGAIN);
+}
+
+const HIDDEN: &str = "Kokoro cannot see Print Shop – Orders now, so only its name goes along. Choose \
+                      Read again to try once more.";
+const READS: &str = "Read";
+
+/// Kokoro came to the front and has the list, but the window before it could not be read just then.
+fn comes_without_the_window(answers: Vec<sumi_ai::Result<Piece>>) -> Rig {
+    let mut desk = Desk::new().answers(answers);
+    desk.set(1, Err(ReadError::NotNow));
+    let mut rig = Rig::new(desk);
+    rig.window.event(&Event::DidBecomeActive);
+    rig.run();
+    assert_eq!(&*rig.window.face().notice, HIDDEN);
+    assert_eq!(first_label(&rig), "Print Shop – Orders, only its name ×");
+    assert_eq!(rig.looked, [LIST, READS]);
+    rig
+}
+
+fn first_label(rig: &Rig) -> String {
+    rig.window.face().labels[0].text.clone()
+}
+
+/// The window can be read from now on.
+fn in_view(rig: &mut Rig) {
+    rig.desk.set(1, Ok(Inside::orders(&[1042, 1043])));
+}
+
+fn is_read(rig: &Rig) {
+    assert_eq!(&*rig.window.face().notice, "");
+    assert_eq!(first_label(rig), "Print Shop – Orders, 2 selected ×");
+}
+
+/// Nothing more is looked at by itself, and what is shown stays.
+fn rests(rig: &mut Rig) {
+    let (shown, all) = (rig.window.shown(), rig.looked.len());
+    for _ in 0..5 {
+        assert_eq!(waits(rig, 1000), None);
+    }
+    assert_eq!((rig.window.shown(), rig.looked.len()), (shown, all));
+}
+
+/// `windowd` can also be slow between the list and the window.
+#[test]
+fn a_window_that_is_refused_for_now_is_read_once_more() {
+    let mut rig = comes_without_the_window(vec![]);
+    in_view(&mut rig);
+    assert_eq!(waits(&mut rig, 400), Some(Duration::from_millis(600)));
+    assert_eq!(rig.looked.len(), 2);
+    waits(&mut rig, 600);
+    is_read(&rig);
+    assert_eq!(rig.looked, [LIST, READS, LIST, READS]);
+    rests(&mut rig);
+
+    // It is out of view, or `windowd` is slow twice: the words stay until the next time in front.
+    let mut rig = comes_without_the_window(vec![]);
+    waits(&mut rig, 1000);
+    assert_eq!(&*rig.window.face().notice, HIDDEN);
+    assert_eq!(rig.looked.len(), 4);
+    rests(&mut rig);
+    rig.window.again();
+    rig.run();
+    assert_eq!(rig.looked.len(), 6);
+    rests(&mut rig);
+    rig.window.event(&Event::DidBecomeActive);
+    rig.run();
+    waits(&mut rig, 1000);
+    assert_eq!(rig.looked.len(), 10);
+    rests(&mut rig);
+
+    // Not from behind another window.
+    let mut rig = comes_without_the_window(vec![]);
+    rig.window.event(&Event::DidResignActive);
+    rests(&mut rig);
+
+    // Another reason does not change in a second.
+    for why in [
+        ReadError::Denied,
+        ReadError::NotDescribed,
+        ReadError::NoAnswer,
+        ReadError::Bad,
+        ReadError::Busy,
+    ] {
+        let mut rig = Rig::opened();
+        rig.desk.set(1, Err(why));
+        rig.window.event(&Event::DidBecomeActive);
+        rig.run();
+        rests(&mut rig);
+    }
+
+    // A window that the person adds is read once more too.
+    let mut rig = Rig::opened();
+    let inside = rig.desk.inside[1].1.clone();
+    rig.desk.set(2, Err(ReadError::NotNow));
+    rig.window.tick(2).unwrap().set(true);
+    waits(&mut rig, 0);
+    assert!(rig.window.face().notice.contains("cannot see Edit"));
+    rig.desk.set(2, inside);
+    waits(&mut rig, 0);
+    waits(&mut rig, 1000);
+    assert_eq!(&*rig.window.face().notice, "");
+    let label = rig.window.face().labels[1].text.clone();
+    assert_eq!(label, "Edit – notes.txt, text selected ×");
+    rests(&mut rig);
+
+    // What was new in the look before is still said.
+    let mut rig = Rig::opened();
+    rig.desk.set(2, Err(ReadError::NotNow));
+    rig.desk.rows().truncate(2);
+    rig.window.tick(2).unwrap().set(true);
+    waits(&mut rig, 0);
+    in_view(&mut rig);
+    rig.desk.set(2, Ok(Inside::text("a line")));
+    waits(&mut rig, 0);
+    waits(&mut rig, 1000);
+    assert_eq!(rig.looked.len(), 8);
+    let notice = rig.window.face().notice.clone();
+    assert_eq!(&*notice, "The other windows have changed.");
+}
+
+/// So it was in a guest: no list at first, and in the look after that the window could not be read.
+#[test]
+fn the_list_and_the_window_each_have_one_more_look() {
+    let slow = |rig: &mut Rig, list: bool, window: bool| {
+        rig.desk.rows = if list {
+            Err(ReadError::NotNow)
+        } else {
+            Desk::new().rows
+        };
+        in_view(rig);
+        if window {
+            rig.desk.set(1, Err(ReadError::NotNow));
+        }
+    };
+    let mut rig = comes(ReadError::NotNow);
+    slow(&mut rig, false, true);
+    waits(&mut rig, 1000);
+    assert_eq!(&*rig.window.face().notice, HIDDEN);
+    slow(&mut rig, false, false);
+    assert_eq!(waits(&mut rig, 400), Some(Duration::from_millis(600)));
+    waits(&mut rig, 600);
+    is_read(&rig);
+    assert_eq!(rig.looked, [LIST, LIST, READS, LIST, READS]);
+    rests(&mut rig);
+
+    // Each only once, in whatever order, so there are three looks at most.
+    for order in [
+        [true, false, true],
+        [true, false, false],
+        [false, true, false],
+        [false, true, true],
+    ] {
+        let mut rig = Rig::new(Desk::new());
+        for (n, list) in order.into_iter().enumerate() {
+            slow(&mut rig, list, true);
+            if n == 0 {
+                rig.window.event(&Event::DidBecomeActive);
+                rig.run();
+            } else {
+                waits(&mut rig, 0);
+                waits(&mut rig, 1000);
+            }
+            let lists = rig.looked.iter().filter(|act| *act == LIST).count();
+            assert_eq!(lists, n + 1, "{order:?}");
+        }
+        rests(&mut rig);
+    }
+}
+
+/// What the person does within the second counts, and not the look that was still to come.
+#[test]
+fn the_person_can_be_faster_than_the_second_look_at_a_window() {
+    // They ask, and the window can be read by now. That is new, so nothing goes, and the notice stays.
+    let mut rig = comes_without_the_window(vec![text("Two."), END]);
+    waits(&mut rig, 300);
+    in_view(&mut rig);
+    rig.ask("Which?");
+    let notice = rig.window.face().notice.clone();
+    assert!(notice.contains(crate::state::AGAIN), "{notice}");
+    assert_eq!(first_label(&rig), "Print Shop – Orders, 2 selected ×");
+    assert_eq!(rig.asked(), 0);
+    rests(&mut rig);
+
+    // They ask, and it still cannot be read. Its name goes, as it is shown, and nothing changes behind
+    // the answer.
+    let mut rig = comes_without_the_window(vec![text("Two."), END]);
+    waits(&mut rig, 300);
+    rig.ask("Which?");
+    assert_eq!(rig.asked(), 1);
+    in_view(&mut rig);
+    rests(&mut rig);
+
+    // They ask, and now there is no list. That nothing was sent is for them to read.
+    for (list, inside) in [
+        (Err(ReadError::NotNow), Ok(Inside::new())),
+        (Desk::new().rows, Err(ReadError::Busy)),
+    ] {
+        let mut rig = comes_without_the_window(vec![]);
+        waits(&mut rig, 300);
+        rig.desk.rows = list;
+        rig.desk.set(1, inside);
+        rig.ask("Which?");
+        let notice = rig.window.face().notice.clone();
+        assert!(notice.contains("Nothing was sent."), "{notice}");
+        rests(&mut rig);
+    }
+
+    // They choose **Read again**. The second begins with that answer.
+    let mut rig = comes_without_the_window(vec![]);
+    waits(&mut rig, 900);
+    rig.window.again();
+    rig.run();
+    assert_eq!(waits(&mut rig, 900), Some(Duration::from_millis(100)));
+    assert_eq!(rig.looked.len(), 4);
+    waits(&mut rig, 100);
+    assert_eq!(rig.looked.len(), 6);
+    rests(&mut rig);
+
+    // They take the label away. Then there is nothing to read, and it does not come back.
+    let mut rig = comes_without_the_window(vec![]);
+    waits(&mut rig, 300);
+    let part = rig.window.face().labels[0].part;
+    rig.window.remove(part);
+    rig.draw();
+    in_view(&mut rig);
+    rests(&mut rig);
+    assert_eq!(rig.looked.len(), 2);
+    assert_eq!(rig.labels(), ["2 window names ×"]);
+
+    // What is left never says what is in it, so another look brings nothing.
+    let mut rig = Rig::opened();
+    rig.window.tick(3).unwrap().set(true);
+    waits(&mut rig, 0);
+    rig.desk.set(1, Err(ReadError::NotNow));
+    rig.window.again();
+    rig.run();
+    assert_eq!(first_label(&rig), "Print Shop – Orders, only its name ×");
+    let part = rig.window.face().labels[0].part;
+    rig.window.remove(part);
+    rig.draw();
+    assert_eq!(first_label(&rig), "Suzuri – ~, only its name ×");
+    rests(&mut rig);
+}
+
+/// The person saw "only its name", and then more goes along without anything that they did.
+#[test]
+fn a_label_that_changes_by_itself_needs_its_time() {
+    for (press, presses) in PRESSES {
+        let mut rig = comes_without_the_window(vec![text("Two."), END]);
+        rig.types("Which?");
+        rig.after(3000);
+        rig.draw();
+        in_view(&mut rig);
+        waits(&mut rig, 1000);
+        is_read(&rig);
+        for ms in [0, 1, 498] {
+            rig.after(ms);
+            presses(&mut rig);
+            assert!(!rig.window.face().runs, "{press} {ms}");
+            rig.draw();
+        }
+        rig.after(1);
+        presses(&mut rig);
+        assert!(rig.window.face().runs, "{press}");
+    }
+}
+
+/// As with the list: this is for the person to read.
+#[test]
+fn no_second_look_at_a_window_takes_away_what_came_of_a_question() {
+    let mut rig = Rig::opened();
+    let ticket = rig.ask_only("Which?").ticket();
+    rig.desk.set(1, Err(ReadError::NotNow));
+    rig.hears(ticket, Err(Error::UnknownModel("mac".into())));
+    rig.window.done(ticket);
+    rig.run();
+    let shown = rig.window.shown();
+    assert!(
+        shown.contains("no model") && shown.contains(HIDDEN),
+        "{shown}"
+    );
+    rests(&mut rig);
+
+    // Called off before the comparison was over.
+    let ends: [Change; 2] = [
+        |rig| rig.window.stop(),
+        |rig| rig.window.event(&Event::DidBecomeActive),
+    ];
+    for end in ends {
+        let mut rig = Rig::opened();
+        rig.types("Which?");
+        rig.key(RETURN);
+        rig.desk.set(1, Err(ReadError::NotNow));
+        end(&mut rig);
+        rig.run();
+        let shown = rig.window.shown();
+        assert!(shown.contains(HIDDEN), "{shown}");
+        rests(&mut rig);
+    }
+}
+
+/// A new place has to be read too, and it stays through the second look.
+#[test]
+fn the_second_look_keeps_the_news_of_another_model() {
+    let mut rig = Rig::opened();
+    let models = rig.desk.models.as_mut().unwrap();
+    models.models[0] = sumi_ai::fake::another_server(&models.models[0]);
+    let rows = std::mem::replace(&mut rig.desk.rows, Err(ReadError::NotNow));
+    rig.window.event(&Event::DidBecomeActive);
+    rig.run();
+    let news = "The model may have changed or moved.";
+    let shown = rig.window.shown();
+    assert!(shown.contains(news) && shown.contains(NOT_NOW), "{shown}");
+    rig.desk.rows = rows;
+    waits(&mut rig, 1000);
+    let shown = rig.window.shown();
+    assert!(shown.contains(news) && !shown.contains(NOT_NOW), "{shown}");
 }

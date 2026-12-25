@@ -161,7 +161,7 @@ From the [frameworks design](../../docs/superpowers/specs/2026-12-20-sumi-framew
   Actions that a person approves come in a later round of the
   [assistant design](../../docs/superpowers/specs/2026-12-23-assistant-design.md) §4.6.
 - **Who uses it.** The command `ask` (`user-std/tools`), and Kokoro, the assistant with a window
-  (`user-std/kokoro`). Kokoro is in no image yet.
+  (`user-std/kokoro`). Kokoro is in the image of the desktop.
 - **Layer.** Application.
 - **Dependencies.** `sumi-abi`, `sumi-proto` and `sumi-exchange`, and on Sumi `sumi-rt`. None is a
   framework or depends on one, and none depends on Kami. `sumi-exchange` has the description of a window

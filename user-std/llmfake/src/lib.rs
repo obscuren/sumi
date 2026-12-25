@@ -20,10 +20,23 @@
 //! A question of more than [`BODY_MAX`] bytes is refused before it has been read, and the
 //! connection closed with the rest of it unread, as servers do that protect themselves.
 //!
+//! Kokoro puts what it read from windows before the words of the person. Those words follow the
+//! first line that is exactly `From the user:`, and only they are looked at. Without such a line,
+//! as from `ask`, it is all of what the user said.
+//!
+//! With `--keep DIR` it writes each question into a file of its own, `DIR/1`, `DIR/2` and so on,
+//! whole, before it answers. It never replaces a file. A question that it cannot keep is refused.
+//! The Kokoro of `cargo xtask kokoro-check` also sends what its window shows, one line after `Kokoro
+//! shows: `. That is no question of anybody. It goes to the end of `DIR/shown`, and has no number. The log
+//! counts how often Kokoro could not see a window just then.
+//!
 //! It logs no text of a question: its lines are awaited, and none may come from what was asked.
 
+use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -44,10 +57,93 @@ const BEAT: Duration = Duration::from_millis(100);
 /// Between two parts of a letter, so that the client reads them one by one.
 const CUT: Duration = Duration::from_millis(50);
 
-/// Serves one connection, and closes it. What to log.
-pub fn serve(mut client: TcpStream) -> String {
+/// The words that Kokoro puts above what the person said. What it read from windows is before it.
+const USER: &str = "From the user:";
+/// Before what the Kokoro of `cargo xtask kokoro-check` shows, in a message of this one line.
+const SHOWS: &str = "Kokoro shows: ";
+/// In the notice of Kokoro if a window could not be read for now, and if there is no list for now.
+const UNSEEN: &str = " now, so only its name goes along.";
+const NO_LIST: &str = "Kokoro cannot look at the windows now.";
+
+/// The folder where each question is kept, for a check that looks at what was sent.
+pub struct Keep {
+    dir: PathBuf,
+    last: AtomicUsize,
+    /// How often Kokoro has shown that it could not see a window.
+    unseen: AtomicUsize,
+}
+impl Keep {
+    /// Keeps the questions in `dir`, and makes it if it is not there.
+    pub fn new(dir: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            last: AtomicUsize::new(0),
+            unseen: AtomicUsize::new(0),
+        })
+    }
+
+    /// Writes `messages` where they belong. What to log if they are no question.
+    fn keep(&self, messages: &[(String, String)]) -> io::Result<Option<String>> {
+        let Some(shown) = shown(messages) else {
+            return self.write(messages).map(|()| None);
+        };
+        let mut file = File::options()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("shown"))?;
+        file.write_all(format!("{shown}\n").as_bytes())?;
+        let mut line = "kept what Kokoro shows".to_string();
+        // Without a list the words about the window are those of the look before.
+        if shown.contains(UNSEEN) && !shown.contains(NO_LIST) {
+            let n = self.unseen.fetch_add(1, Ordering::Relaxed) + 1;
+            line += &format!("; windows it could not see so far: {n}");
+        }
+        Ok(Some(line))
+    }
+
+    /// Writes all of `messages` into the next file that is not there yet: `1`, then `2`, and so
+    /// on, each message after a line with its role.
+    fn write(&self, messages: &[(String, String)]) -> io::Result<()> {
+        let text: String = messages
+            .iter()
+            .map(|(role, text)| format!("{role}:\n{text}\n"))
+            .collect();
+        loop {
+            let n = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+            match File::create_new(self.dir.join(n.to_string())) {
+                Ok(mut file) => return file.write_all(text.as_bytes()),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// The folder that the program's arguments `args` name, if they do: `--keep DIR`, or nothing.
+pub fn kept_in(mut args: impl Iterator<Item = String>) -> Result<Option<PathBuf>, String> {
+    match (args.next().as_deref(), args.next(), args.next()) {
+        (None, ..) => Ok(None),
+        (Some("--keep"), Some(dir), None) => Ok(Some(dir.into())),
+        _ => Err("usage: llmfake [--keep DIR]".into()),
+    }
+}
+
+/// Serves one connection, and closes it. With `keep`, a question is in its file before the first
+/// word of the answer. What to log.
+pub fn serve(mut client: TcpStream, keep: Option<&Keep>) -> String {
     let line = match question(&mut client) {
-        Ok(Asked::Known(messages)) => return answer(&mut client, &messages),
+        Ok(Asked::Known(messages)) => match keep.map_or(Ok(None), |keep| keep.keep(&messages)) {
+            Ok(None) => return answer(&mut client, &messages),
+            Ok(Some(line)) => {
+                answer(&mut client, &messages);
+                return line;
+            }
+            Err(e) => {
+                let _ = refuse(&mut client, "500 Internal Server Error", "not kept");
+                format!("cannot keep a question: {e}")
+            }
+        },
         // Nothing more is read, not even to see the client leave.
         Ok(Asked::TooLong(bytes)) => {
             let _ = refuse(&mut client, "413 Payload Too Large", "too long");
@@ -139,10 +235,28 @@ fn messages(body: &[u8]) -> Option<Vec<(String, String)>> {
     Some(messages)
 }
 
-/// The last thing that the user said.
+/// What Kokoro says that it shows, if this is that and no question. A question of Kokoro is of more lines.
+fn shown(messages: &[(String, String)]) -> Option<&str> {
+    let [(role, text)] = messages else {
+        return None;
+    };
+    let shown = text.strip_prefix(SHOWS)?;
+    (role == "user" && !shown.contains('\n')).then_some(shown)
+}
+
+/// The last thing that the user said: what follows the first line [`USER`], and all of it without
+/// such a line.
 fn asked(messages: &[(String, String)]) -> Option<&str> {
     let mut of_user = messages.iter().filter(|(role, _)| role == "user");
-    of_user.next_back().map(|(_, text)| text.as_str())
+    let (_, turn) = of_user.next_back()?;
+    let mut rest = turn.as_str();
+    while let Some((line, after)) = rest.split_once('\n') {
+        if line == USER {
+            return Some(after);
+        }
+        rest = after;
+    }
+    Some(turn)
 }
 
 fn list(client: &mut TcpStream) -> io::Result<()> {

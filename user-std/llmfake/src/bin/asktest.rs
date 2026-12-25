@@ -189,7 +189,7 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client.set_read_timeout(Some(LONG)).unwrap();
         let (server, _) = listener.accept().unwrap();
-        let served = thread::spawn(move || llmfake::serve(server));
+        let served = thread::spawn(move || llmfake::serve(server, None));
         let asked = serde_json::json!({
             "stream": true,
             "messages": [{"role": "user", "content": NOWHERE}],

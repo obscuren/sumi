@@ -1442,6 +1442,7 @@ dependencies = [
  "sumi-apps",
  "sumi-args",
  "sumi-config",
+ "sumi-files",
  "sumi-http",
  "sumi-net",
  "sumi-proto",

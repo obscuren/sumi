@@ -1,17 +1,25 @@
 //! The program of Kokoro. It connects what Kokoro wants done to the desktop and to the model service.
 //! What is shown and what is sent is decided in the library, and tested there.
 
+#[cfg(any(test, feature = "guest-check"))]
+mod guest_check;
+
+#[cfg(feature = "guest-check")]
+use std::rc::Rc;
 use std::time::Instant;
 
-use kami::{App, Background, ReadError, Reader};
+use kami::{App, Background, Reader};
 use kokoro::{Act, Window, view};
 use sumi_ai::Service;
 
-/// Whether the desktop lets Kokoro see windows. It ends every program that asks and may not, so as
-/// long as this is `false`, nothing asks.
-const MAY_LOOK: bool = false;
-
 fn main() -> kami::Result<()> {
+    #[cfg(not(feature = "guest-check"))]
+    let title = "Kokoro";
+    // In the boot image of `kokoro-check` alone.
+    #[cfg(feature = "guest-check")]
+    let title = guest_check::title();
+    #[cfg(feature = "guest-check")]
+    let told = Rc::new(guest_check::Told::new(&title));
     let app = App::new("Kokoro").size(640, 480);
     let reader = app.reader();
     let window = Window::new(move |window, act| look(&reader, window, act));
@@ -21,19 +29,34 @@ fn main() -> kami::Result<()> {
         window.clone(),
         window.clone(),
     );
+    #[cfg(feature = "guest-check")]
+    let (sends, shows) = (told.clone(), told);
     app.on_event(move |event| events.event(event))
-        .on_background(move || work(&jobs))
-        .on_tick(move || ticks.turn(Instant::now()))
-        .window("Kokoro", move |env| view(&drawn, env))
+        .on_background(move || {
+            let job = work(&jobs);
+            #[cfg(feature = "guest-check")]
+            let job = job.or_else(|| guest_check::tell(&sends));
+            job
+        })
+        .on_tick(move || {
+            let wait = ticks.turn(Instant::now());
+            // What waits here goes in the next turn, or in the one after the message before it.
+            #[cfg(feature = "guest-check")]
+            let wait = match shows.shows(&ticks.shown()) {
+                true => Some(std::time::Duration::from_millis(20)),
+                false => wait,
+            };
+            wait
+        })
+        .window(title, move |env| view(&drawn, env))
         .run()
 }
 
-/// Looks at the windows. The answer comes later, on this thread.
+/// Looks at the windows. The answer comes later, on this thread. The desktop decides whether Kokoro may:
+/// a copy of it that somebody has installed gets [`Denied`](kami::ReadError::Denied), and says so.
 fn look(reader: &Reader, window: &Window, act: Act) {
     let window = window.clone();
     match act {
-        Act::ListWindows(ticket) if !MAY_LOOK => window.windows(ticket, Err(ReadError::Denied)),
-        Act::Read(ticket, _) if !MAY_LOOK => window.read(ticket, Err(ReadError::Denied)),
         Act::ListWindows(ticket) => reader.windows(move |rows| window.windows(ticket, rows)),
         Act::Read(ticket, row) => reader.read(&row, move |inside| window.read(ticket, inside)),
         // Those two are a `Job`.

@@ -128,6 +128,8 @@ pub struct Seen<'a> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Context {
     text: String,
+    /// Where the part of each window ends in it.
+    ends: Vec<usize>,
     cut_short: bool,
     no_room: Vec<usize>,
 }
@@ -273,7 +275,12 @@ impl Context {
             cut_short |= text.len() < contents.whole.len();
             parts[*place] = outside(&[head.as_str(), &text].concat());
         }
+        let ends = parts.iter().scan(0, |end, part| {
+            *end += part.len();
+            Some(*end)
+        });
         Context {
+            ends: ends.collect(),
             text: parts.concat(),
             cut_short: cut_short || !no_room.is_empty(),
             no_room,
@@ -285,6 +292,17 @@ impl Context {
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The same text, cut where the part of each window ends. Compare these to see whether something
+    /// goes along that did not before: a window can get more room because another one has gone.
+    ///
+    /// This is only of use for texts of [`Context::of`]. In those of [`Context::named`] the names are other
+    /// ones each time, so no part is like one from before.
+    pub fn parts(&self) -> impl Iterator<Item = &str> {
+        let starts = std::iter::once(0).chain(self.ends.iter().copied());
+        let both = starts.zip(&self.ends);
+        both.map(|(start, end)| &self.text[start..*end])
     }
 
     /// Whether the windows gave more than what goes along. If an app itself left something out of its
@@ -640,6 +658,9 @@ mod tests {
             parts.push(part);
             rest = after;
         }
+        // The same as from the one who made it.
+        let marked = parts.iter().map(|part| outside(part));
+        assert!(context.parts().eq(marked));
         parts
     }
 

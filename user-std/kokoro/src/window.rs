@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use kami::semantics::Snapshot;
 use kami::{ReadError, State, Unasked, WindowRow};
 use sumi::lifecycle::Event;
-use sumi_ai::{Error, Listing, Model, Piece};
+use sumi_ai::{Context, Error, Listing, Model, Piece};
 
-use crate::state::AGAIN;
+use crate::state::{AGAIN, Missing};
 use crate::text::is_blank;
 use crate::view::ASK;
 use crate::work::{Heard, Job, What, Work};
@@ -75,6 +75,8 @@ pub(crate) struct Face {
     pub notice: Rc<str>,
     pub labels: Vec<Label>,
     pub going: Text,
+    /// Where the part of each window ends in it.
+    ends: Vec<usize>,
     pub open: bool,
     pub others: Vec<Other>,
     pub to: String,
@@ -103,6 +105,17 @@ type Look = Box<dyn Fn(&Window, Act)>;
 #[derive(Clone)]
 pub struct Window(Rc<Inner>);
 
+/// One more look by itself, if something was [`Missing`] in the last one.
+#[derive(Clone, Copy)]
+enum Second {
+    /// Kokoro came to the front, and it can still be needed.
+    Open,
+    /// It comes now, or as soon as the look before it is over.
+    At(Instant),
+    /// It was there, or Kokoro is not in front.
+    Over,
+}
+
 struct Inner {
     kokoro: RefCell<Kokoro>,
     look: Look,
@@ -120,6 +133,9 @@ struct Inner {
     remark: Cell<&'static str>,
     /// The key of each label there ever was.
     keys: RefCell<Vec<Part>>,
+    /// For the list, and for a window. In a slow desktop the second look can get the list and then not
+    /// the window, so each has its own.
+    second: [Cell<Second>; 2],
     /// Since when the person waits for the model.
     since: Cell<Option<Instant>>,
     field: State<String>,
@@ -131,6 +147,10 @@ struct Inner {
     layouts: Cell<u64>,
     /// Goes up when the notice changes, also if nobody saw the one between.
     notices: State<u64>,
+    /// Goes up when a label is new or says something else, and when something goes along behind the same
+    /// labels that did not before, as after a look. What is only taken away leaves nothing to read, but
+    /// it can make room for more of another window.
+    labels: State<u64>,
     doing: State<Doing>,
     /// Asking for the models has to wait for the end of the last answer.
     waits: State<bool>,
@@ -156,6 +176,7 @@ impl Window {
             came: RefCell::default(),
             remark: Cell::default(),
             keys: RefCell::default(),
+            second: [const { Cell::new(Second::Over) }; 2],
             since: Cell::new(None),
             field: State::new(String::new()),
             face: State::new(Rc::new(face)),
@@ -163,6 +184,7 @@ impl Window {
             layout: Cell::new(None),
             layouts: Cell::new(0),
             notices: State::new(0),
+            labels: State::new(0),
             doing: State::new(Doing::Nothing),
             waits: State::new(false),
             seconds: State::new(0),
@@ -176,11 +198,19 @@ impl Window {
     /// Kokoro came to the front, has another size, or is about to end.
     pub fn event(&self, event: &Event<()>) {
         match event {
-            Event::DidBecomeActive => self.call(Kokoro::front),
+            Event::DidBecomeActive => {
+                self.looks_again(Second::Open);
+                self.call(Kokoro::front);
+            }
+            Event::DidResignActive => self.looks_again(Second::Over),
             Event::DidResize { width, height, .. } => self.0.size.set((*width, *height)),
             Event::WillClose | Event::DesktopLost | Event::WillTerminate => self.close(),
             _ => {}
         }
+    }
+
+    fn looks_again(&self, how: Second) {
+        self.0.second.iter().for_each(|its| its.set(how));
     }
 
     /// Nobody sees anything any more: the question ends, and nothing begins.
@@ -200,7 +230,7 @@ impl Window {
             self.call(|_| Vec::new());
         }
         if !matches!(self.0.doing.get(), Doing::Waiting | Doing::Thinking) {
-            return None;
+            return self.look_once_more(now);
         }
         let since = self.0.since.get().unwrap_or(now);
         self.0.since.set(Some(since));
@@ -209,8 +239,54 @@ impl Window {
         Some(SECOND - Duration::from_nanos(waited.subsec_nanos().into()))
     }
 
+    /// `windowd` can be slow, and then there is no list just now, or a window that is in view cannot be
+    /// read. So Kokoro looks again by itself after a second, once for each of the two and each time in front.
+    /// What it shows says until then that it cannot look, or cannot see that window.
+    fn look_once_more(&self, now: Instant) -> Option<Duration> {
+        let second = match self.0.kokoro.borrow().missing()? {
+            Missing::List => &self.0.second[0],
+            Missing::Window => &self.0.second[1],
+        };
+        let at = match second.get() {
+            Second::Open => now + SECOND,
+            Second::At(at) => at,
+            Second::Over => return None,
+        };
+        second.set(Second::At(at));
+        let left = at.saturating_duration_since(now);
+        if !left.is_zero() {
+            return Some(left);
+        }
+        // Else the models are still to come, and there is a turn after them.
+        if self.0.doing.get() == Doing::Nothing {
+            second.set(Second::Over);
+            self.call(Kokoro::front);
+        }
+        None
+    }
+
+    /// The model, the labels and the notice as they are on the screen, in one line.
+    #[cfg(any(test, feature = "guest-check"))]
+    #[must_use]
+    pub fn shown(&self) -> String {
+        let face = self.0.face.get();
+        let labels = face.labels.iter().map(|label| &*label.text);
+        [&*face.to]
+            .into_iter()
+            .chain(labels)
+            .chain([&*face.notice])
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+
     /// The answer to [`Act::ListWindows`].
     pub fn windows(&self, ticket: Ticket, rows: Result<Vec<WindowRow>, ReadError>) {
+        // The time until the next look by itself begins with the end of the last one.
+        for second in &self.0.second {
+            if let Second::At(_) = second.get() {
+                second.set(Second::Open);
+            }
+        }
         self.call(|kokoro| kokoro.windows(ticket, rows));
     }
 
@@ -373,6 +449,10 @@ impl Window {
         self.0.notices.get()
     }
 
+    pub(crate) fn labels(&self) -> u64 {
+        self.0.labels.get()
+    }
+
     /// What the person waits for. It is empty if they do not.
     pub(crate) fn waiting(&self) -> String {
         if self.0.waits.get() {
@@ -508,6 +588,10 @@ impl Window {
         if face.notice != old.notice {
             self.0.notices.update(|notices| *notices += 1);
         }
+        // "2 selected" can be two others now.
+        if face.goes_beyond(&old) || face.labels.iter().any(|label| !old.labels.contains(label)) {
+            self.0.labels.update(|labels| *labels += 1);
+        }
         let new = face != *old;
         if new {
             self.0.face.update(|its| *its = Rc::new(face));
@@ -561,7 +645,23 @@ impl Window {
     }
 }
 
+// All that goes is shown.
+const _: () = assert!(Context::MAX_BYTES <= SHOWN);
+
 impl Face {
+    /// What goes of each window.
+    fn parts(&self) -> impl Iterator<Item = &str> {
+        let starts = std::iter::once(0).chain(self.ends.iter().copied());
+        let both = starts.zip(&self.ends);
+        both.map(|(start, end)| &self.going.text[start..*end])
+    }
+
+    /// Whether a part goes that did not go before. If the same goes twice now, a label is new. A line of
+    /// a window cannot pass for the end of a part, as nobody looks for that.
+    fn goes_beyond(&self, old: &Face) -> bool {
+        self.parts().any(|part| !old.parts().any(|its| its == part))
+    }
+
     fn of(kokoro: &Kokoro, old: Option<&Face>, labels: Vec<Label>, remark: &str) -> Face {
         let mut notice = kokoro.notice();
         if remark.ends_with(AGAIN) {
@@ -583,7 +683,12 @@ impl Face {
                 goes: turn.goes,
             }
         });
+        let ends = kokoro.going_parts().scan(0, |end, part| {
+            *end += part.len();
+            Some(*end)
+        });
         Face {
+            ends: ends.collect(),
             // An empty one is not on the screen, and nobody can agree to it.
             consent: !notice.is_empty() && (kokoro.needs_consent() || notice.contains(AGAIN)),
             turns: turns.collect(),

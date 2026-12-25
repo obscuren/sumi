@@ -37,6 +37,8 @@ pub(crate) const SMALL: u64 = 12;
 pub(crate) const TOO_SMALL: u64 = 13;
 /// Rows and areas that nobody presses.
 pub(crate) const PARTS: u64 = 20;
+/// The labels with the buttons, if all of them have room.
+pub(crate) const LABELED: u64 = PARTS + 3;
 /// The first of the labels.
 pub(crate) const LABELS: u64 = 100;
 /// The first of the questions and answers.
@@ -51,8 +53,9 @@ const LABEL: u32 = 360;
 /// The bar of an area takes 14 of these.
 const BAR: u32 = 20;
 
-/// So long a notice is on the screen before Enter or **Ask** can agree to it. The second click of a
-/// double click comes within this time, and nobody has read a sentence by then.
+/// So long a notice is on the screen before Enter or **Ask** can agree to it, and labels that say
+/// something new before their windows can go. The second click of a double click comes within this time,
+/// and nobody has read a sentence by then.
 const TO_READ: Duration = Duration::from_millis(500);
 
 /// The window. It is made from what [`Window`] keeps, and asks for nothing.
@@ -114,21 +117,26 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
     };
 
     let notice = (!face.notice.is_empty()).then(|| {
-        Paragraph::new(&*face.notice)
+        paragraph(&*face.notice, window)
             .key(NOTICE)
             .only_as_shown(window.notices())
     });
-    let to = to.map(|to| Paragraph::new(to).key(TO));
+    let to = to.map(|to| paragraph(to, window).key(TO));
     let mut seen: Vec<u64> = Vec::new();
+    // What says which windows go.
+    let mut tells = LABELED;
     seen.extend(notice.as_ref().map(|_| NOTICE));
     seen.extend(to.as_ref().map(|_| TO));
     let buttons = match fits {
         Fits::Count => {
             seen.push(COUNT);
+            tells = COUNT;
             let rows = rows(&labels, size.in_area());
             vec![
                 scroll(Column::new(filled(rows, labels)).grow(0), PARTS + 1, window),
-                Paragraph::new(count).key(COUNT),
+                paragraph(count, window)
+                    .key(COUNT)
+                    .only_as_shown(window.labels()),
                 Column::new(own_rows(window, &face, size))
                     .grow(0)
                     .key(PARTS + 2),
@@ -137,7 +145,8 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         _ => {
             seen.extend(face.labels.iter().map(|label| LABELS + label.key));
             let all = shared_rows(window, &face, size, labels);
-            vec![Column::new(all).grow(0).key(PARTS + 3)]
+            let all = Column::new(all).grow(0).key(LABELED);
+            vec![all.only_as_shown(window.labels())]
         }
     };
     let doing = if face.runs {
@@ -149,11 +158,11 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
             let high = Column::new((0..lines).map(|_| Text::new("")).collect::<Vec<_>>());
             // In the middle of a high row it could be out of view.
             let stop = Column::new(stop).grow(0);
-            Row::new((stop, Paragraph::new(waits), high.grow(0)))
+            Row::new((stop, paragraph(waits, window), high.grow(0)))
         };
         Some(row.grow(0).key(PARTS + 4))
     } else {
-        (!waits.is_empty()).then(|| Paragraph::new(waits).key(PARTS + 5))
+        (!waits.is_empty()).then(|| paragraph(waits, window).key(PARTS + 5))
     };
 
     let mut all = Vec::new();
@@ -161,13 +170,13 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         let say = "Make the window larger to ask.";
         let (high, doing) = match doing {
             Some(doing) if face.runs => (stop_row, Some(doing)),
-            _ => (size.lines(say), Some(Paragraph::new(say).key(TOO_SMALL))),
+            _ => (size.lines(say), Some(paragraph(say, window).key(TOO_SMALL))),
         };
         // It is always in view, but not at the cost of the field.
         let room = 2 * u32::from(EDGE) + size.field() + size.lines(" ") + high <= height;
         let (inside, below) = if room { (None, doing) } else { (doing, None) };
         let mut page: Vec<View> = inside.into_iter().chain(notice).collect();
-        page.push(talk(&face));
+        page.push(talk(window, &face));
         if face.open {
             page.push(going(window, &face, size));
         }
@@ -176,7 +185,7 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         all.push(scroll(Column::new(page).grow(0), SMALL, window));
         all.extend(below);
     } else {
-        all.push(scroll(talk(&face), TALK, window).follow_end(true));
+        all.push(scroll(talk(window, &face), TALK, window).follow_end(true));
         if face.open {
             all.push(scroll(going(window, &face, size), PARTS + 6, window));
         }
@@ -185,7 +194,7 @@ pub fn view(window: &Window, env: &kami::Environment) -> View {
         all.extend(buttons);
         all.extend(to);
     }
-    let seen = (!matches!(fits, Fits::Nothing)).then_some(seen);
+    let seen = (!matches!(fits, Fits::Nothing)).then_some((seen, tells));
     all.push(input(window, &face, size, seen));
     Column::new(all).padding(EDGE)
 }
@@ -220,10 +229,18 @@ fn scroll(view: View, key: u64, window: &Window) -> View {
     escapes(Scroll::new(view).key(key), window)
 }
 
+/// A click on a text takes the keys there, as the person can copy it.
+fn paragraph(text: impl Into<std::rc::Rc<str>>, window: &Window) -> View {
+    escapes(Paragraph::new(text), window)
+}
+
 /// The whole conversation, also what no longer goes along.
-fn talk(face: &Face) -> View {
+fn talk(window: &Window, face: &Face) -> View {
     if face.turns.is_empty() {
-        return Paragraph::new("Type a question about your windows, and press Enter.");
+        return paragraph(
+            "Type a question about your windows, and press Enter.",
+            window,
+        );
     }
     let mut all = Vec::new();
     for (at, said) in (0u64..).zip(&face.turns) {
@@ -232,8 +249,9 @@ fn talk(face: &Face) -> View {
             all.push(Text::new(""));
         }
         if !said.goes {
-            all.push(Paragraph::new("This part no longer goes along:"));
+            all.push(paragraph("This part no longer goes along:", window));
         }
+        let text = |who, its, key| text(window, who, its, key);
         all.push(text("You", &said.question, TEXTS + 2 * at));
         if !said.answer.text.is_empty() {
             all.push(text("Kokoro", &said.answer, TEXTS + 2 * at + 1));
@@ -243,17 +261,19 @@ fn talk(face: &Face) -> View {
 }
 
 /// The name is beside the text, so that no text can look like another turn.
-fn text(who: &str, its: &Its, key: u64) -> View {
-    let mut all = vec![Paragraph::new(its.text.clone()).label(who).key(key)];
+fn text(window: &Window, who: &str, its: &Its, key: u64) -> View {
+    let said = paragraph(its.text.clone(), window);
+    let mut all = vec![said.label(who).key(key)];
     if its.cut {
-        all.push(Paragraph::new(
+        all.push(paragraph(
             "Only the first 256 KiB of this text are shown.",
+            window,
         ));
     }
     // A paragraph is at least four lines wide, whatever is in it. That is more than both names, so
     // the texts begin at the same place. What is left of the width goes to the text.
     let text = Column::new(all).grow(u8::MAX);
-    Row::new((Paragraph::new(who), text)).grow(0)
+    Row::new((paragraph(who, window), text)).grow(0)
 }
 
 /// What **Show** opens: a box for each other window, to add it in full, and all that goes and is not
@@ -261,17 +281,18 @@ fn text(who: &str, its: &Its, key: u64) -> View {
 fn going(window: &Window, face: &Face, size: Size) -> View {
     let mut all = boxes(window, face, size);
     all.extend(if face.going.text.is_empty() {
-        vec![Paragraph::new("Nothing of your windows goes along.")]
+        vec![paragraph("Nothing of your windows goes along.", window)]
     } else {
         vec![
-            Paragraph::new("This goes along with your question:"),
-            Paragraph::new(face.going.text.clone()).key(GOING),
+            paragraph("This goes along with your question:", window),
+            paragraph(face.going.text.clone(), window).key(GOING),
         ]
     });
-    all.push(Paragraph::new(
+    all.push(paragraph(
         "So do these rules, which are always the same:",
+        window,
     ));
-    all.push(Paragraph::new(RULES));
+    all.push(paragraph(RULES, window));
     Column::new(all).grow(0).key(PARTS + 8)
 }
 
@@ -305,7 +326,7 @@ fn boxes(window: &Window, face: &Face, size: Size) -> Vec<View> {
         "Add all of a window:"
     };
     let boxes = Column::new(boxes).grow(0).key(PARTS + 9);
-    vec![Paragraph::new(what), boxes]
+    vec![paragraph(what, window), boxes]
 }
 
 /// Views with how wide they are, in rows.
@@ -411,15 +432,19 @@ fn shared_rows(window: &Window, face: &Face, size: Size, labels: Wide) -> Vec<Vi
 }
 
 /// The field and **Ask**. Enter and **Ask** only count for what was on the screen, with all of `seen`
-/// in view. Without `seen` the window is too small to ask.
-fn input(window: &Window, face: &Face, size: Size, seen: Option<Vec<u64>>) -> View {
+/// in view, and with the one that tells which windows go for long enough. Without `seen` the window is
+/// too small to ask.
+fn input(window: &Window, face: &Face, size: Size, seen: Option<(Vec<u64>, u64)>) -> View {
     let version = window.version();
     let may = seen.is_some();
-    let seen = seen.unwrap_or_default();
+    let (seen, tells) = seen.unwrap_or_default();
     let [its, points, second, comes] = [(); 4].map(|()| window.clone());
-    let consents = |view: View| match face.consent {
-        true => view.only_after_seeing(NOTICE, TO_READ),
-        false => view,
+    let after_reading = |view: View| {
+        // Without labels nothing goes that somebody has to read before.
+        let labels = (!face.labels.is_empty()).then_some(tells);
+        let notice = face.consent.then_some(NOTICE);
+        let all = labels.into_iter().chain(notice);
+        all.fold(view, |view, key| view.only_after_seeing(key, TO_READ))
     };
     // It takes the focus when nothing else has it, as when Stop is gone. So the keys always have a
     // place to go to. Kami tells when that is, and `Window::enter` takes no first Enter for it then.
@@ -441,7 +466,7 @@ fn input(window: &Window, face: &Face, size: Size, seen: Option<Vec<u64>>) -> Vi
             }
             matches!(key, RETURN | ESCAPE)
         });
-    let field = consents(field);
+    let field = after_reading(field);
     let row = |all: Vec<View>, asks: bool| {
         let row = Row::new(all).grow(0).key(PARTS + 10);
         row.only_as_shown(u64::from(asks))
@@ -469,7 +494,7 @@ fn input(window: &Window, face: &Face, size: Size, seen: Option<Vec<u64>>) -> Vi
             }
             matches!(key, RETURN | SPACE | ESCAPE)
         });
-    row(vec![field, consents(ask)], true)
+    row(vec![field, after_reading(ask)], true)
 }
 
 /// How large the letters are, and how wide the window. A window is made before anything is measured, so

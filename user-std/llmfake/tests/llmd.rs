@@ -37,7 +37,7 @@ fn server(connections: usize) -> (List, Receiver<String>) {
     let (log, line) = channel();
     thread::spawn(move || {
         for client in listener.incoming().take(connections) {
-            log.send(llmfake::serve(client.unwrap())).unwrap();
+            log.send(llmfake::serve(client.unwrap(), None)).unwrap();
         }
     });
     (List::parse(&listed).unwrap(), line)

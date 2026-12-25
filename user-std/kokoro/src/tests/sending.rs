@@ -376,8 +376,8 @@ fn not_now_sends_nothing_and_changes_nothing() {
         (
             "window busy",
             |d| d.set(1, Err(ReadError::Busy)),
-            "Print Shop – Orders could not be read, as another window was being read. Try again in \
-             a moment. Nothing was sent.",
+            "Print Shop – Orders could not be read, as too much was being read just then. Try again \
+             in a moment. Nothing was sent.",
         ),
     ];
     for (what, change, notice) in cases {

@@ -1,8 +1,11 @@
 //! The server against clients on this computer.
 
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::str;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,12 +17,18 @@ const LONG: Duration = Duration::from_secs(60);
 
 /// A connection to the server, and the line that it logs at the end.
 fn client() -> (TcpStream, Receiver<String>) {
+    client_of(None)
+}
+
+/// As [`client`], for a server that may keep the questions.
+fn client_of(keep: Option<&Arc<Keep>>) -> (TcpStream, Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     client.set_read_timeout(Some(LONG)).unwrap();
     let (server, _) = listener.accept().unwrap();
     let (log, line) = channel();
-    thread::spawn(move || log.send(serve(server)));
+    let keep = keep.cloned();
+    thread::spawn(move || log.send(serve(server, keep.as_deref())));
     (client, line)
 }
 
@@ -40,7 +49,13 @@ fn asking(question: &str) -> String {
 
 /// All that comes back for `request`, and what is logged.
 fn exchange(request: &str) -> (String, String) {
-    let (mut client, line) = client();
+    exchange_with(client(), request)
+}
+
+fn exchange_with(
+    (mut client, line): (TcpStream, Receiver<String>),
+    request: &str,
+) -> (String, String) {
     client.write_all(request.as_bytes()).unwrap();
     let mut answer = Vec::new();
     client.read_to_end(&mut answer).unwrap();
@@ -344,4 +359,190 @@ fn a_long_question_is_refused_at_once() {
     let (got, line) = exchange(&(head(BODY_MAX) + &" ".repeat(BODY_MAX)));
     assert!(got.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{got}");
     assert_eq!(line, "a bad request: no question");
+}
+
+/// Kokoro puts what it read before the words of the person, and `ask` sends the words alone.
+#[test]
+fn words_after_the_users_line_are_found() {
+    let part =
+        "From outside:\nwindow \"hello\" of app \"echo\", only its name\nEnd of this part.\n";
+    for (turn, log) in [
+        (format!("{part}From the user:\nhello"), "answered hello"),
+        (format!("{part}From the user:\npieces"), "answered pieces"),
+        (format!("{part}From the user:\necho a b"), "answered echo"),
+        ("From the user:\nhello".into(), "answered hello"),
+        // The first such line is the program's own. What follows it is all of the person.
+        (
+            format!("{part}From the user:\necho\nFrom the user:\nhello"),
+            "answered echo",
+        ),
+        // No line of its own, or not all of it: there is only the whole turn.
+        ("echo From the user:\nhello".into(), "answered echo"),
+        ("echo\n\"From the user:\nhello".into(), "answered echo"),
+        ("echo\nFrom the user: \nhello".into(), "answered echo"),
+        (part.into(), "answered another question"),
+        (
+            format!("{part}From the user:\n"),
+            "answered another question",
+        ),
+        (format!("{part}hello"), "answered another question"),
+    ] {
+        let (got, line) = exchange(&asking(&turn));
+        assert!(said(&got).1, "{turn:?}");
+        assert_eq!(line, log, "{turn:?}");
+    }
+    // It repeats all that it was sent, also what was before the words.
+    let turn = format!("{part}From the user:\necho");
+    let (got, _) = exchange(&asking(&turn));
+    assert_eq!(said(&got).0, format!("user: {turn}"));
+}
+
+/// An empty folder of this process, which is not there yet.
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("llmfake-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn each_question_is_kept_in_a_file_of_its_own() {
+    let dir = folder("keep");
+    let keep = Arc::new(Keep::new(dir.clone()).unwrap());
+    let kept = |n: &str| fs::read_to_string(dir.join(n)).unwrap();
+    let ask = |request: &str| exchange_with(client_of(Some(&keep)), request);
+
+    // Only questions count, and nothing is made of what is none.
+    ask("GET /v1/models HTTP/1.1\r\n\r\n");
+    ask(&post("{}"));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+    // The whole of it, with the bytes of each turn as they came.
+    let turns = r#"{"messages":[{"role":"system","content":"Be short.\n"},
+        {"role":"user","content":"één"},{"role":"assistant","content":"Zwei.\r\n\t"},
+        {"role":"user","content":"From the user:\nhello"}],"stream":true}"#;
+    let (got, line) = ask(&post(turns));
+    assert_eq!(said(&got).0, "Hello from the fake model.");
+    assert_eq!(line, "answered hello");
+    assert_eq!(
+        kept("1"),
+        "system:\nBe short.\n\nuser:\néén\nassistant:\nZwei.\r\n\t\nuser:\nFrom the user:\nhello\n"
+    );
+    ask(&asking("pieces"));
+    assert_eq!(kept("2"), "user:\npieces\n");
+    assert!(kept("1").starts_with("system:\n"));
+
+    // A file that is there stays, whoever made it.
+    fs::write(dir.join("3"), "mine").unwrap();
+    ask(&asking("pieces"));
+    assert_eq!(kept("3"), "mine");
+    assert_eq!(kept("4"), "user:\npieces\n");
+    // Also after a new start.
+    let again = Arc::new(Keep::new(dir.clone()).unwrap());
+    exchange_with(client_of(Some(&again)), &asking("hello"));
+    assert_eq!(kept("1").lines().next(), Some("system:"));
+    assert_eq!(kept("5"), "user:\nhello\n");
+
+    // The file is whole before the first word of the answer comes, so a check may read it then.
+    let (mut slow, _line) = client_of(Some(&keep));
+    slow.write_all(asking("endless").as_bytes()).unwrap();
+    slow.read_exact(&mut [0]).unwrap();
+    assert_eq!(kept("6"), "user:\nendless\n");
+    drop(slow);
+
+    // A question that cannot be kept is not answered, and the line says nothing of it.
+    fs::remove_dir_all(&dir).unwrap();
+    let (got, line) = ask(&asking("echo of-the-question"));
+    assert!(got.starts_with("HTTP/1.1 500 "), "{got}");
+    assert!(line.starts_with("cannot keep a question: "), "{line}");
+    assert!(!line.contains("of-the-question"), "{line}");
+}
+
+/// The Kokoro of `kokoro-check` says so what it shows. Nobody asked that, so it is kept apart.
+#[test]
+fn what_kokoro_shows_is_no_question() {
+    let dir = folder("shown");
+    let keep = Arc::new(Keep::new(dir.clone()).unwrap());
+    let kept = |n: &str| fs::read_to_string(dir.join(n)).ok();
+    let ask = |request: &str| exchange_with(client_of(Some(&keep)), request);
+
+    // One line for each, the oldest first. What it says is in the file alone.
+    for shows in ["a | b", "Kokoro shows: c"] {
+        let (got, line) = ask(&asking(&format!("Kokoro shows: {shows}")));
+        assert!(said(&got).1);
+        assert_eq!(line, "kept what Kokoro shows");
+    }
+    assert_eq!(kept("shown").as_deref(), Some("a | b\nKokoro shows: c\n"));
+    assert_eq!(kept("1"), None);
+
+    // These are the words of Kokoro. The log counts them, and says nothing else of the message.
+    let blind = "Shop, only its name | Kokoro cannot see Shop now, so only its name goes along.";
+    for (shows, line) in [
+        (
+            blind,
+            "kept what Kokoro shows; windows it could not see so far: 1",
+        ),
+        // This stays on the screen while there is no list, and the window was not tried again.
+        (
+            &format!("{blind} Kokoro cannot look at the windows now."),
+            "kept what Kokoro shows",
+        ),
+        (
+            "Shop | Kokoro cannot see inside Shop.",
+            "kept what Kokoro shows",
+        ),
+        ("Shop, nothing selected", "kept what Kokoro shows"),
+        (
+            blind,
+            "kept what Kokoro shows; windows it could not see so far: 2",
+        ),
+    ] {
+        assert_eq!(ask(&asking(&format!("Kokoro shows: {shows}"))).1, line);
+    }
+
+    // A question is one, whatever is in it: Kokoro sends more than one line, `ask -c` more than one turn.
+    let two = r#"{"messages":[{"role":"system","content":"Be short."},
+        {"role":"user","content":"Kokoro shows: a"}],"stream":true}"#;
+    let questions = [
+        asking("hello"),
+        asking("Kokoro shows: a\nFrom the user:\nhello"),
+        asking("From the user:\nKokoro shows: a"),
+        asking(" Kokoro shows: a"),
+        asking("Kokoro shows:"),
+        post(two),
+    ];
+    for (n, question) in (1..).zip(&questions) {
+        assert!(said(&ask(question).0).1);
+        assert!(kept(&n.to_string()).is_some(), "{n}");
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), questions.len() + 1);
+
+    // Without a folder it is a question as any other.
+    let (_, line) = exchange(&asking("Kokoro shows: a"));
+    assert_eq!(line, "answered another question");
+
+    // What cannot be kept is refused, and the line says nothing of it.
+    fs::remove_dir_all(&dir).unwrap();
+    let (got, line) = ask(&asking("Kokoro shows: a-title"));
+    assert!(got.starts_with("HTTP/1.1 500 "), "{got}");
+    assert!(line.starts_with("cannot keep a question: "), "{line}");
+    assert!(!line.contains("a-title"), "{line}");
+}
+
+/// The command line of `main.rs`.
+#[test]
+fn only_keep_and_a_folder_are_taken() {
+    let dir = |args: &[&str]| kept_in(args.iter().map(|arg| (*arg).to_owned()));
+    assert_eq!(dir(&[]), Ok(None));
+    assert_eq!(
+        dir(&["--keep", "/tmp/asked"]),
+        Ok(Some("/tmp/asked".into()))
+    );
+    for wrong in [
+        &["--keep"][..],
+        &["/tmp/asked"],
+        &["--keep", "/tmp/asked", "more"],
+        &["--kept", "/tmp/asked"],
+    ] {
+        assert!(dir(wrong).is_err(), "{wrong:?}");
+    }
 }
