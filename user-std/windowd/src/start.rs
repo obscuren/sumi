@@ -10,10 +10,12 @@
 //! Closing the sheet chooses nothing: the window from before has the keys again.
 //!
 //! The sheet can still show an old picture, or none. The keys wait for one that
-//! was made after the press: at most 64 of them, and at most two seconds. Then
-//! they are dropped until it shows, until Escape, or until another choice.
-//! A program that has no such picture after three seconds is taken for hung. It
-//! loses the sheet, and the press is owed again.
+//! was made after the press, at most 64 of them. With one more they are dropped
+//! until it shows, until Escape, or until another choice. After that the person has
+//! to pause before a key counts again (pause.rs).
+//! A program that has no such picture three seconds after windowd has opened the
+//! sheet is taken for hung. It loses the sheet and the keys that waited, and the
+//! press is owed again.
 use super::{controls::Controls, kept::Kept, *};
 use sumi_proto::{
     ACCESS_DENIED, NOT_FOUND, OK, Stamp, UNAVAILABLE,
@@ -37,7 +39,7 @@ pub(super) struct Hold {
     sheet: Option<u64>,
     /// No picture of it since the press has been on the screen yet.
     waits: bool,
-    typed: Option<Kept>,
+    pub(super) typed: Option<Kept>,
     /// Until when the press is for whoever binds the key.
     owed: u64,
     before: Before,
@@ -66,6 +68,10 @@ impl Hold {
     }
 }
 impl Controls {
+    /// Whether the keys are for the sheet, and this is it.
+    pub(super) fn holds(&self, id: u64) -> bool {
+        self.hold.as_ref().is_some_and(|h| h.sheet == Some(id))
+    }
     /// Whether this key waits for the sheet or is dropped. `held` has the keys
     /// that are down in the window in front.
     pub(super) fn hold_key(&mut self, e: &ScreenInput, held: &[u64; 4]) -> bool {
@@ -82,6 +88,10 @@ impl Controls {
         }
         if let Some(typed) = &mut hold.typed {
             typed.push(e, held);
+            let lost = typed.take_lost();
+            self.lose(lost);
+        } else {
+            self.lose_key(e);
         }
         true
     }
@@ -92,20 +102,33 @@ impl Controls {
             hold.typed = None;
         }
     }
+    /// The same, but the person did not choose that.
+    pub(super) fn lose_typed(&mut self) {
+        let typed = self.hold.as_mut().and_then(|h| h.typed.take());
+        self.lose(typed.is_some_and(|mut k| k.drop_keys()));
+    }
 }
 
 impl Desk {
-    /// The window that has the keys.
+    /// The window that has the keys. `focused` says whether it knows.
     pub(super) fn keys(&self) -> Option<u64> {
-        self.front().filter(|&id| self.focused(id))
+        self.front()
+            .filter(|_| self.scene.as_ref().is_some_and(|s| s.focused))
     }
     /// Whether the keys are with this window or with its dialog or pop-up.
     fn keys_in(&self, root: u64) -> bool {
         self.keys().is_some_and(|id| self.spaces.root(id) == root)
     }
     fn before(&self) -> Before {
+        let launcher = |id: u64| self.controls.closing(id);
         match (&self.controls.hold, self.keys(), self.front()) {
             (Some(hold), ..) => hold.before,
+            // It closes now, and what lies below it has the keys then.
+            (_, Some(id), _) if launcher(id) => {
+                let mut all = self.scene.iter().flat_map(|s| s.layers.iter().rev());
+                let next = all.find(|l| l.image.geometry.takes_keys() && l.image.surface != id);
+                next.map_or(Before::Empty, |l| Before::Window(l.image.surface))
+            }
             (_, Some(id), _) => Before::Window(id),
             (_, None, Some(_)) => Before::Nobody,
             _ => Before::Empty,
@@ -127,20 +150,47 @@ impl Desk {
             return false;
         }
         self.spaces.consume(e.code);
+        if owner.is_none() || self.controls.locked {
+            self.end_begun(e.time_ns, out);
+            self.owe(e.time_ns.saturating_add(OWED_NS));
+        } else if self.spaces.open_sheet().is_some() {
+            self.person_closes(l, e.time_ns, out);
+        } else {
+            self.person_opens(l, e.time_ns, out);
+        }
+        true
+    }
+    /// With the key, or by the edge of the desktop (slide.rs).
+    pub(super) fn person_opens(
+        &mut self,
+        l: &AttachedDesktop,
+        now: u64,
+        out: &mut Vec<(u64, Routing)>,
+    ) {
+        self.end_begun(now, out);
+        self.bring_sheet(l, now, None);
+    }
+    /// In the same two ways.
+    pub(super) fn person_closes(
+        &mut self,
+        l: &AttachedDesktop,
+        now: u64,
+        out: &mut Vec<(u64, Routing)>,
+    ) {
+        self.end_begun(now, out);
+        self.close_sheet(l);
+    }
+    /// This is the person's last choice. So the launcher or the switcher closes, and an
+    /// answer that is still to come does not count.
+    fn end_begun(&mut self, now: u64, out: &mut Vec<(u64, Routing)>) {
         self.controls.overrule();
+        self.controls.chosen(now);
         out.extend(self.controls.cancel_active());
         self.end_pick();
+        self.stop_drag();
         if let Some(s) = &mut self.scene {
             s.menu = None;
         }
-        if owner.is_none() || self.controls.locked {
-            self.owe(e.time_ns.saturating_add(OWED_NS));
-        } else if self.spaces.open_sheet().is_some() {
-            self.close_sheet(l, e.time_ns);
-        } else {
-            self.bring_sheet(l, e.time_ns);
-        }
-        true
     }
     /// Escape while the keys are for nobody yet. It undoes the press.
     pub(super) fn escape_start(&mut self, l: &AttachedDesktop, e: &ScreenInput) -> bool {
@@ -158,7 +208,7 @@ impl Desk {
         }
         self.spaces.consume(e.code);
         if self.spaces.open_sheet().is_some() {
-            self.close_sheet(l, e.time_ns);
+            self.close_sheet(l);
         } else if let Some(hold) = self.drop_hold() {
             self.give_back(hold.before);
         }
@@ -180,8 +230,9 @@ impl Desk {
         self.pointer.reset();
     }
     /// Closed it comes as the runner, and as a window it comes forward. It has
-    /// the keys, and they wait for its picture.
-    fn bring_sheet(&mut self, l: &AttachedDesktop, now: u64) {
+    /// the keys, and they wait for its picture. `clicked` are those that were typed
+    /// since a click on the bar for it.
+    fn bring_sheet(&mut self, l: &AttachedDesktop, now: u64, clicked: Option<Kept>) {
         let Some(id) = self.spaces.sheet_id() else {
             return;
         };
@@ -207,7 +258,7 @@ impl Desk {
         self.spaces.want_picture(place);
         hold.sheet = Some(id);
         hold.waits = true;
-        hold.typed = Some(Kept::window(id, now));
+        hold.typed = Some(clicked.map_or_else(|| Kept::sheet(now), Kept::for_sheet));
         self.controls.hold = Some(hold);
         self.keep_hold();
     }
@@ -221,13 +272,10 @@ impl Desk {
             self.let_go();
         }
     }
-    /// By the keyboard. The window from before the press has the keys again. If
-    /// it is not on the screen yet, they wait for it as after a switch.
-    fn close_sheet(&mut self, l: &AttachedDesktop, now: u64) {
+    /// By the keyboard. The window from before the press has the keys again.
+    pub(super) fn close_sheet(&mut self, l: &AttachedDesktop) {
         let hold = self.controls.hold.take();
         self.shut_sheet(l, hold);
-        let front = self.keys().filter(|&id| !self.shown_to_user(id));
-        self.controls.keep_for(front, now);
     }
     fn shut_sheet(&mut self, l: &AttachedDesktop, hold: Option<Hold>) {
         // Closing is refused only without a sheet.
@@ -237,9 +285,14 @@ impl Desk {
         }
     }
     fn give_back(&mut self, before: Before) {
+        let had = self.keys();
         self.raise_before(before);
         let Some(s) = self.scene.as_mut() else { return };
         s.focused = before != Before::Nobody && s.layers.top().is_some();
+        if self.keys() != had {
+            // What is down in the sheet is not for the next one.
+            self.held = [0; 4];
+        }
     }
     /// Above the windows that came by themselves meanwhile.
     fn raise_before(&mut self, before: Before) {
@@ -323,16 +376,19 @@ impl Desk {
         }
         let there = sheet.filter(|&id| self.spaces.sheet_id() == Some(id));
         let there = there.filter(|_| self.spaces.sheet_position() != Some(CLOSED));
-        if there != sheet
-            && let Some(hold) = &mut self.controls.hold
-        {
+        if there != sheet {
             // It is gone. Nobody chose the window behind it.
-            (hold.sheet, hold.waits, hold.typed) = (None, false, None);
+            self.controls.lose_typed();
+            if let Some(hold) = &mut self.controls.hold {
+                (hold.sheet, hold.waits) = (None, false);
+            }
         }
         self.held = [0; 4];
         let focused = there.is_some_and(|id| self.raise_sheet(id));
         if let Some(s) = self.scene.as_mut() {
             s.focused = focused;
+            // A window that waits for its first frame stays behind. Nobody chose it.
+            s.layers.coming = Default::default();
         }
     }
     /// Whether a window that is new on the screen gets no keys.
@@ -352,6 +408,7 @@ impl Desk {
         if hold.bar && self.spaces.is_panel(r.parent) {
             // The menu of the bar, which the person clicked for.
             self.turn_away();
+            self.await_bar(self.controls.now);
             return false;
         }
         true
@@ -385,12 +442,13 @@ impl Desk {
     }
     /// The bar asks for what Super+Space brings, and the sheet has the key.
     pub(super) fn request_sheet(&mut self, l: &AttachedDesktop, now: u64) {
-        self.controls.overrule();
         // This is what the click on the bar was for.
+        let clicked = self.controls.kept.take();
+        self.controls.overrule();
         self.typed_on();
         let hold = self.controls.hold.as_ref();
         if self.spaces.open_sheet().is_none() || hold.is_none_or(|h| h.sheet.is_none()) {
-            self.bring_sheet(l, now);
+            self.bring_sheet(l, now, clicked);
         }
     }
     /// Once in a turn. Gives a press that is owed to who has bound the key, and
@@ -404,7 +462,7 @@ impl Desk {
             && let Some(owner) = self.controls.starter()
         {
             if self.spaces.sheet_id() == Some(owner) {
-                self.bring_sheet(l, now);
+                self.bring_sheet(l, now, None);
             } else {
                 // Refused in the middle of something. Then the next turn asks.
                 let _ = self.request_launcher(now);
@@ -430,7 +488,7 @@ impl Desk {
         layer.or(place)
     }
     /// The keys that waited for the sheet, once its picture is on the screen.
-    pub(super) fn take_typed(&mut self, now: u64) -> Option<(u64, Routing)> {
+    pub(super) fn take_typed(&mut self) -> Option<(u64, Routing)> {
         let hold = self.controls.hold.as_ref().filter(|h| h.waits)?;
         let id = hold.sheet?;
         let commit = self.spaces.fresh_picture(id)?;
@@ -446,7 +504,7 @@ impl Desk {
         let window = self.spaces.sheet_position() == Some(WINDOW);
         let hold = self.controls.hold.as_mut()?;
         hold.waits = false;
-        let typed = hold.typed.take().filter(|k| !k.over(now));
+        let typed = hold.typed.take();
         if window {
             // From now on it is a window like the others.
             self.controls.hold = None;
@@ -461,7 +519,8 @@ impl Desk {
         if hold.waits {
             hold.owed = at.saturating_add(OWED_NS);
         }
-        (hold.sheet, hold.waits, hold.typed) = (None, false, None);
+        (hold.sheet, hold.waits) = (None, false);
+        self.controls.lose_typed();
     }
     /// Whether a request of the sheet's own program closes it. One that was on
     /// its way while the person opened it does not.
@@ -495,6 +554,7 @@ impl Desk {
             } else if let Some(hold) = hold {
                 self.give_back(hold.before);
             }
+            self.end_motion(l);
         }
         Ok(())
     }

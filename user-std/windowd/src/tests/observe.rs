@@ -41,6 +41,7 @@ fn panel_menu_takes_keys_but_never_becomes_an_observed_application() {
         )
         .unwrap();
     }
+    super::settle(&mut d);
     assert!(d.focused(id));
     assert_eq!(o.workspace(&d, 1, true).unwrap().active, 9);
     d.remove_surface(10);
@@ -344,6 +345,7 @@ fn picked_process_uses_the_admitted_owner_even_when_titles_match() {
             uid: 4,
         },
     );
+    super::settle(&mut d);
     assert!(d.focused(10));
     let scene = d.scene.as_mut().unwrap();
     scene.x = 143;

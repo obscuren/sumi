@@ -68,16 +68,18 @@ impl Spaces {
     /// top and may lie under what is there, and so may its dialogs. A pop-up
     /// does not stay long enough.
     fn room_for(&self, g: &Geometry) -> Room {
-        let follows = match g.relative {
+        Room {
+            top: if self.follows(g) { self.room.top } else { 0 },
+            ..self.room
+        }
+    }
+    pub(super) fn follows(&self, g: &Geometry) -> bool {
+        match g.relative {
             Some(_) if is_popup(g) => false,
             Some(r) => self
                 .position(r.parent)
                 .is_some_and(|i| Self::places(&self.history[i].normal, self.room.output)),
             None => Self::places(g, self.room.output),
-        };
-        Room {
-            top: if follows { self.room.top } else { 0 },
-            ..self.room
         }
     }
     /// The place in the full desktop of a window that is now at `now`. A dialog

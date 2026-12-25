@@ -15,6 +15,8 @@ pub(super) struct Scene {
     pub buttons: u8,
     pub picking: bool,
     pub plane: bool,
+    /// So many of the sheet's own lines are above the screen while it slides.
+    pub cut: i32,
     #[cfg(feature = "desktop-tests")]
     pub marker: u8,
     #[cfg(feature = "desktop-tests")]
@@ -53,6 +55,19 @@ impl Scene {
         } else {
             (self.theme.paper, self.theme.ink)
         }
+    }
+    /// As it is once the newest window has the keys, and as it is drawn before that.
+    pub fn settled(self) -> Self {
+        let newest = self.layers.coming.into_iter().flatten().last();
+        newest.map_or(self, |id| self.settled_on(id))
+    }
+    /// The same once a frame has shown this window.
+    pub fn settled_on(mut self, id: u64) -> Self {
+        if self.layers.settle(id) {
+            self.focused = true;
+            self.menu = None;
+        }
+        self
     }
     /// Cursor state lives only in the desired scene and the plane credit.
     /// A motion or picker change cannot age a cursor-free seat image.
@@ -141,6 +156,14 @@ impl Scene {
                         Hit::Content => {
                             let (sx, sy) = (x as u32 - c.x, y - c.y);
                             let (w, h) = layer.source;
+                            let sheet = g.role == sumi_proto::window::desktop::SHEET;
+                            // The lowest line of the sheet is always the lowest. What is
+                            // above its first one is far too large.
+                            let sy = if sheet {
+                                (sy + h).wrapping_sub(c.h)
+                            } else {
+                                sy
+                            };
                             row[x] = if sx < w && sy < h {
                                 let p = back.pixels[(sy * w + sx) as usize];
                                 if layer.alpha {
@@ -148,9 +171,16 @@ impl Scene {
                                 } else {
                                     p
                                 }
+                            } else if sheet {
+                                pack(theme.light)
                             } else {
                                 pack(theme.face)
                             };
+                            let up = c.y + c.h - y;
+                            if sheet && up <= crate::slide::STRIP {
+                                let over = edge(theme.outline, sx, c.w, up);
+                                row[x] = crate::layers::over(fmt, over, row[x]);
+                            }
                             continue;
                         }
                         button @ (Hit::Close | Hit::Minimize | Hit::Maximize | Hit::Restore) => {
@@ -235,6 +265,19 @@ impl Scene {
         }
     }
 }
+
+/// What `windowd` draws over the lowest lines of the sheet, as ARGB: the edge of the
+/// desktop, its shadow, and a handle of 54 x 4. `up` counts from 1 at the edge.
+fn edge(line: Rgb, x: u32, width: u32, up: u32) -> u32 {
+    let left = (width.saturating_sub(HANDLE)) / 2;
+    if up == 1 || matches!(up, 6 | 9) && (left..left + HANDLE).contains(&x) {
+        let Rgb(r, g, b) = line;
+        return u32::from_be_bytes([255, r, g, b]);
+    }
+    // Black, from a fifth to nothing.
+    (10u32.saturating_sub(up) * 6) << 24
+}
+const HANDLE: u32 = 54;
 
 fn span(damage: Rect, layer: Rect, y: u32) -> Option<std::ops::Range<usize>> {
     if y < layer.y || y >= layer.y + layer.h {

@@ -47,6 +47,21 @@ fn ack(d: &mut Desk, frame: SeatDamage, presented: bool) {
     .unwrap();
 }
 
+/// A frame with all that there is now comes on the screen.
+fn show_all(d: &mut Desk) {
+    d.presented = d.scene.map(|s| d.view(s.settled()));
+    d.arrive();
+}
+/// All that there is now has been seen, some time ago, and nobody has typed since.
+/// The next picture is a whole one, as after a change of the screen.
+fn settle(d: &mut Desk) {
+    let presented = d.presented.take();
+    show_all(d);
+    d.follow();
+    d.controls.pause = Default::default();
+    d.presented = presented;
+}
+
 #[test]
 fn distant_move_damages_two_spans_and_freezes_the_submission() {
     let l = screen();

@@ -230,12 +230,13 @@ impl Pointer {
                 return;
             };
             let c = l.image.geometry.content;
+            let cut = interaction::cut(s.cut, &l.image.geometry);
             if out.last().is_none_or(|(last, _)| *last != id) {
                 out.push((id, Routing::default()))
             }
             out.last_mut().unwrap().1.send(
                 &ScreenInput { code, value, ..*e },
-                Some((s.x as i32 - c.x as i32, s.y as i32 - c.y as i32)),
+                Some((s.x as i32 - c.x as i32, s.y as i32 - c.y as i32 + cut)),
             );
         };
         if self.hover != id {

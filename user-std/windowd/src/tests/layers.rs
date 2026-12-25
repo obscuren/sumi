@@ -62,7 +62,7 @@ fn inserting_and_removing_a_lower_layer_spares_the_unchanged_front() {
     d.publish(&l, left, "Left", vec![0x010203; 16000]).unwrap();
     d.publish(&l, right, "Right", vec![0x506070; 16000])
         .unwrap();
-    let both = d.scene.unwrap();
+    let both = d.scene.unwrap().settled();
     let mut pixels = vec![0; 403 * 234];
     let f = d.paint(&l, &mut pixels).unwrap().unwrap();
     ack(&mut d, f, true);
@@ -248,5 +248,6 @@ fn full_stack_refuses_only_new_layers_and_reuses_freed_slots() {
     d.remove_surface(1);
     d.publish(&l, layer(99, 1, 1, 0), "new", vec![0; 16000])
         .unwrap();
+    settle(&mut d);
     assert_eq!(d.front(), Some(99));
 }

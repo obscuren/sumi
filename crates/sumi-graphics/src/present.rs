@@ -209,13 +209,17 @@ impl<T> Pool<T> {
             .map(|p| p.frame)
     }
 
-    pub fn latest(&self) -> Option<(Frame, &T)> {
+    /// The frames that can still come on the screen, in no order.
+    pub fn coming(&self) -> impl Iterator<Item = (Frame, &T)> {
         self.pending
             .iter()
             .flatten()
             .filter(|p| p.frame.epoch == self.epoch && p.frame.submission > self.resolved)
             .filter_map(|p| Some((p.frame, p.data.as_ref()?)))
-            .max_by_key(|(f, _)| f.submission)
+    }
+
+    pub fn latest(&self) -> Option<(Frame, &T)> {
+        self.coming().max_by_key(|(f, _)| f.submission)
     }
 
     pub fn feedback(&mut self, frame: Frame, outcome: Outcome) -> Result<Feedback<T>, Error> {

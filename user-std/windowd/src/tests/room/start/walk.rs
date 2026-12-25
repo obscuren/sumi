@@ -4,9 +4,9 @@
 use super::*;
 
 /// One number out of many, the same in each run.
-struct Dice(u32);
+pub(super) struct Dice(pub(super) u32);
 impl Dice {
-    fn roll(&mut self, n: u32) -> u32 {
+    pub(super) fn roll(&mut self, n: u32) -> u32 {
         // Xorshift: `random` in the other tests has short cycles in its low bits.
         let x = &mut self.0;
         *x ^= *x << 13;
@@ -18,6 +18,9 @@ impl Dice {
 struct Walk {
     s: Stage,
     dice: Dice,
+    /// `windowd` forgets each loss at once. The pause after one would hide a key
+    /// that goes to the wrong window. The other half of the walks has the pause.
+    forgets: bool,
     /// Super+Space was the last choice, and when.
     pressed: bool,
     since: u64,
@@ -50,6 +53,9 @@ struct Walk {
     log: Vec<String>,
     /// How often a letter that waited reached the sheet, and one was barred.
     waited: usize,
+    /// How often the hand opened the sheet while the launcher was open, or the
+    /// switcher had still to answer.
+    hands: usize,
 }
 impl Walk {
     fn new(seed: u32) -> Self {
@@ -58,11 +64,13 @@ impl Walk {
         w.open(2, frame(603, 501, 333, 149));
         w.open(3, frame(777, 400, 801, 550));
         let mut s = Stage::of(w);
+        s.w.d.set_motion(!seed.is_multiple_of(3));
         s.w.d.lease(false);
         s.bind_switcher();
         let mut walk = Self {
             s,
             dice: Dice(seed.wrapping_mul(0x9e37_79b9) | 1),
+            forgets: seed.is_multiple_of(2),
             pressed: false,
             since: 0,
             older: 0,
@@ -83,6 +91,7 @@ impl Walk {
             enabled: true,
             log: vec![],
             waited: 0,
+            hands: 0,
         };
         if walk.dice.roll(4) != 0 {
             walk.begin();
@@ -275,17 +284,112 @@ impl Walk {
             self.closed();
         }
     }
+    /// The switcher, and the choice in it.
+    fn switch(&mut self) {
+        let told = self.s.told.len();
+        self.press(TAB, 1, mods::SUPER);
+        self.press(TAB, 0, mods::SUPER);
+        self.press(0xe3, 0, 0);
+        if self.s.told[told..].iter().any(|t| t.1 == ACCEPT) {
+            self.accepted = true;
+            self.answers += 1;
+            self.accepted_at = self.s.now - MS;
+        }
+    }
+    /// Whether a press on `on` is for nobody: it took the edge, or that is the sheet
+    /// on its way out.
+    fn unheard(&self, on: Option<u64>) -> bool {
+        self.s.w.d.pulling() || on == Some(ID) && self.s.at() == CLOSED
+    }
+    /// The person takes the edge of a closed sheet's desktop, does something else with
+    /// the keys, drags it down, types, and lets go of it or drags it back. Only the
+    /// first line of the sheet is a choice, the same as the key, and so is the end.
+    fn pull(&mut self) {
+        self.s.point(1900, 2);
+        let on = self.s.over(1900, 2);
+        let commit = self.s.commit;
+        self.s.button(true);
+        if !self.s.w.d.pulling() {
+            // The empty desk, a window, or the open sheet above its edge.
+            if self.enabled && !self.unheard(on) {
+                self.accepted = false;
+                if on != Some(ID) || self.older == u64::MAX {
+                    self.chose();
+                }
+            }
+            return self.s.button(false);
+        }
+        for _ in 0..self.dice.roll(3) {
+            match self.dice.roll(5) {
+                0 | 1 => {
+                    let code = 4 + self.dice.roll(26) as u16;
+                    if !self.s.fingers.contains(&code) {
+                        self.press(code, 1, 0);
+                        self.press(code, 0, 0);
+                    }
+                }
+                2 => self.super_space(),
+                3 if self.s.w.d.choosing(LAUNCHER) => self.s.launcher_shows(),
+                _ => self.switch(),
+            }
+            self.log.push("in the hand ".into());
+            self.follow(commit);
+            self.look();
+        }
+        // The key can have opened the sheet, and then the hand has nothing any more.
+        let drags = self.s.w.d.pulling() && !self.open();
+        if self.dice.roll(6) != 0 && drags {
+            self.hands += usize::from(self.accepted || self.s.w.d.choosing(LAUNCHER));
+            if self.s.w.d.controls.hold.is_none() {
+                let window = self.s.w.d.front().is_some();
+                self.before = (self.s.w.d.keys(), window);
+            }
+            self.accepted = false;
+            self.older = self.s.commit;
+            self.s.pull(60 + self.dice.roll(400) as i32);
+            assert!(!self.s.w.d.choosing(LAUNCHER), "the launcher closes");
+            assert!(self.open() && self.s.w.d.pulling());
+            self.pressed = true;
+            self.since = self.s.now - MS;
+            self.shown = false;
+            self.owed = 0;
+            for _ in 0..self.dice.roll(3) {
+                let code = 4 + self.dice.roll(26) as u16;
+                if !self.s.fingers.contains(&code) {
+                    self.press(code, 1, 0);
+                    self.press(code, 0, 0);
+                }
+            }
+        }
+        if self.s.w.d.pulling() && self.dice.roll(4) == 0 {
+            self.switch();
+        }
+        let back = self.s.w.d.pulling() && self.dice.roll(3) == 0;
+        let shuts = back && self.open();
+        if back {
+            self.s.pull(-900);
+        }
+        self.s.button(false);
+        if shuts {
+            self.accepted = false;
+            assert!(!self.open());
+            if self.pressed {
+                self.closed();
+            }
+        }
+    }
     fn click(&mut self) {
         let (x, y) = if self.dice.roll(4) == 0 {
             (900, 1065)
         } else {
             (self.dice.roll(1920), self.dice.roll(1080))
         };
-        let on = self.s.w.d.window_at(x, y);
+        let on = self.s.over(x, y);
         self.log.push(format!("on {on:?} at {x} {y} "));
         self.s.w.d.scene.as_mut().unwrap().x = x;
         self.s.w.d.scene.as_mut().unwrap().y = y;
-        if self.enabled {
+        self.s.event(BUTTON, 1, 1, 0);
+        if self.enabled && !self.unheard(on) {
             // Whoever clicks does not wait for the switcher any more.
             self.accepted = false;
             let bar = on.is_none() && y >= 1050 && self.s.w.d.on_desktop(PANEL_ID);
@@ -296,7 +400,6 @@ impl Walk {
                 self.chose();
             }
         }
-        self.s.event(BUTTON, 1, 1, 0);
         self.s.event(BUTTON, 1, 0, 0);
     }
     /// After each step. `commit` was the newest picture before it.
@@ -319,6 +422,9 @@ impl Walk {
         }
     }
     fn step(&mut self) {
+        if self.forgets {
+            self.s.w.d.controls.pause = Default::default();
+        }
         let commit = self.s.commit;
         // A shortcut that changes nothing is no choice for `windowd`.
         if !self.pressed && self.s.w.d.controls.hold.is_none() {
@@ -327,7 +433,7 @@ impl Walk {
             let window = d.front().is_some_and(|id| d.spaces.root(id) != ID);
             self.before = (d.keys(), window);
         }
-        let what = self.dice.roll(31);
+        let what = self.dice.roll(32);
         self.log.push(format!("{what} at {}", self.s.now / MS));
         match what {
             0..=5 => {
@@ -374,17 +480,7 @@ impl Walk {
                 }
             }
             12 | 13 => self.click(),
-            14 => {
-                let told = self.s.told.len();
-                self.press(TAB, 1, mods::SUPER);
-                self.press(TAB, 0, mods::SUPER);
-                self.press(0xe3, 0, 0);
-                if self.s.told[told..].iter().any(|t| t.1 == ACCEPT) {
-                    self.accepted = true;
-                    self.answers += 1;
-                    self.accepted_at = self.s.now - MS;
-                }
-            }
+            14 => self.switch(),
             15 => {
                 let to = self.window();
                 let done = self.s.activate(SWITCHER, to).is_ok();
@@ -436,8 +532,7 @@ impl Walk {
             20 => {
                 let id = self.window();
                 if self.s.w.copies.len() > 3 && id != 1 {
-                    let why = [Gone::Lost, Gone::Destroyed][self.dice.roll(2) as usize];
-                    self.s.w.d.retire_surface(id, why, self.s.now);
+                    self.s.w.d.retire_surface(id, self.s.now);
                     self.s.w.copies.remove(&id);
                     self.s.turn();
                 }
@@ -549,6 +644,7 @@ impl Walk {
                 self.s.turn();
             }
             29 => self.burst(),
+            30 => self.pull(),
             _ => {
                 let ms = [40, 700, 1990, 3100, 10_100][self.dice.roll(5) as usize];
                 self.s.wait(ms);
@@ -602,7 +698,8 @@ impl Walk {
         // The keys of a picture that shows come a turn after it.
         let on = self.s.w.d.presented.is_some_and(|p| {
             let mut all = p.layers.iter().map(|l| l.image);
-            all.any(|i| i.surface == ID && i.commit > self.older)
+            // In the first moment of a slide there is no line of it yet.
+            p.layers.visible(ID) && all.any(|i| i.surface == ID && i.commit > self.older)
         });
         if self.pressed && self.owner() && on && !self.shown {
             self.s.turn();
@@ -628,10 +725,9 @@ impl Walk {
         }
     }
 }
-use crate::Gone;
 
-fn evenings(seeds: std::ops::Range<u32>, steps: usize) -> usize {
-    let mut waited = 0;
+fn evenings(seeds: std::ops::Range<u32>, steps: usize) -> (usize, usize) {
+    let (mut waited, mut hands) = (0, 0);
     for seed in seeds {
         let walk = std::cell::RefCell::new(Walk::new(seed));
         let run = std::panic::AssertUnwindSafe(|| {
@@ -653,6 +749,7 @@ fn evenings(seeds: std::ops::Range<u32>, steps: usize) -> usize {
             w.s.w.ask(1, ACTIVATE, 0);
             w.s.turn();
             w.s.click_in(1);
+            w.s.pause();
             w.s.got.clear();
             w.s.letters(&[A]);
             assert_eq!(w.s.heard(), [(1, A)]);
@@ -664,13 +761,14 @@ fn evenings(seeds: std::ops::Range<u32>, steps: usize) -> usize {
             panic!("seed {seed} after {}:\n{last}", log.len());
         }
         waited += walk.borrow().waited;
+        hands += walk.borrow().hands;
     }
-    waited
+    (waited, hands)
 }
 #[test]
 fn no_key_after_super_space_reaches_a_window_that_was_not_chosen() {
-    let waited = evenings(0..600, 60);
-    assert!(waited > 200, "{waited}");
+    let (waited, hands) = evenings(0..800, 60);
+    assert!(waited > 200 && hands > 10, "{waited} {hands}");
 }
 /// The same for a night: `cargo test -p windowd --lib -- --ignored a_night`.
 #[test]

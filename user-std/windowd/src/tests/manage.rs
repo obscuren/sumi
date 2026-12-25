@@ -76,6 +76,7 @@ fn add(d: &mut Desk, l: &AttachedDesktop, geometry: Geometry, id: u64) {
     )
     .unwrap();
     d.reflow(l);
+    settle(d);
 }
 
 #[test]

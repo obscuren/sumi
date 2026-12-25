@@ -153,12 +153,16 @@ fn compare_with_an_independent_reader_and_waiter_model() {
             for slot in 0..slots as u8 {
                 assert_eq!(pool.writable(slot), free(slot));
             }
-            let latest = waiters
+            let mut coming: Vec<_> = waiters
                 .iter()
                 .filter(|f| f.epoch == epoch && f.submission > resolved)
-                .max_by_key(|f| f.submission)
-                .copied();
-            assert_eq!(pool.latest().map(|(f, _)| f), latest);
+                .copied()
+                .collect();
+            coming.sort_by_key(|f| f.submission);
+            let mut found: Vec<_> = pool.coming().map(|(f, _)| f).collect();
+            found.sort_by_key(|f| f.submission);
+            assert_eq!(found, coming);
+            assert_eq!(pool.latest().map(|(f, _)| f), coming.last().copied());
         }
     }
 }

@@ -391,6 +391,12 @@ pub fn run(log: Handle, view: Handle, parent: Handle) -> Check<()> {
         .map_err(|e| format!("second drain {e:?}"))?;
     let _ = debug_write(log, "second Suzuri drained");
     written(&home1, "return", "back\n")?;
+    // Typed for the second one, right after its `exit`.
+    if std::path::Path::new(&format!("{home1}/hole")).exists() {
+        let why = "the next window ran a line that was not for it, or two of its keys came \
+                   half a second apart on a busy computer";
+        return Err(why.into());
+    }
     let _ = debug_write(log, "first terminal retained its job");
     first
         .child

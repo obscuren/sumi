@@ -374,6 +374,7 @@ fn hover_routes_to_presented_clients_and_drag_still_submits_geometry() {
     let first = submit(&mut d, &l, 0, &mut pixels);
     d.direct_done(first).unwrap();
     let pending = sent(&mut d).unwrap();
+    d.follow();
     let routes = d.seat_input(&l, &batch(1, &[(REL, 1, 16)]));
     assert!(matches!(routes[0].1.actions.as_slice(),
         [Action::Input(events)] if events[0].code == ENTER));

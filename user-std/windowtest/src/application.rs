@@ -559,7 +559,7 @@ pub fn run(mut window: Window, h: Handle, mode: u8) -> Result<()> {
             return Ok(());
         }
         if model.dirty
-            && model.exposed.unwrap_or(model.epoch.is_some())
+            && model.exposed.unwrap_or(true)
             && !hold
             && model.worker
             && model.leases == 0

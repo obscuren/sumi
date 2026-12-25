@@ -84,7 +84,10 @@ fn newly_mapped_clients_wait_for_their_first_success_while_motion_continues() {
     assert!(!has_input(
         d.seat_input(&l, &batch(1, &[(KEY, 4, 0), (BUTTON, 1, 0)]))
     ));
-    assert!(has_input(d.seat_input(&l, &batch(1, &[(KEY, 4, 1)]))));
+    // The first key was lost, so the next one counts after a pause.
+    let mut next = batch(1, &[(KEY, 4, 1)]);
+    next.input.events[0].time_ns += 500_000_000;
+    assert!(has_input(d.seat_input(&l, &next)));
 }
 
 // The compositor must be able to paint B while A's feedback is delayed.

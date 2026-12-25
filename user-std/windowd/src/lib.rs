@@ -13,7 +13,6 @@ mod drag;
 #[cfg(any(test, target_os = "sumi"))]
 mod edit_timing;
 mod kept;
-pub use kept::Gone;
 pub mod keyboard;
 mod layers;
 mod menu;
@@ -42,9 +41,12 @@ pub mod leaving;
 mod outbox;
 #[cfg(any(test, target_os = "sumi"))]
 mod owed;
+mod owner;
+mod pause;
 mod render;
 pub mod seen;
 pub mod sheet;
+pub mod slide;
 pub mod state;
 use render::Scene;
 use sumi_proto::input::{BUTTON, REL};
@@ -68,16 +70,20 @@ pub struct Desk {
     grab: Grab,
     drag: Option<drag::Drag>,
     drag_notes: Vec<drag::Note>,
-    drag_now: u64,
     pointer: pointer::Pointer,
     plane: plane::Plane,
     held: [u64; 4],
     controls: controls::Controls,
     spaces: spaces::Spaces,
+    motion: slide::Motion,
+    /// False: the desktop jumps.
+    slides: bool,
     current: Option<SeatState>,
     frames: Pool<Scene>,
     contents: [Option<Scene>; MAX_SLOTS],
     presented: Option<Scene>,
+    /// When that came on the screen.
+    shown_at: u64,
     scene: Option<Scene>,
     suspended: bool,
     store: Store,
@@ -131,8 +137,10 @@ impl Desk {
     pub fn front(&self) -> Option<u64> {
         Some(self.scene.as_ref()?.layers.top()?.image.surface)
     }
+    /// Whether this window has the keys and may know it. A new window hears of them
+    /// after its first frame, so what it asks for then finds it on the desktop.
     pub fn focused(&self, id: u64) -> bool {
-        self.front() == Some(id) && self.scene.as_ref().is_some_and(|s| s.focused)
+        self.keys() == Some(id) && self.spaces.was_seen(id)
     }
     pub fn contribution(&self, id: u64, commit: u64) -> Option<Frame> {
         let (frame, scene) = self.frames.latest()?;
@@ -244,6 +252,7 @@ impl Desk {
             self.pointer.hover = None;
         }
         self.spaces.forget(id);
+        self.forget_motion();
         self.store.remove(&id);
         self.owners.remove(&id);
         self.placements.remove(&id);
@@ -339,8 +348,11 @@ impl Desk {
         }
         let back = self.holds_back(image.surface, &g);
         let keys = self.keys();
+        let stays = self.keeps_keys(image.surface, &g);
+        let menu = self.awaits_bar(&g);
         let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
-        let empty = scene.layers.top().is_none();
+        let before = scene.layers.keys();
+        let empty = before.0.is_none();
         let new = self.spaces.mapped(
             Layer {
                 image,
@@ -356,7 +368,9 @@ impl Desk {
                 self.spaces.touch(id);
             }
         } else if new {
-            if g.takes_keys() {
+            if g.takes_keys() && stays.is_some() {
+                scene.layers.wait_behind(before);
+            } else if g.takes_keys() {
                 self.grab = Grab::None;
                 self.pointer.reset();
                 self.held = [0; 4];
@@ -372,6 +386,12 @@ impl Desk {
         #[cfg(feature = "desktop-tests")]
         {
             scene.marker = 0;
+        }
+        if new
+            && menu
+            && let Some(r) = image.geometry.relative
+        {
+            self.controls.bar_brought(image.surface, r.parent);
         }
         if let Some(old) = self.store.get_mut(&image.surface)
             && old.title == title
@@ -402,11 +422,14 @@ impl Desk {
         self.plane.advance(&state);
         self.contents.fill(None);
         self.reset_grab();
+        self.end_motion_soon();
         self.spaces.reset();
         self.controls.cancel_chooser();
         self.suspended = !state.enabled;
         self.presented = None;
         self.current = Some(state);
+        // What is pressed before the first frame is for nobody.
+        self.controls.owner = None;
         self.controls.drop_typed();
         self.spaces.restart_picture();
         self.hold_on_seat();
@@ -427,7 +450,8 @@ impl Desk {
     /// will not get the release either, so a reset lifts its keys and
     /// buttons and frees its pointer. That also ends a drag from it, and
     /// nothing is dropped.
-    /// Only a switch or a close by keyboard keeps its keys until then (kept.rs).
+    /// Only the keys for a window that the person chose wait until then (kept.rs).
+    /// After the others a pause has to come (pause.rs).
     pub fn seat_input(
         &mut self,
         layout: &AttachedDesktop,
@@ -443,9 +467,12 @@ impl Desk {
             {
                 continue;
             }
-            route
-                .actions
-                .retain(|a| !matches!(a, Action::Input(_) | Action::Close | Action::Dismiss));
+            let knows = self.focused(*id);
+            route.actions.retain(|a| match a {
+                Action::Input(_) | Action::Close | Action::Dismiss => false,
+                Action::Focus(on) => knows || !on,
+                _ => true,
+            });
             if self.front() == Some(*id) {
                 self.held = [0; 4];
                 self.grab = Grab::None;
@@ -475,22 +502,40 @@ impl Desk {
         if !self.accepts(batch.epoch) {
             return routes;
         }
+        // A window drops text before it knows that it has the keys.
+        let tell = |id| {
+            let mut route = Routing::default();
+            route.actions.push(Action::Focus(true));
+            (id, route)
+        };
+        routes.extend(self.follow().map(tell));
+        let mut last = None;
+        let mut away = slide::Away::default();
         for e in &batch.input.events {
+            self.places_last(&mut away);
             let keys = self.keys();
             self.keep_hold();
+            if let Some((last, edge)) = last.take() {
+                self.settle_choice(last, edge);
+            }
+            self.places_shown(e, &mut away);
+            let edge = self.edge_input(layout, e, &mut routes);
+            last = Some((e, edge));
             match (e.kind, e.value) {
-                (BUTTON, 1) => {
+                (BUTTON, 1) if !edge => {
                     self.controls.overrule();
                     self.controls.clicked = true;
                 }
-                (sumi_proto::input::KEY, 1) => {
-                    self.controls.closing = None;
-                    self.typed_on();
-                }
+                (sumi_proto::input::KEY, 1) => self.typed_on(),
                 _ => {}
             }
+            let front = self.keys().filter(|_| e.kind == sumi_proto::input::KEY);
+            let bar = self.bar_of(front);
+            if e.kind == sumi_proto::input::KEY {
+                self.controls.hear_key(e, front, bar);
+            }
             let scene = self.scene.get_or_insert_with(|| Scene::center(layout));
-            if let Some(drag) = &mut self.drag {
+            if let Some(drag) = self.drag.as_mut().filter(|_| !edge) {
                 match (e.kind, e.code, e.value) {
                     (BUTTON, 1, 0) if matches!(self.grab, Grab::Client(1)) => {
                         if !drag.release(scene, e.time_ns, &mut self.drag_notes) {
@@ -498,18 +543,14 @@ impl Desk {
                         }
                     }
                     (BUTTON, _, _) | (sumi_proto::input::KEY, _, 1) => {
-                        drag::stop(&mut self.drag, self.drag_now, &mut self.drag_notes)
+                        drag::stop(&mut self.drag, self.controls.now, &mut self.drag_notes)
                     }
                     _ => {}
                 }
             }
-            let done = self.super_space(layout, e, &mut routes) || self.escape_start(layout, e);
-            // A window drops text before it knows that it has the keys.
-            if let Some(id) = self.keys().filter(|&id| keys != Some(id)) {
-                let mut route = Routing::default();
-                route.actions.push(Action::Focus(true));
-                routes.push((id, route));
-            }
+            let done =
+                edge || self.super_space(layout, e, &mut routes) || self.escape_start(layout, e);
+            routes.extend(self.keys().filter(|&id| keys != Some(id)).map(tell));
             if done {
                 continue;
             }
@@ -524,6 +565,10 @@ impl Desk {
                 if e.kind == sumi_proto::input::KEY {
                     self.spaces.consume(e.code);
                 }
+                continue;
+            }
+            // The person holds a key of windowd itself.
+            if e.kind == sumi_proto::input::KEY && e.value == 2 && self.spaces.consumed(e.code) {
                 continue;
             }
             let can_start = matches!(self.grab, Grab::None)
@@ -615,31 +660,12 @@ impl Desk {
                     &mut self.controls,
                     &mut routes,
                 );
-                let shown = |id: u64| {
-                    self.presented
-                        .as_ref()
-                        .is_some_and(|shown| shown.layers.visible(id))
-                };
-                if e.kind == sumi_proto::input::KEY
-                    && let Some(id) = self.spaces.closed
-                {
-                    if shown(id) {
-                        self.controls.closing = Some(kept::Closing { id, at: e.time_ns });
-                    } else {
-                        // It does not hear of its close. But the keys that wait
-                        // are not for a window that the person sent away.
-                        self.controls.kept = None;
-                    }
+                if let Some(id) = self.spaces.closed {
+                    self.controls.send_away(id);
                 }
-                // The keyboard gave the focus to another window. Until a frame
-                // shows that window, the keys for it wait.
-                let new = key(scene);
                 if std::mem::take(&mut self.spaces.picked) {
                     self.controls.overrule_choices();
-                }
-                if e.kind == sumi_proto::input::KEY && new != old {
-                    let hidden = new.filter(|&id| !shown(id));
-                    self.controls.keep_for(hidden, e.time_ns);
+                    self.controls.chosen(e.time_ns);
                 }
                 continue;
             }
@@ -651,10 +677,23 @@ impl Desk {
             // The keyboard chose another window: the keys wait for it, and the
             // window in front only gets the releases of its own presses.
             if e.kind == sumi_proto::input::KEY
-                && (self.controls.keep(e, key(scene), &self.held)
-                    || self.controls.hold_key(e, &self.held))
+                && (self.controls.keep(e, &self.held) || self.controls.hold_key(e, &self.held))
             {
                 continue;
+            }
+            let shown = |id: u64| {
+                self.presented
+                    .as_ref()
+                    .is_some_and(|shown| shown.layers.visible(id))
+            };
+            if !old.is_some_and(shown) {
+                // No window has the keys, or the person has not seen the one that
+                // has. `seat_input` gives it nothing.
+                self.controls
+                    .lose_at_once(e, "no window with the keys is on the screen");
+            }
+            if bar.is_some() && (e.code, e.value) == (kept::RETURN, 1) {
+                self.controls.pause.start(e.time_ns, true);
             }
             // A repeat or release is private to the focus interval that saw
             // the press, including a round trip away from and back to the same window.
@@ -701,12 +740,15 @@ impl Desk {
             if matches!((e.kind, e.code, e.value), (BUTTON, 1..=3, 1))
                 && matches!(self.grab, Grab::None)
             {
+                let coming = scene.layers.coming;
                 let picked = scene
                     .layers
                     .iter()
                     .rev()
                     .find(|l| {
+                        // Nobody clicks on a window that no frame has shown.
                         l.image.geometry.takes_keys()
+                            && !coming.contains(&Some(l.image.surface))
                             && l.image.geometry.pick(
                                 scene.x,
                                 scene.y,
@@ -723,6 +765,10 @@ impl Desk {
                     })
                 {
                     routes.last_mut().unwrap().1.actions.push(Action::Dismiss);
+                    let root = self.spaces.root(id);
+                    if self.spaces.is_panel(root) {
+                        self.controls.in_menu(root, true);
+                    }
                     continue;
                 }
                 let modal = picked.and_then(|target| {
@@ -777,6 +823,10 @@ impl Desk {
                     scene.focused = false;
                     id = target;
                     routes.push((id, Routing::default()));
+                } else if picked.is_some() && coming[0].is_some() {
+                    // The person chose the window that they see in front.
+                    scene.layers.raise(id);
+                    self.spaces.touch(id);
                 }
             }
             if routes.last().is_none_or(|(last, _)| *last != id) {
@@ -804,7 +854,11 @@ impl Desk {
                 &mut routes,
             );
         }
+        self.places_last(&mut away);
         self.keep_hold();
+        if let Some((last, edge)) = last {
+            self.settle_choice(last, edge);
+        }
         routes
     }
 
@@ -860,7 +914,8 @@ impl Desk {
         if self.suspended || self.current.is_none() {
             return None;
         }
-        let mut scene = self.scene.unwrap_or_else(|| Scene::center(layout));
+        let scene = self.scene.unwrap_or_else(|| Scene::center(layout));
+        let mut scene = self.view(scene.settled());
         if self.plane.active {
             scene = scene.without_cursor();
         }
@@ -917,7 +972,10 @@ impl Desk {
             return Ok(false);
         }
         if shown {
+            // Who has the keys now, as the person did not see that before.
+            self.follow();
             self.presented = Some(feedback.data);
+            self.arrive();
         } else {
             // Unknown copy extent. Only a fresh seat epoch may resume.
             self.presented = None;

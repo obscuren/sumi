@@ -88,8 +88,8 @@ pub(super) struct Hub {
     requested: Option<u32>,
     slots: Vec<Slot>,
     seen: windowd::seen::Seen,
-    /// What goes, why, and when its client was let go.
-    erase: Vec<(u64, windowd::Gone, u64)>,
+    /// What goes, and when its client was let go.
+    erase: Vec<(u64, u64)>,
     cache: windowd::restore::Cache,
     remembered: Vec<(u64, windowd::restore::Key)>,
 }
@@ -150,14 +150,14 @@ impl Hub {
             // Before the line below: whoever reads it may type at once.
             let at = sumi_rt::clock_get();
             if let Some(aux) = client.child.as_ref() {
-                self.erase.push((aux.id, aux.gone(), at));
+                self.erase.push((aux.id, at));
             }
             if client.mapped()
                 && let Some(k) = client.identity
             {
                 self.remembered.push((client.id, k));
             }
-            self.erase.push((s.binding.launch, client.gone(), at));
+            self.erase.push((s.binding.launch, at));
             let _ = debug_format(
                 self.log,
                 format_args!("retired launch {} ({why})", s.binding.launch),
@@ -532,7 +532,7 @@ impl Hub {
                 && f(child).is_err()
             {
                 let at = sumi_rt::clock_get();
-                self.erase.push((child.id, child.gone(), at));
+                self.erase.push((child.id, at));
                 c.child = None;
             }
         }
@@ -579,6 +579,13 @@ impl Hub {
                     }
                 }
             }
+            return;
+        }
+        // The walkthrough runs without motion, but for the slides that it times.
+        if press(0x4e) {
+            let on = !desk.motion_on();
+            desk.set_motion(on);
+            let _ = debug_write(self.log, if on { "motion on" } else { "motion off" });
             return;
         }
         // U in the disposable walkthrough switches the foreground fixture
@@ -782,8 +789,8 @@ impl Hub {
                     self.cache.remember(key, value)
                 }
             }
-            for (id, why, at) in self.erase.drain(..) {
-                desk.retire_surface(id, why, at);
+            for (id, at) in self.erase.drain(..) {
+                desk.retire_surface(id, at);
             }
             let panel = self
                 .slots
@@ -849,8 +856,8 @@ impl Hub {
     pub fn submitted(&mut self, frame: &SeatDamage, desk: &Desk) {
         self.apply(|c| c.submitted(frame, desk));
     }
-    pub fn shown(&mut self, msg: &SeatShown, current: bool) {
-        self.apply(|c| c.shown(msg, current));
+    pub fn shown(&mut self, msg: &SeatShown, current: bool, desk: &Desk, seat: &SeatState) {
+        self.apply(|c| c.shown(msg, current, desk, seat));
     }
 }
 impl Handler for Hub {

@@ -21,19 +21,28 @@ pub(crate) struct Content {
     pub caption: crate::caption::Caption,
 }
 pub(crate) type Store = BTreeMap<u64, Content>;
+/// No gaps: the free places are at the end.
+pub(super) type Coming = [Option<u64>; CAPACITY];
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub(crate) struct Stack {
     key: Option<u64>,
+    /// New windows on top, the newest last. Each has the keys once a frame has shown it.
+    pub(super) coming: Coming,
     pub(super) slots: [Option<Layer>; CAPACITY],
 }
 impl Stack {
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Layer> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Layer> + Clone {
         self.slots.iter().flatten()
     }
     pub fn top(&self) -> Option<&Layer> {
         self.iter()
             .find(|l| Some(l.image.surface) == self.key)
-            .or_else(|| self.iter().rev().find(|l| l.image.geometry.takes_keys()))
+            .or_else(|| {
+                let mut all = self.iter().rev().filter(|l| l.image.geometry.takes_keys());
+                // The one behind those that wait, if there is one.
+                let behind = |l: &&Layer| !self.coming.contains(&Some(l.image.surface));
+                all.clone().find(behind).or_else(|| all.next())
+            })
     }
     pub fn top_mut(&mut self) -> Option<&mut Layer> {
         let id = self.top()?.image.surface;
@@ -90,9 +99,18 @@ impl Stack {
         *self.slots.get_mut(i).ok_or(NO_SPACE)? = Some(layer);
         if old.is_none() && layer.image.geometry.takes_keys() {
             self.key = Some(layer.image.surface);
+            self.coming = Default::default();
         }
         self.order_roles();
         Ok(old.is_none())
+    }
+    /// A layer that is only to be seen. The one in front stays the one in front.
+    pub fn add_behind(&mut self, layer: Layer) {
+        let front = self.top().map(|l| l.image.surface);
+        // There is a slot: it holds no more layers than there are surfaces.
+        if self.set(layer).is_ok() {
+            self.key = front;
+        }
     }
     pub fn remove(&mut self, id: u64) -> bool {
         let Some(i) = self.position(id) else {
@@ -100,6 +118,10 @@ impl Stack {
         };
         if self.key == Some(id) {
             self.key = None;
+        }
+        if let Some(i) = self.coming.iter().position(|c| *c == Some(id)) {
+            self.coming[i..].rotate_left(1);
+            self.coming[CAPACITY - 1] = None;
         }
         self.slots[i..].rotate_left(1);
         self.slots[CAPACITY - 1] = None;
@@ -125,7 +147,30 @@ impl Stack {
             }
         }
         self.key = Some(id);
+        self.coming = Default::default();
         self.order_roles();
+        true
+    }
+    /// Who has the keys, and which windows wait.
+    pub fn keys(&self) -> (Option<u64>, Coming) {
+        (self.top().map(|l| l.image.surface), self.coming)
+    }
+    /// The window that `set` has just added waits, too. The keys are as they were before.
+    pub fn wait_behind(&mut self, (key, coming): (Option<u64>, Coming)) {
+        self.coming = coming;
+        if let Some(free) = self.coming.iter_mut().find(|c| c.is_none()) {
+            *free = self.key;
+        }
+        self.key = key;
+    }
+    /// This window has the keys if it waited. Those that came later still wait.
+    pub fn settle(&mut self, id: u64) -> bool {
+        let Some(i) = self.coming.iter().position(|c| *c == Some(id)) else {
+            return false;
+        };
+        self.key = Some(id);
+        self.coming[..=i].fill(None);
+        self.coming.rotate_left(i + 1);
         true
     }
     pub fn visible(&self, id: u64) -> bool {

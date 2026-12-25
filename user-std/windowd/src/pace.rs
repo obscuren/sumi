@@ -50,7 +50,18 @@ impl Pace {
             _ => u64::MAX,
         }
     }
+
+    /// When to wake for the next step of something that moves by itself. A point
+    /// that has passed found no free slot. A little time then lets the loop rest
+    /// until the release.
+    pub fn step(&self, moves: bool, now: impl Fn() -> u64) -> u64 {
+        if !moves {
+            return u64::MAX;
+        }
+        self.deadline(true).max(now().saturating_add(REST_NS))
+    }
 }
+const REST_NS: u64 = 2_000_000;
 
 #[cfg(test)]
 mod tests {
@@ -134,6 +145,21 @@ mod tests {
         assert!(!p.ready(point - 1));
         assert_eq!(p.deadline(true), point);
         assert!(p.ready(point));
+    }
+
+    #[test]
+    fn what_moves_has_a_step_at_each_point_and_never_spins() {
+        let mut p = Pace::default();
+        assert_eq!(p.step(false, || panic!()), u64::MAX);
+        p.painted(1_000);
+        assert_eq!(p.step(false, || panic!()), u64::MAX);
+        let point = 1_000 + INTERVAL_NS;
+        assert_eq!(p.step(true, || 2_000), point);
+        // No slot was free at the point.
+        for late in [point - 1, point, point + 50 * INTERVAL_NS] {
+            assert_eq!(p.step(true, || late), late + REST_NS);
+        }
+        assert_eq!(p.step(true, || u64::MAX - 1), u64::MAX);
     }
 
     #[test]

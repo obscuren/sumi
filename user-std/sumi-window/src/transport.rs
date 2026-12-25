@@ -41,6 +41,8 @@ impl Drop for Mapping {
 
 #[derive(Debug)]
 pub enum Event {
+    /// The first one always says that the window does not have the keys. Draw without
+    /// them: it can have them only once a frame has shown it.
     Focus(Focus),
     Activity(Activity),
     Input(WindowInput),

@@ -40,6 +40,7 @@ fn add(d: &mut Desk, l: &AttachedDesktop, geometry: Geometry, id: u64, title: &s
         vec![0; (c.w * c.h) as usize],
     )
     .unwrap();
+    settle(d);
 }
 fn window(d: &mut Desk, l: &AttachedDesktop, id: u64) {
     let mut g = Geometry::new((l.width, l.height), 480, 300).unwrap();

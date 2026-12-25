@@ -60,13 +60,15 @@ impl Desk {
         let Some(&(owner, BEGIN)) = self.controls.chords.get(&(SPACE, mods::SUPER)) else {
             return Err(UNAVAILABLE);
         };
-        self.controls.active = Some(Active {
+        self.controls.open(Active {
             owner,
             key: SPACE,
             until: now.saturating_add(120_000_000_000),
             pending: true,
             any_window: false,
         });
+        // What waited since the click on the bar is lost: the launcher shows too late.
+        self.controls.fail_bar();
         self.controls.overrule();
         self.controls.began = Some(SPACE);
         self.keep_hold();
@@ -93,22 +95,56 @@ impl Desk {
     }
 }
 impl Controls {
+    fn open(&mut self, a: Active) {
+        self.closed.take_if(|id| *id == a.owner);
+        self.active = Some(a);
+    }
+    /// The person ends it. If it ends in another way, `closed` does not know of it. It
+    /// does not matter for the switcher, which never has the keys.
+    fn close(&mut self) -> Option<Active> {
+        let a = self.active.take()?;
+        self.closed = Some(a.owner);
+        Some(a)
+    }
+    /// Whether the person called this chooser. It can come when it is closed already.
+    pub(crate) fn called(&self, id: u64) -> bool {
+        self.active.is_some_and(|a| a.owner == id) || self.closing(id)
+    }
+    pub(crate) fn closing(&self, id: u64) -> bool {
+        self.closed == Some(id)
+    }
+    /// A key goes down in a menu of the bar, which is `bar`, or a button beside it. Escape
+    /// and such a click close it.
+    pub(crate) fn in_menu(&mut self, bar: u64, closes: bool) {
+        self.closed.take_if(|id| *id == bar);
+        if closes {
+            self.closed = Some(bar);
+        }
+        // The last key or click there started nothing.
+        self.pause.started();
+    }
+    /// The bar has asked for something, so what was chosen in its menu starts no program.
+    pub(crate) fn bar_acted(&mut self, bar: u64) {
+        self.fail_bar();
+        self.in_menu(bar, true);
+    }
     /// A new seat epoch. Keys of the old one die with it. The switcher still
     /// answers what it was told before, so those choices stay counted.
     pub(crate) fn cancel_chooser(&mut self) {
         self.active = None;
         self.kept = None;
-        self.closing = None;
+        self.failed_at = 0;
+        self.pause.reset();
     }
     /// The person does something else now.
     pub(crate) fn cancel_active(&mut self) -> Option<(u64, Routing)> {
-        Some(notify(self.active.take()?.owner, CANCEL))
+        Some(notify(self.close()?.owner, CANCEL))
     }
     /// A chooser is open, or the switcher has still to say what was chosen.
     pub(crate) fn busy(&self) -> bool {
         self.active.is_some() || self.awaits_answer()
     }
-    pub(super) fn drop_owner(&mut self, id: u64) {
+    pub(crate) fn drop_owner(&mut self, id: u64) {
         if self.active.is_some_and(|a| a.owner == id) {
             self.active = None;
         }
@@ -150,6 +186,11 @@ impl Controls {
             }
             let (action, eat) = match (e.kind, e.code, e.value) {
                 (BUTTON, _, 1) => (CANCEL, true),
+                (KEY, 0x28, 1) if a.key == SPACE && self.pause.waits() => {
+                    // The text before it has a hole.
+                    self.lose_key(e);
+                    return true;
+                }
                 (KEY, 0x29, 1) => (CANCEL, true),
                 (KEY, 0xe3 | 0xe7, 0) if a.key == TAB && e.mods & mods::SUPER == 0 => {
                     (ACCEPT, false)
@@ -159,18 +200,30 @@ impl Controls {
                     (ACCEPT_TERMINAL, true)
                 }
                 (KEY, 0x28, 1) if a.key == SPACE && e.mods == 0 => (ACCEPT, true),
-                (KEY, _, 1) if a.key == TAB || e.mods & mods::SUPER != 0 => (CANCEL, true),
+                (KEY, _, 1) if a.key == TAB => {
+                    // The first letter of a line that was typed before Super was up.
+                    self.lose_key(e);
+                    (CANCEL, true)
+                }
+                (KEY, _, 1) if e.mods & mods::SUPER != 0 => (CANCEL, true),
                 (KEY, _, _)
                     if a.key == SPACE
                         && s.layers.top().is_some_and(|l| l.image.surface == a.owner) =>
                 {
                     return false;
                 }
-                (KEY, _, _) => return e.value != 0,
+                (KEY, _, _) => {
+                    // The launcher does not show yet.
+                    self.lose_key(e);
+                    return e.value != 0;
+                }
                 _ => return false,
             };
             if action != ADVANCE {
-                self.active = None;
+                self.close();
+            }
+            if a.key == SPACE && matches!(action, ACCEPT | ACCEPT_TERMINAL) {
+                self.pause.start(e.time_ns, false);
             }
             // Without a window at the start the switcher has no answer.
             if action == ACCEPT && a.key == TAB && a.any_window {
@@ -194,9 +247,11 @@ impl Controls {
         };
         if key == SPACE {
             self.overrule();
+            self.chosen(e.time_ns);
             self.began = Some(e.code);
         }
         if e.code == 0x28 {
+            self.pause.start(e.time_ns, false);
             out.push(notify(owner, TERMINAL));
             return true;
         }
@@ -205,7 +260,7 @@ impl Controls {
         } else {
             120_000_000_000
         };
-        self.active = Some(Active {
+        self.open(Active {
             owner,
             key,
             pending: false,

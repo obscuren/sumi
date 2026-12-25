@@ -36,6 +36,8 @@ struct World {
     copies: BTreeMap<u64, Geometry>,
     /// Who got a new size, and which.
     resizes: Vec<(u64, u32, u32, u8)>,
+    /// Each turn ends with a frame.
+    shows: bool,
 }
 fn grants() -> Grants {
     Grants {
@@ -70,6 +72,7 @@ impl World {
             l,
             copies: BTreeMap::new(),
             resizes: vec![],
+            shows: true,
         };
         w.bar(true);
         w
@@ -107,6 +110,9 @@ impl World {
             if let Some(g) = self.d.placement(id) {
                 self.tell(id, g);
             }
+        }
+        if self.shows {
+            settle(&mut self.d);
         }
     }
     fn tell(&mut self, id: u64, g: Geometry) {

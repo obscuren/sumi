@@ -1088,11 +1088,13 @@ fn it_opens_at_any_time() {
     assert!(!w.d.menu_open() && w.d.focused(ID));
     // A key that is down belongs to the window that had it.
     w.go(CLOSED, 0);
+    show_all(&mut w.d);
     w.events(&[(KEY, 4, 1)], false);
     assert_ne!(w.d.held, [0; 4]);
     w.go(RUNNER, 60);
     assert_eq!(w.d.held, [0; 4]);
     // And one that is down in the sheet does not reach the next window.
+    show_all(&mut w.d);
     let s = w.d.scene.as_mut().unwrap();
     (s.x, s.y) = (900, 20);
     w.events(&[(KEY, 4, 1), DOWN], false);
@@ -1126,8 +1128,7 @@ fn it_opens_at_any_time() {
 }
 #[test]
 fn the_room_goes_when_the_owner_dies() {
-    use crate::Gone;
-    for why in [Gone::Destroyed, Gone::Dismissed, Gone::Lost] {
+    {
         for (position, menu) in [(RUNNER, false), (CONVERSATION, true), (CLOSED, false)] {
             let mut w = World::with_sheet();
             let before = w.others();
@@ -1138,7 +1139,7 @@ fn the_room_goes_when_the_owner_dies() {
             }
             // What the hub does with a client that is gone, and then one turn.
             for id in menu.into_iter().chain([ID]) {
-                w.d.retire_surface(id, why, 9);
+                w.d.retire_surface(id, 9);
                 w.copies.remove(&id);
             }
             w.turn();

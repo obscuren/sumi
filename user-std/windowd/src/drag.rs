@@ -140,10 +140,9 @@ impl Desk {
     pub fn drag_notes(&mut self) -> Vec<Note> {
         std::mem::take(&mut self.drag_notes)
     }
-    /// Call this at each wakeup, before what woke windowd is handled: a key long
-    /// after a drop is not what ended it. Only the log depends on this time.
-    pub fn drag_clock(&mut self, now: u64) {
-        self.drag_now = now;
+    /// At each wakeup, so that the log does not take a key long after a drop for
+    /// what ended it.
+    pub(super) fn expire_drag(&mut self, now: u64) {
         if let Some(d) = &mut self.drag
             && now >= d.until
         {
@@ -151,7 +150,7 @@ impl Desk {
         }
     }
     pub(super) fn stop_drag(&mut self) {
-        stop(&mut self.drag, self.drag_now, &mut self.drag_notes);
+        stop(&mut self.drag, self.controls.now, &mut self.drag_notes);
     }
     /// For the log only. The broker asks each client in turn, so a refusal says
     /// something only for the window that the text was dropped on. The broker

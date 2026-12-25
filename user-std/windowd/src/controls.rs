@@ -15,8 +15,27 @@ pub(super) struct Controls {
     chords: std::collections::BTreeMap<(u16, u16), (u64, u64)>,
     /// Keys that wait for the window the keyboard chose.
     pub kept: Option<crate::kept::Kept>,
-    /// The window that the keyboard closed, while that counts.
-    pub closing: Option<crate::kept::Closing>,
+    /// A key that was pressed before this time is for nobody: it was for a wait that has
+    /// failed since, or is from before the person's last choice. 0: there is no such time.
+    pub failed_at: u64,
+    pub pause: crate::pause::Pause,
+    #[cfg(feature = "desktop-tests")]
+    pub why: Option<&'static str>,
+    /// The time of this turn of the loop.
+    pub now: u64,
+    /// Who had the keys when `follow` looked last (owner.rs).
+    pub owner: Option<crate::owner::Owner>,
+    /// They came to that window without a choice of the person, and no frame has
+    /// shown it in front since.
+    pub unseen: bool,
+    /// It opened or came to the front, and did not only get them back.
+    pub came: bool,
+    /// When a frame showed it. What was pressed before that was for another window.
+    pub seen_at: u64,
+    /// The chooser, after the person closed it or chose something in it, or the bar,
+    /// after the person closed its menu or chose something there that starts no program.
+    /// It goes in a moment. One that goes without this did so by itself.
+    pub closed: Option<u64>,
     /// What the switcher has still to answer, oldest first.
     pub choices: Vec<crate::kept::Choice>,
     /// Super+Space, while it is the person's last choice.

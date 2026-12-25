@@ -16,6 +16,7 @@ use sumi_proto::{
 mod manage;
 mod room;
 mod sheet;
+mod view;
 use room::{bounds, framed, output_of};
 pub use sheet::Asked;
 pub(super) enum Command {
@@ -27,6 +28,7 @@ pub(super) enum Command {
 impl Command {
     pub(super) const MINIMIZE: Self = Self::Select(0x10, false);
 }
+#[derive(Clone, Copy)]
 struct Entry {
     id: u64,
     desktop: u8,
@@ -42,6 +44,8 @@ struct Entry {
     /// How far an edge of the desktop pushed a dialog up from its place below its window.
     pushed: i32,
     parked: Option<Layer>,
+    /// A frame has shown it.
+    seen: bool,
 }
 pub(super) struct Spaces {
     current: u8,
@@ -227,6 +231,7 @@ impl Spaces {
             room: Room::default(),
             pushed: 0,
             parked: None,
+            seen: false,
         };
         if g.relative.is_some() {
             self.first_place(&mut entry, &mut layer, scene);
@@ -275,14 +280,18 @@ impl Spaces {
                 .unwrap();
             w.parked = Some(*layer);
         }
-        s.layers = layers::Stack::default();
+        let coming = std::mem::take(&mut s.layers).coming;
         let present: Vec<bool> = self.history.iter().map(|w| self.present(w)).collect();
         for (w, present) in self.history.iter_mut().zip(present) {
             if present {
                 let layer = w.parked.take().unwrap();
+                let before = s.layers.keys();
                 s.layers
                     .set(layer)
                     .expect("membership bounded by layer capacity");
+                if coming.contains(&Some(w.id)) {
+                    s.layers.wait_behind(before);
+                }
             }
         }
         s.focused = s.layers.top().is_some();
@@ -393,6 +402,23 @@ impl Spaces {
         (w.shown, w.room) = (g, room);
         layer.image.geometry = g;
         Some(g)
+    }
+    /// These windows are on the screen.
+    pub(super) fn see(&mut self, shown: &layers::Stack) {
+        for w in self.history.iter_mut().filter(|w| !w.seen) {
+            w.seen = shown.visible(w.id);
+        }
+    }
+    /// Whether a frame has shown this window. What Super+Space brings, and the
+    /// launcher, hear of their keys at once.
+    pub(super) fn was_seen(&self, id: u64) -> bool {
+        self.position(id)
+            .is_some_and(|i| self.history[i].seen || self.history[i].normal.role != 0)
+    }
+    /// Whether the press of this key was for windowd itself, and it is still down.
+    pub(super) fn consumed(&self, code: u16) -> bool {
+        let word = self.consumed.get(code as usize / 64);
+        word.is_some_and(|w| w & (1 << (code % 64)) != 0)
     }
     pub(super) fn consume(&mut self, code: u16) {
         self.consumed[code as usize / 64] |= 1u64 << (code % 64);
@@ -711,7 +737,8 @@ impl Desk {
         enabled: bool,
     ) -> Result<Geometry, Status> {
         self.check_request(l)?;
-        if !self.focused(id) {
+        // A program can ask before its first frame, if nobody else has the keys.
+        if self.keys() != Some(id) {
             return Err(sumi_proto::UNAVAILABLE);
         }
         let layer = self

@@ -18,6 +18,7 @@ fn chord(d: &mut Desk, l: &AttachedDesktop, key: u16, shift: bool) -> Vec<(u64, 
 #[test]
 fn reserved_shell_keys_eat_the_matching_release_but_not_ctrl_chords() {
     let (mut d, l) = mapped();
+    show_all(&mut d);
     for key in [0x28, 0x2c] {
         assert!(chord(&mut d, &l, key, false).is_empty());
     }
@@ -29,9 +30,12 @@ fn reserved_shell_keys_eat_the_matching_release_but_not_ctrl_chords() {
     // Escape gives them back, and the window hears so before the next key.
     let r = d.input(&l, &batch(1, &[(KEY, 0x29, 1)]));
     assert!(matches!(&r[..], [(_, r)] if matches!(r.actions[..], [Action::Focus(true)])));
+    // The one before was lost, so the next one counts after a pause.
+    d.input(&l, &batch(1, &[(KEY, 0x29, 0)]));
     let mut b = batch(1, &[(KEY, 6, 1), (KEY, 6, 2), (KEY, 6, 0)]);
     for e in &mut b.input.events {
         e.mods = mods::CTRL;
+        e.time_ns += 500_000_000;
     }
     let r = d.input(&l, &b);
     assert!(matches!(r[0].1.actions.as_slice(),[Action::Input(v)] if v.len()==3))
@@ -125,18 +129,27 @@ fn switching_in_a_batch_never_delivers_a_key_to_the_old_desktop() {
     for i in [1, 3] {
         b.input.events[i].mods = mods::SUPER;
     }
-    let actions = d
-        .input(&l, &b)
-        .into_iter()
-        .flat_map(|(_, r)| r.actions)
-        .map(|a| match a {
-            Action::Input(e) => e[0].code,
-            Action::Focus(true) => 100,
-            Action::Focus(false) => 101,
-            _ => 999,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(actions, vec![4, 101, 100, 6]);
+    let mut actions = |b: &SeatInput| {
+        d.input(&l, b)
+            .into_iter()
+            .flat_map(|(_, r)| r.actions)
+            .map(|a| match a {
+                Action::Input(e) => e[0].code,
+                Action::Focus(true) => 100,
+                Action::Focus(false) => 101,
+                _ => 999,
+            })
+            .collect::<Vec<_>>()
+    };
+    // Key 5 was for the empty desktop, so key 6 counts only after a pause.
+    assert_eq!(actions(&b), vec![4, 101, 100]);
+    for e in &mut b.input.events {
+        (e.value, e.mods) = (0, 0);
+    }
+    assert!(!actions(&b).contains(&6));
+    let mut b = batch(1, &[(KEY, 6, 1)]);
+    b.input.events[0].time_ns += 500_000_000;
+    assert_eq!(actions(&b), vec![6]);
 }
 #[test]
 fn super_drags_consume_content_presses_until_the_matching_button_is_up() {
@@ -218,6 +231,7 @@ fn sending_the_front_window_restores_the_previous_recipient() {
         vec![0; 480 * 300],
     )
     .unwrap();
+    settle(&mut d);
     assert!(!d.visible(9));
     chord(&mut d, &l, 0x1f, true);
     assert!(d.focused(9) && !d.visible(19));
@@ -415,6 +429,7 @@ fn frame_menu_selects_the_clicked_window_and_consumes_pointer_input() {
     image.surface = 10;
     image.geometry.content.y += 120;
     d.publish(&l, image, "Other", vec![0; 480 * 300]).unwrap();
+    settle(&mut d);
     assert!(d.focused(10));
     let (x, y) = d.pointer();
     let open = batch(1, &[(BUTTON, 2, 1), (BUTTON, 2, 0)]);

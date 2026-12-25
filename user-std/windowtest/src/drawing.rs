@@ -30,6 +30,10 @@ impl Drawing {
     pub fn discarded(&mut self) {
         self.sent = None;
     }
+    /// The program wants to draw once more, although nobody asked.
+    pub fn again(&mut self) {
+        self.shown.1 = 0;
+    }
     /// The picture for the last `Configure` has been on the screen, and this is
     /// its size.
     pub fn settled(&self) -> Option<Size> {
@@ -55,6 +59,11 @@ mod tests {
             assert!(d.shown());
             assert!(!d.due() && d.settled() == Some(LOW));
         }
+        // One more by itself counts only when it is on the screen.
+        d.again();
+        assert!(d.due() && d.settled().is_none());
+        d.sent();
+        assert!(d.settled().is_none() && d.shown() && d.settled() == Some(LOW));
         // One was on its way when the next was asked for.
         d.configured(LOW, 4);
         d.sent();

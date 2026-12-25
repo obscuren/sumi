@@ -29,6 +29,13 @@ const ROUNDS: usize = 10;
 const LETTERS: [u16; 3] = [8, 9, 10];
 /// More than the 3 s that `windowd` gives an open sheet for its picture.
 const STAYS: u64 = 3_500_000_000;
+/// `windowd` slides for 0.3 s, but an emulated machine needs up to 0.3 s for a frame.
+/// There a slide took up to 0.7 s, and its line comes after the last frame.
+const SLIDE: u64 = 1_500_000_000;
+/// Nobody drags any more.
+const REST: u64 = 500_000_000;
+/// The first key that is Shift, Super or the like. A sheet hears them too.
+const MODIFIERS: u16 = 0xe0;
 /// xtask looks for this colour, see xtask/src/desktop/sheet.rs.
 const COLOUR: u32 = 0x3b5b8c;
 
@@ -123,7 +130,9 @@ impl Study {
                 }
                 Event::Input(i) => {
                     let down = i.events.iter().filter(|e| (e.kind, e.value) == (KEY, 1));
-                    self.typed.extend(down.map(|e| e.code));
+                    let codes = down.map(|e| e.code);
+                    // An open sheet hears the Super of the Super+Space that closes it.
+                    self.typed.extend(codes.filter(|code| *code < MODIFIERS));
                 }
                 Event::Close => return Err(BAD_MESSAGE),
                 _ => (),
@@ -143,6 +152,12 @@ impl Study {
             self.until(|s| s.height() == Some(height))?;
         }
         Ok(())
+    }
+    /// Another picture at this size, until it is on the screen. No key that is pressed
+    /// before that counts for the sheet.
+    fn seen(&mut self) -> Result<()> {
+        self.drawing.again();
+        self.until(|s| s.drawing.settled().is_some())
     }
     fn places(&mut self) -> Result<Vec<Place>> {
         self.places = None;
@@ -174,6 +189,41 @@ impl Study {
         let end = deadline_after(ns);
         self.until(|_| sumi_rt::clock_get() >= end)
     }
+    /// xtask switches motion on with a key that the open sheet hears, and
+    /// `windowd` writes the time of each frame.
+    fn slide(&mut self) -> Result<()> {
+        self.wait_key()?;
+        for _ in 0..ROUNDS / 2 {
+            for (position, height) in [(CLOSED, 0), (CONVERSATION, HIGH)] {
+                self.go(position, height)?;
+                self.stay(SLIDE)?;
+            }
+        }
+        Ok(())
+    }
+    /// The person lets go of the edge, and the sheet stays there.
+    fn dragged(&mut self, to: impl Fn((u32, u32)) -> bool) -> Result<()> {
+        loop {
+            self.until(|s| s.at.is_some_and(&to))?;
+            self.stay(REST)?;
+            if self.at.is_some_and(&to) {
+                return Ok(());
+            }
+        }
+    }
+    /// xtask types an F while the desktop slides, or while the person has the edge. The
+    /// sheet gets it, and nothing else. The slide is over after this.
+    fn letter(&mut self, h: Handle) -> Result<()> {
+        self.until(|s| !s.typed.is_empty())?;
+        self.stay(SLIDE)?;
+        if self.typed != [LETTERS[1]] {
+            let text = format!("sheet wanted key {}, not {:?}", LETTERS[1], self.typed);
+            channel_write(h, text.as_bytes(), &[]).map_err(from_error)?;
+            return Err(BAD_MESSAGE);
+        }
+        self.typed.clear();
+        Ok(())
+    }
     fn wait_key(&mut self) -> Result<()> {
         self.typed.clear();
         self.until(|s| !s.typed.is_empty())
@@ -204,6 +254,28 @@ pub fn run(end: Handle, h: Handle) -> Result<()> {
         before.len()
     ))?;
     s.go(CONVERSATION, HIGH)?;
+    if before.len() > 1 {
+        s.seen()?;
+        report("sheet waits for motion")?;
+        s.slide()?;
+        report("sheet slid 10 times")?;
+        s.dragged(|at| at == (CLOSED, 0))?;
+        s.take_key()?;
+        report("sheet was dragged shut")?;
+        s.letter(h)?;
+        report("sheet got the letter of a slide")?;
+        s.dragged(|at| at == (CLOSED, 0))?;
+        report("sheet was closed by its key")?;
+        s.dragged(|at| at == (RUNNER, LOW))?;
+        s.letter(h)?;
+        report("sheet was dragged to its runner")?;
+        s.dragged(|at| at.0 == CONVERSATION && at.1 > HIGH)?;
+        report("sheet was dragged to a conversation")?;
+        s.dragged(|at| at == (CLOSED, 0))?;
+        s.check(h, &before, None)?;
+        report("sheet was dragged everywhere, places as before")?;
+        s.go(CONVERSATION, HIGH)?;
+    }
     report("sheet open for its picture")?;
     s.wait_key()?;
     s.go(WINDOW, 0)?;

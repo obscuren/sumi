@@ -98,6 +98,7 @@ fn modal_dialog_blocks_its_own_parent_and_helper_can_yield_keys() {
             vec![0; 240 * 160],
         )
         .unwrap();
+        settle(&mut d);
         assert!(d.focused(surface));
         assert!(d.activate_family(9, surface).is_err());
         assert!(d.activate_family(surface, 888).is_err());
@@ -324,6 +325,7 @@ fn three_roots_of_one_owner_survive_independent_close_and_reclaim_on_loss() {
             )
             .unwrap();
         }
+        settle(&mut d);
         let rows = d.enumerate(grants, fields);
         assert_eq!(rows.len(), 3);
         assert!(rows.iter().all(|r| r.visible
@@ -413,6 +415,7 @@ fn full_dialog_pool_preserves_panel_popup_and_reopens_a_released_slot() {
             vec![0; (c.w * c.h) as usize],
         )
         .unwrap();
+        settle(desk);
     };
     let g = Geometry::new(screen, 320, 200).unwrap();
     let root = |id, occupied| Parent {
@@ -584,6 +587,7 @@ fn popup_outside_press_and_parent_loss_never_pass_a_release_to_a_survivor() {
                 vec![0; (c.w * c.h) as usize],
             )
             .unwrap();
+            settle(&mut d);
         };
         map(10, g);
         let req = CreateChild {

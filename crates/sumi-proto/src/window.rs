@@ -365,6 +365,8 @@ message!(Discarded, 0x1207, true, 0, {
 }, v => v.commit != 0 && matches!(v.reason, HIDDEN | RECONFIGURED | COPY_FAILED));
 message!(Unregister, 0x1208, false, 0, { buffer: u64 }, v => v.buffer != 0);
 message!(Destroy, 0x1209, false, 0, {}, _v => true);
+// The first one always says false. True comes with the first frame at the earliest: a window
+// has to draw before it can have the keys. Who waits for them before it draws waits for ever.
 message!(Focus, 0x120a, true, 0, { focused: bool, reset: bool, epoch: u64 }, v => v.epoch != 0);
 message!(WindowInput, 0x120b, true, 0, { epoch: u64, events: Vec<LocalInput> }, v => v.epoch != 0);
 message!(CloseRequested, 0x120c, true, 0, {}, _v => true);

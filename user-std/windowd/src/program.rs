@@ -261,6 +261,8 @@ fn run(
     let port = port_create()?;
     let mut desk =
         Desk::with_seat(active.layout.generation, active.count, active.version).map_err(invalid)?;
+    let motion = !std::env::args().skip(1).any(|s| s == "--no-motion");
+    desk.set_motion(motion);
     let mut ready = false;
     let mut adjacent = false;
     let mut first = true;
@@ -272,6 +274,7 @@ fn run(
     // Scripted login checks which of the negotiated slots reached the
     // output. Never enable per-frame logging for an ordinary session.
     let mut trace_slots = [std::env::args().skip(1).any(|s| s == "--frame-timings"); seat::SLOTS];
+    let mut frames = trace_slots[0].then(windowd::slide::Frames::default);
     #[cfg(feature = "desktop-tests")]
     let mut diagnostics = checks::Diagnostics::default();
 
@@ -302,6 +305,13 @@ fn run(
         for note in desk.drag_notes() {
             let _ = debug_format(log, format_args!("{note}"));
         }
+        if desk.take_dropped(sumi_rt::clock_get()) {
+            let _ = debug_write(log, "keys dropped");
+        }
+        #[cfg(feature = "desktop-tests")]
+        if let Some(why) = desk.take_why() {
+            let _ = debug_format(log, format_args!("a key did not wait: {why}"));
+        }
         let Attachment {
             ref layout,
             count,
@@ -326,8 +336,11 @@ fn run(
             .min(hub.deadline())
             .min(desk.chooser_deadline())
             .min(desk.kept_deadline())
+            .min(desk.dropped_deadline())
             .min(desk.start_deadline())
             .min(desk.pointer_deadline())
+            .min(desk.pull_deadline())
+            .min(pace.step(desk.sliding(), sumi_rt::clock_get))
             // A held frame keeps its wakeup, even one already due, through
             // packets that end an iteration before the frame decision.
             .min(pace.deadline(held));
@@ -344,7 +357,7 @@ fn run(
                 until
             },
         );
-        desk.drag_clock(sumi_rt::clock_get());
+        desk.clock(sumi_rt::clock_get());
         #[cfg(feature = "desktop-tests")]
         diagnostics.wake();
         match wake {
@@ -389,6 +402,7 @@ fn run(
                     hub.replace_seat(active.pages)?;
                     desk = Desk::with_seat(active.layout.generation, active.count, active.version)
                         .map_err(invalid)?;
+                    desk.set_motion(motion);
                     seat = SeatState {
                         epoch: 0,
                         watch: None,
@@ -538,10 +552,11 @@ fn run(
                         // A direct image has no intermediate seat copy.
                         let mut completed = shown.clone();
                         completed.time_ns = _backend.unwrap_or(shown.time_ns);
-                        hub.shown(&completed, current);
+                        hub.shown(&completed, current, &desk, &seat);
                         #[cfg(feature = "desktop-tests")]
                         diagnostics.outcome(&shown, pooled, current);
                         if current {
+                            desk.seen_at(completed.time_ns);
                             report_first(log, &mut first, &desk);
                             #[cfg(feature = "desktop-tests")]
                             diagnostics.complete(log, &shown, direct, _backend, &mut desk);
@@ -596,7 +611,13 @@ fn run(
                         #[cfg(feature = "desktop-tests")]
                         let allow_controls =
                             !desk.menu_open() && desk.chooser_deadline() == WAIT_FOREVER;
+                        #[cfg(feature = "desktop-tests")]
+                        let empty = desk.front().is_none();
                         hub.route(desk.seat_input(layout, &batch));
+                        #[cfg(feature = "desktop-tests")]
+                        if empty {
+                            desk.forget_loss();
+                        }
                         #[cfg(feature = "desktop-tests")]
                         hub.input(
                             &batch,
@@ -717,6 +738,9 @@ fn run(
         };
         if let Some(frame) = desk.paint_slot(layout, slot, pixels).map_err(invalid)? {
             pace.painted(now);
+            let told = frames
+                .as_mut()
+                .and_then(|f| f.painted(desk.sliding(), now, sumi_rt::clock_get()));
             #[cfg(feature = "desktop-tests")]
             let offered = sumi_graphics::present::Frame {
                 generation: layout.generation,
@@ -725,6 +749,9 @@ fn run(
                 slot,
             };
             send(&mut desk, Some((slot, frame)))?;
+            if let Some(slide) = told {
+                let _ = debug_format(log, format_args!("{slide}"));
+            }
             #[cfg(feature = "desktop-tests")]
             {
                 diagnostics.offered(log, offered, snapshot);

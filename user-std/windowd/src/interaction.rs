@@ -44,6 +44,11 @@ impl Routing {
         }
     }
 }
+/// For the position in this surface, of what `Scene::cut` says.
+pub(super) fn cut(cut: i32, g: &Geometry) -> i32 {
+    let sheet = g.role == sumi_proto::window::desktop::SHEET;
+    if sheet { cut } else { 0 }
+}
 #[derive(Debug, Default)]
 pub(super) enum Grab {
     #[default]
@@ -76,7 +81,11 @@ impl Grab {
         let (x, y) = (scene.x, scene.y);
         let g = &mut image.geometry;
         let hit = g.pick(x, y, e.mods == sumi_proto::screen::mods::SUPER);
-        let pos = Some((x as i32 - g.content.x as i32, y as i32 - g.content.y as i32));
+        let cut = cut(scene.cut, g);
+        let pos = Some((
+            x as i32 - g.content.x as i32,
+            y as i32 - g.content.y as i32 + cut,
+        ));
         match (e.kind, e.code, e.value) {
             (KEY, _, _) if scene.focused => out.send(e, None),
             (BUTTON, 1..=3, 1) => {

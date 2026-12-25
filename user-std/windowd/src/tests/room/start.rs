@@ -15,6 +15,7 @@ use sumi_proto::{
         sheet::{CLOSED, CONVERSATION, RUNNER, WINDOW},
     },
 };
+mod slide;
 mod walk;
 const LAUNCHER: u64 = 700;
 const SWITCHER: u64 = 701;
@@ -65,7 +66,9 @@ fn chord(key: u16, action: u64) -> Hotkey {
     }
 }
 impl Stage {
-    fn of(w: World) -> Self {
+    fn of(mut w: World) -> Self {
+        // The end of each turn does it.
+        w.shows = false;
         let mut s = Self {
             w,
             now: 10 * S,
@@ -187,6 +190,7 @@ impl Stage {
     /// One turn of the loop, a millisecond after the last.
     fn turn(&mut self) {
         self.now += MS;
+        self.w.d.clock(self.now);
         let first = self.w.d.expire_chooser(self.now);
         self.take(first.into_iter().collect());
         if let Some(id) = self.w.d.start_turn(&self.w.l, self.now) {
@@ -210,9 +214,12 @@ impl Stage {
         self.sync();
         let kept = self.w.d.take_kept(self.now);
         self.take(kept.into_iter().collect());
+        // Or the loop would turn without end.
+        let due = self.w.d.kept_deadline().min(self.w.d.chooser_deadline());
+        assert!(due > self.now, "{due} at {}", self.now);
         let ours = self.w.d.current.as_ref().is_some_and(|s| s.enabled);
         if self.shows && ours && !self.w.d.suspended {
-            self.w.d.presented = self.w.d.scene;
+            show_all(&mut self.w.d);
         }
     }
     /// A picture of the sheet, with the size that its program was told.
@@ -262,6 +269,10 @@ impl Stage {
             self.key(code, 0);
         }
     }
+    /// Keys were dropped, so the person types nothing for half a second.
+    fn pause(&mut self) {
+        self.wait(500);
+    }
     /// The presses that this window got since the last look.
     fn typed(&mut self, id: u64) -> Vec<u16> {
         let of = |(to, k): &(u64, ScreenKey)| (*to == id && k.value == 1).then_some(k.code);
@@ -272,18 +283,38 @@ impl Stage {
         let down = self.got.iter().filter(|(_, k)| k.value == 1);
         down.map(|(id, k)| (*id, k.code)).collect()
     }
-    fn click(&mut self, x: u32, y: u32) {
+    fn point(&mut self, x: u32, y: u32) {
         let s = self.w.d.scene.as_mut().unwrap();
         (s.x, s.y) = (x, y);
-        self.event(BUTTON, 1, 1, 0);
-        self.event(BUTTON, 1, 0, 0);
+    }
+    fn button(&mut self, down: bool) {
+        self.event(BUTTON, 1, down.into(), 0);
+    }
+    /// The pointer goes down, or up.
+    fn pull(&mut self, dy: i32) {
+        self.event(REL, 1, dy, 0);
+    }
+    fn click(&mut self, x: u32, y: u32) {
+        self.point(x, y);
+        self.button(true);
+        self.button(false);
+    }
+    /// The window that the person sees here.
+    fn over(&self, x: u32, y: u32) -> Option<u64> {
+        let d = &self.w.d;
+        let view = d.view(d.scene.unwrap());
+        let hits = |l: &&Layer| l.image.geometry.pick(x, y, false) != crate::state::Hit::Desk;
+        let l = view.layers.iter().rev().find(hits)?;
+        Some(l.image.geometry.owner(l.image.surface))
     }
     /// Somewhere in this window where nothing else is.
     fn click_in(&mut self, id: u64) {
-        let r = self.w.geometry(id).content;
+        let d = &self.w.d;
+        let l = d.spaces.layer(&d.view(d.scene.unwrap()), id).unwrap();
+        let r = l.image.geometry.content;
         for y in (r.y..r.y + r.h).step_by(16) {
             for x in (r.x..r.x + r.w).step_by(16) {
-                if self.w.d.window_at(x, y) == Some(id) {
+                if self.over(x, y) == Some(id) {
                     return self.click(x, y);
                 }
             }
@@ -305,10 +336,19 @@ impl Stage {
     /// The program of the sheet ends, or loses its place.
     fn end(&mut self) {
         self.ended = self.now;
-        self.w.d.retire_surface(ID, crate::Gone::Lost, self.now);
+        self.w.d.retire_surface(ID, self.now);
         self.w.copies.remove(&ID);
         self.w.d.lease(false);
         self.asked = false;
+        if let Some(shown) = &mut self.w.d.presented {
+            // A real client never has the number of an older one. It still covers
+            // what it covered in that frame.
+            for layer in shown.layers.slots.iter_mut().flatten() {
+                if layer.image.surface == ID {
+                    layer.image.surface = u64::MAX;
+                }
+            }
+        }
     }
     /// What the switcher asks for when Super is up.
     fn activate(&mut self, by: u64, target: u64) -> Result<(), Status> {
@@ -517,35 +557,25 @@ fn no_key_reaches_the_window_below() {
         s.turn();
         s.turn();
         assert_eq!(s.typed(ID).len(), arrive);
+        s.pause();
         s.key(ENTER, 0);
         assert_eq!(s.typed(ID).len(), arrive + 1);
         assert!(s.heard().iter().all(|(id, _)| *id == ID));
     }
-    // After two seconds the first letters are gone, and the next ones too until
-    // it shows. Text with a hole in it is worse than none.
-    let mut s = Stage::new();
-    s.draws = false;
-    s.super_space();
-    s.letters(&[A]);
-    s.wait(1990);
-    s.letters(&[B, ENTER]);
-    assert!(s.got.is_empty());
-    s.draw();
-    s.turn();
-    s.turn();
-    assert!(s.got.is_empty());
-    s.letters(&[C]);
-    assert_eq!(s.heard(), [(ID, C)]);
-    // The same if nothing is typed after the two seconds.
-    let mut s = Stage::new();
-    s.draws = false;
-    s.super_space();
-    s.letters(&[A]);
-    s.wait(2000);
-    s.draw();
-    s.turn();
-    s.turn();
-    assert!(s.got.is_empty());
+    // They wait as long as the sheet is not given up.
+    for ms in [1990, 2900] {
+        let mut s = Stage::new();
+        s.draws = false;
+        s.super_space();
+        s.letters(&[A]);
+        s.wait(ms);
+        s.letters(&[B, ENTER]);
+        assert!(s.got.is_empty());
+        s.draw();
+        s.turn();
+        s.turn();
+        assert_eq!(s.heard(), [(ID, A), (ID, B), (ID, ENTER)]);
+    }
     // One that never draws.
     let mut s = Stage::new();
     s.draws = false;
@@ -555,6 +585,232 @@ fn no_key_reaches_the_window_below() {
         s.wait(300);
     }
     assert_eq!((s.heard(), s.failed), (vec![], 1));
+}
+/// `windowd` can be behind when it reads the press, as a frame takes half a second on a
+/// large screen without a fast GPU. The first times are those of two boots at 1920x1200.
+/// The person chose the sheet, so the letter is for it as long as it is not given up.
+#[test]
+fn a_letter_waits_for_the_sheet_however_late_the_press_is_read() {
+    for ([press, letter, up, shows], arrives) in [
+        ([1060, 1060, 1950, 2470], true),
+        ([1470, 1840, 2180, 2230], true),
+        ([1470, 1470, 1470, 2230], true),
+        ([1900, 2400, 2900, 4800], true),
+        // Three seconds after windowd has read the press.
+        ([1900, 2400, 2900, 4910], false),
+    ] {
+        let mut s = Stage::new();
+        s.pause();
+        s.draws = false;
+        let began = s.now;
+        // One message for all that is read at the same time.
+        let events = [
+            (press, SPACE, 1, mods::SUPER, 0),
+            (press, SPACE, 0, mods::SUPER, 10),
+            (letter, A, 1, 0, 60),
+            (up, A, 0, 0, 110),
+        ];
+        for read in events.chunk_by(|a, b| a.0 == b.0) {
+            s.now = began + read[0].0 * MS;
+            s.turn();
+            let all: Vec<_> = read.iter().map(|e| (KEY, e.1, e.2)).collect();
+            let mut b = batch(s.epoch, &all);
+            for (e, from) in b.input.events.iter_mut().zip(read) {
+                (e.mods, e.time_ns) = (from.3, began + from.4 * MS);
+            }
+            let routes = s.w.d.seat_input(&s.w.l, &b);
+            s.take(routes);
+            s.turn();
+        }
+        assert!(s.got.is_empty());
+        s.now = began + shows * MS;
+        s.draws = true;
+        s.turn();
+        s.turn();
+        let (heard, failed) = if arrives {
+            (vec![(ID, A)], 0)
+        } else {
+            (vec![], 1)
+        };
+        assert_eq!((s.heard(), s.failed), (heard, failed), "{press} {shows}");
+    }
+}
+/// It opens as a window by itself, and its program makes a sheet of it before a frame has
+/// shown it. The window in view keeps the keys, and hears that one goes up.
+#[test]
+fn a_sheet_that_waits_for_its_frame_leaves_what_is_down_where_it_is() {
+    let mut s = Stage::undrawn();
+    s.shows = false;
+    s.w.go(WINDOW, 0);
+    s.commit += 1;
+    s.w.sheet_picture(s.commit);
+    s.turn();
+    s.event(KEY, C, 1, 0);
+    assert_eq!(s.typed(1), [C]);
+    s.w.go(RUNNER, 60);
+    s.turn();
+    assert!(s.w.d.focused(1));
+    s.got.clear();
+    s.event(KEY, C, 0, 0);
+    assert_eq!(s.got.len(), 1);
+}
+/// It is like any window then: the rest of the line is for nobody.
+#[test]
+fn a_sheet_that_goes_by_itself_leaves_no_line_to_the_window_behind() {
+    // Its program closes it, or ends, also when the sheet is a window.
+    for how in 0..3 {
+        let mut s = Stage::new();
+        s.super_space();
+        s.letters(&[A]);
+        match how {
+            0 => s.w.go(CLOSED, 0),
+            1 => s.end(),
+            _ => {
+                s.w.go(WINDOW, 60);
+                s.turn();
+                s.letters(&[A]);
+                s.got.pop();
+                s.got.pop();
+                s.end();
+            }
+        }
+        s.turn();
+        s.letters(&[B, ENTER]);
+        assert_eq!(s.heard(), [(ID, A)], "{how}");
+        assert_ne!(s.w.d.dropped_deadline(), u64::MAX);
+        s.pause();
+        s.letters(&[C]);
+        // The person pressed Super+Space, and that brings nothing any more. So nobody
+        // has the keys before the next choice.
+        let next = if how == 1 { vec![] } else { vec![(1, C)] };
+        assert_eq!(s.heard()[1..], next, "{how}");
+        s.click_in(1);
+        s.pause();
+        s.letters(&[C]);
+        assert_eq!(s.heard().last(), Some(&(1, C)));
+    }
+}
+/// A key closes the sheet, and the person wants it back at once.
+#[test]
+fn super_space_right_after_the_sheet_has_closed_has_its_letters() {
+    for gap in [20, 100, 250, 450] {
+        for lost in [false, true] {
+            let mut s = Stage::window();
+            s.w.ask(ID, ACTIVATE, 0);
+            s.turn();
+            s.wait(1000);
+            s.key(SPACE, 0);
+            s.w.go(CLOSED, 60);
+            s.commit += 1;
+            s.w.sheet_picture(s.commit);
+            s.turn();
+            if lost {
+                s.wait(5);
+                s.letters(&[B]);
+            }
+            s.wait(gap);
+            s.super_space();
+            s.letters(&[A, B, C]);
+            s.wait(700);
+            let all = [SPACE, A, B, C];
+            let all = if lost { &all[..1] } else { &all };
+            assert_eq!(s.typed(ID), all, "{gap} {lost}");
+            assert_eq!(s.heard().len(), all.len(), "{gap} {lost}");
+        }
+    }
+}
+/// Return after a question that lost its beginning would send the rest.
+#[test]
+fn after_what_the_sheet_dropped_nothing_counts_before_a_pause() {
+    let ends = |s: &mut Stage, lost, id| {
+        s.letters(&[ENTER]);
+        assert!(s.got.is_empty(), "{:?}", s.heard());
+        // Return went down 3 ms ago, and the first letter comes in 1 ms.
+        s.now += 496 * MS;
+        assert!(!s.w.d.take_dropped(s.now));
+        assert_eq!(s.w.d.take_dropped(s.now + MS), lost);
+        s.letters(&[C]);
+        assert_eq!(s.heard(), [(id, C)]);
+    };
+    let opened = || {
+        let mut s = Stage::new();
+        s.draws = false;
+        s.super_space();
+        s
+    };
+    // The 65th key.
+    let mut s = opened();
+    for n in 0..65 {
+        s.key(A + n % 20, 0);
+    }
+    s.draw();
+    s.wait(1);
+    s.turn();
+    ends(&mut s, true, ID);
+    // The sheet's time is up while nothing is typed, and that ends the wait by itself.
+    let mut s = opened();
+    let end = s.w.d.start_deadline();
+    assert!((s.now + 2990 * MS..=s.now + 3 * S).contains(&end));
+    assert_eq!(s.w.d.kept_deadline(), u64::MAX);
+    s.letters(&[A]);
+    s.now = end - 2 * MS;
+    s.turn();
+    assert_eq!(s.failed, 0);
+    s.turn();
+    assert_eq!((s.now, s.failed), (end, 1));
+    assert!(!s.w.d.take_dropped(s.now + 500 * MS - 1));
+    assert!(s.w.d.take_dropped(s.now + 500 * MS));
+    // The program ends in the wait, or is taken for hung. The press is owed, and the
+    // next program gets it. It is the same if there was none from the start.
+    for (bare, hangs) in [(false, false), (false, true), (true, false)] {
+        let mut s = if bare { Stage::bare() } else { opened() };
+        if bare {
+            s.super_space();
+        }
+        s.letters(&[A]);
+        if bare {
+            s.letters(&[B]);
+        } else if hangs {
+            s.wait(3000);
+            assert_eq!(s.failed, 1);
+        } else {
+            s.end();
+        }
+        s.bind_launcher().unwrap();
+        s.turn();
+        s.launcher_shows();
+        s.turn();
+        assert!(s.w.d.focused(LAUNCHER) && s.got.is_empty());
+        ends(&mut s, true, LAUNCHER);
+    }
+    // The screen gets too low for it in the wait.
+    let mut s = opened();
+    s.letters(&[A]);
+    s.w.l.height = 250;
+    s.turn();
+    // Shift alone is no loss.
+    s.key(0xe1, 0);
+    assert_ne!(s.w.d.dropped_deadline(), u64::MAX);
+    // Escape, another choice and a lock are the person's. They are no loss.
+    let ways: [fn(&mut Stage); 3] = [
+        |s| s.key(ESCAPE, 0),
+        |s| s.click_in(1),
+        |s| {
+            s.lock(true);
+            s.lock(false);
+            // The window got the keys back without the person.
+            s.pause();
+        },
+    ];
+    for way in ways {
+        let mut s = opened();
+        s.letters(&[A]);
+        way(&mut s);
+        s.turn();
+        assert_eq!(s.w.d.dropped_deadline(), u64::MAX);
+        s.letters(&[C]);
+        assert!(matches!(s.heard()[..], [(1 | 2, C)]));
+    }
 }
 /// The seat puts several events into one message. The window that has the keys
 /// after one of them has to hear so before the next.
@@ -654,7 +910,7 @@ fn an_old_picture_does_not_end_the_wait() {
     b.input.events[0].time_ns = s.now;
     s.w.d.seat_input(&s.w.l, &b);
     s.w.sheet_picture(77);
-    s.w.d.presented = s.w.d.scene;
+    show_all(&mut s.w.d);
     s.letters(&[A]);
     assert!(s.got.is_empty() && s.asked);
 }
@@ -680,6 +936,7 @@ fn no_picture_in_3_s_is_a_failure() {
     assert_eq!(s.told, [(LAUNCHER, BEGIN)]);
     s.launcher_shows();
     assert!(s.w.d.focused(LAUNCHER));
+    s.pause();
     s.letters(&[B]);
     assert_eq!(s.heard(), [(LAUNCHER, B)]);
     // A picture in time stops the clock, also if the screen is late.
@@ -738,7 +995,7 @@ fn a_sheet_that_was_never_drawn_hears_its_new_place() {
     assert!(!s.asked);
     s.super_space();
     // Without the bar there is more room.
-    s.w.d.retire_surface(PANEL_ID, crate::Gone::Lost, s.now);
+    s.w.d.retire_surface(PANEL_ID, s.now);
     s.w.copies.remove(&PANEL_ID);
     s.turn();
     s.super_space();
@@ -931,6 +1188,7 @@ fn the_owed_press_shows_the_launcher() {
     // Its end gives the keys to the window from before.
     s.key(ESCAPE, 0);
     assert!(s.w.d.focused(1));
+    s.pause();
     s.letters(&[B]);
     assert_eq!(s.heard(), [(1, B)]);
     // After ten seconds nobody gets the press. The keys still wait for a choice.
@@ -945,6 +1203,7 @@ fn the_owed_press_shows_the_launcher() {
     s.super_space();
     assert_eq!(s.told, [(LAUNCHER, BEGIN)]);
     s.key(ESCAPE, 0);
+    s.pause();
     s.letters(&[B]);
     assert_eq!(s.heard(), [(1, B)]);
     // The sheet gets it in the same way.
@@ -958,6 +1217,7 @@ fn the_owed_press_shows_the_launcher() {
     s.bind().unwrap();
     s.turn();
     assert_eq!(s.at(), RUNNER);
+    s.pause();
     s.letters(&[B]);
     s.draw();
     s.turn();
@@ -992,13 +1252,14 @@ fn an_owner_that_ends_in_the_wait_owes_the_press() {
     s.turn();
     assert!(s.nobody() && s.told.is_empty());
     s.click_in(1);
+    s.pause();
     s.letters(&[C]);
     assert_eq!(s.heard(), [(ID, A), (1, C)]);
 }
 /// The boot of `desktop --headless` shows both ends, see xtask/src/desktop/sheet.rs.
 #[test]
 fn whose_the_keys_are_when_its_program_ends() {
-    for gone in [crate::Gone::Lost, crate::Gone::Destroyed] {
+    {
         for by_the_key in [true, false] {
             let mut s = Stage::new();
             s.super_space();
@@ -1011,20 +1272,16 @@ fn whose_the_keys_are_when_its_program_ends() {
                 s.turn();
                 assert!(s.sheet_has_keys());
             }
-            s.w.d.retire_surface(ID, gone, s.now);
+            s.w.d.retire_surface(ID, s.now);
             s.end();
             s.turn();
             assert_eq!(s.nobody(), by_the_key);
             s.letters(&[B]);
             s.key(ESCAPE, 0);
             assert!(s.w.d.focused(1));
+            s.pause();
             s.letters(&[C]);
-            let want: &[_] = if by_the_key {
-                &[(ID, A), (1, C)]
-            } else {
-                &[(ID, A), (1, B), (1, ESCAPE), (1, C)]
-            };
-            assert_eq!(s.heard(), want, "{gone:?} {by_the_key}");
+            assert_eq!(s.heard(), [(ID, A), (1, C)], "{by_the_key}");
             // Nothing is left of it for the next window.
             s.comes(20);
             assert!(s.w.d.focused(20));
@@ -1049,6 +1306,7 @@ fn super_space_without_a_starter_reaches_no_window() {
     // Escape, and it was never pressed.
     s.key(ESCAPE, 0);
     assert!(s.w.d.focused(1));
+    s.pause();
     s.letters(&[C]);
     assert_eq!(s.heard(), [(1, C)]);
     // A click on the desk, and the press is over.
@@ -1091,6 +1349,7 @@ fn super_space_brings_the_window_form_forward() {
         assert_eq!(s.heard(), [(ID, A)]);
         // Now it is a window like others: a new one has the keys.
         s.comes(20);
+        s.pause();
         s.letters(&[B]);
         assert_eq!(s.typed(20), [B]);
     }
@@ -1199,6 +1458,7 @@ fn a_click_below_keeps_it_open() {
     assert!(s.w.d.focused(20) && s.w.above(ID, 20));
     s.super_space();
     assert_eq!(s.at(), CLOSED);
+    s.pause();
     s.letters(&[B]);
     assert_eq!(s.heard(), [(1, A), (20, B)]);
     // In the wait the click is a choice as well. The program still has to draw.
@@ -1285,6 +1545,7 @@ fn closed_by_its_program_it_gives_the_keys_back() {
             s.key(ESCAPE, 0);
             s.w.go(CLOSED, 0);
             s.turn();
+            s.pause();
             s.letters(&[B]);
             let mut want = vec![(ID, A), (ID, ESCAPE)];
             if !clicked_beside {
@@ -1332,7 +1593,7 @@ fn who_turns_to_the_bar_or_a_terminal_has_not_chosen_what_came_by_itself() {
             let menu = s.menu_of_the_bar();
             assert!(s.w.d.focused(menu));
             // The person only looks at it.
-            s.w.d.retire_surface(menu, crate::Gone::Destroyed, s.now);
+            s.w.d.retire_surface(menu, s.now);
             s.w.copies.remove(&menu);
             s.turn();
         }
@@ -1341,6 +1602,7 @@ fn who_turns_to_the_bar_or_a_terminal_has_not_chosen_what_came_by_itself() {
             s.w.go(CLOSED, 0);
             s.turn();
         }
+        s.pause();
         s.letters(&[A]);
         assert_eq!(s.heard(), [(1, A)], "{sheet} {terminal}");
     }
@@ -1357,7 +1619,7 @@ fn who_turns_away_from_the_window_form_leaves_it_in_front() {
         } else {
             s.click(900, 1065);
             let menu = s.menu_of_the_bar();
-            s.w.d.retire_surface(menu, crate::Gone::Destroyed, s.now);
+            s.w.d.retire_surface(menu, s.now);
             s.w.copies.remove(&menu);
             s.turn();
         }
@@ -1437,7 +1699,7 @@ fn closing_gives_the_keys_back() {
     assert!(s.w.d.focused(1) && s.w.above(1, 20));
     // The window from before is gone.
     s.super_space();
-    s.w.d.retire_surface(1, crate::Gone::Destroyed, s.now);
+    s.w.d.retire_surface(1, s.now);
     s.w.copies.remove(&1);
     s.turn();
     assert!(s.sheet_has_keys());
@@ -1452,6 +1714,7 @@ fn closing_gives_the_keys_back() {
     // Its program closes it: no wait, no hold.
     s.super_space();
     s.w.go(CLOSED, 0);
+    s.pause();
     s.letters(&[A]);
     assert!(matches!(s.heard()[..], [(7 | 8, A)]));
     // The window behind was never on the screen. The keys wait for it.
@@ -1676,8 +1939,28 @@ fn another_choice_ends_the_wait() {
     s.letters(&[A]);
     assert_eq!((s.told.as_slice(), s.at()), (&[(ID, TERMINAL)][..], CLOSED));
     s.comes(20);
+    s.pause();
     s.letters(&[B]);
     assert_eq!(s.heard(), [(20, B)]);
+}
+/// Escape is for the switcher's choice until two seconds after it, and then it
+/// undoes Super+Space.
+#[test]
+fn escape_after_a_choice_without_an_answer() {
+    for (after, undone) in [(2000, false), (2001, true)] {
+        let mut s = Stage::bare();
+        s.bind_switcher();
+        s.super_space();
+        s.event(KEY, TAB, 1, mods::SUPER);
+        let choice = s.now + MS;
+        s.event(KEY, 0xe3, 0, 0);
+        assert_eq!(s.told, [(SWITCHER, BEGIN), (SWITCHER, ACCEPT)]);
+        // windowd reads it before it has dropped what waited.
+        s.now = choice + (after - 1) * MS;
+        s.event(KEY, ESCAPE, 1, 0);
+        assert_eq!(s.w.d.controls.hold.is_none(), undone, "{after} ms");
+        assert!(s.got.is_empty());
+    }
 }
 /// A change of form ends what the sheet had, and it keeps the keys. So nothing
 /// else tells its program.
@@ -1890,12 +2173,12 @@ fn a_dialog_that_is_not_on_the_screen_gets_no_letters_yet() {
     s.draw();
     // The picture of the sheet is on the screen, and that of its dialog is late.
     s.w.turn();
-    s.w.d.presented = s.w.d.scene;
+    show_all(&mut s.w.d);
     s.shows = false;
     let dialog = s.w.child(ID, DIALOG, (10, 200));
     s.w.picture(dialog);
     s.turn();
-    assert!(s.w.d.focused(dialog) && s.got.is_empty());
+    assert!(s.w.d.keys() == Some(dialog) && s.got.is_empty());
     s.shows = true;
     s.turn();
     s.turn();
@@ -1932,6 +2215,7 @@ fn a_program_that_switches_the_desktop_chooses_no_window() {
     // The bar does after a click on it.
     s.click(900, 1065);
     s.manage(PANEL_ID, SWITCH, 0, 1).unwrap();
+    s.pause();
     s.letters(&[B]);
     assert_eq!(s.heard(), [(1, B)]);
 }
@@ -2000,8 +2284,13 @@ fn what_only_a_boot_runs_asks_the_desk() {
     holds(
         &part(program, "fn run(", "\n        // A cursor never waits"),
         &[
+            "let motion = !std::env::args().skip(1).any(|s| s == \"--no-motion\"); \
+             desk.set_motion(motion); let mut ready = false;",
             "let until = until .min(hub.deadline())",
             ".min(desk.start_deadline())",
+            ".min(desk.pull_deadline()) \
+             .min(pace.step(desk.sliding(), sumi_rt::clock_get))",
+            "desk.set_motion(motion); seat = SeatState {",
             // The press is served and a hung sheet goes before anybody hears of
             // it. `windowd` goes on, and the keys come after the focus.
             "if desk.start_turn(layout, sumi_rt::clock_get()).is_some() \
@@ -2071,6 +2360,25 @@ fn what_only_a_boot_runs_asks_the_desk() {
         &part(client, "fn focus(&mut self", "\n    fn "),
         &["self.lost = false; self.focus_due = false; self.keyboard.reset();"],
     );
+    holds(
+        &part(client, "fn tell_focus(&mut self", "\n    fn "),
+        &[
+            "let key = desk.focused(self.state.id); if key != self.focused { \
+             self.focused = key; self.focus_due = true; \
+             // Nothing that it was allowed by a key counts any more. \
+             self.keyboard.reset(); } \
+             if self.focus_due && self.quiet.tell() { self.focus(seat.enabled && key)?; }",
+        ],
+    );
+    // A client that begins with its first frame begins only if it has the keys then.
+    holds(
+        &part(client, "pub fn shown(", "\n    }\n"),
+        &[
+            "else if let Some(done) = s.state.done(msg) {",
+            "if !s.closing { s.tell_focus(desk, seat)?; }",
+            "s.event(|b| done.encode(b))?;",
+        ],
+    );
     // Whoever has input to read has first heard that it has the keys.
     holds(
         &part(client, "pub fn input(", "\n    pub fn "),
@@ -2084,13 +2392,9 @@ fn what_only_a_boot_runs_asks_the_desk() {
     holds(
         &part(client, "pub fn sync(", "\n    pub fn "),
         &[
-            "let key = desk.focused(s.state.id); if key != s.focused { s.focused = key; \
-             s.focus_due = true; // Nothing that it was allowed by a key counts any more. \
-             s.keyboard.reset(); } \
-             if s.focus_due && s.quiet.tell() { s.focus(seat.enabled && key)?; } \
-             if let Some(lost) = desk.take_reset(s.state.id) { if lost.pointer { \
+            "s.tell_focus(desk, seat)?; if let Some(lost) = desk.take_reset(s.state.id) { if lost.pointer { \
              let mode = FREE_POINTER; s.event(|b| PointerMode { mode }.encode(b))?; } \
-             if lost.keys { s.focus(seat.enabled && key)?; } }",
+             if lost.keys { s.focus(seat.enabled && s.focused)?; } }",
             "if s.activity.as_ref() != Some(&snapshot) && s.quiet.tell() {",
             "s.told.see(desk.sheet_at(s.state.id)); \
              let ready = || s.output.can_input() && s.quiet.tell(); \
@@ -2112,4 +2416,56 @@ fn what_only_a_boot_runs_asks_the_desk() {
         &part(client, "pub fn restrict(", "\n    }"),
         &["desk.keep_keys(self.id, grants);"],
     );
+}
+/// What is typed right after a click on the bar is for what that brings.
+#[test]
+fn keys_after_a_click_on_the_bar_reach_the_sheet_and_the_menu() {
+    let mut s = Stage::new();
+    s.draws = false;
+    s.click(900, 1065);
+    s.letters(&[A]);
+    s.w.d.request_start(&s.w.l, s.now).unwrap();
+    s.letters(&[B]);
+    s.draw();
+    s.turn();
+    s.turn();
+    assert_eq!(s.heard(), [(ID, A), (ID, B)]);
+    // The launcher shows too late for its first letter, so Return starts nothing.
+    let mut s = Stage::bare();
+    s.bind_launcher().unwrap();
+    s.click(900, 1065);
+    s.letters(&[A]);
+    s.w.d.request_start(&s.w.l, s.now).unwrap();
+    s.turn();
+    s.launcher_shows();
+    s.told.clear();
+    s.letters(&[ENTER]);
+    assert!(s.heard().is_empty() && s.told.is_empty());
+    // The menu, while the sheet has the keys.
+    let mut s = Stage::new();
+    s.super_space();
+    s.turn();
+    s.click(900, 1065);
+    let menu = s.menu_of_the_bar();
+    s.letters(&[A]);
+    s.turn();
+    assert_eq!(s.heard(), [(menu, A)]);
+}
+/// The bar brings a window forward, and the sheet keeps the keys. They still wait
+/// as long as the sheet may need.
+#[test]
+fn the_bar_gives_the_keys_of_the_sheet_no_time_limit() {
+    let mut s = Stage::undrawn();
+    s.shows = false;
+    s.super_space();
+    assert_eq!(s.w.d.keys(), None);
+    // Its first picture is here, but no frame has shown it.
+    s.commit += 1;
+    s.w.sheet_picture(s.commit);
+    // The random walk finds ways to this: the sheet waits, and nobody has the keys.
+    s.w.d.scene.as_mut().unwrap().focused = false;
+    s.activate(PANEL_ID, 1).unwrap();
+    assert_eq!(s.w.d.keys(), Some(ID));
+    assert_eq!(s.w.d.kept_deadline(), u64::MAX);
+    assert!(s.w.d.controls.kept.is_none());
 }

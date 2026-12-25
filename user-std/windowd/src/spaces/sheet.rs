@@ -10,15 +10,17 @@ use sumi_proto::{
     screen::Rect,
     window::desktop::{
         Role, SHEET,
-        sheet::{CLOSED, LEAST, WINDOW},
+        sheet::{CLOSED, LEAST, RUNNER, WINDOW},
     },
 };
 
 pub(super) struct Sheet {
-    id: u64,
+    pub(super) id: u64,
     position: u32,
     /// The height that was asked for. There can be less room.
     height: u32,
+    /// The last one that its program asked for as the runner, or closed for that.
+    runner: Option<u32>,
     form: Form,
     picture: Picture,
 }
@@ -82,6 +84,7 @@ impl Sheet {
             picture: Picture::default(),
             position: WINDOW,
             height: g.content.h,
+            runner: None,
             form: match saved {
                 Some((p, place)) => Form {
                     place,
@@ -114,6 +117,10 @@ impl Spaces {
     pub(crate) fn open_sheet(&self) -> Option<u64> {
         let s = self.sheet.as_ref().filter(|s| is_open(s.position))?;
         Some(s.id)
+    }
+    /// The upper edge of the desktop.
+    pub(crate) fn edge(&self) -> u32 {
+        self.sheet_top
     }
     pub(crate) fn sheet_id(&self) -> Option<u64> {
         self.sheet.as_ref().map(|s| s.id)
@@ -211,10 +218,31 @@ impl Spaces {
     }
     /// The height that the sheet wants of the desktop. None if it has no say:
     /// it is a window, or was never drawn.
-    pub(super) fn sheet_height(&self) -> Option<u32> {
+    pub(crate) fn sheet_height(&self) -> Option<u32> {
+        let height = self.sheet_drawn()?;
+        Some(if self.open_sheet().is_some() {
+            height
+        } else {
+            0
+        })
+    }
+    /// The height that a drawn sheet has, or will have when it opens.
+    pub(crate) fn sheet_drawn(&self) -> Option<u32> {
         let s = self.sheet.as_ref().filter(|s| s.position != WINDOW)?;
         self.position(s.id)?;
-        Some(if is_open(s.position) { s.height } else { 0 })
+        Some(s.height)
+    }
+    pub(crate) fn set_height(&mut self, height: u32) {
+        if let Some(s) = &mut self.sheet {
+            s.height = height;
+        }
+    }
+    pub(crate) fn runner(&self) -> Option<u32> {
+        self.sheet.as_ref()?.runner
+    }
+    /// The lowest place that the upper edge of the desktop can have.
+    pub(crate) fn most(&self, l: &AttachedDesktop) -> u32 {
+        Room::new((l.width, l.height), u32::MAX, self.room.bottom).top
     }
     /// For a surface that shows its first picture as a window.
     pub(super) fn first_form(&self, id: u64) -> Option<(Geometry, u8)> {
@@ -337,9 +365,21 @@ impl Desk {
             sheet.form.place = g;
         }
         let sheet_position = sheet.position;
+        if matches!(q.x, CLOSED | RUNNER) && q.y >= LEAST {
+            sheet.runner = Some(q.y);
+        }
         let stays = q.x == CLOSED && !self.may_close(by.id);
         let position = if stays { sheet_position } else { q.x };
-        let moved = self.move_sheet(l, position, q.y);
+        let moved = if self.pulling() {
+            // The edge is in the person's hand.
+            let shown = self
+                .scene
+                .as_ref()
+                .and_then(|s| self.spaces.layer(s, by.id));
+            shown.map(|l| l.image.geometry).ok_or(UNAVAILABLE)
+        } else {
+            self.move_sheet(l, position, q.y)
+        };
         if new && moved.is_err() {
             self.spaces.sheet = None;
         }
@@ -355,6 +395,7 @@ impl Desk {
         position: u32,
         height: u32,
     ) -> Result<Geometry, Status> {
+        self.take_from_hand();
         let ws = &self.spaces;
         let sheet = ws.sheet.as_ref().ok_or(UNAVAILABLE)?;
         let (id, was, form) = (sheet.id, sheet.position, sheet.form);
@@ -419,7 +460,8 @@ impl Desk {
         let Some((i, _)) = mapped else {
             return Ok(g);
         };
-        let keys = self.keys().filter(|&key| self.spaces.root(key) == id);
+        let front = self.keys();
+        let keys = front.filter(|&key| self.spaces.root(key) == id);
         let down = self.held != [0; 4] || matches!(self.grab, Grab::Client(_));
         let had = (self.pointer.mode, down);
         if changed {
@@ -454,10 +496,13 @@ impl Desk {
                 // It comes as a new window does.
                 ws.touch(id);
                 ws.rebuild(s);
-                s.menu = None;
-                self.held = [0; 4];
-                self.grab = Grab::None;
-                self.pointer.reset();
+                // If it waits for its first frame, the window in view keeps what is down.
+                if keys.is_some() || s.layers.keys().0 != front {
+                    s.menu = None;
+                    self.held = [0; 4];
+                    self.grab = Grab::None;
+                    self.pointer.reset();
+                }
             }
         }
         if changed && let Some(key) = keys {
@@ -495,6 +540,7 @@ impl Desk {
         if filled && self.controls.hold.is_none() && self.spaces.open_sheet().is_some() {
             // Closing is refused only without a sheet.
             let _ = self.move_sheet(l, CLOSED, 0);
+            self.end_motion(l);
         }
     }
     /// The bar came back on a screen that is too low for both.

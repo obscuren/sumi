@@ -1,10 +1,10 @@
 //! One application connection, one dedicated surface channel. No blocking
 //! waits. The port loop services at most one candidate strip per turn.
+use crate::Desk;
 use crate::buffers::Candidate;
 use crate::interaction::{Action, Routing};
 use crate::outbox::{Outbox, Quiet};
 use crate::state::{Geometry, Image, Phase, Surface};
-use crate::{Desk, Gone};
 use sumi_abi::MSG_MAX_HANDLES;
 use sumi_proto::window::admission::{Binding, Component};
 use sumi_proto::{BAD_MESSAGE, BUSY, OK, Status, UNSUPPORTED, from_error, header::set_txid};
@@ -81,7 +81,6 @@ struct Live {
     told: crate::sheet::Told,
     unseen: crate::sheet::Unseen,
     closing: bool,
-    dismissed: bool,
     output: Outbox<Owned>,
     quiet: Quiet,
     /// It has still to hear whether it has the keys.
@@ -89,6 +88,8 @@ struct Live {
     input_epoch: u64,
     keyboard: crate::keyboard::Keyboard,
     lost: bool,
+    /// Keys did not go to it, and the desk has not heard of that.
+    lost_keys: bool,
     timing: Option<FrameTiming>,
 }
 impl Live {
@@ -172,6 +173,20 @@ impl Live {
             }
             .encode(b)
         })
+    }
+    /// Whether it has the keys, if that is news.
+    fn tell_focus(&mut self, desk: &Desk, seat: &SeatState) -> Result<(), Error> {
+        let key = desk.focused(self.state.id);
+        if key != self.focused {
+            self.focused = key;
+            self.focus_due = true;
+            // Nothing that it was allowed by a key counts any more.
+            self.keyboard.reset();
+        }
+        if self.focus_due && self.quiet.tell() {
+            self.focus(seat.enabled && key)?;
+        }
+        Ok(())
     }
     fn release(&mut self) -> Result<(), Error> {
         if let Some(r) = self.state.release() {
@@ -558,12 +573,6 @@ impl Client {
         let closing = self.live.as_ref().is_some_and(|s| s.closing);
         crate::leaving::reason(e, closing, !self.expired())
     }
-    /// For the window behind it.
-    pub fn gone(&self) -> Gone {
-        self.live
-            .as_ref()
-            .map_or(Gone::Lost, |s| Gone::of(s.closing, s.dismissed))
-    }
     pub fn awaiting_hello(&self) -> bool {
         !self.hello && !self.expired()
     }
@@ -587,7 +596,7 @@ impl Client {
         }
         WAIT_FOREVER
     }
-    fn install(&mut self, g: Geometry, title: String, seat: &SeatState) -> Result<Owned, Status> {
+    fn install(&mut self, g: Geometry, title: String) -> Result<Owned, Status> {
         if let Some(profile) = self.component {
             crate::budget::check(profile, g)?;
         }
@@ -615,18 +624,19 @@ impl Client {
             work: None,
             mapped: false,
             covered: false,
-            focused: g.takes_keys() && !g.launcher,
+            // `sync` tells it, once a frame has shown it.
+            focused: false,
             resize_at: None,
             told: Default::default(),
             unseen: Default::default(),
             closing: false,
-            dismissed: false,
             output: Outbox::new(),
             quiet: Quiet::default(),
             focus_due: false,
             input_epoch: 0,
             keyboard: Default::default(),
             lost: false,
+            lost_keys: false,
             timing: (std::env::args().skip(1).any(|s| s == "--frame-timings"))
                 .then(FrameTiming::default),
         };
@@ -639,7 +649,7 @@ impl Client {
             state: g.mode,
         };
         s.event(|b| configure.encode(b)).map_err(from_error)?;
-        s.focus(seat.enabled && s.focused).map_err(from_error)?;
+        s.focus(false).map_err(from_error)?;
         self.live = Some(s);
 
         Ok(peer)
@@ -729,7 +739,7 @@ impl Client {
                     child.panel_child = true;
                     self.panel_click_until = 0;
                 }
-                endpoint = Some(child.install(g, req.title, seat)?);
+                endpoint = Some(child.install(g, req.title)?);
                 desk.child_made(id, req.y);
                 self.sequence = seq;
                 self.child = Some(child);
@@ -759,7 +769,7 @@ impl Client {
                 if let Some(p) = restore {
                     g = p.geometry(g, false).ok_or(BAD_MESSAGE)?;
                 }
-                endpoint = Some(self.install(g, req.title, seat)?);
+                endpoint = Some(self.install(g, req.title)?);
                 if let Some(s) = self.live.as_mut() {
                     s.restore = restore;
                 }
@@ -1196,11 +1206,22 @@ impl Client {
         Ok(())
     }
     pub fn input(&mut self, routing: Routing) -> Result<(), Error> {
-        let Some(s) = self.live.as_mut().filter(|s| {
-            !s.closing && (s.mapped || matches!(routing.actions.as_slice(), [Action::Shortcut(_)]))
-        }) else {
+        let Some(s) = self.live.as_mut() else {
             return Ok(());
         };
+        if s.closing {
+            // It has given its window back and reads nothing more. The window can
+            // still be in front, so the person has to pause for the next one.
+            for action in &routing.actions {
+                if let Action::Input(events) = action {
+                    s.lost_keys |= crate::keyboard::types(events);
+                }
+            }
+            return Ok(());
+        }
+        if !s.mapped && !matches!(routing.actions.as_slice(), [Action::Shortcut(_)]) {
+            return Ok(());
+        }
         if let Some(g) = routing.geometry {
             s.configure(g)?;
         }
@@ -1223,7 +1244,6 @@ impl Client {
                 }
                 Action::Dismiss => {
                     let _ = sumi_rt::debug_write(self.log, "surface dismissed");
-                    s.dismissed = true;
                     return Err(Error::PeerClosed);
                 }
                 Action::Shortcut(action) => s.event(|b| {
@@ -1242,6 +1262,7 @@ impl Client {
                         s.flush()?;
                     }
                     if !s.output.takes_input(&mut s.lost) {
+                        s.lost_keys |= crate::keyboard::types(&events);
                         s.reset_edits();
                         continue;
                     }
@@ -1390,7 +1411,6 @@ impl Client {
         };
         if desk.take_dismissed(self.id) {
             let _ = sumi_rt::debug_write(self.log, "surface dismissed");
-            s.dismissed = true;
             return Err(Error::PeerClosed);
         }
         if let Some(g) = desk.placement(self.id) {
@@ -1399,23 +1419,14 @@ impl Client {
             }
             s.configure(g)?;
         }
-        let key = desk.focused(s.state.id);
-        if key != s.focused {
-            s.focused = key;
-            s.focus_due = true;
-            // Nothing that it was allowed by a key counts any more.
-            s.keyboard.reset();
-        }
-        if s.focus_due && s.quiet.tell() {
-            s.focus(seat.enabled && key)?;
-        }
+        s.tell_focus(desk, seat)?;
         if let Some(lost) = desk.take_reset(s.state.id) {
             if lost.pointer {
                 let mode = FREE_POINTER;
                 s.event(|b| PointerMode { mode }.encode(b))?;
             }
             if lost.keys {
-                s.focus(seat.enabled && key)?;
+                s.focus(seat.enabled && s.focused)?;
             }
         }
         // Only the root publishes family activity. Child messages can be
@@ -1427,12 +1438,9 @@ impl Client {
                 .as_ref()
                 .filter(|c| c.mapped())
                 .map_or(0, |c| c.id);
-            let key = if !seat.enabled {
-                0
-            } else if desk.focused(id) {
-                id
-            } else if child != 0 && desk.focused(child) {
-                child
+            let had = s.activity.as_ref().map_or(0, |a| a.key);
+            let key = if seat.enabled {
+                desk.key_in_family(id, child, had)
             } else {
                 0
             };
@@ -1502,6 +1510,10 @@ impl Client {
         let Some(s) = &mut self.live else {
             return Ok(());
         };
+        // In the turn of the loss, so before windowd reads another key.
+        if std::mem::take(&mut s.lost_keys) {
+            desk.keys_lost();
+        }
         s.quiet.turn(clock_get(), desk.has_sheet());
         // Withdraw even if the client hangs. An already-submitted
         // buffer keeps its true presentation result. A partially read
@@ -1613,6 +1625,15 @@ impl Client {
                             geometry: s.state.geometry,
                         };
                         let alpha = work.candidate.alpha;
+                        // The desk asks whose window it is.
+                        desk.owners.insert(
+                            self.id,
+                            crate::observe::Owner {
+                                app: self.binding.app,
+                                pid: self.binding.pid,
+                                uid: self.binding.uid,
+                            },
+                        );
                         desk.publish_format(
                             layout,
                             image,
@@ -1633,14 +1654,6 @@ impl Client {
                         if self.features & FEATURE_INPUT != 0 {
                             desk.pointer.peers.insert(s.state.id);
                         }
-                        desk.owners.insert(
-                            self.id,
-                            crate::observe::Owner {
-                                app: self.binding.app,
-                                pid: self.binding.pid,
-                                uid: self.binding.uid,
-                            },
-                        );
                         s.mapped = true;
                         s.release()?;
                     }
@@ -1703,13 +1716,24 @@ impl Client {
         }
         Ok(())
     }
-    pub fn shown(&mut self, msg: &SeatShown, current: bool) -> Result<(), Error> {
+    pub fn shown(
+        &mut self,
+        msg: &SeatShown,
+        current: bool,
+        desk: &Desk,
+        seat: &SeatState,
+    ) -> Result<(), Error> {
         if let Some(s) = &mut self.live {
             if !current {
                 if let Some(discarded) = s.state.skipped(msg.submission) {
                     s.event(|b| discarded.encode(b))?;
                 }
             } else if let Some(done) = s.state.done(msg) {
+                // First that it has the keys. Some clients begin with the first
+                // frame, and only if they have them.
+                if !s.closing {
+                    s.tell_focus(desk, seat)?;
+                }
                 if let Some(t) = &mut s.timing {
                     let edit = t
                         .edits

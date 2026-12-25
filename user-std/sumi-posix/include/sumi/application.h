@@ -16,6 +16,8 @@ typedef struct {
     uint32_t kind, width, height, scale, code, mods;
     int32_t x, y, value;
 } SumiEvent;
+/* Draw at the first SUMI_DRAW. SUMI_BECAME_KEY never comes before a picture
+ * of the window has been on the screen. */
 enum {
     SUMI_WILL_FINISH = 1, SUMI_DID_FINISH, SUMI_READY, SUMI_DID_OPEN,
     SUMI_RESIZE, SUMI_DRAW, SUMI_SHOULD_CLOSE, SUMI_WILL_CLOSE,

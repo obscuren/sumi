@@ -30,6 +30,7 @@ pub(super) fn map_with_policy(policy: bool) -> (Desk, AttachedDesktop) {
         (0..480 * 300).collect(),
     )
     .unwrap();
+    settle(&mut d);
     (d, l)
 }
 fn run(d: &mut Desk, l: &AttachedDesktop, events: &[(u16, u16, i32)]) -> Routing {
@@ -170,6 +171,7 @@ fn show(d: &mut Desk, l: &AttachedDesktop, surface: u64, x: u32) {
     // A picture does not move a window that is there already.
     d.apply_shape(surface, geometry);
     d.publish(l, image, "Title", vec![0; 160 * 120]).unwrap();
+    settle(d);
 }
 /// A drag over 11 or over 9 itself. The button is down.
 fn dragging(over: bool) -> (Desk, AttachedDesktop) {
@@ -211,7 +213,7 @@ fn dropped() -> (Desk, AttachedDesktop) {
 /// At `ms` after the release.
 fn ask(d: &mut Desk, id: u64, purpose: Purpose, ms: u64) -> bool {
     let now = 7 + ms * MS;
-    d.drag_clock(now);
+    d.clock(now);
     d.drag_target(id, asks(purpose), now).is_ok()
 }
 const KEY_DOWN: (u16, u16, i32) = (sumi_proto::input::KEY, 4, 1);
@@ -230,7 +232,7 @@ fn a_drop_that_is_asked_for_in_time_is_logged_as_allowed_and_no_more() {
     // It is over.
     assert!(!ask(&mut d, 11, Purpose::Deliver, 651));
     run(&mut d, &l, &[KEY_DOWN]);
-    d.drag_clock(9000 * MS);
+    d.clock(9000 * MS);
     d.reset_grab();
     assert_eq!(d.drag_notes(), []);
     // Not over a window that takes it.
@@ -252,9 +254,9 @@ fn a_drop_out_of_time_does_not_blame_what_comes_later() {
         // appd gave up after its question, and somebody types a minute later.
         let (mut d, l) = dropped();
         assert!(ask(&mut d, 11, Purpose::Drop, 300));
-        d.drag_clock(7 + 1999 * MS);
+        d.clock(7 + 1999 * MS);
         assert_eq!(d.drag_notes(), [Note::Asked(300)]);
-        d.drag_clock(7 + 60_000 * MS);
+        d.clock(7 + 60_000 * MS);
         next(&mut d, &l);
         assert!(!ask(&mut d, 11, Purpose::Deliver, 60_001));
         assert_eq!(d.drag_notes(), [Note::Expired(60_000)]);
@@ -270,7 +272,7 @@ fn a_drop_out_of_time_does_not_blame_what_comes_later() {
                 assert_eq!(d.drag_notes(), [Note::Asked(1900)]);
                 purpose = Purpose::Deliver;
             }
-            d.drag_clock(7 + clock * MS);
+            d.clock(7 + clock * MS);
             let late = d.drag_target(11, asks(purpose), 7 + 2100 * MS);
             assert!(late.is_err());
             run(&mut d, &l, &[KEY_DOWN]);
@@ -348,12 +350,12 @@ fn what_stops_a_drop_in_time_is_logged_whichever_it_is() {
     ];
     for (name, stop) in stops {
         let (mut d, l) = dropped();
-        d.drag_clock(7 + 1200 * MS);
+        d.clock(7 + 1200 * MS);
         stop(&mut d, &l);
         assert_eq!(d.drag_notes(), [Note::Stopped(1200)], "{name}");
         // The same while the button is down is no drop.
         let (mut d, l) = dragging(true);
-        d.drag_clock(7 + 1200 * MS);
+        d.clock(7 + 1200 * MS);
         stop(&mut d, &l);
         assert_eq!(d.drag_notes(), [], "{name}");
     }
@@ -366,7 +368,7 @@ fn a_button_held_too_long_is_not_logged_as_beside_a_window() {
         (35_000 * MS, Note::Late(30_000)),
     ] {
         let (mut d, l) = dragging_since(5_000 * MS, true);
-        d.drag_clock(at);
+        d.clock(at);
         assert_eq!(d.drag_notes(), []);
         let mut up = batch(1, &[UP]);
         up.input.events[0].time_ns = at;
@@ -517,10 +519,20 @@ fn content_capture_outside_uses_signed_coordinates_and_event_time_position() {
 #[test]
 fn desk_click_retires_focus_until_fresh_press() {
     let (mut d, l) = mapped();
+    show_all(&mut d);
     let key = (sumi_proto::window::KEY, 4, 1);
     let r = run(&mut d, &l, &[(REL, 0, -300), DOWN, UP, key]);
     assert!(matches!(r.actions.as_slice(), [Action::Focus(false)]));
-    let r = run(&mut d, &l, &[(REL, 0, 300), DOWN, UP, key]);
+    // That key was for nobody, so the next one counts after a pause.
+    let up = (sumi_proto::window::KEY, 4, 0);
+    let mut again = batch(1, &[up, (REL, 0, 300), DOWN, UP, key]);
+    for e in &mut again.input.events {
+        e.time_ns += 500_000_000;
+    }
+    let r = d.input(&l, &again);
+    let [(9, r)] = r.as_slice() else {
+        panic!("{r:?}")
+    };
     assert!(matches!(
         r.actions.as_slice(),
         [Action::Focus(true), Action::Input(_)]
@@ -606,6 +618,8 @@ fn pressing_exposed_content_raises_it_and_preserves_input_order() {
         vec![0; 480 * 300],
     )
     .unwrap();
+    settle(&mut d);
+    show_all(&mut d);
     assert_eq!(d.front(), Some(15));
     let events = batch(
         1,
