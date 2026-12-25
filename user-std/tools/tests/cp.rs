@@ -72,3 +72,27 @@ fn cp_refuses_a_folder_into_itself_and_a_file_onto_itself() {
     );
     assert_eq!(d.read("t/x"), "X");
 }
+
+#[test]
+fn cp_keeps_the_mode_and_writes_over_a_file_in_its_place() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let d = Dir::new();
+    let a = d.file("a", "contents");
+    let old = d.file("old", "a longer text than the new one");
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let before = old.metadata().unwrap().ino();
+    ok(CP, &d, &["a", "b"], "");
+    ok(CP, &d, &["a", "old"], "");
+    assert_eq!(d.path().join("b").metadata().unwrap().mode() & 0o777, 0o750);
+    assert_eq!(d.read("b"), "contents");
+    assert_eq!(d.read("old"), "contents");
+    assert_eq!(old.metadata().unwrap().ino(), before);
+}
+
+#[test]
+fn cp_copies_no_device() {
+    let d = Dir::new();
+    let r = run(CP, &d, &["/dev/null", "a"], "");
+    assert_eq!(r.code, 1);
+    assert!(!d.path().join("a").exists());
+}

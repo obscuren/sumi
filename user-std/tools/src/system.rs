@@ -3,6 +3,8 @@
 //! `chmod`'s modes (phase 7.8 Task 5). Host-tested; the binaries bring what Sumi's services
 //! answer.
 
+use std::io;
+use std::path::Path;
 use std::time::Duration;
 
 /// `sleep`'s operand `N[s|m|h]`: a decimal number (`5`, `0.5`, `.5`) of seconds, or of
@@ -237,7 +239,7 @@ pub fn uptime_line(wall: Duration, since_boot: Option<Duration>, zone: &sumi_tz:
 /// more than `7777`, a letter that is not a class or a right, two operators in a clause).
 pub fn chmod_mode(spec: &str, old: u16) -> Result<u16, String> {
     let bad = || format!("invalid mode: {spec}");
-    if !spec.is_empty() && spec.bytes().all(|b| b.is_ascii_digit()) {
+    if is_octal(spec) {
         if spec.len() > 4 || spec.bytes().any(|b| b > b'7') {
             return Err(bad());
         }
@@ -281,6 +283,36 @@ pub fn chmod_mode(spec: &str, old: u16) -> Result<u16, String> {
         }
     }
     Ok(mode)
+}
+
+/// Whether `spec` is a number, and so the whole mode whatever the old one is.
+fn is_octal(spec: &str) -> bool {
+    !spec.is_empty() && spec.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `chmod`'s run: gives each of `files` the mode `spec` ([`chmod_mode`]) with `set`. What fails is
+/// told to `failed`, and the others are done all the same.
+///
+/// Only clauses (`u+x`) need the `old` mode. A number is set without a look, as a node can have a
+/// mode that lets not even its owner open it (`0000`), and on Sumi a look opens it. Its server
+/// decides who may set a mode: the owner, whatever the old one is.
+pub fn chmod(
+    spec: &str,
+    files: &[String],
+    old: impl Fn(&Path) -> io::Result<u16>,
+    set: impl Fn(&Path, u16) -> io::Result<()>,
+    mut failed: impl FnMut(&str, &io::Error),
+) {
+    for file in files {
+        let path = Path::new(file);
+        let old = if is_octal(spec) { Ok(0) } else { old(path) };
+        let new = old.and_then(|old| {
+            chmod_mode(spec, old).map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))
+        });
+        if let Err(e) = new.and_then(|new| set(path, new)) {
+            failed(file, &e);
+        }
+    }
 }
 
 /// The home `privd` gives every user it adds (`privd::home_of`; the grant checks it).

@@ -299,12 +299,16 @@ bench = false
 
 [dev-dependencies]
 sumi-term = { path = "../sumi-term" }
+# `mv`'s tests: a disk that fails, falls back and changes between any two steps.
+sumi-files = { path = "../sumi-files", features = ["memory"] }
 
 [dependencies]
 unicode-width = "0.2.3"
 sumi-recovery = { path = "../sumi-recovery" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-args = { path = "../sumi-args" }
+# `mv` to another volume, and `cp`'s copy that shares its blocks, as Files makes them.
+sumi-files = { path = "../sumi-files" }
 # `net`, `ifconfig`, `ping` and `host` (phase 11 milestone 4): the client of `netd` and `dnsd`,
 # for what `std::net` cannot ask them. Its types and errors on the Mac too, where the host tests
 # read and show them; its system calls only on Sumi.
@@ -338,8 +342,6 @@ regex = { version = "1", default-features = false, features = ["std", "unicode-p
 # `passwd` reads passwords as `logind` does.
 [target.'cfg(target_os = "sumi")'.dependencies]
 rescue = { path = "../rescue" }
-# `cp`: a copy that shares its blocks, as Files makes it.
-sumi-files = { path = "../sumi-files" }
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 
 # `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`

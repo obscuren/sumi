@@ -15,11 +15,11 @@
 //! This library is what they share: their command lines ([`specs`], parsed by `sumi-args`), the
 //! one wording of errors ([`reason`], [`Tool::fail`]: `<tool>: <path>: <reason>`, ruling L17),
 //! standard output that ends quietly when its reader is gone ([`Out`]), inputs ([`Tool::open`],
-//! [`lines`]), the folder walks of `cp`, `mv` and `rm` ([`copy_tree`], [`remove_tree`],
-//! [`remove_tree_reporting`]) and the platform parts ([`platform`]: modes, owners and times
-//! through `std::os::sumi` on Sumi, and `std::os::unix` on the Mac; Sumi's services), and the
-//! logic of the system tools ([`system`], [`bootlog`]) and of the network's ([`net`], [`ping`],
-//! [`host`], [`nc`], [`fetch`]), and of [`ask`], [`open`], [`tell`] and [`security`].
+//! [`lines`]), the folder walks of `cp` and `rm` ([`copy_tree`], [`remove_tree_reporting`]),
+//! `mv`'s way to another volume ([`moving`]) and the platform parts ([`platform`]: modes, owners
+//! and times through `std::os::sumi` on Sumi, and `std::os::unix` on the Mac; Sumi's services),
+//! and the logic of the system tools ([`system`], [`bootlog`]) and of the network's ([`net`],
+//! [`ping`], [`host`], [`nc`], [`fetch`]), and of [`ask`], [`open`], [`tell`] and [`security`].
 //!
 //! Exit statuses: 0 done, 1 a failure the tool reported, 2 a usage error (`grep` keeps its own:
 //! 0 a line matched, 1 none did, 2 trouble; and [`ping`] BSD's).
@@ -51,6 +51,9 @@ pub mod ps;
 /// What `net` and `ifconfig` share (phase 11 milestone 4): reading addresses and changes,
 /// showing `netd`'s answers, and making a change.
 pub mod net;
+
+/// `mv` to another volume.
+pub mod moving;
 
 /// `ping` (phase 11 milestone 4): its command line, its texts and its run, host-tested over a
 /// seam; the echo socket on Sumi.
@@ -379,28 +382,10 @@ pub fn columns_of(cells: &[(String, usize)], width: usize) -> Vec<String> {
         .collect()
 }
 
-/// Removes `path` and, if it is a folder, everything in it (a link is removed, not followed).
-///
-/// # Errors
-///
-/// The first failure, with the path it happened at.
-pub fn remove_tree(path: &Path) -> Result<(), (PathBuf, io::Error)> {
-    let at = |e| (path.to_path_buf(), e);
-    let meta = fs::symlink_metadata(path).map_err(at)?;
-    if !meta.is_dir() {
-        return fs::remove_file(path).map_err(at);
-    }
-    for entry in fs::read_dir(path).map_err(at)? {
-        let entry = entry.map_err(at)?;
-        remove_tree(&entry.path())?;
-    }
-    fs::remove_dir(path).map_err(at)
-}
-
-/// [`remove_tree`] that goes on past a failure (`rm -r`, phase 7.6 Task 6): every failure is
-/// handed to `report` with its path, the rest is removed, and a folder with something left in
-/// it is not tried (its own "not empty" would only repeat what was reported). Whether
-/// everything was removed.
+/// Removes `path` and, if it is a folder, everything in it (a link is removed, not followed), and
+/// goes on past a failure (`rm -r`, phase 7.6 Task 6): every failure is handed to `report` with
+/// its path, the rest is removed, and a folder with something left in it is not tried (its own
+/// "not empty" would only repeat what was reported). Whether everything was removed.
 pub fn remove_tree_reporting(path: &Path, report: &mut dyn FnMut(&Path, &io::Error)) -> bool {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -460,9 +445,7 @@ pub fn copy_tree(from: &Path, to: &Path) -> Result<(), (PathBuf, io::Error)> {
         if cloning::copy(from, to, &meta).map_err(|e| (to.to_path_buf(), e))? {
             return Ok(());
         }
-        return fs::copy(from, to)
-            .map(|_| ())
-            .map_err(|e| (to.to_path_buf(), e));
+        return copy_file(from, to, &meta).map_err(|e| (to.to_path_buf(), e));
     }
     match fs::create_dir(to) {
         Ok(()) => {}
@@ -478,6 +461,38 @@ pub fn copy_tree(from: &Path, to: &Path) -> Result<(), (PathBuf, io::Error)> {
         copy_tree(&from.join(&name), &to.join(&name))?;
     }
     Ok(())
+}
+
+/// Copies the file `from` with its mode to `to`. What is there already is written over in its place:
+/// it keeps its owner, and a program that has it open sees the new contents.
+fn copy_file(from: &Path, to: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    // Something without an end, like a device, is refused by `fs::copy`.
+    if meta.is_file() {
+        return copy_opened(fs::File::open(from)?, from, to, meta);
+    }
+    fs::copy(from, to).map(drop)
+}
+
+/// [`copy_file`] for the file `from`, which is open as `source`.
+fn copy_opened(source: impl Read, from: &Path, to: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    // A new file that failed is not tried in the other way: that could leave half of it.
+    copy_new(source, to, meta).unwrap_or_else(|| fs::copy(from, to).map(drop))
+}
+
+/// Copies `from` to a new file. If that fails, half a file does not stay there under its name.
+/// `None`: no new file could be made, and nothing was changed.
+fn copy_new(mut from: impl Read, to: &Path, meta: &fs::Metadata) -> Option<io::Result<()>> {
+    let new = fs::OpenOptions::new().write(true).create_new(true).open(to);
+    let mut new = new.ok()?;
+    let copied = io::copy(&mut from, &mut new).and_then(|_| match platform::mode(meta) {
+        // `/boot` keeps none.
+        0 => Ok(()),
+        _ => new.set_permissions(meta.permissions()),
+    });
+    if copied.is_err() {
+        let _ = fs::remove_file(to);
+    }
+    Some(copied)
 }
 
 /// Whether `inner` is `outer` or lies inside it, comparing their full paths (`fs::canonicalize`;
@@ -509,13 +524,121 @@ pub fn target(source: &Path, dest: &Path) -> PathBuf {
     }
 }
 
+/// Gives `each` every one of the `sources` with its [`target`], as `cp` and `mv` go through them.
+///
+/// With several, `dest` has to be a folder. If it goes away meanwhile, the next one must not get its
+/// name, as the one after that would take the place of it. So each goes to a name in `dest`, and
+/// nothing more is done once it is no folder.
+pub fn each_target(
+    tool: &mut Tool,
+    sources: &[String],
+    dest: &Path,
+    each: &mut dyn FnMut(&mut Tool, &Path, &Path),
+) {
+    let several = sources.len() > 1;
+    for source in sources {
+        let source = Path::new(source);
+        if !several {
+            each(tool, source, &target(source, dest));
+        } else if dest.is_dir() {
+            // `.` and `..` have no name to give. They mean what is in them, and `dest` is meant.
+            let name = source.file_name().unwrap_or(".".as_ref());
+            each(tool, source, &dest.join(name));
+        } else {
+            tool.say(dest, "not a directory");
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A folder of its own in the temporary one. The test removes it.
+    fn folder(name: &str) -> PathBuf {
+        let folder = format!("sumi-tools-{name}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    /// Else the first file would get the name of the folder, and the second one would replace it.
+    #[test]
+    fn a_folder_that_goes_away_gives_its_name_to_no_file() {
+        let folder = folder("goes");
+        let dest = folder.join("dest");
+        let sources = ["x/a", "b", "c"].map(str::to_owned);
+        for goes_before in [0, 1, 2] {
+            fs::create_dir_all(&dest).unwrap();
+            let mut tool = Tool::new("mv");
+            let mut told = Vec::new();
+            if goes_before == 0 {
+                fs::remove_dir(&dest).unwrap();
+            }
+            each_target(&mut tool, &sources, &dest, &mut |_, source, to| {
+                told.push((source.to_path_buf(), to.to_path_buf()));
+                if told.len() == goes_before {
+                    fs::remove_dir(&dest).unwrap();
+                }
+            });
+            let all = [("x/a", "a"), ("b", "b")].map(|(at, to)| (PathBuf::from(at), dest.join(to)));
+            assert_eq!(told, all[..goes_before]);
+            assert!(tool.failed());
+        }
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Also if the folder goes right after the look at it.
+    #[test]
+    fn several_sources_never_get_the_name_of_the_folder() {
+        let folder = folder("several");
+        let sources = ["a", "..", "."].map(str::to_owned);
+        let mut tool = Tool::new("cp");
+        each_target(&mut tool, &sources, &folder, &mut |_, _, to| {
+            assert_ne!(to.as_os_str(), folder.as_os_str());
+        });
+        assert!(!tool.failed());
+        // One source can get it, as it always could.
+        let new = folder.join("new");
+        each_target(&mut tool, &sources[..1], &new, &mut |_, _, to| {
+            assert_eq!(to, new)
+        });
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     fn a_folder_for_a_file_has_its_word() {
         assert_eq!(reason(&is_a_directory()), "is a directory");
+    }
+
+    /// A source that fails after its first bytes.
+    struct Breaks(bool);
+
+    impl Read for Breaks {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            buf[..4].copy_from_slice(b"half");
+            Ok(4)
+        }
+    }
+
+    #[test]
+    fn a_copy_that_fails_leaves_no_half_file() {
+        let folder = folder("half");
+        let (new, old) = (folder.join("new"), folder.join("old"));
+        fs::write(&old, "older").unwrap();
+        let meta = fs::metadata(&old).unwrap();
+        // With `old` as the source a second try would go well.
+        let failed = copy_opened(Breaks(false), &old, &new, &meta);
+        let taken = copy_new(Breaks(false), &old, &meta);
+        let left = (new.exists(), fs::read_to_string(&old).unwrap());
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(taken.is_none());
+        assert_eq!(left, (false, "older".into()));
     }
 
     /// Task 5 M5: `rm` refuses `/` and a last `.` or `..`, however the path ends; other paths

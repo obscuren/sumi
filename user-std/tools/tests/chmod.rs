@@ -2,7 +2,9 @@
 
 mod common;
 use common::{Dir, ok, run};
-use tools::system::chmod_mode;
+use std::cell::RefCell;
+use std::io::{Error, ErrorKind};
+use tools::system::{chmod, chmod_mode};
 
 const CHMOD: &str = env!("CARGO_BIN_EXE_chmod");
 
@@ -84,4 +86,57 @@ fn chmod_sets_the_mode() {
     assert_eq!(mode_of(&d, "g"), 0o600);
     let r = run(CHMOD, &d, &["+x", "f2"], "");
     assert_eq!((r.code, r.stderr.as_str()), (1, "chmod: f2: not found\n"));
+}
+
+/// A number is set without a look at the old mode: on Sumi the look is refused for one's own
+/// `0000`, and the file could never be opened again. Clauses look at each file. One that fails is
+/// told, and the others are done.
+#[test]
+fn an_octal_mode_never_asks_for_the_old_one() {
+    let files = ["a", "closed", "missing", "b"].map(String::from);
+    let run = |spec: &str| {
+        let (looked, set, failed) = (
+            RefCell::new(vec![]),
+            RefCell::new(vec![]),
+            RefCell::new(vec![]),
+        );
+        chmod(
+            spec,
+            &files,
+            |path| {
+                looked.borrow_mut().push(path.display().to_string());
+                match path.to_str() {
+                    Some("closed") => Err(ErrorKind::PermissionDenied.into()),
+                    Some("missing") => Err(ErrorKind::NotFound.into()),
+                    _ => Ok(0o644),
+                }
+            },
+            |path, mode| {
+                if path.to_str() == Some("missing") {
+                    return Err(ErrorKind::NotFound.into());
+                }
+                set.borrow_mut().push((path.display().to_string(), mode));
+                Ok(())
+            },
+            |file, e: &Error| failed.borrow_mut().push((file.to_owned(), e.kind())),
+        );
+        (looked.into_inner(), set.into_inner(), failed.into_inner())
+    };
+    let given = |all: &[&str], mode| {
+        all.iter()
+            .map(|&file| (file.to_owned(), mode))
+            .collect::<Vec<_>>()
+    };
+    let missing = ("missing".to_owned(), ErrorKind::NotFound);
+    let closed = ("closed".to_owned(), ErrorKind::PermissionDenied);
+    for (spec, mode) in [("700", 0o700), ("0", 0), ("0644", 0o644)] {
+        let (looked, set, failed) = run(spec);
+        assert_eq!(looked, Vec::<String>::new(), "{spec}");
+        assert_eq!(set, given(&["a", "closed", "b"], mode), "{spec}");
+        assert_eq!(failed, std::slice::from_ref(&missing), "{spec}");
+    }
+    let (looked, set, failed) = run("u+x");
+    assert_eq!(looked, files);
+    assert_eq!(set, given(&["a", "b"], 0o744));
+    assert_eq!(failed, [closed, missing]);
 }

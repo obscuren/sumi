@@ -1,9 +1,9 @@
 //! `chmod MODE FILE...` (phase 7.8 Task 5): sets each FILE's mode, octal or symbolic
-//! (`tools::system::chmod_mode`), each from its own mode. Only a node's owner may change its
-//! mode (the server says so: `permission denied`). A MODE that starts with `-` (`-x`, `-w,+r`)
-//! is the mode, not an option: `chmod` has no options but `--help`.
+//! (`tools::system::chmod`): a symbolic one from the file's own mode, an octal one without a look
+//! at it. Only a node's owner may change its mode (the server says so: `permission denied`). A MODE
+//! that starts with `-` (`-x`, `-w,+r`) is the mode, not an option: `chmod` has no options but
+//! `--help`.
 
-use std::path::Path;
 use std::process::ExitCode;
 
 use sumi_args::Usage;
@@ -44,17 +44,13 @@ fn main() -> ExitCode {
         spec.usage_error(&why);
     }
     let mut tool = Tool::new("chmod");
-    for file in files {
-        let path = Path::new(file);
-        let done = std::fs::metadata(path).and_then(|m| {
-            // `chmod_mode` accepted `mode` once: it accepts it for any old mode.
-            let old = u16::try_from(platform::mode(&m)).unwrap_or(0);
-            let new = system::chmod_mode(mode, old).unwrap_or(old);
-            platform::set_mode(path, u32::from(new))
-        });
-        if let Err(e) = done {
-            tool.fail(file, &e);
-        }
-    }
+    system::chmod(
+        mode,
+        files,
+        // `platform::mode` gives no bits above `0o7777`.
+        |path| std::fs::metadata(path).map(|m| platform::mode(&m) as u16),
+        |path, new| platform::set_mode(path, u32::from(new)),
+        |file, e| tool.fail(file, e),
+    );
     tool.status()
 }
