@@ -485,6 +485,59 @@ fn a_loss_counts_from_its_own_time() {
     r.key(RETURN, 0);
     assert_eq!(r.log.borrow().len(), 0);
 }
+/// The app is ready to end, so it takes no paste. If the log-out is called off, the text is missing.
+#[test]
+fn a_paste_that_an_app_did_not_take_is_lost() {
+    let ready = |r: &mut Rig| {
+        r.session(1, Step::Prepare(Reason::Logout));
+        r.answer(Vote::Allow);
+        assert!(r.app.prepared());
+    };
+    let mut r = Rig::new();
+    ready(&mut r);
+    r.desktop(PASTE);
+    r.input(vec![held(RETURN, 0, 1)]);
+    r.session(1, Step::Abort);
+    r.key(S, mods::CTRL);
+    r.key(RETURN, 0);
+    r.input(vec![held(RETURN, 0, 2)]);
+    assert_eq!((r.asked(), r.log.take()), (vec![], vec![]));
+    r.now += LOOK_NS;
+    r.key(RETURN, 0);
+    assert_eq!(r.log.take(), ["send "]);
+    // A key that was pressed then and is still held.
+    let keys = Rc::new(Cell::new(0));
+    let count = keys.clone();
+    let mut r = Rig::with(move |_| {
+        let count = count.clone();
+        let page = Drawing::new("Page", |_, _| {}).on_key(move |code, _, _| {
+            let counts = code == RETURN;
+            count.set(count.get() + u32::from(counts));
+            counts
+        });
+        Some(page.key(5))
+    });
+    r.key(TAB, 0);
+    r.key(TAB, 0);
+    ready(&mut r);
+    r.input(vec![held(RETURN, 0, 1)]);
+    r.session(1, Step::Abort);
+    r.now += LOOK_NS;
+    r.input(vec![held(RETURN, 0, 2)]);
+    assert_eq!(keys.get(), 0);
+    r.input(vec![held(RETURN, 0, 1), held(RETURN, 0, 2)]);
+    assert_eq!(keys.get(), 2);
+    // In a menu it is no paste, and other keys lose nothing.
+    let mut r = Rig::new();
+    r.key(MENU, 0);
+    ready(&mut r);
+    r.desktop(PASTE);
+    r.letters("v");
+    r.session(1, Step::Abort);
+    r.key(ESCAPE, 0);
+    r.key(RETURN, 0);
+    assert_eq!(r.log.take(), ["send "]);
+}
 /// The loss is not first seen at the next press, or that one would be left out.
 #[test]
 fn a_press_long_after_the_wait_counts() {
@@ -555,5 +608,101 @@ impl Rig {
             Some(_) => self.asked(),
             None => Vec::new(),
         }
+    }
+}
+
+/// The same for a window that is not the main one.
+#[test]
+fn another_window_does_not_take_a_paste_while_the_app_is_ready_to_end() {
+    let sent = Rc::new(Cell::new(0));
+    let count = sent.clone();
+    let mut scene = Scene::new(move |_| {
+        let count = count.clone();
+        let sends = move |code, _, _: bool| {
+            let sends = code == RETURN;
+            count.set(count.get() + u32::from(sends));
+            sends
+        };
+        TextEditor::new(State::new(String::new()).binding())
+            .key(1)
+            .autofocus(true)
+            .on_key(sends)
+    });
+    let mut now = 1;
+    let key = |scene: &mut Scene, now: u64, key: LocalInput, prepared: bool| {
+        let events = vec![LocalInput {
+            time_ns: now,
+            ..key
+        }];
+        scene.take_input(events, vec![], prepared).unwrap();
+        scene.update(300, 200, 1).unwrap();
+    };
+    scene.update(300, 200, 1).unwrap();
+    key(&mut scene, now, held(RETURN, 0, 1), false);
+    assert_eq!(sent.take(), 1);
+    // A key that is pressed then and is still held when the end is called off.
+    key(&mut scene, now, held(RETURN, 0, 1), true);
+    key(&mut scene, now, held(RETURN, 0, 2), false);
+    assert_eq!(sent.take(), 0);
+    key(&mut scene, now, held(PASTE, mods::SUPER, 1), true);
+    now += LIMIT_NS;
+    key(&mut scene, now, held(RETURN, 0, 1), false);
+    assert_eq!(sent.take(), 0, "nobody has seen that the text is missing");
+    scene.picture_sent();
+    scene.picture_ended(true, now);
+    key(&mut scene, now + LOOK_NS - 1, held(RETURN, 0, 1), false);
+    assert_eq!(sent.take(), 0);
+    key(&mut scene, now + LOOK_NS, held(RETURN, 0, 1), false);
+    assert_eq!(sent.take(), 1);
+}
+/// The loops of the windows are only built for Sumi, so this reads them.
+#[test]
+fn the_loops_tell_of_pictures_and_of_what_they_do_not_take() {
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (main, other) = (
+        one_line(include_str!("../../../runtime.rs")),
+        one_line(include_str!("../../auxiliary.rs")),
+    );
+    let lines = [
+        // Without these Return and clicks would stay dead behind a lost paste.
+        (
+            &other,
+            "Wire::FrameDone(_) => scene.picture_ended(true, now),",
+        ),
+        (
+            &other,
+            "Wire::Discarded(_) => scene.picture_ended(false, now),",
+        ),
+        (
+            &other,
+            "picture(&mut self.scene, &event, clock_get()); match event {",
+        ),
+        (
+            &main,
+            "auxiliary::picture(&mut scene, wire, sumi_rt::clock_get()) } match event {",
+        ),
+        // What comes while the app is ready to end is told as not taken.
+        (
+            &other,
+            "event @ (Wire::Input(_) | Wire::Ordered(_)) => { input(&mut self.scene, event, prepared)?;",
+        ),
+        (
+            &main,
+            "Ok(event @ (Wire::Input(_) | Wire::Ordered(_))) => { \
+             auxiliary::input(&mut scene, event, app.prepared())?",
+        ),
+        // Nothing opens a window with a press from before another focus, or from before it was hidden.
+        (
+            &main,
+            "Wire::Focus(f) => { self.views.forget(); self.leave(scene, app)?;",
+        ),
+        (
+            &main,
+            "if a.main_visibility != sumi_proto::window::VISIBLE => { self.views.forget(); \
+             self.leave(scene, app)?",
+        ),
+    ];
+    for (text, line) in lines {
+        assert_eq!(text.matches(line).count(), 1, "{line}")
     }
 }

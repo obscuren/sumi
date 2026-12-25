@@ -1,5 +1,7 @@
 //! A terminal in raw mode, and a scripted desktop that answers when a test
-//! says so. `Rig` does with the input what the client does.
+//! says so. `Rig` takes the steps of the client's loop, in the same order, and
+//! `the_loop_takes_the_steps_of_the_rig` reads client.rs to see that they are.
+//! windowd's `only_a_batch_with_text_goes_with_it` pins the kinds of events.
 use super::*;
 use crate::{Pane, Shortcut, drag::Drag, outbox::Outbox, tests::picture};
 use consoled::{
@@ -20,7 +22,19 @@ const V: u16 = 0x19;
 const ENTER: u16 = 0x28;
 const MS: u64 = 1_000_000;
 
+/// What windowd sends. This is `sumi_window::Event`, which is only built for Sumi.
+enum Wire {
+    Input(WindowInput),
+    Ordered(OrderedInput),
+    Gesture(Gesture),
+    /// A new focus, with its epoch.
+    Focus(u64),
+}
 struct Rig {
+    /// What the window has not read yet.
+    wire: VecDeque<Wire>,
+    /// `Dispatcher::prepared`. The loop acts on it one step after the window's input.
+    prepared: bool,
     pane: Pane,
     term: Bounded,
     jobs: Jobs,
@@ -43,6 +57,8 @@ struct Rig {
     channel: Vec<Message>,
     /// The messages to a program that has borrowed the screen.
     lent: Option<Vec<Vec<LocalInput>>>,
+    /// A middle click pastes.
+    primary: bool,
 }
 impl Rig {
     fn new() -> Self {
@@ -52,6 +68,8 @@ impl Rig {
         jobs.set_front(job).unwrap();
         jobs.set_modes(job, 0, Modes::RAW).unwrap();
         Self {
+            wire: VecDeque::new(),
+            prepared: false,
             pane,
             term,
             jobs,
@@ -68,6 +86,7 @@ impl Rig {
             drag: Drag::default(),
             channel: Vec::new(),
             lent: None,
+            primary: true,
         }
     }
     fn typed(&mut self, out: Vec<Out>) {
@@ -115,11 +134,12 @@ impl Rig {
     }
     fn input(&mut self, input: Input) {
         match input {
-            Input::Batch(b) if self.lent.is_some() => {
-                self.lent.as_mut().unwrap().push(b.events);
-                self.action = None;
-            }
             Input::Batch(mut b) => {
+                self.action = None;
+                if let Some(lent) = &mut self.lent {
+                    lent.push(b.events);
+                    return;
+                }
                 let news = self.drag.input(&mut b.events, &mut b.edits);
                 self.tell(news);
                 let (out, action) =
@@ -127,14 +147,15 @@ impl Rig {
                         .input(&mut self.term, &mut self.jobs, &b.events, &b.edits);
                 self.typed(out);
                 self.action = action;
-                if matches!(action, Some(Shortcut::Paste | Shortcut::Middle)) {
+                let middle = action == Some(Shortcut::Middle) && self.primary;
+                if action == Some(Shortcut::Paste) || middle {
                     self.requests.pressed()
                 }
             }
             Input::Gesture(g) => {
                 let purpose = match self.action.take() {
                     Some(Shortcut::Paste) => Purpose::Paste,
-                    Some(Shortcut::Middle) => Purpose::Primary,
+                    Some(Shortcut::Middle) if self.primary => Purpose::Primary,
                     Some(Shortcut::Copy) => Purpose::Copy,
                     Some(Shortcut::Drag) => {
                         let press = Evidence {
@@ -162,8 +183,69 @@ impl Rig {
             }
         }
     }
-    /// The client's loop, until there is nothing to do.
+    /// The client's loop, once. `desktop` is the same with an answer.
     fn turn(&mut self) {
+        self.poll();
+        self.drain();
+        self.stop_or_go_on()
+    }
+    /// The window's events come first.
+    fn poll(&mut self) {
+        while let Some(event) = self.wire.pop_front() {
+            self.wire(event);
+            self.drain()
+        }
+    }
+    /// What comes last. The loop has heard in between whether it is to end.
+    fn stop_or_go_on(&mut self) {
+        if self.requests.freeze(self.prepared) {
+            self.drain();
+            let rest = self.drag.cancel();
+            self.tell(rest)
+        }
+    }
+    /// Some events of its own, which wait for `turn`.
+    fn push(&mut self, input: Input) {
+        self.wire.push_back(match input {
+            Input::Gesture(g) => Wire::Gesture(g),
+            Input::Batch(b) if b.edits.is_empty() => Wire::Input(WindowInput {
+                epoch: b.epoch,
+                events: b.events,
+            }),
+            Input::Batch(b) => Wire::Ordered(b),
+        })
+    }
+    fn wire(&mut self, event: Wire) {
+        let takes = Takes {
+            ready: true,
+            prepared: self.prepared,
+            focus: Some(self.focus),
+            lent: self.lent.is_some(),
+            primary: self.primary,
+        };
+        match event {
+            Wire::Input(WindowInput { epoch, events }) => {
+                let edits = Vec::new();
+                let b = OrderedInput {
+                    epoch,
+                    events,
+                    edits,
+                };
+                self.requests.window(Input::Batch(b), takes)
+            }
+            Wire::Ordered(b) => self.requests.window(Input::Batch(b), takes),
+            Wire::Gesture(g) => self.requests.window(Input::Gesture(g), takes),
+            Wire::Focus(epoch) => {
+                self.requests.leave(self.now);
+                self.drain();
+                self.focus = epoch;
+                self.action = None;
+                let rest = self.drag.cancel();
+                self.tell(rest)
+            }
+        }
+    }
+    fn drain(&mut self) {
         if let Some(text) = self.requests.kept()
             && !self.insert(&text)
         {
@@ -190,10 +272,10 @@ impl Rig {
     }
     /// The terminal has said that it is ready for the log-out, or that is called off.
     fn freeze(&mut self, on: bool) {
-        assert!(self.requests.freeze(on));
+        assert_ne!(self.requests.frozen(), on);
+        self.prepared = on;
         self.turn();
-        let rest = self.drag.cancel();
-        self.tell(rest);
+        assert_eq!(self.requests.frozen(), on)
     }
     /// What windowd sends for these events: a batch, and the proof of its last press.
     fn window(&mut self, events: &[(u16, u16, i32, u16)]) {
@@ -223,15 +305,16 @@ impl Rig {
         });
         let edits = edits.collect();
         let press = events.iter().any(is_press);
-        self.requests.push(Input::Batch(OrderedInput {
-            epoch: self.focus,
+        let epoch = self.focus;
+        self.push(Input::Batch(OrderedInput {
+            epoch,
             events,
             edits,
         }));
         if press {
             self.serial += 1;
-            self.requests.push(Input::Gesture(Gesture {
-                epoch: self.focus,
+            self.push(Input::Gesture(Gesture {
+                epoch,
                 serial: self.serial,
                 expires: self.now + LIMIT_NS,
             }));
@@ -257,6 +340,7 @@ impl Rig {
         })
     }
     fn desktop(&mut self, m: Message) -> bool {
+        self.poll();
         let mut taken = false;
         match m {
             Message::Insert(_, text) => {
@@ -290,7 +374,8 @@ impl Rig {
         }
         let r = self.requests.again(self.now);
         self.request(r);
-        self.turn();
+        self.drain();
+        self.stop_or_go_on();
         self.now += 1;
         taken
     }
@@ -303,12 +388,8 @@ impl Rig {
         };
     }
     fn focus(&mut self) {
-        self.requests.leave(self.now);
+        self.wire.push_back(Wire::Focus(self.focus + 1));
         self.turn();
-        self.action = None;
-        let rest = self.drag.cancel();
-        self.tell(rest);
-        self.focus += 1;
         self.now += 1;
     }
     /// Writes a word and selects it.
@@ -508,7 +589,7 @@ fn a_key_is_left_out_up_to_the_moment_of_the_loss() {
         kind: COMMIT_TEXT,
         text: text.into(),
     };
-    r.requests.push(Input::Batch(OrderedInput {
+    r.push(Input::Batch(OrderedInput {
         epoch: 1,
         events: vec![
             key(lost - 1, 4),
@@ -528,12 +609,12 @@ fn a_key_is_left_out_up_to_the_moment_of_the_loss() {
     r.turn();
     assert_eq!(r.typed, "r\rs");
     // For a borrower too, whatever the order of two devices.
-    r.requests.push(Input::Batch(OrderedInput {
+    r.push(Input::Batch(OrderedInput {
         epoch: 1,
         events: vec![key(seen + 3, 8)],
         edits: Vec::new(),
     }));
-    r.requests.push(Input::Batch(OrderedInput {
+    r.push(Input::Batch(OrderedInput {
         epoch: 1,
         events: vec![key(lost, 9), key(seen + 4, 10)],
         edits: Vec::new(),
@@ -561,38 +642,38 @@ fn a_paste_without_a_proof_is_lost_too() {
             edits: Vec::new(),
         })
     };
-    r.requests.push(press(&r, V, SUPER, 1));
+    r.push(press(&r, V, SUPER, 1));
     r.turn();
     assert!(!r.requests.news(), "the proof can still come");
     r.now += 3 * LIMIT_NS;
-    r.requests.push(press(&r, V, SUPER, 0));
-    r.requests.push(press(&r, ENTER, 0, 1));
+    r.push(press(&r, V, SUPER, 0));
+    r.push(press(&r, ENTER, 0, 1));
     r.turn();
     assert_eq!(r.typed, "");
     assert!(r.requests.news());
     // It comes too late.
     let mut r = Rig::new();
     let expires = r.now + LIMIT_NS;
-    r.requests.push(press(&r, V, SUPER, 1));
-    r.requests.push(Input::Gesture(Gesture {
+    r.push(press(&r, V, SUPER, 1));
+    r.push(Input::Gesture(Gesture {
         epoch: 1,
         serial: 1,
         expires,
     }));
-    r.requests.push(press(&r, ENTER, 0, 1));
+    r.push(press(&r, ENTER, 0, 1));
     r.now = expires;
     r.turn();
     assert_eq!((r.typed.as_str(), r.sent.len()), ("", 0));
     // The second press has a proof, but was made behind the first one.
     let mut r = Rig::new();
-    r.requests.push(press(&r, V, SUPER, 1));
-    r.requests.push(press(&r, V, SUPER, 1));
-    r.requests.push(Input::Gesture(Gesture {
+    r.push(press(&r, V, SUPER, 1));
+    r.push(press(&r, V, SUPER, 1));
+    r.push(Input::Gesture(Gesture {
         epoch: 1,
         serial: 2,
         expires: r.now + LIMIT_NS,
     }));
-    r.requests.push(press(&r, ENTER, 0, 1));
+    r.push(press(&r, ENTER, 0, 1));
     r.turn();
     assert_eq!((r.typed.as_str(), r.sent.len()), ("", 0));
     // The terminal takes no proof once it is ready to end, and none of another
@@ -606,7 +687,7 @@ fn a_paste_without_a_proof_is_lost_too() {
     ];
     for end in ends {
         let mut r = Rig::new();
-        r.requests.push(press(&r, V, SUPER, 1));
+        r.push(press(&r, V, SUPER, 1));
         r.turn();
         end(&mut r);
         assert!(r.requests.news());
@@ -1270,16 +1351,17 @@ fn a_log_out_that_goes_through_runs_nothing_of_what_waited() {
         let mut r = Rig::new();
         // Says whether the terminal goes on.
         let turn = |r: &mut Rig, app: &mut Dispatcher<()>| {
-            r.turn();
+            r.prepared = app.prepared();
+            r.poll();
+            r.drain();
             while let Some(e) = app.poll() {
                 if matches!(e, Event::WillClose | Event::WillTerminate) {
                     return false;
                 }
                 app.default_action(&e)
             }
-            if r.requests.frozen() != app.prepared() {
-                r.freeze(app.prepared())
-            }
+            r.prepared = app.prepared();
+            r.stop_or_go_on();
             true
         };
         assert!(turn(&mut r, &mut app));
@@ -1438,13 +1520,13 @@ fn uncut(r: &mut Rig, keys: &[(u16, u16)]) {
         })
     });
     let edits = edits.collect();
-    r.requests.push(Input::Batch(OrderedInput {
+    r.push(Input::Batch(OrderedInput {
         epoch: r.focus,
         events,
         edits,
     }));
     r.serial += 1;
-    r.requests.push(Input::Gesture(Gesture {
+    r.push(Input::Gesture(Gesture {
         epoch: r.focus,
         serial: r.serial,
         expires: time_ns + LIMIT_NS,
@@ -1519,7 +1601,7 @@ fn keys_behind_a_paste_in_one_batch_are_left_out_too() {
         position: None,
     };
     let events = vec![key(V, 1, SUPER), key(V, 2, SUPER), key(ENTER, 2, 0)];
-    r.requests.push(Input::Batch(OrderedInput {
+    r.push(Input::Batch(OrderedInput {
         epoch: 1,
         events,
         edits: Vec::new(),
@@ -1873,7 +1955,7 @@ fn a_key_long_after_a_lost_paste_is_not_left_out() {
                 mods: SUPER,
                 position: None,
             }];
-            r.requests.push(Input::Batch(OrderedInput {
+            r.push(Input::Batch(OrderedInput {
                 epoch: 1,
                 events,
                 edits: Vec::new(),
@@ -1928,6 +2010,110 @@ fn escape_ends_a_drag_and_takes_nothing_else_with_it() {
     uncut(&mut r, &[(4, 0), (ESCAPE, 0)]);
     assert_eq!(r.typed, "p\u{1b}");
 }
+/// Nothing is asked for it, and nobody hears that until the end is called off.
+#[test]
+fn a_paste_while_the_terminal_is_ready_to_end_is_lost() {
+    for middle in [false, true] {
+        let mut r = Rig::new();
+        r.press(4, 0);
+        r.freeze(true);
+        if middle {
+            r.middle()
+        } else {
+            r.paste()
+        }
+        r.window(&[(KEY, 5, 1, 0)]);
+        r.now += LIMIT_NS;
+        r.turn();
+        assert!(!r.requests.news());
+        r.freeze(false);
+        assert!(r.requests.news(), "{middle}");
+        assert_eq!((r.purposes(), r.requests.deadline()), (vec![], u64::MAX));
+        r.press(ENTER, 0);
+        assert_eq!(r.typed, "a", "{middle}");
+        // The key that is still held does nothing, and a new press does.
+        r.now += LOOK_NS;
+        r.window(&[(KEY, 5, 2, 0)]);
+        assert_eq!(r.typed, "a", "{middle}");
+        r.now += LOOK_NS;
+        r.window(&[(KEY, 5, 1, 0), (KEY, 5, 2, 0)]);
+        r.press(ENTER, 0);
+        assert_eq!(r.typed, "abb\r", "{middle}");
+        // This was for one log-out only.
+        r.freeze(true);
+        r.freeze(false);
+        r.press(ENTER, 0);
+        assert_eq!(r.typed, "abb\r\r", "{middle}");
+    }
+    // Without a paste nothing is missing in the line.
+    let nothing: [fn(&mut Rig); 3] = [
+        |r| r.press(4, 0),
+        |r| {
+            r.primary = false;
+            r.middle()
+        },
+        |r| r.press(V, 0),
+    ];
+    for press in nothing {
+        let mut r = Rig::new();
+        r.freeze(true);
+        press(&mut r);
+        r.freeze(false);
+        assert!(!r.requests.news());
+        r.press(ENTER, 0);
+        assert_eq!(r.typed, "\r");
+    }
+}
+#[test]
+fn what_waited_before_a_log_out_goes_on_up_to_a_paste_that_was_not_taken() {
+    for lent in [false, true] {
+        let mut r = Rig::new();
+        r.paste();
+        r.press(4, 0);
+        r.press(ENTER, 0);
+        r.freeze(true);
+        assert!(r.answer(Some("one")));
+        r.paste();
+        r.press(ENTER, 0);
+        r.freeze(false);
+        assert_eq!(r.typed, "onea\r");
+        r.press(ENTER, 0);
+        assert_eq!(r.typed, "onea\r");
+        // The answer to the first one comes only after a second log-out was called off.
+        let mut r = Rig::new();
+        r.paste();
+        r.freeze(true);
+        r.paste();
+        r.freeze(false);
+        r.press(4, 0);
+        r.freeze(true);
+        r.freeze(false);
+        assert!(!r.requests.news());
+        if lent {
+            r.lent = Some(vec![])
+        }
+        r.now += LOOK_NS;
+        r.press(5, 0);
+        r.answer(Some("one"));
+        assert_eq!(r.typed, "one");
+        if let Some(lent) = &r.lent {
+            assert!(lent.iter().flatten().all(|e| !is_press(e)))
+        }
+    }
+}
+/// The keys that are down belong to the focus in which they were pressed.
+#[test]
+fn a_new_focus_has_no_held_key_from_a_log_out() {
+    let mut r = Rig::new();
+    r.freeze(true);
+    r.window(&[(KEY, 5, 1, 0)]);
+    r.focus();
+    r.paste();
+    r.freeze(false);
+    r.now += LOOK_NS;
+    r.window(&[(KEY, 5, 2, 0)]);
+    assert_eq!(r.typed, "b");
+}
 /// The steps of `cargo xtask editor-check`, by the clock of the host: Super+V, Return and `x` in a few
 /// milliseconds, which is before the desktop has refused the paste. So a terminal that leaves out only
 /// what came before that would pass without the row of Returns behind them. Then a pause, and the end
@@ -1955,6 +2141,183 @@ fn a_row_of_returns_behind_a_lost_paste_runs_nothing() {
                 r.press(code, mods);
             }
             assert_eq!(r.typed, "at\r", "{refusal} ms, {slow}");
+        }
+    }
+}
+/// The keys that waited are taken in the new focus, and the paste among them is a lost one.
+#[test]
+fn a_new_focus_does_not_forget_a_paste_from_a_log_out() {
+    let mut r = Rig::new();
+    r.select("sumi");
+    r.press(6, SUPER);
+    r.freeze(true);
+    r.paste();
+    r.freeze(false);
+    r.press(5, 0);
+    r.press(ENTER, 0);
+    r.focus();
+    assert_eq!(r.typed, "");
+    assert!(r.requests.news());
+    // The next log-out has only its own.
+    r.now += LIMIT_NS;
+    r.freeze(true);
+    r.press(ENTER, 0);
+    r.freeze(false);
+    assert!(!r.requests.news());
+    r.press(ENTER, 0);
+    assert_eq!(r.typed, "\r");
+}
+/// The loop reads the window before it lets go on what waits.
+#[test]
+fn a_key_that_is_read_before_the_loop_goes_on_is_behind_the_lost_paste() {
+    let mut r = Rig::new();
+    r.press(4, 0);
+    r.freeze(true);
+    r.paste();
+    r.now += LOOK_NS;
+    r.prepared = false;
+    r.press(ENTER, 0);
+    assert_eq!(r.typed, "a");
+    // The same for a paste, which waits for nothing then.
+    let mut r = Rig::new();
+    r.freeze(true);
+    r.press(6, SUPER);
+    r.paste();
+    r.prepared = false;
+    r.press(5, 0);
+    r.focus();
+    r.press(ENTER, 0);
+    assert_eq!(r.typed, "");
+}
+/// The terminal is ready to end before its loop has seen that.
+#[test]
+fn a_paste_that_is_read_before_the_loop_stops_is_lost_too() {
+    let mut r = Rig::new();
+    r.prepared = true;
+    r.paste();
+    r.press(5, 0);
+    assert!(!r.requests.news());
+    r.freeze(false);
+    r.press(ENTER, 0);
+    assert_eq!(r.typed, "");
+}
+/// A key that is held since the log-out does nothing in the focus where it was pressed.
+#[test]
+fn a_held_key_from_a_log_out_is_that_of_its_own_focus() {
+    let mut r = Rig::new();
+    r.press(4, 0);
+    r.freeze(true);
+    r.focus();
+    r.paste();
+    r.window(&[(KEY, 5, 1, 0)]);
+    r.freeze(false);
+    r.now += LOOK_NS;
+    r.window(&[(KEY, 5, 2, 0)]);
+    assert_eq!(r.typed, "a");
+    r.now += LOOK_NS;
+    r.focus();
+    r.window(&[(KEY, 5, 2, 0)]);
+    assert_eq!(r.typed, "ab");
+}
+/// client.rs is only built for Sumi, so this reads it. It takes the steps of `Rig`, each of them once
+/// and in this order. Without one of them something waits for ever or goes too early.
+#[test]
+fn the_loop_takes_the_steps_of_the_rig() {
+    let text = include_str!("../client.rs");
+    let words: Vec<_> = text.split_whitespace().collect();
+    let text = words.join(" ");
+    let mut from = text.find("pub fn run()").expect("the loop");
+    for step in [
+        "loop { while let Some(e) = win.poll().map_err(bad)? { let takes = Takes { ready, prepared: \
+         app.prepared(), focus, lent: loans.active(), primary: clip.primary, }; match e {",
+        "Event::Focus(f) => {",
+        "clip.requests.leave(clock_get()); clip.drain(scale, &mut loans, &mut pane, &mut tty)?; \
+         focus = f.focused.then_some(f.epoch); clip.action = None; clip.cancel_drag()?;",
+        "Event::Input(WindowInput { epoch, events }) => { let edits = Vec::new(); let b = \
+         OrderedInput { epoch, events, edits, }; clip.requests.window(Input::Batch(b), takes) }",
+        "Event::Ordered(b) => clip.requests.window(Input::Batch(b), takes),",
+        "Event::Gesture(g) => clip.requests.window(Input::Gesture(g), takes),",
+        "_ => (), } clip.drain(scale, &mut loans, &mut pane, &mut tty)?; }",
+        "clip.receive(!loans.active() && ready, &mut pane, &mut tty)?;",
+        "clip.drain(scale, &mut loans, &mut pane, &mut tty)?; while let Some(e) = app.poll() {",
+        "if clip.requests.freeze(app.prepared()) { clip.drain(scale, &mut loans, &mut pane, &mut \
+         tty)?;",
+        "clip.cancel_drag()? }",
+        ".min(clip.requests.deadline())",
+        "app.session_message(q)",
+    ] {
+        assert_eq!(text.matches(step).count(), 1, "{step}");
+        let at = text[from..].find(step);
+        from += at.unwrap_or_else(|| panic!("too early: {step}")) + step.len()
+    }
+    assert_eq!(text.matches("clip.requests.window(").count(), 3);
+}
+/// What the loop gives to `Requests::window` when it is not all as it should be.
+#[test]
+fn only_input_for_the_terminal_and_its_focus_counts() {
+    let takes = Takes {
+        ready: true,
+        prepared: false,
+        focus: Some(1),
+        lent: false,
+        primary: true,
+    };
+    let paste = || {
+        let press = LocalInput {
+            time_ns: 1,
+            kind: KEY,
+            code: V,
+            value: 1,
+            mods: SUPER,
+            position: None,
+        };
+        Input::Batch(OrderedInput {
+            epoch: 1,
+            events: vec![press],
+            edits: vec![],
+        })
+    };
+    for (takes, comes) in [
+        (takes, true),
+        // The desktop does not know the terminal yet.
+        (
+            Takes {
+                ready: false,
+                ..takes
+            },
+            false,
+        ),
+        (
+            Takes {
+                focus: Some(2),
+                ..takes
+            },
+            false,
+        ),
+        (
+            Takes {
+                focus: None,
+                ..takes
+            },
+            false,
+        ),
+    ] {
+        let mut requests = Requests::default();
+        requests.window(paste(), takes);
+        assert_eq!(requests.next(2).is_some(), comes);
+        // The same for what is not taken: only a paste for the terminal is a lost one.
+        for lent in [false, true] {
+            let mut requests = Requests::default();
+            requests.freeze(true);
+            let takes = Takes {
+                prepared: true,
+                lent,
+                ..takes
+            };
+            requests.window(paste(), takes);
+            requests.freeze(false);
+            assert!(requests.next(2).is_none());
+            assert_eq!(requests.news(), comes && !lent)
         }
     }
 }

@@ -74,7 +74,7 @@ pub(super) enum Left {
     Nothing,
     /// The proof was for a drag, and is used up.
     Dragged,
-    /// The proof was that of a press that did nothing, as it came behind a lost paste. It is for
+    /// The proof was that of a press that did nothing, or that could not wait for its turn. It is for
     /// nothing else either.
     Blind,
     /// Super+O or Super+S.
@@ -91,7 +91,7 @@ pub(super) struct Clipboard<D> {
     key: Option<u16>,
     /// Such a proof is of no use any more from then on.
     key_ends: u64,
-    /// The last press did nothing, see [`Left::Blind`].
+    /// The proof of the last press is of no use, see [`Left::Blind`].
     blind: bool,
     /// The desktop owes an answer, also if nobody wants it any more.
     asked: bool,
@@ -254,10 +254,14 @@ impl<D: Desktop> Clipboard<D> {
         self.input.go_on();
         self.input.drop_proofs();
         let mut close = false;
+        let mut pressed = false;
         while let Some(turn) = self.next(scene, now) {
+            pressed |= matches!(&turn, Turn::Batch(b, ..) if b.events.iter().any(is_press));
             close |= self.turn(turn, scene, prepared, now)? == Left::Close
         }
         self.cancel(scene);
+        // Its proof can still be on its way.
+        self.blind |= pressed;
         Ok(close)
     }
     pub fn focus(&mut self, epoch: Option<u64>, scene: &mut Scene) {
@@ -278,7 +282,13 @@ impl<D: Desktop> Clipboard<D> {
                 return Ok(Left::Close);
             }
             // The session ends, and the window stays as it is.
-            _ if prepared => self.cancel(scene),
+            _ if prepared => {
+                self.cancel(scene);
+                if let Turn::Batch(b, ..) = &turn {
+                    self.blind |= b.events.iter().any(is_press);
+                    scene.not_taken(&b.events)
+                }
+            }
             Turn::Batch(b, look, drag) => {
                 let (press, last) = (exchange_press(&b.events), look.last);
                 if press.is_some() {

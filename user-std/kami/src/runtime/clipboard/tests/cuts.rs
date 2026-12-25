@@ -150,6 +150,19 @@ fn a_key_that_is_held_behind_a_paste_in_its_batch_ends_it() {
         (vec![PASTE], vec!["send asumi".into()])
     );
 }
+/// Super is let go first, and the key goes on as a letter.
+#[test]
+fn a_paste_key_that_is_held_without_super_types() {
+    let mut r = Rig::new();
+    let v = |value| held(PASTE, 0, value);
+    r.input(vec![down(PASTE, SUPER), held(0xe3, 0, 0), v(2)]);
+    r.key(RETURN, 0);
+    assert_eq!((r.asked(), r.text()), (vec![], "v".into()));
+    assert_eq!(r.log.borrow().len(), 0, "the person has not seen it");
+    r.now += LOOK_NS;
+    r.key(RETURN, 0);
+    assert_eq!(*r.log.borrow(), ["send v"]);
+}
 /// Keys of a focus that is over have no proof.
 #[test]
 fn a_paste_of_another_focus_is_lost() {
@@ -227,7 +240,16 @@ impl Known {
             let mut blind = false;
             if let Turn::Batch(b, ..) = &turn {
                 let e = b.events[0].clone();
-                if e.value > 0 && e.kind != MOTION && (is_press(&e) || e.value == 2) {
+                if r.app.prepared() {
+                    // Nothing of it is taken, and a paste is missing if the window stays.
+                    if is_press(&e) {
+                        self.down.insert(e.code);
+                    }
+                    if (e.code, e.mods, e.value) == (PASTE, SUPER, 1) && r.scene.popup.is_none() {
+                        (self.open, self.lost) = (false, Some(None))
+                    }
+                    blind = true
+                } else if e.value > 0 && e.kind != MOTION && (is_press(&e) || e.value == 2) {
                     if std::mem::take(&mut self.open) {
                         self.lost = Some(None)
                     }
@@ -245,7 +267,6 @@ impl Known {
                     }
                     self.open = (e.kind, e.code, e.mods, e.value) == (KEY, PASTE, SUPER, 1)
                         && r.scene.popup.is_none()
-                        && !r.app.prepared()
                 }
             }
             let (acts, prepared) = (r.log.borrow().len(), r.app.prepared());
@@ -286,7 +307,8 @@ fn however_the_input_is_cut_the_same_happens() {
     for seed in 1_u64..=seeds {
         let mut dice = Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
         let (mut one, mut cut, mut known) = (window(), window(), Known::default());
-        let mut done = vec![];
+        // The log-out for which the app is ready.
+        let (mut done, mut ready) = (vec![], None);
         for number in 1..=25 {
             let what = dice.below(16);
             let step = match what {
@@ -312,9 +334,16 @@ fn however_the_input_is_cut_the_same_happens() {
                     format!("until {}", until / MS)
                 }
                 5 => {
-                    let what = dice.below(4);
+                    let ends = ready.take();
+                    let what = if ends.is_some() { 5 } else { dice.below(5) };
                     for r in [&mut one, &mut cut] {
                         match what {
+                            5 => r.session(ends.unwrap(), Step::Abort),
+                            4 => {
+                                r.session(number, Step::Prepare(Reason::Logout));
+                                r.answer(Vote::Allow);
+                                ready = Some(number)
+                            }
                             0 => r.focus(true),
                             1 => r.hide(),
                             2 => r.dialog.set(false),
@@ -325,7 +354,7 @@ fn however_the_input_is_cut_the_same_happens() {
                             }
                         }
                     }
-                    if what != 2 && known.open {
+                    if ![2, 5].contains(&what) && known.open {
                         known.open = false;
                         known.lost = Some(Some(one.now))
                     }

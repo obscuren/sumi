@@ -1240,30 +1240,28 @@ driver/desktop/clients.rs beside it.
 `two_quick_pastes_have_a_proof_each_and_go_in_order`,
 `a_kept_proof_ends_with_its_time_the_focus_and_the_bound`,
 `only_clipboard_presses_outlive_the_next_press`,
-`a_clipboard_press_has_one_line_in_the_log` and
-`a_batch_ends_with_its_clipboard_press`; in `appd`
+`a_clipboard_press_has_one_line_in_the_log`,
+`a_batch_ends_with_its_clipboard_press` and, which only reads the text of the code,
+`the_hub_answers_an_exchange_with_its_line_in_the_log`; in `appd`
 `windowd_has_as_long_as_the_proof_lasts_and_silence_is_a_refusal`, which only reads
 the text of the code. **tested**, on the host; no host test runs the lines of
 windowd's and appd's run loops that call these, and no boot has a `windowd` that hangs.
 
 A Kami app opens another window only for a press in its main window, and shows the
 proof of that press for it. `windowd` accepts that of Return and of the left mouse
-button, both without a modifier, and that of Super+O if the document picker has not
-used it. One press opens at most one window. A request that input made waits for
-the proof of its press, as a key acts before its proof comes. It ends with the next
-press, with a new focus, when the window is hidden or closed, when a drag uses the
-proof, when the app is ready to end, and with the proof, 2 seconds after the press.
-A press that Kami holds back behind a clipboard press opens nothing if another
-document, or a wish that the app or the session ends, comes while it waits. One
-that is left out behind a lost paste (D7s) opens nothing, neither then nor later:
-its proof is for no other request either, such as that of the release of a button
-that was pressed before the paste. A request that no input made, such as one from
-background work, opens nothing, also not at the next press.
-
-Three presses that did nothing still keep their proof until it ends: one that waited
-while a newer `Dialog` opened (D7p), one that went on because another document came,
-and one made while the app was ready to end, if that was called off. An app that
-asks for a window at a motion or the wheel could get one with it, and only one.
+button, both without a modifier, and that of Super+O if the document picker has
+not used it. One press opens at most one window. A request that input made waits
+for the proof of its press, as a key acts before its proof comes. It ends with the
+next press, with a new focus, when the window is hidden or closed, when a drag
+uses the proof, when the app is ready to end, and with the proof, 2 seconds after
+the press. A press that Kami holds back behind a clipboard press opens nothing if
+another document, or a wish that the app or the session ends, comes while it
+waits. Three more kinds of press open nothing: one that is left out behind a lost
+paste (D7s), one that waited until there was a dialog that the person had not
+seen, and one that came while the app was ready to end. The proof of all these is
+for no other request either, neither then nor later, such as that of the release
+of a button that was pressed before the paste. A request that no input made, such
+as one from background work, opens nothing, also not at the next press.
 
 *Where (another window):* `Views` in `user-std/kami/src/runtime/views.rs`;
 `Keyboard::issue` and `Keyboard::exchange` in `user-std/windowd/src/keyboard.rs`.
@@ -1272,9 +1270,13 @@ asks for a window at a motion or the wheel could get one with it, and only one.
 `user-std/kami/src/runtime/clipboard/tests/views.rs`, such as
 `a_view_opens_for_a_key`, `a_request_without_a_press_opens_nothing`,
 `a_press_without_a_proof_opens_nothing`, `one_press_opens_one_view`,
-`a_press_behind_a_lost_paste_opens_nothing` and
-`the_proof_of_a_blind_press_is_for_nothing_else`. **tested**, on the host; no host
-test runs the lines of Kami's run loop that call `Views`. In a guest,
+`a_press_behind_a_lost_paste_opens_nothing`,
+`the_proof_of_a_blind_press_is_for_nothing_else`,
+`the_proof_of_a_press_before_a_new_dialog_is_for_nothing_else`,
+`a_press_that_waited_and_opens_a_dialog_can_open_a_view_too`,
+`a_press_that_had_to_go_on_at_once_opens_nothing_later` and
+`a_press_that_an_app_did_not_take_opens_nothing_later`. **tested**, on the host;
+no host test runs the lines of Kami's run loop that call `Views`. In a guest,
 `cargo xtask editor-check` opens "New View" in Edit with Return, and
 `applications-check` opens a second window with a click.
 
@@ -2048,6 +2050,11 @@ changed after it came. If none came and the wait is over by then, or the focus
 changed first, the paste is lost and the keys behind it are left out, as after any
 wait. The same goes for a second paste that waited, if its proof has ended. What is
 typed while Suzuri is ready to end is not taken, as in Kami, and a drag ends then.
+A paste among it is a lost one if the end is called off, and a key that was pressed
+in that time and is still held then does nothing until it is pressed anew. It has its
+turn after all that waited before, and before all that is pressed once the end was
+called off, also if Suzuri reads that before it goes on. A new focus does not change
+this. Without a paste among it nothing is held back afterwards.
 
 *In Kami* the 2 seconds count from the press. A text that comes after the wait
 is inserted only if nobody has pressed a key or a button after the request.
@@ -2082,7 +2089,10 @@ Super+V is no paste in any window, so nothing is lost and a Return acts after th
 menu is closed. What counts is whether the menu is open at the place of the
 Super+V in its batch: one that the key before it closed is no longer there. If
 another key repeats behind a Super+V in the same batch, the paste is lost, as that
-key would come before the text.
+key would come before the text. The V itself is such a key once Super is let go.
+An app that is ready to end takes no input in any of its windows. A Super+V then is
+a lost paste, which matters if the end is called off, and a key that is still held
+then does nothing until it is pressed anew, unless it types.
 
 A press of a mouse button that waits is for what was there when it came (D7l).
 A key is for what has the focus at its turn, and nobody knows before that what
@@ -2162,8 +2172,17 @@ beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
 `a_text_comes_at_the_place_of_its_own_paste_whatever_becomes_of_the_drags`,
 `before_a_log_out_what_waits_stays_and_goes_on_if_that_is_called_off`,
 `a_log_out_that_goes_through_runs_nothing_of_what_waited`,
-`before_a_log_out_a_new_focus_ends_a_request_that_was_not_sent` and
-`a_borrower_of_the_screen_gets_what_waited_in_few_messages`; in `kami`
+`before_a_log_out_a_new_focus_ends_a_request_that_was_not_sent`,
+`a_borrower_of_the_screen_gets_what_waited_in_few_messages`,
+`the_loop_takes_the_steps_of_the_rig`, which only reads the text of the code,
+`a_key_that_is_read_before_the_loop_goes_on_is_behind_the_lost_paste`,
+`a_paste_that_is_read_before_the_loop_stops_is_lost_too`,
+`a_new_focus_does_not_forget_a_paste_from_a_log_out`,
+`a_held_key_from_a_log_out_is_that_of_its_own_focus`,
+`only_input_for_the_terminal_and_its_focus_counts`,
+`a_paste_while_the_terminal_is_ready_to_end_is_lost`,
+`what_waited_before_a_log_out_goes_on_up_to_a_paste_that_was_not_taken` and
+`a_new_focus_has_no_held_key_from_a_log_out`; in `kami`
 `what_is_typed_after_a_paste_comes_after_a_slow_text`,
 `a_cut_is_done_before_what_is_typed_after_it`,
 `quick_requests_all_arrive_in_order`, `whatever_the_answer_is_no_letter_is_lost`,
@@ -2179,6 +2198,10 @@ beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
 `a_menu_counts_as_it_is_at_the_paste`,
 `a_paste_right_behind_a_new_dialog_or_field_is_for_that`,
 `a_key_that_is_held_behind_a_paste_in_its_batch_ends_it`,
+`a_paste_key_that_is_held_without_super_types`,
+`a_paste_that_an_app_did_not_take_is_lost`,
+`another_window_does_not_take_a_paste_while_the_app_is_ready_to_end`,
+`the_loops_tell_of_pictures_and_of_what_they_do_not_take`, which only reads the text of the code,
 `a_paste_of_another_focus_is_lost`,
 `in_a_window_without_a_clipboard_a_return_behind_a_paste_does_nothing`,
 `however_the_input_is_cut_the_same_happens`,
@@ -2211,6 +2234,7 @@ beside it, which asks for the text; `may_ask` user-std/windowd/src/keyboard.rs;
 `a_drawing_takes_no_text_after_a_new_window`,
 `nothing_is_asked_without_a_press_of_its_own` and
 `a_slow_desktop_does_the_same_as_a_quick_one`; in `windowd`
+`only_a_batch_with_text_goes_with_it`, which reads the text of the client too,
 `a_window_without_the_focus_can_only_ask_for_text` and
 `a_client_that_does_not_read_gets_the_start_of_a_cut_batch_and_nothing_after_a_gap`;
 in `sumi-proto` `a_letter_is_whole_again_without_its_accent`. **tested**, on the

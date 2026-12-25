@@ -31,6 +31,32 @@ impl Scene {
         self.lost = Lost::Unseen;
         self.redraw = true
     }
+    /// What came to a window without a queue, which is any but the main one, and the main one of an app that
+    /// no desktop started. `prepared`: the app is ready to end and takes nothing.
+    pub(super) fn take_input(
+        &mut self,
+        events: Vec<LocalInput>,
+        edits: Vec<sumi_proto::window::Edit>,
+        prepared: bool,
+    ) -> Result<()> {
+        if prepared {
+            self.not_taken(&events);
+            return Ok(());
+        }
+        self.dispatch_input(events, edits)
+    }
+    /// The app is ready to end and takes no input. If that is called off, a paste is missing, and a key
+    /// that is still held was never pressed for the window.
+    pub(super) fn not_taken(&mut self, events: &[LocalInput]) {
+        for e in events.iter().filter(|e| is_press(e)) {
+            if e.kind == KEY && !self.out.contains(&e.code) {
+                self.out.push(e.code)
+            }
+            if (e.kind, e.code, e.mods) == (KEY, PASTE, SUPER) && self.popup.is_none() {
+                self.paste_lost()
+            }
+        }
+    }
     pub(super) fn picture_sent(&mut self) {
         self.tree.picture_sent();
         if self.lost == Lost::Unseen {

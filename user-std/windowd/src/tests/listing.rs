@@ -541,6 +541,57 @@ fn the_hub_tells_of_the_lease_what_it_holds() {
     assert!(!list.contains("listing("));
 }
 
+/// `Client::answer` writes the line about a press for the clipboard. `Client::exchange` does the
+/// same without it.
+#[test]
+fn the_hub_answers_an_exchange_with_its_line_in_the_log() {
+    let hub = include_str!("../program/hub/scope.rs");
+    let asked = part(hub, "if h.ordinal == EXCHANGE {", "\n            }");
+    let answer = "return c.answer(self.desk, binding.launch, Evidence::decode(b)?);";
+    assert_eq!(asked.trim(), answer);
+    assert!(!hub.contains(".exchange("));
+}
+
+/// The keys of a paste, a click and Return have no text, so they come as `WindowInput`. A program
+/// that acts only on `OrderedInput` misses them. The tests of `suzuri` and `kami` rely on this.
+#[test]
+fn only_a_batch_with_text_goes_with_it() {
+    use sumi_proto::{input::BUTTON, window::LocalInput};
+    let mut keyboard = crate::keyboard::Keyboard::default();
+    keyboard.set_text(true);
+    for (kind, code, mods, text) in [
+        (KEY, 0x19, mods::SUPER, false),
+        (KEY, 6, mods::SUPER, false),
+        (KEY, 6, mods::CTRL, false),
+        (BUTTON, 3, 0, false),
+        (KEY, 0x28, 0, false),
+        (KEY, 5, 0, true),
+    ] {
+        let press = LocalInput {
+            time_ns: 1,
+            kind,
+            code,
+            value: 1,
+            mods,
+            position: None,
+        };
+        assert_eq!(!keyboard.edits(&[press]).is_empty(), text, "{kind} {code}")
+    }
+    holds(
+        &part(
+            include_str!("../client.rs"),
+            "Action::Input(events) => {",
+            "\n                }",
+        ),
+        &[
+            "s.keyboard.edits(&events),",
+            "if self.features & FEATURE_ORDERED != 0 && !edits.is_empty() { s.event(|b| { OrderedInput {",
+            "} else { s.event(|b| WindowInput { epoch, events }.encode(b))?;",
+            "if let Some(g) = gesture { s.event(|b| g.encode(b))?; }",
+        ],
+    );
+}
+
 /// The list, `exchange` and the gesture for a consent ask the same question.
 /// What it answers is in `an_asker_behind_another_window_is_told_not_now` and
 /// `an_asker_that_loses_the_front_gets_no_second_list`.

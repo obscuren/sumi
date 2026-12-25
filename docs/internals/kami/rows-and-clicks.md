@@ -346,11 +346,13 @@ drops any other, or a job that ends could open a window with a press that was fo
 The desktop decides in the end (`Keyboard::issue` and `Keyboard::exchange` of `windowd`). Of the keys
 it accepts only a plain Return, and Super+O if the document picker has not used its proof.
 
-A press that did nothing behind a lost paste (see `Lost` below) has a proof too, and the desktop would
-accept it. So `Clipboard` remembers that press, and gives `Left::Blind` when its proof comes. `Views`
-then forgets the proof. Otherwise the release of a button that was pressed before the paste, or a turn
-of the wheel, could open a window with it. `Turn::Lost` is no input: `Views` counts no request from
-it, and forgets nothing.
+A press that did nothing has a proof too, and the desktop would accept it. That is one behind a lost
+paste (see `Lost` below), one from before a dialog that opened while it waited, or one that came when
+the app was ready to end. One that `Clipboard::leave` let go on at once is treated the same. So
+`Clipboard` remembers such a press (`blind`), and gives `Left::Blind` when its proof comes. `Views` then
+forgets the proof. Otherwise the release of a button that was pressed before the paste, or a turn of the
+wheel, could open a window with it. `Turn::Lost` is no input: `Views` counts no request from it, and
+forgets nothing.
 
 An example, with an answer that takes 40 ms:
 
@@ -398,7 +400,8 @@ changed. If the desktop drops the picture, the state is `Unseen` again.
 
 **A held key goes the way of its press.** Many keyboards begin to repeat about 500 ms after the press, just
 when `Lost` ends. So `Scene` keeps the keys whose press was left out (`out`), and leaves out their
-repeats until the key is pressed anew or the window has a new focus.
+repeats until the key is pressed anew or the window has a new focus. The keys that were pressed while the
+app was ready to end are kept there too (`Scene::not_taken`), also if no paste was lost.
 
 **A loss must be noticed when it happens.** If it were first noticed at the next press, the person would
 press Return long after a paste that did nothing, and it would be left out as "unseen". So
@@ -417,9 +420,15 @@ same clock.
 
 A paste is lost in more ways than by an answer. `Clipboard` finds them all in four places: the wait for
 the text or the proof ends (`next`), it asks and cannot (`ask`), the answer has no text (`receive`), or
-something gives up the request (`cancel`). There is one more, in `Scene::dispatch`: a paste with another
-press or a repeat of another key behind it in its batch. The desktop gives a proof only for the last
-press. In a window without a clipboard, so in all but the main one, every paste is lost there.
+something gives up the request (`cancel`). There are two more places, both in `Scene`:
+
+- `Scene::dispatch`: a paste with another press or a repeat of another key behind it in its batch. The
+  desktop gives a proof only for the last press. A repeat of the V itself counts too once Super is let
+  go, as it types a letter then. In a window without a clipboard, so in all but the main one, every
+  paste is lost there.
+- `Scene::not_taken`: a paste that comes while the app is ready to end. No window takes it. That
+  matters if the end is called off. `Clipboard::turn` calls this for the main window, and
+  `Scene::take_input` for the others and for an app that no desktop started.
 
 **A batch can close a menu and paste.** So `Scene::dispatch` looks for an open menu at the place of each
 press, and tells `Clipboard` with `LastPress` whether the last one may ask the desktop. Before the batch

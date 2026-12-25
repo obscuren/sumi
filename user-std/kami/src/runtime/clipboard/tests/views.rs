@@ -24,6 +24,10 @@ struct Opens {
     /// The proof of each press. It is on its way if `slow` is set.
     proofs: Vec<Gesture>,
     slow: bool,
+    /// The app is ready to end.
+    prepared: bool,
+    /// If there is one, "New View" also opens this dialog.
+    dialog: Rc<RefCell<Option<State<bool>>>>,
 }
 impl Opens {
     fn new() -> Self {
@@ -31,12 +35,16 @@ impl Opens {
     }
     fn of(request: crate::WindowRequest) -> Self {
         let asked = Rc::new(Cell::new(0));
-        let parts = (request.clone(), asked.clone());
+        let dialog = Rc::new(RefCell::new(None::<State<bool>>));
+        let parts = (request.clone(), asked.clone(), dialog.clone());
         let mut rig = Rig::with(move |_| {
             let open = || {
-                let (request, asked) = parts.clone();
+                let (request, asked, dialog) = parts.clone();
                 move || {
                     asked.set(asked.get() + 1);
+                    if let Some(dialog) = &*dialog.borrow() {
+                        dialog.set(true)
+                    }
                     request.open()
                 }
             };
@@ -60,6 +68,8 @@ impl Opens {
             opened: Vec::new(),
             proofs: Vec::new(),
             slow: false,
+            prepared: false,
+            dialog,
         }
     }
     /// The loop, until there is nothing to do.
@@ -71,8 +81,9 @@ impl Opens {
                 break;
             };
             let (clip, scene, now) = (&mut self.rig.clip, &mut self.rig.scene, self.rig.now);
-            let act = |turn| clip.turn(turn, scene, false, now);
-            self.views.turn(turn, false, act).unwrap();
+            let prepared = self.prepared;
+            let act = |turn| clip.turn(turn, scene, prepared, now);
+            self.views.turn(turn, prepared, act).unwrap();
         }
     }
     /// As `windowd` sends it: first the batch, and then the proof of its last press.
@@ -441,6 +452,86 @@ fn the_proof_of_a_blind_press_is_for_nothing_else() {
     o.prove();
     o.asks(Left::Nothing);
     assert_eq!(o.seen(), (0, 0));
+}
+/// The person had not seen the dialog, so the press did nothing. It opens no window later either.
+#[test]
+fn the_proof_of_a_press_before_a_new_dialog_is_for_nothing_else() {
+    for click in [false, true] {
+        let mut o = Opens::new();
+        o.input(vec![held(PASTE, mods::SUPER, 1)]);
+        o.go();
+        if click {
+            o.click(o.rig.at(VIEW))
+        } else {
+            o.key(RETURN)
+        }
+        o.rig.dialog.set(true);
+        o.rig.hears(Say::Yes);
+        o.turns();
+        o.asks(Left::Nothing);
+        assert_eq!(o.seen(), (0, 0), "{click}");
+    }
+}
+/// This one came before the dialog too, but it opened the dialog itself, so it did something.
+#[test]
+fn a_press_that_waited_and_opens_a_dialog_can_open_a_view_too() {
+    let mut o = Opens::new();
+    *o.dialog.borrow_mut() = Some(o.rig.dialog.clone());
+    o.press(4);
+    o.input(vec![held(HOME, mods::SHIFT, 1)]);
+    o.input(vec![held(COPY, mods::SUPER, 1)]);
+    o.go();
+    o.key(RETURN);
+    assert_eq!(o.seen(), (0, 0), "it waits");
+    o.refuse();
+    assert!(o.rig.dialog.get());
+    assert_eq!(o.seen(), (1, 1));
+    assert_eq!(o.opened.last(), o.proofs.last());
+}
+/// Another document comes, or a question about the end. What waited goes on for that, and no window
+/// opens for it, also not when its proof comes later.
+#[test]
+fn a_press_that_had_to_go_on_at_once_opens_nothing_later() {
+    let mut o = Opens::new();
+    o.press(4);
+    o.input(vec![held(HOME, mods::SHIFT, 1)]);
+    o.input(vec![held(COPY, mods::SUPER, 1)]);
+    o.go();
+    o.slow = true;
+    o.press(RETURN);
+    assert_eq!(o.seen(), (0, 0));
+    o.rig.leave();
+    assert_eq!(o.asked.get(), 1, "it is for the button");
+    o.prove();
+    o.asks(Left::Nothing);
+    assert_eq!(o.opened, []);
+    // The next press has a proof of its own.
+    o.slow = false;
+    o.key(RETURN);
+    assert_eq!(o.opened.len(), 1);
+    // One that had its turn before is not touched by this.
+    let mut o = Opens::new();
+    o.go();
+    o.slow = true;
+    o.press(RETURN);
+    o.rig.leave();
+    o.prove();
+    assert_eq!(o.seen(), (1, 1));
+}
+/// The app was ready to end when it came, and the log-out is called off before its proof comes.
+#[test]
+fn a_press_that_an_app_did_not_take_opens_nothing_later() {
+    let mut o = Opens::new();
+    o.go();
+    (o.slow, o.prepared) = (true, true);
+    o.press(RETURN);
+    o.prepared = false;
+    o.prove();
+    o.asks(Left::Nothing);
+    assert_eq!(o.seen(), (0, 0));
+    (o.slow, o.opened) = (false, vec![]);
+    o.key(RETURN);
+    assert_eq!(o.seen(), (1, 1));
 }
 /// The window makes a picture when a wait ends. Nobody has pressed anything for that.
 #[test]

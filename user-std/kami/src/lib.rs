@@ -204,8 +204,9 @@ pub struct Scene {
     accent: Option<runtime::TextOwner>,
     #[cfg(any(test, target_os = "sumi"))]
     lost: runtime::Lost,
-    /// The keys whose press was left out behind a lost paste. Their repeats are left out too, however late
-    /// they come, until the key is pressed anew or the window has a new focus.
+    /// The keys whose press was left out: behind a lost paste, or when the app was ready to end. Their
+    /// repeats are left out too, however late they come, until the key is pressed anew or the window has a
+    /// new focus.
     #[cfg(any(test, target_os = "sumi"))]
     out: Vec<u16>,
 }

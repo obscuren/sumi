@@ -1736,8 +1736,8 @@ fn run(
                     }
                 }
             }
-            Ok(event @ (Wire::Input(_) | Wire::Ordered(_))) if !app.prepared() => {
-                auxiliary::input(&mut scene, event)?
+            Ok(event @ (Wire::Input(_) | Wire::Ordered(_))) => {
+                auxiliary::input(&mut scene, event, app.prepared())?
             }
             Ok(Wire::Close) => app.close(),
             Err(_) => app.lost(),
@@ -1886,7 +1886,7 @@ fn deferred_replies_are_bound_to_one_request_and_session_allow_waits_for_commit(
 #[cfg(any(test, target_os = "sumi"))]
 #[derive(Default)]
 struct LastPress {
-    /// It did nothing, as it came behind a lost paste.
+    /// It did nothing: it came behind a lost paste, or before a dialog that the person had not seen.
     left_out: bool,
     /// The desktop may be asked for what it stands for. In a menu it stands for nothing.
     asks: bool,
@@ -1926,10 +1926,11 @@ impl Scene {
     ) -> Result<LastPress> {
         use sumi_proto::window::{KEY, LocalInput};
         self.tree.look_at(look.rows);
-        // More of a held Super+V does nothing. Another key would act before the text is there.
+        // More of a held Super+V does nothing. Another key would act before the text is there, and so
+        // would the V alone, if Super was let go.
         let acts = |e: &LocalInput| {
             let repeat = e.kind == KEY && e.value == 2 && e.code < 0xe0;
-            is_press(e) || repeat && e.code != clipboard::PASTE
+            is_press(e) || repeat && (e.code, e.mods) != (clipboard::PASTE, keys::SUPER)
         };
         let proven = events.iter().rposition(acts).filter(|_| look.pastes);
         let done = self.dispatch(events, edits, &look.seen, look.last, proven);
@@ -2017,6 +2018,7 @@ impl Scene {
                 self.own_edit(owner, edit)
             });
             if dropped {
+                last_press.left_out |= is_press(&e);
                 continue;
             }
             // Without somebody to take the text it is a key as any other.

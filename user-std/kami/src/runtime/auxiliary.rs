@@ -94,8 +94,8 @@ impl Surface {
                         describing.hidden(self.window.identity().1)
                     }
                 }
-                event @ (Wire::Input(_) | Wire::Ordered(_)) if !prepared => {
-                    input(&mut self.scene, event)?;
+                event @ (Wire::Input(_) | Wire::Ordered(_)) => {
+                    input(&mut self.scene, event, prepared)?;
                 }
                 Wire::Close => return Ok(false),
                 // Window has retired the pending commit. The next iteration
@@ -124,10 +124,10 @@ pub(super) fn picture(scene: &mut Scene, event: &Wire, now: u64) {
     }
 }
 
-pub(super) fn input(scene: &mut Scene, event: Wire) -> Result<()> {
+pub(super) fn input(scene: &mut Scene, event: Wire, prepared: bool) -> Result<()> {
     match event {
-        Wire::Input(b) => scene.dispatch_input(b.events, Vec::new()),
-        Wire::Ordered(b) => scene.dispatch_input(b.events, b.edits),
+        Wire::Input(b) => scene.take_input(b.events, Vec::new(), prepared),
+        Wire::Ordered(b) => scene.take_input(b.events, b.edits, prepared),
         _ => Ok(()),
     }
 }

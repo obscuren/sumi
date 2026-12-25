@@ -30,7 +30,7 @@ use suzuri::{
     Pane, Shortcut,
     drag::Drag,
     outbox::Outbox,
-    requests::{Request, Requests},
+    requests::{Request, Requests, Takes},
 };
 mod loan;
 const WINDOW: u64 = 1;
@@ -401,7 +401,13 @@ pub fn run() -> Result<(), Error> {
     arm(raw(&clip.channel), port, CLIP)?;
     loop {
         while let Some(e) = win.poll().map_err(bad)? {
-            let typing = ready && !app.prepared();
+            let takes = Takes {
+                ready,
+                prepared: app.prepared(),
+                focus,
+                lent: loans.active(),
+                primary: clip.primary,
+            };
             match e {
                 Event::Configure(c) => {
                     app.configured(&c);
@@ -440,20 +446,17 @@ pub fn run() -> Result<(), Error> {
                     pane.cursor(f.focused);
                     loans.focus(f.focused, &mut tty, &mut pane);
                 }
-                Event::Input(WindowInput { epoch, events }) if typing && focus == Some(epoch) => {
+                Event::Input(WindowInput { epoch, events }) => {
                     let edits = Vec::new();
-                    clip.requests.push(Input::Batch(OrderedInput {
+                    let b = OrderedInput {
                         epoch,
                         events,
                         edits,
-                    }))
+                    };
+                    clip.requests.window(Input::Batch(b), takes)
                 }
-                Event::Ordered(v) if typing && focus == Some(v.epoch) => {
-                    clip.requests.push(Input::Batch(v))
-                }
-                Event::Gesture(g) if !app.prepared() && focus == Some(g.epoch) => {
-                    clip.requests.push(Input::Gesture(g))
-                }
+                Event::Ordered(b) => clip.requests.window(Input::Batch(b), takes),
+                Event::Gesture(g) => clip.requests.window(Input::Gesture(g), takes),
                 Event::FrameDone(d) => {
                     loans.shown(d.commit, &mut tty, &mut pane);
                     if !visible {

@@ -17,6 +17,7 @@
 //!
 //! When a bound of `Hold` is reached the request can still be answered: its text
 //! is refused, and the next request waits for that answer before it is sent.
+use std::collections::VecDeque;
 use sumi_proto::{
     screen::{
         MAX_INPUTS,
@@ -27,7 +28,7 @@ use sumi_proto::{
         admission::{Evidence, Purpose},
     },
 };
-use sumi_window::hold::{Hold, Input, LIMIT_NS, LOOK_NS, is_press};
+use sumi_window::hold::{Held, Hold, Input, LIMIT_NS, LOOK_NS, is_press};
 
 /// Super+Backspace takes the screen back from a program that has borrowed it.
 pub fn takes_back(events: &[LocalInput]) -> bool {
@@ -104,17 +105,51 @@ impl Request {
     }
 }
 
-/// Takes the place of a proof that will not come: the terminal takes none of
-/// another focus, and none when it is ready to end.
-const NO_MORE: Input = Input::Gesture(Gesture {
-    epoch: 0,
-    serial: 0,
-    expires: 0,
-});
+/// What can wait, in its order.
+enum Waits {
+    Input(Input),
+    /// Takes the place of a proof that will not come, as that is of another focus.
+    NoMore,
+    /// The terminal was ready to end here, so no proof comes either. Behind it is
+    /// what was pressed when that was called off, and `Requests::not_taken` has what
+    /// was pressed in between. A new focus does not change that, so it is no proof.
+    NotTaken,
+}
+impl Held for Waits {
+    fn size(&self) -> (usize, usize) {
+        match self {
+            Self::Input(input) => input.size(),
+            Self::NoMore | Self::NotTaken => (0, 1),
+        }
+    }
+    fn is_proof(&self) -> bool {
+        matches!(self, Self::Input(Input::Gesture(_)) | Self::NoMore)
+    }
+}
+/// What was pressed in the focus `epoch` while the terminal was ready to end.
+#[derive(Default)]
+struct NotTaken {
+    epoch: u64,
+    paste: bool,
+    keys: Vec<u16>,
+}
+/// How the terminal is when something comes from its window.
+#[derive(Clone, Copy)]
+pub struct Takes {
+    /// The desktop can ask it to end, and it says so.
+    pub ready: bool,
+    /// It is ready to end, for instance before a log-out.
+    pub prepared: bool,
+    pub focus: Option<u64>,
+    /// A program has borrowed the screen.
+    pub lent: bool,
+    /// A middle click pastes.
+    pub primary: bool,
+}
 
 #[derive(Default)]
 pub struct Requests {
-    input: Hold,
+    input: Hold<Waits>,
     /// The desktop has a request and owes the answer.
     asked: bool,
     /// It is a paste, and its text is still wanted.
@@ -126,6 +161,10 @@ pub struct Requests {
     frozen: bool,
     /// The text of a paste that came since then.
     text: Option<String>,
+    /// What was pressed since then, or since shortly before.
+    missed: NotTaken,
+    /// The same, for each `Waits::NotTaken` that has not had its turn.
+    not_taken: VecDeque<NotTaken>,
     /// The keys of a paste were handled, and its proof comes next.
     pressed: bool,
     /// The next proof goes on, as the press that it is for did.
@@ -147,8 +186,21 @@ pub struct Requests {
     news: bool,
 }
 impl Requests {
-    pub fn push(&mut self, input: Input) {
-        self.input.push(input);
+    /// All input of the window comes in here. With text edits a batch is an event of
+    /// another kind, so there is one place for both.
+    pub fn window(&mut self, input: Input, takes: Takes) {
+        let epoch = match &input {
+            Input::Batch(b) => b.epoch,
+            Input::Gesture(g) => g.epoch,
+        };
+        if !takes.ready || takes.focus != Some(epoch) {
+            return;
+        }
+        match input {
+            input if !takes.prepared => self.input.push(Waits::Input(input)),
+            Input::Batch(b) if !takes.lent => self.not_taken(&b, takes.primary),
+            _ => (),
+        }
     }
     /// The next input that need not wait. A request ends this until its answer.
     pub fn next(&mut self, now: u64) -> Option<Input> {
@@ -156,20 +208,24 @@ impl Requests {
     }
     fn next_for(&mut self, now: u64, lent: bool) -> Option<Input> {
         while !self.frozen {
-            let input = self.rest.take().map(Input::Batch);
+            let input = self.rest.take().map(|b| Waits::Input(Input::Batch(b)));
             let input = input.or_else(|| self.input.take(now));
             if !self.input.waits() {
                 self.abandon(now);
             }
             match input? {
-                NO_MORE => self.unproved(now),
-                Input::Gesture(g) => {
+                Waits::NoMore => self.unproved(now),
+                Waits::NotTaken => {
+                    self.unproved(now);
+                    self.miss(now)
+                }
+                Waits::Input(Input::Gesture(g)) => {
                     self.pressed = false;
                     if self.proof {
                         return Some(Input::Gesture(g));
                     }
                 }
-                Input::Batch(mut b) => {
+                Waits::Input(Input::Batch(mut b)) => {
                     self.unproved(now);
                     if !lent {
                         self.rest = cut(&mut b);
@@ -183,6 +239,37 @@ impl Requests {
         }
         None
     }
+    /// The keys that were left out are those of one focus.
+    fn focus(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.out.clear()
+        }
+    }
+    /// The terminal takes no input while it is ready to end. If that is called off, a
+    /// paste among it is a lost one.
+    fn not_taken(&mut self, b: &OrderedInput, primary: bool) {
+        let missed = &mut self.missed;
+        if missed.epoch != b.epoch {
+            missed.epoch = b.epoch;
+            missed.keys.clear()
+        }
+        for e in b.events.iter().filter(|e| is_press(e)) {
+            missed.paste |= is_paste(e) && (e.kind == KEY || primary);
+            if e.kind == KEY && !missed.keys.contains(&e.code) {
+                missed.keys.push(e.code)
+            }
+        }
+    }
+    /// The end was called off, and what waited before it has gone on.
+    fn miss(&mut self, now: u64) {
+        let missed = self.not_taken.pop_front().unwrap_or_default();
+        if missed.paste {
+            self.focus(missed.epoch);
+            self.out.extend(missed.keys);
+            self.lost(now)
+        }
+    }
     /// Takes out what was typed behind a lost paste. A copy goes on: it types
     /// nothing, and the person sees what is selected. So does the mouse: the
     /// terminal tells no program of it, and a selection or a drag must learn of
@@ -190,10 +277,7 @@ impl Requests {
     /// key here. A program that has borrowed the screen gets the mouse already,
     /// so there only the keys that end the loan go on.
     fn leave_out(&mut self, b: &mut OrderedInput, lent: bool) {
-        if self.epoch != b.epoch {
-            self.epoch = b.epoch;
-            self.out.clear()
-        }
+        self.focus(b.epoch);
         keep(&mut b.events, &mut b.edits, |_, e| {
             let repeat = e.kind == KEY && e.value == 2 && self.out.contains(&e.code);
             if e.kind == KEY && e.value == 1 {
@@ -243,13 +327,14 @@ impl Requests {
             let events = &mut b.events;
             while !takes_back(events)
                 && let Some(more) = self.input.take_if(now, |i| match i {
-                    Input::Batch(b) => {
+                    Waits::Input(Input::Batch(b)) => {
                         !takes_back(&b.events) && events.len() + b.events.len() <= MAX_INPUTS
                     }
-                    Input::Gesture(_) => true,
+                    Waits::Input(Input::Gesture(_)) | Waits::NoMore => true,
+                    Waits::NotTaken => false,
                 })
             {
-                if let Input::Batch(mut more) = more {
+                if let Waits::Input(Input::Batch(mut more)) = more {
                     self.leave_out(&mut more, true);
                     events.extend(more.events);
                 }
@@ -346,9 +431,17 @@ impl Requests {
     /// is called off. Says whether that is new.
     pub fn freeze(&mut self, on: bool) -> bool {
         let new = std::mem::replace(&mut self.frozen, on) != on;
-        // The terminal takes no more proofs then.
         if on && new {
-            self.input.push(NO_MORE)
+            // What comes when this is called off belongs behind it, also if it comes
+            // before this is called again.
+            self.not_taken.push_back(NotTaken::default());
+            self.input.push(Waits::NotTaken)
+        }
+        if !on
+            && new
+            && let Some(last) = self.not_taken.back_mut()
+        {
+            *last = std::mem::take(&mut self.missed)
         }
         new
     }
@@ -378,7 +471,7 @@ impl Requests {
     pub fn leave(&mut self, now: u64) {
         self.abandon(now);
         self.input.drop_proofs();
-        self.input.push(NO_MORE);
+        self.input.push(Waits::NoMore);
     }
 }
 #[cfg(test)]
