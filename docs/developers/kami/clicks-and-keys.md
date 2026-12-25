@@ -446,9 +446,10 @@ it. Kami shows a strip over the edge of your window: "Nothing was pasted. Press 
   other clicks do their own work and leave it there.
 - It is in the [description of your window](describing-your-window.md#told-without-your-help), also after a paste
   into a password field or a private part.
-- If there is no room at either edge, there is no strip, and the person is not told. That is so when the
-  element with the focus reaches both edges, such as a list, a table or a `Drawing` that fills the window.
-  Leave some room beside it, such as for a line that says how many items or words there are.
+- If there is no room at either edge, there is no strip, and the person is not told. That is so, for
+  example, when the element with the focus reaches both edges, such as a list, a table or a `Drawing` that
+  fills the window. Leave some room beside such an element, for example for a line that says how many items or
+  words there are. An open dialog or menu counts in the same way.
 
 Two kinds of click do nothing either:
 

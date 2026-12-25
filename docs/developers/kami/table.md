@@ -302,8 +302,9 @@ fn a_person_marks_the_two_largest_orders_as_paid() {
   like. The texts, the sorting and the focus stay with it. A cell for a column that is not there
   is not used, and a column without a cell is empty.
 - **The arrow of the sorted column** stands right behind its name. A name never moves when the arrow
-  comes or goes. So with both `end` and `sorts` it always leaves room for the arrow, and ends a little
-  before the numbers below it.
+  comes or goes. So with both `end` and `sorts` it leaves room for the arrow, and ends a little before
+  the numbers below it. A name that is too long for that starts where its column does, and its end is cut off
+  while the arrow is there.
 
 A table has at most 16 columns (`table::COLUMNS`). With more, with the same key twice, or with the
 key 0, `Scene::update` returns an error, and on the desktop your app ends. So do not take the keys

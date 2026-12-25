@@ -229,7 +229,8 @@ a pixel, which hardly shows inside a word. But at the usual size of 13 pixels a 
 pixels wide. If the letter before it moves to the right and the one behind it to the left, a third of
 that is gone, and "Order 1043" nearly looks like one word. So behind a space the pen goes on at a whole
 pixel, and never before the space ends as it is drawn (`Pen::step` in `text.rs`). The price is up to one
-pixel more for each space. A space in the mono font is a cell like any other
+and a half pixels more for each space, as the letter before it can add half a pixel. A space in the mono
+font is a cell like any other
 (`a_space_is_as_wide_as_the_font_has_it_wherever_it_is`).
 
 **Where a line ends.** `gap` in `breaks.rs` says what is between two letters without a space:
