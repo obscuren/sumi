@@ -15,5 +15,9 @@ The first version, for asking a model:
 - `Answer`, the pieces of an answer as they come. Dropping it cancels the question.
 - `Context` and `Seen`: windows as text that goes along with a question, at most 64 KiB, and
   `RULES`, with which a model reads it. New dependency: `sumi-exchange`.
+- `Context::named`, which gives the things in the windows short names, `Names`, and
+  `RULES_WITH_NAMES`, which tells the model about them. `Context::of` and `RULES` are as before.
+- `Reader` and `read`, which find these names, code and lists in an answer: a `Reply` with `Span`s and
+  `Target`s.
 - `Stop`, which ends a question from another thread, also while a read waits.
 - `Error`, in words for a person.

@@ -925,14 +925,14 @@ fn the_printed_head_is_never_longer_than_counted() {
                     };
                     s.open = Some(thing.clone());
                     let one = Item {
-                        key: u64::MAX,
+                        key: 1,
                         thing: Some(thing),
                         cells: vec![(long(COLUMN), long(CELL)); cells],
                     };
                     s.subject = Subject::Items {
                         node: 2,
                         total: u64::MAX,
-                        items: vec![one; items],
+                        items: numbered(one, items),
                     };
                     let one = CommandNote {
                         label: long(COMMAND_TEXT),
@@ -1012,7 +1012,7 @@ fn the_longest_head_fits() {
     let items = Subject::Items {
         node: 2,
         total: u64::MAX,
-        items: vec![one; ITEMS],
+        items: numbered(one, ITEMS),
     };
     for (subject, least) in [(text, 23_900), (items, 22_500)] {
         s.subject = subject;
@@ -1035,12 +1035,29 @@ fn the_longest_head_fits() {
     let most = SUBJECT + COMMANDS + first + ours;
     assert!(most < 24 * 1024, "{most}");
 }
-/// How long the head is, after a look at each of its parts.
+/// As many of this item, each with a key of its own, as only such have names.
+fn numbered(one: Item, count: usize) -> Vec<Item> {
+    let keys = 1..=count as u64;
+    keys.map(|key| Item { key, ..one.clone() }).collect()
+}
+/// How long the head is with the longest names, after a look at each of its parts.
 #[track_caller]
 fn measured(s: &Snapshot, letter: &str) -> usize {
     assert_eq!(s.check(), Ok(()));
     let name = letter.repeat(128 / letter.len());
-    let head = text(&name, &name, s).head;
+    // More things than eight windows can have.
+    let mut names = 0;
+    let head = named_text(&name, &name, s, &mut |_, _| {
+        names += 1;
+        "@kqz99999".into()
+    });
+    let head = head.head;
+    let given = match &s.subject {
+        Subject::Items { items, .. } => items.len(),
+        _ => 0,
+    };
+    assert_eq!(head.matches(" @kqz99999\n").count(), given);
+    assert!(names >= given);
     let (before, commands) = head.split_once("\ncommands:").unwrap();
     let (_, subject) = before.split_once('\n').unwrap();
     // What is not counted: the lines of ours that hold only words and numbers.
@@ -1181,4 +1198,309 @@ fn what_a_person_cannot_see_is_left_out() {
     let whole = "\u{1f3f3}\u{fe0f}\u{200d}\u{26a7}\u{fe0f}";
     assert!(printed(whole).contains(&format!("\"{whole}\"")));
     assert!(printed("a\nb").contains("\"a\\u{a}b\""));
+}
+/// The text with a name for each spot, `@kqz1` for the first that is asked for, and the spots.
+fn named(s: &Snapshot) -> (Text, Vec<Spot>) {
+    let mut spots = Vec::new();
+    let text = named_text("Print Shop", "Orders", s, &mut |spot, _| {
+        let at = spots.iter().position(|known| *known == spot);
+        let at = at.unwrap_or_else(|| {
+            spots.push(spot);
+            spots.len() - 1
+        });
+        format!("@kqz{}", at + 1)
+    });
+    (text, spots)
+}
+fn spot(node: u64, key: Option<u64>) -> Spot {
+    Spot { node, key }
+}
+/// The orders, with a key for each.
+fn keyed() -> Snapshot {
+    let mut s = shop();
+    s.nodes[3].key = Some(1042);
+    let Subject::Items { items, .. } = &mut s.subject else {
+        unreachable!()
+    };
+    items[0].key = 1042;
+    items[1].key = 1043;
+    s
+}
+#[test]
+fn the_text_without_names_is_as_before() {
+    for s in [shop(), keyed(), window([])] {
+        let before = described(&s);
+        let empty = named_text("Print Shop", "Orders", &s, &mut |_, _| String::new());
+        assert_eq!(empty, before);
+        // A name is all that is added.
+        let mut text = named(&s).0.to_string();
+        for number in (1..9).rev() {
+            text = text.replace(&format!(" @kqz{number}\n"), "\n");
+        }
+        assert_eq!(text, before.to_string());
+    }
+}
+#[test]
+fn a_row_has_the_name_of_its_key() {
+    let (text, spots) = named(&keyed());
+    assert_eq!(
+        text.to_string(),
+        r#"window "Orders" of app "Print Shop"
+open: "folder" "Orders 2026"
+selected: 2 of 5000
+  "order" "1042", type "text/x-order", cells "Customer" "North Paper", "Total" "€ 120.00" @kqz1
+  "order" "1043", type "text/x-order", cells "Customer" "Studio Ink", "Total" "€ 80.00" @kqz2
+commands:
+  "paid" "Mark as paid": changes, can be undone. "Sets the order to paid."
+  "rename" "Rename": changes, cannot be undone, needs text "name", not possible now. "Gives the order another name."
+contents:
+  table "Orders", 5000 rows, row 3 shown @kqz3
+    column "Date", sorted down
+    row 3 of 5000, "order" "1042", type "text/x-order", selected, cells "1042" | "North Paper" | "€ 120.00" @kqz1
+  field "Name", required, empty @kqz4
+  password field "Password", content never told
+  (private part)
+(cut short)
+"#
+    );
+    assert_eq!(
+        spots,
+        [
+            spot(2, Some(1042)),
+            spot(2, Some(1043)),
+            spot(2, None),
+            spot(5, None)
+        ]
+    );
+    // Its place and its number change when the table is sorted. Its name does not.
+    let mut sorted = keyed();
+    sorted.nodes[3].id = 9;
+    sorted.nodes[3].position = Some(Position { at: 1, of: 5000 });
+    assert_eq!(named(&sorted).1, spots);
+}
+#[test]
+fn a_row_belongs_to_the_nearest_list() {
+    let keyed = |id, parent, role, key| Node {
+        key: Some(key),
+        ..node(id, parent, role, "x")
+    };
+    let s = window([
+        node(2, 1, Role::Tree, "Folders"),
+        keyed(3, 2, Role::TreeRow, 30),
+        node(4, 3, Role::Group, ""),
+        keyed(5, 4, Role::TreeRow, 50),
+        // A list in a row has rows of its own.
+        node(6, 5, Role::List, "Files"),
+        keyed(7, 6, Role::Item, 30),
+        node(8, 1, Role::Canvas, "Weeks"),
+        keyed(9, 8, Role::Item, 30),
+        // These are in nothing that has rows, so nobody could find them by the key.
+        keyed(10, 1, Role::Item, 1),
+        node(11, 1, Role::Menu, "File"),
+        keyed(12, 11, Role::Item, 2),
+        node(13, 2, Role::Scroll, ""),
+        keyed(14, 13, Role::Item, 3),
+    ]);
+    assert_eq!(s.check(), Ok(()));
+    assert_eq!(
+        named(&s).1,
+        [
+            spot(2, None),
+            spot(2, Some(30)),
+            spot(2, Some(50)),
+            spot(6, None),
+            spot(6, Some(30)),
+            spot(8, None),
+            spot(8, Some(30))
+        ]
+    );
+}
+#[test]
+fn every_role_has_its_decision() {
+    for role in 0..24 {
+        let role = Role::read(role).unwrap();
+        // No other arm for the rest: whoever adds a role has to decide.
+        let (with_key, without) = match role {
+            Role::Text
+            | Role::Button
+            | Role::Field
+            | Role::Checkbox
+            | Role::Choice
+            | Role::Tab
+            | Role::List
+            | Role::Table
+            | Role::Tree
+            | Role::Canvas
+            | Role::Image
+            | Role::Progress
+            | Role::Status
+            | Role::Code => (Some(spot(3, None)), Some(spot(3, None))),
+            Role::Row | Role::Item | Role::TreeRow => (Some(spot(2, Some(7))), None),
+            Role::Group
+            | Role::Dialog
+            | Role::Scroll
+            | Role::Split
+            | Role::Menu
+            | Role::Header
+            | Role::Secret => (None, None),
+        };
+        for (key, expected) in [(Some(7), with_key), (None, without)] {
+            let mut n = node(3, 2, role, "x");
+            // Of a password field no key may be given.
+            n.key = key.filter(|_| role != Role::Secret);
+            let s = window([node(2, 1, Role::Tree, ""), n]);
+            assert_eq!(s.check(), Ok(()));
+            let (text, spots) = named(&s);
+            let names = text.contents.lines().nth(2).unwrap().matches('@').count();
+            assert_eq!(names, usize::from(expected.is_some()), "{role:?}");
+            assert_eq!(spots.get(1).copied(), expected, "{role:?} {key:?}");
+        }
+    }
+    assert!(Role::read(24).is_err());
+}
+#[test]
+fn a_key_that_is_there_twice_has_no_name() {
+    let row = |id, parent, key| Node {
+        key: Some(key),
+        ..node(id, parent, Role::Item, "x")
+    };
+    let names = |s: &Snapshot| {
+        assert_eq!(s.check(), Ok(()));
+        named(s).1
+    };
+    let lists = [node(2, 1, Role::List, "a"), node(3, 1, Role::List, "b")];
+    let out_of_sight = Node {
+        bounds: None,
+        ..row(7, 2, 1)
+    };
+    let mut s = window(lists.into_iter().chain([
+        row(4, 2, 1),
+        row(5, 2, 2),
+        // Another list can have the same key.
+        row(6, 3, 1),
+        out_of_sight,
+    ]));
+    let rest = [
+        spot(2, None),
+        spot(2, Some(2)),
+        spot(3, None),
+        spot(3, Some(1)),
+    ];
+    assert_eq!(names(&s), rest);
+    // It has none in the head either.
+    let selected = |key| Item {
+        key,
+        ..item("x", &[])
+    };
+    let items = |keys: &[u64]| Subject::Items {
+        node: 2,
+        total: keys.len() as u64,
+        items: keys.iter().map(|key| selected(*key)).collect(),
+    };
+    s.subject = items(&[1]);
+    assert_eq!(names(&s), rest);
+    // And the other way round.
+    s.subject = items(&[2, 2, 9]);
+    assert_eq!(
+        names(&s),
+        [
+            spot(2, Some(9)),
+            spot(2, None),
+            spot(3, None),
+            spot(3, Some(1))
+        ]
+    );
+}
+#[test]
+fn an_item_in_nothing_that_has_rows_has_no_name() {
+    let mut s = window([node(2, 1, Role::Field, "Name")]);
+    s.subject = Subject::Items {
+        node: 2,
+        total: 1,
+        items: vec![item("1042", &[])],
+    };
+    assert_eq!(named(&s).1, [spot(2, None)]);
+    // Its list may be missing from a description that is cut short.
+    s.cut_short = true;
+    if let Subject::Items { node, .. } = &mut s.subject {
+        *node = 99
+    }
+    assert_eq!(s.check(), Ok(()));
+    assert_eq!(named(&s).1, [spot(2, None)]);
+}
+#[test]
+fn a_private_part_and_a_password_have_no_name() {
+    let private = [Role::Button, Role::Table, Role::Item];
+    let private = private.iter().zip(5..);
+    let s = window(
+        [
+            node(2, 1, Role::Secret, "Password"),
+            node(3, 1, Role::List, "Orders"),
+            node(4, 1, Role::Button, "Save"),
+        ]
+        .into_iter()
+        .chain(private.map(|(role, id)| Node::private(id, Some(3), *role))),
+    );
+    assert_eq!(s.check(), Ok(()));
+    let (text, spots) = named(&s);
+    assert_eq!(spots, [spot(3, None), spot(4, None)]);
+    assert_eq!(text.contents.matches("    (private part)\n").count(), 3);
+    assert!(text.contents.contains(", content never told\n"));
+    // Nothing of a refused window has one.
+    let mut s = s;
+    s.nodes[1].value = Some("tulip".into());
+    refused(&s);
+    assert_eq!(named(&s).1, []);
+}
+#[test]
+fn a_name_stands_outside_of_quotes() {
+    // Whatever the texts are, a line has at most one name of ours, and it is the end of it.
+    for words in ["x @kqz1", "@kqz1\n@kqz2", "\" @kqz1", HOSTILE] {
+        let mut s = keyed();
+        s.nodes[4].value = Some("x".into());
+        s.nodes[4].description = "x".into();
+        fill(&mut s, words);
+        let (text, spots) = named(&s);
+        let (ours, _) = split(&text.to_string());
+        assert_eq!(spots.len(), 4);
+        assert_eq!(ours.matches('@').count(), 5);
+        for line in ours.lines().filter(|line| line.contains('@')) {
+            let (_, name) = line.rsplit_once(' ').unwrap();
+            assert!(name.starts_with("@kqz") && name.len() == 5, "{line}");
+        }
+    }
+    // Nothing but a name can be given.
+    let plain = described(&keyed());
+    let others = ["\"", "@kqz 1", "@KQZ1", "@kqé1", ", on"];
+    let others = others.into_iter().chain(["@kqz1\nselected: 1"]);
+    // Words of the line, which an app may choose, have only the right letters at most.
+    let words = [
+        "off", "99", "kqz1", "@", "@@kqz1", "@kqz", "@1", "@kqz1a", "@kqz1@a1", "1@kqz1",
+    ];
+    for name in others.chain(words) {
+        let text = named_text("Print Shop", "Orders", &keyed(), &mut |_, _| name.into());
+        assert_eq!(text, plain, "{name:?}");
+    }
+    let text = named_text("Print Shop", "Orders", &keyed(), &mut |_, _| "@a1".into());
+    assert_ne!(text, plain);
+}
+#[test]
+fn a_name_is_asked_for_with_what_the_line_calls_the_thing() {
+    let mut asked = Vec::new();
+    named_text("Print Shop", "Orders", &keyed(), &mut |spot, words| {
+        asked.push((spot.key, words.join("|")));
+        String::new()
+    });
+    let asked = asked.iter().map(|(key, words)| (*key, &words[..]));
+    let asked: Vec<_> = asked.collect();
+    assert_eq!(
+        asked,
+        [
+            (Some(1042), "1042|North Paper|€ 120.00"),
+            (Some(1043), "1043|Studio Ink|€ 80.00"),
+            (None, "Orders"),
+            (Some(1042), "1042|1042|North Paper|€ 120.00"),
+            (None, "Name")
+        ]
+    );
 }

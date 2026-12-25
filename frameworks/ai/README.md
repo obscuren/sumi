@@ -95,6 +95,9 @@ Things to know:
   every text of an app in quotes, and it has at most 64 KiB. Show `text()` to the person before it
   goes, and give the model `RULES`, which say how to read it. That helps against orders to the model in
   a file name or a mail. It is no protection: what an answer says is still not to be trusted.
+- **An answer can point at things.** `Context::named` gives each thing in the windows a short name, for
+  this question only, and a `Reader` finds the names in the answer. A mark is only to be shown: it says
+  what the model wrote, and the model may be wrong or fooled.
 - **Nothing is remembered.** The whole conversation goes with every question. `shorten` drops the
   oldest turns when it gets too long and says how many went, so that you can tell the person.
 
@@ -106,6 +109,8 @@ Things to know:
 | `stop.rs` | `Stop`, and what it closes |
 | `conversation.rs` | The turns, their limits, `shorten` |
 | `context.rs` | `Context`: windows as text for a question. `RULES`: how a model is to read it |
+| `names.rs` | `Names`: the things in a `Context` that have a name, and how the names are drawn and given |
+| `reply.rs` | `Reader` and `read`: an answer as text with its marks, code and lists |
 | `service.rs` | `Service`: the client of `/svc/llm` |
 | `fake.rs` | `Fake`: answers from a script; `another_server`: a model that only looks the same |
 | `error.rs` | `Error`, in words for a person |

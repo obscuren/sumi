@@ -15,7 +15,7 @@ mod tests;
 mod text;
 pub use parts::{Assembler, PART, PARTS, TOTAL};
 use parts::{Packing, Record};
-pub use text::{Text, text};
+pub use text::{NameOf, Text, named_text, text};
 /// How many nodes a snapshot has at most.
 pub const NODES: usize = 4096;
 /// How long the open thing and the subject may be together, counted as they are printed.
@@ -169,6 +169,15 @@ impl Thing {
     fn counted(&self) -> usize {
         counted(&self.kind) + counted(&self.media) + counted(&self.name)
     }
+}
+/// What a reader can point at in a window: an element, or a row, an item or a part in it. It does not
+/// name a row by its place, since that changes when the rows are sorted.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Spot {
+    /// The number of the element.
+    pub node: u64,
+    /// The key that the app gave to the row, item or part. None for the element itself.
+    pub key: Option<u64>,
 }
 /// The place of a row among all rows, or how far a view is scrolled. It counts from 1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

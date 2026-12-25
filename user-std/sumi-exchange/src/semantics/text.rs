@@ -29,10 +29,48 @@ impl fmt::Display for Text {
         write!(f, "{}{}", self.head, self.contents)
     }
 }
+/// What [`named_text`] asks for a name.
+pub type NameOf<'a> = dyn FnMut(Spot, &[&str]) -> String + 'a;
 /// The text of a window. The reader gives the names of the app and of the window, since a snapshot
 /// has neither. Of a snapshot that [`Snapshot::check`] refuses it says only that, since nobody knows
 /// what in it should have been hidden.
 pub fn text(app: &str, title: &str, s: &Snapshot) -> Text {
+    let none = &mut |_: Spot, _: &[&str]| String::new();
+    write(app, title, s, |_| Spots::default(), none)
+}
+/// [`text`] with a name at the end of the line of each thing that a reader can point at, outside of
+/// the quotes: `button "Save" @kqz7`. Whoever reads an answer to the text finds the thing by it.
+///
+/// `name` gives the name of a [`Spot`]. It also gets what the line calls the thing: its label, the
+/// name of what it stands for, and its cells, as the app gave them. What is selected is asked for in
+/// the head and may be again in the contents, and it has to get the same name there. A name is `@`,
+/// then small letters from a to z, then a number. Anything else is left out, so no word of an app
+/// gets in this way, and an empty name is none.
+///
+/// Some things have no name, so `name` is not asked: what only holds others, a menu, a column, a
+/// password field, a private part, a command, and a row, item or part without a key. If two in one
+/// element have the same key, neither has a name, as nobody could tell them apart.
+///
+/// ```
+/// use sumi_exchange::semantics::{Node, Role, Snapshot, Spot, Surface, named_text};
+/// let mut window = Snapshot::new(Surface { session: 1, generation: 1, window: 1 }, 1);
+/// window.nodes = vec![Node { label: "Save".into(), ..Node::new(1, None, Role::Button) }];
+/// let text = named_text("Edit", "Notes", &window, &mut |spot, words| {
+///     assert_eq!((spot, words), (Spot { node: 1, key: None }, &["Save"][..]));
+///     "@kqz7".into()
+/// });
+/// assert_eq!(text.contents, "contents:\n  button \"Save\", out of sight @kqz7\n");
+/// ```
+pub fn named_text(app: &str, title: &str, s: &Snapshot, name: &mut NameOf<'_>) -> Text {
+    write(app, title, s, Spots::new, name)
+}
+fn write(
+    app: &str,
+    title: &str,
+    s: &Snapshot,
+    spots: impl FnOnce(&Snapshot) -> Spots,
+    name: &mut NameOf<'_>,
+) -> Text {
     let mut head = Out::default();
     head.ours("window ").theirs(title);
     head.ours(" of app ").theirs(app).ours("\n");
@@ -47,10 +85,11 @@ pub fn text(app: &str, title: &str, s: &Snapshot) -> Text {
         thing(head.ours("open: "), open);
         head.ours("\n");
     }
-    subject(&mut head, s);
+    let spots = spots(s);
+    subject(&mut head, s, &spots, name);
     commands(&mut head, s);
     let mut inside = Out::default();
-    contents(&mut inside, s);
+    contents(&mut inside, s, &spots, name);
     Text {
         head: head.done(),
         contents: inside.done(),
@@ -77,10 +116,136 @@ mod out {
             self.0.push_str(&quoted(&seen(text).collect::<String>()));
             self
         }
+        /// The name of the thing in this line, which ends with it. It is the reader's own and not
+        /// from the app. Nothing that could look like another sign or line gets in with it.
+        pub fn name(&mut self, name: &str) {
+            let word = name.strip_prefix('@').unwrap_or_default();
+            let number = word.trim_start_matches(|c: char| c.is_ascii_lowercase());
+            let has_letters = number.len() < word.len();
+            let has_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+            if has_letters && has_number {
+                self.0.push(' ');
+                self.0.push_str(name)
+            }
+        }
         pub fn done(self) -> String {
             self.0
         }
     }
+}
+/// How a role can be pointed at.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Point {
+    /// It cannot: it only holds others, its number is that of its place, or it is kept secret.
+    Never,
+    /// By its number.
+    Number,
+    /// By its key, in the element it belongs to. Its own number is that of its place.
+    Key,
+}
+fn point(role: Role) -> Point {
+    match role {
+        Role::Text
+        | Role::Button
+        | Role::Field
+        | Role::Checkbox
+        | Role::Choice
+        | Role::Tab
+        | Role::List
+        | Role::Table
+        | Role::Tree
+        | Role::Canvas
+        | Role::Image
+        | Role::Progress
+        | Role::Status
+        | Role::Code => Point::Number,
+        Role::Row | Role::Item | Role::TreeRow => Point::Key,
+        Role::Group
+        | Role::Dialog
+        | Role::Scroll
+        | Role::Split
+        | Role::Menu
+        | Role::Header
+        | Role::Secret => Point::Never,
+    }
+}
+/// What in a window can be pointed at. By default it is nothing.
+#[derive(Default)]
+struct Spots {
+    /// By the number of the node.
+    nodes: BTreeMap<u64, Spot>,
+    /// The elements whose rows, items or parts have keys.
+    holders: BTreeSet<u64>,
+    /// Nobody can tell which of two is meant.
+    twice: BTreeSet<Spot>,
+}
+impl Spots {
+    fn new(s: &Snapshot) -> Self {
+        let mut spots = Self::default();
+        // For each node, the element to which the rows in it belong. A parent comes before what is
+        // in it.
+        let mut holder: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut known = BTreeSet::new();
+        for n in s.nodes.iter().filter(|n| !n.is_private()) {
+            let around = n.parent.and_then(|id| holder.get(&id).copied());
+            let inside = match n.role {
+                Role::List | Role::Table | Role::Tree | Role::Canvas => {
+                    spots.holders.insert(n.id);
+                    Some(n.id)
+                }
+                Role::Group | Role::Row | Role::Item | Role::TreeRow => around,
+                _ => None,
+            };
+            if let Some(inside) = inside {
+                holder.insert(n.id, inside);
+            }
+            let (node, key) = match (point(n.role), around, n.key) {
+                (Point::Number, ..) => (n.id, None),
+                (Point::Key, Some(around), Some(key)) => (around, Some(key)),
+                _ => continue,
+            };
+            let spot = Spot { node, key };
+            if !known.insert(spot) {
+                spots.twice.insert(spot);
+            }
+            spots.nodes.insert(n.id, spot);
+        }
+        if let Subject::Items { node, items, .. } = &s.subject {
+            let mut known = BTreeSet::new();
+            for i in items {
+                let spot = Spot {
+                    node: *node,
+                    key: Some(i.key),
+                };
+                if !known.insert(spot) {
+                    spots.twice.insert(spot);
+                }
+            }
+        }
+        spots
+    }
+    fn node(&self, n: &Node) -> Option<Spot> {
+        let spot = self.nodes.get(&n.id).copied();
+        spot.filter(|spot| !self.twice.contains(spot))
+    }
+    /// A selected item of this element.
+    fn item(&self, node: u64, i: &Item) -> Option<Spot> {
+        let key = Some(i.key);
+        let spot = self.holders.contains(&node).then_some(Spot { node, key });
+        spot.filter(|spot| !self.twice.contains(spot))
+    }
+}
+/// What the line of a thing calls it.
+fn called<'a>(
+    label: &'a str,
+    thing: &'a Option<Thing>,
+    cells: impl Iterator<Item = &'a String>,
+) -> Vec<&'a str> {
+    let thing = thing.iter().map(|t| t.name.as_str());
+    let all = std::iter::once(label).chain(thing);
+    all.chain(cells.map(String::as_str))
+        .filter(|words| !words.is_empty())
+        .collect()
 }
 fn thing(out: &mut Out, t: &Thing) {
     out.theirs(&t.kind).ours(" ").theirs(&t.name);
@@ -88,15 +253,15 @@ fn thing(out: &mut Out, t: &Thing) {
         out.ours(", type ").theirs(&t.media);
     }
 }
-fn subject(out: &mut Out, s: &Snapshot) {
+fn subject(out: &mut Out, s: &Snapshot, spots: &Spots, name: &mut NameOf<'_>) {
     match &s.subject {
         Subject::Nothing => {
             out.ours("selected: nothing\n");
         }
         Subject::Items { node, total, items } => {
             out.ours("selected: ").number(*total);
-            let node = s.nodes.iter().find(|n| n.id == *node);
-            if let Some(rows) = node.and_then(|n| n.rows) {
+            let list = s.nodes.iter().find(|n| n.id == *node);
+            if let Some(rows) = list.and_then(|n| n.rows) {
                 out.ours(" of ").number(rows);
             }
             out.ours("\n");
@@ -105,6 +270,10 @@ fn subject(out: &mut Out, s: &Snapshot) {
             let mut given = 0;
             for i in items.iter().filter(says) {
                 item(out.ours("  "), i);
+                if let Some(spot) = spots.item(*node, i) {
+                    let cells = i.cells.iter().map(|(_, cell)| cell);
+                    out.name(&name(spot, &called("", &i.thing, cells)))
+                }
                 out.ours("\n");
                 given += 1
             }
@@ -182,7 +351,7 @@ fn sentence(out: &mut Out, s: &str) {
         out.ours(". ").theirs(s);
     }
 }
-fn contents(out: &mut Out, s: &Snapshot) {
+fn contents(out: &mut Out, s: &Snapshot, spots: &Spots, name: &mut NameOf<'_>) {
     out.ours("contents:\n");
     let inside = Inside::new(&s.nodes);
     // With each node its level, and whether the line it stands under is out of sight.
@@ -193,6 +362,9 @@ fn contents(out: &mut Out, s: &Snapshot) {
                 out.ours("  ");
             });
             node(out, n, inside.rows_shown(n), above);
+            if let Some(spot) = spots.node(n) {
+                out.name(&name(spot, &called(&n.label, &n.thing, n.cells.iter())))
+            }
             out.ours("\n");
             level += 1;
             above = n.bounds.is_none()

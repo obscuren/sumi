@@ -301,7 +301,7 @@ selected: 1 of 40
   lines go. `cut_short()` says that something is missing, and `no_room()` which windows went only as a
   name. Tell the person.
 - **Give at most eight windows**, as many as the desktop has. More do not go along.
-- **Send `RULES`**, or the model does not know what the marks mean.
+- **Send `RULES`**, or the model does not know what the signs in the text mean.
 - **What a window shows can try to give the model orders.** Its texts are in quotes, and
   characters that nobody can see are left out. `<` is written as `\u{3c}`, so a sign such as
   `<|im_end|>` does not end the turn. Signs that begin with another character, such as `[INST]`, are
@@ -313,6 +313,100 @@ selected: 1 of 40
   (Qwen3.8 27B, 4 bit, on `mlx-vlm`) was asked 51 questions about windows with orders in them and
   obeyed none, or five with only the first sentence of `RULES`, but that does not show what another
   model or setting does, or what somebody reaches who tries for long.
+
+## Let the answer point at things
+
+An answer can say which row or button it means, so that your program can show it there. Make the text
+with `Context::named` and read the answer with a `Reader`:
+
+```rust
+use sumi_ai::{Context, Conversation, Names, RULES_WITH_NAMES, Reader, Seen, What};
+
+fn question(
+    windows: &[Seen<'_>],
+    earlier: &[&str],
+    words: &str,
+    random: &mut dyn FnMut() -> [u8; 3],
+) -> (Conversation, Names) {
+    // All else that the model gets: the earlier questions and answers, and the new words.
+    let others = [earlier, &[words]].concat();
+    let (context, names) = Context::named(windows, &others, random);
+    let mut conversation = Conversation::default();
+    conversation.system(RULES_WITH_NAMES);
+    // The earlier turns go here, the answers without their names.
+    conversation.user(context.question(words));
+    (conversation, names)
+}
+
+fn show(pieces: &[&str], names: Names) {
+    let mut reader = Reader::new(names);
+    for piece in pieces {
+        reader.push(piece);
+        // Draw `reader.reply()` here, as far as the answer has come.
+    }
+    reader.end();
+    let reply = reader.reply();
+    for span in &reply.spans {
+        if let What::Mark(number) = span.what {
+            let target = reply.marks[usize::from(number) - 1];
+            let words = &reply.text[span.range.clone()];
+            println!("{number}: {words}, in window {}: {:?}", target.window, target.spot);
+        }
+    }
+}
+```
+
+In the text each thing then has a name at the end of its line, such as `@kqz12`. The model writes
+`North Paper @kqz12 has not paid.` The reader takes the name out and gives a mark for the words before it.
+
+- **Take `random` from the system's source.** The three letters of a name are drawn anew for each
+  question, so that no text in a window can hold a name that counts. Whoever can guess them can make
+  a file name point at something. On Sumi `sumi_rt::random_get` fills a buffer from it. If that fails,
+  use `Context::of`, and not a fixed value. That is for tests only.
+- **Give all else as `others`**: the words of the person and all earlier turns. Give the earlier answers
+  as they came, `reader.answer()`. They have names of their own, and those may not count again. If the
+  person types more after that, ask `names.clash(words)`. If it says yes, call `named` again.
+- **A question can go without names.** `names.is_empty()` tells. The answer then has no marks, and
+  `RULES` is enough. It is so if 100 draws gave nothing that could be used, or if the windows and
+  `others` together hold more than half of all tags.
+- **Only what went out has a name.** What `Context` cut has none.
+- **Send `RULES_WITH_NAMES`** and not `RULES`. It has not been tried with a real model yet.
+- **Filter the pieces before you push them.** The ranges count the bytes of what was pushed.
+- **Call `end`**, also if the answer was stopped or cut short. Only then does a name at the very end
+  count, and letters that could have become a name are shown.
+- **Send the model its earlier answers without the names.** An old name means nothing any more, and the
+  model would write it again. `reader.reply().text` has none, but it also lacks the signs of code
+  and lists.
+
+A `Reply` has the text without the names and signs, the `marks`, and `spans` that say what the parts of
+the text are:
+
+| `What` | What it covers |
+| --- | --- |
+| `Mark(n)` | The words for thing number `n`: what its line in the window calls it, if that stands right before the name, else one word. In a script without spaces it is at most four letters. It can be empty: show only the number then |
+| `Code` | Code between two `` ` `` in one line |
+| `Block` | Lines of code between lines with three `` ` ``. One word right behind these signs is taken as the name of the language and is not in the text |
+| `Item` | One line of a list, after `- ` or `* `, or with its number `1. `. If a block begins right after that sign, the item goes on to the end of the line on which the block ends |
+
+- **Spans can lie in each other**, for example a mark in an item, or a mark over code. They are sorted by
+  where they begin, and the outer one comes first. No two share only a part of their letters: a mark
+  that would begin or end within code covers all of that code.
+- The same thing has the same number wherever it is named. One window has at most 64 marks. Later names
+  are taken out and give none.
+- A name that is not in `names` stays as text, and so does every name in code.
+- Headings, bold and tables stay the letters that the model wrote.
+- While the answer grows, a mark keeps its number. An end that could still become a name is not shown.
+- **An open `` ` `` shows the rest of its line as code**, with the names in it as letters, such as
+  `@kqz12`. If the line ends without a second `` ` ``, that line changes: the sign is a letter, the names
+  go and their marks come.
+- Three `` ` `` behind other words begin no block and stay as letters. After a line with an odd number of
+  such signs, only signs with a language and nothing else on their line begin one, as others could be the
+  end of what looked like a block.
+- `read(answer, &names, ended)` does the same for an answer that you have as a whole. It reads all of it
+  each time, so use a `Reader` for one that is growing.
+
+**A mark is a hint and no proof.** A window can still talk a model into pointing at the wrong row. Show
+marks, and do nothing because of one.
 
 ## See a window that does all this
 

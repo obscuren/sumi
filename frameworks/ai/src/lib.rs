@@ -4,7 +4,8 @@
 //! reads the [`Answer`] piece by piece. A [`Stop`] ends that from another thread. [`Service`] asks
 //! the models that the administrator set up, through the service `/svc/llm`. [`Fake`](fake::Fake)
 //! answers from a script, so that a program can be tested on any system and without a model.
-//! A [`Context`] has the windows that go along with a question, as text.
+//! A [`Context`] has the windows that go along with a question, as text. [`Context::named`] also gives
+//! the things in them short [`Names`], and a [`Reader`] finds those in the answer.
 //!
 //! ```
 //! use sumi_ai::fake::Fake;
@@ -37,6 +38,8 @@ mod context;
 mod conversation;
 mod error;
 pub mod fake;
+mod names;
+mod reply;
 mod service;
 mod stop;
 
@@ -45,9 +48,11 @@ use std::iter::FusedIterator;
 
 use sumi_proto::llm::{NAME_MAX, PLACE_MAX};
 
-pub use context::{Context, RULES, Seen};
+pub use context::{Context, RULES, RULES_WITH_NAMES, Seen};
 pub use conversation::Conversation;
 pub use error::{Error, Result};
+pub use names::{Names, Target};
+pub use reply::{Reader, Reply, Span, What, read};
 pub use service::Service;
 pub use stop::Stop;
 pub use sumi_proto::llm::Role;

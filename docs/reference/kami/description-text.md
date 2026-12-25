@@ -28,6 +28,9 @@ description](description-limits.md) for a language model or a person. It is one 
 description so far. Tests of an app can print one with
 [`App::scene`](../../developers/kami/describing-your-window.md#test-what-your-window-says).
 
+`kami::semantics::named_text` prints the same with [a short name for each
+thing](#names-for-things) at the end of its line. `text` prints none.
+
 The result is a `Text` with two parts. `head` has the window, the open thing, the selection
 and the commands. `contents` has the elements. Printing the `Text` gives both.
 
@@ -307,6 +310,47 @@ because a text out of sight is only counted. So is a window with a text that is 
 place.
 
 That something is private never makes a description cut short.
+
+## Names for things
+
+A program that wants to know which thing an answer means uses `named_text(app, title, &snapshot,
+&mut name)`. The function `name` gives the name of a thing, and that stands at the end of the thing's
+line, after a space and outside of the quotes:
+
+```text
+selected: 1 of 40
+  "order" "1042", cells "Customer" "North Paper" @kqz1
+contents:
+  table "Orders", 40 rows, row 3 shown @kqz2
+    column "Date", sorted down
+    row 3 of 40, selected, cells "1042" | "North Paper" @kqz1
+```
+
+Without the names the lines are those of `text`, byte for byte.
+
+`name` gets a `Spot`, which says what the thing is, and the words with which the line calls it: its
+label, the name of its thing and its cells. A `Spot` does not change when a table is sorted or
+scrolled.
+
+| Roles | `Spot` |
+| --- | --- |
+| `text`, `button`, `field`, `checkbox`, `choice`, `tab`, `list`, `table`, `tree`, `drawing`, `image`, `progress`, `status line`, `code` | `node` is the number of the element, `key` is `None` |
+| `row`, `item`, `tree row`, a part of a drawing, and a selected item in the head | `node` is the number of the list, table, tree or drawing it is in, and `key` its key |
+| `group`, `dialog`, `scroll area`, `split`, `menu`, `column`, `password field`, `(private part)`, a command | No name |
+
+- **A row, item or part has no name** if it has no key, if it is in no list, table, tree or drawing, or
+  if the same key is there twice in its element. Nobody could tell which of the two is meant.
+- **The same thing is asked for twice** if it is selected and in view: in the head and in the contents.
+  `name` has to give the same name.
+- **A name is `@`, then small letters from `a` to `z`, then a number**, with at least one of each. If
+  `name` gives anything else, or an empty text, the line has no name. So a word of the app, such as
+  `off` or `99`, cannot get out of the quotes this way.
+- `Text` does not tell where the names are. The last word of a line is one if it begins with `@` and
+  does not end in a quote. A line that ends in a text of the app ends in `"`.
+
+An app can write `@kqz1` into a text too, and there it stands in quotes. But a model that repeats the
+text leaves the quotes out. So the names must have a part that the app cannot know. `sumi-ai`
+[draws one for each question](../../developers/assistant/using-sumi-ai.md#let-the-answer-point-at-things).
 
 ## How a text is quoted
 
