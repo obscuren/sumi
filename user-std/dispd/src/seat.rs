@@ -3,6 +3,20 @@
 use sumi_proto::window::{SeatDamage, SeatShown, SeatState, contained, seat};
 use sumi_proto::{BAD_MESSAGE, BUSY, Status};
 
+/// How long `windowd` may read nothing while its channel is full. After that the desktop
+/// is given up, with all its windows and what is not saved in them. A moving mouse fills
+/// the channel in well under a second, and a person can go to a console meanwhile, so
+/// there is no hurry.
+const BLOCKED_NS: u64 = 10_000_000_000;
+
+/// Since when `windowd` has read nothing, after a write that did not fit, or `None` if
+/// that is too long. `sent`: a message before it did fit, so there was room and `windowd`
+/// reads, if slowly.
+pub fn blocked_since(before: Option<u64>, sent: bool, now: u64) -> Option<u64> {
+    let since = before.filter(|_| !sent).unwrap_or(now);
+    (now.saturating_sub(since) < BLOCKED_NS).then_some(since)
+}
+
 pub const STRIP_BYTES: usize = 256 * 1024;
 #[derive(Clone, Copy)]
 struct Loan {
@@ -170,8 +184,8 @@ impl Presentation {
         }
     }
 
-    /// One replaceable state, ordered completion and release, one input
-    /// batch. A failed input write cancels held input via a newer epoch.
+    /// One replaceable state, ordered completion and release, then all input
+    /// that waits, in parts. What a full channel does not take goes on waiting.
     pub fn flush<E>(
         &mut self,
         state: &mut crate::state::State,
@@ -284,10 +298,10 @@ impl Presentation {
         if let Some(plane) = &mut self.pointer {
             plane.flush(buf, &mut send, &invalid)?;
         }
-        if let Some(msg) = state.take_input() {
+        while let Some(msg) = state.take_input() {
             let n = msg.encode(buf).map_err(|_| invalid())?;
             if let Err(e) = send(&buf[..n]) {
-                state.input_lost();
+                state.untake_input(msg);
                 return Err(e);
             }
         }

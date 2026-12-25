@@ -10,6 +10,7 @@ pub mod login;
 pub mod outbox;
 mod paint;
 pub mod pointer;
+pub mod room;
 pub mod scanout;
 pub mod seat;
 pub mod settings;

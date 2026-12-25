@@ -602,13 +602,13 @@ impl Display {
                 Action::Send { conn, event } => {
                     let borrows = &self.borrows;
                     let mut send = |c, e: &Event| write_event(server, borrows, &mut buf, c, e);
-                    if self.outbox.deliver(conn, event, &mut send) == Delivered::FirstDrop {
-                        let n = self
-                            .state
-                            .screen_of(conn)
-                            .or_else(|| self.borrows.get(&(conn & !1)).map(|b| b.screen))
-                            .unwrap_or(0);
-                        self.say(format_args!("screen {n}: its queue is full; input dropped"));
+                    if self.outbox.deliver(conn, event, &mut send) == Delivered::Lost {
+                        self.state.input_dropped(conn);
+                    }
+                }
+                Action::EmptyRoom { conn } => {
+                    if self.outbox.empty(conn) == Delivered::Lost {
+                        self.state.input_dropped(conn);
                     }
                 }
                 Action::Copy { screen, rects } => {
@@ -853,6 +853,7 @@ fn stop_asked(own: Option<Handle>, port: Handle, packet: &Packet) -> bool {
 }
 
 fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
+    d.state.clock(clock_get());
     if server.owns(packet.key) {
         server.dispatch(packet, d);
         d.finish_registration();
@@ -1298,6 +1299,8 @@ fn run() -> u8 {
                 Err(_) => break,
             }
         }
+        // A wait that timed out took time too.
+        d.state.clock(clock_get());
         d.poll_startup_key(&server);
         if d.state.reviewing() && d.review.as_ref().is_some_and(|p| clock_get() >= p.until) {
             d.state.cancel_review();

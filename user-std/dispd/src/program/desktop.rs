@@ -3,7 +3,7 @@
 //! peer-closed watch. Closing the bootstrap after success has no effect.
 use super::*;
 use dispd::scanout::{Event as Completion, Reader};
-use dispd::seat::{Presentation, Target, acquire_pool};
+use dispd::seat::{Presentation, Target, acquire_pool, blocked_since};
 use sumi_graphics::image::{
     CPU_READ, CPU_WRITE, Format as PixelFormat, Image as Buffer, SeatPath, TRANSFER, seat_path,
 };
@@ -21,7 +21,6 @@ pub(super) struct Changing {
 // Port keys in [2^20,2^40) never overlap the fixed timers or borrow keys.
 // Never reuse a key, even following failed setup.
 const FIRST_KEY: u64 = 1 << 20;
-const BLOCKED_NS: u64 = 2 * SECOND;
 
 pub(super) struct Seat {
     key: u64,
@@ -514,7 +513,7 @@ impl Display {
                 self.retire();
             } else {
                 self.changing = None;
-                self.state.input_lost();
+                self.state.resized();
             }
             return;
         }
@@ -537,6 +536,7 @@ impl Display {
         let retiring = self.changing.take().is_some() || retiring;
         if retiring {
             if self.state.has_desktop() {
+                self.state.clock(clock_get());
                 self.state.retire_desktop();
                 if self.graphical {
                     self.login = None;
@@ -616,26 +616,25 @@ impl Display {
             return;
         };
         let now = clock_get();
-        if let Some(since) = seat.blocked {
-            if now.saturating_sub(since) >= BLOCKED_NS {
-                self.retire();
-                return;
-            }
-            if now < seat.retry {
-                return;
-            }
+        if seat.blocked.is_some() && now < seat.retry {
+            return;
         }
+        let mut sent = false;
         match seat.copy.flush_control(
             self.output.loss_pending(),
             &mut self.state,
             &mut self.buf,
-            |b| channel_write(seat.end.0, b, &[]),
+            |b| channel_write(seat.end.0, b, &[]).inspect(|()| sent = true),
             || Error::Invalid,
         ) {
             Ok(true) => seat.blocked = None,
             Ok(false) => {}
             Err(Error::ShouldWait | Error::NoMemory) => {
-                seat.blocked.get_or_insert(now);
+                seat.blocked = blocked_since(seat.blocked, sent, now);
+                if seat.blocked.is_none() {
+                    self.retire();
+                    return;
+                }
                 seat.retry = deadline_after(RESEND_NS);
             }
             Err(_) => self.retire(),
@@ -839,6 +838,7 @@ impl Display {
                 {
                     s.copy.finished(clock_get());
                 }
+                self.state.clock(clock_get());
                 if self.state.output_restored() {
                     self.discard_receipts();
                     // Report recovery only after the actual restored view
@@ -911,6 +911,7 @@ impl Display {
     pub(super) fn withdraw_lost_output(&mut self) {
         if self.output.take_loss(&mut self.fb) {
             self.discard_receipts();
+            self.state.clock(clock_get());
             self.state.output_lost();
             if self
                 .seat
@@ -1058,14 +1059,8 @@ impl Display {
             return;
         };
         let now = clock_get();
-        if let Some(start) = seat.blocked {
-            if now.saturating_sub(start) >= BLOCKED_NS {
-                self.retire();
-                return;
-            }
-            if now < seat.retry {
-                return;
-            }
+        if seat.blocked.is_some() && now < seat.retry {
+            return;
         }
         if let Some((_, at)) = seat.submitted {
             // A failed reader cannot return credit until the new session
@@ -1231,15 +1226,20 @@ impl Display {
                 seat.copy.finished(clock_get());
             }
         }
+        let mut sent = false;
         match seat.copy.flush(
             &mut self.state,
             &mut self.buf,
-            |bytes| channel_write(seat.end.0, bytes, &[]),
+            |bytes| channel_write(seat.end.0, bytes, &[]).inspect(|()| sent = true),
             || Error::Invalid,
         ) {
             Ok(()) => seat.blocked = None,
             Err(Error::ShouldWait | Error::NoMemory) => {
-                seat.blocked.get_or_insert(now);
+                seat.blocked = blocked_since(seat.blocked, sent, now);
+                if seat.blocked.is_none() {
+                    self.retire();
+                    return;
+                }
                 seat.retry = deadline_after(RESEND_NS);
             }
             Err(_) => self.retire(),

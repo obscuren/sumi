@@ -5,14 +5,19 @@
 //! (`ShouldWait`), and `dispd` never waits for a screen. Some events can be lost and some
 //! cannot:
 //!
-//! - **`Input` may be dropped.** Keys and motion that arrive while a screen is not reading are
-//!   lost, as they would be past the input driver's own queue (D3). The first input dropped
-//!   for a connection is reported once (`deliver` returns [`Delivered::FirstDrop`]), so the
-//!   program logs it once.
-//! - **But not a key's release** (the final fix wave, ruled (c)). The releases in a dropped
-//!   `Input` (`release_held`'s on a switch among them) are owed, at most [`HELD_MAX`] keys,
-//!   and written as `Input` once the connection is clear: after `Front` or `Back`, before any
-//!   new input. A screen never keeps a key down that was let go while it was not reading.
+//! - **`Input` waits**, in order, at most [`crate::room::ROOM`] events for a connection. One
+//!   more, and all that waits is lost: `deliver` returns [`Delivered::Lost`], and the program
+//!   tells the state, which lets no key press go there until there was a pause (D7v). What
+//!   this pass still brings for the connection is from before the state knew, so it goes too.
+//! - **A `Front` or `Back` that cannot be written empties the room** as well, and
+//!   [`Outbox::empty`] does it for a borrower, whose `Lost` goes another way. If a key was
+//!   among what is thrown away, this is a loss like the one above: the person may be back in a
+//!   moment, and Return must not run a line without its middle. If not, nothing is missing.
+//! - **But a key's release is never lost** (the final fix wave, ruled (c)). The releases in
+//!   `Input` that is thrown away (`release_held`'s on a switch among them) are owed, at most
+//!   [`HELD_MAX`] keys, and written as `Input` once the connection is clear: after `Front` or
+//!   `Back`, before any new input. A screen never keeps a key down that was let go while it
+//!   was not reading.
 //! - **`Shown`, `Front` and `Back` are owed until written.**
 //!   - A screen waits for `Shown` before it draws again (plan 7c Review Focus 2). It answers
 //!     `Front` with a whole-screen damage (ruling H6).
@@ -21,9 +26,9 @@
 //!     earlier one, since the screen needs only where it is now).
 //!   - [`Outbox::retry`] writes what is owed. The program calls it on every pass of its loop,
 //!     and on a short timer while anything is owed ([`Outbox::owes`]).
-//!   - While a connection owes anything, its new `Input` is dropped rather than sent. Input
-//!     must not fill the room the owed events need, and must not reach the screen ahead of a
-//!     `Front` or `Back` it has not had.
+//!   - While a connection owes anything, its new `Input` waits behind it. Input must not fill
+//!     the channel that the owed events need, and must not reach the screen ahead of a `Front`
+//!     or `Back` it has not had.
 //!
 //! A borrow's control channel (plan 7c Task 7) is kept the same way: `Presented` is owed as
 //! `Shown` is (a borrower pacing on it would wait for good), and the latest of `Lost` and
@@ -39,6 +44,7 @@ use std::collections::BTreeMap;
 use sumi_proto::input::KEY;
 use sumi_proto::screen::{MAX_INPUTS, ScreenInput};
 
+use crate::room::Waiting;
 use crate::state::{Event, HELD_MAX};
 
 /// Why a write to a screen failed.
@@ -56,12 +62,13 @@ pub enum Unsent {
 pub enum Delivered {
     /// Written.
     Sent,
-    /// Kept, owed until a retry writes it (every event but `Input`).
+    /// Kept, owed until a retry writes it.
     Owed,
-    /// An `Input` dropped.
+    /// The `Input` that waited was thrown away: there was no room for one more event, or the
+    /// person went to another screen. A `Front` or `Back` that did it is owed.
+    Lost,
+    /// An `Input` right after such a loss.
     Dropped,
-    /// The first `Input` dropped for this connection: log it.
-    FirstDrop,
 }
 
 /// What one connection is owed.
@@ -75,18 +82,37 @@ struct Owed {
     take_back: bool,
     /// Key releases in `Input` that was dropped, one per key, oldest first.
     releases: Vec<ScreenInput>,
-    /// Whether an `Input` was dropped for it already (logged once).
-    dropped: bool,
+    /// The `Input` that waits, behind all of the above.
+    input: Waiting,
+    /// `Input` was lost in this pass. The state has yet to hear of it.
+    cut: bool,
 }
 
 impl Owed {
     fn any(&self) -> bool {
-        self.shown.is_some() || self.place.is_some() || self.take_back || !self.releases.is_empty()
+        self.shown.is_some()
+            || self.place.is_some()
+            || self.take_back
+            || !self.releases.is_empty()
+            || !self.input.is_empty()
+            || self.cut
     }
 
-    /// Keeps the key releases in a dropped `Input`.
-    fn keep_releases(&mut self, events: &[ScreenInput]) {
-        for e in events.iter().filter(|e| e.kind == KEY && e.value == 0) {
+    /// Throws away the `Input` that waits, but for the key releases. It is a loss if `full`
+    /// (there was no room for all of it) or if a key was typed.
+    fn empty_room(&mut self, full: bool) -> Delivered {
+        let thrown = std::mem::take(&mut self.input);
+        self.keep_releases(thrown.iter());
+        if !full && !thrown.typed() {
+            return Delivered::Owed;
+        }
+        self.cut = true;
+        Delivered::Lost
+    }
+
+    /// Keeps the key releases in `Input` that is thrown away.
+    fn keep_releases<'a>(&mut self, events: impl Iterator<Item = &'a ScreenInput>) {
+        for e in events.filter(|e| e.kind == KEY && e.value == 0) {
             if self.releases.len() < HELD_MAX && !self.releases.iter().any(|r| r.code == e.code) {
                 self.releases.push(*e);
             }
@@ -113,15 +139,20 @@ impl Outbox {
         let clear = flush(conn, owed, send);
         let result = match event {
             Event::Input(ref events) => {
-                if clear && send(conn, &event) != Err(Unsent::Full) {
+                if owed.cut {
+                    owed.keep_releases(events.iter());
+                    Delivered::Dropped
+                } else if clear && send(conn, &event) != Err(Unsent::Full) {
                     Delivered::Sent
                 } else {
-                    owed.keep_releases(events);
-                    if owed.dropped {
-                        Delivered::Dropped
+                    let mut room = true;
+                    for &e in events {
+                        room &= owed.input.add(e);
+                    }
+                    if room {
+                        Delivered::Owed
                     } else {
-                        owed.dropped = true;
-                        Delivered::FirstDrop
+                        owed.empty_room(true)
                     }
                 }
             }
@@ -146,28 +177,46 @@ impl Outbox {
                     Delivered::Sent
                 } else {
                     owed.place = Some(event);
-                    Delivered::Owed
+                    owed.empty_room(false)
                 }
             }
         };
-        if !owed.any() && !owed.dropped {
+        if !owed.any() {
             self.owed.remove(&conn);
         }
         result
     }
 
+    /// The person went away from the screen that `conn` takes `Input` for, and what waits is
+    /// thrown away (see the module docs).
+    pub fn empty(&mut self, conn: u64) -> Delivered {
+        match self.owed.get_mut(&conn) {
+            Some(owed) => owed.empty_room(false),
+            None => Delivered::Sent,
+        }
+    }
+
     /// Tries again to write everything owed: for each connection, `Front` or `Back` first,
-    /// then `Shown`.
+    /// then `Shown`. The program calls it once at the start of a pass.
     pub fn retry(&mut self, send: &mut dyn FnMut(u64, &Event) -> Result<(), Unsent>) {
         for (&conn, owed) in self.owed.iter_mut() {
+            owed.cut = false;
             flush(conn, owed, send);
         }
-        self.owed.retain(|_, owed| owed.any() || owed.dropped);
+        self.owed.retain(|_, owed| owed.any());
     }
 
     /// Whether anything is owed to anyone.
     pub fn owes(&self) -> bool {
         self.owed.values().any(Owed::any)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting(&self, conn: u64) -> impl Iterator<Item = &ScreenInput> {
+        self.owed
+            .get(&conn)
+            .into_iter()
+            .flat_map(|o| o.input.iter())
     }
 
     /// `conn` is gone: it is owed nothing.
@@ -177,8 +226,8 @@ impl Outbox {
 }
 
 /// Writes what `owed` holds for `conn`, `Front` or `Back` (or `Lost` or `Regained`) first,
-/// then the key releases, then `TakeBack`, then `Shown` (or `Presented`), until a write finds
-/// the channel full. Whether nothing is owed now.
+/// then the key releases, then `TakeBack`, then `Shown` (or `Presented`), then the input that
+/// waits, until a write finds the channel full. Whether nothing is owed now.
 fn flush(
     conn: u64,
     owed: &mut Owed,
@@ -209,6 +258,15 @@ fn flush(
             return false;
         }
         owed.shown = None;
+    }
+    while !owed.input.is_empty() {
+        let batch = Event::Input(owed.input.take_part());
+        if send(conn, &batch) == Err(Unsent::Full) {
+            if let Event::Input(part) = batch {
+                owed.input.put_back(part);
+            }
+            return false;
+        }
     }
     true
 }
@@ -255,18 +313,28 @@ mod tests {
         }
     }
 
-    /// Carries out the state's sends through `out`; the first-drop reports.
-    fn run(s: &mut State, out: &mut Outbox, ch: &mut Channels) -> Vec<u64> {
-        let mut first = Vec::new();
+    /// Carries out the state's sends through `out`, as the program does; the lines logged.
+    fn run(s: &mut State, out: &mut Outbox, ch: &mut Channels) -> Vec<String> {
+        let mut said = Vec::new();
         out.retry(&mut |c, e| ch.send(c, e));
         for action in s.take() {
-            if let Action::Send { conn, event } = action
-                && out.deliver(conn, event, &mut |c, e| ch.send(c, e)) == Delivered::FirstDrop
-            {
-                first.push(conn);
+            match action {
+                Action::Send { conn, event } => {
+                    let done = out.deliver(conn, event, &mut |c, e| ch.send(c, e));
+                    if done == Delivered::Lost {
+                        s.input_dropped(conn);
+                    }
+                }
+                Action::EmptyRoom { conn } => {
+                    if out.empty(conn) == Delivered::Lost {
+                        s.input_dropped(conn);
+                    }
+                }
+                Action::Log(line) => said.push(line),
+                _ => {}
             }
         }
-        first
+        said
     }
 
     fn key(code: u16, value: i32) -> InputEvent {
@@ -294,8 +362,7 @@ mod tests {
     /// I1: screen 1's channel is filled with input (it is busy and not reading); its `Shown`
     /// is owed, not lost. A switch to 2 owes it `Back`, and 2 gets its `Front` at once. When 1
     /// reads again, the next pass gives it `Back`, the release of the key it lost (ruled (c))
-    /// and `Shown`, and no input sent after them.
-    /// Switching back gives it `Front`. The first dropped input is reported once.
+    /// and `Shown`, and no input after them. Switching back gives it `Front`.
     #[test]
     fn a_full_screen_still_gets_shown() {
         let mut s = State::new(Config {
@@ -320,11 +387,9 @@ mod tests {
             "nothing dropped yet"
         );
         assert_eq!(ch.queues[&101].len(), CAP);
-        // More motion: dropped, reported once.
+        // More motion waits.
         s.input(&motion());
-        assert_eq!(run(&mut s, &mut out, &mut ch), [101]);
-        s.input(&motion());
-        assert!(run(&mut s, &mut out, &mut ch).is_empty(), "reported once");
+        assert!(run(&mut s, &mut out, &mut ch).is_empty());
         // 1 drew: its `Shown` is owed, not lost.
         s.damage(
             101,
@@ -478,7 +543,7 @@ mod tests {
     }
 
     /// Owed events go first: a later `Front` or `Back` replaces an owed one, and input waits
-    /// behind them (it is dropped while they still cannot be written, reported once).
+    /// behind them.
     #[test]
     fn owed_events_merge_and_go_first() {
         let mut out = Outbox::default();
@@ -491,26 +556,23 @@ mod tests {
         assert_eq!(out.deliver(7, Event::Front, &mut send), Delivered::Owed);
         assert_eq!(out.deliver(7, Event::Shown, &mut send), Delivered::Owed);
         assert_eq!(out.deliver(7, Event::Shown, &mut send), Delivered::Owed);
-        let input = Event::Input(Vec::new());
-        assert_eq!(
-            out.deliver(7, input.clone(), &mut send),
-            Delivered::FirstDrop
-        );
-        assert_eq!(out.deliver(7, input.clone(), &mut send), Delivered::Dropped);
+        let input = |code| {
+            Event::Input(vec![ScreenInput {
+                time_ns: 1,
+                kind: KEY,
+                code,
+                value: 1,
+                mods: 0,
+            }])
+        };
+        assert_eq!(out.deliver(7, input(4), &mut send), Delivered::Owed);
         assert!(out.owes());
         ch.read(7);
         // Room now: what is owed goes before the input.
         let mut send = |c: u64, e: &Event| ch.send(c, e);
-        assert_eq!(out.deliver(7, input.clone(), &mut send), Delivered::Sent);
-        assert_eq!(ch.read(7), [Event::Front, Event::Shown, input.clone()]);
+        assert_eq!(out.deliver(7, input(5), &mut send), Delivered::Sent);
+        assert_eq!(ch.read(7), [Event::Front, Event::Shown, input(4), input(5)]);
         assert!(!out.owes());
-        // Full again: still reported only once.
-        for _ in 0..CAP {
-            let mut send = |c: u64, e: &Event| ch.send(c, e);
-            out.deliver(7, input.clone(), &mut send);
-        }
-        let mut send = |c: u64, e: &Event| ch.send(c, e);
-        assert_eq!(out.deliver(7, input.clone(), &mut send), Delivered::Dropped);
         // A gone connection is owed nothing; forgetting clears what it was owed.
         ch.gone.push(8);
         let mut send = |c: u64, e: &Event| ch.send(c, e);

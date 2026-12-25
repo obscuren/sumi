@@ -86,6 +86,22 @@ impl Phase {
                 | Phase::PowerCancelling
         )
     }
+    /// Whether the form does something with a key. Else it only says what it waits for.
+    fn takes_keys(self) -> bool {
+        self.power_entry()
+            || matches!(
+                self,
+                Phase::Entry
+                    | Phase::Refused
+                    | Phase::Confirm
+                    | Phase::Link
+                    | Phase::LinkFailed
+                    | Phase::Waiting
+                    | Phase::ForceConfirm
+                    | Phase::PowerWaiting
+                    | Phase::PowerForce
+            )
+    }
     /// Whether the Shut down… box takes a name and a password in this phase.
     fn power_entry(self) -> bool {
         matches!(
@@ -142,6 +158,8 @@ pub(super) struct Gate {
     /// The user asked for the lock as a vote began. An application that holds the end up
     /// calls it off, with no offer to force: whoever is there now need not be that user.
     lock_asked: bool,
+    /// Escape called the logout off, and `logind` has yet to say so.
+    called_off: bool,
     visible_since: Option<u64>,
     dirty: bool,
     until: Option<u64>,
@@ -163,6 +181,10 @@ pub(super) struct Gate {
     power_left: bool,
 }
 impl Gate {
+    /// Whether the form is painted and does something with a key.
+    fn takes_keys(&self) -> bool {
+        self.armed && self.phase.takes_keys()
+    }
     fn new() -> Self {
         Self {
             pointer: None,
@@ -181,6 +203,7 @@ impl Gate {
             armed: false,
             lock_required: false,
             lock_asked: false,
+            called_off: false,
             visible_since: None,
             dirty: true,
             until: None,
@@ -205,6 +228,7 @@ impl Gate {
         }
         self.layout = Layout::by_name("us").unwrap();
         self.phase = phase;
+        self.called_off = false;
         self.pressed = None;
         self.held = false;
         self.secret.zeroize();
@@ -400,7 +424,8 @@ impl Gate {
                 }
                 (Phase::Waiting, usage::ESCAPE) => {
                     self.next = Some(Kind::Abort);
-                    self.enter(Phase::Ending)
+                    self.enter(Phase::Ending);
+                    self.called_off = true;
                 }
                 (Phase::Waiting, 0x09) if held == 0 => self.enter(Phase::ForceConfirm),
                 (Phase::ForceConfirm, usage::ESCAPE) => self.enter(Phase::Waiting),
@@ -490,7 +515,7 @@ impl Gate {
 }
 impl State {
     pub fn require_login(&mut self) {
-        self.cancel_review();
+        self.drop_review();
         self.cancel_desktop_boxes();
         self.gate = Some(Gate::new());
         self.reset_desktop();
@@ -498,11 +523,22 @@ impl State {
     pub fn protected(&self) -> bool {
         self.gate.as_ref().is_some_and(|g| g.phase != Phase::Open)
     }
+    /// Whether a form is in front that takes no key yet: it is not painted, or `logind` has
+    /// not answered.
+    pub(super) fn form_waits(&self) -> bool {
+        self.front == DESKTOP
+            && self.protected()
+            && self.gate.as_ref().is_some_and(|g| !g.takes_keys())
+    }
     pub(super) fn desktop_ticket(&self, ticket: &[u8; 16]) -> bool {
         *ticket != [0; 16] && self.gate.as_ref().is_some_and(|g| &g.ticket == ticket)
     }
     pub fn login_user(&self) -> Option<&str> {
         self.gate.as_ref()?.user.as_deref()
+    }
+    /// Since when the form can be seen.
+    pub(super) fn form_since(&self) -> Option<u64> {
+        self.gate.as_ref()?.visible_since
     }
     pub fn login_deadline(&self) -> Option<u64> {
         self.gate.as_ref()?.until
@@ -518,8 +554,15 @@ impl State {
     pub(super) fn interrupt_form(&mut self) -> bool {
         let protected = self.protected();
         self.interrupt_login();
+        if protected {
+            // What is typed on would be the end of a password without its beginning.
+            self.form_came();
+        }
         if protected && !self.protected() {
             self.switch_form();
+            if self.front == DESKTOP {
+                self.gone_by_itself();
+            }
             return true;
         }
         false
@@ -617,6 +660,7 @@ impl State {
         {
             g.enter(Phase::PowerUnavailable);
             g.until = Some(now.saturating_add(IDLE));
+            self.form_came();
         }
     }
     /// The power route went at `now` (`privd` ended): an ask waiting for its answer is
@@ -660,11 +704,13 @@ impl State {
         }
         false
     }
+    /// The form is on the screen, and the person has read it.
     #[cfg(test)]
     pub fn login_painted(&mut self) {
         if let Some(phase) = self.form().map(|f| f.phase) {
             self.login_drawn();
             self.login_displayed(phase, 0);
+            self.has_been_read();
         }
     }
     pub(super) fn lock_output(&mut self) {
@@ -688,6 +734,7 @@ impl State {
         }
     }
     pub(super) fn login_pointer(&mut self, e: &InputEvent) {
+        let feels = self.box_feels(e.time_ns);
         let Some(g) = self.gate.as_mut() else { return };
         let (w, h) = (self.config.width, self.config.full_height);
         if g.visible_since.is_some_and(|t| e.time_ns <= t)
@@ -722,7 +769,7 @@ impl State {
         match (e.kind, e.code, e.value) {
             (input::BUTTON, 1, 1) => {
                 g.held = true;
-                g.pressed = hit
+                g.pressed = hit.filter(|_| feels)
             }
             (input::BUTTON, 1, 0) => {
                 g.held = false;
@@ -741,7 +788,10 @@ impl State {
                             g.password = true;
                             g.key(usage::ENTER, 0, e.time_ns);
                         }
-                        Some(3) => g.open_power(e.time_ns),
+                        Some(3) => {
+                            g.open_power(e.time_ns);
+                            self.unread = false;
+                        }
                         _ => {}
                     }
                 }
@@ -766,18 +816,22 @@ impl State {
                     && !g.password
             })
     }
-    pub(super) fn login_key(&mut self, e: &InputEvent) -> bool {
+    /// `quiet`: there was a pause before this key.
+    pub(super) fn login_key(&mut self, e: &InputEvent, quiet: bool) -> bool {
         if self.front != DESKTOP {
             return false;
         }
+        let hears = self.protected() && self.box_hears(e.time_ns, quiet);
         let held = self.mods.bits();
         let Some(g) = self.gate.as_mut() else {
             return false;
         };
         if g.phase != Phase::Open && g.visible_since.is_some_and(|t| e.time_ns <= t) {
+            self.missed(e.code);
             return true;
         }
         let previous = g.phase;
+        let hears = hears && g.takes_keys();
         if g.phase == Phase::Open {
             if held != mods::CTRL | mods::ALT {
                 return false;
@@ -791,7 +845,7 @@ impl State {
                 }
                 _ => return false,
             }
-        } else if matches!(previous, Phase::Link | Phase::LinkFailed) && g.armed && held == 0 {
+        } else if matches!(previous, Phase::Link | Phase::LinkFailed) && hears && held == 0 {
             if e.code == usage::ESCAPE {
                 g.enter(Phase::Open);
             } else if previous == Phase::Link {
@@ -817,8 +871,12 @@ impl State {
                 g.choice = Some((["0", "1", "2", "3", "4", "5"][n as usize], ticket));
                 g.request(Kind::Link, Phase::Linking);
             }
-        } else {
+        } else if hears {
             g.key(e.code, held, e.time_ns);
+        } else {
+            // The answer can open the desktop at any moment.
+            self.missed(e.code);
+            return true;
         }
         if previous != g.phase
             && matches!(
@@ -828,6 +886,11 @@ impl State {
         {
             self.switch_form();
         }
+        if previous == Phase::Open {
+            // These keys mean nothing else, so the person waits for the form. The boxes that
+            // went away for it came by themselves, one after the other.
+            self.unread = false;
+        }
         true
     }
     // Both brokers and keyboard shortcuts can change the protected form.
@@ -836,7 +899,7 @@ impl State {
         if self.front == DESKTOP {
             self.hide_private_input();
         }
-        self.cancel_review();
+        self.drop_review();
         self.cancel_desktop_boxes();
         self.reset_desktop();
         if self.front == DESKTOP {
@@ -869,6 +932,14 @@ impl State {
         if m.serial != g.serial {
             return Ok(false);
         }
+        let mut alone = false;
+        // The answer to what the person did in this form is no new one.
+        let answer = matches!(
+            (g.phase, m.kind),
+            (Phase::Checking | Phase::PowerCancelling, Kind::Refused)
+                | (Phase::Linking, Kind::Linked | Kind::Refused)
+                | (Phase::Locking, Kind::Locked)
+        );
         match (g.phase, m.kind) {
             // Only the initial handshake can mark this boot. A
             // reconnect creates a fresh Gate, clearing any stale signal.
@@ -917,6 +988,7 @@ impl State {
             (Phase::Ending, Kind::Waiting) if g.lock_asked => g.next = Some(Kind::Abort),
             (Phase::Ending, Kind::Waiting) => g.enter(Phase::Waiting),
             (Phase::Waiting | Phase::ForceConfirm | Phase::Ending, Kind::Refused) => {
+                alone = !g.called_off;
                 g.enter(Phase::Open)
             }
             // The administrator who just gave their password on the lock screen may force the
@@ -975,7 +1047,13 @@ impl State {
             }
             _ => return Ok(false),
         }
+        if !answer {
+            self.form_came();
+        }
         self.switch_form();
+        if alone && self.front == DESKTOP {
+            self.gone_by_itself();
+        }
         Ok(true)
     }
 }

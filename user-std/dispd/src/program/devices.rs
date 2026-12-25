@@ -9,13 +9,13 @@ impl Display {
         let dev = &mut self.devices[i];
         let Some(conn) = dev.conn else { return };
         if let Err(e) = wait_async(conn, SIG_READABLE | SIG_PEER_CLOSED, self.port, dev.key) {
-            let (name, keyboard) = (dev.name, dev.key == KEY_KBD);
+            let (name, mouse) = (dev.name, dev.key == KEY_MOUSE);
             close(&[conn]);
             dev.conn = None;
-            if keyboard {
+            if !mouse {
                 self.latch.lost();
             }
-            self.state.disconnected();
+            self.state.device_closed(mouse, clock_get());
             self.say(format_args!("cannot watch the {name}: {e:?}"));
             self.later(i);
         }
@@ -62,8 +62,9 @@ impl Display {
                     let dev = &mut self.devices[i];
                     dev.conn = Some(conn);
                     dev.generation = 0;
-                    self.state.device_lost();
                     dev.failure_said = false;
+                    let mouse = dev.key == KEY_MOUSE;
+                    self.state.device_opened(mouse, clock_get());
                     let name = dev.name;
                     self.say(format_args!("{name} open again"));
                     self.watch(i);
@@ -136,10 +137,11 @@ impl Display {
             }
         }
         if closed {
-            if self.devices[i].key == KEY_KBD {
+            let mouse = self.devices[i].key == KEY_MOUSE;
+            if !mouse {
                 self.latch.lost();
             }
-            self.state.disconnected();
+            self.state.device_closed(mouse, clock_get());
             close(&[conn]);
             self.devices[i].conn = None;
             let name = self.devices[i].name;

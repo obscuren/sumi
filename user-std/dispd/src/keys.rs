@@ -49,6 +49,11 @@ fn bit(code: u16) -> Option<u8> {
         .then(|| 1 << (code - usage::LEFT_CTRL))
 }
 
+/// Whether `code` is a modifier key, which types nothing by itself.
+pub fn is_modifier(code: u16) -> bool {
+    bit(code).is_some()
+}
+
 impl Modifiers {
     /// Notes a key event: `value` 1 (down) holds a modifier, 0 (up) lets it go; repeats and
     /// other keys change nothing.
@@ -116,6 +121,17 @@ pub fn own_key(code: u16, held: u16, crash_key: bool) -> Option<Own> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eight_keys_are_modifiers() {
+        for code in 0..=0xff {
+            assert_eq!(
+                is_modifier(code),
+                (0xe0..=0xe7).contains(&code),
+                "{code:#x}"
+            );
+        }
+    }
 
     #[test]
     fn modifiers_follow_both_keys_of_a_pair() {

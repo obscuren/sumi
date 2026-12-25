@@ -53,6 +53,7 @@ use sumi_proto::screen::{
 use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Status, UNSUPPORTED};
 
 use crate::keys::{Modifiers, Own, own_key};
+use crate::room::{Pauses, Typing};
 
 mod borrow;
 mod consent;
@@ -60,6 +61,7 @@ pub use consent::Consent;
 mod desktop;
 mod greeter;
 pub use greeter::{Form, Phase, PowerForm};
+mod pause;
 mod prompt;
 mod startup;
 pub use desktop::DESKTOP;
@@ -173,6 +175,9 @@ impl Ended {
 pub enum Action {
     /// Send `event` on the screen connection `conn`.
     Send { conn: u64, event: Event },
+    /// The person went away from the borrowed screen whose input goes to `conn`: what waits
+    /// for it is thrown away.
+    EmptyRoom { conn: u64 },
     /// Copy these rectangles (inside the screen) of `screen`'s pixel object to the
     /// framebuffer, at the same place.
     Copy { screen: u8, rects: Vec<Rect> },
@@ -293,14 +298,24 @@ pub struct State {
     held: BTreeMap<u16, Option<u8>>,
     // Physical history survives switches; logical ownership does not. After
     // a driver restart a held control can look like a brand new press.
+    /// Down when the keyboard closed, and not heard of since.
     blocked_keys: std::collections::BTreeSet<u16>,
+    /// When the keyboard was opened again last.
+    opened_ns: u64,
     buttons_down: u8,
     buttons_owned: u8,
     repeat_backspace: bool,
+    /// The screens that hear no key until the person has paused.
+    pauses: Pauses,
+    typing: Typing,
+    /// The box, sheet or form in front came by itself, and no key has counted for it yet.
+    unread: bool,
     /// The log screen's count of unseen warnings (spec §7.4).
     unseen: u32,
     /// The time of the latest input event (for the releases an admin box sends).
     last_ns: u64,
+    /// The program's clock ([`State::clock`]).
+    now_ns: u64,
     out: Vec<Action>,
 }
 
@@ -324,11 +339,16 @@ impl State {
             mods: Modifiers::default(),
             held: BTreeMap::new(),
             blocked_keys: Default::default(),
+            opened_ns: 0,
             buttons_down: 0,
             buttons_owned: 0,
             repeat_backspace: false,
+            pauses: Pauses::default(),
+            typing: Typing::default(),
+            unread: true,
             unseen: 0,
             last_ns: 0,
+            now_ns: 0,
             out: Vec::new(),
         }
     }
@@ -482,6 +502,7 @@ impl State {
             }
         }
         if n == self.front {
+            self.gone_by_itself();
             self.out.push(Action::Clear);
             self.out.push(Action::Row);
         }
@@ -598,14 +619,27 @@ impl State {
             }
             return;
         }
-        if self.blocked_keys.contains(&e.code) {
-            if e.value == 0 {
-                self.blocked_keys.remove(&e.code);
+        if e.value == 0 {
+            self.key_up(e);
+        }
+        let quiet = self.typing.key(e);
+        let old = self.old_key(e);
+        if e.value != 0 {
+            self.key_down(e, old);
+        }
+        if old {
+            self.blocked_keys.remove(&e.code);
+            // It is down, and no one's.
+            if e.value != 0 && self.hold(e.code, None) {
+                self.mods.update(e.code, 1);
             }
             return;
         }
         // Never set a modifier whose release cannot be tracked.
         if !self.held.contains_key(&e.code) && (e.value != 1 || self.held.len() >= HELD_MAX) {
+            if e.value == 1 {
+                self.missed(e.code);
+            }
             return;
         }
         self.mods.update(e.code, e.value);
@@ -637,6 +671,12 @@ impl State {
                 }
                 if blocked {
                     self.hold(e.code, None);
+                    if self.front_hears() {
+                        // Even for a modifier: a chord must not go without its beginning.
+                        self.pauses.begin(self.front, e.time_ns);
+                    } else {
+                        self.missed(e.code);
+                    }
                     return;
                 }
                 // The device event can be queued during splash and read
@@ -654,12 +694,27 @@ impl State {
                     self.out.push(Action::Log("boot log selected".into()));
                     return;
                 }
-                if self.login_key(e) {
+                if self.login_key(e, quiet) {
                     self.hold(e.code, None);
                     return;
                 }
                 if self.start_deadline().is_some() && !boxed {
                     self.hold(e.code, None);
+                    self.missed(e.code);
+                    if !crate::keys::is_modifier(e.code) {
+                        // The rest of it can come there as well.
+                        self.pauses.begin(DESKTOP, e.time_ns);
+                    }
+                    return;
+                }
+                let hears = if boxed {
+                    self.box_hears(e.time_ns, quiet)
+                } else {
+                    !self.pauses.holds(self.front)
+                };
+                if !hears {
+                    self.hold(e.code, None);
+                    self.missed(e.code);
                     return;
                 }
                 if self.reviewing() {
@@ -682,6 +737,9 @@ impl State {
             value => {
                 if value == 0 && e.code == crate::keys::usage::BACKSPACE {
                     self.repeat_backspace = false;
+                }
+                if value == 2 {
+                    self.repeat_missed(e);
                 }
                 if value == 2
                     && boxed
@@ -729,6 +787,10 @@ impl State {
             return;
         }
         let Some(conn) = self.destination(n) else {
+            // The next program there must not get a line without its beginning.
+            if e.kind == input::KEY && e.value == 1 {
+                self.missed(e.code);
+            }
             return;
         };
         self.out.push(Action::Send {
@@ -744,6 +806,10 @@ impl State {
             self.buttons_owned = 0;
             self.repeat_backspace = false;
         }
+        self.release_keys(n, time_ns);
+    }
+
+    fn release_keys(&mut self, n: u8, time_ns: u64) {
         let to = self.destination(n);
         let mut released = Vec::new();
         for (&code, owner) in &mut self.held {
@@ -790,7 +856,7 @@ impl State {
     /// underneath a splash. A late registration may not reclaim it.
     pub fn going_down(&mut self, now: u64) {
         self.shutting_down = true;
-        self.cancel_review();
+        self.drop_review();
         self.cancel_all_boxes();
         self.suppress_auto_switch = true;
         self.cancel_start();
@@ -813,8 +879,10 @@ impl State {
         if self.boxed(self.front) || self.front == DESKTOP && self.protected() {
             self.hide_private_input();
         }
-        self.cancel_review();
+        self.drop_review();
         self.visible_prompt = None;
+        // The person asked for the screen, and not for what `dispd` shows on it.
+        self.unread = true;
         let old = self.front;
         // Presents not copied yet are not copied over the next screen: their `Presented` waits
         // for `Regained`, with the latest buffer shown then.
@@ -825,7 +893,7 @@ impl State {
         }
         if let Some(screen) = self.screen(old) {
             let conn = screen.conn;
-            let control = screen.borrow.as_ref().map(|b| b.ids.control);
+            let borrower = screen.borrow.as_ref().map(|b| b.ids);
             self.release_held(old, time_ns);
             if let Some(conn) = conn {
                 self.out.push(Action::Send {
@@ -833,9 +901,10 @@ impl State {
                     event: Event::Back,
                 });
             }
-            if let Some(control) = control {
+            if let Some(ids) = borrower {
+                self.out.push(Action::EmptyRoom { conn: ids.input });
                 self.out.push(Action::Send {
-                    conn: control,
+                    conn: ids.control,
                     event: Event::Lost,
                 });
             }
@@ -844,6 +913,7 @@ impl State {
             self.interrupt_login();
         }
         self.front = n;
+        self.uncovered(time_ns);
         if n == DESKTOP || old == DESKTOP {
             if (1..=5).contains(&old) {
                 self.desktop.previous = old;

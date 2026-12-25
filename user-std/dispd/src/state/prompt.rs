@@ -13,6 +13,7 @@
 //!   mouse. Characters come from the `us` layout (Shift counts; with Ctrl, Alt or Super a key
 //!   types nothing); Backspace (and its repeat) takes the last one out; Enter answers with the
 //!   password, Esc cancels. Keys held when a box appears are released to their screen.
+//!   The first key counts when the person can have read the box ([`State::box_hears`]).
 //! - Taking a borrowed screen back leaves the box ([`State::end_borrow`] logs
 //!   `box still shown on N`): the user's check that a box is `dispd`'s own.
 //! - The password is held in a [`Password`], cleared when dropped, and never in a log line.
@@ -105,6 +106,7 @@ pub(super) enum Reveal {
 
 impl State {
     pub(super) fn hide_private_input(&mut self) {
+        self.uncovered(self.last_ns);
         if self.require_prompt_ack {
             self.reveal = Reveal::NeedsPaint;
         }
@@ -119,6 +121,7 @@ impl State {
     pub fn replacement_displayed(&mut self, now: u64) -> bool {
         if !self.output_blocked && matches!(self.reveal, Reveal::Painted) {
             self.reveal = Reveal::Visible(now);
+            self.uncovered(now);
             return true;
         }
         false
@@ -232,6 +235,9 @@ impl State {
                         self.out.push(Action::Log(format!("box on {n} withdrawn")));
                     }
                     self.close_box(SLOTS[i], None);
+                    if SLOTS[i] == self.front {
+                        self.gone_by_itself();
+                    }
                     return;
                 }
                 Some(at) => {
@@ -259,6 +265,7 @@ impl State {
         // Keys held for the screen are released there: what follows is the box's.
         self.release_held(n, self.last_ns);
         if n == self.front {
+            self.unread = true;
             // Phase 9.11 K1 (decision 3, K1d): on F6 the box comes over the frozen copy of the
             // desktop's frame from the dialog's first F6 paint, repainted whole (the next box
             // may be another size), inside the rim.
@@ -297,6 +304,7 @@ impl State {
                 .visible_prompt
                 .is_some_and(|(id, at)| self.prompt_id() == Some(id) && self.last_ns > at)
         {
+            self.missed(code);
             return;
         }
         let n = self.front;

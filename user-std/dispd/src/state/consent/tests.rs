@@ -104,6 +104,7 @@ fn watch_form(s: &mut State) {
     s.take();
     s.sent_state();
     s.review_view().unwrap().arm(5);
+    s.has_been_read();
 }
 #[test]
 fn permission_review_excludes_competing_clients_and_fences_seat_input() {
@@ -114,6 +115,7 @@ fn permission_review_excludes_competing_clients_and_fences_seat_input() {
     s.review_watch(55, watch_request(AUTOMATE), (8, 16))
         .unwrap();
     s.review_view().unwrap().arm(5);
+    s.has_been_read();
     key(&mut s, 0x12, 1);
     key(&mut s, 0x12, 0);
     s.replacement_painted();
@@ -168,6 +170,7 @@ fn permission_review_excludes_competing_clients_and_fences_seat_input() {
     let button = form.buttons[2];
     let dx = (button.x + 8) as i32 - form.x as i32;
     let dy = (button.y + 8) as i32 - form.y as i32;
+    s.has_been_read();
     send(&mut s, 20, input::KEY, 0x12, 1);
     send(&mut s, 21, input::KEY, 0x12, 0);
     send(&mut s, 22, input::REL, 0, dx);
@@ -266,6 +269,116 @@ fn loss_of_seat_or_requester_withdraws_approval() {
         assert!(s.pending_state().unwrap().watch.is_none());
     }
 }
+/// The person closed it, so the next key is for the window.
+#[test]
+fn a_review_closed_by_a_click_costs_no_pause() {
+    let mut s = start();
+    s.review(review(), (9, 18)).unwrap();
+    s.review_view().unwrap().arm(5);
+    s.has_been_read();
+    let c = s.consent.as_mut().unwrap();
+    let cancel = c.buttons[0];
+    (c.x, c.y) = (cancel.x + 1, cancel.y + 1);
+    s.input(&event(input::BUTTON, 1, 1));
+    s.input(&event(input::BUTTON, 1, 0));
+    assert!(!s.reviewing());
+    s.sent_state();
+    key(&mut s, 4, 1);
+    assert!(s.take_input().is_some());
+}
+/// A click closes the review, long after the last key and after a line lost a part. The
+/// person can look at the line only from then on.
+#[test]
+fn the_wait_begins_with_the_click_that_closes_a_review() {
+    const MS: u64 = 1_000_000;
+    let at = |ms: u64, kind, code, value| InputEvent {
+        time_ns: ms * MS,
+        ..event(kind, code, value)
+    };
+    for (lost, after, counts) in [
+        (true, 60, false),
+        (true, 499, false),
+        (true, 500, true),
+        (false, 60, true),
+    ] {
+        let mut s = start();
+        if lost {
+            s.device_closed(true, 1000 * MS);
+        }
+        s.review(review(), (9, 18)).unwrap();
+        s.review_view().unwrap().arm(1100 * MS);
+        let c = s.consent.as_mut().unwrap();
+        let cancel = c.buttons[0];
+        (c.x, c.y) = (cancel.x + 1, cancel.y + 1);
+        s.input(&at(2990, input::BUTTON, 1, 1));
+        s.input(&at(3000, input::BUTTON, 1, 0));
+        assert!(!s.reviewing());
+        s.sent_state();
+        s.input(&at(3000 + after, input::KEY, 4, 1));
+        assert_eq!(s.take_input().is_some(), counts, "{lost} {after}");
+    }
+}
+/// The end of a watch throws away what waits for the compositor. If the person ended it, that
+/// is no surprise. If the one that watches went away, the rest of the line must not run.
+#[test]
+fn a_watch_that_ends_by_itself_while_keys_wait_ends_with_a_pause() {
+    const MS: u64 = 1_000_000;
+    let type_at = |s: &mut State, at: u64, code| {
+        for value in [1, 0] {
+            s.input(&InputEvent {
+                time_ns: at * MS,
+                ..event(input::KEY, code, value)
+            });
+        }
+    };
+    // Whether a key waits, whether the person ends it, and whether Return then counts.
+    for (waits, by_person, counts) in [
+        (true, false, false),
+        (false, false, true),
+        (true, true, true),
+    ] {
+        let mut s = start();
+        watch_form(&mut s);
+        key(&mut s, 0x12, 1);
+        key(&mut s, 0x12, 0);
+        s.pending_state().unwrap();
+        s.sent_state();
+        s.take();
+        type_at(&mut s, 1000, 4);
+        if !waits {
+            s.take_input().unwrap();
+        }
+        if by_person {
+            for (code, value) in [
+                (0xe0, 1),
+                (0xe2, 1),
+                (0x29, 1),
+                (0x29, 0),
+                (0xe2, 0),
+                (0xe0, 0),
+            ] {
+                s.input(&InputEvent {
+                    time_ns: 1001 * MS,
+                    ..event(input::KEY, code, value)
+                });
+            }
+        } else {
+            s.clock(1900 * MS);
+            s.stop_owner(55);
+        }
+        assert!(s.watch().is_none());
+        let told = s
+            .take()
+            .iter()
+            .any(|a| matches!(a, Action::Log(line) if line == "desktop input lost"));
+        assert_eq!(told, waits);
+        s.sent_state();
+        type_at(&mut s, 1901, 0x28);
+        assert_eq!(s.take_input().is_some(), counts);
+        type_at(&mut s, 2401, 5);
+        assert!(s.take_input().is_some());
+    }
+}
 fn review() -> Review<'static> {
     Review {
         token: Token {
@@ -310,6 +423,7 @@ fn open(s: &mut State) {
     s.take();
     s.sent_state();
     s.review_view().unwrap().arm(5);
+    s.has_been_read();
 }
 #[test]
 fn picker_uses_its_own_choices_and_cancels_on_seat_loss() {
@@ -322,6 +436,7 @@ fn picker_uses_its_own_choices_and_cancels_on_seat_loss() {
     };
     s.picker(q, (9, 18)).unwrap();
     s.review_view().unwrap().arm(5);
+    s.has_been_read();
     key(&mut s, 0x15, 1);
     key(&mut s, 0x15, 0);
     assert!(s.reviewing());
@@ -367,6 +482,7 @@ fn review_owns_only_live_f6_and_fresh_presses() {
     key(&mut s, 7, 0);
     assert!(s.reviewing());
     s.review_view().unwrap().arm(5);
+    s.has_been_read();
     key(&mut s, 0x15, 2);
     key(&mut s, 0x15, 1);
     key(&mut s, 0x15, 0);
@@ -613,6 +729,7 @@ fn login_admin_and_lock_exclude_competing_reviews_and_stale_shortcuts() {
     let phase = s.form().unwrap().phase;
     s.login_drawn();
     assert!(s.login_displayed(phase, 12));
+    s.has_been_read();
     press(&mut s, 12, 5);
     compete(&mut s, 13);
     press(&mut s, 14, 5);
@@ -860,6 +977,7 @@ fn closing_the_last_f6_dialog_repaints_the_whole_output() {
             assert_eq!(row_on_top(setting, &s), setting);
             // Esc cancels; Enter answers (an empty password).
             let code = if answer { 0x28 } else { 0x29 };
+            s.has_been_read();
             s.input(&event(input::KEY, code, 1));
             let a = s.take();
             assert!(a.contains(&Action::Clear), "box closed: {a:?}");
@@ -867,5 +985,41 @@ fn closing_the_last_f6_dialog_repaints_the_whole_output() {
             s.input(&event(input::KEY, code, 0));
             s.take();
         }
+    }
+}
+
+/// The button may be on its way down for a window. What counts is when it went down, and
+/// not when it came up. Keys have nothing to do with it.
+#[test]
+fn a_click_answers_a_review_that_was_seen_before_the_button_went_down() {
+    const MS: u64 = 1_000_000;
+    for (down, up, counts) in [
+        (1002, 1003, false),
+        (1499, 1500, false),
+        (1499, 9000, false),
+        (1500, 1501, true),
+    ] {
+        let mut s = start();
+        s.review(review(), (9, 18)).unwrap();
+        let form = s.review_view().unwrap();
+        form.arm(1000 * MS);
+        let (b, from) = (form.buttons[2], form.pointer());
+        let mut send = |at: u64, kind, code, value| {
+            s.input(&InputEvent {
+                time_ns: at * MS,
+                ..event(kind, code, value)
+            })
+        };
+        send(1001, input::REL, 0, (b.x + 8) as i32 - from.0 as i32);
+        send(1001, input::REL, 1, (b.y + 8) as i32 - from.1 as i32);
+        send(down - 1, input::KEY, 4, 1);
+        send(down, input::BUTTON, 1, 1);
+        send(up, input::BUTTON, 1, 0);
+        assert_eq!(!s.reviewing(), counts, "{down} to {up}");
+        let answer = Action::Consent {
+            token: review().token,
+            choice: Choice::Once,
+        };
+        assert_eq!(s.take().contains(&answer), counts);
     }
 }

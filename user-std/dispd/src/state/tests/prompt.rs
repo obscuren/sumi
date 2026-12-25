@@ -76,6 +76,7 @@ fn box_takes_all_keys() {
     s.input(&key(KEY_B, 1));
     s.take();
     assert_eq!(s.prompt(7, &[0; 16], asked("restart the driver i8042")), OK);
+    s.has_been_read();
     let a = s.take();
     assert!(log(&a, "prompt on 1"), "{a:?}");
     assert!(log(&a, "screen 1 mark admin"), "{a:?}");
@@ -125,6 +126,10 @@ fn box_takes_all_keys() {
         "the framebuffer holds the box: no check: {a:?}"
     );
 
+    // What is typed right after the way back may be for the console.
+    chord(&mut s, &[KEY_A, ENTER]);
+    assert!(answers(&s.take()).is_empty());
+    s.has_been_read();
     chord(&mut s, &[ENTER]);
     let a = s.take();
     assert_eq!(answers(&a), [(7, Some(b"aB".to_vec()))]);
@@ -137,8 +142,10 @@ fn box_takes_all_keys() {
     assert!(!a.contains(&Action::Box { screen: 1 }));
     assert_eq!(s.shown_box(1).map(|_| ()), None);
     assert_eq!(s.mark(1), Mark::None);
-    // Keys reach the screen again.
+    // Keys reach the screen again, after a pause: the box dropped a part of a line.
     chord(&mut s, &[KEY_A]);
+    assert!(keys_to(&s.take(), 101).is_empty());
+    chord_at(&mut s, 1_000_000_000, &[KEY_A]);
     assert_eq!(keys_to(&s.take(), 101), [(KEY_A, 1), (KEY_A, 0)]);
 }
 
@@ -157,6 +164,7 @@ fn boxes_queue() {
     assert_eq!(s.shown_box(2).unwrap().action, "one");
     chord(&mut s, &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::F1 + 1]);
     assert!(box_last(&s.take(), 2));
+    s.has_been_read();
     chord(&mut s, &[ESCAPE]);
     let a = s.take();
     assert_eq!(answers(&a), [(1, None)]);
@@ -192,6 +200,7 @@ fn first_log_attachment_preserves_a_pending_zero_ticket_prompt() {
     s.supervise_desktop(true, 0);
     assert!(s.take_start());
     assert_eq!(s.prompt(7, &[0; 16], asked("restart the driver i8042")), OK);
+    s.has_been_read();
     chord(&mut s, &[KEY_A]);
     assert_eq!(s.attach(112, LOG_SCREEN, ticket(LOG_SCREEN)), OK);
     assert_eq!(typed(&s, LOG_SCREEN), Some(1));
@@ -217,6 +226,7 @@ fn recovery_log_does_not_redirect_private_input() {
         s.prompt(7, &ticket(1), asked("restart the driver i8042")),
         OK
     );
+    s.has_been_read();
     chord(&mut s, &[KEY_A]);
     assert_eq!(s.show_recovery_log(1), BUSY);
     assert_eq!(s.front(), 1);
@@ -256,6 +266,7 @@ fn automatic_startup_never_redirects_admin_input() {
         assert_eq!(s.attach(112, LOG_SCREEN, ticket(LOG_SCREEN)), OK);
         // All three events may be in the same drain, before any draw.
         assert_eq!(s.prompt(7, &[0; 16], asked("restart the driver i8042")), OK);
+        s.has_been_read();
         assert_eq!(s.attach(101, 1, ticket(1)), OK);
         assert_eq!(s.front(), LOG_SCREEN);
         s.register_desktop().unwrap();
@@ -318,6 +329,7 @@ fn box_brings_row_back_over_borrow() {
     let mut s = borrowed(true);
     assert!(s.row_hidden());
     assert_eq!(s.prompt(5, &ticket(1), asked("run devctl as root")), OK);
+    s.has_been_read();
     assert!(!s.row_hidden());
     let a = s.take();
     assert!(box_last(&a, 1), "{a:?}");
@@ -364,6 +376,7 @@ fn box_brings_row_back_over_borrow() {
 fn take_back_leaves_box() {
     let mut s = borrowed(true);
     assert_eq!(s.prompt(5, &[0; 16], asked("run devctl as root")), OK);
+    s.has_been_read();
     s.take();
     chord(
         &mut s,
@@ -393,7 +406,7 @@ fn take_back_leaves_box() {
 
 /// Ruling T5-I1: when the asker goes away (`privd` cancels a box whose requester left), the
 /// box comes down at once (`box on N withdrawn`), its screen's own mark comes back, and the
-/// keys typed after it answer nothing: they are the screen's again.
+/// keys typed after it answer nothing: after a pause they are the screen's again.
 #[test]
 fn withdrawn_box_answers_nothing() {
     let mut s = attached(true);
@@ -407,8 +420,13 @@ fn withdrawn_box_answers_nothing() {
     assert!(answers(&a).is_empty(), "{a:?}");
     assert_eq!(s.shown_box(1), None);
     assert_ne!(s.mark(1), Mark::Admin);
+    // The rest of what was typed to the box.
     chord(&mut s, &[KEY_B]);
     chord(&mut s, &[ENTER]);
+    let a = s.take();
+    assert!(answers(&a).is_empty() && keys_to(&a, 101).is_empty());
+    chord_at(&mut s, LATER, &[KEY_B]);
+    chord_at(&mut s, LATER, &[ENTER]);
     let a = s.take();
     assert!(answers(&a).is_empty(), "{a:?}");
     assert_eq!(
@@ -422,6 +440,7 @@ fn withdrawal_does_not_send_password_keys_to_the_revealed_console_or_borrower() 
     for mut s in [attached(true), borrowed(true)] {
         s.require_visible_prompt();
         assert_eq!(s.prompt(7, &[0; 16], asked("test")), OK);
+        s.has_been_read();
         s.take();
         assert!(s.prompt_displayed(7, 1));
         chord(&mut s, &[KEY_A]);
@@ -446,12 +465,9 @@ fn withdrawal_does_not_send_password_keys_to_the_revealed_console_or_borrower() 
         assert!(s.replacement_displayed(9));
         chord(&mut s, &[KEY_B]); // Device timestamps precede the acknowledgement.
         assert!(!s.take().iter().any(input));
-        for value in [1, 0] {
-            s.input(&InputEvent {
-                time_ns: 10,
-                ..key(KEY_B, value)
-            });
-        }
+        chord_at(&mut s, 10, &[KEY_B]);
+        assert!(!s.take().iter().any(input), "no pause yet");
+        chord_at(&mut s, LATER, &[KEY_B]);
         assert!(s.take().iter().any(input));
     }
 }
@@ -461,6 +477,7 @@ fn display_loss_cancels_console_password_including_partial_text() {
     let mut s = attached(true);
     s.require_visible_prompt();
     assert_eq!(s.prompt(7, &[0; 16], asked("test")), OK);
+    s.has_been_read();
     s.take();
     assert!(s.prompt_displayed(7, 1));
     chord(&mut s, &[KEY_A]);
@@ -477,6 +494,7 @@ fn replacing_a_console_cancels_the_old_boxes_and_fences_password_input() {
     s.require_visible_prompt();
     for id in [7, 8] {
         assert_eq!(s.prompt(id, &[0; 16], asked("test")), OK);
+        s.has_been_read();
     }
     s.take();
     assert!(s.prompt_displayed(7, 1));
@@ -494,17 +512,17 @@ fn replacing_a_console_cancels_the_old_boxes_and_fences_password_input() {
     s.replacement_displayed(9);
     chord(&mut s, &[KEY_B]);
     assert!(keys_to(&s.take(), 201).is_empty());
-    s.input(&InputEvent {
-        time_ns: 10,
-        ..key(KEY_B, 1)
-    });
-    assert_eq!(keys_to(&s.take(), 201), vec![(KEY_B, 1)]);
+    chord_at(&mut s, 10, &[KEY_B]);
+    assert!(keys_to(&s.take(), 201).is_empty(), "no pause yet");
+    chord_at(&mut s, LATER, &[KEY_B]);
+    assert_eq!(keys_to(&s.take(), 201), vec![(KEY_B, 1), (KEY_B, 0)]);
 }
 
 #[test]
 fn admin_box_rejects_shortcuts_without_releasing_the_next_key() {
     let mut s = attached(true);
     assert_eq!(s.prompt(7, &[0; 16], asked("list processes")), OK);
+    s.has_been_read();
     chord(&mut s, &[KEY_A]);
     s.take();
     for modifier in [usage::LEFT_SUPER, usage::LEFT_CTRL, usage::LEFT_ALT] {
@@ -545,6 +563,7 @@ fn f6_box_over_the_last_frame_takes_keys_only() {
     s.take();
     assert!(!s.rimmed() && !s.desktop_dialog());
     assert_eq!(s.prompt(7, &[0; 16], asked("restart the driver i8042")), OK);
+    s.has_been_read();
     let a = s.take();
     let clear = a
         .iter()
@@ -594,6 +613,7 @@ fn f6_box_over_the_last_frame_takes_keys_only() {
     assert!(a.contains(&Action::Clear) && box_last(&a, 6), "{a:?}");
     assert!(s.rimmed() && s.desktop_dialog());
     s.input(&key(ESCAPE, 0));
+    s.has_been_read();
     s.input(&key(ESCAPE, 1));
     assert_eq!(answers(&s.take()), [(8, None)]);
     assert!(!s.rimmed() && !s.desktop_dialog());

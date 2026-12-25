@@ -41,13 +41,24 @@ fn key(code: u16, value: i32) -> InputEvent {
 
 /// Presses `codes` in order, then releases them in reverse.
 fn chord(s: &mut State, codes: &[u16]) {
+    chord_at(s, 7, codes)
+}
+fn chord_at(s: &mut State, time_ns: u64, codes: &[u16]) {
     for &c in codes {
-        s.input(&key(c, 1));
+        s.input(&InputEvent {
+            time_ns,
+            ..key(c, 1)
+        });
     }
     for &c in codes.iter().rev() {
-        s.input(&key(c, 0));
+        s.input(&InputEvent {
+            time_ns,
+            ..key(c, 0)
+        });
     }
 }
+/// Long after everything else, so there was a pause.
+const LATER: u64 = 10_000_000_000;
 
 /// The key events (code, value) sent to `conn` in `actions`.
 fn keys_to(actions: &[Action], conn: u64) -> Vec<(u16, i32)> {
@@ -546,6 +557,7 @@ mod borrow;
 mod login;
 mod power;
 mod prompt;
+mod waiting;
 
 #[test]
 fn first_f6_requests_once_and_never_steals_a_console_on_restart() {
@@ -759,8 +771,12 @@ fn trusted_prompt_and_loss_reset_the_seat() {
     assert!(s.pending_state().unwrap().enabled);
     let epoch = s.pending_state().unwrap().epoch;
     s.sent_state();
-    for _ in 0..=MAX_INPUTS {
-        s.input(&key(4, 1));
+    s.input(&key(4, 0));
+    for _ in 0..=crate::room::ROOM {
+        s.input(&InputEvent {
+            time_ns: LATER,
+            ..key(4, 1)
+        });
     }
     assert!(s.pending_state().unwrap().epoch > epoch);
     s.device_lost();
@@ -1005,7 +1021,7 @@ fn two_busy_images_survive_a_blocked_release_and_a_switch() {
 #[test]
 fn blocked_seat_preserves_state_and_exactly_one_outcome() {
     use crate::seat::Presentation;
-    use sumi_proto::window::{SeatShown, SeatState};
+    use sumi_proto::window::{SeatInput, SeatShown, SeatState};
     let mut s = attached(false);
     s.register_desktop().unwrap();
     s.switch(6, 0);
@@ -1042,7 +1058,8 @@ fn blocked_seat_preserves_state_and_exactly_one_outcome() {
         copy.flush(&mut s, &mut buf, |_| Err("full"), || "bad")
             .is_err()
     );
-    assert!(s.pending_state().unwrap().epoch > epoch);
+    // A full channel is no loss: the press waits, and its release goes with it.
+    assert!(s.pending_state().is_none());
     s.input(&key(4, 0));
     copy.flush(
         &mut s,
@@ -1055,7 +1072,8 @@ fn blocked_seat_preserves_state_and_exactly_one_outcome() {
     )
     .unwrap();
     assert_eq!(messages.len(), 3);
-    assert!(SeatState::decode(&messages[2]).is_ok());
+    let input = SeatInput::decode(&messages[2]).unwrap();
+    assert_eq!((input.epoch, input.input.events.len()), (epoch, 2));
     s.retire_desktop();
     assert_eq!(s.front(), 1);
 }
@@ -1089,14 +1107,14 @@ fn disconnected_controls_need_a_break_even_with_a_new_decoder() {
     s.input(&key(usage::LEFT_SUPER, 0));
     s.input(&key(4, 0));
     assert!(s.take().is_empty());
-    chord(&mut s, &[4]);
+    chord_at(&mut s, LATER, &[4]);
     assert_eq!(keys_to(&s.take(), 101), [(4, 1), (4, 0)]);
 }
 
 #[test]
-fn blocked_button_release_resets_before_motion_and_drops_orphan_repeats() {
+fn a_blocked_button_release_waits_and_goes_before_the_motion() {
     use crate::seat::Presentation;
-    use sumi_proto::window::{SeatInput, SeatState};
+    use sumi_proto::window::SeatInput;
     let mut s = attached(false);
     s.register_desktop().unwrap();
     s.switch(6, 0);
@@ -1107,19 +1125,16 @@ fn blocked_button_release_resets_before_motion_and_drops_orphan_repeats() {
     s.input(&key(usage::LEFT_SUPER, 1));
     let before = s.take_input().unwrap().epoch;
     s.input(&mouse(0));
-    assert!(
-        p.flush(&mut s, &mut buf, |_| Err("blocked"), || "bad")
-            .is_err()
-    );
-    let reset = s.pending_state().unwrap();
-    assert!(reset.epoch > before);
-    assert!(
-        p.flush(&mut s, &mut buf, |_| Err("blocked"), || "bad")
-            .is_err()
-    );
-    assert_eq!(s.pending_state(), Some(reset.clone()));
+    for _ in 0..2 {
+        assert!(
+            p.flush(&mut s, &mut buf, |_| Err("blocked"), || "bad")
+                .is_err()
+        );
+        assert!(s.pending_state().is_none());
+    }
     s.input(&key(usage::LEFT_SUPER, 2));
     s.input(&key(usage::LEFT_SUPER, 0));
+    // It is up already.
     s.input(&mouse(0));
     s.input(&InputEvent {
         kind: input::REL,
@@ -1138,13 +1153,24 @@ fn blocked_button_release_resets_before_motion_and_drops_orphan_repeats() {
         || "bad",
     )
     .unwrap();
-    assert_eq!(sent.len(), 2);
-    assert_eq!(SeatState::decode(&sent[0]).unwrap(), reset);
-    let input = SeatInput::decode(&sent[1]).unwrap();
-    assert_eq!(input.epoch, reset.epoch);
-    assert_eq!(input.input.events.len(), 1);
-    assert_eq!(input.input.events[0].kind, input::REL);
-    assert_eq!(input.input.events[0].mods, 0);
+    assert_eq!(sent.len(), 1);
+    let input = SeatInput::decode(&sent[0]).unwrap();
+    assert_eq!(input.epoch, before);
+    let events: Vec<_> = input
+        .input
+        .events
+        .iter()
+        .map(|e| (e.kind, e.code, e.value, e.mods))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (input::BUTTON, 1, 0, mods::SUPER),
+            (input::KEY, usage::LEFT_SUPER, 2, mods::SUPER),
+            (input::KEY, usage::LEFT_SUPER, 0, 0),
+            (input::REL, 0, 1, 0),
+        ]
+    );
 }
 
 #[test]
@@ -1162,9 +1188,11 @@ fn in_band_reset_cannot_invoke_a_shortcut_or_confirm_a_prompt() {
         action: "check".into(),
     };
     assert_eq!(s.prompt(7, &[0; 16], asked), OK);
-    chord(&mut s, &[4]);
+    s.has_been_read();
+    chord_at(&mut s, LATER, &[4]);
     s.take();
     s.reset_reader(false);
+    s.has_been_read();
     for code in [usage::BACKSPACE, usage::ENTER, 4] {
         s.input(&key(code, 2));
         s.input(&key(code, 0));

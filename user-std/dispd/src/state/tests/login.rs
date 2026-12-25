@@ -320,6 +320,7 @@ fn login_completion_does_not_consume_newer_input_or_queued_typing() {
     let phase = s.form().unwrap().phase;
     s.login_drawn();
     assert!(s.login_displayed(phase, 5));
+    s.has_been_read();
     s.input(&InputEvent {
         time_ns: 4,
         ..key(4, 1)
@@ -358,6 +359,7 @@ fn display_loss_locks_an_authenticated_session_before_reconnect() {
         action: "list processes".into(),
     };
     assert_eq!(s.prompt(9, &[101; 16], prompt), OK);
+    s.has_been_read();
     type_in(&mut s, &[4]);
     assert_eq!(s.shown_box(6).unwrap().typed, 1);
     s.output_lost();
@@ -483,6 +485,7 @@ fn server_transitions_cancel_private_forms_before_reset() {
                     action: "list processes".into(),
                 };
                 assert_eq!(s.prompt(9, &[101; 16], ask), OK);
+                s.has_been_read();
                 type_in(&mut s, &[4]);
                 assert_eq!(s.shown_box(6).unwrap().typed, 1);
                 Action::Answer {
@@ -579,14 +582,108 @@ fn reader_loss_cannot_forward_typing_through_a_visible_logout_or_link_form() {
             assert!(s.replacement_displayed(9));
             chord(&mut s, &[KEY_A]);
             assert!(s.take_input().is_none());
-            for value in [1, 0] {
-                s.input(&InputEvent {
-                    time_ns: 10,
-                    ..key(KEY_A, value)
-                });
-            }
+            chord_at(&mut s, 10, &[KEY_A]);
+            assert!(s.take_input().is_none(), "no pause yet");
+            chord_at(&mut s, LATER, &[KEY_A]);
             assert_eq!(s.take_input().unwrap().input.events.len(), 2);
         }
+    }
+}
+
+/// Signs in as `a`, and opens the form of the own key `code` at `at`.
+fn form(at: u64, code: u16) -> State {
+    let mut s = login();
+    s.login_painted();
+    type_in(&mut s, &[4, usage::ENTER, 5, usage::ENTER]);
+    s.login_message(&mut [0; CAP]).unwrap().unwrap();
+    assert!(accept(&mut s, 1, "a"));
+    chord_at(&mut s, at, &[usage::LEFT_CTRL, usage::LEFT_ALT, code]);
+    s.login_painted();
+    assert!(s.protected());
+    s
+}
+/// The presses that go to the desktop.
+fn heard(s: &mut State) -> Vec<u16> {
+    s.sent_state();
+    let events = s.take_input().map_or(vec![], |i| i.input.events);
+    let presses = events
+        .iter()
+        .filter(|e| e.kind == input::KEY && e.value == 1);
+    presses.map(|e| e.code).collect()
+}
+
+/// The form that asks about the logout goes: refused by a program, called off by Escape, or
+/// closed by Escape. Only the first is not the person's.
+#[test]
+fn a_logout_that_is_refused_ends_with_a_pause() {
+    const MS: u64 = 1_000_000;
+    for (called_off, typed_on) in [(false, false), (true, false), (true, true)] {
+        let mut s = form(1000 * MS, 0x14);
+        chord_at(&mut s, 1001 * MS, &[usage::ENTER]);
+        s.login_message(&mut [0; CAP]).unwrap().unwrap();
+        assert!(s.login_reply(Message::signal(Kind::Waiting, 2)).unwrap());
+        s.login_painted();
+        if called_off {
+            chord_at(&mut s, 1500 * MS, &[usage::ESCAPE]);
+            assert_eq!(s.form().unwrap().phase, Phase::Ending);
+            s.login_message(&mut [0; CAP]).unwrap().unwrap();
+        }
+        if typed_on {
+            // Before the answer, so it goes nowhere and the line has a gap.
+            chord_at(&mut s, 1501 * MS, &[4]);
+        }
+        s.clock(1900 * MS);
+        assert!(s.login_reply(Message::signal(Kind::Refused, 2)).unwrap());
+        assert!(!s.protected());
+        s.sent_state();
+        chord_at(&mut s, 1901 * MS, &[5]);
+        let counts = called_off && !typed_on;
+        assert_eq!(heard(&mut s), if counts { vec![5] } else { vec![] });
+        chord_at(&mut s, 2401 * MS, &[6]);
+        assert_eq!(heard(&mut s), [6]);
+    }
+}
+
+/// The form for a link runs out of time, or the person closes it.
+#[test]
+fn a_link_form_that_runs_out_ends_with_a_pause() {
+    const MS: u64 = 1_000_000;
+    for by_person in [false, true] {
+        let mut s = form(1000 * MS, 0x0a);
+        if by_person {
+            chord_at(&mut s, 1500 * MS, &[usage::ESCAPE]);
+        } else {
+            let at = s.login_deadline().unwrap();
+            s.clock(at);
+            s.poll_login(at);
+        }
+        assert!(!s.protected());
+        s.sent_state();
+        let at = if by_person { 1500 * MS } else { 61_000 * MS };
+        chord_at(&mut s, at + MS, &[5]);
+        assert_eq!(heard(&mut s).len(), usize::from(by_person));
+        chord_at(&mut s, at + 501 * MS, &[6]);
+        assert_eq!(heard(&mut s), [6]);
+    }
+}
+
+/// The desktop opens at the answer. A person who does not wait for it types into the form,
+/// where the keys go nowhere.
+#[test]
+fn a_line_begun_before_the_login_is_accepted_does_not_run() {
+    const MS: u64 = 1_000_000;
+    for early in [false, true] {
+        let mut s = login();
+        s.login_painted();
+        type_in(&mut s, &[4, usage::ENTER, 5, usage::ENTER]);
+        s.login_message(&mut [0; CAP]).unwrap().unwrap();
+        if early {
+            chord_at(&mut s, 1000 * MS, &[21]);
+        }
+        assert!(accept(&mut s, 1, "a"));
+        s.sent_state();
+        chord_at(&mut s, 1001 * MS, &[16]);
+        assert_eq!(heard(&mut s).len(), usize::from(!early));
     }
 }
 

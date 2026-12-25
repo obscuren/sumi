@@ -289,6 +289,10 @@ impl Consent {
     pub fn pointer(&self) -> (u32, u32) {
         (self.x, self.y)
     }
+    /// Since when it can be seen.
+    pub(super) fn since(&self) -> Option<u64> {
+        self.armed
+    }
     pub fn needs_arm(&self) -> bool {
         self.armed.is_none()
     }
@@ -364,6 +368,7 @@ impl State {
             return Err(BUSY);
         }
         self.consent = Some(form.ok_or(UNSUPPORTED)?);
+        self.unread = true;
         self.reset_desktop();
         self.out.push(Action::Clear);
         self.out.push(Action::Row);
@@ -406,7 +411,15 @@ impl State {
         self.cancel_review();
         self.out.retain(|a| !matches!(a, Action::Consent { .. }));
     }
+    /// The review ends, and not by a key or a click for it.
     pub fn cancel_review(&mut self) {
+        if self.reviewing() {
+            self.drop_review();
+            self.gone_by_itself();
+        }
+    }
+    /// The review ends as something else takes its place.
+    pub(super) fn drop_review(&mut self) {
         self.end_review(Choice::Cancel)
     }
     pub(super) fn review_key(&mut self, e: &InputEvent) {
@@ -414,8 +427,11 @@ impl State {
             .consent
             .as_ref()
             .is_some_and(|c| c.armed.is_some_and(|t| e.time_ns > t))
-            || self.mods.bits() != 0
         {
+            self.missed(e.code);
+            return;
+        }
+        if self.mods.bits() != 0 {
             return;
         }
         if let Some((_, choice, _)) = self
@@ -430,6 +446,7 @@ impl State {
         }
     }
     pub(super) fn review_pointer(&mut self, e: &InputEvent) {
+        let feels = self.box_feels(e.time_ns);
         let Some(c) = self.consent.as_mut() else {
             return;
         };
@@ -447,7 +464,7 @@ impl State {
                     moved(c.y, self.config.height).clamp(c.frame.y + 7, c.frame.y + c.frame.h - 8);
                 c.dirty = true
             }
-            (input::BUTTON, 1, 1) => c.pressed = c.hit(),
+            (input::BUTTON, 1, 1) => c.pressed = c.hit().filter(|_| feels),
             (input::BUTTON, 1, 0) => {
                 if let Some(choice) = c.pressed.take()
                     && c.hit() == Some(choice)
