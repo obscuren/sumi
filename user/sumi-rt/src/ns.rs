@@ -369,6 +369,21 @@ pub fn names_in(view: Handle, dir: &str, deadline_ns: u64) -> Result<Vec<String>
 /// ends in `TimedOut` rather than a hang.
 pub fn read_dir(dir: Handle, deadline_ns: u64) -> Result<Vec<(String, u32)>, Status> {
     let mut entries = Vec::new();
+    each_entry(dir, deadline_ns, &mut |name, kind| {
+        entries.push((String::from(name), kind));
+        true
+    })?;
+    Ok(entries)
+}
+
+/// The same as [`read_dir`], but told one by one to `each` and not kept, for a directory that can
+/// have very many entries. When `each` says `false`, no further page is asked for, and that is no
+/// error.
+pub fn each_entry(
+    dir: Handle,
+    deadline_ns: u64,
+    each: &mut dyn FnMut(&str, u32) -> bool,
+) -> Result<(), Status> {
     let mut cursor = 0;
     let mut reply = vec![0u8; HEADER_LEN + 10 + dir::READ_DIR_MAX];
     let mut reply_handles = [Handle(0); MSG_MAX_HANDLES];
@@ -391,9 +406,8 @@ pub fn read_dir(dir: Handle, deadline_ns: u64) -> Result<Vec<(String, u32)>, Sta
             return Err(header.status);
         }
         let page = ReadDirReply::decode(bytes)?;
-        entries.extend(page.entries.iter().map(|e| (String::from(e.name), e.kind)));
-        if page.next_cursor == 0 {
-            return Ok(entries);
+        if !page.entries.iter().all(|e| each(e.name, e.kind)) || page.next_cursor == 0 {
+            return Ok(());
         }
         if page.entries.is_empty() {
             // No progress: it would never end.

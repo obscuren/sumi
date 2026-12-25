@@ -5,7 +5,10 @@
 mod read;
 
 use crate::name::letters;
+#[cfg(target_os = "sumi")]
+pub(crate) use read::Connection;
 pub use read::read;
+pub(crate) use read::{look, trouble};
 use std::{
     cmp::Ordering,
     sync::atomic::{self, AtomicU64},
@@ -72,8 +75,22 @@ pub enum Trouble {
     NotAllowed,
     /// It is not there, or no longer. Also a folder with a file in its place.
     Gone,
-    /// No answer in time, or none that says more: the service ended, or its disk has an error.
+    /// No answer in time, or none that says more: the service ended. If something was to be changed,
+    /// nobody knows whether it was.
     NotAnswered,
+    /// The disk has an error, or what is on it is damaged. Something else on it can still be good. If
+    /// something was to be changed, nobody knows whether it was.
+    Damaged,
+    /// Something has this name, or is in the folder that is to go.
+    Exists,
+    /// The disk has no room, or this user's share of it is used up.
+    Full,
+    /// The two places are on different volumes, so that one step cannot do it.
+    OtherVolume,
+    /// This service cannot do it, or not to this kind of thing.
+    NotPossible,
+    /// The person stopped it.
+    Cancelled,
 }
 
 /// Something about the folder that is so now.

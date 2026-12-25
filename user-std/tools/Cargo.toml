@@ -338,6 +338,8 @@ regex = { version = "1", default-features = false, features = ["std", "unicode-p
 # `passwd` reads passwords as `logind` does.
 [target.'cfg(target_os = "sumi")'.dependencies]
 rescue = { path = "../rescue" }
+# `cp`: a copy that shares its blocks, as Files makes it.
+sumi-files = { path = "../sumi-files" }
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 
 # `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`

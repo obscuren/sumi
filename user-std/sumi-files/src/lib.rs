@@ -6,6 +6,7 @@
 //!
 //! Names and paths are private: nothing in this crate logs them.
 
+#[cfg(any(test, target_os = "sumi"))]
 pub mod clone;
 pub mod disk;
 pub mod list;

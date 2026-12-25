@@ -2,16 +2,16 @@
 //!
 //! Not with `std::fs`: that has no numbers of files, and waits for an answer without an end.
 use super::{
-    Folder, Kind, Meta, Trouble,
+    Folder, Kind, Meta, Trouble, status,
     turns::{ANSWER_NS, Failed, Turns},
 };
 use crate::{list::Identity, place::Place};
-use sumi_proto::{
-    ACCESS_DENIED, NOT_DIR, NOT_FOUND, Status, UNSUPPORTED, dir, file::StatReply, from_error, kind,
-};
+use sumi_proto::{Status, UNSUPPORTED, dir, file::StatReply, from_error, kind};
 use sumi_rt::{Error, Handle, clock_get, deadline_after, file, handle_close, ns};
 
-struct Connection(Handle);
+const INVALID: Status = from_error(Error::Invalid);
+
+pub(crate) struct Connection(pub Handle);
 
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -26,11 +26,11 @@ pub struct Open {
     turns: Turns,
 }
 
-fn trouble(status: Status) -> Trouble {
+pub(crate) fn trouble(status: Status) -> Trouble {
     match status {
-        ACCESS_DENIED => Trouble::NotAllowed,
-        NOT_FOUND | NOT_DIR => Trouble::Gone,
-        _ => Trouble::NotAnswered,
+        // The kernel's word for it, which only a guest has.
+        INVALID => Trouble::NotPossible,
+        status => status::trouble(status),
     }
 }
 

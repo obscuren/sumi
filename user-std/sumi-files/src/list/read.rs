@@ -4,12 +4,18 @@ mod host;
 #[cfg(target_os = "sumi")]
 mod service;
 #[cfg(any(test, target_os = "sumi"))]
+mod status;
+#[cfg(any(test, target_os = "sumi"))]
 mod turns;
 
 #[cfg(not(target_os = "sumi"))]
 use host::Open;
+#[cfg(not(target_os = "sumi"))]
+pub(crate) use host::trouble;
 #[cfg(target_os = "sumi")]
 use service::Open;
+#[cfg(target_os = "sumi")]
+pub(crate) use service::{Connection, trouble};
 
 use super::{Change, Kind, Meta, Trouble};
 use crate::{name::letters, place::Place};
@@ -44,6 +50,13 @@ pub fn read(
         return Ok(());
     }
     from(&mut Open::new(place)?, first, stop, tell)
+}
+
+/// What is at `place` now.
+pub(crate) fn look(place: &Place) -> Result<(Kind, Meta), Trouble> {
+    // The root is looked up in itself, without a name.
+    let folder = place.parent().unwrap_or_else(Place::root);
+    Open::new(&folder)?.look(place.name().unwrap_or_default())
 }
 
 fn from(

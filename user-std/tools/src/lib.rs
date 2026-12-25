@@ -34,7 +34,7 @@ use std::process::ExitCode;
 /// Every tool's command line (`sumi_args::Spec`), also read by xtask for the completion files.
 pub mod specs;
 pub mod power;
-#[cfg(any(test, target_os = "sumi"))]
+#[cfg(target_os = "sumi")]
 mod cloning;
 
 pub mod platform;

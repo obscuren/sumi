@@ -16,8 +16,16 @@ impl Open {
     }
 }
 
-fn trouble(e: io::Error) -> Trouble {
+/// An error of the disk, for which `std` has no name.
+const EIO: i32 = 5;
+
+pub(crate) fn trouble(e: io::Error) -> Trouble {
     match e.kind() {
+        _ if e.raw_os_error() == Some(EIO) => Trouble::Damaged,
+        io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty => Trouble::Exists,
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Trouble::Full,
+        io::ErrorKind::CrossesDevices => Trouble::OtherVolume,
+        io::ErrorKind::IsADirectory | io::ErrorKind::Unsupported => Trouble::NotPossible,
         io::ErrorKind::PermissionDenied => Trouble::NotAllowed,
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Trouble::Gone,
         _ => Trouble::NotAnswered,

@@ -2,6 +2,7 @@ use super::*;
 use crate::list::{Identity, Listing};
 use std::{
     cell::{Cell, RefCell},
+    io,
     rc::Rc,
 };
 
@@ -321,4 +322,12 @@ fn a_real_folder_says_why_it_is_not_read() {
     let closed = at("sub");
     fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(closed, Trouble::NotAllowed);
+}
+
+#[test]
+fn an_error_of_the_macs_disk_is_told_as_one() {
+    let error = |number| trouble(io::Error::from_raw_os_error(number));
+    // EIO, and ETIMEDOUT.
+    assert_eq!(error(5), Trouble::Damaged);
+    assert_eq!(error(60), Trouble::NotAnswered);
 }
