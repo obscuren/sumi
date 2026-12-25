@@ -16,6 +16,7 @@ sources:
   - frameworks/ai/src/
   - crates/sumi-config/src/session_view.rs
   - user-std/appd/src/terminal.rs
+  - user-std/kokoro/src/
 ---
 
 # Ask a language model
@@ -214,7 +215,39 @@ and changes no file.
 All messages are in [the reference of
 `ask`](../../reference/assistant/ask-command.md#messages).
 
+## The window of Kokoro
+
+**You cannot use it yet.** Kokoro will have a window on the desktop too. It is built, but no Sumi that you
+can start has it, and it cannot see your windows or ask a model there yet. This section says how it works
+so far. Until it comes, use `ask`.
+
+You type your question in the field at the bottom, and press **Enter** or **Ask**. Nothing is sent before
+that. Above the field stands what you should look at first:
+
+- **Where the question goes**, such as `to mac on another computer (My Mac)`.
+- **What goes along**, as labels, such as `Print Shop – Orders, 2 selected ×`. Press a label to take it
+  away. **Show** opens the whole text that goes along.
+- **Sometimes a notice**, such as "The window has changed."
+
+**Stop** or **Escape** ends an answer. If none had come yet, your words are in the field again. If you have
+typed something new there by then, your question stays in the conversation instead. What was already sent
+cannot be taken back.
+
+**If your question does not go:**
+
+| You see | What to do |
+| --- | --- |
+| "Press Enter again to ask." | Nothing was sent. Read the notice, the labels and where the question goes. Something may have changed since you looked, or Kokoro was not sure that your **Enter** was meant for the question. If all is right, press **Enter** once more. |
+| The same, and another **Enter** does nothing | You were quicker than half a second. Read the notice, and press again. |
+| "Make the window larger to ask." | The window has no room to show what you should see before you ask. Make it larger. Your words stay in the field. |
+| **Ask** does nothing, and the window says nothing about it | **Ask** has only just come back, after an answer or because the window has room again. It waits half a second, as your click could still be for **Stop**. Click once more. |
+| **Enter** or **Ask** does nothing just when something in the window changes | It counts only once you can see the change. Look at it, and press again. |
+| "3 things go along." instead of all labels | They have no room. Scroll in them to see each one. You can ask all the same. |
+
 ## What was tried
+
+The window of Kokoro has run in tests on the computer of its developers only, and never in Sumi. All that
+follows is about `ask`.
 
 On 24 December 2026 `ask` ran in Fude in Sumi, on x86 and on aarch64, both in QEMU. It
 asked a test server with set answers: whole and broken answers, a piped text, **Ctrl+C**,

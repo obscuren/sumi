@@ -17,7 +17,7 @@ const SELECTION_CHANGED: &str = "The selection has changed.";
 const OTHERS_CHANGED: &str = "The other windows have changed.";
 
 /// Tells a window from every other: its generation and its number.
-pub(crate) type Identity = (u64, u64);
+pub type Identity = (u64, u64);
 
 pub(crate) fn identity(row: &WindowRow) -> Identity {
     (row.generation, row.window)
@@ -35,9 +35,9 @@ pub enum Goes {
     Nothing,
 }
 
-/// One of the labels.
-#[derive(Clone, Copy)]
-pub(crate) enum Part {
+/// What one of the labels stands for. Two looks give the same window the same one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Part {
     /// A window that goes in full.
     Window(Identity),
     /// The names of all others.
@@ -259,7 +259,7 @@ pub(crate) struct Shown {
     pub context: Context,
     pub labels: Vec<String>,
     /// What each label stands for.
-    parts: Vec<Part>,
+    pub parts: Vec<Part>,
     /// What the person has to know about it.
     pub remarks: Vec<String>,
     /// The model and its place.

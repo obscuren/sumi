@@ -4,7 +4,7 @@ See [ARM platform invariants](arm64.md#platform-invariants) for the correspondin
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of 24 December 2026** · Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`). The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
+**As of 24 December 2026** · Assistant round 2, Kokoro's window (AI6 in section 19): host tests only; it is in no image, and no guest has run it. Assistant round 1, language models (AI1 to AI5 in section 19, with changes to D7j, NET14 and K-R6): its host tests pass, and its steps in the `fude-net`, `graphical` and login boots passed on x86 and aarch64 on 24 December 2026 (`e751a628`). The change after them, with which `llmd` refuses a changed place and tells why a model cannot be used, passed its own steps in the `fude-net` boot on both, that day too (`f0c657ee`). In a trial that day `ask` got answers from a real model on the Mac, on both. No real server on the internet was asked. Phase 12 part B, TLS: whom programs trust (NET12, NET13), who has the certificates (NET14, N2, F1), ring (T11) and TCP on `lo` (NET6). Its host tests pass, and its steps in the login and `fude-net` boots passed on x86 and aarch64 on 23 December 2026; no real website was contacted. The change to TCP on `lo` and `write_vectored` on a `TcpStream` were in those runs too. Phase 12 part A, the kernel's wall clock (X11, with changes to B3, B14, N10, A8, D7j, K-C1, K-R3, K-R4 and NET7): its host tests, its kernel tests and its steps in the boots passed on both architectures that day too (X11 says what has no check). Before that: phase 11 networking, milestones 1 to 5 (the owner's check against the internet is still open). Milestone 5: Rust's `std::net` over `netd` (T2, NET4), sockets that several threads share (NET6), the kernel's `stream_peek` (C6, L7, M7), and `nc` and `fetch` moved onto `std::net`. Its guest checks (`stdnet` in the login boot) and the kernel tests passed on x86 and aarch64 (`4ad9f760`), and again with KuraFS Stage 7 merged in (`aaa8a993`). Milestone 4 was merged into main that day: the tools `net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`, rulings R2, R3, R5, R7 and R8 (NET5, NET8, NET10, D7j), Fude's `only net` (N2), the network card of the aarch64 machine (V5) and `netd` finding next hops itself (NET11). Its guest checks passed on x86 and on aarch64 with the card, before its fix wave and before NET11, and again on both with the milestone's final code (`9c132226`, 22 December 2026); each entry's status says what it covers. Milestones 1 to 3 (the `virtio-net` driver, `netd` and `dnsd`, §18, with the kernel's one-way streams, `stream_info` and `handle_info`, C6, C7, H9; NET9 for `dnsd`), with milestone 2's fix wave (Task 11) and milestone 3's (Task 10), and rulings R1, R4, R6 and R9. The guest checks of milestones 2 and 3 (`netcheck` and `dnscheck` in the login boot) passed; milestone 3's ran before its fix wave, whose program changes ran in no guest boot of milestone 3, by the owner's choice, and first ran in milestone 4's (NET9 says which paths have not). Networking has a documentation subsystem (`docs/subsystems/networking/`). Main's stabilisation S1–S3 and its KuraFS recovery documentation were merged in before milestone 3 closed. Before that: Kura Stage 6 merged into main (6F–6M; what it left is the Stage 6 plan's "Moved to Stage 7"; no guest suite ran on the merged tree, by the owner's choice), on top of Kura Stage 5 and shutdown. The local `run` profile starts graphical login. `run --console` and the normal boot checks use the console profile. Both use a single early boot module and a sealed `sys` volume. The desktop has a separate [release review](desktop-release.md).
 
 **Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. The three host failures recorded on `cecb03fc` were `sumi-config`'s `consoles_fit_the_memory` and `desktop_is_optional_and_only_windowd_keeps_registration` (the K2 panel quota and scripted desktop floor), and xtask's `no_uid_gates` (N10; KuraFS stored record ownership). The housekeeping changes passed these checks and both standard per-architecture suites ([23 December evidence](engineering/networking/guest-network-checks.md#housekeeping-23-december-2026)). `cargo xtask test --all-arch` runs both targets and the additional architecture checks. `cargo xtask test --boots` runs the boots without the host tests. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
@@ -1351,10 +1351,11 @@ What is around a private part still shows signs of it. These are known:
   length of a scroll area around it is published and includes it, so about
   how many lines it has can be worked out.
 - The scrolling. Every scroll area around it moves to show what gets the
-  focus or is typed in it. In a list or a table that is the row that keys
-  go on from, also when an arrow key moves on. The position of the area
-  and the places of the elements around are published. This holds for a
-  password field too.
+  focus or is typed in it. When the window or its letters get another size, it
+  also moves to keep in view what has the focus, if all of that was in view or it
+  filled the view. In a list or a table that is the row that keys go on from, also when an arrow key
+  moves on. The position of the area and the places of the elements around are
+  published. This holds for a password field too.
 - The focus. If it was on an element that is told and is now on none, it
   is probably in a private part.
 - Shared state. An element outside that shares its state with a private
@@ -1365,9 +1366,9 @@ What is around a private part still shows signs of it. These are known:
   when a later copy or paste of that kind goes through, and that raises the
   revision, so a reader learns that this one worked. Nothing of the text is told.
   Its place is told too, and that tells of what has the focus, also in a private
-  part, or of a dialog or a menu. At the top edge it says that one of these is near
-  the bottom edge. If it is only as high as its first sentence, they are near both
-  edges. If there is no place for the strip any more, such as when Tab moves the
+  part, of a dialog or a menu, or of what a press waits for (D7l). At the top edge it
+  says that one of these is near the bottom edge. If it is only as high as its first
+  sentence, they are near both edges. If there is no place for the strip any more, such as when Tab moves the
   focus to an element that reaches both edges, it is not told, and that raises the
   revision too. No key takes it away as such.
 
@@ -1698,6 +1699,22 @@ not on screen yet. That can take long if there is no memory for the
 picture. One exception: a press in a batch that had to wait for the clipboard
 (D7s) is for the element that was at the point, or the row that was on screen,
 when the batch came, or for nothing if that is gone.
+An app can ask for more with an element where a press sends or deletes what the
+window shows. This goes for Return, Space and a click on that element. All other
+keys and text go on. With a version (`only_as_shown`) the press counts only if
+the picture on the screen had the element with the version that it has when the
+press is handled. A click needs the same version up to the release. With
+`only_with_in_view` all that the app names has to be whole in view in that
+picture, for a click at the release too. With `only_after_seeing` one element
+that the app names must have been on the screen for some time with the version that
+it has now. A part of it in view is enough for that. That time runs from when Kami
+hears that the picture is on the screen to the time of the press that the desktop
+gives. After a dropped picture
+only what it and the one before share counts as seen. Not covered are
+`on_point`, a row of a list or a table, and a command by a shortcut or a menu, nor
+what another window or the edge of the screen hides. If the focus comes to an element and
+the person has not put it there, Kami tells the app (`on_unasked_focus`), before the next
+key has its turn. What the app does with that is its own business.
 The window can change between that press and the release, in one batch or in
 many. A click on a button, a checkbox, a radio button, a tab or the name of a
 column acts at the release if it is still the same element, shown, enabled
@@ -1727,7 +1744,10 @@ auxiliary.rs beside it, the run loop user-std/kami/src/runtime.rs that calls
 user-std/kami/src/seen.rs,
 `Scene::button` and `renew` menu.rs beside it, `Scene::press_row`
 tables.rs beside it, and `Scene::look_at` and `dispatch_seen` in the
-runtime.rs named before, with `Tree::look_at` pictures.rs. See
+runtime.rs named before, with `Tree::look_at` pictures.rs. For what the app asks for:
+`Scene::as_shown`, `key_as_shown`, `saw_all`, `saw_long`, `seen_at` and
+`focus_unseen` seen.rs, `Tree::saw` and `saw_whole` pictures.rs, and `Scene::update`
+user-std/kami/src/lib.rs, which tells of the focus. See
 [rows and clicks](internals/kami/rows-and-clicks.md).
 *Checked by:* `a_click_in_a_list_is_for_the_row_on_screen` (`sumi-ui` and
 `kami`), `a_click_counts_if_a_picture_comes_between_press_and_release`,
@@ -1759,7 +1779,22 @@ and release `a_click_acts_by_the_rule_whatever_changes`,
 `a_box_or_a_choice_of_another_order_is_not_the_one_that_was_pressed`,
 `a_button_with_a_menu_opens_it_where_the_button_is_now` and
 `what_is_pressed_looks_so_until_it_can_not_act` in
-runtime/batches/clicks.rs, and user-std/sumi-ui/src/tests/presses.rs.
+runtime/batches/clicks.rs, and user-std/sumi-ui/src/tests/presses.rs. For what the app asks
+for, in runtime/batches/shown.rs: `a_key_counts_from_when_the_new_version_is_on_screen`,
+`a_key_in_the_batch_of_the_change_does_not_count`,
+`text_and_the_other_keys_need_no_picture`,
+`a_click_counts_if_the_version_is_the_same_from_the_press_to_the_release`,
+`input_that_waits_goes_by_what_was_on_screen_when_it_came`,
+`a_press_counts_only_while_what_belongs_to_it_is_in_view`,
+`what_belongs_to_a_click_is_in_view_from_the_press_to_the_release`,
+`a_press_counts_when_the_message_was_there_long_enough`,
+`a_press_that_is_handled_late_is_as_early_as_it_was` and
+`without_a_time_nobody_knows_whether_it_was_long_enough`, and in
+user-std/kami/tests/views.rs
+`an_element_hears_of_a_focus_that_the_person_did_not_give_it`,
+`a_tab_to_what_nobody_has_seen_yet_is_unasked`,
+`a_click_on_what_nobody_has_seen_yet_is_unasked` and
+`what_the_handler_changes_is_there_for_the_next_key`.
 **tested**; no test runs
 the lines of the run loop that pass on what became of a picture.
 
@@ -1985,7 +2020,7 @@ out the other's keys: **convention**.
 *Why:* a command such as "Delete" is for all that is selected, and nothing
 may be done with rows that a filter hides or that are gone. Rows that are
 only scrolled out of view stay selected.
-*Where:* `Scene::update` user-std/kami/src/lib.rs; `Scene::drop_gone_rows`
+*Where:* `Scene::renew_rows` user-std/kami/src/lib.rs; `Scene::drop_gone_rows`
 tables.rs beside it; `Scene::has_item` and `present` menu.rs and `Scene::key`
 runtime.rs beside it; `Tree::picked_gone`, `picked` and `is_picked`
 user-std/sumi-ui/src/table.rs. See
@@ -2195,12 +2230,14 @@ Suzuri the strip stays as long as keys are left out. There the 500 ms count from
 the loss, as above, and not from the strip.
 
 It moves nothing in the window. It is at the bottom edge, or at the top edge if it
-would cover the element with the focus, an open dialog, an open menu, or in Suzuri
-the cursor. If the whole text has no place that is free, it says the first sentence
+would cover the element with the focus, an open dialog, an open menu, what a press
+waits for, or in Suzuri the cursor. What a press waits for is each element with a
+version and each that another one names to be in view or on the screen for some time
+(D7l). If the whole text has no place that is free, it says the first sentence
 alone. If that has none either, there is no strip in Kami, and in Suzuri it covers
 the cursor. **So one kind of window does not tell the person:** one in which these
 reach both edges, such as a list, a table or a `Drawing` that has the focus and
-fills the window. The whole element counts, as Kami does not know where the caret of
+fills the window. All of an element that is in view counts, as Kami does not know where the caret of
 a `Drawing` is. The 500 ms begin with the next picture there.
 
 What is under the strip cannot be seen. So in Kami a press where the picture on the
@@ -2358,6 +2395,8 @@ runtime/strip.rs beside it, and `Requests::says` user-std/suzuri/src/requests.rs
 `it_is_whole_or_loses_its_last_sentence_at_any_size`,
 `it_covers_no_field_with_the_caret_if_there_is_another_place`,
 `it_leaves_the_open_menu_in_sight`,
+`it_leaves_in_sight_what_a_press_waits_for`,
+`it_may_be_over_an_area_whose_lines_are_out_of_view`,
 `it_leaves_the_dialog_and_what_has_the_focus_in_sight`, `no_key_changes_it`,
 `a_press_on_it_is_for_nothing_below`,
 `a_press_where_it_is_still_seen_is_for_nothing_below` and
@@ -4998,7 +5037,8 @@ it through the framework `sumi-ai`. "The guest boots" below are those of 24 Dece
 and aarch64, with the code of `e751a628`: part 10 of `FUDE` in `xtask/src/net_tools.rs`, and the
 `ask` line in `xtask/src/desktop/login.rs`. The place in `Ask`, the reasons in the list and the
 second answer for a user came later that day. The steps `n54.out` to `n63.out` of `FUDE` showed
-them on both, with the code of `f0c657ee`.
+them on both, with the code of `f0c657ee`. AI6 is from round 2: Kokoro's window, `user-std/kokoro`,
+which no guest has run.
 
 **AI1. `llmd` connects only to servers in `/etc/models.toml`.** A client names a model,
 and never an address. `llmd` looks at the file at each question and reads it again if its
@@ -5140,7 +5180,8 @@ cannot be read, which quotes nothing of the file, and troubles of its own.
 What a server says about a failure goes to the client that asked, and to nobody else. `sumi-ai`
 logs nothing, and `ask` only prints. No error that `sumi-ai` makes itself quotes a word of the
 conversation. `Failed` can have a server's words. `llmd` stores no conversation: it drops a
-question when it is answered or ended.
+question when it is answered or ended. Kokoro keeps the conversation in memory only. It prints, logs
+and writes nothing, and the `Debug` of its types shows no word of a window, a question or an answer.
 
 *Why* — the log is kept, and is read by others than the person who asked.
 *Where* — `Running::line` in `user-std/llmd/src/questions.rs`; every `debug_write` and
@@ -5148,12 +5189,14 @@ question when it is answered or ended.
 panic, goes to the log too, from any of its files. So nothing there may print, or panic with, a
 text from outside.
 *Checked by* — host test (llmd) `the_log_tells_how_an_answer_ended` (the whole line, also
-for a failure with words of a server's). For the guest: four forbidden texts of `llmd`'s log in
+for a failure with words of a server's); (kokoro) `debug_shows_no_text` and
+`nothing_writes_words_anywhere_else`, which looks in Kokoro's code for what could write them, but not
+in its `text.rs`. For the guest: four forbidden texts of `llmd`'s log in
 `FUDE`, pinned by `llmd_logs_no_words` (xtask).
 *Status* — **tested** on the host for the line of an answer, and in the guest boots, whose log had
 none of the four texts. That no other line of `program.rs` has such words, and that
 nothing prints one or panics with one: **convention**. That no error of `sumi-ai` quotes the
-conversation: **convention**.
+conversation, and that Kokoro's `text.rs` writes nothing: **convention**.
 
 **AI5. Login and the desktop never wait for `llmd`.** A session's view, and the desktop's,
 keep `/svc/llm` only if it is bound when the view is made. If it is not, the session starts
@@ -5177,6 +5220,96 @@ not keep anybody from the computer.
 **untested**. On 24 December 2026 a build without `llmd` was tried once: `fude-net` on x86 and
 aarch64 and the desktop login on x86 passed, and `ask` said that there is no model service. No
 boot repeats this. An `llmd` that crashes or hangs is **untested** in a guest.
+
+**AI6. Kokoro sends a question only when the person presses Enter or Ask. With their words goes only what
+the window let them see before that press, and only to the model that it named.** Kokoro is the
+assistant with a window (`user-std/kokoro`). **It is in no image yet, and nothing here runs in Sumi
+today.** It could not see windows either: `MAY_LOOK` in its `main.rs` is `false`, so it asks nobody for them. And AI3 gives an
+application no `/svc/llm`.
+
+Opening Kokoro, a look at the windows, an answer and the time send nothing by themselves. Enter in the
+field, or Enter, Space or a click on **Ask**, counts only if the picture on the screen showed what goes
+along and where to as it is now, and had all of this whole in view:
+
+- the line that names the model and its place;
+- the notice, if there is one;
+- each label of what goes along, or, if they have no room, the line that says how many there are. The
+  labels scroll then.
+
+"In view" is within Kokoro's own window. What another window covers, or the edge of the screen, Kokoro
+does not know. If the window has no room for all this, nothing can be asked, and it says so if no
+question runs. One thing needs no picture: words that the person has just put into the field go also if
+no picture has shown them yet. If Kokoro itself changes the field, as when it gives the words back, that
+has to be on the screen first.
+
+A press agrees to a notice only if that was on the screen for half a second (`TO_READ`) when it came.
+This goes for each notice that says what is new or asks for another Enter, and for one that says that
+the earlier part of the conversation goes to another model. When the notice changes, the time begins
+anew. **Ask** also does nothing in the first half second after it became a button again, as a press can
+still be for **Stop**. Neither time is made longer by a press, and a key that is held asks nothing.
+
+If the keys came to the field or to **Ask** and the person has not put them there, as when **Stop** goes
+away with the end of an answer, the next Enter asks nothing. The window then says "Press Enter again to
+ask." If there are no words to ask, or a question runs, it says nothing. The next Enter counts all the
+same in these cases:
+
+- The person has put other words into the field since, clicked into it, or pressed a button that did
+  something, such as **Show**.
+- What had the keys went away by the person's own click on it, such as one on **Stop**.
+- The keys came from **Ask** while its question ran.
+
+A click on **Ask** is no Enter, and this does not hold it back.
+
+After Enter Kokoro looks at the windows once more, and compares. If the model, its server or its place
+is another one, or if what goes along of the windows has changed, nothing goes. The window shows what is
+new and asks for another Enter. So does the first Enter if nobody had seen yet what goes along. Of the
+windows only this counts:
+
+- another window in front, unless neither the old nor the new one goes along;
+- another selection, another open thing such as a folder, or another title, in a window whose contents
+  go;
+- a window that came or went, if its contents or at least its name go along;
+- a window whose contents should go along, if it could be read before and cannot be now, or the other way
+  round.
+
+If the windows cannot be looked at for the moment, nothing goes either, and the window says why.
+
+What goes is the rules of `sumi-ai` (`RULES`), the earlier turns that the window does not mark as left
+out, the text that **Show** opens, and the words of the field. If that is too long, the oldest turns
+stay out. Characters in the words that nobody can see are taken out. The window says both when the
+question goes. The question goes with `To::Announced` and the very model that the window named, so
+`llmd` refuses it if that has changed (AI1). No answer starts anything: it is only shown.
+
+*Why* — a question can carry what is in the person's windows to another computer, and it cannot be
+taken back. So nothing of the windows may go that they could not see, and no press may send that was
+meant for something else.
+*Where* — in `user-std/kokoro/src/`: `Kokoro::enter`, `needs_consent` and `going` in `state.rs`;
+`Window::enter`, `came` and `version` in `window.rs`; `view` and `input` in `view.rs`, with
+`only_as_shown`, `only_with_in_view`, `only_after_seeing` and `on_unasked_focus` of Kami (D7l); `Job::run`
+in `work.rs`, the only place that sends; `own` in `text.rs`.
+*Checked by* — host tests (kokoro). Only by a press: `opening_sends_nothing`,
+`not_now_sends_nothing_and_changes_nothing`, `an_answer_never_starts_anything`,
+`a_closed_window_stops_the_question_and_begins_nothing`, `ask_is_the_only_act_that_sends` (it reads the
+code). With what was in view: `enter_and_ask_count_only_for_what_was_drawn`,
+`a_press_before_the_picture_of_a_change_does_nothing` (also that the person's own words need none),
+`a_press_before_the_picture_of_a_new_size_does_not_ask`,
+`enter_does_nothing_while_a_label_is_cut_off`, `ask_does_nothing_while_a_label_is_cut_off`,
+`a_small_window_asks_nothing_and_has_everything_in_one_area`,
+`the_field_is_in_the_window_at_every_size_and_what_has_to_be_seen_before_enter`. The half second:
+`a_press_agrees_only_to_a_notice_that_could_be_read`, `a_notice_that_changes_has_a_time_of_its_own`,
+`a_second_click_on_ask_or_stop_sends_nothing`. The keys that came by themselves:
+`the_first_enter_after_the_focus_fell_into_the_field_only_says_so`,
+`enter_asks_nothing_where_the_person_has_not_put_the_keys`, `return_that_was_for_stop_does_not_ask`,
+`typing_or_a_click_makes_the_next_enter_count`, `who_goes_to_the_field_themselves_asks_at_once`,
+`enter_in_an_empty_field_promises_nothing`, `press_enter_again_is_true`. What goes and where:
+`each_compared_thing_waits_for_another_enter`, `a_window_that_does_not_go_can_close`,
+`going_is_exactly_what_the_model_gets`,
+`another_place_is_announced_first`, `another_server_behind_the_same_words_is_said`,
+`hidden_characters_in_the_words_do_not_go`. In any order:
+`any_presses_in_any_window_ask_only_what_was_meant`,
+`whatever_comes_only_what_was_seen_goes_and_nothing_hangs`.
+*Status* — **tested** on the host, with windows and models from a script. In a guest all of it is **untested**:
+the program, its windows from the desktop, and a question to a real model.
 
 ## Trust assumptions
 

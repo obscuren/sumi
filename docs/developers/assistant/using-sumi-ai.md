@@ -13,6 +13,8 @@ sources:
   - user-std/tools/Cargo.toml
   - user-std/tools/src/ask.rs
   - user-std/tools/src/bin/ask.rs
+  - user-std/kokoro/Cargo.toml
+  - user-std/kokoro/src/
   - user-std/sumi-exchange/src/semantics.rs
   - user-std/sumi-exchange/src/semantics/text.rs
   - crates/sumi-proto/src/llm.rs
@@ -294,6 +296,43 @@ selected: 1 of 40
   obeyed none, or five with only the first sentence of `RULES`, but that does not show what another
   model or setting does, or what somebody reaches who tries for long.
 
+## See a window that does all this
+
+Kokoro, the assistant (`user-std/kokoro`), is a whole program with a window that asks through `sumi-ai`. It
+is **private to this repository, and in no image yet**. Read it for how the rules above look in a
+window. It is a library, so that host tests can press its keys, and a small `main.rs`:
+
+| In the library | What it does | Tried by |
+| --- | --- | --- |
+| `Kokoro` | Decides what goes and compares after Enter. It has no window, thread or clock. Each call returns the `Act`s to do next | `src/tests/sending.rs`, `news.rs`, `talking.rs` |
+| `Window` | Gives `Kokoro` what the person does, and keeps what is shown | `src/tests/window.rs` |
+| `view` | Draws it. A press counts [only for what the person saw](../kami/clicks-and-keys.md#count-a-press-only-for-what-the-person-saw) | `src/tests/window.rs` |
+| `Job` | Asks the service, on the second thread. `Job::run` is the only place that sends, with `To::Announced` | `src/tests/window.rs` |
+
+`main.rs` connects them: `Window::job` gives the next job to
+[`on_background`](../kami/background-work.md), and `Window::turn` counts the seconds in
+[`on_tick`](../kami/background-work.md#count-the-seconds).
+
+- **Between Enter and the first word the window says what it waits for.** `Doing::Waiting` is before the
+  model has given any sign, `Doing::Thinking` after `Piece::Thinking`, and `Doing::Answering` once there
+  is text.
+- **`Kokoro::needs_consent()`** says whether the next Enter agrees to something in the notice, such as
+  another model. The window then lets Enter count only after the notice was on the screen for half a
+  second.
+- **It cannot see windows yet.** `MAY_LOOK` in `main.rs` is `false`, as the desktop ends a program that
+  asks for them and may not. So `Kokoro` gets `ReadError::Denied` and says "Kokoro may not see windows."
+- **It could not ask a model either**, as the desktop gives [no application](#requirements) `/svc/llm`.
+
+What the window promises to the person is [AI6 in the
+invariants](../../invariants.md#19-models-assistant-round-1). The documentation of the crate has an
+example that runs. This runs the tests of Kokoro:
+
+```sh
+KOKORO_SEEDS=20 cargo test --manifest-path user-std/Cargo.toml -p kokoro
+```
+
+`KOKORO_SEEDS` is how many random sequences of presses are tried. Without it there are 200.
+
 ## Handle the errors
 
 `Error` prints words that you can show to a person. `Failed` also has the reason if the
@@ -365,5 +404,5 @@ The example and the tests run on a Mac. On 24 December 2026 programs used `Servi
 x86 and aarch64, with the code of `f0c657ee`: whole and broken answers, the
 reasons in `unusable`, `PlaceChanged`, `Busy` for a third answer, and a `Stop` that ended a
 real wait from another thread. `PlaceChanged` for another server behind the same place has run on the
-host only. The program for `Stop` and `PlaceChanged` is
+host only, and so has all of Kokoro's window. The program for `Stop` and `PlaceChanged` is
 [`asktest`](../../../user-std/llmfake/src/bin/asktest.rs).

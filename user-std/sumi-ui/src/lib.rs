@@ -155,6 +155,7 @@ pub struct Node {
     default_button: bool,
     latched: bool,
     tab: Option<bool>,
+    version: Option<u64>,
     grow: u8,
     enabled: bool,
     interactive_canvas: bool,
@@ -207,6 +208,7 @@ impl Node {
             default_button: false,
             latched: false,
             tab: None,
+            version: None,
             grow: 0,
             enabled: true,
             interactive_canvas: false,
@@ -298,6 +300,12 @@ impl Node {
     /// like the page and not like a button.
     pub fn tab(mut self, open: Option<bool>) -> Self {
         self.tab = open;
+        self
+    }
+    /// What this element stands for now, if a person has to have seen that before they use it. See
+    /// [`Tree::saw`].
+    pub fn version(mut self, version: Option<u64>) -> Self {
+        self.version = version;
         self
     }
     /// Its part of the room that is left. A field without one shows at most 60 letters, however wide its
@@ -592,6 +600,10 @@ impl Tree {
     }
     pub fn focused(&self) -> Option<Id> {
         self.focus
+    }
+    /// What an element is in, or `None` for the root and for what is not there.
+    pub fn parent(&self, id: Id) -> Option<Id> {
+        self.nodes.get(&id)?.parent
     }
     pub fn focus(&mut self, id: Id) -> Result<(), Error> {
         if !self.active(id) || !self.nodes[&id].focusable() {

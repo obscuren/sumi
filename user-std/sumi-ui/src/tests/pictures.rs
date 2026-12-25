@@ -567,3 +567,132 @@ fn the_row_that_is_chosen_is_drawn_again() {
     let damage = t.take_damage().expect("nothing is drawn again");
     assert!(contains(damage, 9, place(&t, 4)), "{damage:?}");
 }
+/// A button, and beside it one without a version. In a low window neither can be seen.
+fn versioned(version: u64) -> Tree {
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    let ask = Node::new(2, Kind::Button).label("Ask");
+    t.add(1, ask.version(Some(version))).unwrap();
+    t.add(1, Node::new(3, Kind::Button).label("New")).unwrap();
+    t
+}
+fn next_version(t: &mut Tree, version: u64, s: &Snapshot) {
+    let mut next = versioned(version);
+    next.retain_controls(t);
+    next.adopt(t);
+    *t = next;
+    lay_out(t, s)
+}
+#[test]
+fn the_version_that_counts_is_the_one_on_screen() {
+    let s = english();
+    let mut t = versioned(1);
+    lay_out(&mut t, &s);
+    // Before the first picture nobody saw anything.
+    assert_eq!((t.version(2), t.saw(2)), (Some(1), None));
+    paint(&t, &s, 1, true);
+    // A window that is told nothing of its pictures goes by the one painted last.
+    assert_eq!(t.saw(2), Some(1));
+    // One that is on its way is not there yet.
+    t.picture_sent();
+    assert_eq!(t.saw(2), None);
+    t.picture_ended(true);
+    assert_eq!((t.saw(2), t.saw(3), t.version(3)), (Some(1), None, None));
+    next_version(&mut t, 2, &s);
+    assert_eq!((t.version(2), t.saw(2)), (Some(2), Some(1)));
+    paint(&t, &s, 1, true);
+    assert_eq!(t.saw(2), Some(1));
+    t.picture_sent();
+    assert_eq!(t.saw(2), Some(1));
+    t.picture_ended(true);
+    assert_eq!(t.saw(2), Some(2));
+    // One that the desktop did not take never comes.
+    next_version(&mut t, 3, &s);
+    paint(&t, &s, 1, true);
+    t.picture_refused();
+    assert_eq!(t.saw(2), Some(2));
+}
+#[test]
+fn after_a_dropped_picture_only_a_version_that_both_have_counts() {
+    let s = english();
+    let mut t = versioned(1);
+    lay_out(&mut t, &s);
+    // The first one of all: maybe it never came.
+    paint(&t, &s, 1, true);
+    t.picture_sent();
+    t.picture_ended(false);
+    assert_eq!(t.saw(2), None);
+    show(&mut t, &s);
+    paint(&t, &s, 1, true);
+    t.picture_sent();
+    t.picture_ended(false);
+    assert_eq!(t.saw(2), Some(1));
+    next_version(&mut t, 2, &s);
+    paint(&t, &s, 1, true);
+    t.picture_sent();
+    t.picture_ended(false);
+    assert_eq!(t.saw(2), None);
+    show(&mut t, &s);
+    assert_eq!(t.saw(2), Some(2));
+}
+#[test]
+fn input_that_waits_goes_by_the_version_of_its_moment() {
+    let s = english();
+    let mut t = versioned(1);
+    lay_out(&mut t, &s);
+    paint(&t, &s, 1, true);
+    t.picture_sent();
+    let nothing = t.on_screen();
+    t.picture_ended(true);
+    let then = t.on_screen();
+    next_version(&mut t, 2, &s);
+    show(&mut t, &s);
+    t.look_at(then);
+    assert_eq!(t.saw(2), Some(1));
+    t.look_at(nothing);
+    assert_eq!(t.saw(2), None);
+    t.look_at(OnScreen::default());
+    assert_eq!(t.saw(2), Some(2));
+}
+/// It is in the window, but below its edge.
+#[test]
+fn what_cannot_be_seen_was_not_seen() {
+    let s = english();
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    t.add(1, Node::new(3, Kind::Canvas).min(10, HIGH)).unwrap();
+    let ask = Node::new(2, Kind::Button).label("Ask");
+    t.add(1, ask.version(Some(1))).unwrap();
+    lay_out(&mut t, &s);
+    show(&mut t, &s);
+    assert_eq!((t.version(2), t.saw(2)), (Some(1), None));
+}
+#[test]
+fn what_is_cut_off_at_an_edge_was_not_seen_whole() {
+    let s = english();
+    let mut t = Tree::new(1, Kind::Column).unwrap();
+    t.add(1, Node::new(2, Kind::Button).label("Ask")).unwrap();
+    t.add(1, Node::new(3, Kind::Canvas).min(10, HIGH)).unwrap();
+    t.add(1, Node::new(4, Kind::Button).label("New")).unwrap();
+    lay_out(&mut t, &s);
+    let whole = |t: &Tree| [2, 3, 4].map(|id| t.saw_whole(id));
+    assert_eq!(whole(&t), [false; 3]);
+    // The second one goes on below the edge, and the third one is there altogether.
+    show(&mut t, &s);
+    assert_eq!(whole(&t), [true, false, false]);
+    // A picture that may not have come takes back what only the one before had.
+    let shown = t.on_screen();
+    let mut low = Tree::new(1, Kind::Column).unwrap();
+    low.add(1, Node::new(3, Kind::Canvas).min(10, HIGH))
+        .unwrap();
+    low.add(1, Node::new(2, Kind::Button).label("Ask")).unwrap();
+    low.retain_controls(&t);
+    low.adopt(&mut t);
+    lay_out(&mut low, &s);
+    paint(&low, &s, 1, true);
+    low.picture_sent();
+    assert_eq!(whole(&low), [true, false, false]);
+    low.picture_ended(false);
+    assert_eq!(whole(&low), [false; 3]);
+    // Input that waited goes by the picture of its moment.
+    low.look_at(shown);
+    assert_eq!(whole(&low), [true, false, false]);
+}

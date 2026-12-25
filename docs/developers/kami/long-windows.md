@@ -197,7 +197,7 @@ fn conversation(answer: State<String>) -> Scene {
 
 - The area first shows its end, or its start if all of it fits.
 - As long as the end is in view, it stays in view: when more comes, when the window gets another size
-  and when you build the window anew.
+  and when you build the window anew. That is so also if something further up has the focus.
 - **If the person scrolls up, nothing moves any more.** They can read in peace. As soon as the end is in
   view again, the area goes on following it, whether they got there by the wheel, the bar or a key.
 
@@ -295,7 +295,11 @@ Three more cases in which a click on a row selects nothing:
   where both have the same row.
 
 What gets the focus by **Tab**, by `autofocus` or by `Scene::focus` is scrolled into view.
-So is a field when somebody types in it. In a list the arrow keys select the row above or
+So is a field when somebody types in it. When the window or its letters get another size, what has the focus
+stays in view, if all of it was in view before or it filled the view. If the person has scrolled away
+from it, nothing moves.
+
+In a list the arrow keys select the row above or
 below, and only that one. They go on from the row that the person chose last. If that is not
 selected any more, they go on from the first selected row, and if none is selected, from the chosen
 one after all. The row they reach is scrolled into view.

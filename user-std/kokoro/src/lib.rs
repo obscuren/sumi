@@ -1,5 +1,6 @@
-//! Kokoro, the assistant of the desktop, without its window: what it shows, what it compares when
-//! the person presses Enter, and what is to be done next.
+//! Kokoro, the assistant of the desktop. [`Kokoro`] is all but its window: what it shows, what it
+//! compares when the person presses Enter, and what is to be done next. [`Window`] does that and keeps
+//! what is on the screen, and [`view`] draws it.
 //!
 //! **What the person sees is what is sent, and nothing is sent unless they press Enter.** A question
 //! goes with [`RULES`](sumi_ai::RULES), the [`turns`](Kokoro::turns) that still go, the text
@@ -22,7 +23,7 @@
 //!
 //! # How a program uses it
 //!
-//! [`Kokoro`] has no window, no handle and no clock. Each call gives the [`Act`]s to do next. All but
+//! [`Kokoro`] itself has no window, no handle and no clock. Each call gives the [`Act`]s to do next. All but
 //! [`Act::Ask`] stay on this computer. An act has a [`Ticket`], and its answer comes back with it:
 //!
 //! | Act | Answer |
@@ -89,6 +90,12 @@ mod state;
 #[cfg(test)]
 mod tests;
 mod text;
+mod view;
+mod window;
+mod work;
 
-pub use shown::Goes;
+pub use shown::{Goes, Identity, Part};
 pub use state::{Act, Doing, Kokoro, Other, Ticket, Turn};
+pub use view::view;
+pub use window::Window;
+pub use work::{Heard, Job};

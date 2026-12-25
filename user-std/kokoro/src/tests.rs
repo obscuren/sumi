@@ -19,6 +19,7 @@ mod looking;
 mod news;
 mod sending;
 mod talking;
+mod window;
 mod words;
 
 const AGAIN: &str = "Press Enter again to ask.";
@@ -219,7 +220,8 @@ impl Desk {
                     .inside
                     .iter()
                     .filter(|(window, _)| *window == row.window);
-                let inside = its.next().unwrap().1.clone();
+                // It can have closed since it was listed.
+                let inside = its.next().map_or(Err(ReadError::Gone), |its| its.1.clone());
                 self.kokoro.read(ticket, inside.map(|i| i.snapshot(&row)))
             }
             Act::ListModels(ticket) => self.kokoro.models(ticket, self.models.clone()),

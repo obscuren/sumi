@@ -273,16 +273,19 @@ fn the_loops_wake_up_to_take_it_away() {
     for (text, line) in [
         (
             &main,
-            "scene.tick(sumi_rt::clock_get()); let w = win.as_mut()",
+            "scene.tick(sumi_rt::clock_get()); let tick = if app.prepared()",
         ),
         // The main window of an app that the desktop started.
         (
             &main,
-            "let until = until.min(scene.wake_at()); let Some(key) = self.events.wait(until)?",
+            "let until = until.min(scene.wake_at()).min(tick); let Some(key) = self.events.wait(until)?",
         ),
         // One without a desktop, and one that has work in the background too.
         (&main, "return Ok(w.wait_until(scene.wake_at())?);"),
-        (&main, "events.wait(w.wake_at().min(scene.wake_at()))?"),
+        (
+            &main,
+            "let until = w.wake_at().min(scene.wake_at()).min(tick); if events.wait(until)?",
+        ),
         // Any other window of an app. The loop of the main one asks all of them.
         (&other, "self.scene.tick(clock_get()); for _ in 0..16 {"),
         (&other, "self.window.wake_at().min(self.scene.wake_at())"),

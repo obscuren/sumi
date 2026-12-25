@@ -1,0 +1,10 @@
+[application]
+id = "org.sumi.kokoro"
+name = "Kokoro"
+version = "1.0"
+executable = "bin/kokoro"
+category = "Productivity"
+
+[lifecycle]
+single_instance = true
+background = false

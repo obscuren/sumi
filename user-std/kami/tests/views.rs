@@ -1,4 +1,5 @@
-use kami::prelude::*;
+use kami::{Environment, prelude::*};
+use std::{cell::RefCell, rc::Rc};
 
 #[test]
 fn keyed_updates_preserve_the_editor_and_coalesce_changes() -> kami::Result<()> {
@@ -189,6 +190,814 @@ fn autofocus_restores_the_editor_without_stealing_focus_during_updates() -> kami
     Ok(())
 }
 
+/// An area with less than fits takes no focus, so it loses it when the window grows.
+#[test]
+fn what_is_typed_has_a_place_to_go_when_an_area_stops_scrolling() -> kami::Result<()> {
+    let typed = State::new(String::new());
+    let text = typed.clone();
+    let mut scene = Scene::new(move |_| {
+        let lines: Vec<_> = (0..10).map(|n| Text::new(format!("Line {n}"))).collect();
+        Column::new((
+            Scroll::new(Column::new(lines).grow(0)).key(1),
+            TextEditor::new(text.binding()).key(2).autofocus(true),
+        ))
+    });
+    scene.update(300, 100, 1)?;
+    scene.focus(scene.id(1).unwrap())?;
+    scene.commit_text("a");
+    assert_eq!(typed.get(), "");
+    // Nothing but the size is new, so the app makes no new window.
+    scene.update(300, 600, 1)?;
+    assert_eq!(scene.focused(), scene.id(2));
+    scene.commit_text("b");
+    assert_eq!(typed.get(), "b");
+    // The person has left the field, so it does not take the focus back.
+    scene.update(300, 100, 1)?;
+    scene.focus(scene.id(1).unwrap())?;
+    scene.update(300, 110, 1)?;
+    assert_eq!(scene.focused(), scene.id(1));
+    Ok(())
+}
+#[test]
+fn a_key_in_the_window_is_the_same_element_in_another_row() -> kami::Result<()> {
+    let (narrow, text, count) = (
+        State::new(false),
+        State::new(String::from("Notes")),
+        State::new(0),
+    );
+    let (rows, field, clicks) = (narrow.clone(), text.clone(), count.clone());
+    let other = State::new(String::new());
+    let mut scene = Scene::new(move |_| {
+        let clicks = clicks.clone();
+        let editor = TextEditor::new(field.binding()).key_in_window(1);
+        let button = Button::new("Read", move || clicks.set(clicks.get() + 1)).key_in_window(2);
+        // A key of the usual kind is another one, also with the same number.
+        let first = TextEditor::new(other.binding()).key(2);
+        if rows.get() {
+            let (editor, button) = (Row::new(editor), Row::new(button));
+            Column::new((first.autofocus(true), editor.key(10), button.key(11)))
+        } else {
+            Column::new((first.autofocus(true), Row::new((editor, button)).key(12)))
+        }
+    });
+    scene.update(300, 200, 1)?;
+    let field = scene.id(1).unwrap();
+    scene.focus(field)?;
+    scene.edit(Edit::SelectAll)?;
+    for now in [true, false, true] {
+        narrow.set(now);
+        scene.update(300, 200, 1)?;
+        assert_eq!((scene.id(1), scene.focused()), (Some(field), Some(field)));
+        assert_eq!(scene.selection(field), Some("Notes"));
+    }
+    // And Return is for the button that has the focus.
+    scene.key(kami::keys::TAB, 0, false);
+    narrow.set(false);
+    scene.key(kami::keys::RETURN, 0, false);
+    assert_eq!(count.get(), 1);
+    Ok(())
+}
+/// Else Return would be for something that nobody sees.
+#[test]
+fn what_has_the_focus_stays_in_view_in_another_size() -> kami::Result<()> {
+    let again = State::new(0);
+    let made = again.clone();
+    let mut scene = Scene::new(move |_| {
+        made.get();
+        let lines: Vec<_> = (0..20).map(|n| Text::new(format!("Line {n}"))).collect();
+        let button = Button::new("Read", || {}).key(2);
+        Scroll::new((Column::new(lines).grow(0), button)).key(1)
+    });
+    let seen = |scene: &Scene| scene.tree().bounds(scene.id(2).unwrap()).unwrap().h > 0;
+    scene.update(300, 900, 1)?;
+    scene.focus(scene.id(2).unwrap())?;
+    for (high, new) in [(200, false), (100, true)] {
+        if new {
+            again.set(1);
+        }
+        scene.update(300, high, 1)?;
+        assert!(seen(&scene), "{high}");
+    }
+    // The person has scrolled away from it.
+    scene.wheel(20, 20, -40)?;
+    scene.update(300, 100, 1)?;
+    assert!(!seen(&scene));
+    scene.update(300, 120, 1)?;
+    assert!(!seen(&scene));
+    Ok(())
+}
+/// The same if only the letters are larger, or if it gets into an area.
+#[test]
+fn what_has_the_focus_stays_in_view_at_another_place() -> kami::Result<()> {
+    let inside = State::new(false);
+    let moved = inside.clone();
+    let mut scene = Scene::new(move |_| {
+        let lines = || {
+            (0..8)
+                .map(|n| Text::new(format!("Line {n}")))
+                .collect::<Vec<_>>()
+        };
+        let button = Button::new("Read", || {}).key_in_window(2);
+        if moved.get() {
+            Scroll::new((Column::new(lines()).grow(0), button)).key(1)
+        } else {
+            let area = Scroll::new(Column::new(lines()).grow(0)).key(3);
+            Column::new((area, button)).key(4)
+        }
+    });
+    let seen = |scene: &Scene| scene.tree().bounds(scene.id(2).unwrap()).unwrap().h > 0;
+    scene.update(300, 100, 1)?;
+    scene.focus(scene.id(2).unwrap())?;
+    inside.set(true);
+    scene.update(300, 100, 1)?;
+    assert!(seen(&scene) && scene.focused() == scene.id(2));
+    // All has room, and then the letters are larger.
+    scene.update(300, 200, 1)?;
+    scene.environment(Rc::new(letters(40)));
+    scene.update(300, 200, 1)?;
+    assert!(seen(&scene));
+    Ok(())
+}
+fn letters(size: u8) -> Environment {
+    let env = Rc::<RefCell<Option<Environment>>>::default();
+    let its = env.clone();
+    let mut any = Scene::new(move |env| {
+        its.replace(Some(env.clone()));
+        Text::new("")
+    });
+    any.update(100, 100, 1).unwrap();
+    let mut env = env.take().unwrap();
+    env.theme.ui_size = size;
+    env
+}
+/// What has the focus in the next two tests, by its number.
+const ALL: [&str; 3] = ["a button", "a list with a chosen row", "a list"];
+/// The view of an area is `high`, and this is in it below a few lines and above many.
+fn in_an_area(what: usize, high: u32, end: bool) -> kami::Result<(Scene, State<u64>)> {
+    let more = State::new(if end { 1 } else { 40 });
+    let (lines, row) = (more.clone(), State::new(vec![]));
+    let mut scene = Scene::new(move |_| {
+        let above: Vec<_> = (0..3).map(|n| Text::new(format!("Line {n}"))).collect();
+        let below = (0..lines.get()).map(|n| Text::new(format!("Line {n}")));
+        let its = match what {
+            0 => Button::new("Read", || {}),
+            _ => FileTree::new(
+                (1..=60).map(|n| (n, format!("Row {n}"))).collect(),
+                row.binding(),
+            ),
+        };
+        Scroll::new((
+            Column::new(above).grow(0),
+            its.key(2),
+            Column::new(below.collect::<Vec<_>>()).grow(0),
+            Text::new("The end").key(3),
+        ))
+        .follow_end(end)
+        .key(1)
+    });
+    scene.update(300, high, 1)?;
+    scene.focus(scene.id(2).unwrap())?;
+    if what == 1 {
+        scene.key(kami::keys::DOWN, 0, false);
+    }
+    scene.update(300, high, 1)?;
+    Ok((scene, more))
+}
+/// How far down the element is in the window, also if that is out of view, and how much of it is in
+/// view.
+fn place(scene: &Scene, key: kami::Id) -> (i32, u32) {
+    let id = scene.id(key).unwrap();
+    let (_, y) = scene.tree().local_point(id, 0, 0).unwrap();
+    (-y, scene.tree().bounds(id).unwrap().h)
+}
+/// The person has scrolled up, so of what has the focus all, some or nothing is in view. The window
+/// gets a little lower.
+#[test]
+fn a_new_size_only_moves_what_the_person_had_in_view() -> kami::Result<()> {
+    // Where it is while the area is at its start, and how high the part is that has to be seen.
+    let (top, button) = place(&in_an_area(0, 400, false)?.0, 2);
+    for (what, name) in ALL.iter().enumerate() {
+        // A row is as high as a button.
+        let part = [button, button, u32::MAX][what];
+        let (mut stayed, mut moved) = (0, 0);
+        for high in 40..140 {
+            for (rebuilds, pictures) in [(false, true), (true, true), (false, false)] {
+                let (mut scene, more) = in_an_area(what, high, false)?;
+                scene.wheel(20, 20, -200)?;
+                let what = format!("{name}, {high}, {rebuilds}, {pictures}");
+                if pictures {
+                    scene.update(300, high, 1)?;
+                }
+                if rebuilds {
+                    more.set(41);
+                }
+                scene.update(300, high - 1, 1)?;
+                let (y, _) = place(&scene, 2);
+                if (top as u32).saturating_add(part) <= high {
+                    moved += usize::from(y != top);
+                    assert!(
+                        y == top || y + part as i32 == high as i32 - 1,
+                        "{what}: {y}"
+                    );
+                } else {
+                    stayed += 1;
+                    assert_eq!(y, top, "{what}");
+                }
+            }
+        }
+        assert!(
+            stayed > 60 && (*name == "a list" || moved == 3),
+            "{name}: {stayed} {moved}"
+        );
+    }
+    Ok(())
+}
+/// The same for the letters. And a list that fills the view stays as it is.
+#[test]
+fn new_letters_only_move_what_the_person_had_in_view() -> kami::Result<()> {
+    for (what, name) in ALL.iter().enumerate() {
+        for when in ["a picture before", "before", "after"] {
+            let (mut scene, _) = in_an_area(what, 60, false)?;
+            if when != "after" {
+                scene.wheel(20, 20, -200)?;
+            }
+            if when == "a picture before" {
+                scene.update(300, 60, 1)?;
+            }
+            scene.environment(Rc::new(letters(14)));
+            if when == "after" {
+                scene.wheel(20, 20, -200)?;
+            }
+            scene.update(300, 60, 1)?;
+            let at = place(&scene, 2);
+            assert!(at.0 > 55, "{name}, {when}: {at:?}");
+        }
+    }
+    // A little, so it is still in view with the letters that the person saw.
+    let (mut scene, _) = in_an_area(0, 60, false)?;
+    let button = place(&scene, 2);
+    assert_eq!(button.0 + button.1 as i32, 60);
+    scene.wheel(20, 20, 1)?;
+    scene.environment(Rc::new(letters(20)));
+    scene.update(300, 60, 1)?;
+    let at = place(&scene, 2);
+    assert!(at.1 > button.1 && at.0 + at.1 as i32 == 60, "{at:?}");
+    let (mut scene, _) = in_an_area(2, 60, false)?;
+    scene.wheel(20, 20, 20)?;
+    scene.update(300, 60, 1)?;
+    let before = place(&scene, 2);
+    assert!(before.0 <= 0 && before.1 == 60, "{before:?}");
+    scene.update(300, 50, 1)?;
+    assert_eq!(place(&scene, 2).0, before.0);
+    // The lines above it get higher, and it still fills the view.
+    scene.environment(Rc::new(letters(20)));
+    scene.update(300, 50, 1)?;
+    let after = place(&scene, 2);
+    assert!(after.0 <= 0 && after.1 == 50, "{after:?}");
+    Ok(())
+}
+/// The person reads along, and what has the focus is above. New lines are what they wait for.
+#[test]
+fn an_area_that_follows_its_end_stays_there_in_another_size() -> kami::Result<()> {
+    for high in 60..130 {
+        for env in [None, Some(letters(15))] {
+            let (mut scene, more) = in_an_area(0, high, true)?;
+            scene.wheel(20, 20, 200)?;
+            scene.update(300, high, 1)?;
+            match env {
+                Some(env) => scene.environment(Rc::new(env)),
+                None => drop(scene.update(300, high - 1, 1)?),
+            }
+            for lines in 2..5 {
+                scene.update(300, high - 1, 1)?;
+                let (y, seen) = place(&scene, 3);
+                assert!(
+                    seen > 10 && y + seen as i32 == high as i32 - 1,
+                    "{high}: {y}, {seen}"
+                );
+                more.set(lines);
+            }
+        }
+    }
+    Ok(())
+}
+/// The person has left the end of an area that follows it, or is at the end of one that does not.
+#[test]
+fn other_areas_keep_what_has_the_focus_in_view() -> kami::Result<()> {
+    let (top, button) = place(&in_an_area(0, 400, false)?.0, 2);
+    let high = top as u32 + button;
+    let (mut scene, _) = in_an_area(0, high, true)?;
+    scene.wheel(20, 20, -200)?;
+    scene.update(300, high, 1)?;
+    assert_eq!(place(&scene, 2), (top, button));
+    scene.update(300, high - 9, 1)?;
+    assert_eq!(place(&scene, 2), (top - 9, button));
+
+    let (mut scene, more) = in_an_area(0, 90, false)?;
+    more.set(1);
+    scene.update(300, 90, 1)?;
+    scene.wheel(20, 20, 200)?;
+    scene.update(300, 90, 1)?;
+    let (y, seen) = place(&scene, 3);
+    assert_eq!((y + seen as i32, place(&scene, 2).1), (90, button));
+    scene.update(300, 40, 1)?;
+    assert_eq!(place(&scene, 2), (40 - button as i32, button));
+
+    // It is at its end before and after, as lines from above are below now.
+    let below = State::new(1);
+    let count = below.clone();
+    let mut scene = Scene::new(move |_| {
+        let line = |n| Text::new(format!("Line {n}"));
+        let lines = |all: std::ops::Range<u64>| Column::new(all.map(line).collect::<Vec<_>>());
+        let n = count.get();
+        Scroll::new((
+            lines(0..20 - n).grow(0),
+            Button::new("Read", || {}).key(2),
+            lines(0..n).grow(0),
+        ))
+    });
+    scene.update(300, 90, 1)?;
+    scene.focus(scene.id(2).unwrap())?;
+    scene.wheel(20, 20, 200)?;
+    scene.update(300, 90, 1)?;
+    assert_eq!(place(&scene, 2).1, button);
+    below.set(15);
+    scene.update(299, 90, 1)?;
+    assert_eq!(place(&scene, 2), (0, button));
+    Ok(())
+}
+#[test]
+fn a_key_in_the_window_is_there_once() {
+    let mut scene = Scene::new(|_| {
+        let row = |_| Row::new(Text::new("a").key_in_window(1));
+        Column::new([row(0), row(1)].into_iter().collect::<Vec<_>>())
+    });
+    assert!(scene.update(300, 200, 1).is_err());
+}
+/// A field that wants the focus counts how often that came by itself. Beside it are an area, two
+/// buttons, and a dialog.
+struct Unasked {
+    scene: Scene,
+    count: State<u32>,
+    /// How the last one came.
+    how: State<Option<kami::Unasked>>,
+    stop: State<bool>,
+    dialog: State<bool>,
+    version: State<u64>,
+}
+const SEND: u64 = 1;
+const STOP: u64 = 2;
+const AREA: u64 = 3;
+const LAST: u64 = 4;
+impl Unasked {
+    fn new(versions: bool) -> Self {
+        let (count, version) = (State::new(0), State::new(1));
+        let how = State::new(None);
+        let came = how.clone();
+        let (stop, dialog) = (State::new(true), State::new(false));
+        let (n, runs, open, now) = (count.clone(), stop.clone(), dialog.clone(), version.clone());
+        let (text, last) = (State::new(String::new()), State::new(false));
+        let scene = Scene::new(move |_| {
+            let (n, came) = (n.clone(), came.clone());
+            let field = TextEditor::new(text.binding()).key(SEND).autofocus(true);
+            let mut field = field.on_unasked_focus(move |how| {
+                n.update(|n| *n += 1);
+                came.set(Some(how))
+            });
+            if versions {
+                field = field.only_as_shown(now.get());
+            }
+            let lines: Vec<_> = (0..9).map(|n| Text::new(format!("Line {n}"))).collect();
+            let mut all = vec![field, Scroll::new(Column::new(lines).grow(0)).key(AREA)];
+            if runs.get() {
+                let runs = runs.clone();
+                all.push(Button::new("Stop", move || runs.set(false)).key(STOP));
+                // It changes something, and nothing goes away by that.
+                let name = if last.get() { "Last, clicked" } else { "Last" };
+                let clicked = last.clone();
+                all.push(Button::new(name, move || clicked.set(true)).key(LAST));
+            }
+            if open.get() {
+                all.push(Dialog::new(Button::new("OK", || {})).key(9));
+            }
+            Column::new(all)
+        });
+        let mut its = Unasked {
+            scene,
+            count,
+            how,
+            stop,
+            dialog,
+            version,
+        };
+        its.show(150);
+        its.count.set(0);
+        its.show(150);
+        its
+    }
+    /// The next picture.
+    fn show(&mut self, high: u32) {
+        let mut pixels = vec![0; 300 * high as usize];
+        let format = kami::Format::Opaque;
+        let mut c = kami::Canvas::new(&mut pixels, 300, high, 300, 1, format).unwrap();
+        self.scene.update(300, high, 1).unwrap();
+        self.scene.paint(&mut c, true).unwrap();
+    }
+    fn focus(&mut self, key: u64) {
+        self.scene.focus(self.scene.id(key).unwrap()).unwrap()
+    }
+    fn count(&self) -> u32 {
+        assert_eq!(self.scene.focused(), self.scene.id(SEND));
+        self.count.get()
+    }
+}
+#[test]
+fn an_element_hears_of_a_focus_that_the_person_did_not_give_it() {
+    use kami::keys::{ESCAPE, MENU, RETURN, SHIFT, TAB};
+    type Way = fn(&mut Unasked);
+    let ways: [(&str, Way, u32); 11] = [
+        (
+            "a button takes itself away",
+            |s| {
+                s.focus(STOP);
+                s.scene.key(RETURN, 0, false);
+            },
+            1,
+        ),
+        (
+            "the app takes a button away",
+            |s| {
+                s.focus(STOP);
+                s.stop.set(false);
+            },
+            1,
+        ),
+        (
+            "an area shows all it has",
+            |s| {
+                s.focus(AREA);
+                s.show(600);
+            },
+            1,
+        ),
+        (
+            "a dialog closes",
+            |s| {
+                s.dialog.set(true);
+                s.show(150);
+                s.dialog.set(false);
+            },
+            1,
+        ),
+        (
+            "the window closes a menu",
+            |s| {
+                s.scene.key(MENU, 0, false);
+                s.stop.set(false);
+            },
+            1,
+        ),
+        (
+            "another size closes a menu",
+            |s| {
+                s.scene.key(MENU, 0, false);
+                s.show(140);
+            },
+            1,
+        ),
+        (
+            "the desktop takes the keys while a menu is open",
+            |s| {
+                s.scene.key(MENU, 0, false);
+                s.scene.cancel();
+                // Without a menu nothing changes.
+                s.scene.cancel();
+            },
+            1,
+        ),
+        (
+            "a letter for a menu of an old window",
+            |s| {
+                s.scene.key(MENU, 0, false);
+                s.stop.set(false);
+                assert!(s.scene.menu_key(kami::MenuKey::Type('c')).is_err());
+            },
+            1,
+        ),
+        (
+            "the person closes a menu",
+            |s| {
+                s.scene.key(MENU, 0, false);
+                s.scene.key(ESCAPE, 0, false);
+            },
+            0,
+        ),
+        (
+            "Tab",
+            |s| {
+                s.focus(LAST);
+                s.scene.key(TAB, 0, false);
+            },
+            0,
+        ),
+        (
+            "a click, and the window changes",
+            |s| {
+                s.focus(LAST);
+                let r = s.scene.tree().bounds(s.scene.id(SEND).unwrap()).unwrap();
+                for down in [true, false] {
+                    s.scene.pointer(r.x + 5, r.y + 5, false, down).unwrap();
+                }
+                s.stop.set(false);
+            },
+            0,
+        ),
+    ];
+    for (what, way, count) in ways {
+        for versions in [false, true] {
+            let mut its = Unasked::new(versions);
+            way(&mut its);
+            // Before the next key, and only once.
+            its.scene.key(SHIFT, 0, false);
+            assert_eq!(its.count(), count, "{what}");
+            its.show(600);
+            its.show(600);
+            assert_eq!(its.count(), count, "{what}");
+        }
+    }
+}
+/// The person sees the last button, and Tab goes on from there. But the field has changed, and the
+/// picture does not show that yet.
+#[test]
+fn a_tab_to_what_nobody_has_seen_yet_is_unasked() {
+    for (versions, picture, count) in [(true, false, 1), (true, true, 0), (false, false, 0)] {
+        let mut its = Unasked::new(versions);
+        its.focus(LAST);
+        its.version.set(2);
+        if picture {
+            its.show(150)
+        }
+        its.scene.key(kami::keys::TAB, 0, false);
+        assert_eq!(its.count(), count, "{versions} {picture}");
+    }
+}
+/// The same for a click. A person who clicks the field by a picture that shows it as it is means it.
+#[test]
+fn a_click_on_what_nobody_has_seen_yet_is_unasked() {
+    for (before, count) in [(LAST, 1), (SEND, 1)] {
+        for (versions, picture) in [(true, false), (true, true), (false, false)] {
+            let mut its = Unasked::new(versions);
+            its.focus(before);
+            its.version.set(2);
+            if picture {
+                its.show(150)
+            }
+            its.scene.update(300, 150, 1).unwrap();
+            let r = its.scene.tree().bounds(its.scene.id(SEND).unwrap());
+            let (x, y) = r.map(|r| (r.x + 5, r.y + 5)).unwrap();
+            for down in [true, false] {
+                its.scene.pointer(x, y, false, down).unwrap();
+            }
+            let count = if versions && !picture { count } else { 0 };
+            assert_eq!(its.count(), count, "{before} {versions} {picture}");
+        }
+    }
+}
+/// The app hears what had the keys, and whether it went by a click on itself. Such a click tells
+/// nothing about what goes away later.
+#[test]
+fn a_click_is_for_what_goes_by_it_and_for_nothing_later() {
+    use kami::keys::{MENU, RETURN, SHIFT, TAB};
+    type Way = fn(&mut Unasked);
+    let press = |s: &mut Unasked, key| {
+        let r = s.scene.tree().bounds(s.scene.id(key).unwrap()).unwrap();
+        for down in [true, false] {
+            s.scene.pointer(r.x + 5, r.y + 5, false, down).unwrap();
+        }
+    };
+    let by_click: Way = |_| ();
+    let ways: [(&str, bool, Way, (u64, bool)); 7] = [
+        ("a click on Stop", true, by_click, (STOP, true)),
+        (
+            "Return on Stop",
+            false,
+            |s| {
+                s.focus(STOP);
+                s.scene.key(RETURN, 0, false)
+            },
+            (STOP, false),
+        ),
+        (
+            "a press on Stop, but the keys were elsewhere at its end",
+            false,
+            |s| {
+                let r = s.scene.tree().bounds(s.scene.id(STOP).unwrap()).unwrap();
+                s.scene.pointer(r.x + 5, r.y + 5, false, true).unwrap();
+                s.scene.key(TAB, SHIFT, false);
+                assert_eq!(s.scene.focused(), s.scene.id(AREA));
+                s.scene.pointer(r.x + 5, r.y + 5, false, false).unwrap();
+                // So it is no click.
+                assert!(s.stop.get());
+            },
+            (AREA, false),
+        ),
+        (
+            "a click on Last, and it goes later",
+            false,
+            |s| {
+                let r = s.scene.tree().bounds(s.scene.id(LAST).unwrap()).unwrap();
+                for down in [true, false] {
+                    s.scene.pointer(r.x + 5, r.y + 5, false, down).unwrap();
+                }
+                s.show(150);
+                s.stop.set(false);
+            },
+            (LAST, false),
+        ),
+        (
+            "a click on Last that does nothing more, and the app takes it away",
+            false,
+            |s| {
+                let r = s.scene.tree().bounds(s.scene.id(LAST).unwrap()).unwrap();
+                for down in [true, false, true, false] {
+                    s.scene.pointer(r.x + 5, r.y + 5, false, down).unwrap();
+                }
+                s.stop.set(false);
+            },
+            (LAST, false),
+        ),
+        (
+            "the menu",
+            false,
+            |s| {
+                s.scene.key(MENU, 0, false);
+                s.scene.cancel()
+            },
+            (SEND, false),
+        ),
+        (
+            "Tab by an old picture",
+            false,
+            |s| {
+                s.focus(LAST);
+                s.version.set(2);
+                s.scene.key(TAB, 0, false)
+            },
+            (LAST, false),
+        ),
+    ];
+    for (what, clicks, way, (from, clicked)) in ways {
+        let mut its = Unasked::new(true);
+        if clicks {
+            press(&mut its, STOP)
+        }
+        way(&mut its);
+        its.show(600);
+        let how = its.how.get().map(|how| (how.from, how.clicked));
+        assert_eq!(how, Some((Some(from), clicked)), "{what}");
+    }
+}
+/// The view shows what the handler has said. Fast input gives the same result as slow input, so the
+/// next key is for that window too.
+#[test]
+fn what_the_handler_changes_is_there_for_the_next_key() {
+    use kami::keys::{RETURN, TAB};
+    for pictures in [false, true] {
+        for versions in [false, true] {
+            let (stop, first) = (State::new(true), State::new(false));
+            let sent = State::new(Vec::new());
+            let (runs, asks, log) = (stop.clone(), first.clone(), sent.clone());
+            let mut scene = Scene::new(move |_| {
+                let (runs, asks, log, now) = (runs.clone(), asks.clone(), log.clone(), asks.get());
+                let send = Button::new(if now { "Again" } else { "Send" }, move || {
+                    log.update(|log| log.push(now))
+                });
+                let mut send = send.key(1).autofocus(true);
+                send = send.on_unasked_focus(move |_| asks.set(true));
+                if versions {
+                    send = send.only_as_shown(now.into())
+                }
+                let mut all = vec![send];
+                if runs.get() {
+                    all.push(Button::new("Stop", move || runs.set(false)).key(2))
+                }
+                Column::new(all)
+            });
+            let show = |scene: &mut Scene| {
+                let mut pixels = vec![0; 300 * 200];
+                let format = kami::Format::Opaque;
+                let mut c = kami::Canvas::new(&mut pixels, 300, 200, 300, 1, format).unwrap();
+                scene.update(300, 200, 1).unwrap();
+                scene.paint(&mut c, true).unwrap();
+            };
+            show(&mut scene);
+            first.set(false);
+            show(&mut scene);
+            for code in [TAB, RETURN, RETURN] {
+                scene.key(code, 0, false);
+                if pictures {
+                    show(&mut scene)
+                }
+            }
+            // By an old picture nothing is pressed. Otherwise it is the button of now.
+            let expected = if versions && !pictures {
+                vec![]
+            } else {
+                vec![true]
+            };
+            assert_eq!(sent.get(), expected, "{pictures} {versions}");
+        }
+    }
+}
+/// A handler that sets something each time, and a view that gives the keys to another one by that.
+#[test]
+fn a_handler_that_always_changes_the_window_does_not_hold_it_up() {
+    for moves in [false, true] {
+        let count = State::new(0_u64);
+        let n = count.clone();
+        let mut scene = Scene::new(move |_| {
+            let its = n.clone();
+            let key = if moves { n.get() } else { n.get().min(1) };
+            let button = Button::new("Send", || {}).key(10 + key).autofocus(true);
+            button.on_unasked_focus(move |_| its.update(|n| *n += 1))
+        });
+        for _ in 0..3 {
+            let before = count.get();
+            scene.update(300, 200, 1).unwrap();
+            assert!(count.get() - before <= 8, "{moves}");
+        }
+        assert!(moves || count.get() == 2);
+    }
+}
+/// The last of the two names counts, whichever it is.
+#[test]
+fn a_key_is_for_the_window_only_if_it_was_the_last_one_given() -> kami::Result<()> {
+    type Way = fn(View) -> View;
+    let ways: [(Way, bool); 3] = [
+        (|v| v.key_in_window(1).key(5), false),
+        (|v| v.key(1).key_in_window(5), true),
+        (|v| v.key_in_window(1).key(2).key_in_window(5), true),
+    ];
+    for (way, stays) in ways {
+        let moved = State::new(false);
+        let its = moved.clone();
+        let mut scene = Scene::new(move |_| {
+            let button = way(Button::new("Read", || {}));
+            Row::new(button).key(10 + u64::from(its.get()))
+        });
+        scene.update(300, 200, 1)?;
+        let before = scene.id(5);
+        moved.set(true);
+        scene.update(300, 200, 1)?;
+        assert_eq!(scene.id(5) == before, stays);
+        // Two rows can have the same one, but only if it is not for the window.
+        let mut two = Scene::new(move |_| {
+            let row = |_| Row::new(way(Text::new("a")));
+            Column::new([row(0), row(1)].into_iter().collect::<Vec<_>>())
+        });
+        assert_eq!(two.update(300, 200, 1).is_err(), stays);
+    }
+    Ok(())
+}
+/// It is the same element there, with the focus. But nobody has seen the dialog when they pressed.
+#[test]
+fn a_click_from_before_a_dialog_does_not_end_in_it() -> kami::Result<()> {
+    let (open, count) = (State::new(false), State::new(0));
+    let (its, all) = (open.clone(), count.clone());
+    let mut scene = Scene::new(move |_| {
+        let all = all.clone();
+        let button = Button::new("Delete", move || all.update(|n| *n += 1)).key_in_window(1);
+        if its.get() {
+            let texts = Column::new((Text::new("Really?"), Text::new("It is gone then.")));
+            Column::new((Text::new("Order"), Dialog::new((texts, button)).key(2)))
+        } else {
+            Column::new((Text::new("Order"), button))
+        }
+    });
+    let middle = |scene: &Scene| {
+        let r = scene.tree().bounds(scene.id(1).unwrap()).unwrap();
+        (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2)
+    };
+    for picture in [false, true] {
+        open.set(false);
+        scene.update(300, 200, 1)?;
+        let before = (middle(&scene), scene.id(1));
+        let (x, y) = before.0;
+        scene.pointer(x, y, false, true)?;
+        open.set(true);
+        if picture {
+            scene.update(300, 200, 1)?;
+            assert_ne!(middle(&scene), before.0);
+        }
+        let (x, y) = middle(&scene);
+        scene.pointer(x, y, false, false)?;
+        assert_eq!(count.get(), 0, "{picture}");
+        assert_eq!((scene.id(1), scene.focused()), (before.1, before.1));
+    }
+    scene.key(kami::keys::RETURN, 0, false);
+    assert_eq!(count.get(), 1);
+    Ok(())
+}
 #[test]
 fn one_key_measures_only_the_changed_text() -> kami::Result<()> {
     use kami::Canvas;

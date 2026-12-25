@@ -474,6 +474,7 @@ name = "kokoro"
 version = "0.1.0"
 dependencies = [
  "kami",
+ "sumi",
  "sumi-ai",
  "sumi-proto",
 ]

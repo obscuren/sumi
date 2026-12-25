@@ -1,0 +1,590 @@
+//! How Kokoro looks. From top to bottom: the conversation, **Show** if it is open, **Stop** with what
+//! the person waits for, the notice, the labels with the buttons, where the question goes, and the
+//! field with **Ask**.
+//!
+//! All of it works by keys alone. Tab goes from the top to the bottom, and Escape is **Stop**
+//! everywhere. **Ask** and **Stop** are never at the same place, so a click too many hits nothing.
+//!
+//! What the person has to have seen before a question goes is the notice, the labels and where it
+//! goes. If the window has no room for all of that, it is small: everything but the field is in one
+//! area that scrolls, and nothing can be asked.
+
+use std::time::Duration;
+
+use kami::keys::{ESCAPE, RETURN, SPACE};
+use kami::prelude::*;
+use sumi_ai::RULES;
+
+use crate::Window;
+use crate::window::{Face, Text as Its};
+
+// Kami finds an element by its key wherever it is, so no two of them have the same one.
+pub(crate) const FIELD: u64 = 1;
+pub(crate) const ASK: u64 = 2;
+pub(crate) const STOP: u64 = 3;
+pub(crate) const SHOW: u64 = 4;
+pub(crate) const AGAIN: u64 = 5;
+pub(crate) const NEW: u64 = 6;
+pub(crate) const TALK: u64 = 7;
+pub(crate) const GOING: u64 = 8;
+pub(crate) const NOTICE: u64 = 9;
+/// Where the question goes.
+pub(crate) const TO: u64 = 10;
+/// Says how many labels there are, if not all of them are in view.
+pub(crate) const COUNT: u64 = 11;
+/// All of a small window but the field.
+pub(crate) const SMALL: u64 = 12;
+pub(crate) const TOO_SMALL: u64 = 13;
+/// Rows and areas that nobody presses.
+pub(crate) const PARTS: u64 = 20;
+/// The first of the labels.
+pub(crate) const LABELS: u64 = 100;
+/// The first of the questions and answers.
+pub(crate) const TEXTS: u64 = 1 << 32;
+/// The first of the boxes. The desktop counts its windows from 1.
+pub(crate) const BOXES: u64 = 1 << 33;
+
+/// Around everything.
+const EDGE: u16 = 6;
+/// A label is no wider, however much room there is.
+const LABEL: u32 = 360;
+/// The bar of an area takes 14 of these.
+const BAR: u32 = 20;
+
+/// So long a notice is on the screen before Enter or **Ask** can agree to it. The second click of a
+/// double click comes within this time, and nobody has read a sentence by then.
+const TO_READ: Duration = Duration::from_millis(500);
+
+/// The window. It is made from what [`Window`] keeps, and asks for nothing.
+#[must_use]
+pub fn view(window: &Window, env: &kami::Environment) -> View {
+    let face = window.face();
+    let (width, height) = window.size();
+    let size = Size {
+        text: env.theme.ui_size.into(),
+        mono: env.theme.mono_size.into(),
+        gap: env.theme.spacing.into(),
+        width: width.saturating_sub(2 * u32::from(EDGE)),
+    };
+    window.laid_out([width, height, size.text, size.mono, size.gap]);
+    let mut waits = window.waiting();
+    let to = (!face.to.is_empty()).then(|| format!("to {}", face.to));
+    let labels = labels(window, &face, size);
+    let beside_stop = Size {
+        width: size.width.saturating_sub(size.button("Stop")),
+        ..size
+    };
+    // Only on the same line, so that nothing moves while the person waits.
+    let long = format!("{waits}{}", window.long_wait());
+    if beside_stop.of(&long) <= beside_stop.width {
+        waits = long;
+    }
+    // The row of Stop is as high as it gets from Enter to the end, and it counts always. So nothing
+    // moves in that time, and the window looks the same before and after an answer.
+    let steps = Window::steps();
+    let lines = steps
+        .iter()
+        .chain([&waits])
+        .map(|its| beside_stop.count(its))
+        .max();
+    let lines = lines.unwrap_or(1);
+    let stop_row = size.button_rows(1).max(lines * (size.line() + size.gap));
+    let least = 2 * u32::from(EDGE)
+        + size.field()
+        + stop_row
+        + size.lines(&face.notice)
+        + to.as_ref().map_or(0, |to| size.lines(to));
+    let count = match labels.len() {
+        1 => "1 thing goes along.".into(),
+        many => format!("{many} things go along."),
+    };
+    let shared = with_buttons(rows(&labels, size.width), size).0;
+    let all = least + size.button_rows(shared.len() as u32);
+    // The labels scroll in what the others leave, and there should be a little of that.
+    let counted = least + size.lines(&count) + size.button_rows(size.own_rows() + 1);
+    let too_wide = labels.iter().any(|(wide, _)| *wide > size.width);
+    let fits = if !size.ask_fits() {
+        Fits::Nothing
+    } else if all <= height && !too_wide {
+        Fits::All
+    } else if counted <= height {
+        Fits::Count
+    } else {
+        Fits::Nothing
+    };
+
+    let notice = (!face.notice.is_empty()).then(|| {
+        Paragraph::new(&*face.notice)
+            .key(NOTICE)
+            .only_as_shown(window.notices())
+    });
+    let to = to.map(|to| Paragraph::new(to).key(TO));
+    let mut seen: Vec<u64> = Vec::new();
+    seen.extend(notice.as_ref().map(|_| NOTICE));
+    seen.extend(to.as_ref().map(|_| TO));
+    let buttons = match fits {
+        Fits::Count => {
+            seen.push(COUNT);
+            let rows = rows(&labels, size.in_area());
+            vec![
+                scroll(Column::new(filled(rows, labels)).grow(0), PARTS + 1, window),
+                Paragraph::new(count).key(COUNT),
+                Column::new(own_rows(window, &face, size))
+                    .grow(0)
+                    .key(PARTS + 2),
+            ]
+        }
+        _ => {
+            seen.extend(face.labels.iter().map(|label| LABELS + label.key));
+            let all = shared_rows(window, &face, size, labels);
+            vec![Column::new(all).grow(0).key(PARTS + 3)]
+        }
+    };
+    let doing = if face.runs {
+        let stop = button("Stop", STOP, window, Window::stop);
+        // A text on one line is at the height of the name of the button, a paragraph is not.
+        let row = if lines == 1 {
+            Row::new((stop, Text::new(waits).grow(1)))
+        } else {
+            let high = Column::new((0..lines).map(|_| Text::new("")).collect::<Vec<_>>());
+            // In the middle of a high row it could be out of view.
+            let stop = Column::new(stop).grow(0);
+            Row::new((stop, Paragraph::new(waits), high.grow(0)))
+        };
+        Some(row.grow(0).key(PARTS + 4))
+    } else {
+        (!waits.is_empty()).then(|| Paragraph::new(waits).key(PARTS + 5))
+    };
+
+    let mut all = Vec::new();
+    if let Fits::Nothing = fits {
+        let say = "Make the window larger to ask.";
+        let (high, doing) = match doing {
+            Some(doing) if face.runs => (stop_row, Some(doing)),
+            _ => (size.lines(say), Some(Paragraph::new(say).key(TOO_SMALL))),
+        };
+        // It is always in view, but not at the cost of the field.
+        let room = 2 * u32::from(EDGE) + size.field() + size.lines(" ") + high <= height;
+        let (inside, below) = if room { (None, doing) } else { (doing, None) };
+        let mut page: Vec<View> = inside.into_iter().chain(notice).collect();
+        page.push(talk(&face));
+        if face.open {
+            page.push(going(window, &face, size));
+        }
+        page.extend(buttons);
+        page.extend(to);
+        all.push(scroll(Column::new(page).grow(0), SMALL, window));
+        all.extend(below);
+    } else {
+        all.push(scroll(talk(&face), TALK, window).follow_end(true));
+        if face.open {
+            all.push(scroll(going(window, &face, size), PARTS + 6, window));
+        }
+        all.extend(doing);
+        all.extend(notice);
+        all.extend(buttons);
+        all.extend(to);
+    }
+    let seen = (!matches!(fits, Fits::Nothing)).then_some(seen);
+    all.push(input(window, &face, size, seen));
+    Column::new(all).padding(EDGE)
+}
+
+/// How much of what the person has to see before they ask has room.
+enum Fits {
+    All,
+    /// All but the labels. A line says how many there are, and the labels scroll.
+    Count,
+    Nothing,
+}
+
+/// Escape stops, whatever has the focus.
+fn escapes(view: View, window: &Window) -> View {
+    let its = window.clone();
+    view.on_key(move |key, _, repeat| {
+        if key == ESCAPE && !repeat {
+            its.stop();
+        }
+        key == ESCAPE
+    })
+}
+
+fn button(name: &str, key: u64, window: &Window, act: impl Fn(&Window) + 'static) -> View {
+    let its = window.clone();
+    // It can get into another row, and Return has to stay with it.
+    let button = Button::new(name, move || act(&its));
+    escapes(button.key_in_window(key), window)
+}
+
+fn scroll(view: View, key: u64, window: &Window) -> View {
+    escapes(Scroll::new(view).key(key), window)
+}
+
+/// The whole conversation, also what no longer goes along.
+fn talk(face: &Face) -> View {
+    if face.turns.is_empty() {
+        return Paragraph::new("Type a question about your windows, and press Enter.");
+    }
+    let mut all = Vec::new();
+    for (at, said) in (0u64..).zip(&face.turns) {
+        // An answer is nearer to its question than to the next one.
+        if at > 0 {
+            all.push(Text::new(""));
+        }
+        if !said.goes {
+            all.push(Paragraph::new("This part no longer goes along:"));
+        }
+        all.push(text("You", &said.question, TEXTS + 2 * at));
+        if !said.answer.text.is_empty() {
+            all.push(text("Kokoro", &said.answer, TEXTS + 2 * at + 1));
+        }
+    }
+    Column::new(all).grow(0).key(PARTS + 7)
+}
+
+/// The name is beside the text, so that no text can look like another turn.
+fn text(who: &str, its: &Its, key: u64) -> View {
+    let mut all = vec![Paragraph::new(its.text.clone()).label(who).key(key)];
+    if its.cut {
+        all.push(Paragraph::new(
+            "Only the first 256 KiB of this text are shown.",
+        ));
+    }
+    // A paragraph is at least four lines wide, whatever is in it. That is more than both names, so
+    // the texts begin at the same place. What is left of the width goes to the text.
+    let text = Column::new(all).grow(u8::MAX);
+    Row::new((Paragraph::new(who), text)).grow(0)
+}
+
+/// What **Show** opens: a box for each other window, to add it in full, and all that goes and is not
+/// in the window anyway.
+fn going(window: &Window, face: &Face, size: Size) -> View {
+    let mut all = boxes(window, face, size);
+    all.extend(if face.going.text.is_empty() {
+        vec![Paragraph::new("Nothing of your windows goes along.")]
+    } else {
+        vec![
+            Paragraph::new("This goes along with your question:"),
+            Paragraph::new(face.going.text.clone()).key(GOING),
+        ]
+    });
+    all.push(Paragraph::new(
+        "So do these rules, which are always the same:",
+    ));
+    all.push(Paragraph::new(RULES));
+    Column::new(all).grow(0).key(PARTS + 8)
+}
+
+fn boxes(window: &Window, face: &Face, size: Size) -> Vec<View> {
+    let mut names: Vec<String> = Vec::new();
+    let mut boxes = Vec::new();
+    for other in &face.others {
+        let Some(on) = window.tick(other.window) else {
+            continue;
+        };
+        // As wide as a button, with the box before it, and with room for a number.
+        let room = size.in_area().saturating_sub(18 + size.of(" (8)"));
+        let cut = size.cut(&other.name, "", room);
+        // Two windows can have the same name, or the same beginning of it.
+        let same = names.iter().filter(|name| **name == cut).count();
+        let name = match same {
+            0 => cut.clone(),
+            same => format!("{cut} ({})", same + 1),
+        };
+        names.push(cut);
+        let tick = Checkbox::new(name, on.binding());
+        let key = BOXES.wrapping_add(other.window);
+        boxes.push(escapes(tick.key_in_window(key), window));
+    }
+    if boxes.is_empty() {
+        return boxes;
+    }
+    let what = if face.runs {
+        "Another window can be added when the answer is over."
+    } else {
+        "Add all of a window:"
+    };
+    let boxes = Column::new(boxes).grow(0).key(PARTS + 9);
+    vec![Paragraph::new(what), boxes]
+}
+
+/// Views with how wide they are, in rows.
+type Wide = Vec<(u32, View)>;
+
+/// The labels, each with its width at most.
+fn labels(window: &Window, face: &Face, size: Size) -> Wide {
+    let labels = face.labels.iter().map(|label| {
+        // The end stays. It tells how much of the window goes, and that a press takes it away.
+        let end = label.text.rfind(", ").or_else(|| label.text.rfind(" ×"));
+        let end = end.unwrap_or(label.text.len());
+        let (name, end) = label.text.split_at(end);
+        let text = size.cut(name, end, size.in_area().min(LABEL));
+        let part = label.part;
+        let view = button(&text, LABELS + label.key, window, move |w| w.remove(part));
+        (size.button(&text), view)
+    });
+    labels.collect()
+}
+
+/// Which of these share a row, and how much of it they use.
+fn rows(all: &Wide, width: u32) -> Vec<(u32, usize)> {
+    let mut rows: Vec<(u32, usize)> = Vec::new();
+    for (wide, _) in all {
+        match rows.last_mut() {
+            Some((used, count)) if *used + wide <= width => {
+                *used += wide;
+                *count += 1;
+            }
+            _ => rows.push((*wide, 1)),
+        }
+    }
+    rows
+}
+
+/// These rows with their views. What is left of the width stays empty.
+fn filled(rows: Vec<(u32, usize)>, all: Wide) -> Vec<View> {
+    let mut all = all.into_iter().map(|(_, view)| view);
+    let rows = rows.into_iter().map(|(_, count)| {
+        let mut row: Vec<_> = all.by_ref().take(count).collect();
+        row.push(Text::new("").grow(1));
+        Row::new(row).grow(0)
+    });
+    rows.collect()
+}
+
+/// **Show** and **Read again**, and then **New**, which is at the other side, as it takes away the
+/// conversation.
+const BUTTONS: [&str; 3] = ["Show", "Read again", "New"];
+
+fn three(window: &Window, face: &Face) -> [View; 3] {
+    let [show, again, new] = BUTTONS;
+    [
+        button(show, SHOW, window, Window::show).pressed(face.open),
+        button(again, AGAIN, window, Window::again),
+        button(new, NEW, window, Window::new_conversation),
+    ]
+}
+
+/// The buttons in a row of their own, or below each other if the window is too narrow.
+fn own_rows(window: &Window, face: &Face, size: Size) -> Vec<View> {
+    let [show, again, new] = three(window, face);
+    if size.own_rows() == 1 {
+        return vec![Row::new((show, again, Text::new("").grow(1), new)).grow(0)];
+    }
+    vec![show, again, new]
+}
+
+/// Puts each button in the first row that has room for it, and says in which one it is.
+fn with_buttons(mut rows: Vec<(u32, usize)>, size: Size) -> (Vec<(u32, usize)>, [usize; 3]) {
+    let mut places = [0; 3];
+    for (at, name) in BUTTONS.iter().enumerate() {
+        let wide = size.button(name);
+        // New is in the last row, so that it is the last one for Tab too.
+        let first = if at == 2 { rows.len().max(1) - 1 } else { 0 };
+        let mut its = first..rows.len();
+        let place = its.find(|row| rows[*row].0 + wide <= size.width);
+        places[at] = place.unwrap_or(rows.len());
+        if place.is_none() {
+            rows.push((0, 0));
+        }
+        rows[places[at]].0 += wide;
+    }
+    (rows, places)
+}
+
+/// The labels and the buttons.
+fn shared_rows(window: &Window, face: &Face, size: Size, labels: Wide) -> Vec<View> {
+    let (rows, places) = with_buttons(rows(&labels, size.width), size);
+    let mut labels = labels.into_iter().map(|(_, view)| view);
+    let [show, again, new] = three(window, face);
+    let mut all: Vec<Vec<View>> = rows
+        .into_iter()
+        .map(|(_, count)| labels.by_ref().take(count).collect())
+        .collect();
+    all[places[0]].push(show);
+    all[places[1]].push(again);
+    // What is left of the width stays empty, and in the last row it is before New.
+    all.iter_mut()
+        .for_each(|row| row.push(Text::new("").grow(1)));
+    all[places[2]].push(new);
+    all.into_iter().map(|row| Row::new(row).grow(0)).collect()
+}
+
+/// The field and **Ask**. Enter and **Ask** only count for what was on the screen, with all of `seen`
+/// in view. Without `seen` the window is too small to ask.
+fn input(window: &Window, face: &Face, size: Size, seen: Option<Vec<u64>>) -> View {
+    let version = window.version();
+    let may = seen.is_some();
+    let seen = seen.unwrap_or_default();
+    let [its, points, second, comes] = [(); 4].map(|()| window.clone());
+    let consents = |view: View| match face.consent {
+        true => view.only_after_seeing(NOTICE, TO_READ),
+        false => view,
+    };
+    // It takes the focus when nothing else has it, as when Stop is gone. So the keys always have a
+    // place to go to. Kami tells when that is, and `Window::enter` takes no first Enter for it then.
+    let field = TextEditor::new(window.field().binding())
+        .label("Question")
+        .key(FIELD)
+        .grow(1)
+        .autofocus(true)
+        .only_as_shown(version)
+        .only_with_in_view(seen.iter().copied())
+        .on_unasked_focus(move |how| comes.came(how))
+        .on_point(move |_, _| points.field_clicked())
+        .on_context_point(move |_, _| second.field_clicked())
+        .on_key(move |key, _, repeat| {
+            match key {
+                RETURN if !repeat && may => its.enter(),
+                ESCAPE if !repeat => its.escape(),
+                _ => {}
+            }
+            matches!(key, RETURN | ESCAPE)
+        });
+    let field = consents(field);
+    let row = |all: Vec<View>, asks: bool| {
+        let row = Row::new(all).grow(0).key(PARTS + 10);
+        row.only_as_shown(u64::from(asks))
+    };
+    if !size.ask_fits() {
+        return row(vec![field], false);
+    }
+    if face.runs || !may {
+        // Kami has no button that is off.
+        return row(vec![field, Text::new("Ask").key(ASK)], false);
+    }
+    let [its, clicks, comes] = [(); 3].map(|()| window.clone());
+    // Until a moment ago Stop was the next one for Tab, and a press can still be meant for that.
+    let ask = Button::new("Ask", move || clicks.ask())
+        .key(ASK)
+        .only_as_shown(version)
+        .only_with_in_view(seen)
+        .only_after_seeing(PARTS + 10, TO_READ)
+        .on_unasked_focus(move |how| comes.came(how))
+        .on_key(move |key, _, repeat| {
+            match key {
+                RETURN | SPACE if !repeat => its.enter(),
+                ESCAPE if !repeat => its.escape(),
+                _ => {}
+            }
+            matches!(key, RETURN | SPACE | ESCAPE)
+        });
+    row(vec![field, consents(ask)], true)
+}
+
+/// How large the letters are, and how wide the window. A window is made before anything is measured, so
+/// this can only say how wide and how high something is at most.
+#[derive(Clone, Copy)]
+struct Size {
+    text: u32,
+    mono: u32,
+    gap: u32,
+    width: u32,
+}
+
+impl Size {
+    /// In hundredths of the size of the text, for Kami's own font.
+    fn letter(c: char) -> u32 {
+        match c {
+            ' ' | '\'' | 'i' | 'j' | 'l' | ',' | '.' | '!' | ':' | ';' | '|' => 32,
+            '%' | '@' | 'W' | 'm' | 'M' | 'w' => 94,
+            'a'..='z' | '–' => 60,
+            '0'..='9' | '×' => 61,
+            c if c.is_ascii() => 73,
+            // Those of other scripts are as wide as they are high.
+            _ => 100,
+        }
+    }
+
+    fn of(self, text: &str) -> u32 {
+        let hundredths = text.chars().map(Size::letter).fold(0, u32::saturating_add);
+        hundredths.saturating_mul(self.text).div_ceil(100)
+    }
+
+    /// With its edge, and the gap to the next one.
+    fn button(self, text: &str) -> u32 {
+        self.of(text) + 5 * self.gap
+    }
+
+    /// `name` and `end`, and if they have no room in a button of this `width`, the name cut with `…`.
+    fn cut(self, name: &str, end: &str, width: u32) -> String {
+        let whole = format!("{name}{end}");
+        if self.button(&whole) <= width {
+            return whole;
+        }
+        let room = width.saturating_sub(self.button(end) + self.of("…"));
+        let mut cut = String::new();
+        let mut used = 0;
+        for c in name.chars() {
+            used += Size::letter(c) * self.text;
+            if used > room * 100 {
+                break;
+            }
+            cut.push(c);
+        }
+        format!("{}…{end}", cut.trim_end())
+    }
+
+    /// What is left of the width beside the bar of an area.
+    fn in_area(self) -> u32 {
+        self.width.saturating_sub(BAR)
+    }
+
+    fn line(self) -> u32 {
+        (4 * self.text).div_ceil(3)
+    }
+
+    /// How high a paragraph is with this text, with the gap to the next element. Without a text there
+    /// is none.
+    fn lines(self, text: &str) -> u32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let lines = self.count(text);
+        lines.saturating_mul(self.line()).saturating_add(self.gap)
+    }
+
+    /// How many lines this text needs at most.
+    fn count(self, text: &str) -> u32 {
+        let mut lines = 0u32;
+        for part in text.lines() {
+            lines += 1;
+            let mut used = 0;
+            for word in part.split(' ') {
+                let wide = self.of(word);
+                if used > 0 && used + self.of(" ") + wide > self.width {
+                    lines += 1;
+                    used = 0;
+                }
+                if wide > self.width {
+                    // It is broken where it can be, which may leave half of a line empty.
+                    lines = lines.saturating_add(wide.saturating_mul(2) / self.width.max(1));
+                }
+                used = (used + self.of(" ") + wide).min(self.width);
+            }
+        }
+        lines
+    }
+
+    /// So many rows of labels or buttons, with the gaps.
+    fn button_rows(self, rows: u32) -> u32 {
+        rows.saturating_mul(self.line() + 3 * self.gap)
+    }
+
+    /// The field, or **Ask** beside it.
+    fn field(self) -> u32 {
+        self.line().max((7 * self.mono).div_ceil(5)) + 2 * self.gap
+    }
+
+    /// Whether **Ask** has room beside the field, which is at least as wide as its name.
+    fn ask_fits(self) -> bool {
+        let field = (8 * 6 * self.mono).div_ceil(10) + 5 * self.gap;
+        field + self.button("Ask") <= self.width
+    }
+
+    /// How many rows **Show**, **Read again** and **New** need alone.
+    fn own_rows(self) -> u32 {
+        let wide: u32 = BUTTONS.iter().map(|name| self.button(name)).sum();
+        if wide <= self.width { 1 } else { 3 }
+    }
+}

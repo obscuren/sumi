@@ -1,6 +1,6 @@
 ---
 title: Do slow work without stopping your window
-description: Hand a slow job to a second thread, take its result or its pieces back into the window, and know when it ends and when it does not.
+description: Hand a slow job to a second thread, take its result or its pieces back into the window, count the seconds meanwhile, and know when it ends and when it does not.
 audience: developers
 subsystem: kami
 topic: background-work
@@ -10,6 +10,7 @@ order: 35
 sources:
   - user-std/kami/src/runtime/background.rs
   - user-std/kami/src/runtime.rs
+  - user-std/kami/src/runtime/ticking.rs
   - user-std/appd/src/guest.rs
   - apps/Edit/src/main.rs
 ---
@@ -82,6 +83,57 @@ the work succeeded, only whether it could start.
 A `Paragraph` shows [at most 256 KiB](long-windows.md#show-a-long-text). Rows, such as 5,000 orders,
 belong in a `FileTree` or a [`Table`](table.md). Then let `each` add a row.
 
+## Count the seconds
+
+If a job sends nothing for a while, the window should show that something still happens. `on_tick` calls you
+again after the time that you return, also if nothing comes in:
+
+```rust
+use kami::prelude::*;
+use std::time::{Duration, Instant};
+
+/// Counts since when the job runs, and says when it has to count again.
+fn count(since: Option<Instant>, now: Instant, seconds: &State<u64>) -> Option<Duration> {
+    // Nothing runs, so nothing is to be counted.
+    let gone = now.duration_since(since?);
+    seconds.set(gone.as_secs());
+    // The rest of this second.
+    Some(Duration::from_secs(1) - Duration::from_nanos(gone.subsec_nanos().into()))
+}
+
+/// `since` is set when the job begins, and `None` again when it is done.
+fn app(since: State<Option<Instant>>) -> App {
+    let seconds = State::new(0);
+    let (began, counted) = (since.clone(), seconds.clone());
+    App::new("Manual")
+        .on_tick(move || count(began.get(), Instant::now(), &counted))
+        .window("Manual", move |_| {
+            Text::new(match since.get() {
+                Some(_) => format!("Reading the manual: {} s", seconds.get()),
+                None => String::new(),
+            })
+        })
+}
+
+#[test]
+fn it_counts_only_while_the_job_runs() {
+    let (began, seconds) = (Instant::now(), State::new(0));
+    let after = |ms| began + Duration::from_millis(ms);
+    assert_eq!(count(Some(began), after(2300), &seconds), Some(Duration::from_millis(700)));
+    assert_eq!(seconds.get(), 2);
+    assert_eq!(count(None, after(3000), &seconds), None);
+    app(State::new(None));
+}
+```
+
+- Kami calls it on the UI thread in each turn of its loop, just before the window is made: whenever
+  something came in, and at the latest after the time that you returned. So it can come sooner than you
+  asked. Look at the clock, and do not count the calls.
+- **Return `None` when there is nothing to count.** Then the app sleeps until something comes in.
+- The window waits for it, so it has to be quick.
+- A time under 10 ms counts as 10 ms.
+- It is not called while your app is ready to end. A later `on_tick` replaces the first.
+
 ## What you can rely on
 
 - **One job at a time.** Kami asks for the next one only after the end of this one. In the example a
@@ -113,8 +165,9 @@ belong in a `FileTree` or a [`Table`](table.md). Then let `each` add a row.
 ## What has been tried
 
 Host tests run the work in real threads, with a copy of the loop that has no window. They hold the
-order, the end, the waiting and the close. `Background::pieces` has not run in a guest yet. [Sumi
-Edit](../../../apps/Edit/README.md) uses `Background::new` to open and save.
+order, the end, the waiting and the close. For `on_tick` a host test holds how long the loop waits
+(`the_loop_waits_as_long_as_the_app_says`). `Background::pieces` and `on_tick` have not run in a guest
+yet. [Sumi Edit](../../../apps/Edit/README.md) uses `Background::new` to open and save.
 
 ## Related pages
 

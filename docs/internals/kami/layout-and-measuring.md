@@ -139,7 +139,9 @@ in becomes stale.
 
 This needs ids that stay. Kami gives an element the id of the old one if it is at the same
 path: the same parent, and the same `.key(...)` or, without a key, the same place among the
-children. The kind has to be the same too, and a field has to be bound to the same state.
+children. With `.key_in_window(...)` the parent does not count: the path in `Controls::paths` has 0 in its
+place, and no element has the id 0 (`Controls::add`). The kind has to be the
+same too, and a field has to be bound to the same state.
 
 The rule that keeps this right is short: **what layout reads, `same` compares.** The test
 `what_is_kept_never_shows_something_old` holds it. It makes 3,000 random changes, and
@@ -160,18 +162,35 @@ flowchart TD
     E --> F["retain_secret: typed passwords"]
     F --> M["open_dialog: which dialog has the input,<br/>the focus back from one that is gone"]
     M --> G["layout: measure, then arrange"]
-    G --> H["autofocus, or the first element of a dialog:<br/>scroll it into view, layout again"]
+    G --> K["keep_revealed: what had the focus and<br/>was in view stays in view, layout again"]
+    K --> H["autofocus, or the first element of a dialog:<br/>scroll it into view, layout again"]
     H --> I["the new tree replaces the old"]
 ```
 
 **Figure 2. An update after a change.** Scroll positions come before `adopt`, because `same`
 compares them. The other way round, an element would keep a place from before the scrolling.
 
+**What had the focus stays in view** (`Tree::keep_revealed`) if the window has another size, scale or
+letters, or if the element is in another parent. This is only so if all that `reveal` would show of it
+was in view before, or filled the view (`Tree::is_revealed`). Whoever has scrolled away from it reads
+something else. An area that follows its end and is there is left alone
+(`a_new_size_only_moves_what_the_person_had_in_view`,
+`new_letters_only_move_what_the_person_had_in_view`,
+`an_area_that_follows_its_end_stays_there_in_another_size`). What gets the focus by `autofocus` is
+always scrolled into view (`Controls::give_focus`).
+
 If a table lost rows that were selected, all of this happens again, at most 8 times, as the app may
 show what is selected. [Rows that go](rows-and-clicks.md#rows-that-go) says why.
 
-If no state changed, there is only the layout, as something may have scrolled. It returns at
-once if nothing did.
+If no state changed, there is no new tree. The layout is still done, as something may have scrolled, and
+it returns at once if nothing did. Two steps of the figure follow it here too. What had the focus stays in
+view if the size or the letters changed. And if nothing has the focus any more, as when an area shows all it
+has and takes none, the element with `autofocus` gets it
+(`what_is_typed_has_a_place_to_go_when_an_area_stops_scrolling`).
+
+After both ways `Scene::update` tells the element that got the focus [if the person has not put it
+there](rows-and-clicks.md#a-press-only-for-what-was-seen). If the handler changes a state, the update begins
+anew, at most 8 times in all.
 
 If any step fails, the old tree stays.
 
@@ -294,12 +313,13 @@ not, there is one, and the long text was wrapped only once
 one too. Only an address can make it higher there. Then the content keeps the smaller width, and the
 room for a bar stays empty (`an_address_makes_no_bar_come_and_go`).
 
-**An area that follows its end** (`Node::follow_end`) has one more thing to remember: whether its end was
-in view (`at_end`). Whatever moves the view sets it: the wheel, a key, the bar, or an element that is
-scrolled into view. `arrange` reads it. If the end was in view, the area goes to its new end, and
-otherwise it stays. Then it sets `at_end` anew, as the end can also come into view because the window
-got larger or the content shorter. A new area starts with `at_end` set. So its first picture shows the
-end, or the start if all fits. The next tree gets it with the scroll position, and `same` compares it
+**An area that follows its end** (`Node::follow_end`) has one more thing to remember: whether its end
+was in view (`at_end`). Whatever moves the view sets it: the wheel, a key, the bar, or an element that
+is scrolled into view. `arrange` reads it. If the end was in view, the area goes to its new end, and
+otherwise it stays. Only `keep_revealed` does not move an area that is at its end, as more is to come
+there. Then it sets `at_end` anew, as the end can also come into view because the window got larger or
+the content shorter. A new area starts with `at_end` set. So its first picture shows the end, or the
+start if all fits. The next tree gets it with the scroll position, and `same` compares it
 (`an_area_follows_exactly_while_its_end_is_in_view`).
 
 While a person holds the handle of such a bar, new content makes the handle shorter and moves it. The

@@ -23,8 +23,8 @@ fn seen(kokoro: &Kokoro) -> Seen {
 }
 
 /// Something on the desk changes, or it is as at the start again.
-fn change(desk: &mut Desk, dice: &mut Dice) {
-    match dice.below(10) {
+pub fn change(desk: &mut Desk, dice: &mut Dice) {
+    match dice.below(11) {
         0 => desk.set(1, Ok(Inside::orders(&[dice.below(3) as u64]))),
         1 => desk.set(2, Ok(Inside::text("other"))),
         2 => desk.set(1, Err(ReadError::Gone)),
@@ -40,12 +40,25 @@ fn change(desk: &mut Desk, dice: &mut Dice) {
         }
         6 => desk.models = Err(Error::NoService),
         8 => desk.set(1, Err(ReadError::Busy)),
+        // Nothing tells the person that it is another window.
+        10 if desk.rows.is_ok() => twin(desk, 1 + dice.below(2)),
         7 if desk.rows.is_ok() => desk.rows().swap(0, 1),
         _ => {
             let fresh = Desk::new();
             (desk.rows, desk.inside, desk.models) = (fresh.rows, fresh.inside, fresh.models);
         }
     }
+}
+
+/// This window closes, and another one with the same name and the same content opens.
+pub fn twin(desk: &mut Desk, at: usize) {
+    let row = &mut desk.rows()[at];
+    let old = row.window;
+    row.window += 10;
+    let new = row.window;
+    let its = desk.inside.iter().find(|its| its.0 == old).unwrap();
+    let its = (new, its.1.clone());
+    desk.inside.push(its);
 }
 
 fn walk(seed: u64) -> usize {
@@ -185,7 +198,10 @@ fn walk(seed: u64) -> usize {
             });
         }
         // An answer that nobody waits for is stopped, and only then.
-        let waits = matches!(desk.kokoro.doing(), Doing::Waiting | Doing::Answering);
+        let waits = matches!(
+            desk.kokoro.doing(),
+            Doing::Waiting | Doing::Thinking | Doing::Answering
+        );
         if let Some(question) = &runs {
             assert_eq!(question.stop.stopped(), !waits);
         }

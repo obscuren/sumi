@@ -155,8 +155,8 @@ From the [frameworks design](../../docs/superpowers/specs/2026-12-20-sumi-framew
   searching in documents, and agents that work on their own: nobody, until something needs them.
   Actions that a person approves come in a later round of the
   [assistant design](../../docs/superpowers/specs/2026-12-23-assistant-design.md) §4.6.
-- **Who uses it.** The command `ask` (`user-std/tools`), and the core of Kokoro, the assistant
-  (`user-std/kokoro`). Its window is planned.
+- **Who uses it.** The command `ask` (`user-std/tools`), and Kokoro, the assistant with a window
+  (`user-std/kokoro`). Kokoro is in no image yet.
 - **Layer.** Application.
 - **Dependencies.** `sumi-abi`, `sumi-proto` and `sumi-exchange`, and on Sumi `sumi-rt`. None is a
   framework or depends on one, and none depends on Kami. `sumi-exchange` has the description of a window

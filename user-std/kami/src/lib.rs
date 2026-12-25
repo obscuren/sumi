@@ -19,6 +19,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 pub use sumi_exchange::wire::{ReadError, WindowRow};
 pub use sumi_gfx::{Canvas, Color, Format, Rect, appearance::Snapshot as Environment};
@@ -85,7 +86,9 @@ impl Controls {
         (parent, index): (Id, usize),
         mut v: View,
     ) -> Result<()> {
-        let path = (parent, v.key.is_some(), v.key.unwrap_or(index as u64));
+        // No element has the id 0.
+        let around = if v.once { 0 } else { parent };
+        let path = (around, v.key.is_some(), v.key.unwrap_or(index as u64));
         if self.paths.contains_key(&path) {
             return Err(sumi_ui::Error::Identity.into());
         }
@@ -128,6 +131,7 @@ impl Controls {
                 .pressed(v.latched)
                 .tab(v.tab.map(|_| v.checked))
                 .progress(v.progress)
+                .version(v.version)
                 .label(&v.label)
                 .grow(v.grow)
                 .follow_end(v.follow_end)
@@ -162,6 +166,27 @@ impl Controls {
         self.views.insert(id, v);
         Ok(())
     }
+    /// The element with [`autofocus`](View::autofocus) that gets the focus now: if nothing has it, or
+    /// if this one is `new`.
+    fn wants_focus(&self, tree: &Tree, new: impl Fn(Id) -> bool) -> Option<Id> {
+        let wants = |(id, v): &(&Id, &View)| {
+            v.autofocus && tree.active(**id) && (tree.focused().is_none() || new(**id))
+        };
+        self.views.iter().find(wants).map(|(id, _)| *id)
+    }
+    /// Returns whether it took the focus.
+    fn give_focus(&self, tree: &mut Tree, id: Id) -> Result<bool> {
+        match tree.move_focus(id) {
+            // It has nothing to scroll or to divide yet. It asks again at each rebuild, so the view
+            // must not follow.
+            Err(_) if matches!(self.views[&id].kind, Kind::Scroll | Kind::Split(_)) => Ok(false),
+            focused => {
+                focused?;
+                tree.reveal(id);
+                Ok(true)
+            }
+        }
+    }
 }
 /// Move this ticket to a worker and deliver it with the result on the UI thread.
 pub struct Work(Arc<()>);
@@ -191,9 +216,21 @@ pub struct Scene {
     logged: Vec<String>,
     popup: Option<menu::Popup>,
     redraw: bool,
+    /// The letters or the space between the elements can be new since the last layout.
+    other_letters: bool,
     /// What the first mouse button went down on, and the second one.
     held: Option<seen::Down>,
     held_second: Option<seen::Down>,
+    /// A click on what has the focus has just changed what the window shows. The next update is the one
+    /// that shows what became of it, and then this is over.
+    clicked: bool,
+    /// Of each element with a version that is on the screen: this version, and since when, in
+    /// nanoseconds.
+    since: BTreeMap<Id, (u64, u64)>,
+    /// When the input was made that is handled now.
+    pressed: Option<u64>,
+    /// See [`set_time`](Self::set_time).
+    time: Option<u64>,
     /// The dialogs that are open, and what had the focus before each of them.
     behind: Vec<(Id, Option<Id>)>,
     /// The window that is due only follows text that was typed in a field. The field has that text
@@ -238,8 +275,13 @@ impl Scene {
             logged: Vec::new(),
             popup: None,
             redraw: false,
+            other_letters: false,
             held: None,
             held_second: None,
+            clicked: false,
+            since: BTreeMap::new(),
+            pressed: None,
+            time: None,
             behind: Vec::new(),
             typed: false,
             #[cfg(any(test, target_os = "sumi"))]
@@ -291,10 +333,32 @@ impl Scene {
         self.dirty = Rc::new(Cell::new(false))
     }
     pub fn environment(&mut self, env: Rc<Environment>) {
+        // What the person has scrolled so far was with the old letters.
+        let _ = self.place();
         self.env = env;
+        self.other_letters = true;
         self.dirty.set(true)
     }
     pub fn update(&mut self, w: u32, h: u32, scale: u8) -> Result<bool> {
+        let mut changed = false;
+        // Whoever hears of the focus can change the window by that, and the next key is for what it is
+        // then. That can move the focus once more, and an app could go on like that.
+        for _ in 0..8 {
+            let (focused, menu) = (self.tree.focused(), self.popup.is_some());
+            let unasked = Unasked {
+                from: self.focused_key(),
+                clicked: std::mem::take(&mut self.clicked),
+            };
+            changed |= self.renew_rows(w, h, scale)?;
+            // Nothing in here is what the person does.
+            let moved = self.focused() != focused || menu && self.popup.is_none();
+            if !(moved && self.focus_unasked(unasked) && self.dirty.get()) {
+                break;
+            }
+        }
+        Ok(changed)
+    }
+    fn renew_rows(&mut self, w: u32, h: u32, scale: u8) -> Result<bool> {
         // Without a new window the tables have the rows that they had.
         let rebuild = self.dirty.get();
         let changed = self.make(w, h, scale)?;
@@ -322,6 +386,13 @@ impl Scene {
             return Ok(false);
         }
         let rebuild = self.dirty.get();
+        let focused = self.tree.focused();
+        // The person can have scrolled since the last layout.
+        self.place()?;
+        // What has the focus stays in view if it gets another place, but only if it was in view. A
+        // person who has scrolled away from it reads something else.
+        let in_view = focused.filter(|id| self.tree.is_revealed(*id));
+        let other_look = std::mem::take(&mut self.other_letters) || self.size != (w, h, scale);
         if rebuild {
             let dirty = Rc::new(Cell::new(false));
             let mut controls = Controls::default();
@@ -358,22 +429,21 @@ impl Scene {
             }
             let behind = self.open_dialog(&mut tree, &controls)?;
             tree.layout(w, h, scale, &self.env)?;
-            let request = controls.views.iter().find(|(id, v)| {
-                v.autofocus
-                    && tree.active(**id)
-                    && (tree.focused().is_none()
-                        || self.controls.views.get(id).is_none_or(|old| !old.autofocus))
+            if let Some(id) = in_view.filter(|id| tree.focused() == Some(*id))
+                && (other_look || tree.parent(id) != self.tree.parent(id))
+            {
+                tree.keep_revealed(id);
+                tree.layout(w, h, scale, &self.env)?
+            }
+            let request = controls.wants_focus(&tree, |id| {
+                self.controls
+                    .views
+                    .get(&id)
+                    .is_none_or(|old| !old.autofocus)
             });
-            if let Some((&id, v)) = request {
-                match tree.move_focus(id) {
-                    // It has nothing to scroll or to divide yet. It asks again at each rebuild,
-                    // so the view must not follow.
-                    Err(_) if matches!(v.kind, Kind::Scroll | Kind::Split(_)) => (),
-                    focused => {
-                        focused?;
-                        tree.reveal(id);
-                        tree.layout(w, h, scale, &self.env)?
-                    }
+            if let Some(id) = request {
+                if controls.give_focus(&mut tree, id)? {
+                    tree.layout(w, h, scale, &self.env)?
                 }
             } else if self.controls.views.is_empty()
                 && let Some((&id, _)) = controls
@@ -413,8 +483,18 @@ impl Scene {
             self.popup = None;
             self.end_lost_click();
         } else {
-            // Something may have scrolled.
             self.tree.layout(w, h, scale, &self.env)?;
+            if let Some(id) = in_view.filter(|_| other_look) {
+                self.tree.keep_revealed(id);
+                self.tree.layout(w, h, scale, &self.env)?
+            }
+            // An area that shows all it has by now has lost the focus. The keys need a place to go.
+            if focused.is_some()
+                && let Some(id) = self.controls.wants_focus(&self.tree, |_| false)
+                && self.controls.give_focus(&mut self.tree, id)?
+            {
+                self.tree.layout(w, h, scale, &self.env)?
+            }
             if self.size != (w, h, scale) {
                 self.interrupt();
             }
@@ -429,6 +509,26 @@ impl Scene {
             self.redraw |= self.strip.changed()
         }
         Ok(std::mem::take(&mut self.redraw) || rebuild || damage)
+    }
+    /// See [`View::on_unasked_focus`]. Returns whether somebody was told.
+    fn focus_unasked(&self, unasked: Unasked) -> bool {
+        let view = self.focused().map(|id| &self.controls.views[&id]);
+        let handler = view.and_then(|v| v.unasked.as_ref());
+        handler.inspect(|handler| handler(unasked)).is_some()
+    }
+    fn focused_key(&self) -> Option<Id> {
+        self.controls.views.get(&self.focused()?)?.key
+    }
+    /// Close the menu, if one is open, though the person has not done that.
+    fn lose_menu(&mut self) {
+        if self.popup.is_some() {
+            self.dismiss();
+            let from = self.focused_key();
+            self.focus_unasked(Unasked {
+                from,
+                clicked: false,
+            });
+        }
     }
     /// Open the dialog of a new window, if there is one, and give the focus back to what had it
     /// before a dialog that is gone. Returns what `behind` is then.
@@ -466,7 +566,16 @@ impl Scene {
         }
         #[cfg(any(test, target_os = "sumi"))]
         self.paint_strip(c)?;
+        if self.time.is_some() {
+            self.seen_at(self.time)
+        }
         Ok(())
+    }
+    /// Says what time it is, from any beginning, to a scene that no desktop shows. What is painted from
+    /// now on is on the screen at this time, and what is pressed is pressed then. Only
+    /// [`only_after_seeing`](View::only_after_seeing) needs it. In a window the desktop says it.
+    pub fn set_time(&mut self, now: Duration) {
+        self.time = Some(u64::try_from(now.as_nanos()).unwrap_or(u64::MAX))
     }
     /// What measuring and laying out took since the last call.
     pub fn take_work(&mut self) -> sumi_ui::Work {
@@ -554,6 +663,9 @@ impl Scene {
         self.tree.let_go();
         #[cfg(any(test, target_os = "sumi"))]
         self.keep_accent(runtime::TextOwner::Nobody);
+        if !self.closed {
+            self.lose_menu()
+        }
         self.interrupt()
     }
     /// A held scroll bar or divider goes on.

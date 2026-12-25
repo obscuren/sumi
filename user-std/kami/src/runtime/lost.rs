@@ -66,6 +66,7 @@ impl Scene {
     }
     pub(super) fn picture_ended(&mut self, shown: bool, now: u64) {
         self.tree.picture_ended(shown);
+        self.seen_at(shown.then_some(now));
         if let Some(lost) = &mut self.lost {
             lost.ended(shown, now)
         }

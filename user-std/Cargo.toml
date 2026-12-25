@@ -165,6 +165,12 @@ opt-level = "s"
 codegen-units = 1
 strip = "symbols"
 
+# Kokoro's pages stay in memory for good (B2), as those of all programs of the system.
+[profile.release.package.kokoro]
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"
+
 # The disposable desktop image carries three clients in this package.
 # Reduce their permanent boot pages while keeping server optimisations.
 [profile.release.package.windowtest]

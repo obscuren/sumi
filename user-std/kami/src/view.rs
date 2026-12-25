@@ -77,6 +77,16 @@ pub(crate) struct Action {
     pub enabled: Box<dyn Fn(Option<Id>) -> bool>,
     pub invoke: Box<dyn Fn(Option<Id>)>,
 }
+/// How an element got the focus that the person has not put there, see [`View::on_unasked_focus`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unasked {
+    /// The [key](View::key) of what had it before, if it has one. That is the element itself if only its
+    /// menu had the keys, or if the person clicked it by an old picture.
+    pub from: Option<Id>,
+    /// The person clicked that with the mouse, and it is gone in the update that follows the click. They
+    /// see what becomes of it, and go on from there. With a key it can still be pressed.
+    pub clicked: bool,
+}
 pub struct View {
     pub(crate) window_title: Option<String>,
     pub(crate) checked: bool,
@@ -93,6 +103,8 @@ pub struct View {
     /// What a paragraph shows.
     pub(crate) text: Option<Rc<str>>,
     pub(crate) key: Option<Id>,
+    /// The key is the only one in the window, see [`key_in_window`](Self::key_in_window).
+    pub(crate) once: bool,
     pub(crate) padding: u16,
     pub(crate) grow: u8,
     pub(crate) follow_end: bool,
@@ -100,6 +112,12 @@ pub struct View {
     pub(crate) field: Option<Binding<String>>,
     pub(crate) readonly: bool,
     pub(crate) autofocus: bool,
+    pub(crate) unasked: Option<Box<dyn Fn(Unasked)>>,
+    pub(crate) version: Option<u64>,
+    /// The keys of what has to be in view for a press.
+    pub(crate) with: Vec<Id>,
+    /// The keys of what has to be on screen for so long before a press.
+    pub(crate) after: Vec<(Id, Duration)>,
     pub(crate) toolbar: Option<Command>,
     pub(crate) bar: bool,
     pub(crate) click: Option<Box<dyn Fn()>>,
@@ -153,6 +171,7 @@ impl View {
             label: String::new(),
             text: None,
             key: None,
+            once: false,
             padding: 0,
             grow: 0,
             follow_end: false,
@@ -160,6 +179,10 @@ impl View {
             field: None,
             readonly: false,
             autofocus: false,
+            unasked: None,
+            version: None,
+            with: Vec::new(),
+            after: Vec::new(),
             toolbar: None,
             bar: false,
             click: None,
@@ -199,8 +222,25 @@ impl View {
     /// A button that gets another meaning needs another key. A click on "Stop" that becomes "Delete"
     /// under one key while the mouse button is down deletes.
     pub fn key(mut self, id: Id) -> Self {
+        self.once = false;
         self.key = Some(id);
         self
+    }
+    /// As [`key`](Self::key), but the element is the same one wherever it is in the window. Give this to
+    /// a button that can get into another row when the window gets another size: it keeps the focus
+    /// then, and a field its caret too. With `key` it would be a new one there, and the focus would go
+    /// elsewhere, so that the next Return would be for something else.
+    ///
+    /// Only one element in the window may have a number by this, or the window is not made and its
+    /// update is an error, as with two equal keys in one parent. Those by `key` do not count. If an
+    /// element is given both, the last one counts.
+    ///
+    /// Also in a dialog it is the same element. If it gets into one, it can keep the focus, and Return
+    /// is for it there. A click that began before the dialog opened does nothing.
+    pub fn key_in_window(self, id: Id) -> Self {
+        let mut its = self.key(id);
+        its.once = true;
+        its
     }
     /// The text on this element, or its name if it shows something else. It may come from outside,
     /// such as the name of a file, and is shown on one line: control characters and marks for the
@@ -253,9 +293,213 @@ impl View {
         self
     }
     /// Request focus when this control appears or the flag turns on.
-    /// Later rebuilds preserve other focused responders.
+    /// Later rebuilds preserve other focused responders. It also gets the focus when nothing else has
+    /// it any more, as when an area had it that shows all it has in a larger window. If Return does
+    /// something here that nobody can take back, see [`on_unasked_focus`](Self::on_unasked_focus).
     pub fn autofocus(mut self, enabled: bool) -> Self {
         self.autofocus = enabled;
+        self
+    }
+    /// Called when this element gets the focus and the person has not put it there, so that a Return
+    /// that comes now may be meant for something else. Where Return sends or deletes, take the first
+    /// one only as a reason to say what the next one does.
+    ///
+    /// These bring the focus so:
+    /// - What had it is gone, takes it no more or is behind a dialog, and [`autofocus`](Self::autofocus)
+    ///   or the end of a dialog gives it to this element.
+    /// - A menu that had the keys closes, and the person has not closed it: the window has changed, or
+    ///   another one has the keys now.
+    /// - Tab or a click, if the picture on the screen did not show this element with its version yet, see
+    ///   [`only_as_shown`](Self::only_as_shown). The person wanted to get to what was there before.
+    ///
+    /// Another click or Tab, and [`Scene::focus`](crate::Scene::focus), do not call it. It also comes when
+    /// the window opens, and when the app itself takes away what had the focus in answer to a press.
+    /// [`Unasked`] says what had the keys before.
+    ///
+    /// If it sets a [`State`](crate::State) that the view shows, the next key is for the window with that,
+    /// also if the person presses before the next picture.
+    ///
+    /// ```
+    /// use kami::{keys::*, prelude::*};
+    ///
+    /// let (stop, first, sent) = (State::new(true), State::new(false), State::new(0));
+    /// let (runs, asks, count) = (stop.clone(), first.clone(), sent.clone());
+    /// let mut scene = Scene::new(move |_| {
+    ///     let (runs, asks, count) = (runs.clone(), asks.clone(), count.clone());
+    ///     let came = asks.clone();
+    ///     let name = if asks.get() { "Press again to send" } else { "Send" };
+    ///     let send = Button::new(name, move || match asks.get() {
+    ///         true => asks.set(false),
+    ///         false => count.set(count.get() + 1),
+    ///     });
+    ///     let mut all = vec![send.key(1).autofocus(true).on_unasked_focus(move |_| came.set(true))];
+    ///     if runs.get() {
+    ///         all.push(Button::new("Stop", move || runs.set(false)).key(2));
+    ///     }
+    ///     Column::new(all)
+    /// });
+    /// scene.update(300, 200, 1)?;
+    /// first.set(false);
+    /// scene.key(TAB, 0, false);
+    /// assert_eq!(scene.focused(), scene.id(2));
+    /// // The first one takes Stop away, and the second one was perhaps for Stop too.
+    /// scene.key(RETURN, 0, false);
+    /// scene.key(RETURN, 0, false);
+    /// assert_eq!((scene.focused(), sent.get()), (scene.id(1), 0));
+    /// scene.key(RETURN, 0, false);
+    /// assert_eq!(sent.get(), 1);
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn on_unasked_focus(mut self, handler: impl Fn(Unasked) + 'static) -> Self {
+        self.unasked = Some(Box::new(handler));
+        self
+    }
+    /// Return, Space and a click on this element only count if the person saw it with this very
+    /// version when they pressed. Give it another version whenever something changes that they have to
+    /// know before they press, wherever in the window that is. A press before the picture with it is on
+    /// screen does nothing then, and also calls no [`on_key`](Self::on_key). All other keys go on as
+    /// before, and so does text.
+    ///
+    /// Without this a press is for what the element does by now. That is right for most: whoever types
+    /// fast does not wait for pictures. Use it where a press sends or deletes what the window shows.
+    ///
+    /// It does not stop [`on_point`](Self::on_point), a click on a row of a list or a table, or a
+    /// command that comes from a shortcut or a menu, also if this is a button for the same command. So
+    /// do not send or delete there, or look yourself whether it is still right.
+    ///
+    /// This does not look whether other elements are in view. In a low window what the person has to
+    /// know can be cut off or scrolled away, and the press counts all the same. For that there is
+    /// [`only_with_in_view`](Self::only_with_in_view). It also counts as soon as the picture is there,
+    /// before anybody can have read it. For that there is
+    /// [`only_after_seeing`](Self::only_after_seeing).
+    ///
+    /// ```
+    /// use kami::{Canvas, Format, keys::RETURN, prelude::*};
+    ///
+    /// let (to, sent) = (State::new("Ada"), State::new(vec![]));
+    /// let (now, log) = (to.clone(), sent.clone());
+    /// let mut scene = Scene::new(move |_| {
+    ///     let (to, log) = (now.get(), log.clone());
+    ///     let send = Button::new(format!("Send to {to}"), move || log.update(|all| all.push(to)));
+    ///     send.autofocus(true).only_as_shown(to.len() as u64)
+    /// });
+    /// let mut show = |scene: &mut Scene| {
+    ///     let mut pixels = vec![0; 300 * 200];
+    ///     let mut canvas = Canvas::new(&mut pixels, 300, 200, 300, 1, Format::Opaque).unwrap();
+    ///     scene.update(300, 200, 1)?;
+    ///     scene.paint(&mut canvas, true)
+    /// };
+    /// show(&mut scene)?;
+    /// to.set("Everyone");
+    /// scene.key(RETURN, 0, false);
+    /// assert!(sent.get().is_empty());
+    /// show(&mut scene)?;
+    /// scene.key(RETURN, 0, false);
+    /// assert_eq!(sent.get(), ["Everyone"]);
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn only_as_shown(mut self, version: u64) -> Self {
+        self.version = Some(version);
+        self
+    }
+    /// Return, Space and a click on this element only count if the person saw the elements with these
+    /// [keys](Self::key) when they pressed, each of them whole. If one was cut off or scrolled away,
+    /// or is not in the window, the press does nothing, and also calls no [`on_key`](Self::on_key).
+    /// All other keys go on as before, and so does text.
+    ///
+    /// Nobody tells the person why nothing happens. So make sure that all of it has room, or say what
+    /// they can do. An element that is higher than the window can never be seen whole. It does not know
+    /// what other windows cover, or what is beyond the edge of the screen.
+    ///
+    /// The keys are looked for in the whole window, but a [`key`](Self::key) can be there more than
+    /// once, under other parents. Then all of these have to be in view. So give it a number that
+    /// nothing else in the window has.
+    ///
+    /// It does not stop [`on_point`](Self::on_point), a click on a row of a list or a table, or a
+    /// command that comes from a shortcut or a menu.
+    ///
+    /// This does not look whether an element has changed: use it together with
+    /// [`only_as_shown`](Self::only_as_shown).
+    ///
+    /// ```
+    /// use kami::{Canvas, Format, keys::RETURN, prelude::*};
+    ///
+    /// let sent = State::new(0);
+    /// let count = sent.clone();
+    /// let mut scene = Scene::new(move |_| {
+    ///     let count = count.clone();
+    ///     let send = Button::new("Send", move || count.set(count.get() + 1));
+    ///     Column::new((
+    ///         send.autofocus(true).only_with_in_view([1]),
+    ///         Text::new("This goes to everyone.").key(1),
+    ///     ))
+    /// });
+    /// let mut press = |high: u32| {
+    ///     let mut pixels = vec![0; 300 * high as usize];
+    ///     let mut canvas = Canvas::new(&mut pixels, 300, high, 300, 1, Format::Opaque).unwrap();
+    ///     scene.update(300, high, 1)?;
+    ///     scene.paint(&mut canvas, true)?;
+    ///     scene.key(RETURN, 0, false);
+    ///     Ok::<_, kami::Error>(sent.get())
+    /// };
+    /// // There is only room for the button.
+    /// assert_eq!(press(30)?, 0);
+    /// assert_eq!(press(100)?, 1);
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn only_with_in_view(mut self, keys: impl IntoIterator<Item = Id>) -> Self {
+        self.with = keys.into_iter().collect();
+        self
+    }
+    /// Return, Space and a click on this element only count if the element with this
+    /// [key](Self::key) had been on the screen for this `time` when they were pressed. Use it for a
+    /// message that a press would agree to, so that the second click of a double click does not agree
+    /// to something that came between the two. A press that comes too early does nothing, and also
+    /// calls no [`on_key`](Self::on_key). It does not make the wait longer.
+    ///
+    /// Give the element with the key a version with [`only_as_shown`](Self::only_as_shown), and
+    /// another one when it says something else: the time begins anew then. Without a version, or if it
+    /// is not in the window, no press counts. The key is looked for in the whole window. If more
+    /// elements have it, under other parents, each of them has to have been there for that time. Call
+    /// this once for each key that has to be waited for.
+    ///
+    /// It does not stop [`on_point`](Self::on_point), a click on a row of a list or a table, or a
+    /// command that comes from a shortcut or a menu.
+    ///
+    /// The time begins when the app hears from the desktop that the picture is on the screen. When
+    /// something was pressed the desktop says, so it does not matter how late the app gets to that. A
+    /// busy app hears of its pictures late, and the person waits longer, never less. Where there is no
+    /// desktop, as in a test, say the time with
+    /// [`Scene::set_time`](crate::Scene::set_time).
+    ///
+    /// ```
+    /// use kami::{Canvas, Format, keys::RETURN, prelude::*};
+    /// use std::time::Duration;
+    ///
+    /// let sent = State::new(0);
+    /// let count = sent.clone();
+    /// let mut scene = Scene::new(move |_| {
+    ///     let count = count.clone();
+    ///     let send = Button::new("Send", move || count.set(count.get() + 1)).autofocus(true);
+    ///     Column::new((
+    ///         Text::new("This goes to everyone.").key(1).only_as_shown(1),
+    ///         send.only_after_seeing(1, Duration::from_millis(500)),
+    ///     ))
+    /// });
+    /// let mut pixels = vec![0; 300 * 200];
+    /// let mut canvas = Canvas::new(&mut pixels, 300, 200, 300, 1, Format::Opaque).unwrap();
+    /// scene.update(300, 200, 1)?;
+    /// scene.set_time(Duration::from_secs(1));
+    /// scene.paint(&mut canvas, true)?;
+    /// for (after, counts) in [(499, 0), (500, 1)] {
+    ///     scene.set_time(Duration::from_millis(1000 + after));
+    ///     scene.key(RETURN, 0, false);
+    ///     assert_eq!(sent.get(), counts);
+    /// }
+    /// # Ok::<(), kami::Error>(())
+    /// ```
+    pub fn only_after_seeing(mut self, key: Id, time: Duration) -> Self {
+        self.after.push((key, time));
         self
     }
     pub fn read_only(mut self, yes: bool) -> Self {

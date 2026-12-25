@@ -268,12 +268,15 @@ fn an_answer_never_starts_anything() {
 fn waiting_for_the_model_is_said_with_the_seconds() {
     let mut desk = Desk::opened();
     let question = desk.ask_only("Why?");
-    for piece in [Ok(Piece::Thinking), text("\n\n")] {
-        desk.kokoro.piece(question.ticket, piece);
-        assert_eq!(desk.kokoro.doing(), Doing::Waiting);
-    }
+    desk.kokoro.piece(question.ticket, text("\n\n"));
+    assert_eq!(desk.kokoro.doing(), Doing::Waiting);
     let words = desk.kokoro.doing().words(4);
     assert_eq!(words, "Waiting for the model: 4 s");
+    for piece in [Ok(Piece::Thinking), text("\n")] {
+        desk.kokoro.piece(question.ticket, piece);
+        assert_eq!(desk.kokoro.doing(), Doing::Thinking);
+    }
+    assert_eq!(desk.kokoro.doing().words(4), "The model is thinking: 4 s");
     desk.kokoro.piece(question.ticket, text("So"));
     assert_eq!(desk.kokoro.doing(), Doing::Answering);
     assert_eq!(desk.kokoro.doing().words(5), "");

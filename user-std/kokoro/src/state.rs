@@ -15,7 +15,9 @@ use crate::shown::{self, Choice, Goes, Identity, Part, Shown, Windows, identity}
 use crate::text::{self, because, sentence};
 
 const PLACE_CHANGED: &str = "The model may have changed or moved.";
-const AGAIN: &str = "Press Enter again to ask.";
+/// Whatever asks for another Enter, here or in the window, ends in these very words. By them the window
+/// knows that Enter has to wait until this could be read.
+pub(crate) const AGAIN: &str = "Press Enter again to ask.";
 const NOTHING_SENT: &str = "Nothing was sent.";
 const NO_ROOM: &str = "The model used up its room before it began to answer. Ask in other words, or \
                        ask for less.";
@@ -70,20 +72,23 @@ pub enum Doing {
     /// The question was sent, and the model has said nothing yet. That can take a minute: 52 seconds
     /// were seen with 64 KiB of windows.
     Waiting,
+    /// The model has said that it thinks, and nothing else yet. What it thinks is not told.
+    Thinking,
     /// The answer is coming.
     Answering,
 }
 
 impl Doing {
     /// Tells the person that they have to wait, and for what. Kokoro has no clock, so whoever shows
-    /// this counts the `seconds` since [`Waiting`](Doing::Waiting) began. It is empty if the person
-    /// waits for nothing, or sees the answer come.
+    /// this counts the `seconds` since [`Waiting`](Doing::Waiting) began, also when the model thinks.
+    /// It is empty if the person waits for nothing, or sees the answer come.
     #[must_use]
     pub fn words(self, seconds: u64) -> String {
         match self {
             Doing::Nothing | Doing::Answering => String::new(),
             Doing::Looking | Doing::Comparing => "Looking at the windows…".into(),
             Doing::Waiting => format!("Waiting for the model: {seconds} s"),
+            Doing::Thinking => format!("The model is thinking: {seconds} s"),
         }
     }
 }
@@ -201,6 +206,7 @@ struct Look {
 struct Asked {
     ticket: Ticket,
     stop: Stop,
+    thinks: bool,
 }
 
 impl Drop for Asked {
@@ -391,7 +397,7 @@ impl Kokoro {
     /// The next piece of the answer. It starts nothing, whatever the text says. Only if the model
     /// was not where it was said to be, Kokoro looks again, to show where it is.
     pub fn piece(&mut self, ticket: Ticket, piece: sumi_ai::Result<Piece>) -> Vec<Act> {
-        let (Step::Asked(asked), Some(turn)) = (&self.step, self.turns.last_mut()) else {
+        let (Step::Asked(asked), Some(turn)) = (&mut self.step, self.turns.last_mut()) else {
             return Vec::new();
         };
         if asked.ticket != ticket {
@@ -422,7 +428,8 @@ impl Kokoro {
                     return self.look(None, self.choice(), false);
                 }
             }
-            // The model works, or it is a kind of piece that a later version adds.
+            Ok(Piece::Thinking) => asked.thinks = true,
+            // A kind of piece that a later version adds.
             Ok(_) => {}
         }
         Vec::new()
@@ -450,6 +457,12 @@ impl Kokoro {
     #[must_use]
     pub fn labels(&self) -> &[String] {
         self.shown.as_ref().map_or(&[], |shown| &shown.labels)
+    }
+
+    /// What each of the [`labels`](Kokoro::labels) stands for, in the same order.
+    #[must_use]
+    pub fn parts(&self) -> &[Part] {
+        self.shown.as_ref().map_or(&[], |shown| &shown.parts)
     }
 
     /// The windows that can be added in full.
@@ -507,6 +520,15 @@ impl Kokoro {
         all.join(" ")
     }
 
+    /// Whether the next [`enter`](Kokoro::enter) agrees to something that the notice says. The person
+    /// has to have had the time to read it then.
+    #[must_use]
+    pub fn needs_consent(&self) -> bool {
+        !self.news.is_empty()
+            || self.earlier.is_some()
+            || self.said.iter().any(|said| said == AGAIN)
+    }
+
     /// What the field has to show. Only a question that is sent empties it.
     #[must_use]
     pub fn words(&self) -> &str {
@@ -532,8 +554,9 @@ impl Kokoro {
             Step::Idle => Doing::Nothing,
             Step::Look(look) if look.question.is_some() => Doing::Comparing,
             Step::Look(_) => Doing::Looking,
-            Step::Asked(_) if self.answer().is_empty() => Doing::Waiting,
-            Step::Asked(_) => Doing::Answering,
+            Step::Asked(_) if !self.answer().is_empty() => Doing::Answering,
+            Step::Asked(asked) if asked.thinks => Doing::Thinking,
+            Step::Asked(_) => Doing::Waiting,
         }
     }
 }
@@ -674,6 +697,7 @@ impl Kokoro {
         self.step = Step::Asked(Asked {
             ticket,
             stop: stop.clone(),
+            thinks: false,
         });
         vec![Act::Ask {
             ticket,

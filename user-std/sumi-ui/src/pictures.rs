@@ -1,13 +1,19 @@
 //! Which rows a person sees at this moment. A window is laid out as soon as its rows change, but the
-//! new picture comes on screen later. A click until then is meant for the old one.
+//! new picture comes on screen later. A click until then is meant for the old one. The same goes for an
+//! element with a version: a person who has not seen this version of it cannot mean it.
 use super::*;
 
 /// A row in a picture: where it could be seen, and its id.
 type Row = (Rect, Id);
 /// The rows of each list and table that could be seen.
 type Rows = BTreeMap<Id, Vec<Row>>;
+/// The version of each element that has one and could be seen.
+type Versions = BTreeMap<Id, u64>;
 struct Shown {
     rows: Rows,
+    versions: Versions,
+    /// The elements that could be seen to their edges.
+    whole: BTreeSet<Id>,
     /// The lists and tables that a person has seen when this picture is on screen: those in it, and
     /// those in the ones before that are still in the window.
     lists: BTreeSet<Id>,
@@ -27,6 +33,11 @@ fn same(a: &Rows, b: &Rows) -> Rows {
         .iter()
         .filter_map(|(id, a)| Some((*id, rows(a, b.get(id)?))));
     both.collect()
+}
+/// The versions that two pictures both have.
+fn same_versions(a: &Versions, b: &Versions) -> Versions {
+    let both = a.iter().filter(|(id, version)| b.get(id) == Some(version));
+    both.map(|(id, version)| (*id, *version)).collect()
 }
 /// A press on an element, from then to the release. Rows, places and pictures can change meanwhile.
 #[derive(Clone, Copy)]
@@ -91,7 +102,15 @@ impl Tree {
         let before = before.iter().flat_map(|picture| &picture.lists);
         let still = before.filter(|id| self.nodes.contains_key(id));
         let lists = still.chain(rows.keys()).copied().collect();
-        *self.pictures.painted.borrow_mut() = Some(Rc::new(Shown { rows, lists }))
+        let versions = seen.iter().filter_map(|id| Some((*id, self.version(*id)?)));
+        let versions = versions.collect();
+        let whole = |id: &&Id| self.nodes.get(id).is_some_and(|n| n.rect == n.clip);
+        *self.pictures.painted.borrow_mut() = Some(Rc::new(Shown {
+            rows,
+            versions,
+            whole: seen.iter().filter(whole).copied().collect(),
+            lists,
+        }))
     }
     /// Whether some part of this list or table was on screen since it is in the window.
     pub(super) fn was_shown(&self, id: Id) -> bool {
@@ -118,18 +137,49 @@ impl Tree {
             _ if shown => sent,
             Some(before) => Rc::new(Shown {
                 rows: same(&before.rows, &sent.rows),
+                versions: same_versions(&before.versions, &sent.versions),
+                whole: before.whole.intersection(&sent.whole).copied().collect(),
                 lists: before.lists.clone(),
             }),
             None => Rc::new(Shown {
                 rows: sent.rows.clone(),
+                // It may never have come on screen, and then nobody saw any.
+                versions: Versions::new(),
+                whole: BTreeSet::new(),
                 lists: BTreeSet::new(),
             }),
         })
     }
     /// What a person sees now. Input that has to wait is for that, see [`look_at`](Self::look_at).
     pub fn on_screen(&self) -> OnScreen {
-        let shown = self.pictures.shown.clone();
-        OnScreen(shown.or_else(|| self.pictures.painted.borrow().clone()))
+        let on_its_way = || {
+            let painted = self.pictures.painted.borrow().clone()?;
+            Some(Rc::new(Shown {
+                rows: painted.rows.clone(),
+                versions: Versions::new(),
+                whole: BTreeSet::new(),
+                lists: painted.lists.clone(),
+            }))
+        };
+        OnScreen(self.pictures.seen().or_else(on_its_way))
+    }
+    /// The [`version`](Node::version) of this element now.
+    pub fn version(&self, id: Id) -> Option<u64> {
+        self.nodes.get(&id)?.version
+    }
+    /// The version of this element that a person saw when the input came that is handled now, or sees
+    /// if none is. `None` if it had none, could not be seen, or was in no picture that is on screen
+    /// for certain. Unlike a click on a row, this never goes by what is only on its way there.
+    pub fn saw(&self, id: Id) -> Option<u64> {
+        self.at_the_press()?.versions.get(&id).copied()
+    }
+    /// Whether a person saw this element to its edges, in the same picture as [`saw`](Self::saw).
+    pub fn saw_whole(&self, id: Id) -> bool {
+        self.at_the_press().is_some_and(|p| p.whole.contains(&id))
+    }
+    fn at_the_press(&self) -> Option<Picture> {
+        let then = self.pictures.then.clone();
+        then.or_else(|| self.pictures.seen())
     }
     /// From here on clicks are for these rows. Handle what was pressed then, and call this with the
     /// default after that: clicks are for the picture on screen again.

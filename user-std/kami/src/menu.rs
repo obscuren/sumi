@@ -740,7 +740,7 @@ impl Scene {
     pub fn menu_key(&mut self, key: MenuKey) -> StdResult<(), Reject> {
         use MenuKey::*;
         if self.dirty.get() {
-            self.dismiss();
+            self.lose_menu();
             return Err(Reject::Stale);
         }
         let p = self.popup.as_mut().ok_or(Reject::Stale)?;
@@ -1080,10 +1080,14 @@ impl Scene {
             if view.bar || view.toolbar.is_some() {
                 return Ok(());
             }
+            let (before, from) = (self.focused(), self.focused_key());
             self.tree.press_on(id, x, y);
             if let Some(handler) = &view.point_handler {
                 handler(seen.within.0, seen.within.1);
                 self.redraw = true;
+            }
+            if self.focused() == Some(id) || self.focused() != before {
+                self.focus_unseen(from)
             }
             if matches!(view.kind, Kind::Field | Kind::Secret) {
                 seen.caret(&mut self.tree, id, false, &self.env)?
@@ -1121,7 +1125,8 @@ impl Scene {
             } else {
                 if self.tree.release_on(Some(id), x, y).is_some() {
                     if let Some(action) = &v.click {
-                        action()
+                        action();
+                        self.clicked = self.dirty.get()
                     }
                     if let (Some(b), Some(row)) = (&v.selected, self.tree.chosen(id)) {
                         b.set(vec![row])

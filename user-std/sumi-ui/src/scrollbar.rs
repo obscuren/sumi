@@ -303,20 +303,43 @@ impl Tree {
         self.invalidate(id);
         true
     }
+    /// The top and the end of what [`reveal`](Self::reveal) brings into view.
+    fn wanted(&self, id: Id) -> (i64, i64) {
+        let n = &self.nodes[&id];
+        if self.focus == Some(id) && self.focused_column().is_some() {
+            span(n.head_place((n.rect.x, n.rect.w)))
+        } else {
+            n.focal()
+        }
+    }
+    /// Whether all that [`reveal`](Self::reveal) would bring is in view as the last layout has it, or
+    /// fills the view.
+    pub fn is_revealed(&self, id: Id) -> bool {
+        let Some(n) = self.nodes.get(&id) else {
+            return false;
+        };
+        let around = n.parent.map_or(self.viewport, |id| self.nodes[&id].clip);
+        let ((top, end), (first, last)) = (self.wanted(id), span(around));
+        let (whole, fills) = (top >= first && end <= last, top <= first && end >= last);
+        n.clip != EMPTY && (whole || fills)
+    }
     /// Scroll the areas around an element so that it can be seen, or of a list its chosen row, or
     /// of a table its lead or the name that has the focus. Before a layout nothing has a place yet,
     /// and nothing happens.
     pub fn reveal(&mut self, id: Id) {
+        self.bring_into_view(id, false)
+    }
+    /// The same for an element that was in view before everything got another place. An area that
+    /// follows its end stays there, as more is to come.
+    pub fn keep_revealed(&mut self, id: Id) {
+        self.bring_into_view(id, true)
+    }
+    fn bring_into_view(&mut self, id: Id, follows: bool) {
         if self.needs_layout || !self.active(id) {
             return;
         }
-        let n = &self.nodes[&id];
-        let (mut top, mut end) = if self.focus == Some(id) && self.focused_column().is_some() {
-            span(n.head_place((n.rect.x, n.rect.w)))
-        } else {
-            n.focal()
-        };
-        let mut cursor = n.parent;
+        let (mut top, mut end) = self.wanted(id);
+        let mut cursor = self.nodes[&id].parent;
         while let Some(i) = cursor {
             let n = &self.nodes[&i];
             cursor = n.parent;
@@ -327,6 +350,7 @@ impl Tree {
             let (above, below) = (top - first, end - last);
             // The shortest way. What is larger than the view may stay if it fills it.
             let by = match (above < 0, below > 0) {
+                _ if follows && n.follow_end && n.at_end => 0,
                 (true, false) => above.max(below),
                 (false, true) => above.min(below),
                 _ => 0,

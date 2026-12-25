@@ -1,6 +1,6 @@
 ---
 title: What a click or a key is for
-description: What your handlers get when several clicks and keys come before the next picture, what a key on a row or a prompt guards against, and when you have to ask first.
+description: What your handlers get when several clicks and keys come before the next picture, what a key on a row or a prompt guards against, how a press counts only for what the person saw, and when you have to ask first.
 audience: developers
 subsystem: kami
 topic: clicks-and-keys
@@ -17,6 +17,7 @@ sources:
   - user-std/kami/src/runtime/batches.rs
   - user-std/kami/src/runtime/batches/clicks.rs
   - user-std/kami/src/runtime/batches/dialogs.rs
+  - user-std/kami/src/runtime/batches/shown.rs
   - user-std/kami/src/runtime/clipboard.rs
   - user-std/kami/src/runtime/clipboard/tests.rs
   - user-std/kami/src/runtime/clipboard/tests/cuts.rs
@@ -30,6 +31,7 @@ sources:
   - user-std/kami/src/runtime/lost.rs
   - user-std/kami/src/runtime/strip.rs
   - user-std/kami/src/runtime/strip/tests.rs
+  - user-std/kami/tests/views.rs
   - user-std/sumi/src/clipboard.rs
   - user-std/sumi/src/clipboard/drag.rs
   - user-std/sumi-ui/src/lib.rs
@@ -43,7 +45,8 @@ sources:
 Somebody clicks "Delete" beside an order, and the hand slips to a second click. The first one
 took the order away, and the next order moved up to its place. Is that one deleted too? This page
 says what your handlers get when clicks and keys come faster than pictures. It also says which
-second click a key guards against, and which one only a question or an undo does.
+second click a key guards against, which one only a question or an undo does, and how to [let a press
+count only for what the person saw](#count-a-press-only-for-what-the-person-saw).
 
 You need a [Kami app](../README.md#open-your-first-project) and nothing else.
 
@@ -63,9 +66,10 @@ picture. Kami makes the window anew before each of them, if a state changed. So:
   the window and not disabled. If it has moved, the person can let go on it or where it was, unless
   something else to press is there by then. Without a key, a button of another row with the same name
   passes for it. So **a button that deletes needs a key**, see [Give each row a
-  key](#give-each-row-a-key). There are two exceptions: the click is lost if the person
-  or the desktop changes only the size of the window meanwhile. And a button for a command or with a
-  menu does nothing if the focus moves, also if your app moves it.
+  key](#give-each-row-a-key). There are three exceptions. The click is lost if the person
+  or the desktop changes only the size of the window meanwhile. A button for a command or with a
+  menu does nothing if the focus moves, also if your app moves it. And a button with `.only_as_shown(...)`
+  does nothing [if its version changes](#count-a-press-only-for-what-the-person-saw).
 - **A click never turns back a checkbox** that your app has set while the button was down. The box
   stays as your app set it. The same goes for a button with `.pressed(...)`, also one for a command,
   and for the name of a column if your app has changed the order by that column in `.sorted(...)`.
@@ -151,6 +155,11 @@ Without `.key(number)` this test fails: only order 1044 is left.
   as for the button here.
 - **Never give the key of one thing to another.** For Kami it is the same one then, and a click on
   the old one presses the new one.
+- **A button that can get into another row** when the window gets another size keeps its focus only with
+  `.key_in_window(number)`. With `.key(...)` it is a new one there, and the next Return is for something
+  else. With `.key_in_window` the element is the same one in the whole window, and a field keeps its caret
+  too, also if it gets into a dialog. Only one element may have a number by this. A second one is an
+  error, as two equal keys in one parent are. If you call both, the last one counts.
 - An element with a key may change its label. A click on it still counts. If "Delete" becomes
   "Really delete?" under the same key, a fast double click confirms at once. So give the button
   that confirms another key.
@@ -322,6 +331,173 @@ was started to open does come: Kami gives it to `on_document` before it makes th
 - Closing the window and logging out. They ask `App::can_close` or `App::on_close`.
 - A call of an exported action. It runs in your app, whatever the window shows.
 
+## Count a press only for what the person saw
+
+A press is for what a button does by now, also if the picture that shows this is still on its way. That is
+right for most buttons, as whoever types fast does not wait for pictures. It is wrong where a press sends or
+deletes **what the window shows**. An address can change while the finger is on Return, and then the letter
+goes to somebody whom the person has not read. Three calls on the button prevent that:
+
+| Call | A press counts only if |
+| --- | --- |
+| `.only_as_shown(version)` | The picture on the screen showed the button with the version that it has now |
+| `.only_with_in_view([key, …])` | Each element with one of these keys was whole in view, and not cut off or scrolled away |
+| `.only_after_seeing(key, time)` | The element with this key had been on the screen for that long, with the version that it has now |
+
+A press is Return, Space or a click on that element. One that does not count does nothing, and
+`.on_key(...)` does not hear of it. All other keys go on, and so does text. So a field can have the
+three calls too, if Return in it sends. For a click the version has to be the same, and all has to be in
+view, up to the release.
+
+Here the button sends only to a name that was on the screen for half a second:
+
+```rust
+use kami::{Canvas, Format, keys, prelude::*};
+use std::time::Duration;
+
+const WARNING: u64 = 1;
+const SEND: u64 = 2;
+
+/// The number beside the name goes up with each change.
+fn sending(to: State<(u64, String)>, sent: State<Vec<String>>) -> Scene {
+    Scene::new(move |_| {
+        let ((version, name), all) = (to.get(), sent.clone());
+        let warning = Text::new(format!("This goes to {name}."));
+        let send = Button::new("Send", move || all.update(|all| all.push(name.clone())));
+        Column::new((
+            send.key(SEND)
+                .autofocus(true)
+                .only_with_in_view([WARNING])
+                .only_after_seeing(WARNING, Duration::from_millis(500)),
+            // Another text is another version, and the half second begins anew.
+            warning.key(WARNING).only_as_shown(version),
+        ))
+    })
+}
+
+/// Puts a picture on the screen at this time, and presses Return so much later.
+fn press(scene: &mut Scene, high: u32, shown: u64, later: u64) {
+    let mut pixels = vec![0; 300 * high as usize];
+    let mut canvas = Canvas::new(&mut pixels, 300, high, 300, 1, Format::Opaque).unwrap();
+    scene.update(300, high, 1).unwrap();
+    scene.set_time(Duration::from_millis(shown));
+    scene.paint(&mut canvas, true).unwrap();
+    scene.set_time(Duration::from_millis(shown + later));
+    scene.key(keys::RETURN, 0, false);
+}
+
+#[test]
+fn it_goes_only_to_the_name_that_was_there_long_enough() {
+    let (to, sent) = (State::new((1, "Ada".to_string())), State::new(vec![]));
+    let mut scene = sending(to.clone(), sent.clone());
+    // The window has room for the button, but not for all of the warning.
+    press(&mut scene, 30, 1000, 900);
+    assert!(sent.get().is_empty());
+    press(&mut scene, 100, 2000, 0);
+    assert_eq!(sent.get(), ["Ada"]);
+    // The name changes, and Return comes before the picture, and then too early.
+    to.set((2, "Everyone".to_string()));
+    scene.key(keys::RETURN, 0, false);
+    press(&mut scene, 100, 3000, 499);
+    assert_eq!(sent.get(), ["Ada"]);
+    press(&mut scene, 100, 4000, 0);
+    assert_eq!(sent.get(), ["Ada", "Everyone"]);
+}
+```
+
+The button needs no version of its own here: it waits for the warning, and that has one. If you leave out
+`.only_after_seeing(...)`, give the button `.only_as_shown(version)`.
+
+- **The version is a number that you choose.** Give another one whenever something changes that the person
+  has to know before they press, wherever in the window that is.
+- **`only_after_seeing` needs a version on the element that it waits for.** Without one, or if no such
+  element is in the window, no press counts. You can call it several times, and then all of them count.
+- **Give the keys numbers that nothing else in the window has.** Kami looks for them in the whole window. If
+  two elements have the same one, both have to be in view, and for long enough.
+- **Kami does not tell the person why nothing happens.** Make sure that all of it has room, or say what to
+  do. An element that is higher than the window is never whole in view.
+- **A part of the element is enough for its time to begin.** So use `only_after_seeing` together with
+  `only_with_in_view`. Then the person had all of it in view at the press, but maybe only a part of it
+  before.
+- **A press that comes too early does not make the wait longer.** The time begins when your app hears that
+  the picture is on the screen. The desktop says when the press was, so a slow app never makes a wait
+  shorter.
+- **They do not cover everything**: not `.on_point(...)`, a row of a list or a table, nor the same command
+  by a shortcut or a menu. Kami also does not know what other windows cover, or what is beyond the edge of
+  the screen.
+
+**In a test** nothing counts before `Scene::paint` has made a picture. For `only_after_seeing` say with
+`Scene::set_time` what time it is, before you paint and before you press. The other calls need no time.
+
+### When the keys come to a button by themselves
+
+The person presses Return on "Stop". The work has just ended, "Stop" is gone, and the focus is on
+"Send", because an element with `.autofocus(true)` also gets it when nothing else has it any more. The
+version of "Send" can still be the one on the screen, and its text too. So none of the three calls
+helps. `.on_unasked_focus(...)` tells you that the focus came and that the person has not put it there.
+Then let the first Return only say what the next one does:
+
+```rust
+use kami::{keys, prelude::*};
+
+fn stop_and_send(runs: State<bool>, asks: State<bool>, sent: State<u32>) -> Scene {
+    Scene::new(move |_| {
+        let (warned, came, all) = (asks.clone(), asks.clone(), sent.clone());
+        let name = if asks.get() { "Press again to send" } else { "Send" };
+        let send = Button::new(name, move || match warned.get() {
+            true => warned.set(false),
+            false => all.set(all.get() + 1),
+        });
+        let send = send.key(1).autofocus(true).on_unasked_focus(move |its| {
+            // When the window opens, nothing had the focus before. "Stop" has a key, so it is told.
+            if its.from.is_some() {
+                came.set(true)
+            }
+        });
+        let mut buttons = vec![send];
+        if runs.get() {
+            let runs = runs.clone();
+            buttons.push(Button::new("Stop", move || runs.set(false)).key(2));
+        }
+        Row::new(buttons)
+    })
+}
+
+#[test]
+fn a_return_for_stop_sends_nothing() {
+    let (runs, asks, sent) = (State::new(true), State::new(false), State::new(0));
+    let mut scene = stop_and_send(runs.clone(), asks.clone(), sent.clone());
+    scene.update(300, 200, 1).unwrap();
+    scene.key(keys::TAB, 0, false);
+    assert_eq!(scene.focused(), scene.id(2));
+    // The work ends by itself, and then comes the Return for "Stop".
+    runs.set(false);
+    scene.key(keys::RETURN, 0, false);
+    assert_eq!((scene.focused(), sent.get()), (scene.id(1), 0));
+    scene.key(keys::RETURN, 0, false);
+    assert_eq!(sent.get(), 1);
+}
+```
+
+Kami calls it when the element gets the focus and
+
+- what had the focus is gone, takes it no more, or is behind a dialog;
+- a dialog has ended and gives the focus back;
+- the person pressed **Tab** or clicked, but the picture on the screen did not show the element with its
+  version yet. They wanted to get to what was there before.
+
+It also comes when a menu of the element closes and the person did not close it, when the window opens, and
+when your app takes away what had the focus in answer to a press. **Tab**, a click and `Scene::focus`
+do not call it otherwise.
+
+`Unasked` says two things. `from` is the key of what had the focus before. It is `None` if nothing had it, and
+also if that had no key. So **give a key to everything that can have the focus**, or the example above does
+not warn after it.
+`clicked` is true if it went away by the person's own click on it. They saw that, so you may count their
+next Return.
+
+If your handler sets a `State` that the window shows, the next key already finds the window with it.
+
 ## Names for the keys
 
 `kami::keys` has names for the letters, the digits, F1 to F12, the arrows and the other keys that
@@ -441,15 +617,18 @@ it. Kami shows a strip over the edge of your window: "Nothing was pasted. Press 
 "Nothing was copied." You cannot switch it off or change its words.
 
 - It moves nothing in your window. It is at the bottom, or at the top if it would cover the element with
-  the focus, a dialog or an open menu.
+  the focus, a dialog, an open menu, or something that [a press waits
+  for](#count-a-press-only-for-what-the-person-saw): an element with a version, or one that is named in
+  `only_with_in_view` or `only_after_seeing`.
 - It stays for two seconds. A click on it takes it away, and does nothing to what is under it. Keys and
   other clicks do their own work and leave it there.
 - It is in the [description of your window](describing-your-window.md#told-without-your-help), also after a paste
   into a password field or a private part.
 - If there is no room at either edge, there is no strip, and the person is not told. That is so, for
-  example, when the element with the focus reaches both edges, such as a list, a table or a `Drawing` that
-  fills the window. Leave some room beside such an element, for example for a line that says how many items or
-  words there are. An open dialog or menu counts in the same way.
+  example, when the element with the focus reaches both edges, such as a list, a table or a `Drawing`
+  that fills the window. Leave some room beside such an element, for example for a line that says how
+  many items or words there are. An open dialog or menu counts in the same way, and so does what a press
+  waits for. Of each only the part counts that is in view.
 
 Two kinds of click do nothing either:
 
@@ -469,8 +648,9 @@ the window. A click whose press comes later is for the button that is at that po
 Whether a checkbox or a button is on counts as it is when the press has its turn. If your app has
 just turned it on, and no picture has shown that yet, a click turns it off again.
 
-Only the rows of a `FileTree` or a `Table` go by the picture on the screen. So ask before you
-destroy something that cannot be brought back, or offer an undo.
+Only the rows of a `FileTree` or a `Table` go by the picture on the screen, and elements that [ask for
+it](#count-a-press-only-for-what-the-person-saw). So ask before you destroy something that cannot be brought
+back, or offer an undo.
 
 ## Related pages
 

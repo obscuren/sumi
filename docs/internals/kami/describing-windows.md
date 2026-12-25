@@ -22,6 +22,7 @@ sources:
   - user-std/kami/src/runtime/strip.rs
   - user-std/kami/src/runtime/strip/tests.rs
   - user-std/kami/tests/views.rs
+  - user-std/sumi-ui/src/scrollbar.rs
   - user-std/sumi-ui/src/semantics.rs
   - user-std/sumi-ui/src/semantics/tests/field.rs
   - user-std/sumi-ui/src/semantics/tests/flow.rs
@@ -173,7 +174,9 @@ Other signs do not come from the stand-in, but from what is around it. These are
   how far it can be scrolled in pixels, plus 1. That includes what is private in it, so a
   reader can work out about how many lines there are. The printed text has only a percentage.
 - **The scrolling.** Every `Scroll` around an element moves to show it when it gets the
-  focus or somebody types in it (`Tree::reveal`). In a list it shows the chosen row, and in
+  focus or somebody types in it (`Tree::reveal`). When the window or its letters get another size, it moves
+  too, to keep the element with the focus in view if that was wholly in view or filled the view
+  (`Tree::keep_revealed`). A `Scroll` that is at the end that it follows does not. In a list it shows the chosen row, and in
   a table the row that keys go on from, also when an arrow key moves on. It does so also if
   the element is private or a password field. The position is published. With many private
   buttons in a `Scroll` it tells which one has the focus, and with a private list about
@@ -185,12 +188,14 @@ Other signs do not come from the stand-in, but from what is around it. These are
 - **Shared state.** An element outside that shares its state with a private one, such as a
   radio button of the same group, changes with it. That raises the revision.
 - **The strip about a lost copy or paste.** It is told also if that was in a private part or a password
-  field, and raises the revision when it comes and goes. It goes early when a later copy or paste of that
-  kind goes through, so a reader learns that this one worked. Its place tells a little of what has the
-  focus, or of a dialog or a menu. At the top edge it says that one of these is near the bottom edge. If
-  it has only the height of its first sentence, they are near both edges. If there is no
-  place for it any more, such as when Tab moves the focus to an element that reaches both edges, it is
-  not told, and that raises the revision too. No key takes it away as such. Nothing of the text is told.
+  field, and raises the revision when it comes and goes. It goes early when a later copy or paste of
+  that kind goes through, so a reader learns that this one worked. Its place tells a little of what has
+  the focus, of a dialog or a menu, or of [what a press waits
+  for](rows-and-clicks.md#a-press-only-for-what-was-seen). At the top edge it says that one of these is
+  near the bottom edge. If it has only the height of its first sentence, they are near both edges. If
+  there is no place for it any more, such as when Tab moves the focus to an element that reaches both
+  edges, it is not told, and that raises the revision too. No key takes it away as such. Nothing of the
+  text is told.
 
 Why not leave out the position? The places of the elements around it move with it, so they
 would tell the same. Without all places a reader could not point at anything. So this stays,

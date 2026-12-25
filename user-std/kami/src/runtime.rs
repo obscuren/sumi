@@ -22,6 +22,7 @@ use sumi_window::hold::is_press;
 mod menu_input;
 #[cfg(test)]
 mod pointer_input;
+mod ticking;
 #[cfg(any(test, target_os = "sumi"))]
 mod views;
 use super::*;
@@ -163,6 +164,7 @@ pub struct App {
     size: (u32, u32),
     closing: Closing,
     observer: Option<Observer>,
+    tick: Option<ticking::Tick>,
     window: Option<(String, Scene)>,
     reader: Reader,
 }
@@ -177,6 +179,7 @@ impl App {
             size: (400, 200),
             closing: Closing::default(),
             observer: None,
+            tick: None,
             exports: Exports::default(),
             document: None,
             window: None,
@@ -223,6 +226,30 @@ impl App {
     /// to refresh views. A later registration replaces the previous one.
     pub fn on_background(mut self, prepare: impl Fn() -> Option<Background> + 'static) -> Self {
         self.background = Some(Box::new(prepare));
+        self
+    }
+    /// Call this at each turn of the loop on the UI thread, just before the window is made: after
+    /// something came in, and at the latest after the time that it returned. `None` is that nothing
+    /// is to be done until something comes in. Use it to count seconds on the screen, and return
+    /// `None` when there is nothing to count, so that the computer can rest. It has to be quick, as
+    /// the window waits for it. Nothing is called while the session ends, and it ends with the app.
+    /// A later registration replaces the previous one.
+    ///
+    /// ```
+    /// use kami::prelude::*;
+    /// use std::time::{Duration, Instant};
+    ///
+    /// let seconds = State::new(0);
+    /// let (now, began) = (seconds.clone(), Instant::now());
+    /// let app = App::new("Clock")
+    ///     .on_tick(move || {
+    ///         now.set(began.elapsed().as_secs());
+    ///         Some(Duration::from_secs(1))
+    ///     })
+    ///     .window("Clock", move |_| Text::new(format!("{} s", seconds.get())));
+    /// ```
+    pub fn on_tick(mut self, tick: impl FnMut() -> Option<std::time::Duration> + 'static) -> Self {
+        self.tick = Some(Box::new(tick));
         self
     }
     /// Super+S requests a copy of the active document under a proposed
@@ -365,12 +392,13 @@ impl App {
                     self.export,
                     self.background,
                     self.reader,
+                    self.tick,
                 ),
             )
         }
         #[cfg(not(target_os = "sumi"))]
         {
-            let _ = (title, scene);
+            let _ = (title, scene, self.tick);
             Err(Error::Host)
         }
     }
@@ -446,6 +474,9 @@ impl Scene {
             }
             return;
         }
+        if matches!(code, RETURN | SPACE) && !self.key_as_shown() {
+            return;
+        }
         // The handler of a table is for its rows. On a name these keys sort, whatever they do there.
         if matches!(code, RETURN | SPACE)
             && self.tree.focused_column().is_some()
@@ -495,7 +526,10 @@ impl Scene {
         let focus = self.focused().map(|id| (id, self.controls.views[&id].kind));
         match (code, focus) {
             (TAB, _) => {
-                self.tree.traverse(shift);
+                let from = self.focused_key();
+                if self.tree.traverse(shift).is_some() {
+                    self.focus_unseen(from)
+                }
             }
             (LEFT | RIGHT | HOME | END, Some((id, Kind::Split(_)))) => {
                 self.tree.step_split(match code {
@@ -1308,6 +1342,7 @@ mod guest {
             app: &mut Dispatcher<()>,
             scene: &mut Scene,
             shown: Shown,
+            tick: u64,
         ) -> Result<Option<Next>> {
             self.connection.flush_votes(app)?;
             self.describing.expire(clock_get());
@@ -1324,7 +1359,7 @@ mod guest {
                 self.window_armed = true;
             }
             let until = w.wake_at().min(self.deadline(app.prepared()));
-            let until = until.min(scene.wake_at());
+            let until = until.min(scene.wake_at()).min(tick);
             let Some(key) = self.events.wait(until)? else {
                 return Ok(None);
             };
@@ -1547,12 +1582,13 @@ fn run(
     size: (u32, u32),
     mut closing: Closing,
     document: Option<DocumentHandler>,
-    services: (
+    mut services: (
         Exports,
         Option<Extra>,
         Option<ExportHandler>,
         Option<background::Prepare>,
         Reader,
+        Option<ticking::Tick>,
     ),
 ) -> Result<()> {
     use sumi::lifecycle::{Dispatcher, Event};
@@ -1566,7 +1602,8 @@ fn run(
         }
         b.reader = services.4.clone();
     }
-    let mut direct = if broker.is_none() && services.3.is_some() {
+    let waits = services.3.is_some() || services.5.is_some();
+    let mut direct = if broker.is_none() && waits {
         Some(background::Events::new()?)
     } else {
         None
@@ -1639,6 +1676,11 @@ fn run(
             b.pump(services.1.as_ref(), app.prepared());
         }
         scene.tick(sumi_rt::clock_get());
+        let tick = if app.prepared() {
+            sumi_rt::WAIT_FOREVER
+        } else {
+            ticking::turn(&mut services.5, sumi_rt::clock_get())
+        };
         let w = win.as_mut().ok_or(Error::NoWindow)?;
         if let Some(c) = &config
             && !broker.as_ref().is_some_and(|b| b.waiting_document)
@@ -1664,7 +1706,7 @@ fn run(
         }
         let event = if let Some(broker) = &mut broker {
             let shown = describing::Shown::new(config.as_ref(), visible, false);
-            match broker.wait(w, &mut app, &mut scene, shown) {
+            match broker.wait(w, &mut app, &mut scene, shown, tick) {
                 Ok(None) => continue,
                 Ok(Some(guest::Next::Turn(turn))) => {
                     broker.turn(turn, &mut scene, &mut app)?;
@@ -1693,7 +1735,8 @@ fn run(
                     w.arm(events.port(), 1)?;
                     direct_armed = true;
                 }
-                if events.wait(w.wake_at().min(scene.wake_at()))?.is_some() {
+                let until = w.wake_at().min(scene.wake_at()).min(tick);
+                if events.wait(until)?.is_some() {
                     direct_armed = false;
                 }
                 Ok(None)
@@ -1943,6 +1986,7 @@ impl Scene {
         let proven = events.iter().rposition(acts).filter(|_| look.pastes);
         let done = self.dispatch(events, edits, &look.seen, look.last, proven);
         self.tree.look_at(Default::default());
+        self.pressed = None;
         done
     }
     /// Whether a dialog is open that is newer than this element.
@@ -1993,6 +2037,7 @@ impl Scene {
         let mut copies = false;
         let now = events.last().map_or(0, |e| e.time_ns);
         for (i, e) in events.into_iter().enumerate() {
+            self.pressed = Some(e.time_ns);
             let edit = edits.next_if(|edit| usize::from(edit.index) == i);
             // A release only ends what was pressed before.
             let press = matches!(e.kind, KEY | BUTTON) && e.value > 0;

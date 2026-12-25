@@ -419,6 +419,83 @@ fn it_leaves_the_dialog_and_what_has_the_focus_in_sight() {
     }
     assert!(without > 0 && with > 0, "{without} {with}")
 }
+/// The person reads that before they press, wherever it is and whatever has the focus.
+#[test]
+fn it_leaves_in_sight_what_a_press_waits_for() {
+    use std::time::Duration;
+    type Line = fn(View) -> View;
+    // What Ask waits for, and what the line is like that this is about.
+    let ways: [(&str, Line, Line); 4] = [
+        ("nothing", |ask| ask, |line| line.key(3)),
+        (
+            "in view",
+            |ask| ask.only_with_in_view([3]),
+            |line| line.key(3),
+        ),
+        (
+            "for a while",
+            |ask| ask.only_after_seeing(3, Duration::from_millis(500)),
+            |line| line.key(3),
+        ),
+        ("as shown", |ask| ask, |line| line.only_as_shown(1)),
+    ];
+    for (what, waits, reads) in ways {
+        for (first, last) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut scene = Scene::new(move |_| {
+                let line = |its: bool| {
+                    let text = Text::new("Goes to a program on this computer.");
+                    if its { reads(text) } else { text }
+                };
+                let ask = waits(Button::new("Ask", || {}).key(1).autofocus(true));
+                let space = || Scroll::new(Text::new("Notes")).grow(1);
+                Column::new((
+                    Row::new(line(first)).grow(0),
+                    space(),
+                    ask,
+                    space(),
+                    Row::new(line(last)).grow(0),
+                ))
+            });
+            picture(&mut scene, (320, 240, 1));
+            lose(&mut scene, Nothing::Pasted);
+            show(&mut scene, 7);
+            let strip = place(&scene);
+            let waits = what != "nothing";
+            let expected = match (waits && first, waits && last) {
+                (_, false) => 240 - strip.h as i32,
+                (false, true) => 0,
+                (true, true) => {
+                    assert_eq!(strip, NOTHING, "{what}");
+                    continue;
+                }
+            };
+            let its = (strip != NOTHING, strip.y);
+            assert_eq!(its, (true, expected), "{what} {first} {last}");
+        }
+    }
+}
+/// What is scrolled out of view is not there to be read, so it takes no edge.
+#[test]
+fn it_may_be_over_an_area_whose_lines_are_out_of_view() {
+    for at in [0, 39] {
+        let mut scene = Scene::new(move |_| {
+            let lines = (0..40).map(|n| {
+                let line = Text::new(format!("line {n}"));
+                if n == at { line.only_as_shown(1) } else { line }
+            });
+            let area = Scroll::new(Column::new(lines.collect::<Vec<_>>()).grow(0));
+            Column::new((
+                area.grow(1),
+                Button::new("Ask", || {}).key(1).autofocus(true),
+            ))
+        });
+        picture(&mut scene, (320, 240, 1));
+        lose(&mut scene, Nothing::Copied);
+        show(&mut scene, 7);
+        let strip = place(&scene);
+        assert_eq!((strip != NOTHING, strip.y), (at == 39, 0), "{at}");
+    }
+}
 /// Somebody who only hears of changes must not learn of the keys in a private field.
 #[test]
 fn no_key_changes_it() {

@@ -1,8 +1,8 @@
 # Kokoro, the assistant
 
 Kokoro is Sumi's assistant. `ask` is its command for the terminal. Today `ask` is all
-that you can use of Kokoro. The library behind its window, `user-std/kokoro`, decides what
-goes to a model and is there already, but no program uses it yet.
+that you can use of Kokoro. The program with a window, `user-std/kokoro`, is built, but it is
+in no image yet, and the desktop does not let it see windows or ask a model.
 
 This subsystem holds `ask` and what it needs to put a question to a language model.
 Other programs of this repository can use the same parts. Sumi runs no model of its own. A
@@ -20,11 +20,15 @@ model runs on a server, and an administrator says which servers may be asked.
 - **`llmfake`** is a server with set answers, for checks. **`asktest`** asks it what `ask`
   cannot: it stops an answer from another thread, and asks at a place that has changed. Both are
   only in test images.
+- **Kokoro's window** (`user-std/kokoro`) sends a question with what the person sees in the
+  window, and only when they press Enter or **Ask**. It has run in host tests only. The page for
+  users says [how it works so far](../../users/assistant/asking-a-model.md#the-window-of-kokoro).
 
-The parts so far are round 1 of the [assistant
-design](../../superpowers/specs/2026-12-23-assistant-design.md). These are planned and
-not built: Kokoro's window, keys for paid services, a model on this computer that
-Sumi brings itself, reading windows, and actions that a person approves. An app can
+`llmd`, `sumi-ai` and `ask` are round 1 of the [assistant
+design](../../superpowers/specs/2026-12-23-assistant-design.md). Kokoro's window is from round 2, which
+is not finished. These are planned and
+not built: keys for paid services, a model on this computer that
+Sumi brings itself, the right to read windows, and actions that a person approves. An app can
 already [describe its window](../kami/README.md) when it is asked, but nothing asks yet. Apps
 opened from the desktop have no access to `/svc/llm`, except the terminal.
 
@@ -51,7 +55,8 @@ Start with the page for your role.
 AI1 to AI5 in [the invariants, section
 19](../../invariants.md#19-models-assistant-round-1) say where `llmd` may connect,
 what may leave the computer, who can ask, what is logged, and that login does not wait
-for it. NET12 to NET14 cover the certificates of `https`.
+for it. AI6 there says when Kokoro's window may send a question, and with what. NET12 to
+NET14 cover the certificates of `https`.
 
 The paths are in the [file hierarchy](../../hierarchy.md). The wire format is
 `crates/sumi-proto/src/llm.rs`.

@@ -5,11 +5,18 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# Kokoro, the assistant (assistant design §4.2): what it shows, compares and sends. A library without
-# a window, tested on the host.
+# Kokoro, the assistant (assistant design §4.2): what it shows, compares and sends, and its window. All
+# of it is a library, tested on the host. The program only connects it to Sumi.
+
+[[bin]]
+name = "kokoro"
+path = "src/main.rs"
 
 [dependencies]
-# What a window's list and description are when they come in: `WindowRow`, `ReadError`, `semantics`.
+# What an app is told of its life, such as that it came to the front.
+sumi = { path = "../sumi" }
+# The window. Also what a window's list and description are when they come in: `WindowRow`,
+# `ReadError`, `semantics`.
 kami = { path = "../kami" }
 # The question, and the windows in it as text.
 sumi-ai = { path = "../../frameworks/ai" }

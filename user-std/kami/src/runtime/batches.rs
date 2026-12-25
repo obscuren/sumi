@@ -10,6 +10,7 @@ use sumi_proto::{
 mod clicks;
 mod dialogs;
 mod linked;
+mod shown;
 mod tables;
 
 const DOWN: u16 = 0x51;

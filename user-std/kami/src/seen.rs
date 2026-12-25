@@ -11,6 +11,7 @@
 //! A batch can also have to wait, for a text from the clipboard. Then it is as if it had come in
 //! one batch with the keys that asked for the text: [`Look`] is made when it comes.
 use super::{state::same, *};
+use std::time::Duration;
 pub(crate) use sumi_ui::table::Spot as InTable;
 
 /// What tells an element from another one that has its id later.
@@ -140,8 +141,91 @@ pub(crate) struct Down {
     pub responder: Option<Id>,
     /// Whether it was on at the press, see [`Scene::is_on`].
     on_then: Option<bool>,
+    /// The version of it that the person saw at the press, see [`View::only_as_shown`].
+    saw: Option<u64>,
+    /// Whether the person saw what has to be in view, and for long enough, see
+    /// [`View::only_with_in_view`] and [`View::only_after_seeing`].
+    saw_all: bool,
 }
 impl Scene {
+    /// Whether a press on this element counts for what it is by now, if the person `saw` this version
+    /// of it. One without a version always counts.
+    pub(crate) fn as_shown(&self, id: Id, saw: Option<u64>) -> bool {
+        let now = self.tree.version(id);
+        now.is_none() || now == saw
+    }
+    /// After Tab or a press of the mouse button. The person goes by the picture. If that did not show
+    /// what has the focus by now as it is, they wanted to get to something else.
+    pub(crate) fn focus_unseen(&self, from: Option<Id>) {
+        if self
+            .focused()
+            .is_some_and(|id| !self.as_shown(id, self.tree.saw(id)))
+        {
+            self.focus_unasked(Unasked {
+                from,
+                clicked: false,
+            });
+        }
+    }
+    /// The same for a key that comes now.
+    pub(crate) fn key_as_shown(&self) -> bool {
+        self.focused().is_none_or(|id| {
+            self.as_shown(id, self.tree.saw(id)) && self.saw_all(id) && self.saw_long(id)
+        })
+    }
+    /// A picture is on the screen `at` this time, or for `None` nobody knows whether it is.
+    pub(crate) fn seen_at(&mut self, at: Option<u64>) {
+        let old = std::mem::take(&mut self.since);
+        let ids = self
+            .controls
+            .views
+            .iter()
+            .filter(|(_, v)| v.version.is_some());
+        let since = ids.filter_map(|(id, _)| {
+            let version = self.tree.saw(*id)?;
+            let before = old.get(id).filter(|its| its.0 == version);
+            Some((*id, (version, before.map(|its| its.1).or(at)?)))
+        });
+        self.since = since.collect()
+    }
+    /// Whether what this element waits for was on the screen long enough when the input came that is
+    /// handled now.
+    fn saw_long(&self, id: Id) -> bool {
+        let views = &self.controls.views;
+        let Some(after) = views.get(&id).map(|v| &v.after) else {
+            return true;
+        };
+        let now = self.pressed.or(self.time);
+        let long = |id: &Id, time: Duration| {
+            let Some(now) = now else {
+                return false;
+            };
+            let its = self
+                .tree
+                .version(*id)
+                .filter(|its| self.tree.saw(*id) == Some(*its));
+            self.since.get(id).is_some_and(|(version, since)| {
+                let seen = now.checked_sub(*since);
+                its == Some(*version) && seen.is_some_and(|its| u128::from(its) >= time.as_nanos())
+            })
+        };
+        after.iter().all(|(key, time)| {
+            let mut its = views.iter().filter(|(_, v)| v.key == Some(*key)).peekable();
+            its.peek().is_some() && its.all(|(id, _)| long(id, *time))
+        })
+    }
+    /// Whether the person sees all that has to be in view for a press on this element. If two have
+    /// the same key, both have to be.
+    fn saw_all(&self, id: Id) -> bool {
+        let views = &self.controls.views;
+        let Some(with) = views.get(&id).map(|v| &v.with) else {
+            return true;
+        };
+        with.iter().all(|key| {
+            let mut its = views.iter().filter(|(_, v)| v.key == Some(*key)).peekable();
+            its.peek().is_some() && its.all(|(id, _)| self.tree.saw_whole(*id))
+        })
+    }
     pub(crate) fn look(&self, x: i32, y: i32) -> Seen {
         let element = |id| self.element(id);
         let on = self.tree.hit(x, y);
@@ -217,7 +301,12 @@ impl Scene {
             _ => true,
         };
         // If somebody else has turned it over, a click would undo that.
-        held.place.is_none() || sorts && held.on_then == self.is_on(id, held.spot)
+        held.place.is_none()
+            || sorts
+                && held.on_then == self.is_on(id, held.spot)
+                && self.as_shown(id, held.saw)
+                && held.saw_all
+                && self.saw_all(id)
     }
     /// After the window was made anew: end a click that can not act any more. What was pressed then
     /// does not look so, and the release is for nothing, also if the same is there again by then.
@@ -239,6 +328,8 @@ impl Scene {
         let spot = seen.spot.filter(still);
         Some(Down {
             on_then: self.is_on(on.id, spot),
+            saw: self.tree.saw(on.id),
+            saw_all: self.saw_all(on.id) && self.saw_long(on.id),
             row,
             spot,
             place: seen.place,

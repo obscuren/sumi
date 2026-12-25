@@ -59,12 +59,24 @@ impl Scene {
         Some((text(says).into(), self.lay_strip()?.place))
     }
     /// The places where the strip would be in the way: what has the focus, as the next key is for that,
-    /// the open dialog, and the open menu.
+    /// the open dialog, the open menu, and all that a press on something here waits for. The person reads
+    /// that before they press.
     fn taken(&self) -> Vec<Rect> {
+        let views = &self.controls.views;
+        let mut keys = BTreeSet::<Id>::new();
+        for v in views.values() {
+            keys.extend(v.with.iter().chain(v.after.iter().map(|(key, _)| key)));
+        }
+        let read = views
+            .iter()
+            .filter(|(_, v)| v.version.is_some() || v.key.is_some_and(|key| keys.contains(&key)));
         let elements = [self.focused(), self.controls.dialog].into_iter().flatten();
+        let elements = elements.chain(read.map(|(id, _)| *id));
         let elements = elements.filter_map(|id| self.tree.bounds(id));
         let menu = self.popup.as_ref().map(|menu| menu.geometry());
-        elements.chain(menu).collect()
+        // What is out of view has no size.
+        let all = elements.chain(menu);
+        all.filter(|r| r.w > 0 && r.h > 0).collect()
     }
     /// `None` too if it would be in the way at both edges. It comes when one of them is free, if its time
     /// is not over by then.
