@@ -5,7 +5,7 @@ audience: users
 subsystem: fude
 topic: adding-up-columns
 status: current
-verified_at: "ccd68598e8bd92d585889a5ed9cf27c287a12423"
+verified_at: "a42f926d2d0e3fc8508609125aa8f3ea3501b34f"
 order: 20
 sources:
   - third_party/awk/

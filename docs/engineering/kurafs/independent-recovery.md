@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: independent-recovery
 status: current
 order: 50
-verified_at: "5a7657e0f4e1a32d9fdd168bb08aa2df9d3d8fb8"
+verified_at: "a42f926d2d0e3fc8508609125aa8f3ea3501b34f"
 sources:
   - user-std/logind/src/main.rs
   - user-std/logind/src/dialogue.rs

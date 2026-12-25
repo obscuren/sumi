@@ -5,7 +5,7 @@ audience: developers
 subsystem: networking
 topic: sockets
 status: current
-verified_at: "176f97e5d36fa6fa13f7e9de0549053630f63bf9"
+verified_at: "a42f926d2d0e3fc8508609125aa8f3ea3501b34f"
 order: 10
 sources:
   - crates/sumi-net/src/lib.rs
