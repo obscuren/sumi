@@ -5,7 +5,7 @@ audience: users
 subsystem: applications
 topic: control-apps
 status: current
-verified_at: "6a477209fa4c9b2d5062a237f1af1520861d3248"
+verified_at: "7b6089816d59d4a351db4679db2cdcb0628aade7"
 order: 30
 sources:
   - user-std/tools/src/tell.rs

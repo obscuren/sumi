@@ -5,7 +5,7 @@ audience: reference
 subsystem: networking
 topic: network-commands
 status: current
-verified_at: "f1ef352461e87e769bbb43c74b3ad7729f54df3b"
+verified_at: "7b6089816d59d4a351db4679db2cdcb0628aade7"
 order: 5
 sources:
   - user-std/tools/src/specs.rs

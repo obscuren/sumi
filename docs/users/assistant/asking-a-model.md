@@ -5,7 +5,7 @@ audience: users
 subsystem: assistant
 topic: asking-a-model
 status: current
-verified_at: "176f97e5d36fa6fa13f7e9de0549053630f63bf9"
+verified_at: "7b6089816d59d4a351db4679db2cdcb0628aade7"
 order: 10
 sources:
   - user-std/tools/src/ask.rs
