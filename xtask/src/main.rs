@@ -12,6 +12,7 @@ mod doom;
 mod functions;
 mod gpu;
 mod guest;
+pub mod icons;
 mod image;
 mod install;
 mod kibi;

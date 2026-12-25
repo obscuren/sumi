@@ -682,6 +682,10 @@ name = "sumi-graphics"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-icons"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-initrd"
 version = "0.1.0"
 
@@ -1117,6 +1121,7 @@ dependencies = [
  "sumi-bundle",
  "sumi-config",
  "sumi-elf",
+ "sumi-icons",
  "sumi-initrd",
  "sumi-install",
  "sumi-kurafs",

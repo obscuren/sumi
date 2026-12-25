@@ -1,0 +1,12 @@
+[package]
+name = "sumi-icons"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The format of an icon pack: one file with all icons of an app. xtask writes it on the Mac,
+# the app reads it.
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -1060,6 +1060,14 @@ name = "sumi-fat"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-files"
+version = "0.1.0"
+dependencies = [
+ "sumi-proto",
+ "sumi-rt",
+]
+
+[[package]]
 name = "sumi-fbcon"
 version = "0.1.0"
 dependencies = [
@@ -1106,6 +1114,10 @@ dependencies = [
  "sumi-proto",
  "sumi-tls",
 ]
+
+[[package]]
+name = "sumi-icons"
+version = "0.1.0"
 
 [[package]]
 name = "sumi-input"

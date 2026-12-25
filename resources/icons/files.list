@@ -1,0 +1,40 @@
+# The icons of Files. The build packs them into one file (docs/reference/files/icon-pack.md).
+# Each line: the name that Files asks for, and the picture, or one each for 16, 32 and 48 pixels.
+
+# Places. Desktop and Programs have no picture of their own yet: a monitor and a rocket stand in.
+home            places/home.png
+desktop         hardware/monitor.png
+documents       places/documents.png
+downloads       places/downloads.png
+pictures        places/pictures.png
+programs        system/launch.png
+trash-empty     states/empty-trash.png
+trash-full      states/full-trash.png
+
+# What a folder can hold. There is no picture for applications in general yet: the one for a
+# program file stands in.
+folder          places/folder.png
+application     states/executable.png
+unknown         states/unknown-file.png
+archive         documents/archive.png
+audio           documents/audio.png
+image           documents/image.png
+markdown        documents/markdown.png
+source-code     documents/source-code.png
+text            documents/text.png
+
+# Links. `link` is a badge: all of it is transparent but its lower left corner, and it is drawn
+# over the icon of what the link leads to, at the same size. Its pictures are placeholders.
+link            states/link-badge-16.png states/link-badge-32.png states/link-badge-48.png
+broken-link     states/broken-link.png
+
+# The toolbar.
+back            navigation/back.png
+forward         navigation/forward.png
+up              navigation/up-one-level.png
+refresh         navigation/refresh.png
+new-folder      file-operations/new-folder.png
+cut             file-operations/cut.png
+copy            file-operations/copy.png
+paste           file-operations/paste.png
+delete          file-operations/delete.png

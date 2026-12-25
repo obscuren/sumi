@@ -1,0 +1,20 @@
+[subsystem]
+id = "files"
+name = "Files"
+description = "The file explorer: sumi-files, which reads folders without a window, and later the app"
+
+[documentation]
+users = []
+developers = []
+administration = []
+internals = ["reading-a-folder"]
+contributing = []
+engineering = []
+reference = ["icon-pack"]
+
+[exclusions]
+users = "There is no app yet. Revisit when Files can be started and shows a folder."
+developers = "sumi-files is a private crate of Sumi. Revisit when a second app uses it and it becomes a framework."
+administration = "Nothing can be set up yet. Revisit when Files gets its view of the user's files."
+contributing = "The design and the plan hold the rules for a change. Revisit when the first release is complete."
+engineering = "There is no check in a guest yet. Revisit with files-check."

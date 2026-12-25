@@ -26,6 +26,7 @@ For a quick lookup from any of these paths, use the shared
 | Desktop | [Run a session](desktop.md) · [Review the release checks](desktop-release.md) |
 | [KuraFS](subsystems/kurafs/README.md) | [Operator guide](kura.md) · [Recover an item or a tree](kura.md#recover-an-item-or-a-tree) · [Storage invariants](invariants.md#16-kura-phase-10) |
 | [Fude](subsystems/fude/README.md) | [Change how ls shows your files](users/fude/listing-files.md) |
+| [Files](subsystems/files/README.md) | [How a folder is read while it changes](internals/files/reading-a-folder.md) |
 | Graphics | [VirtIO GPU 2D](virtio-gpu.md) · [Measurements](graphics-stage1.md) · [Integration checks](graphics-validation.md) |
 | ARM | [Run Sumi on ARM](arm64.md) · [Platform invariants](arm64.md#platform-invariants) |
 | [Kokoro, the assistant](subsystems/assistant/README.md) | [Ask a language model](users/assistant/asking-a-model.md) · [Set up the models](administration/assistant/setting-up-models.md) · [Ask from a program](developers/assistant/using-sumi-ai.md) · [Model invariants](invariants.md#19-models-assistant-round-1) |

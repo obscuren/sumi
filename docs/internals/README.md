@@ -44,6 +44,11 @@ the existing VirtIO GPU design and its integration evidence.
 3. [See how a window describes itself](kami/describing-windows.md), and how a private part stays
    out of it.
 
+## Files
+
+[See how a folder is read while it changes](files/reading-a-folder.md), and why a row that was
+selected never comes to stand for another file.
+
 ## Language models
 
 [Follow a question through `llmd`, and a cancel back](assistant/llmd.md).

@@ -1,0 +1,18 @@
+[package]
+name = "sumi-files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# What Files does with files, without a window: names, places, what is in a folder, and later
+# every change. It does not depend on Kami, so that a command-line tool can use it.
+
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

@@ -32,6 +32,10 @@ check its scope and status before relying on it.
 
 [kura-qualify](kurafs/qualification.md).
 
+## Files
+
+[The icon pack](files/icon-pack.md): the file with the icons of an app, and the list it is made from
+
 ## Networking
 
 - [`net`, `ifconfig`, `ping`, `host`, `nc` and `fetch`](networking/network-commands.md)
