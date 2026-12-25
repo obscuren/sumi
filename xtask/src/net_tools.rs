@@ -366,6 +366,10 @@ const fn out(text: &'static str) -> Step<'static> {
 
 const LIMIT: Step<'static> = Step::Within(ANSWER_S);
 
+/// What `ncpeer` says for each connection of `scripts/nc.sh`: three to its sink, one both ways.
+const SINK_DONE: &str = "ncpeer: sink: 163840 bytes, all right";
+const BOTH_DONE: &str = "ncpeer: both ways: 163840 bytes, all right";
+
 /// Seconds that an answer that is broken off may take to give its place back. It takes
 /// milliseconds; what frees a place late takes `netd`'s 30 s for a closed connection, or minutes.
 const FREED_S: u64 = 10;
@@ -479,12 +483,14 @@ pub const FUDE: &[Step] = &[
     LIMIT,
     out("n03.out: /home/shelltest/net-check: no file for a 404 or a missing https server"),
     // 2.
-    Step::InOrder(&[
-        ("ncpeer", "ncpeer: sink: 163840 bytes, all right"),
-        ("ncpeer", "ncpeer: sink: 163840 bytes, all right"),
-        ("ncpeer", "ncpeer: both ways: 163840 bytes, all right"),
-        ("ncpeer", "ncpeer: sink: 163840 bytes, all right"),
-    ]),
+    // Three lines of the sink, and one of both ways at any place among them. Each has its own thread
+    // in `ncpeer`, and the script does not wait for them: `nc` ends once all is written, and `netd`
+    // still sends the rest. So the last sink can be done before both ways is.
+    Step::InOrder(&[("ncpeer", SINK_DONE); 3]),
+    Step::Seen {
+        tag: "ncpeer",
+        text: BOTH_DONE,
+    },
     Step::Type("fude /sys/share/test/net/nc.sh > n04.out 2>&1\n"),
     LIMIT,
     out("n04.out: fetched 163840 bytes by length, and sent them"),
@@ -1225,6 +1231,44 @@ mod tests {
             .unwrap();
         let line = format!("host  web.test has address {web}");
         assert!(awaited(&login_steps()).contains(&&*line), "{line}");
+    }
+
+    /// Two threads of `ncpeer` say what the four connections of `nc.sh` brought, so any order is
+    /// right. None may be missing.
+    #[test]
+    fn the_peers_of_nc_may_end_in_any_order() {
+        let nc = include_str!("../../user/testprogs/scripts/nc.sh");
+        let calls = |of: &str| nc.lines().filter(|l| l.starts_with(of)).count();
+        assert_eq!((calls("sink "), calls("said=$(nc 127.0.0.1 7011 ")), (3, 1));
+        let steps: Vec<Step> = FUDE
+            .iter()
+            .copied()
+            .filter(|step| match *step {
+                Step::InOrder(lines) => lines.iter().all(|(tag, _)| *tag == "ncpeer"),
+                Step::Seen { tag, .. } => tag == "ncpeer",
+                _ => false,
+            })
+            .collect();
+        let met = |said: &[&str]| {
+            let lines: Vec<String> = said.iter().map(|l| format!("  1.0  ncpeer  {l}")).collect();
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            qemu::replay(&steps, &[], &lines).unwrap()
+        };
+        for at in 0..4 {
+            let mut said = vec![SINK_DONE; 3];
+            said.insert(at, BOTH_DONE);
+            assert!(met(&said), "{at}");
+            for missing in 0..4 {
+                let mut said = said.clone();
+                said.remove(missing);
+                assert!(!met(&said), "{at} without {missing}");
+            }
+        }
+        // Two of both ways are not a sink.
+        assert!(!met(&[SINK_DONE, BOTH_DONE, BOTH_DONE, SINK_DONE]));
+        // A part of the bytes is not all of them.
+        let part = "ncpeer: sink: 1638 bytes, all right";
+        assert!(!met(&[SINK_DONE, BOTH_DONE, SINK_DONE, part]));
     }
 
     /// The scripts say every line `fude-net` waits for, in this order, and run from where the

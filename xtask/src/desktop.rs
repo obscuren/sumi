@@ -33,6 +33,9 @@ fn check_console_return(steps: &mut Vec<qemu::Step<'_>>) {
 
 /// Opens the launcher and waits until it is on screen. Letters that are typed before that go to the
 /// window below, and on a busy host it can take longer than any fixed pause.
+///
+/// Before you type into the launcher, pause for 700 ms more: it asks windowd for letters only after
+/// its first picture, and nothing says when it has. Letters before that are lost.
 pub(super) const LAUNCHER: [qemu::Step<'static>; 3] = [
     Monitor("sendkey meta_l-spc"),
     Within(20),

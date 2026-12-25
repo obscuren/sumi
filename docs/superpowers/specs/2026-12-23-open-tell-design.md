@@ -5,9 +5,14 @@ Written 2026-12-23, on main at 5ea70a4f. Status: checked once by a fresh reviewe
 get desktop access from the shell (§3).
 **[decided]** is the owner's (design talk of 2026-12-23). **[proposed]** is a call made while
 writing, which the approval covers. **[added while building]** is a rule written after the
-approval, which does not cover it: these await the owner's word. Parts 1 and 2 (§8) are built on
-the branch `claude/open-tell-design` and have run in a guest. Part 3, saving back, is not built.
-None of it is merged.
+approval, which does not cover it: these await the owner's word.
+
+**What is built (25 December 2026).** Parts 1 and 2 (§8), so `open`, `tell` and `security`, are
+built, have run in a guest, and land on main with the branch `claude/open-tell-design`. Of part 3,
+saving back, only two pieces land with it: the storage operation that replaces a file's contents in
+KuraFS, and the request for it in `sumi-proto` with its access level. Nothing uses either yet.
+**Still open** in part 3: both file services answering the request, the SDK's document type, and
+saving in Edit. Until then an app cannot change the file that it was opened with.
 
 ## 1. Intent
 

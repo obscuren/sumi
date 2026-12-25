@@ -262,14 +262,16 @@ fn refuse() -> Vec<Step<'static>> {
         SECOND,
     ));
     steps.extend([
-        // The name is typed as soon as the launcher shows, and Enter follows later. Whether the
-        // list was there first is not known here. sumi-shell's host test
+        // The name does not wait for the list, and Enter follows later. Whether the list was
+        // there first is not known here. sumi-shell's host test
         // `text_typed_before_the_list_picks_from_the_list_that_comes` covers that.
         Type("mv applications/Sketch.app . && mv Sketch.app applications\n"),
         Pause(700),
     ]);
     steps.extend(LAUNCHER);
     steps.extend([
+        // For the letters, see `LAUNCHER`.
+        Pause(700),
         Type("sketch"),
         Pause(3000),
         Monitor("sendkey ret"),

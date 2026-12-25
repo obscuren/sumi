@@ -1197,6 +1197,30 @@ fn what_waits_is_for_the_old_document() {
         assert!(!r.clip.holds());
     }
 }
+/// Undo and passwords are of one document. Another one starts without them.
+#[test]
+fn only_a_document_that_came_ends_the_old_one() {
+    for accepts in [true, false] {
+        let mut r = Rig::new();
+        let before = r.scene.generation.clone();
+        let (scene, app) = (&mut r.scene, &mut r.app);
+        let read = || accepts.then_some(());
+        let taken = r.clip.document(scene, app, r.now, Some(read));
+        assert_eq!(taken.unwrap(), Some(accepts));
+        assert_eq!(!Arc::ptr_eq(&before, &r.scene.generation), accepts);
+    }
+}
+/// An app that has said that it is ready to end must not change any more.
+#[test]
+fn an_app_that_is_ready_to_end_reads_no_document() {
+    let mut r = Rig::new();
+    r.session(1, Step::Prepare(Reason::Logout));
+    r.answer(Vote::Allow);
+    let (scene, app) = (&mut r.scene, &mut r.app);
+    let read = || -> Option<()> { panic!("read while the session ends") };
+    let taken = r.clip.document(scene, app, r.now, Some(read));
+    assert_eq!(taken.unwrap(), None);
+}
 /// A key that waited opens a dialog. Its question is about the old document, so no other one comes.
 #[test]
 fn a_dialog_that_a_waiting_key_opens_keeps_another_document_out() {

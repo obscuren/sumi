@@ -927,11 +927,13 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
         root,
         &files,
         &limited(steps),
-        // Part of a walk is the host's time: pauses, and the gaps between keys. The rest is the
-        // guest's, and on a busy host the guest is up to twice as slow. The editor has about 97 s
-        // and 41 s, so 179 s then. The applications have about 65 s and 60 s, so 185 s. The rest is
-        // reserve. A step that never comes does not use this up, it has its own limit (`limited`).
-        // If a walk still needs more, look for what is slow first.
+        // All times here are the host's, as the limit is. The guest's clock, which the log has, can
+        // be far behind it on a busy host. Part of a walk is fixed by its steps: the pauses, 50 ms a
+        // key and 200 ms a monitor command. The rest is the guest's work, estimated from the log. On
+        // a busy host it takes up to twice as long. On 25 December 2026 the editor had about 118 s
+        // and 31 s, so 180 s then. The applications had about 89 s and 31 s, so 151 s. What is left
+        // is reserve. A step that never comes does not use this up, it has its own limit
+        // (`limited`). If a walk still needs more, look for what is slow first.
         if editor { 200 } else { 220 },
         &[(
             "logind",
@@ -1161,7 +1163,7 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
                     text: "desktop session 2 ended, job empty",
                 },
             ]);
-            // About 43 s of the host and 43 s of the guest, which can be twice as slow: 129 s.
+            // As above: about 54 s of the steps and 27 s of the guest, so 108 s.
             boot(root, &files, &limited(resume), 150, &[])?;
         }
         if memory == crate::desktop_memory::Memory::EightGiB {
@@ -1367,17 +1369,17 @@ pub(crate) fn check(root: &Path, guest: Guest, editor: bool) -> Result<(), Strin
             verified.extend_from_slice(steps);
             boot(root, &files, &limited(verified), timeout, &[])
         };
-        // The time of the host (pauses, and the gaps between keys) and of the guest, which can be
-        // twice as slow. As above, each step that waits has its own limit.
+        // As above: by the host's clock, the time that the steps fix, and the guest's, which can
+        // double. Each step that waits has its own limit.
         let runs = [
-            // About 58 s and 40 s, so 138 s.
+            // About 62 s and 6 s, so 74 s.
             (relay, 160),
-            // About 46 s and 47 s, so 140 s.
+            // About 48 s and 21 s, so 90 s.
             (review, 200),
-            // About 81 s and 26 s, so 133 s.
+            // About 97 s and 24 s, so 145 s.
             (guest_policy, 200),
-            // About 66 s and 59 s, so 184 s.
-            (restore, 200),
+            // About 76 s and 39 s, so 154 s. The guest has needed 59 s too, so 194 s.
+            (restore, 220),
         ];
         for (steps, timeout) in runs {
             run(&steps, timeout)?;

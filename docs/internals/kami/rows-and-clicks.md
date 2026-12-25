@@ -674,6 +674,7 @@ The first five are [invariant D7l](../../invariants.md). The others name theirs,
 | The focus goes into a dialog and back | `Scene::open_dialog` | `the_focus_goes_into_a_dialog_and_back`, `a_dialog_can_replace_another_or_lose_what_had_the_focus`, `a_dialog_and_autofocus_agree` |
 | No file comes while a dialog is open, and none is read ([D7p](../../invariants.md)) | `Scene::takes_document`, `Scene::hand_over` | `no_other_document_comes_while_a_dialog_is_open`, `a_file_is_not_read_while_a_dialog_is_open`. That the run loop asks before it opens the picker has no test |
 | What waits goes on before the app reads another file ([D7s](../../invariants.md)) | `Clipboard::document` | `what_waits_is_for_the_old_document`, `a_dialog_that_a_waiting_key_opens_keeps_another_document_out` |
+| Only a document that came ends the old one. An app that is ready to end reads none | `Clipboard::document` | `only_a_document_that_came_ends_the_old_one`, `an_app_that_is_ready_to_end_reads_no_document` |
 | The arrow keys go on from what the app has selected | `Tree::choose` | `the_arrows_go_on_from_what_the_app_has_selected` |
 | A handler has what the input before it left | `Scene::renew` | `a_handler_has_what_was_typed_just_before`, `a_click_after_many_changes_has_what_they_left` |
 | A key or a press is for the rows that `on_key` or `on_point` has left | `Scene::key`, `Scene::button` | `a_key_is_for_the_rows_that_on_key_has_left`, `a_key_is_for_nothing_if_on_key_takes_the_element_away`, `a_press_is_for_the_rows_that_on_point_has_left` |
