@@ -633,6 +633,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-calibrate"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-chacha"
 version = "0.1.0"
 
@@ -712,6 +716,7 @@ dependencies = [
  "spin",
  "sumi-abi",
  "sumi-acpi",
+ "sumi-calibrate",
  "sumi-chacha",
  "sumi-elf",
  "sumi-fbcon",

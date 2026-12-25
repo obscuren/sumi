@@ -18,14 +18,22 @@ static BOOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub use crate::arch::clock::counter as rdtsc;
 
-/// Start the monotonic counter, returning Hz and whether Limine supplied it.
-pub fn init() -> (u64, bool) {
-    let (hz, from_limine) = crate::arch::clock::frequency();
+/// Starts the monotonic clock. Returns its rate in Hz and where that comes from. The rate holds
+/// until the machine is switched off, so on x86 no single measurement decides it
+/// (`sumi_calibrate`).
+pub fn init() -> (u64, crate::arch::clock::Basis) {
+    let (hz, basis) = crate::arch::clock::frequency();
     BOOT_COUNTER.store(rdtsc(), Ordering::Relaxed);
     // Release, paired with the Acquire in `nanos_since_boot`: whoever sees the frequency sees
     // the boot TSC too, so no core ever measures from a boot TSC of 0.
     COUNTER_HZ.store(hz, Ordering::Release);
-    (hz, from_limine)
+    (hz, basis)
+}
+
+/// The rate of the counter in Hz (0 before [`init`] ran).
+#[cfg(target_arch = "x86_64")]
+pub fn counter_hz() -> u64 {
+    COUNTER_HZ.load(Ordering::Acquire)
 }
 
 /// A deadline for a loop that spins with interrupts off (the panic path's waits), which ends
@@ -181,13 +189,21 @@ mod tests {
         assert!(hz / TIMER_HZ as u64 > 0);
     });
     #[cfg(target_arch = "x86_64")]
-    ktest!(pit_calibration_close_to_limine, {
-        let pit = crate::arch::pit::calibrate_tsc_hz().expect("PIT calibration timed out");
-        if let Some(l) = crate::boot::tsc_frequency() {
-            let diff = pit.abs_diff(l);
-            assert!(diff * 10 <= l, "PIT estimate {pit} Hz vs Limine {l} Hz");
-        }
-        assert!(pit > 0);
+    ktest!(the_clock_runs_at_the_rate_of_the_pit, {
+        use sumi_calibrate::Measured;
+        // On a busy host the rounds may need another try. A rate that they agree on must be right.
+        let agreed = (0..3).find_map(|_| match crate::arch::pit::measure_tsc() {
+            Measured::Agreed(rate) => Some(rate),
+            _ => None,
+        });
+        let Some(rate) = agreed else {
+            panic!("the rounds do not agree");
+        };
+        let (pit, hz) = (rate.tsc_hz(crate::arch::pit::PIT_HZ), counter_hz());
+        assert!(
+            pit.abs_diff(hz) <= hz / 50,
+            "PIT {pit} Hz, the clock {hz} Hz"
+        );
     });
 
     ktest!(timer_ticks, {

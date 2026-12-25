@@ -70,10 +70,11 @@ fn tests() -> &'static [KTest] {
 /// Waits (sleeping) until `job`'s usage is `expected`, at most `deadline_ns` from now, and
 /// panics with the usage it saw if it is not. Only for a release that is deferred by design
 /// (invariant J7 names them): an object a deferred-work thread holds for a moment while it
-/// delivers to it (a port it posts a packet to). The job references a job's last heap page
-/// hands to the deferred-work thread change no usage; [`crate::mm::heap::settle_releases`]
-/// waits for those. Everything a process or thread was charged is back when its `SIG_EXITED`
-/// is seen, so a test of that asserts at once, never through this.
+/// delivers to it (a port it posts a packet to, a timer it has taken to fire). The job
+/// references a job's last heap page hands to the deferred-work thread change no usage;
+/// [`crate::mm::heap::settle_releases`] waits for those. Everything else a process or thread
+/// was charged is back when its `SIG_EXITED` is seen, so a test of that asserts at once, never
+/// through this.
 pub fn settle_usage(
     job: &crate::object::job::Job,
     expected: sumi_abi::JobLimits,

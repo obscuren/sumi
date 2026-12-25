@@ -823,7 +823,8 @@ mod tests {
         assert_eq!(woke, Ok(SIG_SIGNALED));
         assert_eq!(timer.queued_on(), None, "a fired timer is still queued");
         drop(timer);
-        assert_eq!(job.usage(), JobLimits::default());
+        // A deferred-work thread may still hold the timer for a fire (J7).
+        crate::ktest::settle_usage(&job, JobLimits::default(), 5 * SECOND);
     });
 
     ktest!(wait_one_through_closed_timer_handle, {
@@ -911,7 +912,8 @@ mod tests {
         );
         p.close_handle(h).expect("the handle is open");
         drop((timer, port, p));
-        assert_eq!(job.usage(), JobLimits::default());
+        // The deferred-work thread may still hold the timer after it posted (J7).
+        crate::ktest::settle_usage(&job, JobLimits::default(), 5 * SECOND);
     });
 
     ktest!(stale_fire_after_deferral, {

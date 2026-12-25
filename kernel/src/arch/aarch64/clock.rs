@@ -9,13 +9,16 @@ pub fn counter() -> u64 {
     ticks
 }
 
-pub fn frequency() -> (u64, bool) {
+/// Where the rate comes from: always the register that the firmware sets, so nothing is measured.
+pub struct Basis;
+
+pub fn frequency() -> (u64, Basis) {
     let hz: u64;
     unsafe {
         asm!("mrs {},cntfrq_el0",out(reg)hz,options(nostack));
     }
     assert_ne!(hz, 0);
-    (hz, false)
+    (hz, Basis)
 }
 
 // Firmware may reserve the PL031 for its own runtime services. The driver

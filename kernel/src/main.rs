@@ -47,7 +47,9 @@ mod user;
 #[cfg(target_arch = "x86_64")]
 use arch::{acpi, apic, cpu, gdt, idt, serial, smp};
 #[cfg(target_arch = "x86_64")]
-use klog::{kinfo, kok};
+use klog::{kinfo, kok, kwarn};
+#[cfg(target_arch = "x86_64")]
+use sumi_calibrate::Basis;
 
 /// Kernel entry point, called by Limine on the bootstrap CPU.
 #[unsafe(no_mangle)]
@@ -58,7 +60,7 @@ pub extern "C" fn kmain() -> ! {
     idt::load();
     assert!(boot::BASE_REVISION.is_supported());
     boot::init();
-    let (hz, from_limine) = time::init();
+    let (hz, basis) = time::init();
     klog::init();
     // Before anything else logs: a report kept from the last boot is the boot log's second
     // line (after `fb`), and the kept page must be known before the frame allocator exists.
@@ -72,12 +74,7 @@ pub extern "C" fn kmain() -> ! {
         }
     }
     kinfo!(tag: "mem", "{} MiB usable in {} regions", usable >> 20, regions);
-    kok!(
-        tag: "time",
-        "TSC {} MHz ({})",
-        hz / 1_000_000,
-        if from_limine { "bootloader" } else { "PIT calibration" }
-    );
+    report_clock(hz, basis);
     random::init(None);
     let free = mm::pmm::init(panic_page::kept_page());
     kok!(tag: "pmm", "{} MiB free", (free as u64 * sumi_pmm::FRAME_SIZE) >> 20);
@@ -94,6 +91,40 @@ pub extern "C" fn kmain() -> ! {
     kok!(tag: "apic", "timer {} Hz", apic::TIMER_HZ);
     object::authority::init();
     sched::init(kmain_thread)
+}
+
+/// Logs the clock's rate, as a warning if nothing vouches for it: then every time that the kernel
+/// or a program measures can be wrong until the machine is switched off.
+#[cfg(target_arch = "x86_64")]
+fn report_clock(hz: u64, basis: Basis) {
+    let mhz = hz / 1_000_000;
+    match basis {
+        Basis::Bootloader => kok!(tag: "time", "TSC {mhz} MHz (bootloader)"),
+        Basis::Measured => kok!(tag: "time", "TSC {mhz} MHz (PIT calibration)"),
+        Basis::BootloaderAlone => kwarn!(
+            tag: "time",
+            "TSC {mhz} MHz (bootloader; the PIT cannot confirm it): the clock may be wrong"
+        ),
+        Basis::Overruled { told } => kwarn!(
+            tag: "time",
+            "TSC {mhz} MHz (PIT calibration; the bootloader said {})",
+            told / 1_000_000
+        ),
+        Basis::Unsure { told: None } => kwarn!(
+            tag: "time",
+            "TSC {mhz} MHz (PIT calibration, but its rounds do not agree): the clock may be wrong"
+        ),
+        Basis::Unsure { told: Some(told) } => kwarn!(
+            tag: "time",
+            "TSC {mhz} MHz (PIT calibration, but its rounds do not agree; the bootloader said {}): \
+             the clock may be wrong",
+            told / 1_000_000
+        ),
+        Basis::Guess => kwarn!(
+            tag: "time",
+            "TSC {mhz} MHz (a guess: nothing usable from the PIT or the bootloader): the clock is wrong"
+        ),
+    }
 }
 
 /// The rest of the boot flow, as the first kernel thread (on a guarded kernel stack): starts the

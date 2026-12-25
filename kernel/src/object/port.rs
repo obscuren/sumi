@@ -1281,7 +1281,8 @@ mod tests {
         }
         // The port's block, charged to the job, goes with its last weak reference.
         drop((p, weak));
-        assert_eq!(job.usage(), JobLimits::default());
+        // The deferred-work thread may still hold a timer that it fired (J7).
+        crate::ktest::settle_usage(&job, JobLimits::default(), 5_000_000_000);
     });
 
     ktest!(port_last_dropped_by_deferred_thread, {
@@ -1352,6 +1353,7 @@ mod tests {
         p.close_handle(h).expect("the handle is open");
         assert_eq!(list.len(), 0);
         drop((object, timer, list, weak, p));
-        assert_eq!(job.usage(), JobLimits::default());
+        // The deferred-work thread may still hold the timer, or free the port's block (J7).
+        crate::ktest::settle_usage(&job, JobLimits::default(), 5_000_000_000);
     });
 }

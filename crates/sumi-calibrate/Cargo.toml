@@ -1,0 +1,10 @@
+[package]
+name = "sumi-calibrate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Which rate of the processor's counter to believe, from rounds that something may have
+# disturbed: the kernel's clock and timer tick on x86. `no_std`, no allocation.
+
+[dependencies]

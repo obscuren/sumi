@@ -6,13 +6,15 @@
 
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
+use sumi_calibrate::{Counter, Measured, Sample};
 use x86_64::PhysAddr;
 use x86_64::instructions::port::Port;
 use x86_64::registers::model_specific::Msr;
 
+use super::clock::fenced_tsc;
 use super::idt;
 use super::trap::TrapFrame;
-use crate::klog::kok;
+use crate::klog::{kok, kwarn};
 use crate::mm::vmm;
 use crate::sync::IrqOff;
 use crate::time;
@@ -45,7 +47,13 @@ const LVT_MASKED: u32 = 1 << 16;
 const LVT_PERIODIC: u32 = 1 << 17;
 /// Divide configuration value for divide-by-16.
 const DIVIDE_BY_16: u32 = 0b0011;
-const CALIBRATION_NANOS: u64 = 10_000_000;
+/// A count for a tick if the timer cannot be measured: right for a timer that runs on a crystal of
+/// 19.2 MHz, the slowest we know of. On any faster one, as on a bus of 100 MHz, the tick comes too
+/// often. That costs time, but nothing waits longer than it should.
+const GUESSED_COUNT: u32 = 19_200_000 / 16 / TIMER_HZ;
+/// A tick of fewer counts is an error: it would mean a bus below 4 MHz. Of 0 the timer would stop,
+/// and with very few the core would do nothing but take ticks.
+const LEAST_COUNT: u32 = 1_000;
 
 /// ICR: delivery mode NMI (the vector is ignored).
 const ICR_NMI: u32 = 0b100 << 8;
@@ -68,9 +76,9 @@ static BASE: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 /// Relaxed: written once, before any other core is started.
 static BASE_PHYS: AtomicU64 = AtomicU64::new(0);
 
-/// The timer's initial count for [`TIMER_HZ`] at divide-by-16, from the bootstrap core's
-/// calibration (0 before `init`). Relaxed: written once, before any other core is started, and
-/// starting a core orders it after that write.
+/// The timer's initial count for [`TIMER_HZ`] at divide-by-16, as measured on the bootstrap core
+/// (0 before `init`). Relaxed: written once, before any other core is started, and starting a core
+/// orders it after that write.
 static INITIAL_COUNT: AtomicU32 = AtomicU32::new(0);
 
 fn read(reg: usize) -> u32 {
@@ -154,6 +162,33 @@ fn start_timer(initial: u32) {
     write(REG_TIMER_INITIAL, initial);
 }
 
+/// The running core's timer, masked, as the counter of a measurement: it counts down once from the
+/// maximum, which takes seconds.
+struct Countdown;
+
+impl Counter for Countdown {
+    fn restart(&mut self) {
+        write(REG_TIMER_INITIAL, u32::MAX);
+    }
+
+    fn sample(&mut self) -> Option<Sample> {
+        let before = fenced_tsc();
+        let left = read(REG_TIMER_CURRENT);
+        let after = fenced_tsc();
+        // At 0 it has stopped.
+        (left > 0).then_some(Sample {
+            before,
+            after,
+            count: u64::from(u32::MAX - left),
+        })
+    }
+
+    /// 5 ms, if the round gets that far: on a fast processor it runs out of samples before.
+    fn enough(&self, tsc: u64, _count: u64) -> bool {
+        tsc >= time::counter_hz() / 200
+    }
+}
+
 /// Initialises the Local APIC and starts the periodic timer at [`TIMER_HZ`]. Call after
 /// `vmm::init` and `cpu::init_core`, with interrupts disabled; the caller enables interrupts.
 pub fn init() {
@@ -168,26 +203,36 @@ pub fn init() {
     idt::register(SPURIOUS_VECTOR, spurious_interrupt);
     enable();
 
-    // Calibrate: one-shot countdown from the maximum over 10 ms of TSC-measured time.
+    // The timer is measured against the TSC, whose rate the clock has by now.
     write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
     write(REG_LVT_TIMER, LVT_MASKED | u32::from(TIMER_VECTOR));
-    let elapsed_ticks = x86_64::instructions::interrupts::without_interrupts(|| {
-        write(REG_TIMER_INITIAL, 0xFFFF_FFFF);
-        let start = time::nanos_since_boot();
-        while time::nanos_since_boot().saturating_sub(start) < CALIBRATION_NANOS {
-            core::hint::spin_loop();
+    let measured = sumi_calibrate::measure(&mut Countdown);
+    write(REG_TIMER_INITIAL, 0); // stop
+    let tick = time::counter_hz() / u64::from(TIMER_HZ);
+    let count = match measured {
+        Measured::Agreed(rate) | Measured::Unsure(rate) => {
+            u32::try_from(rate.counter_ticks(tick)).ok()
         }
-        let remaining = read(REG_TIMER_CURRENT);
-        write(REG_TIMER_INITIAL, 0); // stop
-        0xFFFF_FFFFu32 - remaining
-    });
-    // elapsed_ticks per 10 ms -> per 4 ms (250 Hz) is * 2 / 5; at most 0xFFFF_FFFF * 2 / 5, so
-    // it fits a u32. A zero count would stop the timer.
-    let initial = (u64::from(elapsed_ticks) * 2 / 5) as u32;
-    assert!(
-        initial > 0,
-        "apic: timer calibration counted {elapsed_ticks} in 10 ms"
-    );
+        Measured::Nothing => None,
+    };
+    let initial = match count.filter(|&count| count >= LEAST_COUNT) {
+        Some(count) => {
+            if matches!(measured, Measured::Unsure(_)) {
+                kwarn!(
+                    tag: "apic",
+                    "the measurements of the timer do not agree: the tick may not be {TIMER_HZ} Hz"
+                );
+            }
+            count
+        }
+        None => {
+            kwarn!(
+                tag: "apic",
+                "no usable measurement of the timer: the tick is a guess, faster than {TIMER_HZ} Hz"
+            );
+            GUESSED_COUNT
+        }
+    };
     INITIAL_COUNT.store(initial, Ordering::Relaxed);
     start_timer(initial);
     kok!(tag: "apic", "base {:#x}, timer count {} per tick (div 16)", phys.as_u64(), initial);
