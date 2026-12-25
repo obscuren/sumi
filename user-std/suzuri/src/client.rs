@@ -14,7 +14,10 @@ use sumi_app::{
     activation::{Connection, Incoming},
 };
 use sumi_config::session_view::{TERMINAL_ID, terminal_id};
-use sumi_exchange::wire::{Message, channel};
+use sumi_exchange::{
+    semantics::Surface,
+    wire::{Message, channel},
+};
 use sumi_proto::{
     app::{Intent, Reply},
     window::{
@@ -29,6 +32,7 @@ use sumi_rt::{
 use sumi_window::{Event, Window, hold::Input};
 use suzuri::{
     Pane, Shortcut,
+    describe::{Asked, Describing, Shown},
     drag::Drag,
     outbox::Outbox,
     requests::{Request, Requests, Takes, loses_copy},
@@ -227,13 +231,21 @@ impl Clipboard {
         let out = p.paste(&mut tty.term, &mut tty.jobs, text);
         out.map(|out| tty.apply(out)).is_some()
     }
-    /// `mine`: the terminal is up, and no program has borrowed its screen.
-    fn receive(&mut self, mine: bool, p: &mut Pane, tty: &mut Tty) -> Result<(), Error> {
+    /// `mine`: the terminal is up, and no program has borrowed its screen. If the desktop asks
+    /// what is in the window, that is for the caller.
+    fn receive(&mut self, mine: bool, p: &mut Pane, tty: &mut Tty) -> Result<Option<Asked>, Error> {
         use Message::*;
         let enabled = mine && !self.requests.frozen();
         let (_, m) = channel::receive(raw(&self.channel), Some(self.issuer), deadline_after(WAIT))
             .map_err(bad)?;
         match m {
+            Describe(serial, window, part) => {
+                return Ok(Some(Asked {
+                    serial,
+                    window,
+                    part,
+                }));
+            }
             Preview(on) => p.preview(on && enabled),
             FetchSelection(serial, id) => {
                 let m = if enabled {
@@ -291,7 +303,13 @@ impl Clipboard {
             _ => return Err(Error::Invalid),
         }
         let next = self.requests.again(clock_get());
-        self.request(next)
+        self.request(next)?;
+        Ok(None)
+    }
+    /// Says something about the window. If there is no room for it, the desktop hears nothing and
+    /// gives up. It must not wait here: until it is read the window can be hidden.
+    fn say(&self, m: &Message) {
+        let _ = channel::send(raw(&self.channel), m);
     }
     /// All input from the window that need not wait.
     fn drain(
@@ -375,8 +393,12 @@ fn arm(h: Handle, port: Handle, key: u64) -> Result<(), Error> {
 
 pub fn run() -> Result<(), Error> {
     let (mut connection, start) = Connection::start(take("application")?, 0, deadline_after(WAIT))?;
-    let mut clip = Clipboard::new(start.generation)?;
+    let session = start.generation;
+    let mut clip = Clipboard::new(session)?;
     let program = std::env::var("SUMI_TERMINAL_PROGRAM").ok();
+    if program.is_none() {
+        clip.say(&Message::Describes)
+    }
     let title = match program.as_deref() {
         None => "Suzuri — ~",
         Some("/bin/doom") => "Doom",
@@ -387,6 +409,18 @@ pub fn run() -> Result<(), Error> {
     let mut win =
         Window::connect_ordered(Handle(take("window")?.into_raw_handle()), title, 720, 440)
             .map_err(bad)?;
+    let (generation, window) = win.identity();
+    let mut shown = Shown {
+        surface: Surface {
+            session,
+            generation,
+            window,
+        },
+        size: None,
+        visible: false,
+        ending: false,
+    };
+    let mut describing = Describing::default();
     let start = super::window_launch(start, win.identity());
     let mut app = Dispatcher::<()>::new(start);
     while let Some(e) = app.poll() {
@@ -428,6 +462,7 @@ pub fn run() -> Result<(), Error> {
                 Event::Configure(c) => {
                     app.configured(&c);
                     scale = i32::from(c.scale);
+                    shown.size = Some((c.width, c.height));
                     if let Some(size) = pane
                         .resize(
                             &mut tty.term,
@@ -445,6 +480,7 @@ pub fn run() -> Result<(), Error> {
                     // Mapped windows on another desktop can be restored
                     // without receiving keyboard focus or a display fence.
                     visible |= app.activity(&a);
+                    shown.visible = a.main_visibility == VISIBLE;
                 }
                 Event::Focus(f) => {
                     if !win.tracks_activity() {
@@ -456,7 +492,7 @@ pub fn run() -> Result<(), Error> {
                     clip.unproved();
                     clip.cancel_drag()?;
                     pane.preview(false);
-                    pane.clear();
+                    pane.focus(&tty.term);
                     blink = true;
                     next = deadline_after(BLINK);
                     pane.cursor(f.focused);
@@ -515,7 +551,14 @@ pub fn run() -> Result<(), Error> {
         }
         if receive {
             receive = false;
-            clip.receive(!loans.active() && ready, &mut pane, &mut tty)?;
+            let asked = clip.receive(!loans.active() && ready, &mut pane, &mut tty)?;
+            if let Some(asked) = asked {
+                shown.ending = app.prepared();
+                let answer = describing.answer(asked, shown, &caption, |hasher| {
+                    pane.marked(&mut tty.term, hasher)
+                });
+                clip.say(&answer)
+            }
             arm(raw(&clip.channel), port, CLIP)?;
         }
         // Also when the answer did not come in time.
@@ -545,6 +588,7 @@ pub fn run() -> Result<(), Error> {
         if let Some(label) = tty.term.take_title()
             && program.is_none()
         {
+            describing.labelled(&label);
             let next = suzuri::caption(&label);
             renamed = (next != caption).then_some(next);
         }

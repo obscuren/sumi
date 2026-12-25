@@ -54,6 +54,7 @@ pub struct Bounded {
     /// Avoid asking the parser for damage on idle frame callbacks.
     /// The parser always counts the current cursor cell as damaged.
     changed: bool,
+    age: u64,
 }
 
 impl Deref for Bounded {
@@ -74,7 +75,15 @@ impl Bounded {
             trimmed: None,
             reported: false,
             changed: true,
+            age: 0,
         }
+    }
+
+    /// It is another number after all that may have changed the text. [`Bounded::changes`] names
+    /// only what is to be drawn: nothing while a synchronised update is in progress, and nothing
+    /// out of view. A client that must know whether a text is still the same asks this.
+    pub fn age(&self) -> u64 {
+        self.age
     }
 
     /// The heap bytes the process may hold before history is given up.
@@ -97,6 +106,7 @@ impl Bounded {
     pub fn feed(&mut self, bytes: &[u8]) {
         for chunk in bytes.chunks(FEED_CHUNK) {
             self.changed = true;
+            self.age += 1;
             self.term.feed(chunk);
             if self.term.sync_bytes() > SYNC_HOLD {
                 self.term.stop_sync();
@@ -118,6 +128,7 @@ impl Bounded {
             // `alacritty_terminal` frees the lines dropped at once (SUMI.md, patch 12).
             let keep = lines - (lines / 8).max(1);
             self.term.set_history(keep);
+            self.age += 1;
             self.trimmed = Some(keep);
         }
     }
@@ -126,6 +137,7 @@ impl Bounded {
     /// history given up before may come back.
     pub fn set_history(&mut self, lines: usize) {
         self.term.set_history(lines);
+        self.age += 1;
         self.trimmed = None;
         self.reported = false;
         self.hold();
@@ -155,6 +167,7 @@ impl Bounded {
 
     pub fn reset(&mut self) {
         self.changed = true;
+        self.age += 1;
         self.term.reset();
         self.hold();
     }
@@ -177,7 +190,10 @@ impl Bounded {
     /// synchronised update whose time ran out, which parses what that update held back.
     pub fn damage(&mut self) -> Vec<CellRange> {
         self.changed = false;
+        let held = self.term.modes().sync_update;
         let damage = self.term.damage();
+        // Its time ran out, so what it held back is parsed.
+        self.age += u64::from(held != self.term.modes().sync_update);
         self.hold();
         damage
     }

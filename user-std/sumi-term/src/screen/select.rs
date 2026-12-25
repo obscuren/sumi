@@ -3,11 +3,23 @@
 //! It is only a place: it does not end when a program writes over it. So the caller keeps
 //! the text that was selected and compares it with [`Terminal::selected_text`].
 
+use std::hash::Hasher;
+
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Boundary, Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 
 use super::{Flags, Terminal};
+
+/// See [`Terminal::selected_in_view`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InView {
+    pub text: String,
+    /// The selection begins above the view.
+    pub above: bool,
+    /// How many bytes all of the text has, also what is out of view.
+    pub total: usize,
+}
 
 impl Terminal {
     /// The place in the grid of a cell of the view.
@@ -68,39 +80,107 @@ impl Terminal {
     /// The selected text, in lines as they were printed. Hidden characters are spaces and
     /// their combining marks are left out. `None` if it has more than `max` bytes.
     pub fn selected_text(&self, max: usize) -> Option<String> {
-        let (first, last) = self.selected_cells()?;
+        let ends = self.selected_cells()?;
         let mut text = String::new();
-        for line in first.line.0..=last.line.0 {
-            let row = &self.term.grid()[Line(line)];
-            let from = if line == first.line.0 {
+        self.letters(ends, false, |_, c| {
+            text.push(c);
+            text.len() <= max
+        })
+        .then_some(text)
+    }
+
+    /// The selected text as it is drawn, of the rows that are in view, and of that at most the
+    /// first `max` bytes. `None` if nothing selected is in view. Letters in the colour of their
+    /// background are spaces too, and marks are left out, as the renderer never draws them.
+    /// `hasher` gets all of the text, also what is out of view.
+    pub fn selected_in_view(&self, max: usize, hasher: &mut impl Hasher) -> Option<InView> {
+        self.selection()?;
+        let ends = self.selected_cells()?;
+        let top = Line(-(self.display_offset() as i32));
+        let mut part = InView {
+            text: String::new(),
+            above: ends.0.line < top,
+            total: 0,
+        };
+        let mut fits = true;
+        self.letters(ends, true, |line, c| {
+            hasher.write_u32(c.into());
+            part.total += c.len_utf8();
+            if (top..top + self.rows()).contains(&line) {
+                fits &= part.text.len() + c.len_utf8() <= max;
+                if fits {
+                    part.text.push(c)
+                }
+            }
+            true
+        });
+        Some(part)
+    }
+
+    /// Gives `take` each letter of the text from one cell to another, with the line that it is in,
+    /// until it returns `false`. Returns whether it took all. With `drawn` it gives only what can
+    /// be seen.
+    fn letters(
+        &self,
+        ends: (Point, Point),
+        drawn: bool,
+        mut take: impl FnMut(Line, char) -> bool,
+    ) -> bool {
+        let (first, last) = ends;
+        // How many wait in each line. Those at the end of a printed line are no part of it.
+        let mut spaces: Vec<(Line, usize)> = Vec::new();
+        let mut give = |spaces: &mut Vec<(Line, usize)>, last: Option<(Line, char)>| {
+            let mut waiting = spaces.drain(..);
+            waiting.all(|(line, n)| (0..n).all(|_| take(line, ' ')))
+                && last.is_none_or(|(line, c)| take(line, c))
+        };
+        for line in (first.line.0..=last.line.0).map(Line) {
+            let row = &self.term.grid()[line];
+            let from = if line == first.line {
                 first.column
             } else {
                 Column(0)
             };
-            let to = if line == last.line.0 {
+            let to = if line == last.line {
                 last.column
             } else {
                 self.term.last_column()
             };
+            let wait = |spaces: &mut Vec<(Line, usize)>| match spaces.last_mut() {
+                Some((at, n)) if *at == line => *n += 1,
+                _ => spaces.push((line, 1)),
+            };
             for cell in &row[from..to + 1] {
-                if cell.flags.contains(Flags::HIDDEN) {
-                    text.push(' ');
-                } else if !cell
+                let unseen = || {
+                    let view = self.as_drawn(cell);
+                    view.fg == view.bg
+                };
+                if cell.flags.contains(Flags::HIDDEN) || drawn && unseen() {
+                    wait(&mut spaces);
+                    continue;
+                }
+                if cell
                     .flags
                     .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
                 {
-                    text.push(cell.c);
-                    text.extend(cell.zerowidth().into_iter().flatten());
+                    continue;
                 }
-                if text.len() > max {
-                    return None;
+                let marks = cell.zerowidth().filter(|_| !drawn).into_iter().flatten();
+                for c in std::iter::once(&cell.c).chain(marks) {
+                    if *c == ' ' {
+                        wait(&mut spaces)
+                    } else if !give(&mut spaces, Some((line, *c))) {
+                        return false;
+                    }
                 }
             }
-            if line < last.line.0 && !row[to].flags.contains(Flags::WRAPLINE) {
-                text.truncate(text.trim_end_matches(' ').len());
-                text.push('\n');
+            if line < last.line && !row[to].flags.contains(Flags::WRAPLINE) {
+                spaces.clear();
+                if !give(&mut spaces, Some((line, '\n'))) {
+                    return false;
+                }
             }
         }
-        Some(text)
+        give(&mut spaces, None)
     }
 }

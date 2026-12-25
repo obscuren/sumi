@@ -22,6 +22,8 @@ sources:
   - user-std/kami/src/runtime/describing.rs
   - user-std/kami/src/runtime/describing/tests.rs
   - user-std/appd/src/driver/desktop/clients.rs
+  - user-std/suzuri/src/describe.rs
+  - user-std/sumi-term/src/screen/select.rs
 ---
 
 # Limits of a window description
@@ -32,7 +34,8 @@ the commands that the app exports. [The text of a window description](descriptio
 shows how it is printed.
 
 No program can read the window of another one yet. A Kami app [answers a
-request](#when-an-app-is-asked), but only tests ask for a description so far.
+request](#when-an-app-is-asked), but only tests ask for a description so far. Suzuri, the
+terminal window, answers too, though it is no Kami app. [What it tells](#a-terminal) is less.
 
 Two functions deal with the limits:
 
@@ -174,6 +177,28 @@ part, or with `ReadFailed` and one of these (`ReadError`):
 Part 0 makes a new description. The app keeps the other parts for 2 seconds from then, and forgets
 them after the last one, after an error, and when the window is hidden. It keeps one description at
 most. `ReadError` has three more values, `Denied`, `Bad` and `Busy`, which no app answers with.
+
+## A terminal
+
+Suzuri tells these and nothing else:
+
+| What | As | Limit |
+| --- | --- | --- |
+| The title of the window | Label of a group, the only element at the top | 1024 bytes |
+| One sentence: output is told only where it is selected and in view | Label of a text in that group | |
+| The folder, if the title that a program set is `~` or begins with `~/` or `/` | The open thing, of the kind `folder` | 256 bytes |
+| The selected output that is in view | A selected text, of the element with the sentence | The room for what is selected, above |
+
+- `…` stands in front if the selection begins above the view. `total` counts all of the selected text, and
+  the 3 bytes of that sign if it is there. If it ends below the view, only `total` tells.
+- Concealed letters, and letters in the colour of their own background, are spaces. Combining marks are left
+  out, as Suzuri does not draw them. `total` counts the text without them.
+- The revision counts the title, the folder and all of the selected text, also what is out of view, unless nothing of it is in view any more. It does
+  not count other output or scrolling.
+- There is always one part. Any other part is `NoAnswer`.
+- The window of a program that Suzuri starts alone, such as Doom, does not say `Describes`.
+
+**A password or a key that is selected is told like any other text.**
 
 ## When it says `cut_short`
 

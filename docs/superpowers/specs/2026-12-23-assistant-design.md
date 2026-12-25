@@ -296,8 +296,8 @@ The owner wants the integration as tight as it can be. [decided] What that means
 - **What it does is ordinary work.** An approved command goes through the app's own code and into the app's own undo history. If
   the command says it can be undone, Ctrl+Z in that app takes it back too. Kami needs a history for commands; today it has one for text only.
 - **The whole desktop, not only Kami apps.** Suzuri and the bar do not use Kami, so they describe themselves through the same
-  interface. Suzuri gives its title, the current folder, and the last command with its result. Its output is included only when
-  the user selects it or adds the label, because a terminal often shows private things.
+  interface. Suzuri gives its title, the current folder, and of its output only what the user has selected and has in view,
+  because a terminal often shows private things. The last command and its result are not told. [decided 2026-12-25, ruling R5]
 - **`ask` is Kokoro in the terminal.** [decided] It is Kokoro's command line tool, not a second assistant: the same name in its texts, the same
   models, settings and wording, and the same line on where a question goes. It works on a console too, where there is no window.
   From round 3 on: [proposed]

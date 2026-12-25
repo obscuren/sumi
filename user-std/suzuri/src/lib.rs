@@ -10,6 +10,7 @@ use consoled::{
     screen::{self, PADDING, RowCells},
 };
 use sumi_blit::Format;
+use sumi_exchange::semantics::SUBJECT;
 use sumi_glyphs::GlyphCache;
 use sumi_proto::{
     term::Size,
@@ -18,7 +19,7 @@ use sumi_proto::{
 use sumi_style::{FONT_MONO_PX, TERM_BG};
 use sumi_term::{
     render::Renderer,
-    screen::{CellRange, Flags, Terminal},
+    screen::{CellRange, Flags, InView, Terminal},
 };
 
 /// Keep the application prefix even when a foreground job supplies OSC 2.
@@ -39,6 +40,7 @@ pub fn caption(label: &str) -> String {
     title
 }
 
+pub mod describe;
 pub mod drag;
 mod input;
 pub mod outbox;
@@ -67,6 +69,10 @@ pub struct Pane {
     /// The text that was selected, or inside it `None` if that is too long to copy.
     /// `Terminal` knows where it is by now. If another text is there, nothing is selected.
     selection: Option<Option<String>>,
+    /// The age of the terminal when that was last compared.
+    compared: Option<u64>,
+    /// [`MAX_COPY`]. A test takes less, so that a small text is too long.
+    max_copy: usize,
     dragging: bool,
     preview: bool,
     dirty: bool,
@@ -123,6 +129,8 @@ impl Pane {
                 glyphs,
                 draw,
                 selection: None,
+                compared: None,
+                max_copy: MAX_COPY,
                 dragging: false,
                 preview: false,
                 dirty: true,
@@ -155,7 +163,9 @@ impl Pane {
         if (c, r) == (t.cols(), t.rows()) {
             return Ok(None);
         }
-        self.clear();
+        // The selection moves with its lines, and `look` sees whether all of them are still there.
+        // With other columns all lines are laid anew, and the terminal drops it.
+        self.dragging = false;
         self.rows.resized(c);
         t.resize(c, r, self.rows.history(r, HISTORY));
         Ok(Some(self.size(t)))
@@ -172,6 +182,15 @@ impl Pane {
     pub fn clear(&mut self) {
         self.dragging = false;
         self.dirty |= self.selection.take().is_some();
+    }
+    /// The keys go to another window, or come here. What is selected stays, as the person may ask
+    /// the assistant about it, and that is another window. A click selects its own cell too, but
+    /// nobody means that by it.
+    pub fn focus(&mut self, t: &Terminal) {
+        self.dragging = false;
+        if !t.selects_more() {
+            self.clear()
+        }
     }
     pub fn scroll(&mut self, t: &mut Bounded, lines: i32) {
         t.scroll_display(lines.clamp(-10000, 10000));
@@ -202,7 +221,7 @@ impl Pane {
         let (row, col) = self.cell_at(t, p);
         if self.as_seen(t, row..=row) {
             t.select(row, col);
-            self.selection = Some(t.selected_text(MAX_COPY));
+            self.selection = Some(t.selected_text(self.max_copy));
             self.place = t.selection();
             self.dragging = true;
             self.invalidate();
@@ -222,7 +241,7 @@ impl Pane {
             && self.as_seen(t, row.min(first / t.cols())..=row.max(last / t.cols()))
         {
             t.select_to(row, col);
-            self.selection = Some(t.selected_text(MAX_COPY));
+            self.selection = Some(t.selected_text(self.max_copy));
             self.place = t.selection();
             self.dirty |= self.place != before;
         }
@@ -256,16 +275,32 @@ impl Pane {
     /// Decline an oversized offer atomically.
     pub fn selected(&self, t: &Terminal) -> Option<String> {
         let text = self.selection.clone()?;
-        text.filter(|text| t.selected_text(MAX_COPY).as_ref() == Some(text))
+        text.filter(|text| t.selected_text(self.max_copy).as_ref() == Some(text))
+    }
+    /// What the screen shows as selected, for whoever asks what is in the window. It is only what
+    /// was selected and is still there, and only the rows of it that are in view.
+    /// `hasher` gets all of the selected text, so that a change is noticed out of view as well.
+    pub fn marked(&mut self, t: &mut Bounded, hasher: &mut impl Hasher) -> Option<InView> {
+        self.look(t);
+        self.selection.as_ref()?;
+        t.selected_in_view(SUBJECT, hasher)
     }
     /// Takes notice of output. It ends the selection if another text is there now. Of a
-    /// text that is too long nobody knows, so any output ends that.
+    /// text that is too long nobody knows, so any output ends that, and so does scrolling.
     fn look(&mut self, t: &mut Bounded) {
         let changed = !t.changes().is_empty();
         self.dirty |= changed;
-        if let Some(text) = &self.selection
-            && (text.is_none() && changed || *text != t.selected_text(MAX_COPY))
-        {
+        // Only the age tells of output that is not to be drawn yet.
+        let age = Some(t.age());
+        let output = self.compared != age;
+        self.compared = age;
+        let ended = match &self.selection {
+            None => false,
+            Some(None) => output || changed,
+            // This reads all of the selected text, and the loop comes here at each turn.
+            text => output && *text != Some(t.selected_text(self.max_copy)),
+        };
+        if ended {
             self.clear()
         }
     }

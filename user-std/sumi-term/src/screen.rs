@@ -25,6 +25,7 @@ mod select;
 
 pub use alacritty_terminal::term::cell::Flags;
 pub use alacritty_terminal::vte::ansi::CursorShape;
+pub use select::InView;
 
 /// The most queued events that need an answer; a program that asks and never reads loses the
 /// newest questions (and its terminal stays bounded).
@@ -341,7 +342,11 @@ impl Terminal {
             return blank();
         }
         let line = Line(row as i32 - self.term.grid().display_offset() as i32);
-        let cell = &self.term.grid()[Point::new(line, Column(col))];
+        self.as_drawn(&self.term.grid()[Point::new(line, Column(col))])
+    }
+
+    /// A cell with the colours in which it is drawn.
+    fn as_drawn(&self, cell: &alacritty_terminal::term::cell::Cell) -> CellView {
         let mut fg = cell.fg;
         // Bold text in one of the eight normal colours is drawn in its bright one, as xterm.
         if cell.flags.contains(Flags::BOLD) {

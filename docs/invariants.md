@@ -1351,6 +1351,24 @@ description at most, for at most two seconds from the first part, and forgets
 it at once when the window is hidden. A request leaves alone the input that
 waits (D7s) and what is dragged.
 
+*A terminal* (Suzuri) answers by the same rules. All it says fits in one part, so it
+keeps none. It tells its title, the folder, and of its output only what the person
+has selected and has in view. For all other output, the scrollback, the command line
+and a password prompt, there is one sentence, which says that output is told only
+where it is selected and in view. The selected text is what the screen has there at
+that moment: if output has changed it, it is no longer selected (D7s), and nothing is
+told of what stands there now. If more is selected above the view, `…` stands in
+front, and the length of all that is missing is given. Letters in the colour of their
+own background, and concealed ones, are told as spaces, and marks that Suzuri does
+not draw are left out, so that a model gets no words that the person could not see. A
+letter that the font does not have is told, and the screen shows a box for it. A copy
+takes the letters and marks as they are, but concealed ones as spaces. **A password or
+a key that the person selects is told.** The title and the folder can come from any
+program in the terminal, and nobody can tell which it was.
+Only a label that looks like a folder (`~`, or with `~/` or `/` at its start) is told
+as one. The window of a program that Suzuri starts alone, such as Doom, offers no
+description.
+
 Of a part that an app marks private these are published: that it is there, its exact role, such
 as a password field or a checkbox (a tab counts as a button), and in and
 between which elements it stands. So the private parts can be counted. Not
@@ -1403,7 +1421,9 @@ a side it stands where the letters are missing. Without it, what is left could
 say the opposite. The length of the rest does not count the signs. The
 revision counts the whole text. Of rows that are out of view only the number of all
 rows is given. What is the subject is given all the same: a selected text of a
-field, and selected rows. The rest is given, within the limits.
+field, and selected rows. Only of a selection in a terminal nothing out of view is
+given, but all of it counts for the revision, unless nothing of it is in view any more.
+The rest is given, within the limits.
 
 The elements say what they are and hold. The app adds what things stand
 for, what is open, what is selected and what its exported commands do. If
@@ -1464,7 +1484,10 @@ asks none. See
 [how a window describes itself](internals/kami/describing-windows.md).
 
 *Where (what an app answers):* `Describing` user-std/kami/src/runtime/describing.rs
-and `Clipboard::receive` clipboard.rs beside it. *Where (what is in view):*
+and `Clipboard::receive` clipboard.rs beside it; in a terminal `Describing`
+user-std/suzuri/src/describe.rs, `Pane::marked` lib.rs and `Clipboard::receive`
+client.rs beside it, and `Terminal::selected_in_view`
+user-std/sumi-term/src/screen/select.rs. *Where (what is in view):*
 `Tree::value_in_view` user-std/sumi-ui/src/edit.rs; `Tree::paragraph_in_view`
 and `Tree::label_in_view` flow.rs beside it.
 
@@ -1489,7 +1512,17 @@ that scrolls has no test. What an app answers is tested by
 `a_request_for_a_description_does_not_touch_what_waits` and
 `a_request_for_a_description_does_not_touch_a_drag` (`kami`), on the host
 only: no test runs the lines of the run loop that pass a request on, and no
-guest has asked an app yet. Long texts are tested by
+guest has asked an app yet. What a terminal tells is tested in `suzuri`, on the
+host too, by `a_copy_is_always_what_is_shown_as_selected` for any output, use of the
+mouse and number of rows, `output_is_told_only_if_selected`,
+`only_what_is_still_selected_and_in_view_is_told`,
+`of_a_long_selection_nothing_is_told_after_other_output`,
+`letters_that_are_not_drawn_are_not_told`,
+`two_long_selections_have_two_revisions`,
+`a_window_that_nobody_can_see_is_not_told`,
+`odd_letters_stay_inside_the_quotes`, `a_description_passes_the_check` and the others
+in `tests/selection/told.rs`. Of its run loop a test reads only the text
+(`the_loop_tells_what_the_desktop_last_said`). Long texts are tested by
 `the_text_out_of_sight_is_counted_not_given`,
 `of_a_line_that_is_cut_at_the_side_only_the_letters_in_view_are_told`,
 `of_a_long_label_only_the_letters_in_view_are_told`,
@@ -2104,9 +2137,14 @@ can only be sent later.
 *In Suzuri* a program can write at any time. A copy or a drag takes only the text
 that the person selected, and never another text that is at its place by now. So
 output that leaves the selected text as it is keeps the selection. It moves with
-its lines, also into the history, and turning the wheel does not end it. If the
-text changes or is gone, the selection ends. A text of more than 32 KiB cannot be
-copied, and any output or a turn of the wheel ends that selection. The mouse
+its lines, also into the history, and turning the wheel does not end it. It stays
+when the keys go to another window, as the person may ask the assistant about it
+there. Only a drag that is not over ends then, and the single cell of a mere click is no
+longer selected. It stays with another number of rows too. If the text changes or is
+gone, also because rows were cut off, or if the window gets another number of columns,
+the selection ends. A text of more than 32 KiB cannot be
+copied, and any output, a turn of the wheel or another size ends that selection, also
+output of which there is no picture yet because the program holds it back. The mouse
 selects only in rows that are still as the last picture shows them, and only while
 the selection is still where that picture shows it. If not, a movement does nothing
 until the next picture, and a release leaves the selection as it is. A press begins
@@ -2309,7 +2347,8 @@ text.
 *Where:* `parts` user-std/windowd/src/keyboard.rs; `Hold`
 user-std/sumi-window/src/hold.rs; `Requests` user-std/suzuri/src/requests.rs,
 `Drag` drag.rs, `Outbox` outbox.rs, `Clipboard::drain` client.rs and the selection of
-`Pane` lib.rs beside it, whose place is in user-std/sumi-term/src/screen/select.rs;
+`Pane` lib.rs beside it, whose place is in user-std/sumi-term/src/screen/select.rs, and
+`Bounded::age` user-std/consoled/src/history.rs, which tells it of any output;
 `Outbox::takes_input` user-std/windowd/src/outbox.rs; in Kami `Clipboard`
 user-std/kami/src/runtime/clipboard.rs, and `Responder`, `TextOwner`,
 `Scene::own_edit`, `Scene::keep_accent`, `Scene::dispatch`, `Scene::held_back` and
@@ -2322,7 +2361,14 @@ runtime/strip.rs beside it, and `Requests::says` user-std/suzuri/src/requests.rs
 `unaccented` crates/sumi-proto/src/window.rs. See
 [rows and clicks](internals/kami/rows-and-clicks.md#input-that-waits-for-the-clipboard).
 *Checked by:* in `suzuri` `tests/selection.rs`, with
-`a_copy_is_always_what_is_shown_as_selected` for any output and any use of the mouse,
+`a_copy_is_always_what_is_shown_as_selected` for any output, any use of the mouse and
+any number of rows, also of texts that are too long to copy and with output that is
+held back,
+`a_selection_stays_with_another_number_of_rows`,
+`another_size_that_changes_the_text_ends_the_selection`,
+`a_press_before_the_picture_of_another_size_selects_nothing`,
+`a_text_of_the_greatest_length_can_be_copied`,
+`a_selection_stays_when_the_keys_go_to_another_window`,
 `return_after_a_paste_comes_after_a_slow_text`,
 `what_was_typed_behind_a_lost_paste_is_left_out_whatever_the_reason`,
 `a_text_that_came_goes_on_up_to_the_paste_that_was_lost`,
@@ -5328,6 +5374,10 @@ windows only this counts:
   round.
 
 If the windows cannot be looked at for the moment, nothing goes either, and the window says why.
+
+What windows say is text of apps and no instruction (D7h). That goes for a terminal too: its title, its
+folder and its selected output can come from any program that ran there, so they stand in quotes like all
+other text of an app, and nothing takes the folder for a place that Sumi has checked.
 
 What goes is the rules of `sumi-ai` (`RULES`), the earlier turns that the window does not mark as left
 out, the text that **Show** opens, and the words of the field. If that is too long, the oldest turns

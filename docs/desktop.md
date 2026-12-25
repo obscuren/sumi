@@ -129,7 +129,7 @@ the log. Switch back to F6 to continue.
 | Move to the next workspace | Window menu, then W. The last workspace wraps to the first. |
 | Close a window | Super+Esc then C. What you type once it is gone waits for the window behind it. If that window takes longer than 2 seconds after C or you type more than 64 keys, all of it is lost. What you type before that goes to the window that is closing, and what follows can be lost. If the program asks a question first, or you close the window with the mouse, wait until you see the window behind it before you type. |
 | Disconnect an unresponsive surface | Super+Esc then X. Unsaved work may be lost. What you type once it is gone waits for the window behind it, as after a close. What you type before that can be lost. |
-| Select text in a terminal | Drag with the mouse. The selection stays with its text while a program goes on printing, also when you scroll. It ends when that text changes or is gone, when you type or paste, when you go to another window and when the window gets another number of rows or columns. A text of more than 32 KiB cannot be copied. |
+| Select text in a terminal | Drag with the mouse. The selection stays with its text while a program goes on printing, also when you scroll. It also stays when you go to another window, but the single character that a mere click marks does not. It ends when that text changes or is gone, when you type or paste, and when the window gets another number of columns. With another number of rows it stays if all of its text is still there. A text of more than 32 KiB cannot be copied, and its selection ends with any output, when you scroll and with any other size of the window. **What is selected and in view is what a terminal tells the assistant** when you ask about its window, with the title and the folder. So a password or a key that you selected is told too. No other output is told. (The assistant cannot read windows yet.) |
 | Copy or paste a terminal selection | Super+C or Super+V. What you type right after a copy or a paste waits until the desktop has answered, Ctrl+C too. It waits at most until 2 seconds after the copy or paste, and not for more than 64 keys. If the text of a paste is not there by then, it is left out together with everything you typed after it, Ctrl+C too, so that Enter does not run a line without its text. Only Super+C still copies what is selected. **After a paste that did not work, wait half a second before you type on.** Until you have paused that long, what you type is left out too, Ctrl+C too, and so is a key that you still hold down. If you only want to stop, press Ctrl+C again and again until it works. If nothing you type appears, go to another window for a second and come back. A new Super+V works at once. **If a copy or a paste did not work, a strip at the edge of the terminal says so** for two seconds, and as long as what you type is left out. It also says if something you typed was left out. It says "Nothing was copied." too if nothing was selected. Windows of apps have such a strip as well. There a click on it takes it away. |
 | Interrupt a command | Ctrl+C |
 | Reclaim the terminal from a pixel borrower | Super+Backspace |
@@ -664,7 +664,9 @@ reopen=on
 documents=on
 ```
 
-Primary selection permits middle-click paste between terminals.
+Primary selection permits middle-click paste between terminals. A middle click
+pastes what you marked last, in whichever terminal that was. An older selection
+can still be marked in another terminal.
 Reopen restores up to five verified placements after normal logout.
 Terminals have priority. Installed apps can opt in with
 `restore_geometry = true` under `[lifecycle]` in their manifest. The

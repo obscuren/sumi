@@ -216,6 +216,8 @@ impl Login {
             generation: self.generation,
         };
         app.send(Message::Start(self.generation))?;
+        // Suzuri says at once that it can be asked what is in its window.
+        require(app.recv()?.1 == Message::Describes)?;
         app.child
             .receive(&mut self.broker, until())
             .map_err(|e| format!("Suzuri readiness {e:?}"))?;

@@ -2,6 +2,7 @@
 //! selected, also between output and the next picture.
 use super::*;
 
+mod told;
 mod walk;
 
 /// The selected cells of a picture have their colours turned round.
@@ -31,13 +32,23 @@ impl Screen {
         s.look();
         s
     }
-    /// The next picture.
-    fn look(&mut self) {
-        if self.p.needs_frame(&mut self.t) {
+    /// The window gets another size.
+    fn resize(&mut self, cols: usize, rows: usize) {
+        let (w, h) = self.p.cell_size();
+        let (w, h) = (2 * PADDING + cols as u32 * w, 2 * PADDING + rows as u32 * h);
+        self.p.resize(&mut self.t, w, h).unwrap();
+        assert_eq!((self.t.cols(), self.t.rows()), (cols, rows));
+        self.px = vec![0; (w * h) as usize];
+    }
+    /// The next picture, if there is one.
+    fn look(&mut self) -> bool {
+        let new = self.p.needs_frame(&mut self.t);
+        if new {
             self.p.paint(&self.t, &mut self.px).unwrap();
             self.p.committed();
             self.seen = letters(&self.t)
         }
+        new
     }
     fn print(&mut self, text: &str) {
         self.t.feed(text.as_bytes())
@@ -276,6 +287,98 @@ fn a_selection_ends_when_its_text_is_gone() {
     s.look();
     assert_eq!(s.turned(), []);
 }
+/// A window gets lower when a sheet opens, and that is where the person asks about it.
+#[test]
+fn a_selection_stays_with_another_number_of_rows() {
+    let mut s = two();
+    let is = |s: &mut Screen, row: Option<usize>| {
+        // Before the next picture as well.
+        for _ in 0..2 {
+            let text = row.map(|_| "two".to_owned());
+            assert_eq!(told::told(s), text.map(|text| (text, 0)));
+            s.look();
+        }
+        assert_eq!(s.copy().as_deref(), Some("two"));
+        let cells = row.map(|row| [(row, 2), (row, 3), (row, 4)]);
+        assert_eq!(
+            s.turned(),
+            cells.iter().flatten().copied().collect::<Vec<_>>()
+        );
+    };
+    // The text goes up with the cursor, out of view, and comes back.
+    for (rows, row) in [
+        (3, Some(0)),
+        (2, None),
+        (4, Some(1)),
+        (9, Some(1)),
+        (5, Some(1)),
+    ] {
+        s.resize(12, rows);
+        is(&mut s, row);
+    }
+    // A drag does not go on in the other window.
+    s.button(1, (2, 0));
+    s.motion((2, 1));
+    s.resize(12, 4);
+    s.motion((2, 4));
+    assert_eq!(s.button(0, (2, 4)), None);
+    assert_eq!(s.copy().as_deref(), Some("th"));
+}
+/// The rows are at other places then, and the person has not seen that yet.
+#[test]
+fn a_press_before_the_picture_of_another_size_selects_nothing() {
+    let mut s = two();
+    s.resize(12, 3);
+    s.button(1, (0, 3));
+    s.motion((1, 3));
+    s.button(0, (1, 3));
+    assert_eq!((s.copy(), told::told(&mut s)), (None, None));
+}
+#[test]
+fn another_size_that_changes_the_text_ends_the_selection() {
+    // Another number of columns lays all lines anew.
+    let mut s = two();
+    s.resize(11, 5);
+    assert_eq!((s.copy(), told::told(&mut s)), (None, None));
+    s.resize(12, 5);
+    s.look();
+    assert_eq!((s.copy(), s.turned()), (None, vec![]));
+    // The rows below the cursor are cut off.
+    for last in [2, 3] {
+        let mut s = two();
+        s.p.clear();
+        s.drag((1, 2), (last, 1));
+        s.print("\x1b[1;1H");
+        s.resize(12, 2);
+        assert_eq!((s.copy(), told::told(&mut s)), (None, None));
+        s.look();
+        assert_eq!(s.turned(), []);
+        s.resize(12, 5);
+        assert_eq!((s.copy(), told::told(&mut s)), (None, None));
+    }
+    // There is no history for the rows above.
+    let mut s = Screen::new(12, 5);
+    s.print("\x1b[?1049h\x1b[1;1Hone\r\ntwo\r\n\r\n\r\nfive");
+    s.drag((0, 0), (1, 2));
+    s.resize(12, 4);
+    assert_eq!((s.copy(), told::told(&mut s)), (None, None));
+    // Nobody can compare what is too long.
+    let mut s = told::full(told::WIDE);
+    s.resize(200, 49);
+    assert_eq!(told::told(&mut s), None);
+}
+#[test]
+fn a_text_of_the_greatest_length_can_be_copied() {
+    for (more, copies) in [(0, true), (1, false)] {
+        let mut s = Screen::new(200, 50);
+        // Each cell has five bytes.
+        (0..MAX_COPY / 5).for_each(|_| s.print("a\u{301}\u{301}"));
+        s.print(&"b".repeat(MAX_COPY % 5 + more));
+        let last = MAX_COPY / 5 + MAX_COPY % 5 + more - 1;
+        s.drag((0, 0), (last / 200, last % 200));
+        assert_eq!(s.copy().map(|s| s.len()), copies.then_some(MAX_COPY));
+    }
+}
 #[test]
 fn a_text_too_long_to_copy_ends_with_any_output() {
     let mut s = Screen::new(200, 50);
@@ -287,6 +390,15 @@ fn a_text_too_long_to_copy_ends_with_any_output() {
     assert_eq!(s.copy(), None);
     s.look();
     assert_eq!((s.copy(), s.turned()), (None, vec![]));
+    // Scrolling moves all rows, and that ends it too.
+    let mut s = told::full(told::WIDE);
+    s.print("\r\n\n");
+    s.drag((0, 0), (46, 199));
+    assert_eq!((s.copy(), s.turned().len()), (None, 200 * 47));
+    s.wheel(1);
+    assert_eq!(told::told(&mut s), None);
+    s.look();
+    assert_eq!(s.turned(), []);
 }
 #[test]
 fn a_drag_goes_on_with_its_text() {

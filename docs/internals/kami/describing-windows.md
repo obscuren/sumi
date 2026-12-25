@@ -44,6 +44,8 @@ sources:
   - user-std/appd/src/driver/desktop/clients.rs
   - user-std/sumi-window/src/strip.rs
   - user-std/windowd/src/layers.rs
+  - user-std/suzuri/src/describe.rs
+  - user-std/suzuri/src/lib.rs
 ---
 
 # How a window describes itself
@@ -80,6 +82,13 @@ and ends an app that sends one. **So no app may use `Reader` yet.** `windowd` ca
 ([D7m](../../invariants.md)), and `appd` does not ask for it either. So no program can read the
 window of another one. Only tests ask for a description so far. `appd` has an older path between two
 programs (`Route` in `exchange.rs`), and only its boot tests use it.
+
+**Suzuri answers too.** The terminal window does not use Kami, so it has a small `Describing` of its own
+(`user-std/suzuri/src/describe.rs`). It gives the same answers at the same moments and uses the same
+`Snapshot`, `fit` and `check`. It has no tree to walk: it tells the title, the folder and the selected
+output that is in view, and says of all other output only that it is not told. That always fits in one
+part, so it keeps nothing for a later question. [Limits of a window
+description](../../reference/kami/description-limits.md#a-terminal) lists what it tells.
 
 ## The problem: two sides that do not trust each other
 
@@ -551,7 +560,15 @@ in the description would change as they do on the screen, and the revision would
 
 **What no test runs** is compiled for Sumi only: that a Kami app says `Describes` at its start, that its
 loop passes a request on and sends the answer, that it wakes up after the two seconds, and that it
-passes on what `windowd` says of its windows. No guest has asked an app yet.
+passes on what `windowd` says of its windows. No guest has asked an app yet. The same goes for the loop
+of Suzuri, of which a test reads only the text.
+
+**A terminal** has its own difficulty: any program can write at any time, so another text can stand
+where the selected one was. Suzuri keeps the text that was selected and compares it before it tells. If
+a text is too long to keep, any output ends the selection. Suzuri learns of output from the age of the
+terminal (`Bounded::age`), and not from what there is to draw. While a program holds a picture back
+(DEC mode 2026), there is nothing to draw, but the output before that is there already. The test
+`a_copy_is_always_what_is_shown_as_selected` compares both with a model of the screen, for any output.
 
 It does not guarantee that:
 
