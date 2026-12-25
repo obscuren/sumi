@@ -5,7 +5,7 @@ audience: administration
 subsystem: assistant
 topic: setting-up-models
 status: current
-verified_at: "1f241b9a3e2950979ff54cbdf40e124fd19ea4b5"
+verified_at: "f1ef352461e87e769bbb43c74b3ad7729f54df3b"
 order: 10
 sources:
   - user-std/llmd/src/models.rs

@@ -6,7 +6,7 @@ subsystem: kurafs
 topic: space-and-alerts
 status: current
 order: 60
-verified_at: "2931d9e5ed6551861f9cd5bfe26cc6ff510f508b"
+verified_at: "f1ef352461e87e769bbb43c74b3ad7729f54df3b"
 sources:
   - docs/invariants.md
   - crates/sumi-kurafs/src/alloc.rs

@@ -5,7 +5,7 @@ audience: administration
 subsystem: networking
 topic: network-settings
 status: current
-verified_at: "acc89746137f848171070e0df2305a2895864cd7"
+verified_at: "f1ef352461e87e769bbb43c74b3ad7729f54df3b"
 order: 10
 sources:
   - user-std/netd/src/main.rs

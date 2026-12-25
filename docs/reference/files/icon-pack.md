@@ -11,7 +11,7 @@ sources:
   - xtask/src/icons/
   - resources/icons/files.list
 status: current
-verified_at: "0000000000000000000000000000000000000000"
+verified_at: "f1ef352461e87e769bbb43c74b3ad7729f54df3b"
 ---
 
 # The icon pack
