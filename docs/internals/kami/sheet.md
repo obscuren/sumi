@@ -13,6 +13,7 @@ sources:
   - user-std/kami/src/runtime/draw.rs
   - user-std/kami/src/view.rs
   - user-std/kami/tests/looks.rs
+  - user-std/sumi-window/src/transport.rs
   - user-std/sumi-ui/src/paint.rs
   - user-std/sumi-ui/src/layout.rs
   - user-std/kokoro/src/panel.rs
@@ -66,7 +67,7 @@ An app that has something the person has not seen says so with `sheet.opens(Some
 asks for that height with room to read at once, so there is one slide. A person can also pull the edge down only as far as the
 runner. Then Kami asks for the height when the edge stands still. If the person makes it lower after that, it stays so.
 
-## Three things that are easy to get wrong
+## Five things that are easy to get wrong
 
 **Every `Configure` needs a new picture, also at the same size.** `windowd` opens the sheet and then waits for a
 picture that was made after it, for 3 seconds. After that it closes the sheet. Kami draws at every one.
@@ -76,15 +77,35 @@ the sheet. Kami tries again at each turn of its loop for 2 seconds, and then for
 at the time before it asks. Else a sheet could come down by itself after the unlock, and take the keys. If the sheet is
 closed meanwhile, by the person or by a lock, Kami forgets the request at once.
 
-**A request can be taken and do nothing.** While the person holds the edge, `windowd` says yes and moves nothing. Kami
-asks again every quarter of a second until it hears where the sheet is, for the same 2 seconds. Known gap: `windowd` also
-says where the sheet is when nothing has moved. Kami takes that for the answer, so the request can be lost. And if the app is
-busy for longer than a quarter of a second right after an opening, and the person closes the sheet in that time, Kami can
-ask once more and open it again.
+**A request can be taken and do nothing.** While the person holds the edge, `windowd` says yes and moves nothing. After
+each yes it says where the sheet is, also if that is the old place. Kami waits for that word and does not ask again before
+it: the app can have been busy, and the person can have closed the sheet since. If the word is the old place, the request
+is over, and nothing has moved for the app. Asked again at once, this would go on for as long as the person holds the edge.
+So a request made then is lost. Only the one for `sheet.opens` is made again: once each time that the edge has moved and
+stands still, until the sheet is as high.
+
+**What `windowd` has said is read before anything is asked.** An app can be busy for a moment, and the person can close
+the sheet in that time. Asked from the old place, the sheet would open again and take the keys. So just before each
+request, and before the edge counts as standing still, Kami looks whether a word about the sheet is waiting
+(`Window::sheet_waits`). If so, it asks nothing in this turn of the loop. It draws, and handles the waiting events one by
+one, in their order. A wish waits meanwhile, for its 2 seconds at most, and a close among those events ends it. If
+32 events or more wait, Kami cannot know, and does not ask either.
 
 **The height of the runner can change while a person moves the edge.** So Kami compares it with what `windowd` was
 told last, and not with what the sheet has. `windowd` can give less than was asked, and asking again
 would not change that.
+
+### What is still open
+
+- **A close at the very moment of a request.** The person can close the sheet after Kami has looked, and before `windowd`
+  reads the request. Then the sheet opens again. Kami cannot prevent this, and `windowd` cannot see it: a request
+  (`Role`) has the place and the height that are wanted, and nothing of what the program knew. A change of the protocol
+  would end it. `windowd` would count each move that the program did not ask for, `SheetAt` would carry that number, and
+  a request for the sheet would carry the last number that was read. `windowd` would refuse one with an older number. That
+  is not built.
+- **An edge that is held as high as the runner.** If the person holds it there for 0.4 seconds and then lets go at exactly
+  that height, nothing moves, so Kami hears nothing new. The runner stays, also if there is an answer that nobody has
+  seen. They can pull the edge down further.
 
 ## When the edge stands still
 
@@ -156,4 +177,6 @@ again for a short time, and counts until the edge stands still.
 
 **Evidence.** The host tests in `runtime/sheet.rs` have a desktop that takes or refuses what it is asked.
 `user-std/kami/tests/looks.rs` has the looks. `user-std/kokoro/src/tests/panel.rs` plays the desktop with
-`Sheet::without_desktop`. That the loop calls `turn` before it draws is only read from its text.
+`Sheet::without_desktop`. That the loop calls `rest` and `turn` in this order, before it draws and before it reads the next
+event, is only read from its text. `Window::sheet_waits` is built only for Sumi, and no test has run it: the
+host tests have their own list of waiting words.

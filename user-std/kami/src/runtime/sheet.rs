@@ -75,8 +75,8 @@ struct Wish {
     to: At,
     /// How long it is worth it. The time is known at the next turn.
     until: Option<u64>,
-    /// The desktop took the request, and nothing has come of it yet. Then it is made again at this time.
-    again: Option<u64>,
+    /// The desktop took the request. Its next word is the answer, so it is not made again before that.
+    taken: bool,
 }
 #[cfg_attr(not(any(test, target_os = "sumi")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -95,9 +95,6 @@ const SLIDE: u64 = 400_000_000;
 /// down by itself after a lock.
 #[cfg(any(test, target_os = "sumi"))]
 const PATIENCE: u64 = 2_000_000_000;
-/// While the person holds the edge, the desktop takes a request and does nothing, and it does not say so.
-#[cfg(any(test, target_os = "sumi"))]
-const AGAIN: u64 = 250_000_000;
 
 impl Sheet {
     #[must_use]
@@ -109,11 +106,15 @@ impl Sheet {
         if let At::Runner(height) = to {
             self.0.runner.set(height)
         }
-        if self.0.place.get() != Place::None && to != self.at() {
+        let asked = |wish: Wish| wish.taken && wish.to == to;
+        if self.0.place.get() != Place::None
+            && to != self.at()
+            && !self.0.wish.get().is_some_and(asked)
+        {
             self.0.wish.set(Some(Wish {
                 to,
                 until: None,
-                again: None,
+                taken: false,
             }))
         }
     }
@@ -154,9 +155,8 @@ impl Sheet {
 #[cfg(any(test, feature = "testing", target_os = "sumi"))]
 impl Sheet {
     fn came(&self, at: At) {
-        // The person or a lock closed it, so nothing from before may open it. And what the desktop had
-        // taken is done, or the person has moved the edge since.
-        let stays = |wish: &Wish| at != At::Closed && wish.again.is_none();
+        // The person or a lock closed it, so nothing from before may open it.
+        let stays = |wish: &Wish| at != At::Closed && !wish.taken;
         self.0.wish.set(self.0.wish.get().filter(stays));
         let closed = self.0.at.get() == At::Closed || self.0.opening.get();
         self.0
@@ -178,7 +178,8 @@ impl Sheet {
         }
         self.0.until.set(None)
     }
-    /// The person can still hold the edge. Then this changes nothing, and is asked again after they let go.
+    /// The person can still hold the edge. Then nothing comes of this, and it is asked again when they have
+    /// let go and the edge has moved to its place.
     fn goes_on(&self) {
         let higher = self.0.opens.get().filter(|_| self.0.opening.get());
         match (self.at(), higher) {
@@ -251,8 +252,8 @@ impl Sheet {
         self.0.wish.set(self.0.wish.get().filter(|its| !old(its)));
         let runner = self.0.runner.get().max(LEAST);
         let wish = self.0.wish.get().filter(|_| place == Place::Ready);
-        if wish.is_some_and(|wish| wish.again.is_some_and(|again| now < again)) {
-            // Where it is by now is still to be heard.
+        if wish.is_some_and(|wish| wish.taken) {
+            // Where it is by now is still to be heard. The person can have closed it since.
             return Ok(true);
         }
         let (position, height) = match wish.map_or(self.at(), |wish| wish.to) {
@@ -267,14 +268,20 @@ impl Sheet {
         if wish.is_none() && !(has_runner && self.0.told.get() != runner) {
             return Ok(true);
         }
-        let done = w.sheet(position, height)?;
+        let until = Some(now.saturating_add(PATIENCE));
+        let wish = wish.map(|wish| Wish {
+            until: wish.until.or(until),
+            ..wish
+        });
+        // The person can have closed the sheet while the app was busy. Asked before that is read, it would
+        // open again and take the keys.
+        let done = !w.sheet_waits() && w.sheet(position, height)?;
         if done && has_runner {
             self.0.told.set(runner)
         }
         if let Some(wish) = wish {
             self.0.wish.set(Some(Wish {
-                until: wish.until.or(Some(now.saturating_add(PATIENCE))),
-                again: done.then_some(now.saturating_add(AGAIN)),
+                taken: done,
                 ..wish
             }))
         }
@@ -283,20 +290,20 @@ impl Sheet {
         }
         Ok(place == Place::Ready || done)
     }
-    /// When to come round for a wish, to make it again or to forget it.
+    /// When to come round to forget a wish.
     pub(super) fn wakes(&self) -> u64 {
         let wish = self.0.wish.get();
-        let time = wish.and_then(|wish| Some(wish.until?.min(wish.again.unwrap_or(u64::MAX))));
-        time.unwrap_or(u64::MAX)
+        wish.and_then(|wish| wish.until).unwrap_or(u64::MAX)
     }
-    /// When the edge stands still, if nothing more is heard of it. The loop has to come round then.
-    pub(super) fn rest(&self, now: u64) -> u64 {
+    /// When the edge stands still, if nothing more is heard of it. The loop has to come round then. What
+    /// it has still to read can be a move, so the edge does not stand still before that.
+    pub(super) fn rest(&self, w: &mut impl Screen, now: u64) -> u64 {
         if !self.0.moves.get() {
             return u64::MAX;
         }
         let until = self.0.until.get().unwrap_or(now.saturating_add(SLIDE));
         self.0.until.set(Some(until));
-        if now < until {
+        if now < until || w.sheet_waits() {
             return until;
         }
         self.stands();
@@ -304,13 +311,19 @@ impl Sheet {
     }
     /// The desktop says where it is now.
     pub(super) fn event(&self, position: u32, height: u32) {
-        self.0.until.set(None);
-        self.came(match position {
+        let at = match position {
             CLOSED => At::Closed,
             RUNNER => At::Runner(height),
             CONVERSATION => At::Conversation(height),
             _ => At::Window,
-        })
+        };
+        if at == self.at() && self.0.wish.get().is_some_and(|wish| wish.taken) {
+            // The person holds the edge, or there is no more room. Nothing has moved, so nothing comes to
+            // rest, and asked again at once this would go on for as long as they hold it.
+            return self.0.wish.set(None);
+        }
+        self.0.until.set(None);
+        self.came(at)
     }
     /// A picture was taken. Whether it is the one that makes the app ready.
     pub(super) fn drawn(&self) -> bool {
@@ -330,11 +343,17 @@ impl Sheet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
 
-    /// Takes what it is asked, unless it `refuses` for a while.
+    /// Takes what it is asked, unless it `refuses` for a while. Then it always says where the sheet is, as
+    /// `Told::asked` in `windowd` has it, also if the person `holds` the edge there and nothing came of it.
     #[derive(Default)]
     struct Desktop {
         refuses: bool,
+        holds: Option<(u32, u32)>,
+        says: Option<(u32, u32)>,
+        /// What the loop has not read yet.
+        unread: VecDeque<(u32, u32)>,
         asked: Vec<(u32, u32)>,
     }
     impl Screen for Desktop {
@@ -355,7 +374,13 @@ mod tests {
         }
         fn sheet(&mut self, position: u32, height: u32) -> Result<bool> {
             self.asked.push((position, height));
+            if !self.refuses {
+                self.says = Some(self.holds.unwrap_or((position, height)))
+            }
             Ok(!self.refuses)
+        }
+        fn sheet_waits(&mut self) -> bool {
+            !self.unread.is_empty()
         }
     }
     /// It has drawn, and waits closed.
@@ -364,7 +389,7 @@ mod tests {
         sheet.runner(65);
         sheet.takes_place();
         assert!(sheet.turn(w, 0).unwrap() && sheet.drawn());
-        w.asked.clear();
+        (w.asked, w.says) = Default::default();
         sheet
     }
 
@@ -481,35 +506,212 @@ mod tests {
         let sheet = waiting(&mut w);
         sheet.opens(Some(222));
         sheet.event(RUNNER, 65);
-        sheet.rest(0);
-        sheet.rest(SLIDE);
+        sheet.rest(&mut w, 0);
+        sheet.rest(&mut w, SLIDE);
         sheet.event(CLOSED, 0);
         sheet.turn(&mut w, SLIDE).unwrap();
         assert_eq!(w.asked, []);
     }
 
-    /// `windowd` takes a request while the person holds the edge, and does nothing. If the edge has not
-    /// moved, no word follows.
+    /// One turn of the loop, in its order: it asks first, and reads one word of the desktop after that.
+    /// `the_loop_asks_before_it_draws_and_before_it_answers` holds the loop to it.
+    fn comes_round(sheet: &Sheet, w: &mut Desktop, now: u64) {
+        sheet.rest(w, now);
+        assert!(sheet.turn(w, now).unwrap(), "it can always draw");
+        w.unread.extend(w.says.take());
+        if let Some((position, height)) = w.unread.pop_front() {
+            sheet.event(position, height)
+        }
+    }
+
+    /// The app was busy while the edge came to rest and the person closed the sheet. Asked now, it would
+    /// come down again and take the keys.
     #[test]
-    fn a_request_that_nothing_came_of_is_made_again() {
+    fn what_waits_is_read_before_anything_is_asked() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        sheet.opens(Some(222));
+        w.unread = [(RUNNER, 65)].into();
+        for now in [0, 1] {
+            comes_round(&sheet, &mut w, now);
+        }
+        assert!(sheet.moving());
+        w.unread = [(RUNNER, 40), (CLOSED, 0)].into();
+        for now in 2..9 {
+            comes_round(&sheet, &mut w, now * SLIDE);
+        }
+        assert_eq!(w.asked, []);
+        assert_eq!((sheet.at(), sheet.rests()), (At::Closed, 1));
+    }
+
+    /// The edge had come to rest, and the wish was made. Then the app's own work took long.
+    #[test]
+    fn a_close_that_comes_after_the_rest_is_read_too() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        sheet.opens(Some(222));
+        sheet.event(RUNNER, 65);
+        sheet.rest(&mut w, 0);
+        sheet.rest(&mut w, SLIDE);
+        w.unread = [(CLOSED, 0)].into();
+        for now in [SLIDE, 2 * SLIDE] {
+            assert!(sheet.turn(&mut w, now).unwrap());
+        }
+        assert_eq!(w.asked, []);
+        comes_round(&sheet, &mut w, 2 * SLIDE);
+        comes_round(&sheet, &mut w, 2 * SLIDE);
+        assert_eq!((w.asked.len(), sheet.at()), (0, At::Closed));
+        // The height of the runner is asked for at the place where the sheet is, so that waits as well.
+        sheet.event(RUNNER, 65);
+        sheet.runner(98);
+        w.unread = [(CLOSED, 0)].into();
+        for now in [3, 4] {
+            comes_round(&sheet, &mut w, now * SLIDE);
+        }
+        assert_eq!(w.asked, [(CLOSED, 98)]);
+    }
+
+    /// What an event wishes goes out, only after the words that were waiting.
+    #[test]
+    fn a_wish_outlives_the_words_before_it() {
         let mut w = Desktop::default();
         let sheet = waiting(&mut w);
         sheet.event(RUNNER, 65);
+        w.unread = [(RUNNER, 70), (RUNNER, 65)].into();
         sheet.go(At::Conversation(222));
-        let mut asks = |now| {
-            sheet.turn(&mut w, now).unwrap();
-            (std::mem::take(&mut w.asked).len(), sheet.wakes())
+        for now in 0..2 {
+            comes_round(&sheet, &mut w, now);
+            assert_eq!(w.asked, []);
+        }
+        comes_round(&sheet, &mut w, 2);
+        assert_eq!(
+            (w.asked.pop(), sheet.at()),
+            (Some((CONVERSATION, 222)), At::Conversation(222))
+        );
+        // It gets no more time than any other, however long the words go on.
+        sheet.go(At::Runner(65));
+        w.unread = [(CONVERSATION, 230)].into();
+        sheet.turn(&mut w, 7).unwrap();
+        assert_eq!(sheet.wakes(), 7 + PATIENCE);
+    }
+
+    #[test]
+    fn a_word_from_the_old_place_ends_only_what_was_taken() {
+        let mut w = Desktop {
+            refuses: true,
+            ..Default::default()
         };
-        assert_eq!(asks(0), (1, AGAIN));
-        assert_eq!(asks(AGAIN - 1), (0, AGAIN));
-        assert_eq!(asks(AGAIN), (1, 2 * AGAIN));
-        // They let go, and it comes.
-        sheet.event(CONVERSATION, 222);
-        assert_eq!(asks(2 * AGAIN), (0, u64::MAX));
+        let sheet = waiting(&mut Desktop::default());
+        sheet.event(RUNNER, 65);
+        sheet.rest(&mut w, 0);
+        sheet.go(At::Conversation(222));
+        sheet.turn(&mut w, 0).unwrap();
+        sheet.event(RUNNER, 65);
+        w.refuses = false;
+        assert!(sheet.turn(&mut w, 1).unwrap());
+        assert_eq!(w.asked, [(CONVERSATION, 222); 2]);
+        // Taken, it still draws, and the word starts no new time to rest.
+        assert_eq!(sheet.rest(&mut w, 100), 100 + SLIDE);
+        assert!(sheet.turn(&mut w, 100).unwrap());
+        sheet.event(RUNNER, 65);
+        assert_eq!(sheet.rest(&mut w, 200), 100 + SLIDE);
+        assert_eq!((sheet.wakes(), w.asked.len()), (u64::MAX, 2));
+    }
+
+    /// Without the word that follows, nothing could be asked for any more.
+    #[test]
+    fn a_wish_that_was_taken_ends_too() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        sheet.asked();
+        sheet.turn(&mut w, 7).unwrap();
+        assert_eq!(sheet.wakes(), 7 + PATIENCE);
+        sheet.turn(&mut w, 7 + PATIENCE).unwrap();
+        assert_eq!(sheet.wakes(), u64::MAX);
+        sheet.runner(98);
+        sheet.turn(&mut w, 8 + PATIENCE).unwrap();
+        assert_eq!(w.asked, [(RUNNER, 65), (CLOSED, 98)]);
+    }
+
+    #[test]
+    fn a_place_wished_twice_is_asked_once() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        for now in 0..3 {
+            sheet.go(At::Conversation(222));
+            sheet.go(At::Conversation(222));
+            sheet.turn(&mut w, now).unwrap();
+        }
+        assert_eq!(w.asked, [(CONVERSATION, 222)]);
+        // Another place is another wish.
+        sheet.go(At::Window);
+        sheet.turn(&mut w, 3).unwrap();
+        assert_eq!(w.asked.pop(), Some((WINDOW, 0)));
+    }
+
+    /// The loop was busy, so what the person did since is still to be read. Asked once more, the sheet
+    /// would come back and take the keys.
+    #[test]
+    fn a_request_that_was_taken_is_not_made_again() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        sheet.asked();
+        for now in [0, 300_000_000, 1_000_000_000, PATIENCE, 2 * PATIENCE] {
+            sheet.turn(&mut w, now).unwrap();
+        }
+        assert_eq!(w.asked, [(RUNNER, 65)]);
+        for (position, height) in [(RUNNER, 65), (CLOSED, 0)] {
+            sheet.event(position, height);
+            sheet.turn(&mut w, 2 * PATIENCE).unwrap();
+        }
+        assert_eq!((w.asked.len(), sheet.at()), (1, At::Closed));
+    }
+
+    /// While the person holds the edge, the desktop takes a request, and says where the sheet still is.
+    #[test]
+    fn an_edge_in_the_hand_is_asked_once_for_each_rest() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        sheet.opens(Some(222));
+        // The person pulls it down a little, and holds it there for ten seconds.
+        w.holds = Some((RUNNER, 80));
+        sheet.event(RUNNER, 80);
+        for turn in 0..600 {
+            comes_round(&sheet, &mut w, turn * 16_000_000);
+        }
+        assert_eq!(w.asked, [(CONVERSATION, 222)]);
+        // Nothing has moved, so what was read stays read.
+        assert_eq!((sheet.moving(), sheet.rests()), (false, 1));
+        // They let go.
+        w.holds = None;
+        sheet.event(RUNNER, 65);
+        for turn in 600..700 {
+            comes_round(&sheet, &mut w, turn * 16_000_000);
+        }
+        assert_eq!(w.asked, [(CONVERSATION, 222); 2]);
+        assert_eq!((sheet.at(), sheet.rests()), (At::Conversation(222), 3));
+        // Any other wish goes the same way.
+        w.holds = Some((CONVERSATION, 222));
         sheet.go(At::Closed);
-        let all: usize = (3..40).map(|at| asks(at * AGAIN).0).sum();
-        assert_eq!(all as u64, PATIENCE / AGAIN);
-        assert_eq!(asks(40 * AGAIN), (0, u64::MAX));
+        for turn in 700..900 {
+            comes_round(&sheet, &mut w, turn * 16_000_000);
+        }
+        assert_eq!((w.asked.len(), sheet.rests()), (3, 3));
+    }
+
+    /// Moved to a window while it opens, it is not opening any more.
+    #[test]
+    fn a_window_does_not_go_on_opening() {
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        sheet.opens(Some(222));
+        for (position, height) in [(RUNNER, 65), (WINDOW, 480), (RUNNER, 65)] {
+            sheet.event(position, height);
+        }
+        sheet.rest(&mut w, 0);
+        sheet.rest(&mut w, SLIDE);
+        sheet.turn(&mut w, SLIDE).unwrap();
+        assert_eq!(w.asked, []);
     }
 
     /// Else the panel would close at once, as it is still closed for all that Kami knows.
@@ -570,20 +772,21 @@ mod tests {
 
     #[test]
     fn it_stands_still_after_the_last_move() {
-        let sheet = waiting(&mut Desktop::default());
-        assert_eq!((sheet.rest(5), sheet.rests()), (u64::MAX, 0));
+        let mut w = Desktop::default();
+        let sheet = waiting(&mut w);
+        assert_eq!((sheet.rest(&mut w, 5), sheet.rests()), (u64::MAX, 0));
         sheet.event(RUNNER, 65);
-        assert_eq!(sheet.rest(5), 5 + SLIDE);
-        assert_eq!(sheet.rest(4 + SLIDE), 5 + SLIDE);
+        assert_eq!(sheet.rest(&mut w, 5), 5 + SLIDE);
+        assert_eq!(sheet.rest(&mut w, 4 + SLIDE), 5 + SLIDE);
         // The person takes the edge just then.
         sheet.event(CONVERSATION, 200);
-        assert_eq!(sheet.rest(5 + SLIDE), 5 + 2 * SLIDE);
+        assert_eq!(sheet.rest(&mut w, 5 + SLIDE), 5 + 2 * SLIDE);
         assert!(sheet.moving());
-        assert_eq!(sheet.rest(5 + 2 * SLIDE), u64::MAX);
+        assert_eq!(sheet.rest(&mut w, 5 + 2 * SLIDE), u64::MAX);
         assert_eq!((sheet.moving(), sheet.rests()), (false, 1));
         sheet.event(WINDOW, 480);
         assert_eq!(
-            (sheet.rest(9), sheet.moving(), sheet.rests()),
+            (sheet.rest(&mut w, 9), sheet.moving(), sheet.rests()),
             (u64::MAX, false, 1)
         );
     }
@@ -597,8 +800,9 @@ mod tests {
             std::mem::take(&mut w.asked)
         };
         let rests = |sheet: &Sheet| {
-            sheet.rest(0);
-            sheet.rest(SLIDE);
+            let mut quiet = Desktop::default();
+            sheet.rest(&mut quiet, 0);
+            sheet.rest(&mut quiet, SLIDE);
         };
         sheet.opens(Some(222));
         // By itself it never opens.
@@ -611,16 +815,16 @@ mod tests {
         sheet.event(RUNNER, 65);
         rests(&sheet);
         assert_eq!(asks(&sheet, &mut w), []);
-        // Pulled down it goes on when it stands still. While the person holds the edge that changes
-        // nothing, so it is asked for after that too, also if they were lower on the way.
+        // Pulled down it goes on when it stands still, also if the person was lower on the way. While they
+        // hold the edge that changes nothing, so it is asked for after they have moved it too.
         sheet.event(CLOSED, 0);
         sheet.event(CONVERSATION, 180);
         sheet.event(RUNNER, 65);
         assert_eq!(asks(&sheet, &mut w), []);
-        for _ in 0..2 {
+        for height in [80, 65] {
             rests(&sheet);
             assert_eq!(asks(&sheet, &mut w), [(CONVERSATION, 222)]);
-            sheet.event(RUNNER, 65);
+            sheet.event(RUNNER, height);
         }
         // Without anything to read it is the runner.
         sheet.event(CLOSED, 0);
@@ -696,10 +900,12 @@ mod tests {
             code.find(text).unwrap()
         };
         let may = at("letmay=services.6.turn(w,sumi_rt::clock_get());");
-        let rest = at("letrest=services.6.rest(sumi_rt::clock_get());");
+        let rest = at("letrest=services.6.rest(w,sumi_rt::clock_get());");
         // What the app does with a rest is in the same picture.
         assert!(rest < at("ticking::turn(&mutservices.5") && rest < may);
         at("}.min(rest);");
+        // One event is read in each turn, after all this, and the words of the sheet in their order.
+        assert!(may < at("matchbroker.wait(w,&mutapp,&mutscene,shown,tick)"));
         assert!(may < at("draw::draw(w,"));
         let asked = at(
             "ifwork.intent==Intent::Reopen{self.sheet.asked();self.sheet.turn(w,clock_get())?;}",

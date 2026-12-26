@@ -255,6 +255,33 @@ fn a_failure_that_nobody_could_read_stays() {
     }
 }
 
+/// A long notice above the box takes the room that the answer needs.
+#[test]
+fn it_opens_high_enough_for_the_answer_too() {
+    let desk = Desk::new().answers(vec![text("Two orders."), END]);
+    let mut rig = Rig::panel(desk, 480);
+    rig.moves(Runner(65));
+    rig.opens();
+    rig.moves(Runner(rig.high()));
+    rig.ask("How many?");
+    rig.follows();
+    // So low the person has made it, which is enough without a notice.
+    let low = rig.high() + 60;
+    rig.moves(Conversation(low));
+    assert!(rig.sees("Two orders."));
+    let asked = rig.ask_only("And now?");
+    rig.moves(Closed);
+    rig.hears(asked.ticket(), Err(Error::Gone));
+    rig.window.done(asked.ticket());
+    rig.draw();
+    let to = rig.chosen();
+    assert!(rig.there(NOTICE) && rig.sees("Two orders."), "{to:?}");
+    assert!(
+        matches!(to, Some(Conversation(high)) if high > 180),
+        "{to:?}"
+    );
+}
+
 #[test]
 fn a_new_conversation_leaves_nothing_unseen() {
     let mut rig = runner(vec![]);
@@ -405,6 +432,23 @@ fn moving_to_a_window_loses_nothing() {
     there(&mut rig);
     rig.hears(asked.ticket(), text(" is."));
     assert!(rig.sees("The first is."));
+}
+
+/// The code can begin with the last letters of a piece, here `T7QD` with the "t". They come with the next
+/// piece or at the end, wherever the window is by then.
+#[test]
+fn letters_that_wait_for_the_next_piece_come_after_a_move_too() {
+    for ends in [false, true] {
+        let mut rig = runner(vec![]);
+        rig.window.draws(Source(|| Some([24, 5, 21, 11])));
+        let asked = rig.ask_only("Which one is due?");
+        rig.follows();
+        rig.hears(asked.ticket(), text("The first"));
+        assert!(rig.sees("The firs") && !rig.sees("The first"));
+        rig.moves(At::Window);
+        rig.hears(asked.ticket(), if ends { END } else { text(" is.") });
+        assert!(rig.sees(if ends { "The first" } else { "The first is." }));
+    }
 }
 
 #[test]

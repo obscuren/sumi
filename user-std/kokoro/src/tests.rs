@@ -25,6 +25,10 @@ mod window;
 mod words;
 
 const AGAIN: &str = "Press Enter again to ask.";
+/// The code `K7QD`, in every test that does not ask for another. The last letters of a piece that can be the
+/// beginning of the code come only with the next piece, so with a code by chance a test sees now and then
+/// a few letters less.
+const FIXED: Source = Source(|| Some([17, 5, 21, 11]));
 const PLACE: &str = "The model may have changed or moved.";
 
 /// What is in a window. `clock` is a text that nobody means by "this".
@@ -168,8 +172,10 @@ struct Desk {
 impl Desk {
     /// The print shop with two orders selected, and two windows behind it.
     fn new() -> Desk {
+        let mut kokoro = Kokoro::default();
+        kokoro.random = FIXED;
         Desk {
-            kokoro: Kokoro::default(),
+            kokoro,
             rows: Ok(vec![
                 row(1, "Print Shop", "Orders"),
                 row(2, "Edit", "notes.txt"),

@@ -177,6 +177,12 @@ impl Window {
         Window::with_sheet(Sheet::default(), look)
     }
 
+    /// The code of its questions comes from here.
+    #[cfg(test)]
+    pub(crate) fn draws(&self, code: crate::state::Source) {
+        self.0.kokoro.borrow_mut().random = code;
+    }
+
     /// The same, at the top of the desktop if the program has the place there.
     #[must_use]
     pub fn with_sheet(sheet: Sheet, look: impl Fn(&Window, Act) + 'static) -> Window {

@@ -67,6 +67,7 @@ impl Rig {
         let all = looks.clone();
         let window =
             Window::with_sheet(sheet.clone(), move |_, act| all.borrow_mut().push_back(act));
+        window.draws(FIXED);
         let drawn = window.clone();
         let mut scene = Scene::new(move |env| view(&drawn, env));
         for command in crate::commands() {

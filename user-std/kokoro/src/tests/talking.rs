@@ -416,11 +416,6 @@ fn new_forgets_everything() {
     assert_eq!(desk.last(), alone(&going, "And now?"));
 }
 
-/// The four signs of the code `K7QD`, for a test that wants to know it.
-fn k7qd() -> Option<[u8; 4]> {
-    Some([17, 5, 21, 11])
-}
-
 /// The model's server need not read the earlier part again if it begins as before.
 #[test]
 fn a_conversation_keeps_its_code() {
@@ -428,6 +423,7 @@ fn a_conversation_keeps_its_code() {
         .answers(vec![text("One."), END])
         .answers(vec![text("Two."), END])
         .answers(vec![text("Three."), END]);
+    desk.kokoro.random = Source::default();
     desk.ask("One?");
     desk.whole(1, false);
     desk.ask("Two?");
@@ -448,7 +444,7 @@ fn a_code_that_is_in_a_text_is_drawn_again() {
         let mut desk = Desk::opened()
             .answers(vec![text(answer), END])
             .answers(vec![text("Two."), END]);
-        desk.kokoro.random = Source(k7qd);
+        desk.kokoro.random = FIXED;
         desk.ask("One?");
         assert_eq!(code_of(&desk.fake.asked()[0]), "K7QD");
         desk.kokoro.random = Source::default();
@@ -483,7 +479,7 @@ fn the_code_is_never_on_the_screen() {
         (vec!["Yes K7"], "Yes K7".into()),
     ] {
         let mut desk = Desk::opened().answers(vec![text("Two."), END]);
-        desk.kokoro.random = Source(k7qd);
+        desk.kokoro.random = FIXED;
         let question = desk.ask_only("One?");
         for piece in pieces {
             desk.kokoro.piece(question.ticket, text(piece));
@@ -501,7 +497,7 @@ fn the_code_is_never_on_the_screen() {
     }
     // What was held back is there when the person stops it.
     let mut desk = Desk::opened();
-    desk.kokoro.random = Source(k7qd);
+    desk.kokoro.random = FIXED;
     let question = desk.ask_only("One?");
     desk.kokoro.piece(question.ticket, text("Yes K7"));
     desk.kokoro.stop();

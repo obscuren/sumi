@@ -17,6 +17,13 @@ use sumi_rt::{
 type Result<T> = core::result::Result<T, Status>;
 const TIMEOUT: u64 = 5_000_000_000;
 const TIMED_OUT: Status = from_error(Error::TimedOut);
+const PEER_CLOSED: Status = from_error(Error::PeerClosed);
+/// So many events at most are read before the program asks for them. With more
+/// than 128 waiting the connection ends, and a request reads all that comes before
+/// its answer. That is the 64 of a full channel and the 12 that windowd keeps
+/// back, so 108 with these. windowd can add new ones until it answers, and
+/// nothing bounds those but its own pace.
+const AHEAD: usize = 32;
 const _: () = assert!(NO_MEMORY == from_error(Error::NoMemory));
 
 struct Owned(Handle);
@@ -904,6 +911,28 @@ impl Window {
     /// `Event::Sheet` tells what came of it, as there can be less room.
     pub fn sheet(&mut self, position: u32, height: u32) -> Result<()> {
         self.role(desktop::SHEET, position, height)
+    }
+    /// Whether an `Event::Sheet` waits to be polled. Ask before [`Self::sheet`]: a
+    /// request made from an older place would undo what the person did since.
+    ///
+    /// This reads what has come, and leaves it in its order. So much can wait
+    /// that not all is read. Then it is `true` too, as it is not known, and also if
+    /// the connection is lost. Polling goes on in both cases.
+    pub fn sheet_waits(&mut self) -> bool {
+        loop {
+            let waiting = self.queue.len();
+            let sheet = |e: &Event| matches!(e, Event::Sheet { .. });
+            if !self.live || waiting >= AHEAD || self.queue.iter().any(sheet) {
+                return true;
+            }
+            match self.receive(None, 0) {
+                Ok(_) if self.queue.len() == waiting => return false,
+                Ok(_) => (),
+                // What came before the end is still to be polled, and then the end.
+                Err(PEER_CLOSED) => return true,
+                Err(_) => self.live = false,
+            }
+        }
     }
     /// Results and resynchronisation notices arrive as Event::Windows.
     pub fn observe(&mut self, query: u8, fields: u8, x: u32, y: u32) -> Result<()> {

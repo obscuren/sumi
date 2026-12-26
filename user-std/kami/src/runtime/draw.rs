@@ -15,6 +15,8 @@ pub(super) trait Screen {
     fn show(&mut self, paint: impl FnOnce(&mut [u32]) -> Result<()>) -> Result<bool>;
     /// Moves the sheet, for the program that has its place (sheet.rs).
     fn sheet(&mut self, position: u32, height: u32) -> Result<bool>;
+    /// Whether the desktop has said something of the sheet that the loop has still to read.
+    fn sheet_waits(&mut self) -> bool;
 }
 
 #[cfg(target_os = "sumi")]
@@ -43,6 +45,9 @@ impl Screen for sumi_window::Window {
     fn sheet(&mut self, position: u32, height: u32) -> Result<bool> {
         let r = self.sheet(position, height);
         Ok(self.tried(r)?)
+    }
+    fn sheet_waits(&mut self) -> bool {
+        self.sheet_waits()
     }
 }
 
@@ -178,6 +183,9 @@ mod tests {
             Ok(self.pending)
         }
         fn sheet(&mut self, _: u32, _: u32) -> Result<bool> {
+            unreachable!()
+        }
+        fn sheet_waits(&mut self) -> bool {
             unreachable!()
         }
     }

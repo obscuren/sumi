@@ -1780,7 +1780,8 @@ fn run(
         if let Some(b) = broker.as_mut() {
             b.pump(services.1.as_ref(), app.prepared());
         }
-        let rest = services.6.rest(sumi_rt::clock_get());
+        let w = win.as_mut().ok_or(Error::NoWindow)?;
+        let rest = services.6.rest(w, sumi_rt::clock_get());
         scene.tick(sumi_rt::clock_get());
         let mut tick = if app.prepared() {
             sumi_rt::WAIT_FOREVER
@@ -1788,7 +1789,6 @@ fn run(
             ticking::turn(&mut services.5, sumi_rt::clock_get())
         }
         .min(rest);
-        let w = win.as_mut().ok_or(Error::NoWindow)?;
         if let Some(c) = &config
             && !broker.as_ref().is_some_and(|b| b.waiting_document)
         {

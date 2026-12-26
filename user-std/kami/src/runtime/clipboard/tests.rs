@@ -177,6 +177,9 @@ impl draw::Screen for Screen {
     fn sheet(&mut self, _: u32, _: u32) -> Result<bool> {
         unreachable!()
     }
+    fn sheet_waits(&mut self) -> bool {
+        unreachable!()
+    }
 }
 impl Screen {
     /// As `Keyboard::edits` in `windowd`, for letters and Space.
